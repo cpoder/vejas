@@ -42,9 +42,25 @@ tokens: a route added later is refused until it is listed.
 - A read asks for little: a trace search is 200 characters and 20 traces at
   most, a trace id 64 characters, and the runtime handles 32 requests at once
   at most (`VEJAS_HTTP_MAX_INFLIGHT` can lower it, not raise it).
+- The trace record keeps no payload and no answer, whatever
+  `VEJAS_TRACES_PAYLOADS` says: a trace shows the hops, the lines that ran,
+  the subjects and the errors, scrubbed. A search finds a trace by its id, a
+  flow or a subject, not by a value in the data. `/events` still shows the
+  messages, masked: they are what the demo is for, so the flows must carry
+  invented data only.
 - The console shows no action: no edit, replay, purge, approval, test or new
   flow, and a line at the top says it is a read-only demo. It reads the code,
   without saving it.
+
+## What a visitor sees, and what not
+
+| Seen | Not seen |
+|---|---|
+| the units, their state, how they connect | the secrets, even their names; which secret a connector reads |
+| the messages on the bus and the dead letters, masked (ADR-0017) | the payloads and answers in the trace record |
+| the code of a flow, a service or a connector, unless it holds a credential | the samples, the packages, any file outside `flows/`, `services/`, `connectors/` |
+| the business values, masked | the metrics, the proposals, the previews and shown runs |
+| paths relative to the root | the host's paths, the environment, `/mcp` |
 
 ## Keep the history short
 

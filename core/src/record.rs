@@ -270,6 +270,17 @@ fn config(get: impl Fn(&str) -> Option<String>) -> Option<Config> {
     })
 }
 
+/// The record of a public runtime (ADR-0041) keeps no payload, whatever
+/// `VEJAS_TRACES_PAYLOADS` says: strangers read its traces, and the masks
+/// (ADR-0017) catch a credential by its name, not every value a message carries.
+fn for_the_public(mut config: Config) -> Config {
+    if config.payloads {
+        eprintln!("[vejas] public mode (VEJAS_PUBLIC): the trace record keeps no payload");
+    }
+    config.payloads = false;
+    config
+}
+
 fn stream(config: &Config) -> bus::StreamConfig {
     bus::StreamConfig {
         name: STREAM.to_string(),
@@ -291,6 +302,7 @@ pub fn init(url: &str) {
         eprintln!("[vejas] trace record off (VEJAS_TRACES=off)");
         return;
     };
+    let config = if crate::public::on() { for_the_public(config) } else { config };
     PAYLOADS.store(config.payloads, Ordering::Relaxed);
     let said = format!(
         "[vejas] trace record -> stream {STREAM}: the last {} hops, {} MB, {} h at most{}",
@@ -2873,6 +2885,18 @@ mod tests {
         assert_eq!(c.max_age, Duration::from_secs(3600));
         // a value that is neither on nor off leaves it on
         assert!(config(env(&[("VEJAS_TRACES", "maybe")])).is_some());
+    }
+
+    #[test]
+    fn a_public_record_keeps_no_payload_whatever_the_environment_says() {
+        for asked in [None, Some("on"), Some("off"), Some("maybe")] {
+            let vars: Vec<(&str, &str)> = asked.map(|v| ("VEJAS_TRACES_PAYLOADS", v)).into_iter().collect();
+            let c = for_the_public(config(env(&vars)).unwrap());
+            assert!(!c.payloads, "{asked:?}");
+        }
+        // the rest of the record's settings stay
+        let c = for_the_public(config(env(&[("VEJAS_TRACES_MAX_HOPS", "5000")])).unwrap());
+        assert_eq!(c.max_hops, 5000);
     }
 
     fn span() -> Span {

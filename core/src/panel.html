@@ -1790,7 +1790,7 @@ async function pageActivity(view, r, hooks) {
   view.innerHTML = `<div class="head"><h1>Activity</h1></div>
     <p class="lede">Each event the runtime handled, newest first. Open one to follow it from where it came in to where it went.</p>
     <div class="tools">
-      <form class="find" id="find" role="search"><label>Find an event<input id="find-q" type="search" placeholder="An order number, a customer id, a trace id" autocomplete="off"></label><button class="btn" type="submit">${icon('search')}Find</button></form>
+      <form class="find" id="find" role="search"><label>Find an event<input id="find-q" type="search" placeholder="${PUBLIC ? 'A trace id, a flow, a subject' : 'An order number, a customer id, a trace id'}" autocomplete="off"></label><button class="btn" type="submit">${icon('search')}Find</button></form>
       <label class="flowsel">Flow<select id="flow-sel"><option value="">All flows</option>${flows.map(f => `<option value="${esc(f.name)}"${f.name === A.flow ? ' selected' : ''}>${esc(shortName(f.name))}</option>`).join('')}</select></label>
     </div>
     <div class="found" id="found" hidden></div>
@@ -1921,7 +1921,7 @@ async function findEvents(q) {
     const d = await r.json();
     const ts = d.traces || [];
     if (!ts.length) {
-      box.innerHTML = head(d.searched_hops ? `No event among the last ${d.searched_hops} hops mentions “${esc(q)}”.`
+      box.innerHTML = head(d.searched_hops ? `No event among the last ${d.searched_hops} hops mentions “${esc(q)}”.${PUBLIC ? ' This demo keeps no payload in its traces: search a trace id, a flow or a subject.' : ''}`
         : 'The trace record holds nothing yet: VEJAS_TRACES is off, or no hop has ended.');
       return;
     }

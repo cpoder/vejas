@@ -48,6 +48,11 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   them on the bus.
 
 ### Changed
+- **A public runtime's trace record keeps no payload** (`VEJAS_PUBLIC`,
+  ADR-0041), whatever `VEJAS_TRACES_PAYLOADS` says, and says so at start.
+  A trace there is found by its id, a flow or a subject. A unit test reads
+  every route `main.rs` serves and checks the allowlist refuses each one it
+  does not name, so `cargo test` catches a new route as the e2e suite does.
 - **The Varpulis engine moves from 9f11a92 to edee746** (varpulis #309,
   #310). A `NOT` between two steps now works: in `A -> NOT B -> C` the C
   that comes next closes the absence, and a B before it ends the sequence

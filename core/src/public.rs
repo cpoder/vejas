@@ -149,6 +149,51 @@ mod tests {
         }
     }
 
+    /// Every route `main.rs` matches, as (method, path): read from its source,
+    /// so that a route added later is in this table without anyone listing it.
+    fn routes_of_the_runtime() -> Vec<(String, String)> {
+        let src = include_str!("main.rs");
+        let mut routes = Vec::new();
+        for (at, _) in src.match_indices("tiny_http::Method::") {
+            let rest = &src[at + "tiny_http::Method::".len()..];
+            let method: String = rest.chars().take_while(char::is_ascii_alphabetic).collect();
+            let Some(after) = rest[method.len()..].strip_prefix(", \"") else { continue };
+            let Some(end) = after.find('"') else { continue };
+            if after.starts_with('/') {
+                routes.push((method, after[..end].to_string()));
+            }
+        }
+        routes.sort();
+        routes.dedup();
+        routes
+    }
+
+    #[test]
+    fn every_route_of_the_runtime_outside_the_list_is_refused() {
+        let routes = routes_of_the_runtime();
+        // the reading found the runtime's routes, writes among them
+        for must in [("Post", "/mcp"), ("Post", "/reload"), ("Post", "/dlq/replay"), ("Post", "/secrets/set"), ("Get", "/secrets")] {
+            assert!(routes.iter().any(|(m, p)| m == must.0 && p == must.1), "{must:?} not found in main.rs");
+        }
+        assert!(routes.len() >= 30, "{} routes only", routes.len());
+        for (method, path) in &routes {
+            let read = method == "Get" || method == "Head";
+            let listed = READS.contains(&path.as_str());
+            assert_eq!(allows(read, path), read && listed, "{method} {path}");
+            // the same path with a write method is refused, listed or not
+            assert!(!allows(false, path), "a write to {path}");
+        }
+        // a listed read the runtime no longer serves is a stale entry
+        for read in READS {
+            let served = routes.iter().any(|(m, p)| m == "Get" && p == read) || include_str!("main.rs").contains(&format!("\"{read}\""));
+            assert!(served, "{read} is listed and main.rs does not serve it");
+        }
+        // the routes served under a prefix, which no match arm names whole
+        for path in ["/api/hello", "/api/openapi.json", "/proposals/p1/approve", "/proposals/p1/reject"] {
+            assert!(!allows(true, path) && !allows(false, path), "{path}");
+        }
+    }
+
     #[test]
     fn a_public_page_reads_code_and_nothing_else() {
         let root = Path::new("/app");

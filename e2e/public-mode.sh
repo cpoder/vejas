@@ -46,7 +46,7 @@ done
 nats-server -js -sd "$S/n" -a 127.0.0.1 -p 4307 > "$S/nats.log" 2>&1 & NP=$!
 for _ in $(seq 1 50); do nats -s $URL account info > /dev/null 2>&1 && break; sleep 0.1; done
 kill -0 $NP 2>/dev/null || die "nats-server did not start: $(tail -3 "$S/nats.log")"
-NATS_URL=$URL VEJAS_ROOT="$R" VEJAS_HTTP_ADDR=127.0.0.1:8792 VEJAS_PUBLIC=1 VEJAS_TOKEN="$TOK" \
+NATS_URL=$URL VEJAS_ROOT="$R" VEJAS_HTTP_ADDR=127.0.0.1:8792 VEJAS_PUBLIC=1 VEJAS_TOKEN="$TOK" VEJAS_TRACES_PAYLOADS=on \
   VEJAS_APPROVAL_TOKEN="approve-$$" VEJAS_STREAM_MAX_AGE_SECS=3600 "$BIN" > "$S/rt.log" 2>&1 & RT=$!
 for _ in $(seq 1 100); do curl -sf -o /dev/null "$H/healthz" && break; sleep 0.1; done
 grep -qi 'cannot bind' "$S/rt.log" && die "the runtime could not bind: $(grep -i 'cannot bind' "$S/rt.log" | head -1)"
@@ -134,16 +134,20 @@ echo "── a trace shows no credential from the code that ran"
 for _ in $(seq 1 100); do curl -s "$H/topology" | grep -q '"flow:bearer"' && break; sleep 0.1; done
 nats -s $URL pub vx.bearer.in '{"id":"ord-88"}' > /dev/null 2>&1
 nats -s $URL pub vx.demo.in '{"id":"ord-99"}' > /dev/null 2>&1
-for _ in $(seq 1 50); do curl -s "$H/traces?search=ord-88" | grep -q 'trace_id' && break; sleep 0.1; done
-c=$(call "$H/traces?search=ord-88"); cp "$S/body" "$S/search"
+# the record keeps no payload here: a trace is found by its flow, not by its data
+for _ in $(seq 1 50); do curl -s "$H/traces?search=flow:bearer" | grep -q 'trace_id' && break; sleep 0.1; done
+c=$(call "$H/traces?search=ord-88"); grep -q 'trace_id' "$S/body" && ko "a search by a value of the payload found a trace" || ok "a search by a value of the payload finds nothing: no payload is kept"
+c=$(call "$H/traces?search=flow:bearer"); cp "$S/body" "$S/search"
 tid=$(python3 -c 'import json,sys; t=json.load(open(sys.argv[1])).get("traces") or [{}]; print(t[0].get("trace_id",""))' "$S/search" 2>/dev/null)
 [ -n "$tid" ] && ok "the run of a flow with a credential in its code is in the record" || ko "no trace for ord-88 ($c)"
 c=$(call "$H/traces/$tid"); cp "$S/body" "$S/trace"
 [ "$c" = "200" ] && grep -q '"steps"' "$S/trace" && ok "its trace: 200, with its steps" || ko "its trace answered $c"
 grep -q 'xyz-tok-55\|pw-s3cr3t-66' "$S/trace" "$S/search" && ko "the trace shows the credential" || ok "neither value is in the trace or the search"
 grep -q '"code"' "$S/trace" && ko "the trace carries code from a file that holds a credential" || ok "no code line from that file"
-for _ in $(seq 1 50); do curl -s "$H/traces?search=ord-99" | grep -q 'trace_id' && break; sleep 0.1; done
-did=$(curl -s "$H/traces?search=ord-99" | python3 -c 'import json,sys; t=json.load(sys.stdin).get("traces") or [{}]; print(t[0].get("trace_id",""))' 2>/dev/null)
+grep -q '"input"\|ord-88' "$S/trace" && ko "the trace carries a payload" || ok "the trace carries no payload, though VEJAS_TRACES_PAYLOADS=on"
+grep -q 'the trace record keeps no payload' "$S/rt.log" && ok "the log says the record keeps no payload" || ko "no log line for the payloads"
+for _ in $(seq 1 50); do curl -s "$H/traces?search=flow:demo" | grep -q 'trace_id' && break; sleep 0.1; done
+did=$(curl -s "$H/traces?search=flow:demo" | python3 -c 'import json,sys; t=json.load(sys.stdin).get("traces") or [{}]; print(t[0].get("trace_id",""))' 2>/dev/null)
 c=$(call "$H/traces/$did"); grep -q 'TIER' "$S/body" && ok "a flow without one still shows its code in its trace" || ko "the demo trace has no code ($c)"
 
 echo "── what a public page is not shown"
