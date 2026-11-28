@@ -47,6 +47,25 @@ use std::time::{Duration, Instant};
 
 pub const STREAM: &str = "VEJAS_TRACES";
 pub const ROOT: &str = "vxtrace";
+/// A public runtime's record (ADR-0041): a stream of its own, so that it
+/// never reads a hop a private runtime wrote, before or beside it.
+pub const PUBLIC_STREAM: &str = "VEJAS_TRACES_PUBLIC";
+pub const PUBLIC_ROOT: &str = "vxtrace_public";
+
+/// The stream this runtime's record reads and writes, and its subjects' root.
+fn names() -> (&'static str, &'static str) {
+    if crate::public::on() { (PUBLIC_STREAM, PUBLIC_ROOT) } else { (STREAM, ROOT) }
+}
+
+/// A hop a public page may be shown: one the public renderer wrote, which
+/// it marks. A second barrier after the stream of its own.
+fn shown_to_the_public(hop: &Value) -> bool {
+    kept_for(crate::public::on(), hop)
+}
+
+fn kept_for(public: bool, hop: &Value) -> bool {
+    !public || hop["public"] == Value::Bool(true)
+}
 
 const QUEUE: usize = 4096;
 /// The bytes the queue may hold, whatever its count: a NATS that stalls costs
@@ -283,9 +302,10 @@ fn for_the_public(mut config: Config) -> Config {
 }
 
 fn stream(config: &Config) -> bus::StreamConfig {
+    let (name, root) = names();
     bus::StreamConfig {
-        name: STREAM.to_string(),
-        subjects: vec![format!("{ROOT}.>")],
+        name: name.to_string(),
+        subjects: vec![format!("{root}.>")],
         max_msgs: config.max_hops,
         max_bytes: config.max_bytes,
         max_age: config.max_age,
@@ -306,7 +326,8 @@ pub fn init(url: &str) {
     let config = if crate::public::on() { for_the_public(config) } else { config };
     PAYLOADS.store(config.payloads, Ordering::Relaxed);
     let said = format!(
-        "[vejas] trace record -> stream {STREAM}: the last {} hops, {} MB, {} h at most{}",
+        "[vejas] trace record -> stream {}: the last {} hops, {} MB, {} h at most{}",
+        names().0,
         config.max_hops,
         config.max_bytes / (1024 * 1024),
         config.max_age.as_secs() / 3600,
@@ -478,7 +499,7 @@ fn publish(
     for (span, extras) in pending.drain(..) {
         QUEUED.fetch_sub(queued_weight(&span, &extras), Ordering::Relaxed);
         let record = (
-            format!("{ROOT}.{:032x}", span.trace_id),
+            format!("{}.{:032x}", names().1, span.trace_id),
             render(&span, &extras, scrub).into_bytes(),
         );
         if let Some((subject, bytes)) = last.replace(record) {
@@ -512,9 +533,9 @@ fn ensure(js: &bus::JetStream, wanted: &bus::StreamConfig, say: bool) -> bool {
         Ok(()) => true,
         Err(e) => {
             if say {
-                eprintln!("[vejas] trace record: stream {STREAM}: {e}");
+                eprintln!("[vejas] trace record: stream {}: {e}", wanted.name);
             }
-            js.stream_state(STREAM).is_ok()
+            js.stream_state(&wanted.name).is_ok()
         }
     }
 }
@@ -2706,6 +2727,9 @@ fn render(span: &Span, extras: &Extras, scrub: &Scrub) -> String {
         out.push_str(r#","input":"#);
         payload(&mut out, input, scrub);
     }
+    if scrub.public.is_some() {
+        out.push_str(r#","public":true"#);
+    }
     out.push('}');
     out
 }
@@ -2836,9 +2860,10 @@ pub fn trace_key(id: &str) -> Option<String> {
 /// gives an empty list.
 pub fn read(js: &bus::JetStream, trace_id: &str) -> Result<Vec<Value>, String> {
     let key = trace_key(trace_id).ok_or("a trace id is 32 hexadecimal digits")?;
-    let filter = format!("{ROOT}.{key}");
+    let (name, root) = names();
+    let filter = format!("{root}.{key}");
     let sub = js.pull_ephemeral(
-        STREAM,
+        name,
         &bus::EphemeralConfig {
             filter: &filter,
             start_seq: Some(1),
@@ -2851,7 +2876,8 @@ pub fn read(js: &bus::JetStream, trace_id: &str) -> Result<Vec<Value>, String> {
         if round.is_empty() {
             break;
         }
-        hops.extend(round.iter().filter_map(|m| serde_json::from_slice::<Value>(&m.data).ok()));
+        let read = round.iter().filter_map(|m| serde_json::from_slice::<Value>(&m.data).ok());
+        hops.extend(read.filter(shown_to_the_public));
         if hops.len() >= READ_MAX {
             break;
         }
@@ -2872,15 +2898,16 @@ pub fn search(js: &bus::JetStream, needle: &str, limit: usize, window: u64) -> R
     if needle.is_empty() {
         return Err("nothing to search for".into());
     }
-    let state = js.stream_state(STREAM)?;
+    let (name, root) = names();
+    let state = js.stream_state(name)?;
     if state.messages == 0 {
         return Ok((Vec::new(), 0));
     }
     let window = window.clamp(1, SEARCH_WINDOW);
     let start = state.last_seq.saturating_sub(window - 1).max(state.first_seq).max(1);
-    let filter = format!("{ROOT}.>");
+    let filter = format!("{root}.>");
     let sub = js.pull_ephemeral(
-        STREAM,
+        name,
         &bus::EphemeralConfig {
             filter: &filter,
             start_seq: Some(start),
@@ -2902,7 +2929,7 @@ pub fn search(js: &bus::JetStream, needle: &str, limit: usize, window: u64) -> R
                 continue;
             }
             let Ok(hop) = serde_json::from_slice::<Value>(&m.data) else { continue };
-            if !mentions(&hop, needle) {
+            if !shown_to_the_public(&hop) || !mentions(&hop, needle) {
                 continue;
             }
             let seq = m.delivery().map(|d| d.stream_seq).unwrap_or(0);
@@ -3030,6 +3057,7 @@ mod tests {
         assert_eq!(r["attributes"]["vejas.unit"], "flow:leaky");
         assert_eq!(r["attributes"]["code.file.path"], "flows/leaky.vjs");
         assert_eq!(r["attributes"]["vejas.delivery.attempt"], 1);
+        assert_eq!(r["public"], true);
         assert!(r["attributes"].get("vejas.remember.error").is_none(), "{out}");
         // a search reads what the record kept: it finds no data
         assert!(!mentions(&r, "4111111111111111") && !mentions(&r, "alice-SECRETDATA"));
@@ -3037,6 +3065,18 @@ mod tests {
         // the same hop, private, keeps what it did
         let private = render(&s, &extras, &scrub(&[]));
         assert!(private.contains("alice-SECRETDATA"), "{private}");
+        let private: Value = serde_json::from_str(&private).unwrap();
+        assert!(private.get("public").is_none(), "a private hop carries no public mark");
+    }
+
+    #[test]
+    fn a_public_page_is_shown_only_the_hops_the_public_renderer_marked() {
+        let marked = json!({"trace_id": "t", "public": true});
+        for unmarked in [json!({"trace_id": "t"}), json!({"public": "true"}), json!({"public": 1}), json!(null)] {
+            assert!(!kept_for(true, &unmarked), "{unmarked}");
+            assert!(kept_for(false, &unmarked), "a private page reads every hop");
+        }
+        assert!(kept_for(true, &marked));
     }
 
     #[test]

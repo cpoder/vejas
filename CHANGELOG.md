@@ -54,7 +54,10 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   (`HTTP 503`, `timed out`, `failed`); a subject as the code declares it, or
   the wildcard it falls under, or `<computed>`; text attributes only when the
   runtime writes them from its own state. A search there finds a trace by
-  its id, a flow or a declared subject, never by a value in the data.
+  its id, a flow or a declared subject, never by a value in the data. The
+  record goes to a stream of its own, `VEJAS_TRACES_PUBLIC`, and a public
+  runtime never reads `VEJAS_TRACES`, so hops a private runtime wrote on the
+  same store stay out of it; it shows only hops its own renderer marked.
 - **A public runtime refuses HEAD**, as it serves none: it used to pass the
   gate on a listed read and answer 404 after it.
 - A unit test reads every path `main.rs` routes on (match arms, `==`,

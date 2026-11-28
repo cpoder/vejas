@@ -11,8 +11,9 @@ cd "$(dirname "$0")/.."
 BIN="${BIN:-core/target/release/vejas-runtime}"
 [ -x "$BIN" ] || { echo "build first" >&2; exit 1; }
 S=$(mktemp -d); R=$(mktemp -d)
-RT=; RT2=; NP=
-trap 'kill $RT $RT2 $NP 2>/dev/null; wait $RT $RT2 $NP 2>/dev/null; rm -rf "$S" "$R"' EXIT
+R0=$(mktemp -d)
+RT=; RT0=; RT2=; NP=
+trap 'kill $RT $RT0 $RT2 $NP 2>/dev/null; wait $RT $RT0 $RT2 $NP 2>/dev/null; rm -rf "$S" "$R" "$R0"' EXIT
 fail=0
 ok(){ echo "  ✓ $1"; }
 # a failed check prints the last answer it read, status and body
@@ -48,6 +49,20 @@ done
 nats-server -js -sd "$S/n" -a 127.0.0.1 -p 4307 > "$S/nats.log" 2>&1 & NP=$!
 for _ in $(seq 1 50); do nats -s $URL account info > /dev/null 2>&1 && break; sleep 0.1; done
 kill -0 $NP 2>/dev/null || die "nats-server did not start: $(tail -3 "$S/nats.log")"
+
+# Before the public runtime, a private one on the same store records a hop
+# with its data: the public one must never show it.
+mkdir -p "$R0/flows"
+printf '# flow: priv\nsource "vx.priv.in"\nemit "vx.privout." + event.email, {pan: event.card.pan}\n' > "$R0/flows/priv.vjs"
+NATS_URL=$URL VEJAS_ROOT="$R0" VEJAS_HTTP_ADDR=127.0.0.1:8793 "$BIN" > "$S/rt0.log" 2>&1 & RT0=$!
+for _ in $(seq 1 100); do curl -s "http://127.0.0.1:8793/topology" 2>/dev/null | grep -q '"flow:priv"' && break; sleep 0.1; done
+kill -0 $RT0 2>/dev/null || die "the private runtime exited: $(tail -3 "$S/rt0.log")"
+nats -s $URL pub vx.priv.in '{"email":"bob-PRIVATEDATA","card":{"pan":"5500000000000004"}}' > /dev/null 2>&1
+for _ in $(seq 1 50); do curl -s "http://127.0.0.1:8793/traces?search=PRIVATEDATA" | grep -q trace_id && break; sleep 0.1; done
+pid=$(curl -s "http://127.0.0.1:8793/traces?search=PRIVATEDATA" | python3 -c 'import json,sys; t=json.load(sys.stdin).get("traces") or [{}]; print(t[0].get("trace_id",""))' 2>/dev/null)
+[ -n "$pid" ] || die "the private runtime recorded no hop to hide"
+kill $RT0; wait $RT0 2>/dev/null; RT0=
+private_n=$(nats -s $URL stream info VEJAS_TRACES --json 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin)["state"]["messages"])')
 NATS_URL=$URL VEJAS_ROOT="$R" VEJAS_HTTP_ADDR=127.0.0.1:8792 VEJAS_PUBLIC=1 VEJAS_TOKEN="$TOK" VEJAS_TRACES_PAYLOADS=on \
   VEJAS_APPROVAL_TOKEN="approve-$$" VEJAS_STREAM_MAX_AGE_SECS=3600 "$BIN" > "$S/rt.log" 2>&1 & RT=$!
 for _ in $(seq 1 100); do curl -sf -o /dev/null "$H/healthz" && break; sleep 0.1; done
@@ -152,6 +167,21 @@ grep -q 'the trace record keeps no payload' "$S/rt.log" && ok "the log says the 
 for _ in $(seq 1 50); do curl -s "$H/traces?search=flow:demo" | grep -q 'trace_id' && break; sleep 0.1; done
 did=$(curl -s "$H/traces?search=flow:demo" | python3 -c 'import json,sys; t=json.load(sys.stdin).get("traces") or [{}]; print(t[0].get("trace_id",""))' 2>/dev/null)
 c=$(call "$H/traces/$did"); grep -q 'TIER' "$S/body" && ok "a flow without one still shows its code in its trace" || ko "the demo trace has no code ($c)"
+
+echo "── a public runtime never reads what a private one recorded"
+for q in PRIVATEDATA 5500000000000004 bob-PRIVATEDATA flow:priv; do
+  # the answer repeats the search: what it found is in its traces
+  c=$(call "$H/traces?search=$q"); found=$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("traces", [])))' "$S/body" 2>/dev/null)
+  [ "$found" = "0" ] || { ko "a search for $q found ${found:-?} traces ($c)"; priv_seen=1; }
+done
+[ -z "${priv_seen:-}" ] && ok "a search finds nothing a private runtime recorded, by its data or its flow"
+c=$(call "$H/traces/$pid"); grep -q 'PRIVATEDATA\|5500000000000004' "$S/body" && ko "the private trace, by its id, shows its data ($c)" \
+  || { [ "$c" = "404" ] && ok "the private trace, by its id: 404" || ko "the private trace, by its id, answered $c"; }
+grep -q 'trace record -> stream VEJAS_TRACES_PUBLIC' "$S/rt.log" && ok "the public record has a stream of its own" || ko "no line for VEJAS_TRACES_PUBLIC: $(grep 'trace record' "$S/rt.log")"
+n=$(nats -s $URL stream info VEJAS_TRACES --json 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin)["state"]["messages"])')
+[ -n "$private_n" ] && [ "$n" = "$private_n" ] && ok "the private stream is left as it was: $n hops" || ko "the private stream had $private_n hops, now $n"
+pn=$(nats -s $URL stream info VEJAS_TRACES_PUBLIC --json 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin)["state"]["messages"])' 2>/dev/null)
+[ "${pn:-0}" -gt 0 ] && ok "the public hops are in VEJAS_TRACES_PUBLIC" || ko "VEJAS_TRACES_PUBLIC holds no hop"
 
 echo "── what a public page is not shown"
 for q in /topology /graph /surface "/file?path=flows/demo.vjs"; do

@@ -58,6 +58,13 @@ tokens: a route added later is refused until it is listed.
 
   A search reads what the record kept, so it finds a trace by its id, a
   flow or a declared subject, never by a value in the data.
+- The record has a stream of its own, `VEJAS_TRACES_PUBLIC` (subjects
+  `vxtrace_public.>`, the same limits as `VEJAS_TRACES`). A public runtime
+  never reads `VEJAS_TRACES`, so the hops a private runtime wrote with their
+  data, before on the same store or beside it on the same NATS, stay out of
+  its traces and its search. It leaves that stream as it is: delete it by
+  hand if the store held private hops and should not. As a second barrier, a
+  public runtime shows only the hops its own renderer marked.
 - `/events` and `/dlq` still show the messages, masked: they are what the
   demo is for, so the flows must carry invented data only. A dead letter
   shows its error as written.

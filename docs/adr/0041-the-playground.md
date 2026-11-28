@@ -59,7 +59,8 @@ runtime itself, so that a proxy's configuration is not the only barrier:
 - Its trace record keeps no text an event made (amended 2026-11-28): no
   payload, an error as its kind, a subject as the code declares it. Strangers
   read the traces, and the masks catch a credential by its name, not every
-  value.
+  value. It writes and reads a stream of its own, `VEJAS_TRACES_PUBLIC`, never
+  the private one, and shows only the hops it marked.
 - The panel learns the mode, shows no action, and says it is a read-only
   demo.
 
