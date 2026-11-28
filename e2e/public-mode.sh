@@ -35,6 +35,8 @@ printf '# flow: keyed\nsource "vx.keyed.in"\nAPI_TOKEN = "s3cr3t-value-77"\nPART
 printf '# connector: tick\ndriver "timer"\nSUBJECT = "vx.demo.tick"\nINTERVAL_SECS = 3600\n' > "$R/connectors/tick.vjs"
 # a flow that RUNS with a credential in its code: its trace must not carry it
 printf '# flow: bearer\nsource "vx.bearer.in"\nh = {Authorization: "Bearer xyz-tok-55"}\nu = "https://bob:pw-s3cr3t-66@example.com/x"\nemit "vx.bearer.out", {id: event.id}\n' > "$R/flows/bearer.vjs"
+# a flow whose subjects and error are made of the event's data: the record keeps neither
+printf '# flow: leaky\nsource "vx.leaky.in"\nemit "vx.out." + event.email, {ok: true}\nemit event.card, {x: 1}\n' > "$R/flows/leaky.vjs"
 # a connector that reads a secret: which one is not a public page's
 printf '# connector: vaulted\ndriver "timer"\nSUBJECT = "vx.demo.vault"\nINTERVAL_SECS = 3600\nKEY = secret("vault/partner-key")\n' > "$R/connectors/vaulted.vjs"
 # an http-in connector would open a port of its own: it must not start
@@ -106,6 +108,7 @@ c=$(call "$H/preview?file=flows/demo.vjs"); refused "$c" && ok "a preview (a sho
 c=$(call "$H/fixture?file=flows/demo.vjs"); refused "$c" && ok "a sample: 404" || ko "GET /fixture answered $c"
 c=$(call "$H/metrics"); refused "$c" && ok "the metrics: 404" || ko "GET /metrics answered $c"
 c=$(curl -s -o /dev/null -I -m 5 -w "%{http_code}" "$H/metrics"); [ "$c" = "404" ] && ok "HEAD /metrics: 404" || ko "HEAD /metrics answered $c"
+c=$(curl -s -o /dev/null -I -m 5 -w "%{http_code}" "$H/healthz"); [ "$c" = "404" ] && ok "HEAD on a listed read: 404, as the runtime answers no HEAD" || ko "HEAD /healthz answered $c"
 
 echo "── a public page reads code, and only code"
 c=$(call "$H/file?path=flows/demo.vjs"); [ "$c" = "200" ] && grep -q 'TIER' "$S/body" && ok "a flow's code: 200" || ko "flow code answered $c"
@@ -161,6 +164,20 @@ c=$(call "$H/dlq"); [ "$c" = "200" ] && ok "GET /dlq before any dead letter: 200
 nats -s $URL stream info VEJAS_DLQ > /dev/null 2>&1 && ko "reading /dlq made the dead-letter stream" || ok "reading /dlq made no stream"
 (exec 3<>/dev/tcp/127.0.0.1/8794) 2>/dev/null && ko "the http-in connector opened port 8794" || ok "the http-in connector opened no port"
 grep -q 'http-in does not start on a public runtime' "$S/rt.log" && ok "the log says why it did not start" || ko "no log line for http-in"
+
+echo "── a trace keeps no text the event made: not in a subject, not in an error"
+for _ in $(seq 1 100); do curl -s "$H/topology" | grep -q '"flow:leaky"' && break; sleep 0.1; done
+nats -s $URL pub vx.leaky.in '{"email":"alice-SECRETDATA","card":{"pan":"4111111111111111"}}' > /dev/null 2>&1
+for _ in $(seq 1 50); do curl -s "$H/traces?search=flow:leaky" | grep -q 'trace_id' && break; sleep 0.1; done
+lid=$(curl -s "$H/traces?search=flow:leaky" | python3 -c 'import json,sys; t=json.load(sys.stdin).get("traces") or [{}]; print(t[0].get("trace_id",""))' 2>/dev/null)
+[ -n "$lid" ] && ok "the failed run is in the record" || ko "no trace for flow:leaky"
+c=$(call "$H/traces/$lid"); cp "$S/body" "$S/leaky"
+grep -q 'SECRETDATA\|4111111111111111' "$S/leaky" && ko "the trace quotes the event: $(grep -o '.\{40\}SECRETDATA.\{20\}\|.\{40\}4111.\{20\}' "$S/leaky" | head -2)" || ok "neither value is in the trace"
+grep -q '"error":"failed"' "$S/leaky" && grep -q '"emit":"<computed>"' "$S/leaky" && ok "its error is its kind, its emit subject <computed>" || ko "the error or the subject is not as expected ($c)"
+for q in 4111111111111111 alice-SECRETDATA pan; do
+  c=$(call "$H/traces?search=$q"); grep -q 'trace_id' "$S/body" && ko "a search for $q found a trace"
+done
+grep -q 'trace_id' "$S/body" || ok "a search by the event's values finds nothing"
 
 echo "── reads are capped"
 long=$(printf 'x%.0s' $(seq 1 201))

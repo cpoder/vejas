@@ -86,7 +86,8 @@ impl<'a> Subjects<'a> {
             return;
         }
         let start = out.len();
-        scrub.write_text(out, subject, false, SUBJECT_MAX);
+        let shown = scrub.public.as_ref().map_or(subject, |d| d.shown(subject));
+        scrub.write_text(out, shown, false, SUBJECT_MAX);
         if self.written.len() < 16 {
             self.written.push((subject, start..out.len()));
         }
@@ -574,7 +575,103 @@ struct Scrub {
     pairs: regex::Regex,
     vault: Vault,
     generation: Option<u64>,
+    /// On a public runtime (ADR-0041), the subjects its code declares: the
+    /// record then keeps no text an event made, only what the code says.
+    public: Option<Declared>,
+    declared_at: Option<Instant>,
 }
+
+/// How often a public record reads again the subjects the code declares.
+const DECLARED_EVERY: Duration = Duration::from_secs(5);
+/// What a public record writes for a subject the code computed.
+const COMPUTED: &str = "<computed>";
+
+type DeclaredFrom = Box<dyn Fn() -> Vec<String> + Send + Sync>;
+static DECLARED_FROM: OnceLock<DeclaredFrom> = OnceLock::new();
+
+/// Where a public runtime's record learns the subjects its deployed code
+/// declares: the sources, the literal emits, the connectors' subjects.
+pub fn declare_subjects(from: impl Fn() -> Vec<String> + Send + Sync + 'static) {
+    let _ = DECLARED_FROM.set(Box::new(from));
+}
+
+/// The subjects the code declares, as written: exact ones and wildcards.
+#[derive(Default)]
+struct Declared {
+    exact: HashSet<String>,
+    patterns: Vec<String>,
+}
+
+impl Declared {
+    fn of(subjects: Vec<String>) -> Declared {
+        let mut d = Declared::default();
+        for s in subjects {
+            if s.split('.').any(|t| t == "*" || t == ">") {
+                d.patterns.push(s);
+            } else {
+                d.exact.insert(s);
+            }
+        }
+        // the narrowest pattern first: `vx.a.*` says more than `vx.>`
+        d.patterns.sort_by_key(|p| Reverse(p.len()));
+        d.patterns.dedup();
+        d
+    }
+
+    /// A subject as a public record writes it: as the code declares it, the
+    /// wildcard it falls under, or `<computed>`. Never a text an event made.
+    fn shown<'s>(&'s self, subject: &str) -> &'s str {
+        if let Some(s) = self.exact.get(subject) {
+            return s;
+        }
+        self.patterns.iter().find(|p| subject_matches(p, subject)).map_or(COMPUTED, String::as_str)
+    }
+}
+
+/// Does a NATS subject fall under a pattern: `*` one token, `>` the rest.
+fn subject_matches(pattern: &str, subject: &str) -> bool {
+    let mut tokens = subject.split('.');
+    for p in pattern.split('.') {
+        match (p, tokens.next()) {
+            (">", Some(_)) => return true,
+            ("*", Some(_)) => {}
+            (p, Some(t)) if p == t => {}
+            _ => return false,
+        }
+    }
+    tokens.next().is_none()
+}
+
+/// An error as a public record keeps it: its kind, from a closed list, never
+/// the text it quotes. Errors are texts built from the data they met (a
+/// subject, an answer's excerpt, a process's stderr); the line a run stopped
+/// on is in its steps.
+fn public_error(error: &str) -> String {
+    let status = error
+        .strip_prefix("HTTP ")
+        .and_then(|rest| rest.get(..3))
+        .filter(|code| code.bytes().all(|b| b.is_ascii_digit()) && !error[8..].starts_with(|c: char| c.is_ascii_digit()));
+    if let Some(code) = status {
+        return format!("HTTP {code}");
+    }
+    let lower = error.to_ascii_lowercase();
+    if lower.contains("timed out") || lower.contains("timeout") {
+        return "timed out".into();
+    }
+    "failed".into()
+}
+
+/// The attributes a public record keeps as text: the runtime writes them
+/// from its own state. Any other text attribute may carry an event's data.
+const PUBLIC_TEXT_ATTRS: &[&str] = &[
+    "code.file.path",
+    "code.function.name",
+    "http.request.method",
+    "messaging.message.id",
+    "vejas.hold.service",
+    "vejas.replay_of",
+    "vejas.unit",
+];
 
 /// The values the secret stores handed out, found in one pass however many,
 /// in a text as it is and as it reads once its escapes are read.
@@ -1069,6 +1166,8 @@ impl Scrub {
             pairs: regex::Regex::new(PAIRS).expect("PAIRS is a valid pattern"),
             vault: Vault::Empty,
             generation: None,
+            public: None,
+            declared_at: None,
         }
     }
 
@@ -1080,6 +1179,10 @@ impl Scrub {
         if self.generation != Some(generation) {
             self.generation = Some(generation);
             self.vault = Vault::of(&crate::secrets::handed_out());
+        }
+        if crate::public::on() && self.declared_at.is_none_or(|at| at.elapsed() >= DECLARED_EVERY) {
+            self.declared_at = Some(Instant::now());
+            self.public = Some(Declared::of(DECLARED_FROM.get().map(|from| from()).unwrap_or_default()));
         }
     }
 
@@ -2555,6 +2658,7 @@ fn render(span: &Span, extras: &Extras, scrub: &Scrub) -> String {
     );
     out.push_str(r#","error":"#);
     match &span.error {
+        Some(e) if scrub.public.is_some() => json_string(&mut out, &public_error(e)),
         Some(e) => scrub.write_error(&mut out, e),
         None => out.push_str("null"),
     }
@@ -2576,7 +2680,13 @@ fn render(span: &Span, extras: &Extras, scrub: &Scrub) -> String {
         None => out.push_str("null"),
     }
     out.push_str(r#","attributes":{"#);
-    for (i, (key, value)) in span.attrs.iter().enumerate() {
+    let kept = span.attrs.iter().filter(|(key, value)| {
+        scrub.public.is_none()
+            || !matches!(value, Attr::Str(_))
+            || *key == "messaging.destination.name"
+            || PUBLIC_TEXT_ATTRS.contains(key)
+    });
+    for (i, (key, value)) in kept.enumerate() {
         if i > 0 {
             out.push(',');
         }
@@ -2885,6 +2995,80 @@ mod tests {
         assert_eq!(c.max_age, Duration::from_secs(3600));
         // a value that is neither on nor off leaves it on
         assert!(config(env(&[("VEJAS_TRACES", "maybe")])).is_some());
+    }
+
+    #[test]
+    fn a_public_record_keeps_no_text_an_event_made() {
+        let mut sc = scrub(&[]);
+        sc.public = Some(Declared::of(vec!["vx.leaky.in".into(), "vx.done".into(), "vx.out.*".into(), "vx.>".into()]));
+        let mut s = with_error(r#"emit subject must be a string, got {"pan":"4111111111111111"}"#);
+        s.name = "flow:leaky".into();
+        s.attrs = vec![
+            ("vejas.unit", Attr::Str("flow:leaky".into())),
+            ("messaging.destination.name", Attr::Str("vx.leaky.in".into())),
+            ("vejas.remember.error", Attr::Str("seen: alice-SECRETDATA".into())),
+            ("code.file.path", Attr::Str("flows/leaky.vjs".into())),
+            ("vejas.delivery.attempt", Attr::Int(1)),
+        ];
+        let extras = Extras {
+            emits: vec!["vx.done".into(), "vx.out.alice-SECRETDATA".into(), "elsewhere.alice-SECRETDATA".into()],
+            input: None,
+            answer: None,
+            steps: Some(steps_of(vec![
+                (None, What::Emit(3, "vx.out.alice-SECRETDATA".into())),
+                (None, What::Emit(4, "nowhere-alice-SECRETDATA".into())),
+            ])),
+        };
+        let out = render(&s, &extras, &sc);
+        assert!(!out.contains("SECRETDATA") && !out.contains("4111"), "{out}");
+        let r: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(r["error"], "failed");
+        assert_eq!(r["subject"], "vx.leaky.in");
+        assert_eq!(r["emits"], json!(["vx.done", "vx.out.*", COMPUTED]));
+        assert_eq!(r["steps"][0]["emit"], "vx.out.*");
+        assert_eq!(r["steps"][1]["emit"], COMPUTED);
+        assert_eq!(r["attributes"]["vejas.unit"], "flow:leaky");
+        assert_eq!(r["attributes"]["code.file.path"], "flows/leaky.vjs");
+        assert_eq!(r["attributes"]["vejas.delivery.attempt"], 1);
+        assert!(r["attributes"].get("vejas.remember.error").is_none(), "{out}");
+        // a search reads what the record kept: it finds no data
+        assert!(!mentions(&r, "4111111111111111") && !mentions(&r, "alice-SECRETDATA"));
+        assert!(mentions(&r, "flow:leaky"));
+        // the same hop, private, keeps what it did
+        let private = render(&s, &extras, &scrub(&[]));
+        assert!(private.contains("alice-SECRETDATA"), "{private}");
+    }
+
+    #[test]
+    fn a_public_error_is_its_kind() {
+        for (error, kind) in [
+            ("HTTP 503: <html>upstream alice-SECRETDATA</html>", "HTTP 503"),
+            ("HTTP 404", "HTTP 404"),
+            ("HTTP 5000: x", "failed"),
+            ("HTTP x03: y", "failed"),
+            ("HEALTH_URL: timeout after 300 ms", "timed out"),
+            ("the request timed out: alice", "timed out"),
+            ("exec: exit 2: stderr alice-SECRETDATA", "failed"),
+            ("emit subject \"vx.é\" is not a valid subject", "failed"),
+            ("", "failed"),
+        ] {
+            assert_eq!(public_error(error), kind, "{error}");
+        }
+    }
+
+    #[test]
+    fn a_subject_falls_under_the_pattern_the_code_declares() {
+        assert!(subject_matches("vx.out.*", "vx.out.a"));
+        assert!(!subject_matches("vx.out.*", "vx.out.a.b"));
+        assert!(!subject_matches("vx.out.*", "vx.out"));
+        assert!(subject_matches("vx.>", "vx.a.b"));
+        assert!(!subject_matches("vx.>", "vx"));
+        assert!(subject_matches("vx.a", "vx.a"));
+        assert!(!subject_matches("vx.a", "vx.ab"));
+        let d = Declared::of(vec!["vx.>".into(), "vx.a.*".into()]);
+        assert_eq!(d.shown("vx.a.b"), "vx.a.*");
+        assert_eq!(d.shown("vx.c.d"), "vx.>");
+        assert_eq!(d.shown("other"), COMPUTED);
     }
 
     #[test]

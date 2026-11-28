@@ -56,8 +56,10 @@ runtime itself, so that a proxy's configuration is not the only barrier:
   proposals and the metrics.
 - It starts no agent.
 - It caps what a read may ask for, such as the number of events or traces.
-- Its trace record keeps no payload (amended 2026-11-28): strangers read the
-  traces, and the masks catch a credential by its name, not every value.
+- Its trace record keeps no text an event made (amended 2026-11-28): no
+  payload, an error as its kind, a subject as the code declares it. Strangers
+  read the traces, and the masks catch a credential by its name, not every
+  value.
 - The panel learns the mode, shows no action, and says it is a read-only
   demo.
 
