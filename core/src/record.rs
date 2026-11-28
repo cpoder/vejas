@@ -47,6 +47,25 @@ use std::time::{Duration, Instant};
 
 pub const STREAM: &str = "VEJAS_TRACES";
 pub const ROOT: &str = "vxtrace";
+/// A public runtime's record (ADR-0041): a stream of its own, so that it
+/// never reads a hop a private runtime wrote, before or beside it.
+pub const PUBLIC_STREAM: &str = "VEJAS_TRACES_PUBLIC";
+pub const PUBLIC_ROOT: &str = "vxtrace_public";
+
+/// The stream this runtime's record reads and writes, and its subjects' root.
+fn names() -> (&'static str, &'static str) {
+    if crate::public::on() { (PUBLIC_STREAM, PUBLIC_ROOT) } else { (STREAM, ROOT) }
+}
+
+/// A hop a public page may be shown: one the public renderer wrote, which
+/// it marks. A second barrier after the stream of its own.
+fn shown_to_the_public(hop: &Value) -> bool {
+    kept_for(crate::public::on(), hop)
+}
+
+fn kept_for(public: bool, hop: &Value) -> bool {
+    !public || hop["public"] == Value::Bool(true)
+}
 
 const QUEUE: usize = 4096;
 /// The bytes the queue may hold, whatever its count: a NATS that stalls costs
@@ -86,7 +105,8 @@ impl<'a> Subjects<'a> {
             return;
         }
         let start = out.len();
-        scrub.write_text(out, subject, false, SUBJECT_MAX);
+        let shown = scrub.public.as_ref().map_or(subject, |d| d.shown(subject));
+        scrub.write_text(out, shown, false, SUBJECT_MAX);
         if self.written.len() < 16 {
             self.written.push((subject, start..out.len()));
         }
@@ -270,10 +290,22 @@ fn config(get: impl Fn(&str) -> Option<String>) -> Option<Config> {
     })
 }
 
+/// The record of a public runtime (ADR-0041) keeps no payload, whatever
+/// `VEJAS_TRACES_PAYLOADS` says: strangers read its traces, and the masks
+/// (ADR-0017) catch a credential by its name, not every value a message carries.
+fn for_the_public(mut config: Config) -> Config {
+    if config.payloads {
+        eprintln!("[vejas] public mode (VEJAS_PUBLIC): the trace record keeps no payload");
+    }
+    config.payloads = false;
+    config
+}
+
 fn stream(config: &Config) -> bus::StreamConfig {
+    let (name, root) = names();
     bus::StreamConfig {
-        name: STREAM.to_string(),
-        subjects: vec![format!("{ROOT}.>")],
+        name: name.to_string(),
+        subjects: vec![format!("{root}.>")],
         max_msgs: config.max_hops,
         max_bytes: config.max_bytes,
         max_age: config.max_age,
@@ -291,9 +323,11 @@ pub fn init(url: &str) {
         eprintln!("[vejas] trace record off (VEJAS_TRACES=off)");
         return;
     };
+    let config = if crate::public::on() { for_the_public(config) } else { config };
     PAYLOADS.store(config.payloads, Ordering::Relaxed);
     let said = format!(
-        "[vejas] trace record -> stream {STREAM}: the last {} hops, {} MB, {} h at most{}",
+        "[vejas] trace record -> stream {}: the last {} hops, {} MB, {} h at most{}",
+        names().0,
         config.max_hops,
         config.max_bytes / (1024 * 1024),
         config.max_age.as_secs() / 3600,
@@ -465,7 +499,7 @@ fn publish(
     for (span, extras) in pending.drain(..) {
         QUEUED.fetch_sub(queued_weight(&span, &extras), Ordering::Relaxed);
         let record = (
-            format!("{ROOT}.{:032x}", span.trace_id),
+            format!("{}.{:032x}", names().1, span.trace_id),
             render(&span, &extras, scrub).into_bytes(),
         );
         if let Some((subject, bytes)) = last.replace(record) {
@@ -499,9 +533,9 @@ fn ensure(js: &bus::JetStream, wanted: &bus::StreamConfig, say: bool) -> bool {
         Ok(()) => true,
         Err(e) => {
             if say {
-                eprintln!("[vejas] trace record: stream {STREAM}: {e}");
+                eprintln!("[vejas] trace record: stream {}: {e}", wanted.name);
             }
-            js.stream_state(STREAM).is_ok()
+            js.stream_state(&wanted.name).is_ok()
         }
     }
 }
@@ -562,7 +596,103 @@ struct Scrub {
     pairs: regex::Regex,
     vault: Vault,
     generation: Option<u64>,
+    /// On a public runtime (ADR-0041), the subjects its code declares: the
+    /// record then keeps no text an event made, only what the code says.
+    public: Option<Declared>,
+    declared_at: Option<Instant>,
 }
+
+/// How often a public record reads again the subjects the code declares.
+const DECLARED_EVERY: Duration = Duration::from_secs(5);
+/// What a public record writes for a subject the code computed.
+const COMPUTED: &str = "<computed>";
+
+type DeclaredFrom = Box<dyn Fn() -> Vec<String> + Send + Sync>;
+static DECLARED_FROM: OnceLock<DeclaredFrom> = OnceLock::new();
+
+/// Where a public runtime's record learns the subjects its deployed code
+/// declares: the sources, the literal emits, the connectors' subjects.
+pub fn declare_subjects(from: impl Fn() -> Vec<String> + Send + Sync + 'static) {
+    let _ = DECLARED_FROM.set(Box::new(from));
+}
+
+/// The subjects the code declares, as written: exact ones and wildcards.
+#[derive(Default)]
+struct Declared {
+    exact: HashSet<String>,
+    patterns: Vec<String>,
+}
+
+impl Declared {
+    fn of(subjects: Vec<String>) -> Declared {
+        let mut d = Declared::default();
+        for s in subjects {
+            if s.split('.').any(|t| t == "*" || t == ">") {
+                d.patterns.push(s);
+            } else {
+                d.exact.insert(s);
+            }
+        }
+        // the narrowest pattern first: `vx.a.*` says more than `vx.>`
+        d.patterns.sort_by_key(|p| Reverse(p.len()));
+        d.patterns.dedup();
+        d
+    }
+
+    /// A subject as a public record writes it: as the code declares it, the
+    /// wildcard it falls under, or `<computed>`. Never a text an event made.
+    fn shown<'s>(&'s self, subject: &str) -> &'s str {
+        if let Some(s) = self.exact.get(subject) {
+            return s;
+        }
+        self.patterns.iter().find(|p| subject_matches(p, subject)).map_or(COMPUTED, String::as_str)
+    }
+}
+
+/// Does a NATS subject fall under a pattern: `*` one token, `>` the rest.
+fn subject_matches(pattern: &str, subject: &str) -> bool {
+    let mut tokens = subject.split('.');
+    for p in pattern.split('.') {
+        match (p, tokens.next()) {
+            (">", Some(_)) => return true,
+            ("*", Some(_)) => {}
+            (p, Some(t)) if p == t => {}
+            _ => return false,
+        }
+    }
+    tokens.next().is_none()
+}
+
+/// An error as a public record keeps it: its kind, from a closed list, never
+/// the text it quotes. Errors are texts built from the data they met (a
+/// subject, an answer's excerpt, a process's stderr); the line a run stopped
+/// on is in its steps.
+fn public_error(error: &str) -> String {
+    let status = error
+        .strip_prefix("HTTP ")
+        .and_then(|rest| rest.get(..3))
+        .filter(|code| code.bytes().all(|b| b.is_ascii_digit()) && !error[8..].starts_with(|c: char| c.is_ascii_digit()));
+    if let Some(code) = status {
+        return format!("HTTP {code}");
+    }
+    let lower = error.to_ascii_lowercase();
+    if lower.contains("timed out") || lower.contains("timeout") {
+        return "timed out".into();
+    }
+    "failed".into()
+}
+
+/// The attributes a public record keeps as text: the runtime writes them
+/// from its own state. Any other text attribute may carry an event's data.
+const PUBLIC_TEXT_ATTRS: &[&str] = &[
+    "code.file.path",
+    "code.function.name",
+    "http.request.method",
+    "messaging.message.id",
+    "vejas.hold.service",
+    "vejas.replay_of",
+    "vejas.unit",
+];
 
 /// The values the secret stores handed out, found in one pass however many,
 /// in a text as it is and as it reads once its escapes are read.
@@ -1057,6 +1187,8 @@ impl Scrub {
             pairs: regex::Regex::new(PAIRS).expect("PAIRS is a valid pattern"),
             vault: Vault::Empty,
             generation: None,
+            public: None,
+            declared_at: None,
         }
     }
 
@@ -1068,6 +1200,10 @@ impl Scrub {
         if self.generation != Some(generation) {
             self.generation = Some(generation);
             self.vault = Vault::of(&crate::secrets::handed_out());
+        }
+        if crate::public::on() && self.declared_at.is_none_or(|at| at.elapsed() >= DECLARED_EVERY) {
+            self.declared_at = Some(Instant::now());
+            self.public = Some(Declared::of(DECLARED_FROM.get().map(|from| from()).unwrap_or_default()));
         }
     }
 
@@ -2543,6 +2679,7 @@ fn render(span: &Span, extras: &Extras, scrub: &Scrub) -> String {
     );
     out.push_str(r#","error":"#);
     match &span.error {
+        Some(e) if scrub.public.is_some() => json_string(&mut out, &public_error(e)),
         Some(e) => scrub.write_error(&mut out, e),
         None => out.push_str("null"),
     }
@@ -2564,7 +2701,13 @@ fn render(span: &Span, extras: &Extras, scrub: &Scrub) -> String {
         None => out.push_str("null"),
     }
     out.push_str(r#","attributes":{"#);
-    for (i, (key, value)) in span.attrs.iter().enumerate() {
+    let kept = span.attrs.iter().filter(|(key, value)| {
+        scrub.public.is_none()
+            || !matches!(value, Attr::Str(_))
+            || *key == "messaging.destination.name"
+            || PUBLIC_TEXT_ATTRS.contains(key)
+    });
+    for (i, (key, value)) in kept.enumerate() {
         if i > 0 {
             out.push(',');
         }
@@ -2583,6 +2726,9 @@ fn render(span: &Span, extras: &Extras, scrub: &Scrub) -> String {
     if let Some(input) = &extras.input {
         out.push_str(r#","input":"#);
         payload(&mut out, input, scrub);
+    }
+    if scrub.public.is_some() {
+        out.push_str(r#","public":true"#);
     }
     out.push('}');
     out
@@ -2714,9 +2860,10 @@ pub fn trace_key(id: &str) -> Option<String> {
 /// gives an empty list.
 pub fn read(js: &bus::JetStream, trace_id: &str) -> Result<Vec<Value>, String> {
     let key = trace_key(trace_id).ok_or("a trace id is 32 hexadecimal digits")?;
-    let filter = format!("{ROOT}.{key}");
+    let (name, root) = names();
+    let filter = format!("{root}.{key}");
     let sub = js.pull_ephemeral(
-        STREAM,
+        name,
         &bus::EphemeralConfig {
             filter: &filter,
             start_seq: Some(1),
@@ -2729,7 +2876,8 @@ pub fn read(js: &bus::JetStream, trace_id: &str) -> Result<Vec<Value>, String> {
         if round.is_empty() {
             break;
         }
-        hops.extend(round.iter().filter_map(|m| serde_json::from_slice::<Value>(&m.data).ok()));
+        let read = round.iter().filter_map(|m| serde_json::from_slice::<Value>(&m.data).ok());
+        hops.extend(read.filter(shown_to_the_public));
         if hops.len() >= READ_MAX {
             break;
         }
@@ -2750,15 +2898,16 @@ pub fn search(js: &bus::JetStream, needle: &str, limit: usize, window: u64) -> R
     if needle.is_empty() {
         return Err("nothing to search for".into());
     }
-    let state = js.stream_state(STREAM)?;
+    let (name, root) = names();
+    let state = js.stream_state(name)?;
     if state.messages == 0 {
         return Ok((Vec::new(), 0));
     }
     let window = window.clamp(1, SEARCH_WINDOW);
     let start = state.last_seq.saturating_sub(window - 1).max(state.first_seq).max(1);
-    let filter = format!("{ROOT}.>");
+    let filter = format!("{root}.>");
     let sub = js.pull_ephemeral(
-        STREAM,
+        name,
         &bus::EphemeralConfig {
             filter: &filter,
             start_seq: Some(start),
@@ -2780,7 +2929,7 @@ pub fn search(js: &bus::JetStream, needle: &str, limit: usize, window: u64) -> R
                 continue;
             }
             let Ok(hop) = serde_json::from_slice::<Value>(&m.data) else { continue };
-            if !mentions(&hop, needle) {
+            if !shown_to_the_public(&hop) || !mentions(&hop, needle) {
                 continue;
             }
             let seq = m.delivery().map(|d| d.stream_seq).unwrap_or(0);
@@ -2873,6 +3022,105 @@ mod tests {
         assert_eq!(c.max_age, Duration::from_secs(3600));
         // a value that is neither on nor off leaves it on
         assert!(config(env(&[("VEJAS_TRACES", "maybe")])).is_some());
+    }
+
+    #[test]
+    fn a_public_record_keeps_no_text_an_event_made() {
+        let mut sc = scrub(&[]);
+        sc.public = Some(Declared::of(vec!["vx.leaky.in".into(), "vx.done".into(), "vx.out.*".into(), "vx.>".into()]));
+        let mut s = with_error(r#"emit subject must be a string, got {"pan":"4111111111111111"}"#);
+        s.name = "flow:leaky".into();
+        s.attrs = vec![
+            ("vejas.unit", Attr::Str("flow:leaky".into())),
+            ("messaging.destination.name", Attr::Str("vx.leaky.in".into())),
+            ("vejas.remember.error", Attr::Str("seen: alice-SECRETDATA".into())),
+            ("code.file.path", Attr::Str("flows/leaky.vjs".into())),
+            ("vejas.delivery.attempt", Attr::Int(1)),
+        ];
+        let extras = Extras {
+            emits: vec!["vx.done".into(), "vx.out.alice-SECRETDATA".into(), "elsewhere.alice-SECRETDATA".into()],
+            input: None,
+            answer: None,
+            steps: Some(steps_of(vec![
+                (None, What::Emit(3, "vx.out.alice-SECRETDATA".into())),
+                (None, What::Emit(4, "nowhere-alice-SECRETDATA".into())),
+            ])),
+        };
+        let out = render(&s, &extras, &sc);
+        assert!(!out.contains("SECRETDATA") && !out.contains("4111"), "{out}");
+        let r: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(r["error"], "failed");
+        assert_eq!(r["subject"], "vx.leaky.in");
+        assert_eq!(r["emits"], json!(["vx.done", "vx.out.*", COMPUTED]));
+        assert_eq!(r["steps"][0]["emit"], "vx.out.*");
+        assert_eq!(r["steps"][1]["emit"], COMPUTED);
+        assert_eq!(r["attributes"]["vejas.unit"], "flow:leaky");
+        assert_eq!(r["attributes"]["code.file.path"], "flows/leaky.vjs");
+        assert_eq!(r["attributes"]["vejas.delivery.attempt"], 1);
+        assert_eq!(r["public"], true);
+        assert!(r["attributes"].get("vejas.remember.error").is_none(), "{out}");
+        // a search reads what the record kept: it finds no data
+        assert!(!mentions(&r, "4111111111111111") && !mentions(&r, "alice-SECRETDATA"));
+        assert!(mentions(&r, "flow:leaky"));
+        // the same hop, private, keeps what it did
+        let private = render(&s, &extras, &scrub(&[]));
+        assert!(private.contains("alice-SECRETDATA"), "{private}");
+        let private: Value = serde_json::from_str(&private).unwrap();
+        assert!(private.get("public").is_none(), "a private hop carries no public mark");
+    }
+
+    #[test]
+    fn a_public_page_is_shown_only_the_hops_the_public_renderer_marked() {
+        let marked = json!({"trace_id": "t", "public": true});
+        for unmarked in [json!({"trace_id": "t"}), json!({"public": "true"}), json!({"public": 1}), json!(null)] {
+            assert!(!kept_for(true, &unmarked), "{unmarked}");
+            assert!(kept_for(false, &unmarked), "a private page reads every hop");
+        }
+        assert!(kept_for(true, &marked));
+    }
+
+    #[test]
+    fn a_public_error_is_its_kind() {
+        for (error, kind) in [
+            ("HTTP 503: <html>upstream alice-SECRETDATA</html>", "HTTP 503"),
+            ("HTTP 404", "HTTP 404"),
+            ("HTTP 5000: x", "failed"),
+            ("HTTP x03: y", "failed"),
+            ("HEALTH_URL: timeout after 300 ms", "timed out"),
+            ("the request timed out: alice", "timed out"),
+            ("exec: exit 2: stderr alice-SECRETDATA", "failed"),
+            ("emit subject \"vx.é\" is not a valid subject", "failed"),
+            ("", "failed"),
+        ] {
+            assert_eq!(public_error(error), kind, "{error}");
+        }
+    }
+
+    #[test]
+    fn a_subject_falls_under_the_pattern_the_code_declares() {
+        assert!(subject_matches("vx.out.*", "vx.out.a"));
+        assert!(!subject_matches("vx.out.*", "vx.out.a.b"));
+        assert!(!subject_matches("vx.out.*", "vx.out"));
+        assert!(subject_matches("vx.>", "vx.a.b"));
+        assert!(!subject_matches("vx.>", "vx"));
+        assert!(subject_matches("vx.a", "vx.a"));
+        assert!(!subject_matches("vx.a", "vx.ab"));
+        let d = Declared::of(vec!["vx.>".into(), "vx.a.*".into()]);
+        assert_eq!(d.shown("vx.a.b"), "vx.a.*");
+        assert_eq!(d.shown("vx.c.d"), "vx.>");
+        assert_eq!(d.shown("other"), COMPUTED);
+    }
+
+    #[test]
+    fn a_public_record_keeps_no_payload_whatever_the_environment_says() {
+        for asked in [None, Some("on"), Some("off"), Some("maybe")] {
+            let vars: Vec<(&str, &str)> = asked.map(|v| ("VEJAS_TRACES_PAYLOADS", v)).into_iter().collect();
+            let c = for_the_public(config(env(&vars)).unwrap());
+            assert!(!c.payloads, "{asked:?}");
+        }
+        // the rest of the record's settings stay
+        let c = for_the_public(config(env(&[("VEJAS_TRACES_MAX_HOPS", "5000")])).unwrap());
+        assert_eq!(c.max_hops, 5000);
     }
 
     fn span() -> Span {

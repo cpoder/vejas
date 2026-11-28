@@ -6,7 +6,8 @@ runtime, and the public sees them run.
 
 ## What it serves
 
-GET on the reads the console makes, and nothing else:
+GET on the reads the console makes, and nothing else. The runtime answers no
+HEAD, so the mode refuses one too:
 
 | Read | For |
 |---|---|
@@ -42,9 +43,44 @@ tokens: a route added later is refused until it is listed.
 - A read asks for little: a trace search is 200 characters and 20 traces at
   most, a trace id 64 characters, and the runtime handles 32 requests at once
   at most (`VEJAS_HTTP_MAX_INFLIGHT` can lower it, not raise it).
+- The trace record keeps no text an event made, whatever
+  `VEJAS_TRACES_PAYLOADS` says:
+  - no payload and no answer;
+  - an error is kept as its kind only: `HTTP 503`, `timed out` or `failed`.
+    The text of an error quotes what it met (a computed subject, the excerpt
+    of an answer, a process's output), so it is not kept. The step a run
+    failed on still says where;
+  - a subject is kept as the code declares it: a flow's source, a literal
+    emit, a connector's subject, or the wildcard it falls under. A subject
+    the code computed from the event is `<computed>`;
+  - a text attribute is kept only when the runtime writes it from its own
+    state (the unit, the file, the message's sequence).
+
+  A search reads what the record kept, so it finds a trace by its id, a
+  flow or a declared subject, never by a value in the data.
+- The record has a stream of its own, `VEJAS_TRACES_PUBLIC` (subjects
+  `vxtrace_public.>`, the same limits as `VEJAS_TRACES`). A public runtime
+  never reads `VEJAS_TRACES`, so the hops a private runtime wrote with their
+  data, before on the same store or beside it on the same NATS, stay out of
+  its traces and its search. It leaves that stream as it is: delete it by
+  hand if the store held private hops and should not. As a second barrier, a
+  public runtime shows only the hops its own renderer marked.
+- `/events` and `/dlq` still show the messages, masked: they are what the
+  demo is for, so the flows must carry invented data only. A dead letter
+  shows its error as written.
 - The console shows no action: no edit, replay, purge, approval, test or new
   flow, and a line at the top says it is a read-only demo. It reads the code,
   without saving it.
+
+## What a visitor sees, and what not
+
+| Seen | Not seen |
+|---|---|
+| the units, their state, how they connect | the secrets, even their names; which secret a connector reads |
+| the messages on the bus and the dead letters, masked (ADR-0017) | in the trace record: the payloads, the answers, the text of an error, a subject computed from the data |
+| the code of a flow, a service or a connector, unless it holds a credential | the samples, the packages, any file outside `flows/`, `services/`, `connectors/` |
+| the business values, masked | the metrics, the proposals, the previews and shown runs |
+| paths relative to the root | the host's paths, the environment, `/mcp` |
 
 ## Keep the history short
 
@@ -75,11 +111,49 @@ fails with a line that says why, and the demo must not ship one.
 The mode is the barrier that does not depend on anything else. Put a second
 one in front:
 
-- a reverse proxy with TLS that passes only GET and HEAD on the same reads,
-  and limits each client's rate;
+- a reverse proxy with TLS that passes only GET on the same reads, and limits
+  each client's rate and connections (below);
 - a container that runs as a non-root user, on a read-only file system, with
   CPU and memory limits;
 - a host apart from any production, with no secret configured.
 
 An independent security review tries every route of the mode before it faces
 the public.
+
+### Slow clients
+
+The runtime's HTTP server holds 512 connections and waits 30 s for a request.
+A client that opens a few hundred connections and sends its headers a byte at
+a time fills it, and `/healthz` stops answering. The runtime cannot tell such
+a client apart. The proxy in front must:
+
+- read the headers within a few seconds, and close the connection otherwise;
+- cap the connections each client holds at once;
+- keep its own connections to the runtime few and reused.
+
+With Caddy, the timeouts are global options:
+
+```caddyfile
+{
+	servers {
+		timeouts {
+			read_header 5s
+			read_body 10s
+			write 30s
+			idle 60s
+		}
+		max_header_size 16KB
+	}
+}
+```
+
+Caddy does not cap connections per client by itself. Do it at the host's
+firewall, for instance with nftables:
+
+```
+set per_client { type ipv4_addr; flags dynamic; }
+tcp dport 443 ct state new add @per_client { ip saddr ct count over 20 } drop
+```
+
+and limit the request rate with the `rate_limit` module, if it is in the
+Caddy build.

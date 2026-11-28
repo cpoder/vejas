@@ -11,8 +11,9 @@ cd "$(dirname "$0")/.."
 BIN="${BIN:-core/target/release/vejas-runtime}"
 [ -x "$BIN" ] || { echo "build first" >&2; exit 1; }
 S=$(mktemp -d); R=$(mktemp -d)
-RT=; RT2=; NP=
-trap 'kill $RT $RT2 $NP 2>/dev/null; wait $RT $RT2 $NP 2>/dev/null; rm -rf "$S" "$R"' EXIT
+R0=$(mktemp -d)
+RT=; RT0=; RT2=; NP=
+trap 'kill $RT $RT0 $RT2 $NP 2>/dev/null; wait $RT $RT0 $RT2 $NP 2>/dev/null; rm -rf "$S" "$R" "$R0"' EXIT
 fail=0
 ok(){ echo "  ✓ $1"; }
 # a failed check prints the last answer it read, status and body
@@ -35,6 +36,8 @@ printf '# flow: keyed\nsource "vx.keyed.in"\nAPI_TOKEN = "s3cr3t-value-77"\nPART
 printf '# connector: tick\ndriver "timer"\nSUBJECT = "vx.demo.tick"\nINTERVAL_SECS = 3600\n' > "$R/connectors/tick.vjs"
 # a flow that RUNS with a credential in its code: its trace must not carry it
 printf '# flow: bearer\nsource "vx.bearer.in"\nh = {Authorization: "Bearer xyz-tok-55"}\nu = "https://bob:pw-s3cr3t-66@example.com/x"\nemit "vx.bearer.out", {id: event.id}\n' > "$R/flows/bearer.vjs"
+# a flow whose subjects and error are made of the event's data: the record keeps neither
+printf '# flow: leaky\nsource "vx.leaky.in"\nemit "vx.out." + event.email, {ok: true}\nemit event.card, {x: 1}\n' > "$R/flows/leaky.vjs"
 # a connector that reads a secret: which one is not a public page's
 printf '# connector: vaulted\ndriver "timer"\nSUBJECT = "vx.demo.vault"\nINTERVAL_SECS = 3600\nKEY = secret("vault/partner-key")\n' > "$R/connectors/vaulted.vjs"
 # an http-in connector would open a port of its own: it must not start
@@ -46,7 +49,21 @@ done
 nats-server -js -sd "$S/n" -a 127.0.0.1 -p 4307 > "$S/nats.log" 2>&1 & NP=$!
 for _ in $(seq 1 50); do nats -s $URL account info > /dev/null 2>&1 && break; sleep 0.1; done
 kill -0 $NP 2>/dev/null || die "nats-server did not start: $(tail -3 "$S/nats.log")"
-NATS_URL=$URL VEJAS_ROOT="$R" VEJAS_HTTP_ADDR=127.0.0.1:8792 VEJAS_PUBLIC=1 VEJAS_TOKEN="$TOK" \
+
+# Before the public runtime, a private one on the same store records a hop
+# with its data: the public one must never show it.
+mkdir -p "$R0/flows"
+printf '# flow: priv\nsource "vx.priv.in"\nemit "vx.privout." + event.email, {pan: event.card.pan}\n' > "$R0/flows/priv.vjs"
+NATS_URL=$URL VEJAS_ROOT="$R0" VEJAS_HTTP_ADDR=127.0.0.1:8793 "$BIN" > "$S/rt0.log" 2>&1 & RT0=$!
+for _ in $(seq 1 100); do curl -s "http://127.0.0.1:8793/topology" 2>/dev/null | grep -q '"flow:priv"' && break; sleep 0.1; done
+kill -0 $RT0 2>/dev/null || die "the private runtime exited: $(tail -3 "$S/rt0.log")"
+nats -s $URL pub vx.priv.in '{"email":"bob-PRIVATEDATA","card":{"pan":"5500000000000004"}}' > /dev/null 2>&1
+for _ in $(seq 1 50); do curl -s "http://127.0.0.1:8793/traces?search=PRIVATEDATA" | grep -q trace_id && break; sleep 0.1; done
+pid=$(curl -s "http://127.0.0.1:8793/traces?search=PRIVATEDATA" | python3 -c 'import json,sys; t=json.load(sys.stdin).get("traces") or [{}]; print(t[0].get("trace_id",""))' 2>/dev/null)
+[ -n "$pid" ] || die "the private runtime recorded no hop to hide"
+kill $RT0; wait $RT0 2>/dev/null; RT0=
+private_n=$(nats -s $URL stream info VEJAS_TRACES --json 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin)["state"]["messages"])')
+NATS_URL=$URL VEJAS_ROOT="$R" VEJAS_HTTP_ADDR=127.0.0.1:8792 VEJAS_PUBLIC=1 VEJAS_TOKEN="$TOK" VEJAS_TRACES_PAYLOADS=on \
   VEJAS_APPROVAL_TOKEN="approve-$$" VEJAS_STREAM_MAX_AGE_SECS=3600 "$BIN" > "$S/rt.log" 2>&1 & RT=$!
 for _ in $(seq 1 100); do curl -sf -o /dev/null "$H/healthz" && break; sleep 0.1; done
 grep -qi 'cannot bind' "$S/rt.log" && die "the runtime could not bind: $(grep -i 'cannot bind' "$S/rt.log" | head -1)"
@@ -106,6 +123,7 @@ c=$(call "$H/preview?file=flows/demo.vjs"); refused "$c" && ok "a preview (a sho
 c=$(call "$H/fixture?file=flows/demo.vjs"); refused "$c" && ok "a sample: 404" || ko "GET /fixture answered $c"
 c=$(call "$H/metrics"); refused "$c" && ok "the metrics: 404" || ko "GET /metrics answered $c"
 c=$(curl -s -o /dev/null -I -m 5 -w "%{http_code}" "$H/metrics"); [ "$c" = "404" ] && ok "HEAD /metrics: 404" || ko "HEAD /metrics answered $c"
+c=$(curl -s -o /dev/null -I -m 5 -w "%{http_code}" "$H/healthz"); [ "$c" = "404" ] && ok "HEAD on a listed read: 404, as the runtime answers no HEAD" || ko "HEAD /healthz answered $c"
 
 echo "── a public page reads code, and only code"
 c=$(call "$H/file?path=flows/demo.vjs"); [ "$c" = "200" ] && grep -q 'TIER' "$S/body" && ok "a flow's code: 200" || ko "flow code answered $c"
@@ -134,17 +152,36 @@ echo "── a trace shows no credential from the code that ran"
 for _ in $(seq 1 100); do curl -s "$H/topology" | grep -q '"flow:bearer"' && break; sleep 0.1; done
 nats -s $URL pub vx.bearer.in '{"id":"ord-88"}' > /dev/null 2>&1
 nats -s $URL pub vx.demo.in '{"id":"ord-99"}' > /dev/null 2>&1
-for _ in $(seq 1 50); do curl -s "$H/traces?search=ord-88" | grep -q 'trace_id' && break; sleep 0.1; done
-c=$(call "$H/traces?search=ord-88"); cp "$S/body" "$S/search"
+# the record keeps no payload here: a trace is found by its flow, not by its data
+for _ in $(seq 1 50); do curl -s "$H/traces?search=flow:bearer" | grep -q 'trace_id' && break; sleep 0.1; done
+c=$(call "$H/traces?search=ord-88"); grep -q 'trace_id' "$S/body" && ko "a search by a value of the payload found a trace" || ok "a search by a value of the payload finds nothing: no payload is kept"
+c=$(call "$H/traces?search=flow:bearer"); cp "$S/body" "$S/search"
 tid=$(python3 -c 'import json,sys; t=json.load(open(sys.argv[1])).get("traces") or [{}]; print(t[0].get("trace_id",""))' "$S/search" 2>/dev/null)
 [ -n "$tid" ] && ok "the run of a flow with a credential in its code is in the record" || ko "no trace for ord-88 ($c)"
 c=$(call "$H/traces/$tid"); cp "$S/body" "$S/trace"
 [ "$c" = "200" ] && grep -q '"steps"' "$S/trace" && ok "its trace: 200, with its steps" || ko "its trace answered $c"
 grep -q 'xyz-tok-55\|pw-s3cr3t-66' "$S/trace" "$S/search" && ko "the trace shows the credential" || ok "neither value is in the trace or the search"
 grep -q '"code"' "$S/trace" && ko "the trace carries code from a file that holds a credential" || ok "no code line from that file"
-for _ in $(seq 1 50); do curl -s "$H/traces?search=ord-99" | grep -q 'trace_id' && break; sleep 0.1; done
-did=$(curl -s "$H/traces?search=ord-99" | python3 -c 'import json,sys; t=json.load(sys.stdin).get("traces") or [{}]; print(t[0].get("trace_id",""))' 2>/dev/null)
+grep -q '"input"\|ord-88' "$S/trace" && ko "the trace carries a payload" || ok "the trace carries no payload, though VEJAS_TRACES_PAYLOADS=on"
+grep -q 'the trace record keeps no payload' "$S/rt.log" && ok "the log says the record keeps no payload" || ko "no log line for the payloads"
+for _ in $(seq 1 50); do curl -s "$H/traces?search=flow:demo" | grep -q 'trace_id' && break; sleep 0.1; done
+did=$(curl -s "$H/traces?search=flow:demo" | python3 -c 'import json,sys; t=json.load(sys.stdin).get("traces") or [{}]; print(t[0].get("trace_id",""))' 2>/dev/null)
 c=$(call "$H/traces/$did"); grep -q 'TIER' "$S/body" && ok "a flow without one still shows its code in its trace" || ko "the demo trace has no code ($c)"
+
+echo "── a public runtime never reads what a private one recorded"
+for q in PRIVATEDATA 5500000000000004 bob-PRIVATEDATA flow:priv; do
+  # the answer repeats the search: what it found is in its traces
+  c=$(call "$H/traces?search=$q"); found=$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("traces", [])))' "$S/body" 2>/dev/null)
+  [ "$found" = "0" ] || { ko "a search for $q found ${found:-?} traces ($c)"; priv_seen=1; }
+done
+[ -z "${priv_seen:-}" ] && ok "a search finds nothing a private runtime recorded, by its data or its flow"
+c=$(call "$H/traces/$pid"); grep -q 'PRIVATEDATA\|5500000000000004' "$S/body" && ko "the private trace, by its id, shows its data ($c)" \
+  || { [ "$c" = "404" ] && ok "the private trace, by its id: 404" || ko "the private trace, by its id, answered $c"; }
+grep -q 'trace record -> stream VEJAS_TRACES_PUBLIC' "$S/rt.log" && ok "the public record has a stream of its own" || ko "no line for VEJAS_TRACES_PUBLIC: $(grep 'trace record' "$S/rt.log")"
+n=$(nats -s $URL stream info VEJAS_TRACES --json 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin)["state"]["messages"])')
+[ -n "$private_n" ] && [ "$n" = "$private_n" ] && ok "the private stream is left as it was: $n hops" || ko "the private stream had $private_n hops, now $n"
+pn=$(nats -s $URL stream info VEJAS_TRACES_PUBLIC --json 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin)["state"]["messages"])' 2>/dev/null)
+[ "${pn:-0}" -gt 0 ] && ok "the public hops are in VEJAS_TRACES_PUBLIC" || ko "VEJAS_TRACES_PUBLIC holds no hop"
 
 echo "── what a public page is not shown"
 for q in /topology /graph /surface "/file?path=flows/demo.vjs"; do
@@ -157,6 +194,20 @@ c=$(call "$H/dlq"); [ "$c" = "200" ] && ok "GET /dlq before any dead letter: 200
 nats -s $URL stream info VEJAS_DLQ > /dev/null 2>&1 && ko "reading /dlq made the dead-letter stream" || ok "reading /dlq made no stream"
 (exec 3<>/dev/tcp/127.0.0.1/8794) 2>/dev/null && ko "the http-in connector opened port 8794" || ok "the http-in connector opened no port"
 grep -q 'http-in does not start on a public runtime' "$S/rt.log" && ok "the log says why it did not start" || ko "no log line for http-in"
+
+echo "── a trace keeps no text the event made: not in a subject, not in an error"
+for _ in $(seq 1 100); do curl -s "$H/topology" | grep -q '"flow:leaky"' && break; sleep 0.1; done
+nats -s $URL pub vx.leaky.in '{"email":"alice-SECRETDATA","card":{"pan":"4111111111111111"}}' > /dev/null 2>&1
+for _ in $(seq 1 50); do curl -s "$H/traces?search=flow:leaky" | grep -q 'trace_id' && break; sleep 0.1; done
+lid=$(curl -s "$H/traces?search=flow:leaky" | python3 -c 'import json,sys; t=json.load(sys.stdin).get("traces") or [{}]; print(t[0].get("trace_id",""))' 2>/dev/null)
+[ -n "$lid" ] && ok "the failed run is in the record" || ko "no trace for flow:leaky"
+c=$(call "$H/traces/$lid"); cp "$S/body" "$S/leaky"
+grep -q 'SECRETDATA\|4111111111111111' "$S/leaky" && ko "the trace quotes the event: $(grep -o '.\{40\}SECRETDATA.\{20\}\|.\{40\}4111.\{20\}' "$S/leaky" | head -2)" || ok "neither value is in the trace"
+grep -q '"error":"failed"' "$S/leaky" && grep -q '"emit":"<computed>"' "$S/leaky" && ok "its error is its kind, its emit subject <computed>" || ko "the error or the subject is not as expected ($c)"
+for q in 4111111111111111 alice-SECRETDATA pan; do
+  c=$(call "$H/traces?search=$q"); grep -q 'trace_id' "$S/body" && ko "a search for $q found a trace"
+done
+grep -q 'trace_id' "$S/body" || ok "a search by the event's values finds nothing"
 
 echo "── reads are capped"
 long=$(printf 'x%.0s' $(seq 1 201))

@@ -48,6 +48,23 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   them on the bus.
 
 ### Changed
+- **A public runtime's trace record keeps no text an event made**
+  (`VEJAS_PUBLIC`, ADR-0041): no payload or answer whatever
+  `VEJAS_TRACES_PAYLOADS` says (said at start); an error as its kind only
+  (`HTTP 503`, `timed out`, `failed`); a subject as the code declares it, or
+  the wildcard it falls under, or `<computed>`; text attributes only when the
+  runtime writes them from its own state. A search there finds a trace by
+  its id, a flow or a declared subject, never by a value in the data. The
+  record goes to a stream of its own, `VEJAS_TRACES_PUBLIC`, and a public
+  runtime never reads `VEJAS_TRACES`, so hops a private runtime wrote on the
+  same store stay out of it; it shows only hops its own renderer marked.
+- **A public runtime refuses HEAD**, as it serves none: it used to pass the
+  gate on a listed read and answer 404 after it.
+- A unit test reads every path `main.rs` routes on (match arms, `==`,
+  `strip_prefix`, `starts_with`) and checks the gate refuses each one the
+  allowlist does not name, so `cargo test` catches a new route as the e2e
+  suite does. The public guide says what the proxy must do about slow
+  clients.
 - **The Varpulis engine moves from 9f11a92 to edee746** (varpulis #309,
   #310). A `NOT` between two steps now works: in `A -> NOT B -> C` the C
   that comes next closes the absence, and a B before it ends the sequence

@@ -4262,6 +4262,22 @@ fn graph_json(root: &Path) -> Value {
     json!({ "flows": flows, "services": services, "connectors": connectors })
 }
 
+/// The subjects the code under the root declares, as written: the flows'
+/// sources and literal emits, the services' emits, the connectors' subjects.
+fn declared_subjects(root: &Path) -> Vec<String> {
+    let graph = graph_json(root);
+    let mut out = Vec::new();
+    for group in ["flows", "services", "connectors"] {
+        for unit in graph[group].as_array().into_iter().flatten() {
+            for key in ["sources", "emits", "subjects_in", "subjects_out"] {
+                let named = unit[key].as_array().into_iter().flatten().filter_map(Value::as_str);
+                out.extend(named.map(str::to_string));
+            }
+        }
+    }
+    out
+}
+
 /// The rules-view projection of a flow (ADR-0019): its top-level if/elif/else
 /// arms as faithful sentences or verbatim-raw blocks, plus the source file (so
 /// the panel can edit the inline literals through the existing surface loop).
@@ -6512,7 +6528,7 @@ fn handle_request(mut request: tiny_http::Request, registry: Registry, root: Pat
     // The public mode (ADR-0041) serves the console's reads and nothing else,
     // before any credential is looked at: the same 404 for a write, `/mcp`, an
     // `api` flow, a route that is not listed and one that does not exist.
-    if public::on() && !public::allows(is_read_method(&method), &path_only) {
+    if public::on() && !public::allows(method == tiny_http::Method::Get, &path_only) {
         return respond(request, 404, "not found".into(), "text/plain");
     }
     // Optional write protection: when VEJAS_TOKEN is set, every MUTATING request
@@ -7476,6 +7492,11 @@ fn main() {
     metrics::otlp_init();
     // The trace record, on unless VEJAS_TRACES=off: each hop kept in the
     // VEJAS_TRACES stream for the panel and `vejas_trace` (ADR-0034, lot B).
+    if public::on() {
+        // a public record writes a subject only as the code declares it (ADR-0041)
+        let root = root.clone();
+        record::declare_subjects(move || declared_subjects(&root));
+    }
     record::init(&env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into()));
 
     // Clustering (ADR-0020): singleton sources take a KV lease so exactly one

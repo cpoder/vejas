@@ -10,7 +10,8 @@
 use std::path::{Component, Path};
 use std::sync::OnceLock;
 
-/// The reads the console makes, each for one part of it. GET and HEAD only.
+/// The reads the console makes, each for one part of it. GET only: the
+/// runtime answers no HEAD, so the gate does not pass one either.
 pub const READS: &[&str] = &[
     // the panel itself, and the probe a proxy or an orchestrator polls
     "/",
@@ -74,9 +75,9 @@ fn switched_on(value: Option<&str>) -> bool {
     }
 }
 
-/// Does the public mode serve this request? `read` is a GET or a HEAD.
-pub fn allows(read: bool, path: &str) -> bool {
-    read && (READS.contains(&path) || READ_PREFIXES.iter().any(|p| path.len() > p.len() && path.starts_with(p)))
+/// Does the public mode serve this request? `get` says it is a GET.
+pub fn allows(get: bool, path: &str) -> bool {
+    get && (READS.contains(&path) || READ_PREFIXES.iter().any(|p| path.len() > p.len() && path.starts_with(p)))
 }
 
 /// A file a public page may read: a `.vjs` in the folders of flows, services
@@ -146,6 +147,63 @@ mod tests {
         }
         for path in ["/mcp", "/reload", "/dlq/replay", "/file/set", "/hold/release"] {
             assert!(!allows(false, path), "{path}");
+        }
+    }
+
+    /// Every path `main.rs` routes on, read from its source: the match arms
+    /// `(tiny_http::Method::X, "/path")`, the comparisons `== "/path"` and the
+    /// prefixes `strip_prefix("/p/")` and `starts_with("/p/")`. A route added
+    /// later, in any of these forms, is in this table without anyone listing it.
+    fn paths_of_the_runtime() -> Vec<String> {
+        let src = include_str!("main.rs");
+        let mut paths = Vec::new();
+        for opener in ["tiny_http::Method::Get, \"", "tiny_http::Method::Post, \"", "== \"", "strip_prefix(\"", "starts_with(\""] {
+            for (at, _) in src.match_indices(opener) {
+                let after = &src[at + opener.len()..];
+                let Some(end) = after.find('"') else { continue };
+                let path = &after[..end];
+                if path.starts_with('/') {
+                    paths.push(path.to_string());
+                    // a prefix routes what comes after it
+                    if path.ends_with('/') {
+                        paths.push(format!("{path}x"));
+                        paths.push(format!("{path}p1/approve"));
+                    }
+                }
+            }
+        }
+        paths.sort();
+        paths.dedup();
+        paths
+    }
+
+    /// The reads a public runtime serves, written a second time: widening
+    /// `READS` is a change made twice, on purpose.
+    const SERVED: &[&str] = &[
+        "/", "/panel", "/healthz", "/topology", "/graph", "/surface", "/events", "/dlq", "/traces", "/file", "/shape", "/rules",
+        "/drivers", "/evictions",
+    ];
+
+    #[test]
+    fn every_route_of_the_runtime_outside_the_list_is_refused() {
+        let paths = paths_of_the_runtime();
+        // the reading found the runtime's routes, in each form
+        for must in ["/mcp", "/reload", "/dlq/replay", "/secrets/set", "/secrets", "/api/x", "/api/openapi.json", "/proposals/x", "/traces/x", "/hold/release"] {
+            assert!(paths.iter().any(|p| p == must), "{must} not found in main.rs");
+        }
+        assert!(paths.len() >= 35, "{} paths only", paths.len());
+        let mut also = vec!["/x".to_string(), "/panel/".into(), "/MCP".into(), "//mcp".into(), "/mcp/".into(), "/traces/".into()];
+        also.extend(SERVED.iter().map(|p| format!("{p}/x")));
+        for path in paths.iter().chain(&also) {
+            let served = SERVED.contains(&path.as_str()) || (path.starts_with("/traces/") && path.len() > "/traces/".len());
+            assert_eq!(allows(true, path), served, "GET {path}");
+            // any other method, HEAD among them, is refused, listed or not
+            assert!(!allows(false, path), "a non-GET to {path}");
+        }
+        assert_eq!(READS, SERVED, "READS and SERVED differ: a change made twice on purpose");
+        // a listed read the runtime no longer serves is a stale entry
+        for read in READS {
+            assert!(paths.iter().any(|p| p == read), "{read} is listed and main.rs does not route it");
         }
     }
 
