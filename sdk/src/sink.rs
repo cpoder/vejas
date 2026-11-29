@@ -1,5 +1,6 @@
 //! The sink loop every sink driver runs.
 
+use std::collections::HashSet;
 use std::time::Instant;
 
 use crate::bus;
@@ -13,6 +14,8 @@ use crate::{Ctx, MAX_DELIVERIES};
 
 /// What a sink does with one message: see [`Ctx::consume`].
 type Handler<'a> = dyn Fn(&[u8], &Envelope, &trace::Context) -> Result<Option<String>, Failed> + 'a;
+/// Why a sink does not send a header a flow set, or None when it does.
+type LeavesOut<'a> = dyn Fn(&str) -> Option<&'static str> + 'a;
 
 /// Why a sink did not deliver one message.
 #[derive(Debug, PartialEq, Eq)]
@@ -55,7 +58,7 @@ impl Ctx {
         handler: impl Fn(&[u8], &trace::Context) -> Result<Option<String>, String>,
     ) -> Result<(), String> {
         let sends = if self.body_alone() { Sends::Body } else { Sends::Parts(Carries::NOTHING) };
-        self.consume_with(subject, sends, &|data, _, trace| handler(data, trace).map_err(Failed::Again))
+        self.consume_with(subject, sends, None, &|data, _, trace| handler(data, trace).map_err(Failed::Again))
     }
 
     /// The same loop for a sink that has a place for some of what a message
@@ -72,7 +75,22 @@ impl Ctx {
         sends: Sends,
         handler: impl Fn(&[u8], &Envelope, &trace::Context) -> Result<Option<String>, Failed>,
     ) -> Result<(), String> {
-        self.consume_with(subject, sends, &handler)
+        self.consume_with(subject, sends, None, &handler)
+    }
+
+    /// The same loop for a sink that sends the headers a flow set, but some:
+    /// `leaves_out` says why it does not send one, or None when it does. A
+    /// header it leaves out is named on the hop (`header <name>`) and once
+    /// on the log with the reason, never dropped in silence (ADR-0043, point
+    /// 3); `handler` gets the headers it sends.
+    pub fn consume_carrying_but(
+        &self,
+        subject: &str,
+        sends: Sends,
+        leaves_out: impl Fn(&str) -> Option<&'static str>,
+        handler: impl Fn(&[u8], &Envelope, &trace::Context) -> Result<Option<String>, Failed>,
+    ) -> Result<(), String> {
+        self.consume_with(subject, sends, Some(&leaves_out), &handler)
     }
 
     /// Whether this sink's manifest asks for the body alone (`OPTIONS = "body"`).
@@ -93,11 +111,14 @@ impl Ctx {
         &self,
         subject: &str,
         sends: Sends,
+        leaves_out: Option<&LeavesOut>,
         handler: &Handler,
     ) -> Result<(), String> {
         let ctx = self;
-        // said once on the log, on every hop in the record and the events
+        // said once on the log, on every hop in the record and the events;
+        // a header left out, once for each of its first 64 names
         let mut said_not_sent = false;
+        let mut said_left_out: HashSet<String> = HashSet::new();
         let js = ctx.jetstream()?;
         let durable = ctx.name.replace([':', '.', '-'], "_");
         let filter = [subject.to_string()];
@@ -106,7 +127,7 @@ impl Ctx {
         eprintln!("[{}] consuming {subject}", ctx.name);
         // The span of one delivery: kind CLIENT, as the runtime is the client of
         // the system the sink delivers to.
-        let sink_span = |hop: &trace::Hop, msg: &bus::Message, start_nanos: u128, not_sent: &[&str]| {
+        let sink_span = |hop: &trace::Hop, msg: &bus::Message, start_nanos: u128, not_sent: &[String]| {
             let mut span = Span::hop(hop, Kind::Client, &ctx.name, start_nanos).messaging("process", &msg.subject);
             if !not_sent.is_empty() {
                 span = span.attr("vejas.not_sent", not_sent.join(","));
@@ -140,14 +161,25 @@ impl Ctx {
                 let preview = trace_preview(&msg.data);
                 // what the message came with, which its dead letter keeps
                 let kept = msg.envelope();
-                let (envelope, not_sent) = match sends {
+                let (mut envelope, parts_not_sent) = match sends {
                     Sends::Body => (Envelope::default(), Vec::new()),
                     // what a flow set that this sink has no place for
                     Sends::Parts(parts) => (kept.sent_by(parts), kept.not_carried(parts)),
                 };
-                if !not_sent.is_empty() && !said_not_sent {
+                if !parts_not_sent.is_empty() && !said_not_sent {
                     said_not_sent = true;
-                    eprintln!("[{}] {}", ctx.name, not_sent_line(&not_sent, subject));
+                    eprintln!("[{}] {}", ctx.name, not_sent_line(&parts_not_sent, subject));
+                }
+                let mut not_sent: Vec<String> = parts_not_sent.iter().map(|part| part.to_string()).collect();
+                if let Some(leaves_out) = leaves_out {
+                    envelope.headers.retain(|(name, _)| {
+                        let Some(why) = leaves_out(name) else { return true };
+                        if said_left_out.len() < 64 && said_left_out.insert(name.to_ascii_lowercase()) {
+                            eprintln!("[{}] the header {name} of the messages on {subject} is not sent: {why} (said once a header)", ctx.name);
+                        }
+                        not_sent.push(format!("header {name}"));
+                        false
+                    });
                 }
                 let t0 = Instant::now();
                 let start_nanos = now_nanos();

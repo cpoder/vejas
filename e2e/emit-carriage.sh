@@ -80,9 +80,9 @@ cat > "$R/flows/call.vjs" <<'VJS'
 # flow: call
 source "vx.ec.call"
 tok = secret("api/token")
-emit "vx.ec.api", {id: id}, {headers: {Authorization: f"Bearer {tok}", Cookie: f"sid={session_token}", "X-Session-Id": session_token, xApiKey: client_secret, "x-correlation-id": "c-1"}}
+emit "vx.ec.api", {id: id}, {key: "cust-1", headers: {Authorization: f"Bearer {tok}", Cookie: f"sid={session_token}", "X-Session-Id": session_token, xApiKey: client_secret, "x-correlation-id": "c-1"}}
 VJS
-printf '# connector: failing\ndriver "exec-sink"\nSUBJECT = "vx.ec.api"\nCMD = "cat > /dev/null; exit 1"\nOPTIONS = "headers"\n' > "$R/connectors/failing.vjs"
+printf '# connector: failing\ndriver "exec-sink"\nSUBJECT = "vx.ec.api"\nCMD = "cat > /dev/null; exit 1"\nOPTIONS = "key,headers"\n' > "$R/connectors/failing.vjs"
 cat > "$R/flows/relay.vjs" <<'VJS'
 # flow: relay
 source "vx.ec.in"
@@ -128,6 +128,7 @@ letters = {l["unit"]: l for l in json.loads(dlq)["dead_letters"]}
 assert set(letters) >= {"flow:strict", "connector:failing"}, letters.keys()
 strict = letters["flow:strict"]["carried"]["headers"]
 assert strict["Authorization"] == "<masked>" and strict["x-api-key"] == "<masked>" and strict["x-correlation-id"] == "c-0", strict
+assert letters["connector:failing"]["carried"]["key"] == "cust-1", letters["connector:failing"]
 sink = letters["connector:failing"]["carried"]["headers"]
 assert sink["x-correlation-id"] == "c-1" and sink["Cookie"] == "<masked>" and sink["X-Session-Id"] == "<masked>", sink
 PY
@@ -157,6 +158,19 @@ assert "proxy-authorization" not in plain and "cookie" not in plain and plain["x
 assert fwd["authorization"] == "Bearer FORGED-BY-UPSTREAM", fwd
 assert "proxy-authorization" not in fwd and "cookie" not in fwd and fwd["x-correlation-id"] == "c-2", fwd
 PY
+for _ in $(seq 1 50); do grep -q 'the header Cookie of the messages on vx.ec.fwd is not sent' "$S/rt.log" && break; sleep 0.1; done
+grep -q 'the header Proxy-Authorization of the messages on vx.ec.out is not sent: its name reads as a credential' "$S/rt.log" \
+  && grep -q 'the header Authorization of the messages on vx.ec.out is not sent: the sink sets it' "$S/rt.log" \
+  && grep -q 'the header Cookie of the messages on vx.ec.fwd is not sent' "$S/rt.log" \
+  && ok "each header a sink leaves out is named on the log, with the reason" || ko "log: $(grep 'is not sent' "$S/rt.log" | head -5)"
+curl -s "$H/events" > "$S/events.json"
+python3 - "$S/events.json" <<'PY' && ok "and on the hop, in /events" || ko "events: $(cut -c1-900 "$S/events.json")"
+import json, sys
+ev = json.load(open(sys.argv[1]))
+ev = ev if isinstance(ev, list) else ev.get("events", [])
+said = [e.get("response") or "" for e in ev if e.get("flow") == "connector:api"]
+assert any("header Proxy-Authorization" in s and "header Cookie" in s and "header Authorization" in s for s in said), said
+PY
 BEFORE=$(letters); CALLS=$(wc -l < "$S/hook.jsonl")
 nats -s $URL pub vx.ec.in '{"id":"b"}' -H 'X-Customer-Name:Zoé Müller' > /dev/null 2>&1
 for _ in $(seq 1 100); do [ "$(letters)" -ge $((BEFORE + 2)) ] && break; sleep 0.1; done
@@ -178,6 +192,12 @@ grep -q 'service default:tell, line 1: this emit sets the key of vx.ec.chat, whi
 grep -q 'the key of vx.slack.out, which connector:chat2 (slack-out)' "$S/check" \
   && ok "and a sink on its driver's default subject" || ko "vjs-check dflt: $(cat "$S/check")"
 "$BIN" vjs-check "$R/flows/empty.vjs" > "$S/check" 2>&1 && ok "an empty headers doc sets nothing" || ko "vjs-check empty: $(cat "$S/check")"
+printf '# flow: litcookie\nsource "vx.ec.in6"\nemit "vx.ec.out", {id: id}, {headers: {Cookie: "sid=1", eventType: "e"}}\n' > "$S/litcookie.vjs"
+cp "$S/litcookie.vjs" "$R/flows/litcookie.vjs"
+"$BIN" vjs-check "$R/flows/litcookie.vjs" > "$S/check" 2>&1
+grep -q 'line 3: this emit sets the header Cookie of vx.ec.out, which connector:api (http-out) reads and does not send: its name reads as a credential' "$S/check" \
+  && ! grep -q eventType "$S/check" && ok "a credential header set by name, toward a sink that does not forward it, is refused at load" || ko "vjs-check litcookie: $(cat "$S/check")"
+rm -f "$R/flows/litcookie.vjs"
 python3 - "$H" <<'PY' && ok "the runtime refuses both flows, and says why" || ko "topology: $(curl -s "$H/topology" | cut -c1-900)"
 import json, sys, time, urllib.request
 for _ in range(100):
@@ -212,10 +232,10 @@ assert e["options"] == options and e["payload"]["k"] is None, e
 PY
 stop
 
-echo "── a public runtime shows a dead letter without its headers"
+echo "── a public runtime shows a dead letter without its headers and its key"
 start VEJAS_PUBLIC=1 || { echo "runtime did not start"; exit 1; }
 curl -s "$H/dlq" > "$S/dlq-public.json"
-python3 - "$S/dlq-public.json" $SECRETS <<'PY' && ok "no header of what a letter carried, no secret" || ko "public dlq: $(cut -c1-900 "$S/dlq-public.json")"
+python3 - "$S/dlq-public.json" $SECRETS <<'PY' && ok "no header and no key of what a letter carried, no secret" || ko "public dlq: $(cut -c1-900 "$S/dlq-public.json")"
 import json, sys
 text, secrets = open(sys.argv[1]).read(), sys.argv[2:]
 for s in secrets:
@@ -223,7 +243,7 @@ for s in secrets:
 letters = json.loads(text)["dead_letters"]
 assert letters, "no letter"
 for l in letters:
-    assert "headers" not in (l.get("carried") or {}), l
+    assert "headers" not in (l.get("carried") or {}) and "key" not in (l.get("carried") or {}), l
 PY
 stop; kill $NP; wait $NP 2>/dev/null; NP=""
 

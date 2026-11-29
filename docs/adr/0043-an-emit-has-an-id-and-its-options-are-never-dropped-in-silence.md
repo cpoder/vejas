@@ -109,10 +109,14 @@ the same message runs.
   `FORWARD_HEADERS`, and a URL with a user and a password counts as an
   `Authorization` the manifest set. A header value that is not ASCII cannot
   go in an HTTP request: a literal one is refused at load, a computed one
-  sends the message to the dead letters at once, with the reason.
+  sends the message to the dead letters at once, with the reason. A header
+  a flow sets that `http-out` leaves out, a credential it does not forward,
+  one its manifest sets or one that frames the request, is not left out in
+  silence either: a flow that names it in its text does not start, and one
+  named at run time is named on the hop and once on the log.
 - The AMQP sink routes by the key only toward an exchange its settings
-  name, and publishes it as mandatory: a key that routes nowhere comes back,
-  and the message is tried again, then a dead letter with the reason. A
+  name. It publishes every message as mandatory: one that routes nowhere
+  comes back, and is tried again, then a dead letter with the reason. A
   value past AMQP's 255-byte limit on a short string never closes the
   connection: a `message_id` that long is replaced by its hash, a routing key
   that long is a dead letter at once, a header name that long is left out
@@ -121,7 +125,10 @@ the same message runs.
   them in `envelope`, and no sink sends them on unless a flow sets them on
   its emit: a relay from `http-in` to a sink sends what it sent before the
   headers went on the bus. When they do not fit on the bus with the body,
-  they give way; a body that does not fit alone is answered 413.
+  they give way; a body that does not fit alone is answered 413. The AMQP
+  source gives way the same. A message the bus can never store is a dead
+  letter without its body, and goes back to its broker without requeue, so
+  that a dead-letter exchange of its queue keeps it.
 - **At load.** The runtime refuses to start a flow when one of its emits sets
   a part on a subject that a sink of the same runtime reads, and that sink
   does not send it. The error names the flow's line, the sink and the part.

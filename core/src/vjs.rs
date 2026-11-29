@@ -3033,22 +3033,40 @@ impl Ctx {
 }
 
 /// An emit that sets options, as the flow's text tells it (ADR-0043, point 3):
-/// its line, its subject when it is known before the run, and the parts it
-/// may set. Computed options may set any part.
+/// its line, its subject when it is known before the run, the parts it may
+/// set, and the names of the headers a literal headers doc sets. Computed
+/// options may set any part, and any header.
 #[derive(Debug, PartialEq)]
 pub struct OptionEmit {
     pub line: u32,
     pub subject: Option<String>,
     pub sets: vejas_connector::Carries,
+    pub header_names: Vec<String>,
 }
 
 impl Program {
+    /// The names of a doc a manifest assigns at its top, `HEADERS = {…}`,
+    /// whatever its values: a value may be computed (`secret()`), a name is
+    /// not. None when the manifest assigns no doc of that name.
+    pub fn doc_names(&self, name: &str) -> Option<Vec<String>> {
+        self.stmts.stmts.iter().find_map(|stmt| match stmt {
+            Stmt::Assign(names, Expr::Doc(fields)) if names.len() == 1 && names[0] == name => {
+                Some(fields.iter().map(|(n, _)| n.clone()).collect())
+            }
+            Stmt::Assign(names, Expr::Lit(Value::Object(fields))) if names.len() == 1 && names[0] == name => {
+                Some(fields.keys().cloned().collect())
+            }
+            _ => None,
+        })
+    }
+
     /// The emits of this program that set options, wherever they sit.
     pub fn option_emits(&self) -> Vec<OptionEmit> {
         fn walk(block: &Block, surface: &[SurfaceEntry], out: &mut Vec<OptionEmit>) {
             for (stmt, &line) in block.stmts.iter().zip(&block.lines) {
                 match stmt {
                     Stmt::Emit(subject, _, Some(options)) => {
+                        let mut header_names = Vec::new();
                         let sets = match options {
                             Expr::Lit(Value::Null) => continue,
                             Expr::Doc(fields) => {
@@ -3058,13 +3076,18 @@ impl Program {
                                         n == name && !matches!(v, Expr::Lit(Value::Null)) && !matches!(v, Expr::Doc(d) if d.is_empty())
                                     })
                                 };
+                                header_names = match fields.iter().find(|(n, _)| n == "headers").map(|(_, v)| v) {
+                                    Some(Expr::Doc(headers)) => headers.iter().map(|(name, _)| name.clone()).collect(),
+                                    Some(Expr::Lit(Value::Object(headers))) => headers.keys().cloned().collect(),
+                                    _ => Vec::new(),
+                                };
                                 vejas_connector::Carries { key: set("key"), headers: set("headers"), time: set("time"), id: false }
                             }
                             // an emit's options never set its id
                             _ => vejas_connector::Carries { id: false, ..vejas_connector::Carries::ALL },
                         };
                         if sets != vejas_connector::Carries::NOTHING {
-                            out.push(OptionEmit { line, subject: resolve_subject(subject, surface), sets });
+                            out.push(OptionEmit { line, subject: resolve_subject(subject, surface), sets, header_names });
                         }
                     }
                     Stmt::If(arms, otherwise) => {
@@ -5514,12 +5537,23 @@ end
         assert_eq!(
             found,
             vec![
-                OptionEmit { line: 3, subject: Some("vx.out".into()), sets: Carries { key: true, ..Carries::NOTHING } },
-                OptionEmit { line: 5, subject: Some("vx.b".into()), sets: Carries { headers: true, ..Carries::NOTHING } },
+                OptionEmit { line: 3, subject: Some("vx.out".into()), sets: Carries { key: true, ..Carries::NOTHING }, header_names: vec![] },
+                OptionEmit {
+                    line: 5,
+                    subject: Some("vx.b".into()),
+                    sets: Carries { headers: true, ..Carries::NOTHING },
+                    header_names: vec!["h".into()],
+                },
                 // computed: any part, but never the id
-                OptionEmit { line: 7, subject: None, sets: Carries { id: false, ..Carries::ALL } },
+                OptionEmit { line: 7, subject: None, sets: Carries { id: false, ..Carries::ALL }, header_names: vec![] },
                 // an empty headers doc sets no header: vx.e is not listed
             ]
         );
+        // a manifest's doc names, its values computed or not
+        let manifest = parse("driver \"http-out\"\nHEADERS = {\"Authorization\": secret(\"api/token\"), \"X-Tenant\": \"t\"}\n").unwrap();
+        assert_eq!(manifest.doc_names("HEADERS"), Some(vec!["Authorization".to_string(), "X-Tenant".to_string()]));
+        let literal = parse("driver \"http-out\"\nHEADERS = {\"X-Tenant\": \"t\"}\n").unwrap();
+        assert_eq!(literal.doc_names("HEADERS"), Some(vec!["X-Tenant".to_string()]));
+        assert_eq!(literal.doc_names("ENV"), None);
     }
 }

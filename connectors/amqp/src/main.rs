@@ -35,10 +35,7 @@
 //!   otherwise. Unset: the default exchange, where a routing key names a queue.
 //! - VEJAS_AMQP_KEY_ROUTES=1 (sink): a message's key is its routing key on
 //!   VEJAS_AMQP_EXCHANGE, without which the bridge does not start (exit 2); a
-//!   message without a key goes with VEJAS_AMQP_ROUTING_KEY. Each message goes
-//!   `mandatory`: one that no queue takes comes back from the broker, is not
-//!   acked on the bus, goes again a second later, and is a dead letter after 5
-//!   deliveries, with the broker's reason.
+//!   message without a key goes with VEJAS_AMQP_ROUTING_KEY.
 //! - VEJAS_AMQP_DEDUPE_MESSAGE_ID=1 (source): a message's `message_id` is its id
 //!   on the bus, as `amqp:<unit>:<queue>:<message_id>`, and the stream stores one
 //!   message per id within its duplicate window; the log counts the copies it
@@ -51,8 +48,26 @@
 //!   bus store both. Default: `connector:<VEJAS_AMQP_DURABLE>` for a sink,
 //!   `connector:<VEJAS_AMQP_SUBJECT>` for a source.
 //!
-//! A message the broker refuses (`basic.nack`) is not acked, and comes again
-//! when the consumer's ack wait runs out, as before. When the broker closes
+//! A sink sends each message `mandatory`: one that no queue takes (an exchange
+//! with no binding for its routing key, or the default exchange and a routing
+//! key that names no queue) comes back from the broker, is not acked on the
+//! bus, goes again a second later, and is a dead letter after 5 deliveries,
+//! with the broker's reason (312 NO_ROUTE). A message the broker refuses
+//! (`basic.nack`) is not acked, and comes again when the consumer's ack wait
+//! runs out; the log counts them.
+//!
+//! A source stores a message with what it carries. When that does not fit on
+//! the bus, the headers give way first, and the marker that says they are the
+//! source's own with them, then the time and the id; the log says so once. A
+//! message the bus can never store (its body alone over the server's limit, a
+//! stream's own size limit, a sealed stream) goes back to the broker with
+//! `basic.reject` and no requeue, to the queue's dead-letter exchange if it has
+//! one, and is a dead letter of the bridge's unit without its body: its queue,
+//! `message_id`, size and the reason. One the bus may take later (a full
+//! stream, no leader) goes back to the queue, and comes again after a pause
+//! that doubles from half a second up to 30 s.
+//!
+//! When the broker closes
 //! the connection or the channel, or they are lost, the bridge opens them
 //! again, after half a second, then twice as long each time up to 30 s: the
 //! message a sink had in hand goes again, and one a source had not acked comes
@@ -124,18 +139,22 @@ const RETRY_AFTER: Duration = Duration::from_secs(1);
 /// How long the sink waits for the broker's answer to one publish.
 const CONFIRM_WAIT: Duration = Duration::from_secs(30);
 /// The pause before the connection opens again: doubled each time up to
-/// MAX_PAUSE, and FIRST_PAUSE again after a connection that lasted STEADY.
+/// MAX_PAUSE, and FIRST_PAUSE again after a connection that lasted STEADY. A
+/// source waits the same way before a message the bus may take later comes
+/// again, and from FIRST_PAUSE again once the bus takes one.
 const FIRST_PAUSE: Duration = Duration::from_millis(500);
 const MAX_PAUSE: Duration = Duration::from_secs(30);
 const STEADY: Duration = Duration::from_secs(60);
 
 // ───────────────────────── the seams ─────────────────────────
 /// One message consumed from AMQP: the body plus the delivery tag used to ack it,
-/// and what its properties carry beside the body (ADR-0042).
+/// what its properties carry beside the body (ADR-0042), and its `message_id`,
+/// which a dead letter names.
 pub struct InMsg {
     pub body: Vec<u8>,
     pub tag: u64,
     pub envelope: Envelope,
+    pub message_id: Option<String>,
 }
 
 /// Source seam — consume with manual ack. The loop acks a message only after the
@@ -146,7 +165,38 @@ pub struct InMsg {
 pub trait AmqpSource {
     fn recv(&mut self, wait: Duration) -> Result<Option<InMsg>, String>;
     fn ack(&mut self, tag: u64) -> Result<(), String>;
+    /// Back to the queue (`basic.nack`, requeue): it comes again.
     fn nack(&mut self, tag: u64) -> Result<(), String>;
+    /// Back to the broker for good (`basic.reject`, no requeue): to the
+    /// queue's dead-letter exchange if it has one, and gone otherwise.
+    fn reject(&mut self, tag: u64) -> Result<(), String>;
+}
+
+/// The bus, as a source uses it: what fits, a publish that waits for the
+/// stream, and a letter for a message it can never store. Abstracted so the
+/// source loop can be tested without a server.
+pub trait SourceBus {
+    fn max_payload(&self) -> usize;
+    fn fits(&self, len: usize, envelope: &Envelope) -> bool;
+    fn store(&self, subject: &str, body: &[u8], envelope: &Envelope) -> Result<bus::Stored, bus::Refusal>;
+    /// A dead letter without the body: where the message was going, why, its
+    /// size and where it came from.
+    fn park(&self, unit: &str, subject: &str, why: &str, size: usize, from: &[(&str, &str)]) -> Result<(), String>;
+}
+
+impl SourceBus for bus::JetStream {
+    fn max_payload(&self) -> usize {
+        bus::JetStream::max_payload(self)
+    }
+    fn fits(&self, len: usize, envelope: &Envelope) -> bool {
+        bus::JetStream::fits(self, len, envelope)
+    }
+    fn store(&self, subject: &str, body: &[u8], envelope: &Envelope) -> Result<bus::Stored, bus::Refusal> {
+        self.publish_carrying(subject, body, envelope)
+    }
+    fn park(&self, unit: &str, subject: &str, why: &str, size: usize, from: &[(&str, &str)]) -> Result<(), String> {
+        dlq::unkept_to_dlq(self, unit, subject, why, size, from)
+    }
 }
 
 /// What the broker answered a publish.
@@ -239,7 +289,8 @@ fn carries(key_routes: bool) -> Carries {
     Carries { key: key_routes, headers: true, time: true, id: true }
 }
 
-/// What a sink cannot send as a flow set it, which its log says once.
+/// What a sink cannot send as a flow set it, or a source store as it came,
+/// which its log says once.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Note {
     /// The key, without VEJAS_AMQP_KEY_ROUTES=1.
@@ -250,11 +301,22 @@ enum Note {
     EarlyTime,
     /// An id past AMQP's 255 bytes, which goes hashed.
     LongId,
+    /// A source's message whose headers did not fit on the bus with its body.
+    NoHeaders,
+    /// A source's message whose time or id did not fit on the bus with its body.
+    BodyAlone,
 }
 
 impl Note {
+    /// The line for the messages on `subject`, or from the queue a source reads.
     fn line(self, subject: &str) -> String {
         match self {
+            Note::NoHeaders => format!(
+                "a message from {subject} did not fit on the bus with its headers: its body went without them, here and on such messages from now on"
+            ),
+            Note::BodyAlone => format!(
+                "a message from {subject} did not fit on the bus with what it carries: its body went alone, without headers, time or id, here and on such messages from now on"
+            ),
             Note::Key => format!(
                 "the key of the messages on {subject} is not sent: AMQP has a place for it in the routing key only, which VEJAS_AMQP_KEY_ROUTES=1 asks for"
             ),
@@ -393,12 +455,18 @@ enum Stop {
     Fatal(String),
 }
 
-/// What a sink keeps across connections: the notes it wrote, and its counts.
+/// What a bridge keeps across connections: the notes it wrote, and its counts.
 #[derive(Default)]
 struct Tally {
     said: Vec<Note>,
+    /// A sink's messages the broker returned (`basic.return`).
     returned: u64,
+    /// A sink's messages the broker refused (`basic.nack`).
+    refused: u64,
+    /// The dead letters the bridge wrote.
     dead: u64,
+    /// A source's copies the stream dropped for a duplicate.
+    duplicates: u64,
 }
 
 impl Tally {
@@ -430,36 +498,127 @@ struct SourceSettings {
 }
 
 // ───────────────────────── loops ─────────────────────────
+/// Read messages from AMQP into the bus until asked to stop. A message is acked
+/// once the stream stored it. One the bus can never store is a dead letter
+/// without its body, and goes back to the broker without a requeue. One the
+/// bus may take later goes back to the queue after a pause, which `pause_for`
+/// takes, doubled each time, so that the loop never spins on it.
 fn run_source(
     src: &mut dyn AmqpSource,
-    js: &bus::JetStream,
-    subject: &str,
-    wait: Duration,
-    duplicates: &mut u64,
+    bus: &dyn SourceBus,
+    source: &SourceSettings,
+    tally: &mut Tally,
     alive: &dyn Fn() -> bool,
+    pause_for: &mut dyn FnMut(Duration),
 ) -> Result<(), Stop> {
+    let mut pause = FIRST_PAUSE;
     while alive() {
-        let Some(msg) = src.recv(wait).map_err(Stop::Lost)? else { continue };
-        match js.publish_carrying(subject, &msg.body, &msg.envelope) {
+        let Some(msg) = src.recv(source.wait).map_err(Stop::Lost)? else { continue };
+        let why = match store(bus, source, &msg, tally) {
             Ok(stored) => {
+                pause = FIRST_PAUSE;
                 if stored.duplicate {
-                    *duplicates += 1;
+                    tally.duplicates += 1;
                     eprintln!(
                         "[vejas-amqp] a copy of {} is not stored: the stream holds that id already ({} duplicate{} so far)",
                         msg.envelope.id.as_deref().unwrap_or("?"),
-                        duplicates,
-                        if *duplicates == 1 { "" } else { "s" }
+                        tally.duplicates,
+                        if tally.duplicates == 1 { "" } else { "s" }
                     );
                 }
-                src.ack(msg.tag).map_err(Stop::Lost)? // bus durable → ack the broker
+                src.ack(msg.tag).map_err(Stop::Lost)?; // bus durable → ack the broker
+                continue;
             }
-            Err(e) => {
-                eprintln!("[vejas-amqp] publish failed ({e}); nack+requeue");
-                src.nack(msg.tag).map_err(Stop::Lost)?;
+            Err(refused) if refused.lasting => {
+                let size = msg.body.len();
+                let mut from = vec![("queue", source.queue.as_str())];
+                if let Some(id) = msg.message_id.as_deref() {
+                    from.push(("message_id", id));
+                }
+                match bus.park(&source.unit, &source.subject, &refused.error, size, &from) {
+                    Ok(()) => {
+                        // the letter first, as a sink acks a message once its letter is stored
+                        src.reject(msg.tag).map_err(Stop::Lost)?;
+                        tally.dead += 1;
+                        // quoted: it comes from outside, and a line break must not forge a log line
+                        let id = msg.message_id.as_deref().map(|id| format!(", message_id {id:?}")).unwrap_or_default();
+                        eprintln!(
+                            "[vejas-amqp] a message from {} ({size} bytes{id}) can never be stored on the bus: {refused}; it went back to the broker without a requeue, to the queue's dead-letter exchange if it has one, and is a dead letter of {} without its body ({} dead letter{} so far)",
+                            source.queue,
+                            source.unit,
+                            tally.dead,
+                            if tally.dead == 1 { "" } else { "s" }
+                        );
+                        continue;
+                    }
+                    Err(e) => {
+                        format!("it can never be stored on the bus ({refused}), and its dead letter failed ({e})")
+                    }
+                }
             }
-        }
+            Err(refused) => format!("the bus did not take it ({refused})"),
+        };
+        eprintln!(
+            "[vejas-amqp] a message from {} is not stored: {why}; it goes back to the queue, and comes again in {:.1}s",
+            source.queue,
+            pause.as_secs_f32()
+        );
+        pause_for(pause);
+        pause = (pause * 2).min(MAX_PAUSE);
+        src.nack(msg.tag).map_err(Stop::Lost)?;
     }
     Ok(())
+}
+
+/// Store a message on the bus with what it carries, or with what of it fits:
+/// the headers give way first, then the time and the id, as http-in's do. A
+/// stream that refuses it for good with any of them is asked once more for the
+/// body alone. The log says once what gave way.
+fn store(
+    bus: &dyn SourceBus,
+    source: &SourceSettings,
+    msg: &InMsg,
+    tally: &mut Tally,
+) -> Result<bus::Stored, bus::Refusal> {
+    let len = msg.body.len();
+    if !bus.fits(len, &Envelope::default()) {
+        let error = format!("it is {len} bytes, and the bus takes {} at most", bus.max_payload());
+        return Err(bus::Refusal { error, lasting: true });
+    }
+    let (envelope, gave) = fitted(bus, len, &msg.envelope);
+    let (stored, gave) = match bus.store(&source.subject, &msg.body, &envelope) {
+        // a stream's own size limit, which the server's says nothing of
+        Err(refused) if refused.lasting && !envelope.is_empty() => {
+            (bus.store(&source.subject, &msg.body, &Envelope::default()), Some(Note::BodyAlone))
+        }
+        stored => (stored, gave),
+    };
+    if let (Ok(_), Some(note)) = (&stored, gave) {
+        tally.say(note, &source.queue);
+    }
+    stored
+}
+
+/// What of `carried` fits on the bus beside a body of `len` bytes, which fits
+/// alone: all of it, or all but the headers and the marker that says they are
+/// the source's own, or nothing. With it, what gave way.
+fn fitted(bus: &dyn SourceBus, len: usize, carried: &Envelope) -> (Envelope, Option<Note>) {
+    if bus.fits(len, carried) {
+        return (carried.clone(), None);
+    }
+    let without = Envelope { headers: Vec::new(), implicit: false, ..carried.clone() };
+    if !carried.headers.is_empty() && bus.fits(len, &without) {
+        return (without, Some(Note::NoHeaders));
+    }
+    (Envelope::default(), Some(Note::BodyAlone))
+}
+
+/// Sleep for `pause`, and wake early when the bridge is asked to stop.
+fn rest(pause: Duration, alive: &dyn Fn() -> bool) {
+    let until = Instant::now() + pause;
+    while alive() && Instant::now() < until {
+        std::thread::sleep(until.saturating_duration_since(Instant::now()).min(Duration::from_millis(100)));
+    }
 }
 
 fn run_sink(
@@ -511,9 +670,10 @@ fn run_sink(
                     let _ = m.nak_after(RETRY_AFTER);
                 }
                 Outcome::Leave(why) => {
+                    tally.refused += 1;
                     eprintln!(
-                        "[vejas-amqp] a message on {} is not delivered: {why}; not acking, will redeliver",
-                        m.subject
+                        "[vejas-amqp] a message on {} is not delivered: {why}; not acking, will redeliver ({} refused so far)",
+                        m.subject, tally.refused
                     );
                 }
                 Outcome::DeadLetter(why) => {
@@ -574,8 +734,9 @@ impl AmqpSource for AmqpConsumer<'_> {
                 let tag = d.delivery_tag();
                 let body = d.body.clone();
                 let envelope = envelope_of(&d.properties, self.dedupe);
+                let message_id = d.properties.message_id().clone();
                 self.pending.insert(tag, d);
-                Ok(Some(InMsg { body, tag, envelope }))
+                Ok(Some(InMsg { body, tag, envelope, message_id }))
             }
             Ok(ConsumerMessage::ServerClosedChannel(e)) | Ok(ConsumerMessage::ServerClosedConnection(e)) => {
                 Err(e.to_string())
@@ -598,16 +759,22 @@ impl AmqpSource for AmqpConsumer<'_> {
         }
         Ok(())
     }
+    fn reject(&mut self, tag: u64) -> Result<(), String> {
+        if let Some(d) = self.pending.remove(&tag) {
+            self.consumer.reject(d, false).map_err(|e| e.to_string())?; // no requeue
+        }
+        Ok(())
+    }
 }
 
-/// Real sink: a confirm-enabled channel, its confirms, and with
-/// VEJAS_AMQP_KEY_ROUTES=1 the messages the broker returns. Publish one, wait
-/// for its confirm, report what the broker answered.
+/// Real sink: a confirm-enabled channel, its confirms, and the messages the
+/// broker returns. Publish one `mandatory`, wait for its confirm, report what
+/// the broker answered.
 struct AmqpPublisher<'a> {
     exchange: Exchange<'a>,
     confirms: Receiver<Confirm>,
-    /// Set when each message goes `mandatory`.
-    returns: Option<Receiver<Return>>,
+    /// The messages no queue took (`basic.return`).
+    returns: Receiver<Return>,
     /// The delivery tag of the last publish on this channel: the broker
     /// numbers them from 1.
     published: u64,
@@ -620,8 +787,10 @@ fn confirms_tag(payload: ConfirmPayload, tag: u64) -> bool {
 
 impl AmqpSink for AmqpPublisher<'_> {
     fn publish(&mut self, body: &[u8], routing_key: &str, properties: AmqpProperties) -> Result<Answer, String> {
-        let mandatory = self.returns.is_some();
-        let publish = Publish { body, routing_key: routing_key.to_string(), mandatory, immediate: false, properties };
+        // whatever the exchange and the key: a message no queue takes comes
+        // back, and is never lost in silence
+        let publish =
+            Publish { body, routing_key: routing_key.to_string(), mandatory: true, immediate: false, properties };
         self.exchange.publish(publish).map_err(|e| format!("the publish failed: {e}"))?;
         self.published += 1;
         let deadline = Instant::now() + CONFIRM_WAIT;
@@ -638,10 +807,8 @@ impl AmqpSink for AmqpPublisher<'_> {
         };
         // the broker returns a mandatory message no queue took (basic.return)
         // before it confirms it (basic.ack), on the same channel
-        if let Some(returns) = &self.returns {
-            if let Some(back) = returns.try_iter().last() {
-                return Ok(Answer::Returned(format!("{} {}", back.reply_code, back.reply_text)));
-            }
+        if let Some(back) = self.returns.try_iter().last() {
+            return Ok(Answer::Returned(format!("{} {}", back.reply_code, back.reply_text)));
         }
         Ok(if confirmed { Answer::Confirmed } else { Answer::Refused })
     }
@@ -736,15 +903,15 @@ fn source_mode(js: &bus::JetStream, url: &str, source: &SourceSettings, competin
         None
     };
     let source_alive = || alive() && held.as_ref().is_none_or(|l| !l.lost());
-    let mut duplicates = 0;
-    keep_open(url, &source_alive, |channel| run_source_amqp(channel, js, source, &mut duplicates, &source_alive))
+    let mut tally = Tally::default();
+    keep_open(url, &source_alive, |channel| run_source_amqp(channel, js, source, &mut tally, &source_alive))
 }
 
 fn run_source_amqp(
     channel: &Channel,
     js: &bus::JetStream,
     source: &SourceSettings,
-    duplicates: &mut u64,
+    tally: &mut Tally,
     alive: &dyn Fn() -> bool,
 ) -> Result<(), Stop> {
     let queue = source.queue.as_str();
@@ -762,7 +929,7 @@ fn run_source_amqp(
     };
     eprintln!("[vejas-amqp] source: AMQP {queue} → {} (consume→publish→ack){ids}", source.subject);
     let mut src = AmqpConsumer { consumer, pending: HashMap::new(), dedupe };
-    run_source(&mut src, js, &source.subject, source.wait, duplicates, alive)
+    run_source(&mut src, js, source, tally, alive, &mut |pause| rest(pause, alive))
 }
 
 fn sink_mode(js: &bus::JetStream, url: &str, stream: &str, sink: &SinkSettings) -> Result<(), String> {
@@ -793,7 +960,7 @@ fn run_sink_amqp(
     };
     channel.enable_publisher_confirms().map_err(open)?;
     let confirms = channel.listen_for_publisher_confirms().map_err(open)?;
-    let returns = if sink.key_routes { Some(channel.listen_for_returns().map_err(open)?) } else { None };
+    let returns = channel.listen_for_returns().map_err(open)?;
     let on = match &sink.exchange {
         Some(name) => format!("exchange {name}"),
         None => "the default exchange".into(),
@@ -843,10 +1010,7 @@ fn keep_open(
             pause = FIRST_PAUSE;
         }
         eprintln!("[vejas-amqp] {why}; opening the connection again in {:.1}s", pause.as_secs_f32());
-        let until = Instant::now() + pause;
-        while alive() && Instant::now() < until {
-            std::thread::sleep(Duration::from_millis(100));
-        }
+        rest(pause, alive);
         pause = (pause * 2).min(MAX_PAUSE);
     }
     Ok(())
@@ -906,6 +1070,7 @@ fn open_tls(url: &str) -> Result<Connection, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::{Cell, RefCell};
     use std::collections::VecDeque;
 
     /// Models an AMQP queue's manual-ack semantics: a delivered-but-unacked message
@@ -916,6 +1081,12 @@ mod tests {
         queue: VecDeque<Vec<u8>>,
         unacked: HashMap<u64, Vec<u8>>,
         next_tag: u64,
+        /// What every message carries, and its message_id.
+        envelope: Envelope,
+        message_id: Option<String>,
+        /// How many messages came, and those rejected without a requeue.
+        received: usize,
+        rejected: Vec<Vec<u8>>,
     }
     impl FakeSource {
         fn with(msgs: &[&str]) -> Self {
@@ -931,9 +1102,10 @@ mod tests {
             match self.queue.pop_front() {
                 Some(body) => {
                     self.next_tag += 1;
+                    self.received += 1;
                     let tag = self.next_tag;
                     self.unacked.insert(tag, body.clone());
-                    Ok(Some(InMsg { body, tag, envelope: Envelope::default() }))
+                    Ok(Some(InMsg { body, tag, envelope: self.envelope.clone(), message_id: self.message_id.clone() }))
                 }
                 None => Ok(None),
             }
@@ -948,6 +1120,194 @@ mod tests {
             }
             Ok(())
         }
+        fn reject(&mut self, tag: u64) -> Result<(), String> {
+            if let Some(body) = self.unacked.remove(&tag) {
+                self.rejected.push(body); // to the dead-letter exchange, or gone
+            }
+            Ok(())
+        }
+    }
+
+    /// A bus whose server takes `limit` bytes, what a message carries counted
+    /// as its headers would be, and whose stream answers as told, then stores.
+    struct FakeBus {
+        limit: usize,
+        answers: RefCell<VecDeque<Result<bus::Stored, bus::Refusal>>>,
+        stored: RefCell<Vec<(Vec<u8>, Envelope)>>,
+        parked: RefCell<Vec<String>>,
+        letters_fail: bool,
+    }
+    impl FakeBus {
+        fn taking(limit: usize) -> FakeBus {
+            FakeBus {
+                limit,
+                answers: RefCell::default(),
+                stored: RefCell::default(),
+                parked: RefCell::default(),
+                letters_fail: false,
+            }
+        }
+        fn answering(self, answers: Vec<Result<bus::Stored, bus::Refusal>>) -> FakeBus {
+            FakeBus { answers: RefCell::new(answers.into()), ..self }
+        }
+    }
+    fn beside(envelope: &Envelope) -> usize {
+        if envelope.is_empty() {
+            return 0;
+        }
+        let headers: usize = envelope.headers.iter().map(|(name, value)| name.len() + value.len() + 4).sum();
+        12 + headers + envelope.id.as_ref().map_or(0, |id| id.len() + 15) + envelope.time.map_or(0, |_| 25)
+    }
+    impl SourceBus for FakeBus {
+        fn max_payload(&self) -> usize {
+            self.limit
+        }
+        fn fits(&self, len: usize, envelope: &Envelope) -> bool {
+            len + beside(envelope) <= self.limit
+        }
+        fn store(&self, _subject: &str, body: &[u8], envelope: &Envelope) -> Result<bus::Stored, bus::Refusal> {
+            let answer = self.answers.borrow_mut().pop_front().unwrap_or_else(|| stored(1));
+            if answer.is_ok() {
+                self.stored.borrow_mut().push((body.to_vec(), envelope.clone()));
+            }
+            answer
+        }
+        fn park(&self, unit: &str, subject: &str, why: &str, size: usize, from: &[(&str, &str)]) -> Result<(), String> {
+            if self.letters_fail {
+                return Err("no stream stores vxdlq.>".into());
+            }
+            self.parked.borrow_mut().push(format!("{unit} {subject} {size} {from:?}: {why}"));
+            Ok(())
+        }
+    }
+    fn stored(sequence: u64) -> Result<bus::Stored, bus::Refusal> {
+        Ok(bus::Stored { sequence, duplicate: false })
+    }
+    fn refused(error: &str, lasting: bool) -> Result<bus::Stored, bus::Refusal> {
+        Err(bus::Refusal { error: error.into(), lasting })
+    }
+
+    /// The source loop for `rounds` turns: the pauses it took.
+    fn run(src: &mut FakeSource, bus: &FakeBus, rounds: usize, tally: &mut Tally) -> Vec<Duration> {
+        let source = SourceSettings {
+            unit: "connector:vx.in".into(),
+            queue: "orders".into(),
+            subject: "vx.in".into(),
+            wait: Duration::ZERO,
+            dedupe: false,
+        };
+        let turns = Cell::new(0);
+        let alive = || {
+            turns.set(turns.get() + 1);
+            turns.get() <= rounds
+        };
+        let mut pauses = Vec::new();
+        run_source(src, bus, &source, tally, &alive, &mut |pause| pauses.push(pause)).unwrap();
+        pauses
+    }
+
+    #[test]
+    fn a_message_too_large_with_its_headers_goes_without_them_then_alone() {
+        let carried = Envelope {
+            key: None,
+            headers: vec![("eventType".into(), "e".repeat(40))],
+            time: Some(1_000),
+            id: Some("amqp:u:q:m-1".into()),
+            implicit: true,
+        };
+        assert_eq!(beside(&carried), 117);
+        let (whole, without, alone) = ("w".repeat(60), "h".repeat(120), "a".repeat(150));
+        let mut src = FakeSource::with(&[&whole, &without, &alone]);
+        src.envelope = carried.clone();
+        let bus = FakeBus::taking(200);
+        let mut tally = Tally::default();
+        let pauses = run(&mut src, &bus, 3, &mut tally);
+        let stored = bus.stored.borrow();
+        assert_eq!(stored.len(), 3);
+        assert_eq!(stored[0].1, carried, "it fits whole");
+        let no_headers = Envelope { headers: Vec::new(), implicit: false, ..carried.clone() };
+        assert_eq!(stored[1].1, no_headers, "the headers gave way, and the marker with them");
+        assert_eq!(stored[2].1, Envelope::default(), "then the time and the id");
+        assert_eq!(tally.said, vec![Note::NoHeaders, Note::BodyAlone], "each said once");
+        assert!(Note::NoHeaders
+            .line("orders")
+            .starts_with("a message from orders did not fit on the bus with its headers"));
+        assert!(pauses.is_empty() && src.unacked.is_empty() && src.rejected.is_empty());
+    }
+
+    #[test]
+    fn a_message_the_bus_can_never_store_is_a_letter_without_its_body_and_goes_back_once() {
+        let big = "b".repeat(150);
+        let mut src = FakeSource::with(&[&big, "small"]);
+        src.message_id = Some("m-9".into());
+        let bus = FakeBus::taking(100);
+        let mut tally = Tally::default();
+        let pauses = run(&mut src, &bus, 4, &mut tally);
+        assert_eq!(src.rejected, vec![big.into_bytes()], "back to the broker, without a requeue");
+        assert_eq!(src.received, 2, "it never came again");
+        assert!(pauses.is_empty(), "nothing to wait for");
+        assert_eq!(
+            *bus.parked.borrow(),
+            [
+                r#"connector:vx.in vx.in 150 [("queue", "orders"), ("message_id", "m-9")]: it is 150 bytes, and the bus takes 100 at most"#
+            ]
+        );
+        assert_eq!(tally.dead, 1);
+        assert_eq!(*bus.stored.borrow(), vec![(b"small".to_vec(), Envelope::default())], "the next one is stored");
+    }
+
+    #[test]
+    fn a_stream_that_refuses_a_message_for_good_is_asked_once_for_its_body_alone() {
+        let mut src = FakeSource::with(&["m1", "m2"]);
+        src.envelope =
+            Envelope { headers: vec![("eventType".into(), "e".into())], implicit: true, ..Envelope::default() };
+        // a stream's own size limit takes m1 without its headers; a sealed
+        // stream takes nothing of m2
+        let bus = FakeBus::taking(1000).answering(vec![
+            refused("message size exceeds maximum allowed", true),
+            stored(1),
+            refused("stream is sealed", true),
+            refused("stream is sealed", true),
+        ]);
+        let mut tally = Tally::default();
+        let pauses = run(&mut src, &bus, 3, &mut tally);
+        assert_eq!(*bus.stored.borrow(), vec![(b"m1".to_vec(), Envelope::default())]);
+        assert_eq!(tally.said, vec![Note::BodyAlone]);
+        assert_eq!(src.rejected, vec![b"m2".to_vec()]);
+        assert!(bus.parked.borrow()[0].ends_with("[(\"queue\", \"orders\")]: stream is sealed"), "{:?}", bus.parked);
+        assert!(pauses.is_empty());
+    }
+
+    #[test]
+    fn a_refusal_that_may_clear_sends_the_message_back_after_a_pause_that_doubles() {
+        let full = || refused("maximum messages exceeded", false);
+        let mut src = FakeSource::with(&["m1", "m2"]);
+        let bus = FakeBus::taking(1000).answering(vec![full(), full(), full(), stored(1), full()]);
+        let mut tally = Tally::default();
+        let pauses = run(&mut src, &bus, 6, &mut tally);
+        let ms = Duration::from_millis;
+        assert_eq!(pauses, [ms(500), ms(1000), ms(2000), ms(500)], "from half a second again once one is stored");
+        assert_eq!(src.received, 6, "m1 four times, m2 twice");
+        assert_eq!(bus.stored.borrow().len(), 2);
+        assert!(src.rejected.is_empty() && bus.parked.borrow().is_empty());
+        // and never more than MAX_PAUSE
+        let mut src = FakeSource::with(&["m3"]);
+        let bus = FakeBus::taking(1000).answering((0..8).map(|_| full()).collect());
+        let pauses = run(&mut src, &bus, 8, &mut tally);
+        assert_eq!(pauses[5..], [ms(16_000), MAX_PAUSE, MAX_PAUSE]);
+        assert_eq!(src.queue.len(), 1, "still in the queue");
+    }
+
+    #[test]
+    fn a_message_whose_letter_fails_goes_back_to_the_queue_after_a_pause() {
+        let big = "b".repeat(150);
+        let mut src = FakeSource::with(&[&big]);
+        let bus = FakeBus { letters_fail: true, ..FakeBus::taking(100) };
+        let mut tally = Tally::default();
+        let pauses = run(&mut src, &bus, 2, &mut tally);
+        assert_eq!(pauses.len(), 2);
+        assert!(src.rejected.is_empty(), "never let go of without its letter");
+        assert_eq!((src.queue.len(), tally.dead), (1, 0));
     }
 
     #[test]

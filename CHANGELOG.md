@@ -28,14 +28,16 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   another instance that took the message stores nothing twice, and a run
   that takes another branch the second time stores what it emits. Each copy
   dropped counts in `vejas_emit_duplicates_total{flow}` and shows as
-  `duplicate: true` on its emit in the trace record. `VEJAS_EMIT_IDS=off`
+  `duplicate: true` on its emit in the trace record, sampled or not. `VEJAS_EMIT_IDS=off`
   turns ids off. A dead letter's replay of a message goes without the id,
   which the stream already holds.
 - **Connectors map them where their protocol has a place.** `http-out`
   sends the headers as request headers: the manifest's win, a URL's user
   and password count as its `Authorization`, framing headers never come
   from a message, nor credential headers unless `FORWARD_HEADERS` names
-  them, and a value that is not ASCII is a dead letter at once. `exec-sink`
+  them, and a value that is not ASCII is a dead letter at once. A header
+  it leaves out is refused at load when a flow names it, else named on the
+  hop and once on the log. `exec-sink`
   gives the child `VEJAS_KEY`, `VEJAS_HEADERS`, `VEJAS_TIME` and
   `VEJAS_EMIT_ID` for the parts its manifest names in `OPTIONS` (none
   without it), and the Kafka recipe passes the key and the headers to
@@ -45,14 +47,19 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   needs the room (413 when the body alone does not fit). The AMQP bridge
   maps application headers, `timestamp` and `message_id` both ways, and the
   key as routing key with `VEJAS_AMQP_KEY_ROUTES=1`, which needs
-  `VEJAS_AMQP_EXCHANGE` and publishes as mandatory: a key no queue is bound
-  to goes again, then is a dead letter with the broker's reason. Its source
-  puts no id on the bus unless `VEJAS_AMQP_DEDUPE_MESSAGE_ID=1` asks for
+  `VEJAS_AMQP_EXCHANGE`. The sink publishes every message as mandatory: one
+  no queue takes goes again, then is a dead letter with the broker's reason,
+  and the log counts the broker's nacks. Its source puts no id on the bus
+  unless `VEJAS_AMQP_DEDUPE_MESSAGE_ID=1` asks for
   `amqp:<unit>:<queue>:<message_id>`, and the headers it lets in are sent on
-  only when a flow sets them. A value past AMQP's 255 bytes never closes the
-  connection (a long `message_id` goes as its SHA-256, a long key is a dead
-  letter at once), both ends reconnect after a loss, and the sink writes and
-  replays its own dead letters.
+  only when a flow sets them. A message that fits the bus only without them
+  goes without them, said once. One the bus can never store is a dead letter
+  without its body and goes back to the broker without requeue, for its
+  queue's dead-letter exchange; a refusal that may clear sends it back after
+  a pause. A value past AMQP's 255 bytes never closes the connection (a long
+  `message_id` goes as its SHA-256, a long key is a dead letter at once),
+  both ends reconnect after a loss, and the sink writes and replays its own
+  dead letters.
 - **Never dropped in silence.** A flow whose emit, or one of a service it
   invokes, sets a part that a sink of its project does not send does not
   start, unless the sink's manifest says `OPTIONS = "body"`; `vjs-check`
@@ -65,7 +72,7 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   payload is and, by its name, as a request's header is (`Authorization`,
   `Cookie`, `X-Session-Id` show `<masked>`); a public record keeps none of
   it. Dead letters show what they carried masked the same way, and a public
-  page none of its headers. `e2e/emit-options.sh` checks them end to end
+  page none of its headers and not its key. `e2e/emit-options.sh` checks them end to end
   through NATS, and that a restart that runs the same messages again stores
   no duplicate.
 - **Detect units run `timer()` sources**, on the runtime's wall clock. The

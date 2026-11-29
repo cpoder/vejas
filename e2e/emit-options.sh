@@ -5,7 +5,8 @@
 # record shows them, an Authorization header masked. Then the emit id
 # (ADR-0043): the runtime stops, its flow's consumer is reset so that the same
 # messages run again, and the stream stores none of their emits twice; the
-# copies it dropped are counted and marked in the record. With
+# copies it dropped are counted and marked in the record, on a hop the
+# sampler dropped too. With
 # VEJAS_EMIT_IDS=off the same restart doubles them, which shows it is the id
 # that drops them. A run that takes another branch the second time, because
 # a service answered otherwise, stores what it emits: the id holds a hash of
@@ -61,8 +62,11 @@ echo "── a key, headers and a time travel with the message"
 TID=4bf92f3577b34da6a3ce929d0e0e4736
 nats -s $URL pub vx.e2e.in '{"id":"o-1","customer":7,"at":"2026-11-27T10:15:00.123Z","token":"s3cr3t-T0K3N"}' \
   -H "x-correlation-id:corr-42" -H "traceparent:00-$TID-00f067aa0ba902b7-01" > /dev/null 2>&1
+# the second message's trace is not sampled (flag 00)
+TID2=4bf92f3577b34da6a3ce929d0e0e4737
 for i in 2 3 4 5; do
-  nats -s $URL pub vx.e2e.in "{\"id\":\"o-$i\",\"customer\":$i,\"at\":1795774500000,\"token\":\"t\"}" > /dev/null 2>&1
+  TP=(); [ $i = 2 ] && TP=(-H "traceparent:00-$TID2-00f067aa0ba902b7-00")
+  nats -s $URL pub vx.e2e.in "{\"id\":\"o-$i\",\"customer\":$i,\"at\":1795774500000,\"token\":\"t\"}" ${TP[@]+"${TP[@]}"} > /dev/null 2>&1
 done
 waitfor vx.e2e.seen 5 || ko "the echo flow did not run 5 times: $(stored vx.e2e.seen)"
 python3 - "$URL" > "$S/seen.json" <<'PY'
@@ -117,6 +121,8 @@ assert sink["envelope"]["id"] == opt["id"], sink
 PY
 
 echo "── a restart that runs the same messages again stores none twice"
+[ "$(curl -s -o /dev/null -w '%{http_code}' "$H/traces/$TID2")" = 404 ] \
+  && ok "a hop the sampler dropped, that went well, is not in the record" || ko "$TID2: $(curl -s "$H/traces/$TID2" | cut -c1-300)"
 OUT=$(stored vx.e2e.out); SEEN=$(stored vx.e2e.seen)
 stop
 nats -s $URL consumer rm VEJAS flow_route -f > /dev/null 2>&1 || ko "could not reset flow_route"
@@ -144,6 +150,20 @@ assert len(runs) == 2, [r.get("emit_options") for r in runs]
 first, again = sorted(runs, key=lambda h: "duplicate" in h["emit_options"][0])
 assert "duplicate" not in first["emit_options"][0], first["emit_options"]
 assert again["emit_options"][0]["duplicate"] is True and again["emit_options"][0]["id"] == first["emit_options"][0]["id"], again["emit_options"]
+PY
+python3 - "$H" "$TID2" <<'PY' && ok "so does a hop the sampler dropped, when the stream dropped its emit" || ko "unsampled: $(curl -s "$H/traces/$TID2" | cut -c1-600)"
+import json, sys, time, urllib.request
+for _ in range(50):
+    try:
+        hops = json.load(urllib.request.urlopen(f"{sys.argv[1]}/traces/{sys.argv[2]}"))["hops"]
+    except Exception:
+        hops = []
+    runs = [h for h in hops if h["unit"] == "flow:route"]
+    if runs:
+        assert len(runs) == 1 and runs[0]["emit_options"][0]["duplicate"] is True, runs
+        sys.exit(0)
+    time.sleep(0.1)
+sys.exit(1)
 PY
 
 echo "── the same restart with VEJAS_EMIT_IDS=off stores them again"

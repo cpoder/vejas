@@ -126,6 +126,53 @@ pub fn emit_to_dlq(
     park(js, envelope, unit, subject, 1, version, trace)
 }
 
+/// Park what is known of a message whose body is not kept: one a source could
+/// never store on the bus, and gave back to its broker, which keeps it if it
+/// has somewhere to put it. `subject` is where it was going, `from` where it
+/// came from in its protocol's words (a queue, a message id), `size` the bytes
+/// of its body. The letter holds no payload, so it is marked `cut`: no replay
+/// sends an empty event in its place.
+pub fn unkept_to_dlq(
+    js: &bus::JetStream,
+    unit: &str,
+    subject: &str,
+    last_error: &str,
+    size: usize,
+    from: &[(&str, &str)],
+) -> Result<(), String> {
+    ensure_dlq_stream(js);
+    let letter = unkept_letter(unit, subject, last_error, size, from, epoch_secs());
+    park(js, letter, unit, subject, 1, "", None)
+}
+
+/// The letter [`unkept_to_dlq`] parks, written at `now`.
+fn unkept_letter(
+    unit: &str,
+    subject: &str,
+    last_error: &str,
+    size: usize,
+    from: &[(&str, &str)],
+    now: u64,
+) -> Value {
+    let from: serde_json::Map<String, Value> = from
+        .iter()
+        .map(|(name, value)| (name.to_string(), Value::from(*value)))
+        .collect();
+    serde_json::json!({
+        "original_subject": subject,
+        "unit": unit,
+        "attempts": 1,
+        "first_seen": now,
+        "dead_at": now,
+        "last_error": last_error,
+        "version": "",
+        "payload": "",
+        "cut": true,
+        "size": size,
+        "from": from,
+    })
+}
+
 /// Store a letter in the DLQ and announce it. The trace the message died in
 /// (ADR-0034): a replay continues it, so the death and the second chance read
 /// as one story. Never at the cost of the letter: if its 70 bytes push the
@@ -358,5 +405,21 @@ mod tests {
         assert_eq!(due.len(), 1);
         assert_eq!(due[0].0["unit"], "flow:b");
         assert_eq!(take_due_dlq_events(&mut pending, 1001, 0).len(), 1, "gap 0 lets flow:a through");
+    }
+
+    #[test]
+    fn a_letter_without_its_body_says_where_it_came_from_and_is_never_replayed() {
+        let from = [("queue", "orders"), ("message_id", "m-1")];
+        let letter = unkept_letter("connector:vx.in", "vx.in", "too big", 70_000, &from, 1000);
+        assert_eq!(letter["payload"], "");
+        assert_eq!(letter["cut"], true, "a replay would send an empty event");
+        assert_eq!(letter["size"], 70_000);
+        let named = serde_json::json!({"queue": "orders", "message_id": "m-1"});
+        assert_eq!(letter["from"], named);
+        assert_eq!(letter["last_error"], "too big");
+        assert_eq!(letter["unit"], "connector:vx.in");
+        assert_eq!(letter["original_subject"], "vx.in");
+        assert_eq!(letter["attempts"], 1);
+        assert_eq!(letter["dead_at"], 1000);
     }
 }

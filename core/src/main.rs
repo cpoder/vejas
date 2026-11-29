@@ -2083,13 +2083,15 @@ fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
 /// A sink of a project that sends less than an emit may set (ADR-0043, point
 /// 3): its name, its driver, the subject it reads (its manifest's, or its
 /// driver's default), what it sends (what its manifest's `OPTIONS` names,
-/// else its driver's default), and what its driver has a place for.
+/// else its driver's default), what its driver has a place for, and for an
+/// http-out sink, which headers a flow sets that it leaves out.
 struct SinkSends {
     name: String,
     driver: String,
     subject: String,
     sends: vejas_connector::Carries,
     can: vejas_connector::Carries,
+    headers: Option<connectors::HttpOutHeaders>,
 }
 
 /// The sinks of a project that send less than all an emit may set. A sink
@@ -2140,8 +2142,18 @@ fn sinks_read(root: &Path) -> Vec<SinkSends> {
         };
         let Some(subject) = literal("SUBJECT").or_else(|| driver.default_subject().map(str::to_string)) else { continue };
         let subject = if subject.starts_with(&format!("{subj_root}.")) { subject } else { format!("{subj_root}.{subject}") };
-        if (sends.key, sends.headers, sends.time) != (true, true, true) {
-            out.push(SinkSends { name: spec.name, driver: prog.driver.clone().unwrap_or_default(), subject, sends, can });
+        // the headers it sets itself, from what its manifest says before it
+        // runs: a URL or a FORWARD_HEADERS computed at run time is read as
+        // none, and the sink names on its hop what it leaves out
+        let headers = (prog.driver.as_deref() == Some("http-out")).then(|| {
+            connectors::HttpOutHeaders::of_names(
+                &literal("URL").unwrap_or_default(),
+                &prog.doc_names("HEADERS").unwrap_or_default(),
+                literal("FORWARD_HEADERS").as_deref(),
+            )
+        });
+        if (sends.key, sends.headers, sends.time) != (true, true, true) || headers.is_some() {
+            out.push(SinkSends { name: spec.name, driver: prog.driver.clone().unwrap_or_default(), subject, sends, can, headers });
         }
     }
     out
@@ -2155,6 +2167,10 @@ fn sinks_read(root: &Path) -> Vec<SinkSends> {
 /// service reached from inside an expression; the sink names what it did
 /// not send on its hop instead.
 fn refuse_what_no_sink_carries(prog: &vjs::Program, root: &Path, pkg: &str) -> Result<(), String> {
+    let sinks = sinks_that_drop(root);
+    if sinks.is_empty() {
+        return Ok(());
+    }
     let mut emits: Vec<(String, vjs::OptionEmit)> = prog.option_emits().into_iter().map(|e| (String::new(), e)).collect();
     // the services it invokes, and theirs, each once
     if !prog.invokes.is_empty() {
@@ -2164,7 +2180,6 @@ fn refuse_what_no_sink_carries(prog: &vjs::Program, root: &Path, pkg: &str) -> R
     if emits.is_empty() {
         return Ok(());
     }
-    let sinks = sinks_that_drop(root);
     let mut problems = Vec::new();
     for (place, emit) in &emits {
         let Some(subject) = &emit.subject else { continue };
@@ -2180,6 +2195,19 @@ fn refuse_what_no_sink_carries(prog: &vjs::Program, root: &Path, pkg: &str) -> R
                 ("time", emit.sets.time && !sink.sends.time, sink.can.time),
             ];
             let dropped: Vec<&str> = lost.iter().filter(|(_, lost, _)| *lost).map(|(part, _, _)| *part).collect();
+            // a header it sends the others of, named in the emit's text
+            if dropped.is_empty() && sink.sends.headers {
+                if let Some(headers) = &sink.headers {
+                    for name in &emit.header_names {
+                        if let Some(why) = headers.leaves_out(name) {
+                            problems.push(format!(
+                                "{place}line {}: this emit sets the header {name} of {subject}, which {} ({}) reads and does not send: {why}",
+                                emit.line, sink.name, sink.driver
+                            ));
+                        }
+                    }
+                }
+            }
             if dropped.is_empty() {
                 continue;
             }
@@ -2208,6 +2236,30 @@ fn refuse_what_no_sink_carries(prog: &vjs::Program, root: &Path, pkg: &str) -> R
     } else {
         Err(problems.join("\n"))
     }
+}
+
+/// What the load check says of an `api` flow (ADR-0043, point 3), kept a
+/// second for each version of it: a request reads its file, but not the
+/// services it invokes, again.
+fn api_flow_refused(prog: &vjs::Program, root: &Path, path: &Path, version: &str) -> Result<(), String> {
+    if cfg!(test) {
+        // a test writes its project and asks at once
+        return refuse_what_no_sink_carries(prog, root, &pkg_of_path(path));
+    }
+    type Said = HashMap<(PathBuf, String), (Instant, Result<(), String>)>;
+    static SAID: OnceLock<Mutex<Said>> = OnceLock::new();
+    let said = SAID.get_or_init(Default::default);
+    let key = (path.to_path_buf(), version.to_string());
+    if let Some((at, verdict)) = said.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&key) {
+        if at.elapsed() < Duration::from_secs(1) {
+            return verdict.clone();
+        }
+    }
+    let verdict = refuse_what_no_sink_carries(prog, root, &pkg_of_path(path));
+    let mut said = said.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    said.retain(|_, (at, _)| at.elapsed() < Duration::from_secs(1));
+    said.insert(key, (Instant::now(), verdict.clone()));
+    verdict
 }
 
 /// The event of a message that is not JSON, for a flow that reads `unreadable`
@@ -5626,6 +5678,14 @@ fn dlq_replay(root: &Path, seq: Option<u64>, unit: Option<&str>, actor: &str) ->
             errs.push(format!("seq {s}: the letter names no subject. Discard it."));
             continue;
         }
+        if cut && payload.is_empty() {
+            // a message the bus refused for good at a source: the broker
+            // kept it, in the dead-letter exchange of its queue if it has one
+            errs.push(format!(
+                "seq {s}: the letter holds no payload: the bus refused the message for good where it came in, and its source left it with its broker. Discard the letter."
+            ));
+            continue;
+        }
         if cut {
             let kept = match original {
                 Some(n) => format!(" The message that died stays in the stream as sequence {n} until its retention removes it."),
@@ -6131,7 +6191,7 @@ fn run_api_flow(
         // A flow refused at load does not run (ADR-0043, point 3): its
         // supervisor says so in the topology, and its route answers 503
         // with the reason, as the bus flow takes no message.
-        if let Err(e) = refuse_what_no_sink_carries(&prog, root, &pkg_of_path(path)) {
+        if let Err(e) = api_flow_refused(&prog, root, path, &version) {
             refused = true;
             return Err(format!("this flow does not start: {e}"));
         }
@@ -8032,6 +8092,27 @@ mod sink_carriage_tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// A header an http-out sink would leave out, named in an emit's text,
+    /// refuses the flow with the reason (ADR-0043, point 3): a credential
+    /// the manifest does not forward, one the manifest sets, a framing one.
+    #[test]
+    fn a_header_http_out_leaves_out_is_refused_at_load() {
+        let root = project(&[
+            ("api", "driver \"http-out\"\nSUBJECT = \"vx.api\"\nURL = \"http://127.0.0.1:1/\"\nHEADERS = {\"X-Tenant\": secret(\"api/tenant\")}\n"),
+            ("fwd", "driver \"http-out\"\nSUBJECT = \"vx.fwd\"\nURL = \"http://127.0.0.1:1/\"\nFORWARD_HEADERS = \"Authorization\"\n"),
+        ]);
+        let refused = |src: &str| refuse_what_no_sink_carries(&vjs::parse(src).unwrap(), &root, "default");
+        let e = refused("source \"vx.in\"\nemit \"vx.api\", {}, {headers: {Authorization: f\"Bearer {t}\", eventType: \"e\"}}\n").unwrap_err();
+        assert!(e.contains("line 2") && e.contains("the header Authorization of vx.api") && e.contains("FORWARD_HEADERS"), "{e}");
+        assert!(!e.contains("eventType"), "{e}");
+        let e = refused("source \"vx.in\"\nemit \"vx.api\", {}, {headers: {\"x-tenant\": \"t\", Host: \"h\"}}\n").unwrap_err();
+        assert!(e.contains("the header x-tenant") && e.contains("its manifest") && e.contains("the header Host"), "{e}");
+        // named in FORWARD_HEADERS, it goes; a computed headers doc is named on the hop
+        assert!(refused("source \"vx.in\"\nemit \"vx.fwd\", {}, {headers: {Authorization: f\"Bearer {t}\"}}\n").is_ok());
+        assert!(refused("source \"vx.in\"\nemit \"vx.api\", {}, {headers: envelope.headers}\n").is_ok());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// The load check reads what a flow's services emit, a sink on its
     /// driver's default subject, and an exec sink by what its manifest says
     /// its command reads (ADR-0043, point 3).
@@ -8684,9 +8765,9 @@ mod tests {
         let kept = &letters["dead_letters"][0]["carried"];
         assert_eq!(kept["headers"]["x-correlation-id"], "c-1", "{kept}");
         assert_eq!((kept["key"].as_str(), kept["time"].as_i64()), (Some("k-1"), Some(5)));
-        // a public page is shown none of its headers (ADR-0041)
+        // a public page is shown none of its headers and not its key (ADR-0041)
         let public = record::shown().carried(&carried, true);
-        assert!(public.get("headers").is_none() && public["key"] == "k-1", "{public}");
+        assert!(public.get("headers").is_none() && public.get("key").is_none() && public["time"] == 5, "{public}");
         // a shown run's emit options are masked the same way
         let replay = as_shown(json!({"results": [{"before": {"emits": [{"subject": "vx.a", "payload": {},
             "options": {"headers": {"Cookie": "sess=444", "x-request-id": "r-1"}}}]}}]}));

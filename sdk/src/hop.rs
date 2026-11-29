@@ -61,8 +61,9 @@ pub struct HopEvent<'a> {
     /// The key, headers, time and id the message carried (ADR-0042): the
     /// record shows them, masked as the payload is.
     pub envelope: Option<&'a Envelope>,
-    /// The parts of it the sink has no place for and did not send (ADR-0043).
-    pub not_sent: Vec<&'static str>,
+    /// The parts of it the sink has no place for and did not send, and the
+    /// headers a flow set that it left out, as `header <name>` (ADR-0043).
+    pub not_sent: Vec<String>,
 }
 
 /// The beginning of a payload, as the events ring shows it.

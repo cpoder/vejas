@@ -18,15 +18,28 @@
 #  d) an ordinary message after it is delivered;
 #  e) after the broker closes every connection, a new message still makes the
 #     round trip: the sink and the source opened theirs again.
+#  f) a sink publishes every message mandatory: a routing key that names no
+#     queue on the default exchange, or that no queue is bound to on
+#     amq.topic, is a dead letter with 312 NO_ROUTE after 5 deliveries;
+#  g) a message the broker refuses (a full queue that rejects new ones) is
+#     counted in the sink's log.
+# Sources on a second bus that takes 64 KiB at most, fed by sinks on the first:
+#  h) a message that does not fit with its headers goes without them, and the
+#     log says it once;
+#  i) a message the bus can never store, over the server's limit or over a
+#     stream's own, goes to the queue's dead-letter exchange without a
+#     requeue and is a dead letter without its body; the next one is stored;
+#  j) a full stream: the message goes back to the queue after a pause that
+#     doubles, and is stored once the stream has room.
 #   e2e/amqp-carries.sh    (needs docker, nats-server and the nats CLI;
 #                           AMQP_BIN names the binary)
 set -uo pipefail
 cd "$(dirname "$0")/.."
 BIN="${AMQP_BIN:-connectors/amqp/target/release/vejas-amqp}"
 [ -x "$BIN" ] || { echo "build first: cargo build --release --manifest-path connectors/amqp/Cargo.toml" >&2; exit 1; }
-NPORT=14371; RPORT=15791; RMQ=rmq-carries-$RPORT
-URL=nats://127.0.0.1:$NPORT; AURL=amqp://guest:guest@127.0.0.1:$RPORT
-S=$(mktemp -d); NP=""; PIDS=""
+NPORT=14371; SPORT=14372; RPORT=15791; RMQ=rmq-carries-$RPORT
+URL=nats://127.0.0.1:$NPORT; SURL=nats://127.0.0.1:$SPORT; AURL=amqp://guest:guest@127.0.0.1:$RPORT
+S=$(mktemp -d); NP=""; NS=""; PIDS=""
 declare -A PID
 fail=0
 ok(){ echo "  ✓ $1"; }
@@ -35,6 +48,7 @@ cleanup(){ # the bridges first, so that they stop on a live bus and free their l
   for p in $PIDS; do kill "$p" 2>/dev/null; done
   for p in $PIDS; do wait "$p" 2>/dev/null; done
   [ -n "$NP" ] && { kill "$NP" 2>/dev/null; wait "$NP" 2>/dev/null; }
+  [ -n "$NS" ] && { kill "$NS" 2>/dev/null; wait "$NS" 2>/dev/null; }
   docker rm -f $RMQ > /dev/null 2>&1
   rm -rf "$S"
 }
@@ -50,8 +64,8 @@ ready(){ # name: the bridge has its channel and runs its loop
   echo "    $1 did not start:"; tail -5 "$S/$1.log" | sed 's/^/      /'; return 1
 }
 alive(){ kill -0 "${PID[$1]}" 2>/dev/null; }
-stored(){ # how many messages the stream holds on a subject
-  nats -s $URL stream subjects VEJAS --json 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin).get(sys.argv[1], 0))' "$1"
+stored(){ # how many messages the stream holds on a subject (ON: the bus, IN: the stream)
+  nats -s "${ON:-$URL}" stream subjects "${IN:-VEJAS}" --json 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin).get(sys.argv[1], 0))' "$1"
 }
 waitfor(){ # subject, count, [tenths of a second]
   for _ in $(seq 1 "${3:-150}"); do [ "$(stored "$1")" -ge "$2" ] 2>/dev/null && return 0; sleep 0.1; done; return 1
@@ -59,8 +73,8 @@ waitfor(){ # subject, count, [tenths of a second]
 queued(){ # queue: how many messages RabbitMQ holds on it
   docker exec $RMQ rabbitmqctl list_queues -q name messages 2>/dev/null | awk -v q="$1" '$1 == q {print $2}'
 }
-get(){ # stream, subject filter: each message as {subject, headers, body}, one per line
-  python3 - "$URL" "$1" "$2" <<'PY'
+get(){ # stream, subject filter: each message as {subject, headers, body}, one per line (ON: the bus)
+  python3 - "${ON:-$URL}" "$1" "$2" <<'PY'
 import base64, json, subprocess, sys
 url, stream, subj, seq = sys.argv[1], sys.argv[2], sys.argv[3], 1
 while True:
@@ -88,6 +102,19 @@ docker run -d --rm --name $RMQ -p 127.0.0.1:$RPORT:5672 rabbitmq:3-alpine > /dev
 nats-server -js -sd "$S/n" -a 127.0.0.1 -p $NPORT > "$S/nats.log" 2>&1 & NP=$!
 for _ in $(seq 1 50); do nats -s $URL server check connection > /dev/null 2>&1 && break; sleep 0.1; done
 nats -s $URL stream add VEJAS --subjects 'vx.>' --defaults > /dev/null || { echo "no VEJAS stream"; exit 1; }
+# the second bus: 64 KiB at most, a stream with a size limit of its own, and
+# one that holds a single message and refuses the next
+cat > "$S/small.conf" <<CONF
+listen: 127.0.0.1:$SPORT
+max_payload: 65536
+jetstream { store_dir: "$S/ns" }
+CONF
+nats-server -c "$S/small.conf" > "$S/nats-small.log" 2>&1 & NS=$!
+for _ in $(seq 1 50); do nats -s $SURL server check connection > /dev/null 2>&1 && break; sleep 0.1; done
+{ nats -s $SURL stream add VEJAS --subjects 'vx.>' --defaults \
+  && nats -s $SURL stream add SMALL --subjects 'vs.>' --max-msg-size 2048 --defaults \
+  && nats -s $SURL stream add FULL --subjects 'vf.>' --max-msgs 1 --discard new --defaults; } > "$S/streams.log" 2>&1 \
+  || { echo "the second bus has no streams:"; tail -3 "$S/streams.log"; exit 1; }
 # the broker's own log line is the clean readiness signal: never exec into a
 # booting RabbitMQ (e2e/admission/brokers/rabbitmq.sh)
 up=""
@@ -95,7 +122,9 @@ for _ in $(seq 1 120); do docker logs $RMQ 2>&1 | grep -q "started TCP listener"
 [ -n "$up" ] || { echo "rabbitmq never came up"; exit 1; }
 sleep 1
 # the queues, a second vhost with a queue of the same name, and an exchange
-# whose one binding takes the key "ok"
+# whose one binding takes the key "ok"; a queue that holds one message and
+# refuses the next; and a dead-letter exchange, set by a policy, for two of
+# the queues the sources on the second bus read
 cat > "$S/defs.json" <<'JSON'
 {"vhosts": [{"name": "e2e_twin"}],
  "permissions": [{"user": "guest", "vhost": "e2e_twin", "configure": ".*", "write": ".*", "read": ".*"}],
@@ -105,9 +134,21 @@ cat > "$S/defs.json" <<'JSON'
   {"name": "e2e.dup", "vhost": "/", "durable": true, "auto_delete": false, "arguments": {}},
   {"name": "e2e.twin", "vhost": "/", "durable": true, "auto_delete": false, "arguments": {}},
   {"name": "e2e.twin", "vhost": "e2e_twin", "durable": true, "auto_delete": false, "arguments": {}},
-  {"name": "e2e.keyed", "vhost": "/", "durable": true, "auto_delete": false, "arguments": {}}],
- "exchanges": [{"name": "e2e.routes", "vhost": "/", "type": "direct", "durable": true, "auto_delete": false, "internal": false, "arguments": {}}],
- "bindings": [{"source": "e2e.routes", "vhost": "/", "destination": "e2e.keyed", "destination_type": "queue", "routing_key": "ok", "arguments": {}}]}
+  {"name": "e2e.keyed", "vhost": "/", "durable": true, "auto_delete": false, "arguments": {}},
+  {"name": "e2e.capped", "vhost": "/", "durable": true, "auto_delete": false, "arguments": {"x-max-length": 1, "x-overflow": "reject-publish"}},
+  {"name": "e2e.give", "vhost": "/", "durable": true, "auto_delete": false, "arguments": {}},
+  {"name": "e2e.big", "vhost": "/", "durable": true, "auto_delete": false, "arguments": {}},
+  {"name": "e2e.small", "vhost": "/", "durable": true, "auto_delete": false, "arguments": {}},
+  {"name": "e2e.full", "vhost": "/", "durable": true, "auto_delete": false, "arguments": {}},
+  {"name": "e2e.dead", "vhost": "/", "durable": true, "auto_delete": false, "arguments": {}}],
+ "exchanges": [
+  {"name": "e2e.routes", "vhost": "/", "type": "direct", "durable": true, "auto_delete": false, "internal": false, "arguments": {}},
+  {"name": "e2e.dlx", "vhost": "/", "type": "fanout", "durable": true, "auto_delete": false, "internal": false, "arguments": {}}],
+ "bindings": [
+  {"source": "e2e.routes", "vhost": "/", "destination": "e2e.keyed", "destination_type": "queue", "routing_key": "ok", "arguments": {}},
+  {"source": "e2e.dlx", "vhost": "/", "destination": "e2e.dead", "destination_type": "queue", "routing_key": "", "arguments": {}}],
+ "policies": [{"vhost": "/", "name": "e2e-dlx", "pattern": "^e2e\\.(big|small)$", "apply-to": "queues",
+               "definition": {"dead-letter-exchange": "e2e.dlx"}, "priority": 0}]}
 JSON
 chmod 644 "$S/defs.json"
 { docker cp "$S/defs.json" $RMQ:/tmp/defs.json && docker exec $RMQ rabbitmqctl import_definitions /tmp/defs.json; } > "$S/defs.log" 2>&1 \
@@ -247,6 +288,112 @@ nats -s $URL pub vx.e2e.out '{"n":5}' -H "Nats-Msg-Id:VEJAS:e2e:5" > /dev/null 2
 if waitfor vx.e2e.back 5 300; then ok "a message sent after it made the round trip"; else ko "vx.e2e.back holds $(stored vx.e2e.back) of 5"; fi
 grep -q "opening the connection again" "$S/loop.log" && grep -q "opening the connection again" "$S/back.log" \
   && ok "the sink and the source said they open their connection again" || ko "no word of opening the connection again"
+
+# f) to j): sinks on the first bus; sources on the second, each fed by a sink
+bridge nobody VEJAS_AMQP_MODE=sink VEJAS_AMQP_QUEUE=e2e.missing VEJAS_AMQP_SUBJECT=vx.e2e.nobody VEJAS_AMQP_DURABLE=e2e_nobody
+bridge topic VEJAS_AMQP_MODE=sink VEJAS_AMQP_EXCHANGE=amq.topic VEJAS_AMQP_ROUTING_KEY=no.binding.here \
+  VEJAS_AMQP_SUBJECT=vx.e2e.topic VEJAS_AMQP_DURABLE=e2e_topic
+bridge capped VEJAS_AMQP_MODE=sink VEJAS_AMQP_QUEUE=e2e.capped VEJAS_AMQP_SUBJECT=vx.e2e.capped VEJAS_AMQP_DURABLE=e2e_capped
+for q in give big small full; do
+  bridge feed_$q VEJAS_AMQP_MODE=sink VEJAS_AMQP_QUEUE=e2e.$q VEJAS_AMQP_SUBJECT=vx.e2e.feed.$q VEJAS_AMQP_DURABLE=e2e_feed_$q
+done
+bridge give NATS_URL=$SURL VEJAS_AMQP_MODE=source VEJAS_AMQP_QUEUE=e2e.give VEJAS_AMQP_SUBJECT=vx.e2e.give
+bridge big NATS_URL=$SURL VEJAS_AMQP_MODE=source VEJAS_AMQP_QUEUE=e2e.big VEJAS_AMQP_SUBJECT=vx.e2e.big
+bridge small NATS_URL=$SURL VEJAS_AMQP_MODE=source VEJAS_AMQP_QUEUE=e2e.small VEJAS_AMQP_SUBJECT=vs.e2e.small
+bridge full NATS_URL=$SURL VEJAS_AMQP_MODE=source VEJAS_AMQP_QUEUE=e2e.full VEJAS_AMQP_SUBJECT=vf.e2e.full
+for b in nobody topic capped feed_give feed_big feed_small feed_full give big small full; do ready $b || fail=1; done
+# f) first: its five deliveries take a few seconds, checked after j)
+nats -s $URL pub vx.e2e.nobody '{"f":"default exchange"}' > /dev/null 2>&1
+nats -s $URL pub vx.e2e.topic '{"f":"amq.topic"}' > /dev/null 2>&1
+
+echo "── g) a message the broker refuses is counted"
+nats -s $URL pub vx.e2e.capped '{"g":1}' > /dev/null 2>&1
+nats -s $URL pub vx.e2e.capped '{"g":2}' > /dev/null 2>&1
+for _ in $(seq 1 100); do grep -q "refused so far" "$S/capped.log" && break; sleep 0.1; done
+grep -q "the broker refused it (basic.nack); not acking, will redeliver (1 refused so far)" "$S/capped.log" && [ "$(queued e2e.capped)" = 1 ] \
+  && ok "a full queue that rejects new messages refused the second, and the log counts it" \
+  || ko "e2e.capped holds $(queued e2e.capped); capped: $(grep -v '^$' "$S/capped.log" | tail -2)"
+
+echo "── h) on a bus that takes 64 KiB, a message's headers give way to its body"
+BODY=$(python3 -c 'print("x" * 65490, end="")')
+nats -s $URL pub vx.e2e.feed.give "$BODY" -H "eventType:order.accepted" > /dev/null 2>&1
+nats -s $URL pub vx.e2e.feed.give "$BODY" -H "eventType:order.shipped" > /dev/null 2>&1
+if ON=$SURL waitfor vx.e2e.give 2; then
+  ON=$SURL get VEJAS vx.e2e.give > "$S/give.jsonl"
+  python3 - "$S/give.jsonl" <<'PY' && ok "both stored, their body whole, without the headers or the marker" || ko "give: $(cut -c1-300 "$S/give.jsonl")"
+import json, sys
+got = [(len(m["body"]), m["headers"]) for m in map(json.loads, open(sys.argv[1]))]
+assert got == [(65490, {})] * 2, got
+PY
+else
+  ko "vx.e2e.give holds $(ON=$SURL stored vx.e2e.give) of 2; give: $(grep -v '^$' "$S/give.log" | tail -2)"
+fi
+n=$(grep -c "a message from e2e.give did not fit on the bus with its headers: its body went without them" "$S/give.log")
+[ "$n" = 1 ] && ok "the log said it once" || ko "the log said it $n times"
+
+echo "── i) a message the bus can never store goes to the dead-letter exchange, and is a letter without its body"
+BODY=$(python3 -c 'print("b" * 70000, end="")')
+nats -s $URL pub vx.e2e.feed.big "$BODY" -H "Nats-Msg-Id:big-1" > /dev/null 2>&1
+BODY=$(python3 -c 'print("s" * 3000, end="")')
+nats -s $URL pub vx.e2e.feed.small "$BODY" -H "Nats-Msg-Id:small-1" > /dev/null 2>&1
+for _ in $(seq 1 150); do [ "$(queued e2e.dead)" = 2 ] && break; sleep 0.1; done
+[ "$(queued e2e.dead)" = 2 ] && [ "$(queued e2e.big)" = 0 ] && [ "$(queued e2e.small)" = 0 ] \
+  && ok "over the server's limit and over a stream's own: both on the dead-letter exchange's queue, none requeued" \
+  || ko "e2e.dead holds $(queued e2e.dead), e2e.big $(queued e2e.big), e2e.small $(queued e2e.small)"
+ON=$SURL get VEJAS_DLQ 'vxdlq.>' > "$S/unkept.jsonl"
+python3 - "$S/unkept.jsonl" <<'PY' && ok "each is a dead letter of its source, with its queue, message_id, size and reason, and no body" || ko "letters: $(cut -c1-600 "$S/unkept.jsonl")"
+import json, sys
+letters = {d["unit"]: d for d in (json.loads(json.loads(line)["body"]) for line in open(sys.argv[1]))}
+big, small = letters["connector:vx.e2e.big"], letters["connector:vs.e2e.small"]
+for d, subject, queue, mid, size in [(big, "vx.e2e.big", "e2e.big", "big-1", 70000), (small, "vs.e2e.small", "e2e.small", "small-1", 3000)]:
+    assert d["payload"] == "" and d["cut"] is True and d["size"] == size, d
+    assert d["from"] == {"queue": queue, "message_id": mid} and d["original_subject"] == subject, d
+assert big["last_error"] == "it is 70000 bytes, and the bus takes 65536 at most", big
+assert "maximum" in small["last_error"], small
+PY
+grep -qF "a message from e2e.big (70000 bytes, message_id \"big-1\") can never be stored on the bus: it is 70000 bytes, and the bus takes 65536 at most; it went back to the broker without a requeue, to the queue's dead-letter exchange if it has one, and is a dead letter of connector:vx.e2e.big without its body (1 dead letter so far)" "$S/big.log" \
+  && [ "$(cat "$S/big.log" "$S/small.log" | grep -c 'can never be stored')" = 2 ] \
+  && ok "the log says each once, and counts them" || ko "big: $(grep -v '^$' "$S/big.log" | tail -2 | cut -c1-300)"
+nats -s $URL pub vx.e2e.feed.big '{"after":"big"}' > /dev/null 2>&1
+nats -s $URL pub vx.e2e.feed.small '{"after":"small"}' > /dev/null 2>&1
+if ON=$SURL waitfor vx.e2e.big 1 && ON=$SURL IN=SMALL waitfor vs.e2e.small 1; then
+  ok "the next message on each queue is stored"
+else
+  ko "vx.e2e.big holds $(ON=$SURL stored vx.e2e.big), vs.e2e.small $(ON=$SURL IN=SMALL stored vs.e2e.small)"
+fi
+
+echo "── j) a full stream: the message goes back to the queue after a pause that doubles, then is stored"
+nats -s $SURL pub vf.e2e.full 'already here' > /dev/null 2>&1
+nats -s $URL pub vx.e2e.feed.full '{"j":1}' > /dev/null 2>&1
+sleep 4
+pauses=$(grep -o "the bus did not take it (maximum messages exceeded.*it goes back to the queue, and comes again in [0-9.]*s" "$S/full.log" \
+  | grep -o "[0-9.]*s$" | tr '\n' ' ')
+case "$pauses" in
+  "0.5s 1.0s 2.0s " | "0.5s 1.0s 2.0s 4.0s ") ok "refused and sent back after pauses of $pauses" ;;
+  *) ko "the pauses were: ${pauses:-none}; full: $(grep -v '^$' "$S/full.log" | tail -2)" ;;
+esac
+[ "$(queued e2e.full)" = 1 ] && ok "the message is still in RabbitMQ" || ko "e2e.full holds $(queued e2e.full)"
+nats -s $SURL stream purge FULL -f > /dev/null 2>&1
+if ON=$SURL IN=FULL waitfor vf.e2e.full 1 200 && ON=$SURL get FULL vf.e2e.full | grep -q '"body": "{\\"j\\":1}"'; then
+  ok "once the stream had room, the message is stored"
+else
+  ko "FULL holds $(ON=$SURL IN=FULL stored vf.e2e.full); full: $(grep -v '^$' "$S/full.log" | tail -2)"
+fi
+
+echo "── f) every message goes mandatory: a routing key no queue takes is a dead letter with 312 NO_ROUTE"
+for _ in $(seq 1 100); do
+  get VEJAS_DLQ 'vxdlq.>' > "$S/letters.jsonl"
+  grep -q 'default exchange' "$S/letters.jsonl" && grep -q 'amq.topic' "$S/letters.jsonl" && break
+  sleep 0.2
+done
+python3 - "$S/letters.jsonl" <<'PY' && ok "on the default exchange and on amq.topic, without VEJAS_AMQP_KEY_ROUTES: 5 deliveries, then a dead letter with the broker's reason" || ko "letters: $(cut -c1-600 "$S/letters.jsonl")"
+import json, sys
+letters = {d["payload"]: d for d in (json.loads(json.loads(line)["body"]) for line in open(sys.argv[1]))}
+for payload, unit in [('{"f":"default exchange"}', "connector:e2e_nobody"), ('{"f":"amq.topic"}', "connector:e2e_topic")]:
+    d = letters[payload]
+    assert d["unit"] == unit and d["attempts"] == 5 and "312 NO_ROUTE" in d["last_error"], d
+PY
+
 dead=""; for b in "${!PID[@]}"; do alive "$b" || dead="$dead $b"; done
 [ -z "$dead" ] && ok "every bridge lives on" || ko "these bridges died:$dead"
 

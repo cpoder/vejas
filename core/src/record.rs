@@ -397,6 +397,13 @@ pub fn init(url: &str) {
     }
 }
 
+/// Whether a hop the sampler dropped is kept all the same, as a failed one
+/// is: the attributes `settle` and the api path set when the stream dropped
+/// an emit of the run as a duplicate, or a mark was not written.
+fn kept_unsampled(span: &Span) -> bool {
+    span.attrs.iter().any(|(key, _)| matches!(*key, "vejas.emit.duplicates" | "vejas.remember.error"))
+}
+
 /// Is the record on? Call sites test this, with the exporter, before building
 /// a hop's span.
 pub fn on() -> bool {
@@ -411,9 +418,10 @@ pub fn payloads() -> bool {
 
 /// The end of a hop: its span to the OTLP exporter and its record to the
 /// stream, each when configured. A hop the sampler dropped goes to neither,
-/// unless it failed.
+/// unless it failed or has to be seen as a failure is: an emit the stream
+/// dropped as a duplicate (ADR-0043), a mark that was not written (ADR-0039).
 pub fn end(span: Span, extras: Extras) {
-    if !span.sampled && span.error.is_none() {
+    if !span.sampled && span.error.is_none() && !kept_unsampled(&span) {
         return;
     }
     let Some(Some(tx)) = TX.get() else {
@@ -2609,11 +2617,13 @@ impl Shown {
     /// What a dead letter kept of its message beside the payload (its key,
     /// headers, time and id, ADR-0042): masked as the record masks an
     /// envelope (`headers_masked`, then as a payload is). A public page is
-    /// shown none of its headers, as its record keeps none (ADR-0041).
+    /// shown none of its headers and not its key, as its record keeps
+    /// neither (ADR-0041).
     pub fn carried(&self, carried: &Value, public: bool) -> Value {
         let mut kept = carried.clone();
         if public {
             if let Some(fields) = kept.as_object_mut() {
+                fields.remove("key");
                 fields.remove("headers");
                 fields.remove("implicit");
             }

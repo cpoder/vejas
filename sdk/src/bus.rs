@@ -1512,6 +1512,36 @@ pub struct Stored {
     pub duplicate: bool,
 }
 
+/// Why the stream did not store a publish, and whether a later try may.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Refusal {
+    pub error: String,
+    /// No later try can change it: the message, or its headers, over the
+    /// server's or the stream's size limit, a sealed stream, headers no
+    /// message can carry. A full stream or account, no stream, no leader or
+    /// no answer may clear.
+    pub lasting: bool,
+}
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.error)
+    }
+}
+
+impl Refusal {
+    /// What a publish's error says, read as a batch reads it ([`Refused::lasting`]).
+    fn of(error: jetstream::context::PublishError) -> Refusal {
+        let said = error.to_string();
+        match refusal(error) {
+            Ok(Some((error, lasting))) => Refusal { error, lasting },
+            // an answer that is no stream's, or none in time: it may be one next time
+            Ok(None) => Refusal { error: said, lasting: false },
+            Err(error) => Refusal { error, lasting: false },
+        }
+    }
+}
+
 impl JetStream {
     fn shared(&self) -> &Shared {
         &(self.0).0
@@ -1585,11 +1615,15 @@ impl JetStream {
     /// The same with no trace: what a standalone connector lets in, with the
     /// key, headers, time or id its protocol gave (ADR-0042, point 4). The
     /// answer says whether the stream took it for a duplicate of a message
-    /// with the same id (ADR-0043), which it stored before and keeps.
-    pub fn publish_carrying(&self, subject: &str, payload: impl AsRef<[u8]>, envelope: &Envelope) -> Result<Stored, String> {
+    /// with the same id (ADR-0043), which it stored before and keeps. A
+    /// refusal says whether a later try may store it: a connector that holds
+    /// the message gives it back to its broker, or parks it.
+    pub fn publish_carrying(&self, subject: &str, payload: impl AsRef<[u8]>, envelope: &Envelope) -> Result<Stored, Refusal> {
         let bytes = Bytes::copy_from_slice(payload.as_ref());
-        let headers = envelope_headers(envelope, None, bytes.len(), self.max_payload())?;
-        self.store_answered(subject, headers, bytes)
+        // an envelope that does not fit with the payload, or that no header holds
+        let headers = envelope_headers(envelope, None, bytes.len(), self.max_payload())
+            .map_err(|error| Refusal { error, lasting: true })?;
+        self.store_answered(subject, headers, bytes).map_err(Refusal::of)
     }
 
     /// Whether a payload of `payload_len` bytes fits the server's limit with
@@ -1660,18 +1694,23 @@ impl JetStream {
     }
 
     fn store(&self, subject: &str, headers: Option<HeaderMap>, bytes: Bytes) -> Result<u64, String> {
-        self.store_answered(subject, headers, bytes).map(|stored| stored.sequence)
+        self.store_answered(subject, headers, bytes).map(|stored| stored.sequence).map_err(|e| e.to_string())
     }
 
-    fn store_answered(&self, subject: &str, headers: Option<HeaderMap>, bytes: Bytes) -> Result<Stored, String> {
+    fn store_answered(
+        &self,
+        subject: &str,
+        headers: Option<HeaderMap>,
+        bytes: Bytes,
+    ) -> Result<Stored, jetstream::context::PublishError> {
         wait(async {
             let js = &self.shared().js;
             let ack = match headers {
                 Some(headers) => js.publish_with_headers(subject.to_string(), headers, bytes).await,
                 None => js.publish(subject.to_string(), bytes).await,
             };
-            let ack = ack.map_err(|e| e.to_string())?.await;
-            ack.map(|ack| Stored { sequence: ack.sequence, duplicate: ack.duplicate }).map_err(|e| e.to_string())
+            let ack = ack?.await?;
+            Ok(Stored { sequence: ack.sequence, duplicate: ack.duplicate })
         })
     }
 
@@ -2558,6 +2597,49 @@ mod live {
         let mut batch = bus.batch();
         batch.publish("t.full", "read by the server, dropped by the stream").unwrap();
         batch.confirm().unwrap();
+    }
+
+    #[test]
+    #[ignore]
+    fn a_connector_learns_whether_a_refusal_lasts() {
+        let server = Server::start();
+        let js = connect(&server.url()).unwrap().jetstream();
+        let plain = Envelope::default();
+        let full = StreamConfig {
+            name: "FULL".into(),
+            subjects: vec!["t.>".into()],
+            max_msgs: 1,
+            discard: Discard::New,
+            ..Default::default()
+        };
+        js.add_stream(&full).unwrap();
+        js.publish_carrying("t.full", "first", &plain).unwrap();
+        let refused = js.publish_carrying("t.full", "second", &plain).unwrap_err();
+        assert!(refused.error.starts_with("maximum messages exceeded"), "{refused}");
+        assert!(!refused.lasting, "a full stream may take it later");
+        let refused = js.publish_carrying("u.nowhere", "x", &plain).unwrap_err();
+        assert!(!refused.lasting, "a stream for it may be made: {refused}");
+
+        // a message over the stream's own size limit, a sealed stream: never
+        let small = json!({"name": "SMALL", "subjects": ["s.>"], "max_msg_size": 16, "storage": "memory"});
+        js.api("STREAM.CREATE.SMALL".into(), small.to_string().into()).unwrap();
+        let refused = js.publish_carrying("s.big", vec![b'x'; 100], &plain).unwrap_err();
+        assert!(refused.lasting, "{refused}");
+        let sealed = json!({"name": "SEALED", "subjects": ["z.>"], "storage": "memory"});
+        js.api("STREAM.CREATE.SEALED".into(), sealed.to_string().into()).unwrap();
+        let mut seal = sealed.clone();
+        seal["sealed"] = true.into();
+        js.api("STREAM.UPDATE.SEALED".into(), seal.to_string().into()).unwrap();
+        let refused = js.publish_carrying("z.sealed", "x", &plain).unwrap_err();
+        assert!(refused.lasting, "{refused}");
+
+        // over the server's limit: with an envelope, or alone
+        let limit = js.max_payload();
+        let headers = Envelope { headers: vec![("h".into(), "v".repeat(50))], ..Envelope::default() };
+        let refused = js.publish_carrying("w.big", vec![b'x'; limit - 10], &headers).unwrap_err();
+        assert!(refused.lasting && refused.error.contains("key and headers"), "{refused}");
+        let refused = js.publish_carrying("w.big", vec![b'x'; limit + 1], &plain).unwrap_err();
+        assert!(refused.lasting, "{refused}");
     }
 
     #[test]

@@ -57,7 +57,10 @@ impl Driver for HttpOut {
         // an answer may echo the URL, a 2xx as well as an error, and the
         // record and the events keep it
         let echoes = Echoes::of(&url);
-        ctx.consume_carrying(&subject, sends, move |data, envelope, trace| {
+        // a header a flow set that the sink does not send is named on the hop
+        // and once on the log (ADR-0043, point 3)
+        let leaves = taken.clone();
+        ctx.consume_carrying_but(&subject, sends, move |name| leaves.leaves_out(name), move |data, envelope, trace| {
             let sent = if envelope.headers.is_empty() {
                 http_post(&url, &headers, data, Some(trace))
             } else {
@@ -89,7 +92,9 @@ const FRAMING: [&str; 10] = [
 ];
 
 /// Which of a message's headers an http-out sink sends (ADR-0042, point 4).
-struct Taken {
+/// The load check reads its manifest the same way (ADR-0043, point 3).
+#[derive(Clone)]
+pub(crate) struct Taken {
     /// Headers the manifest sets, lowercased: a message's never replaces one.
     /// A URL with a user and a password sets `Authorization`.
     set: Vec<String>,
@@ -100,7 +105,18 @@ struct Taken {
 
 impl Taken {
     fn of(url: &str, manifest: &[(String, String)], forwards: Option<&str>) -> Taken {
-        let mut set: Vec<String> = manifest.iter().map(|(name, _)| name.to_ascii_lowercase()).collect();
+        let names: Vec<String> = manifest.iter().map(|(name, _)| name.clone()).collect();
+        Taken::of_names(url, &names, forwards)
+    }
+
+    /// From the names of the headers its manifest sets, its URL and its
+    /// `FORWARD_HEADERS`. The sink sets `Content-Type` when its manifest
+    /// does not.
+    pub(crate) fn of_names(url: &str, manifest: &[String], forwards: Option<&str>) -> Taken {
+        let mut set: Vec<String> = manifest.iter().map(|name| name.to_ascii_lowercase()).collect();
+        if !set.iter().any(|name| name == "content-type") {
+            set.push("content-type".into());
+        }
         // the client sends a URL's user and password as Basic credentials,
         // unless a header replaces them: none of a message's may
         if url::Url::parse(url).is_ok_and(|u| !u.username().is_empty() || u.password().is_some()) {
@@ -124,11 +140,7 @@ impl Taken {
     fn with_message_headers(&self, manifest: &[(String, String)], message: &[(String, String)]) -> Result<Vec<(String, String)>, Failed> {
         let mut out = manifest.to_vec();
         for (name, value) in message {
-            let lower = name.to_ascii_lowercase();
-            if FRAMING.contains(&lower.as_str()) || self.set.contains(&lower) {
-                continue;
-            }
-            if crate::secrets::header_carries_credential(name) && !self.forwards.contains(&lower) {
+            if self.leaves_out(name).is_some() {
                 continue;
             }
             if !value.is_ascii() {
@@ -139,6 +151,22 @@ impl Taken {
             out.push((name.clone(), value.clone()));
         }
         Ok(out)
+    }
+
+    /// Why the sink does not send a header a flow set, or None when it does.
+    /// The sink names it on the hop and once on the log; the load check
+    /// refuses a flow that sets it by name (ADR-0043, point 3).
+    pub(crate) fn leaves_out(&self, name: &str) -> Option<&'static str> {
+        let lower = name.to_ascii_lowercase();
+        if FRAMING.contains(&lower.as_str()) {
+            Some("it frames the request, which the sink does itself")
+        } else if self.set.contains(&lower) {
+            Some("the sink sets it from its manifest (HEADERS, the URL's user, Content-Type), and its own wins")
+        } else if crate::secrets::header_carries_credential(name) && !self.forwards.contains(&lower) {
+            Some("its name reads as a credential's, which the sink sends only when its manifest names it in FORWARD_HEADERS")
+        } else {
+            None
+        }
     }
 }
 
@@ -189,6 +217,18 @@ mod tests {
             sent,
             pairs(&[("Content-Type", "application/json"), ("Authorization", "Bearer forged"), ("Cookie", "session=forged"), ("X-Correlation-Id", "c-1")])
         );
+    }
+
+    #[test]
+    fn what_it_leaves_out_it_says_why() {
+        let taken = Taken::of_names("https://user:pass@api.example/in", &["X-Tenant".to_string()], Some("Cookie"));
+        for name in ["Host", "content-length", "Authorization", "x-tenant", "Content-Type", "X-Api-Key"] {
+            assert!(taken.leaves_out(name).is_some(), "{name}");
+        }
+        for name in ["Cookie", "eventType", "X-Correlation-Id"] {
+            assert_eq!(taken.leaves_out(name), None, "{name}");
+        }
+        assert!(taken.leaves_out("X-Api-Key").unwrap().contains("FORWARD_HEADERS"));
     }
 
     #[test]
