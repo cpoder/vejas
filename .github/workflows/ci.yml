@@ -22,6 +22,38 @@ jobs:
       - name: AMQP on the crate
         run: cargo test --manifest-path connectors/amqp/Cargo.toml
 
+  # The Kafka client vendored for ADR-0044 (third_party/rskafka/PATCHES.md):
+  # its unit tests, then its tests against a real broker on the first and the
+  # latest line of the official Apache Kafka image, then the Java consumer
+  # reading what it wrote.
+  kafka-client:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        kafka: ['3.7.2', '4.4.0']
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: The client's unit and doc tests
+        run: cargo test --manifest-path third_party/rskafka/Cargo.toml --features transport-tls
+
+      - name: Apache Kafka ${{ matrix.kafka }}, one node
+        run: |
+          e2e/kafka/broker.sh start ${{ matrix.kafka }} "$RUNNER_TEMP/kafka"
+          cat "$RUNNER_TEMP/kafka/env" >> "$GITHUB_ENV"
+
+      - name: The client against the broker
+        run: cargo test --manifest-path third_party/rskafka/Cargo.toml --features transport-tls --test broker -- --ignored
+
+      - name: The Java consumer reads what the client wrote, in each codec
+        run: e2e/kafka/broker.sh java-check "$RUNNER_TEMP/kafka"
+
+      - name: The broker's log
+        if: failure()
+        run: docker logs "$(cat "$RUNNER_TEMP/kafka/container")" 2>&1 | tail -200
+
   test:
     runs-on: ubuntu-latest
     steps:

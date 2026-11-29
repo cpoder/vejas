@@ -1,0 +1,180 @@
+#!/usr/bin/env bash
+# A one-node Apache Kafka broker (KRaft) for the tests of the vendored client,
+# third_party/rskafka (ADR-0044). It listens in plaintext, in SASL over
+# plaintext and in SASL over TLS, with PLAIN, SCRAM-SHA-256, SCRAM-SHA-512 and
+# OAUTHBEARER (the broker's validator for unsigned test tokens), and holds the
+# topics the tests read, some written by the broker's own Java producer.
+#
+#   e2e/kafka/broker.sh start <image tag> <dir>   e.g. start 3.7.2 /tmp/kafka
+#   e2e/kafka/broker.sh java-check <dir>          the Java consumer reads what
+#                                                 the tests wrote, in each codec
+#   e2e/kafka/broker.sh stop <dir>
+#
+# <dir> gets the certificates, the configuration, the container's name and an
+# env file with what the tests read: KAFKA_PLAINTEXT, KAFKA_SASL_PLAINTEXT,
+# KAFKA_SASL_SSL and KAFKA_CA. The listeners are on 127.0.0.1 from KAFKA_PORT
+# (default 49092): plaintext on it, the controller on +1, SASL over plaintext
+# on +2 and SASL over TLS on +3.
+set -euo pipefail
+
+CODECS="none gzip lz4 snappy zstd"
+USER_NAME=alice
+USER_PASS=alice-secret
+
+die() { echo "broker.sh: $*" >&2; exit 1; }
+
+# the JVM's own notices, which the newer images print on stdout as well
+quiet() { grep -v -E '^\[[0-9.]+s\]\[|^WARNING: |^$|cgroup|deprecat'; }
+
+start() {
+  local tag=$1 dir=$2
+  local p=${KAFKA_PORT:-49092}
+  local name="vejas-kafka-test-$$-$RANDOM"
+  mkdir -p "$dir/certs"
+
+  # a CA of its own and the broker's certificate, for localhost
+  (
+    cd "$dir/certs"
+    openssl req -x509 -newkey rsa:2048 -nodes -keyout ca.key -out ca.pem \
+      -days 2 -subj "/CN=vejas-kafka-test-ca" 2>/dev/null
+    openssl req -newkey rsa:2048 -nodes -keyout broker.key -out broker.csr \
+      -subj "/CN=localhost" 2>/dev/null
+    printf '%s\n' 'subjectAltName=DNS:localhost,IP:127.0.0.1' 'basicConstraints=CA:FALSE' \
+      'keyUsage=digitalSignature,keyEncipherment' 'extendedKeyUsage=serverAuth' > ext.cnf
+    openssl x509 -req -in broker.csr -CA ca.pem -CAkey ca.key -CAcreateserial \
+      -out broker.crt -days 2 -extfile ext.cnf 2>/dev/null
+    # the broker's PEM keystore: its key, then its chain
+    cat broker.key broker.crt ca.pem > broker-keystore.pem
+  )
+
+  local jaas_plain="org.apache.kafka.common.security.plain.PlainLoginModule required user_$USER_NAME=\"$USER_PASS\";"
+  local jaas_scram="org.apache.kafka.common.security.scram.ScramLoginModule required;"
+  local jaas_oauth="org.apache.kafka.common.security.oauthbearer.OAuthBearerLoginModule required unsecuredLoginStringClaim_sub=\"admin\";"
+  {
+    echo "process.roles=broker,controller"
+    echo "node.id=1"
+    echo "controller.quorum.voters=1@localhost:$((p + 1))"
+    echo "controller.listener.names=CONTROLLER"
+    echo "listeners=PLAINTEXT://:$p,CONTROLLER://:$((p + 1)),SASL_PLAINTEXT://:$((p + 2)),SASL_SSL://:$((p + 3))"
+    echo "advertised.listeners=PLAINTEXT://localhost:$p,SASL_PLAINTEXT://localhost:$((p + 2)),SASL_SSL://localhost:$((p + 3))"
+    echo "listener.security.protocol.map=PLAINTEXT:PLAINTEXT,CONTROLLER:PLAINTEXT,SASL_PLAINTEXT:SASL_PLAINTEXT,SASL_SSL:SASL_SSL"
+    echo "inter.broker.listener.name=PLAINTEXT"
+    echo "sasl.enabled.mechanisms=PLAIN,SCRAM-SHA-256,SCRAM-SHA-512,OAUTHBEARER"
+    for l in sasl_plaintext sasl_ssl; do
+      echo "listener.name.$l.plain.sasl.jaas.config=$jaas_plain"
+      echo "listener.name.$l.scram-sha-256.sasl.jaas.config=$jaas_scram"
+      echo "listener.name.$l.scram-sha-512.sasl.jaas.config=$jaas_scram"
+      # with no validator configured, the broker takes unsigned tokens: tests only
+      echo "listener.name.$l.oauthbearer.sasl.jaas.config=$jaas_oauth"
+    done
+    echo "ssl.keystore.type=PEM"
+    echo "ssl.keystore.location=/kafka/certs/broker-keystore.pem"
+    echo "log.dirs=/tmp/kraft-logs"
+    echo "num.partitions=1"
+    echo "offsets.topic.replication.factor=1"
+    echo "transaction.state.log.replication.factor=1"
+    echo "transaction.state.log.min.isr=1"
+    echo "group.initial.rebalance.delay.ms=0"
+    echo "auto.create.topics.enable=false"
+  } > "$dir/server.properties"
+
+  cat > "$dir/start.sh" <<START
+#!/bin/bash
+# format the KRaft log with the SCRAM user, then run the broker
+set -e
+/opt/kafka/bin/kafka-storage.sh format -t "\$(/opt/kafka/bin/kafka-storage.sh random-uuid)" \\
+  -c /kafka/server.properties \\
+  --add-scram 'SCRAM-SHA-256=[name=$USER_NAME,password=$USER_PASS]' \\
+  --add-scram 'SCRAM-SHA-512=[name=$USER_NAME,password=$USER_PASS]'
+exec /opt/kafka/bin/kafka-server-start.sh /kafka/server.properties
+START
+  # the image runs as a user of its own
+  chmod -R a+rX "$dir"
+
+  docker run -d --name "$name" \
+    -p "127.0.0.1:$p:$p" -p "127.0.0.1:$((p + 2)):$((p + 2))" -p "127.0.0.1:$((p + 3)):$((p + 3))" \
+    -v "$dir:/kafka:ro" --entrypoint /bin/bash "apache/kafka:$tag" /kafka/start.sh >/dev/null
+  echo "$name" > "$dir/container"
+  echo "$tag" > "$dir/tag"
+
+  local i
+  for i in $(seq 1 90); do
+    docker logs "$name" 2>&1 | grep -q 'Kafka Server started' && break
+    if [ "$(docker inspect -f '{{.State.Running}}' "$name")" != true ] || [ "$i" = 90 ]; then
+      docker logs "$name" 2>&1 | tail -40 >&2
+      die "the broker did not start"
+    fi
+    sleep 1
+  done
+
+  local bin=/opt/kafka/bin bs="--bootstrap-server localhost:$p"
+  for c in $CODECS; do
+    docker exec "$name" $bin/kafka-topics.sh $bs --create --topic "java-$c" --partitions 1 >/dev/null
+  done
+  docker exec "$name" $bin/kafka-topics.sh $bs --create --topic log-append-time --partitions 1 \
+    --config message.timestamp.type=LogAppendTime >/dev/null
+
+  # three records a topic, in one batch, from the broker's own Java producer:
+  # a key, a value and the header eventType twice
+  local flags
+  if [ "${tag%%.*}" -ge 4 ]; then
+    flags=(--command-property linger.ms=500 --reader-property parse.key=true
+      --reader-property 'key.separator=|' --reader-property parse.headers=true)
+  else
+    flags=(--producer-property linger.ms=500 --property parse.key=true
+      --property 'key.separator=|' --property parse.headers=true)
+  fi
+  for c in $CODECS; do
+    printf 'eventType:login,eventType:audit,x-correlation-id:c%s\tsrv-%s|{"n":%s}\n' 0 0 0 1 1 1 2 2 2 \
+      | docker exec -i "$name" $bin/kafka-console-producer.sh $bs --topic "java-$c" \
+          --compression-codec "$c" "${flags[@]}" 2>&1 | quiet || true
+  done
+
+  {
+    echo "KAFKA_PLAINTEXT=localhost:$p"
+    echo "KAFKA_SASL_PLAINTEXT=localhost:$((p + 2))"
+    echo "KAFKA_SASL_SSL=localhost:$((p + 3))"
+    echo "KAFKA_CA=$dir/certs/ca.pem"
+  } > "$dir/env"
+  echo "broker.sh: Apache Kafka $tag up as $name; the tests read $dir/env"
+}
+
+# The Java consumer reads back what the tests produced with rskafka, so a codec
+# the patched client writes is one the Java client reads.
+java_check() {
+  local dir=$1 name tag p fail=0
+  name=$(cat "$dir/container")
+  tag=$(cat "$dir/tag")
+  p=${KAFKA_PORT:-49092}
+  local reader=--property
+  [ "${tag%%.*}" -ge 4 ] && reader=--formatter-property
+  for c in $CODECS; do
+    local got want
+    got=$(docker exec "$name" /opt/kafka/bin/kafka-console-consumer.sh \
+      --bootstrap-server "localhost:$p" --topic "rt-$c" --from-beginning --max-messages 3 \
+      --timeout-ms 20000 $reader print.key=true $reader print.headers=true 2>/dev/null \
+      | quiet || true)
+    want=$(printf 'eventType:login,x-correlation-id:c%s,eventType:audit\tk%s\t{"n":%s}\n' 0 0 0 1 1 1 2 2 2)
+    if [ "$got" = "$want" ]; then
+      echo "java-check rt-$c: ok"
+    else
+      echo "java-check rt-$c: the Java consumer read something else"
+      diff <(echo "$want") <(echo "$got") || true
+      fail=1
+    fi
+  done
+  return $fail
+}
+
+stop() {
+  local dir=$1
+  [ -f "$dir/container" ] && docker rm -f "$(cat "$dir/container")" >/dev/null 2>&1 || true
+  rm -f "$dir/container"
+}
+
+case "${1:-}" in
+  start) [ $# -eq 3 ] || die "usage: start <image tag> <dir>"; start "$2" "$3" ;;
+  java-check) [ $# -eq 2 ] || die "usage: java-check <dir>"; java_check "$2" ;;
+  stop) [ $# -eq 2 ] || die "usage: stop <dir>"; stop "$2" ;;
+  *) die "usage: start <image tag> <dir> | java-check <dir> | stop <dir>" ;;
+esac
