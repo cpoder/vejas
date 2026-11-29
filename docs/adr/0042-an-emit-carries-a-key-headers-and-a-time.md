@@ -1,6 +1,6 @@
 # 0042 — An emit carries a key, headers and a time, and a flow reads those of its message
 
-- Status: Accepted, not built yet. The founder chose the syntax of points 1 and 3 (2026-11-27).
+- Status: Accepted, not built yet. The founder chose the syntax of points 1 and 3 (2026-11-27). Amended by ADR-0043: the emit id, bounds on the options, and what a sink cannot carry.
 - Date: 2026-11-27
 
 ## Context
@@ -103,7 +103,8 @@ emit "vx.orders.priority", order, {key: customerId, headers: {eventType: "order.
     them per message. A connector that speaks Kafka itself would, and is a
     decision of its own.
   - `exec-sink`, `mqtt-out` (MQTT 3.1.1 has no headers) and `slack-out` send
-    the body alone, as today.
+    the body alone, as today. ADR-0043 replaces this line: `exec-sink`
+    carries all three, and a sink never drops a part in silence.
 - Sources do the reverse:
   - `http-in` puts on the bus the request headers an `api` flow would be
     given (ADR-0039): the six that say what the request is and those its
@@ -126,7 +127,7 @@ emit "vx.orders.priority", order, {key: customerId, headers: {eventType: "order.
 ### 6. Not decided here
 
 - Order by key across instances. The key it would use is this one.
-- An id on an emit, for the bus to drop a duplicate.
+- An id on an emit, for the bus to drop a duplicate. ADR-0043 decides it.
 - A clock in the language.
 
 ## Building it
