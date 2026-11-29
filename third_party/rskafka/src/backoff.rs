@@ -1,4 +1,6 @@
-use rand::prelude::*;
+// Vejas patch: rand 0.10, as upstream did after 0.6.0 (e4127a16), so the
+// runtime links one rand
+use rand::{Rng, RngExt};
 use std::ops::ControlFlow;
 use std::time::Duration;
 use tracing::info;
@@ -60,7 +62,7 @@ pub struct Backoff {
     base: f64,
     total: f64,
     deadline: Option<f64>,
-    rng: Option<Box<dyn RngCore + Sync + Send>>,
+    rng: Option<Box<dyn Rng + Sync + Send>>,
 }
 
 impl std::fmt::Debug for Backoff {
@@ -82,11 +84,8 @@ impl Backoff {
 
     /// Creates a new `Backoff` with the optional `rng`
     ///
-    /// Used [`rand::thread_rng()`] if no rng provided
-    pub fn new_with_rng(
-        config: &BackoffConfig,
-        rng: Option<Box<dyn RngCore + Sync + Send>>,
-    ) -> Self {
+    /// Used [`rand::rng()`] if no rng provided
+    pub fn new_with_rng(config: &BackoffConfig, rng: Option<Box<dyn Rng + Sync + Send>>) -> Self {
         let init_backoff = config.init_backoff.as_secs_f64();
         Self {
             init_backoff,
@@ -154,8 +153,8 @@ impl Iterator for Backoff {
         let range = self.init_backoff..(self.next_backoff_secs * self.base);
 
         let rand_backoff = match self.rng.as_mut() {
-            Some(rng) => rng.gen_range(range),
-            None => thread_rng().gen_range(range),
+            Some(rng) => rng.random_range(range),
+            None => rand::rng().random_range(range),
         };
 
         let next_backoff = self.max_backoff_secs.min(rand_backoff);
@@ -175,7 +174,8 @@ impl Iterator for Backoff {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rand::rngs::mock::StepRng;
+    use rand::{TryRng, rand_core::utils::fill_bytes_via_next_word};
+    use std::convert::Infallible;
 
     #[test]
     fn test_backoff() {
@@ -193,7 +193,7 @@ mod tests {
         let assert_fuzzy_eq = |a: f64, b: f64| assert!((b - a).abs() < 0.0001, "{} != {}", a, b);
 
         // Create a static rng that takes the minimum of the range
-        let rng = Box::new(StepRng::new(0, 0));
+        let rng = Box::new(ConstantRng::new(0));
         let mut backoff = Backoff::new_with_rng(&config, Some(rng));
 
         for _ in 0..20 {
@@ -201,7 +201,7 @@ mod tests {
         }
 
         // Create a static rng that takes the maximum of the range
-        let rng = Box::new(StepRng::new(u64::MAX, 0));
+        let rng = Box::new(ConstantRng::new(u64::MAX));
         let mut backoff = Backoff::new_with_rng(&config, Some(rng));
 
         for i in 0..20 {
@@ -210,7 +210,7 @@ mod tests {
         }
 
         // Create a static rng that takes the mid point of the range
-        let rng = Box::new(StepRng::new(u64::MAX / 2, 0));
+        let rng = Box::new(ConstantRng::new(u64::MAX / 2));
         let mut backoff = Backoff::new_with_rng(&config, Some(rng));
 
         let mut value = init_backoff_secs;
@@ -221,7 +221,7 @@ mod tests {
         }
 
         // deadline
-        let rng = Box::new(StepRng::new(u64::MAX, 0));
+        let rng = Box::new(ConstantRng::new(u64::MAX));
         let deadline = Duration::from_secs_f64(init_backoff_secs);
         let mut backoff = Backoff::new_with_rng(
             &BackoffConfig {
@@ -231,5 +231,33 @@ mod tests {
             Some(rng),
         );
         assert_eq!(backoff.next(), None);
+    }
+
+    /// A simple RNG that always returns the same value (upstream's, from
+    /// e4127a16: rand 0.10 has no mock RNG)
+    struct ConstantRng {
+        value: u64,
+    }
+
+    impl ConstantRng {
+        fn new(value: u64) -> Self {
+            Self { value }
+        }
+    }
+
+    impl TryRng for ConstantRng {
+        type Error = Infallible;
+
+        fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+            Ok((self.value >> 32) as u32)
+        }
+
+        fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+            Ok(self.value)
+        }
+
+        fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Self::Error> {
+            fill_bytes_via_next_word(dst, || self.try_next_u64())
+        }
     }
 }

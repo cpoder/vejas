@@ -12,10 +12,6 @@ use std::{
 
 use futures::future::BoxFuture;
 use parking_lot::Mutex;
-use rsasl::{
-    mechname::MechanismNameError,
-    prelude::{Mechname, SASLError, SessionError},
-};
 use thiserror::Error;
 use tokio::{
     io::{AsyncRead, AsyncWrite, AsyncWriteExt, WriteHalf},
@@ -195,14 +191,10 @@ pub enum SaslError {
     #[error("API error: {0}")]
     ApiError(#[from] ApiError),
 
-    #[error("Invalid sasl mechanism: {0}")]
-    InvalidSaslMechanism(#[from] MechanismNameError),
-
-    #[error("Sasl session error: {0}")]
-    SaslSessionError(#[from] SessionError),
-
-    #[error("Invalid SASL config: {0}")]
-    InvalidConfig(#[from] SASLError),
+    /// Vejas patch (ADR-0044): one variant for the exchange itself, which
+    /// rsasl's three error types covered
+    #[error("SASL exchange failed: {0}")]
+    Mechanism(String),
 
     #[error("Error in user defined callback: {0}")]
     Callback(Box<dyn std::error::Error + Send + Sync>),
@@ -580,44 +572,49 @@ where
         Ok(resp)
     }
 
+    /// Vejas patch (ADR-0044): the exchanges of `connection::transport::sasl`
+    /// in place of rsasl's session loop. A SCRAM exchange ends only once the
+    /// server's signature is checked.
     pub async fn do_sasl(&self, config: SaslConfig) -> Result<(), SaslError> {
+        use crate::connection::{Scram, oauthbearer_message, plain_message};
         let mechanism = config.mechanism();
         let resp = self.sasl_handshake(mechanism).await?;
-
-        let config = config.get_sasl_config().await?;
-        let sasl = rsasl::prelude::SASLClient::new(config);
-        let raw_mechanisms = resp.mechanisms.0.unwrap_or_default();
-        let mechanisms = raw_mechanisms
-            .iter()
-            .map(|mech| Mechname::parse(mech.0.as_bytes()).map_err(SaslError::InvalidSaslMechanism))
-            .collect::<Result<Vec<_>, SaslError>>()?;
-        debug!(?mechanisms, "Supported SASL mechanisms");
-        let prefer_mechanism =
-            Mechname::parse(mechanism.as_bytes()).map_err(SaslError::InvalidSaslMechanism)?;
-        if !mechanisms.contains(&prefer_mechanism) {
+        let offered = resp.mechanisms.0.unwrap_or_default();
+        debug!(
+            offered = ?offered.iter().map(|m| m.0.as_str()).collect::<Vec<_>>(),
+            "Supported SASL mechanisms"
+        );
+        if !offered.iter().any(|m| m.0 == mechanism) {
             return Err(SaslError::UnsupportedSaslMechanism);
         }
-        let mut session = sasl
-            .start_suggested(&[prefer_mechanism])
-            .map_err(|_| SaslError::UnsupportedSaslMechanism)?;
         debug!(?mechanism, "Using SASL Mechanism");
-        // we step through the auth process, starting on our side with NO data received so far
-        let mut data_received: Option<Vec<u8>> = None;
-        loop {
-            let mut to_sent = Cursor::new(Vec::new());
-            let state = session.step(data_received.as_deref(), &mut to_sent)?;
-
-            if state.has_sent_message() {
-                let authentication_response =
-                    self.sasl_authentication(to_sent.into_inner()).await?;
-                data_received = Some(authentication_response.auth_bytes.0);
+        match &config {
+            SaslConfig::Plain(c) => {
+                self.sasl_authentication(plain_message(c)).await?;
             }
-
-            if state.is_finished() {
-                break;
+            SaslConfig::ScramSha256(c) | SaslConfig::ScramSha512(c) => {
+                let sha512 = matches!(config, SaslConfig::ScramSha512(_));
+                let mut scram = Scram::new(sha512, c)?;
+                let server_first = self.sasl_authentication(scram.client_first()).await?;
+                let client_final = scram.client_final(&server_first.auth_bytes.0)?;
+                let server_final = self.sasl_authentication(client_final).await?;
+                scram.check_server_final(&server_final.auth_bytes.0)?;
+            }
+            SaslConfig::Oauthbearer(c) => {
+                let token = (c.callback)().await.map_err(SaslError::Callback)?;
+                let resp = self
+                    .sasl_authentication(oauthbearer_message(c, &token)?)
+                    .await?;
+                if !resp.auth_bytes.0.is_empty() {
+                    // RFC 7628 3.2.3: a refusal comes as an error challenge,
+                    // answered with a lone %x01 so the broker ends the exchange
+                    let _ = self.sasl_authentication(vec![1]).await;
+                    return Err(SaslError::Mechanism(
+                        String::from_utf8_lossy(&resp.auth_bytes.0).into_owned(),
+                    ));
+                }
             }
         }
-
         Ok(())
     }
 }

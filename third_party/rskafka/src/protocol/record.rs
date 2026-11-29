@@ -604,16 +604,14 @@ where
             }
             #[cfg(feature = "compression-lz4")]
             RecordBatchCompression::Lz4 => {
-                use lz4::Decoder;
-
-                let mut decoder = Decoder::new(reader)?;
+                // Vejas patch (ADR-0044): the LZ4 frame decoder of lz4_flex, in
+                // pure Rust, in place of liblz4's
+                let mut decoder = lz4_flex::frame::FrameDecoder::new(reader);
                 let records = Self::read_records(&mut decoder, is_control, n_records)?;
 
-                // the lz4 decoder requires us to consume the whole inner stream until we reach EOF
+                // consume the whole inner stream until we reach EOF, which also
+                // checks the frame's end and its checksum
                 ensure_eof(&mut decoder, "Data left in LZ4 block")?;
-
-                let (_reader, res) = decoder.finish();
-                res?;
 
                 records
             }
@@ -683,9 +681,10 @@ where
             }
             #[cfg(feature = "compression-zstd")]
             RecordBatchCompression::Zstd => {
-                use zstd::Decoder;
-
-                let mut decoder = Decoder::new(reader)?;
+                // Vejas patch (ADR-0044): the zstd decoder of ruzstd, in pure
+                // Rust, in place of libzstd's
+                let mut decoder = ruzstd::decoding::StreamingDecoder::new(reader)
+                    .map_err(|e| ReadError::Malformed(Box::new(e)))?;
                 let records = Self::read_records(&mut decoder, is_control, n_records)?;
 
                 ensure_eof(&mut decoder, "Data left in zstd block")?;
@@ -835,17 +834,17 @@ where
             }
             #[cfg(feature = "compression-lz4")]
             RecordBatchCompression::Lz4 => {
-                use lz4::{EncoderBuilder, liblz4::BlockMode};
-
-                let mut encoder = EncoderBuilder::new()
-                    .block_mode(
-                        // the only one supported by Kafka
-                        BlockMode::Independent,
-                    )
-                    .build(writer)?;
+                // Vejas patch (ADR-0044): the LZ4 frame encoder of lz4_flex, in
+                // pure Rust, in place of liblz4's
+                let info = lz4_flex::frame::FrameInfo::new().block_mode(
+                    // the only one supported by Kafka
+                    lz4_flex::frame::BlockMode::Independent,
+                );
+                let mut encoder = lz4_flex::frame::FrameEncoder::with_frame_info(info, writer);
                 Self::write_records(&mut encoder, self.records)?;
-                let (_writer, res) = encoder.finish();
-                res?;
+                encoder
+                    .finish()
+                    .map_err(|e| WriteError::Malformed(Box::new(e)))?;
             }
             #[cfg(feature = "compression-snappy")]
             RecordBatchCompression::Snappy => {
@@ -864,11 +863,17 @@ where
             }
             #[cfg(feature = "compression-zstd")]
             RecordBatchCompression::Zstd => {
-                use zstd::Encoder;
-
-                let mut encoder = Encoder::new(writer, 0)?;
-                Self::write_records(&mut encoder, self.records)?;
-                encoder.finish()?;
+                // Vejas patch (ADR-0044): the zstd encoder of ruzstd, in pure
+                // Rust, in place of libzstd's. Its fastest level, about zstd's
+                // level 1, is the only one it has that is quick enough to
+                // produce with; it compresses the whole batch at once.
+                let mut input = vec![];
+                Self::write_records(&mut input, self.records)?;
+                let output = ruzstd::encoding::compress_to_vec(
+                    &input[..],
+                    ruzstd::encoding::CompressionLevel::Fastest,
+                );
+                writer.write_all(&output)?;
             }
             #[allow(unreachable_patterns)]
             _ => {
@@ -1493,5 +1498,102 @@ mod tests {
         let mut data2 = vec![];
         actual.write(&mut data2).unwrap();
         assert_eq!(data, data2);
+    }
+
+    /// Vejas patch (ADR-0044): batches the Java producer of Apache Kafka 3.7.2
+    /// wrote (its console producer, three lines in one batch), as the broker
+    /// stored them. lz4-java and zstd-jni compressed them; lz4_flex and ruzstd
+    /// read them, then write them again. Each record has a key, a value and the
+    /// header eventType twice.
+    const JAVA_LZ4: &str = "\
+        0000000000000000000000aa0000000002ca027456000300000002000001a227\
+        964301000001a22796433200000000000000020000000000000000000304224d\
+        186040826a000000f7158c010000000a7372762d300e7b226e223a307d061265\
+        76656e74547970650a6c6f67696e1000f10f617564697420782d636f7272656c\
+        6174696f6e2d69640463308c010062024800123148001f314800221031480011\
+        044800123248001f3248001e50696404633200000000\
+    ";
+
+    const JAVA_ZSTD: &str = "\
+        00000000000000000000009c0000000002ed3f7a72000400000002000001a227\
+        965cfd000001a227965d3600000000000000040000000000000000000328b52f\
+        fd0058fc020094048c010000000a7372762d300e7b226e223a307d0612657665\
+        6e74547970650a6c6f67696e617564697420782d636f7272656c6174696f6e2d\
+        69640463308c010072023131310432323208000247001e680656113807c85c42\
+        cb9c789201010000\
+    ";
+
+    fn from_hex(s: &str) -> Vec<u8> {
+        let s: String = s.split_whitespace().collect();
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    fn check_java_batch(hex: &str, compression: RecordBatchCompression) {
+        let data = from_hex(hex);
+        let actual = RecordBatch::read(&mut Cursor::new(data)).unwrap();
+        assert_eq!(actual.compression, compression);
+        assert_eq!(actual.timestamp_type, RecordBatchTimestampType::CreateTime);
+        let records = match &actual.records {
+            ControlBatchOrRecords::Records(records) => records,
+            ControlBatchOrRecords::ControlBatch(_) => panic!("a control batch"),
+        };
+        assert_eq!(records.len(), 3);
+        for (n, record) in records.iter().enumerate() {
+            assert_eq!(record.offset_delta, n as i32);
+            assert_eq!(record.key, Some(format!("srv-{n}").into_bytes()));
+            assert_eq!(record.value, Some(format!(r#"{{"n":{n}}}"#).into_bytes()));
+            let headers: Vec<(&str, Vec<u8>)> = record
+                .headers
+                .iter()
+                .map(|h| (h.key.as_str(), h.value.clone()))
+                .collect();
+            assert_eq!(
+                headers,
+                vec![
+                    ("eventType", b"login".to_vec()),
+                    ("eventType", b"audit".to_vec()),
+                    ("x-correlation-id", format!("c{n}").into_bytes()),
+                ]
+            );
+        }
+
+        // written again by the pure-Rust encoder, and read back the same
+        let mut data2 = vec![];
+        actual.write(&mut data2).unwrap();
+        let actual2 = RecordBatch::read(&mut Cursor::new(data2)).unwrap();
+        assert_eq!(actual2, actual);
+    }
+
+    #[cfg(feature = "compression-lz4")]
+    #[test]
+    fn test_decode_java_fixture_lz4() {
+        check_java_batch(JAVA_LZ4, RecordBatchCompression::Lz4);
+    }
+
+    #[cfg(feature = "compression-zstd")]
+    #[test]
+    fn test_decode_java_fixture_zstd() {
+        check_java_batch(JAVA_ZSTD, RecordBatchCompression::Zstd);
+    }
+
+    /// Vejas patch (ADR-0044): a broken frame is an error, not a panic or a
+    /// short read, in both pure-Rust decoders.
+    #[test]
+    fn test_decode_corrupt_java_fixtures() {
+        for (hex, name) in [(JAVA_LZ4, "lz4"), (JAVA_ZSTD, "zstd")] {
+            let data = from_hex(hex);
+            // the compressed records start after the batch header, 61 bytes
+            for at in [61, 70, data.len() - 3] {
+                let mut corrupt = data.clone();
+                corrupt[at] ^= 0x5a;
+                assert!(
+                    RecordBatch::read(&mut Cursor::new(corrupt)).is_err(),
+                    "{name}: byte {at} flipped and still read"
+                );
+            }
+        }
     }
 }

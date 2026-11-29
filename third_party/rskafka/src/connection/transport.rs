@@ -12,6 +12,8 @@ use tokio_rustls::{TlsConnector, client::TlsStream};
 
 mod sasl;
 pub use sasl::{Credentials, OauthBearerCredentials, OauthCallback, SaslConfig};
+// Vejas patch: the SASL exchanges the messenger runs (ADR-0044)
+pub(crate) use sasl::{Scram, oauthbearer_message, plain_message};
 
 #[cfg(feature = "transport-tls")]
 pub type TlsConfig = Option<Arc<rustls::ClientConfig>>;

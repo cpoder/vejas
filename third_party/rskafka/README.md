@@ -36,7 +36,6 @@ use rskafka::{
     record::Record,
 };
 use chrono::{TimeZone, Utc};
-use std::collections::BTreeMap;
 
 // setup client
 let connection = "localhost:9093".to_owned();
@@ -66,9 +65,9 @@ let partition_client = client
 let record = Record {
     key: None,
     value: Some(b"hello kafka".to_vec()),
-    headers: BTreeMap::from([
+    headers: vec![
         ("foo".to_owned(), b"bar".to_vec()),
-    ]),
+    ],
     timestamp: Utc.timestamp_millis(42),
 };
 partition_client.produce(vec![record], Compression::default()).await.unwrap();

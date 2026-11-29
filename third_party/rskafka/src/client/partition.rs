@@ -855,16 +855,25 @@ fn extract_records(
                         continue;
                     }
 
-                    let timestamp_millis =
-                        match batch.first_timestamp.checked_add(record.timestamp_delta) {
-                            Some(ts) => ts,
-                            None => {
-                                return Err(Error::InvalidResponse(format!(
-                                    "Timestamp overflow (first_timestamp={}, delta={}",
-                                    batch.first_timestamp, record.timestamp_delta
-                                )));
-                            }
-                        };
+                    // Vejas patch (ADR-0044): in a batch whose broker sets the
+                    // time (LogAppendTime), the batch's max timestamp is the
+                    // broker's time, and the records' deltas are still the
+                    // producer's. Every record of it takes the broker's time.
+                    let timestamp_millis = match batch.timestamp_type {
+                        RecordBatchTimestampType::LogAppendTime => Some(batch.max_timestamp),
+                        RecordBatchTimestampType::CreateTime => {
+                            batch.first_timestamp.checked_add(record.timestamp_delta)
+                        }
+                    };
+                    let timestamp_millis = match timestamp_millis {
+                        Some(ts) => ts,
+                        None => {
+                            return Err(Error::InvalidResponse(format!(
+                                "Timestamp overflow (first_timestamp={}, delta={}",
+                                batch.first_timestamp, record.timestamp_delta
+                            )));
+                        }
+                    };
                     let timestamp = match Utc.timestamp_millis_opt(timestamp_millis) {
                         LocalResult::None => {
                             return Err(Error::InvalidResponse(format!(
@@ -1045,5 +1054,102 @@ fn process_delete_records_response(
             is_virtual: false,
         }),
         None => Ok(response_partition),
+    }
+}
+
+/// Vejas patch (ADR-0044): the time and the headers each record of a fetched
+/// batch gets.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn batch(timestamp_type: RecordBatchTimestampType) -> RecordBatch {
+        let header = |key: &str, value: &[u8]| RecordHeader {
+            key: key.to_string(),
+            value: value.to_vec(),
+        };
+        RecordBatch {
+            base_offset: 10,
+            partition_leader_epoch: 0,
+            last_offset_delta: 1,
+            first_timestamp: 1_000,
+            max_timestamp: 9_000,
+            producer_id: -1,
+            producer_epoch: -1,
+            base_sequence: -1,
+            records: ControlBatchOrRecords::Records(vec![
+                ProtocolRecord {
+                    timestamp_delta: 5,
+                    offset_delta: 0,
+                    key: Some(b"k".to_vec()),
+                    value: Some(b"v0".to_vec()),
+                    headers: vec![
+                        header("eventType", b"login"),
+                        header("x-correlation-id", b"c1"),
+                        header("eventType", b"audit"),
+                    ],
+                },
+                ProtocolRecord {
+                    timestamp_delta: 7,
+                    offset_delta: 1,
+                    key: None,
+                    value: Some(b"v1".to_vec()),
+                    headers: vec![],
+                },
+            ]),
+            compression: RecordBatchCompression::NoCompression,
+            is_transactional: false,
+            timestamp_type,
+        }
+    }
+
+    fn millis(records: &[RecordAndOffset]) -> Vec<i64> {
+        records
+            .iter()
+            .map(|r| r.record.timestamp.timestamp_millis())
+            .collect()
+    }
+
+    #[test]
+    fn a_create_time_batch_gives_each_record_its_producers_time() {
+        let records =
+            extract_records(vec![batch(RecordBatchTimestampType::CreateTime)], 0).unwrap();
+        assert_eq!(millis(&records), vec![1_005, 1_007]);
+    }
+
+    #[test]
+    fn a_log_append_time_batch_gives_every_record_the_brokers_time() {
+        let records =
+            extract_records(vec![batch(RecordBatchTimestampType::LogAppendTime)], 0).unwrap();
+        assert_eq!(millis(&records), vec![9_000, 9_000]);
+    }
+
+    #[test]
+    fn a_header_name_sent_twice_keeps_both_values_in_order() {
+        let records =
+            extract_records(vec![batch(RecordBatchTimestampType::CreateTime)], 0).unwrap();
+        let headers: Vec<(&str, &[u8])> = records[0]
+            .record
+            .headers
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_slice()))
+            .collect();
+        assert_eq!(
+            headers,
+            vec![
+                ("eventType", &b"login"[..]),
+                ("x-correlation-id", &b"c1"[..]),
+                ("eventType", &b"audit"[..]),
+            ]
+        );
+        assert_eq!(
+            records.iter().map(|r| r.offset).collect::<Vec<_>>(),
+            vec![10, 11]
+        );
+        // the records before the offset asked for are left out
+        let records =
+            extract_records(vec![batch(RecordBatchTimestampType::CreateTime)], 11).unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].offset, 11);
     }
 }

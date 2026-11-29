@@ -1,4 +1,5 @@
-use rand::prelude::*;
+// Vejas patch: rand 0.10, as upstream did after 0.6.0 (e4127a16)
+use rand::seq::SliceRandom;
 use std::fmt::Display;
 use std::future::Future;
 use std::ops::ControlFlow;
@@ -22,6 +23,8 @@ use crate::{
 
 pub use self::transport::TlsConfig;
 pub use self::transport::{Credentials, OauthBearerCredentials, OauthCallback, SaslConfig};
+// Vejas patch: the SASL exchanges the messenger runs (ADR-0044)
+pub(crate) use self::transport::{Scram, oauthbearer_message, plain_message};
 
 mod topology;
 mod transport;
@@ -484,7 +487,7 @@ where
     B: ConnectionHandler + Send + Sync,
 {
     // Randomise search order to encourage different clients to choose different brokers
-    brokers.shuffle(&mut thread_rng());
+    brokers.shuffle(&mut rand::rng());
 
     let mut backoff = Backoff::new(backoff_config);
     backoff

@@ -1,5 +1,3 @@
-use std::collections::BTreeMap;
-
 use chrono::{DateTime, Utc};
 
 /// High-level record.
@@ -7,7 +5,9 @@ use chrono::{DateTime, Utc};
 pub struct Record {
     pub key: Option<Vec<u8>>,
     pub value: Option<Vec<u8>>,
-    pub headers: BTreeMap<String, Vec<u8>>,
+    /// Vejas patch (ADR-0044): an ordered list in place of a map. Kafka
+    /// allows a header name twice, and a map kept the last value only.
+    pub headers: Vec<(String, Vec<u8>)>,
     pub timestamp: DateTime<Utc>,
 }
 
