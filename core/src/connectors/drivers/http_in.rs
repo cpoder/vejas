@@ -305,7 +305,29 @@ fn handle_http_in(
                                 let incoming = header_value(&head, trace::TRACEPARENT).and_then(|tp| {
                                     trace::Context::parse(tp, header_value(&head, trace::TRACESTATE))
                                 });
-                                let envelope = request_envelope(&head, wanted);
+                                let mut envelope = request_envelope(&head, wanted);
+                                // The request's headers give way to its body, as the trace
+                                // does: a body that fits the bus alone goes without them,
+                                // and the log says so once. One that does not fit alone
+                                // is refused for good: no later try changes it.
+                                if !envelope.is_empty() && !js.fits(body.len(), &envelope) {
+                                    if !HEADERS_GAVE_WAY.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                                        eprintln!(
+                                            "[{name}] a request's headers did not fit on the bus with its body ({} bytes at most): its body went without them, here and on such requests from now on",
+                                            js.max_payload()
+                                        );
+                                    }
+                                    envelope = vejas_connector::Envelope::default();
+                                }
+                                if !js.fits(body.len(), &envelope) {
+                                    (
+                                        "413 Payload Too Large",
+                                        serde_json::json!({
+                                            "error": format!("the event is {} bytes, more than the bus takes ({} bytes at most)", body.len(), js.max_payload())
+                                        })
+                                        .to_string(),
+                                    )
+                                } else {
                                 match publish_with(host, name, js, &subject, body, incoming, Kind::Server, &envelope) {
                                     (hop, Ok(_)) => (
                                         "202 Accepted",
@@ -323,6 +345,7 @@ fn handle_http_in(
                                         })
                                         .to_string(),
                                     ),
+                                }
                                 }
                             }
                         },
@@ -367,9 +390,15 @@ fn linger_close(sock: &mut TcpStream) {
     }
 }
 
+/// Whether a request's headers gave way to its body yet: the log says it once.
+static HEADERS_GAVE_WAY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// The request headers that go on the bus with its body (ADR-0042, point 4),
 /// as an `api` flow would be given them (ADR-0039): in lower case, a repeat
-/// joined with ", ", none whose name reads as a credential.
+/// joined with ", ", none whose name reads as a credential. They are the
+/// request's, not a flow's (`implicit`): a flow reads them in
+/// `envelope.headers`, and no sink sends them on unless a flow sets them on
+/// an emit, so that a relay from http-in to a sink sends what it did before.
 fn request_envelope(head: &str, wanted: &[String]) -> vejas_connector::Envelope {
     let sent: Vec<(String, String)> = head
         .split("\r\n")
@@ -391,7 +420,7 @@ fn request_envelope(head: &str, wanted: &[String]) -> vejas_connector::Envelope 
                 .collect()
         })
         .unwrap_or_default();
-    vejas_connector::Envelope { headers, ..Default::default() }
+    vejas_connector::Envelope { headers, implicit: true, ..Default::default() }
 }
 
 /// A request header's value, its name matched without regard to case.
@@ -465,6 +494,10 @@ mod tests {
             ]
         );
         assert!(super::request_envelope(head, &[]).headers.iter().all(|(n, _)| n != "x-tenant"));
+        // the request's, not a flow's: no sink sends them on (ADR-0042)
+        assert!(envelope.implicit);
+        let all = vejas_connector::Carries::ALL;
+        assert!(envelope.sent_by(all).is_empty() && envelope.not_carried(vejas_connector::Carries::NOTHING).is_empty());
     }
 
     #[test]

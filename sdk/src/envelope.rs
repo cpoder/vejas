@@ -13,6 +13,9 @@ pub const KEY: &str = "Vejas-Key";
 pub const TIME: &str = "Vejas-Time";
 /// The header a stream reads to drop a duplicate (ADR-0043).
 pub const MSG_ID: &str = "Nats-Msg-Id";
+/// The header that marks a message's headers as a source's own (http-in's
+/// request headers): a flow reads them, no sink sends them on ([`Envelope::implicit`]).
+pub const IMPLICIT: &str = "Vejas-Implicit";
 
 /// At most this many headers on one emit (ADR-0043, point 2).
 pub const MAX_HEADERS: usize = 64;
@@ -32,6 +35,12 @@ pub struct Envelope {
     pub time: Option<i64>,
     /// The emit's id (ADR-0043): set by the runtime, never by a flow.
     pub id: Option<String>,
+    /// The headers are the source's own, not a flow's: http-in puts its
+    /// request's on the bus so that a flow can read them in
+    /// `envelope.headers`, and no sink sends them on unless a flow sets them
+    /// on an emit (ADR-0042). A relay from http-in to a sink sends what it
+    /// sent before headers went on the bus.
+    pub implicit: bool,
 }
 
 /// Which parts of an envelope a sink has a place for (ADR-0043, point 3).
@@ -40,18 +49,74 @@ pub struct Carries {
     pub key: bool,
     pub headers: bool,
     pub time: bool,
+    /// The emit's id: the runtime's, so no flow is refused for a sink that
+    /// does not send it.
+    pub id: bool,
 }
 
 impl Carries {
     /// A sink that sends the body alone.
-    pub const NOTHING: Carries = Carries { key: false, headers: false, time: false };
-    pub const ALL: Carries = Carries { key: true, headers: true, time: true };
+    pub const NOTHING: Carries = Carries { key: false, headers: false, time: false, id: false };
+    pub const ALL: Carries = Carries { key: true, headers: true, time: true, id: true };
+
+    /// What a sink's manifest says it sends in `OPTIONS` (ADR-0043, point 3):
+    /// `"body"` for the body alone, knowingly, or the parts it sends beside
+    /// it, `"key,headers"`, each one its driver has a place for (`can`).
+    /// None when the manifest says nothing: the driver's default goes.
+    pub fn declared(options: Option<&str>, can: Carries) -> Result<Option<Sends>, String> {
+        let Some(options) = options else { return Ok(None) };
+        if options.trim().eq_ignore_ascii_case("body") {
+            return Ok(Some(Sends::Body));
+        }
+        let mut parts = Carries::NOTHING;
+        for part in options.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+            let (named, has) = match part.to_ascii_lowercase().as_str() {
+                "key" => (&mut parts.key, can.key),
+                "headers" => (&mut parts.headers, can.headers),
+                "time" => (&mut parts.time, can.time),
+                "id" => (&mut parts.id, can.id),
+                _ => {
+                    return Err(format!(
+                        "OPTIONS is \"body\" or the parts the sink sends beside it, among key, headers, time and id, not {part:?}"
+                    ))
+                }
+            };
+            if !has {
+                return Err(format!("OPTIONS names {part}, which this driver has no place for"));
+            }
+            *named = true;
+        }
+        Ok(Some(Sends::Parts(parts)))
+    }
+}
+
+/// What a sink sends beside a message's body, as its manifest declares it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sends {
+    /// The body alone, knowingly (`OPTIONS = "body"`): nothing is named on
+    /// its hops, and no flow is refused for it.
+    Body,
+    /// These parts: a part a flow sets that is not among them is refused at
+    /// load, or named on the hop when the subject is computed.
+    Parts(Carries),
 }
 
 impl Envelope {
     /// Nothing set: no key, no header, no time, no id.
     pub fn is_empty(&self) -> bool {
         self.key.is_none() && self.headers.is_empty() && self.time.is_none() && self.id.is_none()
+    }
+
+    /// What a sink that carries `carries` sends of it: those parts, and of
+    /// the headers only those a flow set ([`Envelope::implicit`]).
+    pub fn sent_by(&self, carries: Carries) -> Envelope {
+        Envelope {
+            key: self.key.clone().filter(|_| carries.key),
+            headers: if carries.headers && !self.implicit { self.headers.clone() } else { Vec::new() },
+            time: self.time.filter(|_| carries.time),
+            id: self.id.clone().filter(|_| carries.id),
+            implicit: false,
+        }
     }
 
     /// The parts a flow set (the id is the runtime's), as the trace names them.
@@ -70,12 +135,14 @@ impl Envelope {
     }
 
     /// The parts set here that a sink carrying `carries` would not send.
+    /// Headers a source let in ([`Envelope::implicit`]) are no flow's: no
+    /// sink sends them, and none is said to drop them.
     pub fn not_carried(&self, carries: Carries) -> Vec<&'static str> {
         let mut parts = Vec::new();
         if self.key.is_some() && !carries.key {
             parts.push("key");
         }
-        if !self.headers.is_empty() && !carries.headers {
+        if !self.headers.is_empty() && !self.implicit && !carries.headers {
             parts.push("headers");
         }
         if self.time.is_some() && !carries.time {
@@ -107,26 +174,67 @@ impl Envelope {
     }
 
     /// The bus's and the runtime's headers left out: the message's own, by
-    /// name.
+    /// name, sorted, a repeat joined with ", " as `request.headers` is. The
+    /// bus keeps no order between names: sorted, a message reads the same at
+    /// every run of it (ADR-0001). One sort, then one pass: no name is
+    /// looked for among those kept.
     pub fn own_headers(headers: impl IntoIterator<Item = (String, String)>) -> Vec<(String, String)> {
-        let mut own: Vec<(String, String)> = Vec::new();
-        for (name, value) in headers {
-            if reserved(&name) {
-                continue;
-            }
-            // a header sent twice is joined with ", ", as `request.headers` is
-            match own.iter_mut().find(|(n, _)| *n == name) {
-                Some((_, seen)) => {
+        let mut all: Vec<(String, String)> = headers.into_iter().filter(|(name, _)| !reserved(name)).collect();
+        // stable: the values of a repeated name keep the order they came in
+        all.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut own: Vec<(String, String)> = Vec::with_capacity(all.len());
+        for (name, value) in all {
+            match own.last_mut() {
+                Some((last, seen)) if *last == name => {
                     seen.push_str(", ");
                     seen.push_str(&value);
                 }
-                None => own.push((name, value)),
+                _ => own.push((name, value)),
             }
         }
-        // the bus keeps no order between names: sorted, a message reads the
-        // same at every run of it (ADR-0001)
-        own.sort_by(|a, b| a.0.cmp(&b.0));
         own
+    }
+
+    /// The same, bounded as an emit is (ADR-0043, point 2): what a message
+    /// from outside Vejas came with, read at the bus. A name that is no
+    /// header name a flow could set, or longer than [`MAX_NAME`], and a
+    /// value with a line break or a NUL, are left out; of the rest, the
+    /// first [`MAX_HEADERS`] by name, within [`MAX_BYTES`] with the key.
+    /// What is left out is counted in the second value. At most
+    /// [`MAX_SCANNED`] values are read at all.
+    pub fn own_headers_bounded(
+        headers: impl IntoIterator<Item = (String, String)>,
+        key_len: usize,
+    ) -> (Vec<(String, String)>, usize) {
+        let mut left_out = 0;
+        let mut scanned = 0;
+        let fit: Vec<(String, String)> = headers
+            .into_iter()
+            .filter(|(name, value)| {
+                scanned += 1;
+                let fits = scanned <= MAX_SCANNED
+                    && (reserved(name)
+                        || name.len() <= MAX_NAME
+                            && !name.is_empty()
+                            && name.bytes().all(token_byte)
+                            && !value.contains(['\r', '\n', '\0']));
+                left_out += usize::from(!fits);
+                fits
+            })
+            .collect();
+        let mut own = Envelope::own_headers(fit);
+        let mut size = key_len;
+        let mut kept = 0;
+        for (name, value) in &own {
+            if kept == MAX_HEADERS || size + name.len() + value.len() > MAX_BYTES {
+                break;
+            }
+            size += name.len() + value.len();
+            kept += 1;
+        }
+        left_out += own.len() - kept;
+        own.truncate(kept);
+        (own, left_out)
     }
 
     /// The envelope as a flow reads it in `envelope` (ADR-0042, point 3),
@@ -170,6 +278,9 @@ impl Envelope {
         if let Some(id) = &self.id {
             kept.insert("id".into(), id.clone().into());
         }
+        if self.implicit && !self.headers.is_empty() {
+            kept.insert("implicit".into(), true.into());
+        }
         serde_json::Value::Object(kept)
     }
 
@@ -183,14 +294,20 @@ impl Envelope {
                 .unwrap_or_default(),
             time: kept["time"].as_i64(),
             id: kept["id"].as_str().map(str::to_string),
+            implicit: kept["implicit"].as_bool().unwrap_or(false),
         }
     }
 }
 
+/// At most this many header values of a message are read at all: past
+/// them, a message from outside costs no more to read.
+pub const MAX_SCANNED: usize = 1024;
+
 /// A name the bus or the runtime own, whatever its case: `Nats-…`, `Vejas-…`,
 /// `traceparent`, `tracestate` (ADR-0042, point 1).
 pub fn reserved(name: &str) -> bool {
-    let starts = |prefix: &str| name.len() >= prefix.len() && name[..prefix.len()].eq_ignore_ascii_case(prefix);
+    // bytes: a name cut inside a character is no prefix, and no panic
+    let starts = |prefix: &str| name.as_bytes().get(..prefix.len()).is_some_and(|start| start.eq_ignore_ascii_case(prefix.as_bytes()));
     starts("nats-") || starts("vejas-") || name.eq_ignore_ascii_case("traceparent") || name.eq_ignore_ascii_case("tracestate")
 }
 
@@ -335,14 +452,14 @@ mod tests {
         assert!(many.check().unwrap_err().contains("65 headers"));
         let big = Envelope { key: Some("k".repeat(MAX_BYTES)), headers: vec![("h".into(), "v".into())], ..Envelope::default() };
         assert!(big.check().unwrap_err().contains("at most 16384"));
-        let fine = Envelope { key: Some("k".into()), headers: vec![("h".into(), "v".into())], time: Some(1), id: None };
+        let fine = Envelope { key: Some("k".into()), headers: vec![("h".into(), "v".into())], time: Some(1), ..Envelope::default() };
         assert!(fine.check().is_ok());
         assert!(Envelope { key: Some("a\nb".into()), ..Envelope::default() }.check().is_err());
     }
 
     #[test]
     fn what_a_sink_does_not_carry_is_named() {
-        let e = Envelope { key: Some("k".into()), headers: vec![("h".into(), "v".into())], time: Some(1), id: Some("i".into()) };
+        let e = Envelope { key: Some("k".into()), headers: vec![("h".into(), "v".into())], time: Some(1), id: Some("i".into()), implicit: false };
         assert_eq!(e.not_carried(Carries::NOTHING), vec!["key", "headers", "time"]);
         assert_eq!(e.not_carried(Carries { headers: true, ..Carries::NOTHING }), vec!["key", "time"]);
         assert!(e.not_carried(Carries::ALL).is_empty());
@@ -363,8 +480,84 @@ mod tests {
     }
 
     #[test]
+    fn a_name_cut_inside_a_character_is_no_prefix() {
+        // byte 5 of "natsé" and byte 6 of "vejasé" fall inside the é
+        for name in ["natsé", "vejasé", "é", "trace\u{e9}parent"] {
+            assert!(!reserved(name), "{name}");
+        }
+        assert!(reserved("NATS-é"));
+    }
+
+    #[test]
+    fn what_a_message_came_with_is_bounded_as_an_emit_is() {
+        // a name no flow could set, or too long, and a value with a NUL stay out
+        let (own, left_out) = Envelope::own_headers_bounded(
+            vec![
+                ("bad name".to_string(), "v".to_string()),
+                ("n".repeat(MAX_NAME + 1), "v".into()),
+                ("nul".into(), "a\0b".into()),
+                ("Nats-Msg-Id".into(), "1".into()),
+                ("ok".into(), "v".into()),
+            ],
+            0,
+        );
+        assert_eq!((own, left_out), (vec![("ok".to_string(), "v".to_string())], 3));
+        // the first MAX_HEADERS by name
+        let many: Vec<(String, String)> = (0..MAX_HEADERS + 10).map(|i| (format!("h{i:03}"), "v".into())).collect();
+        let (own, left_out) = Envelope::own_headers_bounded(many, 0);
+        assert_eq!((own.len(), left_out), (MAX_HEADERS, 10));
+        assert_eq!(own[0].0, "h000");
+        // within MAX_BYTES with the key
+        let big = vec![("a".to_string(), "x".repeat(MAX_BYTES / 2)), ("b".into(), "y".repeat(MAX_BYTES / 2))];
+        let (own, left_out) = Envelope::own_headers_bounded(big, 10);
+        assert_eq!((own.len(), left_out), (1, 1));
+        // past MAX_SCANNED values, none is read
+        let flood: Vec<(String, String)> = (0..MAX_SCANNED + 5).map(|i| (format!("f{i}"), "v".into())).collect();
+        let (own, left_out) = Envelope::own_headers_bounded(flood, 0);
+        assert_eq!((own.len(), left_out), (MAX_HEADERS, MAX_SCANNED + 5 - MAX_HEADERS));
+    }
+
+    #[test]
+    fn a_repeated_header_is_joined_in_the_order_it_came() {
+        let own = Envelope::own_headers(vec![
+            ("b".to_string(), "1".to_string()),
+            ("a".into(), "x".into()),
+            ("b".into(), "2".into()),
+            ("b".into(), "3".into()),
+        ]);
+        assert_eq!(own, vec![("a".to_string(), "x".to_string()), ("b".into(), "1, 2, 3".into())]);
+    }
+
+    #[test]
+    fn a_manifest_declares_what_its_sink_sends() {
+        let can = Carries { key: true, headers: true, time: false, id: true };
+        assert_eq!(Carries::declared(None, can), Ok(None));
+        assert_eq!(Carries::declared(Some("body"), can), Ok(Some(Sends::Body)));
+        assert_eq!(Carries::declared(Some(" Body "), can), Ok(Some(Sends::Body)));
+        assert_eq!(
+            Carries::declared(Some("key, headers"), can),
+            Ok(Some(Sends::Parts(Carries { key: true, headers: true, ..Carries::NOTHING })))
+        );
+        assert!(Carries::declared(Some("key,time"), can).unwrap_err().contains("no place for"));
+        assert!(Carries::declared(Some("key,partition"), can).unwrap_err().contains("\"partition\""));
+    }
+
+    #[test]
+    fn a_sources_own_headers_are_read_and_never_sent_on() {
+        let given = Envelope { headers: vec![("x-correlation-id".into(), "c-1".into())], implicit: true, ..Envelope::default() };
+        assert!(given.sent_by(Carries::ALL).is_empty());
+        assert!(given.not_carried(Carries::NOTHING).is_empty(), "nothing a flow set is dropped");
+        let set = Envelope { implicit: false, ..given.clone() };
+        assert_eq!(set.sent_by(Carries { headers: true, ..Carries::NOTHING }).headers, set.headers);
+        assert_eq!(set.not_carried(Carries::NOTHING), vec!["headers"]);
+        let e = Envelope { key: Some("k".into()), time: Some(1), id: Some("i".into()), ..set };
+        let sent = e.sent_by(Carries { key: true, ..Carries::NOTHING });
+        assert_eq!((sent.key.as_deref(), sent.headers.len(), sent.time, sent.id), (Some("k"), 0, None, None));
+    }
+
+    #[test]
     fn a_kept_envelope_comes_back_the_same() {
-        let e = Envelope { key: Some("k".into()), headers: vec![("h".into(), "v".into())], time: Some(7), id: Some("s:1:0:u".into()) };
+        let e = Envelope { key: Some("k".into()), headers: vec![("h".into(), "v".into())], time: Some(7), id: Some("s:1:0:u".into()), implicit: true };
         assert_eq!(Envelope::from_kept(&e.to_kept()), e);
         assert_eq!(Envelope::default().to_kept(), serde_json::Value::Null);
     }

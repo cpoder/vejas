@@ -5,7 +5,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
-use vejas_connector::{answer_text, Carries};
+use vejas_connector::{answer_text, Carries, Failed};
 use vejas_connector::offsets::{offset_get, offset_put, open_offset_store};
 
 use crate::bus;
@@ -73,17 +73,30 @@ impl Driver for ExecSink {
         "sink:exec"
     }
     fn about(&self) -> &'static str {
-        "Consumes SUBJECT; pipes each message body to CMD's stdin. Any language, no NATS client. ENV = {\"KEY\": secret(\"…\")} is handed to the child environment (secrets never touch argv). What a message carries beside its body is in the child's environment too, when it has it: VEJAS_KEY, VEJAS_HEADERS (a JSON doc), VEJAS_TIME (milliseconds), VEJAS_EMIT_ID. Config: CMD, SUBJECT, ENV (optional)."
+        "Consumes SUBJECT; pipes each message body to CMD's stdin. Any language, no NATS client. ENV = {\"KEY\": secret(\"…\")} is handed to the child environment (secrets never touch argv). OPTIONS names what CMD reads beside the body, among key, headers, time and id (e.g. \"key,headers\"): each is in the child's environment when a message has it, as VEJAS_KEY, VEJAS_HEADERS (a JSON doc), VEJAS_TIME (milliseconds), VEJAS_EMIT_ID. Without OPTIONS, the body alone. Config: CMD, SUBJECT, ENV (optional), OPTIONS (optional)."
     }
+    /// It has a place for every part, in the child's environment.
     fn carries(&self) -> Carries {
         Carries::ALL
+    }
+    /// A command reads what its recipe says it reads: a manifest names the
+    /// parts in `OPTIONS`, and with none the sink sends the body alone. A
+    /// flow that sets a part on its subject is refused at load until then.
+    fn carries_by_default(&self) -> Carries {
+        Carries::NOTHING
     }
     fn run(&self, ctx: &Ctx) -> Result<(), String> {
         let cmd = ctx.config.str("CMD").ok_or("CMD required")?;
         let subject = ctx.subject(&ctx.config.str("SUBJECT").ok_or("SUBJECT required")?);
         let name = ctx.name.clone();
         let env = ctx.config.env_vars();
-        ctx.consume_carrying(&subject, self.carries(), move |data, envelope, trace| {
+        // the sink sets these from each message: one the manifest set would
+        // stand or not by whether the message has that part
+        if let Some((taken, _)) = env.iter().find(|(var, _)| CARRIED_VARS.contains(&var.as_str())) {
+            return Err(format!("ENV sets {taken}, which the sink sets from what a message carries: give it another name"));
+        }
+        let sends = ctx.sends(self.carries(), self.carries_by_default())?;
+        ctx.consume_carrying(&subject, sends, move |data, envelope, trace| -> Result<Option<String>, Failed> {
             let mut child = shell(&cmd);
             child
                 .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
@@ -125,11 +138,14 @@ impl Driver for ExecSink {
             if out.status.success() {
                 Ok(answer_text(out.stdout))
             } else {
-                Err(format!("{name}: exit {:?}: {}", out.status.code(), String::from_utf8_lossy(&out.stderr).trim()))
+                Err(format!("{name}: exit {:?}: {}", out.status.code(), String::from_utf8_lossy(&out.stderr).trim()).into())
             }
         })
     }
 }
+
+/// The variables an exec sink sets from what a message carries (ADR-0043).
+const CARRIED_VARS: [&str; 4] = ["VEJAS_KEY", "VEJAS_HEADERS", "VEJAS_TIME", "VEJAS_EMIT_ID"];
 
 // ───────────────────────── source: streaming exec ─────────────────────────
 

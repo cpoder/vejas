@@ -160,8 +160,15 @@ pub struct Extras {
 /// and what their ids start with. Moved from the run as it is: the record's
 /// thread writes it out.
 pub struct EmitOptions {
-    /// `<stream>:<sequence>`: the id of the emit at `n` is `<ids>:<n>:<unit>`.
+    /// `<stream>:<sequence>`: the id of the emit at `n` is
+    /// `<ids>:<n>:<unit>:<hash>`, its hash at `hashes[n]`.
     pub ids: Option<String>,
+    /// Each emit's hash of what it published (ADR-0043), in order, when the
+    /// run's emits have ids.
+    pub hashes: Vec<u64>,
+    /// The places of the emits the stream dropped for a duplicate of one it
+    /// holds (ADR-0043): their copy is the first's.
+    pub duplicates: Vec<usize>,
     /// How many emits the run made.
     pub count: usize,
     pub options: Vec<(usize, Envelope)>,
@@ -2599,6 +2606,21 @@ impl Shown {
         shown_json(&self.0, v)
     }
 
+    /// What a dead letter kept of its message beside the payload (its key,
+    /// headers, time and id, ADR-0042): masked as the record masks an
+    /// envelope (`headers_masked`, then as a payload is). A public page is
+    /// shown none of its headers, as its record keeps none (ADR-0041).
+    pub fn carried(&self, carried: &Value, public: bool) -> Value {
+        let mut kept = carried.clone();
+        if public {
+            if let Some(fields) = kept.as_object_mut() {
+                fields.remove("headers");
+                fields.remove("implicit");
+            }
+        }
+        shown_json(&self.0, &headers_masked(kept))
+    }
+
     /// A text the bus carried whole, a dead letter's payload: past
     /// `INPUT_MAX`, only its start, as the record keeps a payload.
     pub fn payload(&self, text: &str) -> String {
@@ -2775,7 +2797,7 @@ fn render(span: &Span, extras: &Extras, scrub: &Scrub) -> String {
         }
         if let Some(envelope) = extras.envelope.as_ref().filter(|e| !e.is_empty()) {
             out.push_str(r#","envelope":"#);
-            write_shown(&mut out, &envelope.to_kept(), scrub);
+            write_shown(&mut out, &headers_masked(envelope.to_kept()), scrub);
         }
     }
     if scrub.public.is_some() {
@@ -2786,9 +2808,11 @@ fn render(span: &Span, extras: &Extras, scrub: &Scrub) -> String {
 }
 
 /// The options of a run's emits, with their ids (ADR-0042, ADR-0043):
-/// `"emit_options":[{"emit":n,"id":…,"key":…,"headers":{…},"time":…}]`, for
-/// each emit that has an id or options, the first `EMITS_MAX`. Masked as a
-/// payload is (ADR-0017): a header named as a credential shows `<masked>`.
+/// `"emit_options":[{"emit":n,"id":…,"duplicate":true,"key":…,"headers":{…},"time":…}]`,
+/// for each emit that has an id or options, the first `EMITS_MAX`;
+/// `duplicate` when the stream dropped it for one it holds. Masked as a
+/// request's headers and a payload are (ADR-0039, ADR-0017): a header whose
+/// name reads as a credential's, or a key named as one, shows `<masked>`.
 fn write_options(out: &mut String, options: &EmitOptions, unit: &str, scrub: &Scrub) {
     out.push_str(r#","emit_options":["#);
     let mut set = options.options.iter().peekable();
@@ -2810,12 +2834,15 @@ fn write_options(out: &mut String, options: &EmitOptions, unit: &str, scrub: &Sc
         push_u64(out, n as u64);
         if let Some(ids) = &options.ids {
             out.push_str(r#","id":"#);
-            json_string(out, &format!("{ids}:{n}:{unit}"));
+            json_string(out, &emit_id(ids, n, unit, options.hashes.get(n).copied().unwrap_or_default()));
+        }
+        if options.duplicates.contains(&n) {
+            out.push_str(r#","duplicate":true"#);
         }
         if let Some(own) = own {
             // the doc's fields, masked as a payload is, after the emit's own
             shown.clear();
-            write_shown(&mut shown, &own.to_kept(), scrub);
+            write_shown(&mut shown, &headers_masked(own.to_kept()), scrub);
             match shown.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
                 Some("") => {}
                 Some(fields) => {
@@ -2831,6 +2858,30 @@ fn write_options(out: &mut String, options: &EmitOptions, unit: &str, scrub: &Sc
         out.push('}');
     }
     out.push(']');
+}
+
+/// The id of a flow's emit (ADR-0043): its message (`<stream>:<sequence>`,
+/// `ids`), its place among the run's emits, the flow, and the hash of what
+/// it published (subject, payload, options), 16 hex digits. A run that
+/// takes another branch at a redelivery publishes other emits, which other
+/// ids name: only a true copy is dropped.
+pub fn emit_id(ids: &str, n: usize, unit: &str, hash: u64) -> String {
+    format!("{ids}:{n}:{unit}:{hash:016x}")
+}
+
+/// An envelope's doc ([`Envelope::to_kept`]) with the value of each header
+/// whose name reads as a credential's masked, as a request's headers are
+/// (ADR-0039): the payload's masks that follow (ADR-0017) read a key's name,
+/// and `Cookie` or `X-Session-Id` is none they know.
+pub fn headers_masked(mut kept: Value) -> Value {
+    if let Some(headers) = kept.get_mut("headers").and_then(Value::as_object_mut) {
+        for (name, value) in headers.iter_mut() {
+            if crate::secrets::header_carries_credential(name) {
+                *value = Value::String(MASKED.into());
+            }
+        }
+    }
+    kept
 }
 
 /// A doc of the runtime's making, written as JSON and masked as a payload is
@@ -3136,45 +3187,70 @@ mod tests {
     fn an_emits_options_are_shown_with_its_id_and_masked() {
         let options = EmitOptions {
             ids: Some("VEJAS:42".into()),
+            hashes: vec![0x1f, 0xab_cdef_0123_4567, 7],
+            duplicates: vec![2],
             count: 3,
             options: vec![(
                 1,
                 Envelope {
                     key: Some("customer-7".into()),
-                    headers: vec![("Authorization".into(), "Bearer s3cr3t-token".into()), ("eventType".into(), "order.accepted".into())],
+                    headers: vec![
+                        ("Authorization".into(), "Bearer s3cr3t-token".into()),
+                        ("eventType".into(), "order.accepted".into()),
+                        // names the payload's key masks do not know (ADR-0039 reads them)
+                        ("Cookie".into(), "session=SESS-111aaa".into()),
+                        ("X-Session-Id".into(), "SESS-111aaa".into()),
+                        ("Ocp-Apim-Subscription-Key".into(), "APIM-222bbb".into()),
+                        ("x-functions-key".into(), "FUNC-333ccc".into()),
+                        ("X-Access-Key".into(), "ACC-444ddd".into()),
+                    ],
                     time: Some(1_795_774_500_123),
-                    id: None,
+                    ..Envelope::default()
                 },
             )],
         };
         let given = Envelope {
             key: Some("in-key".into()),
-            headers: vec![("x-api-key".into(), "k-123".into()), ("x-correlation-id".into(), "c-1".into())],
+            headers: vec![("x-api-key".into(), "k-123".into()), ("x-correlation-id".into(), "c-1".into()), ("X-AuthToken".into(), "camel-999".into())],
             time: None,
-            id: Some("VEJAS:41:0:flow:upstream".into()),
+            id: Some("VEJAS:41:0:flow:upstream:00000000000000ff".into()),
+            implicit: false,
         };
         let extras = Extras::new().options(Some(options)).envelope(Some(given));
         let r = rendered(&span(), extras, &[]);
         let shown = r["emit_options"].as_array().unwrap();
         assert_eq!(shown.len(), 3, "every emit has its id: {r}");
-        assert_eq!(shown[0], json!({"emit": 0, "id": "VEJAS:42:0:flow:orders"}));
+        assert_eq!(shown[0], json!({"emit": 0, "id": "VEJAS:42:0:flow:orders:000000000000001f"}));
         assert_eq!(shown[1]["key"], "customer-7");
         assert_eq!(shown[1]["time"], 1_795_774_500_123_i64);
         assert_eq!(shown[1]["headers"]["eventType"], "order.accepted");
-        assert_eq!(shown[1]["headers"]["Authorization"], MASKED, "{r}");
-        assert_eq!(shown[1]["id"], "VEJAS:42:1:flow:orders");
+        for name in ["Authorization", "Cookie", "X-Session-Id", "Ocp-Apim-Subscription-Key", "x-functions-key", "X-Access-Key"] {
+            assert_eq!(shown[1]["headers"][name], MASKED, "{name}: {r}");
+        }
+        assert_eq!(shown[1]["id"], "VEJAS:42:1:flow:orders:00abcdef01234567");
+        assert_eq!(shown[2], json!({"emit": 2, "id": "VEJAS:42:2:flow:orders:0000000000000007", "duplicate": true}));
         assert_eq!(r["envelope"]["key"], "in-key");
         assert_eq!(r["envelope"]["headers"]["x-api-key"], MASKED, "{r}");
+        assert_eq!(r["envelope"]["headers"]["X-AuthToken"], MASKED, "camelCase reads as snake_case: {r}");
         assert_eq!(r["envelope"]["headers"]["x-correlation-id"], "c-1");
-        assert!(!r.to_string().contains("s3cr3t") && !r.to_string().contains("k-123"));
+        let text = r.to_string();
+        for secret in ["s3cr3t", "k-123", "SESS-111aaa", "APIM-222bbb", "FUNC-333ccc", "ACC-444ddd", "camel-999"] {
+            assert!(!text.contains(secret), "{secret}: {text}");
+        }
         // no ids and no options: nothing to show
-        let r = rendered(&span(), Extras::new().options(Some(EmitOptions { ids: None, count: 2, options: vec![] })), &[]);
+        let r = rendered(&span(), Extras::new().options(Some(EmitOptions { ids: None, hashes: vec![], duplicates: vec![], count: 2, options: vec![] })), &[]);
         assert!(r.get("emit_options").is_none(), "{r}");
         // a public record keeps none of it: a key or a header is the event's text
         let mut sc = scrub(&[]);
         sc.public = Some(Declared::of(vec!["vx.>".into()]));
         let extras = Extras::new()
-            .options(Some(EmitOptions { ids: Some("VEJAS:1".into()), count: 1, options: vec![(0, Envelope { key: Some("alice".into()), ..Envelope::default() })] }))
+            .options(Some(EmitOptions {
+                ids: Some("VEJAS:1".into()),
+                hashes: vec![1],
+                duplicates: vec![0],
+                count: 1,
+                options: vec![(0, Envelope { key: Some("alice".into()), ..Envelope::default() })],
+            }))
             .envelope(Some(Envelope { key: Some("alice".into()), ..Envelope::default() }));
         let out = render(&span(), &extras, &sc);
         assert!(!out.contains("alice") && !out.contains("emit_options") && !out.contains("envelope"), "{out}");

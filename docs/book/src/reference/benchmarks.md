@@ -19,9 +19,9 @@ yours.
 | Tracing, runtime CPU per flow hop | 72.5 µs before tracing; +1.5 µs with no exporter (1.5 to 4.5 over four series), +10.5 µs exporting every span, +4 µs one trace in ten | `bench/trace-cost.sh` |
 | Trace record, runtime CPU per flow hop | 74 to 75.5 µs with the record off; +17.5 to +20 µs recording every hop, +12 to +13.5 µs without payloads, +3.5 to +4 µs one trace in ten (two series) | `bench/trace-cost.sh` |
 | Trace record's steps, runtime CPU per flow hop | +3.5 to +5.5 µs over the record without them, about 2 of it on the record's thread, on a flow of eleven statements (two series of eight alternating pairs) | `bench/pairs.sh` |
-| Emit ids (ADR-0043), CPU per flow hop | with each emit's id, the default: +2.8 µs in the runtime (of 104) and +4.8 µs in the NATS server over the runtime before them; +4 µs and +5 µs over the same runtime with `VEJAS_EMIT_IDS=off`, itself +1 µs over before (three series of eight alternating pairs) | `bench/pairs.sh` |
-| Emit ids, NATS memory | about 250 bytes an id held for the stream's duplicate window (two minutes by default): 50 MB more for 200 000 emits | `bench/flow-only.sh 200000` |
-| Emit options (ADR-0042), runtime CPU per flow hop | +13 µs for an emit with a key, two headers and a time over one without, half of it on the record's thread (eight alternating pairs) | `bench/pairs.sh` |
+| Emit ids (ADR-0043), CPU per flow hop | with each emit's id and its hash, the default: +4.5 µs in the runtime (of 105) and +9 µs in the NATS server over the runtime before them; +4.5 µs and +6 µs over the same runtime with `VEJAS_EMIT_IDS=off`, itself +2.5 µs and +3 µs over before (three series of eight alternating pairs; a pair moves by up to 20 µs, the medians by 2) | `bench/pairs.sh` |
+| Emit ids, NATS memory | about 250 bytes an id held for the stream's duplicate window (two minutes by default): 40 to 58 MB more for 200 000 emits (three pairs) | `bench/flow-only.sh 200000` |
+| Emit options (ADR-0042), runtime CPU per flow hop | +12.5 µs for an emit with a key, two headers and a time over one without, half of it on the record's thread, which masks the headers by name too and keeps what it read of a name: +19 µs without that (eight alternating pairs) | `bench/pairs.sh` |
 | Trace record, NATS memory per trace kept | 200 to 450 bytes (the subject index) | `bench/trace-subjects.py` |
 | MQTT loopback, QoS 1 both ways, real mosquitto | 2 070 rt/s, 5 000/5 000 | `bench/broker-mqtt.sh 5000` |
 | Cluster: instance kill -9 under load | 20 000/20 000, zero loss | `bench/cluster.sh` |

@@ -6,6 +6,9 @@ use vejas_connector::answer_text;
 use crate::connectors::http_client::http_post;
 use crate::connectors::{Ctx, Driver};
 
+/// The subject it reads unless its manifest says another.
+const SUBJECT: &str = "slack.out";
+
 pub(super) struct SlackOut;
 impl Driver for SlackOut {
     fn kind(&self) -> &'static str {
@@ -14,8 +17,13 @@ impl Driver for SlackOut {
     fn about(&self) -> &'static str {
         "Consumes vx.slack.out and posts {text} to a Slack webhook (DRY-RUN if unset). Config: SUBJECT, WEBHOOK_URL."
     }
+    /// The subject it reads when its manifest names none: a flow's emit on
+    /// it is checked against what it sends (ADR-0043, point 3).
+    fn default_subject(&self) -> Option<&'static str> {
+        Some(SUBJECT)
+    }
     fn run(&self, ctx: &Ctx) -> Result<(), String> {
-        let subject = ctx.subject(&ctx.config.str_or("SUBJECT", "slack.out"));
+        let subject = ctx.subject(&ctx.config.str_or("SUBJECT", SUBJECT));
         let webhook = ctx
             .config
             .str("WEBHOOK_URL")

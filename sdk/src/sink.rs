@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use crate::bus;
 use crate::dlq::to_dlq;
-use crate::envelope::{Carries, Envelope};
+use crate::envelope::{Carries, Envelope, Sends};
 use crate::hop::{summarize, trace_preview, HopEvent};
 use crate::pull::ack_wait;
 use crate::span::{now_nanos, Kind, Span};
@@ -12,7 +12,31 @@ use crate::trace;
 use crate::{Ctx, MAX_DELIVERIES};
 
 /// What a sink does with one message: see [`Ctx::consume`].
-type Handler<'a> = dyn Fn(&[u8], &Envelope, &trace::Context) -> Result<Option<String>, String> + 'a;
+type Handler<'a> = dyn Fn(&[u8], &Envelope, &trace::Context) -> Result<Option<String>, Failed> + 'a;
+
+/// Why a sink did not deliver one message.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Failed {
+    /// A later delivery may go through: the system is down, it answered an
+    /// error. The message is tried again, and parked in the dead-letter
+    /// queue past `MAX_DELIVERIES`.
+    Again(String),
+    /// No later delivery can change it (a header value HTTP cannot carry): the
+    /// message is parked in the dead-letter queue at once, with the reason.
+    Lasting(String),
+}
+
+impl From<String> for Failed {
+    fn from(error: String) -> Failed {
+        Failed::Again(error)
+    }
+}
+
+impl From<&str> for Failed {
+    fn from(error: &str) -> Failed {
+        Failed::Again(error.to_string())
+    }
+}
 
 impl Ctx {
     /// The sink loop: a durable pull consumer on `subject`, one call of
@@ -30,27 +54,37 @@ impl Ctx {
         subject: &str,
         handler: impl Fn(&[u8], &trace::Context) -> Result<Option<String>, String>,
     ) -> Result<(), String> {
-        self.consume_with(subject, Carries::NOTHING, &|data, _, trace| handler(data, trace))
+        let sends = if self.body_alone() { Sends::Body } else { Sends::Parts(Carries::NOTHING) };
+        self.consume_with(subject, sends, &|data, _, trace| handler(data, trace).map_err(Failed::Again))
     }
 
     /// The same loop for a sink that has a place for some of what a message
-    /// carries beside its body (ADR-0042, ADR-0043): `handler` gets the key,
-    /// headers, time and id the message came with. A part the sink does not
-    /// carry is named on its hop, never dropped in silence. A manifest that
-    /// says `OPTIONS = "body"` sends the body alone, knowingly: the handler
-    /// gets an empty envelope, and nothing is named.
+    /// carries beside its body (ADR-0042, ADR-0043): `handler` gets the parts
+    /// of the key, headers, time and id the message came with that `sends`
+    /// says the sink sends ([`Ctx::sends`]). A part a flow set that the sink
+    /// does not send is named on its hop, never dropped in silence; with
+    /// [`Sends::Body`] (`OPTIONS = "body"`) the sink sends the body alone,
+    /// knowingly, and nothing is named. A [`Failed::Lasting`] failure is a
+    /// dead letter at once.
     pub fn consume_carrying(
         &self,
         subject: &str,
-        carries: Carries,
-        handler: impl Fn(&[u8], &Envelope, &trace::Context) -> Result<Option<String>, String>,
+        sends: Sends,
+        handler: impl Fn(&[u8], &Envelope, &trace::Context) -> Result<Option<String>, Failed>,
     ) -> Result<(), String> {
-        self.consume_with(subject, carries, &handler)
+        self.consume_with(subject, sends, &handler)
     }
 
     /// Whether this sink's manifest asks for the body alone (`OPTIONS = "body"`).
     pub fn body_alone(&self) -> bool {
-        self.config.str("OPTIONS").is_some_and(|o| o.eq_ignore_ascii_case("body"))
+        self.config.str("OPTIONS").is_some_and(|o| o.trim().eq_ignore_ascii_case("body"))
+    }
+
+    /// What this sink sends beside a message's body (ADR-0043, point 3): what
+    /// its manifest's `OPTIONS` declares among the parts its driver has a
+    /// place for (`can`), else `default`.
+    pub fn sends(&self, can: Carries, default: Carries) -> Result<Sends, String> {
+        Ok(Carries::declared(self.config.str("OPTIONS").as_deref(), can)?.unwrap_or(Sends::Parts(default)))
     }
 
     /// The loop itself, compiled once for every sink: a closure per driver
@@ -58,11 +92,10 @@ impl Ctx {
     fn consume_with(
         &self,
         subject: &str,
-        carries: Carries,
+        sends: Sends,
         handler: &Handler,
     ) -> Result<(), String> {
         let ctx = self;
-        let body_alone = ctx.body_alone();
         // said once on the log, on every hop in the record and the events
         let mut said_not_sent = false;
         let js = ctx.jetstream()?;
@@ -105,20 +138,19 @@ impl Ctx {
                 let hop = trace::Hop::begin(trace::of(&msg));
                 let carried = hop.context();
                 let preview = trace_preview(&msg.data);
-                let envelope = if body_alone { Envelope::default() } else { msg.envelope() };
-                // what the message carries that this sink has no place for
-                let not_sent = envelope.not_carried(carries);
+                // what the message came with, which its dead letter keeps
+                let kept = msg.envelope();
+                let (envelope, not_sent) = match sends {
+                    Sends::Body => (Envelope::default(), Vec::new()),
+                    // what a flow set that this sink has no place for
+                    Sends::Parts(parts) => (kept.sent_by(parts), kept.not_carried(parts)),
+                };
                 if !not_sent.is_empty() && !said_not_sent {
                     said_not_sent = true;
-                    eprintln!(
-                        "[{}] the {} of the messages on {subject} are not sent: this sink has no place for them (OPTIONS = \"body\" in its manifest says it knowingly)",
-                        ctx.name,
-                        not_sent.join(", ")
-                    );
+                    eprintln!("[{}] {}", ctx.name, not_sent_line(&not_sent, subject));
                 }
                 let t0 = Instant::now();
                 let start_nanos = now_nanos();
-                let kept = if body_alone { msg.envelope() } else { envelope.clone() };
                 match handler(&msg.data, &envelope, &carried) {
                     Ok(response) => {
                         let latency = t0.elapsed();
@@ -143,16 +175,25 @@ impl Ctx {
                         });
                         let _ = msg.ack();
                     }
-                    Err(e) => {
+                    Err(failed) => {
                         let latency = t0.elapsed();
-                        // poison guard: give up after MAX_DELIVERIES attempts
+                        // poison guard: give up after MAX_DELIVERIES attempts,
+                        // or at once when no delivery could change it
                         let delivery = msg.delivery();
                         let delivered = delivery.as_ref().map(|i| i.delivered).unwrap_or(1);
+                        let (e, lasting) = match failed {
+                            Failed::Again(e) => (e, false),
+                            Failed::Lasting(e) => (e, true),
+                        };
                         // Poison: park it in the DLQ, then ack — publish before ack
                         // so it is never lost (ADR-0015). On DLQ failure, nak.
-                        let parked = (delivered >= MAX_DELIVERIES)
+                        let parked = (lasting || delivered >= MAX_DELIVERIES)
                             .then(|| to_dlq(&js, &ctx.name, subject, delivered, &e, &msg.data, "", Some(&carried), delivery.as_ref().map(bus::Delivery::message), &durable, &kept));
                         let (ring_error, dead_lettered) = match &parked {
+                            Some(Ok(())) if lasting => {
+                                eprintln!("[{}] {e} -> DLQ at once: no delivery could change it", ctx.name);
+                                (format!("{e} — dead-lettered at once: no delivery could change it"), true)
+                            }
                             Some(Ok(())) => {
                                 eprintln!("[{}] {e} -> DLQ after {delivered} deliveries", ctx.name);
                                 (format!("{e} — dead-lettered after {delivered} deliveries"), true)
@@ -195,5 +236,34 @@ impl Ctx {
                 }
             }
         }
+    }
+}
+
+/// What the log says once of the parts a sink does not send: "the key of the
+/// messages on vx.a is not sent", "the key and the time … are".
+fn not_sent_line(parts: &[&str], subject: &str) -> String {
+    let each: Vec<String> = parts.iter().map(|part| format!("the {part}")).collect();
+    let named = match each.as_slice() {
+        [rest @ .., last] if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
+        _ => each.concat(),
+    };
+    let (verb, them) = if parts.len() == 1 { ("is", "it") } else { ("are", "them") };
+    format!(
+        "{named} of the messages on {subject} {verb} not sent: this sink does not send {them} as its manifest stands (its OPTIONS names what it sends; OPTIONS = \"body\" sends the body alone, knowingly)"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::not_sent_line;
+
+    #[test]
+    fn one_part_is_not_sent_and_two_are() {
+        assert_eq!(
+            not_sent_line(&["key"], "vx.a"),
+            "the key of the messages on vx.a is not sent: this sink does not send it as its manifest stands (its OPTIONS names what it sends; OPTIONS = \"body\" sends the body alone, knowingly)"
+        );
+        assert!(not_sent_line(&["key", "time"], "vx.a").starts_with("the key and the time of the messages on vx.a are not sent"));
+        assert!(not_sent_line(&["key", "headers", "time"], "vx.a").starts_with("the key, the headers and the time of"));
     }
 }

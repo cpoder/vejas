@@ -713,6 +713,11 @@ impl Batch {
         }
     }
 
+    /// [`Batch::confirm_answered`], the publishes the stream refused alone.
+    pub fn confirm_each(&mut self) -> Result<Vec<Refused>, String> {
+        self.confirm_answered().map(|answered| answered.refused)
+    }
+
     /// [`Batch::confirm`], saying which publishes the stream refused. A batch
     /// made by [`Bus::batch_stored`] asks for an answer to each publish whose
     /// subject a stream stores (as the bus last read the streams), the way a
@@ -732,9 +737,13 @@ impl Batch {
     /// A publish to a subject no stream stores, or one answered by a service
     /// that listens on its subject instead of by the stream, counts as read,
     /// as with the barrier.
-    pub fn confirm_each(&mut self) -> Result<Vec<Refused>, String> {
+    ///
+    /// Ok also lists the publishes the stream took for a duplicate of one it
+    /// holds (ADR-0043): their id was stored within its window, and this copy
+    /// was dropped. Each is stored, once.
+    pub fn confirm_answered(&mut self) -> Result<Answered, String> {
         if self.held.is_empty() {
-            return Ok(Vec::new());
+            return Ok(Answered::default());
         }
         let link = &self.bus.0.link;
         if !link.up() {
@@ -756,7 +765,7 @@ impl Batch {
         let held = &mut self.held;
         wait(async {
             let deadline = tokio::time::Instant::now() + BARRIER_WAIT;
-            let mut refused = Vec::new();
+            let mut answered = Answered::default();
             let mut answers = Vec::new();
             // the subjects of this batch already looked up: a batch has few
             let mut known: Vec<(Subject, bool)> = Vec::new();
@@ -786,7 +795,7 @@ impl Batch {
                     };
                     answers.push((index, name, kept, answer));
                     if answers.len() >= ANSWERS_AT_ONCE {
-                        heard(&mut answers, &mut refused, deadline).await?;
+                        heard(&mut answers, &mut answered, deadline).await?;
                     }
                 } else {
                     plain = true;
@@ -799,23 +808,42 @@ impl Batch {
             if plain {
                 link.barrier_since(epoch).await?;
             }
-            heard(&mut answers, &mut refused, deadline).await?;
-            Ok(refused)
+            heard(&mut answers, &mut answered, deadline).await?;
+            Ok(answered)
         })
     }
 }
 
+/// What the stream answered the publishes of a batch, beside storing them
+/// ([`Batch::confirm_answered`]).
+#[derive(Debug, Default)]
+pub struct Answered {
+    /// The publishes the stream refused to store.
+    pub refused: Vec<Refused>,
+    /// The places in the batch of the publishes the stream dropped for a
+    /// duplicate (ADR-0043): it holds one with their id, stored within its
+    /// duplicate window.
+    pub duplicates: Vec<usize>,
+}
+
 /// Await the answers of the publishes sent so far, by `deadline`, and note
-/// which ones the stream refused. Awaited, an answer gives its permit back.
+/// which ones the stream refused, and which it took for a duplicate.
+/// Awaited, an answer gives its permit back.
 async fn heard(
     answers: &mut Vec<(usize, Subject, Bytes, jetstream::context::PublishAckFuture)>,
-    refused: &mut Vec<Refused>,
+    answered: &mut Answered,
     deadline: tokio::time::Instant,
 ) -> Result<(), String> {
     let waiting = async {
         for (index, subject, payload, answer) in answers.drain(..) {
-            if let Some((error, lasting)) = refusal(answer.await)? {
-                refused.push(Refused { index, subject: subject.to_string(), error, lasting, payload });
+            match answer.await {
+                Ok(ack) if ack.duplicate => answered.duplicates.push(index),
+                Ok(_) => {}
+                Err(error) => {
+                    if let Some((error, lasting)) = refusal(error)? {
+                        answered.refused.push(Refused { index, subject: subject.to_string(), error, lasting, payload });
+                    }
+                }
             }
         }
         Ok(())
@@ -826,16 +854,11 @@ async fn heard(
     }
 }
 
-/// What the stream's answer to one publish says: None when it stored it, the
-/// reason when it refused it and whether that lasts (see [`Refused::lasting`]),
-/// Err when the answer did not come.
-fn refusal(
-    answer: Result<jetstream::publish::PublishAck, jetstream::context::PublishError>,
-) -> Result<Option<(String, bool)>, String> {
+/// What the stream's error answer to one publish says: the reason it refused
+/// it and whether that lasts (see [`Refused::lasting`]), None when it counts
+/// as read after all, Err when the answer did not come.
+fn refusal(error: jetstream::context::PublishError) -> Result<Option<(String, bool)>, String> {
     use jetstream::context::PublishErrorKind;
-    let Err(error) = answer else {
-        return Ok(None);
-    };
     match error.kind() {
         // the stream went away since the bus read the streams: it may be back
         PublishErrorKind::StreamNotFound => Ok(Some(("no stream stores this subject".into(), false))),
@@ -1078,14 +1101,9 @@ fn envelope_headers(
     const KEY: HeaderName = HeaderName::from_static(envelope::KEY);
     const TIME: HeaderName = HeaderName::from_static(envelope::TIME);
     const MSG_ID: HeaderName = HeaderName::from_static(envelope::MSG_ID);
+    const IMPLICIT: HeaderName = HeaderName::from_static(envelope::IMPLICIT);
     let time = envelope.time.map(|t| t.to_string());
-    // what the envelope adds on the wire, as `headers_len` counts it
-    let line = |name: &str, value: &str| name.len() + value.len() + 4;
-    let own = envelope.headers.iter().map(|(n, v)| line(n, v)).sum::<usize>()
-        + envelope.key.as_deref().map_or(0, |k| line(envelope::KEY, k))
-        + time.as_deref().map_or(0, |t| line(envelope::TIME, t))
-        + envelope.id.as_deref().map_or(0, |i| line(envelope::MSG_ID, i));
-    let size = payload_len + 12 + own;
+    let size = payload_len + 12 + envelope_len(envelope);
     if size > limit {
         return Err(format!("{size} bytes with its key and headers is over the server's limit of {limit}"));
     }
@@ -1107,23 +1125,66 @@ fn envelope_headers(
     if let Some(id) = &envelope.id {
         headers.insert(MSG_ID, id.as_str());
     }
+    if envelope.implicit && !envelope.headers.is_empty() {
+        headers.insert(IMPLICIT, IMPLICIT_HEADERS);
+    }
     Ok(Some(headers))
 }
 
+/// The value of [`envelope::IMPLICIT`] on a message whose headers are its
+/// source's own.
+const IMPLICIT_HEADERS: &str = "headers";
+
+/// What an envelope adds on the wire, as `headers_len` counts it, beside the
+/// 12 bytes that frame any headers.
+fn envelope_len(envelope: &Envelope) -> usize {
+    let line = |name: &str, value_len: usize| name.len() + value_len + 4;
+    let digits = |t: i64| t.unsigned_abs().checked_ilog10().map_or(1, |d| d as usize + 1) + usize::from(t < 0);
+    envelope.headers.iter().map(|(n, v)| line(n, v.len())).sum::<usize>()
+        + envelope.key.as_deref().map_or(0, |k| line(envelope::KEY, k.len()))
+        + envelope.time.map_or(0, |t| line(envelope::TIME, digits(t)))
+        + envelope.id.as_deref().map_or(0, |i| line(envelope::MSG_ID, i.len()))
+        + if envelope.implicit && !envelope.headers.is_empty() {
+            line(envelope::IMPLICIT, IMPLICIT_HEADERS.len())
+        } else {
+            0
+        }
+}
+
 /// The envelope a message carries (ADR-0042, point 3): its key, its time, its
-/// id, and its own headers, those of the bus and the runtime left out.
+/// id, and its own headers, those of the bus and the runtime left out. A
+/// message from outside Vejas is read within an emit's bounds
+/// ([`Envelope::own_headers_bounded`]): what is past them is left out, and
+/// the log says so once.
 fn envelope_of(headers: Option<&HeaderMap>) -> Envelope {
     let Some(headers) = headers else {
         return Envelope::default();
     };
-    Envelope {
-        key: header(headers, envelope::KEY).map(str::to_string),
-        time: header(headers, envelope::TIME).and_then(|t| t.trim().parse().ok()),
-        id: header(headers, envelope::MSG_ID).map(str::to_string),
-        headers: Envelope::own_headers(headers.iter().flat_map(|(name, values)| {
+    let key = header(headers, envelope::KEY).filter(|k| k.len() <= envelope::MAX_BYTES).map(str::to_string);
+    let (own, left_out) = Envelope::own_headers_bounded(
+        headers.iter().flat_map(|(name, values)| {
             let name: &str = name.as_ref();
             values.iter().map(move |v| (name.to_string(), v.as_str().to_string()))
-        })),
+        }),
+        key.as_deref().map_or(0, str::len),
+    );
+    if left_out > 0 {
+        static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            eprintln!(
+                "[vejas] a message came with headers past what an envelope holds ({} headers, names of {} bytes, {} bytes in all, line breaks refused): {left_out} left out, here and on such messages from now on",
+                envelope::MAX_HEADERS,
+                envelope::MAX_NAME,
+                envelope::MAX_BYTES
+            );
+        }
+    }
+    Envelope {
+        key,
+        time: header(headers, envelope::TIME).and_then(|t| t.trim().parse().ok()),
+        id: header(headers, envelope::MSG_ID).map(str::to_string),
+        implicit: !own.is_empty() && header(headers, envelope::IMPLICIT).is_some_and(|v| v.eq_ignore_ascii_case(IMPLICIT_HEADERS)),
+        headers: own,
     }
 }
 
@@ -1442,6 +1503,15 @@ pub struct StoredMessage {
     pub data: Bytes,
 }
 
+/// What the stream answered a publish it stored.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stored {
+    pub sequence: u64,
+    /// The stream already held a message with this id, within its duplicate
+    /// window, and dropped this one (ADR-0043): `sequence` is the first's.
+    pub duplicate: bool,
+}
+
 impl JetStream {
     fn shared(&self) -> &Shared {
         &(self.0).0
@@ -1513,11 +1583,24 @@ impl JetStream {
     }
 
     /// The same with no trace: what a standalone connector lets in, with the
-    /// key, headers, time or id its protocol gave (ADR-0042, point 4).
-    pub fn publish_carrying(&self, subject: &str, payload: impl AsRef<[u8]>, envelope: &Envelope) -> Result<u64, String> {
+    /// key, headers, time or id its protocol gave (ADR-0042, point 4). The
+    /// answer says whether the stream took it for a duplicate of a message
+    /// with the same id (ADR-0043), which it stored before and keeps.
+    pub fn publish_carrying(&self, subject: &str, payload: impl AsRef<[u8]>, envelope: &Envelope) -> Result<Stored, String> {
         let bytes = Bytes::copy_from_slice(payload.as_ref());
         let headers = envelope_headers(envelope, None, bytes.len(), self.max_payload())?;
-        self.store(subject, headers, bytes)
+        self.store_answered(subject, headers, bytes)
+    }
+
+    /// Whether a payload of `payload_len` bytes fits the server's limit with
+    /// what `envelope` adds on the wire. The trace gives way on its own.
+    pub fn fits(&self, payload_len: usize, envelope: &Envelope) -> bool {
+        let limit = self.max_payload();
+        if envelope.is_empty() {
+            payload_len <= limit
+        } else {
+            payload_len + 12 + envelope_len(envelope) <= limit
+        }
     }
 
     /// A dead letter's second chance (ADR-0015): for the unit whose letter it
@@ -1577,6 +1660,10 @@ impl JetStream {
     }
 
     fn store(&self, subject: &str, headers: Option<HeaderMap>, bytes: Bytes) -> Result<u64, String> {
+        self.store_answered(subject, headers, bytes).map(|stored| stored.sequence)
+    }
+
+    fn store_answered(&self, subject: &str, headers: Option<HeaderMap>, bytes: Bytes) -> Result<Stored, String> {
         wait(async {
             let js = &self.shared().js;
             let ack = match headers {
@@ -1584,7 +1671,7 @@ impl JetStream {
                 None => js.publish(subject.to_string(), bytes).await,
             };
             let ack = ack.map_err(|e| e.to_string())?.await;
-            ack.map(|ack| ack.sequence).map_err(|e| e.to_string())
+            ack.map(|ack| Stored { sequence: ack.sequence, duplicate: ack.duplicate }).map_err(|e| e.to_string())
         })
     }
 
@@ -2141,6 +2228,38 @@ mod tests {
     }
 
     #[test]
+    fn a_message_reads_its_envelope_within_an_emits_bounds() {
+        let mut headers = HeaderMap::new();
+        headers.insert("Vejas-Key", "k");
+        headers.insert("x-correlation-id", "c-1");
+        headers.insert("Vejas-Implicit", "headers");
+        let read = envelope_of(Some(&headers));
+        assert_eq!(read.headers, vec![("x-correlation-id".to_string(), "c-1".to_string())]);
+        assert!(read.implicit, "the source's own headers");
+        // the mark alone, with no header, marks nothing
+        let mut alone = HeaderMap::new();
+        alone.insert("Vejas-Implicit", "headers");
+        assert!(!envelope_of(Some(&alone)).implicit);
+        // what an emit could not carry is left out
+        let mut many = HeaderMap::new();
+        for i in 0..envelope::MAX_HEADERS + 3 {
+            many.insert(format!("h{i:03}").as_str(), "v");
+        }
+        many.insert("n".repeat(envelope::MAX_NAME + 1).as_str(), "v");
+        let read = envelope_of(Some(&many));
+        assert_eq!(read.headers.len(), envelope::MAX_HEADERS);
+        assert_eq!(read.headers[0].0, "h000");
+        // and written back, the mark goes with the headers it marks
+        let marked = envelope_headers(&Envelope { headers: vec![("a".into(), "b".into())], implicit: true, ..Envelope::default() }, None, 0, usize::MAX)
+            .unwrap()
+            .unwrap();
+        assert_eq!(header(&marked, envelope::IMPLICIT), Some(IMPLICIT_HEADERS));
+        assert_eq!(headers_len(&marked) - 12, envelope_len(&Envelope { headers: vec![("a".into(), "b".into())], implicit: true, ..Envelope::default() }));
+        let timed = Envelope { time: Some(-1_000), key: Some("k".into()), id: Some("i".into()), ..Envelope::default() };
+        assert_eq!(headers_len(&envelope_headers(&timed, None, 0, usize::MAX).unwrap().unwrap()) - 12, envelope_len(&timed));
+    }
+
+    #[test]
     fn a_trace_header_is_read_whatever_its_case() {
         let tp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
         let written = trace_headers(&Carried(tp, Some("k=v")));
@@ -2555,12 +2674,17 @@ mod live {
             headers: vec![("eventType".into(), "order.accepted".into()), ("x-correlation-id".into(), "c-1".into())],
             time: Some(1_795_774_500_123),
             id: Some("T:1:0:flow:f".into()),
+            implicit: false,
         };
-        // the same emit twice, as a redelivery would make it: stored once
-        for _ in 0..2 {
+        // the same emit twice, as a redelivery would make it: stored once,
+        // and the second answer says the stream dropped it for a duplicate
+        for second in [false, true] {
             let mut batch = bus.batch_stored("t");
+            batch.publish("t.e", "{}").unwrap();
             batch.publish_with("t.e", "{}", &Carried(tp, None), &sent).unwrap();
-            assert!(batch.confirm_each().unwrap().is_empty());
+            let answered = batch.confirm_answered().unwrap();
+            assert!(answered.refused.is_empty());
+            assert_eq!(answered.duplicates, if second { vec![1] } else { vec![] }, "its place in the batch");
         }
         let other = Envelope { id: Some("T:1:1:flow:f".into()), ..Envelope::default() };
         let mut batch = bus.batch_stored("t");
@@ -2571,12 +2695,17 @@ mod live {
         while start.elapsed() < Duration::from_secs(2) {
             got.extend(puller.round().unwrap());
         }
-        assert_eq!(got.len(), 2, "the duplicate was dropped");
+        assert_eq!(got.len(), 4, "the duplicate was dropped, the plain publishes kept");
+        let got: Vec<Message> = got.into_iter().filter(|m| m.header("Nats-Msg-Id").is_some()).collect();
         let mut by_name = sent.clone();
         by_name.headers.sort();
         assert_eq!(got[0].envelope(), by_name, "the headers come back by name");
         assert_eq!(got[0].header("traceparent"), Some(tp), "the trace still fits");
         assert_eq!(got[1].envelope(), other);
+        // a standalone connector learns of a duplicate too
+        let first = js.publish_carrying("t.c", "{}", &Envelope { id: Some("amqp:q:m-1".into()), ..Envelope::default() }).unwrap();
+        let again = js.publish_carrying("t.c", "{}", &Envelope { id: Some("amqp:q:m-1".into()), ..Envelope::default() }).unwrap();
+        assert_eq!((first.duplicate, again.duplicate, again.sequence), (false, true, first.sequence));
         // an envelope too large for the server is refused, and only that publish
         let limit = js.max_payload();
         let small = Envelope { headers: vec![("h".into(), "v".repeat(50))], ..Envelope::default() };
@@ -2606,7 +2735,8 @@ mod live {
         js.create_pull_consumer("T", "r", &["t.in".to_string()], Duration::ZERO, None).unwrap();
         let puller = js.pull_durable("T", "r", Some("t.in")).unwrap();
         let tp = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
-        let carried = Envelope { key: Some("k".into()), headers: vec![("h".into(), "v".into())], time: Some(5), id: None };
+        // headers a source let in stay its own on the replay (`implicit`)
+        let carried = Envelope { key: Some("k".into()), headers: vec![("h".into(), "v".into())], time: Some(5), id: None, implicit: true };
         js.publish_replay_with("t.in", "event", &Carried(tp, None), "flow:r", Some(3), &carried).unwrap();
         let mut got: Vec<Message> = Vec::new();
         let start = Instant::now();

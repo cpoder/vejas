@@ -1596,6 +1596,7 @@ dependencies = [
  "aho-corasick",
  "base64",
  "ctrlc",
+ "fnv",
  "regex",
  "ring",
  "rustls",

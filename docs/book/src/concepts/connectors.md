@@ -37,23 +37,37 @@ its protocol has a place, and says where it has none:
 
 | Connector | Key | Headers | Time | Emit id |
 |---|---|---|---|---|
-| `http-out` | no | request headers (the manifest's `HEADERS` win; `Host`, `Content-Length`, `Expect` and the hop-by-hop headers never come from a message) | no | no |
+| `http-out` | no | request headers (the manifest's `HEADERS` win, and a URL's user and password count as its `Authorization`; `Host`, `Content-Length`, `Expect` and the hop-by-hop headers never come from a message, nor one whose name reads as a credential unless `FORWARD_HEADERS` names it; a value that is not ASCII is a dead letter at once) | no | no |
 | `exec-sink` | `VEJAS_KEY` | `VEJAS_HEADERS`, a JSON doc | `VEJAS_TIME`, ms | `VEJAS_EMIT_ID` |
 | `mqtt-out`, `slack-out` | no | no | no | no |
-| AMQP (standalone) | the routing key, with `VEJAS_AMQP_KEY_ROUTES=1` | application headers | `timestamp`, seconds | `message_id` |
+| AMQP (standalone) | the routing key, with `VEJAS_AMQP_KEY_ROUTES=1` on the exchange `VEJAS_AMQP_EXCHANGE` names, published as mandatory | application headers | `timestamp`, seconds, from 1970 | `message_id`, its SHA-256 past 255 bytes |
 | IBM MQ (standalone) | no | not yet: properties are not built | no | no |
+
+`exec-sink` sets its variables only for the parts its manifest names in
+`OPTIONS` (`OPTIONS = "key,headers"`): the command is the operator's, and
+only its recipe knows what it reads. Without `OPTIONS` it sends the body
+alone, and a flow that sets a part on its subject does not start. A
+manifest's `ENV` may not set them.
 
 Sources do the reverse. `http-in` puts on the bus the request headers an
 `api` flow would be given: `accept`, `content-type`, `idempotency-key`,
 `user-agent`, `x-correlation-id`, `x-request-id`, and those its `API_HEADERS`
-list names, never one whose name reads as a credential. The AMQP source gives
-the application headers, the `timestamp` as the time, and `message_id` as the
-id, so the bus drops a message the broker delivered twice.
+list names, never one whose name reads as a credential. They are the
+request's: a flow reads them in `envelope.headers`, and a sink sends them on
+only when a flow sets them on its emit, so a relay from `http-in` to a sink
+sends what it sent before. When they do not fit on the bus with the body,
+they give way and the log says so once; a body that does not fit alone is
+answered 413. The AMQP source gives the application headers, the
+message's as http-in's are the request's, and the `timestamp` as the time.
+It keeps `message_id` out of the bus's dedupe unless
+`VEJAS_AMQP_DEDUPE_MESSAGE_ID=1` asks for it, as
+`amqp:<unit>:<queue>:<message_id>`.
 
-Nothing is dropped in silence. A flow whose emit sets a part that a sink of
-the same project has no place for does not start, and its error names the
-line, the sink and the part. A sink whose manifest says `OPTIONS = "body"`
-sends the body alone, knowingly. What the check at load cannot see, a
+Nothing is dropped in silence. A flow whose emit, or one of a service it
+invokes, sets a part that a sink of the same project does not send does not
+start, and its error names the line, the sink and the part; an `api` flow
+refused so answers 503. A sink whose manifest says `OPTIONS = "body"` sends
+the body alone, knowingly. What the check at load cannot see, a
 subject computed at run time or a sink added later, the sink names on its
 hop: `vejas.not_sent` in the trace record, `not sent: key` in `/events`, and
 once on the log.

@@ -1,6 +1,6 @@
 //! http-out: POSTs each message of a subject to a URL.
 
-use vejas_connector::{answer_text, summarize, Carries};
+use vejas_connector::{answer_text, summarize, Carries, Failed};
 
 use crate::connectors::http_client::{host_of, http_post, http_request, refused, Echoes};
 use crate::connectors::{Ctx, Driver, humanize};
@@ -11,7 +11,7 @@ impl Driver for HttpOut {
         "sink"
     }
     fn about(&self) -> &'static str {
-        "Consumes a subject and POSTs each message body to a URL. Config: SUBJECT, URL, HEADERS (optional doc — put credentials there via secret(), e.g. {\"Authorization\": …}), TEST_BODY (optional harmless payload enabling the test probe). A redirect is not followed."
+        "Consumes a subject and POSTs each message body to a URL, with the headers a flow set on its emit. Config: SUBJECT, URL, HEADERS (optional doc — put credentials there via secret(), e.g. {\"Authorization\": …}), FORWARD_HEADERS (optional comma list of credential headers a message may set, e.g. \"Authorization\"; none by default), OPTIONS (optional, \"body\" to send the body alone), TEST_BODY (optional harmless payload enabling the test probe). A redirect is not followed."
     }
     fn probe(&self, ctx: &Ctx) -> Result<String, String> {
         let url = ctx.config.str("URL").ok_or("URL required")?;
@@ -50,16 +50,20 @@ impl Driver for HttpOut {
         if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("content-type")) {
             headers.push(("Content-Type".into(), "application/json".into()));
         }
+        // what it sends beside the body: the headers a flow set, unless its
+        // manifest says OPTIONS = "body" (ADR-0043, point 3)
+        let sends = ctx.sends(self.carries(), self.carries())?;
+        let taken = Taken::of(&url, &headers, ctx.config.str("FORWARD_HEADERS").as_deref());
         // an answer may echo the URL, a 2xx as well as an error, and the
         // record and the events keep it
         let echoes = Echoes::of(&url);
-        ctx.consume_carrying(&subject, self.carries(), move |data, envelope, trace| {
+        ctx.consume_carrying(&subject, sends, move |data, envelope, trace| {
             let sent = if envelope.headers.is_empty() {
                 http_post(&url, &headers, data, Some(trace))
             } else {
-                http_post(&url, &with_message_headers(&headers, &envelope.headers), data, Some(trace))
+                http_post(&url, &taken.with_message_headers(&headers, &envelope.headers)?, data, Some(trace))
             };
-            sent.map(|body| answer_text(body).map(|text| echoes.masked(text)))
+            sent.map(|body| answer_text(body).map(|text| echoes.masked(text))).map_err(Failed::Again)
         })
     }
     /// A message's headers go as request headers (ADR-0042, point 4); it has
@@ -84,43 +88,113 @@ const FRAMING: [&str; 10] = [
     "proxy-connection",
 ];
 
-/// The manifest's headers, then a message's own (ADR-0042, point 4). A header
-/// the manifest sets wins, so that a message cannot replace a credential, and
-/// those that frame the request are never a message's.
-fn with_message_headers(manifest: &[(String, String)], message: &[(String, String)]) -> Vec<(String, String)> {
-    let mut out = manifest.to_vec();
-    for (name, value) in message {
-        let set = |n: &str| n.eq_ignore_ascii_case(name);
-        if FRAMING.iter().any(|f| set(f)) || manifest.iter().any(|(n, _)| set(n)) {
-            continue;
+/// Which of a message's headers an http-out sink sends (ADR-0042, point 4).
+struct Taken {
+    /// Headers the manifest sets, lowercased: a message's never replaces one.
+    /// A URL with a user and a password sets `Authorization`.
+    set: Vec<String>,
+    /// Credential headers the manifest lets a message set (`FORWARD_HEADERS`),
+    /// lowercased.
+    forwards: Vec<String>,
+}
+
+impl Taken {
+    fn of(url: &str, manifest: &[(String, String)], forwards: Option<&str>) -> Taken {
+        let mut set: Vec<String> = manifest.iter().map(|(name, _)| name.to_ascii_lowercase()).collect();
+        // the client sends a URL's user and password as Basic credentials,
+        // unless a header replaces them: none of a message's may
+        if url::Url::parse(url).is_ok_and(|u| !u.username().is_empty() || u.password().is_some()) {
+            set.push("authorization".into());
         }
-        out.push((name.clone(), value.clone()));
+        let forwards = forwards
+            .unwrap_or_default()
+            .split(',')
+            .map(|name| name.trim().to_ascii_lowercase())
+            .filter(|name| !name.is_empty())
+            .collect();
+        Taken { set, forwards }
     }
-    out
+
+    /// The manifest's headers, then a message's own. A header the manifest
+    /// sets wins, so that a message cannot replace a credential; one that
+    /// reads as a credential (`Authorization`, `Cookie`, …) is a message's
+    /// only when the manifest names it in `FORWARD_HEADERS`; those that frame
+    /// the request are never a message's. A value HTTP cannot carry is a
+    /// lasting failure: no later delivery sends it.
+    fn with_message_headers(&self, manifest: &[(String, String)], message: &[(String, String)]) -> Result<Vec<(String, String)>, Failed> {
+        let mut out = manifest.to_vec();
+        for (name, value) in message {
+            let lower = name.to_ascii_lowercase();
+            if FRAMING.contains(&lower.as_str()) || self.set.contains(&lower) {
+                continue;
+            }
+            if crate::secrets::header_carries_credential(name) && !self.forwards.contains(&lower) {
+                continue;
+            }
+            if !value.is_ascii() {
+                return Err(Failed::Lasting(format!(
+                    "the value of header {name:?} is not ASCII text, which an HTTP header cannot carry"
+                )));
+            }
+            out.push((name.clone(), value.clone()));
+        }
+        Ok(out)
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::with_message_headers;
+    use super::Taken;
+    use vejas_connector::Failed;
+
+    fn pairs(list: &[(&str, &str)]) -> Vec<(String, String)> {
+        list.iter().map(|(n, v)| (n.to_string(), v.to_string())).collect()
+    }
 
     #[test]
     fn the_manifest_wins_and_no_message_frames_the_request() {
-        let manifest = vec![("Authorization".to_string(), "Bearer real".to_string()), ("Content-Type".into(), "application/json".into())];
-        let message = vec![
-            ("authorization".to_string(), "Bearer forged".to_string()),
-            ("Content-Length".into(), "0".into()),
-            ("Host".into(), "evil".into()),
-            ("Expect".into(), "100-continue".into()),
-            ("X-Correlation-Id".into(), "c-1".into()),
-        ];
-        let sent = with_message_headers(&manifest, &message);
+        let manifest = pairs(&[("Authorization", "Bearer real"), ("Content-Type", "application/json")]);
+        let message = pairs(&[
+            ("authorization", "Bearer forged"),
+            ("Content-Length", "0"),
+            ("Host", "evil"),
+            ("Expect", "100-continue"),
+            ("X-Correlation-Id", "c-1"),
+        ]);
+        let taken = Taken::of("https://api.example/in", &manifest, None);
+        let sent = taken.with_message_headers(&manifest, &message).unwrap();
+        assert_eq!(sent, pairs(&[("Authorization", "Bearer real"), ("Content-Type", "application/json"), ("X-Correlation-Id", "c-1")]));
+    }
+
+    #[test]
+    fn a_message_sets_no_credential_the_manifest_did_not_let_it() {
+        let manifest = pairs(&[("Content-Type", "application/json")]);
+        let message = pairs(&[
+            ("Authorization", "Bearer forged"),
+            ("Proxy-Authorization", "Basic Zm9yZ2Vk"),
+            ("Cookie", "session=forged"),
+            ("X-Api-Key", "forged"),
+            ("X-Correlation-Id", "c-1"),
+        ]);
+        // a URL's user and password are an Authorization the manifest set
+        let with_user = Taken::of("https://user:pass@api.example/in", &manifest, Some("Authorization"));
+        let sent = with_user.with_message_headers(&manifest, &message).unwrap();
+        assert_eq!(sent, pairs(&[("Content-Type", "application/json"), ("X-Correlation-Id", "c-1")]), "{sent:?}");
+        // none forwarded unless named; named, it goes
+        let plain = Taken::of("https://api.example/in", &manifest, None);
+        assert_eq!(plain.with_message_headers(&manifest, &message).unwrap().len(), 2);
+        let named = Taken::of("https://api.example/in", &manifest, Some(" authorization , Cookie"));
+        let sent = named.with_message_headers(&manifest, &message).unwrap();
         assert_eq!(
             sent,
-            vec![
-                ("Authorization".to_string(), "Bearer real".to_string()),
-                ("Content-Type".into(), "application/json".into()),
-                ("X-Correlation-Id".into(), "c-1".into()),
-            ]
+            pairs(&[("Content-Type", "application/json"), ("Authorization", "Bearer forged"), ("Cookie", "session=forged"), ("X-Correlation-Id", "c-1")])
         );
+    }
+
+    #[test]
+    fn a_value_http_cannot_carry_is_a_lasting_failure() {
+        let taken = Taken::of("https://api.example/in", &[], None);
+        let e = taken.with_message_headers(&[], &pairs(&[("X-Note", "caf\u{e9}")])).unwrap_err();
+        assert!(matches!(&e, Failed::Lasting(reason) if reason.contains("not ASCII")), "{e:?}");
     }
 }

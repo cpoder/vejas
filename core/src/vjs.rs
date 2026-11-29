@@ -570,10 +570,8 @@ fn render_action(body: &[Stmt], surface: &[SurfaceEntry]) -> Option<Vec<String>>
     let mut acts = Vec::new();
     for st in body {
         match st {
-            Stmt::Emit(subject, _, _) => match resolve_subject(subject, surface) {
-                Some(s) => acts.push(format!("→ {s}")),
-                None => return None, // dynamic subject: not exactly renderable
-            },
+            // a dynamic subject is not exactly renderable
+            Stmt::Emit(subject, _, _) => acts.push(format!("→ {}", resolve_subject(subject, surface)?)),
             Stmt::Respond(status, _) => acts.push(match status {
                 Expr::Lit(v) => format!("respond {v}"),
                 _ => "respond".to_string(),
@@ -2742,6 +2740,34 @@ impl Engine {
         self.caller_pkg = caller;
         (reaches, holds)
     }
+    /// The emits that set options in the services a run of `prog` invokes by
+    /// name, and in those they invoke (ADR-0043, point 3), each with the
+    /// service's `pkg:name`: a service's emit is its caller's run's. Read
+    /// from the files as they are now; a service that cannot be read is left
+    /// to the run.
+    pub fn services_option_emits(&mut self, prog: &Program) -> Vec<(String, OptionEmit)> {
+        let caller = self.caller_pkg.clone();
+        let mut seen: Vec<String> = Vec::new();
+        let mut todo: Vec<(String, String)> = prog.invokes.iter().map(|n| (caller.clone(), n.clone())).collect();
+        let mut out = Vec::new();
+        while let Some((pkg, name)) = todo.pop() {
+            self.caller_pkg = pkg;
+            let Ok((pkg, svc)) = self.resolve(&name) else { continue };
+            let key = format!("{pkg}:{svc}");
+            if seen.contains(&key) {
+                continue;
+            }
+            seen.push(key.clone());
+            let path = self.pkg_dir(&pkg).join("services").join(format!("{svc}.vjs"));
+            let Ok(service) = std::fs::read_to_string(&path).map_err(|e| e.to_string()).and_then(|src| parse(&src)) else {
+                continue;
+            };
+            out.extend(service.option_emits().into_iter().map(|emit| (key.clone(), emit)));
+            todo.extend(service.invokes.iter().map(|n| (pkg.clone(), n.clone())));
+        }
+        self.caller_pkg = caller;
+        out
+    }
     /// What a check of a flow tells of its invokes without running it: the
     /// arguments a service that answers does not take (ADR-0032, point 1). A
     /// service that cannot be found, or whose URL is not a literal, is left to
@@ -3026,12 +3052,16 @@ impl Program {
                         let sets = match options {
                             Expr::Lit(Value::Null) => continue,
                             Expr::Doc(fields) => {
+                                // null, or a doc of no header, sets nothing
                                 let set = |name: &str| {
-                                    fields.iter().any(|(n, v)| n == name && !matches!(v, Expr::Lit(Value::Null)))
+                                    fields.iter().any(|(n, v)| {
+                                        n == name && !matches!(v, Expr::Lit(Value::Null)) && !matches!(v, Expr::Doc(d) if d.is_empty())
+                                    })
                                 };
-                                vejas_connector::Carries { key: set("key"), headers: set("headers"), time: set("time") }
+                                vejas_connector::Carries { key: set("key"), headers: set("headers"), time: set("time"), id: false }
                             }
-                            _ => vejas_connector::Carries::ALL,
+                            // an emit's options never set its id
+                            _ => vejas_connector::Carries { id: false, ..vejas_connector::Carries::ALL },
                         };
                         if sets != vejas_connector::Carries::NOTHING {
                             out.push(OptionEmit { line, subject: resolve_subject(subject, surface), sets });
@@ -3095,6 +3125,11 @@ fn check_literal_options(options: &Expr) -> Result<(), String> {
                         _ => "",
                     };
                     vejas_connector::envelope::check_header(header, written)?;
+                    // HTTP carries no other: an http-out sink would dead-letter
+                    // it (a computed one is, at once, with the reason)
+                    if !written.is_ascii() {
+                        return Err(format!("the value of header {header:?} is not ASCII text, which an HTTP header cannot carry"));
+                    }
                     size += header.len() + written.len();
                 }
             }
@@ -5397,6 +5432,8 @@ end
             ("emit \"vx.o\", {}, {key: [1]}\n", "key is a text"),
             ("emit \"vx.o\", {}, \"k\"\n", "options are a doc"),
             ("emit \"vx.o\", {}, {headers: {h: \"two\\nlines\"}}\n", "line break"),
+            // HTTP carries ASCII alone: an http-out sink would dead-letter it
+            ("emit \"vx.o\", {}, {headers: {h: \"caf\u{e9}\"}}\n", "not ASCII"),
         ] {
             let e = parse(src).err().unwrap_or_else(|| panic!("{src:?} parsed"));
             assert!(e.contains(says), "{src:?}: {e}");
@@ -5469,7 +5506,7 @@ end
     #[test]
     fn the_emits_that_set_options_are_found_before_the_run() {
         let prog = parse(
-            "source \"vx.a\"\nOUT = \"vx.out\"\nemit OUT, {}, {key: k}\nif x:\n  emit \"vx.b\", {}, {headers: {h: 1}, key: null}\nend\nemit f\"vx.{x}\", {}, meta\nemit \"vx.c\", {}\nemit \"vx.d\", {}, null\n",
+            "source \"vx.a\"\nOUT = \"vx.out\"\nemit OUT, {}, {key: k}\nif x:\n  emit \"vx.b\", {}, {headers: {h: 1}, key: null}\nend\nemit f\"vx.{x}\", {}, meta\nemit \"vx.c\", {}\nemit \"vx.d\", {}, null\nemit \"vx.e\", {}, {headers: {}}\n",
         )
         .unwrap();
         let found = prog.option_emits();
@@ -5479,7 +5516,9 @@ end
             vec![
                 OptionEmit { line: 3, subject: Some("vx.out".into()), sets: Carries { key: true, ..Carries::NOTHING } },
                 OptionEmit { line: 5, subject: Some("vx.b".into()), sets: Carries { headers: true, ..Carries::NOTHING } },
-                OptionEmit { line: 7, subject: None, sets: Carries::ALL },
+                // computed: any part, but never the id
+                OptionEmit { line: 7, subject: None, sets: Carries { id: false, ..Carries::ALL } },
+                // an empty headers doc sets no header: vx.e is not listed
             ]
         );
     }

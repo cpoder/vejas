@@ -22,8 +22,17 @@ Operational notes that matter:
   at `<extract>/lib64/libmqic_r.so`.
 - **Key, headers, time** (ADR-0042, ADR-0043): AMQP maps them both ways
   (application headers, the `timestamp` property in seconds, `message_id` as
-  the emit id; the key as routing key with `VEJAS_AMQP_KEY_ROUTES=1`). The
-  IBM MQ bridge puts the body alone for now and says once which parts it did
-  not put. MQTT 3.1.1 has no headers. Kafka through `kcat` can take the key
-  and the time from `exec-sink`'s `VEJAS_KEY` and `VEJAS_TIME`.
+  the emit id; the key as routing key with `VEJAS_AMQP_KEY_ROUTES=1`, which
+  needs `VEJAS_AMQP_EXCHANGE` and publishes as mandatory: a key that routes
+  nowhere comes back, goes again, then is a dead letter with the broker's
+  reason). The source puts no id on the bus unless
+  `VEJAS_AMQP_DEDUPE_MESSAGE_ID=1` asks for `amqp:<unit>:<queue>:<message_id>`,
+  and a sink sends on the headers it let in only when a flow sets them. A
+  value past AMQP's 255 bytes never closes the connection, and both ends open
+  theirs again after a loss. The IBM MQ bridge puts the body alone for now and says once which parts it did
+  not put. MQTT 3.1.1 has no headers. The `kafka_sink` recipe says
+  `OPTIONS = "key,headers"` and passes the key as `kcat -k` and each header
+  as `-H name=value`, quoted by `jq`. The headers are on kcat's command
+  line, which `ps` shows on the host. `kcat` has no option for a record's
+  time: a flow that sets one on the recipe's subject does not start.
 - Recipes: [`mqtt_source`… `mq_sink`](https://github.com/cpoder/vejas/tree/master/docs/examples/connectors) — env families in each `.env.example`.
