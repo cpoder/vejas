@@ -53,6 +53,7 @@ the old one.
 | [0041](0041-the-playground.md) | The playground: the language in the browser, and a live runtime shown read-only | Accepted (partial) |
 | [0042](0042-an-emit-carries-a-key-headers-and-a-time.md) | An emit carries a key, headers and a time, and a flow reads those of its message | Accepted, amended by 0043 |
 | [0043](0043-an-emit-has-an-id-and-its-options-are-never-dropped-in-silence.md) | An emit has an id that drops its duplicates, and its options are never dropped in silence | Accepted |
+| [0044](0044-the-runtime-speaks-kafka-itself.md) | The runtime speaks Kafka itself, on a pure-Rust client | Proposed |
 
 ## Template
 
