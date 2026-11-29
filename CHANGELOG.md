@@ -86,6 +86,12 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   them on the bus.
 
 ### Changed
+- **`envelope` is the runtime's name in a bus flow** (ADR-0042): a flow
+  that read an event field named `envelope` as a bare variable now reads its
+  message's key, headers, time and id there, and reads the field as
+  `event.envelope`. In `vejas-connector`, `to_dlq` and `emit_to_dlq` take
+  the envelope a letter keeps, and the reader `hydrate_recent_with` is given
+  takes the message's envelope beside its payload.
 - **A public runtime's trace record keeps no text an event made**
   (`VEJAS_PUBLIC`, ADR-0041): no payload or answer whatever
   `VEJAS_TRACES_PAYLOADS` says (said at start); an error as its kind only
