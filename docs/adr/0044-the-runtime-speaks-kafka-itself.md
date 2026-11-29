@@ -62,8 +62,8 @@ security events, each with a key and two headers.
 - records written by the broker's own Java tools decode in the five codecs,
   with the repeated header name kept;
 - SASL PLAIN, SCRAM-SHA-256 and SCRAM-SHA-512 in plaintext and over TLS with
-  a private CA, and OAUTHBEARER (on 3.7.2, with the broker's validator for
-  unsigned test tokens);
+  a private CA, and OAUTHBEARER with the broker's validator for unsigned
+  test tokens (the spike tried it on 3.7.2, step 1's tests on both);
 - a wrong password fails with the broker's `SaslAuthenticationFailed`, and an
   expired token with its `invalid_token`;
 - on a topic where the broker sets the time (`LogAppendTime`), a record
@@ -415,10 +415,11 @@ there from ADR-0043 point 4 and says it in the hop.
 Each step is its own pull request and leaves `master` green.
 
 1. The patched copy in `third_party/rskafka`, wired through
-   `[patch.crates-io]`, with its tests, `PATCHES.md` and the audit check.
+   `[patch.crates-io]`, with its tests, `PATCHES.md` and the audit check. Its
+   tests run in the broker job of point 7.
 2. The lease module in the connector crate; the runtime, AMQP and IBM MQ on
    it.
-3. `kafka-in`, with `e2e/kafka.sh` and the CI job.
+3. `kafka-in`, with `e2e/kafka.sh` in that job.
 4. `kafka-out`.
 5. The two recipes certified; the `kcat` recipes leave the catalog, and the
    source example refuses a topic of several partitions; ADR-0022 marked
