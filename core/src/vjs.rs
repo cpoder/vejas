@@ -3074,6 +3074,8 @@ fn check_literal_options(options: &Expr) -> Result<(), String> {
             _ => Err("an emit's options are a doc: {key, headers, time}".into()),
         };
     };
+    // what the doc writes out counts toward the bound (ADR-0043, point 2)
+    let mut size = 0;
     for (name, value) in fields {
         if !OPTION_FIELDS.contains(&name.as_str()) {
             return Err(format!("an emit's options take key, headers and time, not {name:?}"));
@@ -3087,8 +3089,13 @@ fn check_literal_options(options: &Expr) -> Result<(), String> {
                         vejas_connector::envelope::MAX_HEADERS
                     ));
                 }
-                for (header, _) in headers {
-                    vejas_connector::envelope::check_header(header, "")?;
+                for (header, value) in headers {
+                    let written = match value {
+                        Expr::Lit(Value::String(text)) => text.as_str(),
+                        _ => "",
+                    };
+                    vejas_connector::envelope::check_header(header, written)?;
+                    size += header.len() + written.len();
                 }
             }
             ("headers", Expr::Lit(v)) if !v.is_null() => return Err("an emit's headers are a doc of names and values".into()),
@@ -3106,8 +3113,18 @@ fn check_literal_options(options: &Expr) -> Result<(), String> {
             ("time", Expr::Lit(v)) if !(v.is_number() || v.is_string() || v.is_null()) => {
                 return Err("an emit's time is milliseconds or an RFC 3339 text with its offset".into())
             }
+            ("key", Expr::Lit(Value::String(key))) => {
+                if key.contains(['\r', '\n', '\0']) {
+                    return Err("a key holds no line break".into());
+                }
+                size += key.len();
+            }
             _ => {}
         }
+    }
+    let most = vejas_connector::envelope::MAX_BYTES;
+    if size > most {
+        return Err(format!("the key and the headers of one emit are {size} bytes, at most {most}"));
     }
     Ok(())
 }
@@ -5379,10 +5396,14 @@ end
             ("emit \"vx.o\", {}, {time: \"yesterday\"}\n", "RFC 3339"),
             ("emit \"vx.o\", {}, {key: [1]}\n", "key is a text"),
             ("emit \"vx.o\", {}, \"k\"\n", "options are a doc"),
+            ("emit \"vx.o\", {}, {headers: {h: \"two\\nlines\"}}\n", "line break"),
         ] {
             let e = parse(src).err().unwrap_or_else(|| panic!("{src:?} parsed"));
             assert!(e.contains(says), "{src:?}: {e}");
         }
+        // past the bound once written out, at load
+        let big = format!("emit \"vx.o\", {{}}, {{key: \"{}\", headers: {{h: \"{}\"}}}}\n", "k".repeat(9000), "v".repeat(9000));
+        assert!(parse(&big).err().unwrap_or_default().contains("at most 16384"));
         assert!(parse("emit \"vx.o\", {}, {key: k, headers: h, time: 12}\n").is_ok());
     }
 
