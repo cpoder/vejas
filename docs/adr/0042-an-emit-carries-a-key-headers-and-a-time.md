@@ -1,6 +1,6 @@
 # 0042 — An emit carries a key, headers and a time, and a flow reads those of its message
 
-- Status: Accepted, not built yet. The founder chose the syntax of points 1 and 3 (2026-11-27). Amended by ADR-0043: the emit id, bounds on the options, and what a sink cannot carry.
+- Status: Accepted (partial). The founder chose the syntax of points 1 and 3 (2026-11-27). Amended by ADR-0043: the emit id, bounds on the options, and what a sink cannot carry. Built: the language, the bus, `envelope`, the trace record, the dead letters, the shown runs, `http-out`, `http-in`, `exec-sink` and AMQP both ways. Not built: IBM MQ message properties, either way.
 - Date: 2026-11-27
 
 ## Context
@@ -91,7 +91,8 @@ emit "vx.orders.priority", order, {key: customerId, headers: {eventType: "order.
   - `http-out` sends the headers as request headers. A header its manifest
     sets wins, so that a message cannot replace a credential. The headers
     that frame a request (`Host`, `Content-Length`, `Transfer-Encoding`,
-    `Connection`) are never taken from a message.
+    `Connection`) are never taken from a message, nor is one whose name
+    reads as a credential unless the manifest lets it (ADR-0043).
   - AMQP sends the headers as application headers, and the time as the
     `timestamp` property, in seconds as AMQP counts it. The key becomes the
     routing key only when the connector's settings ask for it, since the
@@ -99,16 +100,18 @@ emit "vx.orders.priority", order, {key: customerId, headers: {eventType: "order.
   - IBM MQ sends each header as a message property. Its message descriptor
     has no place for a key or an event time: a flow that needs them there
     sets them as headers.
-  - Kafka has a place for all three. The `kcat` recipe (ADR-0022) cannot pass
-    them per message. A connector that speaks Kafka itself would, and is a
+  - Kafka has a place for all three. The `kcat` recipe (ADR-0022) passes
+    the key and the headers through `exec-sink` (ADR-0043); `kcat` has no
+    option for a record's time. A connector that speaks Kafka itself is a
     decision of its own.
   - `exec-sink`, `mqtt-out` (MQTT 3.1.1 has no headers) and `slack-out` send
-    the body alone, as today. ADR-0043 replaces this line: `exec-sink`
-    carries all three, and a sink never drops a part in silence.
+    the body alone, as today. ADR-0043 replaces this line: `exec-sink` sends
+    what its manifest names, and a sink never drops a part in silence.
 - Sources do the reverse:
   - `http-in` puts on the bus the request headers an `api` flow would be
     given (ADR-0039): the six that say what the request is and those its
-    settings name, never one whose name reads as a credential.
+    settings name, never one whose name reads as a credential. A flow reads
+    them; no sink sends them on unless a flow sets them (ADR-0043).
   - AMQP gives the application headers, and the `timestamp` property as the
     time.
   - IBM MQ gives the message properties.
@@ -117,12 +120,16 @@ emit "vx.orders.priority", order, {key: customerId, headers: {eventType: "order.
 
 - The trace record shows each emit's key, headers and time beside its
   subject, and the envelope a run was given beside its event. They are masked
-  as the payload is (ADR-0017).
+  as the payload is (ADR-0017), and a header whose name reads as a
+  credential's is masked as a request's is (ADR-0039).
 - A dead letter keeps the key, the headers and the time of its message, and
   its replay sends them back: the second chance runs on the message as it
-  came.
-- A shown run (a preview, `vejas_run_flow`, time travel, the canary) lists
-  each emit's options. A recorded event replays with its envelope.
+  came. A page or an agent is shown them masked the same way; a public page
+  is shown none of its headers (ADR-0041).
+- A shown run (a preview, `vejas_run_flow`, a golden test, time travel, the
+  canary) lists each emit's options. A recorded event replays with its
+  envelope. A run on an event given by hand reads the envelope given with
+  it, or an empty one, never a field of the event: the live path reads none.
 
 ### 6. Not decided here
 

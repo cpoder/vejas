@@ -51,6 +51,7 @@ use serde_json::{json, Value};
 // The bus, the trace context and what a unit shares with every connector
 // come from the connector crate (ADR-0038).
 use vejas_connector::{bus, trace, MAX_DELIVERIES, RUNNING};
+use secrets::header_carries_credential;
 
 #[derive(Clone, PartialEq)]
 enum Kind {
@@ -242,6 +243,9 @@ const PATH_HOPS_MAX: usize = 200;
 /// secret stores handed out. Only the fields that carry what went through the
 /// bus, by their names in the runtime's answers; units, sequences, times and
 /// trace ids stay as they are, since pages find events and letters by them.
+/// A dead letter's `carried` envelope is masked as the record masks one: a
+/// header whose name reads as a credential's too (ADR-0039), and a public
+/// page is shown none of its headers.
 fn as_shown(mut v: Value) -> Value {
     fn walk(v: &mut Value, scrub: &record::Shown) {
         match v {
@@ -259,6 +263,14 @@ fn as_shown(mut v: Value) -> Value {
                         ("payload", Value::String(s)) => *s = scrub.payload(s),
                         ("payload" | "event", x) => {
                             let shown = scrub.json(x);
+                            *x = shown;
+                        }
+                        // what a dead letter kept beside its payload, and the
+                        // options of a shown run's emit (ADR-0042): masked as the
+                        // record masks an envelope, and on a public page
+                        // without their headers (ADR-0041)
+                        ("carried" | "options", x) if x.is_object() => {
+                            let shown = scrub.carried(x, public::on());
                             *x = shown;
                         }
                         // what a hop or a run emitted, one by one: one event
@@ -322,6 +334,31 @@ fn shadow_input(event: &Value, scrub: &record::Shown, reads: &[String]) -> (Valu
     }
     hidden.truncate(HIDDEN_MAX);
     (read, hidden)
+}
+
+/// The envelope a shadow run reads (ADR-0042, point 5), masked as the record
+/// masks one: a header whose name reads as a credential's (ADR-0039), a key
+/// named as one or a value handed out (ADR-0017), does not enter the run.
+/// What is hidden is named under `envelope`.
+fn shadow_envelope(envelope: &Value, scrub: &record::Shown, hidden: &mut Vec<String>) -> Value {
+    let by_name = record::headers_masked(envelope.clone());
+    if let (Some(given), Some(masked)) = (envelope["headers"].as_object(), by_name["headers"].as_object()) {
+        for (name, value) in given {
+            if masked.get(name) != Some(value) && hidden.len() < HIDDEN_MAX {
+                hidden.push(format!("envelope.headers.{name}"));
+            }
+        }
+    }
+    let (read, masked) = scrub.shadow_input(&by_name);
+    for path in masked {
+        if hidden.len() < HIDDEN_MAX {
+            hidden.push(match path.as_str() {
+                "event" => "envelope".to_string(),
+                _ => format!("envelope.{path}"),
+            });
+        }
+    }
+    read
 }
 
 /// The most fields a shadow run's result names as hidden.
@@ -441,10 +478,10 @@ fn replay_literal(
             let url = env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into());
             let stream = env::var("VEJAS_STREAM").unwrap_or_else(|_| "VEJAS".into());
             let js = bus::connect(&url).ok()?.jetstream();
-            connectors::hydrate_recent_with(&js, &stream, subject, n, |data| {
+            connectors::hydrate_recent_with(&js, &stream, subject, n, |data, envelope| {
                 let message = Message::of(data);
                 message.runs_in(&before).then(|| match message {
-                    Message::Json(event) | Message::Unreadable(event) => event,
+                    Message::Json(event) | Message::Unreadable(event) => (event, envelope.clone()),
                 })
             })
             .ok()
@@ -452,10 +489,11 @@ fn replay_literal(
         match hydrated {
             Some(rows) if !rows.is_empty() => (
                 rows.into_iter()
-                    .map(|(seq, subject, event)| {
+                    .map(|(seq, subject, (event, envelope))| {
                         json!({
                             "ts": Value::Null,
                             "seq": seq,
+                            "envelope": envelope.to_value(&subject),
                             "subject": subject,
                             "preview": preview_of(&event),
                             "event": event,
@@ -483,9 +521,12 @@ fn replay_literal(
         let Some(ev) = entry.get("event").filter(|ev| !ev.is_null()) else {
             continue; // unparseable event of a bad-json trace: nothing to replay
         };
-        let (ev, hidden) = shadow_input(ev, &scrub, &reads);
-        let b = shadow_emits(&before, &ev, root, &pkg);
-        let a = shadow_emits(&after, &ev, root, &pkg);
+        let (ev, mut hidden) = shadow_input(ev, &scrub, &reads);
+        // the key, headers and time it came with, masked as the event is
+        // (ADR-0042, point 5); none for an event of the trace ring
+        let envelope = entry.get("envelope").filter(|e| e.is_object()).map(|e| shadow_envelope(e, &scrub, &mut hidden));
+        let b = shadow_emits(&before, &ev, root, &pkg, envelope.as_ref());
+        let a = shadow_emits(&after, &ev, root, &pkg, envelope.as_ref());
         let changed = compared(&b, &a);
         match changed {
             Some(true) => changed_count += 1,
@@ -530,18 +571,19 @@ fn time_travel(root: &Path, file: &str, candidate_src: &str, n: usize) -> Result
         .clone()
         .ok_or("flow has no bus source to replay")?;
     // a message that is not JSON, when either version runs it (ADR-0039)
-    let rows = connectors::hydrate_recent_with(&js, &stream, &source_subj, n, |data| {
+    let rows = connectors::hydrate_recent_with(&js, &stream, &source_subj, n, |data, envelope| {
         let message = Message::of(data);
-        (message.runs_in(&current) || message.runs_in(&candidate)).then_some(message)
+        (message.runs_in(&current) || message.runs_in(&candidate)).then(|| (message, envelope.clone()))
     })?;
     let mut results = Vec::new();
     let (mut changed, mut not_recorded) = (0, 0);
     let scrub = record::shown();
     let reads = [vjs::event_reads(&current), vjs::event_reads(&candidate)].concat();
-    for (seq, subject, message) in &rows {
-        let (event, hidden) = shadow_input(message.event(), &scrub, &reads);
-        let b = message.shadow(&current, &event, root, &pkg);
-        let a = message.shadow(&candidate, &event, root, &pkg);
+    for (seq, subject, (message, envelope)) in &rows {
+        let (event, mut hidden) = shadow_input(message.event(), &scrub, &reads);
+        let envelope = shadow_envelope(&envelope.to_value(subject), &scrub, &mut hidden);
+        let b = message.shadow(&current, &event, root, &pkg, Some(&envelope));
+        let a = message.shadow(&candidate, &event, root, &pkg, Some(&envelope));
         let ch = compared(&b, &a);
         match ch {
             Some(true) => changed += 1,
@@ -592,11 +634,14 @@ fn canaries() -> &'static Mutex<HashMap<String, Canary>> {
 /// What a shown run of `prog` gives for one event: its emits, or its error. A
 /// run that made a call whose answer is not recorded names it as
 /// `not_recorded`: what it gave says nothing of the flow's outputs.
-fn shadow_emits(prog: &vjs::Program, ev: &Value, root: &Path, pkg: &str) -> Value {
+fn shadow_emits(prog: &vjs::Program, ev: &Value, root: &Path, pkg: &str, envelope: Option<&Value>) -> Value {
     let mut engine = vjs::Engine::shadow(root.to_path_buf(), pkg.to_string());
-    let mut out = match vjs::run(prog, ev, &mut engine) {
+    // a flow that reads `envelope` is given the one its message came with
+    // (ADR-0042, point 5), as it is live
+    let given = envelope_given(prog, envelope, false);
+    let mut out = match vjs::run_with(prog, ev, given, &mut engine) {
         Ok(ctx) => json!({
-            "emits": ctx.emits.iter().map(|(s, p)| json!({"subject": s, "payload": p})).collect::<Vec<_>>(),
+            "emits": ctx.shown_emits(),
             "error": Value::Null,
         }),
         Err(e) => json!({ "emits": [], "error": e }),
@@ -605,6 +650,32 @@ fn shadow_emits(prog: &vjs::Program, ev: &Value, root: &Path, pkg: &str) -> Valu
         out["not_recorded"] = Value::String(call);
     }
     out
+}
+
+/// What a shown run gives a flow that reads `envelope` (ADR-0042, point 5):
+/// the envelope its message came with, or the one the caller provides, else
+/// an empty one, as a message with none gives it live; never a field of the
+/// event of that name, which the live path never reads either. `provided`
+/// is a flow's view of it (`Envelope::to_value`) or, from a caller, a kept
+/// doc (`{key, headers, time, id, subject}`): `from_caller` reads it so.
+fn envelope_given(prog: &vjs::Program, provided: Option<&Value>, from_caller: bool) -> serde_json::Map<String, Value> {
+    let mut given = serde_json::Map::new();
+    if !prog.reads_var("envelope") {
+        return given;
+    }
+    let envelope = match provided.filter(|p| p.is_object()) {
+        Some(view) if !from_caller => view.clone(),
+        provided => {
+            let subject = provided
+                .and_then(|p| p["subject"].as_str())
+                .map(str::to_string)
+                .or_else(|| prog.source.clone())
+                .unwrap_or_default();
+            provided.map(vejas_connector::Envelope::from_kept).unwrap_or_default().to_value(&subject)
+        }
+    };
+    given.insert("envelope".into(), envelope);
+    given
 }
 
 /// Whether one event's two outputs differ. None when both runs reached the
@@ -705,10 +776,11 @@ fn canary_start(root: &Path, file: &str, candidate_src: &str) -> Result<Value, S
                 if !message.runs_in(&current) && !message.runs_in(&candidate) {
                     continue;
                 }
-                let (event, hidden) = shadow_input(message.event(), &scrub, &reads);
+                let (event, mut hidden) = shadow_input(message.event(), &scrub, &reads);
+                let envelope = shadow_envelope(&m.envelope().to_value(&m.subject), &scrub, &mut hidden);
                 let seq = m.delivery().map(|i| i.stream_seq).unwrap_or(0);
-                let b = message.shadow(&current, &event, &root, &pkg);
-                let a = message.shadow(&candidate, &event, &root, &pkg);
+                let b = message.shadow(&current, &event, &root, &pkg, Some(&envelope));
+                let a = message.shadow(&candidate, &event, &root, &pkg, Some(&envelope));
                 let ch = compared(&b, &a);
                 total.fetch_add(1, Ordering::SeqCst);
                 match ch {
@@ -1551,6 +1623,12 @@ fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
             // A flow that reads `unreadable` runs the messages that are not JSON
             // too; for the others they are dead letters (ADR-0039).
             let takes_unreadable = prog.reads_var("unreadable");
+            // A flow that reads `envelope` is given its message's key, headers,
+            // time and id (ADR-0042, point 3); the others pay nothing for it.
+            let takes_envelope = prog.reads_var("envelope");
+            // A flow whose emits set what a sink of this runtime has no place
+            // for does not start (ADR-0043, point 3).
+            refuse_what_no_sink_carries(&prog, &root, &pkg_of_path(&handle.spec.path))?;
             // the version (content hash of the effective source) this flow runs —
             // tags any message it dead-letters (ADR-0021).
             let flow_version: Arc<str> = versions::hash_content(&src).into();
@@ -1702,7 +1780,7 @@ fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                             let prev: String =
                                 String::from_utf8_lossy(&msg.data).chars().take(160).collect();
                             metrics::observe(&handle.spec.name, false, 0, 0.0);
-                            let dead = connectors::to_dlq(&js, &handle.spec.name, &msg.subject, delivered, &err, &msg.data, &flow_version, Some(&carried), msg.delivery().map(|d| d.message()), &durable);
+                            let dead = connectors::to_dlq(&js, &handle.spec.name, &msg.subject, delivered, &err, &msg.data, &flow_version, Some(&carried), msg.delivery().map(|d| d.message()), &durable, &msg.envelope());
                             match &dead {
                                 Ok(()) => {
                                     metrics::inc_dead_letter(&handle.spec.name);
@@ -1742,7 +1820,8 @@ fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                     // the emits it held before the refusal go back out of the batch:
                     // a run's emits leave all together or not at all (ADR-0032).
                     let mut held = batch.held();
-                    let mut outcome = run_into(&prog, &event, &mut engine, &mut batch, &carried);
+                    let emitting = Emitting::of(&msg, takes_envelope, &stream, &handle.spec.name);
+                    let mut outcome = run_into(&prog, &event, &mut engine, &mut batch, &carried, &emitting);
                     if traced {
                         for invoked in engine.take_spans() {
                             metrics::span(invoke_span(&handle.spec.name, invoked));
@@ -1802,7 +1881,7 @@ fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                             for rest in fetch.by_ref() {
                                 give_back(rest);
                             }
-                            let confirmed = batch.confirm_each();
+                            let confirmed = batch.confirm_answered();
                             if let Err(e) = &confirmed {
                                 eprintln!("[vejas] {}: flush before ack failed: {e} (batch redelivers)", handle.spec.name);
                             }
@@ -1837,6 +1916,7 @@ fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                             stream: &stream,
                             durable: &durable,
                             subj_root: &subj_root,
+                            emitting: &emitting,
                             traced,
                             generation: 0,
                         };
@@ -1857,9 +1937,11 @@ fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                         }
                     }
                     match outcome {
-                        Ok(ctx) => ran.push(Ran {
+                        Ok(mut ctx) => ran.push(Ran {
                             emits: held..batch.held(),
                             subjects: ctx.emits.iter().map(|(s, _)| s.clone()).collect(),
+                            options: emitting.options(&mut ctx),
+                            envelope: emitting.envelope.clone(),
                             marks: {
                                 // a copy of the message in this round reads them
                                 memory.hold(&ctx.marks);
@@ -1894,7 +1976,7 @@ fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                                 || failure.as_ref().is_some_and(|f| !f.retry || delivered >= f.attempts);
                             let mut dead_lettered = false;
                             if delivered >= MAX_DELIVERIES || spent {
-                                match connectors::to_dlq(&js, &handle.spec.name, &msg.subject, delivered, &e, &msg.data, &flow_version, Some(&carried), msg.delivery().map(|d| d.message()), &durable) {
+                                match connectors::to_dlq(&js, &handle.spec.name, &msg.subject, delivered, &e, &msg.data, &flow_version, Some(&carried), msg.delivery().map(|d| d.message()), &durable, &msg.envelope()) {
                                     Ok(()) => {
                                         dead_lettered = true;
                                         metrics::inc_dead_letter(&handle.spec.name);
@@ -1940,7 +2022,7 @@ fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                 // fails its own run (nothing is lost; at-least-once, ADR-0002).
                 metrics::observe_fetch(&handle.spec.name, fetched);
                 let processed_at = Instant::now();
-                let confirmed = batch.confirm_each();
+                let confirmed = batch.confirm_answered();
                 if let Err(e) = &confirmed {
                     eprintln!("[vejas] {}: flush before ack failed: {e} (batch redelivers)", handle.spec.name);
                 }
@@ -1998,6 +2080,188 @@ fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
     });
 }
 
+/// A sink of a project that sends less than an emit may set (ADR-0043, point
+/// 3): its name, its driver, the subject it reads (its manifest's, or its
+/// driver's default), what it sends (what its manifest's `OPTIONS` names,
+/// else its driver's default), what its driver has a place for, and for an
+/// http-out sink, which headers a flow sets that it leaves out.
+struct SinkSends {
+    name: String,
+    driver: String,
+    subject: String,
+    sends: vejas_connector::Carries,
+    can: vejas_connector::Carries,
+    headers: Option<connectors::HttpOutHeaders>,
+}
+
+/// The sinks of a project that send less than all an emit may set. A sink
+/// whose manifest says `OPTIONS = "body"` takes the body alone knowingly, and
+/// is left out. Read again at most once a second: an `api` flow checks
+/// them at each request.
+fn sinks_that_drop(root: &Path) -> Arc<Vec<SinkSends>> {
+    if cfg!(test) {
+        // a test writes its project and reads it at once
+        return Arc::new(sinks_read(root));
+    }
+    /// The project last read, when, and its sinks.
+    type Read = Option<(PathBuf, Instant, Arc<Vec<SinkSends>>)>;
+    static READ: OnceLock<Mutex<Read>> = OnceLock::new();
+    let mut read = READ.get_or_init(|| Mutex::new(None)).lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((at, when, sinks)) = read.as_ref() {
+        if at == root && when.elapsed() < Duration::from_secs(1) {
+            return sinks.clone();
+        }
+    }
+    let sinks = Arc::new(sinks_read(root));
+    *read = Some((root.to_path_buf(), Instant::now(), sinks.clone()));
+    sinks
+}
+
+fn sinks_read(root: &Path) -> Vec<SinkSends> {
+    use vejas_connector::{Carries, Sends};
+    let subj_root = env::var("VEJAS_SUBJECT_ROOT").unwrap_or_else(|_| "vx".into());
+    let mut out = Vec::new();
+    for spec in scan_all(root).into_iter().filter(|s| matches!(s.kind, Kind::Connector)) {
+        let Ok(prog) = fs::read_to_string(&spec.path).map_err(|e| e.to_string()).and_then(|s| vjs::parse(&s)) else {
+            continue;
+        };
+        let Some(driver) = prog.driver.as_deref().and_then(connectors::driver_for) else {
+            continue;
+        };
+        if !driver.kind().starts_with("sink") {
+            continue;
+        }
+        let literal = |name: &str| prog.surface.iter().find(|e| e.name == name).and_then(|e| e.value.as_str().map(str::to_string));
+        let can = driver.carries();
+        // a manifest whose OPTIONS cannot be read does not start: its
+        // driver's default stands for it here
+        let sends = match Carries::declared(literal("OPTIONS").as_deref(), can) {
+            Ok(Some(Sends::Body)) => continue,
+            Ok(Some(Sends::Parts(parts))) => parts,
+            Ok(None) | Err(_) => driver.carries_by_default(),
+        };
+        let Some(subject) = literal("SUBJECT").or_else(|| driver.default_subject().map(str::to_string)) else { continue };
+        let subject = if subject.starts_with(&format!("{subj_root}.")) { subject } else { format!("{subj_root}.{subject}") };
+        // the headers it sets itself, from what its manifest says before it
+        // runs: a URL or a FORWARD_HEADERS computed at run time is read as
+        // none, and the sink names on its hop what it leaves out
+        let headers = (prog.driver.as_deref() == Some("http-out")).then(|| {
+            connectors::HttpOutHeaders::of_names(
+                &literal("URL").unwrap_or_default(),
+                &prog.doc_names("HEADERS").unwrap_or_default(),
+                literal("FORWARD_HEADERS").as_deref(),
+            )
+        });
+        if (sends.key, sends.headers, sends.time) != (true, true, true) || headers.is_some() {
+            out.push(SinkSends { name: spec.name, driver: prog.driver.clone().unwrap_or_default(), subject, sends, can, headers });
+        }
+    }
+    out
+}
+
+/// Refuse a flow whose emit sets a part on a subject that a sink of its
+/// project reads and does not send (ADR-0043, point 3): what the flow says
+/// would not reach the system behind the sink, and nothing would tell. The
+/// emits of the services it invokes by name are its own here, as they are
+/// when it runs. A subject computed at run time escapes this, and so does a
+/// service reached from inside an expression; the sink names what it did
+/// not send on its hop instead.
+fn refuse_what_no_sink_carries(prog: &vjs::Program, root: &Path, pkg: &str) -> Result<(), String> {
+    let sinks = sinks_that_drop(root);
+    if sinks.is_empty() {
+        return Ok(());
+    }
+    let mut emits: Vec<(String, vjs::OptionEmit)> = prog.option_emits().into_iter().map(|e| (String::new(), e)).collect();
+    // the services it invokes, and theirs, each once
+    if !prog.invokes.is_empty() {
+        let mut engine = vjs::Engine::shadow(root.to_path_buf(), pkg.to_string());
+        emits.extend(engine.services_option_emits(prog).into_iter().map(|(service, e)| (format!("service {service}, "), e)));
+    }
+    if emits.is_empty() {
+        return Ok(());
+    }
+    let mut problems = Vec::new();
+    for (place, emit) in &emits {
+        let Some(subject) = &emit.subject else { continue };
+        for sink in sinks.iter() {
+            if !connectors::subject_matches(&sink.subject, subject) {
+                continue;
+            }
+            // what the emit sets that the sink does not send, and whether its
+            // driver has a place for it all the same
+            let lost = [
+                ("key", emit.sets.key && !sink.sends.key, sink.can.key),
+                ("headers", emit.sets.headers && !sink.sends.headers, sink.can.headers),
+                ("time", emit.sets.time && !sink.sends.time, sink.can.time),
+            ];
+            let dropped: Vec<&str> = lost.iter().filter(|(_, lost, _)| *lost).map(|(part, _, _)| *part).collect();
+            // a header it sends the others of, named in the emit's text
+            if dropped.is_empty() && sink.sends.headers {
+                if let Some(headers) = &sink.headers {
+                    for name in &emit.header_names {
+                        if let Some(why) = headers.leaves_out(name) {
+                            problems.push(format!(
+                                "{place}line {}: this emit sets the header {name} of {subject}, which {} ({}) reads and does not send: {why}",
+                                emit.line, sink.name, sink.driver
+                            ));
+                        }
+                    }
+                }
+            }
+            if dropped.is_empty() {
+                continue;
+            }
+            let declarable = lost.iter().all(|(_, lost, can)| !lost || *can);
+            let (sink_name, driver) = (&sink.name, &sink.driver);
+            let them = if dropped.len() == 1 { "it" } else { "them" };
+            problems.push(if declarable {
+                format!(
+                    "{place}line {}: this emit sets the {} of {subject}, which {sink_name} ({driver}) reads and does not send as its manifest stands: \
+                     name {them} in its OPTIONS if what it runs reads {them}, set {them} only on a subject that carries {them}, or write OPTIONS = \"body\" in {sink_name}'s manifest to send the body alone",
+                    emit.line,
+                    dropped.join(" and "),
+                )
+            } else {
+                format!(
+                    "{place}line {}: this emit sets the {} of {subject}, which {sink_name} ({driver}) reads and has no place for: \
+                     set them only on a subject that carries them, or write OPTIONS = \"body\" in {sink_name}'s manifest to send the body alone",
+                    emit.line,
+                    dropped.join(" and ")
+                )
+            });
+        }
+    }
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        Err(problems.join("\n"))
+    }
+}
+
+/// What the load check says of an `api` flow (ADR-0043, point 3), kept a
+/// second for each version of it: a request reads its file, but not the
+/// services it invokes, again.
+fn api_flow_refused(prog: &vjs::Program, root: &Path, path: &Path, version: &str) -> Result<(), String> {
+    if cfg!(test) {
+        // a test writes its project and asks at once
+        return refuse_what_no_sink_carries(prog, root, &pkg_of_path(path));
+    }
+    type Said = HashMap<(PathBuf, String), (Instant, Result<(), String>)>;
+    static SAID: OnceLock<Mutex<Said>> = OnceLock::new();
+    let said = SAID.get_or_init(Default::default);
+    let key = (path.to_path_buf(), version.to_string());
+    if let Some((at, verdict)) = said.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&key) {
+        if at.elapsed() < Duration::from_secs(1) {
+            return verdict.clone();
+        }
+    }
+    let verdict = refuse_what_no_sink_carries(prog, root, &pkg_of_path(path));
+    let mut said = said.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    said.retain(|_, (at, _)| at.elapsed() < Duration::from_secs(1));
+    said.insert(key, (Instant::now(), verdict.clone()));
+    verdict
+}
+
 /// The event of a message that is not JSON, for a flow that reads `unreadable`
 /// (ADR-0039): why it is not, and the message once, its text when its bytes
 /// are UTF-8 text, its bytes in base64 when they are not: another encoding,
@@ -2043,9 +2307,9 @@ impl Message {
 
     /// What a version of the flow does with it, `event` being the event as
     /// the shadow run reads it (`shadow_input`).
-    fn shadow(&self, prog: &vjs::Program, event: &Value, root: &Path, pkg: &str) -> Value {
+    fn shadow(&self, prog: &vjs::Program, event: &Value, root: &Path, pkg: &str, envelope: Option<&Value>) -> Value {
         if self.runs_in(prog) {
-            shadow_emits(prog, event, root, pkg)
+            shadow_emits(prog, event, root, pkg, envelope)
         } else {
             json!({"emits": [], "error": "not JSON: a dead letter, since this version does not read `unreadable`"})
         }
@@ -2093,6 +2357,10 @@ struct Ran {
     subjects: Vec<String>,
     /// What it remembers, marked once its emits are stored (ADR-0039).
     marks: Vec<(String, Duration)>,
+    /// What its emits carried, and what its message did, for the record
+    /// (ADR-0042).
+    options: Option<record::EmitOptions>,
+    envelope: Option<vejas_connector::Envelope>,
     event: Value,
     hop: trace::Hop,
     steps: Option<vjs::Steps>,
@@ -2114,15 +2382,34 @@ fn run_into(
     engine: &mut vjs::Engine,
     batch: &mut bus::Batch,
     carried: &trace::Context,
+    emitting: &Emitting,
 ) -> Result<vjs::Ctx, String> {
     let held = batch.held();
-    let outcome = vjs::run(prog, event, engine).and_then(|ctx| {
-        for (subj, payload) in &ctx.emits {
+    let mut given = serde_json::Map::new();
+    if let Some(envelope) = &emitting.envelope {
+        given.insert("envelope".into(), envelope.to_value(emitting.subject));
+    }
+    let mut hashes = emitting.hashes.borrow_mut();
+    hashes.clear();
+    let outcome = vjs::run_with(prog, event, given, engine).and_then(|ctx| {
+        let mut options = ctx.options.iter().peekable();
+        for (n, (subj, payload)) in ctx.emits.iter().enumerate() {
             let bytes = serde_json::to_vec(payload).unwrap_or_default();
+            let own = options.next_if(|(i, _)| *i == n).map(|(_, o)| o);
             // held; sent and confirmed once per batch
-            batch
-                .publish_traced(subj, bytes, carried)
-                .map_err(|e| format!("publish {subj}: {e}"))?;
+            let held = match (own, &emitting.ids) {
+                (None, None) => batch.publish_traced(subj, bytes, carried),
+                (own, ids) => {
+                    let mut envelope = own.cloned().unwrap_or_default();
+                    if let Some(ids) = ids {
+                        let hash = emit_hash(subj, &bytes, own);
+                        hashes.push(hash);
+                        envelope.id = Some(record::emit_id(ids, n, emitting.unit, hash));
+                    }
+                    batch.publish_with(subj, bytes, carried, &envelope)
+                }
+            };
+            held.map_err(|e| format!("publish {subj}: {e}"))?;
         }
         Ok(ctx)
     });
@@ -2130,6 +2417,91 @@ fn run_into(
         batch.rollback(held);
     }
     outcome
+}
+
+/// What a run of a bus flow is given beside its event, and what names its
+/// emits (ADR-0042, ADR-0043).
+struct Emitting<'a> {
+    /// The key, headers, time and id of its message, for a flow that reads
+    /// `envelope`.
+    envelope: Option<vejas_connector::Envelope>,
+    /// The subject its message came on, which `envelope` gives too.
+    subject: &'a str,
+    /// `<stream>:<sequence>` of its message: the id of its emit at `n` is
+    /// `<ids>:<n>:<unit>:<hash>` (`record::emit_id`). None with emit ids
+    /// off, or no stream sequence.
+    ids: Option<String>,
+    unit: &'a str,
+    /// The hash of each emit of the last run, in order, for the record.
+    hashes: std::cell::RefCell<Vec<u64>>,
+}
+
+impl<'a> Emitting<'a> {
+    fn of(msg: &'a bus::Message, takes_envelope: bool, stream: &str, unit: &'a str) -> Emitting<'a> {
+        Emitting {
+            envelope: takes_envelope.then(|| msg.envelope()),
+            subject: &msg.subject,
+            ids: emit_ids_on()
+                .then(|| msg.delivery().map(|d| format!("{stream}:{}", d.message())))
+                .flatten(),
+            unit,
+            hashes: std::cell::RefCell::new(Vec::new()),
+        }
+    }
+
+    /// What the record shows of the run's emits.
+    fn options(&self, ctx: &mut vjs::Ctx) -> Option<record::EmitOptions> {
+        Some(record::EmitOptions {
+            ids: self.ids.clone(),
+            hashes: self.hashes.take(),
+            duplicates: Vec::new(),
+            count: ctx.emits.len(),
+            options: std::mem::take(&mut ctx.options),
+        })
+    }
+}
+
+/// The hash an emit's id ends with (ADR-0043): FNV-1a, 64 bits, of what the
+/// emit publishes, its subject, its payload's bytes, its key, headers and
+/// time, each with its length so that no two emits read alike. A fixed
+/// algorithm with no seed: the same at every run, after a restart, and in
+/// the next version, as an id must be. A redelivery that takes another
+/// branch publishes another emit at the same place, and its id differs.
+fn emit_hash(subject: &str, payload: &[u8], options: Option<&vejas_connector::Envelope>) -> u64 {
+    use std::hash::Hasher;
+    fn part(h: &mut fnv::FnvHasher, bytes: &[u8]) {
+        h.write(&(bytes.len() as u64).to_le_bytes());
+        h.write(bytes);
+    }
+    let mut h = fnv::FnvHasher::default();
+    part(&mut h, subject.as_bytes());
+    part(&mut h, payload);
+    if let Some(options) = options {
+        if let Some(key) = &options.key {
+            h.write(b"k");
+            part(&mut h, key.as_bytes());
+        }
+        for (name, value) in &options.headers {
+            h.write(b"h");
+            part(&mut h, name.as_bytes());
+            part(&mut h, value.as_bytes());
+        }
+        if let Some(time) = options.time {
+            h.write(b"t");
+            h.write(&time.to_le_bytes());
+        }
+    }
+    h.finish()
+}
+
+/// Whether the emits of bus flows carry an id (ADR-0043): on unless
+/// `VEJAS_EMIT_IDS` says off.
+fn emit_ids_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let value = env::var("VEJAS_EMIT_IDS").ok();
+        record::switch("VEJAS_EMIT_IDS", value)
+    })
 }
 
 /// What a flow needs to hold a message and run it again (ADR-0040).
@@ -2145,6 +2517,7 @@ struct Holding<'a> {
     stream: &'a str,
     durable: &'a str,
     subj_root: &'a str,
+    emitting: &'a Emitting<'a>,
     traced: bool,
     /// The hold's generation once the flow is held, 0 while it tries in hand.
     generation: u64,
@@ -2268,7 +2641,7 @@ fn run_again(
 ) -> (Result<vjs::Ctx, String>, Option<vjs::Steps>, Option<connectors::answer::Failure>) {
     h.engine.record_steps(record::on());
     h.engine.delivered(Some(h.msg.delivery().map(|d| d.delivered).unwrap_or(1)));
-    let outcome = run_into(h.prog, h.event, h.engine, h.batch, h.carried);
+    let outcome = run_into(h.prog, h.event, h.engine, h.batch, h.carried, h.emitting);
     if h.traced {
         for invoked in h.engine.take_spans() {
             metrics::span(invoke_span(&h.handle.spec.name, invoked));
@@ -2520,7 +2893,7 @@ fn park_run(
 ) -> Result<(), String> {
     for emit in emits {
         let subject = emit_subject(emit, subj_root, stem);
-        connectors::emit_to_dlq(js, unit, &subject, error, &emit.to_payload(), version, Some(carried))
+        connectors::emit_to_dlq(js, unit, &subject, error, &emit.to_payload(), version, Some(carried), &Default::default())
             .map_err(|de| format!("{error}, and its dead letter failed: {de} (the unit starts again)"))?;
         metrics::inc_dead_letter(unit);
     }
@@ -2551,7 +2924,7 @@ fn confirm_alerts(
     let mut parked = Vec::with_capacity(refused.len());
     for r in refused {
         let error = format!("publish {}: {}", r.subject, r.error);
-        connectors::emit_to_dlq(js, unit, &r.subject, &error, &r.payload, version, trace_of(r.index).as_ref())
+        connectors::emit_to_dlq(js, unit, &r.subject, &error, &r.payload, version, trace_of(r.index).as_ref(), &Default::default())
             .map_err(|de| format!("{error}, and its dead letter failed: {de} (the unit starts again)"))?;
         metrics::inc_dead_letter(unit);
         eprintln!("[vejas] {unit}: {error}: the alert is a dead letter");
@@ -2569,13 +2942,14 @@ fn confirm_alerts(
 /// message over the stream's size limit). Its other emits may be stored
 /// already, and are sent again with it (at least once). A batch that is not
 /// confirmed acks none of its runs, and each redelivers.
-fn settle(ran: Vec<Ran>, confirmed: &Result<Vec<bus::Refused>, String>, unit: &Unit) -> Vec<bus::Message> {
+fn settle(ran: Vec<Ran>, confirmed: &Result<bus::Answered, String>, unit: &Unit) -> Vec<bus::Message> {
     let name = &unit.handle.spec.name;
     let mut acked = Vec::with_capacity(ran.len());
-    for run in ran {
+    for mut run in ran {
         let failed = match confirmed {
             Err(e) => Some((format!("flush before ack failed: {e} (redelivers)"), false)),
-            Ok(refused) => refused
+            Ok(answered) => answered
+                .refused
                 .iter()
                 .find(|r| run.emits.contains(&r.index))
                 .map(|r| (format!("publish {}: {}", r.subject, r.error), r.lasting)),
@@ -2584,6 +2958,24 @@ fn settle(ran: Vec<Ran>, confirmed: &Result<Vec<bus::Refused>, String>, unit: &U
         let Some((error, lasting)) = failed else {
             let emits = run.subjects.len() as u64;
             metrics::observe(name, true, emits, run.secs);
+            // The emits the stream dropped for a copy it holds (ADR-0043):
+            // a redelivery of a message whose run was stored, run again.
+            // Counted, and in the record, sampled or not.
+            let duplicates: Vec<usize> = match confirmed {
+                Ok(answered) => answered
+                    .duplicates
+                    .iter()
+                    .filter(|i| run.emits.contains(i))
+                    .map(|i| i - run.emits.start)
+                    .collect(),
+                Err(_) => Vec::new(),
+            };
+            if !duplicates.is_empty() {
+                metrics::inc_emit_duplicates(name, duplicates.len() as u64);
+                if let Some(options) = run.options.as_mut() {
+                    options.duplicates = duplicates.clone();
+                }
+            }
             // Its emits are stored: what it remembers is marked now. A mark
             // that fails leaves the run done, its emits out: a later copy of
             // the message is processed again, as it was before marks.
@@ -2594,10 +2986,11 @@ fn settle(ran: Vec<Ran>, confirmed: &Result<Vec<bus::Refused>, String>, unit: &U
                 set_state(unit.handle, |st| st.last_error = Some(format!("remember: {e}")));
             }
             // a mark that was not written is in the record, sampled or not,
-            // as a failed run is
-            if run.observing && (run.hop.sampled || remembered.is_err()) {
+            // as a failed run is, and so is an emit dropped for a duplicate
+            if run.observing && (run.hop.sampled || remembered.is_err() || !duplicates.is_empty()) {
                 let span = hop_span(&run.hop, name, unit.file, msg, unit.version, unit.overlay_of, run.start_nanos)
                     .attr("vejas.emits", emits);
+                let span = if duplicates.is_empty() { span } else { span.attr("vejas.emit.duplicates", duplicates.len() as i64) };
                 let span = match &run.held {
                     Some(note) => note.on(span),
                     None => span,
@@ -2607,7 +3000,12 @@ fn settle(ran: Vec<Ran>, confirmed: &Result<Vec<bus::Refused>, String>, unit: &U
                     Ok(()) => span.attr("vejas.remembered", run.marks.len() as i64),
                     Err(e) => span.attr("vejas.remember.error", e.clone()),
                 };
-                let extras = record::Extras::new().emits(run.subjects.clone()).input(&msg.data).steps(run.steps);
+                let extras = record::Extras::new()
+                    .emits(run.subjects.clone())
+                    .input(&msg.data)
+                    .steps(run.steps)
+                    .options(run.options)
+                    .envelope(run.envelope);
                 record::end(span, extras);
             }
             // The preview is derived from the stored event when /events is
@@ -2630,7 +3028,7 @@ fn settle(ran: Vec<Ran>, confirmed: &Result<Vec<bus::Refused>, String>, unit: &U
             if lasting || delivered >= MAX_DELIVERIES {
                 let carried = run.hop.context();
                 let message = msg.delivery().map(|d| d.message());
-                match connectors::to_dlq(unit.js, name, &msg.subject, delivered, &error, &msg.data, unit.version, Some(&carried), message, unit.durable) {
+                match connectors::to_dlq(unit.js, name, &msg.subject, delivered, &error, &msg.data, unit.version, Some(&carried), message, unit.durable, &msg.envelope()) {
                     Ok(()) => {
                         dead_lettered = true;
                         metrics::inc_dead_letter(name);
@@ -3238,7 +3636,7 @@ fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
                                     let delivered =
                                         msg.delivery().map(|i| i.delivered).unwrap_or(1);
                                     metrics::observe(&handle.spec.name, false, 0, 0.0);
-                                    let dead = connectors::to_dlq(&js, &handle.spec.name, &msg.subject, delivered, &err, &msg.data, &version, Some(&carried), msg.delivery().map(|d| d.message()), &durable);
+                                    let dead = connectors::to_dlq(&js, &handle.spec.name, &msg.subject, delivered, &err, &msg.data, &version, Some(&carried), msg.delivery().map(|d| d.message()), &durable, &msg.envelope());
                                     match &dead {
                                         Ok(()) => {
                                             metrics::inc_dead_letter(&handle.spec.name);
@@ -3267,7 +3665,7 @@ fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
                                     eprintln!("[vejas] {}: {err}", handle.spec.name);
                                     metrics::observe(&handle.spec.name, false, 0, t0.elapsed().as_secs_f64());
                                     let delivered = msg.delivery().map(|i| i.delivered).unwrap_or(1);
-                                    connectors::to_dlq(&js, &handle.spec.name, &msg.subject, delivered, &err, &msg.data, &version, Some(&carried), msg.delivery().map(|d| d.message()), &durable)
+                                    connectors::to_dlq(&js, &handle.spec.name, &msg.subject, delivered, &err, &msg.data, &version, Some(&carried), msg.delivery().map(|d| d.message()), &durable, &msg.envelope())
                                         .map_err(|de| format!("{err}, and its dead letter failed: {de}"))?;
                                     metrics::inc_dead_letter(&handle.spec.name);
                                     if observing {
@@ -4325,15 +4723,13 @@ fn preview_json(root: &Path, file: &str) -> Result<String, String> {
     .map_err(|e| format!("fixture: {e}"))?;
     // package context: services resolve relative to the file's package
     let mut engine = vjs::Engine::shadow(root.to_path_buf(), pkg_of_path(&path));
-    let (emits, error, pipeline) = match vjs::run(&prog, &event, &mut engine) {
+    // a fixture is an event: the envelope it is given is an empty one
+    let (emits, error, pipeline) = match vjs::run_with(&prog, &event, envelope_given(&prog, None, true), &mut engine) {
         Ok(ctx) => {
-            let emits: Vec<Value> = ctx
-                .emits
-                .iter()
-                .map(|(s, p)| json!({"subject": s, "payload": p}))
-                .collect();
+            let emits = ctx.shown_emits();
             let mut vars = ctx.vars.clone();
             vars.remove("event");
+            vars.remove("envelope");
             (emits, Value::Null, Value::Object(vars))
         }
         Err(e) => (vec![], Value::String(e), Value::Null),
@@ -4447,6 +4843,7 @@ const LANGUAGE_VJS: &str = r#"VejasScript in 20 lines:
   catch e:                           <- e = {error, service, status, attempts}; `catch:` when the flow does not read it
       emit "vx.quote.rejected", {id: id, status: e.status, why: e.error}
   end
+  emit "vx.orders.out", order, {key: customer, headers: {eventType: "order.accepted"}, time: placed_at}   <- optional: the key, headers and event time the message carries
   if seen(event.key):                <- true when a run of this flow remembered the key and its window has not passed
       emit "vx.quote.duplicate", {key: event.key}
   else:
@@ -4470,6 +4867,9 @@ Rules:
 - A message that is not JSON is a dead letter, unless the flow reads `unreadable`: its event is then {unreadable: {error, text, base64}}: `text` when the bytes are UTF-8 text, `base64` when they are not, the other null. An `api` flow that reads it takes such a body instead of answering 400. A JSON event with its own `unreadable` field sets the variable too. `unreadable.base64 ?? base64(unreadable.text)` is the message in base64 whatever its bytes are, since `base64()` gives a text's UTF-8 bytes. To forward the bytes, keep them under a key that ends in `base64` (`raw_base64`): the masks read base64 under such a key only. The base64 of a short text (256 bytes at most) that holds a secret is masked as the secret is.
 - A string is in double quotes and reads JSON's escapes: `\n`, `\t`, `\r`, `\"`, `\\`, `\/`, `\b`, `\f`, and `\u` with four hex digits. In an f-string, `\{` and `\}` give a brace, as `{{` and `}}` do. Any other escape is an error.
 - An `emit` subject must be a valid subject: no whitespace, no control character. A subject built from an event field is checked when the flow runs, and a value that breaks the rule fails the run, so the message reaches the DLQ after its deliveries. Map such a field through a table rather than trusting it.
+- An `emit`'s third part is optional: `{key, headers, time}` (ADR-0042). `key` is a text, and a number becomes its text. `headers` holds names and values: a value is a text, a number or a boolean becomes its text as `str()` writes it, and null sets no header. `time` is when the event happened: milliseconds since 1970-01-01 UTC, or an RFC 3339 text with its offset (`2026-11-27T10:15:00.123Z`). An emit without a time has none: the runtime does not put the processing time in its place. A header name is a token (letters, digits and `!#$%&'*+-.^_`|~`), at most 128 bytes; the names that start with `Nats-` or `Vejas-`, `traceparent` and `tracestate` are the bus's and the runtime's. At most 64 headers, and the key, the names and the values together at most 16 KiB. A literal options doc that breaks a rule is refused at load; computed options (`meta = {key: id}` then `emit "vx.out", body, meta`) that break one fail the run. A header value written in the flow is ASCII text: an HTTP request carries no other. A flow whose emit, or one of a service it invokes, sets a part that a sink of its project does not send does not start, and says which (ADR-0043): `http-out` sends headers, `exec-sink` the parts its manifest names in `OPTIONS` (`"key,headers"`; none without it), `mqtt-out` and `slack-out` the body alone. A manifest that says `OPTIONS = "body"` takes the body alone knowingly. An `api` flow refused so answers 503.
+- A bus flow reads the message it runs in `envelope`: `{subject, key, headers, time, id}`. `key`, `time` and `id` are null when the message has none; `headers` holds its own, not the bus's or the runtime's, by name, a header sent twice joined with ", ". The headers `http-in` puts on the bus are the request's: a sink sends them on only when a flow sets them on its emit. Nothing is forwarded on its own: `emit "vx.next", out, {key: envelope.key, headers: envelope.headers}` passes them on. An event field named `envelope` stays readable as `event.envelope`. An `api` flow has `request`, and no `envelope`.
+- Each emit of a bus flow has an id, the same at every run of its message that emits the same: `<stream>:<sequence>:<position>:<flow>:<hash>`, the hash of its subject, payload and options (ADR-0043). The stream drops a copy within its duplicate window (two minutes by default), so a redelivery or a restart stores nothing twice, and a run that takes another branch the second time stores what it emits; past the window, a flow downstream can `remember envelope.id`. The trace record shows each emit's id, key, headers and time, masked as the payload is and a header named as a credential as a request's is, and `duplicate: true` on an emit the stream dropped as a copy.
 - `secret()` never yields the value where a run is SHOWN instead of performed (preview, vejas_run_flow, flow-as-tool, shadow-replay, time-travel, canary, golden capture): it stays fail-closed and evaluates to the placeholder `<secret:path/key>`, so a branch comparing with a secret takes the not-equal path there.
 - A service in `services/` is VejasScript, or the declaration of a system that answers: `driver "http-rpc"`, `URL = "{BASE_URL}/orders/{id}"` and its settings (see Composing services). `o = invoke get_order(id: x)` then gives `{status, body, headers}` with the arguments, and a call that gets no answer fails the run with the service's name and the cause. A flow on the bus holds its message while the system is down (`WHEN_DOWN = "hold"`, the default; `HEALTH_URL`, `PROBE_MAX_MS`), or sends it back until it is a dead letter (`WHEN_DOWN = "dead-letter"`) (ADR-0040). Every argument but `body` fills a `{name}` of the URL, and none takes the name of a setting.
 - `try:` ... `catch e:` ... `end`: the catch takes a failure no later delivery may change: an error in the code, a call the service does not try again, or, for a service that says `WHEN_DOWN = "dead-letter"`, a call on the delivery that spends the service's `ATTEMPTS` (5 deliveries at most). Before that the run fails and the message comes back after the service's delay, as without `try`. A service that holds (the default) keeps the message in hand while its system is down, and the catch takes the failure when a person releases it (ADR-0040): the run is made again, the held service answers with the failure it gave and is not called, and the calls before it in the flow are made again. A `secret()` or a `seen()` whose store does not answer is a failure a later delivery may change: the catch takes it on the fifth delivery. A secret the store says it does not have is an error in the code. An `api` flow's request has no later delivery: its catch takes the failure at once. In `e`, `service` is null for an error in the code, `status` is null when the system gave no answer, and `attempts` is the delivery's number (1 for a request). What the `try` emitted, remembered or responded before the failure is dropped; the variables it set stay. A failure in the catch fails the run, or goes to the `try` around it. A run that is SHOWN makes no call, so its catch takes no call's failure.
@@ -5238,6 +5638,8 @@ fn dlq_replay(root: &Path, seq: Option<u64>, unit: Option<&str>, actor: &str) ->
         emit: bool,
         // The payload was cut to fit the letter: it can be read, not replayed.
         cut: bool,
+        // The key, headers, time and id the message came with (ADR-0042).
+        carried: vejas_connector::Envelope,
     }
     let mut targets: Vec<Letter> = Vec::new();
     let take = |env: &Value| Letter {
@@ -5250,6 +5652,7 @@ fn dlq_replay(root: &Path, seq: Option<u64>, unit: Option<&str>, actor: &str) ->
         consumer: env["consumer"].as_str().map(str::to_string),
         emit: env["emit"].as_bool().unwrap_or(false),
         cut: env["cut"].as_bool().unwrap_or(false),
+        carried: vejas_connector::Envelope::from_kept(&env["carried"]),
     };
     if let Some(s) = seq {
         let m = js.get_message(connectors::DLQ_STREAM, s)?;
@@ -5270,9 +5673,17 @@ fn dlq_replay(root: &Path, seq: Option<u64>, unit: Option<&str>, actor: &str) ->
     let units: HashSet<String> = scan_all(root).into_iter().map(|spec| spec.name).collect();
     let stream = env::var("VEJAS_STREAM").unwrap_or_else(|_| "VEJAS".into());
     for letter in targets {
-        let Letter { seq: s, subject: subj, payload, died_in, original, unit: of_unit, consumer, emit, cut } = letter;
+        let Letter { seq: s, subject: subj, payload, died_in, original, unit: of_unit, consumer, emit, cut, mut carried } = letter;
         if subj.is_empty() || s == 0 {
             errs.push(format!("seq {s}: the letter names no subject. Discard it."));
+            continue;
+        }
+        if cut && payload.is_empty() {
+            // a message the bus refused for good at a source: the broker
+            // kept it, in the dead-letter exchange of its queue if it has one
+            errs.push(format!(
+                "seq {s}: the letter holds no payload: the bus refused the message for good where it came in, and its source left it with its broker. Discard the letter."
+            ));
             continue;
         }
         if cut {
@@ -5312,10 +5723,17 @@ fn dlq_replay(root: &Path, seq: Option<u64>, unit: Option<&str>, actor: &str) ->
         }
         let hop = trace::Hop::begin(died_in);
         let start_nanos = metrics::now_nanos();
+        // The message goes back as it came, its key, headers and time with it
+        // (ADR-0042, point 5). A refused emit keeps its id: it was never
+        // stored. A message that died does not: the stream stored it under
+        // that id, and would drop its replay as a duplicate within the window.
+        if !emit {
+            carried.id = None;
+        }
         let published = if emit {
-            js.publish_traced(&subj, &payload, &hop.context())
+            js.publish_with(&subj, &payload, &hop.context(), &carried)
         } else {
-            js.publish_replay(&subj, &payload, &hop.context(), &of_unit, original)
+            js.publish_replay_with(&subj, &payload, &hop.context(), &of_unit, original, &carried)
         };
         if metrics::wants(hop.sampled, published.is_err()) {
             let span = metrics::Span::hop(&hop, metrics::Kind::Producer, "dlq:replay", start_nanos)
@@ -5326,7 +5744,7 @@ fn dlq_replay(root: &Path, seq: Option<u64>, unit: Option<&str>, actor: &str) ->
                     Ok(_) => span,
                     Err(e) => span.failed(e.clone()),
                 },
-                record::Extras::new().emits(vec![subj.clone()]).input(&payload),
+                record::Extras::new().emits(vec![subj.clone()]).input(&payload).envelope(Some(carried.clone())),
             );
         }
         match published {
@@ -5409,8 +5827,10 @@ fn golden_from_event(root: &Path, flow_unit: &str, seq: u64) -> Result<Value, St
     // and the run it records reads the event as every shadow run does
     let prog = vjs::parse(&fs::read_to_string(&file).map_err(|e| e.to_string())?)?;
     let (event, hidden) = shadow_input(&event, &record::shown(), &vjs::event_reads(&prog));
-    // re-run to capture the real emits (deterministic — the flow is pure)
-    let expect_emits = run_flow_on_input(root, &rel, &event)?;
+    // re-run to capture the real emits (deterministic — the flow is pure),
+    // with their options; the ring keeps no envelope, so the run is given an
+    // empty one, as the case's run will be
+    let expect_emits = run_flow_on_input(root, &rel, &event, None)?;
     let stem = file
         .file_stem()
         .map(|s| s.to_string_lossy().to_string())
@@ -5427,17 +5847,17 @@ fn golden_from_event(root: &Path, flow_unit: &str, seq: u64) -> Result<Value, St
     Ok(with_hidden(json!({"ok": true, "case": name, "flow": rel, "expect_emits": expect_emits.len()}), hidden))
 }
 
-fn run_flow_on_input(root: &Path, file: &str, input: &Value) -> Result<Vec<Value>, String> {
+/// A flow run on an input, as a shown run lists its emits: subject, payload,
+/// and the options of those that set some (ADR-0042, point 5). A flow that
+/// reads `envelope` is given `envelope` (`{key, headers, time, id,
+/// subject}`), else an empty one, never the input's field of that name.
+fn run_flow_on_input(root: &Path, file: &str, input: &Value, envelope: Option<&Value>) -> Result<Vec<Value>, String> {
     let path = guard_path(root, file).ok_or("path not allowed")?;
     let src = fs::read_to_string(&path).map_err(|e| e.to_string())?;
     let prog = vjs::parse(&src)?;
     let mut engine = vjs::Engine::shadow(root.to_path_buf(), pkg_of_path(&path));
-    let ctx = vjs::run(&prog, input, &mut engine)?;
-    Ok(ctx
-        .emits
-        .iter()
-        .map(|(s, p)| json!({"subject": s, "payload": p}))
-        .collect())
+    let ctx = vjs::run_with(&prog, input, envelope_given(&prog, envelope, true), &mut engine)?;
+    Ok(ctx.shown_emits())
 }
 
 // ───────────────────────── HTTP API (flow-as-endpoint) ─────────────────────────
@@ -5602,7 +6022,8 @@ fn parse_query(url: &str) -> Value {
 /// Publish an API flow's emits to the bus, carrying the request's trace. An
 /// error means the bus did not confirm them all, so the caller must not take
 /// the request as done: it is answered 503 and sends it again (ADR-0002).
-fn publish_emits(emits: &[(String, Value)], carried: &trace::Context) -> Result<(), Unsent> {
+fn publish_emits(ctx: &vjs::Ctx, carried: &trace::Context) -> Result<(), Unsent> {
+    let emits = &ctx.emits;
     if emits.is_empty() {
         return Ok(());
     }
@@ -5612,10 +6033,16 @@ fn publish_emits(emits: &[(String, Value)], carried: &trace::Context) -> Result<
     let root = env::var("VEJAS_SUBJECT_ROOT").unwrap_or_else(|_| "vx".into());
     ensure_stream(&nc, &root);
     let mut batch = nc.batch_stored(&root);
-    for (subj, payload) in emits {
-        batch
-            .publish_traced(subj, serde_json::to_vec(payload).unwrap_or_default(), carried)
-            .map_err(|e| Unsent::Refused(format!("publish {subj}: {e}, so none of this request's events left")))?;
+    // An api flow's emits have no message, so no id (ADR-0043): their
+    // options alone, when they set some.
+    let mut options = ctx.options.iter().peekable();
+    for (n, (subj, payload)) in emits.iter().enumerate() {
+        let bytes = serde_json::to_vec(payload).unwrap_or_default();
+        let held = match options.next_if(|(i, _)| *i == n) {
+            Some((_, own)) => batch.publish_with(subj, bytes, carried, own),
+            None => batch.publish_traced(subj, bytes, carried),
+        };
+        held.map_err(|e| Unsent::Refused(format!("publish {subj}: {e}, so none of this request's events left")))?;
     }
     let refused = batch.confirm_each().map_err(Unsent::Unconfirmed)?;
     let Some(first) = refused.first() else {
@@ -5755,11 +6182,19 @@ fn run_api_flow(
     // what the flow was given, for the record
     let mut input = json!({"request": call.request.clone()});
     let mut not_json = false;
+    let mut refused = false;
     let result = (|| -> Result<vjs::Ctx, String> {
         let path = path.as_deref().ok_or("path not allowed")?;
         let src = fs::read_to_string(path).map_err(|e| e.to_string())?;
         version = versions::hash_content(&src);
         let prog = vjs::parse(&src)?;
+        // A flow refused at load does not run (ADR-0043, point 3): its
+        // supervisor says so in the topology, and its route answers 503
+        // with the reason, as the bus flow takes no message.
+        if let Err(e) = api_flow_refused(&prog, root, path, &version) {
+            refused = true;
+            return Err(format!("this flow does not start: {e}"));
+        }
         route = prog
             .api
             .as_deref()
@@ -5796,7 +6231,7 @@ fn run_api_flow(
     if let Some(Ok(memory)) = &memory {
         memory.hold(marks);
     }
-    let unsent = result.as_ref().ok().and_then(|ctx| publish_emits(&ctx.emits, &hop.context()).err());
+    let unsent = result.as_ref().ok().and_then(|ctx| publish_emits(ctx, &hop.context()).err());
     // A mark that is not written leaves the request answered as the run
     // says: its emits are stored, and a request sent again would emit twice.
     let remembered = match &memory {
@@ -5830,10 +6265,11 @@ fn run_api_flow(
             Some((status, body)) => (vjs::http_status(status), body.to_string()),
             None => (
                 200,
-                json!({"ok": true, "emits": ctx.emits.iter().map(|(s, p)| json!({"subject": s, "payload": p})).collect::<Vec<_>>()}).to_string(),
+                json!({"ok": true, "emits": ctx.shown_emits()}).to_string(),
             ),
         },
         (Err(e), _) if not_json => (400, json!({"error": e}).to_string()),
+        (Err(e), _) if refused => (503, json!({"error": e}).to_string()),
         // A service that answered nothing (ADR-0032): the caller may try again.
         (Err(e), _) => match &failure {
             Some(f) if f.timed_out => (504, json!({"error": e}).to_string()),
@@ -5853,6 +6289,20 @@ fn run_api_flow(
         let subjects: Vec<String> = match &result {
             Ok(ctx) => ctx.emits.iter().map(|(s, _)| s.clone()).collect(),
             Err(_) => Vec::new(),
+        };
+        // what its emits carried: options, no id, since a request is no
+        // message of the stream (ADR-0043)
+        let options = match &result {
+            Ok(ctx) if !ctx.options.is_empty() => {
+                Some(record::EmitOptions {
+                    ids: None,
+                    hashes: Vec::new(),
+                    duplicates: Vec::new(),
+                    count: ctx.emits.len(),
+                    options: ctx.options.clone(),
+                })
+            }
+            _ => None,
         };
         let mut span = metrics::Span::hop(&hop, metrics::Kind::Server, &unit, start_nanos)
             .attr("http.request.method", method)
@@ -5877,7 +6327,7 @@ fn run_api_flow(
         }
         record::end(
             span,
-            record::Extras::new().emits(subjects).input_value(&input).answer(Some(&body)).steps(steps),
+            record::Extras::new().emits(subjects).input_value(&input).answer(Some(&body)).steps(steps).options(options),
         );
     }
     (code, body)
@@ -6016,7 +6466,7 @@ fn mcp_tools(root: &Path) -> Value {
         json!({"name": "vejas_proposals", "description": "List the proposal queue with status (pending/approved/rejected/expired) and evidence. Read-only. Approve/reject are human panel actions, not tools.", "inputSchema": obj(json!({}), vec![])}),
         json!({"name": "vejas_replay_literal", "description": "Shadow-replay a proposed literal change against REAL persisted traffic: hydrate the flow's recent events from JetStream (read-only, the bus untouched — falls back to the in-memory trace ring when the stream is empty or the flow has no bus source), rerun them against the current AND the patched script, and return the before/after emit diff (with `source`: jetstream|trace-ring). `not_recorded` counts the events left out of the comparison because a run called a system whose answer is not recorded. The replayed events are masked as the record masks them, flags and nulls kept: `hidden` names a field the code reads that the run did not see, and a rule on it may go another way live. Nothing is written — promote with vejas_set_literal.", "inputSchema": obj(json!({"file": {"type": "string"}, "name": {"type": "string"}, "key": {"type": "string", "description": "entry key, or '-' for a whole constant"}, "value": {}, "n": {"type": "integer", "description": "how many recent events to replay (default 20)"}}), vec!["file", "name", "value"])}),
         json!({"name": "vejas_preview", "description": "Run a flow on its fixture and return the emitted messages plus the final pipeline.", "inputSchema": obj(json!({"file": {"type": "string"}}), vec!["file"])}),
-        json!({"name": "vejas_run_flow", "description": "Run any flow on a supplied input event and return its emits (does not touch the bus).", "inputSchema": obj(json!({"file": {"type": "string"}, "input": {"type": "object"}}), vec!["file", "input"])}),
+        json!({"name": "vejas_run_flow", "description": "Run any flow on a supplied input event and return its emits with their options (does not touch the bus). A flow that reads `envelope` is given the optional envelope ({key, headers, time, id, subject}), else an empty one.", "inputSchema": obj(json!({"file": {"type": "string"}, "input": {"type": "object"}, "envelope": {"type": "object"}}), vec!["file", "input"])}),
         json!({"name": "vejas_events", "description": "The most recent events processed by the flows — subject, ok/error, emitted subjects, payload preview — newest first. Optional filter: flow (e.g. \"flow:stripe_alerts\").", "inputSchema": obj(json!({"flow": {"type": "string"}}), vec![])}),
         json!({"name": "vejas_reload", "description": "Rescan flows and packages; start new, stop removed, restart changed.", "inputSchema": obj(json!({}), vec![])}),
         json!({"name": "vejas_drivers", "description": "List the available connector drivers (name, kind, description) for writing connector manifests.", "inputSchema": obj(json!({}), vec![])}),
@@ -6159,7 +6609,7 @@ fn mcp_call(root: &Path, registry: &Registry, name: &str, args: &Value) -> Resul
         }
         "vejas_run_flow" => {
             let file = args["file"].as_str().ok_or("file required")?;
-            let emits = run_flow_on_input(root, file, &args["input"])?;
+            let emits = run_flow_on_input(root, file, &args["input"], args.get("envelope"))?;
             text(json!({"emits": emits}).to_string())
         }
         "vejas_new_flow" => {
@@ -6277,7 +6727,7 @@ fn mcp_call(root: &Path, registry: &Registry, name: &str, args: &Value) -> Resul
         other => {
             // flow-as-tool: run the declaring flow on the arguments
             if let Some((_, file, _)) = tool_flows(root).into_iter().find(|(n, _, _)| n == other) {
-                let emits = run_flow_on_input(root, &file, args)?;
+                let emits = run_flow_on_input(root, &file, args, None)?;
                 text(json!({"emits": emits}).to_string())
             } else {
                 Err(format!("unknown tool {other:?}"))
@@ -6448,55 +6898,6 @@ fn api_headers_wanted(prog: &vjs::Program) -> Vec<String> {
         .and_then(|e| e.value.as_array())
         .map(|names| names.iter().filter_map(Value::as_str).map(str::to_string).collect())
         .unwrap_or_default()
-}
-
-/// Whether a header's name reads as one that carries a credential, as written
-/// or with camelCase read as the record's mask reads it (`X-AuthToken`): a
-/// name the mask takes for one (ADR-0017), one with a word headers name a
-/// credential by (`x-csrftoken`, `cf-access-jwt-assertion`, `x-amzn-oidc-data`,
-/// `x-session-id`, `x-hub-signature-256`, `x-shopify-hmac-sha256`), one of
-/// whose parts is a credential's (`x-pin`, `x-mfa-code`, `x-functions-key`,
-/// `ocp-apim-subscription-key`), or one with a part that starts with `auth`
-/// (`x-auth-code`, `x-authcode`). The name of a key is none (`x-key-id`), nor
-/// a key that names an event or a route (`x-event-key`, `x-routing-key`), nor
-/// a dedupe key (`I-Twilio-Idempotency-Token`), though the rest of its name
-/// is read (`x-idempotency-secret`), nor who a proxy says the caller is
-/// (`x-authenticated-user-email`, `x-auth-request-user`). A name can be
-/// missed: the record masks the value of every header a flow names.
-fn header_carries_credential(name: &str) -> bool {
-    static CREDENTIAL: OnceLock<regex::Regex> = OnceLock::new();
-    let credential = CREDENTIAL.get_or_init(|| {
-        regex::RegexBuilder::new(secrets::SECRET_KEY_PATTERN)
-            .case_insensitive(true)
-            .build()
-            .expect("SECRET_KEY_PATTERN is a valid pattern")
-    });
-    const WORDS: [&str; 14] =
-        ["token", "secret", "passw", "pwd", "cookie", "session", "csrf", "xsrf", "jwt", "assertion", "signature", "hmac", "credential", "oidc"];
-    const PARTS: [&str; 13] =
-        ["authentication", "sig", "otp", "pass", "passcode", "passphrase", "pin", "pw", "totp", "mfa", "bearer", "cred", "dpop"];
-    // as written and with camelCase read as snake_case: `X-PassWord` reads as
-    // `x-pass_word`, which no word of the pattern is
-    [name.to_ascii_lowercase(), secrets::key_as_read(name).to_ascii_lowercase()].iter().any(|read| {
-        let mut parts: Vec<&str> = read.split(['-', '_']).collect();
-        // a dedupe key is none, whatever it is called: the rest of the name is read
-        if let Some(at) = parts.iter().position(|part| part.starts_with("idempotency")) {
-            let alone = parts[at] == "idempotency" && matches!(parts.get(at + 1), Some(&("key" | "token")));
-            parts.drain(at..at + 1 + usize::from(alone));
-        }
-        let read = parts.join("-");
-        // who a proxy says the caller is
-        let caller = matches!(parts.last(), Some(&("user" | "email" | "groups" | "username" | "userid")));
-        credential.is_match(&read)
-            || WORDS.iter().any(|word| read.contains(word))
-            || parts.iter().enumerate().any(|(i, part)| {
-                PARTS.contains(part)
-                    || part.starts_with("auth") && !matches!(*part, "author" | "authenticated") && !caller
-                    || part.ends_with("key")
-                        && !matches!(parts.get(i + 1), Some(&("id" | "name")))
-                        && !(*part == "key" && matches!(i.checked_sub(1).and_then(|at| parts.get(at)), Some(&("event" | "routing" | "partition" | "cache" | "sort" | "dedup" | "dedupe"))))
-            })
-    })
 }
 
 fn read_body(request: &mut tiny_http::Request) -> Value {
@@ -7339,7 +7740,9 @@ fn main() {
             match engine.check_invokes(&prog) {
                 problems if problems.is_empty() => Ok(()),
                 problems => Err(problems.join("\n")),
-            }
+            }?;
+            // what its emits set, against the sinks of its project (ADR-0043)
+            refuse_what_no_sink_carries(&prog, &project_of(&path), &pkg_of_path(&path))
         });
         match checked {
             Ok(()) => {
@@ -7379,8 +7782,11 @@ fn main() {
         let mut engine = vjs::Engine::live(root, pkg_of_path(&PathBuf::from(&args[2])));
         match vjs::run(&prog, &event, &mut engine) {
             Ok(ctx) => {
-                for (s, p) in &ctx.emits {
-                    println!("emit {s} {p}");
+                for (n, (s, p)) in ctx.emits.iter().enumerate() {
+                    match ctx.options_of(n) {
+                        Some(options) => println!("emit {s} {p} {}", options.to_kept()),
+                        None => println!("emit {s} {p}"),
+                    }
                 }
                 return;
             }
@@ -7393,7 +7799,9 @@ fn main() {
 
     // Golden-test runner: vejas-runtime vjs-test <dir>
     // Each <dir>/*.json case: {"flow": path, "input": {...} | "input_file": path,
-    //   "expect_emits": [{"subject": s, "payload": {...}}]} or {"expect_error": "substring"}.
+    //   "envelope": {...} (optional: what a flow that reads `envelope` is given),
+    //   "expect_emits": [{"subject": s, "payload": {...}, "options": {...}}]} or
+    //   {"expect_error": "substring"}. An emit that sets no option lists none.
     if args.len() >= 3 && args[1] == "vjs-test" {
         let root = PathBuf::from(env::var("VEJAS_ROOT").unwrap_or_else(|_| ".".into()));
         let dir = PathBuf::from(&args[2]);
@@ -7421,8 +7829,8 @@ fn main() {
                 .and_then(|prog| {
                     let mut engine =
                         vjs::Engine::shadow(root.clone(), pkg_of_path(&PathBuf::from(flow)));
-                    vjs::run(&prog, &input, &mut engine)
-                        .map(|ctx| ctx.emits)
+                    let given = envelope_given(&prog, case.get("envelope"), true);
+                    vjs::run_with(&prog, &input, given, &mut engine).map(|ctx| ctx.shown_emits())
                 });
             let verdict: Result<(), String> = match (&run, case["expect_error"].as_str()) {
                 (Err(e), Some(want)) => {
@@ -7435,11 +7843,7 @@ fn main() {
                 (Err(e), None) => Err(format!("unexpected error: {e}")),
                 (Ok(_), Some(want)) => Err(format!("expected error {want:?}, flow succeeded")),
                 (Ok(emits), None) => {
-                    let got: Value = emits
-                        .iter()
-                        .map(|(s, p)| json!({"subject": s, "payload": p}))
-                        .collect::<Vec<_>>()
-                        .into();
+                    let got = Value::Array(emits.clone());
                     let want = case["expect_emits"].clone();
                     if got == want {
                         Ok(())
@@ -7620,6 +8024,138 @@ mod language_tests {
             Some(LANGUAGE_VJS.trim_end()),
             "docs/book/src/reference/vejascript.md and LANGUAGE_VJS differ"
         );
+    }
+}
+
+#[cfg(test)]
+mod sink_carriage_tests {
+    use super::{refuse_what_no_sink_carries, run_api_flow, vjs, ApiCall};
+    use serde_json::json;
+
+    fn project(connectors: &[(&str, &str)]) -> std::path::PathBuf {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!("vejas-carriage-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("connectors")).unwrap();
+        for (name, manifest) in connectors {
+            std::fs::write(root.join("connectors").join(format!("{name}.vjs")), manifest).unwrap();
+        }
+        root
+    }
+
+    /// A shadow run reads the envelope its message came with, masked as its
+    /// event is (ADR-0042, point 5).
+    #[test]
+    fn a_shadow_run_reads_the_envelope_masked() {
+        let mut hidden = Vec::new();
+        let envelope = serde_json::json!({
+            "subject": "vx.a", "key": "k-1", "time": 5, "id": null,
+            "headers": {"Authorization": "Bearer s3cr3t", "x-correlation-id": "c-1"},
+        });
+        let read = super::shadow_envelope(&envelope, &super::record::shown(), &mut hidden);
+        assert_ne!(read["headers"]["Authorization"], "Bearer s3cr3t", "{read}");
+        assert_eq!(read["headers"]["x-correlation-id"], "c-1");
+        assert_eq!(read["key"], "k-1");
+        assert_eq!(hidden, vec!["envelope.headers.Authorization".to_string()]);
+        let prog = vjs::parse("source \"vx.a\"\nemit \"vx.o\", {c: envelope.headers[\"x-correlation-id\"]}, {key: envelope.key}\n").unwrap();
+        let shown = super::shadow_emits(&prog, &serde_json::json!({}), &std::env::temp_dir(), "default", Some(&read));
+        assert_eq!(shown["emits"][0]["payload"], serde_json::json!({"c": "c-1"}), "{shown}");
+        assert_eq!(shown["emits"][0]["options"], serde_json::json!({"key": "k-1"}), "{shown}");
+    }
+
+    /// A flow does not start when its emit sets what a sink of its project
+    /// has no place for (ADR-0043, point 3), unless the sink says it takes
+    /// the body alone.
+    #[test]
+    fn a_part_no_sink_carries_is_refused_at_load() {
+        let root = project(&[
+            ("to_broker", "driver \"mqtt-out\"\nSUBJECT = \"vx.iot.out\"\nBROKER = \"127.0.0.1:1883\"\n"),
+            ("to_api", "driver \"http-out\"\nSUBJECT = \"api.out\"\nURL = \"http://127.0.0.1:1/\"\n"),
+            ("to_chat", "driver \"slack-out\"\nSUBJECT = \"vx.chat\"\nOPTIONS = \"body\"\n"),
+        ]);
+        let refused = |src: &str| refuse_what_no_sink_carries(&vjs::parse(src).unwrap(), &root, "default");
+        let e = refused("source \"vx.in\"\nemit \"vx.iot.out\", {}, {key: k}\n").unwrap_err();
+        assert!(e.contains("line 2") && e.contains("the key of vx.iot.out") && e.contains("connector:to_broker (mqtt-out)"), "{e}");
+        // http-out sends headers, and has no place for a key or a time
+        assert!(refused("source \"vx.in\"\nemit \"vx.api.out\", {}, {headers: {h: 1}}\n").is_ok());
+        let e = refused("source \"vx.in\"\nemit \"vx.api.out\", {}, {headers: {h: 1}, time: 5}\n").unwrap_err();
+        assert!(e.contains("the time of vx.api.out"), "{e}");
+        // computed options may set any part
+        assert!(refused("source \"vx.in\"\nemit \"vx.api.out\", {}, meta\n").unwrap_err().contains("key and time"));
+        // the body alone, knowingly
+        assert!(refused("source \"vx.in\"\nemit \"vx.chat\", {}, {key: k}\n").is_ok());
+        // no sink reads it, a subject computed at run time, no options
+        assert!(refused("source \"vx.in\"\nemit \"vx.elsewhere\", {}, {key: k}\n").is_ok());
+        assert!(refused("source \"vx.in\"\nemit f\"vx.iot.{x}\", {}, {key: k}\n").is_ok());
+        assert!(refused("source \"vx.in\"\nemit \"vx.iot.out\", {}\n").is_ok());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A header an http-out sink would leave out, named in an emit's text,
+    /// refuses the flow with the reason (ADR-0043, point 3): a credential
+    /// the manifest does not forward, one the manifest sets, a framing one.
+    #[test]
+    fn a_header_http_out_leaves_out_is_refused_at_load() {
+        let root = project(&[
+            ("api", "driver \"http-out\"\nSUBJECT = \"vx.api\"\nURL = \"http://127.0.0.1:1/\"\nHEADERS = {\"X-Tenant\": secret(\"api/tenant\")}\n"),
+            ("fwd", "driver \"http-out\"\nSUBJECT = \"vx.fwd\"\nURL = \"http://127.0.0.1:1/\"\nFORWARD_HEADERS = \"Authorization\"\n"),
+        ]);
+        let refused = |src: &str| refuse_what_no_sink_carries(&vjs::parse(src).unwrap(), &root, "default");
+        let e = refused("source \"vx.in\"\nemit \"vx.api\", {}, {headers: {Authorization: f\"Bearer {t}\", eventType: \"e\"}}\n").unwrap_err();
+        assert!(e.contains("line 2") && e.contains("the header Authorization of vx.api") && e.contains("FORWARD_HEADERS"), "{e}");
+        assert!(!e.contains("eventType"), "{e}");
+        let e = refused("source \"vx.in\"\nemit \"vx.api\", {}, {headers: {\"x-tenant\": \"t\", Host: \"h\"}}\n").unwrap_err();
+        assert!(e.contains("the header x-tenant") && e.contains("its manifest") && e.contains("the header Host"), "{e}");
+        // named in FORWARD_HEADERS, it goes; a computed headers doc is named on the hop
+        assert!(refused("source \"vx.in\"\nemit \"vx.fwd\", {}, {headers: {Authorization: f\"Bearer {t}\"}}\n").is_ok());
+        assert!(refused("source \"vx.in\"\nemit \"vx.api\", {}, {headers: envelope.headers}\n").is_ok());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The load check reads what a flow's services emit, a sink on its
+    /// driver's default subject, and an exec sink by what its manifest says
+    /// its command reads (ADR-0043, point 3).
+    #[test]
+    fn the_load_check_reads_services_default_subjects_and_exec_options() {
+        let root = project(&[
+            // no SUBJECT: it reads vx.slack.out
+            ("chat", "driver \"slack-out\"\n"),
+            ("kafka", "driver \"exec-sink\"\nSUBJECT = \"vx.kafka.out\"\nCMD = \"cat\"\nOPTIONS = \"key,headers\"\n"),
+            ("plain", "driver \"exec-sink\"\nSUBJECT = \"vx.plain.out\"\nCMD = \"cat\"\n"),
+        ]);
+        std::fs::create_dir_all(root.join("services")).unwrap();
+        std::fs::write(root.join("services").join("keyed.vjs"), "emit \"vx.plain.out\", {}, {key: \"k\"}\n").unwrap();
+        std::fs::write(root.join("services").join("outer.vjs"), "invoke keyed(k: 1)\n").unwrap();
+        let refused = |src: &str| refuse_what_no_sink_carries(&vjs::parse(src).unwrap(), &root, "default");
+        let e = refused("source \"vx.in\"\nemit \"vx.slack.out\", {}, {key: k}\n").unwrap_err();
+        assert!(e.contains("connector:chat (slack-out)") && e.contains("no place for"), "{e}");
+        // exec: what OPTIONS names goes, the rest is refused, and the
+        // refusal says how to declare it
+        assert!(refused("source \"vx.in\"\nemit \"vx.kafka.out\", {}, {key: k, headers: {h: 1}}\n").is_ok());
+        let e = refused("source \"vx.in\"\nemit \"vx.kafka.out\", {}, {time: 5}\n").unwrap_err();
+        assert!(e.contains("the time of vx.kafka.out") && e.contains("name it in its OPTIONS"), "{e}");
+        let e = refused("source \"vx.in\"\nemit \"vx.plain.out\", {}, {headers: {h: 1}}\n").unwrap_err();
+        assert!(e.contains("connector:plain (exec-sink)") && e.contains("does not send"), "{e}");
+        // a service's emit, two calls down
+        let e = refused("source \"vx.in\"\ninvoke outer(k: 1)\n").unwrap_err();
+        assert!(e.contains("service default:keyed, line 1") && e.contains("the key of vx.plain.out"), "{e}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// An `api` flow refused at load does not run: its route answers 503 with
+    /// the reason (ADR-0043, point 3).
+    #[test]
+    fn an_api_flow_refused_at_load_answers_503() {
+        let root = project(&[("to_broker", "driver \"mqtt-out\"\nSUBJECT = \"vx.iot.out\"\nBROKER = \"127.0.0.1:1883\"\n")]);
+        std::fs::create_dir_all(root.join("flows")).unwrap();
+        std::fs::write(root.join("flows").join("keyed_api.vjs"), "api \"POST /keyed\"\nemit \"vx.iot.out\", {}, {key: \"k\"}\nrespond 200, {}\n").unwrap();
+        let call = ApiCall { body: b"{}".to_vec(), params: serde_json::Map::new(), headers: Vec::new(), request: json!({}) };
+        let file = root.join("flows").join("keyed_api.vjs").display().to_string();
+        let (code, out) = run_api_flow(&root, &file, call, "POST", None);
+        assert_eq!(code, 503, "{out}");
+        assert!(out.contains("does not start") && out.contains("the key of vx.iot.out"), "{out}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 
@@ -8205,6 +8741,38 @@ mod tests {
         assert_eq!((letter["seq"].as_u64(), letter["original_seq"].as_u64()), (Some(12), Some(40)));
         assert_eq!(letter["unit"], "flow:orders");
         assert!(letter["payload"].as_str().unwrap().contains(r#""order":1"#), "{letter}");
+
+        // what a dead letter kept beside its payload (ADR-0042): a header
+        // whose value a secret store handed out, one named as a credential,
+        // one in camelCase, one a payload's key masks do not know
+        let carried = json!({
+            "key": "k-1",
+            "headers": {
+                "x-trace-note": "hooks-s3cr3t-T0K3N-7f1",
+                "Authorization": "Bearer up-111",
+                "xApiKey": "camel-222",
+                "Cookie": "sess=333",
+                "x-correlation-id": "c-1",
+            },
+            "time": 5,
+            "id": "VEJAS:1:0:flow:a:00000000000000aa",
+        });
+        let letters = as_shown(json!({"dead_letters": [{"seq": 14, "payload": "{}", "carried": carried.clone()}]}));
+        let shown = letters.to_string();
+        for leak in ["hooks-s3cr3t-T0K3N-7f1", "up-111", "camel-222", "sess=333"] {
+            assert!(!shown.contains(leak), "{leak} in {shown}");
+        }
+        let kept = &letters["dead_letters"][0]["carried"];
+        assert_eq!(kept["headers"]["x-correlation-id"], "c-1", "{kept}");
+        assert_eq!((kept["key"].as_str(), kept["time"].as_i64()), (Some("k-1"), Some(5)));
+        // a public page is shown none of its headers and not its key (ADR-0041)
+        let public = record::shown().carried(&carried, true);
+        assert!(public.get("headers").is_none() && public.get("key").is_none() && public["time"] == 5, "{public}");
+        // a shown run's emit options are masked the same way
+        let replay = as_shown(json!({"results": [{"before": {"emits": [{"subject": "vx.a", "payload": {},
+            "options": {"headers": {"Cookie": "sess=444", "x-request-id": "r-1"}}}]}}]}));
+        let options = &replay["results"][0]["before"]["emits"][0]["options"];
+        assert!(!replay.to_string().contains("sess=444") && options["headers"]["x-request-id"] == "r-1", "{replay}");
 
         // a shadow replay's results, and a proposal that changes a credential
         let replay = as_shown(json!({"results": [{"seq": 3, "preview": "{\"token\":\"t-998877\"}",

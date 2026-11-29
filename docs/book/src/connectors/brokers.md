@@ -20,4 +20,35 @@ Operational notes that matter:
 - **IBM MQ packaging**: the redistributable client needs its full directory
   structure; `lib64` alone segfaults inside `libmqic`. Point `VEJAS_MQ_LIB`
   at `<extract>/lib64/libmqic_r.so`.
+- **Key, headers, time** (ADR-0042, ADR-0043): AMQP maps them both ways
+  (application headers, the `timestamp` property in seconds, `message_id` as
+  the emit id; the key as routing key with `VEJAS_AMQP_KEY_ROUTES=1`, which
+  needs `VEJAS_AMQP_EXCHANGE`). The source puts no id on the bus unless
+  `VEJAS_AMQP_DEDUPE_MESSAGE_ID=1` asks for `amqp:<unit>:<queue>:<message_id>`,
+  and a sink sends on the headers it let in only when a flow sets them. A
+  value past AMQP's 255 bytes never closes the connection, and both ends open
+  theirs again after a loss. The IBM MQ bridge puts the body alone for now and says once which parts it did
+  not put. MQTT 3.1.1 has no headers. The `kafka_sink` recipe says
+  `OPTIONS = "key,headers"` and passes the key as `kcat -k` and each header
+  as `-H name=value`, quoted by `jq`. The headers are on kcat's command
+  line, which `ps` shows on the host. `kcat` has no option for a record's
+  time: a flow that sets one on the recipe's subject does not start.
+- **AMQP refusals**: a sink publishes every message mandatory, so one that
+  no queue takes comes back with 312 NO_ROUTE, goes again a second later,
+  and is a dead letter after 5 deliveries. A broker `basic.nack` comes again
+  when the ack wait runs out, and the log counts it. A source gives a
+  message the bus can never store (over `max_payload` or a stream's own
+  size limit, a sealed stream) back to RabbitMQ with `basic.reject` and no
+  requeue, and writes a dead letter without the body: queue, `message_id`,
+  size and reason. A message that fits only without its headers goes
+  without them, and the log says so once. A refusal that may clear (a full
+  stream, no leader) sends the message back to its queue after a pause that
+  doubles up to 30 s.
+- **Give the queues Vejas reads a dead-letter exchange**, so that RabbitMQ
+  keeps the body of a message the source rejects. Set it with a policy:
+  `rabbitmqctl set_policy vejas-dlx '^orders$' '{"dead-letter-exchange":"orders.dlx"}' --apply-to queues`.
+  The `x-dead-letter-exchange` queue argument stops the source at start: it
+  declares its queue without arguments, and RabbitMQ refuses a declare
+  whose arguments differ (406 PRECONDITION_FAILED). Bind the exchange to
+  another queue than the one the source reads.
 - Recipes: [`mqtt_source`… `mq_sink`](https://github.com/cpoder/vejas/tree/master/docs/examples/connectors) — env families in each `.env.example`.

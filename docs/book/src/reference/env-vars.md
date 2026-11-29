@@ -26,6 +26,7 @@ directory is a complete system.
 | `VEJAS_HTTP_MAX_CONNECTIONS` | `512` | Connections served at once on that port, one thread each, one request in flight each. Past it a new connection closes as it is accepted. At most 65536. |
 | `VEJAS_PUBLIC` | *(unset)* | `1`: the public mode (ADR-0041). The console's reads only, 404 for every write, `/mcp`, the `api` flows and the secrets, whatever the credential; no agent, no control channel; capped reads. See [A public demo](../guides/public-demo.md). |
 | `VEJAS_STREAM_MAX_AGE_SECS` | *(unset)* | How long the stream keeps a message, in seconds. Unset or `0`: for ever. Applied to an existing stream at start. |
+| `VEJAS_EMIT_IDS` | `on` | `off`: the emits of bus flows carry no id (`Nats-Msg-Id`, ADR-0043), and a redelivery stores them again. On, the server holds each id for the stream's duplicate window, two minutes unless the stream says otherwise: about 250 bytes an id, so 30 MB at 1 000 emits a second. `nats stream edit VEJAS --dupe-window …` changes it, and the runtime keeps that setting. Keep the window at least twice `VEJAS_ACK_WAIT_SECS` plus the time a restart takes: a message that runs again after the window has passed stores its emits again. An outage longer than the window, of the runtime or of the bus, replays without dedupe. |
 
 ## Secrets (ADR-0008)
 
@@ -81,5 +82,11 @@ Each first-class connector binary reads its own `VEJAS_<NAME>_*` family plus
 are the authoritative, linted reference for: **IBM MQ** (`VEJAS_MQ_*`, plus
 `VEJAS_MQ_LIB` to point at the redistributable client and `VEJAS_MQ_USER` /
 `VEJAS_MQ_PASSWORD` for MQCSP auth), **AMQP/RabbitMQ** (`VEJAS_AMQP_*`,
-TLS via `VEJAS_AMQP_TLS_CA` / `VEJAS_AMQP_TLS_SERVER_NAME`), **SAP**
+TLS via `VEJAS_AMQP_TLS_CA` / `VEJAS_AMQP_TLS_SERVER_NAME`;
+`VEJAS_AMQP_EXCHANGE` for the exchange a sink publishes on, checked at start;
+`VEJAS_AMQP_KEY_ROUTES=1`, which needs it, for a sink that publishes with a
+message's key as its routing key, ADR-0042; `VEJAS_AMQP_DEDUPE_MESSAGE_ID=1`
+for a source that gives the bus `amqp:<unit>:<queue>:<message_id>` as the
+id, ADR-0043; `VEJAS_AMQP_UNIT` for the unit, `connector:<durable>` for a
+sink and `connector:<subject>` for a source by default), **SAP**
 (`SAP_*`), and **Salesforce** (`SF_*`).

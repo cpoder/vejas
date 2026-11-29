@@ -5,6 +5,7 @@
 use std::time::Duration;
 
 use crate::bus;
+use crate::envelope::Envelope;
 use crate::span::{now_nanos, Kind, Span};
 use crate::trace;
 use crate::Ctx;
@@ -57,6 +58,12 @@ pub struct HopEvent<'a> {
     /// The JetStream delivery a sink consumed: which message, which attempt.
     /// The ring tells a retry from another message of the same trace by it.
     pub delivery: Option<bus::Delivery>,
+    /// The key, headers, time and id the message carried (ADR-0042): the
+    /// record shows them, masked as the payload is.
+    pub envelope: Option<&'a Envelope>,
+    /// The parts of it the sink has no place for and did not send, and the
+    /// headers a flow set that it left out, as `header <name>` (ADR-0043).
+    pub not_sent: Vec<String>,
 }
 
 /// The beginning of a payload, as the events ring shows it.
@@ -99,9 +106,25 @@ pub fn publish(
     incoming: Option<trace::Context>,
     kind: Kind,
 ) -> (trace::Hop, Result<u64, String>) {
+    publish_with(host, unit, js, subject, bytes, incoming, kind, &Envelope::default())
+}
+
+/// [`publish`], with what the source's protocol gave beside the body: its
+/// key, headers, time or id (ADR-0042, point 4).
+#[allow(clippy::too_many_arguments)]
+pub fn publish_with(
+    host: &dyn Host,
+    unit: &str,
+    js: &bus::JetStream,
+    subject: &str,
+    bytes: &[u8],
+    incoming: Option<trace::Context>,
+    kind: Kind,
+    envelope: &Envelope,
+) -> (trace::Hop, Result<u64, String>) {
     let hop = trace::Hop::begin(incoming);
     let start_nanos = now_nanos();
-    let published = js.publish_traced(subject, bytes, &hop.context());
+    let published = js.publish_with(subject, bytes, &hop.context(), envelope);
     let error = published.as_ref().err().map(|e| format!("publish: {e}"));
     let span = host.wants(hop.sampled, error.is_some()).then(|| {
         let mut span = Span::hop(&hop, kind, unit, start_nanos).messaging("send", subject);
@@ -123,6 +146,7 @@ pub fn publish(
         preview: if sent { trace_preview(bytes) } else { String::new() },
         span,
         input: Some(bytes),
+        envelope: (!envelope.is_empty()).then_some(envelope),
         ..HopEvent::default()
     });
     (hop, published)

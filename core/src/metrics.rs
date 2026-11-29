@@ -27,6 +27,8 @@ struct Unit {
     err: u64,
     emits: u64,
     dead: u64,
+    /// Emits the stream dropped for a duplicate of one it holds (ADR-0043).
+    duplicates: u64,
     rejected: u64,
     /// Requests an http-in connector refused for their signature, by
     /// `signature::REASONS`.
@@ -250,6 +252,13 @@ pub fn inc_dead_letter(unit: &str) {
     map.entry(unit.to_string()).or_default().dead += 1;
 }
 
+/// Emits of a flow's run that the stream dropped for a duplicate of one it
+/// holds, by their id (ADR-0043): a redelivery ran again what was stored.
+pub fn inc_emit_duplicates(unit: &str, n: u64) {
+    let mut map = units().lock().unwrap();
+    map.entry(unit.to_string()).or_default().duplicates += n;
+}
+
 /// A flow holds its message while `service` is down, or no longer (ADR-0040).
 pub fn set_held(unit: &str, service: &str, held: bool) {
     let mut map = units().lock().unwrap();
@@ -453,6 +462,12 @@ pub fn render(gauges: &[(String, String, u64)]) -> String {
             esc(unit),
             u.dead
         ));
+    }
+
+    out.push_str("# HELP vejas_emit_duplicates_total Emits of a flow the stream dropped for a duplicate of one it holds, by their id (ADR-0043).\n");
+    out.push_str("# TYPE vejas_emit_duplicates_total counter\n");
+    for (unit, u) in map.iter().filter(|(unit, _)| unit.starts_with("flow:")) {
+        out.push_str(&format!("vejas_emit_duplicates_total{{flow=\"{}\"}} {}\n", esc(unit), u.duplicates));
     }
 
     out.push_str("# HELP vejas_flow_held Whether a flow holds its message while the system of a service is down (ADR-0040).\n");
@@ -1062,7 +1077,9 @@ mod tests {
         observe("flow:t", false, 0, 0.02);
         inc_dead_letter("flow:t");
         inc_rejected("flow:t");
+        inc_emit_duplicates("flow:t", 2);
         let text = render(&[("flow:t".into(), "flow".into(), 1)]);
+        assert!(text.contains("vejas_emit_duplicates_total{flow=\"flow:t\"} 2"), "{text}");
         assert!(text.contains("vejas_up 1"));
         assert!(text.contains("vejas_events_processed_total{unit=\"flow:t\",result=\"ok\"} 1"));
         assert!(text.contains("vejas_events_processed_total{unit=\"flow:t\",result=\"error\"} 1"));

@@ -37,6 +37,7 @@ pub use vejas_connector::{Config, Ctx, Driver};
 // What the rest of the runtime uses.
 pub use audit::{audit_recent, to_audit};
 pub use drivers::{catalog, driver_for};
+pub(crate) use drivers::HttpOutHeaders;
 pub use host::host;
 pub use http_client::http_request;
 pub(crate) use http_client::host_of;

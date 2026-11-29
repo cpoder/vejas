@@ -17,6 +17,7 @@
 pub mod bus;
 pub mod clock;
 pub mod dlq;
+pub mod envelope;
 pub mod offsets;
 pub mod pull;
 pub mod span;
@@ -30,7 +31,9 @@ use std::sync::Arc;
 
 use serde_json::{Map, Value};
 
-pub use hop::{answer_text, publish, summarize, trace_preview, HopEvent, Host};
+pub use envelope::{Carries, Envelope, Sends};
+pub use hop::{answer_text, publish, publish_with, summarize, trace_preview, HopEvent, Host};
+pub use sink::Failed;
 
 /// Set while the process runs; cleared when it shuts down. The background
 /// threads of this crate (the dead-letter announcer) stop on it.
@@ -139,6 +142,25 @@ pub trait Driver: Send + Sync {
     /// button. Default: the driver has no probe.
     fn probe(&self, _ctx: &Ctx) -> Result<String, String> {
         Err("this driver has no test probe".into())
+    }
+    /// What a sink has a place for beside the body: a key, headers, a time,
+    /// the emit's id (ADR-0043, point 3). Its manifest's `OPTIONS` may name
+    /// those it sends among them, or say `"body"`. The runtime refuses to
+    /// start a flow that sets a part on a subject a sink reads without
+    /// sending it. Default: the body alone, as every source and most sinks.
+    fn carries(&self) -> envelope::Carries {
+        envelope::Carries::NOTHING
+    }
+    /// What a sink sends of it when its manifest's `OPTIONS` says nothing.
+    /// Default: all it has a place for. A sink that hands the parts to a
+    /// command of the operator's sends none unless the manifest says the
+    /// command reads them (`exec-sink`).
+    fn carries_by_default(&self) -> envelope::Carries {
+        self.carries()
+    }
+    /// The subject a sink reads when its manifest names none, if it has one.
+    fn default_subject(&self) -> Option<&'static str> {
+        None
     }
 }
 

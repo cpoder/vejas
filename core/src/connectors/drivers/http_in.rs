@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use vejas_connector::clock::epoch_secs;
-use vejas_connector::{publish, Host};
+use vejas_connector::{publish_with, Host};
 
 use crate::bus;
 use crate::connectors::slot::Slot;
@@ -24,7 +24,7 @@ impl Driver for HttpIn {
         "source:webhook"
     }
     fn about(&self) -> &'static str {
-        "HTTP webhook: POST /ingest/<suffix> publishes the JSON body on vx.<suffix>. Config: PORT, MAX_CONNECTIONS (default 512, past it a 503), ALLOW (optional list of permitted subject suffixes/prefixes — without ALLOW any vx.* subject is reachable), SIGNATURE (optional: github, stripe, slack, shopify, standard-webhooks, gitlab, hmac-sha256 or token) with SIGNING_SECRET = secret(\"…\") — each request must then carry its sender's signature or gets 401, and SIGNATURE_TOLERANCE_SECS (default 300) bounds a signed timestamp. Without SIGNATURE the port is unauthenticated."
+        "HTTP webhook: POST /ingest/<suffix> publishes the JSON body on vx.<suffix>. Config: PORT, MAX_CONNECTIONS (default 512, past it a 503), ALLOW (optional list of permitted subject suffixes/prefixes — without ALLOW any vx.* subject is reachable), SIGNATURE (optional: github, stripe, slack, shopify, standard-webhooks, gitlab, hmac-sha256 or token) with SIGNING_SECRET = secret(\"…\") — each request must then carry its sender's signature or gets 401, and SIGNATURE_TOLERANCE_SECS (default 300) bounds a signed timestamp. Without SIGNATURE the port is unauthenticated. The request's accept, content-type, idempotency-key, user-agent, x-correlation-id and x-request-id headers go on the bus with the body, and those an API_HEADERS list names, never one whose name reads as a credential: a flow reads them in envelope.headers."
     }
     fn run(&self, ctx: &Ctx) -> Result<(), String> {
         let port = ctx.config.u64_or("PORT", 8787) as u16;
@@ -49,6 +49,16 @@ impl Driver for HttpIn {
         // here, before the port opens.
         let signature: Option<Arc<crate::signature::Verifier>> =
             crate::signature::Verifier::from_config(&ctx.config)?.map(Arc::new);
+        // The request headers that go on the bus with the body (ADR-0042, point
+        // 4): those an `api` flow is given unasked, and those API_HEADERS names,
+        // never one whose name reads as a credential.
+        let wanted: Arc<Vec<String>> = Arc::new(
+            ctx.config
+                .value("API_HEADERS")
+                .and_then(|v| v.as_array().cloned())
+                .map(|a| a.into_iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                .unwrap_or_default(),
+        );
         let listener = TcpListener::bind(("0.0.0.0", port)).map_err(|e| e.to_string())?;
         listener.set_nonblocking(true).ok();
         eprintln!(
@@ -84,6 +94,7 @@ impl Driver for HttpIn {
                     let name = ctx.name.clone();
                     let allow = allow.clone();
                     let signature = signature.clone();
+                    let wanted = wanted.clone();
                     let host = ctx.host.clone();
                     // `thread::spawn` panics when the OS has no thread to give (a
                     // pids limit, memory), which here killed the connector and left
@@ -92,7 +103,7 @@ impl Driver for HttpIn {
                     let spawned = thread::Builder::new().name(format!("{name}:conn")).spawn(
                         move || {
                             let _slot = slot;
-                            handle_http_in(&*host, &name, &mut sock, &js, &root, &allow, signature.as_deref())
+                            handle_http_in(&*host, &name, &mut sock, &js, &root, &allow, signature.as_deref(), &wanted)
                         },
                     );
                     if let Err(e) = spawned {
@@ -142,6 +153,7 @@ const REQUEST_READ_LIMIT: Duration = Duration::from_secs(30);
 /// its signature with a reason that is not the real one.
 const MAX_REQUEST_BYTES: usize = 1_048_576;
 
+#[allow(clippy::too_many_arguments)]
 fn handle_http_in(
     host: &dyn Host,
     name: &str,
@@ -150,6 +162,7 @@ fn handle_http_in(
     subj_root: &str,
     allow: &[String],
     signature: Option<&crate::signature::Verifier>,
+    wanted: &[String],
 ) {
     // TCP_NODELAY: without it, the small response write + the client's delayed
     // ACK collide with Nagle for a ~40ms stall on every keep-alive request.
@@ -292,7 +305,30 @@ fn handle_http_in(
                                 let incoming = header_value(&head, trace::TRACEPARENT).and_then(|tp| {
                                     trace::Context::parse(tp, header_value(&head, trace::TRACESTATE))
                                 });
-                                match publish(host, name, js, &subject, body, incoming, Kind::Server) {
+                                let mut envelope = request_envelope(&head, wanted);
+                                // The request's headers give way to its body, as the trace
+                                // does: a body that fits the bus alone goes without them,
+                                // and the log says so once. One that does not fit alone
+                                // is refused for good: no later try changes it.
+                                if !envelope.is_empty() && !js.fits(body.len(), &envelope) {
+                                    if !HEADERS_GAVE_WAY.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                                        eprintln!(
+                                            "[{name}] a request's headers did not fit on the bus with its body ({} bytes at most): its body went without them, here and on such requests from now on",
+                                            js.max_payload()
+                                        );
+                                    }
+                                    envelope = vejas_connector::Envelope::default();
+                                }
+                                if !js.fits(body.len(), &envelope) {
+                                    (
+                                        "413 Payload Too Large",
+                                        serde_json::json!({
+                                            "error": format!("the event is {} bytes, more than the bus takes ({} bytes at most)", body.len(), js.max_payload())
+                                        })
+                                        .to_string(),
+                                    )
+                                } else {
+                                match publish_with(host, name, js, &subject, body, incoming, Kind::Server, &envelope) {
                                     (hop, Ok(_)) => (
                                         "202 Accepted",
                                         format!(
@@ -309,6 +345,7 @@ fn handle_http_in(
                                         })
                                         .to_string(),
                                     ),
+                                }
                                 }
                             }
                         },
@@ -351,6 +388,39 @@ fn linger_close(sock: &mut TcpStream) {
             Ok(_) => {}
         }
     }
+}
+
+/// Whether a request's headers gave way to its body yet: the log says it once.
+static HEADERS_GAVE_WAY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The request headers that go on the bus with its body (ADR-0042, point 4),
+/// as an `api` flow would be given them (ADR-0039): in lower case, a repeat
+/// joined with ", ", none whose name reads as a credential. They are the
+/// request's, not a flow's (`implicit`): a flow reads them in
+/// `envelope.headers`, and no sink sends them on unless a flow sets them on
+/// an emit, so that a relay from http-in to a sink sends what it did before.
+fn request_envelope(head: &str, wanted: &[String]) -> vejas_connector::Envelope {
+    let sent: Vec<(String, String)> = head
+        .split("\r\n")
+        .skip(1)
+        .filter_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            Some((k.trim().to_string(), v.trim().to_string()))
+        })
+        .collect();
+    let (given, _) = crate::request_headers(&sent, wanted);
+    let headers = given
+        .as_object()
+        .map(|o| {
+            o.iter()
+                .filter_map(|(n, v)| {
+                    let v = v.as_str()?;
+                    vejas_connector::envelope::check_header(n, v).is_ok().then(|| (n.clone(), v.to_string()))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    vejas_connector::Envelope { headers, implicit: true, ..Default::default() }
 }
 
 /// A request header's value, its name matched without regard to case.
@@ -408,6 +478,27 @@ impl Framing {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_request_headers_a_flow_reads_go_on_the_bus() {
+        let head = "POST /ingest/a HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nX-Correlation-Id: c-1\r\n\
+                    Authorization: Bearer s3cr3t\r\nX-Tenant: t1\r\nX-Api-Key: k\r\n\r\n";
+        let wanted = vec!["X-Tenant".to_string(), "X-Api-Key".to_string()];
+        let envelope = super::request_envelope(head, &wanted);
+        assert_eq!(
+            envelope.headers,
+            vec![
+                ("content-type".to_string(), "application/json".to_string()),
+                ("x-correlation-id".into(), "c-1".into()),
+                ("x-tenant".into(), "t1".into()),
+            ]
+        );
+        assert!(super::request_envelope(head, &[]).headers.iter().all(|(n, _)| n != "x-tenant"));
+        // the request's, not a flow's: no sink sends them on (ADR-0042)
+        assert!(envelope.implicit);
+        let all = vejas_connector::Carries::ALL;
+        assert!(envelope.sent_by(all).is_empty() && envelope.not_carried(vejas_connector::Carries::NOTHING).is_empty());
+    }
 
     #[test]
     fn a_request_header_is_found_whatever_its_case() {

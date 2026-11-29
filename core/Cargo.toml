@@ -39,6 +39,10 @@ serde = "1"
 # binary weight.
 ring = "0.17"
 base64 = "0.22"
+# The hash an emit's id ends with (ADR-0043): FNV-1a, 64 bits, a fixed
+# algorithm with no seed, so an id is the same after a restart and in the next
+# version. In the tree already (under logos-codegen), a few hundred lines.
+fnv = "1"
 # The Varpulis CEP engine, embedded as a library (ADR-0031): compile a VPL
 # program, feed it events, publish its emits. No async runtime in its tree —
 # its own CI (scripts/check-engine-deps.py) fails if one ever appears.

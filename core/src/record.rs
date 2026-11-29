@@ -36,6 +36,7 @@ use crate::vjs::{Step, Steps, What};
 use aho_corasick::AhoCorasick;
 use serde::de::{self, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::{json, Value};
+use vejas_connector::Envelope;
 use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
@@ -150,6 +151,27 @@ pub struct Extras {
     input: Option<Kept>,
     answer: Option<Kept>,
     steps: Option<Steps>,
+    options: Option<EmitOptions>,
+    envelope: Option<Envelope>,
+}
+
+/// What a run's emits carried beside their payloads (ADR-0042, ADR-0043): the
+/// options of those that set some, each with its place among the run's emits,
+/// and what their ids start with. Moved from the run as it is: the record's
+/// thread writes it out.
+pub struct EmitOptions {
+    /// `<stream>:<sequence>`: the id of the emit at `n` is
+    /// `<ids>:<n>:<unit>:<hash>`, its hash at `hashes[n]`.
+    pub ids: Option<String>,
+    /// Each emit's hash of what it published (ADR-0043), in order, when the
+    /// run's emits have ids.
+    pub hashes: Vec<u64>,
+    /// The places of the emits the stream dropped for a duplicate of one it
+    /// holds (ADR-0043): their copy is the first's.
+    pub duplicates: Vec<usize>,
+    /// How many emits the run made.
+    pub count: usize,
+    pub options: Vec<(usize, Envelope)>,
 }
 
 /// A payload or an answer as the hot path hands it over: its first
@@ -226,6 +248,20 @@ impl Extras {
         self
     }
 
+    /// What the hop's emits carried beside their payloads (ADR-0042): shown
+    /// with each emit's id, masked as the payload is.
+    pub fn options(mut self, options: Option<EmitOptions>) -> Extras {
+        self.options = options.filter(|o| o.count > 0 && (o.ids.is_some() || !o.options.is_empty()));
+        self
+    }
+
+    /// The key, headers, time and id of the message the hop ran or sent on
+    /// (ADR-0042, point 5), masked as the payload is.
+    pub fn envelope(mut self, envelope: Option<Envelope>) -> Extras {
+        self.envelope = envelope.filter(|e| !e.is_empty());
+        self
+    }
+
     /// What it weighs in the queue, near enough.
     fn weight(&self) -> usize {
         let kept = |k: &Option<Kept>| k.as_ref().map_or(0, |k| k.bytes.len());
@@ -236,7 +272,18 @@ impl Extras {
             };
             (s.len() + s.services().len()) * 64 + s.head().iter().chain(s.tail()).map(emitted).sum::<usize>()
         });
-        256 + self.emits.iter().map(|s| s.len() + 24).sum::<usize>() + kept(&self.input) + kept(&self.answer) + steps
+        let carried = |e: &Envelope| {
+            64 + e.key.as_ref().map_or(0, String::len) + e.headers.iter().map(|(n, v)| n.len() + v.len() + 8).sum::<usize>()
+        };
+        let options = self.options.as_ref().map_or(0, |o| {
+            o.options.iter().map(|(_, e)| carried(e)).sum::<usize>() + if o.ids.is_some() { o.count.min(EMITS_MAX) * 48 } else { 0 }
+        });
+        256 + self.emits.iter().map(|s| s.len() + 24).sum::<usize>()
+            + kept(&self.input)
+            + kept(&self.answer)
+            + steps
+            + options
+            + self.envelope.as_ref().map_or(0, carried)
     }
 }
 
@@ -256,7 +303,7 @@ struct Config {
 }
 
 /// On unless told otherwise, and said so when the value is neither.
-fn switch(name: &str, value: Option<String>) -> bool {
+pub(crate) fn switch(name: &str, value: Option<String>) -> bool {
     let Some(value) = value else { return true };
     match value.trim().to_ascii_lowercase().as_str() {
         "" | "on" | "1" | "true" | "yes" => true,
@@ -350,6 +397,13 @@ pub fn init(url: &str) {
     }
 }
 
+/// Whether a hop the sampler dropped is kept all the same, as a failed one
+/// is: the attributes `settle` and the api path set when the stream dropped
+/// an emit of the run as a duplicate, or a mark was not written.
+fn kept_unsampled(span: &Span) -> bool {
+    span.attrs.iter().any(|(key, _)| matches!(*key, "vejas.emit.duplicates" | "vejas.remember.error"))
+}
+
 /// Is the record on? Call sites test this, with the exporter, before building
 /// a hop's span.
 pub fn on() -> bool {
@@ -364,9 +418,10 @@ pub fn payloads() -> bool {
 
 /// The end of a hop: its span to the OTLP exporter and its record to the
 /// stream, each when configured. A hop the sampler dropped goes to neither,
-/// unless it failed.
+/// unless it failed or has to be seen as a failure is: an emit the stream
+/// dropped as a duplicate (ADR-0043), a mark that was not written (ADR-0039).
 pub fn end(span: Span, extras: Extras) {
-    if !span.sampled && span.error.is_none() {
+    if !span.sampled && span.error.is_none() && !kept_unsampled(&span) {
         return;
     }
     let Some(Some(tx)) = TX.get() else {
@@ -2559,6 +2614,23 @@ impl Shown {
         shown_json(&self.0, v)
     }
 
+    /// What a dead letter kept of its message beside the payload (its key,
+    /// headers, time and id, ADR-0042): masked as the record masks an
+    /// envelope (`headers_masked`, then as a payload is). A public page is
+    /// shown none of its headers and not its key, as its record keeps
+    /// neither (ADR-0041).
+    pub fn carried(&self, carried: &Value, public: bool) -> Value {
+        let mut kept = carried.clone();
+        if public {
+            if let Some(fields) = kept.as_object_mut() {
+                fields.remove("key");
+                fields.remove("headers");
+                fields.remove("implicit");
+            }
+        }
+        shown_json(&self.0, &headers_masked(kept))
+    }
+
     /// A text the bus carried whole, a dead letter's payload: past
     /// `INPUT_MAX`, only its start, as the record keeps a payload.
     pub fn payload(&self, text: &str) -> String {
@@ -2727,11 +2799,108 @@ fn render(span: &Span, extras: &Extras, scrub: &Scrub) -> String {
         out.push_str(r#","input":"#);
         payload(&mut out, input, scrub);
     }
+    // what a key or a header holds is the event's text, which a public
+    // record keeps none of (ADR-0041)
+    if scrub.public.is_none() {
+        if let Some(options) = &extras.options {
+            write_options(&mut out, options, &span.name, scrub);
+        }
+        if let Some(envelope) = extras.envelope.as_ref().filter(|e| !e.is_empty()) {
+            out.push_str(r#","envelope":"#);
+            write_shown(&mut out, &headers_masked(envelope.to_kept()), scrub);
+        }
+    }
     if scrub.public.is_some() {
         out.push_str(r#","public":true"#);
     }
     out.push('}');
     out
+}
+
+/// The options of a run's emits, with their ids (ADR-0042, ADR-0043):
+/// `"emit_options":[{"emit":n,"id":…,"duplicate":true,"key":…,"headers":{…},"time":…}]`,
+/// for each emit that has an id or options, the first `EMITS_MAX`;
+/// `duplicate` when the stream dropped it for one it holds. Masked as a
+/// request's headers and a payload are (ADR-0039, ADR-0017): a header whose
+/// name reads as a credential's, or a key named as one, shows `<masked>`.
+fn write_options(out: &mut String, options: &EmitOptions, unit: &str, scrub: &Scrub) {
+    out.push_str(r#","emit_options":["#);
+    let mut set = options.options.iter().peekable();
+    let mut first = true;
+    let mut shown = String::new();
+    for n in 0..options.count.min(EMITS_MAX) {
+        while set.peek().is_some_and(|(i, _)| *i < n) {
+            set.next();
+        }
+        let own = set.peek().filter(|(i, _)| *i == n).map(|(_, e)| e);
+        if own.is_none() && options.ids.is_none() {
+            continue;
+        }
+        if !first {
+            out.push(',');
+        }
+        first = false;
+        out.push_str(r#"{"emit":"#);
+        push_u64(out, n as u64);
+        if let Some(ids) = &options.ids {
+            out.push_str(r#","id":"#);
+            json_string(out, &emit_id(ids, n, unit, options.hashes.get(n).copied().unwrap_or_default()));
+        }
+        if options.duplicates.contains(&n) {
+            out.push_str(r#","duplicate":true"#);
+        }
+        if let Some(own) = own {
+            // the doc's fields, masked as a payload is, after the emit's own
+            shown.clear();
+            write_shown(&mut shown, &headers_masked(own.to_kept()), scrub);
+            match shown.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
+                Some("") => {}
+                Some(fields) => {
+                    out.push(',');
+                    out.push_str(fields);
+                }
+                None => {
+                    out.push_str(r#","options":"#);
+                    out.push_str(&shown);
+                }
+            }
+        }
+        out.push('}');
+    }
+    out.push(']');
+}
+
+/// The id of a flow's emit (ADR-0043): its message (`<stream>:<sequence>`,
+/// `ids`), its place among the run's emits, the flow, and the hash of what
+/// it published (subject, payload, options), 16 hex digits. A run that
+/// takes another branch at a redelivery publishes other emits, which other
+/// ids name: only a true copy is dropped.
+pub fn emit_id(ids: &str, n: usize, unit: &str, hash: u64) -> String {
+    format!("{ids}:{n}:{unit}:{hash:016x}")
+}
+
+/// An envelope's doc ([`Envelope::to_kept`]) with the value of each header
+/// whose name reads as a credential's masked, as a request's headers are
+/// (ADR-0039): the payload's masks that follow (ADR-0017) read a key's name,
+/// and `Cookie` or `X-Session-Id` is none they know.
+pub fn headers_masked(mut kept: Value) -> Value {
+    if let Some(headers) = kept.get_mut("headers").and_then(Value::as_object_mut) {
+        for (name, value) in headers.iter_mut() {
+            if crate::secrets::header_carries_credential(name) {
+                *value = Value::String(MASKED.into());
+            }
+        }
+    }
+    kept
+}
+
+/// A doc of the runtime's making, written as JSON and masked as a payload is
+/// (ADR-0017); one that a value handed out spans is taken out whole.
+fn write_shown(out: &mut String, doc: &Value, scrub: &Scrub) {
+    let bytes = serde_json::to_vec(doc).unwrap_or_default();
+    if scrub.spans_json(&bytes) || !scrubbed_json(&bytes, out, scrub, 0) {
+        json_string(out, TAKEN_OUT);
+    }
 }
 
 /// The statements a run went through, in order: `{"line":n}` for each, with
@@ -3025,6 +3194,79 @@ mod tests {
     }
 
     #[test]
+    fn an_emits_options_are_shown_with_its_id_and_masked() {
+        let options = EmitOptions {
+            ids: Some("VEJAS:42".into()),
+            hashes: vec![0x1f, 0xab_cdef_0123_4567, 7],
+            duplicates: vec![2],
+            count: 3,
+            options: vec![(
+                1,
+                Envelope {
+                    key: Some("customer-7".into()),
+                    headers: vec![
+                        ("Authorization".into(), "Bearer s3cr3t-token".into()),
+                        ("eventType".into(), "order.accepted".into()),
+                        // names the payload's key masks do not know (ADR-0039 reads them)
+                        ("Cookie".into(), "session=SESS-111aaa".into()),
+                        ("X-Session-Id".into(), "SESS-111aaa".into()),
+                        ("Ocp-Apim-Subscription-Key".into(), "APIM-222bbb".into()),
+                        ("x-functions-key".into(), "FUNC-333ccc".into()),
+                        ("X-Access-Key".into(), "ACC-444ddd".into()),
+                    ],
+                    time: Some(1_795_774_500_123),
+                    ..Envelope::default()
+                },
+            )],
+        };
+        let given = Envelope {
+            key: Some("in-key".into()),
+            headers: vec![("x-api-key".into(), "k-123".into()), ("x-correlation-id".into(), "c-1".into()), ("X-AuthToken".into(), "camel-999".into())],
+            time: None,
+            id: Some("VEJAS:41:0:flow:upstream:00000000000000ff".into()),
+            implicit: false,
+        };
+        let extras = Extras::new().options(Some(options)).envelope(Some(given));
+        let r = rendered(&span(), extras, &[]);
+        let shown = r["emit_options"].as_array().unwrap();
+        assert_eq!(shown.len(), 3, "every emit has its id: {r}");
+        assert_eq!(shown[0], json!({"emit": 0, "id": "VEJAS:42:0:flow:orders:000000000000001f"}));
+        assert_eq!(shown[1]["key"], "customer-7");
+        assert_eq!(shown[1]["time"], 1_795_774_500_123_i64);
+        assert_eq!(shown[1]["headers"]["eventType"], "order.accepted");
+        for name in ["Authorization", "Cookie", "X-Session-Id", "Ocp-Apim-Subscription-Key", "x-functions-key", "X-Access-Key"] {
+            assert_eq!(shown[1]["headers"][name], MASKED, "{name}: {r}");
+        }
+        assert_eq!(shown[1]["id"], "VEJAS:42:1:flow:orders:00abcdef01234567");
+        assert_eq!(shown[2], json!({"emit": 2, "id": "VEJAS:42:2:flow:orders:0000000000000007", "duplicate": true}));
+        assert_eq!(r["envelope"]["key"], "in-key");
+        assert_eq!(r["envelope"]["headers"]["x-api-key"], MASKED, "{r}");
+        assert_eq!(r["envelope"]["headers"]["X-AuthToken"], MASKED, "camelCase reads as snake_case: {r}");
+        assert_eq!(r["envelope"]["headers"]["x-correlation-id"], "c-1");
+        let text = r.to_string();
+        for secret in ["s3cr3t", "k-123", "SESS-111aaa", "APIM-222bbb", "FUNC-333ccc", "ACC-444ddd", "camel-999"] {
+            assert!(!text.contains(secret), "{secret}: {text}");
+        }
+        // no ids and no options: nothing to show
+        let r = rendered(&span(), Extras::new().options(Some(EmitOptions { ids: None, hashes: vec![], duplicates: vec![], count: 2, options: vec![] })), &[]);
+        assert!(r.get("emit_options").is_none(), "{r}");
+        // a public record keeps none of it: a key or a header is the event's text
+        let mut sc = scrub(&[]);
+        sc.public = Some(Declared::of(vec!["vx.>".into()]));
+        let extras = Extras::new()
+            .options(Some(EmitOptions {
+                ids: Some("VEJAS:1".into()),
+                hashes: vec![1],
+                duplicates: vec![0],
+                count: 1,
+                options: vec![(0, Envelope { key: Some("alice".into()), ..Envelope::default() })],
+            }))
+            .envelope(Some(Envelope { key: Some("alice".into()), ..Envelope::default() }));
+        let out = render(&span(), &extras, &sc);
+        assert!(!out.contains("alice") && !out.contains("emit_options") && !out.contains("envelope"), "{out}");
+    }
+
+    #[test]
     fn a_public_record_keeps_no_text_an_event_made() {
         let mut sc = scrub(&[]);
         sc.public = Some(Declared::of(vec!["vx.leaky.in".into(), "vx.done".into(), "vx.out.*".into(), "vx.>".into()]));
@@ -3038,6 +3280,8 @@ mod tests {
             ("vejas.delivery.attempt", Attr::Int(1)),
         ];
         let extras = Extras {
+            options: None,
+            envelope: None,
             emits: vec!["vx.done".into(), "vx.out.alice-SECRETDATA".into(), "elsewhere.alice-SECRETDATA".into()],
             input: None,
             answer: None,
@@ -3212,6 +3456,8 @@ mod tests {
     #[test]
     fn a_record_is_the_span_and_what_the_hop_adds() {
         let extras = Extras {
+            options: None,
+            envelope: None,
             emits: vec!["vx.orders.validated".into()],
             input: Some(Kept::copy(br#"{"order":4711}"#)),
             answer: Some(Kept::copy(b"202 accepted")),
@@ -3554,6 +3800,8 @@ mod tests {
         s.attrs[1].1 = Attr::Str("vx.in.s3cr3t".into());
         s.attrs.push(("code.file.path", Attr::Str("flows/orders.vjs".into())));
         let extras = Extras {
+            options: None,
+            envelope: None,
             emits: vec!["vx.out.s3cr3t".into()],
             input: Some(Kept::copy(
                 br#"{"note":"forwarding s3cr3t-value-long","n":["s3cr3t"],"pin":98765432,"s3cr3t":1}"#,
@@ -4556,6 +4804,8 @@ mod tests {
             s.error = Some(String::from_utf8_lossy(&bytes).into_owned());
             let lossy = String::from_utf8_lossy(&bytes).into_owned();
             let extras = Extras {
+                options: None,
+                envelope: None,
                 emits: vec![String::from_utf8_lossy(&bytes[..bytes.len().min(40)]).into_owned()],
                 input: Some(Kept::copy(&bytes)),
                 answer: Some(Kept::copy(&bytes)),
