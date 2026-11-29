@@ -147,6 +147,11 @@ fn run_sink(
     alive: impl Fn() -> bool,
 ) -> Result<(), String> {
     eprintln!("[vejas-mq] sink: bus → MQ (put→commit→ack)");
+    // This bridge puts the body alone, as before ADR-0042: message properties
+    // take a version 3 put and a message handle, which it does not declare yet.
+    // A part it does not send is said once, never dropped in silence
+    // (ADR-0043, point 3).
+    let mut said: Vec<&'static str> = Vec::new();
     while alive() {
         // One bounded round as a continuous long-poll: messages the instant they
         // arrive, else the pull is held server-side for the window and comes back
@@ -160,6 +165,14 @@ fn run_sink(
             if m.replay_for().is_some() {
                 let _ = m.ack();
                 continue;
+            }
+            for part in m.envelope().not_carried(vejas_connector::envelope::Carries::NOTHING) {
+                if !said.contains(&part) {
+                    said.push(part);
+                    eprintln!(
+                        "[vejas-mq] the {part} of the messages on the bus is not put on MQ: this bridge puts the body alone (said once per part)"
+                    );
+                }
             }
             let correlid = dedup_field
                 .and_then(|f| dedup_key(&m.data, f))

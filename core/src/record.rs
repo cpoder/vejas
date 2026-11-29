@@ -36,6 +36,7 @@ use crate::vjs::{Step, Steps, What};
 use aho_corasick::AhoCorasick;
 use serde::de::{self, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::{json, Value};
+use vejas_connector::Envelope;
 use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
@@ -150,6 +151,20 @@ pub struct Extras {
     input: Option<Kept>,
     answer: Option<Kept>,
     steps: Option<Steps>,
+    options: Option<EmitOptions>,
+    envelope: Option<Envelope>,
+}
+
+/// What a run's emits carried beside their payloads (ADR-0042, ADR-0043): the
+/// options of those that set some, each with its place among the run's emits,
+/// and what their ids start with. Moved from the run as it is: the record's
+/// thread writes it out.
+pub struct EmitOptions {
+    /// `<stream>:<sequence>`: the id of the emit at `n` is `<ids>:<n>:<unit>`.
+    pub ids: Option<String>,
+    /// How many emits the run made.
+    pub count: usize,
+    pub options: Vec<(usize, Envelope)>,
 }
 
 /// A payload or an answer as the hot path hands it over: its first
@@ -226,6 +241,20 @@ impl Extras {
         self
     }
 
+    /// What the hop's emits carried beside their payloads (ADR-0042): shown
+    /// with each emit's id, masked as the payload is.
+    pub fn options(mut self, options: Option<EmitOptions>) -> Extras {
+        self.options = options.filter(|o| o.count > 0 && (o.ids.is_some() || !o.options.is_empty()));
+        self
+    }
+
+    /// The key, headers, time and id of the message the hop ran or sent on
+    /// (ADR-0042, point 5), masked as the payload is.
+    pub fn envelope(mut self, envelope: Option<Envelope>) -> Extras {
+        self.envelope = envelope.filter(|e| !e.is_empty());
+        self
+    }
+
     /// What it weighs in the queue, near enough.
     fn weight(&self) -> usize {
         let kept = |k: &Option<Kept>| k.as_ref().map_or(0, |k| k.bytes.len());
@@ -236,7 +265,18 @@ impl Extras {
             };
             (s.len() + s.services().len()) * 64 + s.head().iter().chain(s.tail()).map(emitted).sum::<usize>()
         });
-        256 + self.emits.iter().map(|s| s.len() + 24).sum::<usize>() + kept(&self.input) + kept(&self.answer) + steps
+        let carried = |e: &Envelope| {
+            64 + e.key.as_ref().map_or(0, String::len) + e.headers.iter().map(|(n, v)| n.len() + v.len() + 8).sum::<usize>()
+        };
+        let options = self.options.as_ref().map_or(0, |o| {
+            o.options.iter().map(|(_, e)| carried(e)).sum::<usize>() + if o.ids.is_some() { o.count.min(EMITS_MAX) * 48 } else { 0 }
+        });
+        256 + self.emits.iter().map(|s| s.len() + 24).sum::<usize>()
+            + kept(&self.input)
+            + kept(&self.answer)
+            + steps
+            + options
+            + self.envelope.as_ref().map_or(0, carried)
     }
 }
 
@@ -256,7 +296,7 @@ struct Config {
 }
 
 /// On unless told otherwise, and said so when the value is neither.
-fn switch(name: &str, value: Option<String>) -> bool {
+pub(crate) fn switch(name: &str, value: Option<String>) -> bool {
     let Some(value) = value else { return true };
     match value.trim().to_ascii_lowercase().as_str() {
         "" | "on" | "1" | "true" | "yes" => true,
@@ -2727,11 +2767,79 @@ fn render(span: &Span, extras: &Extras, scrub: &Scrub) -> String {
         out.push_str(r#","input":"#);
         payload(&mut out, input, scrub);
     }
+    // what a key or a header holds is the event's text, which a public
+    // record keeps none of (ADR-0041)
+    if scrub.public.is_none() {
+        if let Some(options) = &extras.options {
+            write_options(&mut out, options, &span.name, scrub);
+        }
+        if let Some(envelope) = extras.envelope.as_ref().filter(|e| !e.is_empty()) {
+            out.push_str(r#","envelope":"#);
+            write_shown(&mut out, &envelope.to_kept(), scrub);
+        }
+    }
     if scrub.public.is_some() {
         out.push_str(r#","public":true"#);
     }
     out.push('}');
     out
+}
+
+/// The options of a run's emits, with their ids (ADR-0042, ADR-0043):
+/// `"emit_options":[{"emit":n,"id":…,"key":…,"headers":{…},"time":…}]`, for
+/// each emit that has an id or options, the first `EMITS_MAX`. Masked as a
+/// payload is (ADR-0017): a header named as a credential shows `<masked>`.
+fn write_options(out: &mut String, options: &EmitOptions, unit: &str, scrub: &Scrub) {
+    out.push_str(r#","emit_options":["#);
+    let mut set = options.options.iter().peekable();
+    let mut first = true;
+    let mut shown = String::new();
+    for n in 0..options.count.min(EMITS_MAX) {
+        while set.peek().is_some_and(|(i, _)| *i < n) {
+            set.next();
+        }
+        let own = set.peek().filter(|(i, _)| *i == n).map(|(_, e)| e);
+        if own.is_none() && options.ids.is_none() {
+            continue;
+        }
+        if !first {
+            out.push(',');
+        }
+        first = false;
+        out.push_str(r#"{"emit":"#);
+        push_u64(out, n as u64);
+        if let Some(ids) = &options.ids {
+            out.push_str(r#","id":"#);
+            json_string(out, &format!("{ids}:{n}:{unit}"));
+        }
+        if let Some(own) = own {
+            // the doc's fields, masked as a payload is, after the emit's own
+            shown.clear();
+            write_shown(&mut shown, &own.to_kept(), scrub);
+            match shown.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
+                Some("") => {}
+                Some(fields) => {
+                    out.push(',');
+                    out.push_str(fields);
+                }
+                None => {
+                    out.push_str(r#","options":"#);
+                    out.push_str(&shown);
+                }
+            }
+        }
+        out.push('}');
+    }
+    out.push(']');
+}
+
+/// A doc of the runtime's making, written as JSON and masked as a payload is
+/// (ADR-0017); one that a value handed out spans is taken out whole.
+fn write_shown(out: &mut String, doc: &Value, scrub: &Scrub) {
+    let bytes = serde_json::to_vec(doc).unwrap_or_default();
+    if scrub.spans_json(&bytes) || !scrubbed_json(&bytes, out, scrub, 0) {
+        json_string(out, TAKEN_OUT);
+    }
 }
 
 /// The statements a run went through, in order: `{"line":n}` for each, with
@@ -3025,6 +3133,54 @@ mod tests {
     }
 
     #[test]
+    fn an_emits_options_are_shown_with_its_id_and_masked() {
+        let options = EmitOptions {
+            ids: Some("VEJAS:42".into()),
+            count: 3,
+            options: vec![(
+                1,
+                Envelope {
+                    key: Some("customer-7".into()),
+                    headers: vec![("Authorization".into(), "Bearer s3cr3t-token".into()), ("eventType".into(), "order.accepted".into())],
+                    time: Some(1_795_774_500_123),
+                    id: None,
+                },
+            )],
+        };
+        let given = Envelope {
+            key: Some("in-key".into()),
+            headers: vec![("x-api-key".into(), "k-123".into()), ("x-correlation-id".into(), "c-1".into())],
+            time: None,
+            id: Some("VEJAS:41:0:flow:upstream".into()),
+        };
+        let extras = Extras::new().options(Some(options)).envelope(Some(given));
+        let r = rendered(&span(), extras, &[]);
+        let shown = r["emit_options"].as_array().unwrap();
+        assert_eq!(shown.len(), 3, "every emit has its id: {r}");
+        assert_eq!(shown[0], json!({"emit": 0, "id": "VEJAS:42:0:flow:orders"}));
+        assert_eq!(shown[1]["key"], "customer-7");
+        assert_eq!(shown[1]["time"], 1_795_774_500_123_i64);
+        assert_eq!(shown[1]["headers"]["eventType"], "order.accepted");
+        assert_eq!(shown[1]["headers"]["Authorization"], MASKED, "{r}");
+        assert_eq!(shown[1]["id"], "VEJAS:42:1:flow:orders");
+        assert_eq!(r["envelope"]["key"], "in-key");
+        assert_eq!(r["envelope"]["headers"]["x-api-key"], MASKED, "{r}");
+        assert_eq!(r["envelope"]["headers"]["x-correlation-id"], "c-1");
+        assert!(!r.to_string().contains("s3cr3t") && !r.to_string().contains("k-123"));
+        // no ids and no options: nothing to show
+        let r = rendered(&span(), Extras::new().options(Some(EmitOptions { ids: None, count: 2, options: vec![] })), &[]);
+        assert!(r.get("emit_options").is_none(), "{r}");
+        // a public record keeps none of it: a key or a header is the event's text
+        let mut sc = scrub(&[]);
+        sc.public = Some(Declared::of(vec!["vx.>".into()]));
+        let extras = Extras::new()
+            .options(Some(EmitOptions { ids: Some("VEJAS:1".into()), count: 1, options: vec![(0, Envelope { key: Some("alice".into()), ..Envelope::default() })] }))
+            .envelope(Some(Envelope { key: Some("alice".into()), ..Envelope::default() }));
+        let out = render(&span(), &extras, &sc);
+        assert!(!out.contains("alice") && !out.contains("emit_options") && !out.contains("envelope"), "{out}");
+    }
+
+    #[test]
     fn a_public_record_keeps_no_text_an_event_made() {
         let mut sc = scrub(&[]);
         sc.public = Some(Declared::of(vec!["vx.leaky.in".into(), "vx.done".into(), "vx.out.*".into(), "vx.>".into()]));
@@ -3038,6 +3194,8 @@ mod tests {
             ("vejas.delivery.attempt", Attr::Int(1)),
         ];
         let extras = Extras {
+            options: None,
+            envelope: None,
             emits: vec!["vx.done".into(), "vx.out.alice-SECRETDATA".into(), "elsewhere.alice-SECRETDATA".into()],
             input: None,
             answer: None,
@@ -3212,6 +3370,8 @@ mod tests {
     #[test]
     fn a_record_is_the_span_and_what_the_hop_adds() {
         let extras = Extras {
+            options: None,
+            envelope: None,
             emits: vec!["vx.orders.validated".into()],
             input: Some(Kept::copy(br#"{"order":4711}"#)),
             answer: Some(Kept::copy(b"202 accepted")),
@@ -3554,6 +3714,8 @@ mod tests {
         s.attrs[1].1 = Attr::Str("vx.in.s3cr3t".into());
         s.attrs.push(("code.file.path", Attr::Str("flows/orders.vjs".into())));
         let extras = Extras {
+            options: None,
+            envelope: None,
             emits: vec!["vx.out.s3cr3t".into()],
             input: Some(Kept::copy(
                 br#"{"note":"forwarding s3cr3t-value-long","n":["s3cr3t"],"pin":98765432,"s3cr3t":1}"#,
@@ -4556,6 +4718,8 @@ mod tests {
             s.error = Some(String::from_utf8_lossy(&bytes).into_owned());
             let lossy = String::from_utf8_lossy(&bytes).into_owned();
             let extras = Extras {
+                options: None,
+                envelope: None,
                 emits: vec![String::from_utf8_lossy(&bytes[..bytes.len().min(40)]).into_owned()],
                 input: Some(Kept::copy(&bytes)),
                 answer: Some(Kept::copy(&bytes)),

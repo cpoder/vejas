@@ -26,6 +26,7 @@ directory is a complete system.
 | `VEJAS_HTTP_MAX_CONNECTIONS` | `512` | Connections served at once on that port, one thread each, one request in flight each. Past it a new connection closes as it is accepted. At most 65536. |
 | `VEJAS_PUBLIC` | *(unset)* | `1`: the public mode (ADR-0041). The console's reads only, 404 for every write, `/mcp`, the `api` flows and the secrets, whatever the credential; no agent, no control channel; capped reads. See [A public demo](../guides/public-demo.md). |
 | `VEJAS_STREAM_MAX_AGE_SECS` | *(unset)* | How long the stream keeps a message, in seconds. Unset or `0`: for ever. Applied to an existing stream at start. |
+| `VEJAS_EMIT_IDS` | `on` | `off`: the emits of bus flows carry no id (`Nats-Msg-Id`, ADR-0043), and a redelivery stores them again. On, the server holds each id for the stream's duplicate window, two minutes unless the stream says otherwise: about 250 bytes an id, so 30 MB at 1 000 emits a second. `nats stream edit VEJAS --dupe-window 30s` shortens it, and the runtime keeps that setting. |
 
 ## Secrets (ADR-0008)
 
@@ -81,5 +82,7 @@ Each first-class connector binary reads its own `VEJAS_<NAME>_*` family plus
 are the authoritative, linted reference for: **IBM MQ** (`VEJAS_MQ_*`, plus
 `VEJAS_MQ_LIB` to point at the redistributable client and `VEJAS_MQ_USER` /
 `VEJAS_MQ_PASSWORD` for MQCSP auth), **AMQP/RabbitMQ** (`VEJAS_AMQP_*`,
-TLS via `VEJAS_AMQP_TLS_CA` / `VEJAS_AMQP_TLS_SERVER_NAME`), **SAP**
+TLS via `VEJAS_AMQP_TLS_CA` / `VEJAS_AMQP_TLS_SERVER_NAME`, and
+`VEJAS_AMQP_KEY_ROUTES=1` for a sink that publishes with a message's key as
+its routing key, ADR-0042), **SAP**
 (`SAP_*`), and **Salesforce** (`SF_*`).

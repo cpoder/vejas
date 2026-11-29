@@ -11,6 +11,7 @@ use serde_json::Value;
 
 use crate::bus;
 use crate::clock::epoch_secs;
+use crate::envelope::Envelope;
 use crate::trace;
 
 // Poison messages are parked, not dropped, in a DEDICATED JetStream stream on a
@@ -45,7 +46,9 @@ pub fn dlq_unit_token(unit: &str) -> String {
 /// JetStream has stored it — the caller must ack the original only on Ok.
 /// `message`: the stream sequence of the message that died ([`bus::Delivery::message`]),
 /// which its replay names. `consumer`: the durable consumer the unit read it
-/// with, whose filter a replay checks still takes the subject.
+/// with, whose filter a replay checks still takes the subject. `carried`: the
+/// key, headers, time and id the message came with, which its replay sends
+/// back (ADR-0042, point 5).
 #[allow(clippy::too_many_arguments)]
 pub fn to_dlq(
     js: &bus::JetStream,
@@ -58,10 +61,11 @@ pub fn to_dlq(
     trace: Option<&trace::Context>,
     message: Option<u64>,
     consumer: &str,
+    carried: &Envelope,
 ) -> Result<(), String> {
     ensure_dlq_stream(js);
     let now = epoch_secs();
-    let envelope = serde_json::json!({
+    let mut envelope = serde_json::json!({
         "original_subject": subject,
         "unit": unit,
         "attempts": attempts,
@@ -82,6 +86,9 @@ pub fn to_dlq(
         // filter still takes `original_subject` (ADR-0015 Amendment C).
         "consumer": consumer,
     });
+    if !carried.is_empty() {
+        envelope["carried"] = carried.to_kept();
+    }
     park(js, envelope, unit, subject, attempts, version, trace)
 }
 
@@ -89,6 +96,7 @@ pub fn to_dlq(
 /// behind it could send it again: the alert of a detect unit, whose engine has
 /// taken that message in. `subject` is where the emit was going, and its
 /// replay publishes it there, for every reader, not for the unit alone.
+#[allow(clippy::too_many_arguments)]
 pub fn emit_to_dlq(
     js: &bus::JetStream,
     unit: &str,
@@ -97,10 +105,11 @@ pub fn emit_to_dlq(
     payload: &[u8],
     version: &str,
     trace: Option<&trace::Context>,
+    carried: &Envelope,
 ) -> Result<(), String> {
     ensure_dlq_stream(js);
     let now = epoch_secs();
-    let envelope = serde_json::json!({
+    let mut envelope = serde_json::json!({
         "original_subject": subject,
         "unit": unit,
         "attempts": 1,
@@ -111,6 +120,9 @@ pub fn emit_to_dlq(
         "payload": String::from_utf8_lossy(payload),
         "emit": true,
     });
+    if !carried.is_empty() {
+        envelope["carried"] = carried.to_kept();
+    }
     park(js, envelope, unit, subject, 1, version, trace)
 }
 

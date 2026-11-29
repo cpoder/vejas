@@ -7,8 +7,15 @@
 //!   source (AMQP→bus): basic_consume (manual ack) → NATS publish (await pub-ack)
 //!                      → ack. Crash before the ack → redelivered (no loss).
 //!   sink   (bus→AMQP): durable pull → basic_publish + publisher confirm → ack NATS.
-//!                      Crash between confirm and ack → dup publish; carry an
-//!                      idempotency key in message properties for downstream dedup.
+//!                      Crash between confirm and ack → dup publish; the emit's
+//!                      id goes as `message_id` for downstream dedup (ADR-0043).
+//!
+//! What a message carries beside its body maps both ways (ADR-0042, ADR-0043):
+//! application headers ↔ headers, the `timestamp` property (seconds) ↔ the time
+//! (milliseconds), `message_id` ↔ the id, which the bus reads to drop a
+//! duplicate of what the source let in. The key becomes the routing key only
+//! with VEJAS_AMQP_KEY_ROUTES=1, since the routing key decides where the
+//! message goes; otherwise it is not sent, and the log says so.
 //!
 //! amiquip is sync/no-tokio, with its default features off (no openssl-sys):
 //! amqps:// runs TLS through rustls over amiquip's mio stream (`tls.rs`). The
@@ -19,12 +26,13 @@
 // The bus, from the connector crate (ADR-0038): one sync API over `async-nats`
 // on one small tokio runtime, and no NATS type anywhere else (ADR-0035).
 use vejas_connector::bus;
+use vejas_connector::envelope::{self, Envelope};
 mod lease;
 mod tls;
 
 use amiquip::{
-    Auth, Channel, Confirm, Connection, ConnectionOptions, ConnectionTuning, Consumer,
-    ConsumerMessage, ConsumerOptions, Exchange, Publish, QueueDeclareOptions,
+    AmqpProperties, AmqpValue, Auth, Channel, Confirm, Connection, ConnectionOptions, ConnectionTuning, Consumer,
+    ConsumerMessage, ConsumerOptions, Exchange, FieldTable, Publish, QueueDeclareOptions,
 };
 
 // Present our rustls-over-mio stream to amiquip as a pollable byte stream (ADR-0026).
@@ -59,10 +67,12 @@ fn env_or(k: &str, d: &str) -> String {
 }
 
 // ───────────────────────── the seams ─────────────────────────
-/// One message consumed from AMQP: the body plus the delivery tag used to ack it.
+/// One message consumed from AMQP: the body plus the delivery tag used to ack it,
+/// and what its properties carry beside the body (ADR-0042).
 pub struct InMsg {
     pub body: Vec<u8>,
     pub tag: u64,
+    pub envelope: Envelope,
 }
 
 /// Source seam — consume with manual ack. The loop acks a message only after the
@@ -77,7 +87,64 @@ pub trait AmqpSource {
 /// Sink seam — publish and wait for the broker's publisher confirm. Returns true
 /// iff the broker confirmed (Ack); the loop acks the bus only then.
 pub trait AmqpSink {
-    fn publish_confirmed(&mut self, body: &[u8], routing_key: &str) -> Result<bool, String>;
+    fn publish_confirmed(&mut self, body: &[u8], routing_key: &str, envelope: &Envelope) -> Result<bool, String>;
+}
+
+/// What an AMQP message's properties carry, as the bus carries it (ADR-0042,
+/// point 4): its application headers whose value is a scalar and whose name a
+/// flow could set, its `timestamp` in milliseconds, its `message_id` as the id.
+fn envelope_of(properties: &AmqpProperties) -> Envelope {
+    let mut headers = Vec::new();
+    if let Some(table) = properties.headers() {
+        for (name, value) in table {
+            let value = match value {
+                AmqpValue::LongString(s) => s.clone(),
+                AmqpValue::Boolean(b) => b.to_string(),
+                AmqpValue::ShortShortInt(n) => n.to_string(),
+                AmqpValue::ShortShortUInt(n) => n.to_string(),
+                AmqpValue::ShortInt(n) => n.to_string(),
+                AmqpValue::ShortUInt(n) => n.to_string(),
+                AmqpValue::LongInt(n) => n.to_string(),
+                AmqpValue::LongUInt(n) => n.to_string(),
+                AmqpValue::LongLongInt(n) => n.to_string(),
+                AmqpValue::Float(n) => n.to_string(),
+                AmqpValue::Double(n) => n.to_string(),
+                AmqpValue::Timestamp(n) => n.to_string(),
+                // a table, an array, bytes: no text a header holds
+                _ => continue,
+            };
+            // a name of the bus's or the runtime's, or one no header can have,
+            // stays in AMQP
+            if envelope::check_header(name, &value).is_ok() {
+                headers.push((name.clone(), value));
+            }
+        }
+    }
+    Envelope {
+        key: None,
+        headers,
+        time: properties.timestamp().and_then(|secs| i64::try_from(secs).ok()).map(|secs| secs.saturating_mul(1000)),
+        id: properties.message_id().clone().filter(|id| !id.is_empty() && !id.contains(['\r', '\n'])),
+    }
+}
+
+/// The properties of an AMQP message that carries `envelope` (ADR-0042, point
+/// 4): its headers as application headers, its time as the `timestamp`, in
+/// seconds as AMQP counts them, its id as `message_id`.
+fn properties_of(envelope: &Envelope) -> AmqpProperties {
+    let mut properties = AmqpProperties::default();
+    if !envelope.headers.is_empty() {
+        let table: FieldTable =
+            envelope.headers.iter().map(|(n, v)| (n.clone(), AmqpValue::LongString(v.clone()))).collect();
+        properties = properties.with_headers(table);
+    }
+    if let Some(secs) = envelope.time.and_then(|ms| u64::try_from(ms.div_euclid(1000)).ok()) {
+        properties = properties.with_timestamp(secs);
+    }
+    if let Some(id) = &envelope.id {
+        properties = properties.with_message_id(id.clone());
+    }
+    properties
 }
 
 // ───────────────────────── loops ─────────────────────────
@@ -91,7 +158,7 @@ fn run_source(
     eprintln!("[vejas-amqp] source: AMQP → {subject} (consume→publish→ack)");
     while alive() {
         let Some(msg) = src.recv(wait)? else { continue };
-        match js.publish(subject, &msg.body) {
+        match js.publish_carrying(subject, &msg.body, &msg.envelope) {
             Ok(_) => src.ack(msg.tag)?, // bus durable → ack the broker
             Err(e) => {
                 eprintln!("[vejas-amqp] publish failed ({e}); nack+requeue");
@@ -106,9 +173,11 @@ fn run_sink(
     sink: &mut dyn AmqpSink,
     sub: &bus::Puller,
     routing_key: &str,
+    key_routes: bool,
     alive: impl Fn() -> bool,
 ) -> Result<(), String> {
     eprintln!("[vejas-amqp] sink: bus → AMQP (publish→confirm→ack)");
+    let mut said_key = false;
     while alive() {
         for m in sub.round()? {
             if !alive() {
@@ -120,7 +189,20 @@ fn run_sink(
                 let _ = m.ack();
                 continue;
             }
-            match sink.publish_confirmed(&m.data, routing_key) {
+            let envelope = m.envelope();
+            let routing = match (&envelope.key, key_routes) {
+                (Some(key), true) => key.as_str(),
+                (Some(_), false) => {
+                    // never in silence (ADR-0043, point 3)
+                    if !said_key {
+                        said_key = true;
+                        eprintln!("[vejas-amqp] the key of the messages is not sent: AMQP has a place for it in the routing key only, which VEJAS_AMQP_KEY_ROUTES=1 asks for");
+                    }
+                    routing_key
+                }
+                (None, _) => routing_key,
+            };
+            match sink.publish_confirmed(&m.data, routing, &envelope) {
                 Ok(true) => {
                     let _ = m.ack(); // confirmed by the broker → safe to ack the bus
                 }
@@ -145,8 +227,9 @@ impl AmqpSource for AmqpConsumer<'_> {
             Ok(ConsumerMessage::Delivery(d)) => {
                 let tag = d.delivery_tag();
                 let body = d.body.clone();
+                let envelope = envelope_of(&d.properties);
                 self.pending.insert(tag, d);
-                Ok(Some(InMsg { body, tag }))
+                Ok(Some(InMsg { body, tag, envelope }))
             }
             Ok(_) => Ok(None), // cancellation / channel-close notices: treated as idle
             Err(_) => Ok(None), // recv timeout: no message within the wait
@@ -173,10 +256,13 @@ struct AmqpPublisher<'a> {
     confirms: crossbeam_channel::Receiver<Confirm>,
 }
 impl AmqpSink for AmqpPublisher<'_> {
-    fn publish_confirmed(&mut self, body: &[u8], routing_key: &str) -> Result<bool, String> {
-        self.exchange
-            .publish(Publish::new(body, routing_key))
-            .map_err(|e| e.to_string())?;
+    fn publish_confirmed(&mut self, body: &[u8], routing_key: &str, envelope: &Envelope) -> Result<bool, String> {
+        let publish = if envelope.is_empty() {
+            Publish::new(body, routing_key)
+        } else {
+            Publish::with_properties(body, routing_key, properties_of(envelope))
+        };
+        self.exchange.publish(publish).map_err(|e| e.to_string())?;
         match self.confirms.recv_timeout(Duration::from_secs(30)) {
             Ok(Confirm::Ack(_)) => Ok(true),
             Ok(Confirm::Nack(_)) => Ok(false),
@@ -197,6 +283,7 @@ fn main() {
     let url = env_or("VEJAS_AMQP_URL", "amqp://guest:guest@127.0.0.1:5672");
     let queue = env("VEJAS_AMQP_QUEUE").unwrap_or_default();
     let routing_key = env_or("VEJAS_AMQP_ROUTING_KEY", &queue);
+    let key_routes = matches!(env("VEJAS_AMQP_KEY_ROUTES").as_deref(), Some("1") | Some("true"));
     let subject = match env("VEJAS_AMQP_SUBJECT").or_else(|| env("VEJAS_SUBJECT")) {
         Some(s) => s,
         None => {
@@ -263,7 +350,7 @@ fn main() {
         let source_alive = || alive() && held.as_ref().map_or(true, |l| !l.lost());
         run_source_amqp(&channel, &js, &queue, &subject, wait, source_alive)
     } else {
-        run_sink_amqp(&channel, &js, &stream, &subject, &durable, &routing_key)
+        run_sink_amqp(&channel, &js, &stream, &subject, &durable, &routing_key, key_routes)
     };
     match result {
         Ok(()) => eprintln!("[vejas-amqp] stopped cleanly"),
@@ -301,6 +388,7 @@ fn run_sink_amqp(
     subject: &str,
     durable: &str,
     routing_key: &str,
+    key_routes: bool,
 ) -> Result<(), String> {
     channel.enable_publisher_confirms().map_err(|e| e.to_string())?;
     let confirms = channel.listen_for_publisher_confirms().map_err(|e| e.to_string())?;
@@ -312,7 +400,7 @@ fn run_sink_amqp(
     let _ = js.create_pull_consumer(stream, durable, &filter, Duration::ZERO, None);
     let sub = js.pull_durable(stream, durable, Some(subject))?;
     let mut sink = AmqpPublisher { exchange, confirms };
-    run_sink(&mut sink, &sub, routing_key, alive)
+    run_sink(&mut sink, &sub, routing_key, key_routes, alive)
 }
 
 /// Open an amqps:// connection with pure-Rust rustls TLS (ADR-0026 Q1). Minimal URL
@@ -376,7 +464,7 @@ mod tests {
                     self.next_tag += 1;
                     let tag = self.next_tag;
                     self.unacked.insert(tag, body.clone());
-                    Ok(Some(InMsg { body, tag }))
+                    Ok(Some(InMsg { body, tag, envelope: Envelope::default() }))
                 }
                 None => Ok(None),
             }
@@ -421,7 +509,7 @@ mod tests {
         confirm: bool, // whether the broker confirms (Ack) or nacks
     }
     impl AmqpSink for FakeSink {
-        fn publish_confirmed(&mut self, body: &[u8], _rk: &str) -> Result<bool, String> {
+        fn publish_confirmed(&mut self, body: &[u8], _rk: &str, _envelope: &Envelope) -> Result<bool, String> {
             if self.confirm {
                 self.delivered.push(body.to_vec());
                 Ok(true)
@@ -434,11 +522,39 @@ mod tests {
     #[test]
     fn sink_confirms_gate_the_bus_ack() {
         let mut ok = FakeSink { confirm: true, ..Default::default() };
-        assert!(ok.publish_confirmed(b"x", "rk").unwrap(), "confirmed → loop acks bus");
+        assert!(ok.publish_confirmed(b"x", "rk", &Envelope::default()).unwrap(), "confirmed → loop acks bus");
         assert_eq!(ok.delivered, vec![b"x".to_vec()]);
 
         let mut nacked = FakeSink { confirm: false, ..Default::default() };
-        assert!(!nacked.publish_confirmed(b"y", "rk").unwrap(), "nack → loop does NOT ack bus");
+        assert!(!nacked.publish_confirmed(b"y", "rk", &Envelope::default()).unwrap(), "nack → loop does NOT ack bus");
         assert!(nacked.delivered.is_empty(), "nack'd publish never delivered");
+    }
+
+    #[test]
+    fn what_a_message_carries_maps_to_its_properties_and_back() {
+        let carried = Envelope {
+            key: None,
+            headers: vec![("eventType".into(), "order.accepted".into()), ("x-correlation-id".into(), "c-1".into())],
+            time: Some(1_795_774_500_123),
+            id: Some("VEJAS:42:0:flow:orders".into()),
+        };
+        let properties = properties_of(&carried);
+        assert_eq!(*properties.timestamp(), Some(1_795_774_500), "AMQP counts seconds");
+        assert_eq!(properties.message_id().as_deref(), Some("VEJAS:42:0:flow:orders"));
+        let back = envelope_of(&properties);
+        assert_eq!(back.headers, carried.headers);
+        assert_eq!(back.time, Some(1_795_774_500_000), "the milliseconds are AMQP's to lose");
+        assert_eq!(back.id, carried.id);
+        assert!(properties_of(&Envelope::default()).headers().is_none());
+        // a header of the bus's or the runtime's, or one no NATS header can be,
+        // stays in AMQP; a value that is no scalar has no text to carry
+        let mut table = FieldTable::new();
+        table.insert("Nats-Msg-Id".into(), AmqpValue::LongString("forged".into()));
+        table.insert("traceparent".into(), AmqpValue::LongString("00-x".into()));
+        table.insert("bad name".into(), AmqpValue::LongString("v".into()));
+        table.insert("nested".into(), AmqpValue::FieldTable(FieldTable::new()));
+        table.insert("retries".into(), AmqpValue::LongInt(3));
+        let read = envelope_of(&AmqpProperties::default().with_headers(table));
+        assert_eq!(read.headers, vec![("retries".to_string(), "3".to_string())]);
     }
 }

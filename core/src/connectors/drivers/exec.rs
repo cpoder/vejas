@@ -5,7 +5,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
-use vejas_connector::answer_text;
+use vejas_connector::{answer_text, Carries};
 use vejas_connector::offsets::{offset_get, offset_put, open_offset_store};
 
 use crate::bus;
@@ -73,20 +73,43 @@ impl Driver for ExecSink {
         "sink:exec"
     }
     fn about(&self) -> &'static str {
-        "Consumes SUBJECT; pipes each message body to CMD's stdin. Any language, no NATS client. ENV = {\"KEY\": secret(\"…\")} is handed to the child environment (secrets never touch argv). Config: CMD, SUBJECT, ENV (optional)."
+        "Consumes SUBJECT; pipes each message body to CMD's stdin. Any language, no NATS client. ENV = {\"KEY\": secret(\"…\")} is handed to the child environment (secrets never touch argv). What a message carries beside its body is in the child's environment too, when it has it: VEJAS_KEY, VEJAS_HEADERS (a JSON doc), VEJAS_TIME (milliseconds), VEJAS_EMIT_ID. Config: CMD, SUBJECT, ENV (optional)."
+    }
+    fn carries(&self) -> Carries {
+        Carries::ALL
     }
     fn run(&self, ctx: &Ctx) -> Result<(), String> {
         let cmd = ctx.config.str("CMD").ok_or("CMD required")?;
         let subject = ctx.subject(&ctx.config.str("SUBJECT").ok_or("SUBJECT required")?);
         let name = ctx.name.clone();
         let env = ctx.config.env_vars();
-        ctx.consume(&subject, move |data, trace| {
-            let mut child = shell(&cmd)
+        ctx.consume_carrying(&subject, self.carries(), move |data, envelope, trace| {
+            let mut child = shell(&cmd);
+            child
                 .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
                 // The OpenTelemetry carrier for a child process: a program that
                 // traces picks its parent up from here (ADR-0034).
                 .env("TRACEPARENT", trace.traceparent())
-                .env("TRACESTATE", trace.state.as_deref().unwrap_or(""))
+                .env("TRACESTATE", trace.state.as_deref().unwrap_or(""));
+            // What the message carries beside its body (ADR-0043, point 3),
+            // set only when it has it: a recipe tells "no key" from "".
+            let headers = (!envelope.headers.is_empty()).then(|| {
+                let doc: serde_json::Map<String, serde_json::Value> =
+                    envelope.headers.iter().map(|(n, v)| (n.clone(), v.clone().into())).collect();
+                serde_json::Value::Object(doc).to_string()
+            });
+            for (name, value) in [
+                ("VEJAS_KEY", envelope.key.clone()),
+                ("VEJAS_HEADERS", headers),
+                ("VEJAS_TIME", envelope.time.map(|t| t.to_string())),
+                ("VEJAS_EMIT_ID", envelope.id.clone()),
+            ] {
+                match value {
+                    Some(value) => child.env(name, value),
+                    None => child.env_remove(name),
+                };
+            }
+            let mut child = child
                 .stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped())

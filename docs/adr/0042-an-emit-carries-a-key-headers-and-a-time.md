@@ -1,6 +1,6 @@
 # 0042 — An emit carries a key, headers and a time, and a flow reads those of its message
 
-- Status: Accepted, not built yet. The founder chose the syntax of points 1 and 3 (2026-11-27). Amended by ADR-0043: the emit id, bounds on the options, and what a sink cannot carry.
+- Status: Accepted (partial). The founder chose the syntax of points 1 and 3 (2026-11-27). Amended by ADR-0043: the emit id, bounds on the options, and what a sink cannot carry. Built: the language, the bus, `envelope`, the trace record, the dead letters, the shown runs, `http-out`, `http-in`, `exec-sink` and AMQP both ways. Not built: IBM MQ message properties, either way.
 - Date: 2026-11-27
 
 ## Context

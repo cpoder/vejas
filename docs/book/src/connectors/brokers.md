@@ -20,4 +20,10 @@ Operational notes that matter:
 - **IBM MQ packaging**: the redistributable client needs its full directory
   structure; `lib64` alone segfaults inside `libmqic`. Point `VEJAS_MQ_LIB`
   at `<extract>/lib64/libmqic_r.so`.
+- **Key, headers, time** (ADR-0042, ADR-0043): AMQP maps them both ways
+  (application headers, the `timestamp` property in seconds, `message_id` as
+  the emit id; the key as routing key with `VEJAS_AMQP_KEY_ROUTES=1`). The
+  IBM MQ bridge puts the body alone for now and says once which parts it did
+  not put. MQTT 3.1.1 has no headers. Kafka through `kcat` can take the key
+  and the time from `exec-sink`'s `VEJAS_KEY` and `VEJAS_TIME`.
 - Recipes: [`mqtt_source`… `mq_sink`](https://github.com/cpoder/vejas/tree/master/docs/examples/connectors) — env families in each `.env.example`.

@@ -8,6 +8,44 @@ is `0`, minor versions may carry breaking changes — they are called out here.
 ## [Unreleased]
 
 ### Added
+- **An emit carries a key, headers and a time** (ADR-0042):
+  `emit "vx.out", body, {key: id, headers: {eventType: "x"}, time: at}`. The
+  time is milliseconds or an RFC 3339 text with its offset. A literal options
+  doc that breaks a rule (another field, a reserved name such as `Nats-…`,
+  `Vejas-…` or `traceparent`, more than 64 headers, more than 16 KiB) is
+  refused at load; computed options that break one fail the run. They travel
+  as NATS headers (`Vejas-Key`, `Vejas-Time`, each header under its name),
+  and the payload does not change. A bus flow reads those of its message in
+  `envelope` (`{subject, key, headers, time, id}`); nothing is forwarded on
+  its own. Dead letters keep them and their replay sends them back; time
+  travel, the canary and a literal's replay run a flow on the envelope its
+  message came with, masked as its event is; a shown run lists each emit's
+  options.
+- **Each emit of a bus flow has an id** (ADR-0043),
+  `<stream>:<sequence>:<position>:<flow>`, sent as `Nats-Msg-Id`: a stream
+  drops the second copy within its duplicate window, so a redelivery, a
+  restart or another instance that took the message stores nothing twice.
+  `VEJAS_EMIT_IDS=off` turns it off. A dead letter's replay of a message
+  goes without the id, which the stream already holds.
+- **Connectors map them where their protocol has a place.** `http-out`
+  sends the headers as request headers (the manifest's win, framing headers
+  never come from a message); `exec-sink` gives the child `VEJAS_KEY`,
+  `VEJAS_HEADERS`, `VEJAS_TIME` and `VEJAS_EMIT_ID`; `http-in` puts the
+  request headers an `api` flow would get on the bus; the AMQP bridge maps
+  application headers, `timestamp` and `message_id` both ways, and the key
+  as routing key with `VEJAS_AMQP_KEY_ROUTES=1`.
+- **Never dropped in silence.** A flow whose emit sets a part that a sink of
+  its project has no place for does not start, unless the sink's manifest
+  says `OPTIONS = "body"`; `vjs-check` says the same. A sink that gets a part
+  it cannot send names it on its hop (`vejas.not_sent`, `not sent: …` in
+  `/events`) and once on the log. The IBM MQ bridge puts the body alone for
+  now, and says so.
+- **The trace record shows them**: `emit_options` lists each emit's id, key,
+  headers and time, `envelope` what the message carried, masked as the
+  payload is (an `Authorization` header shows `<masked>`); a public record
+  keeps none of it. `e2e/emit-options.sh` checks them end to end through
+  NATS, and that a restart that runs the same messages again stores no
+  duplicate.
 - **Detect units run `timer()` sources**, on the runtime's wall clock. The
   unit waits for its next message or the next deadline, whichever comes
   first, and publishes what a timer emits as it publishes any emit (same

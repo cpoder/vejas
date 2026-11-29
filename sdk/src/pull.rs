@@ -44,17 +44,18 @@ pub fn hydrate_recent(
     subject: &str,
     n: usize,
 ) -> Result<Vec<(u64, String, serde_json::Value)>, String> {
-    hydrate_recent_with(js, stream, subject, n, |data| serde_json::from_slice(data).ok())
+    hydrate_recent_with(js, stream, subject, n, |data, _| serde_json::from_slice(data).ok())
 }
 
-/// [`hydrate_recent`], each message read by `read`: one it gives nothing for
-/// is left out, as a message that is not JSON is there.
+/// [`hydrate_recent`], each message read by `read`, from its payload and what
+/// it carried beside it (ADR-0042): one it gives nothing for is left out, as a
+/// message that is not JSON is there.
 pub fn hydrate_recent_with<T>(
     js: &bus::JetStream,
     stream: &str,
     subject: &str,
     n: usize,
-    read: impl Fn(&[u8]) -> Option<T>,
+    read: impl Fn(&[u8], &crate::envelope::Envelope) -> Option<T>,
 ) -> Result<Vec<(u64, String, T)>, String> {
     let n = n.clamp(1, 5000);
     let last = js.stream_state(stream).map(|state| state.last_seq).unwrap_or(0);
@@ -87,7 +88,7 @@ pub fn hydrate_recent_with<T>(
             if m.replay_for().is_some() {
                 continue;
             }
-            if let Some(v) = read(&m.data) {
+            if let Some(v) = read(&m.data, &m.envelope()) {
                 // the stream sequence is the intrinsic join key for time-travel /
                 // canary diffs (ADR-0021) — no per-flow key to invent.
                 let seq = m.delivery().map(|i| i.stream_seq).unwrap_or(0);

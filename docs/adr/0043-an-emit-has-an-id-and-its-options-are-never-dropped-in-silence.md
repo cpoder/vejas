@@ -1,6 +1,6 @@
 # 0043 — An emit has an id that drops its duplicates, and its options are never dropped in silence
 
-- Status: Accepted, not built yet. Amends ADR-0042: it decides its point 6's id, and replaces the line that let three sinks send the body alone in silence.
+- Status: Accepted (partial). Amends ADR-0042: it decides its point 6's id, and replaces the line that let three sinks send the body alone in silence. Built: the emit id, the bounds, the check at load and the run-time note. Not built: IBM MQ message properties; the IBM MQ bridge puts the body alone and says so.
 - Date: 2026-11-29
 
 ## Context

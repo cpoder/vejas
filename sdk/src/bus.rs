@@ -42,6 +42,8 @@ use tokio::runtime::Runtime;
 use tokio::sync::oneshot;
 use tokio::time::timeout;
 
+use crate::envelope::{self, Envelope};
+
 // ───────────────────────── the runtime ─────────────────────────
 
 /// Worker threads of the island. One connection is one task, and the worker runs
@@ -647,6 +649,22 @@ impl Batch {
         self.hold(subject, trace_headers_within(trace, payload.len(), limit), payload)
     }
 
+    /// The same, with what the emit carries beside its payload (ADR-0042):
+    /// its key, headers, time and id. An envelope that does not fit with the
+    /// payload is refused, and only this publish.
+    pub fn publish_with(
+        &mut self,
+        subject: &str,
+        payload: impl Into<Bytes>,
+        trace: &impl TraceContext,
+        envelope: &Envelope,
+    ) -> Result<(), String> {
+        let payload = payload.into();
+        let limit = self.bus.0.link.client.max_payload();
+        let headers = envelope_headers(envelope, Some(trace), payload.len(), limit)?;
+        self.hold(subject, headers, payload)
+    }
+
     /// How many publishes are held: the mark to give [`Batch::rollback`].
     pub fn held(&self) -> usize {
         self.held.len()
@@ -946,6 +964,12 @@ impl Message {
         header(self.headers.as_ref()?, name)
     }
 
+    /// What the message carries beside its payload: its key, time, id and own
+    /// headers (ADR-0042, point 3).
+    pub fn envelope(&self) -> Envelope {
+        envelope_of(self.headers.as_ref())
+    }
+
     /// The unit this message is the replay of a dead letter for, if it is one
     /// ([`REPLAY_FOR`]).
     pub fn replay_for(&self) -> Option<&str> {
@@ -1035,6 +1059,72 @@ fn trace_headers(trace: &dyn TraceContext) -> HeaderMap {
 fn trace_headers_within(trace: &dyn TraceContext, payload_len: usize, limit: usize) -> Option<HeaderMap> {
     let headers = trace_headers(trace);
     (payload_len + headers_len(&headers) <= limit).then_some(headers)
+}
+
+/// The headers of a message that carries an envelope (ADR-0042, ADR-0043):
+/// its key, time, id and headers, then the trace when it still fits. The
+/// trace gives way first, as it does alone; an envelope that does not fit
+/// with the payload is refused, as a payload too large is. An empty envelope
+/// is the trace alone.
+fn envelope_headers(
+    envelope: &Envelope,
+    trace: Option<&dyn TraceContext>,
+    payload_len: usize,
+    limit: usize,
+) -> Result<Option<HeaderMap>, String> {
+    if envelope.is_empty() {
+        return Ok(trace.and_then(|t| trace_headers_within(t, payload_len, limit)));
+    }
+    const KEY: HeaderName = HeaderName::from_static(envelope::KEY);
+    const TIME: HeaderName = HeaderName::from_static(envelope::TIME);
+    const MSG_ID: HeaderName = HeaderName::from_static(envelope::MSG_ID);
+    let time = envelope.time.map(|t| t.to_string());
+    // what the envelope adds on the wire, as `headers_len` counts it
+    let line = |name: &str, value: &str| name.len() + value.len() + 4;
+    let own = envelope.headers.iter().map(|(n, v)| line(n, v)).sum::<usize>()
+        + envelope.key.as_deref().map_or(0, |k| line(envelope::KEY, k))
+        + time.as_deref().map_or(0, |t| line(envelope::TIME, t))
+        + envelope.id.as_deref().map_or(0, |i| line(envelope::MSG_ID, i));
+    let size = payload_len + 12 + own;
+    if size > limit {
+        return Err(format!("{size} bytes with its key and headers is over the server's limit of {limit}"));
+    }
+    // the trace first, when it still fits: one map, nothing copied
+    let mut headers = trace
+        .map(trace_headers)
+        .filter(|traced| size + headers_len(traced) - 12 <= limit)
+        .unwrap_or_default();
+    for (name, value) in &envelope.headers {
+        let name: HeaderName = name.parse().map_err(|_| format!("{name:?} is not a header name"))?;
+        headers.insert(name, value.as_str());
+    }
+    if let Some(key) = &envelope.key {
+        headers.insert(KEY, key.as_str());
+    }
+    if let Some(time) = time {
+        headers.insert(TIME, time);
+    }
+    if let Some(id) = &envelope.id {
+        headers.insert(MSG_ID, id.as_str());
+    }
+    Ok(Some(headers))
+}
+
+/// The envelope a message carries (ADR-0042, point 3): its key, its time, its
+/// id, and its own headers, those of the bus and the runtime left out.
+fn envelope_of(headers: Option<&HeaderMap>) -> Envelope {
+    let Some(headers) = headers else {
+        return Envelope::default();
+    };
+    Envelope {
+        key: header(headers, envelope::KEY).map(str::to_string),
+        time: header(headers, envelope::TIME).and_then(|t| t.trim().parse().ok()),
+        id: header(headers, envelope::MSG_ID).map(str::to_string),
+        headers: Envelope::own_headers(headers.iter().flat_map(|(name, values)| {
+            let name: &str = name.as_ref();
+            values.iter().map(move |v| (name.to_string(), v.as_str().to_string()))
+        })),
+    }
 }
 
 /// What headers add to a message on the wire: the `NATS/1.0` line, each
@@ -1407,6 +1497,29 @@ impl JetStream {
         self.store(subject, headers, bytes)
     }
 
+    /// The same, with an envelope (ADR-0042): what a source lets in with its
+    /// protocol's key, headers, time or id, or a dead letter sent back as it
+    /// came. Refused when the envelope does not fit with the payload.
+    pub fn publish_with(
+        &self,
+        subject: &str,
+        payload: impl AsRef<[u8]>,
+        trace: &impl TraceContext,
+        envelope: &Envelope,
+    ) -> Result<u64, String> {
+        let bytes = Bytes::copy_from_slice(payload.as_ref());
+        let headers = envelope_headers(envelope, Some(trace), bytes.len(), self.max_payload())?;
+        self.store(subject, headers, bytes)
+    }
+
+    /// The same with no trace: what a standalone connector lets in, with the
+    /// key, headers, time or id its protocol gave (ADR-0042, point 4).
+    pub fn publish_carrying(&self, subject: &str, payload: impl AsRef<[u8]>, envelope: &Envelope) -> Result<u64, String> {
+        let bytes = Bytes::copy_from_slice(payload.as_ref());
+        let headers = envelope_headers(envelope, None, bytes.len(), self.max_payload())?;
+        self.store(subject, headers, bytes)
+    }
+
     /// A dead letter's second chance (ADR-0015): for the unit whose letter it
     /// is ([`REPLAY_FOR`]), naming the message that died ([`REPLAY_OF`]), in
     /// the trace it died in. Past the server's limit, the replay keeps the unit
@@ -1420,6 +1533,22 @@ impl JetStream {
         unit: &str,
         replay_of: Option<u64>,
     ) -> Result<u64, String> {
+        self.publish_replay_with(subject, payload, trace, unit, replay_of, &Envelope::default())
+    }
+
+    /// The same, sending back the key, headers and time the message came with
+    /// (ADR-0042, point 5): the second chance runs on the message as it came.
+    /// The trace and the message that died give way first; the unit, the
+    /// envelope and the payload are the replay.
+    pub fn publish_replay_with(
+        &self,
+        subject: &str,
+        payload: impl AsRef<[u8]>,
+        trace: &impl TraceContext,
+        unit: &str,
+        replay_of: Option<u64>,
+        envelope: &Envelope,
+    ) -> Result<u64, String> {
         let bytes = Bytes::copy_from_slice(payload.as_ref());
         let limit = self.max_payload();
         let mut headers = trace_headers(trace);
@@ -1427,9 +1556,19 @@ impl JetStream {
         if let Some(seq) = replay_of {
             headers.insert(REPLAY_OF, seq.to_string().as_str());
         }
+        let own = envelope_headers(envelope, None, 0, usize::MAX)?.unwrap_or_default();
+        let merge = |headers: &mut HeaderMap| {
+            for (name, values) in own.iter() {
+                for value in values {
+                    headers.insert(name.clone(), value.clone());
+                }
+            }
+        };
+        merge(&mut headers);
         if bytes.len() + headers_len(&headers) > limit {
             headers = HeaderMap::new();
             headers.insert(REPLAY_FOR, unit);
+            merge(&mut headers);
             if bytes.len() + headers_len(&headers) > limit {
                 return Err(format!("a replay for {unit} would pass the server's limit"));
             }
@@ -2398,6 +2537,85 @@ mod live {
         server.child = Server::spawn(server.port, &server.store, &[]);
         until("the bus to reconnect", || bus.0.link.up());
         assert!(connect(&url).is_ok());
+    }
+
+    #[test]
+    #[ignore]
+    fn an_envelope_travels_and_its_id_drops_a_duplicate() {
+        let server = Server::start();
+        let bus = connect(&server.url()).unwrap();
+        bus.read_streams();
+        let js = bus.jetstream();
+        js.add_stream(&StreamConfig { name: "T".into(), subjects: vec!["t.>".into()], ..Default::default() }).unwrap();
+        js.create_pull_consumer("T", "e", &["t.e".to_string()], Duration::ZERO, None).unwrap();
+        let puller = js.pull_durable("T", "e", Some("t.e")).unwrap();
+        let tp = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
+        let sent = Envelope {
+            key: Some("customer-7".into()),
+            headers: vec![("eventType".into(), "order.accepted".into()), ("x-correlation-id".into(), "c-1".into())],
+            time: Some(1_795_774_500_123),
+            id: Some("T:1:0:flow:f".into()),
+        };
+        // the same emit twice, as a redelivery would make it: stored once
+        for _ in 0..2 {
+            let mut batch = bus.batch_stored("t");
+            batch.publish_with("t.e", "{}", &Carried(tp, None), &sent).unwrap();
+            assert!(batch.confirm_each().unwrap().is_empty());
+        }
+        let other = Envelope { id: Some("T:1:1:flow:f".into()), ..Envelope::default() };
+        let mut batch = bus.batch_stored("t");
+        batch.publish_with("t.e", "{}", &Carried(tp, None), &other).unwrap();
+        batch.confirm_each().unwrap();
+        let mut got: Vec<Message> = Vec::new();
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(2) {
+            got.extend(puller.round().unwrap());
+        }
+        assert_eq!(got.len(), 2, "the duplicate was dropped");
+        let mut by_name = sent.clone();
+        by_name.headers.sort();
+        assert_eq!(got[0].envelope(), by_name, "the headers come back by name");
+        assert_eq!(got[0].header("traceparent"), Some(tp), "the trace still fits");
+        assert_eq!(got[1].envelope(), other);
+        // an envelope too large for the server is refused, and only that publish
+        let limit = js.max_payload();
+        let small = Envelope { headers: vec![("h".into(), "v".repeat(50))], ..Envelope::default() };
+        let mut batch = bus.batch_stored("t");
+        let full = vec![b'x'; limit - 10];
+        assert!(batch.publish_with("t.e", full, &Carried(tp, None), &small).unwrap_err().contains("key and headers"));
+        // the trace gives way first: an envelope that fits alone goes untraced
+        let near = vec![b'x'; limit - 100];
+        batch.publish_with("t.e", near, &Carried(tp, None), &small).unwrap();
+        batch.confirm_each().unwrap();
+        let mut last = Vec::new();
+        let start = Instant::now();
+        while last.is_empty() && start.elapsed() < Duration::from_secs(2) {
+            last.extend(puller.round().unwrap());
+        }
+        assert_eq!(last.len(), 1);
+        assert_eq!(last[0].header("traceparent"), None);
+        assert_eq!(last[0].envelope().headers, small.headers);
+    }
+
+    #[test]
+    #[ignore]
+    fn a_replay_sends_back_what_the_message_carried() {
+        let server = Server::start();
+        let js = connect(&server.url()).unwrap().jetstream();
+        js.add_stream(&StreamConfig { name: "T".into(), subjects: vec!["t.>".into()], ..Default::default() }).unwrap();
+        js.create_pull_consumer("T", "r", &["t.in".to_string()], Duration::ZERO, None).unwrap();
+        let puller = js.pull_durable("T", "r", Some("t.in")).unwrap();
+        let tp = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
+        let carried = Envelope { key: Some("k".into()), headers: vec![("h".into(), "v".into())], time: Some(5), id: None };
+        js.publish_replay_with("t.in", "event", &Carried(tp, None), "flow:r", Some(3), &carried).unwrap();
+        let mut got: Vec<Message> = Vec::new();
+        let start = Instant::now();
+        while got.is_empty() && start.elapsed() < Duration::from_secs(5) {
+            got.extend(puller.round().unwrap());
+        }
+        assert_eq!(got[0].envelope(), carried);
+        assert_eq!(got[0].replay_for(), Some("flow:r"));
+        assert_eq!(got[0].delivery().unwrap().replay_of, Some(3));
     }
 
     #[test]

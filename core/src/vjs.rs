@@ -396,7 +396,9 @@ pub enum Stmt {
     /// than a paraphrase; the interpreter ignores it.
     If(Vec<(Expr, (usize, usize), Block)>, Option<Block>),
     For(String, Expr, Block),
-    Emit(Expr, Expr),
+    /// `emit <subject>, <payload>[, <options>]`: the options doc sets the
+    /// key, headers and time the emit carries (ADR-0042, point 1).
+    Emit(Expr, Expr, Option<Expr>),
     /// `respond <status>, <body>` — set the synchronous HTTP response of an
     /// `api` flow (status code + JSON body). Side-effect `emit`s still go to the
     /// bus; `respond` is what the caller gets back.
@@ -568,7 +570,7 @@ fn render_action(body: &[Stmt], surface: &[SurfaceEntry]) -> Option<Vec<String>>
     let mut acts = Vec::new();
     for st in body {
         match st {
-            Stmt::Emit(subject, _) => match resolve_subject(subject, surface) {
+            Stmt::Emit(subject, _, _) => match resolve_subject(subject, surface) {
                 Some(s) => acts.push(format!("→ {s}")),
                 None => return None, // dynamic subject: not exactly renderable
             },
@@ -871,7 +873,8 @@ fn stmts_read_whole_event(stmts: &[Stmt]) -> bool {
             arms.iter().any(|(cond, _, body)| reads_whole_event(cond) || stmts_read_whole_event(body))
                 || otherwise.as_ref().is_some_and(|body| stmts_read_whole_event(body))
         }
-        Stmt::Emit(a, b) | Stmt::Respond(a, b) | Stmt::Remember(a, b) => reads_whole_event(a) || reads_whole_event(b),
+        Stmt::Emit(a, b, o) => reads_whole_event(a) || reads_whole_event(b) || o.as_ref().is_some_and(reads_whole_event),
+        Stmt::Respond(a, b) | Stmt::Remember(a, b) => reads_whole_event(a) || reads_whole_event(b),
         Stmt::InvokeMerge(_, args) => args.iter().any(|(_, v)| reads_whole_event(v)),
         Stmt::Try(body, _, handler) => stmts_read_whole_event(body) || stmts_read_whole_event(handler),
     })
@@ -929,7 +932,14 @@ fn reads_in_order(stmts: &[Stmt], set: &mut Vec<String>, makes: &[(String, Vec<S
                     walk(body, out);
                 }
             }
-            Stmt::Emit(a, b) | Stmt::Respond(a, b) | Stmt::Remember(a, b) => {
+            Stmt::Emit(a, b, o) => {
+                collect_reads(a, set, out);
+                collect_reads(b, set, out);
+                if let Some(o) = o {
+                    collect_reads(o, set, out);
+                }
+            }
+            Stmt::Respond(a, b) | Stmt::Remember(a, b) => {
                 collect_reads(a, set, out);
                 collect_reads(b, set, out);
             }
@@ -975,7 +985,14 @@ fn reads_of_stmts(stmts: &[Stmt], own: &[String], out: &mut Vec<String>) {
                     reads_of_stmts(body, own, out);
                 }
             }
-            Stmt::Emit(a, b) | Stmt::Respond(a, b) | Stmt::Remember(a, b) => {
+            Stmt::Emit(a, b, o) => {
+                collect_reads(a, own, out);
+                collect_reads(b, own, out);
+                if let Some(o) = o {
+                    collect_reads(o, own, out);
+                }
+            }
+            Stmt::Respond(a, b) | Stmt::Remember(a, b) => {
                 collect_reads(a, own, out);
                 collect_reads(b, own, out);
             }
@@ -994,7 +1011,7 @@ fn reads_of_stmts(stmts: &[Stmt], own: &[String], out: &mut Vec<String>) {
 fn collect_sends(stmts: &[Stmt], surface: &[SurfaceEntry], inside: Option<&str>, out: &mut Vec<Value>) {
     for s in stmts {
         match s {
-            Stmt::Emit(subject, body) => {
+            Stmt::Emit(subject, body, _) => {
                 let constant = match subject {
                     Expr::Var(n) if surface.iter().any(|e| &e.name == n) => Some(n.clone()),
                     _ => None,
@@ -1144,12 +1161,18 @@ pub fn flow_shape(prog: &Program, src: &str, services: &[(String, Vec<String>)])
                 literals.extend(more_literals.into_iter().filter(|n| !literals.contains(n)).collect::<Vec<_>>());
                 steps.push(json!({"kind": "remember", "line": line, "code": text, "uses": used, "literals": literals}));
             }
-            Stmt::Emit(a, b) | Stmt::Respond(a, b) => {
+            Stmt::Emit(a, b, _) | Stmt::Respond(a, b) => {
                 let kind = if matches!(s, Stmt::Emit(..)) { "emit" } else { "respond" };
                 let (mut used, mut literals) = uses(a);
-                let (more, more_literals) = uses(b);
-                used.extend(more.into_iter().filter(|n| !used.contains(n)).collect::<Vec<_>>());
-                literals.extend(more_literals.into_iter().filter(|n| !literals.contains(n)).collect::<Vec<_>>());
+                let options = match s {
+                    Stmt::Emit(_, _, Some(o)) => Some(o),
+                    _ => None,
+                };
+                for e in std::iter::once(b).chain(options) {
+                    let (more, more_literals) = uses(e);
+                    used.extend(more.into_iter().filter(|n| !used.contains(n)).collect::<Vec<_>>());
+                    literals.extend(more_literals.into_iter().filter(|n| !literals.contains(n)).collect::<Vec<_>>());
+                }
                 steps.push(json!({"kind": kind, "line": line, "code": text, "uses": used, "literals": literals}));
             }
             Stmt::InvokeMerge(service, args) => {
@@ -1452,9 +1475,12 @@ impl<'a> Parser<'a> {
             for s in stmts {
                 match s {
                     Stmt::Assign(path, e) => walk_expr(e, &path.join("."), out),
-                    Stmt::Emit(a, b) => {
+                    Stmt::Emit(a, b, o) => {
                         walk_expr(a, "emit", out);
                         walk_expr(b, "emit", out);
+                        if let Some(o) = o {
+                            walk_expr(o, "emit", out);
+                        }
                     }
                     Stmt::Respond(a, b) => {
                         walk_expr(a, "respond", out);
@@ -1629,7 +1655,15 @@ impl<'a> Parser<'a> {
                 let subject = self.expr(0)?;
                 self.eat(Tok::Comma, ",")?;
                 let payload = self.expr(0)?;
-                Ok(Stmt::Emit(subject, payload))
+                let options = if *self.peek() == Tok::Comma {
+                    self.next();
+                    let options = self.expr(0)?;
+                    check_literal_options(&options)?;
+                    Some(options)
+                } else {
+                    None
+                };
+                Ok(Stmt::Emit(subject, payload, options))
             }
             Tok::Respond => {
                 self.next();
@@ -1923,7 +1957,7 @@ fn collect_static(
     }
     for s in stmts {
         match s {
-            Stmt::Emit(subj, _) => match subj {
+            Stmt::Emit(subj, _, _) => match subj {
                 Expr::Lit(Value::String(s)) => push(emits, s.clone()),
                 Expr::Var(name) => {
                     if let Some((_, v)) = consts.iter().find(|(n, _)| n == name) {
@@ -1987,7 +2021,10 @@ fn stmts_read_var(stmts: &[Stmt], name: &str) -> bool {
             arms.iter().any(|(cond, _, body)| expr_reads_var(cond, name) || stmts_read_var(body, name))
                 || otherwise.as_deref().is_some_and(|body| stmts_read_var(body, name))
         }
-        Stmt::Emit(a, b) | Stmt::Respond(a, b) | Stmt::Remember(a, b) => expr_reads_var(a, name) || expr_reads_var(b, name),
+        Stmt::Emit(a, b, o) => {
+            expr_reads_var(a, name) || expr_reads_var(b, name) || o.as_ref().is_some_and(|o| expr_reads_var(o, name))
+        }
+        Stmt::Respond(a, b) | Stmt::Remember(a, b) => expr_reads_var(a, name) || expr_reads_var(b, name),
         Stmt::InvokeMerge(_, args) => args.iter().any(|(_, v)| expr_reads_var(v, name)),
         Stmt::Try(body, _, handler) => stmts_read_var(body, name) || stmts_read_var(handler, name),
     })
@@ -2008,7 +2045,7 @@ fn expr_reads_var(e: &Expr, name: &str) -> bool {
 
 fn stmts_write_bus(stmts: &[Stmt]) -> bool {
     stmts.iter().any(|s| match s {
-        Stmt::Emit(_, _) => true,               // a direct bus write
+        Stmt::Emit(..) => true,                 // a direct bus write
         Stmt::InvokeMerge(_, _) => true,        // a service invoke — the service may emit
         Stmt::Assign(_, e) => expr_writes_bus(e),
         Stmt::Respond(status, body) => expr_writes_bus(status) || expr_writes_bus(body),
@@ -2255,7 +2292,14 @@ fn invoke_sites(stmts: &[Stmt], out: &mut Vec<(String, Vec<String>)>) {
     for stmt in stmts {
         match stmt {
             Stmt::Assign(_, e) => expr(e, out),
-            Stmt::Emit(a, b) | Stmt::Respond(a, b) => {
+            Stmt::Emit(a, b, o) => {
+                expr(a, out);
+                expr(b, out);
+                if let Some(o) = o {
+                    expr(o, out);
+                }
+            }
+            Stmt::Respond(a, b) => {
                 expr(a, out);
                 expr(b, out);
             }
@@ -2942,9 +2986,196 @@ impl Engine {
     }
 }
 
+impl Ctx {
+    /// The options of the emit at `index` in `emits`, if it has any.
+    pub fn options_of(&self, index: usize) -> Option<&vejas_connector::Envelope> {
+        self.options.iter().find(|(i, _)| *i == index).map(|(_, o)| o)
+    }
+
+    /// The emits as a shown run lists them: subject, payload, and the
+    /// options of those that set some (ADR-0042, point 5).
+    pub fn shown_emits(&self) -> Vec<Value> {
+        self.emits
+            .iter()
+            .enumerate()
+            .map(|(n, (subject, payload))| match self.options_of(n) {
+                Some(options) => json!({"subject": subject, "payload": payload, "options": options.to_kept()}),
+                None => json!({"subject": subject, "payload": payload}),
+            })
+            .collect()
+    }
+}
+
+/// An emit that sets options, as the flow's text tells it (ADR-0043, point 3):
+/// its line, its subject when it is known before the run, and the parts it
+/// may set. Computed options may set any part.
+#[derive(Debug, PartialEq)]
+pub struct OptionEmit {
+    pub line: u32,
+    pub subject: Option<String>,
+    pub sets: vejas_connector::Carries,
+}
+
+impl Program {
+    /// The emits of this program that set options, wherever they sit.
+    pub fn option_emits(&self) -> Vec<OptionEmit> {
+        fn walk(block: &Block, surface: &[SurfaceEntry], out: &mut Vec<OptionEmit>) {
+            for (stmt, &line) in block.stmts.iter().zip(&block.lines) {
+                match stmt {
+                    Stmt::Emit(subject, _, Some(options)) => {
+                        let sets = match options {
+                            Expr::Lit(Value::Null) => continue,
+                            Expr::Doc(fields) => {
+                                let set = |name: &str| {
+                                    fields.iter().any(|(n, v)| n == name && !matches!(v, Expr::Lit(Value::Null)))
+                                };
+                                vejas_connector::Carries { key: set("key"), headers: set("headers"), time: set("time") }
+                            }
+                            _ => vejas_connector::Carries::ALL,
+                        };
+                        if sets != vejas_connector::Carries::NOTHING {
+                            out.push(OptionEmit { line, subject: resolve_subject(subject, surface), sets });
+                        }
+                    }
+                    Stmt::If(arms, otherwise) => {
+                        for (_, _, body) in arms {
+                            walk(body, surface, out);
+                        }
+                        if let Some(body) = otherwise {
+                            walk(body, surface, out);
+                        }
+                    }
+                    Stmt::For(_, _, body) => walk(body, surface, out),
+                    Stmt::Try(body, _, handler) => {
+                        walk(body, surface, out);
+                        walk(handler, surface, out);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(&self.stmts, &self.surface, &mut out);
+        out
+    }
+}
+
+/// The fields an emit's options doc may have (ADR-0042, point 1).
+const OPTION_FIELDS: [&str; 3] = ["key", "headers", "time"];
+
+/// What `vjs-check` can tell of an options doc written out in the flow: its
+/// fields, its header names, the bounds (ADR-0042, ADR-0043). Computed
+/// options are checked when the run makes them.
+fn check_literal_options(options: &Expr) -> Result<(), String> {
+    let Expr::Doc(fields) = options else {
+        return match options {
+            Expr::Lit(Value::Null) | Expr::Var(_) | Expr::Field(..) | Expr::Index(..) | Expr::Call(..)
+            | Expr::Invoke(..) | Expr::Bin(BinOp::Coalesce, ..) => Ok(()),
+            _ => Err("an emit's options are a doc: {key, headers, time}".into()),
+        };
+    };
+    for (name, value) in fields {
+        if !OPTION_FIELDS.contains(&name.as_str()) {
+            return Err(format!("an emit's options take key, headers and time, not {name:?}"));
+        }
+        match (name.as_str(), value) {
+            ("headers", Expr::Doc(headers)) => {
+                if headers.len() > vejas_connector::envelope::MAX_HEADERS {
+                    return Err(format!(
+                        "{} headers on one emit, at most {}",
+                        headers.len(),
+                        vejas_connector::envelope::MAX_HEADERS
+                    ));
+                }
+                for (header, _) in headers {
+                    vejas_connector::envelope::check_header(header, "")?;
+                }
+            }
+            ("headers", Expr::Lit(v)) if !v.is_null() => return Err("an emit's headers are a doc of names and values".into()),
+            ("headers", Expr::Array(_)) => return Err("an emit's headers are a doc of names and values".into()),
+            ("key", Expr::Doc(_) | Expr::Array(_)) => return Err("an emit's key is a text".into()),
+            ("time", Expr::Doc(_) | Expr::Array(_)) => {
+                return Err("an emit's time is milliseconds or an RFC 3339 text with its offset".into())
+            }
+            ("key", Expr::Lit(v)) if !(v.is_string() || v.is_number() || v.is_null()) => {
+                return Err("an emit's key is a text".into())
+            }
+            ("time", Expr::Lit(Value::String(t))) if vejas_connector::envelope::rfc3339_millis(t).is_none() => {
+                return Err(format!("an emit's time is milliseconds or an RFC 3339 text with its offset, not {t:?}"))
+            }
+            ("time", Expr::Lit(v)) if !(v.is_number() || v.is_string() || v.is_null()) => {
+                return Err("an emit's time is milliseconds or an RFC 3339 text with its offset".into())
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// The options an emit gives, as the run computed them: None for null or an
+/// empty doc, the reason when one cannot be used, which fails the run
+/// (ADR-0042, point 1).
+fn emit_options(options: Value) -> Result<Option<vejas_connector::Envelope>, String> {
+    let fields = match options {
+        Value::Null => return Ok(None),
+        Value::Object(fields) => fields,
+        other => return Err(format!("an emit's options are a doc: {{key, headers, time}}, got {other}")),
+    };
+    let mut envelope = vejas_connector::Envelope::default();
+    for (name, value) in fields {
+        match name.as_str() {
+            "key" => {
+                envelope.key = match value {
+                    Value::Null => None,
+                    Value::String(s) => Some(s),
+                    n @ Value::Number(_) => Some(to_display(&n)),
+                    other => return Err(format!("an emit's key is a text, got {other}")),
+                }
+            }
+            "headers" => match value {
+                Value::Null => {}
+                Value::Object(headers) => {
+                    for (header, value) in headers {
+                        let value = match value {
+                            Value::Null => continue,
+                            Value::String(s) => s,
+                            v @ (Value::Number(_) | Value::Bool(_)) => to_display(&v),
+                            other => return Err(format!("the header {header:?} of an emit is a text, got {other}")),
+                        };
+                        envelope.headers.push((header, value));
+                    }
+                }
+                other => return Err(format!("an emit's headers are a doc of names and values, got {other}")),
+            },
+            "time" => {
+                envelope.time = match value {
+                    Value::Null => None,
+                    Value::Number(n) => match n.as_i64() {
+                        Some(ms) => Some(ms),
+                        None => match n.as_f64() {
+                            Some(f) if f.fract() == 0.0 && f.abs() < 9.0e15 => Some(f as i64),
+                            _ => return Err(format!("an emit's time is whole milliseconds, got {n}")),
+                        },
+                    },
+                    Value::String(t) => Some(vejas_connector::envelope::rfc3339_millis(&t).ok_or_else(|| {
+                        format!("an emit's time is milliseconds or an RFC 3339 text with its offset, not {t:?}")
+                    })?),
+                    other => return Err(format!("an emit's time is milliseconds or an RFC 3339 text, got {other}")),
+                }
+            }
+            other => return Err(format!("an emit's options take key, headers and time, not {other:?}")),
+        }
+    }
+    envelope.check()?;
+    Ok((!envelope.is_empty()).then_some(envelope))
+}
+
 pub struct Ctx {
     pub vars: Map<String, Value>,
     pub emits: Vec<(String, Value)>,
+    /// The options of the emits that have some (ADR-0042), each with its
+    /// place in `emits`: an emit without options costs nothing here.
+    pub options: Vec<(usize, vejas_connector::Envelope)>,
     /// Set by `respond <status>, <body>` in an `api` flow: the HTTP response.
     pub response: Option<(Value, Value)>,
     /// What the run remembers, each key with its window: the runtime marks
@@ -2968,7 +3199,7 @@ pub fn run_with(prog: &Program, event: &Value, given: Map<String, Value>, engine
     }
     vars.extend(given);
     vars.insert("event".into(), event.clone());
-    let mut ctx = Ctx { vars, emits: Vec::new(), response: None, marks: Vec::new() };
+    let mut ctx = Ctx { vars, emits: Vec::new(), options: Vec::new(), response: None, marks: Vec::new() };
     exec_block(&prog.stmts, &mut ctx, engine)?;
     Ok(ctx)
 }
@@ -3008,7 +3239,7 @@ fn run_service(name: &str, args: Map<String, Value>, engine: &mut Engine, caller
     });
     // The invoked service's own invokes resolve within ITS package.
     let saved_pkg = std::mem::replace(&mut engine.caller_pkg, pkg);
-    let mut ctx = Ctx { vars: Map::new(), emits: Vec::new(), response: None, marks: Vec::new() };
+    let mut ctx = Ctx { vars: Map::new(), emits: Vec::new(), options: Vec::new(), response: None, marks: Vec::new() };
     let result = match &service.answers {
         Some(declared) => {
             let hop = span.as_ref().map(|(hop, _)| hop);
@@ -3044,6 +3275,8 @@ fn run_service(name: &str, args: Map<String, Value>, engine: &mut Engine, caller
         });
     }
     result?;
+    let at = caller.emits.len();
+    caller.options.extend(ctx.options.drain(..).map(|(i, o)| (at + i, o)));
     caller.emits.append(&mut ctx.emits);
     caller.marks.append(&mut ctx.marks);
     ctx.vars.remove("event");
@@ -3112,7 +3345,7 @@ fn exec_stmt(stmt: &Stmt, step: Option<u64>, ctx: &mut Ctx, engine: &mut Engine)
                 }
             }
         }
-        Stmt::Emit(subj, payload) => {
+        Stmt::Emit(subj, payload, options) => {
             let s = match eval(subj, ctx, engine)? {
                 Value::String(s) => s,
                 other => return Err(format!("emit subject must be a string, got {other}")),
@@ -3121,7 +3354,14 @@ fn exec_stmt(stmt: &Stmt, step: Option<u64>, ctx: &mut Ctx, engine: &mut Engine)
                 return Err(format!("emit subject {s:?} is not a valid subject"));
             }
             let p = eval(payload, ctx, engine)?;
+            let options = match options {
+                Some(o) => emit_options(eval(o, ctx, engine)?)?,
+                None => None,
+            };
             engine.mark(step, |line| What::Emit(line, s.clone()));
+            if let Some(options) = options {
+                ctx.options.push((ctx.emits.len(), options));
+            }
             ctx.emits.push((s, p));
         }
         Stmt::Try(body, name, handler) => {
@@ -3132,6 +3372,7 @@ fn exec_stmt(stmt: &Stmt, step: Option<u64>, ctx: &mut Ctx, engine: &mut Engine)
             if let Err(error) = exec_block(body, ctx, engine) {
                 let failure = engine.caught(&error).ok_or(error)?;
                 ctx.emits.truncate(emits);
+                ctx.options.retain(|(i, _)| *i < emits);
                 ctx.marks.truncate(marks);
                 ctx.response = response;
                 if let (Some(first), Some(steps)) = (first, engine.steps.as_mut()) {
@@ -5097,5 +5338,128 @@ end
             let e = parse(src).err().unwrap_or_else(|| panic!("{src:?} parsed"));
             assert!(e.contains("sets KEEP elsewhere too"), "{e}");
         }
+    }
+
+    fn run_options(src: &str, event: Value) -> Result<Ctx, String> {
+        let prog = parse(src)?;
+        let mut engine = Engine::live(std::env::temp_dir(), "default".into());
+        run(&prog, &event, &mut engine)
+    }
+
+    #[test]
+    fn an_emit_takes_a_key_headers_and_a_time() {
+        let ctx = run_options(
+            "source \"vx.a\"\nemit \"vx.o\", {id: id}, {key: customer, headers: {eventType: \"order.accepted\", n: 3, ok: true, none: null}, time: at}\nemit \"vx.p\", {}\n",
+            json!({"id": 1, "customer": 42, "at": "2026-11-27T10:15:00.123Z"}),
+        )
+        .unwrap();
+        assert_eq!(ctx.emits.len(), 2);
+        let o = ctx.options_of(0).expect("the first emit has options");
+        assert_eq!(o.key.as_deref(), Some("42"));
+        assert_eq!(
+            o.headers,
+            vec![("eventType".to_string(), "order.accepted".to_string()), ("n".into(), "3".into()), ("ok".into(), "true".into())]
+        );
+        assert_eq!(o.time, Some(1_795_774_500_123));
+        assert!(ctx.options_of(1).is_none());
+        // built first, given after; null and an empty doc set nothing
+        let ctx = run_options("meta = {key: \"k\", time: 5}\nemit \"vx.o\", {}, meta\nemit \"vx.o\", {}, null\nemit \"vx.o\", {}, {}\n", json!({})).unwrap();
+        assert_eq!(ctx.options_of(0).map(|o| (o.key.clone(), o.time)), Some((Some("k".into()), Some(5))));
+        assert!(ctx.options_of(1).is_none() && ctx.options_of(2).is_none());
+        assert_eq!(ctx.shown_emits()[0]["options"], json!({"key": "k", "time": 5}));
+    }
+
+    #[test]
+    fn a_literal_options_doc_is_checked_before_the_run() {
+        for (src, says) in [
+            ("emit \"vx.o\", {}, {kye: 1}\n", "not \"kye\""),
+            ("emit \"vx.o\", {}, {headers: {\"Nats-Msg-Id\": \"x\"}}\n", "the bus's or the runtime's"),
+            ("emit \"vx.o\", {}, {headers: {traceparent: \"x\"}}\n", "the bus's or the runtime's"),
+            ("emit \"vx.o\", {}, {headers: {\"a b\": \"x\"}}\n", "not a header name"),
+            ("emit \"vx.o\", {}, {time: \"yesterday\"}\n", "RFC 3339"),
+            ("emit \"vx.o\", {}, {key: [1]}\n", "key is a text"),
+            ("emit \"vx.o\", {}, \"k\"\n", "options are a doc"),
+        ] {
+            let e = parse(src).err().unwrap_or_else(|| panic!("{src:?} parsed"));
+            assert!(e.contains(says), "{src:?}: {e}");
+        }
+        assert!(parse("emit \"vx.o\", {}, {key: k, headers: h, time: 12}\n").is_ok());
+    }
+
+    #[test]
+    fn computed_options_that_cannot_be_used_fail_the_run() {
+        for (event, says) in [
+            (json!({"o": {"key": {"a": 1}}}), "key is a text"),
+            (json!({"o": {"headers": {"Vejas-Key": "x"}}}), "the bus's or the runtime's"),
+            (json!({"o": {"headers": {"h": "two\nlines"}}}), "line break"),
+            (json!({"o": {"headers": {"h": [1]}}}), "is a text"),
+            (json!({"o": {"time": 1.5}}), "whole milliseconds"),
+            (json!({"o": {"time": "2026-11-27"}}), "RFC 3339"),
+            (json!({"o": {"other": 1}}), "not \"other\""),
+            (json!({"o": 7}), "options are a doc"),
+            (json!({"o": {"key": "k".repeat(16 * 1024 + 1)}}), "at most 16384"),
+        ] {
+            let e = run_options("emit \"vx.o\", {}, o\n", event.clone()).err().unwrap_or_else(|| panic!("{event} ran"));
+            assert!(e.contains(says), "{event}: {e}");
+        }
+        let many: serde_json::Map<String, Value> = (0..65).map(|i| (format!("h{i}"), json!("v"))).collect();
+        let e = run_options("emit \"vx.o\", {}, {headers: h}\n", json!({"h": many})).err().unwrap();
+        assert!(e.contains("65 headers"), "{e}");
+    }
+
+    #[test]
+    fn options_keep_their_emit_through_a_catch_and_a_service() {
+        // a try that fails drops its emits' options with them
+        let ctx = run_options(
+            "emit \"vx.a\", {}, {key: \"a\"}\ntry:\n  emit \"vx.b\", {}, {key: \"b\"}\n  x = 1 / nothing.deeper\ncatch e:\n  emit \"vx.c\", {}, {key: \"c\"}\nend\n",
+            json!({"nothing": 5}),
+        )
+        .unwrap();
+        let keys: Vec<_> = (0..ctx.emits.len()).map(|n| ctx.options_of(n).and_then(|o| o.key.clone())).collect();
+        assert_eq!(keys, vec![Some("a".to_string()), Some("c".to_string())]);
+        // a service's emits keep their options where the flow's emits are
+        let root = std::env::temp_dir().join(format!("vejas-test-options-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("services")).unwrap();
+        std::fs::write(root.join("services").join("tag.vjs"), "emit \"vx.s\", {}\nemit \"vx.t\", {}, {key: k}\n").unwrap();
+        let mut engine = Engine::live(root.clone(), "default".into());
+        let prog = parse("emit \"vx.f\", {}, {key: \"f\"}\ninvoke tag(k: \"s\")\nemit \"vx.g\", {}\n").unwrap();
+        let ctx = run(&prog, &json!({}), &mut engine).unwrap();
+        let keys: Vec<_> = (0..ctx.emits.len()).map(|n| ctx.options_of(n).and_then(|o| o.key.clone())).collect();
+        assert_eq!(keys, vec![Some("f".to_string()), None, Some("s".to_string()), None]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_flow_reads_envelope_in_its_options_too() {
+        let reads = |src: &str| parse(src).unwrap().reads_var("envelope");
+        assert!(reads("source \"vx.a\"\nemit \"vx.o\", {}, {key: envelope.key}\n"));
+        assert!(reads("source \"vx.a\"\nemit \"vx.o\", {h: envelope.headers}\n"));
+        assert!(!reads("source \"vx.a\"\nemit \"vx.o\", {e: event.envelope}\n"));
+        // given by the runtime, over an event field of that name
+        let prog = parse("emit \"vx.o\", {k: envelope.key, e: event.envelope}, {headers: envelope.headers}\n").unwrap();
+        let mut engine = Engine::live(std::env::temp_dir(), "default".into());
+        let mut given = Map::new();
+        given.insert("envelope".into(), json!({"subject": "vx.a", "key": "k1", "headers": {"x-correlation-id": "c"}, "time": null, "id": null}));
+        let ctx = run_with(&prog, &json!({"envelope": "mine"}), given, &mut engine).unwrap();
+        assert_eq!(ctx.emits[0].1, json!({"k": "k1", "e": "mine"}));
+        assert_eq!(ctx.options_of(0).unwrap().headers, vec![("x-correlation-id".to_string(), "c".to_string())]);
+    }
+
+    #[test]
+    fn the_emits_that_set_options_are_found_before_the_run() {
+        let prog = parse(
+            "source \"vx.a\"\nOUT = \"vx.out\"\nemit OUT, {}, {key: k}\nif x:\n  emit \"vx.b\", {}, {headers: {h: 1}, key: null}\nend\nemit f\"vx.{x}\", {}, meta\nemit \"vx.c\", {}\nemit \"vx.d\", {}, null\n",
+        )
+        .unwrap();
+        let found = prog.option_emits();
+        use vejas_connector::Carries;
+        assert_eq!(
+            found,
+            vec![
+                OptionEmit { line: 3, subject: Some("vx.out".into()), sets: Carries { key: true, ..Carries::NOTHING } },
+                OptionEmit { line: 5, subject: Some("vx.b".into()), sets: Carries { headers: true, ..Carries::NOTHING } },
+                OptionEmit { line: 7, subject: None, sets: Carries::ALL },
+            ]
+        );
     }
 }
