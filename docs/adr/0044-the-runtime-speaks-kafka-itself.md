@@ -1,6 +1,8 @@
 # 0044 — The runtime speaks Kafka itself, on a pure-Rust client
 
-- Status: Proposed. Supersedes ADR-0022 once accepted.
+- Status: Accepted, not built yet. Supersedes ADR-0022 when step 5 lands,
+  except for Kerberos, which keeps the `kcat` route. Amends ADR-0031 on event
+  time (point 4).
 - Date: 2026-11-29
 
 ## Context
@@ -152,9 +154,14 @@ Two more come with the driver:
    reason.
 
 The copy lives in `third_party/rskafka`, and the runtime takes it through
-`[patch.crates-io]`, as it takes `tiny_http`. Each patch is offered upstream,
-and the copy shrinks as they land. It also moves to the runtime's `rand` and
-`thiserror`.
+`[patch.crates-io]`, as it takes `tiny_http`. It also moves to the runtime's
+`rand` and `thiserror`.
+
+- `third_party/rskafka/PATCHES.md` lists each patch with its upstream pull
+  request or issue, and the copy shrinks as they land.
+- `cargo audit` skips a path dependency, so `scripts/audit.sh` also looks the
+  vendored crates up by name in the RustSec advisory database.
+- The fork is dropped once upstream carries the patches.
 
 ### 2. Offsets stay in our KV, and partitions are leased
 
@@ -201,25 +208,30 @@ and the copy shrinks as they land. It also moves to the runtime's `rand` and
 - **The source** fetches, publishes the fetch as one batch, waits for the
   stream to confirm each publish, then commits. A crash between the two reads
   again from the last commit.
-- **The id** of each record on the bus is
-  `kafka:<topic>:<partition>:<offset>:<unit>`, sent as `Nats-Msg-Id`
-  (ADR-0043). The unit is part of it because the stream drops duplicates
-  across all its subjects: two units that read one topic into two subjects
-  would otherwise drop each other's records. A header of the record never
-  gives the id: a producer that reuses one would lose records in silence.
+- **The id** of each record on the bus is made of its topic, partition and
+  offset and of the unit, in the form ADR-0043 gives ids, as amended, and is
+  sent as `Nats-Msg-Id`. The unit is part of it because the stream drops
+  duplicates across all its subjects: two units that read one topic into two
+  subjects would otherwise drop each other's records. A header of the record
+  never gives the id: a producer that reuses one would lose records in
+  silence.
 - **The window.** A record read again within the stream's duplicate window,
   two minutes by default, is not stored twice. A quick restart and a lease
   takeover (the TTL and one second) fall within it. After a longer outage,
   the records read again are stored again: at most one fetch per partition
   (1 MiB of batches by default), each record with the id it had the first
-  time. A flow
-  that must never see a duplicate keeps `envelope.id` with `remember`
-  (ADR-0039). A wider window is the stream's setting, paid in server memory
-  for the ids it holds.
+  time. A flow that must never see a duplicate keeps `envelope.id` with
+  `remember` (ADR-0039). A wider window is the stream's setting, paid in
+  server memory for the ids it holds. The stream's answer says when it
+  dropped a record as a duplicate, and the driver counts those, as ADR-0043
+  counts the emits it drops.
 - **A record the bus refuses for good**, larger than the server's limit on a
-  message: its hop fails with the reason and the record's coordinates, and
-  the partition goes on. A refusal that may clear, a full stream or no
-  leader, holds the partition without a commit, and the driver tries again.
+  message, becomes a dead letter that carries its coordinates (topic,
+  partition, offset, size) and the reason, without the payload, so that an
+  operator can fetch it from Kafka. It is counted (`records_refused`), the
+  unit's events show it, and the partition goes on. A refusal that may
+  clear, a full stream or no leader, holds the partition without a commit,
+  and the driver tries again.
 - **The sink** consumes its subject as every sink does (a durable pull
   consumer that instances share, ADR-0020), produces with `acks=all`, and
   acks the bus messages once the broker has answered. A crash between the two
@@ -242,20 +254,29 @@ and the copy shrinks as they land. It also moves to the runtime's `rand` and
 | headers whose name and value the bus accepts | headers, in order, a repeated name kept (a flow reads it joined, ADR-0042) |
 | a header with a reserved name (`Nats-*`, `Vejas-*`) or a binary value | stays in Kafka; the hop names it |
 | `traceparent`, `tracestate` | the trace continues from them (ADR-0034) |
-| timestamp, the producer's or the broker's | time (`Vejas-Time`), in ms |
+| timestamp, the producer's or the broker's | time (`Vejas-Time`), in ms, unless `TIME_FIELD` gives it |
 | topic, partition, offset | the id (point 3) and the hop |
 
 **Event time.** The record's timestamp is the message's time. `TIME_FIELD`
 names a field of a JSON value to take it from instead (RFC 3339 or epoch
 milliseconds), for producers whose record time is the time they shipped. It
 costs a parse of each value; a record without the field keeps its timestamp.
+A time taken from the field is marked on the message with
+`Vejas-Time-Source: field`, a name of the runtime's that a flow cannot set.
 
-A detect unit takes an event's time from its payload first, as ADR-0031 says
-(`@timestamp`, then `ts`, then `timestamp`). When the payload has none, it
-takes the message's `Vejas-Time` before the arrival time. This amends
-ADR-0031: when the runtime reads a backlog, after an outage or from
-`earliest`, the arrival time would put a day of events into a few seconds,
-and the record's time keeps their order and spacing.
+A detect unit takes an event's time in this order, which amends ADR-0031:
+
+1. the message's `Vejas-Time` when `Vejas-Time-Source` is `field`. The
+   operator named that field, and the choice wins over the names a payload
+   happens to use: an event can carry a `timestamp` that is its collector's
+   time;
+2. the payload's `@timestamp`, then `ts`, then `timestamp`, as ADR-0031 says;
+3. the message's `Vejas-Time`, the record's time;
+4. the arrival time.
+
+The record's time comes before the arrival time because a backlog, read after
+an outage or from `earliest`, would otherwise put a day of events into a few
+seconds. The record's time keeps their order and spacing.
 
 ### 5. From a bus message to a Kafka record
 
@@ -267,7 +288,7 @@ and the record's time keeps their order and spacing.
 | headers | headers, in order |
 | time | timestamp |
 | no time | the time of the produce, and the hop says so |
-| emit id | header `Vejas-Emit-Id` |
+| emit id | header `Vejas-Emit-Id`, the id ADR-0043 gives the emit, as amended |
 | trace | headers `traceparent` and `tracestate` |
 
 The sink carries all four parts of ADR-0043's table, so no flow is refused at
@@ -318,7 +339,8 @@ there from ADR-0043 point 4 and says it in the hop.
   key, header names and id. A produced record carries the trace on.
 - **Metrics.** Lag per partition (the high watermark minus the commit),
   records and bytes in and out, fetch, produce and authentication errors,
-  partitions held per instance, and records lost to retention.
+  partitions held per instance, records lost to retention, records refused
+  by the bus, and records the stream dropped as duplicates.
 - **Probe.** Connect, authenticate, read the topic's metadata, and for a
   source compare each committed offset with the partition's range. It writes
   nothing.
@@ -348,9 +370,12 @@ there from ADR-0043 point 4 and says it in the hop.
   `dataflow.sh` that sends one record each way. They are certified as the MQ
   and AMQP recipes are, and their `EXCEPTION.md` goes.
 - **The `kcat` recipes leave the catalog.** The exec drivers do not change,
-  so a manifest written on them keeps working. The `kcat` example moves to the
-  exec drivers' documentation, as the way to reach a cluster that requires
-  Kerberos, with its one-partition limit stated.
+  so a manifest written on them keeps working. The `kcat` source example
+  moves to the exec drivers' documentation, as the way to reach a cluster
+  that requires Kerberos. It refuses to start, with a message that says why,
+  when the topic has more than one partition (it reads the count with
+  `kcat -L`) and its command pins none with `-p`. One offset for several
+  partitions would skip or repeat records in silence.
 
 ### 8. What this does not do
 
@@ -366,7 +391,8 @@ there from ADR-0043 point 4 and says it in the hop.
   Decoding it would bring a registry client and the codecs. The logs this use
   case reads are mostly JSON.
 - **Kerberos (SASL GSSAPI).** It needs a Kerberos library, in C. The `kcat`
-  route stays for it.
+  route stays for it, one partition per manifest: its example refuses a topic
+  of several partitions unless `-p` pins one (point 7).
 - **Tokens from a cloud's own identity service.** Some managed Kafka services
   take OAUTHBEARER tokens signed that way. Each needs a token source of its
   own, added when a deployment asks for it.
@@ -388,23 +414,25 @@ there from ADR-0043 point 4 and says it in the hop.
 
 Each step is its own pull request and leaves `master` green.
 
-1. The patched copy in `third_party/rskafka`, its patches offered upstream.
+1. The patched copy in `third_party/rskafka`, wired through
+   `[patch.crates-io]`, with its tests, `PATCHES.md` and the audit check.
 2. The lease module in the connector crate; the runtime, AMQP and IBM MQ on
    it.
 3. `kafka-in`, with `e2e/kafka.sh` and the CI job.
 4. `kafka-out`.
-5. The two recipes certified; the `kcat` recipes leave the catalog; ADR-0022
-   superseded.
-6. Detect units read `Vejas-Time` when the payload has no time.
+5. The two recipes certified; the `kcat` recipes leave the catalog, and the
+   source example refuses a topic of several partitions; ADR-0022 marked
+   superseded, except for Kerberos.
+6. Detect units take the time in the order of point 4.
 
 ## Consequences
 
 - The runtime grows by about 1.2 MB, plus the driver's own code.
 - No C toolchain: the codecs, SASL and TLS are Rust, and TLS is the
   runtime's rustls.
-- We carry a fork. Its patches are rebased when upstream moves, and
-  `cargo audit` does not check a path dependency, so we watch rskafka's
-  advisories ourselves.
+- We carry a fork until upstream carries its patches. They are rebased when
+  upstream moves, and the audit script looks the fork up by name, since
+  `cargo audit` does not check a path dependency.
 - A topic's parallelism is its partition count, spread across instances
   without configuration.
 - Kafka's tools show no group lag for the runtime; its metrics do.
