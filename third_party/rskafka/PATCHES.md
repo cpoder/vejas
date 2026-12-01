@@ -73,10 +73,48 @@ overflow. Its end comes from std, which words it differently in recent Rust
 releases, and the test failed in CI. It checks the error's kind and the
 crate's own prefix now.
 
-**Two more come with the drivers** (ADR-0044, point 1): records of aborted
-transactions dropped (6), and bounded retries (7). The tests here show why 7
-matters: a refused login is retried like any connection error until the
-backoff deadline, and rskafka has none by default.
+## With the drivers
+
+Patches 6 and 7 come with the drivers (ADR-0044, point 1), and so do the
+fixes below, which the review of step 1 found. The first blocks kafka-in
+(step 3).
+
+- **A bound on decompressed size. Blocks kafka-in.** Each decoder is read to
+  its end, and the only bounds are on compressed bytes: the fetch's
+  `max_bytes` and the broker's `max.message.bytes`. A zstd batch of 2 KB, which
+  Kafka 3.7.2 took from its own console producer with default limits, came
+  back as a 64 MiB record, and a hand-made one of 4 KB as 128 MiB. One fetch of
+  1 MiB can hold hundreds of them. The fix: a `Read` adapter around each
+  decoder (gzip, LZ4, snappy, zstd) that counts what it hands out and fails
+  past a cap with `ReadError::Malformed`, the cap a client setting, around
+  64 MiB by default. kafka-in then dead-letters the batch's coordinates, as
+  ADR-0044's point 3 does for a record the bus refuses. The count also lets
+  the zstd branch compare the content size a frame declares. The hand-made
+  frame becomes a unit test. RUSTSEC-2026-0344, fixed in ruzstd 0.9.1, bounds
+  one block, not the frame.
+- **6, records of aborted transactions dropped.** Upstream fetches with
+  `read_committed` and reads the list of aborted transactions without using
+  it.
+- **7, bounded retries.** The tests here show why it matters: a refused login
+  is retried like any connection error until the backoff deadline, and
+  rskafka has none by default. ADR-0044's point 7 also wants the broker's
+  reason in the error. Today the `error_message` of SaslAuthenticate only
+  reaches a `debug!` line (`sasl_authentication` in `src/messenger.rs`), and
+  the error says `SaslAuthenticationFailed` alone.
+- **PBKDF2 off the async task.** SCRAM derives its key on the task that
+  connects, for up to the 1,000,000 iterations `MAX_ITERATIONS` allows: about
+  a second of CPU with SHA-512, on the unit's current-thread runtime. Kafka's
+  own maximum is 16384. The bound comes down to 16384, or the derivation
+  moves to `spawn_blocking`.
+- **OAUTHBEARER's keys.** `oauthbearer_message` refuses a `^A` in a token, a
+  key or a value, and checks nothing else of `bearer_kvs`. RFC 7628 wants a
+  key of letters only (`1*ALPHA`), and Kafka refuses `auth` as a key. No
+  configuration sets them yet.
+- **CI on the runtime's versions.** `third_party/rskafka/Cargo.lock` is
+  gitignored, so the `kafka-client` job resolves the crate's dependencies
+  afresh on each run: it tests what crates.io has that day, where the runtime
+  ships the versions `core/Cargo.lock` pins. The fix: commit a lockfile for the
+  crate made from core's versions, and run the job with `--locked`.
 
 ## Tests
 
