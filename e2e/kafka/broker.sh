@@ -71,6 +71,10 @@ start() {
     echo "ssl.keystore.location=/kafka/certs/broker-keystore.pem"
     echo "log.dirs=/tmp/kraft-logs"
     echo "num.partitions=1"
+    # the tests write records dated 2023, so they compare exactly: with the
+    # default retention of 7 days, the broker's first retention pass would
+    # delete them before java-check reads them back
+    echo "log.retention.ms=-1"
     echo "offsets.topic.replication.factor=1"
     echo "transaction.state.log.replication.factor=1"
     echo "transaction.state.log.min.isr=1"
