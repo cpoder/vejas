@@ -605,13 +605,25 @@ where
             #[cfg(feature = "compression-lz4")]
             RecordBatchCompression::Lz4 => {
                 // Vejas patch (ADR-0044): the LZ4 frame decoder of lz4_flex, in
-                // pure Rust, in place of liblz4's
-                let mut decoder = lz4_flex::frame::FrameDecoder::new(reader);
+                // pure Rust, in place of liblz4's. lz4_flex checks the header
+                // checksum, the block checksums when the frame declares them,
+                // and at the EndMark the content size and the content checksum
+                // when the frame declares them. It reads an end of input where
+                // a block header should be as the end of the frame, so
+                // `WatchEof` tells a frame cut before its EndMark, which
+                // liblz4's `finish` refused, from a whole one.
+                let mut input = WatchEof::new(reader);
+                let mut decoder = lz4_flex::frame::FrameDecoder::new(&mut input);
                 let records = Self::read_records(&mut decoder, is_control, n_records)?;
 
-                // consume the whole inner stream until we reach EOF, which also
-                // checks the frame's end and its checksum
-                ensure_eof(&mut decoder, "Data left in LZ4 block")?;
+                // read on to the EndMark: no data may be left in the frame,
+                // and the frame may not stop short of it
+                ensure_frame_end(&mut decoder, "LZ4")?;
+                if input.ran_dry {
+                    return Err(ReadError::Malformed(
+                        "LZ4 frame cut short: no EndMark".into(),
+                    ));
+                }
 
                 records
             }
@@ -682,12 +694,25 @@ where
             #[cfg(feature = "compression-zstd")]
             RecordBatchCompression::Zstd => {
                 // Vejas patch (ADR-0044): the zstd decoder of ruzstd, in pure
-                // Rust, in place of libzstd's
+                // Rust, in place of libzstd's. ruzstd refuses a frame cut
+                // short. It reads the XXH64 content checksum a frame may carry
+                // but does not compare it, so the comparison is below, as
+                // libzstd made it. Unlike libzstd, nothing compares the
+                // content size a frame header may declare (PATCHES.md).
                 let mut decoder = ruzstd::decoding::StreamingDecoder::new(reader)
                     .map_err(|e| ReadError::Malformed(Box::new(e)))?;
                 let records = Self::read_records(&mut decoder, is_control, n_records)?;
 
-                ensure_eof(&mut decoder, "Data left in zstd block")?;
+                ensure_frame_end(&mut decoder, "zstd")?;
+                // read to its end, the frame's every byte went through the hash
+                let frame = decoder.into_frame_decoder();
+                if let Some(declared) = frame.get_checksum_from_data() {
+                    if frame.get_calculated_checksum() != Some(declared) {
+                        return Err(ReadError::Malformed(
+                            "zstd frame's content checksum does not match its data".into(),
+                        ));
+                    }
+                }
 
                 records
             }
@@ -899,6 +924,61 @@ where
         Ok(_) => Err(ReadError::Malformed(msg.to_string().into())),
         Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(()),
         Err(e) => Err(ReadError::IO(e)),
+    }
+}
+
+/// Vejas patch (ADR-0044): [`ensure_eof`] for the pure-Rust LZ4 and zstd
+/// decoders, which reads an `UnexpectedEof` as what it is from them: a frame
+/// cut short, not its end.
+#[cfg(any(feature = "compression-lz4", feature = "compression-zstd"))]
+fn ensure_frame_end<R>(decoder: &mut R, codec: &str) -> Result<(), ReadError>
+where
+    R: Read,
+{
+    let mut buf = [0u8; 1];
+    match decoder.read(&mut buf) {
+        Ok(0) => Ok(()),
+        Ok(_) => Err(ReadError::Malformed(
+            format!("Data left in {codec} block").into(),
+        )),
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Err(ReadError::Malformed(
+            format!("{codec} frame cut short: {e}").into(),
+        )),
+        Err(e) => Err(ReadError::IO(e)),
+    }
+}
+
+/// Vejas patch (ADR-0044): a reader that notes when its input runs dry. A
+/// whole LZ4 frame ends with its EndMark, and its content checksum when it
+/// declares one, and the decoder reads nothing past them. Only a frame cut
+/// short makes the decoder read on to the end of the input.
+#[cfg(feature = "compression-lz4")]
+struct WatchEof<R> {
+    inner: R,
+    ran_dry: bool,
+}
+
+#[cfg(feature = "compression-lz4")]
+impl<R> WatchEof<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            inner,
+            ran_dry: false,
+        }
+    }
+}
+
+#[cfg(feature = "compression-lz4")]
+impl<R> Read for WatchEof<R>
+where
+    R: Read,
+{
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n == 0 && !buf.is_empty() {
+            self.ran_dry = true;
+        }
+        Ok(n)
     }
 }
 
@@ -1579,21 +1659,137 @@ mod tests {
         check_java_batch(JAVA_ZSTD, RecordBatchCompression::Zstd);
     }
 
+    /// Vejas patch (ADR-0044): the batch header's length; the compressed
+    /// records start after it.
+    const HEADER: usize = 61;
+
+    /// Vejas patch (ADR-0044): `batch` with its length and its CRC32C computed
+    /// again, as a producer that means harm, or a proxy with a bug, would send
+    /// it. A change to the records then reaches the decoder; without this, the
+    /// batch's CRC check refuses it first.
+    fn reseal(mut batch: Vec<u8>) -> Vec<u8> {
+        // baseOffset (8) and batchLength (4), partitionLeaderEpoch (4) and
+        // magic (1), then the CRC (4) of every byte after it
+        let len = i32::try_from(batch.len() - 12).unwrap();
+        batch[8..12].copy_from_slice(&len.to_be_bytes());
+        let crc = crc32c::crc32c(&batch[21..]);
+        batch[17..21].copy_from_slice(&crc.to_be_bytes());
+        batch
+    }
+
+    /// Vejas patch (ADR-0044): reads `batch`, sealed again, and returns the
+    /// error that refuses it. Its CRC is right, so a decoder refused it.
+    fn refused(batch: Vec<u8>, what: &str) -> String {
+        let err = RecordBatch::read(&mut Cursor::new(reseal(batch)))
+            .err()
+            .unwrap_or_else(|| panic!("{what}: read as a whole batch"))
+            .to_string();
+        assert!(!err.contains("CRC error"), "{what}: {err}");
+        err
+    }
+
     /// Vejas patch (ADR-0044): a broken frame is an error, not a panic or a
-    /// short read, in both pure-Rust decoders.
+    /// short read, in both pure-Rust decoders. Each batch is sealed again
+    /// once a byte is flipped, so the decoder sees the broken frame: at its
+    /// magic number, in its first block and in its last bytes. In LZ4 those
+    /// are the EndMark, which then reads as the header of a block that never
+    /// comes.
+    #[cfg(all(feature = "compression-lz4", feature = "compression-zstd"))]
     #[test]
     fn test_decode_corrupt_java_fixtures() {
         for (hex, name) in [(JAVA_LZ4, "lz4"), (JAVA_ZSTD, "zstd")] {
             let data = from_hex(hex);
-            // the compressed records start after the batch header, 61 bytes
-            for at in [61, 70, data.len() - 3] {
+            // sealed again but whole, the batch still reads
+            RecordBatch::read(&mut Cursor::new(reseal(data.clone()))).unwrap();
+            for at in [HEADER, HEADER + 9, data.len() - 3] {
                 let mut corrupt = data.clone();
                 corrupt[at] ^= 0x5a;
-                assert!(
-                    RecordBatch::read(&mut Cursor::new(corrupt)).is_err(),
-                    "{name}: byte {at} flipped and still read"
-                );
+                let err = refused(corrupt, &format!("{name}: byte {at} flipped"));
+                if name == "lz4" && at == data.len() - 3 {
+                    assert!(err.contains("LZ4 frame cut short"), "{err}");
+                }
             }
         }
+    }
+
+    /// Vejas patch (ADR-0044): an LZ4 frame that stops short of its EndMark is
+    /// refused, as liblz4 refused it. lz4_flex alone reads the end of the input
+    /// as the end of the frame.
+    #[cfg(feature = "compression-lz4")]
+    #[test]
+    fn test_lz4_frame_without_its_end_mark_is_refused() {
+        let data = from_hex(JAVA_LZ4);
+        // the Java producer declares no content checksum: its frame ends with
+        // the EndMark, four zero bytes
+        assert_eq!(data[data.len() - 4..], [0, 0, 0, 0]);
+        for cut in 1..=4 {
+            let what = format!("the EndMark's last {cut} bytes cut off");
+            let err = refused(data[..data.len() - cut].to_vec(), &what);
+            assert!(err.contains("LZ4 frame cut short"), "{what}: {err}");
+        }
+    }
+
+    /// Vejas patch (ADR-0044): an LZ4 frame that declares a content checksum
+    /// reads only when the checksum is there and its data matches it. The Java
+    /// producer declares none; other producers may.
+    #[cfg(feature = "compression-lz4")]
+    #[test]
+    fn test_lz4_content_checksum_is_checked() {
+        use lz4_flex::frame::{BlockMode, FrameDecoder, FrameEncoder, FrameInfo};
+
+        let java = from_hex(JAVA_LZ4);
+        let mut records = vec![];
+        FrameDecoder::new(&java[HEADER..])
+            .read_to_end(&mut records)
+            .unwrap();
+        // the Java batch's records, framed again with a content checksum
+        let info = FrameInfo::new()
+            .block_mode(BlockMode::Independent)
+            .content_checksum(true);
+        let mut encoder = FrameEncoder::with_frame_info(info, vec![]);
+        encoder.write_all(&records).unwrap();
+        let frame = encoder.finish().unwrap();
+        let batch = |frame: &[u8]| [&java[..HEADER], frame].concat();
+
+        let whole = RecordBatch::read(&mut Cursor::new(reseal(batch(&frame)))).unwrap();
+        assert_eq!(
+            whole,
+            RecordBatch::read(&mut Cursor::new(java.clone())).unwrap()
+        );
+
+        // the checksum is the frame's last four bytes, after the EndMark
+        let mut wrong = frame.clone();
+        *wrong.last_mut().unwrap() ^= 0xff;
+        refused(batch(&wrong), "a wrong content checksum");
+        for (cut, what) in [(4, "the checksum cut off"), (8, "the EndMark too")] {
+            let err = refused(batch(&frame[..frame.len() - cut]), what);
+            assert!(err.contains("LZ4 frame cut short"), "{what}: {err}");
+        }
+    }
+
+    /// Vejas patch (ADR-0044): a zstd frame that carries a content checksum
+    /// reads only when its data matches it. The client writes one in each
+    /// frame (ruzstd's `hash` feature); the Java producer writes none.
+    #[cfg(feature = "compression-zstd")]
+    #[test]
+    fn test_zstd_content_checksum_is_checked() {
+        let java = RecordBatch::read(&mut Cursor::new(from_hex(JAVA_ZSTD))).unwrap();
+        let mut ours = vec![];
+        java.write(&mut ours).unwrap();
+        // the magic number, then the frame header descriptor: its bit 2 says
+        // the frame ends with a content checksum
+        assert_eq!(ours[HEADER..HEADER + 4], [0x28, 0xb5, 0x2f, 0xfd]);
+        assert_ne!(ours[HEADER + 4] & 0x04, 0, "the client wrote no checksum");
+        assert_eq!(
+            RecordBatch::read(&mut Cursor::new(ours.clone())).unwrap(),
+            java
+        );
+
+        // the checksum is the frame's last four bytes
+        let mut wrong = ours.clone();
+        *wrong.last_mut().unwrap() ^= 0xff;
+        let err = refused(wrong, "a wrong content checksum");
+        assert!(err.contains("content checksum does not match"), "{err}");
+        refused(ours[..ours.len() - 4].to_vec(), "the checksum cut off");
     }
 }

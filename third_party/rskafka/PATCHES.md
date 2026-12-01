@@ -16,6 +16,7 @@ The numbers are those of ADR-0044, point 1.
 | # | Patch | Upstream |
 |---|-------|----------|
 | 1 | LZ4 and zstd in pure Rust: `lz4_flex` (safe code only) and `ruzstd`, in place of the C bindings | LZ4: issue [#309], PR [#313] (both open). zstd: not offered yet |
+| | LZ4 and zstd frames checked to their end, as liblz4 and libzstd checked them | goes with 1 |
 | 2 | A batch the broker timed (LogAppendTime) gives its records the broker's time | not offered yet |
 | 3 | Record headers as an ordered list, so a name sent twice keeps both values | not offered yet |
 | 4 | SASL without `rsasl`: PLAIN, SCRAM-SHA-256, SCRAM-SHA-512 and OAUTHBEARER written in the crate, on `ring` | not offered yet |
@@ -32,6 +33,31 @@ The numbers are those of ADR-0044, point 1.
 lz4_flex's frame format with independent blocks, the only mode Kafka takes.
 zstd uses ruzstd's fastest level, close to zstd's level 1, and compresses a
 batch at once. Without C, the runtime builds with cargo alone, for any target.
+
+**The frame checks.** liblz4 and libzstd refused frames that lz4_flex and
+ruzstd take, so `src/protocol/record.rs` makes those checks itself.
+
+- LZ4. lz4_flex reads an end of input where a block header should be as the
+  end of the frame. A frame cut before its EndMark read as whole, and so did
+  one cut before the content checksum that follows the EndMark. A reader
+  between the batch and the decoder now notes when the input runs dry, which
+  a whole frame never makes the decoder do, and the batch is refused, as
+  liblz4's `finish` refused it. lz4_flex itself checks the header checksum
+  and, when the frame declares them, the block checksums, the content size
+  and the content checksum.
+- zstd. ruzstd refuses a frame cut short. It reads the XXH64 content checksum
+  a frame may carry but never compares it, so the reader compares it once the
+  frame is read to its end, as libzstd did. A frame header may also declare
+  the content size, which libzstd compared and nothing compares here; neither
+  the Java producer nor this client declares it, and the bound on
+  decompressed size (below) is the place for that check.
+- Both. Once the records are read, an `UnexpectedEof` from the decoder is a
+  frame cut short and refuses the batch. Upstream's `ensure_eof`, which gzip
+  and snappy still use, reads it as the end.
+
+The batch's CRC32C covers every byte on the wire, so these checks only catch
+a broken frame under a CRC computed over it, as a producer that means harm or
+a proxy with a bug would send.
 
 **2, the broker's time.** In a LogAppendTime batch, the broker sets the batch's
 max timestamp and leaves the records' deltas as the producer wrote them.
@@ -119,12 +145,21 @@ fixes below, which the review of step 1 found. The first blocks kafka-in
 ## Tests
 
 - Unit tests: `cargo test --manifest-path third_party/rskafka/Cargo.toml
-  --features transport-tls`. Upstream's, and for the patches: SCRAM against the
-  RFC 5802 and RFC 7677 vectors and a SHA-512 vector computed apart, then the
-  refusals (a wrong server signature, a nonce that does not extend the client's,
-  an iteration count out of bounds, a server error, a mandatory extension);
-  batches the Java producer wrote in LZ4 and zstd; corrupt frames; the broker's
-  time; ordered headers.
+  --features transport-tls`. Upstream's, and for the patches:
+  - SCRAM against the RFC 5802 and RFC 7677 vectors and a SHA-512 vector
+    computed apart. Then the refusals: a wrong or missing server signature, a
+    server-final before the client-final, a nonce that does not extend the
+    client's, an iteration count out of bounds or not a number, a missing or
+    broken salt, a server error, a mandatory extension. Then the user name
+    escaped, a nonce for each exchange, PLAIN's and OAUTHBEARER's messages,
+    and `Credentials` printed without its password;
+  - batches the Java producer wrote in LZ4 and zstd, read, written again and
+    read back;
+  - broken frames, each batch's CRC32C computed again so that the decoder sees
+    them: a byte flipped at the magic number, in the first block and in the
+    last bytes, the LZ4 EndMark among them; an LZ4 frame cut before its
+    EndMark; a wrong or missing content checksum, in LZ4 and in zstd;
+  - the broker's time, and ordered headers.
 - Against a real broker: `tests/broker.rs`, with `e2e/kafka/broker.sh`. CI runs
   them on Apache Kafka 3.7.2 and 4.4.0 (the `kafka-client` job), then has the
   Java consumer read what the client wrote, in each codec.
