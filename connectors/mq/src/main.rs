@@ -19,8 +19,7 @@
 
 // The bus, from the connector crate (ADR-0038): one sync API over `async-nats`
 // on one small tokio runtime, and no NATS type anywhere else (ADR-0035).
-use vejas_connector::bus;
-mod lease;
+use vejas_connector::{bus, lease};
 mod mqi;
 
 use mqi::{Broker, MqMessage, MqiQueue};
@@ -237,9 +236,9 @@ fn main() {
         // instance gets. COMPETING skips it; no KV → run unleased (single instance).
         let held = if cfg.competing {
             None
-        } else if let Some(store) = lease::open_store(&js) {
-            let key = lease::source_key(&cfg.queue);
-            match lease::acquire_blocking(&store, &key, alive) {
+        } else if let Some(bucket) = lease::Bucket::open(&js) {
+            let key = lease::queue_key("mq", &cfg.queue);
+            match lease::acquire(&bucket, &key, "vejas-mq", alive) {
                 Some(l) => Some(l),
                 None => {
                     // asked to stop while standing by for the lease — clean exit.

@@ -85,9 +85,9 @@
 use vejas_connector::bus;
 use vejas_connector::dlq;
 use vejas_connector::envelope::{self, Carries, Envelope};
+use vejas_connector::lease;
 use vejas_connector::trace;
 use vejas_connector::MAX_DELIVERIES;
-mod lease;
 mod tls;
 
 use amiquip::{
@@ -889,9 +889,9 @@ fn source_mode(js: &bus::JetStream, url: &str, source: &SourceSettings, competin
     // across N — so one consumer holds a lease. VEJAS_AMQP_COMPETING=1 opts out.
     let held = if competing {
         None
-    } else if let Some(store) = lease::open_store(js) {
-        let key = lease::source_key(&source.queue);
-        match lease::acquire_blocking(&store, &key, alive) {
+    } else if let Some(bucket) = lease::Bucket::open(js) {
+        let key = lease::queue_key("amqp", &source.queue);
+        match lease::acquire(&bucket, &key, "vejas-amqp", alive) {
             Some(l) => Some(l),
             None => {
                 eprintln!("[vejas-amqp] stopped before acquiring the lease");
