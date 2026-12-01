@@ -52,12 +52,21 @@ ruzstd take, so `src/protocol/record.rs` makes those checks itself.
 - zstd. ruzstd refuses a frame cut short. It reads the XXH64 content checksum
   a frame may carry but never compares it, so the reader compares it once the
   frame is read to its end, as libzstd did. A frame header may also declare
-  the content size, which libzstd compared and nothing compares here; neither
-  the Java producer nor this client declares it, and the bound on
-  decompressed size (below) is the place for that check.
-- Both. Once the records are read, an `UnexpectedEof` from the decoder is a
-  frame cut short and refuses the batch. Upstream's `ensure_eof`, which gzip
-  and snappy still use, reads it as the end.
+  the content size, which libzstd compared and nothing compares here. The
+  Java producer and this client don't declare it, Sarama and franz-go do. The
+  bound on decompressed size (below) is the place for that check.
+- Both. Once the records are read, the decoder must be at the frame's end.
+  Data still there refuses the batch: the frame holds more records than the
+  batch header counts. In a frame without a content checksum, as the Java
+  producer writes them, nothing else sees it, and the batch would read short.
+  An `UnexpectedEof` there refuses the batch too, where upstream's
+  `ensure_eof`, which gzip and snappy still use, reads it as the end. Only
+  lz4_flex reports that error, for frames the reader above refuses first;
+  ruzstd reports all its errors as `Other`.
+- One frame per batch. A second frame, or a skippable frame, refuses the
+  batch in both codecs. Upstream refused them in LZ4 but read them in zstd,
+  where libzstd reads frame after frame. No known producer writes them: Java,
+  librdkafka, Sarama and franz-go write one frame per batch.
 
 The batch's CRC32C covers every byte on the wire, so these checks only catch
 a broken frame under a CRC computed over it, as a producer that means harm or
@@ -166,7 +175,8 @@ fixes below, which the review of step 1 found. The first blocks kafka-in
   - broken frames, each batch's CRC32C computed again so that the decoder sees
     them: a byte flipped at the magic number, in the first block and in the
     last bytes, the LZ4 EndMark among them; an LZ4 frame cut before its
-    EndMark; a wrong or missing content checksum, in LZ4 and in zstd;
+    EndMark; a wrong or missing content checksum, in LZ4 and in zstd; a
+    frame holding more records than its batch header counts, in both;
   - the broker's time, and ordered headers.
 - Against a real broker: `tests/broker.rs`, with `e2e/kafka/broker.sh`. CI runs
   them on Apache Kafka 3.7.2 and 4.4.0 (the `kafka-client` job), then has the

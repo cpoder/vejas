@@ -1792,4 +1792,23 @@ mod tests {
         assert!(err.contains("content checksum does not match"), "{err}");
         refused(ours[..ours.len() - 4].to_vec(), "the checksum cut off");
     }
+
+    /// Vejas patch (ADR-0044): a frame that holds more records than its batch
+    /// header counts is refused, not read short. The Java producer writes no
+    /// content checksum, so in its frames this check is the only one that
+    /// sees it.
+    #[cfg(all(feature = "compression-lz4", feature = "compression-zstd"))]
+    #[test]
+    fn test_records_past_the_batch_count_are_refused() {
+        for (hex, codec) in [(JAVA_LZ4, "LZ4"), (JAVA_ZSTD, "zstd")] {
+            let mut data = from_hex(hex);
+            // the record count is the header's last field
+            let count = i32::from_be_bytes(data[HEADER - 4..HEADER].try_into().unwrap());
+            assert!(count > 0, "{codec}: {count} records");
+            data[HEADER - 4..HEADER].copy_from_slice(&(count - 1).to_be_bytes());
+            let what = format!("{codec}: {count} records under a count of {}", count - 1);
+            let err = refused(data, &what);
+            assert!(err.contains(&format!("Data left in {codec} block")), "{what}: {err}");
+        }
+    }
 }
