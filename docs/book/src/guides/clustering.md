@@ -27,6 +27,13 @@ A singleton source takes a **lease** in a JetStream KV bucket
 - **failover** = the bucket's TTL (`VEJAS_LEASE_TTL_SECS`, default 10 s)
   ages a crashed leader's lease out; a stand-by acquires.
 
+The bucket keeps the TTL of the instance that made it, and every instance
+renews at that pace. The standalone IBM MQ and AMQP connectors take their
+source's lease in the same bucket, the same way. The log says
+`lease acquired`, `lease released`, `lease lost` (the instance stops the
+unit and stands by again) and `lease renewed late` (a renewal came after half
+the TTL: the instance stalled, and came close to losing it).
+
 ## Rolling a deploy with no loss
 
 Because every publish is confirmed by JetStream **before** the source acks

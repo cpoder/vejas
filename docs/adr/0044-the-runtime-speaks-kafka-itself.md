@@ -1,6 +1,7 @@
 # 0044 — The runtime speaks Kafka itself, on a pure-Rust client
 
-- Status: Accepted, not built yet. Supersedes ADR-0022 when step 5 lands,
+- Status: Accepted (partial). Steps 1 and 2 are built: the vendored client,
+  and the lease module in the connector crate. Supersedes ADR-0022 when step 5 lands,
   except for Kerberos, which keeps the `kcat` route. Amends ADR-0031 on event
   time (point 4).
 - Date: 2026-11-29
