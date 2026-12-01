@@ -152,7 +152,7 @@ java_check() {
     local got want
     got=$(docker exec "$name" /opt/kafka/bin/kafka-console-consumer.sh \
       --bootstrap-server "localhost:$p" --topic "rt-$c" --from-beginning --max-messages 3 \
-      --timeout-ms 20000 $reader print.key=true $reader print.headers=true 2>/dev/null \
+      --timeout-ms 20000 $reader print.key=true $reader print.headers=true 2>"$dir/java-$c.err" \
       | quiet || true)
     want=$(printf 'eventType:login,x-correlation-id:c%s,eventType:audit\tk%s\t{"n":%s}\n' 0 0 0 1 1 1 2 2 2)
     if [ "$got" = "$want" ]; then
@@ -160,6 +160,8 @@ java_check() {
     else
       echo "java-check rt-$c: the Java consumer read something else"
       diff <(echo "$want") <(echo "$got") || true
+      echo "java-check rt-$c: what the Java consumer said"
+      quiet < "$dir/java-$c.err" | tail -20 || true
       fail=1
     fi
   done
