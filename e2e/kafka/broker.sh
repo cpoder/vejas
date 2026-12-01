@@ -174,7 +174,8 @@ java_check() {
 
 stop() {
   local dir=$1
-  [ -f "$dir/container" ] && docker rm -f "$(cat "$dir/container")" >/dev/null 2>&1 || true
+  # -v: the image declares anonymous volumes, which would outlive the container
+  [ -f "$dir/container" ] && docker rm -f -v "$(cat "$dir/container")" >/dev/null 2>&1 || true
   rm -f "$dir/container"
 }
 
