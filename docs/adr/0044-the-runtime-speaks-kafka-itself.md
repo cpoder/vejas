@@ -116,7 +116,7 @@ gains 27 entries, among them a second `rand` (0.8) and a second `thiserror`
 |  | rskafka 0.6.0 | rdkafka 0.40.0 | krafka 0.32.1 |
 |--|---------------|----------------|---------------|
 | Code | Rust | Rust bindings to librdkafka 2.16, in C | Rust |
-| The build needs | cargo | a C compiler and its build tools, OpenSSL | cargo, and C for zstd compression |
+| The build needs | cargo, no C of its own | a C compiler and its build tools, OpenSSL | cargo, and C for zstd compression |
 | TLS | rustls | OpenSSL | rustls |
 | SASL | PLAIN, SCRAM, OAUTHBEARER | all, Kerberos included | all but Kerberos |
 | Consumer groups | no | yes | yes |
@@ -125,13 +125,13 @@ gains 27 entries, among them a second `rand` (0.8) and a second `thiserror`
 | Licence | MIT or Apache-2.0 | MIT, librdkafka BSD-2 | MIT or Apache-2.0 |
 | Upkeep | 17 contributors, last release 2025-03, 10 commits in six months | 100 contributors, release 2026-11 | first release 2026-02, one author made 117 of 128 commits in six months, breaking changes in minor releases |
 
-rskafka is the smallest, builds with cargo alone once patched, and runs on the
+rskafka is the smallest, adds no C of its own once patched, and runs on the
 runtime's rustls and tokio. It lacks consumer groups and transactions, which
 this record does without (points 2 and 8). Five patches, made and measured in
 the spike:
 
 1. **LZ4 and zstd in pure Rust** (lz4_flex, ruzstd) in place of the C
-   bindings: no C compiler in the build, and 860 KB less.
+   bindings: the codecs bring no C to the build, and 860 KB less.
 2. **The broker's time.** On a topic with `LogAppendTime`, a record takes its
    batch's time, which the broker set. Upstream gives the producer's.
 3. **Headers as an ordered list.** Kafka allows a name twice; upstream keeps a
@@ -429,8 +429,8 @@ Each step is its own pull request and leaves `master` green.
 ## Consequences
 
 - The runtime grows by about 1.2 MB, plus the driver's own code.
-- No C toolchain: the codecs, SASL and TLS are Rust, and TLS is the
-  runtime's rustls.
+- No new C: the codecs and SASL are Rust, and TLS is the runtime's rustls.
+  The only C compiled is ring's, which rustls brought already.
 - We carry a fork until upstream carries its patches. They are rebased when
   upstream moves, and the audit script looks the fork up by name, since
   `cargo audit` does not check a path dependency.
