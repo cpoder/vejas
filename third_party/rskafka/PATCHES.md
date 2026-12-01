@@ -22,6 +22,7 @@ The numbers are those of ADR-0044, point 1.
 | 5 | `Credentials` no longer prints its password | not offered yet |
 | | `rand` 0.10 and `thiserror` 2 | on upstream main: e4127a16 and [#265] |
 | | The manifest, see below | packaging only |
+| | A unit test no longer reads std's wording of an overflow | test only, not offered yet |
 
 [#309]: https://github.com/influxdata/rskafka/issues/309
 [#313]: https://github.com/influxdata/rskafka/pull/313
@@ -65,6 +66,12 @@ plus `publish = false`, the dev-dependencies the unit tests use and the
 `tests/broker.rs` target. `dead_code` is allowed: the protocol reads fields the
 client never uses, and rustc warned of each in every build of the runtime.
 Upstream's own tests, benches and CI files are not vendored.
+
+**A test of std's words.** `test_varint_read_downcast_overflow` in
+`src/protocol/primitives.rs` compared the whole message of an integer
+overflow. Its end comes from std, which words it differently in recent Rust
+releases, and the test failed in CI. It checks the error's kind and the
+crate's own prefix now.
 
 **Two more come with the drivers** (ADR-0044, point 1): records of aborted
 transactions dropped (6), and bounded retries (7). The tests here show why 7

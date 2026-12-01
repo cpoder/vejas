@@ -916,10 +916,10 @@ mod tests {
 
         let err = Varint::read(&mut buf).unwrap_err();
         assert_matches!(err, ReadError::Overflow(_));
-        assert_eq!(
-            err.to_string(),
-            "Overflow converting integer: out of range integral type conversion attempted",
-        );
+        // Vejas patch: the end of the message is std's, and its wording changes
+        // between Rust releases. The kind and the crate's own words are checked.
+        let msg = err.to_string();
+        assert!(msg.starts_with("Overflow converting integer: "), "{msg}");
     }
 
     test_roundtrip!(Varlong, test_varlong_roundtrip);
