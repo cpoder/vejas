@@ -16,6 +16,16 @@ jobs:
       - name: The crate's unit tests
         run: cargo test --manifest-path sdk/Cargo.toml
 
+      - name: Install NATS (server)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download -R nats-io/nats-server -p '*linux-amd64.tar.gz' -O ns.tgz
+          tar xzf ns.tgz && sudo mv nats-server-*/nats-server /usr/local/bin/
+
+      - name: The lease against a real server, each test on a server of its own (ADR-0020, ADR-0044 point 2)
+        run: cargo test --manifest-path sdk/Cargo.toml lease::tests -- --ignored
+
       - name: IBM MQ on the crate
         run: cargo test --manifest-path connectors/mq/Cargo.toml
 
@@ -138,6 +148,8 @@ jobs:
         run: e2e/detect-demo/run.sh
       - name: Offset-resume invariant (ADR-0022, kill -9 mid-stream)
         run: e2e/offset-resume.sh
+      - name: One of two runtimes runs a singleton, and hands it over on a kill -9 and on a stop (ADR-0020, ADR-0044 point 2)
+        run: e2e/lease-handoff.sh
       - name: Documented contracts hold (ADR-0029 R7 — doc examples vs master)
         run: e2e/doc-examples.sh
       - name: Path traversal contained (ADR-0029 R7 — F1 regression)
