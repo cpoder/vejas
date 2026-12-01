@@ -12,12 +12,14 @@
 //! source lets in, or continues the caller's; [`Ctx::consume`] is the sink
 //! loop (ack, retries, the dead-letter queue, one hop per delivery);
 //! [`offsets`] keeps where a source stopped; [`dlq`] parks what cannot be
-//! delivered.
+//! delivered; [`lease`] decides which instance runs a unit, or which part of
+//! it.
 
 pub mod bus;
 pub mod clock;
 pub mod dlq;
 pub mod envelope;
+pub mod lease;
 pub mod offsets;
 pub mod pull;
 pub mod span;

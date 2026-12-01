@@ -2125,6 +2125,25 @@ impl Kv {
         wait(self.store.delete(key)).map_err(|e| e.to_string())
     }
 
+    /// Compare-and-delete: fails unless `revision` is still the key's latest,
+    /// so that a holder never deletes what another one wrote since.
+    pub fn delete_if(&self, key: &str, revision: u64) -> Result<(), String> {
+        wait(self.store.delete_expect_revision(key, Some(revision))).map_err(|e| e.to_string())
+    }
+
+    /// How long the bucket keeps a value that is not written again: its
+    /// stream's `max_age`, as the server reported it when the bucket opened.
+    pub fn max_age(&self) -> Duration {
+        wait(self.store.status()).map(|status| status.max_age()).unwrap_or_default()
+    }
+
+    /// Every change to the keys under `prefix.`, starting with their current
+    /// values: one consumer, for as long as the watch lives.
+    pub fn watch_under(&self, prefix: &str) -> Result<KvWatch, String> {
+        let watch = wait(self.store.watch_with_history(format!("{prefix}.>"))).map_err(|e| e.to_string())?;
+        Ok(KvWatch { watch })
+    }
+
     /// The keys that hold a value now.
     pub fn keys(&self) -> Result<Vec<String>, String> {
         let collect = async {
@@ -2160,6 +2179,30 @@ impl KvWatch {
             Some(None) => Err("the watch ended".into()),
         }
     }
+
+    /// The next change, as [`KvWatch::next_timeout`], with what it did.
+    pub fn next_change(&mut self, within: Duration) -> Result<Option<KvChange>, String> {
+        match wait_for(within, self.watch.next()) {
+            None => Ok(None),
+            Some(Some(Ok(entry))) => Ok(Some(KvChange {
+                put: entry.operation == kv::Operation::Put,
+                pending: entry.delta,
+                key: entry.key,
+            })),
+            Some(Some(Err(e))) => Err(e.to_string()),
+            Some(None) => Err("the watch ended".into()),
+        }
+    }
+}
+
+/// One change a watch saw.
+pub struct KvChange {
+    pub key: String,
+    /// A value was written; false for a delete or a purge.
+    pub put: bool,
+    /// What the watch still had to deliver behind this change when it came:
+    /// 0 once it has caught up with the bucket.
+    pub pending: u64,
 }
 
 // ───────────────────────── objects ─────────────────────────
@@ -2366,66 +2409,82 @@ mod tests {
 
 /// Against a real server: each test starts a `nats-server` of its own, so that
 /// it can also kill it. Excluded from CI like every test that needs one. Run:
-/// `cargo test bus::live -- --ignored`
+/// `cargo test bus::live -- --ignored`. The lease tests start theirs here too.
 #[cfg(test)]
-mod live {
+pub(crate) mod live {
     use super::tests::Carried;
     use super::*;
     use std::path::PathBuf;
     use std::process::{Child, Command, Stdio};
 
-    struct Server {
+    pub(crate) struct Server {
         child: Child,
         port: u16,
         store: PathBuf,
     }
 
     impl Server {
-        fn start() -> Server {
+        pub(crate) fn start() -> Server {
             Server::start_with(&[])
         }
 
         fn start_with(args: &[&str]) -> Server {
-            let port = std::net::TcpListener::bind("127.0.0.1:0")
-                .unwrap()
-                .local_addr()
-                .unwrap()
-                .port();
-            let store =
-                std::env::temp_dir().join(format!("vejas-bus-{}-{port}", std::process::id()));
-            let child = Server::spawn(port, &store, args);
+            static STARTED: AtomicU64 = AtomicU64::new(0);
+            let store = std::env::temp_dir().join(format!(
+                "vejas-bus-{}-{}",
+                std::process::id(),
+                STARTED.fetch_add(1, Ordering::Relaxed)
+            ));
+            let (child, port) = Server::spawn(None, &store, args);
             Server { child, port, store }
         }
 
-        fn spawn(port: u16, store: &PathBuf, args: &[&str]) -> Child {
+        /// The server chooses its port the first time, and says it: a port
+        /// picked here and freed for it could go to another test's server
+        /// first, and the two tests would share one, until one killed it.
+        fn spawn(port: Option<u16>, store: &PathBuf, args: &[&str]) -> (Child, u16) {
+            use std::io::BufRead;
             let mut child = Command::new("nats-server")
-                .args(["-js", "-a", "127.0.0.1", "-p", &port.to_string()])
+                .args(["-js", "-a", "127.0.0.1", "-p", &port.map_or("-1".into(), |p| p.to_string())])
                 .args(args)
                 .arg("-sd")
                 .arg(store)
                 .stdout(Stdio::null())
-                .stderr(Stdio::null())
+                .stderr(Stdio::piped())
                 .spawn()
                 .expect("nats-server on PATH");
-            for _ in 0..100 {
-                if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
-                    return child;
+            let stderr = child.stderr.take().expect("its log");
+            let (ready, said) = std::sync::mpsc::channel();
+            // read to the end, so that the server never waits on a full pipe
+            std::thread::spawn(move || {
+                let mut listening = None;
+                for line in std::io::BufReader::new(stderr).lines().map_while(Result::ok) {
+                    if let Some(at) = line.split("Listening for client connections on ").nth(1) {
+                        listening = at.rsplit(':').next().and_then(|p| p.trim().parse::<u16>().ok());
+                    }
+                    if line.contains("Server is ready") {
+                        let _ = ready.send(listening);
+                    }
                 }
-                std::thread::sleep(Duration::from_millis(20));
+            });
+            match said.recv_timeout(Duration::from_secs(5)) {
+                Ok(Some(port)) => (child, port),
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("nats-server did not come up");
+                }
             }
-            let _ = child.kill();
-            let _ = child.wait();
-            panic!("nats-server did not come up");
         }
 
-        fn url(&self) -> String {
+        pub(crate) fn url(&self) -> String {
             format!("nats://127.0.0.1:{}", self.port)
         }
 
         fn restart(&mut self) {
             self.child.kill().unwrap();
             self.child.wait().unwrap();
-            self.child = Server::spawn(self.port, &self.store, &[]);
+            self.child = Server::spawn(Some(self.port), &self.store, &[]).0;
         }
     }
 
@@ -2735,7 +2794,7 @@ mod live {
         let mut batch = bus.batch();
         batch.publish("t.x", "x").unwrap();
         assert!(batch.confirm().is_err());
-        server.child = Server::spawn(server.port, &server.store, &[]);
+        server.child = Server::spawn(Some(server.port), &server.store, &[]).0;
         until("the bus to reconnect", || bus.0.link.up());
         assert!(connect(&url).is_ok());
     }
