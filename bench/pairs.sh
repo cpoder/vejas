@@ -1,10 +1,10 @@
 #!/bin/bash
 # Two runtimes on the isolated flow hop (bench/flow-only.sh), in alternating
 # pairs (A then B, B then A, ...), so that a machine whose speed drifts during
-# the series slows both alike. Prints, for the runtime and for each of its
-# busy threads, the CPU time per event of each side and the difference within
-# each pair, with its median: for a change smaller than what moves from one
-# series of bench/trace-cost.sh to the next.
+# the series slows both alike. Prints, for the runtime, for each of its busy
+# threads and for the NATS server, the CPU time per event of each side and the
+# difference within each pair, with its median: for a change smaller than what
+# moves from one series of bench/trace-cost.sh to the next.
 #   A=<runtime> B=<runtime> bench/pairs.sh [pairs] [events]   (needs the `nats` CLI)
 # Any other variable reaches both runtimes alike (VEJAS_TRACES=off, ...).
 set -euo pipefail
@@ -39,6 +39,9 @@ busy = sorted({t for (_, threads) in runs.values() for t in threads},
 for t in busy:
     if statistics.median(runs["A", p][1].get(t, 0) for p in range(1, pairs + 1)) >= 1:
         rows.append((t, lambda side, p, t=t: runs[side, p][1].get(t, 0)))
+# the server's work, which the runtime's time does not hold: what it stores,
+# and the duplicates it looks for
+rows.append(("nats-server", lambda side, p: runs[side, p][0]["server_cpu_us_per_event"]))
 print(f"{'µs of CPU per event':<20}{'A':>8}{'B':>8}{'B - A, each pair':>{10 + 6 * pairs}}{'median':>9}")
 for name, value in rows:
     a = [value("A", p) for p in range(1, pairs + 1)]

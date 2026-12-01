@@ -19,6 +19,9 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 rustls-pemfile = "2"
 webpki-roots = "0.26"
 mio = "0.6"
+# SHA-256 of an emit id past AMQP's 255-byte message_id (ADR-0043): already in
+# the tree, as rustls's crypto provider.
+ring = "0.17"
 
 [[bin]]
 name = "vejas-amqp"

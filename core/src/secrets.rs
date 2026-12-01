@@ -76,6 +76,77 @@ pub fn key_as_read(key: &str) -> std::borrow::Cow<'_, str> {
     std::borrow::Cow::Owned(read)
 }
 
+/// Whether a header's name reads as one that carries a credential, as written
+/// or with camelCase read as the record's mask reads it (`X-AuthToken`): a
+/// name the mask takes for one (ADR-0017), one with a word headers name a
+/// credential by (`x-csrftoken`, `cf-access-jwt-assertion`, `x-amzn-oidc-data`,
+/// `x-session-id`, `x-hub-signature-256`, `x-shopify-hmac-sha256`), one of
+/// whose parts is a credential's (`x-pin`, `x-mfa-code`, `x-functions-key`,
+/// `ocp-apim-subscription-key`), or one with a part that starts with `auth`
+/// (`x-auth-code`, `x-authcode`). The name of a key is none (`x-key-id`), nor
+/// a key that names an event or a route (`x-event-key`, `x-routing-key`), nor
+/// a dedupe key (`I-Twilio-Idempotency-Token`), though the rest of its name
+/// is read (`x-idempotency-secret`), nor who a proxy says the caller is
+/// (`x-authenticated-user-email`, `x-auth-request-user`). A name can be
+/// missed: the record masks the value of every header a flow names.
+///
+/// A flow's emits name the same headers again and again, and the record
+/// reads each one's name: each thread keeps what it read of a name, for up
+/// to 1 024 names at once.
+pub fn header_carries_credential(name: &str) -> bool {
+    thread_local! {
+        static READ: std::cell::RefCell<std::collections::HashMap<String, bool>> = Default::default();
+    }
+    if let Some(carries) = READ.with(|read| read.borrow().get(name).copied()) {
+        return carries;
+    }
+    let carries = reads_as_credential(name);
+    READ.with(|read| {
+        let mut read = read.borrow_mut();
+        if read.len() >= 1024 {
+            read.clear();
+        }
+        read.insert(name.to_string(), carries);
+    });
+    carries
+}
+
+fn reads_as_credential(name: &str) -> bool {
+    static CREDENTIAL: OnceLock<regex::Regex> = OnceLock::new();
+    let credential = CREDENTIAL.get_or_init(|| {
+        regex::RegexBuilder::new(SECRET_KEY_PATTERN)
+            .case_insensitive(true)
+            .build()
+            .expect("SECRET_KEY_PATTERN is a valid pattern")
+    });
+    const WORDS: [&str; 14] =
+        ["token", "secret", "passw", "pwd", "cookie", "session", "csrf", "xsrf", "jwt", "assertion", "signature", "hmac", "credential", "oidc"];
+    const PARTS: [&str; 13] =
+        ["authentication", "sig", "otp", "pass", "passcode", "passphrase", "pin", "pw", "totp", "mfa", "bearer", "cred", "dpop"];
+    // as written and with camelCase read as snake_case: `X-PassWord` reads as
+    // `x-pass_word`, which no word of the pattern is
+    [name.to_ascii_lowercase(), key_as_read(name).to_ascii_lowercase()].iter().any(|read| {
+        let mut parts: Vec<&str> = read.split(['-', '_']).collect();
+        // a dedupe key is none, whatever it is called: the rest of the name is read
+        if let Some(at) = parts.iter().position(|part| part.starts_with("idempotency")) {
+            let alone = parts[at] == "idempotency" && matches!(parts.get(at + 1), Some(&("key" | "token")));
+            parts.drain(at..at + 1 + usize::from(alone));
+        }
+        let read = parts.join("-");
+        // who a proxy says the caller is
+        let caller = matches!(parts.last(), Some(&("user" | "email" | "groups" | "username" | "userid")));
+        credential.is_match(&read)
+            || WORDS.iter().any(|word| read.contains(word))
+            || parts.iter().enumerate().any(|(i, part)| {
+                PARTS.contains(part)
+                    || part.starts_with("auth") && !matches!(*part, "author" | "authenticated") && !caller
+                    || part.ends_with("key")
+                        && !matches!(parts.get(i + 1), Some(&("id" | "name")))
+                        && !(*part == "key" && matches!(i.checked_sub(1).and_then(|at| parts.get(at)), Some(&("event" | "routing" | "partition" | "cache" | "sort" | "dedup" | "dedupe"))))
+            })
+    })
+}
+
 /// A secret a store did not give: why, and whether a later read may give it.
 /// A store that did not answer may; one that answered that there is none
 /// will not, until someone sets it.

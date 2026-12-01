@@ -65,6 +65,9 @@ PUB_MS=$(( ($(date +%s%N) - T0) / 1000000 ))
 wait $SUB_PID
 TOTAL_MS=$(( ($(date +%s%N) - T0) / 1000000 ))
 RSS_KB=$(ps -o rss= -p $RUNTIME_PID | tr -d ' ')
+# The server's memory too: the ids of the emits it stored within its
+# duplicate window (ADR-0043) are held there.
+NATS_RSS_KB=$(ps -o rss= -p $NATS_PID | tr -d ' ')
 # With THREADS_OUT=<file>, the CPU time of each of the runtime's threads, in
 # clock ticks: name, user, system (bench/pairs.sh reads it).
 if [ -n "${THREADS_OUT:-}" ]; then
@@ -83,9 +86,9 @@ NATS_CPU_MS=$(awk -v hz="$(getconf CLK_TCK)" '{printf "%d", ($14 + $15) * 1000 /
 sleep 0.5
 RECORDS=$(curl -s http://127.0.0.1:8688/metrics | awk '/^vejas_trace_records_total /{k=$2} /^vejas_trace_records_dropped_total/{d+=$2} END{printf "%d %d", k, d}')
 
-python3 - "$N" "$PUB_MS" "$TOTAL_MS" "$RSS_KB" "$CPU_MS" "$NATS_CPU_MS" $RECORDS << 'PY'
+python3 - "$N" "$PUB_MS" "$TOTAL_MS" "$RSS_KB" "$CPU_MS" "$NATS_CPU_MS" $RECORDS "$NATS_RSS_KB" << 'PY'
 import json, sys
-n, pub_ms, total_ms, rss, cpu_ms, nats_cpu_ms, kept, dropped = (int(a) for a in sys.argv[1:9])
+n, pub_ms, total_ms, rss, cpu_ms, nats_cpu_ms, kept, dropped, nats_rss = (int(a) for a in sys.argv[1:10])
 print(json.dumps({
   "scenario": "bus -> flow (lookup + conversions + projection loop) -> bus, no HTTP anywhere",
   "events": n,
@@ -96,6 +99,7 @@ print(json.dumps({
   "runtime_cpu_ms": cpu_ms,
   "runtime_cpu_us_per_event": round(cpu_ms * 1000 / n, 1),
   "server_cpu_us_per_event": round(nats_cpu_ms * 1000 / n, 1),
+  "server_rss_mb": round(nats_rss / 1024, 1),
   "trace_records_kept": kept,
   "trace_records_dropped": dropped,
 }, indent=2))

@@ -11,6 +11,7 @@ use serde_json::Value;
 
 use crate::bus;
 use crate::clock::epoch_secs;
+use crate::envelope::Envelope;
 use crate::trace;
 
 // Poison messages are parked, not dropped, in a DEDICATED JetStream stream on a
@@ -45,7 +46,9 @@ pub fn dlq_unit_token(unit: &str) -> String {
 /// JetStream has stored it — the caller must ack the original only on Ok.
 /// `message`: the stream sequence of the message that died ([`bus::Delivery::message`]),
 /// which its replay names. `consumer`: the durable consumer the unit read it
-/// with, whose filter a replay checks still takes the subject.
+/// with, whose filter a replay checks still takes the subject. `carried`: the
+/// key, headers, time and id the message came with, which its replay sends
+/// back (ADR-0042, point 5).
 #[allow(clippy::too_many_arguments)]
 pub fn to_dlq(
     js: &bus::JetStream,
@@ -58,10 +61,11 @@ pub fn to_dlq(
     trace: Option<&trace::Context>,
     message: Option<u64>,
     consumer: &str,
+    carried: &Envelope,
 ) -> Result<(), String> {
     ensure_dlq_stream(js);
     let now = epoch_secs();
-    let envelope = serde_json::json!({
+    let mut envelope = serde_json::json!({
         "original_subject": subject,
         "unit": unit,
         "attempts": attempts,
@@ -82,6 +86,9 @@ pub fn to_dlq(
         // filter still takes `original_subject` (ADR-0015 Amendment C).
         "consumer": consumer,
     });
+    if !carried.is_empty() {
+        envelope["carried"] = carried.to_kept();
+    }
     park(js, envelope, unit, subject, attempts, version, trace)
 }
 
@@ -89,6 +96,7 @@ pub fn to_dlq(
 /// behind it could send it again: the alert of a detect unit, whose engine has
 /// taken that message in. `subject` is where the emit was going, and its
 /// replay publishes it there, for every reader, not for the unit alone.
+#[allow(clippy::too_many_arguments)]
 pub fn emit_to_dlq(
     js: &bus::JetStream,
     unit: &str,
@@ -97,10 +105,11 @@ pub fn emit_to_dlq(
     payload: &[u8],
     version: &str,
     trace: Option<&trace::Context>,
+    carried: &Envelope,
 ) -> Result<(), String> {
     ensure_dlq_stream(js);
     let now = epoch_secs();
-    let envelope = serde_json::json!({
+    let mut envelope = serde_json::json!({
         "original_subject": subject,
         "unit": unit,
         "attempts": 1,
@@ -111,7 +120,57 @@ pub fn emit_to_dlq(
         "payload": String::from_utf8_lossy(payload),
         "emit": true,
     });
+    if !carried.is_empty() {
+        envelope["carried"] = carried.to_kept();
+    }
     park(js, envelope, unit, subject, 1, version, trace)
+}
+
+/// Park what is known of a message whose body is not kept: one a source could
+/// never store on the bus, and gave back to its broker, which keeps it if it
+/// has somewhere to put it. `subject` is where it was going, `from` where it
+/// came from in its protocol's words (a queue, a message id), `size` the bytes
+/// of its body. The letter holds no payload, so it is marked `cut`: no replay
+/// sends an empty event in its place.
+pub fn unkept_to_dlq(
+    js: &bus::JetStream,
+    unit: &str,
+    subject: &str,
+    last_error: &str,
+    size: usize,
+    from: &[(&str, &str)],
+) -> Result<(), String> {
+    ensure_dlq_stream(js);
+    let letter = unkept_letter(unit, subject, last_error, size, from, epoch_secs());
+    park(js, letter, unit, subject, 1, "", None)
+}
+
+/// The letter [`unkept_to_dlq`] parks, written at `now`.
+fn unkept_letter(
+    unit: &str,
+    subject: &str,
+    last_error: &str,
+    size: usize,
+    from: &[(&str, &str)],
+    now: u64,
+) -> Value {
+    let from: serde_json::Map<String, Value> = from
+        .iter()
+        .map(|(name, value)| (name.to_string(), Value::from(*value)))
+        .collect();
+    serde_json::json!({
+        "original_subject": subject,
+        "unit": unit,
+        "attempts": 1,
+        "first_seen": now,
+        "dead_at": now,
+        "last_error": last_error,
+        "version": "",
+        "payload": "",
+        "cut": true,
+        "size": size,
+        "from": from,
+    })
 }
 
 /// Store a letter in the DLQ and announce it. The trace the message died in
@@ -346,5 +405,21 @@ mod tests {
         assert_eq!(due.len(), 1);
         assert_eq!(due[0].0["unit"], "flow:b");
         assert_eq!(take_due_dlq_events(&mut pending, 1001, 0).len(), 1, "gap 0 lets flow:a through");
+    }
+
+    #[test]
+    fn a_letter_without_its_body_says_where_it_came_from_and_is_never_replayed() {
+        let from = [("queue", "orders"), ("message_id", "m-1")];
+        let letter = unkept_letter("connector:vx.in", "vx.in", "too big", 70_000, &from, 1000);
+        assert_eq!(letter["payload"], "");
+        assert_eq!(letter["cut"], true, "a replay would send an empty event");
+        assert_eq!(letter["size"], 70_000);
+        let named = serde_json::json!({"queue": "orders", "message_id": "m-1"});
+        assert_eq!(letter["from"], named);
+        assert_eq!(letter["last_error"], "too big");
+        assert_eq!(letter["unit"], "connector:vx.in");
+        assert_eq!(letter["original_subject"], "vx.in");
+        assert_eq!(letter["attempts"], 1);
+        assert_eq!(letter["dead_at"], 1000);
     }
 }

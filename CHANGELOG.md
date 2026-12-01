@@ -8,6 +8,73 @@ is `0`, minor versions may carry breaking changes — they are called out here.
 ## [Unreleased]
 
 ### Added
+- **An emit carries a key, headers and a time** (ADR-0042):
+  `emit "vx.out", body, {key: id, headers: {eventType: "x"}, time: at}`. The
+  time is milliseconds or an RFC 3339 text with its offset. A literal options
+  doc that breaks a rule (another field, a reserved name such as `Nats-…`,
+  `Vejas-…` or `traceparent`, more than 64 headers, more than 16 KiB) is
+  refused at load; computed options that break one fail the run. They travel
+  as NATS headers (`Vejas-Key`, `Vejas-Time`, each header under its name),
+  and the payload does not change. A bus flow reads those of its message in
+  `envelope` (`{subject, key, headers, time, id}`); nothing is forwarded on
+  its own. Dead letters keep them and their replay sends them back; time
+  travel, the canary and a literal's replay run a flow on the envelope its
+  message came with, masked as its event is; a shown run lists each emit's
+  options.
+- **Each emit of a bus flow has an id** (ADR-0043),
+  `<stream>:<sequence>:<position>:<flow>:<hash>`, sent as `Nats-Msg-Id`. The
+  hash is FNV-1a over the emit's subject, payload and options, so a stream
+  drops a true copy within its duplicate window: a redelivery, a restart or
+  another instance that took the message stores nothing twice, and a run
+  that takes another branch the second time stores what it emits. Each copy
+  dropped counts in `vejas_emit_duplicates_total{flow}` and shows as
+  `duplicate: true` on its emit in the trace record, sampled or not. `VEJAS_EMIT_IDS=off`
+  turns ids off. A dead letter's replay of a message goes without the id,
+  which the stream already holds.
+- **Connectors map them where their protocol has a place.** `http-out`
+  sends the headers as request headers: the manifest's win, a URL's user
+  and password count as its `Authorization`, framing headers never come
+  from a message, nor credential headers unless `FORWARD_HEADERS` names
+  them, and a value that is not ASCII is a dead letter at once. A header
+  it leaves out is refused at load when a flow names it, else named on the
+  hop and once on the log. `exec-sink`
+  gives the child `VEJAS_KEY`, `VEJAS_HEADERS`, `VEJAS_TIME` and
+  `VEJAS_EMIT_ID` for the parts its manifest names in `OPTIONS` (none
+  without it), and the Kafka recipe passes the key and the headers to
+  `kcat`. `http-in` puts the request headers an `api` flow would get on the
+  bus for flows to read; a sink sends them on only when a flow sets them,
+  so a relay sends what it sent before, and they give way when the body
+  needs the room (413 when the body alone does not fit). The AMQP bridge
+  maps application headers, `timestamp` and `message_id` both ways, and the
+  key as routing key with `VEJAS_AMQP_KEY_ROUTES=1`, which needs
+  `VEJAS_AMQP_EXCHANGE`. The sink publishes every message as mandatory: one
+  no queue takes goes again, then is a dead letter with the broker's reason,
+  and the log counts the broker's nacks. Its source puts no id on the bus
+  unless `VEJAS_AMQP_DEDUPE_MESSAGE_ID=1` asks for
+  `amqp:<unit>:<queue>:<message_id>`, and the headers it lets in are sent on
+  only when a flow sets them. A message that fits the bus only without them
+  goes without them, said once. One the bus can never store is a dead letter
+  without its body and goes back to the broker without requeue, for its
+  queue's dead-letter exchange; a refusal that may clear sends it back after
+  a pause. A value past AMQP's 255 bytes never closes the connection (a long
+  `message_id` goes as its SHA-256, a long key is a dead letter at once),
+  both ends reconnect after a loss, and the sink writes and replays its own
+  dead letters.
+- **Never dropped in silence.** A flow whose emit, or one of a service it
+  invokes, sets a part that a sink of its project does not send does not
+  start, unless the sink's manifest says `OPTIONS = "body"`; `vjs-check`
+  says the same, and an `api` flow refused so answers 503. A sink that gets
+  a part it cannot send names it on its hop (`vejas.not_sent`, `not sent: …`
+  in `/events`) and once on the log. The IBM MQ bridge puts the body alone
+  for now, and says so.
+- **The trace record shows them**: `emit_options` lists each emit's id, key,
+  headers and time, `envelope` what the message carried, masked as the
+  payload is and, by its name, as a request's header is (`Authorization`,
+  `Cookie`, `X-Session-Id` show `<masked>`); a public record keeps none of
+  it. Dead letters show what they carried masked the same way, and a public
+  page none of its headers and not its key. `e2e/emit-options.sh` checks them end to end
+  through NATS, and that a restart that runs the same messages again stores
+  no duplicate.
 - **Detect units run `timer()` sources**, on the runtime's wall clock. The
   unit waits for its next message or the next deadline, whichever comes
   first, and publishes what a timer emits as it publishes any emit (same
@@ -48,6 +115,12 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   them on the bus.
 
 ### Changed
+- **`envelope` is the runtime's name in a bus flow** (ADR-0042): a flow
+  that read an event field named `envelope` as a bare variable now reads its
+  message's key, headers, time and id there, and reads the field as
+  `event.envelope`. In `vejas-connector`, `to_dlq` and `emit_to_dlq` take
+  the envelope a letter keeps, and the reader `hydrate_recent_with` is given
+  takes the message's envelope beside its payload.
 - **A public runtime's trace record keeps no text an event made**
   (`VEJAS_PUBLIC`, ADR-0041): no payload or answer whatever
   `VEJAS_TRACES_PAYLOADS` says (said at start); an error as its kind only

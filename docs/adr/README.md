@@ -51,8 +51,8 @@ the old one.
 | [0039](0039-a-flow-sees-its-message-and-owns-its-failures.md) | A flow sees its message as it came, and owns its failures | Accepted: the request as sent, messages that are not JSON, `try`/`catch` and `seen`/`remember` built |
 | [0040](0040-a-flow-holds-its-source-while-a-system-is-down.md) | A flow holds its source while a system it calls is down | Accepted (partial) |
 | [0041](0041-the-playground.md) | The playground: the language in the browser, and a live runtime shown read-only | Accepted (partial) |
-| [0042](0042-an-emit-carries-a-key-headers-and-a-time.md) | An emit carries a key, headers and a time, and a flow reads those of its message | Accepted, amended by 0043 |
-| [0043](0043-an-emit-has-an-id-and-its-options-are-never-dropped-in-silence.md) | An emit has an id that drops its duplicates, and its options are never dropped in silence | Accepted |
+| [0042](0042-an-emit-carries-a-key-headers-and-a-time.md) | An emit carries a key, headers and a time, and a flow reads those of its message | Accepted (partial), amended by 0043: built but for IBM MQ message properties |
+| [0043](0043-an-emit-has-an-id-and-its-options-are-never-dropped-in-silence.md) | An emit has an id that drops its duplicates, and its options are never dropped in silence | Accepted (partial): built but for IBM MQ message properties |
 | [0044](0044-the-runtime-speaks-kafka-itself.md) | The runtime speaks Kafka itself, on a pure-Rust client | Accepted, not built yet |
 
 ## Template

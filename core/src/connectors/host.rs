@@ -25,14 +25,21 @@ impl Host for Runtime {
             metrics::inc_dead_letter(hop.unit);
         }
         if let Some(span) = hop.span {
-            let mut extras = Extras::new().emits(hop.emits.clone()).answer(hop.answer);
+            let mut extras =
+                Extras::new().emits(hop.emits.clone()).answer(hop.answer).envelope(hop.envelope.filter(|e| !e.is_empty()).cloned());
             if let Some(input) = hop.input {
                 extras = extras.input(input);
             }
             record::end(span, extras);
         }
+        // what a sink had no place for, on the events too (ADR-0043, point 3)
+        let summary = match (hop.not_sent.is_empty(), hop.summary) {
+            (true, summary) => summary,
+            (false, None) => Some(format!("not sent: {}", hop.not_sent.join(", "))),
+            (false, Some(said)) => Some(format!("not sent: {} · {said}", hop.not_sent.join(", "))),
+        };
         crate::record_trace_full(
-            hop.unit, hop.subject, ok, hop.error, hop.emits, hop.preview, None, hop.summary, hop.trace, hop.delivery,
+            hop.unit, hop.subject, ok, hop.error, hop.emits, hop.preview, None, summary, hop.trace, hop.delivery,
         );
     }
 }

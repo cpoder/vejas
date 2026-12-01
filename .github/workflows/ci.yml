@@ -126,6 +126,8 @@ jobs:
         run: e2e/admission/pattern-bench.py
       - name: Build the AMQP connector (real-broker certification needs the binary)
         run: cargo build --release --manifest-path connectors/amqp/Cargo.toml
+      - name: The AMQP bridge carries what it can and loses nothing in silence (ADR-0042, ADR-0043)
+        run: e2e/amqp-carries.sh
       - name: Connector admission (ADR-0017)
         run: e2e/admission/run.sh
       - name: Transport invariants (ROADMAP Phase 4)
@@ -176,6 +178,10 @@ jobs:
         run: e2e/flow-holds.sh
       - name: A detect unit's engine losses are counted and said
         run: e2e/detect-losses.sh
+      - name: An emit carries a key, headers, a time and an id that drops a replay's duplicate (ADR-0042, ADR-0043)
+        run: e2e/emit-options.sh
+      - name: What a message carries is masked where it is shown and sent only where a sink says (ADR-0042, ADR-0043)
+        run: e2e/emit-carriage.sh
       - name: Docs book builds (broken includes fail here, not on deploy)
         run: |
           curl -sL https://github.com/rust-lang/mdBook/releases/download/v0.5.4/mdbook-v0.5.4-x86_64-unknown-linux-gnu.tar.gz | tar xz
