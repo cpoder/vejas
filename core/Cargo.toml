@@ -50,8 +50,11 @@ varpulis-engine = { git = "https://github.com/varpulis/varpulis", rev = "edee746
 # The Kafka client of ADR-0044: rskafka 0.6.0, in pure Rust, patched in the
 # repo (third_party/rskafka/PATCHES.md) so LZ4 and zstd need no C, SASL runs on
 # ring, headers keep their order and a record keeps the broker's time. Nothing
-# uses it yet: the kafka-in and kafka-out drivers do, from ADR-0044's step 2.
-rskafka = { version = "0.6", default-features = false, features = ["compression-gzip", "compression-lz4", "compression-snappy", "compression-zstd", "transport-tls"] }
+# uses it yet: the kafka-in driver does from ADR-0044's step 3, kafka-out from
+# step 4. `=0.6.0`, exactly the version the patch below replaces: with "0.6",
+# a later 0.6.x on crates.io would win over the patched copy, and cargo would
+# only warn that the patch went unused.
+rskafka = { version = "=0.6.0", default-features = false, features = ["compression-gzip", "compression-lz4", "compression-snappy", "compression-zstd", "transport-tls"] }
 
 [[bin]]
 name = "vejas-runtime"
