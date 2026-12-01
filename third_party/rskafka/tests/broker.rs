@@ -1,0 +1,394 @@
+//! Vejas tests (ADR-0044) against a real broker: the one e2e/kafka/broker.sh
+//! starts. They are ignored by default; CI's kafka job runs them on two broker
+//! versions, and a local run goes:
+//!
+//! ```text
+//! e2e/kafka/broker.sh start 3.7.2 /tmp/kafka-test
+//! set -a; . /tmp/kafka-test/env; set +a
+//! cargo test --manifest-path third_party/rskafka/Cargo.toml --features transport-tls \
+//!     --test broker -- --ignored
+//! e2e/kafka/broker.sh java-check /tmp/kafka-test
+//! e2e/kafka/broker.sh stop /tmp/kafka-test
+//! ```
+//!
+//! KAFKA_PLAINTEXT, KAFKA_SASL_PLAINTEXT and KAFKA_SASL_SSL are host:port, and
+//! KAFKA_CA is the PEM file of the CA that signed the broker's certificate.
+use std::{
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use rskafka::{
+    BackoffConfig,
+    chrono::{DateTime, TimeZone, Utc},
+    client::{
+        Client, ClientBuilder, Credentials, OauthBearerCredentials, OauthCallback, SaslConfig,
+        error::{Error as ClientError, ProtocolError},
+        partition::{Compression, UnknownTopicHandling},
+    },
+    record::Record,
+};
+
+const USER: &str = "alice";
+const PASSWORD: &str = "alice-secret";
+
+fn env(name: &str) -> String {
+    std::env::var(name).unwrap_or_else(|_| {
+        panic!("{name} is not set: start a broker with e2e/kafka/broker.sh and load its env file")
+    })
+}
+
+fn now_millis() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("a clock after 1970")
+        .as_millis() as i64
+}
+
+fn at(millis: i64) -> DateTime<Utc> {
+    Utc.timestamp_millis_opt(millis).unwrap()
+}
+
+/// A client that gives up after `deadline`: rskafka retries forever by default.
+fn builder(brokers: &str, deadline: Duration) -> ClientBuilder {
+    ClientBuilder::new(vec![brokers.to_string()])
+        .client_id("rskafka-broker-tests")
+        .backoff_config(BackoffConfig {
+            max_backoff: Duration::from_secs(1),
+            deadline: Some(deadline),
+            ..Default::default()
+        })
+}
+
+fn tls() -> Arc<rustls::ClientConfig> {
+    use rustls::pki_types::{CertificateDer, pem::PemObject};
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in CertificateDer::pem_file_iter(env("KAFKA_CA")).expect("the CA file") {
+        roots.add(cert.expect("a PEM certificate")).expect("a root");
+    }
+    let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .expect("TLS versions")
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    Arc::new(config)
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Listener {
+    SaslPlaintext,
+    SaslSsl,
+}
+
+async fn sasl_client(
+    listener: Listener,
+    sasl: SaslConfig,
+    deadline: Duration,
+) -> Result<Client, ClientError> {
+    let b = match listener {
+        Listener::SaslPlaintext => builder(&env("KAFKA_SASL_PLAINTEXT"), deadline),
+        Listener::SaslSsl => builder(&env("KAFKA_SASL_SSL"), deadline).tls_config(tls()),
+    };
+    b.sasl_config(sasl).build().await
+}
+
+fn mechanisms(password: &str) -> Vec<(&'static str, SaslConfig)> {
+    let c = || Credentials::new(USER.to_string(), password.to_string());
+    vec![
+        ("plain", SaslConfig::Plain(c())),
+        ("scram-sha-256", SaslConfig::ScramSha256(c())),
+        ("scram-sha-512", SaslConfig::ScramSha512(c())),
+    ]
+}
+
+/// An unsigned token (alg none), which the broker's default OAUTHBEARER
+/// validator takes when no other is configured: tests only.
+fn unsigned_token(issued: i64, expires: i64) -> String {
+    let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"none"}"#);
+    let claims = URL_SAFE_NO_PAD.encode(format!(
+        r#"{{"sub":"{USER}","iat":{issued},"exp":{expires}}}"#
+    ));
+    format!("{header}.{claims}.")
+}
+
+fn bearer(token: String) -> SaslConfig {
+    let callback: OauthCallback = Arc::new(move || {
+        let token = token.clone();
+        Box::pin(async move { Ok(token) })
+    });
+    SaslConfig::Oauthbearer(OauthBearerCredentials {
+        callback,
+        authz_id: None,
+        bearer_kvs: vec![],
+    })
+}
+
+async fn create_topic(client: &Client, topic: &str) {
+    match client
+        .controller_client()
+        .unwrap()
+        .create_topic(topic, 1, 1, 10_000)
+        .await
+    {
+        Ok(()) => {}
+        // a rerun against the same broker
+        Err(ClientError::ServerError {
+            protocol_error: ProtocolError::TopicAlreadyExists,
+            ..
+        }) => {}
+        Err(e) => panic!("creating {topic}: {e}"),
+    }
+}
+
+/// Three records with a key, a value, a time and the header eventType twice,
+/// apart: a name may repeat and the order is the producer's.
+fn records() -> Vec<Record> {
+    (0..3)
+        .map(|n| Record {
+            key: Some(format!("k{n}").into_bytes()),
+            value: Some(format!(r#"{{"n":{n}}}"#).into_bytes()),
+            headers: vec![
+                ("eventType".to_string(), b"login".to_vec()),
+                ("x-correlation-id".to_string(), format!("c{n}").into_bytes()),
+                ("eventType".to_string(), b"audit".to_vec()),
+            ],
+            timestamp: at(1_700_000_000_000 + n),
+        })
+        .collect()
+}
+
+/// Produces `sent` to the topic's partition 0 and reads them back.
+async fn round_trip(
+    client: &Client,
+    topic: &str,
+    sent: Vec<Record>,
+    compression: Compression,
+) -> Vec<Record> {
+    let partition = client
+        .partition_client(topic, 0, UnknownTopicHandling::Retry)
+        .await
+        .unwrap();
+    let n = sent.len();
+    let offsets = partition.produce(sent, compression).await.unwrap();
+    assert_eq!(offsets.len(), n);
+    let (got, _high_watermark) = partition
+        .fetch_records(offsets[0], 1..10_000_000, 1_000)
+        .await
+        .unwrap();
+    let got: Vec<_> = got.into_iter().take(n).collect();
+    let offsets_got: Vec<i64> = got.iter().map(|r| r.offset).collect();
+    assert_eq!(offsets_got, offsets, "{topic}: the offsets produce gave");
+    got.into_iter().map(|r| r.record).collect()
+}
+
+const CODECS: [(&str, Compression); 5] = [
+    ("none", Compression::NoCompression),
+    ("gzip", Compression::Gzip),
+    ("lz4", Compression::Lz4),
+    ("snappy", Compression::Snappy),
+    ("zstd", Compression::Zstd),
+];
+
+const DEADLINE: Duration = Duration::from_secs(30);
+/// rskafka retries a refused login like any connection error, until the
+/// deadline: a short one for the tests that expect the refusal.
+const REFUSAL_DEADLINE: Duration = Duration::from_secs(2);
+
+#[tokio::test]
+#[ignore = "needs the broker of e2e/kafka/broker.sh"]
+async fn records_round_trip_in_every_codec() {
+    let client = builder(&env("KAFKA_PLAINTEXT"), DEADLINE)
+        .build()
+        .await
+        .unwrap();
+    for (name, compression) in CODECS {
+        // e2e/kafka/broker.sh java-check reads these topics back with Java
+        let topic = format!("rt-{name}");
+        create_topic(&client, &topic).await;
+        assert_eq!(
+            round_trip(&client, &topic, records(), compression).await,
+            records(),
+            "{name}"
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs the broker of e2e/kafka/broker.sh"]
+async fn a_large_batch_round_trips_in_every_codec() {
+    // half a megabyte in one batch: lz4_flex writes it in several blocks,
+    // ruzstd in one frame
+    let client = builder(&env("KAFKA_PLAINTEXT"), DEADLINE)
+        .build()
+        .await
+        .unwrap();
+    for (name, compression) in CODECS {
+        let topic = format!("large-{name}");
+        create_topic(&client, &topic).await;
+        let sent: Vec<Record> = (0..1_000)
+            .map(|n| Record {
+                key: Some(format!("key-{n}").into_bytes()),
+                value: Some(
+                    format!(r#"{{"n":{n},"pad":"{}"}}"#, "x".repeat(n % 2_000)).into_bytes(),
+                ),
+                headers: vec![("n".to_string(), n.to_string().into_bytes())],
+                timestamp: at(1_700_000_000_000 + n as i64),
+            })
+            .collect();
+        assert_eq!(
+            round_trip(&client, &topic, sent.clone(), compression).await,
+            sent,
+            "{name}"
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs the broker of e2e/kafka/broker.sh"]
+async fn records_a_java_producer_wrote_read_in_every_codec() {
+    let client = builder(&env("KAFKA_PLAINTEXT"), DEADLINE)
+        .build()
+        .await
+        .unwrap();
+    for (name, _) in CODECS {
+        let topic = format!("java-{name}");
+        let partition = client
+            .partition_client(&topic, 0, UnknownTopicHandling::Error)
+            .await
+            .unwrap();
+        let (got, _) = partition
+            .fetch_records(0, 1..10_000_000, 1_000)
+            .await
+            .unwrap();
+        assert_eq!(got.len(), 3, "{topic}");
+        for (n, r) in got.iter().enumerate() {
+            assert_eq!(r.offset, n as i64, "{topic}");
+            assert_eq!(
+                r.record.key,
+                Some(format!("srv-{n}").into_bytes()),
+                "{topic}"
+            );
+            assert_eq!(
+                r.record.value,
+                Some(format!(r#"{{"n":{n}}}"#).into_bytes()),
+                "{topic}"
+            );
+            assert_eq!(
+                r.record.headers,
+                vec![
+                    ("eventType".to_string(), b"login".to_vec()),
+                    ("eventType".to_string(), b"audit".to_vec()),
+                    ("x-correlation-id".to_string(), format!("c{n}").into_bytes()),
+                ],
+                "{topic}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs the broker of e2e/kafka/broker.sh"]
+async fn a_log_append_time_topic_gives_the_brokers_time() {
+    let client = builder(&env("KAFKA_PLAINTEXT"), DEADLINE)
+        .build()
+        .await
+        .unwrap();
+    let before = now_millis();
+    let sent: Vec<Record> = records()
+        .into_iter()
+        .map(|r| Record {
+            timestamp: at(42),
+            ..r
+        })
+        .collect();
+    let got = round_trip(&client, "log-append-time", sent, Compression::Lz4).await;
+    let after = now_millis();
+    // the broker's clock is this one (a container on the same host); a minute
+    // of slack all the same
+    for r in &got {
+        let t = r.timestamp.timestamp_millis();
+        assert!(
+            t >= before - 60_000 && t <= after + 60_000,
+            "{t} not in {before}..{after}"
+        );
+    }
+    assert!(got.windows(2).all(|w| w[0].timestamp == w[1].timestamp));
+}
+
+async fn sasl_round_trips(listener: Listener) {
+    for (name, sasl) in mechanisms(PASSWORD) {
+        let client = sasl_client(listener, sasl, DEADLINE)
+            .await
+            .unwrap_or_else(|e| panic!("{name} over {listener:?}: {e}"));
+        let topic = format!("sasl-{name}-{listener:?}").to_lowercase();
+        create_topic(&client, &topic).await;
+        let got = round_trip(&client, &topic, records(), Compression::Lz4).await;
+        assert_eq!(got, records(), "{name} over {listener:?}");
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs the broker of e2e/kafka/broker.sh"]
+async fn sasl_over_plaintext() {
+    sasl_round_trips(Listener::SaslPlaintext).await;
+}
+
+#[tokio::test]
+#[ignore = "needs the broker of e2e/kafka/broker.sh"]
+async fn sasl_over_tls() {
+    sasl_round_trips(Listener::SaslSsl).await;
+}
+
+#[tokio::test]
+#[ignore = "needs the broker of e2e/kafka/broker.sh"]
+async fn a_wrong_password_is_refused() {
+    for listener in [Listener::SaslPlaintext, Listener::SaslSsl] {
+        for (name, sasl) in mechanisms("not-the-password") {
+            let error = match sasl_client(listener, sasl, REFUSAL_DEADLINE).await {
+                Ok(_) => panic!("{name} over {listener:?}: a wrong password was taken"),
+                Err(e) => format!("{e:?}"),
+            };
+            assert!(
+                error.contains("SaslAuthenticationFailed"),
+                "{name} over {listener:?}: {error}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs the broker of e2e/kafka/broker.sh"]
+async fn oauthbearer_with_a_valid_token() {
+    let now = now_millis() / 1_000;
+    for listener in [Listener::SaslPlaintext, Listener::SaslSsl] {
+        let client = sasl_client(listener, bearer(unsigned_token(now, now + 3_600)), DEADLINE)
+            .await
+            .unwrap_or_else(|e| panic!("OAUTHBEARER over {listener:?}: {e}"));
+        let topic = format!("oauthbearer-{listener:?}").to_lowercase();
+        create_topic(&client, &topic).await;
+        assert_eq!(
+            round_trip(&client, &topic, records(), Compression::Zstd).await,
+            records()
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs the broker of e2e/kafka/broker.sh"]
+async fn oauthbearer_with_an_expired_token_is_refused() {
+    let now = now_millis() / 1_000;
+    for listener in [Listener::SaslPlaintext, Listener::SaslSsl] {
+        let sasl = bearer(unsigned_token(now - 7_200, now - 3_600));
+        let error = match sasl_client(listener, sasl, REFUSAL_DEADLINE).await {
+            Ok(_) => panic!("OAUTHBEARER over {listener:?}: an expired token was taken"),
+            Err(e) => format!("{e:?}"),
+        };
+        assert!(
+            error.contains("invalid_token"),
+            "over {listener:?}: {error}"
+        );
+    }
+}

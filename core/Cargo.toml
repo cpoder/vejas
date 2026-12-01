@@ -6,7 +6,7 @@ license = "Apache-2.0"
 description = "Vejas runtime: supervises agent-written integration flows and bus connectors. No builder UI."
 
 [dependencies]
-tiny_http = "0.12"
+tiny_http = "=0.12.0"  # exactly the patched copy below, as for rskafka
 serde_json = "1"
 # `termination` so SIGTERM/SIGHUP (a k8s rolling restart) hit the graceful drain
 # path, not default immediate kill — needed for lease handoff (ADR-0020).
@@ -47,6 +47,14 @@ fnv = "1"
 # program, feed it events, publish its emits. No async runtime in its tree —
 # its own CI (scripts/check-engine-deps.py) fails if one ever appears.
 varpulis-engine = { git = "https://github.com/varpulis/varpulis", rev = "edee746179d0749f96a2fed58665d72474c13ace" }
+# The Kafka client of ADR-0044: rskafka 0.6.0, in pure Rust, patched in the
+# repo (third_party/rskafka/PATCHES.md) so LZ4 and zstd need no C, SASL runs on
+# ring, headers keep their order and a record keeps the broker's time. Nothing
+# uses it yet: the kafka-in driver does from ADR-0044's step 3, kafka-out from
+# step 4. `=0.6.0`, exactly the version the patch below replaces: with "0.6",
+# a later 0.6.x on crates.io would win over the patched copy, and cargo would
+# only warn that the patch went unused.
+rskafka = { version = "=0.6.0", default-features = false, features = ["compression-gzip", "compression-lz4", "compression-snappy", "compression-zstd", "transport-tls"] }
 
 [[bin]]
 name = "vejas-runtime"
@@ -61,3 +69,6 @@ lto = true
 # timeout and no bound. See third_party/tiny_http/README.md.
 [patch.crates-io]
 tiny_http = { path = "../third_party/tiny_http" }
+# rskafka 0.6.0, patched in the repo for ADR-0044 until upstream carries the
+# patches. See third_party/rskafka/PATCHES.md.
+rskafka = { path = "../third_party/rskafka" }

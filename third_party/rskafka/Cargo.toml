@@ -1,0 +1,82 @@
+# rskafka 0.6.0 as published on crates.io, patched for Vejas (ADR-0044).
+# PATCHES.md lists each patch. The published manifest was a normalized one;
+# this keeps its features and dependencies, with the patched dependencies
+# marked, the package fields a build reads, and only the dev-dependencies the
+# unit tests in src/ and tests/ use. The fields for crates.io and docs.rs
+# (documentation, readme, keywords, categories, the docs.rs metadata) go.
+[package]
+name = "rskafka"
+version = "0.6.0"
+edition = "2024"
+rust-version = "1.85"
+description = "A minimal Rust client for Apache Kafka"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/influxdata/rskafka/"
+publish = false
+
+[features]
+default = ["compression-gzip", "compression-lz4", "compression-snappy", "compression-zstd"]
+full = [
+    "compression-gzip",
+    "compression-lz4",
+    "compression-snappy",
+    "compression-zstd",
+    "transport-socks5",
+    "transport-tls",
+]
+compression-gzip = ["dep:flate2"]
+# Vejas patch: LZ4 and zstd in pure Rust, in place of the C bindings (lz4, zstd)
+compression-lz4 = ["dep:lz4_flex"]
+compression-snappy = ["dep:snap"]
+compression-zstd = ["dep:ruzstd"]
+transport-socks5 = ["dep:async-socks5"]
+transport-tls = ["dep:rustls", "dep:tokio-rustls"]
+unstable-fuzzing = []
+
+# Vejas patch: the protocol reads fields the client never uses, and rustc
+# warns of each, 14 times in every build of the runtime: a path dependency's
+# warnings are not capped as a registry one's are.
+[lints.rust]
+dead_code = "allow"
+
+[dependencies]
+async-socks5 = { version = "0.6", optional = true }
+# Vejas patch: SASL on ring (which rustls links already) and base64, in place
+# of rsasl
+base64 = "0.22"
+bytes = "1.1"
+chrono = { version = "0.4", default-features = false }
+crc32c = "0.6.5"
+flate2 = { version = "1", optional = true }
+futures = "0.3"
+integer-encoding = "4"
+# Vejas patch: pure-Rust LZ4, in safe code only
+lz4_flex = { version = "0.14", optional = true, default-features = false, features = ["std", "frame", "safe-encode", "safe-decode", "checked-decode"] }
+parking_lot = "0.12"
+# Vejas patch: rand 0.10 and thiserror 2, as upstream did after 0.6.0
+# (e4127a16 and its thiserror bump), so the runtime links one of each
+rand = { version = "0.10", default-features = false, features = ["thread_rng"] }
+ring = "0.17"
+rustls = { version = "0.23", optional = true, default-features = false, features = ["logging", "ring", "std", "tls12"] }
+# Vejas patch: pure-Rust zstd. 0.9.1 at least: in 0.9.0, one block of under
+# 128 KB can decompress to gigabytes at once (RUSTSEC-2026-0344). `hash`
+# computes the content checksum the reader compares with the frame's.
+ruzstd = { version = "0.9.1", optional = true, features = ["hash"] }
+snap = { version = "1", optional = true }
+thiserror = "2.0"
+tokio = { version = "1.19", default-features = false, features = ["io-util", "net", "rt", "sync", "time", "macros"] }
+tokio-rustls = { version = "0.26", optional = true, default-features = false, features = ["logging", "ring", "tls12"] }
+tracing = "0.1"
+
+[dev-dependencies]
+assert_matches = "1.5"
+proptest = "1"
+proptest-derive = "0.5"
+tokio = { version = "1.19", features = ["macros", "rt-multi-thread"] }
+
+# The tests against a real broker (tests/broker.rs) run in CI's kafka job,
+# against the broker e2e/kafka/broker.sh starts.
+[[test]]
+name = "broker"
+path = "tests/broker.rs"
+required-features = ["transport-tls"]
