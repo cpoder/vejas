@@ -168,10 +168,12 @@ impl Lease {
         self.share.inner.lost.load(Ordering::SeqCst)
     }
 
-    /// [`Lease::lost`], for another thread to ask.
+    /// [`Lease::lost`], for another thread to ask. Once the lease is dropped
+    /// it says false, so that a watcher that outlives it never stops what runs
+    /// after it.
     pub fn watcher(&self) -> impl Fn() -> bool + Send + 'static {
         let inner = self.share.inner.clone();
-        move || inner.lost.load(Ordering::SeqCst)
+        move || inner.lost.load(Ordering::SeqCst) && !inner.stop.load(Ordering::SeqCst)
     }
 }
 
@@ -983,6 +985,7 @@ mod tests {
         let watcher = one.watcher();
         assert!(watcher());
         drop(one);
+        assert!(!watcher(), "a watcher says nothing once its lease is dropped");
         assert_eq!(holder(&bucket, "unit_s").as_deref(), Some("B"), "its drop released nothing of B's");
         assert!(!other.lost());
     }

@@ -50,7 +50,7 @@ use serde_json::{json, Value};
 
 // The bus, the trace context and what a unit shares with every connector
 // come from the connector crate (ADR-0038).
-use vejas_connector::{bus, trace, MAX_DELIVERIES, RUNNING};
+use vejas_connector::{bus, lease, trace, MAX_DELIVERIES, RUNNING};
 use secrets::header_carries_credential;
 
 #[derive(Clone, PartialEq)]
@@ -4161,29 +4161,15 @@ fn supervise_connector(handle: Arc<Handle>, root: PathBuf) {
                 running: running.clone(),
                 host: connectors::host(),
             };
-            // watch the handle's stop flag in a sidecar thread → clears ctx.running.
-            // Also exits if `running` was cleared elsewhere (a lost singleton lease),
-            // so it doesn't outlive its attempt.
-            let h2 = handle.clone();
-            let r2 = running.clone();
-            thread::spawn(move || {
-                while RUNNING.load(Ordering::SeqCst)
-                    && !h2.stop.load(Ordering::SeqCst)
-                    && r2.load(Ordering::SeqCst)
-                {
-                    thread::sleep(Duration::from_millis(200));
-                }
-                r2.store(false, Ordering::SeqCst);
-            });
             // Singleton sources run on exactly one instance (ADR-0020): stand by
-            // until this instance holds the lease, then run. The guard releases the
-            // lease when it drops (after driver.run returns) — instant handoff on a
-            // graceful stop. If the lease is lost mid-run, the renewal thread clears
+            // until this instance holds the lease, then run. The lease is
+            // released when it drops (after driver.run returns): instant handoff
+            // on a graceful stop. If it is lost mid-run, the sidecar below clears
             // `running`, the driver returns, and the supervisor re-enters standby.
-            let _lease = if cluster::is_singleton(driver.kind()) {
+            let held = if cluster::is_singleton(driver.kind()) {
                 let js = bus::connect(&url)?.jetstream();
-                match cluster::open_lease_store(&js) {
-                    Some(store) => {
+                match lease::Bucket::open(&js) {
+                    Some(bucket) => {
                         let key = connectors::dlq_unit_token(&handle.spec.name);
                         set_state(&handle, |st| {
                             st.status = format!("standby ({})", driver.kind())
@@ -4192,12 +4178,12 @@ fn supervise_connector(handle: Arc<Handle>, root: PathBuf) {
                         let alive = move || {
                             RUNNING.load(Ordering::SeqCst) && !h3.stop.load(Ordering::SeqCst)
                         };
-                        match cluster::acquire_blocking(&store, &key, running.clone(), alive) {
-                            Some(guard) => {
+                        match lease::acquire(&bucket, &key, "vejas", alive) {
+                            Some(held) => {
                                 set_state(&handle, |st| {
                                     st.status = format!("running ({}, leader)", driver.kind())
                                 });
-                                Some(guard)
+                                Some(held)
                             }
                             None => return Ok(()), // asked to stop while standing by
                         }
@@ -4208,7 +4194,25 @@ fn supervise_connector(handle: Arc<Handle>, root: PathBuf) {
             } else {
                 None
             };
-            driver.run(&ctx)
+            // watch the handle's stop flag and the lease in a sidecar thread →
+            // clears ctx.running. Also exits if `running` was cleared elsewhere,
+            // so it doesn't outlive its attempt.
+            let lost = held.as_ref().map(|held| held.watcher());
+            let h2 = handle.clone();
+            let r2 = running.clone();
+            thread::spawn(move || {
+                while RUNNING.load(Ordering::SeqCst)
+                    && !h2.stop.load(Ordering::SeqCst)
+                    && r2.load(Ordering::SeqCst)
+                    && !lost.as_ref().is_some_and(|lost| lost())
+                {
+                    thread::sleep(Duration::from_millis(200));
+                }
+                r2.store(false, Ordering::SeqCst);
+            });
+            let ran = driver.run(&ctx);
+            drop(held);
+            ran
         });
         stop.store(false, Ordering::SeqCst);
         match attempt {
@@ -7908,7 +7912,7 @@ fn main() {
     if cluster::clustered() {
         eprintln!(
             "[vejas] cluster mode — instance {} (singletons run under a lease)",
-            cluster::instance_id()
+            lease::instance_id()
         );
     }
 
