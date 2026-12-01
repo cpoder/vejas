@@ -43,7 +43,7 @@ use std::time::{Duration, Instant};
 use crate::bus;
 
 /// The bucket, as ADR-0020 named it.
-pub const BUCKET: &str = "VEJAS_LEASES";
+const BUCKET: &str = "VEJAS_LEASES";
 
 /// How often an instance tries again to take what is free: a stand-by's
 /// retry, which ADR-0020 keeps at one second, without a knob.
@@ -82,7 +82,7 @@ pub fn instance_id() -> &'static str {
 
 /// The TTL a new bucket gets as its `max_age`: `VEJAS_LEASE_TTL_SECS`, 10 s
 /// by default, which matches the real pollers' `INTERVAL_SECS ≥ 60`.
-pub fn ttl() -> Duration {
+fn ttl() -> Duration {
     let secs = std::env::var("VEJAS_LEASE_TTL_SECS")
         .ok()
         .and_then(|s| s.parse::<u64>().ok())
@@ -109,7 +109,7 @@ pub struct Bucket {
 }
 
 impl Bucket {
-    /// Open the bucket, made with `max_age` = [`ttl`] if it is not there. None
+    /// Open the bucket, made with `max_age` = `VEJAS_LEASE_TTL_SECS` if it is not there. None
     /// if JetStream KV is unavailable: the caller then runs unleased, as a
     /// single instance does.
     pub fn open(js: &bus::JetStream) -> Option<Bucket> {
@@ -124,11 +124,6 @@ impl Bucket {
         let age = kv.max_age();
         let ttl = if age.is_zero() { ttl() } else { age };
         Some(Bucket { kv, ttl })
-    }
-
-    /// How long a lease outlives its last renewal.
-    pub fn ttl(&self) -> Duration {
-        self.ttl
     }
 }
 
@@ -666,7 +661,8 @@ impl View {
             caught_up = false;
         }
         let prefix = format!("{unit}.");
-        let deadline = Instant::now() + CATCH_UP;
+        // never so long that what this instance holds would go unrenewed
+        let deadline = Instant::now() + CATCH_UP.min(ttl / 4);
         while let Some(watch) = self.watch.as_mut() {
             let within = if caught_up { Duration::ZERO } else { deadline.saturating_duration_since(Instant::now()) };
             match watch.next_change(within) {
@@ -755,7 +751,7 @@ mod tests {
         });
         assert!(made.is_some(), "the bucket");
         let bucket = Bucket::open(&js).expect("the bucket opens");
-        assert_eq!(bucket.ttl(), Duration::from_secs(secs), "the TTL is the bucket's own age");
+        assert_eq!(bucket.ttl, Duration::from_secs(secs), "the TTL is the bucket's own age");
         bucket
     }
 
@@ -917,6 +913,15 @@ mod tests {
         let start = Instant::now();
         until("A takes all four again", Duration::from_secs(5), || own(&a, &mut runs_a) == [0, 1, 2, 3]);
         assert!(start.elapsed() < Duration::from_millis(2500), "at once, not after a TTL: {:?}", start.elapsed());
+
+        // the topic grows to six partitions, then shrinks to three
+        a.set_parts(6);
+        until("A takes the two new parts", Duration::from_secs(5), || own(&a, &mut runs_a) == [0, 1, 2, 3, 4, 5]);
+        a.set_parts(3);
+        assert_eq!(own(&a, &mut runs_a), [0, 1, 2], "the parts the unit no longer has stop at once");
+        for part in 3..6 {
+            assert_eq!(holder(&bucket, &format!("kafka_x.{part}")), None, "part {part} released");
+        }
     }
 
     /// A member that crashes releases nothing: its parts are taken once its
