@@ -87,11 +87,15 @@ means the runtime links one version of each. The backoff test's constant RNG
 is upstream's, from e4127a16. This patch goes at the next rebase.
 
 **The manifest.** The published `Cargo.toml` was cargo's normalized one. It is
-written out again with the same package fields, features and dependencies,
-plus `publish = false`, the dev-dependencies the unit tests use and the
-`tests/broker.rs` target. `dead_code` is allowed: the protocol reads fields the
-client never uses, and rustc warned of each in every build of the runtime.
-Upstream's own tests, benches and CI files are not vendored.
+written out again with the same features and dependencies and the package
+fields a build reads, plus `publish = false`, the dev-dependencies the unit
+tests use and the `tests/broker.rs` target. The fields for crates.io and
+docs.rs go: `documentation`, `readme`, `keywords`, `categories` and the docs.rs
+metadata. ruzstd is required at 0.9.1 at least, for RUSTSEC-2026-0344, with
+its `hash` feature, which the zstd frame check needs. `dead_code` is allowed:
+the protocol reads fields the client never uses, and rustc warned of each in
+every build of the runtime. Upstream's own tests, benches and CI files are not
+vendored.
 
 **A test of std's words.** `test_varint_read_downcast_overflow` in
 `src/protocol/primitives.rs` compared the whole message of an integer
