@@ -62,6 +62,7 @@ pub struct Backoff {
     base: f64,
     total: f64,
     deadline: Option<f64>,
+    // Vejas patch: rand 0.10's `Rng`, where 0.8 had `RngCore`
     rng: Option<Box<dyn Rng + Sync + Send>>,
 }
 
@@ -85,6 +86,8 @@ impl Backoff {
     /// Creates a new `Backoff` with the optional `rng`
     ///
     /// Used [`rand::rng()`] if no rng provided
+    // Vejas patch: rand 0.10's `Rng` and `rand::rng()`, where 0.8 had
+    // `RngCore` and `thread_rng()`
     pub fn new_with_rng(config: &BackoffConfig, rng: Option<Box<dyn Rng + Sync + Send>>) -> Self {
         let init_backoff = config.init_backoff.as_secs_f64();
         Self {
@@ -152,6 +155,8 @@ impl Iterator for Backoff {
     fn next(&mut self) -> Option<Duration> {
         let range = self.init_backoff..(self.next_backoff_secs * self.base);
 
+        // Vejas patch: rand 0.10's `random_range` and `rand::rng()`, where 0.8
+        // had `gen_range` and `thread_rng()`
         let rand_backoff = match self.rng.as_mut() {
             Some(rng) => rng.random_range(range),
             None => rand::rng().random_range(range),
@@ -174,6 +179,8 @@ impl Iterator for Backoff {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // Vejas patch: rand 0.10 has no `StepRng`, so the test below builds each
+    // of its RNGs as upstream's `ConstantRng` (e4127a16), defined at the end
     use rand::{TryRng, rand_core::utils::fill_bytes_via_next_word};
     use std::convert::Infallible;
 

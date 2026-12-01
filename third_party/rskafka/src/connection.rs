@@ -487,6 +487,7 @@ where
     B: ConnectionHandler + Send + Sync,
 {
     // Randomise search order to encourage different clients to choose different brokers
+    // Vejas patch: rand 0.10's `rand::rng()`, where 0.8 had `thread_rng()`
     brokers.shuffle(&mut rand::rng());
 
     let mut backoff = Backoff::new(backoff_config);

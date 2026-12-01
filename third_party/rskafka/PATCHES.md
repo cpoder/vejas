@@ -2,12 +2,13 @@
 
 This is rskafka 0.6.0 as published on crates.io (2025-03-20, upstream tag
 v0.6.0, commit b4800342), with the patches below. ADR-0044 explains why: the
-runtime speaks Kafka itself, on a pure-Rust client, with no C toolchain.
+runtime speaks Kafka itself, on a pure-Rust client that adds no C to the
+build.
 
-Every place a patch changes in the code carries a `Vejas patch` comment; the
-doc examples that patch 3 updates do not. The fork is dropped once upstream
-carries the patches: core/Cargo.toml then takes rskafka from crates.io again
-and this directory goes.
+Every place a patch changes in the code carries a `Vejas patch` comment,
+except the doc examples that patch 3 updates and the `use` lines a patch only
+removes. The fork is dropped once upstream carries the patches: core/Cargo.toml
+then takes rskafka from crates.io again and this directory goes.
 
 ## The patches
 
@@ -32,7 +33,10 @@ The numbers are those of ADR-0044, point 1.
 **1, the codecs.** `src/protocol/record.rs` and the manifest. LZ4 uses
 lz4_flex's frame format with independent blocks, the only mode Kafka takes.
 zstd uses ruzstd's fastest level, close to zstd's level 1, and compresses a
-batch at once. Without C, the runtime builds with cargo alone, for any target.
+batch at once. The codecs bring no C: no liblz4, no libzstd, and no C
+compiler for them. The build still compiles C and assembly through `cc` for
+ring, which rustls brought before these patches and SASL now uses too, so
+the runtime needs a C compiler for its target, as it did before.
 
 **The frame checks.** liblz4 and libzstd refused frames that lz4_flex and
 ruzstd take, so `src/protocol/record.rs` makes those checks itself.
