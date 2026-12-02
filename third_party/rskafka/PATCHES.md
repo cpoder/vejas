@@ -22,8 +22,13 @@ The numbers are those of ADR-0044, point 1.
 | 3 | Record headers as an ordered list, so a name sent twice keeps both values | not offered yet |
 | 4 | SASL without `rsasl`: PLAIN, SCRAM-SHA-256, SCRAM-SHA-512 and OAUTHBEARER written in the crate, on `ring` | not offered yet |
 | 5 | `Credentials` no longer prints its password | not offered yet |
+| 6 | Transaction markers read, and the records of aborted transactions left out | not offered yet |
+| 7 | A refused login fails at once, with the broker's reason | not offered yet |
+| | A bound on what one fetch decodes | to report privately first |
+| | SCRAM's iterations bounded at 16384, OAUTHBEARER's keys and values checked | goes with 4 |
 | | `rand` 0.10 and `thiserror` 2 | on upstream main: e4127a16 and [#265] |
 | | The manifest, see below | packaging only |
+| | The lockfile, made from core's | packaging only |
 | | A unit test no longer reads std's wording of an overflow | test only, not offered yet |
 
 [#309]: https://github.com/influxdata/rskafka/issues/309
@@ -52,9 +57,9 @@ ruzstd take, so `src/protocol/record.rs` makes those checks itself.
 - zstd. ruzstd refuses a frame cut short. It reads the XXH64 content checksum
   a frame may carry but never compares it, so the reader compares it once the
   frame is read to its end, as libzstd did. A frame header may also declare
-  the content size, which libzstd compared and nothing compares here. The
-  Java producer and this client don't declare it, Sarama and franz-go do. The
-  bound on decompressed size (below) is the place for that check.
+  the content size, which libzstd compared, and the bound on what a fetch
+  decodes (below) compares it too. The Java producer and this client don't
+  declare it, Sarama and franz-go do.
 - Both. Once the records are read, the decoder must be at the frame's end.
   Data still there refuses the batch: the frame holds more records than the
   batch header counts. In a frame without a content checksum, as the Java
@@ -85,8 +90,9 @@ follow.
 
 **4, SASL.** `src/connection/transport/sasl.rs` and `do_sasl` in
 `src/messenger.rs`. SCRAM follows RFC 5802 and RFC 7677: the server's nonce
-must extend the client's, the iteration count must be between 4096 and
-1,000,000, and the exchange ends only once the server's signature is checked,
+must extend the client's, the iteration count must be between 4096 and 16384
+(see the SASL bounds below), and the exchange ends only once the server's
+signature is checked,
 in constant time. OAUTHBEARER follows RFC 7628 and answers a refusal with the
 lone `%x01` the RFC asks for. rsasl also brought SASLprep and its Unicode
 tables; the broker and its Java client do without, and so does this. One error
@@ -94,6 +100,134 @@ variant, `SaslError::Mechanism`, replaces rsasl's three.
 
 **5, the password.** `Credentials` derived `Debug`, so `SaslConfig`'s `Debug`
 printed the password. It prints `<masked>` now.
+
+**6, transaction markers and aborted transactions.** `src/protocol/record.rs`
+and `extract_records` in `src/client/partition.rs`. A broker ends each
+transaction with a marker: a control batch whose one record holds the
+marker's type, ABORT or COMMIT, in its key. Upstream read that type where the
+record starts, from its length and attributes, so no marker a broker wrote
+ever read, and a fetch that met one failed whole. Upstream also fetched with
+`read_committed` and read the list of aborted transactions the broker sends,
+without using it. The marker is read from the record's key now, and written as
+a broker writes it. `extract_records` uses the list as the Java consumer does
+(`CompletedFetch`): a producer joins the aborting set at the first offset of
+one of its aborted transactions, its transactional batches are left out from
+there, and its ABORT marker takes it out of the set again. Markers are never
+handed out.
+
+A fetch that met only markers, or only aborted records, then handed out
+nothing, and a consumer that fetches next from its last record's offset plus
+one would fetch the same offset forever. `PartitionClient::fetch` returns
+`FetchedRecords`: the records, the high watermark and `next_offset`, past
+every batch the fetch read. `fetch_records` keeps upstream's signature on top
+of it. `FetchClient::fetch` returns `FetchedRecords` as well, a change to a
+public trait, and `StreamConsumer` moves on from `next_offset`.
+
+Tests. `the_transaction_markers_a_broker_writes_are_read`,
+`the_records_of_aborted_transactions_are_left_out` and
+`a_fetch_of_markers_only_moves_on` read two fetch responses that Apache Kafka
+3.7.2 sent, kept as hex in `partition.rs`: two transactional producers and an
+idempotent one (librdkafka 2.13.0), interleaved, one of them aborting then
+committing. So the unit tests need no transactional producer.
+`the_stream_moves_on_past_a_fetch_of_markers_only` is in `consumer.rs`.
+Against a broker, `aborted_transactions_of_a_java_producer_are_left_out` reads
+what the broker's own transactional copier wrote with random aborts
+(`e2e/kafka/broker.sh`).
+
+**7, a refused login.** `src/messenger.rs`, `src/connection.rs` and the retry
+loops of `src/client/partition.rs` and `src/client/controller.rs`. Upstream
+retried a refused login like any connection error until the backoff deadline,
+and `BackoffConfig` has none by default: with a wrong password, the client
+tried forever. The broker's reason, SaslAuthenticate's `error_message`, only
+reached a `debug!` line. It goes into the error now, as
+`SaslError::Refused { error, message }`. `SaslError::is_refusal` says whether
+trying again gives the same answer: the broker refused, or the exchange cannot
+succeed (a wrong server signature, a mechanism the broker does not enable,
+OAUTHBEARER's error challenge). Such an error ends the attempts at once, in
+`connect_to_a_broker_with_retry` and in the partition and controller clients,
+as the Java client does (KIP-152). A request that failed on the wire, or a
+token callback that failed, is retried as before. ADR-0044's point 7 also
+wants a deadline: the driver sets it, through `BackoffConfig::deadline`.
+
+Tests. `a_refused_login_gives_the_brokers_reason` in `messenger.rs`;
+`a_refused_login_is_not_retried` in `connection.rs`, where a failure on the
+wire is still retried; `a_refused_login_to_the_leader_is_not_retried` and
+`a_refused_login_to_the_controller_is_not_retried` for the two clients.
+Against a broker, `a_wrong_password_is_refused` and
+`oauthbearer_with_an_expired_token_is_refused` run under a 30 s deadline and
+want the refusal within 5 s, with the broker's reason.
+
+**The bound on what one fetch decodes.** `src/protocol/record.rs`,
+`src/protocol/primitives.rs` and `src/client/partition.rs`. Upstream read each
+decoder to its end. The only bounds were on compressed bytes: the fetch's
+`max_bytes` and the broker's `max.message.bytes`. A zstd batch of 2 KB, which
+Kafka 3.7.2 took from its own console producer with default limits, came back
+as a 64 MiB record, and one fetch of 1 MiB can hold hundreds of them.
+
+Each fetch has a budget now, `ClientBuilder::max_decoded_bytes`, 64 MiB unless
+set (`DEFAULT_MAX_DECODED_BYTES`). A reader between each decoder (gzip, LZ4,
+snappy, zstd) and the records charges the budget each byte the decoder hands
+out. Each record and each header is charged the memory it takes, 88 and 48
+bytes, before its list is allocated, in an uncompressed batch too: a header
+with an empty name and value is 2 bytes on the wire. Snappy decodes a whole
+batch into one buffer first, so a batch whose blocks declare more than the
+budget has left is refused before that buffer is allocated. A zstd frame that
+declares its content size must hold that much, as libzstd checked.
+
+The batches of a fetch are split by their length fields now
+(`read_record_set`). Upstream read batches up to the first error and took any
+error for the cut the broker makes at the end of a fetch: a whole batch that
+could not be read ended the fetch in silence, and the consumer fetched it
+again, forever. Only a batch the record set ends inside of is the broker's
+cut now. A fetch stops before the batch that would go past the budget and
+hands out the records before it, and `next_offset` points at that batch. When
+the first batch goes past the budget alone, or cannot be read, the fetch fails
+with `Error::BatchRefused`: the topic, the partition, the batch's first and
+last offsets and the reason, `BatchRefusal::DecodeLimit { limit }` or
+`BatchRefusal::Malformed`. The last offset is `None` when the batch's CRC
+fails, since its header cannot be trusted then. kafka-in dead-letters those
+coordinates, as ADR-0044's point 3 does for a record the bus refuses, and
+fetches on from the last offset plus one. Since fetch v3 the broker sends the
+first batch whole, even past `max_bytes` (KIP-74), so a record set that ends
+inside its first batch is an `InvalidResponse`.
+
+The budget leaves out what a decoder holds while it decodes. Snappy's buffer
+holds a batch's whole output until its records are read, at most what the
+budget had left. zstd holds up to one window, 128 MiB at most: ruzstd's
+default and libzstd's, and the Java producer at zstd level 22 declares
+128 MiB. The budget leaves out the compressed bytes too, which `max_bytes`
+bounds; reading the response copies them two or three times for a moment,
+before anything decodes. While a fetch decodes, it takes at most about
+`max_bytes`, plus `max_decoded_bytes`, plus one snappy buffer (up to
+`max_decoded_bytes` again) or one zstd window.
+
+Tests, in `record.rs`: `test_the_zstd_bomb_is_refused`, the review's batch
+built again (a zstd frame of repeated blocks, about 4 bytes on the wire for
+each 128 KiB of value); `test_a_batch_past_the_decode_limit_is_refused_in_each_codec`;
+`test_zstd_declared_content_size_is_compared`;
+`test_a_snappy_block_declaring_past_the_budget_is_refused_before_decoding`;
+`test_records_and_headers_are_charged_their_size_in_memory`;
+`test_the_budget_is_shared_by_the_batches_of_a_record_set`;
+`test_a_whole_batch_whose_records_end_early_is_refused`;
+`test_a_batch_whose_crc_fails_gives_no_last_offset`. In `partition.rs`:
+`a_batch_past_the_decode_limit_is_refused_with_its_offsets` and
+`a_malformed_first_batch_is_refused_with_its_offsets`.
+
+**The SASL bounds.** `src/connection/transport/sasl.rs`. SCRAM derives its key
+with PBKDF2 on the task that connects, and patch 4 allowed up to 1,000,000
+iterations. The bound is the broker's own now, 16384, the most Kafka stores a
+credential with (KIP-554). 16384 rounds of SHA-512 take about 10 ms in a
+release build, so the derivation stays on the task. `spawn_blocking` would add
+a thread hop to every connection and still let a server that asks for
+1,000,000 spend over half a second of CPU each time. A credential stored with
+more than 16384 iterations, which Kafka's tools refuse to write, would no
+longer log in. OAUTHBEARER's extra keys must be letters only (RFC 7628,
+`1*ALPHA`) and not `auth`, and their values printable ASCII, space, tab, CR or
+LF, as the broker's Java client checks them
+(`OAuthBearerClientInitialResponse`). Upstream checked them for `^A` only.
+The error prints neither: a value may be a secret. Tests:
+`an_iteration_count_above_the_maximum_or_not_a_number_is_refused`, where 16385
+and 1,000,000 are refused now, and `oauthbearer_keys_and_values_are_checked`.
 
 **rand and thiserror.** Upstream moved to both after 0.6.0. Taking them early
 means the runtime links one version of each. The backoff test's constant RNG
@@ -110,54 +244,38 @@ the protocol reads fields the client never uses, and rustc warned of each in
 every build of the runtime. Upstream's own tests, benches and CI files are not
 vendored.
 
+**The lockfile.** `Cargo.lock` here is tracked, made from `core/Cargo.lock`:
+
+```sh
+cp core/Cargo.lock third_party/rskafka/Cargo.lock
+cargo update --manifest-path third_party/rskafka/Cargo.toml --workspace
+```
+
+cargo drops what the crate does not use, adds what only its tests and its
+unused features bring (proptest, async-socks5 and theirs), and leaves the rest
+at core's versions. The `kafka-client` job runs `scripts/vendored-lock.py`
+first, which fails when a package both lockfiles hold, in one semver line, has
+a different version in each, then runs cargo with `--locked`. So a change to
+`core/Cargo.lock` that moves a package the crate uses fails the job until this
+lockfile is made again. `scripts/audit.sh` audits it with every tracked
+lockfile.
+
 **A test of std's words.** `test_varint_read_downcast_overflow` in
 `src/protocol/primitives.rs` compared the whole message of an integer
 overflow. Its end comes from std, which words it differently in recent Rust
 releases, and the test failed in CI. It checks the error's kind and the
 crate's own prefix now.
 
-## With the drivers
+## Left for later
 
-Patches 6 and 7 come with the drivers (ADR-0044, point 1), and so do the
-fixes below, which the review of step 1 found. The first blocks kafka-in
-(step 3).
+Patches 6 and 7 and the fixes the review of step 1 found are above. Open:
 
-- **A bound on decompressed size. Blocks kafka-in.** Each decoder is read to
-  its end, and the only bounds are on compressed bytes: the fetch's
-  `max_bytes` and the broker's `max.message.bytes`. A zstd batch of 2 KB, which
-  Kafka 3.7.2 took from its own console producer with default limits, came
-  back as a 64 MiB record, and a hand-made one of 4 KB as 128 MiB. One fetch of
-  1 MiB can hold hundreds of them. The fix: a `Read` adapter around each
-  decoder (gzip, LZ4, snappy, zstd) that counts what it hands out and fails
-  past a cap with `ReadError::Malformed`, the cap a client setting, around
-  64 MiB by default. kafka-in then dead-letters the batch's coordinates, as
-  ADR-0044's point 3 does for a record the bus refuses. The count also lets
-  the zstd branch compare the content size a frame declares. The hand-made
-  frame becomes a unit test. RUSTSEC-2026-0344, fixed in ruzstd 0.9.1, bounds
-  one block, not the frame.
-- **6, records of aborted transactions dropped.** Upstream fetches with
-  `read_committed` and reads the list of aborted transactions without using
-  it.
-- **7, bounded retries.** The tests here show why it matters: a refused login
-  is retried like any connection error until the backoff deadline, and
-  rskafka has none by default. ADR-0044's point 7 also wants the broker's
-  reason in the error. Today the `error_message` of SaslAuthenticate only
-  reaches a `debug!` line (`sasl_authentication` in `src/messenger.rs`), and
-  the error says `SaslAuthenticationFailed` alone.
-- **PBKDF2 off the async task.** SCRAM derives its key on the task that
-  connects, for up to the 1,000,000 iterations `MAX_ITERATIONS` allows: about
-  a second of CPU with SHA-512, on the unit's current-thread runtime. Kafka's
-  own maximum is 16384. The bound comes down to 16384, or the derivation
-  moves to `spawn_blocking`.
-- **OAUTHBEARER's keys.** `oauthbearer_message` refuses a `^A` in a token, a
-  key or a value, and checks nothing else of `bearer_kvs`. RFC 7628 wants a
-  key of letters only (`1*ALPHA`), and Kafka refuses `auth` as a key. No
-  configuration sets them yet.
-- **CI on the runtime's versions.** `third_party/rskafka/Cargo.lock` is
-  gitignored, so the `kafka-client` job resolves the crate's dependencies
-  afresh on each run: it tests what crates.io has that day, where the runtime
-  ships the versions `core/Cargo.lock` pins. The fix: commit a lockfile for the
-  crate made from core's versions, and run the job with `--locked`.
+- **A TLS handshake the client refuses** (a certificate it does not trust, a
+  wrong CA) is retried until the backoff deadline, as any connection error.
+  The Java client stops at once there too (`SslAuthenticationException`).
+- **The zstd window** stays outside the decode budget, up to 128 MiB. A
+  smaller bound on ruzstd's window would refuse what the Java producer writes
+  at level 22.
 
 ## Tests
 
@@ -177,10 +295,17 @@ fixes below, which the review of step 1 found. The first blocks kafka-in
     last bytes, the LZ4 EndMark among them; an LZ4 frame cut before its
     EndMark; a wrong or missing content checksum, in LZ4 and in zstd; a
     frame holding more records than its batch header counts, in both;
-  - the broker's time, and ordered headers.
+  - the broker's time, and ordered headers;
+  - the decode budget, transaction markers and aborted transactions, a
+    refused login at each place that retries, SCRAM's bound and OAUTHBEARER's
+    keys and values: each under its patch above.
 - Against a real broker: `tests/broker.rs`, with `e2e/kafka/broker.sh`. CI runs
   them on Apache Kafka 3.7.2 and 4.4.0 (the `kafka-client` job), then has the
-  Java consumer read what the client wrote, in each codec.
+  Java consumer read what the client wrote, in each codec. They include the
+  aborted transactions of the broker's transactional copier, and refused
+  logins, which must fail within 5 s with the broker's reason.
+- The lockfile: `scripts/vendored-lock.py third_party/rskafka/Cargo.lock`, and
+  cargo with `--locked`.
 - Advisories: `cargo audit` skips a crate a lockfile takes from a path, so
   `scripts/audit.sh` checks rskafka 0.6.0 by name and version as well.
 
@@ -238,3 +363,12 @@ Not filed yet. Each could go as an issue as it stands.
   tables go, about 0.4 MB of binary in our build.
 - **Credentials' Debug prints the password.** `SaslConfig`'s derived `Debug`
   shows it; a manual `Debug` that masks it is enough.
+- **Transaction markers fail a fetch.** The control record is read where the
+  record starts, though a marker keeps it in the record's key, so a fetch that
+  meets a marker fails. With `read_committed`, the list of aborted
+  transactions is read and never used, and their records are handed out.
+- **A refused login is retried forever.** With the default backoff, which has
+  no deadline, a wrong password is retried like a broken connection, and the
+  broker's reason only reaches a debug line.
+- **Nothing bounds what a batch decompresses to.** This one goes to upstream
+  privately first, as a GitHub security advisory.
