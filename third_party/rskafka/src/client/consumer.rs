@@ -554,7 +554,12 @@ mod tests {
                     high_watermark: 4,
                 }
             };
-            Box::pin(async move { Ok(fetched) })
+            Box::pin(async move {
+                // a fetch takes a round trip: without one, a stream that
+                // fetched the same offset again and again would never yield
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                Ok(fetched)
+            })
         }
 
         fn get_offset(&self, _at: OffsetAt) -> BoxFuture<'_, Result<i64>> {
