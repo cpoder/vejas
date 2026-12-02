@@ -48,7 +48,12 @@
 //! A holder learns of most losses from a renewal's error. One whose renewals
 //! stop coming back, error or not, counts its lease lost a fifth of a TTL
 //! before its key could age out (`Inner::deadline`): a holder cut off from
-//! the bus stops before another instance can take its part.
+//! the bus stops before another instance can take its part. A renewal goes
+//! out once the one before it is back, so on a bus that answers every write
+//! late the renewals go out back to back, and two answers must fit in the
+//! deadline: each must come back within about 0.4 TTL, 4 s at the default TTL
+//! of 10 s. Past that a holder loses its lease though its writes land: such a
+//! bus needs a longer TTL (`VEJAS_LEASE_TTL_SECS`).
 //!
 //! The module is synchronous (ADR-0035): a thread per unit renews its leases
 //! and takes free parts, and the bus does the rest. **No call of it may come
@@ -59,6 +64,19 @@
 //! thread while it releases, up to two `DRAIN`s (12 s) on a slow bus. A
 //! driver whose work is async makes them from a thread of its own, or from
 //! `spawn_blocking`.
+//!
+//! # For kafka-in (ADR-0044, step 3)
+//!
+//! The deadline leaves an owner a fifth of the TTL to stop, 2 s at the
+//! default, and an owner inside a call stops only when the call returns. So
+//! the driver keeps two rules:
+//!
+//!   - it never commits an offset once the partition's lease is lost: each
+//!     commit follows a [`Share::renew`] that said true, for a partition
+//!     given up too;
+//!   - a fetch waits for records (its `max_wait`) well under that margin,
+//!     half a second say, so that a partition lost during a fetch stops
+//!     before another instance can take it.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -827,10 +845,12 @@ impl Inner {
     /// instance can take the part no sooner. The fifth (2 s at the default
     /// TTL) is for what comes after the deadline: this thread sees it within
     /// a tick (0.2 s), and an owner that looks at `running` or `lost` every
-    /// 0.2 s stops within half a second, as the runtime's supervisor does. It
-    /// still leaves the renewal due a third of a TTL after the last one close
-    /// to half a TTL to come back. Below a TTL of 3.5 s the fifth is shorter
-    /// than those 0.7 s, and a holder cut off may run a moment past its key.
+    /// 0.2 s stops within half a second, as the runtime's supervisor does.
+    /// One slow renewal, due a third of a TTL after the last, has close to
+    /// half a TTL to come back. When every answer is slow, the renewals go out
+    /// back to back and each has about 0.4 TTL (the module's doc). Below a
+    /// TTL of 3.5 s the fifth is shorter than those 0.7 s, and a holder cut
+    /// off may run a moment past its key: the bucket says so as it opens.
     fn deadline(&self) -> Duration {
         self.ttl - self.ttl / 5
     }
