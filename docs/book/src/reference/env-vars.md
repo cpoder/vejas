@@ -39,9 +39,9 @@ directory is a complete system.
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `VEJAS_CLUSTER` | *(off)* | Enables the cluster guard: local file mutations are refused (409) — changes go through versions or proposals. |
-| `VEJAS_INSTANCE` | hostname | Instance identity for leases and audit. |
-| `VEJAS_LEASE_TTL_SECS` | `10` | Singleton-lease TTL: crash-failover bound. |
+| `VEJAS_CLUSTER` | *(off)* | Enables the cluster guard: local file mutations are refused (409) — changes go through versions or proposals. A singleton source never runs without its lease: when the lease bucket cannot be opened, it stands by and tries again. The IBM MQ and AMQP connectors read it too. |
+| `VEJAS_INSTANCE` | host and pid | Instance identity for leases and audit. |
+| `VEJAS_LEASE_TTL_SECS` | `10` | Singleton-lease TTL: crash-failover bound. The lease bucket keeps the TTL of the instance that made it. |
 
 ## Governed mode (ADR-0024)
 

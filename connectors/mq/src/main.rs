@@ -19,8 +19,7 @@
 
 // The bus, from the connector crate (ADR-0038): one sync API over `async-nats`
 // on one small tokio runtime, and no NATS type anywhere else (ADR-0035).
-use vejas_connector::bus;
-mod lease;
+use vejas_connector::{bus, lease};
 mod mqi;
 
 use mqi::{Broker, MqMessage, MqiQueue};
@@ -208,6 +207,37 @@ fn dedup_key(body: &[u8], field: &str) -> Option<String> {
     }
 }
 
+/// The source. Singleton by default (ADR-0023, "because order"): it takes the
+/// lease, so that one instance gets, and a lost lease closes the queue and
+/// stands by again; the process stays up. COMPETING skips the lease. With no
+/// bucket and no cluster declared it runs unleased; in a cluster
+/// (`VEJAS_CLUSTER=1`) it never does, and stands by until the bucket opens.
+fn source(cfg: &Config, js: &bus::JetStream) -> Result<(), String> {
+    let open = || MqiQueue::open(&cfg.qmgr, &cfg.queue, false);
+    if cfg.competing {
+        return open().and_then(|mut q| run_source(&mut q, js, &cfg.subject, cfg.wait, alive));
+    }
+    let key = lease::queue_key("mq", &cfg.queue);
+    loop {
+        let held = match lease::stand_by(js, &key, "vejas-mq", alive) {
+            Some(lease::Singleton::Leased(held)) => Some(held),
+            Some(lease::Singleton::Unleased) => None,
+            None => {
+                eprintln!("[vejas-mq] stopped before acquiring the lease");
+                return Ok(());
+            }
+        };
+        // stop getting if the lease is lost (fenced / aged out) as well as on signal
+        let source_alive = || alive() && held.as_ref().is_none_or(|l| !l.lost());
+        open().and_then(|mut q| run_source(&mut q, js, &cfg.subject, cfg.wait, source_alive))?;
+        if !alive() || held.is_none() {
+            return Ok(());
+        }
+        // the lease was lost: the queue is closed, and the lease module said
+        // so; this instance stands by again
+    }
+}
+
 fn main() {
     install_signals();
     let cfg = match load_config() {
@@ -233,28 +263,7 @@ fn main() {
     };
 
     let result = if cfg.mode == "source" {
-        // Singleton by default (ADR-0023, "because order"): take the lease so one
-        // instance gets. COMPETING skips it; no KV → run unleased (single instance).
-        let held = if cfg.competing {
-            None
-        } else if let Some(store) = lease::open_store(&js) {
-            let key = lease::source_key(&cfg.queue);
-            match lease::acquire_blocking(&store, &key, alive) {
-                Some(l) => Some(l),
-                None => {
-                    // asked to stop while standing by for the lease — clean exit.
-                    eprintln!("[vejas-mq] stopped before acquiring the lease");
-                    return;
-                }
-            }
-        } else {
-            eprintln!("[vejas-mq] no JetStream KV for the lease — running unleased (single instance)");
-            None
-        };
-        // stop getting if the lease is lost (fenced / aged out) as well as on signal
-        let source_alive = || alive() && held.as_ref().map_or(true, |l| !l.lost());
-        MqiQueue::open(&cfg.qmgr, &cfg.queue, false)
-            .and_then(|mut q| run_source(&mut q, &js, &cfg.subject, cfg.wait, source_alive))
+        source(&cfg, &js)
     } else {
         // durable pull consumer, competing-safe by its own durable (SUBJECTS.md).
         // pull_durable only BINDS an existing durable — the runtime owns the

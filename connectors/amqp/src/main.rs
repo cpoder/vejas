@@ -85,9 +85,9 @@
 use vejas_connector::bus;
 use vejas_connector::dlq;
 use vejas_connector::envelope::{self, Carries, Envelope};
+use vejas_connector::lease;
 use vejas_connector::trace;
 use vejas_connector::MAX_DELIVERIES;
-mod lease;
 mod tls;
 
 use amiquip::{
@@ -887,24 +887,32 @@ fn source_mode(js: &bus::JetStream, url: &str, source: &SourceSettings, competin
     // Singleton by default (ADR-0026, because order): RabbitMQ round-robins N
     // consumers so competing is duplication-safe, but the queue's order is lost
     // across N — so one consumer holds a lease. VEJAS_AMQP_COMPETING=1 opts out.
-    let held = if competing {
-        None
-    } else if let Some(store) = lease::open_store(js) {
-        let key = lease::source_key(&source.queue);
-        match lease::acquire_blocking(&store, &key, alive) {
-            Some(l) => Some(l),
+    // A lost lease closes the connection and stands by again; the process
+    // stays up. With no bucket and no cluster declared it runs unleased; in a
+    // cluster (VEJAS_CLUSTER=1) it never does, and stands by until the bucket
+    // opens.
+    let mut tally = Tally::default();
+    if competing {
+        return keep_open(url, &alive, |channel| run_source_amqp(channel, js, source, &mut tally, &alive));
+    }
+    let key = lease::queue_key("amqp", &source.queue);
+    loop {
+        let held = match lease::stand_by(js, &key, "vejas-amqp", alive) {
+            Some(lease::Singleton::Leased(held)) => Some(held),
+            Some(lease::Singleton::Unleased) => None,
             None => {
                 eprintln!("[vejas-amqp] stopped before acquiring the lease");
                 return Ok(());
             }
+        };
+        let source_alive = || alive() && held.as_ref().is_none_or(|l| !l.lost());
+        keep_open(url, &source_alive, |channel| run_source_amqp(channel, js, source, &mut tally, &source_alive))?;
+        if !alive() || held.is_none() {
+            return Ok(());
         }
-    } else {
-        eprintln!("[vejas-amqp] no JetStream KV for the lease — running unleased (single instance)");
-        None
-    };
-    let source_alive = || alive() && held.as_ref().is_none_or(|l| !l.lost());
-    let mut tally = Tally::default();
-    keep_open(url, &source_alive, |channel| run_source_amqp(channel, js, source, &mut tally, &source_alive))
+        // the lease was lost: the connection is closed, and the lease module
+        // said so; this instance stands by again
+    }
 }
 
 fn run_source_amqp(
