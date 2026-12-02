@@ -638,6 +638,8 @@ where
             };
 
             let retry = match error {
+                // Vejas patch (ADR-0044): a refused login is not retried
+                Error::Connection(ref e) if e.is_login_refused() => false,
                 Error::Request(RequestError::Poisoned(_) | RequestError::IO(_))
                 | Error::Connection(_) => {
                     if let Some(cache_gen) = cache_gen {
@@ -1593,5 +1595,49 @@ mod tests {
             }
             e => panic!("{e}"),
         }
+    }
+
+    /// Vejas patch (ADR-0044): a partition's request whose connection to the
+    /// leader meets a refused login fails at once, where upstream retried it
+    /// until the backoff deadline.
+    #[tokio::test]
+    async fn a_refused_login_to_the_leader_is_not_retried() {
+        use crate::{connection::Error as ConnectionError, messenger::SaslError};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct NoBroker;
+        impl BrokerCache for &NoBroker {
+            type R = ();
+            type E = Error;
+            async fn get(&self) -> Result<(Arc<()>, BrokerCacheGeneration)> {
+                unreachable!()
+            }
+            async fn invalidate(&self, _reason: &'static str, _gen: BrokerCacheGeneration) {}
+        }
+
+        let attempts = AtomicUsize::new(0);
+        let result: Result<()> = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            maybe_retry(
+                &BackoffConfig::default(),
+                UnknownTopicHandling::Retry,
+                &NoBroker,
+                "fetch_records",
+                || async {
+                    attempts.fetch_add(1, Ordering::SeqCst);
+                    Err(ErrorOrThrottle::Error((
+                        Error::Connection(ConnectionError::SaslFailed(SaslError::Refused {
+                            error: ProtocolError::SaslAuthenticationFailed,
+                            message: None,
+                        })),
+                        None,
+                    )))
+                },
+            ),
+        )
+        .await
+        .expect("the refused login was retried");
+        assert!(matches!(result, Err(Error::Connection(e)) if e.is_login_refused()));
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
     }
 }

@@ -193,9 +193,25 @@ const CODECS: [(&str, Compression); 5] = [
 ];
 
 const DEADLINE: Duration = Duration::from_secs(30);
-/// rskafka retries a refused login like any connection error, until the
-/// deadline: a short one for the tests that expect the refusal.
-const REFUSAL_DEADLINE: Duration = Duration::from_secs(2);
+
+/// A refused login ends the attempts at once (patch 7): well before the
+/// deadline, which upstream retried it up to.
+const REFUSED_WITHIN: Duration = Duration::from_secs(5);
+
+/// The error of a client that cannot log in, and checks that it came at once.
+async fn refused(listener: Listener, sasl: SaslConfig, what: &str) -> String {
+    let started = std::time::Instant::now();
+    let error = match sasl_client(listener, sasl, DEADLINE).await {
+        Ok(_) => panic!("{what} over {listener:?}: logged in"),
+        Err(e) => e.to_string(),
+    };
+    assert!(
+        started.elapsed() < REFUSED_WITHIN,
+        "{what} over {listener:?}: refused after {:?}: {error}",
+        started.elapsed()
+    );
+    error
+}
 
 #[tokio::test]
 #[ignore = "needs the broker of e2e/kafka/broker.sh"]
@@ -347,12 +363,14 @@ async fn sasl_over_tls() {
 async fn a_wrong_password_is_refused() {
     for listener in [Listener::SaslPlaintext, Listener::SaslSsl] {
         for (name, sasl) in mechanisms("not-the-password") {
-            let error = match sasl_client(listener, sasl, REFUSAL_DEADLINE).await {
-                Ok(_) => panic!("{name} over {listener:?}: a wrong password was taken"),
-                Err(e) => format!("{e:?}"),
-            };
+            let error = refused(listener, sasl, name).await;
             assert!(
                 error.contains("SaslAuthenticationFailed"),
+                "{name} over {listener:?}: {error}"
+            );
+            // the broker's own reason, which upstream only logged
+            assert!(
+                error.contains("Authentication failed"),
                 "{name} over {listener:?}: {error}"
             );
         }
@@ -382,10 +400,7 @@ async fn oauthbearer_with_an_expired_token_is_refused() {
     let now = now_millis() / 1_000;
     for listener in [Listener::SaslPlaintext, Listener::SaslSsl] {
         let sasl = bearer(unsigned_token(now - 7_200, now - 3_600));
-        let error = match sasl_client(listener, sasl, REFUSAL_DEADLINE).await {
-            Ok(_) => panic!("OAUTHBEARER over {listener:?}: an expired token was taken"),
-            Err(e) => format!("{e:?}"),
-        };
+        let error = refused(listener, sasl, "an expired token").await;
         assert!(
             error.contains("invalid_token"),
             "over {listener:?}: {error}"

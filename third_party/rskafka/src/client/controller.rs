@@ -246,6 +246,12 @@ where
             };
 
             match error {
+                // Vejas patch (ADR-0044): a refused login is not retried
+                Error::Connection(ref e) if e.is_login_refused() => {
+                    error!(e=%error, request_name, "request encountered fatal error");
+                    return ControlFlow::Break(Err(error));
+                }
+
                 // broken connection
                 Error::Request(RequestError::Poisoned(_) | RequestError::IO(_))
                 | Error::Connection(_) => {
