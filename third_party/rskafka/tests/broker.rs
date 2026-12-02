@@ -334,6 +334,56 @@ async fn a_log_append_time_topic_gives_the_brokers_time() {
     assert!(got.windows(2).all(|w| w[0].timestamp == w[1].timestamp));
 }
 
+/// Patch 6, against a broker: its transactional copier copied the 60 records
+/// of txn-in into txn-out in transactions of 3, aborting some at random and
+/// copying their records again (e2e/kafka/broker.sh). Fetched a few hundred
+/// bytes at a time, txn-out gives txn-in once and in order: the records of
+/// the aborted transactions are left out, and the fetches move on past the
+/// markers.
+#[tokio::test]
+#[ignore = "needs the broker of e2e/kafka/broker.sh"]
+async fn aborted_transactions_of_a_java_producer_are_left_out() {
+    let client = builder(&env("KAFKA_PLAINTEXT"), DEADLINE)
+        .build()
+        .await
+        .unwrap();
+    let partition = client
+        .partition_client("txn-out", 0, UnknownTopicHandling::Retry)
+        .await
+        .unwrap();
+    let (mut offset, mut got, mut fetches, mut empty) = (0, vec![], 0, 0);
+    let high_watermark = loop {
+        let fetched = partition.fetch(offset, 1..300, 100).await.unwrap();
+        fetches += 1;
+        assert!(fetches < 500, "still fetching at offset {offset}");
+        if fetched.records.is_empty() {
+            empty += 1;
+        }
+        got.extend(
+            fetched
+                .records
+                .into_iter()
+                .map(|r| String::from_utf8(r.record.value.unwrap()).unwrap()),
+        );
+        assert!(fetched.next_offset > offset || offset >= fetched.high_watermark);
+        offset = fetched.next_offset;
+        if offset >= fetched.high_watermark {
+            break fetched.high_watermark;
+        }
+    };
+    let want: Vec<String> = (0..60).map(|n| format!("t{n}")).collect();
+    assert_eq!(got, want);
+    // 60 records and 20 COMMIT markers, and what the aborted transactions
+    // left: their records and their ABORT markers
+    assert!(
+        high_watermark > 80,
+        "no transaction was aborted: {high_watermark} offsets"
+    );
+    println!(
+        "txn-out: {high_watermark} offsets, {fetches} fetches, {empty} of them with no record"
+    );
+}
+
 async fn sasl_round_trips(listener: Listener) {
     for (name, sasl) in mechanisms(PASSWORD) {
         let client = sasl_client(listener, sasl, DEADLINE)

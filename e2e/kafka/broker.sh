@@ -3,7 +3,8 @@
 # third_party/rskafka (ADR-0044). It listens in plaintext, in SASL over
 # plaintext and in SASL over TLS, with PLAIN, SCRAM-SHA-256, SCRAM-SHA-512 and
 # OAUTHBEARER (the broker's validator for unsigned test tokens), and holds the
-# topics the tests read, some written by the broker's own Java producer.
+# topics the tests read, some written by the broker's own Java producer, one
+# by its transactional copier.
 #
 #   e2e/kafka/broker.sh start <image tag> <dir>   e.g. start 3.7.2 /tmp/kafka
 #   e2e/kafka/broker.sh java-check <dir>          the Java consumer reads what
@@ -133,6 +134,22 @@ START
       | docker exec -i "$name" $bin/kafka-console-producer.sh $bs --topic "java-$c" \
           --compression-codec "$c" "${flags[@]}" 2>&1 | quiet || true
   done
+
+  # committed and aborted transactions: the broker's own copier copies the 60
+  # records of txn-in into txn-out in transactions of 3, aborts some of them at
+  # random and copies their records again. Read committed, txn-out holds
+  # txn-in, once and in order.
+  local t
+  for t in txn-in txn-out; do
+    docker exec "$name" $bin/kafka-topics.sh $bs --create --topic "$t" --partitions 1 >/dev/null
+  done
+  seq 0 59 | sed 's/^/t/' \
+    | docker exec -i "$name" $bin/kafka-console-producer.sh $bs --topic txn-in 2>&1 | quiet || true
+  docker exec "$name" $bin/kafka-run-class.sh org.apache.kafka.tools.TransactionalMessageCopier \
+    --broker-list "localhost:$p" --transactional-id vejas-copier --consumer-group vejas-copier \
+    --input-topic txn-in --input-partition 0 --output-topic txn-out \
+    --transaction-size 3 --max-messages 60 --enable-random-aborts > "$dir/copier.log" 2>&1 \
+    || { quiet < "$dir/copier.log" | tail -20 >&2; die "the transactional copier failed"; }
 
   {
     echo "KAFKA_PLAINTEXT=localhost:$p"
