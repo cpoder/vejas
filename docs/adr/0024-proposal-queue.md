@@ -1,6 +1,6 @@
 # 0024 — The proposal queue: governed change, from agents and the fleet
 
-- Status: Accepted
+- Status: Accepted. Amended by ADR-0045: the kind `action`, decisions made with a compare-and-set, and ids that do not collide across instances.
 - Date: 2026-08-23
 
 ## Context

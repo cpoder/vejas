@@ -1,6 +1,6 @@
 # 0006 — The runtime is its own MCP server; flow-as-tool
 
-- Status: Accepted
+- Status: Accepted. Amended by ADR-0045: a tool that reads runs live and answers with its `respond`, a tool that acts waits for a human, and the dry run stays with `vejas_run_flow`.
 - Date: 2026-08-19
 
 ## Context

@@ -47,3 +47,4 @@ to "why is it built this way", and the moat a rewrite would have to re-earn.
 - [ADR-0042 — 0042 — An emit carries a key, headers and a time, and a flow reads those of its message](https://github.com/cpoder/vejas/blob/master/docs/adr/0042-an-emit-carries-a-key-headers-and-a-time.md)
 - [ADR-0043 — 0043 — An emit has an id that drops its duplicates, and its options are never dropped in silence](https://github.com/cpoder/vejas/blob/master/docs/adr/0043-an-emit-has-an-id-and-its-options-are-never-dropped-in-silence.md)
 - [ADR-0044 — 0044 — The runtime speaks Kafka itself, on a pure-Rust client](https://github.com/cpoder/vejas/blob/master/docs/adr/0044-the-runtime-speaks-kafka-itself.md)
+- [ADR-0045 — 0045 — A tool reads at once, and a tool that acts waits for a human](https://github.com/cpoder/vejas/blob/master/docs/adr/0045-a-tool-that-acts-waits-for-a-human.md)
