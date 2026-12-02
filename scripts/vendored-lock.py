@@ -13,6 +13,7 @@ lockfile moves, make the crate's again:
     cp core/Cargo.lock third_party/rskafka/Cargo.lock
     cargo update --manifest-path third_party/rskafka/Cargo.toml --workspace
 """
+import os
 import sys
 import tomllib
 
@@ -41,6 +42,10 @@ for p in packages(sys.argv[1]):
         print(f"{sys.argv[1]}: {p['name']} {p['version']}, core/Cargo.lock has {', '.join(sorted(want))}")
         drift += 1
 if drift:
-    print("Make it again from core/Cargo.lock, as scripts/vendored-lock.py says.")
+    lock = sys.argv[1]
+    manifest = os.path.join(os.path.dirname(lock), "Cargo.toml")
+    print("Make it again from core/Cargo.lock, from the repo's root:")
+    print(f"    cp core/Cargo.lock {lock}")
+    print(f"    cargo update --manifest-path {manifest} --workspace")
     sys.exit(1)
 print(f"{sys.argv[1]}: the versions of core/Cargo.lock")
