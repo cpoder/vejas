@@ -37,8 +37,8 @@ set -uo pipefail
 cd "$(dirname "$0")/.."
 BIN="${AMQP_BIN:-connectors/amqp/target/release/vejas-amqp}"
 [ -x "$BIN" ] || { echo "build first: cargo build --release --manifest-path connectors/amqp/Cargo.toml" >&2; exit 1; }
-NPORT=14371; SPORT=14372; RPORT=15791; RMQ=rmq-carries-$RPORT
-URL=nats://127.0.0.1:$NPORT; SURL=nats://127.0.0.1:$SPORT; AURL=amqp://guest:guest@127.0.0.1:$RPORT
+RPORT=15791; RMQ=rmq-carries-$RPORT; AURL=amqp://guest:guest@127.0.0.1:$RPORT
+URL=""; SURL="" # the two buses, once their servers say their ports
 S=$(mktemp -d); NP=""; NS=""; PIDS=""
 declare -A PID
 fail=0
@@ -49,7 +49,7 @@ cleanup(){ # the bridges first, so that they stop on a live bus and free their l
   for p in $PIDS; do wait "$p" 2>/dev/null; done
   [ -n "$NP" ] && { kill "$NP" 2>/dev/null; wait "$NP" 2>/dev/null; }
   [ -n "$NS" ] && { kill "$NS" 2>/dev/null; wait "$NS" 2>/dev/null; }
-  docker rm -f $RMQ > /dev/null 2>&1
+  docker rm -f -v $RMQ > /dev/null 2>&1
   rm -rf "$S"
 }
 trap cleanup EXIT
@@ -64,6 +64,16 @@ ready(){ # name: the bridge has its channel and runs its loop
   echo "    $1 did not start:"; tail -5 "$S/$1.log" | sed 's/^/      /'; return 1
 }
 alive(){ kill -0 "${PID[$1]}" 2>/dev/null; }
+port_of(){ # log, pid: the client port a nats-server of the test's own listens on
+  local port
+  for _ in $(seq 1 100); do
+    kill -0 "$2" 2>/dev/null || return 1
+    port=$(grep -o 'Listening for client connections on 127.0.0.1:[0-9]*' "$1" | grep -o '[0-9]*$')
+    [ -n "$port" ] && { echo "$port"; return 0; }
+    sleep 0.1
+  done
+  return 1
+}
 stored(){ # how many messages the stream holds on a subject (ON: the bus, IN: the stream)
   nats -s "${ON:-$URL}" stream subjects "${IN:-VEJAS}" --json 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin).get(sys.argv[1], 0))' "$1"
 }
@@ -97,19 +107,26 @@ while True:
 PY
 }
 
-docker rm -f $RMQ > /dev/null 2>&1
+docker rm -f -v $RMQ > /dev/null 2>&1
 docker run -d --rm --name $RMQ -p 127.0.0.1:$RPORT:5672 rabbitmq:3-alpine > /dev/null || { echo "docker run failed"; exit 1; }
-nats-server -js -sd "$S/n" -a 127.0.0.1 -p $NPORT > "$S/nats.log" 2>&1 & NP=$!
+# servers of the test's own, on ports the system picks and their logs name:
+# the test never talks to another one
+nats-server -js -sd "$S/n" -a 127.0.0.1 -p -1 > "$S/nats.log" 2>&1 & NP=$!
+NPORT=$(port_of "$S/nats.log" "$NP") || { echo "nats-server never said its port: $(tail -3 "$S/nats.log")"; exit 1; }
+URL=nats://127.0.0.1:$NPORT
 for _ in $(seq 1 50); do nats -s $URL server check connection > /dev/null 2>&1 && break; sleep 0.1; done
 nats -s $URL stream add VEJAS --subjects 'vx.>' --defaults > /dev/null || { echo "no VEJAS stream"; exit 1; }
 # the second bus: 64 KiB at most, a stream with a size limit of its own, and
 # one that holds a single message and refuses the next
 cat > "$S/small.conf" <<CONF
-listen: 127.0.0.1:$SPORT
+host: 127.0.0.1
+port: -1
 max_payload: 65536
 jetstream { store_dir: "$S/ns" }
 CONF
 nats-server -c "$S/small.conf" > "$S/nats-small.log" 2>&1 & NS=$!
+SPORT=$(port_of "$S/nats-small.log" "$NS") || { echo "the second nats-server never said its port: $(tail -3 "$S/nats-small.log")"; exit 1; }
+SURL=nats://127.0.0.1:$SPORT
 for _ in $(seq 1 50); do nats -s $SURL server check connection > /dev/null 2>&1 && break; sleep 0.1; done
 { nats -s $SURL stream add VEJAS --subjects 'vx.>' --defaults \
   && nats -s $SURL stream add SMALL --subjects 'vs.>' --max-msg-size 2048 --defaults \

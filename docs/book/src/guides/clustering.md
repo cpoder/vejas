@@ -31,10 +31,14 @@ The bucket keeps the TTL of the instance that made it, and every instance
 renews at that pace. The standalone IBM MQ and AMQP connectors take their
 source's lease in the same bucket, the same way. The log says
 `lease acquired`, `lease released`, `lease lost` (the instance stops the
-unit and stands by again; the line says whether the key aged out, which
-instance holds it now, or that the bus did not answer) and `lease renewed
-late` (a renewal came back more than half the TTL after the one before it:
-the instance stalled, or the bus was slow, and it came close to losing it).
+unit and stands by again; the line says whether the key aged out, that
+another instance wrote it, what the bus answered, or that no renewal came
+back in time) and `lease renewed late` (a renewal came back more than half
+the TTL after the one before it: the instance stalled, or the bus was slow,
+and it came close to losing it). An instance whose renewals stop coming back
+counts its lease lost a fifth of the TTL before its key could age out, 8 s
+after the last renewal at the default TTL, error or not: cut off from the
+bus, it stops before another instance can take the unit.
 
 In a cluster, a singleton never runs without its lease. When the bucket
 cannot be opened (the bus is connected but does not answer, say), the
@@ -56,7 +60,10 @@ survivor.
   2026-09-22): everything delivered, the singleton timer ticked once per
   second and not three times, and the two survivors shared the rest of the
   work between them.
-- Singleton failover: **at most 2 s graceful**, 4–5 s crash (TTL-bound).
+- Singleton failover at the default TTL of 10 s: **2.3 s graceful** (4.2 s
+  at worst), 9 s crash (7.5 to 14.7 s, while the dead holder's key ages
+  out). Measured twice with `LEASE_TTL=10 e2e/lease-handoff.sh`, whose
+  comment derives the bounds.
 
 ([benchmarks](../reference/benchmarks.md).) Graceful shutdown rides
 `SIGTERM` (a k8s rolling restart): the lease hands off, in-flight work

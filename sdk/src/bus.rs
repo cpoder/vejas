@@ -2225,6 +2225,7 @@ impl KvWatch {
                     pending: entry.delta,
                     age: Duration::from_nanos(age as u64),
                     key: entry.key,
+                    value: entry.value.to_vec(),
                 }))
             }
             Some(Some(Err(e))) => Err(e.to_string()),
@@ -2245,6 +2246,8 @@ pub struct KvChange {
     /// server's clock is ahead. A watch that opens delivers the keys already
     /// there, each written some time before.
     pub age: Duration,
+    /// What was written; empty for a delete or a purge.
+    pub value: Vec<u8>,
 }
 
 /// A write of a key, for [`Kv::send`].

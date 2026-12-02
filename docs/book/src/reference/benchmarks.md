@@ -25,7 +25,7 @@ yours.
 | Trace record, NATS memory per trace kept | 200 to 450 bytes (the subject index) | `bench/trace-subjects.py` |
 | MQTT loopback, QoS 1 both ways, real mosquitto | 2 070 rt/s, 5 000/5 000 | `bench/broker-mqtt.sh 5000` |
 | Cluster: instance kill -9 under load | 20 000/20 000, zero loss | `bench/cluster.sh` |
-| Cluster: singleton failover | at most 2 s graceful / 4–5 s crash (TTL-bound) | `bench/cluster-gaps.sh` |
+| Cluster: singleton failover | at most 2 s graceful / 4–5 s crash at a TTL of 3 s (the crash is TTL-bound) | `bench/cluster-gaps.sh` |
 | Cluster-wide version promote | 20 ms convergence, lossless mid-burst | `bench/cluster-promote.sh` |
 
 Every hop persisted in JetStream throughout — the guarantee never moved

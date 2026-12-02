@@ -31,18 +31,29 @@
 //! up to `ceil(P / M)`. One that holds more gives the excess up at its next
 //! renewal: its owner stops each such part, commits, then releases it. A part
 //! whose work keeps failing on an instance is given up too, and that instance
-//! marks it, `u.failing.<p>.<instance>`, for as long as it runs the share:
-//! another instance may take the part above its share, and keeps it
-//! (ADR-0044 point 2, amendment A). Every key of a share has a dot and no key
-//! of a singleton has one, so a key of the one never names the other.
+//! marks it, `u.failing.<p>.<instance>`, for three TTLs: its cool-down, during
+//! which it does not take the part again. It then deletes the mark, and every
+//! instance ignores a mark older than three TTLs, so that one left behind
+//! counts for nobody. Another instance may take a marked part above its share,
+//! and keeps it, when no live member without a mark on it is below its share
+//! (ADR-0044 point 2, amendment A); such a member takes it within its own.
+//! Every key of a share has a dot and no key of a singleton has one, so a key
+//! of the one never names the other.
+//!
+//! A holder learns of most losses from a renewal's error. One whose renewals
+//! stop coming back, error or not, counts its lease lost a fifth of a TTL
+//! before its key could age out (`Inner::deadline`): a holder cut off from
+//! the bus stops before another instance can take its part.
 //!
 //! The module is synchronous (ADR-0035): a thread per unit renews its leases
 //! and takes free parts, and the bus does the rest. **No call of it may come
 //! from async code.** Every call that reaches the bus parks its thread on the
 //! bus's runtime: [`stand_by`], [`Bucket::open`], [`Share::renew`],
 //! [`Share::release`], and dropping a [`Share`] or a [`Lease`]. Inside a tokio
-//! runtime that panics. A driver whose work is async makes them from a thread
-//! of its own, or from `spawn_blocking`.
+//! runtime the first four panic. A drop does not: it blocks the runtime's
+//! thread while it releases, up to two `DRAIN`s (12 s) on a slow bus. A
+//! driver whose work is async makes them from a thread of its own, or from
+//! `spawn_blocking`.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -64,7 +75,7 @@ const TICK: Duration = Duration::from_millis(200);
 
 /// A part whose work keeps failing for this many TTLs is given up, so that
 /// another instance can try it, and its instance does not take it again for
-/// as many.
+/// as many: the life of its mark.
 const FAILING_TTLS: u32 = 3;
 
 /// How long a share waits for its view of the bucket before it shares by
@@ -73,8 +84,10 @@ const FAILING_TTLS: u32 = 3;
 const CATCH_UP: Duration = Duration::from_secs(1);
 
 /// How long a dropped share waits for the writes it has on the bus, so that
-/// each release names the revision its key holds: longer than a write's own
-/// timeout.
+/// each release names the revision its key holds. A write can take 10 s: the
+/// client gives it 5 s to go out and 5 s more for its ack. One that outlasts
+/// this leaves its release naming an older revision: the release fails, and
+/// the key ages out a TTL later.
 const DRAIN: Duration = Duration::from_secs(6);
 
 /// This process's identity, stable for its lifetime: `VEJAS_INSTANCE`, else
@@ -198,7 +211,9 @@ fn stand_by_as(
     clustered: bool,
     alive: impl Fn() -> bool,
 ) -> Option<Singleton> {
-    let mut failing: Option<Instant> = None;
+    // from the first try: on a frozen server that one alone takes 20 s
+    let first_try = Instant::now();
+    let mut failing = false;
     let bucket = loop {
         if !alive() {
             return None;
@@ -206,8 +221,8 @@ fn stand_by_as(
         match Bucket::open(js, who) {
             Ok(bucket) => break bucket,
             Err(e) if clustered => {
-                if failing.is_none() {
-                    failing = Some(Instant::now());
+                if !failing {
+                    failing = true;
                     eprintln!(
                         "[{who}] lease {key}: the bucket {BUCKET} cannot be opened ({e}); in a cluster a singleton never runs without its lease, so it stands by and tries again every second"
                     );
@@ -228,10 +243,10 @@ fn stand_by_as(
             }
         }
     };
-    if let Some(since) = failing {
+    if failing {
         eprintln!(
             "[{who}] lease {key}: the bucket {BUCKET} opened after {:.0} s; it stands by for the lease",
-            since.elapsed().as_secs_f64()
+            first_try.elapsed().as_secs_f64()
         );
     }
     acquire_as(&bucket, key, who, id, alive).map(Singleton::Leased)
@@ -363,7 +378,11 @@ impl Share {
         {
             let mut state = self.inner.state();
             state.parts = parts;
-            state.failed.retain(|&part| part < parts);
+            let beyond: Vec<u32> = state.marks.range(parts..).map(|(&part, _)| part).collect();
+            for part in beyond {
+                state.marks.remove(&part);
+                state.unmark.insert(part);
+            }
             for (&index, part) in state.held.iter_mut() {
                 if index >= parts && part.give_up.is_none() {
                     part.give_up = Some((GiveUp::Gone, now));
@@ -407,17 +426,27 @@ impl Share {
         let (state, revision) = inner.claim(inner.state(), held);
         drop(state);
         let Some(revision) = revision else { return false };
+        let fence = Fence { inner, held };
         let sent = Instant::now();
         let result = inner.kv.update(&inner.keys.part(held.part), inner.id.as_bytes(), revision);
-        let lost = inner.renewed(&mut inner.state(), held.part, sent, result);
-        inner.idle.notify_all();
-        match lost {
-            Some(lost) => {
-                inner.say_lost(lost);
-                false
+        fence.done();
+        let (held_still, undo) = {
+            let mut state = inner.state();
+            match inner.renewed(&mut state, held, sent, result) {
+                Renewed::Held => (true, None),
+                Renewed::Lost(lost) => {
+                    // said by the thread, which names the holder from its view
+                    state.unsaid.push(lost);
+                    (false, None)
+                }
+                Renewed::NotHeld(revision) => (false, revision),
             }
-            None => true,
+        };
+        inner.idle.notify_all();
+        if let Some(revision) = undo {
+            inner.undo(inner.keys.part(held.part), revision);
         }
+        held_still
     }
 
     /// Release `held`, once its owner has stopped it and committed. Nothing
@@ -426,12 +455,7 @@ impl Share {
         let inner = &self.inner;
         let (mut state, revision) = inner.claim(inner.state(), held);
         let Some(revision) = revision else { return };
-        if let Some(part) = state.held.remove(&held.part) {
-            if matches!(part.give_up, Some((GiveUp::Failing, _))) {
-                // others try it first: this instance cools down
-                state.cooling.insert(held.part, Instant::now() + inner.ttl * FAILING_TTLS);
-            }
-        }
+        state.held.remove(&held.part);
         drop(state);
         inner.idle.notify_all();
         inner.release(held.part, revision);
@@ -492,7 +516,8 @@ impl Drop for Share {
             state = inner.idle.wait_timeout(state, left).unwrap_or_else(|poisoned| poisoned.into_inner()).0;
         }
         let held = std::mem::take(&mut state.held);
-        let failed = std::mem::take(&mut state.failed);
+        let mut marks: BTreeSet<u32> = std::mem::take(&mut state.marks).into_keys().collect();
+        marks.append(&mut state.unmark);
         let member = state.member;
         drop(state);
         // a release says how it went; the member key and the marks go quietly
@@ -506,8 +531,8 @@ impl Drop for Share {
             .collect();
         if member {
             writes.push((None, KvWrite::Delete(inner.member_key())));
-            writes.extend(failed.iter().map(|&index| (None, KvWrite::Delete(inner.marker_key(index)))));
         }
+        writes.extend(marks.iter().map(|&index| (None, KvWrite::Delete(inner.marker_key(index)))));
         for (said, write) in writes {
             let back = back.clone();
             inner.kv.send(&[], write, move |outcome| {
@@ -562,6 +587,13 @@ fn marker_key(unit: &str, part: u32, id: &str) -> String {
     format!("{unit}.failing.{part}.{}", token(id))
 }
 
+/// The sequence the server says a key is at, in its error for a write on
+/// another revision: 0 when the key holds nothing, as once it aged out.
+fn last_sequence(error: &str) -> Option<u64> {
+    let (_, after) = error.rsplit_once("wrong last sequence: ")?;
+    after.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()
+}
+
 /// A name as a key token: letters, digits, `_` and `-` as they are, any other
 /// byte as `=` and two hex digits. Two names never give one token, and a
 /// token has no dot.
@@ -607,10 +639,14 @@ struct Part {
 struct State {
     parts: u32,
     held: BTreeMap<u32, Part>,
-    /// Parts given up for failing: when this instance may take each again.
-    cooling: BTreeMap<u32, Instant>,
-    /// Parts given up for failing and not held since: their marks.
-    failed: BTreeSet<u32>,
+    /// This instance's marks: the parts it gave up for failing, each with the
+    /// end of its cool-down. Until then it does not take the part again, and
+    /// renews the mark with its member key; then it deletes the mark.
+    marks: BTreeMap<u32, Instant>,
+    /// Marks whose cool-down ended, to delete.
+    unmark: BTreeSet<u32>,
+    /// Parts a fence found lost, for the thread to say.
+    unsaid: Vec<Lost>,
     /// The member key was written.
     member: bool,
 }
@@ -648,11 +684,13 @@ struct Inner {
 /// What a write of the thread's is for.
 #[derive(Clone, Copy)]
 enum Write {
-    Renew(u32),
+    Renew(Held),
     /// A free part; true when above the share, for another instance's mark.
     Take(u32, bool),
     Member,
     Mark,
+    /// The delete of a mark whose cool-down ended.
+    Unmark,
 }
 
 /// A write of the thread's on the bus.
@@ -687,7 +725,48 @@ struct Lost {
     index: u32,
     /// From the last renewal to the failure.
     after: Duration,
-    error: String,
+    /// The bus's error; None when no renewal came back by the deadline.
+    error: Option<String>,
+}
+
+/// What became of a part when a write of its key came back.
+enum Renewed {
+    /// Still held, and renewed.
+    Held,
+    /// The write failed: the part is lost, and its owner must stop it.
+    Lost(Lost),
+    /// The part is not held any more. Some revision when the write renewed
+    /// its key all the same: its sender deletes it, so that no key is left
+    /// for a TTL.
+    NotHeld(Option<u64>),
+}
+
+/// A fence's claim on its part, from the claim to the write's return. If the
+/// write never returns, as when it panics (a fence called from async code),
+/// dropping this clears the part's `busy` flag: else the thread would renew
+/// the part no more, and the next claim on it would wait for good.
+struct Fence<'a> {
+    inner: &'a Inner,
+    held: Held,
+}
+
+impl Fence<'_> {
+    /// The write came back: [`Inner::renewed`] clears the flag, under the
+    /// lock, after which the thread may mark the part busy again.
+    fn done(self) {
+        std::mem::forget(self);
+    }
+}
+
+impl Drop for Fence<'_> {
+    fn drop(&mut self) {
+        let mut state = self.inner.state();
+        if let Some(part) = state.held.get_mut(&self.held.part).filter(|part| part.taken == self.held.taken) {
+            part.busy = false;
+        }
+        drop(state);
+        self.inner.idle.notify_all();
+    }
 }
 
 impl Inner {
@@ -699,6 +778,22 @@ impl Inner {
     /// slow write never lets it age out under a live holder.
     fn every(&self) -> Duration {
         self.ttl / 3
+    }
+
+    /// How long after the last renewal that came back a part counts as lost,
+    /// error or not: the TTL less a fifth of it, 8 s at the default TTL.
+    ///
+    /// The server stored that renewal after it went out, which is when its
+    /// time was taken, and the key ages out a TTL after it is stored: another
+    /// instance can take the part no sooner. The fifth (2 s at the default
+    /// TTL) is for what comes after the deadline: this thread sees it within
+    /// a tick (0.2 s), and an owner that looks at `running` or `lost` every
+    /// 0.2 s stops within half a second, as the runtime's supervisor does. It
+    /// still leaves the renewal due a third of a TTL after the last one close
+    /// to half a TTL to come back. Below a TTL of 3.5 s the fifth is shorter
+    /// than those 0.7 s, and a holder cut off may run a moment past its key.
+    fn deadline(&self) -> Duration {
+        self.ttl - self.ttl / 5
     }
 
     fn share(&self) -> Option<&str> {
@@ -743,7 +838,7 @@ impl Inner {
     /// the bus: each write is on its way while the thread goes on, and a part
     /// is renewed when it is due whatever else is out.
     fn run(self: Arc<Self>) {
-        let mut view = self.share().map(View::new);
+        let mut view = self.share().map(|unit| View::new(unit, self.ttl));
         let mut outs = Outs::new();
         let mut came = Vec::new();
         let mut next_try = Instant::now();
@@ -751,15 +846,19 @@ impl Inner {
         let mut said = None;
         while !self.stop.load(Ordering::SeqCst) {
             came.extend(outs.came.try_iter());
-            self.collect(&mut outs, std::mem::take(&mut came));
+            self.collect(&mut outs, std::mem::take(&mut came), view.as_ref());
             #[cfg(test)]
             if self.paused.load(Ordering::SeqCst) {
                 thread::sleep(TICK);
                 continue;
             }
             let now = Instant::now();
+            for lost in self.overdue(now) {
+                self.say_lost(&lost, view.as_ref());
+            }
             let marked = self.give_up_failing(now);
             self.abandon(now);
+            self.end_marks(now);
             let mut members = 1;
             let mut keep = false;
             let mut take = now >= next_try;
@@ -772,7 +871,7 @@ impl Inner {
                     if keep {
                         next_member = now + self.every();
                     }
-                    view.refresh(&self.kv, self.ttl, &self.who);
+                    view.refresh(&self.kv, &self.who);
                     members = view.members(&self.token);
                     let ready = view.ready(now, self.ttl);
                     if keep && ready {
@@ -800,8 +899,8 @@ impl Inner {
             // waiting on a renewal of its part goes on at once
             came.extend(outs.came.recv_timeout(TICK));
         }
-        // the owner let the unit go: what is out comes back, within a write's
-        // own timeout, and what it took is released at once
+        // the owner let the unit go: what is out comes back, within DRAIN,
+        // and what it took is released at once
         let until = Instant::now() + DRAIN;
         while came.len() < outs.out.len() {
             match outs.came.recv_timeout(until.saturating_duration_since(Instant::now())) {
@@ -809,7 +908,7 @@ impl Inner {
                 Err(_) => break,
             }
         }
-        self.collect(&mut outs, came);
+        self.collect(&mut outs, came, view.as_ref());
     }
 
     /// Send what is due and not already out: the renewals, the member key and
@@ -825,7 +924,8 @@ impl Inner {
             for (&index, part) in state.held.iter_mut() {
                 if !part.busy && now.duration_since(part.renewed) >= self.every() {
                     part.busy = true;
-                    what.push((Write::Renew(index), KvWrite::Update(self.keys.part(index), part.revision)));
+                    let held = Held { part: index, taken: part.taken };
+                    what.push((Write::Renew(held), KvWrite::Update(self.keys.part(index), part.revision)));
                 }
             }
             if keep && self.share().is_some() {
@@ -833,12 +933,19 @@ impl Inner {
                 if !outs.has(&member) {
                     what.push((Write::Member, KvWrite::Put(member)));
                 }
-                for &index in &state.failed {
+                for &index in state.marks.keys() {
                     let mark = self.marker_key(index);
                     if !outs.has(&mark) {
                         what.push((Write::Mark, KvWrite::Put(mark)));
                     }
                 }
+            }
+            // a mark's delete waits for a put of it still out: the two would
+            // race, and the put could come last
+            let unmark: Vec<u32> = state.unmark.iter().copied().filter(|&index| !outs.has(&self.marker_key(index))).collect();
+            for index in unmark {
+                state.unmark.remove(&index);
+                what.push((Write::Unmark, KvWrite::Delete(self.marker_key(index))));
             }
             if let Some(members) = take {
                 let taking: BTreeSet<u32> = outs
@@ -871,29 +978,33 @@ impl Inner {
     /// Take in the writes that came back. A write that took something after
     /// the owner let the unit go is undone at once: nothing is left behind
     /// for a TTL.
-    fn collect(&self, outs: &mut Outs, came: Vec<(u64, Result<u64, String>)>) {
+    fn collect(&self, outs: &mut Outs, came: Vec<(u64, Result<u64, String>)>, view: Option<&View>) {
         let back: Vec<(Out, Result<u64, String>)> = came
             .into_iter()
             .filter_map(|(number, result)| Some((outs.out.remove(&number)?, result)))
             .collect();
-        if back.is_empty() {
+        let (mut acquired, mut late) = (Vec::new(), Vec::new());
+        let mut lost = std::mem::take(&mut self.state().unsaid);
+        if back.is_empty() && lost.is_empty() {
             return;
         }
-        let (mut lost, mut acquired, mut late) = (Vec::new(), Vec::new(), Vec::new());
         {
             let mut state = self.state();
             let stopped = self.stop.load(Ordering::SeqCst);
             for (sent, result) in back {
                 match (sent.write, result) {
-                    (Write::Renew(index), result) => lost.extend(self.renewed(&mut state, index, sent.sent, result)),
+                    (Write::Renew(held), result) => match self.renewed(&mut state, held, sent.sent, result) {
+                        Renewed::Held | Renewed::NotHeld(None) => {}
+                        Renewed::Lost(part) => lost.push(part),
+                        Renewed::NotHeld(Some(revision)) => late.push((sent.key, revision)),
+                    },
                     (Write::Member | Write::Mark, Ok(revision)) if stopped => late.push((sent.key, revision)),
                     (Write::Member, result) => state.member |= result.is_ok(),
-                    (Write::Mark, _) => {}
+                    (Write::Mark | Write::Unmark, _) => {}
                     (Write::Take(..), Ok(revision)) if stopped || self.lost.load(Ordering::SeqCst) => {
                         late.push((sent.key, revision))
                     }
                     (Write::Take(index, above), Ok(revision)) => {
-                        state.failed.remove(&index);
                         state.held.insert(
                             index,
                             Part {
@@ -922,27 +1033,63 @@ impl Inner {
             }
         }
         for (key, revision) in late {
-            let _ = self.kv.delete_if(&key, revision);
+            self.undo(key, revision);
         }
-        for lost in lost {
-            self.say_lost(lost);
+        for lost in &lost {
+            self.say_lost(lost, view);
         }
     }
 
-    /// Free parts to take, lowest first, up to `ceil(P / M)`, and above it
-    /// those another instance gave up for failing (amendment A). A unit of
-    /// one part tries its key, once lost no more.
+    /// The parts whose last renewal that came back is older than the
+    /// deadline: lost, whatever is still on the bus for them. A write that
+    /// renews one late comes back to a part not held, and its key is deleted.
+    fn overdue(&self, now: Instant) -> Vec<Lost> {
+        let deadline = self.deadline();
+        let mut lost = Vec::new();
+        {
+            let mut state = self.state();
+            let late: Vec<u32> = state
+                .held
+                .iter()
+                .filter(|(_, part)| now.duration_since(part.renewed) >= deadline)
+                .map(|(&index, _)| index)
+                .collect();
+            for index in late {
+                if let Some(part) = state.held.remove(&index) {
+                    lost.push(Lost { index, after: now.duration_since(part.renewed), error: None });
+                }
+            }
+        }
+        if !lost.is_empty() {
+            if self.share().is_none() {
+                self.lost.store(true, Ordering::SeqCst);
+            }
+            self.idle.notify_all();
+        }
+        lost
+    }
+
+    /// Delete a key this instance wrote and does not hold, on the revision it
+    /// wrote: sent, never waited for.
+    fn undo(&self, key: String, revision: u64) {
+        self.kv.send(&[], KvWrite::DeleteIf(key, revision), |_| {});
+    }
+
+    /// Free parts to take, lowest first, up to `ceil(P / M)`. Above it,
+    /// those another instance gave up for failing, when no live member
+    /// without a mark on the part is below its share: such a member takes it
+    /// within its own (amendment A). Never a part of this instance's own
+    /// marks: it cools down. A unit of one part tries its key, once lost no
+    /// more.
     fn free(&self, state: &mut State, members: usize, view: Option<&View>, taking: &BTreeSet<u32>) -> Vec<(u32, bool)> {
         if self.lost.load(Ordering::SeqCst) {
             return Vec::new();
         }
-        let now = Instant::now();
-        state.cooling.retain(|_, until| *until > now);
         let share = state.parts.div_ceil(members.max(1) as u32) as usize;
         let mut room = share.saturating_sub(state.running() + taking.len());
         let mut free = Vec::new();
         for index in 0..state.parts {
-            if state.held.contains_key(&index) || state.cooling.contains_key(&index) || taking.contains(&index) {
+            if state.held.contains_key(&index) || state.marks.contains_key(&index) || taking.contains(&index) {
                 continue;
             }
             if view.is_some_and(|view| view.taken(index)) {
@@ -951,18 +1098,23 @@ impl Inner {
             if room > 0 {
                 room -= 1;
                 free.push((index, false));
-            } else if !state.failed.contains(&index) && view.is_some_and(|view| view.failing_elsewhere(index, &self.token)) {
+            } else if view.is_some_and(|view| {
+                view.failing_elsewhere(index, &self.token) && !view.room_elsewhere(index, &self.token, share)
+            }) {
                 free.push((index, true));
             }
         }
         free
     }
 
-    /// A write of `index`'s key came back, sent at `sent`. An error means
+    /// A write of `held`'s key came back, sent at `sent`. An error means
     /// another instance wrote the key since, or the bucket aged it out: the
     /// part is lost, and its owner must stop it.
-    fn renewed(&self, state: &mut State, index: u32, sent: Instant, result: Result<u64, String>) -> Option<Lost> {
-        let part = state.held.get_mut(&index)?;
+    fn renewed(&self, state: &mut State, held: Held, sent: Instant, result: Result<u64, String>) -> Renewed {
+        let index = held.part;
+        let Some(part) = state.held.get_mut(&index).filter(|part| part.taken == held.taken) else {
+            return Renewed::NotHeld(result.ok());
+        };
         part.busy = false;
         let last = part.renewed;
         match result {
@@ -981,31 +1133,38 @@ impl Inner {
                         self.ttl.as_secs_f64()
                     );
                 }
-                None
+                Renewed::Held
             }
             Err(error) => {
                 state.held.remove(&index);
                 if self.share().is_none() {
                     self.lost.store(true, Ordering::SeqCst);
                 }
-                Some(Lost { index, after: last.elapsed(), error })
+                Renewed::Lost(Lost { index, after: last.elapsed(), error: Some(error) })
             }
         }
     }
 
     /// The line of a lost lease: when, what became of the key, what stops.
-    /// A bus that answered is asked who holds the key now; one that did not
-    /// would not say.
-    fn say_lost(&self, lost: Lost) {
+    /// The holder is named from the share's view of its keys, when it is
+    /// open: the thread never waits on the bus to name it. A singleton has
+    /// no view, and says only whether another instance wrote its key.
+    fn say_lost(&self, lost: &Lost, view: Option<&View>) {
         let key = self.keys.part(lost.index);
-        let now = if lost.error.contains("wrong last sequence") {
-            match self.kv.get(&key) {
-                Ok(None) => "the key aged out".to_string(),
-                Ok(Some(holder)) => format!("{} holds it now", String::from_utf8_lossy(&holder)),
-                Err(e) => format!("another instance wrote it since ({e} when asked who)"),
+        let now = match &lost.error {
+            None => format!(
+                "no renewal came back since, and the key may age out {:.0} s after the last one",
+                self.ttl.as_secs_f64()
+            ),
+            Some(error) if error.contains("wrong last sequence") => {
+                match (last_sequence(error), view.and_then(|view| view.holder(lost.index))) {
+                    (Some(0), _) => "the key aged out".to_string(),
+                    (_, Some(Some(holder))) if holder != self.id => format!("{holder} holds it now"),
+                    (_, Some(None)) => "no instance holds it now".to_string(),
+                    _ => "another instance wrote it since; this one does not know which".to_string(),
+                }
             }
-        } else {
-            format!("the bus did not take it ({})", lost.error)
+            Some(error) => format!("the bus did not take it ({error})"),
         };
         let then = match self.share() {
             None => "the unit stops and stands by again",
@@ -1045,7 +1204,10 @@ impl Inner {
                 }
             }
             if self.share().is_some() {
-                state.failed.extend(given.iter().map(|&(index, _)| index));
+                for &(index, _) in &given {
+                    state.marks.insert(index, now + self.ttl * FAILING_TTLS);
+                    state.unmark.remove(&index);
+                }
             }
         }
         for (index, failing) in &given {
@@ -1072,10 +1234,7 @@ impl Inner {
                 .map(|(&index, _)| index)
                 .collect();
             for index in late {
-                if let Some(part) = state.held.remove(&index) {
-                    if matches!(part.give_up, Some((GiveUp::Failing, _))) {
-                        state.cooling.insert(index, now + self.ttl * FAILING_TTLS);
-                    }
+                if state.held.remove(&index).is_some() {
                     dropped.push(index);
                 }
             }
@@ -1087,6 +1246,27 @@ impl Inner {
         for index in dropped {
             eprintln!(
                 "[{}] lease {}: given up a TTL ago and not released by its owner; it is renewed no more, and ages out",
+                self.who,
+                self.keys.part(index)
+            );
+        }
+    }
+
+    /// The marks whose cool-down ended: renewed no more, and deleted. The part
+    /// is then one like any other for this instance, taken within its share.
+    fn end_marks(&self, now: Instant) {
+        let ended: Vec<u32> = {
+            let mut state = self.state();
+            let ended: Vec<u32> = state.marks.iter().filter(|(_, until)| **until <= now).map(|(&index, _)| index).collect();
+            for index in &ended {
+                state.marks.remove(index);
+                state.unmark.insert(*index);
+            }
+            ended
+        };
+        for index in ended {
+            eprintln!(
+                "[{}] lease {}: three TTLs since it was given up for failing; its mark is deleted, and this instance may take it again",
                 self.who,
                 self.keys.part(index)
             );
@@ -1125,8 +1305,8 @@ impl Inner {
 }
 
 /// What a share's thread knows of its unit: each key under it that holds a
-/// value, with when it was written. A key not written again within the TTL
-/// aged out of the bucket, and leaves the view too.
+/// value, with its holder and when it was written. A key not written again
+/// within the TTL aged out of the bucket, and leaves the view too.
 ///
 /// The thread never waits on it: the watch opens on a thread of its own, and
 /// each refresh takes what has come. While the watch is down the view keeps
@@ -1134,10 +1314,13 @@ impl Inner {
 /// tries the parts it does not hold.
 struct View {
     unit: String,
+    ttl: Duration,
     watch: Option<bus::KvWatch>,
     opening: Option<mpsc::Receiver<Result<bus::KvWatch, String>>>,
     next_open: Instant,
-    seen: HashMap<String, Instant>,
+    /// By key, without the unit: `3`, `member.<instance>`,
+    /// `failing.<p>.<instance>`.
+    seen: HashMap<String, Seen>,
     /// It has delivered what the bucket held when it opened.
     caught_up: bool,
     /// Since when it has not been caught up.
@@ -1146,10 +1329,22 @@ struct View {
     down: bool,
 }
 
+/// A key of a share, as its view saw it.
+struct Seen {
+    /// Its last write, by this host's clock.
+    at: Instant,
+    /// Its first write that this view saw, each write since coming within a
+    /// TTL of the one before; for a key found as the watch opened, its last.
+    since: Instant,
+    /// The instance id of its holder, which every key of a share holds.
+    holder: String,
+}
+
 impl View {
-    fn new(unit: &str) -> View {
+    fn new(unit: &str, ttl: Duration) -> View {
         View {
             unit: unit.to_string(),
+            ttl,
             watch: None,
             opening: None,
             next_open: Instant::now(),
@@ -1160,8 +1355,8 @@ impl View {
         }
     }
 
-    fn refresh(&mut self, kv: &bus::Kv, ttl: Duration, who: &str) {
-        let now = Instant::now();
+    fn refresh(&mut self, kv: &bus::Kv, who: &str) {
+        let (now, ttl) = (Instant::now(), self.ttl);
         if !self.caught_up {
             self.behind.get_or_insert(now);
         }
@@ -1207,7 +1402,16 @@ impl View {
                         // dated from its write, so that a key about to age
                         // out is not taken for a fresh one
                         let at = if self.caught_up { now } else { now.checked_sub(change.age.min(ttl)).unwrap_or(now) };
-                        self.seen.insert(key, at);
+                        let holder = String::from_utf8_lossy(&change.value).into_owned();
+                        match self.seen.get_mut(&key) {
+                            Some(seen) => {
+                                seen.at = at;
+                                seen.holder = holder;
+                            }
+                            None => {
+                                self.seen.insert(key, Seen { at, since: at, holder });
+                            }
+                        }
                     } else {
                         self.seen.remove(&key);
                     }
@@ -1225,7 +1429,7 @@ impl View {
                 }
             }
         }
-        self.seen.retain(|_, at| at.elapsed() < ttl);
+        self.seen.retain(|_, seen| seen.at.elapsed() < ttl);
     }
 
     /// The watch cannot be opened: try again in a second, and say it once.
@@ -1248,24 +1452,61 @@ impl View {
 
     /// The members alive, this instance among them; `me` is its token.
     fn members(&self, me: &str) -> usize {
-        let others = self
-            .seen
+        self.others(me).count() + 1
+    }
+
+    /// The live members but `me`, by token.
+    fn others<'a>(&'a self, me: &'a str) -> impl Iterator<Item = &'a str> + 'a {
+        self.seen
             .keys()
             .filter_map(|key| key.strip_prefix("member."))
-            .filter(|member| *member != me)
-            .count();
-        others + 1
+            .filter(move |member| *member != me)
     }
 
     fn taken(&self, part: u32) -> bool {
         self.seen.contains_key(&part.to_string())
     }
 
+    /// Who holds `part`, when the view can say: the watch is open and has
+    /// caught up. Some(None) when no instance holds it.
+    fn holder(&self, part: u32) -> Option<Option<&str>> {
+        if self.watch.is_none() || !self.caught_up {
+            return None;
+        }
+        Some(self.seen.get(&part.to_string()).map(|seen| seen.holder.as_str()))
+    }
+
+    /// `member` marked `part`, and its mark is younger than three TTLs: one
+    /// older counts for nobody, as one left by an instance that never deleted
+    /// it.
+    fn marked_by(&self, part: u32, member: &str) -> bool {
+        self.seen
+            .get(&format!("failing.{part}.{member}"))
+            .is_some_and(|seen| seen.since.elapsed() < self.ttl * FAILING_TTLS)
+    }
+
     /// Another instance than `me` gave `part` up because its work kept
-    /// failing there, and still runs the share.
+    /// failing there, within three TTLs.
     fn failing_elsewhere(&self, part: u32, me: &str) -> bool {
         let prefix = format!("failing.{part}.");
-        self.seen.keys().any(|key| key.strip_prefix(&prefix).is_some_and(|who| who != me))
+        self.seen
+            .keys()
+            .filter_map(|key| key.strip_prefix(&prefix))
+            .any(|member| member != me && self.marked_by(part, member))
+    }
+
+    /// A live member but `me`, with no mark on `part`, holds fewer parts than
+    /// `share`: it takes `part` within its own share.
+    fn room_elsewhere(&self, part: u32, me: &str, share: usize) -> bool {
+        self.others(me).any(|member| !self.marked_by(part, member) && self.holds(member) < share)
+    }
+
+    /// How many parts `member`, a token, holds.
+    fn holds(&self, member: &str) -> usize {
+        self.seen
+            .iter()
+            .filter(|(key, seen)| key.parse::<u32>().is_ok() && token(&seen.holder) == member)
+            .count()
     }
 }
 
@@ -1303,15 +1544,22 @@ mod tests {
         assert_eq!(Keys::Share(token("orders.v1")).part(0), "orders=2Ev1.0");
     }
 
+    /// A view that saw `key`, held by `holder`, first written `ago` ago and
+    /// renewed since.
+    fn saw(view: &mut View, key: &str, holder: &str, ago: Duration) {
+        let since = Instant::now() - ago;
+        view.seen.insert(key.into(), Seen { at: Instant::now(), since, holder: holder.into() });
+    }
+
     /// The members a view counts: the member keys seen, this instance always.
     /// The marks it sees are another instance's or this one's.
     #[test]
     fn a_view_counts_the_members_it_saw_and_itself() {
-        let mut view = View::new("u");
+        let mut view = View::new("u", Duration::from_secs(1));
         let me = token("A");
         assert_eq!(view.members(&me), 1, "alone, before its own key is seen");
-        for key in ["member.A", "member.B", "3", "member.C", "failing.1.B", "failing.2.A"] {
-            view.seen.insert(key.into(), Instant::now());
+        for (key, holder) in [("member.A", "A"), ("member.B", "B"), ("3", "B"), ("member.C", "C"), ("failing.1.B", "B"), ("failing.2.A", "A")] {
+            saw(&mut view, key, holder, Duration::ZERO);
         }
         assert_eq!(view.members(&me), 3);
         assert!(view.taken(3) && !view.taken(0));
@@ -1319,6 +1567,56 @@ mod tests {
         assert!(!view.failing_elsewhere(2, &me), "this instance gave part 2 up");
         assert!(view.failing_elsewhere(2, &token("B")));
         assert!(!view.failing_elsewhere(0, &me));
+    }
+
+    /// A mark counts for three TTLs from the first write of it the view saw,
+    /// renewed or not: one older counts for nobody.
+    #[test]
+    fn a_mark_older_than_three_ttls_counts_for_nobody() {
+        let mut view = View::new("u", Duration::from_secs(1));
+        let me = token("A");
+        saw(&mut view, "failing.1.B", "B", Duration::from_millis(2900));
+        saw(&mut view, "failing.2.B", "B", Duration::from_millis(3100));
+        assert!(view.failing_elsewhere(1, &me), "younger than three TTLs");
+        assert!(!view.failing_elsewhere(2, &me), "older: as if there were none");
+    }
+
+    /// A marked part is taken above a share only when no live member without
+    /// a mark on it is below its share: that member takes it within its own.
+    #[test]
+    fn a_member_with_room_and_no_mark_takes_a_marked_part() {
+        let mut view = View::new("u", Duration::from_secs(1));
+        let b = token("B");
+        // P = 2, M = 3, share 1: A gave part 0 up, B holds part 1, C none
+        for (key, holder) in [("member.A", "A"), ("member.B", "B"), ("member.C", "C"), ("1", "B"), ("failing.0.A", "A")] {
+            saw(&mut view, key, holder, Duration::ZERO);
+        }
+        assert!(view.room_elsewhere(0, &b, 1), "C has room: B leaves part 0 to it");
+        assert_eq!(view.holds(&token("C")), 0);
+        assert_eq!(view.holds(&b), 1);
+        // C marked part 0 too: nobody but B can take it
+        saw(&mut view, "failing.0.C", "C", Duration::ZERO);
+        assert!(!view.room_elsewhere(0, &b, 1), "A and C marked it: B takes it above its share");
+        // a mark older than three TTLs counts for nobody: C has room again
+        saw(&mut view, "failing.0.C", "C", Duration::from_secs(4));
+        assert!(view.room_elsewhere(0, &b, 1));
+        // a holder is counted by its id's token
+        saw(&mut view, "member.h=2Ex", "h.x", Duration::ZERO);
+        saw(&mut view, "0", "h.x", Duration::ZERO);
+        assert_eq!(view.holds("h=2Ex"), 1);
+    }
+
+    /// The holder a lost lease's line names: from the view, only when its
+    /// watch is open and caught up; the server's error says when the key
+    /// aged out.
+    #[test]
+    fn a_lost_part_is_named_from_the_view_and_the_error() {
+        let mut view = View::new("u", Duration::from_secs(1));
+        saw(&mut view, "0", "B", Duration::ZERO);
+        assert_eq!(view.holder(0), None, "no watch: the view cannot say");
+        assert_eq!(last_sequence("wrong last revision: wrong last sequence: wrong last sequence: 0 (code 400, error code 10071)"), Some(0));
+        assert_eq!(last_sequence("failed to update: wrong last sequence: 17 (code 400, error code 10071)"), Some(17));
+        assert_eq!(last_sequence("timed out"), None);
     }
 
     /// The bucket at `url`, with a TTL of `secs`.
@@ -1618,8 +1916,8 @@ mod tests {
     /// P = M = 2, and part 0 fails on A only (amendment A). A gives it up; B
     /// takes it above its share, since A's mark names it, and gives its own
     /// part up instead: the two swap, and nothing moves after, past A's
-    /// cool-down. Without the mark B would leave part 0, and A would take it
-    /// back to fail again.
+    /// cool-down, when A deletes its mark. Without the mark B would leave
+    /// part 0, and A would take it back to fail again.
     #[test]
     #[ignore]
     fn a_part_that_fails_on_one_instance_moves_and_stays() {
@@ -1663,9 +1961,313 @@ mod tests {
         }
         assert_eq!(holder(&bucket, "kafka_m.0").as_deref(), Some("B"));
         assert_eq!(holder(&bucket, "kafka_m.1").as_deref(), Some("A"));
-        // A leaves: its mark goes with it, and B's part 0 is an ordinary part
+        // the cool-down is over: A deleted its mark, and B's part 0 is an
+        // ordinary part
+        assert!(bucket.kv.get("kafka_m.failing.0.A").unwrap().is_none(), "the mark ends with the cool-down");
+    }
+
+    /// The same with the highest part, which the excess would give up first:
+    /// part 1 fails on B. A takes it above its share and gives up part 0, its
+    /// lowest, instead of the part it just took.
+    #[test]
+    #[ignore]
+    fn the_highest_part_that_fails_moves_and_stays() {
+        let server = Server::start();
+        let bucket = bucket(&server, 1);
+        let a = Share::join_as(&bucket, "kafka_h", "test", "A");
+        a.set_parts(2);
+        let (mut runs_a, mut runs_b) = (BTreeSet::new(), BTreeSet::new());
+        until("A takes both", Duration::from_secs(5), || own(&a, &mut runs_a) == [0, 1]);
+        let b = Share::join_as(&bucket, "kafka_h", "test", "B");
+        b.set_parts(2);
+        until("one each", Duration::from_secs(10), || (own(&a, &mut runs_a), own(&b, &mut runs_b)) == (vec![0], vec![1]));
+        // one owner round: part 1 fails on B, everything else works
+        let round = |runs_a: &mut BTreeSet<Held>, runs_b: &mut BTreeSet<Held>| {
+            let on = (own(&a, runs_a), own(&b, runs_b));
+            for held in runs_a.iter() {
+                a.worked(*held);
+            }
+            for held in runs_b.iter() {
+                if held.part == 1 {
+                    b.failed(*held);
+                } else {
+                    b.worked(*held);
+                }
+            }
+            on
+        };
+        until("B gives part 1 up", Duration::from_secs(5), || !round(&mut runs_a, &mut runs_b).1.contains(&1));
+        until("A takes part 1 and B part 0", Duration::from_secs(6), || {
+            round(&mut runs_a, &mut runs_b) == (vec![1], vec![0])
+        });
+        let steady = Instant::now();
+        while steady.elapsed() < Duration::from_secs(4) {
+            assert_eq!(round(&mut runs_a, &mut runs_b), (vec![1], vec![0]), "no part moves");
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// P = 1 on one instance: its work fails for three TTLs, and the part is
+    /// given up and marked. The instance does not take it again for three
+    /// TTLs, its cool-down; then it deletes the mark and takes the part again,
+    /// within its share. A share dropped while it cools down deletes its mark.
+    #[test]
+    #[ignore]
+    fn a_mark_ends_with_its_cool_down() {
+        let server = Server::start();
+        let bucket = bucket(&server, 1);
+        let a = Share::join_as(&bucket, "kafka_c", "test", "A");
+        a.set_parts(1);
+        let mut runs = BTreeSet::new();
+        until("A takes the part", Duration::from_secs(5), || own(&a, &mut runs) == [0]);
+        let given_up = |runs: &mut BTreeSet<Held>| {
+            let start = Instant::now();
+            loop {
+                if own(&a, runs).is_empty() {
+                    return Instant::now();
+                }
+                for held in runs.iter() {
+                    a.failed(*held);
+                }
+                assert!(start.elapsed() < Duration::from_secs(6), "never given up");
+                thread::sleep(Duration::from_millis(50));
+            }
+        };
+        let given = given_up(&mut runs);
+        assert!(holder(&bucket, "kafka_c.failing.0.A").is_some(), "A marks it");
+        until("A takes it again, alone", Duration::from_secs(6), || own(&a, &mut runs) == [0]);
+        let back = given.elapsed();
+        assert!(back >= Duration::from_millis(2850), "not before three TTLs: {back:?}");
+        assert!(back <= Duration::from_millis(4800), "at its next try once they are over: {back:?}");
+        until("the mark is deleted", Duration::from_secs(1), || holder(&bucket, "kafka_c.failing.0.A").is_none());
+        // once more, and A is dropped while it cools down
+        given_up(&mut runs);
+        assert!(holder(&bucket, "kafka_c.failing.0.A").is_some());
         drop(a);
-        assert!(bucket.kv.get("kafka_m.failing.0.A").unwrap().is_none(), "the mark is deleted with A");
+        assert!(holder(&bucket, "kafka_c.failing.0.A").is_none(), "the mark is deleted with the share");
+    }
+
+    /// A's own mark holds for its whole cool-down, above its share too. P = 2,
+    /// and a member B played by the test: its member key, and a mark on part
+    /// 0. A gave part 0 up and holds part 1, its share; B's mark would let A
+    /// take part 0 above it, but A's own does not, until its cool-down ends.
+    #[test]
+    #[ignore]
+    fn an_instance_never_takes_its_own_marked_part_above_its_share() {
+        let server = Server::start();
+        let bucket = bucket(&server, 2);
+        let played: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(vec!["kafka_a.member.B"]));
+        let stop = Arc::new(AtomicBool::new(false));
+        let b = {
+            let (kv, played, stop) = (bucket.kv.clone(), played.clone(), stop.clone());
+            thread::spawn(move || {
+                while !stop.load(Ordering::SeqCst) {
+                    for key in played.lock().unwrap().iter() {
+                        let _ = kv.put(key, b"B");
+                    }
+                    thread::sleep(Duration::from_millis(200));
+                }
+            })
+        };
+        thread::sleep(Duration::from_millis(300));
+        let a = Share::join_as(&bucket, "kafka_a", "test", "A");
+        a.set_parts(2);
+        let mut runs = BTreeSet::new();
+        until("A takes part 0, its share of one", Duration::from_secs(5), || own(&a, &mut runs) == [0]);
+        let start = Instant::now();
+        let given = loop {
+            if !own(&a, &mut runs).contains(&0) {
+                break Instant::now();
+            }
+            for held in runs.iter() {
+                a.failed(*held);
+            }
+            assert!(start.elapsed() < Duration::from_secs(8), "never given up");
+            thread::sleep(Duration::from_millis(50));
+        };
+        // B gave part 0 up too
+        played.lock().unwrap().push("kafka_a.failing.0.B");
+        until("A takes part 1, within its share", Duration::from_secs(3), || own(&a, &mut runs) == [1]);
+        while given.elapsed() < Duration::from_millis(5600) {
+            assert_eq!(own(&a, &mut runs), [1], "A took part 0 during its cool-down");
+            thread::sleep(Duration::from_millis(50));
+        }
+        // B marks it again, a mark younger than three TTLs when A's cool-down
+        // ends: A then takes part 0 above its share
+        played.lock().unwrap().pop();
+        bucket.kv.delete("kafka_a.failing.0.B").unwrap();
+        thread::sleep(Duration::from_millis(100));
+        played.lock().unwrap().push("kafka_a.failing.0.B");
+        until("A takes part 0 once its cool-down is over", Duration::from_secs(4), || own(&a, &mut runs).contains(&0));
+        let back = given.elapsed();
+        assert!(back >= Duration::from_millis(5800), "not before three TTLs: {back:?}");
+        until("and gives part 1 up for it", Duration::from_secs(3), || own(&a, &mut runs) == [0]);
+        stop.store(true, Ordering::SeqCst);
+        b.join().unwrap();
+    }
+
+    /// P = 2, M = 3, a share of one: A holds part 0, B part 1, C none. Part 0
+    /// fails on A. C, below its share and with no mark on it, takes it; B,
+    /// at its share, leaves it to C and keeps its healthy part.
+    #[test]
+    #[ignore]
+    fn a_member_with_room_takes_a_marked_part() {
+        let server = Server::start();
+        let bucket = bucket(&server, 1);
+        let a = Share::join_as(&bucket, "kafka_r3", "test", "A");
+        a.set_parts(2);
+        let (mut runs_a, mut runs_b, mut runs_c) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+        until("A takes both", Duration::from_secs(5), || own(&a, &mut runs_a) == [0, 1]);
+        let b = Share::join_as(&bucket, "kafka_r3", "test", "B");
+        b.set_parts(2);
+        until("one each", Duration::from_secs(10), || (own(&a, &mut runs_a), own(&b, &mut runs_b)) == (vec![0], vec![1]));
+        let c = Share::join_as(&bucket, "kafka_r3", "test", "C");
+        c.set_parts(2);
+        thread::sleep(Duration::from_millis(1500)); // every member counts C
+        let start = Instant::now();
+        loop {
+            let on = (own(&a, &mut runs_a), own(&b, &mut runs_b), own(&c, &mut runs_c));
+            assert_eq!(on.1, [1], "B keeps part 1: {on:?}");
+            if on.2 == [0] {
+                break;
+            }
+            for held in runs_a.iter() {
+                a.failed(*held);
+            }
+            assert!(start.elapsed() < Duration::from_secs(7), "C never took part 0: {on:?}");
+            thread::sleep(Duration::from_millis(50));
+        }
+        let steady = Instant::now();
+        while steady.elapsed() < Duration::from_secs(2) {
+            assert_eq!(
+                (own(&a, &mut runs_a), own(&b, &mut runs_b), own(&c, &mut runs_c)),
+                (vec![], vec![1], vec![0]),
+                "no part moves"
+            );
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// The same with C played by the test: a member key, and nothing more.
+    /// While C lives, B leaves part 0 to it and the part waits; once C leaves,
+    /// B takes the part above its share and gives part 1 up, which A takes.
+    #[test]
+    #[ignore]
+    fn a_member_at_its_share_leaves_a_marked_part_to_one_with_room() {
+        let server = Server::start();
+        let bucket = bucket(&server, 2);
+        let stop = Arc::new(AtomicBool::new(false));
+        let c = {
+            let (kv, stop) = (bucket.kv.clone(), stop.clone());
+            thread::spawn(move || {
+                while !stop.load(Ordering::SeqCst) {
+                    let _ = kv.put("kafka_q.member.C", b"C");
+                    thread::sleep(Duration::from_millis(200));
+                }
+                kv.delete("kafka_q.member.C").unwrap();
+            })
+        };
+        thread::sleep(Duration::from_millis(300));
+        let a = Share::join_as(&bucket, "kafka_q", "test", "A");
+        a.set_parts(2);
+        let (mut runs_a, mut runs_b) = (BTreeSet::new(), BTreeSet::new());
+        until("A takes part 0, its share of one", Duration::from_secs(5), || own(&a, &mut runs_a) == [0]);
+        let b = Share::join_as(&bucket, "kafka_q", "test", "B");
+        b.set_parts(2);
+        until("B takes part 1", Duration::from_secs(5), || own(&b, &mut runs_b) == [1]);
+        let start = Instant::now();
+        let given = loop {
+            if !own(&a, &mut runs_a).contains(&0) {
+                break Instant::now();
+            }
+            for held in runs_a.iter() {
+                a.failed(*held);
+            }
+            assert!(start.elapsed() < Duration::from_secs(8), "never given up");
+            thread::sleep(Duration::from_millis(50));
+        };
+        while given.elapsed() < Duration::from_millis(2500) {
+            assert_eq!(own(&b, &mut runs_b), [1], "B keeps part 1 and leaves part 0 to C");
+            assert_eq!(holder(&bucket, "kafka_q.0"), None, "part 0 waits for C");
+            thread::sleep(Duration::from_millis(50));
+        }
+        // C leaves: no member with room is left but A, which marked part 0
+        stop.store(true, Ordering::SeqCst);
+        c.join().unwrap();
+        until("B takes part 0 above its share and gives part 1 up", Duration::from_secs(3), || own(&b, &mut runs_b) == [0]);
+        assert!(given.elapsed() < Duration::from_secs(6), "within A's mark");
+        until("A takes part 1", Duration::from_secs(3), || own(&a, &mut runs_a) == [1]);
+    }
+
+    /// Another writer takes part 0 of A's two. The line that says so names
+    /// the holder from A's view, never by asking the bus, which here would not
+    /// answer (a user denied `$JS.API.STREAM.MSG.GET` and `DIRECT.GET`: each
+    /// such request waits 10 s for its timeout). Meanwhile the thread renews
+    /// part 1 on time, and nobody else can take it.
+    #[test]
+    #[ignore]
+    fn a_lost_part_is_named_without_asking_the_bus() {
+        let conf = std::env::temp_dir().join(format!("vejas-lease-noget-{}.conf", std::process::id()));
+        std::fs::write(
+            &conf,
+            "authorization {\n  users = [\n    { user: \"admin\", password: \"admin\" }\n    { user: \"noget\", password: \"noget\", permissions: { publish: { deny: [\"$JS.API.STREAM.MSG.GET.>\", \"$JS.API.DIRECT.GET.>\"] } } }\n  ]\n}\n",
+        )
+        .unwrap();
+        let server = Server::start_with(&["-c", conf.to_str().unwrap()]);
+        let _ = std::fs::remove_file(&conf);
+        let admin = bucket_at(&format!("nats://admin:admin@127.0.0.1:{}", server.port()), 2);
+        let noget = bucket_at(&format!("nats://noget:noget@127.0.0.1:{}", server.port()), 2);
+        let a = Share::join_as(&noget, "kafka_g", "test", "A");
+        a.set_parts(2);
+        until("A takes both", Duration::from_secs(8), || a.running().len() == 2);
+        let part1 = *a.running().iter().find(|held| held.part == 1).unwrap();
+        admin.kv.put("kafka_g.0", b"X").unwrap();
+        until("A loses part 0", Duration::from_secs(3), || !a.running().iter().any(|held| held.part == 0));
+        // three TTLs, in which a thread waiting 10 s for a name would let
+        // part 1 age out
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(6) {
+            assert!(a.running().contains(&part1), "part 1 is kept");
+            assert!(admin.kv.create("kafka_g.1", b"Z").is_err(), "nobody else can take part 1");
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    /// A fence from async code panics, as the module's doc says. Its part is
+    /// not left busy: the thread renews it again, and a fence from a thread
+    /// of the owner's holds.
+    #[test]
+    #[ignore]
+    fn a_fence_that_panics_leaves_its_part_to_the_thread() {
+        let server = Server::start();
+        let bucket = bucket(&server, 1);
+        let a = Share::join_as(&bucket, "kafka_p", "test", "A");
+        a.set_parts(1);
+        until("A takes the part", Duration::from_secs(5), || a.running().len() == 1);
+        let held = a.running()[0];
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let fenced = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| runtime.block_on(async { a.renew(held) })));
+        assert!(fenced.is_err(), "a fence from async code panics");
+        let part = || a.inner.state().held.get(&0).map(|part| (part.revision, part.busy));
+        let (before, busy) = part().expect("still held");
+        assert!(!busy, "not left busy");
+        until("the thread renews it again", Duration::from_secs(2), || part().is_some_and(|(revision, _)| revision != before));
+        assert!(a.renew(held), "a fence from a thread holds");
+    }
+
+    /// A unit's name is escaped in its keys, as a token: `orders.v1` would
+    /// otherwise put its parts under the unit `orders`.
+    #[test]
+    #[ignore]
+    fn a_unit_name_is_escaped_in_its_keys() {
+        let server = Server::start();
+        let bucket = bucket(&server, 2);
+        let a = Share::join_as(&bucket, "orders.v1", "test", "A");
+        a.set_parts(1);
+        until("A takes the part", Duration::from_secs(5), || a.running().len() == 1);
+        assert_eq!(holder(&bucket, "orders=2Ev1.0").as_deref(), Some("A"));
+        until("its member key", Duration::from_secs(2), || holder(&bucket, "orders=2Ev1.member.A").is_some());
+        assert_eq!(holder(&bucket, "orders.v1.0"), None);
     }
 
     /// A part given up and never released by its owner is renewed for a TTL,
@@ -1726,7 +2328,47 @@ mod tests {
         assert!(matches!(got, Some(Singleton::Leased(_))), "under its lease");
         eprintln!("B leads {:.1} s after the server came back", thawed.elapsed().as_secs_f64());
         assert_eq!(holder(&bucket, "solo").as_deref(), Some("B"));
-        assert!(a.lost(), "A's renewal failed while the server was stopped");
+        assert!(a.lost(), "A lost its lease while the server was stopped");
+    }
+
+    /// The server stalls (SIGSTOP) under a singleton and a share's part, with
+    /// a TTL of 3 s: no renewal comes back, and none fails before the
+    /// client's 5 s. Each holder counts its lease lost before its key could
+    /// age out, at the deadline, a fifth of a TTL before: in a partition
+    /// where the others reach the server, it stops before another instance
+    /// can take the part.
+    #[test]
+    #[ignore]
+    fn a_holder_stops_before_its_key_can_age_out() {
+        let server = Server::start();
+        let bucket = bucket(&server, 3);
+        let one = acquire_as(&bucket, "solo_d", "test", "A", || true).expect("A holds it");
+        let share = Share::join_as(&bucket, "kafka_d", "test", "A");
+        share.set_parts(1);
+        until("A takes the part", Duration::from_secs(5), || share.running().len() == 1);
+        // the time of the last renewal that came back, while the part is held
+        let renewed = |share: &Share| share.inner.state().held.get(&0).map(|part| part.renewed);
+        server.freeze(true);
+        let start = Instant::now();
+        let (mut last, mut lost): ([Option<Instant>; 2], [Option<Duration>; 2]) = ([None; 2], [None; 2]);
+        while start.elapsed() < Duration::from_secs(5) && lost.iter().any(Option::is_none) {
+            for (i, held) in [&one.share, &share].into_iter().enumerate() {
+                match renewed(held) {
+                    Some(at) => last[i] = Some(at),
+                    None if lost[i].is_none() => lost[i] = last[i].map(|at| at.elapsed()),
+                    None => {}
+                }
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(one.lost(), "the singleton says it lost its lease");
+        assert!(share.running().is_empty(), "the part left running()");
+        server.freeze(false);
+        for (what, after) in ["the singleton", "the part"].into_iter().zip(lost) {
+            let after = after.unwrap_or_else(|| panic!("{what}: not lost within 5 s of the freeze"));
+            assert!(after >= Duration::from_millis(2350), "{what}: lost {after:?} after its last renewal, before the deadline");
+            assert!(after < Duration::from_secs(3), "{what}: lost {after:?} after its last renewal, past the TTL");
+        }
     }
 
     /// The share's watch cannot open: the server never answers its consumer
@@ -1760,8 +2402,9 @@ mod tests {
     }
 
     /// The bus stalls under a share of two parts. Its owner's calls that take
-    /// only the lock never wait on the bus, and the two renewals go out
-    /// together: both parts are lost at once, not one timeout apart.
+    /// only the lock never wait on the bus, the two renewals go out together,
+    /// and the thread never waits on a write: both parts are lost at once, at
+    /// the deadline, and not when a write gives up 5 s after it went out.
     #[test]
     #[ignore]
     fn an_owner_never_waits_on_the_bus() {
@@ -1794,6 +2437,9 @@ mod tests {
         assert_eq!(left.len(), 2, "both parts lost while the bus did not answer: {left:?}");
         let (first, last) = (left[&0].min(left[&1]), left[&0].max(left[&1]));
         assert!(last - first < Duration::from_secs(1), "lost together, not one timeout apart: {left:?}");
+        // the last renewal that came back went out before the freeze: the
+        // deadline falls 1.6 s after it at the latest, seen within a tick
+        assert!(last < Duration::from_secs(3), "lost at the deadline, not when a write gave up: {left:?}");
     }
 
     /// A newcomer finds the keys of a member that crashed just before. It
