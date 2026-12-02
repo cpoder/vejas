@@ -1615,6 +1615,82 @@ mod tests {
         assert_eq!(fetched.next_offset, 6);
     }
 
+    /// Vejas patch (ADR-0044): a control batch with no record, as the log
+    /// cleaner leaves one, is skipped as the Java consumer skips it: it is no
+    /// ABORT, so a producer whose transaction is aborting stays so, and its
+    /// offset moves the next fetch on.
+    #[test]
+    fn an_empty_control_batch_is_skipped_as_the_java_consumer_skips_it() {
+        use crate::protocol::traits::WriteType;
+
+        let batch = |offset: i64, producer_id: i64, records: ControlBatchOrRecords| {
+            let is_transactional = producer_id == 7;
+            let mut bytes = vec![];
+            RecordBatch {
+                base_offset: offset,
+                partition_leader_epoch: 0,
+                last_offset_delta: 0,
+                first_timestamp: 1_000,
+                max_timestamp: 1_000,
+                producer_id,
+                producer_epoch: 0,
+                base_sequence: 0,
+                records,
+                compression: RecordBatchCompression::NoCompression,
+                is_transactional,
+                timestamp_type: RecordBatchTimestampType::CreateTime,
+            }
+            .write(&mut bytes)
+            .unwrap();
+            bytes
+        };
+        let data = |offset: i64, producer_id: i64, value: &str| {
+            let record = ProtocolRecord {
+                timestamp_delta: 0,
+                offset_delta: 0,
+                key: None,
+                value: Some(value.as_bytes().to_vec()),
+                headers: vec![],
+            };
+            batch(offset, producer_id, ControlBatchOrRecords::Records(vec![record]))
+        };
+        let marker = |offset: i64, producer_id: i64, marker: ControlBatchRecord| {
+            batch(offset, producer_id, ControlBatchOrRecords::ControlBatch(marker))
+        };
+        let records = [
+            // producer 7's transaction, aborted, with an emptied marker in it
+            data(0, 7, "a0"),
+            marker(1, 7, ControlBatchRecord::Empty),
+            data(2, 7, "a1"),
+            marker(3, 7, ControlBatchRecord::Abort),
+            // its next one, committed
+            data(4, 7, "c0"),
+            marker(5, 7, ControlBatchRecord::Commit),
+            // an emptied marker of an idempotent producer, then its records
+            marker(6, 9, ControlBatchRecord::Empty),
+            data(7, 9, "d0"),
+        ]
+        .concat();
+        let partition = FetchResponsePartition {
+            partition_index: Int32(0),
+            error_code: None,
+            high_watermark: Int64(8),
+            last_stable_offset: Some(Int64(8)),
+            aborted_transactions: vec![FetchResponseAbortedTransaction {
+                producer_id: Int64(7),
+                first_offset: Int64(0),
+            }],
+            records,
+        };
+
+        let fetched = read_fetched("t", 0, partition, 0, DEFAULT_MAX_DECODED_BYTES).unwrap();
+        assert_eq!(
+            values(&fetched.records),
+            vec![(4, "c0".to_string()), (7, "d0".to_string())]
+        );
+        assert_eq!(fetched.next_offset, 8);
+    }
+
     /// Vejas patch (ADR-0044): a first batch past the decode limit is refused
     /// with its offsets and the limit, for a consumer to set aside; a later
     /// one ends the fetch before it, and the next fetch starts at it.

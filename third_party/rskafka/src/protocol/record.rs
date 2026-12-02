@@ -282,6 +282,10 @@ pub enum ControlBatchRecord {
     /// which a fetch skips, as the Java consumer does.
     #[cfg_attr(test, proptest(skip))]
     Unknown(i16),
+    /// Vejas patch (ADR-0044): a control batch with no record in it, as the
+    /// log cleaner leaves one: a marker with no effect, which a fetch skips,
+    /// as the Java consumer does.
+    Empty,
 }
 
 impl<R> ReadType<R> for ControlBatchRecord
@@ -366,6 +370,11 @@ where
             Self::Abort => 0,
             Self::Commit => 1,
             Self::Unknown(t) => *t,
+            Self::Empty => {
+                return Err(WriteError::Malformed(
+                    "an empty control batch holds no control record".into(),
+                ));
+            }
         };
         Int16(t).write(writer)?;
 
@@ -623,6 +632,15 @@ impl RecordBatchBody {
         R: Read,
     {
         if is_control {
+            // Vejas patch (ADR-0044): the log cleaner keeps the last batch of a
+            // producer the broker still tracks, for its epoch and sequence.
+            // When that batch is a marker whose record the cleaner drops, it
+            // keeps the batch with no record in it (`RETAIN_EMPTY`). The Java
+            // consumer reads such a batch as no ABORT and skips it. Upstream
+            // refused it, and the fetch stopped there.
+            if n_records == 0 {
+                return Ok(ControlBatchOrRecords::ControlBatch(ControlBatchRecord::Empty));
+            }
             if n_records != 1 {
                 return Err(ReadError::Malformed(
                     format!("Expected 1 control record but got {}", n_records).into(),
@@ -987,6 +1005,8 @@ impl RecordBatchBodyRef<'_> {
         W: Write,
     {
         match records {
+            // Vejas patch (ADR-0044): written as the log cleaner leaves it
+            ControlBatchOrRecords::ControlBatch(ControlBatchRecord::Empty) => Ok(()),
             ControlBatchOrRecords::ControlBatch(control_batch) => {
                 // Vejas patch (ADR-0044): a control batch holds one record. Its
                 // key is the control record; its value, a version and the
@@ -1060,6 +1080,7 @@ where
 
         // records
         let n_records = match &self.records {
+            ControlBatchOrRecords::ControlBatch(ControlBatchRecord::Empty) => 0,
             ControlBatchOrRecords::ControlBatch(_) => 1,
             ControlBatchOrRecords::Records(records) => records.len(),
         };
@@ -1720,6 +1741,38 @@ mod tests {
             err.to_string(),
             "Malformed data: Invalid control batch record version: -1",
         );
+    }
+
+    /// Vejas patch (ADR-0044): a control batch with no record, as the log
+    /// cleaner of Kafka 4.4.0 left it on a compacted topic a transactional
+    /// producer wrote (the second review of #90): offset 1, producer 7, no
+    /// first timestamp. It reads as a marker with no effect, and is written
+    /// again the same.
+    #[test]
+    fn test_an_empty_control_batch_is_a_marker_with_no_effect() {
+        let data = from_hex(
+            "00000000000000010000003100000000028fe5ad72003000000000ffffffffffffffff\
+             000001a2362c0b8500000000000000070001ffffffff00000000",
+        );
+        assert_eq!(data.len(), 61);
+        let batch = RecordBatch::read(&mut Cursor::new(&data)).unwrap();
+        assert_eq!(
+            batch.records,
+            ControlBatchOrRecords::ControlBatch(ControlBatchRecord::Empty)
+        );
+        assert_eq!((batch.base_offset, batch.last_offset_delta), (1, 0));
+        assert_eq!((batch.producer_id, batch.producer_epoch), (7, 1));
+        assert!(batch.is_transactional);
+
+        let mut again = vec![];
+        batch.write(&mut again).unwrap();
+        assert_eq!(again, data);
+
+        // more than one record is still refused
+        let mut two = data.clone();
+        two[57..61].copy_from_slice(&2i32.to_be_bytes());
+        let err = RecordBatch::read(&mut Cursor::new(reseal(two))).unwrap_err();
+        assert!(err.to_string().contains("Expected 1 control record but got 2"), "{err}");
     }
 
     /// Vejas patch (ADR-0044): a key version or a type the client does not

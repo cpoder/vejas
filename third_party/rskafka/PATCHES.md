@@ -115,7 +115,14 @@ ABORT or a COMMIT keeps its meaning, and a marker of another type is skipped.
 Each new version or type is logged once for the process. Upstream refused
 both, so a broker newer than the client would have made the marker of every
 transaction a batch to set aside. A negative version is still refused, as Java
-refuses it. `extract_records` uses the list as the Java consumer does
+refuses it. A control batch with no record reads as an empty marker
+(`ControlBatchRecord::Empty`), which is no ABORT, and is skipped, as the Java
+consumer skips it (`containsAbortMarker`). The log cleaner leaves one when it
+drops a marker's record but keeps the batch for its producer's epoch and
+sequence (`RETAIN_EMPTY`). Upstream refused it, and the fetch stopped there:
+the second review of #90 found one on a compacted topic a transactional
+producer had written, on Kafka 4.4.0 and 3.7.2. `extract_records` uses the
+list as the Java consumer does
 (`CompletedFetch`): a producer joins the aborting set at the first offset of
 one of its aborted transactions, its transactional batches are left out from
 there, and its ABORT marker takes it out of the set again. Markers are never
@@ -142,7 +149,13 @@ of an unknown type. In `record.rs`,
 `test_control_batch_record_unknown_type_is_read`,
 `test_control_batch_record_negative_version_is_refused` and
 `test_an_unknown_marker_is_logged_once` replace upstream's two tests that
-wanted a refusal. `the_stream_moves_on_past_a_fetch_of_markers_only` is in
+wanted a refusal. `test_an_empty_control_batch_is_a_marker_with_no_effect`
+reads the 61 bytes Kafka 4.4.0's log cleaner wrote, and
+`an_empty_control_batch_is_skipped_as_the_java_consumer_skips_it` reads
+emptied markers in a fetch, one inside an aborted transaction. No test runs
+against a broker: the cleaner leaves such a batch only once a transaction left
+open is fenced and two cleaner passes have run, minutes that depend on its
+timing. `the_stream_moves_on_past_a_fetch_of_markers_only` is in
 `consumer.rs`.
 Against a broker, `aborted_transactions_of_a_java_producer_are_left_out` reads
 what the broker's own transactional copier wrote with random aborts
@@ -329,9 +342,10 @@ Patches 6 and 7 and the fixes the review of step 1 found are above. Open:
 - **kafka-in (step 3b)** bounds how many batches decode at once in one
   instance: the memory one fetch may take, above, counts that many times at
   most.
-- **A control batch that does not hold exactly one record** is still
-  refused, as upstream refused it. The Java consumer reads the first record,
-  if there is one, and skips the batch. No broker writes such a batch.
+- **A control batch of more than one record** is still refused, as upstream
+  refused it. The Java consumer reads the first record and skips the batch.
+  Brokers write markers of one record, and the log cleaner leaves them with
+  none.
 
 ## Tests
 
@@ -424,7 +438,8 @@ Not filed yet. Each could go as an issue as it stands.
   record starts, though a marker keeps it in the record's key, so a fetch that
   meets a marker fails. Read from the key, a newer key version or an unknown
   type would fail it too, where the Java consumer reads the first as version 0
-  and skips the second. With `read_committed`, the list of aborted
+  and skips the second, and so does a control batch the log cleaner emptied.
+  With `read_committed`, the list of aborted
   transactions is read and never used, and their records are handed out.
 - **A refused login is retried forever.** With the default backoff, which has
   no deadline, a wrong password is retried like a broken connection, and the
