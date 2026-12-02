@@ -11,8 +11,9 @@
 //! e2e/kafka/broker.sh stop /tmp/kafka-test
 //! ```
 //!
-//! KAFKA_PLAINTEXT, KAFKA_SASL_PLAINTEXT and KAFKA_SASL_SSL are host:port, and
-//! KAFKA_CA is the PEM file of the CA that signed the broker's certificate.
+//! KAFKA_PLAINTEXT, KAFKA_SASL_PLAINTEXT and KAFKA_SASL_SSL are host:port,
+//! KAFKA_CA is the PEM file of the CA that signed the broker's certificate, and
+//! KAFKA_TXN_TOPIC names the topic the broker's transactional copier wrote.
 use std::{
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -335,11 +336,11 @@ async fn a_log_append_time_topic_gives_the_brokers_time() {
 }
 
 /// Patch 6, against a broker: its transactional copier copied the 60 records
-/// of txn-in into txn-out in transactions of 3, aborting some at random and
-/// copying their records again (e2e/kafka/broker.sh). Fetched a few hundred
-/// bytes at a time, txn-out gives txn-in once and in order: the records of
-/// the aborted transactions are left out, and the fetches move on past the
-/// markers.
+/// of txn-in into the topic KAFKA_TXN_TOPIC names, in transactions of 3,
+/// aborting some at random and copying their records again; broker.sh runs it
+/// until the log holds aborted records. Fetched a few hundred bytes at a time,
+/// the topic gives txn-in once and in order: the records of the aborted
+/// transactions are left out, and the fetches move on past the markers.
 #[tokio::test]
 #[ignore = "needs the broker of e2e/kafka/broker.sh"]
 async fn aborted_transactions_of_a_java_producer_are_left_out() {
@@ -347,8 +348,9 @@ async fn aborted_transactions_of_a_java_producer_are_left_out() {
         .build()
         .await
         .unwrap();
+    let topic = env("KAFKA_TXN_TOPIC");
     let partition = client
-        .partition_client("txn-out", 0, UnknownTopicHandling::Retry)
+        .partition_client(topic.as_str(), 0, UnknownTopicHandling::Retry)
         .await
         .unwrap();
     let (mut offset, mut got, mut fetches, mut empty) = (0, vec![], 0, 0);
@@ -380,7 +382,7 @@ async fn aborted_transactions_of_a_java_producer_are_left_out() {
         "no transaction was aborted: {high_watermark} offsets"
     );
     println!(
-        "txn-out: {high_watermark} offsets, {fetches} fetches, {empty} of them with no record"
+        "{topic}: {high_watermark} offsets, {fetches} fetches, {empty} of them with no record"
     );
 }
 

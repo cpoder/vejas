@@ -13,7 +13,8 @@
 #
 # <dir> gets the certificates, the configuration, the container's name and an
 # env file with what the tests read: KAFKA_PLAINTEXT, KAFKA_SASL_PLAINTEXT,
-# KAFKA_SASL_SSL and KAFKA_CA. The listeners are on 127.0.0.1 from KAFKA_PORT
+# KAFKA_SASL_SSL, KAFKA_CA, and KAFKA_TXN_TOPIC, the topic the broker's
+# transactional copier wrote. The listeners are on 127.0.0.1 from KAFKA_PORT
 # (default 49092): plaintext on it, the controller on +1, SASL over plaintext
 # on +2 and SASL over TLS on +3.
 set -euo pipefail
@@ -136,26 +137,39 @@ START
   done
 
   # committed and aborted transactions: the broker's own copier copies the 60
-  # records of txn-in into txn-out in transactions of 3, aborts some of them at
-  # random and copies their records again. Read committed, txn-out holds
-  # txn-in, once and in order.
-  local t
-  for t in txn-in txn-out; do
-    docker exec "$name" $bin/kafka-topics.sh $bs --create --topic "$t" --partitions 1 >/dev/null
-  done
+  # records of txn-in into a topic in transactions of 3, aborts some of them at
+  # random and copies their records again. Read committed, the topic holds
+  # txn-in, once and in order. A run may abort nothing, about 3 times in
+  # 10,000, so the copier runs again, into a topic of its own, until the log
+  # holds aborted records: 5 runs at most.
+  docker exec "$name" $bin/kafka-topics.sh $bs --create --topic txn-in --partitions 1 >/dev/null
   seq 0 59 | sed 's/^/t/' \
     | docker exec -i "$name" $bin/kafka-console-producer.sh $bs --topic txn-in 2>&1 | quiet || true
-  docker exec "$name" $bin/kafka-run-class.sh org.apache.kafka.tools.TransactionalMessageCopier \
-    --broker-list "localhost:$p" --transactional-id vejas-copier --consumer-group vejas-copier \
-    --input-topic txn-in --input-partition 0 --output-topic txn-out \
-    --transaction-size 3 --max-messages 60 --enable-random-aborts > "$dir/copier.log" 2>&1 \
-    || { quiet < "$dir/copier.log" | tail -20 >&2; die "the transactional copier failed"; }
+  local run txn_topic logged
+  for run in 1 2 3 4 5; do
+    txn_topic="txn-out-$run"
+    docker exec "$name" $bin/kafka-topics.sh $bs --create --topic "$txn_topic" --partitions 1 >/dev/null
+    docker exec "$name" $bin/kafka-run-class.sh org.apache.kafka.tools.TransactionalMessageCopier \
+      --broker-list "localhost:$p" --transactional-id "vejas-copier-$run" \
+      --consumer-group "vejas-copier-$run" --input-topic txn-in --input-partition 0 \
+      --output-topic "$txn_topic" --transaction-size 3 --max-messages 60 --enable-random-aborts \
+      > "$dir/copier.log" 2>&1 \
+      || { quiet < "$dir/copier.log" | tail -20 >&2; die "the transactional copier failed"; }
+    # the records of the log, read uncommitted: more than 60 once an aborted
+    # transaction wrote some
+    logged=$(docker exec "$name" $bin/kafka-console-consumer.sh $bs --topic "$txn_topic" \
+      --from-beginning --max-messages 61 --timeout-ms 10000 2>/dev/null | grep -cE '^t[0-9]+$' || true)
+    [ "$logged" -gt 60 ] && break
+    [ "$logged" -lt 60 ] && die "$txn_topic: $logged records read back, 60 at least were written"
+    [ "$run" = 5 ] && die "the transactional copier aborted no transaction in 5 runs"
+  done
 
   {
     echo "KAFKA_PLAINTEXT=localhost:$p"
     echo "KAFKA_SASL_PLAINTEXT=localhost:$((p + 2))"
     echo "KAFKA_SASL_SSL=localhost:$((p + 3))"
     echo "KAFKA_CA=$dir/certs/ca.pem"
+    echo "KAFKA_TXN_TOPIC=$txn_topic"
   } > "$dir/env"
   echo "broker.sh: Apache Kafka $tag up as $name; the tests read $dir/env"
 }
