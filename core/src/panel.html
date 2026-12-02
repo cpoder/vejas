@@ -1195,7 +1195,11 @@ function stopChecks(shape, ctx) {
     const kw = r.kind === 'else' ? 'Otherwise' : 'When';
     if (r.projectable && r.kind !== 'else') return `<div class="rule" data-slot><span class="kw">${kw}</span> <code class="cond how">${codeHtml(r.when, ctx, r.literals)}</code>, ${thenHtml(r.then)}</div>`;
     if (r.projectable) return `<div class="rule" data-slot><span class="kw">${kw}</span>, ${thenHtml(r.then)}</div>`;
-    return `<div class="rule raw"><span class="kw">${kw}</span> <code>${esc(r.raw)}</code><span class="hint">A composed condition: ask the agent to change it, it is not edited here.</span></div>`;
+    // verbatim, but its business values are chips: the expert changes a threshold
+    // where it is used, and the form of the condition stays the agent's
+    const lits = (r.literals || []).filter(n => ctx.entries[n]);
+    if (!lits.length) return `<div class="rule raw"><span class="kw">${kw}</span> <code>${esc(r.raw)}</code><span class="hint">A composed condition: ask the agent to change it, it is not edited here.</span></div>`;
+    return `<div class="rule raw" data-slot><span class="kw">${kw}</span> <code class="how">${codeHtml(r.raw, ctx, lits)}</code><span class="hint">A composed condition: change its yellow ${lits.length === 1 ? 'value' : 'values'} here, and ask the agent for the rest.</span></div>`;
   });
   const steps = shape.steps || [], sends = shape.sends || [];
   const onlyInside = sends.length && sends.every(s => s.inside === 'when') && !steps.some(s => s.kind === 'invoke' || s.kind === 'emit');

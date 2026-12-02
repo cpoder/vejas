@@ -502,21 +502,41 @@ fn render_atom(e: &Expr) -> Option<String> {
     }
 }
 
-/// Collect the surface-constant names an operand references (UPPERCASE Vars that
-/// exist in the flow's surface) — those become the inline-editable literals.
+/// Collect the surface-constant names an expression references (UPPERCASE Vars
+/// that exist in the flow's surface), wherever they sit in it: those become the
+/// inline-editable literals, in a projected comparison and in a raw condition.
 fn collect_surface_refs(e: &Expr, surface: &[String], out: &mut Vec<String>) {
     match e {
-        Expr::Var(n) if surface.iter().any(|s| s == n) => {
-            if !out.contains(n) {
+        Expr::Var(n) => {
+            if surface.iter().any(|s| s == n) && !out.contains(n) {
                 out.push(n.clone());
             }
         }
-        Expr::Field(b, _, _) => collect_surface_refs(b, surface, out),
-        Expr::Index(b, i, ..) => {
-            collect_surface_refs(b, surface, out);
-            collect_surface_refs(i, surface, out);
+        Expr::Lit(_) => {}
+        Expr::FString(parts) => {
+            for p in parts {
+                if let FStringPart::Expr(e) = p {
+                    collect_surface_refs(e, surface, out);
+                }
+            }
         }
-        _ => {}
+        Expr::Doc(fields) | Expr::Invoke(_, fields) => {
+            for (_, v) in fields {
+                collect_surface_refs(v, surface, out);
+            }
+        }
+        Expr::Array(items) | Expr::Call(_, items) => {
+            for i in items {
+                collect_surface_refs(i, surface, out);
+            }
+        }
+        Expr::Field(b, _, _) | Expr::Projection(b) | Expr::Unary(_, b) => {
+            collect_surface_refs(b, surface, out)
+        }
+        Expr::Index(a, b) | Expr::Filter(a, b) | Expr::Bin(_, a, b) => {
+            collect_surface_refs(a, surface, out);
+            collect_surface_refs(b, surface, out);
+        }
     }
 }
 
@@ -607,9 +627,14 @@ pub fn flow_rules(prog: &Program, src: &str, surface: &[SurfaceEntry]) -> Vec<Va
                     "kind": kind, "projectable": true,
                     "when": when, "then": then, "literals": literals,
                 })),
-                _ => rules.push(json!({
-                    "kind": kind, "projectable": false, "raw": raw,
-                })),
+                // shown verbatim, its business values still editable in place
+                _ => {
+                    let mut literals = Vec::new();
+                    collect_surface_refs(cond, &names, &mut literals);
+                    rules.push(json!({
+                        "kind": kind, "projectable": false, "raw": raw, "literals": literals,
+                    }))
+                }
             }
         }
         if let Some(body) = otherwise {
@@ -3945,6 +3970,22 @@ mod tests {
     }
 
     #[test]
+    fn a_composed_condition_still_names_its_business_values() {
+        // the README's example, as an agent wrote it: the threshold sits inside
+        // arithmetic, so the guard is raw, and the panel still needs its name
+        let src = "source \"vx.demo.orders\"\n\
+                   ALERT_THRESHOLD_EUR = 1000\n\
+                   if total_cents > ALERT_THRESHOLD_EUR * 100:\n\
+                     emit \"vx.slack.out\", { text: \"big\" }\n\
+                   end\n";
+        let prog = parse(src).unwrap();
+        let rules = flow_rules(&prog, src, &prog.surface);
+        assert_eq!(rules[0]["projectable"], false);
+        assert_eq!(rules[0]["raw"], "total_cents > ALERT_THRESHOLD_EUR * 100");
+        assert_eq!(rules[0]["literals"], json!(["ALERT_THRESHOLD_EUR"]));
+    }
+
+    #[test]
     fn rules_projection_faithful_or_raw() {
         let src = "source \"vx.orders.in\"\n\
                    MIN_TOTAL_EUR = 1000\n\
@@ -3966,6 +4007,7 @@ mod tests {
         // arm 2: composed (and) → RAW, verbatim source, no paraphrase
         assert_eq!(rules[1]["projectable"], false);
         assert_eq!(rules[1]["raw"], "event.total > 0 and event.status == \"OPEN\"");
+        assert_eq!(rules[1]["literals"], json!([]));
         // else: simple action → projectable, no condition
         assert_eq!(rules[2]["kind"], "else");
         assert_eq!(rules[2]["projectable"], true);
