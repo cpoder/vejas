@@ -292,3 +292,51 @@ where
         .await
         .map_err(Error::RetryFailed)?
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Vejas patch (ADR-0044): a controller request whose connection meets a
+    /// refused login fails at once, where upstream retried it until the
+    /// backoff deadline.
+    #[tokio::test]
+    async fn a_refused_login_to_the_controller_is_not_retried() {
+        use crate::{connection::Error as ConnectionError, messenger::SaslError};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct NoBroker;
+        impl BrokerCache for &NoBroker {
+            type R = ();
+            type E = Error;
+            async fn get(&self) -> Result<(Arc<()>, BrokerCacheGeneration)> {
+                unreachable!()
+            }
+            async fn invalidate(&self, _reason: &'static str, _gen: BrokerCacheGeneration) {}
+        }
+
+        let attempts = AtomicUsize::new(0);
+        let result: Result<()> = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            maybe_retry(
+                &BackoffConfig::default(),
+                &NoBroker,
+                "create_topic",
+                || async {
+                    attempts.fetch_add(1, Ordering::SeqCst);
+                    Err(ErrorOrThrottle::Error((
+                        Error::Connection(ConnectionError::SaslFailed(SaslError::Refused {
+                            error: ProtocolError::SaslAuthenticationFailed,
+                            message: None,
+                        })),
+                        None,
+                    )))
+                },
+            ),
+        )
+        .await
+        .expect("the refused login was retried");
+        assert!(matches!(result, Err(Error::Connection(e)) if e.is_login_refused()));
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    }
+}

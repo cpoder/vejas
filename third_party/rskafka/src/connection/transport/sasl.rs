@@ -25,10 +25,10 @@ use crate::messenger::SaslError;
 pub(crate) const MIN_ITERATIONS: u32 = 4096;
 
 /// The most: the broker's own ceiling, 16384, which it refuses to store a
-/// credential above (KIP-554). The key is derived on the task that connects,
-/// and 16384 rounds of SHA-512 take a few milliseconds there; the 1,000,000
-/// this patch allowed first took about a second of CPU on the unit's
-/// current-thread runtime (Vejas patch, ADR-0044).
+/// credential above (KIP-554). The key is derived on the task that connects:
+/// 16384 rounds of SHA-512 take about 10 ms in a release build, where the
+/// 1,000,000 this patch allowed first, 61 times more, held the unit's
+/// current-thread runtime for over half a second (Vejas patch, ADR-0044).
 pub(crate) const MAX_ITERATIONS: u32 = 16384;
 
 #[derive(Debug, Clone)]
