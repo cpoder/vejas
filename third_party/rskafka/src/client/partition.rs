@@ -1307,77 +1307,89 @@ mod tests {
     /// Apache Kafka 3.7.2 sent, as they came off the wire after the
     /// correlation id. Two transactional producers of librdkafka 2.13.0, t1
     /// (producer id 5) and t2 (6), wrote LZ4 batches, and an idempotent one
-    /// (11) plain batches, to partition 0, in this order:
+    /// (12) plain batches, to partition 0 of topic txn4, in this order:
     ///
     /// | offsets | batch                                    |
     /// |---------|------------------------------------------|
     /// | 0-1     | a0 a1, t1's first transaction            |
-    /// | 2       | b0, t2's transaction                     |
+    /// | 2       | b0, t2's first transaction               |
     /// | 3       | c0, the idempotent producer              |
     /// | 4       | a2, t1                                   |
     /// | 5-6     | b1 b2, t2                                |
     /// | 7, 8    | t2's ABORT marker, then t1's COMMIT      |
-    /// | 9       | a3, t1's second transaction              |
-    /// | 10      | t1's ABORT marker                        |
-    /// | 11      | c1, the idempotent producer              |
+    /// | 9       | b3, t2's second transaction              |
+    /// | 10      | a3, t1's second transaction              |
+    /// | 11, 12  | t2's COMMIT marker, then t1's ABORT      |
+    /// | 13      | c1, the idempotent producer              |
     ///
     /// The broker lists two aborted transactions: t2's from offset 2 and t1's
-    /// from offset 9. The first response answers a fetch from offset 0, the
+    /// from offset 10. The first response answers a fetch from offset 0, the
     /// second a fetch from offset 5.
     const TXN_FROM_0: &str = "\
-        0000000000000001000474786e3300000001000000000000000000000000000c\
-        000000000000000c000000020000000000000006000000000000000200000000\
-        0000000500000000000000090000037c00000000000000000000006300000000\
-        022e64c2bf001300000001000001a235c29f87000001a235c29f870000000000\
-        0000050002000000000000000204224d1860408223000000cf8c010000000261\
+        0000000000000001000474786e3400000001000000000000000000000000000e\
+        000000000000000e000000020000000000000006000000000000000200000000\
+        00000005000000000000000a0000042c00000000000000000000006300000000\
+        02f96e5ccb001300000001000001a235d691f0000001a235d691f00000000000\
+        0000050003000000000000000204224d1860408223000000cf8c010000000261\
         7e61303a7801002810004800100248001f314800265078787878000000000000\
-        00000000000002000000560000000002a436672e001300000000000001a235c2\
-        9f8f000001a235c29f8f00000000000000060002000000000000000104224d18\
+        00000000000002000000560000000002648fe0c5001300000000000001a235d6\
+        91fb000001a235d691fb00000000000000060003000000000000000104224d18\
         60408216000000cf8c0100000002627e62303a78010024507878787800000000\
-        0000000000000000030000003b00000000026db532df000000000000000001a2\
-        35c29f97000001a235c29f97000000000000000b000000000000000000011200\
-        00000263046330000000000000000004000000560000000002775f5dc8001300\
-        000000000001a235c29f9a000001a235c29f9a00000000000000050002000000\
+        0000000000000000030000003b0000000002e5f7971d000000000000000001a2\
+        35d69202000001a235d69202000000000000000c000000000000000000011200\
+        000002630463300000000000000000040000005600000000026b3d982d001300\
+        000000000001a235d69207000001a235d6920700000000000000050003000000\
         020000000104224d1860408216000000cf8c0100000002617e61323a78010024\
-        50787878780000000000000000000000000500000063000000000239912b3600\
-        1300000001000001a235c29f9b000001a235c29f9b0000000000000006000200\
+        5078787878000000000000000000000000050000006300000000025f92c7d800\
+        1300000001000001a235d6920a000001a235d6920a0000000000000006000300\
         0000010000000204224d1860408223000000cf8c0100000002627e62313a7801\
         002810004800100248001f324800265078787878000000000000000000000000\
-        07000000420000000002890a0844003000000000000001a235c29f9f000001a2\
-        35c29f9f00000000000000060002ffffffff000000012000000008000000000c\
-        00000000000000000000000000000800000042000000000299ffecaf00300000\
-        0000000001a235c29fa1000001a235c29fa100000000000000050002ffffffff\
+        07000000420000000002a7026f29003000000000000001a235d69210000001a2\
+        35d6921000000000000000060003ffffffff000000012000000008000000000c\
+        00000000000000000000000000000800000042000000000217d56dca00300000\
+        0000000001a235d69212000001a235d6921200000000000000050003ffffffff\
         000000012000000008000000010c000000000000000000000000000009000000\
-        560000000002ba36a4bd001300000000000001a235c29fa1000001a235c29fa1\
-        00000000000000050002000000030000000104224d1860408216000000cf8c01\
-        00000002617e61333a7801002450787878780000000000000000000000000a00\
-        00004200000000020e538b98003000000000000001a235c29faa000001a235c2\
-        9faa00000000000000050002ffffffff000000012000000008000000000c0000\
-        0000000000000000000000000b0000003b0000000002eff85d6b000000000000\
-        000001a235c29faa000001a235c29faa000000000000000b0000000000010000\
-        000112000000026304633100\
+        56000000000281181e86001300000000000001a235d69211000001a235d69211\
+        00000000000000060003000000030000000104224d1860408216000000cf8c01\
+        00000002627e62333a7801002450787878780000000000000000000000000a00\
+        00005600000000022a0f1b4e001300000000000001a235d69218000001a235d6\
+        921800000000000000050003000000030000000104224d1860408216000000cf\
+        8c0100000002617e61333a780100245078787878000000000000000000000000\
+        0b0000004200000000022fb0466e003000000000000001a235d69220000001a2\
+        35d6922000000000000000060003ffffffff000000012000000008000000010c\
+        00000000000000000000000000000c000000420000000002ccfadb0e00300000\
+        0000000001a235d69223000001a235d6922300000000000000050003ffffffff\
+        000000012000000008000000000c00000000000000000000000000000d000000\
+        3b00000000028b5e6efd000000000000000001a235d69223000001a235d69223\
+        000000000000000c0000000000010000000112000000026304633100\
     ";
 
     const TXN_FROM_5: &str = "\
-        0000000000000001000474786e3300000001000000000000000000000000000c\
-        000000000000000c000000020000000000000006000000000000000200000000\
-        0000000500000000000000090000020200000000000000050000006300000000\
-        0239912b36001300000001000001a235c29f9b000001a235c29f9b0000000000\
-        0000060002000000010000000204224d1860408223000000cf8c010000000262\
+        0000000000000001000474786e3400000001000000000000000000000000000e\
+        000000000000000e000000020000000000000006000000000000000200000000\
+        00000005000000000000000a000002b200000000000000050000006300000000\
+        025f92c7d8001300000001000001a235d6920a000001a235d6920a0000000000\
+        0000060003000000010000000204224d1860408223000000cf8c010000000262\
         7e62313a7801002810004800100248001f324800265078787878000000000000\
-        00000000000007000000420000000002890a0844003000000000000001a235c2\
-        9f9f000001a235c29f9f00000000000000060002ffffffff0000000120000000\
-        08000000000c00000000000000000000000000000800000042000000000299ff\
-        ecaf003000000000000001a235c29fa1000001a235c29fa10000000000000005\
-        0002ffffffff000000012000000008000000010c000000000000000000000000\
-        000009000000560000000002ba36a4bd001300000000000001a235c29fa10000\
-        01a235c29fa100000000000000050002000000030000000104224d1860408216\
-        000000cf8c0100000002617e61333a7801002450787878780000000000000000\
-        000000000a0000004200000000020e538b98003000000000000001a235c29faa\
-        000001a235c29faa00000000000000050002ffffffff00000001200000000800\
-        0000000c00000000000000000000000000000b0000003b0000000002eff85d6b\
-        000000000000000001a235c29faa000001a235c29faa000000000000000b0000\
-        000000010000000112000000026304633100\
+        00000000000007000000420000000002a7026f29003000000000000001a235d6\
+        9210000001a235d6921000000000000000060003ffffffff0000000120000000\
+        08000000000c00000000000000000000000000000800000042000000000217d5\
+        6dca003000000000000001a235d69212000001a235d692120000000000000005\
+        0003ffffffff000000012000000008000000010c000000000000000000000000\
+        00000900000056000000000281181e86001300000000000001a235d692110000\
+        01a235d6921100000000000000060003000000030000000104224d1860408216\
+        000000cf8c0100000002627e62333a7801002450787878780000000000000000\
+        000000000a0000005600000000022a0f1b4e001300000000000001a235d69218\
+        000001a235d6921800000000000000050003000000030000000104224d186040\
+        8216000000cf8c0100000002617e61333a780100245078787878000000000000\
+        0000000000000b0000004200000000022fb0466e003000000000000001a235d6\
+        9220000001a235d6922000000000000000060003ffffffff0000000120000000\
+        08000000010c00000000000000000000000000000c000000420000000002ccfa\
+        db0e003000000000000001a235d69223000001a235d692230000000000000005\
+        0003ffffffff000000012000000008000000000c000000000000000000000000\
+        00000d0000003b00000000028b5e6efd000000000000000001a235d692230000\
+        01a235d69223000000000000000c000000000001000000011200000002630463\
+        3100\
     ";
 
     fn from_hex(s: &str) -> Vec<u8> {
@@ -1396,7 +1408,7 @@ mod tests {
             ApiVersion(Int16(4)),
         )
         .unwrap();
-        process_fetch_response(0, "txn3", response, 0).unwrap()
+        process_fetch_response(0, "txn4", response, 0).unwrap()
     }
 
     /// The values the records hold, up to the padding of the transactional
@@ -1439,10 +1451,11 @@ mod tests {
             vec![
                 (7, 6, ControlBatchRecord::Abort),
                 (8, 5, ControlBatchRecord::Commit),
-                (10, 5, ControlBatchRecord::Abort),
+                (11, 6, ControlBatchRecord::Commit),
+                (12, 5, ControlBatchRecord::Abort),
             ]
         );
-        assert_eq!(set.batches.len(), 10);
+        assert_eq!(set.batches.len(), 12);
     }
 
     /// Vejas patch (ADR-0044): a fetch hands out the committed records only,
@@ -1472,12 +1485,23 @@ mod tests {
         assert_eq!(
             committed(TXN_FROM_0, 0),
             (
-                all(&[(0, "a0"), (1, "a1"), (3, "c0"), (4, "a2"), (11, "c1")]),
-                12
+                all(&[
+                    (0, "a0"),
+                    (1, "a1"),
+                    (3, "c0"),
+                    (4, "a2"),
+                    (9, "b3"),
+                    (13, "c1")
+                ]),
+                14
             )
         );
-        // t2's transaction began before offset 5: the broker still lists it
-        assert_eq!(committed(TXN_FROM_5, 5), (all(&[(11, "c1")]), 12));
+        // t2's aborted transaction began before offset 5: the broker still
+        // lists it, and t2's ABORT marker ends it before its next one
+        assert_eq!(
+            committed(TXN_FROM_5, 5),
+            (all(&[(9, "b3"), (13, "c1")]), 14)
+        );
 
         // without the broker's list, the aborted records would be handed out
         let partition = fetched_partition(TXN_FROM_0);
@@ -1488,7 +1512,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             values(&extract_records(set.batches, 0, &[]).unwrap()).len(),
-            9
+            10
         );
     }
 
@@ -1502,14 +1526,14 @@ mod tests {
             &DecodeBudget::new(DEFAULT_MAX_DECODED_BYTES),
         )
         .unwrap();
-        // offsets 7 to 10: two markers, an aborted batch, a marker
+        // offsets 10 to 12: an aborted batch, then two markers
         let tail: Vec<RecordBatch> = set
             .batches
             .into_iter()
-            .filter(|b| (7..=10).contains(&b.base_offset))
+            .filter(|b| (10..=12).contains(&b.base_offset))
             .collect();
-        assert_eq!(next_offset(&tail, 7), 11);
-        let records = extract_records(tail, 7, &partition.aborted_transactions).unwrap();
+        assert_eq!(next_offset(&tail, 10), 13);
+        let records = extract_records(tail, 10, &partition.aborted_transactions).unwrap();
         assert!(records.is_empty(), "{:?}", values(&records));
     }
 
@@ -1518,7 +1542,7 @@ mod tests {
     /// one ends the fetch before it, and the next fetch starts at it.
     #[test]
     fn a_batch_past_the_decode_limit_is_refused_with_its_offsets() {
-        let err = read_fetched("txn3", 0, fetched_partition(TXN_FROM_0), 0, 100).unwrap_err();
+        let err = read_fetched("txn4", 0, fetched_partition(TXN_FROM_0), 0, 100).unwrap_err();
         match err {
             Error::BatchRefused {
                 topic,
@@ -1527,7 +1551,7 @@ mod tests {
                 last_offset,
                 reason,
             } => {
-                assert_eq!((topic.as_str(), partition), ("txn3", 0));
+                assert_eq!((topic.as_str(), partition), ("txn4", 0));
                 assert_eq!((first_offset, last_offset), (0, Some(1)));
                 assert_eq!(reason, BatchRefusal::DecodeLimit { limit: 100 });
             }
@@ -1535,10 +1559,10 @@ mod tests {
         }
 
         // enough for the first batches, not for all of them
-        let fetched = read_fetched("txn3", 0, fetched_partition(TXN_FROM_0), 0, 600).unwrap();
+        let fetched = read_fetched("txn4", 0, fetched_partition(TXN_FROM_0), 0, 600).unwrap();
         let read = values(&fetched.records);
         assert!(!read.is_empty());
-        assert!(fetched.next_offset < 12, "{}", fetched.next_offset);
+        assert!(fetched.next_offset < 14, "{}", fetched.next_offset);
         assert!(
             read.iter().all(|(o, _)| *o < fetched.next_offset),
             "{read:?}"
@@ -1557,7 +1581,7 @@ mod tests {
         let crc = crc32c::crc32c(&partition.records[21..len]);
         partition.records[17..21].copy_from_slice(&crc.to_be_bytes());
 
-        match read_fetched("txn3", 0, partition, 0, DEFAULT_MAX_DECODED_BYTES).unwrap_err() {
+        match read_fetched("txn4", 0, partition, 0, DEFAULT_MAX_DECODED_BYTES).unwrap_err() {
             Error::BatchRefused {
                 first_offset,
                 last_offset,

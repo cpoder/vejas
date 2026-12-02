@@ -2502,4 +2502,27 @@ mod tests {
             unread.error
         );
     }
+
+    /// Vejas patch (ADR-0044): a snappy block that declares more than what is
+    /// left of the budget is refused for the limit before it is decoded, its
+    /// buffer never allocated, whatever it holds.
+    #[cfg(feature = "compression-snappy")]
+    #[test]
+    fn test_a_snappy_block_declaring_past_the_budget_is_refused_before_decoding() {
+        use crate::protocol::primitives::UnsignedVarint;
+
+        let batch = one_big_value(RecordBatchCompression::Snappy, 4096);
+        let block = &batch[HEADER..];
+        let declared = snap::raw::decompress_len(block).unwrap();
+        let mut length = vec![];
+        UnsignedVarint(declared as u64).write(&mut length).unwrap();
+        // the same block, its length field saying 1 GiB
+        let mut lying = vec![];
+        UnsignedVarint(1 << 30).write(&mut lying).unwrap();
+        lying.extend(&block[length.len()..]);
+        let lying = reseal([&batch[..HEADER], &lying[..]].concat());
+
+        let refusal = refused_by_limit(&lying, 1024 * 1024, "1 GiB declared");
+        assert_eq!(refusal.limit, 1024 * 1024);
+    }
 }
