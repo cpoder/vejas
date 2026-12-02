@@ -16,12 +16,9 @@ jobs:
       - name: The crate's unit tests
         run: cargo test --manifest-path sdk/Cargo.toml
 
+      # the server docker-compose.yml runs, pinned and checked by its SHA-256
       - name: Install NATS (server)
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh release download -R nats-io/nats-server -p '*linux-amd64.tar.gz' -O ns.tgz
-          tar xzf ns.tgz && sudo mv nats-server-*/nats-server /usr/local/bin/
+        run: scripts/nats-server.sh
 
       - name: The lease against a real server, each test on a server of its own (ADR-0020, ADR-0044 point 2)
         run: cargo test --manifest-path sdk/Cargo.toml lease::tests -- --ignored
@@ -124,12 +121,12 @@ jobs:
       - uses: actions/checkout@v4
       - name: Build the runtime
         run: cargo build --release --manifest-path core/Cargo.toml
+      # the server as the connector-crate job installs it; the CLI as it was
       - name: Install NATS (server + CLI)
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release download -R nats-io/nats-server -p '*linux-amd64.tar.gz' -O ns.tgz
-          tar xzf ns.tgz && sudo mv nats-server-*/nats-server /usr/local/bin/
+          scripts/nats-server.sh
           gh release download -R nats-io/natscli -p '*linux-amd64.zip' -O nc.zip
           unzip -q nc.zip && sudo mv nats-*-linux-amd64/nats /usr/local/bin/
       - name: Credential-pattern profile (ADR-0017 decision pin)
