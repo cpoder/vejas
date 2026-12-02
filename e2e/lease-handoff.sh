@@ -237,21 +237,25 @@ for t in counted:
 def silence(name, within):
     """The longest wait between two ticks around a step: the handoff. The
     holder may still tick just after it was told to stop, so the wait is
-    measured between ticks, not from the step."""
+    measured between ticks, not from the step. It runs to the first tick past
+    the window, or to the window's end: a window that holds only the old
+    holder's ticks does not read as a short handoff."""
     at = marks[name]
     near = [t for t in ticks if at - 1.5 <= t <= at + within]
-    if not near or near[-1] <= at:
-        return None  # nothing ticked after the step
+    if not near:
+        return None  # nothing ticked around the step
+    later = [t for t in ticks if t > at + within]
+    near.append(later[0] if later else at + within)
     return max(b - a for a, b in zip(near, near[1:]))
 
 # the bounds and their derivation: the comment at the top of the script
 crash = silence("killed", kill_max + 2)
-print(f"  kill -9: no tick for {crash:.1f} s (TTL {ttl:.0f} s)" if crash else "  kill -9: no tick after")
+print(f"  kill -9: no tick for {crash:.1f} s (TTL {ttl:.0f} s)" if crash else "  kill -9: no tick around it")
 if crash is None or not 2 * ttl / 3 <= crash <= kill_max:
     failures.append(f"kill -9: the timer should be silent between {2 * ttl / 3:.1f} and {kill_max:.0f} s, not {crash}")
 
 handoff = silence("stopped", stop_max + 2)
-print(f"  graceful stop: no tick for {handoff:.1f} s" if handoff else "  graceful stop: no tick after")
+print(f"  graceful stop: no tick for {handoff:.1f} s" if handoff else "  graceful stop: no tick around it")
 if handoff is None or handoff > stop_max:
     failures.append(f"graceful stop: the timer should be silent {stop_max:.0f} s at most, not {handoff}")
 
