@@ -204,6 +204,25 @@ The copy lives in `third_party/rskafka`, and the runtime takes it through
   take the same leases for their slices when they run on several instances
   (ADR-0031 point 6).
 
+**Amendment A (2026-12-02), after the review of step 2:**
+
+- **A part given up for failing moves, and stays moved.** The instance that
+  gives a part up because its work kept failing marks it with a key,
+  `u.failing.<p>.<instance>`, renewed with its member key for as long as it
+  runs the share. Another instance may take a marked part above its share.
+  It keeps that part, and gives up its excess among its other parts. The
+  instance that gave the part up does not take it again for three TTLs, nor
+  above its share while its mark lives. Without the mark, with every member
+  at its share (`P = M = 2`), no other instance could take the part, and the
+  one that gave it up took it back.
+- **`ceil(P / M)` can leave a member idle.** With `P = 4` and `M = 3` the
+  share is 2, and two members can hold all four parts while the third holds
+  none until one of them leaves. Every part runs; an even spread is not
+  promised.
+- **In a cluster (`VEJAS_CLUSTER=1`), a singleton never runs without its
+  lease.** When the bucket cannot be opened, it stands by and tries again
+  every second. It runs unleased only where no cluster is declared.
+
 ### 3. At least once, with duplicates dropped within the stream's window
 
 - **The source** fetches, publishes the fetch as one batch, waits for the
