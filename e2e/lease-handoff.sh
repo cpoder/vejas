@@ -29,7 +29,8 @@ LEADER_STATUS="running (source:interval, leader)"
 STANDBY_STATUS="standby (source:interval)"
 S=$(mktemp -d); R=$(mktemp -d)
 NP=""; CAP=""; PA=""; PB=""; PC=""
-trap 'kill -9 $PA $PB $PC 2>/dev/null; kill $CAP $NP 2>/dev/null; wait 2>/dev/null; rm -rf "$S" "$R"' EXIT
+# (in braces, so that bash's own word on a killed job goes nowhere too)
+trap '{ kill -9 $PA $PB $PC; kill $CAP $NP; wait; } 2>/dev/null; rm -rf "$S" "$R"' EXIT
 
 fail() {
   echo "FAIL: $*" >&2
@@ -103,7 +104,7 @@ mark steady1-from; sleep 6; mark steady1-to
 
 echo "== kill -9 of the holder"
 if [ "$FIRST" = A ]; then HOLDER=$PA; NEXT=B; NEXT_PORT=8782; else HOLDER=$PB; NEXT=A; NEXT_PORT=8781; fi
-mark killed; kill -9 "$HOLDER"; wait "$HOLDER" 2>/dev/null
+mark killed; { kill -9 "$HOLDER"; wait "$HOLDER"; } 2>/dev/null
 if [ "$FIRST" = A ]; then PA=""; else PB=""; fi
 await_roles $((TTL + 6)) "$NEXT:$NEXT_PORT" > /dev/null || fail "$NEXT never took the lease: $(status $NEXT_PORT)"
 said "$NEXT" "lease acquired: .* ($NEXT)" || fail "$NEXT's log does not say it acquired the lease"
@@ -152,27 +153,33 @@ for i, t in enumerate(ticks):
         failures.append(f"{burst} ticks in the 5 s from {t - ticks[0]:.1f} s: two instances ran it")
         break
 
-def first_after(name):
-    after = [t for t in ticks if t > marks[name]]
-    return after[0] - marks[name] if after else None
+def silence(name, within):
+    """The longest wait between two ticks around a step: the handoff. The
+    holder may still tick just after it was told to stop, so the wait is
+    measured between ticks, not from the step."""
+    at = marks[name]
+    near = [t for t in ticks if at - 1.5 <= t <= at + within]
+    if not near or near[-1] <= at:
+        return None  # nothing ticked after the step
+    return max(b - a for a, b in zip(near, near[1:]))
 
 # the lease ages out between 2/3 TTL and the TTL after the crash (renewed every
 # third of it), the server's expiry up to 1 s late; then a retry (1 s) and the
 # timer's first interval (1 s)
-crash = first_after("killed")
-print(f"  kill -9: the next tick came {crash:.1f} s later (TTL {ttl:.0f} s)" if crash else "  kill -9: no tick after")
+crash = silence("killed", ttl + 6)
+print(f"  kill -9: no tick for {crash:.1f} s (TTL {ttl:.0f} s)" if crash else "  kill -9: no tick after")
 if crash is None or not 2 * ttl / 3 <= crash <= ttl + 4:
-    failures.append(f"kill -9: the next tick should come between {2 * ttl / 3:.1f} and {ttl + 4:.0f} s later, not {crash}")
+    failures.append(f"kill -9: the timer should be silent between {2 * ttl / 3:.1f} and {ttl + 4:.0f} s, not {crash}")
 
-# released: the next one takes it at its next retry (1 s), and ticks a second
+# released: the next one takes it at its next retry (1 s) and ticks a second
 # later, well before the lease could have aged out (2/3 TTL)
-handoff = first_after("stopped")
-print(f"  graceful stop: the next tick came {handoff:.1f} s later" if handoff else "  graceful stop: no tick after")
-if handoff is None or handoff > 4:
-    failures.append(f"graceful stop: the next tick should come within 4 s, not {handoff}")
+handoff = silence("stopped", 6)
+print(f"  graceful stop: no tick for {handoff:.1f} s" if handoff else "  graceful stop: no tick after")
+if handoff is None or handoff > 4.5:
+    failures.append(f"graceful stop: the timer should be silent 4.5 s at most, not {handoff}")
 
 for failure in failures:
     print("  " + failure)
 sys.exit(1 if failures else 0)
 PY
-echo "PASS: one instance runs the timer, a crash hands it over within the TTL, a stop at once"
+echo "PASS: one instance runs the timer; a kill -9 hands it over once the lease aged out, a stop at once"
