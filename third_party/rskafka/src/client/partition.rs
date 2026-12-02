@@ -1653,10 +1653,18 @@ mod tests {
                 value: Some(value.as_bytes().to_vec()),
                 headers: vec![],
             };
-            batch(offset, producer_id, ControlBatchOrRecords::Records(vec![record]))
+            batch(
+                offset,
+                producer_id,
+                ControlBatchOrRecords::Records(vec![record]),
+            )
         };
         let marker = |offset: i64, producer_id: i64, marker: ControlBatchRecord| {
-            batch(offset, producer_id, ControlBatchOrRecords::ControlBatch(marker))
+            batch(
+                offset,
+                producer_id,
+                ControlBatchOrRecords::ControlBatch(marker),
+            )
         };
         let records = [
             // producer 7's transaction, aborted, with an emptied marker in it

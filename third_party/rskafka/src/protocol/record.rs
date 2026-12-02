@@ -706,7 +706,9 @@ impl RecordBatchBody {
             // consumer reads such a batch as no ABORT and skips it. Upstream
             // refused it, and the fetch stopped there.
             if n_records == 0 {
-                return Ok(ControlBatchOrRecords::ControlBatch(ControlBatchRecord::Empty));
+                return Ok(ControlBatchOrRecords::ControlBatch(
+                    ControlBatchRecord::Empty,
+                ));
             }
             if n_records != 1 {
                 return Err(ReadError::Malformed(
@@ -1851,7 +1853,11 @@ mod tests {
         let mut two = data.clone();
         two[57..61].copy_from_slice(&2i32.to_be_bytes());
         let err = RecordBatch::read(&mut Cursor::new(reseal(two))).unwrap_err();
-        assert!(err.to_string().contains("Expected 1 control record but got 2"), "{err}");
+        assert!(
+            err.to_string()
+                .contains("Expected 1 control record but got 2"),
+            "{err}"
+        );
     }
 
     /// Vejas patch (ADR-0044): a key version or a type the client does not
@@ -2888,7 +2894,10 @@ mod tests {
         let bomb = rle_zstd_batch(129 * MIB, ZstdHeader::Window(27));
         assert!(bomb.len() < 4_300, "{} bytes on the wire", bomb.len());
         let single_segment = |size: usize| {
-            rle_zstd_batch(size, ZstdHeader::SingleSegment(i64::try_from(size + 10).unwrap()))
+            rle_zstd_batch(
+                size,
+                ZstdHeader::SingleSegment(i64::try_from(size + 10).unwrap()),
+            )
         };
         for (batch, what) in [
             (bomb, "a window of 128 MiB"),
@@ -2926,7 +2935,11 @@ mod tests {
         let read = read.unwrap();
         assert_eq!(read.batches.len(), 1);
         let unread = read.unread.expect("refused");
-        assert!(DecodeLimitExceeded::find(&unread.error).is_some(), "{}", unread.error);
+        assert!(
+            DecodeLimitExceeded::find(&unread.error).is_some(),
+            "{}",
+            unread.error
+        );
         assert!(
             peak <= budget + budget / 2 + MIB,
             "after half the budget: {:.1} MiB",
@@ -2999,7 +3012,10 @@ mod tests {
         let (out, cut, size) = pass(&frame(0x20, 0xc8), 0);
         assert_eq!((out, cut, size), (frame(0x20, 0xc8), None, Some(0xc8)));
         let (out, cut, size) = pass(&frame(0x60, 0x10), 0);
-        assert_eq!((out, cut, size), (frame(0x60, 0x10), None, Some(0x0110 + 256)));
+        assert_eq!(
+            (out, cut, size),
+            (frame(0x60, 0x10), None, Some(0x0110 + 256))
+        );
         // a window, then a dictionary id of one byte, then a content size of
         // four bytes
         let (out, _, size) = pass(&frame(0x81, 17 << 3), 0);
@@ -3009,7 +3025,6 @@ mod tests {
         let skippable = [&[0x50, 0x2a, 0x4d, 0x18][..], &[0, 17 << 3, 0, 0]].concat();
         assert_eq!(pass(&skippable, 0), (skippable, None, None));
     }
-
 
     /// Vejas patch (ADR-0044): a zstd frame whose header declares a content
     /// size reads only when it holds that much, as libzstd reads it. ruzstd
@@ -3029,14 +3044,20 @@ mod tests {
             frame.len() as i64
         };
         let actual = content(&rle_zstd_batch(value_len, ZstdHeader::Window(17)));
-        RecordBatch::read(&mut Cursor::new(rle_zstd_batch(value_len, ZstdHeader::SingleSegment(actual)))).unwrap();
+        RecordBatch::read(&mut Cursor::new(rle_zstd_batch(
+            value_len,
+            ZstdHeader::SingleSegment(actual),
+        )))
+        .unwrap();
         for declared in [actual + 1, actual - 1] {
             let what = format!("{actual} bytes declared as {declared}");
-            let err =
-                RecordBatch::read(&mut Cursor::new(rle_zstd_batch(value_len, ZstdHeader::SingleSegment(declared))))
-                    .err()
-                    .unwrap_or_else(|| panic!("{what}: read"))
-                    .to_string();
+            let err = RecordBatch::read(&mut Cursor::new(rle_zstd_batch(
+                value_len,
+                ZstdHeader::SingleSegment(declared),
+            )))
+            .err()
+            .unwrap_or_else(|| panic!("{what}: read"))
+            .to_string();
             assert!(err.contains("declares"), "{what}: {err}");
         }
         let refusal = refused_by_limit(
@@ -3169,7 +3190,11 @@ mod tests {
         };
         let refused = unread(&batch);
         assert_eq!(
-            (refused.base_offset, refused.last_offset, refused.unverified_last_offset),
+            (
+                refused.base_offset,
+                refused.last_offset,
+                refused.unverified_last_offset
+            ),
             (40, None, None),
             "lastOffsetDelta 0: no hint"
         );
@@ -3247,7 +3272,9 @@ mod tests {
         UnsignedVarint(600 * 1024).write(&mut second).unwrap();
         second.extend([0xff; 16]);
         let framed = [
-            &[0x82, b'S', b'N', b'A', b'P', b'P', b'Y', 0, 0, 0, 0, 1, 0, 0, 0, 1][..],
+            &[
+                0x82, b'S', b'N', b'A', b'P', b'P', b'Y', 0, 0, 0, 0, 1, 0, 0, 0, 1,
+            ][..],
             &chunk(first),
             &chunk(second),
         ]
