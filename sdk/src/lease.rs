@@ -184,10 +184,9 @@ impl Bucket {
         // another VEJAS_LEASE_TTL_SECS keeps its age, and a lease renewed at
         // another pace would age out under a live holder.
         static SAID: OnceLock<()> = OnceLock::new();
-        static SHORT: OnceLock<()> = OnceLock::new();
         let age = kv.max_age();
         if let Some(line) = short_ttl(if age.is_zero() { wanted } else { age }) {
-            SHORT.get_or_init(|| eprintln!("[{who}] {line}"));
+            SAID_SHORT.get_or_init(|| eprintln!("[{who}] {line}"));
         }
         if age.is_zero() {
             SAID.get_or_init(|| {
@@ -210,6 +209,9 @@ impl Bucket {
         Ok(Bucket { kv, ttl: age })
     }
 }
+
+/// Set once a bucket whose TTL is under 4 s said so: once per process.
+static SAID_SHORT: OnceLock<()> = OnceLock::new();
 
 /// What a bucket whose TTL is under 4 s says once, as it opens. A holder cut
 /// off from the bus stops a fifth of the TTL before its key can age out, and
@@ -1730,6 +1732,16 @@ mod tests {
         assert!(short_ttl(Duration::from_secs(1)).is_some());
         assert_eq!(short_ttl(Duration::from_secs(4)), None);
         assert_eq!(short_ttl(Duration::from_secs(10)), None);
+    }
+
+    /// A bucket whose TTL is under 4 s says so as it opens. It says so once
+    /// per process, so the test sees that a bucket said it, its own at least.
+    #[test]
+    #[ignore]
+    fn a_bucket_under_four_seconds_says_so_as_it_opens() {
+        let server = Server::start();
+        let _bucket = bucket_at(&server.url(), 3);
+        assert!(SAID_SHORT.get().is_some(), "the bucket said nothing of its TTL");
     }
 
     /// The bucket at `url`, with a TTL of `secs`.
