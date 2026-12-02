@@ -104,6 +104,18 @@ IDoc inbound registration (`idoc-server`), and `exec-source` /
 Each instance gets a unique `instance_id` at boot (hostname + pid, or a random
 token) — `VEJAS_INSTANCE` overridable for tests.
 
+**Amendment (2026-12-02): the holder's deadline** (ADR-0044 step 2). A
+holder whose renewals stop coming back, error or not, counts its lease lost
+a fifth of a TTL before its key could age out: 8 s after the send of its last
+renewal that came back, at a TTL of 10 s. The server stored that renewal
+after it went out, and the key ages out a TTL after it was stored, so a
+holder cut off from the bus stops before another instance can take the unit,
+as long as its unit stops within that fifth: the timer does, and a driver
+blocked in a call stops when the call returns (the clustering guide says how
+long). A renewal goes out once the one before it is back, so on a bus whose
+answers come more than about 0.4 TTL late, a holder loses its lease though
+its writes land: such a bus needs a longer TTL.
+
 ### Zero-downtime rolling restart
 
 Draining one instance at a time: its flows/sinks stop pulling (survivors already
