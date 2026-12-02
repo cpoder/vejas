@@ -32,9 +32,13 @@ renews at that pace. The standalone IBM MQ and AMQP connectors take their
 source's lease in the same bucket, the same way. The log says
 `lease acquired`, `lease released`, `lease lost` (the instance stops the
 unit and stands by again; the line says whether the key aged out, that
-another instance wrote it, or what the bus answered) and `lease renewed
-late` (a renewal came back more than half the TTL after the one before it:
-the instance stalled, or the bus was slow, and it came close to losing it).
+another instance wrote it, what the bus answered, or that no renewal came
+back in time) and `lease renewed late` (a renewal came back more than half
+the TTL after the one before it: the instance stalled, or the bus was slow,
+and it came close to losing it). An instance whose renewals stop coming back
+counts its lease lost a fifth of the TTL before its key could age out, 8 s
+after the last renewal at the default TTL, error or not: cut off from the
+bus, it stops before another instance can take the unit.
 
 In a cluster, a singleton never runs without its lease. When the bucket
 cannot be opened (the bus is connected but does not answer, say), the

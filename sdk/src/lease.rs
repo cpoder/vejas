@@ -40,6 +40,11 @@
 //! Every key of a share has a dot and no key of a singleton has one, so a key
 //! of the one never names the other.
 //!
+//! A holder learns of most losses from a renewal's error. One whose renewals
+//! stop coming back, error or not, counts its lease lost a fifth of a TTL
+//! before its key could age out (`Inner::deadline`): a holder cut off from
+//! the bus stops before another instance can take its part.
+//!
 //! The module is synchronous (ADR-0035): a thread per unit renews its leases
 //! and takes free parts, and the bus does the rest. **No call of it may come
 //! from async code.** Every call that reaches the bus parks its thread on the
@@ -720,7 +725,8 @@ struct Lost {
     index: u32,
     /// From the last renewal to the failure.
     after: Duration,
-    error: String,
+    /// The bus's error; None when no renewal came back by the deadline.
+    error: Option<String>,
 }
 
 /// What became of a part when a write of its key came back.
@@ -772,6 +778,22 @@ impl Inner {
     /// slow write never lets it age out under a live holder.
     fn every(&self) -> Duration {
         self.ttl / 3
+    }
+
+    /// How long after the last renewal that came back a part counts as lost,
+    /// error or not: the TTL less a fifth of it, 8 s at the default TTL.
+    ///
+    /// The server stored that renewal after it went out, which is when its
+    /// time was taken, and the key ages out a TTL after it is stored: another
+    /// instance can take the part no sooner. The fifth (2 s at the default
+    /// TTL) is for what comes after the deadline: this thread sees it within
+    /// a tick (0.2 s), and an owner that looks at `running` or `lost` every
+    /// 0.2 s stops within half a second, as the runtime's supervisor does. It
+    /// still leaves the renewal due a third of a TTL after the last one close
+    /// to half a TTL to come back. Below a TTL of 3.5 s the fifth is shorter
+    /// than those 0.7 s, and a holder cut off may run a moment past its key.
+    fn deadline(&self) -> Duration {
+        self.ttl - self.ttl / 5
     }
 
     fn share(&self) -> Option<&str> {
@@ -831,6 +853,9 @@ impl Inner {
                 continue;
             }
             let now = Instant::now();
+            for lost in self.overdue(now) {
+                self.say_lost(&lost, view.as_ref());
+            }
             let marked = self.give_up_failing(now);
             self.abandon(now);
             self.end_marks(now);
@@ -1015,6 +1040,35 @@ impl Inner {
         }
     }
 
+    /// The parts whose last renewal that came back is older than the
+    /// deadline: lost, whatever is still on the bus for them. A write that
+    /// renews one late comes back to a part not held, and its key is deleted.
+    fn overdue(&self, now: Instant) -> Vec<Lost> {
+        let deadline = self.deadline();
+        let mut lost = Vec::new();
+        {
+            let mut state = self.state();
+            let late: Vec<u32> = state
+                .held
+                .iter()
+                .filter(|(_, part)| now.duration_since(part.renewed) >= deadline)
+                .map(|(&index, _)| index)
+                .collect();
+            for index in late {
+                if let Some(part) = state.held.remove(&index) {
+                    lost.push(Lost { index, after: now.duration_since(part.renewed), error: None });
+                }
+            }
+        }
+        if !lost.is_empty() {
+            if self.share().is_none() {
+                self.lost.store(true, Ordering::SeqCst);
+            }
+            self.idle.notify_all();
+        }
+        lost
+    }
+
     /// Delete a key this instance wrote and does not hold, on the revision it
     /// wrote: sent, never waited for.
     fn undo(&self, key: String, revision: u64) {
@@ -1086,7 +1140,7 @@ impl Inner {
                 if self.share().is_none() {
                     self.lost.store(true, Ordering::SeqCst);
                 }
-                Renewed::Lost(Lost { index, after: last.elapsed(), error })
+                Renewed::Lost(Lost { index, after: last.elapsed(), error: Some(error) })
             }
         }
     }
@@ -1097,15 +1151,20 @@ impl Inner {
     /// no view, and says only whether another instance wrote its key.
     fn say_lost(&self, lost: &Lost, view: Option<&View>) {
         let key = self.keys.part(lost.index);
-        let now = if lost.error.contains("wrong last sequence") {
-            match (last_sequence(&lost.error), view.and_then(|view| view.holder(lost.index))) {
-                (Some(0), _) => "the key aged out".to_string(),
-                (_, Some(Some(holder))) if holder != self.id => format!("{holder} holds it now"),
-                (_, Some(None)) => "no instance holds it now".to_string(),
-                _ => "another instance wrote it since; this one does not know which".to_string(),
+        let now = match &lost.error {
+            None => format!(
+                "no renewal came back since, and the key may age out {:.0} s after the last one",
+                self.ttl.as_secs_f64()
+            ),
+            Some(error) if error.contains("wrong last sequence") => {
+                match (last_sequence(error), view.and_then(|view| view.holder(lost.index))) {
+                    (Some(0), _) => "the key aged out".to_string(),
+                    (_, Some(Some(holder))) if holder != self.id => format!("{holder} holds it now"),
+                    (_, Some(None)) => "no instance holds it now".to_string(),
+                    _ => "another instance wrote it since; this one does not know which".to_string(),
+                }
             }
-        } else {
-            format!("the bus did not take it ({})", lost.error)
+            Some(error) => format!("the bus did not take it ({error})"),
         };
         let then = match self.share() {
             None => "the unit stops and stands by again",
@@ -2269,7 +2328,47 @@ mod tests {
         assert!(matches!(got, Some(Singleton::Leased(_))), "under its lease");
         eprintln!("B leads {:.1} s after the server came back", thawed.elapsed().as_secs_f64());
         assert_eq!(holder(&bucket, "solo").as_deref(), Some("B"));
-        assert!(a.lost(), "A's renewal failed while the server was stopped");
+        assert!(a.lost(), "A lost its lease while the server was stopped");
+    }
+
+    /// The server stalls (SIGSTOP) under a singleton and a share's part, with
+    /// a TTL of 3 s: no renewal comes back, and none fails before the
+    /// client's 5 s. Each holder counts its lease lost before its key could
+    /// age out, at the deadline, a fifth of a TTL before: in a partition
+    /// where the others reach the server, it stops before another instance
+    /// can take the part.
+    #[test]
+    #[ignore]
+    fn a_holder_stops_before_its_key_can_age_out() {
+        let server = Server::start();
+        let bucket = bucket(&server, 3);
+        let one = acquire_as(&bucket, "solo_d", "test", "A", || true).expect("A holds it");
+        let share = Share::join_as(&bucket, "kafka_d", "test", "A");
+        share.set_parts(1);
+        until("A takes the part", Duration::from_secs(5), || share.running().len() == 1);
+        // the time of the last renewal that came back, while the part is held
+        let renewed = |share: &Share| share.inner.state().held.get(&0).map(|part| part.renewed);
+        server.freeze(true);
+        let start = Instant::now();
+        let (mut last, mut lost): ([Option<Instant>; 2], [Option<Duration>; 2]) = ([None; 2], [None; 2]);
+        while start.elapsed() < Duration::from_secs(5) && lost.iter().any(Option::is_none) {
+            for (i, held) in [&one.share, &share].into_iter().enumerate() {
+                match renewed(held) {
+                    Some(at) => last[i] = Some(at),
+                    None if lost[i].is_none() => lost[i] = last[i].map(|at| at.elapsed()),
+                    None => {}
+                }
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(one.lost(), "the singleton says it lost its lease");
+        assert!(share.running().is_empty(), "the part left running()");
+        server.freeze(false);
+        for (what, after) in ["the singleton", "the part"].into_iter().zip(lost) {
+            let after = after.unwrap_or_else(|| panic!("{what}: not lost within 5 s of the freeze"));
+            assert!(after >= Duration::from_millis(2350), "{what}: lost {after:?} after its last renewal, before the deadline");
+            assert!(after < Duration::from_secs(3), "{what}: lost {after:?} after its last renewal, past the TTL");
+        }
     }
 
     /// The share's watch cannot open: the server never answers its consumer
@@ -2303,8 +2402,9 @@ mod tests {
     }
 
     /// The bus stalls under a share of two parts. Its owner's calls that take
-    /// only the lock never wait on the bus, and the two renewals go out
-    /// together: both parts are lost at once, not one timeout apart.
+    /// only the lock never wait on the bus, the two renewals go out together,
+    /// and the thread never waits on a write: both parts are lost at once, at
+    /// the deadline, and not when a write gives up 5 s after it went out.
     #[test]
     #[ignore]
     fn an_owner_never_waits_on_the_bus() {
@@ -2337,6 +2437,9 @@ mod tests {
         assert_eq!(left.len(), 2, "both parts lost while the bus did not answer: {left:?}");
         let (first, last) = (left[&0].min(left[&1]), left[&0].max(left[&1]));
         assert!(last - first < Duration::from_secs(1), "lost together, not one timeout apart: {left:?}");
+        // the last renewal that came back went out before the freeze: the
+        // deadline falls 1.6 s after it at the latest, seen within a tick
+        assert!(last < Duration::from_secs(3), "lost at the deadline, not when a write gave up: {left:?}");
     }
 
     /// A newcomer finds the keys of a member that crashed just before. It
