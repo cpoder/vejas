@@ -99,7 +99,7 @@ drawing the route.
 - **Clustering** — run N runtimes on the same NATS: flows load-balance and
   fail over natively (measured: an instance kill -9'd under load, every
   message still delivered exactly-all), singleton sources take a KV lease
-  (graceful handoff at most 2 s, crash failover bounded by the TTL), and a
+  (graceful handoff in 2.3 to 2.5 s, crash failover bounded by the TTL), and a
   clustered instance refuses local-file mutations — a live promote instead
   publishes a **version** every instance converges on (measured: 20 ms
   convergence, lossless mid-burst). (ADR-0020/0021, measured in

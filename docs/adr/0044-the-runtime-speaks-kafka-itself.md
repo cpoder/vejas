@@ -216,11 +216,16 @@ The copy lives in `third_party/rskafka`, and the runtime takes it through
   instance may take a marked part above its share when no live member
   without a mark on that part is below its share: such a member takes it
   within its own share, and no healthy part moves. The instance that takes a
-  part above its share keeps it, and gives up its excess among its other
-  parts. Without the mark, with every member at its share (`P = M = 2`), no
-  other instance could take the part, and the one that gave it up took it
-  back. A part that fails everywhere is tried by each instance in turn, each
-  once per cool-down.
+  part above its share counts it in its share once the part's work succeeds
+  there. Until then it gives up none of its other parts for it, and gives
+  the marked part up when a live member without a mark on it has room, which
+  takes it within its share. Once the part works there, the taker gives up
+  its excess among its other parts. The two rules so combine: a part that
+  fails on one instance moves and stays, and with `P = M = 2` the two
+  instances swap it once for a healthy part; a part that fails everywhere is
+  tried by each instance in turn, each once per cool-down, and moves no
+  healthy part. Without the mark, with every member at its share, no other
+  instance could take the part, and the one that gave it up took it back.
 - **`ceil(P / M)` can leave a member idle.** With `P = 4` and `M = 3` the
   share is 2, and two members can hold all four parts while the third holds
   none until one of them leaves. Every part runs; an even spread is not
