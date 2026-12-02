@@ -12,6 +12,6 @@ docs/book/book/
 # the vendored tiny_http is built inside core; a lockfile from testing it alone stays out
 /third_party/tiny_http/Cargo.lock
 /third_party/tiny_http/target/
-# the same for the vendored rskafka (ADR-0044)
-/third_party/rskafka/Cargo.lock
+# the vendored rskafka (ADR-0044) keeps its lockfile, made from core's, for
+# its CI job (scripts/vendored-lock.py)
 /third_party/rskafka/target/
