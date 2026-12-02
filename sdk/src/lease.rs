@@ -329,7 +329,7 @@ pub struct Share {
 impl Share {
     /// Run `unit`'s share on this instance. It takes nothing until
     /// [`Share::set_parts`] says how many parts there are. `unit` is any name:
-    /// its keys carry it escaped, as [`token`] escapes an instance id, so that
+    /// its keys carry it escaped, as `token` escapes an instance id, so that
     /// two names never share keys.
     ///
     /// A unit that was a singleton and becomes a share changes its keys, `u`

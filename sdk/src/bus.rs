@@ -699,7 +699,7 @@ impl Batch {
     ///
     /// `async_nats::Client::flush` only writes the socket; it proves nothing
     /// about the server. The barrier is a round-trip through it instead, see
-    /// [`Link::barrier`].
+    /// `Link::barrier`.
     ///
     /// And on a reconnect `async-nats` drops what it had not yet written: the
     /// old connection's buffer goes with it, in silence, and whatever comes next
@@ -721,7 +721,7 @@ impl Batch {
     /// [`Batch::confirm`], saying which publishes the stream refused. A batch
     /// made by [`Bus::batch_stored`] asks for an answer to each publish whose
     /// subject a stream stores (as the bus last read the streams), the way a
-    /// JetStream publish does, and awaits them [`ANSWERS_AT_ONCE`] at a time.
+    /// JetStream publish does, and awaits them `ANSWERS_AT_ONCE` at a time.
     ///
     /// The barrier proves the server read a publish, not that a stream stored
     /// it. A stream that is full and discards new messages, a disk that is
