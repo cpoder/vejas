@@ -37,7 +37,7 @@ set -uo pipefail
 cd "$(dirname "$0")/.."
 BIN="${AMQP_BIN:-connectors/amqp/target/release/vejas-amqp}"
 [ -x "$BIN" ] || { echo "build first: cargo build --release --manifest-path connectors/amqp/Cargo.toml" >&2; exit 1; }
-RPORT=15791; RMQ=rmq-carries-$RPORT; AURL=amqp://guest:guest@127.0.0.1:$RPORT
+RMQ=rmq-carries-$$; AURL="" # the broker, once docker says the port it picked
 URL=""; SURL="" # the two buses, once their servers say their ports
 S=$(mktemp -d); NP=""; NS=""; PIDS=""
 declare -A PID
@@ -108,7 +108,11 @@ PY
 }
 
 docker rm -f -v $RMQ > /dev/null 2>&1
-docker run -d --rm --name $RMQ -p 127.0.0.1:$RPORT:5672 rabbitmq:3-alpine > /dev/null || { echo "docker run failed"; exit 1; }
+docker run -d --rm --name $RMQ -p 127.0.0.1::5672 rabbitmq:3-alpine > /dev/null || { echo "docker run failed"; exit 1; }
+# a host port docker picks free, as the servers below do theirs
+RPORT=$(docker port $RMQ 5672/tcp | grep -o '127\.0\.0\.1:[0-9]*' | head -1 | cut -d: -f2)
+[ -n "$RPORT" ] || { echo "rabbitmq has no host port: $(docker port $RMQ 2>&1)"; exit 1; }
+AURL=amqp://guest:guest@127.0.0.1:$RPORT
 # servers of the test's own, on ports the system picks and their logs name:
 # the test never talks to another one
 nats-server -js -sd "$S/n" -a 127.0.0.1 -p -1 > "$S/nats.log" 2>&1 & NP=$!
