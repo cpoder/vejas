@@ -166,7 +166,11 @@ impl Bucket {
         // another VEJAS_LEASE_TTL_SECS keeps its age, and a lease renewed at
         // another pace would age out under a live holder.
         static SAID: OnceLock<()> = OnceLock::new();
+        static SHORT: OnceLock<()> = OnceLock::new();
         let age = kv.max_age();
+        if let Some(line) = short_ttl(if age.is_zero() { wanted } else { age }) {
+            SHORT.get_or_init(|| eprintln!("[{who}] {line}"));
+        }
         if age.is_zero() {
             SAID.get_or_init(|| {
                 eprintln!(
@@ -187,6 +191,21 @@ impl Bucket {
         }
         Ok(Bucket { kv, ttl: age })
     }
+}
+
+/// What a bucket whose TTL is under 4 s says once, as it opens. A holder cut
+/// off from the bus stops a fifth of the TTL before its key can age out, and
+/// its unit may take 0.7 s more to stop (`Inner::deadline`): under 3.5 s that
+/// fifth is too short, and TTLs are whole seconds. Not refused: the tests run
+/// there.
+fn short_ttl(ttl: Duration) -> Option<String> {
+    (ttl < Duration::from_secs(4)).then(|| {
+        format!(
+            "lease bucket {BUCKET}: its TTL is {:.0} s, under 4 s. A holder cut off from the bus stops {:.1} s before its key can age out, and its unit may take 0.7 s to stop, so it can run a moment past its key. Use a TTL of 4 s or more",
+            ttl.as_secs_f64(),
+            (ttl / 5).as_secs_f64()
+        )
+    })
 }
 
 /// How a singleton runs on this instance.
@@ -1680,6 +1699,17 @@ mod tests {
         assert_eq!(last_sequence("wrong last revision: wrong last sequence: wrong last sequence: 0 (code 400, error code 10071)"), Some(0));
         assert_eq!(last_sequence("failed to update: wrong last sequence: 17 (code 400, error code 10071)"), Some(17));
         assert_eq!(last_sequence("timed out"), None);
+    }
+
+    /// A bucket whose TTL is under 4 s says so as it opens, with the margin
+    /// its holders stop in, and still opens.
+    #[test]
+    fn a_ttl_under_four_seconds_is_said() {
+        let line = short_ttl(Duration::from_secs(3)).expect("3 s is said");
+        assert!(line.contains("its TTL is 3 s") && line.contains("stops 0.6 s before"), "{line}");
+        assert!(short_ttl(Duration::from_secs(1)).is_some());
+        assert_eq!(short_ttl(Duration::from_secs(4)), None);
+        assert_eq!(short_ttl(Duration::from_secs(10)), None);
     }
 
     /// The bucket at `url`, with a TTL of `secs`.
