@@ -88,10 +88,11 @@ impl ClientBuilder {
     /// memory it takes. A fetch is cut before the batch that would go past
     /// the limit, and a batch that goes past it alone is refused with
     /// [`Error::BatchRefused`]. A decoder may hold more while it decodes: the
-    /// snappy decoder a batch's whole output, and the zstd decoder its
-    /// history, which grows with what it decodes, up to one window of
-    /// 128 MiB at most. Each stays within what the limit had left, give or
-    /// take a block.
+    /// snappy decoder a batch's whole output, at most what the limit had
+    /// left, and the zstd decoder its history, a window the client cuts down
+    /// to what the limit had left. That history is rounded up to a power of
+    /// two, and takes half as much again for a moment while it grows: about
+    /// 96 MiB at the default.
     pub fn max_decoded_bytes(mut self, max_decoded_bytes: usize) -> Self {
         self.max_decoded_bytes = max_decoded_bytes;
         self

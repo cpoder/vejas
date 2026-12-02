@@ -207,30 +207,55 @@ inside its first batch is an `InvalidResponse`.
 
 The budget leaves out what a decoder holds while it decodes. Snappy's buffer
 holds a batch's whole output until its records are read, at most what the
-budget had left. zstd keeps a history of up to one window. ruzstd reads the
-window's size in the frame header and only checks it against its maximum,
-128 MiB, which is libzstd's default too; the Java producer declares 128 MiB at
-level 22. The buffer starts empty and doubles as the frame decodes. ruzstd
-reserves a whole window up front only when one decoder is reused for a second
-frame (`FrameDecoder::reset`), and the client makes a new decoder for each
-batch. So a frame that declares 128 MiB and holds a few bytes takes a few
-KiB, and the history never outgrows what the frame decoded, which the budget
-bounds, give or take two blocks of 128 KiB. Measured with ruzstd 0.9.1 and a
-counting allocator: a frame that declares 128 MiB and holds 1 byte allocated
-nothing above 64 KiB and grew the process's RSS by 116 KiB. One that holds
-64 MiB grew the buffer to 64.25 MiB and RSS by 64 MiB, with a heap peak of
-96.6 MiB while the buffer doubled from 32 MiB.
+budget had left. zstd keeps a history of one window, and ruzstd hands out
+nothing until it holds more than a window, or the frame ends. The frame
+header declares the window, up to 128 MiB in ruzstd, and the Java producer
+declares 128 MiB at level 22. So a frame that declared 128 MiB and held more
+had ruzstd decode 128 MiB before the budget saw a byte: 4,216 bytes on the
+wire took about 192 MiB of heap whatever the budget. The second review of
+#90 found it; the first bomb test declared a window of 128 KiB, and ruzstd
+handed out its bytes at each block.
+
+The window a frame declares is now cut down to what is left of the budget as
+the header passes through (`FrameStart`), to the smallest window the
+descriptor can declare that holds it. A frame refers back only to what it
+decoded, and one that fits the budget decodes no more than what is left of
+it, so the cut window decodes every frame that fits. A frame the decoder fails
+after a cut needed more, and is refused as `DecodeLimit`. A single-segment
+frame has no window descriptor: its window is its content size, which is
+checked against the budget before anything is decoded, also when ruzstd
+refuses the frame as larger than 128 MiB. A key, a value or a header's name
+longer than what is left of the budget is refused before anything is
+allocated for it.
+
+ruzstd's buffer starts empty and doubles as the frame decodes, up to the
+window rounded up to a power of two, plus 256 KiB, and holds the old buffer
+and the new one while it doubles. Measured with a counting allocator, the
+bomb with a window of 128 MiB now takes 2.0, 12.5 and 96.5 MiB of heap at
+budgets of 1, 8 and 64 MiB, where it took 192.5 to 198.3 MiB. A frame that
+declares 128 MiB and holds a few bytes still takes a few KiB. Every zstd batch
+the review of step 1 kept (Java at levels 1, 3 and 22, librdkafka,
+franz-go and sarama: 42 batches in 9 segments) reads the
+same at the least budget it fits in, its window cut in 34 of them, and is
+refused one byte below.
 
 The budget leaves out the compressed bytes too, which `max_bytes` bounds:
 reading the response copies them two or three times for a moment, before
 anything decodes. While a fetch decodes, it takes at most about `max_bytes`,
-plus `max_decoded_bytes`, plus one snappy buffer or one zstd history, each at
-most `max_decoded_bytes` again, and half as much more for a moment while the
-zstd buffer doubles.
+plus `max_decoded_bytes`, plus one snappy buffer or one zstd history, each
+within what the budget had left (the zstd history rounded up to a power of
+two), and half as much more for a moment while the zstd buffer doubles.
 
 Tests, in `record.rs`: `test_the_zstd_bomb_is_refused`, the review's batch
 built again (a zstd frame of repeated blocks, about 4 bytes on the wire for
-each 128 KiB of value); `test_a_batch_past_the_decode_limit_is_refused_in_each_codec`;
+each 128 KiB of value); `test_a_zstd_window_past_the_budget_is_cut_to_it`,
+the second review's, with a window of 128 MiB, and two single-segment frames,
+each read at three budgets with the heap counted (`test_utils::heap`);
+`test_a_decoder_error_in_a_cut_window_is_the_budgets`;
+`test_the_window_descriptor_is_cut_to_what_is_left`;
+`test_java_level_22_reads_with_its_window_cut`, a batch Kafka 4.4.0's Java
+producer wrote at level 22;
+`test_a_batch_past_the_decode_limit_is_refused_in_each_codec`;
 `test_zstd_declared_content_size_is_compared`;
 `test_a_snappy_block_declaring_past_the_budget_is_refused_before_decoding`;
 `test_records_and_headers_are_charged_their_size_in_memory`;
@@ -301,10 +326,6 @@ Patches 6 and 7 and the fixes the review of step 1 found are above. Open:
 - **A TLS handshake the client refuses** (a certificate it does not trust, a
   wrong CA) is retried until the backoff deadline, as any connection error.
   The Java client stops at once there too (`SslAuthenticationException`).
-- **The zstd history** is not charged to the decode budget. It never
-  outgrows what the frame decoded, so it adds the budget once more at most
-  (measured above). A smaller bound on ruzstd's window would refuse what the
-  Java producer writes at level 22.
 - **kafka-in (step 3b)** bounds how many batches decode at once in one
   instance: the memory one fetch may take, above, counts that many times at
   most.

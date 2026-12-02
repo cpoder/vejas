@@ -51,22 +51,44 @@ where
     R: Read,
 {
     fn read(reader: &mut R) -> Result<Self, ReadError> {
+        Self::read_within(reader, &DecodeBudget::unbounded())
+    }
+}
+
+impl RecordHeader {
+    /// Vejas patch (ADR-0044): reads a header whose name and value may take
+    /// what is left of `budget` ([`read_bytes`]).
+    fn read_within<R>(reader: &mut R, budget: &DecodeBudget) -> Result<Self, ReadError>
+    where
+        R: Read,
+    {
         // key
-        let len = Varint::read(reader)?;
-        let len = usize::try_from(len.0).map_err(|e| ReadError::Malformed(Box::new(e)))?;
-        let mut buf = VecBuilder::new(len);
-        buf = buf.read_exact(reader)?;
-        let key = String::from_utf8(buf.into()).map_err(|e| ReadError::Malformed(Box::new(e)))?;
+        let len = Varint::read(reader)?.0;
+        let key = read_bytes(reader, len, budget)?;
+        let key = String::from_utf8(key).map_err(|e| ReadError::Malformed(Box::new(e)))?;
 
         // value
-        let len = Varint::read(reader)?;
-        let len = usize::try_from(len.0).map_err(|e| ReadError::Malformed(Box::new(e)))?;
-        let mut value = VecBuilder::new(len);
-        value = value.read_exact(reader)?;
-        let value = value.into();
+        let len = Varint::read(reader)?.0;
+        let value = read_bytes(reader, len, budget)?;
 
         Ok(Self { key, value })
     }
+}
+
+/// Vejas patch (ADR-0044): reads a key, a value or a header's name of `len`
+/// bytes. One longer than what is left of `budget` is refused before anything
+/// is allocated for it: its bytes would go past the budget as they are read.
+fn read_bytes<R>(reader: &mut R, len: i32, budget: &DecodeBudget) -> Result<Vec<u8>, ReadError>
+where
+    R: Read,
+{
+    let len = usize::try_from(len).map_err(|e| ReadError::Malformed(Box::new(e)))?;
+    budget
+        .check(len)
+        .map_err(|e| ReadError::Malformed(Box::new(e)))?;
+    let mut bytes = VecBuilder::new(len);
+    bytes = bytes.read_exact(reader)?;
+    Ok(bytes.into())
 }
 
 impl<W> WriteType<W> for RecordHeader
@@ -107,15 +129,17 @@ where
     R: Read,
 {
     fn read(reader: &mut R) -> Result<Self, ReadError> {
-        Self::read_charged(reader, &|_| Ok(()))
+        Self::read_within(reader, &DecodeBudget::unbounded())
     }
 }
 
 impl Record {
-    /// Vejas patch (ADR-0044): reads a record, and charges `charge` the memory
-    /// its list of headers takes before it is allocated: a header of an empty
-    /// name and an empty value is 2 bytes on the wire and 48 in memory.
-    fn read_charged<R>(reader: &mut R, charge: &Charge<'_>) -> Result<Self, ReadError>
+    /// Vejas patch (ADR-0044): reads a record whose key, value and headers
+    /// may take what is left of `budget` ([`read_bytes`]), and charges it the
+    /// memory its list of headers takes before it is allocated: a header of
+    /// an empty name and an empty value is 2 bytes on the wire and 48 in
+    /// memory.
+    fn read_within<R>(reader: &mut R, budget: &DecodeBudget) -> Result<Self, ReadError>
     where
         R: Read,
     {
@@ -138,10 +162,7 @@ impl Record {
         let key = if len == -1 {
             None
         } else {
-            let len = usize::try_from(len).map_err(|e| ReadError::Malformed(Box::new(e)))?;
-            let mut key = VecBuilder::new(len);
-            key = key.read_exact(reader)?;
-            Some(key.into())
+            Some(read_bytes(reader, len, budget)?)
         };
 
         // value
@@ -149,10 +170,7 @@ impl Record {
         let value = if len == -1 {
             None
         } else {
-            let len = usize::try_from(len).map_err(|e| ReadError::Malformed(Box::new(e)))?;
-            let mut value = VecBuilder::new(len);
-            value = value.read_exact(reader)?;
-            Some(value.into())
+            Some(read_bytes(reader, len, budget)?)
         };
 
         // headers
@@ -161,10 +179,12 @@ impl Record {
         let n_headers =
             usize::try_from(n_headers.0).map_err(|e| ReadError::Malformed(Box::new(e)))?;
         // Vejas patch (ADR-0044): charged before the list is allocated
-        charge(n_headers.saturating_mul(std::mem::size_of::<RecordHeader>()))?;
+        budget
+            .charge(n_headers.saturating_mul(std::mem::size_of::<RecordHeader>()))
+            .map_err(|e| ReadError::Malformed(Box::new(e)))?;
         let mut headers = VecBuilder::new(n_headers);
         for _ in 0..n_headers {
-            headers.push(RecordHeader::read(reader)?);
+            headers.push(RecordHeader::read_within(reader, budget)?);
         }
 
         // check if there is any trailing data because this is likely a bug
@@ -602,11 +622,6 @@ impl RecordBatchBody {
     where
         R: Read,
     {
-        let charge = |n: usize| {
-            budget
-                .charge(n)
-                .map_err(|e| ReadError::Malformed(Box::new(e)))
-        };
         if is_control {
             if n_records != 1 {
                 return Err(ReadError::Malformed(
@@ -619,17 +634,19 @@ impl RecordBatchBody {
             // read them where the record starts, from its length and
             // attributes, so no marker a broker wrote ever read, and a fetch
             // that met one failed whole.
-            let record = Record::read_charged(reader, &charge)?;
+            let record = Record::read_within(reader, budget)?;
             let key = record.key.ok_or_else(|| {
                 ReadError::Malformed("Control record without a key".to_string().into())
             })?;
             let record = ControlBatchRecord::read(&mut Cursor::new(key))?;
             Ok(ControlBatchOrRecords::ControlBatch(record))
         } else {
-            charge(n_records.saturating_mul(std::mem::size_of::<Record>()))?;
+            budget
+                .charge(n_records.saturating_mul(std::mem::size_of::<Record>()))
+                .map_err(|e| ReadError::Malformed(Box::new(e)))?;
             let mut records = VecBuilder::new(n_records);
             for _ in 0..n_records {
-                records.push(Record::read_charged(reader, &charge)?);
+                records.push(Record::read_within(reader, budget)?);
             }
             Ok(ControlBatchOrRecords::Records(records.into()))
         }
@@ -845,23 +862,41 @@ impl RecordBatchBody {
                 // but does not compare it, and it does not compare the content
                 // size a frame header may declare with what the frame holds.
                 // Both comparisons are below, as libzstd made them.
-                let decoder = ruzstd::decoding::StreamingDecoder::new(FrameStart::new(reader))
-                    .map_err(|e| ReadError::Malformed(Box::new(e)))?;
-                let declared = decoder
-                    .get_ref()
-                    .declares_content_size()
-                    .then(|| decoder.decoder.content_size());
-                // a frame that declares more than what is left of the budget is
-                // refused before it is decoded
-                if let Some(size) = declared {
-                    budget
+                //
+                // A frame that declares more content than what is left of the
+                // budget is refused before it is decoded, and the window of
+                // one that declares a larger window than that is cut down to
+                // it (`FrameStart`).
+                let check = |declared: Option<u64>| match declared {
+                    Some(size) => budget
                         .check(usize::try_from(size).unwrap_or(usize::MAX))
-                        .map_err(|e| ReadError::Malformed(Box::new(e)))?;
-                }
+                        .map_err(|e| ReadError::Malformed(Box::new(e))),
+                    None => Ok(()),
+                };
+                let mut start = FrameStart::new(reader, budget.left());
+                let decoder = match ruzstd::decoding::StreamingDecoder::new(&mut start) {
+                    Ok(decoder) => decoder,
+                    Err(e) => {
+                        // ruzstd refuses a single-segment frame of more than
+                        // 128 MiB: that is past the budget first
+                        check(start.content_size())?;
+                        return Err(ReadError::Malformed(Box::new(e)));
+                    }
+                };
+                let declared = decoder.get_ref().content_size();
+                check(declared)?;
+                let window_cut = decoder.get_ref().cut.is_some();
                 let mut decoder = Charged::new(decoder, budget);
-                let records = Self::read_records(&mut decoder, is_control, n_records, budget)?;
-
-                ensure_frame_end(&mut decoder, "zstd")?;
+                let read = Self::read_records(&mut decoder, is_control, n_records, budget)
+                    .and_then(|records| ensure_frame_end(&mut decoder, "zstd").map(|()| records));
+                let records = match read {
+                    // with its window cut to what was left of the budget, the
+                    // frame needed more than that
+                    Err(_) if window_cut && decoder.failed => {
+                        return Err(ReadError::Malformed(Box::new(budget.spent())));
+                    }
+                    read => read?,
+                };
                 if let Some(size) = declared {
                     if decoder.handed_out != size {
                         return Err(ReadError::Malformed(
@@ -1219,6 +1254,12 @@ impl DecodeBudget {
         }
     }
 
+    /// A budget that nothing goes past, for the readers of one record or one
+    /// header alone, as upstream read them.
+    fn unbounded() -> Self {
+        Self::new(usize::MAX)
+    }
+
     pub fn limit(&self) -> usize {
         self.limit
     }
@@ -1239,11 +1280,20 @@ impl DecodeBudget {
     fn check(&self, n: usize) -> Result<(), DecodeLimitExceeded> {
         match self.used.get().checked_add(n) {
             Some(used) if used <= self.limit => Ok(()),
-            _ => {
-                self.exceeded.set(true);
-                Err(DecodeLimitExceeded { limit: self.limit })
-            }
+            _ => Err(self.spent()),
         }
+    }
+
+    /// What is left.
+    #[cfg(feature = "compression-zstd")]
+    fn left(&self) -> usize {
+        self.limit.saturating_sub(self.used.get())
+    }
+
+    /// Marks the budget as gone past, and gives the error that says so.
+    fn spent(&self) -> DecodeLimitExceeded {
+        self.exceeded.set(true);
+        DecodeLimitExceeded { limit: self.limit }
     }
 }
 
@@ -1266,16 +1316,14 @@ impl DecodeLimitExceeded {
     }
 }
 
-/// Vejas patch (ADR-0044): charges the budget the memory of something about
-/// to be allocated.
-type Charge<'a> = dyn Fn(usize) -> Result<(), ReadError> + 'a;
-
 /// Vejas patch (ADR-0044): hands out what a decoder decodes, and charges the
 /// budget each byte it hands out.
 struct Charged<'a, R> {
     inner: R,
     budget: &'a DecodeBudget,
     handed_out: u64,
+    /// Whether the decoder failed.
+    failed: bool,
 }
 
 impl<'a, R> Charged<'a, R> {
@@ -1284,6 +1332,7 @@ impl<'a, R> Charged<'a, R> {
             inner,
             budget,
             handed_out: 0,
+            failed: false,
         }
     }
 }
@@ -1293,37 +1342,116 @@ where
     R: Read,
 {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let n = self.inner.read(buf)?;
+        let n = match self.inner.read(buf) {
+            Ok(n) => n,
+            Err(e) => {
+                self.failed = true;
+                return Err(e);
+            }
+        };
         self.budget.charge(n).map_err(std::io::Error::other)?;
         self.handed_out += n as u64;
         Ok(n)
     }
 }
 
-/// Vejas patch (ADR-0044): keeps the first five bytes read through it, a zstd
-/// frame's magic number and its frame header descriptor.
+/// Vejas patch (ADR-0044): reads a zstd frame's header as it passes through
+/// to the decoder, and cuts the window it declares down to what was left of
+/// the budget when the frame started.
+///
+/// ruzstd hands out nothing until it holds more than one window, or the frame
+/// ends, and the budget is charged what it hands out: a frame that declares a
+/// window of 128 MiB and holds more had ruzstd decode 128 MiB before the
+/// budget saw a byte. A frame refers back only to what it decoded before, and
+/// one that fits the budget decodes no more than what is left of it, so the
+/// cut window still decodes every frame that fits. One that does not fit may
+/// fail in the decoder, which is the budget's refusal. A single-segment frame
+/// has no window descriptor: its window is its content size, which is
+/// checked against the budget before anything is decoded.
 #[cfg(feature = "compression-zstd")]
 struct FrameStart<R> {
     inner: R,
-    head: [u8; 5],
+    /// What was left of the budget when the frame started.
+    left: u64,
+    /// The frame header read so far, as the frame wrote it.
+    head: [u8; ZSTD_MAX_HEADER],
     seen: usize,
+    /// The window the frame declared and the one the decoder was given, when
+    /// the window was cut.
+    cut: Option<(u64, u64)>,
 }
+
+/// Magic_Number (4), Frame_Header_Descriptor (1), Window_Descriptor (1),
+/// Dictionary_ID (4 at most), Frame_Content_Size (8 at most).
+#[cfg(feature = "compression-zstd")]
+const ZSTD_MAX_HEADER: usize = 18;
 
 #[cfg(feature = "compression-zstd")]
 impl<R> FrameStart<R> {
-    fn new(inner: R) -> Self {
+    fn new(inner: R, left: usize) -> Self {
         Self {
             inner,
-            head: [0; 5],
+            left: u64::try_from(left).unwrap_or(u64::MAX),
+            head: [0; ZSTD_MAX_HEADER],
             seen: 0,
+            cut: None,
         }
     }
 
-    /// Whether the frame header declares the content size: its
-    /// Frame_Content_Size_flag, or its Single_Segment_flag, is set.
-    fn declares_content_size(&self) -> bool {
-        self.seen == 5 && (self.head[4] >> 6 != 0 || self.head[4] & 0x20 != 0)
+    /// The Frame_Header_Descriptor, once read, of a zstd frame.
+    fn descriptor(&self) -> Option<u8> {
+        (self.seen > 4 && self.head[..4] == [0x28, 0xb5, 0x2f, 0xfd]).then_some(self.head[4])
     }
+
+    /// The size of the Frame_Content_Size field the descriptor announces.
+    fn content_size_len(descriptor: u8) -> usize {
+        match descriptor >> 6 {
+            // one byte when the frame is a single segment, else none
+            0 => usize::from(descriptor & 0x20 != 0),
+            1 => 2,
+            2 => 4,
+            _ => 8,
+        }
+    }
+
+    /// The length of the frame header the descriptor announces.
+    fn header_len(descriptor: u8) -> usize {
+        let window = usize::from(descriptor & 0x20 == 0);
+        let dictionary = [0, 1, 2, 4][usize::from(descriptor & 0x03)];
+        4 + 1 + window + dictionary + Self::content_size_len(descriptor)
+    }
+
+    /// The content size the frame header declares, once read whole.
+    fn content_size(&self) -> Option<u64> {
+        let descriptor = self.descriptor()?;
+        let end = Self::header_len(descriptor);
+        let len = Self::content_size_len(descriptor);
+        if len == 0 || self.seen < end {
+            return None;
+        }
+        let size = self.head[end - len..end]
+            .iter()
+            .rev()
+            .fold(0u64, |size, byte| (size << 8) | u64::from(*byte));
+        // a size on two bytes is stored less 256
+        Some(if len == 2 { size + 256 } else { size })
+    }
+}
+
+/// The Window_Size a Window_Descriptor declares.
+#[cfg(feature = "compression-zstd")]
+fn zstd_window_size(descriptor: u8) -> u64 {
+    let base = 1u64 << (10 + (descriptor >> 3));
+    base + base / 8 * u64::from(descriptor & 0x07)
+}
+
+/// The Window_Descriptor of the smallest window that holds `size` bytes. A
+/// larger descriptor declares a larger window.
+#[cfg(feature = "compression-zstd")]
+fn zstd_window_descriptor(size: u64) -> u8 {
+    (0..=u8::MAX)
+        .find(|descriptor| zstd_window_size(*descriptor) >= size)
+        .unwrap_or(u8::MAX)
 }
 
 #[cfg(feature = "compression-zstd")]
@@ -1333,9 +1461,23 @@ where
 {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         let n = self.inner.read(buf)?;
-        let keep = n.min(self.head.len() - self.seen);
-        self.head[self.seen..self.seen + keep].copy_from_slice(&buf[..keep]);
-        self.seen += keep;
+        for byte in &mut buf[..n] {
+            let end = self.descriptor().map_or(5, Self::header_len);
+            if self.seen >= end {
+                break;
+            }
+            self.head[self.seen] = *byte;
+            self.seen += 1;
+            if self.seen == 6 && self.descriptor().is_some_and(|d| d & 0x20 == 0) {
+                // the Window_Descriptor
+                let declared = zstd_window_size(*byte);
+                let cut = zstd_window_descriptor(self.left);
+                if zstd_window_size(cut) < declared {
+                    *byte = cut;
+                    self.cut = Some((declared, zstd_window_size(cut)));
+                }
+            }
+        }
         Ok(n)
     }
 }
@@ -2109,6 +2251,75 @@ mod tests {
         assert_eq!(actual2, actual);
     }
 
+    const JAVA_ZSTD_L22: &str = "\
+        0000000000000000000004680000000002d2f90a63000400000006000001a236\
+        5864b6000001a2365864d700000000000000010000000000000000000728b52f\
+        fd00885c21001a61ac0f2590a9f4fff3bbbbcbf80b29428a24c92e89842b1979\
+        ec2cbb6c6f51fb55db1522838fc75f5aed00e700eb006e4c6892ff99900b8f20\
+        d10dd684d514ae77fdb88e504432d0a747c13d99eeb8689dc6770c579b6567ad\
+        58ba4ff11184b3e82eb06e300eb5f61d7568df3086e11002c931970b27339cd8\
+        b35053233bfcc94413171a83a8e6283cac3b68534ac97aead050a5626d987f28\
+        77ad9026cb6ae273393931441cc3c548222769faec732f8c464dc894e12c90dd\
+        215be313939b579fa162cbeaaac4a4557ec9aec5c5b7dadcb98b4b0bf508c58a\
+        4cc6acb6fcb179f31e979a2cfa0f79a47f56e1fded2552cf4c11318216757003\
+        a39346124664b0b1fc91ba417e9f91464abd1deb000b1648a00d6e6e0003060c\
+        0eb820f3b4ac6e36120f0ae1f09bd5eb4aa84464047a2248e0805c128c3ab21c\
+        da534efb8bc553bd177a7511119a58f65778c6ace1479807ba93eeb1ccf3c113\
+        866988d58fa8bd61cea622db2ea4a4b39c86f862d3dc6197d96d642f390c54cd\
+        47eb10d7dc4836df0a59b916960b34928754bc11a67cd11e4b9d66515e8ac84a\
+        8ca4c0b03ba5375886c5ccb76012b15e89042368911f9e145ba30a9467acde66\
+        79960e944d976a675b469e8f7fb53f6abea6c12f85eabab209d7c748a090670a\
+        5f70a27f3fe3b19bba6027647c6b4b2bbd6517becd307288cc7752da2d4a25c9\
+        51dc702b4cc0a3da9b099b9e8288c6a68c2b299868125287a861d34845c32057\
+        b3dc46c678031dd2b8a2cafcb51cb52597182f53e1bdfcf6c91bcd67c4a35321\
+        160d74e7fb7458144b920826e38253939882489d8899c1d4b045d069fb4bb4c2\
+        d0b4fe44945b52eb8631987be485294b84e3ffb129a1628d7a7dc25f6b4c958a\
+        af9cea2941e3e3a07848ed34e8ebe31423abed7bcc9411fbce7b610a81160973\
+        d16491c44f2ac82b628da9ce9de3aa4482d1d244416304d98c7b197e3ce32b24\
+        67d6b4f91eb1d31fd7595bd4fe3965dba03bf657c2c9022bc12034d5f15b01fb\
+        c914d59a4e797a2d9abbda0e7ca84c43257a527d080f142081030e384080040d\
+        34d0c0000f1e3c10c08103070154a0c05bd0d5364060bf01040d1c7cfb5c0304\
+        1880a00177030a2660008008180406d0b14265182f2a2cca842328847ac61fc6\
+        354ec2e4fb1d078196b33625536eccae220989531c0a14469e8310b4c6d2217f\
+        3ef7b0f880923df6186c95ba60fce612ab0405364c21d1e7e328be9c281d73d9\
+        5f6419a7885abd6721e82d2b74cb53ad065561e7c73345a8927e8a07379ee179\
+        ea804240f3f248e274639b9376149cdc62b986aed6561b037a607252f9d848a4\
+        02546d9138f698e1e8ff211f9419fc04dbf75239b894316bc5202459af3de318\
+        5cab25b1354d0a75a982bd6ec8e527595388f438041ca8206ae5941f65241d60\
+        83542b638068a6e57fddffcfdc0d64a48bfc2a254252f0a125568e1c7f155bde\
+        3d6db6acb4a109a4b9bd73a897ed706b01010000\
+    ";
+
+    /// Vejas patch (ADR-0044): a batch the Java producer of Apache Kafka
+    /// 4.4.0 wrote at zstd level 22 (its console producer, seven lines in one
+    /// batch): zstd-jni declares a window of 128 MiB. The first and the last
+    /// values are the same 1,500 letters, so the last is a match 1.7 KB back.
+    /// It reads whole with its window cut to the least budget it fits in, and
+    /// is refused by one byte less.
+    #[cfg(feature = "compression-zstd")]
+    #[test]
+    fn test_java_level_22_reads_with_its_window_cut() {
+        let batch = from_hex(JAVA_ZSTD_L22);
+        assert_eq!(batch[HEADER + 5], 17 << 3, "a window of 128 MiB");
+        let all = DecodeBudget::unbounded();
+        let read = RecordBatch::read_within(&mut Cursor::new(&batch), &all).unwrap();
+        let ControlBatchOrRecords::Records(records) = &read.records else {
+            panic!("a control batch");
+        };
+        assert_eq!(records.len(), 7);
+        for (n, record) in records.iter().enumerate() {
+            assert_eq!(record.key, Some(format!("order-{}", n + 1).into_bytes()));
+        }
+        assert_eq!(records[0].value.as_ref().map(Vec::len), Some(1500));
+        assert_eq!(records[6].value, records[0].value);
+
+        let needed = all.used.get();
+        let fits = RecordBatch::read_within(&mut Cursor::new(&batch), &DecodeBudget::new(needed));
+        assert_eq!(fits.unwrap(), read);
+        let refusal = refused_by_limit(&batch, needed - 1, "one byte short");
+        assert_eq!(refusal.limit, needed - 1);
+    }
+
     #[cfg(feature = "compression-lz4")]
     #[test]
     fn test_decode_java_fixture_lz4() {
@@ -2341,13 +2552,22 @@ mod tests {
         }
     }
 
-    /// Vejas patch (ADR-0044): the review's zstd bomb, by hand: one record
-    /// whose value is `value_len` bytes of `A`, in RLE blocks of 128 KiB, a
-    /// 128 KiB window: 4 bytes on the wire for each 128 KiB of value. With
-    /// `declared`, the frame header declares that content size instead
-    /// (single segment).
+    /// Vejas patch (ADR-0044): what the header of a hand-made zstd frame
+    /// declares.
     #[cfg(feature = "compression-zstd")]
-    fn rle_zstd_batch(value_len: usize, declared: Option<i64>) -> Vec<u8> {
+    #[derive(Debug, Clone, Copy)]
+    enum ZstdHeader {
+        /// No content size, and a window of 2 to this power.
+        Window(u8),
+        /// The Single_Segment_flag, and this content size on four bytes.
+        SingleSegment(i64),
+    }
+
+    /// Vejas patch (ADR-0044): the reviews' zstd bomb, by hand: one record
+    /// whose value is `value_len` bytes of `A`, in RLE blocks of 128 KiB: 4
+    /// bytes on the wire for each 128 KiB of value.
+    #[cfg(feature = "compression-zstd")]
+    fn rle_zstd_batch(value_len: usize, header: ZstdHeader) -> Vec<u8> {
         let mut head = vec![];
         Int8(0).write(&mut head).unwrap(); // attributes
         Varlong(0).write(&mut head).unwrap(); // timestampDelta
@@ -2369,14 +2589,12 @@ mod tests {
             [h as u8, (h >> 8) as u8, (h >> 16) as u8]
         };
         let mut frame = vec![0x28, 0xb5, 0x2f, 0xfd];
-        match declared {
-            // Single_Segment_flag, and a content size of four bytes
-            Some(size) => {
+        match header {
+            ZstdHeader::Window(log) => frame.extend([0x00, (log - 10) << 3]),
+            ZstdHeader::SingleSegment(size) => {
                 frame.push(0xa0);
                 frame.extend((size as u32).to_le_bytes());
             }
-            // no content size, and a window of 128 KiB
-            None => frame.extend([0x00, 7 << 3]),
         }
         frame.extend(block(false, 0, record.len()));
         frame.extend(&record);
@@ -2411,7 +2629,7 @@ mod tests {
     #[test]
     fn test_the_zstd_bomb_is_refused() {
         const MIB: usize = 1024 * 1024;
-        let bomb = rle_zstd_batch(65 * MIB, None);
+        let bomb = rle_zstd_batch(65 * MIB, ZstdHeader::Window(17));
         assert!(bomb.len() < 2_200, "{} bytes on the wire", bomb.len());
         let err = RecordBatch::read(&mut Cursor::new(&bomb)).unwrap_err();
         assert_eq!(
@@ -2424,10 +2642,150 @@ mod tests {
 
         // a smaller one reads whole within a budget that holds it, and is
         // refused by one that does not
-        let small = rle_zstd_batch(2 * MIB, None);
+        let small = rle_zstd_batch(2 * MIB, ZstdHeader::Window(17));
         RecordBatch::read_within(&mut Cursor::new(&small), &DecodeBudget::new(3 * MIB)).unwrap();
         refused_by_limit(&small, MIB, "2 MiB in a budget of 1 MiB");
     }
+
+    /// Vejas patch (ADR-0044): ruzstd hands out nothing until it holds more
+    /// than one window, and the budget is charged what it hands out. A frame
+    /// that declared a window of 128 MiB and held more took about 192 MiB
+    /// whatever the budget (the second review of #90). Its window is now cut
+    /// to what is left of the budget, so it takes about the budget, and half
+    /// as much again for a moment while ruzstd's buffer doubles: measured
+    /// 2.0, 12.5 and 96.5 MiB at budgets of 1, 8 and 64 MiB. A single-segment
+    /// frame, whose window is its content size, is refused before anything is
+    /// decoded when that size is past the budget.
+    #[cfg(feature = "compression-zstd")]
+    #[test]
+    fn test_a_zstd_window_past_the_budget_is_cut_to_it() {
+        use crate::protocol::test_utils::heap;
+        const MIB: usize = 1024 * 1024;
+        let bomb = rle_zstd_batch(129 * MIB, ZstdHeader::Window(27));
+        assert!(bomb.len() < 4_300, "{} bytes on the wire", bomb.len());
+        let single_segment = |size: usize| {
+            rle_zstd_batch(size, ZstdHeader::SingleSegment(i64::try_from(size + 10).unwrap()))
+        };
+        for (batch, what) in [
+            (bomb, "a window of 128 MiB"),
+            // ruzstd decodes frames of 128 MiB at most: this one it refuses
+            (single_segment(129 * MIB), "a single segment of 129 MiB"),
+            (single_segment(100 * MIB), "a single segment of 100 MiB"),
+        ] {
+            for budget in [MIB, 8 * MIB, DEFAULT_MAX_DECODED_BYTES] {
+                let (read, peak) =
+                    heap::peak(|| read_record_set(&batch, &DecodeBudget::new(budget)));
+                let unread = read.unwrap().unread.expect("refused");
+                assert_eq!(
+                    DecodeLimitExceeded::find(&unread.error),
+                    Some(DecodeLimitExceeded { limit: budget }),
+                    "{what}: {}",
+                    unread.error
+                );
+                // the margin: ruzstd's buffer doubles, and holds the old one
+                // and the new one for a moment
+                assert!(
+                    peak <= budget + budget / 2 + MIB,
+                    "{what}: {:.1} MiB at a budget of {} MiB",
+                    peak as f64 / MIB as f64,
+                    budget / MIB
+                );
+            }
+        }
+
+        // after a batch that took half the budget, the window is cut to the
+        // half that is left: what the fetch holds stays within the margin
+        let half = rle_zstd_batch(32 * MIB - 64, ZstdHeader::Window(17));
+        let set = [half, rle_zstd_batch(129 * MIB, ZstdHeader::Window(27))].concat();
+        let budget = DEFAULT_MAX_DECODED_BYTES;
+        let (read, peak) = heap::peak(|| read_record_set(&set, &DecodeBudget::new(budget)));
+        let read = read.unwrap();
+        assert_eq!(read.batches.len(), 1);
+        let unread = read.unread.expect("refused");
+        assert!(DecodeLimitExceeded::find(&unread.error).is_some(), "{}", unread.error);
+        assert!(
+            peak <= budget + budget / 2 + MIB,
+            "after half the budget: {:.1} MiB",
+            peak as f64 / MIB as f64
+        );
+    }
+
+    /// Vejas patch (ADR-0044): a frame whose window was cut to the budget and
+    /// that the decoder then fails needed more than what was left of it, and
+    /// is refused by the budget. Here a block of 4 KiB in a window cut to 1
+    /// KiB: a block may not hold more than its window.
+    #[cfg(feature = "compression-zstd")]
+    #[test]
+    fn test_a_decoder_error_in_a_cut_window_is_the_budgets() {
+        let batch = rle_zstd_batch(4096, ZstdHeader::Window(27));
+        let refusal = refused_by_limit(&batch, 1024, "a block of 4 KiB in a window of 1 KiB");
+        assert_eq!(refusal.limit, 1024);
+        // with the budget it needs, it reads
+        RecordBatch::read_within(&mut Cursor::new(&batch), &DecodeBudget::new(8192)).unwrap();
+    }
+
+    /// Vejas patch (ADR-0044): the window a frame declares is cut to the
+    /// smallest window its descriptor can declare that holds what is left of
+    /// the budget, and only when it declares more. Nothing else in the frame
+    /// changes, and a frame of another kind passes untouched.
+    #[cfg(feature = "compression-zstd")]
+    #[test]
+    fn test_the_window_descriptor_is_cut_to_what_is_left() {
+        const MIB: usize = 1024 * 1024;
+        let pass = |frame: &[u8], left: usize| -> (Vec<u8>, Option<(u64, u64)>, Option<u64>) {
+            let mut start = FrameStart::new(Cursor::new(frame.to_vec()), left);
+            let mut out = vec![];
+            // in pieces of 3 bytes, as a decoder may read
+            let mut piece = [0u8; 3];
+            loop {
+                let n = start.read(&mut piece).unwrap();
+                if n == 0 {
+                    break;
+                }
+                out.extend(&piece[..n]);
+            }
+            (out, start.cut, start.content_size())
+        };
+        let magic = [0x28, 0xb5, 0x2f, 0xfd];
+        let frame = |descriptor: u8, window: u8| -> Vec<u8> {
+            [&magic[..], &[descriptor, window], &[1, 2, 3, 4, 5, 6]].concat()
+        };
+        for (declared, left, expected, window) in [
+            (17 << 3, 64 * MIB, 16 << 3, 64 * MIB),
+            (17 << 3, 64 * MIB + 1, (16 << 3) | 1, 72 * MIB),
+            (17 << 3, 1025, 1, 1152),
+            (17 << 3, 0, 0, 1024),
+            (17 << 3, 1024, 0, 1024),
+            ((11 << 3) | 7, 3 * MIB, (11 << 3) | 4, 3 * MIB),
+        ] {
+            let (out, cut, _) = pass(&frame(0x00, declared), left);
+            assert_eq!(out, frame(0x00, expected), "{declared:#x} with {left} left");
+            assert_eq!(cut, Some((zstd_window_size(declared), window as u64)));
+            assert_eq!(zstd_window_size(expected), window as u64);
+        }
+        // no more than what is left, or than the smallest window that holds
+        // it: unchanged
+        for (declared, left) in [(11 << 3, 2 * MIB), (11 << 3, 64 * MIB), (0, 0), (1, 1025)] {
+            let (out, cut, _) = pass(&frame(0x00, declared), left);
+            assert_eq!(out, frame(0x00, declared));
+            assert_eq!(cut, None);
+        }
+        // a single segment has no window descriptor: its first byte is the
+        // content size (flag 0), or the size less 256 on two bytes (flag 1)
+        let (out, cut, size) = pass(&frame(0x20, 0xc8), 0);
+        assert_eq!((out, cut, size), (frame(0x20, 0xc8), None, Some(0xc8)));
+        let (out, cut, size) = pass(&frame(0x60, 0x10), 0);
+        assert_eq!((out, cut, size), (frame(0x60, 0x10), None, Some(0x0110 + 256)));
+        // a window, then a dictionary id of one byte, then a content size of
+        // four bytes
+        let (out, _, size) = pass(&frame(0x81, 17 << 3), 0);
+        assert_eq!(out[5], 0);
+        assert_eq!(size, Some(0x0504_0302));
+        // a skippable frame
+        let skippable = [&[0x50, 0x2a, 0x4d, 0x18][..], &[0, 17 << 3, 0, 0]].concat();
+        assert_eq!(pass(&skippable, 0), (skippable, None, None));
+    }
+
 
     /// Vejas patch (ADR-0044): a zstd frame whose header declares a content
     /// size reads only when it holds that much, as libzstd reads it. ruzstd
@@ -2446,19 +2804,19 @@ mod tests {
                 .unwrap();
             frame.len() as i64
         };
-        let actual = content(&rle_zstd_batch(value_len, None));
-        RecordBatch::read(&mut Cursor::new(rle_zstd_batch(value_len, Some(actual)))).unwrap();
+        let actual = content(&rle_zstd_batch(value_len, ZstdHeader::Window(17)));
+        RecordBatch::read(&mut Cursor::new(rle_zstd_batch(value_len, ZstdHeader::SingleSegment(actual)))).unwrap();
         for declared in [actual + 1, actual - 1] {
             let what = format!("{actual} bytes declared as {declared}");
             let err =
-                RecordBatch::read(&mut Cursor::new(rle_zstd_batch(value_len, Some(declared))))
+                RecordBatch::read(&mut Cursor::new(rle_zstd_batch(value_len, ZstdHeader::SingleSegment(declared))))
                     .err()
                     .unwrap_or_else(|| panic!("{what}: read"))
                     .to_string();
             assert!(err.contains("declares"), "{what}: {err}");
         }
         let refusal = refused_by_limit(
-            &rle_zstd_batch(value_len, Some(actual)),
+            &rle_zstd_batch(value_len, ZstdHeader::SingleSegment(actual)),
             value_len / 2,
             "declared past the budget",
         );
