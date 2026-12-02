@@ -4166,30 +4166,24 @@ fn supervise_connector(handle: Arc<Handle>, root: PathBuf) {
             // released when it drops (after driver.run returns): instant handoff
             // on a graceful stop. If it is lost mid-run, the sidecar below clears
             // `running`, the driver returns, and the supervisor re-enters standby.
+            // In a cluster it never runs without the lease; with no bucket and
+            // no cluster declared it runs unleased, and the lease module says so.
             let held = if cluster::is_singleton(driver.kind()) {
                 let js = bus::connect(&url)?.jetstream();
-                match lease::Bucket::open(&js) {
-                    Some(bucket) => {
-                        let key = connectors::dlq_unit_token(&handle.spec.name);
-                        set_state(&handle, |st| {
-                            st.status = format!("standby ({})", driver.kind())
-                        });
-                        let h3 = handle.clone();
-                        let alive = move || {
-                            RUNNING.load(Ordering::SeqCst) && !h3.stop.load(Ordering::SeqCst)
-                        };
-                        match lease::acquire(&bucket, &key, "vejas", alive) {
-                            Some(held) => {
-                                set_state(&handle, |st| {
-                                    st.status = format!("running ({}, leader)", driver.kind())
-                                });
-                                Some(held)
-                            }
-                            None => return Ok(()), // asked to stop while standing by
-                        }
+                let key = connectors::dlq_unit_token(&handle.spec.name);
+                set_state(&handle, |st| st.status = format!("standby ({})", driver.kind()));
+                let h3 = handle.clone();
+                let alive = move || RUNNING.load(Ordering::SeqCst) && !h3.stop.load(Ordering::SeqCst);
+                match lease::stand_by(&js, &key, "vejas", alive) {
+                    Some(lease::Singleton::Leased(held)) => {
+                        set_state(&handle, |st| st.status = format!("running ({}, leader)", driver.kind()));
+                        Some(held)
                     }
-                    // No JetStream KV: run unleased — single-instance behaviour.
-                    None => None,
+                    Some(lease::Singleton::Unleased) => {
+                        set_state(&handle, |st| st.status = format!("running ({})", driver.kind()));
+                        None
+                    }
+                    None => return Ok(()), // asked to stop while standing by
                 }
             } else {
                 None

@@ -2035,6 +2035,12 @@ impl JetStream {
     /// Open a bucket, creating it if it is not there. None if JetStream KV is
     /// unavailable.
     pub fn key_value(&self, config: &KvConfig) -> Option<Kv> {
+        self.try_key_value(config).ok()
+    }
+
+    /// [`JetStream::key_value`], saying why the bucket cannot be opened: no
+    /// JetStream, a permission, a server that does not answer.
+    pub fn try_key_value(&self, config: &KvConfig) -> Result<Kv, String> {
         let _ = self.add_stream(&StreamConfig {
             name: format!("KV_{}", config.bucket),
             subjects: vec![format!("$KV.{}.>", config.bucket)],
@@ -2045,8 +2051,8 @@ impl JetStream {
             deny_delete: true,
             ..Default::default()
         });
-        let store = wait(self.shared().js.get_key_value(config.bucket.clone())).ok()?;
-        Some(Kv { store })
+        let store = wait(self.shared().js.get_key_value(config.bucket.clone())).map_err(|e| e.to_string())?;
+        Ok(Kv { store })
     }
 
     /// Open an object bucket, creating it if it is not there. None if JetStream
@@ -2131,6 +2137,31 @@ impl Kv {
         wait(self.store.delete_expect_revision(key, Some(revision))).map_err(|e| e.to_string())
     }
 
+    /// Send one write, as [`Kv::create`], [`Kv::update`], [`Kv::put`],
+    /// [`Kv::delete`] or [`Kv::delete_if`] makes it, with `value` for those
+    /// that write one, and return at once: writes sent one after the other are
+    /// on the bus together, and none waits for another. `then` gets the
+    /// outcome when it comes, the revision written (0 for a delete) or the
+    /// error, within the write's own timeout. It runs on the bus's runtime and
+    /// must not block: hand the outcome to a channel.
+    pub fn send(&self, value: &[u8], write: KvWrite, then: impl FnOnce(Result<u64, String>) + Send + 'static) {
+        let (store, value) = (self.store.clone(), Bytes::copy_from_slice(value));
+        runtime().spawn(async move {
+            let outcome = match write {
+                KvWrite::Create(key) => store.create(key, value).await.map_err(|e| e.to_string()),
+                KvWrite::Update(key, revision) => store.update(key, value, revision).await.map_err(|e| e.to_string()),
+                KvWrite::Put(key) => store.put(key, value).await.map_err(|e| e.to_string()),
+                KvWrite::Delete(key) => store.delete(key).await.map(|()| 0).map_err(|e| e.to_string()),
+                KvWrite::DeleteIf(key, revision) => store
+                    .delete_expect_revision(key, Some(revision))
+                    .await
+                    .map(|()| 0)
+                    .map_err(|e| e.to_string()),
+            };
+            then(outcome);
+        });
+    }
+
     /// How long the bucket keeps a value that is not written again: its
     /// stream's `max_age`, as the server reported it when the bucket opened.
     pub fn max_age(&self) -> Duration {
@@ -2184,11 +2215,18 @@ impl KvWatch {
     pub fn next_change(&mut self, within: Duration) -> Result<Option<KvChange>, String> {
         match wait_for(within, self.watch.next()) {
             None => Ok(None),
-            Some(Some(Ok(entry))) => Ok(Some(KvChange {
-                put: entry.operation == kv::Operation::Put,
-                pending: entry.delta,
-                key: entry.key,
-            })),
+            Some(Some(Ok(entry))) => {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |since| since.as_nanos() as i128);
+                let age = (now - entry.created.unix_timestamp_nanos()).clamp(0, i128::from(u64::MAX));
+                Ok(Some(KvChange {
+                    put: entry.operation == kv::Operation::Put,
+                    pending: entry.delta,
+                    age: Duration::from_nanos(age as u64),
+                    key: entry.key,
+                }))
+            }
             Some(Some(Err(e))) => Err(e.to_string()),
             Some(None) => Err("the watch ended".into()),
         }
@@ -2203,6 +2241,25 @@ pub struct KvChange {
     /// What the watch still had to deliver behind this change when it came:
     /// 0 once it has caught up with the bucket.
     pub pending: u64,
+    /// How long ago the server stored it, by this host's clock: zero when the
+    /// server's clock is ahead. A watch that opens delivers the keys already
+    /// there, each written some time before.
+    pub age: Duration,
+}
+
+/// A write of a key, for [`Kv::send`].
+#[derive(Clone, Debug)]
+pub enum KvWrite {
+    /// [`Kv::create`].
+    Create(String),
+    /// [`Kv::update`], on a revision.
+    Update(String, u64),
+    /// [`Kv::put`].
+    Put(String),
+    /// [`Kv::delete`].
+    Delete(String),
+    /// [`Kv::delete_if`], on a revision.
+    DeleteIf(String, u64),
 }
 
 // ───────────────────────── objects ─────────────────────────
@@ -2428,7 +2485,7 @@ pub(crate) mod live {
             Server::start_with(&[])
         }
 
-        fn start_with(args: &[&str]) -> Server {
+        pub(crate) fn start_with(args: &[&str]) -> Server {
             static STARTED: AtomicU64 = AtomicU64::new(0);
             let store = std::env::temp_dir().join(format!(
                 "vejas-bus-{}-{}",
@@ -2479,6 +2536,22 @@ pub(crate) mod live {
 
         pub(crate) fn url(&self) -> String {
             format!("nats://127.0.0.1:{}", self.port)
+        }
+
+        pub(crate) fn port(&self) -> u16 {
+            self.port
+        }
+
+        /// Stop the server (SIGSTOP), or let it go on (SIGCONT). Stopped, it
+        /// keeps its connections and answers nothing, as a server whose
+        /// machine or storage stalls: the clients' links stay up.
+        pub(crate) fn freeze(&self, frozen: bool) {
+            let signal = if frozen { "-STOP" } else { "-CONT" };
+            let done = Command::new("kill")
+                .args([signal, &self.child.id().to_string()])
+                .status()
+                .expect("kill");
+            assert!(done.success(), "kill {signal}");
         }
 
         fn restart(&mut self) {

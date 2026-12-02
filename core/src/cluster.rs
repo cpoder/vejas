@@ -8,10 +8,12 @@
 //! (`vejas_connector::lease`), which the standalone connectors share.
 
 /// True when clustering is declared (`VEJAS_CLUSTER=1`). Governs the local-file
-/// write refusal (ADR-0020); the lease itself runs whenever a singleton driver
-/// is supervised, so a single instance still just acquires and runs as before.
+/// write refusal (ADR-0020), and the lease: a singleton driver takes its lease
+/// on any instance, and in a cluster it never runs without it. The lease
+/// module reads the same variable, so the runtime and the standalone
+/// connectors agree.
 pub fn clustered() -> bool {
-    std::env::var("VEJAS_CLUSTER").map(|v| v == "1" || v == "true").unwrap_or(false)
+    vejas_connector::lease::clustered()
 }
 
 /// A driver kind that must run on exactly one instance. Sinks and the RPC
