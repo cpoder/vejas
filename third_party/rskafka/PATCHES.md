@@ -109,7 +109,13 @@ record starts, from its length and attributes, so no marker a broker wrote
 ever read, and a fetch that met one failed whole. Upstream also fetched with
 `read_committed` and read the list of aborted transactions the broker sends,
 without using it. The marker is read from the record's key now, and written as
-a broker writes it. `extract_records` uses the list as the Java consumer does
+a broker writes it. It is read as the Java consumer reads it
+(`ControlRecordType.parse`): a key version above 0 is read as version 0, so an
+ABORT or a COMMIT keeps its meaning, and a marker of another type is skipped.
+Each new version or type is logged once for the process. Upstream refused
+both, so a broker newer than the client would have made the marker of every
+transaction a batch to set aside. A negative version is still refused, as Java
+refuses it. `extract_records` uses the list as the Java consumer does
 (`CompletedFetch`): a producer joins the aborting set at the first offset of
 one of its aborted transactions, its transactional batches are left out from
 there, and its ABORT marker takes it out of the set again. Markers are never
@@ -129,7 +135,15 @@ Tests. `the_transaction_markers_a_broker_writes_are_read`,
 3.7.2 sent, kept as hex in `partition.rs`: two transactional producers and an
 idempotent one (librdkafka 2.13.0), interleaved, one of them aborting then
 committing. So the unit tests need no transactional producer.
-`the_stream_moves_on_past_a_fetch_of_markers_only` is in `consumer.rs`.
+`markers_of_a_newer_broker_are_read_as_the_java_consumer_reads_them` reads
+hand-built markers: an ABORT and a COMMIT with newer key versions, and markers
+of an unknown type. In `record.rs`,
+`test_control_batch_record_newer_version_is_read_as_version_0`,
+`test_control_batch_record_unknown_type_is_read`,
+`test_control_batch_record_negative_version_is_refused` and
+`test_an_unknown_marker_is_logged_once` replace upstream's two tests that
+wanted a refusal. `the_stream_moves_on_past_a_fetch_of_markers_only` is in
+`consumer.rs`.
 Against a broker, `aborted_transactions_of_a_java_producer_are_left_out` reads
 what the broker's own transactional copier wrote with random aborts
 (`e2e/kafka/broker.sh`).
@@ -193,13 +207,26 @@ inside its first batch is an `InvalidResponse`.
 
 The budget leaves out what a decoder holds while it decodes. Snappy's buffer
 holds a batch's whole output until its records are read, at most what the
-budget had left. zstd holds up to one window, 128 MiB at most: ruzstd's
-default and libzstd's, and the Java producer at zstd level 22 declares
-128 MiB. The budget leaves out the compressed bytes too, which `max_bytes`
-bounds; reading the response copies them two or three times for a moment,
-before anything decodes. While a fetch decodes, it takes at most about
-`max_bytes`, plus `max_decoded_bytes`, plus one snappy buffer (up to
-`max_decoded_bytes` again) or one zstd window.
+budget had left. zstd keeps a history of up to one window. ruzstd reads the
+window's size in the frame header and only checks it against its maximum,
+128 MiB, which is libzstd's default too; the Java producer declares 128 MiB at
+level 22. The buffer starts empty and doubles as the frame decodes. ruzstd
+reserves a whole window up front only when one decoder is reused for a second
+frame (`FrameDecoder::reset`), and the client makes a new decoder for each
+batch. So a frame that declares 128 MiB and holds a few bytes takes a few
+KiB, and the history never outgrows what the frame decoded, which the budget
+bounds, give or take two blocks of 128 KiB. Measured with ruzstd 0.9.1 and a
+counting allocator: a frame that declares 128 MiB and holds 1 byte allocated
+nothing above 64 KiB and grew the process's RSS by 116 KiB. One that holds
+64 MiB grew the buffer to 64.25 MiB and RSS by 64 MiB, with a heap peak of
+96.6 MiB while the buffer doubled from 32 MiB.
+
+The budget leaves out the compressed bytes too, which `max_bytes` bounds:
+reading the response copies them two or three times for a moment, before
+anything decodes. While a fetch decodes, it takes at most about `max_bytes`,
+plus `max_decoded_bytes`, plus one snappy buffer or one zstd history, each at
+most `max_decoded_bytes` again, and half as much more for a moment while the
+zstd buffer doubles.
 
 Tests, in `record.rs`: `test_the_zstd_bomb_is_refused`, the review's batch
 built again (a zstd frame of repeated blocks, about 4 bytes on the wire for
@@ -255,7 +282,8 @@ cargo drops what the crate does not use, adds what only its tests and its
 unused features bring (proptest, async-socks5 and theirs), and leaves the rest
 at core's versions. The `kafka-client` job runs `scripts/vendored-lock.py`
 first, which fails when a package both lockfiles hold, in one semver line, has
-a different version in each, then runs cargo with `--locked`. So a change to
+a different version in each, and prints the two commands above to make the
+lockfile again. The job then runs cargo with `--locked`. So a change to
 `core/Cargo.lock` that moves a package the crate uses fails the job until this
 lockfile is made again. `scripts/audit.sh` audits it with every tracked
 lockfile.
@@ -273,9 +301,16 @@ Patches 6 and 7 and the fixes the review of step 1 found are above. Open:
 - **A TLS handshake the client refuses** (a certificate it does not trust, a
   wrong CA) is retried until the backoff deadline, as any connection error.
   The Java client stops at once there too (`SslAuthenticationException`).
-- **The zstd window** stays outside the decode budget, up to 128 MiB. A
-  smaller bound on ruzstd's window would refuse what the Java producer writes
-  at level 22.
+- **The zstd history** is not charged to the decode budget. It never
+  outgrows what the frame decoded, so it adds the budget once more at most
+  (measured above). A smaller bound on ruzstd's window would refuse what the
+  Java producer writes at level 22.
+- **kafka-in (step 3b)** bounds how many batches decode at once in one
+  instance: the memory one fetch may take, above, counts that many times at
+  most.
+- **A control batch that does not hold exactly one record** is still
+  refused, as upstream refused it. The Java consumer reads the first record,
+  if there is one, and skips the batch. No broker writes such a batch.
 
 ## Tests
 
@@ -302,8 +337,9 @@ Patches 6 and 7 and the fixes the review of step 1 found are above. Open:
 - Against a real broker: `tests/broker.rs`, with `e2e/kafka/broker.sh`. CI runs
   them on Apache Kafka 3.7.2 and 4.4.0 (the `kafka-client` job), then has the
   Java consumer read what the client wrote, in each codec. They include the
-  aborted transactions of the broker's transactional copier, and refused
-  logins, which must fail within 5 s with the broker's reason.
+  aborted transactions of the broker's transactional copier, which broker.sh
+  runs again, 5 times at most, until its log holds aborted records, and
+  refused logins, which must fail within 5 s with the broker's reason.
 - The lockfile: `scripts/vendored-lock.py third_party/rskafka/Cargo.lock`, and
   cargo with `--locked`.
 - Advisories: `cargo audit` skips a crate a lockfile takes from a path, so
@@ -365,7 +401,9 @@ Not filed yet. Each could go as an issue as it stands.
   shows it; a manual `Debug` that masks it is enough.
 - **Transaction markers fail a fetch.** The control record is read where the
   record starts, though a marker keeps it in the record's key, so a fetch that
-  meets a marker fails. With `read_committed`, the list of aborted
+  meets a marker fails. Read from the key, a newer key version or an unknown
+  type would fail it too, where the Java consumer reads the first as version 0
+  and skips the second. With `read_committed`, the list of aborted
   transactions is read and never used, and their records are handed out.
 - **A refused login is retried forever.** With the default backoff, which has
   no deadline, a wrong password is retried like a broken connection, and the
