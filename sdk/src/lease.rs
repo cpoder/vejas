@@ -34,9 +34,14 @@
 //! marks it, `u.failing.<p>.<instance>`, for three TTLs: its cool-down, during
 //! which it does not take the part again. It then deletes the mark, and every
 //! instance ignores a mark older than three TTLs, so that one left behind
-//! counts for nobody. Another instance may take a marked part above its share,
-//! and keeps it, when no live member without a mark on it is below its share
-//! (ADR-0044 point 2, amendment A); such a member takes it within its own.
+//! counts for nobody. Another instance may take a marked part above its share
+//! when no live member without a mark on it is below its share (ADR-0044
+//! point 2, amendment A); such a member takes it within its own. A part taken
+//! above the share counts in it once its work succeeds there. Until then its
+//! taker gives up none of its own parts for it, and gives it up when a live
+//! member without a mark on it has room. So a part that fails on one instance
+//! moves and stays, and one that fails everywhere is tried by each instance
+//! in turn and moves no other part.
 //! Every key of a share has a dot and no key of a singleton has one, so a key
 //! of the one never names the other.
 //!
@@ -474,12 +479,14 @@ impl Share {
         }
     }
 
-    /// The work of `held` succeeded: it is not failing.
+    /// The work of `held` succeeded: it is not failing, and a part taken
+    /// above this instance's share counts in it from now on.
     pub fn worked(&self, held: Held) {
         let mut state = self.inner.state();
         if state.holds(held) {
             if let Some(part) = state.held.get_mut(&held.part) {
                 part.failing = None;
+                part.above = false;
             }
         }
     }
@@ -636,6 +643,10 @@ struct Part {
     failing: Option<Instant>,
     /// A write of its key is on the bus: no other starts before it is back.
     busy: bool,
+    /// Taken above this instance's share, for another instance's mark, and
+    /// its work has not succeeded here yet: it counts in no share, and goes
+    /// to a live member without a mark on it that has room (amendment A).
+    above: bool,
 }
 
 #[derive(Default)]
@@ -1038,6 +1049,7 @@ impl Inner {
                                 give_up: None,
                                 failing: None,
                                 busy: false,
+                                above,
                             },
                         );
                         acquired.push((sent.key, above));
@@ -1051,7 +1063,7 @@ impl Inner {
             eprintln!("[{}] lease acquired: {key} ({})", self.who, self.id);
             if above {
                 eprintln!(
-                    "[{}] lease {key}: taken above this instance's share, since another instance gave it up for failing; this one keeps it",
+                    "[{}] lease {key}: taken above this instance's share, since another instance gave it up for failing; it counts in this instance's share once its work succeeds here",
                     self.who
                 );
             }
@@ -1308,18 +1320,28 @@ impl Inner {
 
     /// More parts running than `ceil(P / M)`: the highest are given up, but
     /// for those another instance gave up for failing, which this one keeps.
+    /// A part taken above the share counts only once its work succeeded here
+    /// (amendment A): until then no part of this instance's is given up for
+    /// it, and it is given up itself when a live member without a mark on it
+    /// has room, which takes it within its share.
     fn give_up_excess(&self, members: usize, view: &View, now: Instant) {
-        let mut given = Vec::new();
+        let (mut given, mut moved) = (Vec::new(), Vec::new());
         let (parts, share) = {
             let mut state = self.state();
             let parts = state.parts;
             let share = parts.div_ceil(members.max(1) as u32) as usize;
-            let mut excess = state.running().saturating_sub(share);
+            let counted = state.held.values().filter(|part| part.give_up.is_none() && !part.above).count();
+            let mut excess = counted.saturating_sub(share);
             for (&index, part) in state.held.iter_mut().rev() {
-                if excess == 0 {
-                    break;
+                if part.give_up.is_some() {
+                    continue;
                 }
-                if part.give_up.is_none() && !view.failing_elsewhere(index, &self.token) {
+                if part.above {
+                    if view.room_elsewhere(index, &self.token, share) {
+                        part.give_up = Some((GiveUp::Excess, now));
+                        moved.push(index);
+                    }
+                } else if excess > 0 && !view.failing_elsewhere(index, &self.token) {
                     part.give_up = Some((GiveUp::Excess, now));
                     excess -= 1;
                     given.push(index);
@@ -1330,6 +1352,13 @@ impl Inner {
         for index in given {
             eprintln!(
                 "[{}] lease {}: more than this instance's share ({share} of {parts} parts, {members} instances); it stops and is released",
+                self.who,
+                self.keys.part(index)
+            );
+        }
+        for index in moved {
+            eprintln!(
+                "[{}] lease {}: taken above this instance's share and not yet run here with success; another instance with room and no mark on it takes it, so it stops and is released",
                 self.who,
                 self.keys.part(index)
             );
@@ -2085,6 +2114,7 @@ mod tests {
     /// and a member B played by the test: its member key, and a mark on part
     /// 0. A gave part 0 up and holds part 1, its share; B's mark would let A
     /// take part 0 above it, but A's own does not, until its cool-down ends.
+    /// Then A takes it, and gives part 1 up once part 0 works there.
     #[test]
     #[ignore]
     fn an_instance_never_takes_its_own_marked_part_above_its_share() {
@@ -2135,7 +2165,13 @@ mod tests {
         until("A takes part 0 once its cool-down is over", Duration::from_secs(4), || own(&a, &mut runs).contains(&0));
         let back = given.elapsed();
         assert!(back >= Duration::from_millis(5800), "not before three TTLs: {back:?}");
-        until("and gives part 1 up for it", Duration::from_secs(3), || own(&a, &mut runs) == [0]);
+        until("and gives part 1 up for it once it works", Duration::from_secs(3), || {
+            let on = own(&a, &mut runs);
+            for held in runs.iter() {
+                a.worked(*held);
+            }
+            on == [0]
+        });
         stop.store(true, Ordering::SeqCst);
         b.join().unwrap();
     }
@@ -2184,7 +2220,8 @@ mod tests {
 
     /// The same with C played by the test: a member key, and nothing more.
     /// While C lives, B leaves part 0 to it and the part waits; once C leaves,
-    /// B takes the part above its share and gives part 1 up, which A takes.
+    /// B takes the part above its share, and once it works there gives part 1
+    /// up, which A takes.
     #[test]
     #[ignore]
     fn a_member_at_its_share_leaves_a_marked_part_to_one_with_room() {
@@ -2228,7 +2265,13 @@ mod tests {
         // C leaves: no member with room is left but A, which marked part 0
         stop.store(true, Ordering::SeqCst);
         c.join().unwrap();
-        until("B takes part 0 above its share and gives part 1 up", Duration::from_secs(3), || own(&b, &mut runs_b) == [0]);
+        until("B takes part 0 above its share and, once it works, gives part 1 up", Duration::from_secs(3), || {
+            let on = own(&b, &mut runs_b);
+            for held in runs_b.iter() {
+                b.worked(*held);
+            }
+            on == [0]
+        });
         assert!(given.elapsed() < Duration::from_secs(6), "within A's mark");
         until("A takes part 1", Duration::from_secs(3), || own(&a, &mut runs_a) == [1]);
     }
@@ -2500,6 +2543,103 @@ mod tests {
         let took = crashed.elapsed();
         assert!(took >= Duration::from_millis(3900), "not before A's key aged out: {took:?}");
         assert!(took < Duration::from_millis(6000), "once it aged out, not a TTL after B joined: {took:?}");
+    }
+
+    /// P = M = 2, and part 0 fails on both instances (amendment A). Each
+    /// takes it in turn, A again once its cool-down is over. B takes it above
+    /// its share and keeps part 1 all along: a part taken so counts in the
+    /// share only once it works there.
+    #[test]
+    #[ignore]
+    fn a_part_that_fails_everywhere_moves_no_healthy_part() {
+        let server = Server::start();
+        let bucket = bucket(&server, 1);
+        let a = Share::join_as(&bucket, "kafka_e", "test", "A");
+        a.set_parts(2);
+        let (mut runs_a, mut runs_b) = (BTreeSet::new(), BTreeSet::new());
+        until("A takes both", Duration::from_secs(5), || own(&a, &mut runs_a) == [0, 1]);
+        let b = Share::join_as(&bucket, "kafka_e", "test", "B");
+        b.set_parts(2);
+        until("one each", Duration::from_secs(10), || (own(&a, &mut runs_a), own(&b, &mut runs_b)) == (vec![0], vec![1]));
+        let mut turns = vec!["A"];
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(12) {
+            let on = (own(&a, &mut runs_a), own(&b, &mut runs_b));
+            // one owner round: part 0 fails wherever it runs, part 1 works
+            for (share, runs) in [(&a, &runs_a), (&b, &runs_b)] {
+                for held in runs.iter() {
+                    if held.part == 0 {
+                        share.failed(*held);
+                    } else {
+                        share.worked(*held);
+                    }
+                }
+            }
+            assert!(on.1.contains(&1) && !on.0.contains(&1), "part 1 stays on B: {on:?}");
+            let with = if on.0.contains(&0) { Some("A") } else if on.1.contains(&0) { Some("B") } else { None };
+            if let Some(now) = with {
+                if turns.last() != Some(&now) {
+                    turns.push(now);
+                }
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert!(turns.len() >= 3, "part 0 tried in turn, A, B, then A again: {turns:?}");
+        assert_eq!(holder(&bucket, "kafka_e.1").as_deref(), Some("B"));
+    }
+
+    /// A part taken above the share, whose work has not succeeded there, goes
+    /// to a live member without a mark on it that has room. P = 2: A holds
+    /// part 0, B part 1, and part 0 fails on A. With no one else, B takes it
+    /// above its share and keeps part 1. Then C comes, played by the test: a
+    /// member key and nothing more. B gives part 0 up for it, within A's
+    /// cool-down.
+    #[test]
+    #[ignore]
+    fn a_part_taken_above_the_share_goes_to_a_member_with_room() {
+        let server = Server::start();
+        let bucket = bucket(&server, 2);
+        let a = Share::join_as(&bucket, "kafka_t", "test", "A");
+        a.set_parts(2);
+        let (mut runs_a, mut runs_b) = (BTreeSet::new(), BTreeSet::new());
+        until("A takes both", Duration::from_secs(5), || own(&a, &mut runs_a) == [0, 1]);
+        let b = Share::join_as(&bucket, "kafka_t", "test", "B");
+        b.set_parts(2);
+        until("one each", Duration::from_secs(10), || (own(&a, &mut runs_a), own(&b, &mut runs_b)) == (vec![0], vec![1]));
+        let start = Instant::now();
+        let given = loop {
+            if !own(&a, &mut runs_a).contains(&0) {
+                break Instant::now();
+            }
+            for held in runs_a.iter() {
+                a.failed(*held);
+            }
+            assert!(start.elapsed() < Duration::from_secs(8), "never given up");
+            thread::sleep(Duration::from_millis(50));
+        };
+        until("B takes part 0 above its share", Duration::from_secs(3), || own(&b, &mut runs_b) == [0, 1]);
+        let both = Instant::now();
+        while both.elapsed() < Duration::from_millis(1500) {
+            assert_eq!(own(&b, &mut runs_b), [0, 1], "B keeps part 1: part 0 has not worked there");
+            thread::sleep(Duration::from_millis(50));
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let c = {
+            let (kv, stop) = (bucket.kv.clone(), stop.clone());
+            thread::spawn(move || {
+                while !stop.load(Ordering::SeqCst) {
+                    let _ = kv.put("kafka_t.member.C", b"C");
+                    thread::sleep(Duration::from_millis(200));
+                }
+                kv.delete("kafka_t.member.C").unwrap();
+            })
+        };
+        until("B gives part 0 up for C", Duration::from_secs(3), || own(&b, &mut runs_b) == [1]);
+        assert_eq!(holder(&bucket, "kafka_t.0"), None, "released, for C");
+        let after = given.elapsed();
+        stop.store(true, Ordering::SeqCst);
+        c.join().unwrap();
+        assert!(after < Duration::from_secs(6), "within A's cool-down: {after:?}");
     }
 
     /// A lost part is named from the view as the pass that says it refreshed
