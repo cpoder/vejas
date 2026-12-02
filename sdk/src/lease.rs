@@ -2089,6 +2089,57 @@ mod tests {
         }
     }
 
+    /// The same with C played by the test: a member key, and nothing more.
+    /// While C lives, B leaves part 0 to it and the part waits; once C leaves,
+    /// B takes the part above its share and gives part 1 up, which A takes.
+    #[test]
+    #[ignore]
+    fn a_member_at_its_share_leaves_a_marked_part_to_one_with_room() {
+        let server = Server::start();
+        let bucket = bucket(&server, 2);
+        let stop = Arc::new(AtomicBool::new(false));
+        let c = {
+            let (kv, stop) = (bucket.kv.clone(), stop.clone());
+            thread::spawn(move || {
+                while !stop.load(Ordering::SeqCst) {
+                    let _ = kv.put("kafka_q.member.C", b"C");
+                    thread::sleep(Duration::from_millis(200));
+                }
+                kv.delete("kafka_q.member.C").unwrap();
+            })
+        };
+        thread::sleep(Duration::from_millis(300));
+        let a = Share::join_as(&bucket, "kafka_q", "test", "A");
+        a.set_parts(2);
+        let (mut runs_a, mut runs_b) = (BTreeSet::new(), BTreeSet::new());
+        until("A takes part 0, its share of one", Duration::from_secs(5), || own(&a, &mut runs_a) == [0]);
+        let b = Share::join_as(&bucket, "kafka_q", "test", "B");
+        b.set_parts(2);
+        until("B takes part 1", Duration::from_secs(5), || own(&b, &mut runs_b) == [1]);
+        let start = Instant::now();
+        let given = loop {
+            if !own(&a, &mut runs_a).contains(&0) {
+                break Instant::now();
+            }
+            for held in runs_a.iter() {
+                a.failed(*held);
+            }
+            assert!(start.elapsed() < Duration::from_secs(8), "never given up");
+            thread::sleep(Duration::from_millis(50));
+        };
+        while given.elapsed() < Duration::from_millis(2500) {
+            assert_eq!(own(&b, &mut runs_b), [1], "B keeps part 1 and leaves part 0 to C");
+            assert_eq!(holder(&bucket, "kafka_q.0"), None, "part 0 waits for C");
+            thread::sleep(Duration::from_millis(50));
+        }
+        // C leaves: no member with room is left but A, which marked part 0
+        stop.store(true, Ordering::SeqCst);
+        c.join().unwrap();
+        until("B takes part 0 above its share and gives part 1 up", Duration::from_secs(3), || own(&b, &mut runs_b) == [0]);
+        assert!(given.elapsed() < Duration::from_secs(6), "within A's mark");
+        until("A takes part 1", Duration::from_secs(3), || own(&a, &mut runs_a) == [1]);
+    }
+
     /// Another writer takes part 0 of A's two. The line that says so names
     /// the holder from A's view, never by asking the bus, which here would not
     /// answer (a user denied `$JS.API.STREAM.MSG.GET` and `DIRECT.GET`: each
