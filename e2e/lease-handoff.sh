@@ -13,6 +13,8 @@
 #   BIN_A=path/to/an/earlier/vejas-runtime e2e/lease-handoff.sh
 #       instance A runs an earlier release, the others this one: a rolling
 #       upgrade
+#   LEASE_TTL=10 e2e/lease-handoff.sh
+#       the lease's TTL, 12 s unless given (10 s is the runtime's default)
 set -uo pipefail
 cd "$(dirname "$0")/.."
 
@@ -50,7 +52,7 @@ BIN_A="${BIN_A:-$BIN}"
 #   + 1.3 s  the first tick
 #   = 4.2 s. Measured: 1.1 to 2.4 s. The bound: 6 s. A release that failed
 #   would leave the key to age out, at least 2 TTL/3 + 0.3 s: 8.3 s.
-TTL=12
+TTL="${LEASE_TTL:-12}"
 KILL_MAX=$((TTL + 7))
 STOP_MAX=6
 LEADER_STATUS="running (source:interval, leader)"

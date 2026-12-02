@@ -60,7 +60,10 @@ survivor.
   2026-09-22): everything delivered, the singleton timer ticked once per
   second and not three times, and the two survivors shared the rest of the
   work between them.
-- Singleton failover: **at most 2 s graceful**, 4–5 s crash (TTL-bound).
+- Singleton failover at the default TTL of 10 s: **2.3 s graceful** (4.2 s
+  at worst), 9 s crash (7.5 to 14.7 s, while the dead holder's key ages
+  out). Measured twice with `LEASE_TTL=10 e2e/lease-handoff.sh`, whose
+  comment derives the bounds.
 
 ([benchmarks](../reference/benchmarks.md).) Graceful shutdown rides
 `SIGTERM` (a k8s rolling restart): the lease hands off, in-flight work
