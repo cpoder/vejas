@@ -360,6 +360,8 @@ impl Share {
             lost: AtomicBool::new(false),
             #[cfg(test)]
             paused: AtomicBool::new(false),
+            #[cfg(test)]
+            said: Mutex::new(Vec::new()),
         });
         let renewing = inner.clone();
         thread::Builder::new()
@@ -680,6 +682,9 @@ struct Inner {
     lost: AtomicBool,
     #[cfg(test)]
     paused: AtomicBool,
+    /// Tests: the lines that said a lease was lost.
+    #[cfg(test)]
+    said: Mutex<Vec<String>>,
 }
 
 /// What a write of the thread's is for.
@@ -845,21 +850,20 @@ impl Inner {
         let mut view = self.share().map(|unit| View::new(unit, self.ttl));
         let mut outs = Outs::new();
         let mut came = Vec::new();
+        let mut lost = Vec::new();
         let mut next_try = Instant::now();
         let mut next_member = Instant::now();
         let mut said = None;
         while !self.stop.load(Ordering::SeqCst) {
             came.extend(outs.came.try_iter());
-            self.collect(&mut outs, std::mem::take(&mut came), view.as_ref());
+            lost.extend(self.collect(&mut outs, std::mem::take(&mut came)));
             #[cfg(test)]
             if self.paused.load(Ordering::SeqCst) {
                 thread::sleep(TICK);
                 continue;
             }
             let now = Instant::now();
-            for lost in self.overdue(now) {
-                self.say_lost(&lost, view.as_ref());
-            }
+            lost.extend(self.overdue(now));
             let marked = self.give_up_failing(now);
             self.abandon(now);
             self.end_marks(now);
@@ -895,6 +899,11 @@ impl Inner {
                     take &= ready;
                 }
             }
+            // each holder named from the view as this pass refreshed it, so
+            // that a part another instance took within the tick is named for it
+            for part in lost.drain(..) {
+                self.say_lost(&part, view.as_ref());
+            }
             if take {
                 next_try = now + RETRY;
             }
@@ -912,7 +921,10 @@ impl Inner {
                 Err(_) => break,
             }
         }
-        self.collect(&mut outs, came, view.as_ref());
+        lost.extend(self.collect(&mut outs, came));
+        for part in &lost {
+            self.say_lost(part, view.as_ref());
+        }
     }
 
     /// Send what is due and not already out: the renewals, the member key and
@@ -979,18 +991,19 @@ impl Inner {
         }
     }
 
-    /// Take in the writes that came back. A write that took something after
-    /// the owner let the unit go is undone at once, as is a take whose answer
+    /// Take in the writes that came back, and say which parts were lost, for
+    /// the thread to say with its view. A write that took something after the
+    /// owner let the unit go is undone at once, as is a take whose answer
     /// came back past the deadline: nothing is left behind for a TTL.
-    fn collect(&self, outs: &mut Outs, came: Vec<Back>, view: Option<&View>) {
+    fn collect(&self, outs: &mut Outs, came: Vec<Back>) -> Vec<Lost> {
         let back: Vec<(Out, Result<u64, String>, Instant)> = came
             .into_iter()
             .filter_map(|(number, result, stored)| Some((outs.out.remove(&number)?, result, stored)))
             .collect();
         let (mut acquired, mut late, mut slow) = (Vec::new(), Vec::new(), Vec::new());
         let mut lost = std::mem::take(&mut self.state().unsaid);
-        if back.is_empty() && lost.is_empty() {
-            return;
+        if back.is_empty() {
+            return lost;
         }
         {
             let mut state = self.state();
@@ -1054,9 +1067,7 @@ impl Inner {
         for (key, revision) in late {
             self.undo(key, revision);
         }
-        for lost in &lost {
-            self.say_lost(lost, view);
-        }
+        lost
     }
 
     /// The parts whose last renewal that came back is older than the
@@ -1189,11 +1200,14 @@ impl Inner {
             None => "the unit stops and stands by again",
             Some(_) => "the part stops on this instance",
         };
-        eprintln!(
+        let line = format!(
             "[{}] lease lost: {key}, {:.1} s after its last renewal: {now}; {then}",
             self.who,
             lost.after.as_secs_f64()
         );
+        eprintln!("{line}");
+        #[cfg(test)]
+        self.said.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).push(line);
     }
 
     /// The compare-and-delete: never what another instance wrote since.
@@ -2486,6 +2500,31 @@ mod tests {
         let took = crashed.elapsed();
         assert!(took >= Duration::from_millis(3900), "not before A's key aged out: {took:?}");
         assert!(took < Duration::from_millis(6000), "once it aged out, not a TTL after B joined: {took:?}");
+    }
+
+    /// A lost part is named from the view as the pass that says it refreshed
+    /// it. A's thread stalls; meanwhile another writer takes part 0, and A's
+    /// fence finds the part lost. Once the thread goes on, the line names
+    /// that writer, which A's view sees only then.
+    #[test]
+    #[ignore]
+    fn a_lost_part_is_named_from_the_view_of_its_pass() {
+        let server = Server::start();
+        let bucket = bucket(&server, 2);
+        let a = Share::join_as(&bucket, "kafka_v", "test", "A");
+        a.set_parts(1);
+        until("A takes the part", Duration::from_secs(5), || a.running().len() == 1);
+        let held = a.running()[0];
+        thread::sleep(Duration::from_millis(500)); // its view has caught up
+        a.pause(true);
+        thread::sleep(TICK * 2);
+        bucket.kv.put("kafka_v.0", b"X").unwrap();
+        assert!(!a.renew(held), "the fence finds the part lost");
+        thread::sleep(TICK * 3); // the stalled thread takes the loss in
+        a.pause(false);
+        let said = || a.inner.said.lock().unwrap().clone();
+        until("A says the part is lost", Duration::from_secs(2), || !said().is_empty());
+        assert!(said()[0].contains("X holds it now"), "{:?}", said());
     }
 
     /// A link to `upstream` whose answers come late: what the client sends
