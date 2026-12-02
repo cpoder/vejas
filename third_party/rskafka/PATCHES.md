@@ -73,9 +73,9 @@ ruzstd take, so `src/protocol/record.rs` makes those checks itself.
   where libzstd reads frame after frame. No known producer writes them: Java,
   librdkafka, Sarama and franz-go write one frame per batch.
 
-The batch's CRC32C covers every byte on the wire, so these checks only catch
-a broken frame under a CRC computed over it, as a producer that means harm or
-a proxy with a bug would send.
+The batch's CRC32C covers the batch from its attributes to its end, the frame
+included, so these checks only catch a broken frame under a CRC computed over
+it, as a producer that means harm or a proxy with a bug would send.
 
 **2, the broker's time.** In a LogAppendTime batch, the broker sets the batch's
 max timestamp and leaves the records' deltas as the producer wrote them.
@@ -388,7 +388,8 @@ Patches 6 and 7 and the fixes the review of step 1 found are above. Open:
     client's, an iteration count out of bounds or not a number, a missing or
     broken salt, a server error, a mandatory extension. Then the user name
     escaped, a nonce for each exchange, PLAIN's and OAUTHBEARER's messages,
-    and `Credentials` printed without its password;
+    `Credentials` printed without its password, and OAUTHBEARER's credentials
+    without the values of their extensions;
   - batches the Java producer wrote in LZ4 and zstd, read, written again and
     read back;
   - broken frames, each batch's CRC32C computed again so that the decoder sees
@@ -399,7 +400,9 @@ Patches 6 and 7 and the fixes the review of step 1 found are above. Open:
   - the broker's time, and ordered headers;
   - the decode budget, transaction markers and aborted transactions, a
     refused login at each place that retries, SCRAM's bound and OAUTHBEARER's
-    keys and values: each under its patch above.
+    keys and values: each under its patch above. The tests that bound what a
+    decode takes count the heap of their own thread with a test allocator
+    (`src/protocol/test_utils.rs`).
 - Against a real broker: `tests/broker.rs`, with `e2e/kafka/broker.sh`. CI runs
   them on Apache Kafka 3.7.2 and 4.4.0 (the `kafka-client` job), then has the
   Java consumer read what the client wrote, in each codec. They include the
