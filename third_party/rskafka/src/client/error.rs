@@ -94,8 +94,39 @@ pub enum Error {
     #[error("All retries failed: {0}")]
     RetryFailed(#[from] crate::backoff::BackoffError),
 
+    /// Vejas patch (ADR-0044): the first batch a fetch got cannot be read. It
+    /// stays in the partition, and every fetch from an offset inside it meets
+    /// it first; a consumer that sets it aside fetches next from
+    /// `last_offset + 1`.
+    #[error("Record batch at offset {first_offset} of {topic}/{partition} refused: {reason}")]
+    BatchRefused {
+        topic: String,
+        partition: i32,
+        /// The batch's first offset, from its header.
+        first_offset: i64,
+        /// The batch's last offset, from its header, when the batch's CRC,
+        /// which covers it, holds.
+        last_offset: Option<i64>,
+        reason: BatchRefusal,
+    },
+
     #[error("Timeout")]
     Timeout,
+}
+
+/// Vejas patch (ADR-0044): why a fetched batch was refused.
+#[derive(Error, Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum BatchRefusal {
+    /// Its records would take more than the client's decode limit
+    /// ([`ClientBuilder::max_decoded_bytes`](crate::client::ClientBuilder::max_decoded_bytes))
+    /// once decompressed.
+    #[error("its records would take more than {limit} bytes once decoded")]
+    DecodeLimit { limit: usize },
+
+    /// It is malformed: its CRC, its codec's frame or its records.
+    #[error("{0}")]
+    Malformed(String),
 }
 
 impl Error {

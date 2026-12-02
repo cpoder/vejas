@@ -7,7 +7,7 @@ use crate::{
     build_info::DEFAULT_CLIENT_ID,
     client::partition::PartitionClient,
     connection::{BrokerConnector, MetadataLookupMode, TlsConfig},
-    protocol::primitives::Boolean,
+    protocol::{primitives::Boolean, record::DEFAULT_MAX_DECODED_BYTES},
     topic::Topic,
 };
 
@@ -48,6 +48,7 @@ pub struct ClientBuilder {
     tls_config: TlsConfig,
     sasl_config: Option<SaslConfig>,
     backoff_config: Arc<BackoffConfig>,
+    max_decoded_bytes: usize,
 }
 
 impl ClientBuilder {
@@ -61,6 +62,7 @@ impl ClientBuilder {
             tls_config: TlsConfig::default(),
             sasl_config: None,
             backoff_config: Default::default(),
+            max_decoded_bytes: DEFAULT_MAX_DECODED_BYTES,
         }
     }
 
@@ -77,6 +79,18 @@ impl ClientBuilder {
     /// failures all over the place since metadata requests cannot be handled any longer.
     pub fn max_message_size(mut self, max_message_size: usize) -> Self {
         self.max_message_size = max_message_size;
+        self
+    }
+
+    /// Vejas patch (ADR-0044): sets the most memory the records of one fetch
+    /// may take once decoded, 64 MiB unless set. Each decompressed byte is
+    /// counted as its decoder hands it out, and each record and header the
+    /// memory it takes. A fetch is cut before the batch that would go past
+    /// the limit, and a batch that goes past it alone is refused with
+    /// [`Error::BatchRefused`]. The zstd decoder may hold one window more, at
+    /// most 128 MiB, as libzstd does.
+    pub fn max_decoded_bytes(mut self, max_decoded_bytes: usize) -> Self {
+        self.max_decoded_bytes = max_decoded_bytes;
         self
     }
 
@@ -123,6 +137,7 @@ impl ClientBuilder {
         Ok(Client {
             brokers,
             backoff_config: self.backoff_config,
+            max_decoded_bytes: self.max_decoded_bytes,
         })
     }
 }
@@ -143,6 +158,7 @@ impl std::fmt::Debug for ClientBuilder {
 pub struct Client {
     brokers: Arc<BrokerConnector>,
     backoff_config: Arc<BackoffConfig>,
+    max_decoded_bytes: usize,
 }
 
 impl Client {
@@ -167,6 +183,7 @@ impl Client {
             Arc::clone(&self.brokers),
             unknown_topic_handling,
             Arc::clone(&self.backoff_config),
+            self.max_decoded_bytes,
         )
         .await
     }

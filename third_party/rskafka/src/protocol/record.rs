@@ -19,7 +19,10 @@
 //!
 //! [KIP-32]: https://cwiki.apache.org/confluence/display/KAFKA/KIP-32+-+Add+timestamps+to+Kafka+message
 //! [KIP-98]: https://cwiki.apache.org/confluence/display/KAFKA/KIP-98+-+Exactly+Once+Delivery+and+Transactional+Messaging
-use std::io::{Cursor, Read, Write};
+use std::{
+    cell::Cell,
+    io::{Cursor, Read, Write},
+};
 
 #[cfg(test)]
 use proptest::prelude::*;
@@ -102,6 +105,18 @@ where
     R: Read,
 {
     fn read(reader: &mut R) -> Result<Self, ReadError> {
+        Self::read_charged(reader, &|_| Ok(()))
+    }
+}
+
+impl Record {
+    /// Vejas patch (ADR-0044): reads a record, and charges `charge` the memory
+    /// its list of headers takes before it is allocated: a header of an empty
+    /// name and an empty value is 2 bytes on the wire and 48 in memory.
+    fn read_charged<R>(reader: &mut R, charge: &Charge<'_>) -> Result<Self, ReadError>
+    where
+        R: Read,
+    {
         // length
         let len = Varint::read(reader)?;
         let len = u64::try_from(len.0).map_err(|e| ReadError::Malformed(Box::new(e)))?;
@@ -143,6 +158,8 @@ where
         let n_headers = Varint::read(reader)?;
         let n_headers =
             usize::try_from(n_headers.0).map_err(|e| ReadError::Malformed(Box::new(e)))?;
+        // Vejas patch (ADR-0044): charged before the list is allocated
+        charge(n_headers.saturating_mul(std::mem::size_of::<RecordHeader>()))?;
         let mut headers = VecBuilder::new(n_headers);
         for _ in 0..n_headers {
             headers.push(RecordHeader::read(reader)?);
@@ -347,6 +364,18 @@ where
     R: Read,
 {
     fn read(reader: &mut R) -> Result<Self, ReadError> {
+        Self::read_within(reader, &DecodeBudget::new(DEFAULT_MAX_DECODED_BYTES))
+    }
+}
+
+impl RecordBatch {
+    /// Vejas patch (ADR-0044): reads a batch whose records may take what is
+    /// left of `budget`, and no more. When they would take more, the error is
+    /// [`ReadError::Malformed`] holding a [`DecodeLimitExceeded`].
+    pub fn read_within<R>(reader: &mut R, budget: &DecodeBudget) -> Result<Self, ReadError>
+    where
+        R: Read,
+    {
         // baseOffset
         let base_offset = Int64::read(reader)?.0;
 
@@ -395,7 +424,7 @@ where
         // ==========================================================================================
         // ======================================== CRC data ========================================
         let mut data = Cursor::new(data);
-        let body = RecordBatchBody::read(&mut data)?;
+        let body = RecordBatchBody::read_within(&mut data, budget)?;
 
         // check if there is any trailing data because this is likely a bug
         let bytes_read = data.position();
@@ -510,14 +539,23 @@ pub struct RecordBatchBody {
 }
 
 impl RecordBatchBody {
+    /// Vejas patch (ADR-0044): `reader` charges `budget` the bytes the records
+    /// are read from, and this charges it the memory each record takes before
+    /// the list is allocated.
     fn read_records<R>(
         reader: &mut R,
         is_control: bool,
         n_records: usize,
+        budget: &DecodeBudget,
     ) -> Result<ControlBatchOrRecords, ReadError>
     where
         R: Read,
     {
+        let charge = |n: usize| {
+            budget
+                .charge(n)
+                .map_err(|e| ReadError::Malformed(Box::new(e)))
+        };
         if is_control {
             if n_records != 1 {
                 return Err(ReadError::Malformed(
@@ -525,12 +563,22 @@ impl RecordBatchBody {
                 ));
             }
 
-            let record = ControlBatchRecord::read(reader)?;
+            // Vejas patch (ADR-0044): a control batch holds one record, and
+            // its key is the control record: a version and a type. Upstream
+            // read them where the record starts, from its length and
+            // attributes, so no marker a broker wrote ever read, and a fetch
+            // that met one failed whole.
+            let record = Record::read_charged(reader, &charge)?;
+            let key = record.key.ok_or_else(|| {
+                ReadError::Malformed("Control record without a key".to_string().into())
+            })?;
+            let record = ControlBatchRecord::read(&mut Cursor::new(key))?;
             Ok(ControlBatchOrRecords::ControlBatch(record))
         } else {
+            charge(n_records.saturating_mul(std::mem::size_of::<Record>()))?;
             let mut records = VecBuilder::new(n_records);
             for _ in 0..n_records {
-                records.push(Record::read(reader)?);
+                records.push(Record::read_charged(reader, &charge)?);
             }
             Ok(ControlBatchOrRecords::Records(records.into()))
         }
@@ -542,6 +590,34 @@ where
     R: Read,
 {
     fn read(reader: &mut R) -> Result<Self, ReadError> {
+        Self::read_within(reader, &DecodeBudget::new(DEFAULT_MAX_DECODED_BYTES))
+    }
+}
+
+impl RecordBatchBody {
+    /// Vejas patch (ADR-0044): reads the body of a batch whose records may
+    /// take what is left of `budget`. Each codec's decoder hands the records
+    /// out through a reader that charges the budget, and any error once the
+    /// budget is spent is the limit's.
+    fn read_within<R>(reader: &mut R, budget: &DecodeBudget) -> Result<Self, ReadError>
+    where
+        R: Read,
+    {
+        let body = Self::read_body(reader, budget);
+        match body {
+            Err(_) if budget.exceeded() => {
+                Err(ReadError::Malformed(Box::new(DecodeLimitExceeded {
+                    limit: budget.limit(),
+                })))
+            }
+            body => body,
+        }
+    }
+
+    fn read_body<R>(reader: &mut R, budget: &DecodeBudget) -> Result<Self, ReadError>
+    where
+        R: Read,
+    {
         // attributes
         let attributes = Int16::read(reader)?.0;
         let compression = match attributes & 0x7 {
@@ -589,14 +665,15 @@ where
         };
         let records = match compression {
             RecordBatchCompression::NoCompression => {
-                Self::read_records(reader, is_control, n_records)?
+                let mut reader = Charged::new(reader, budget);
+                Self::read_records(&mut reader, is_control, n_records, budget)?
             }
             #[cfg(feature = "compression-gzip")]
             RecordBatchCompression::Gzip => {
                 use flate2::read::GzDecoder;
 
-                let mut decoder = GzDecoder::new(reader);
-                let records = Self::read_records(&mut decoder, is_control, n_records)?;
+                let mut decoder = Charged::new(GzDecoder::new(reader), budget);
+                let records = Self::read_records(&mut decoder, is_control, n_records, budget)?;
 
                 ensure_eof(&mut decoder, "Data left in gzip block")?;
 
@@ -613,12 +690,16 @@ where
                 // `WatchEof` tells a frame cut before its EndMark, which
                 // liblz4's `finish` refused, from a whole one.
                 let mut input = WatchEof::new(reader);
-                let mut decoder = lz4_flex::frame::FrameDecoder::new(&mut input);
-                let records = Self::read_records(&mut decoder, is_control, n_records)?;
+                let records = {
+                    let decoder = lz4_flex::frame::FrameDecoder::new(&mut input);
+                    let mut decoder = Charged::new(decoder, budget);
+                    let records = Self::read_records(&mut decoder, is_control, n_records, budget)?;
 
-                // read on to the EndMark: no data may be left in the frame,
-                // and the frame may not stop short of it
-                ensure_frame_end(&mut decoder, "LZ4")?;
+                    // read on to the EndMark: no data may be left in the frame,
+                    // and the frame may not stop short of it
+                    ensure_frame_end(&mut decoder, "LZ4")?;
+                    records
+                };
                 if input.ran_dry {
                     return Err(ReadError::Malformed(
                         "LZ4 frame cut short: no EndMark".into(),
@@ -634,6 +715,18 @@ where
                 // Construct the input for the raw decoder.
                 let mut input = vec![];
                 reader.read_to_end(&mut input)?;
+
+                // Vejas patch (ADR-0044): snappy decodes a whole block at
+                // once, into a buffer of the length the block declares. A
+                // block that declares more than what is left of the budget is
+                // refused before that buffer is allocated.
+                let within = |block: &[u8], held: usize| -> Result<(), ReadError> {
+                    let len = snap::raw::decompress_len(block)
+                        .map_err(|e| ReadError::Malformed(Box::new(e)))?;
+                    budget
+                        .check(held.saturating_add(len))
+                        .map_err(|e| ReadError::Malformed(Box::new(e)))
+                };
 
                 const JAVA_MAGIC: &[u8] = &[0x82, b'S', b'N', b'A', b'P', b'P', b'Y', 0];
 
@@ -673,18 +766,20 @@ where
                         let mut chunk_data = vec![0u8; chunk_length];
                         cursor.read_exact(&mut chunk_data)?;
 
+                        within(&chunk_data, output.len())?;
                         let mut buf = carefully_decompress_snappy(&chunk_data, DEFAULT_BLOCK_SIZE)?;
                         output.append(&mut buf);
                     }
 
                     output
                 } else {
+                    within(&input, 0)?;
                     carefully_decompress_snappy(&input, DEFAULT_BLOCK_SIZE)?
                 };
 
                 // Read uncompressed records.
-                let mut decoder = Cursor::new(output);
-                let records = Self::read_records(&mut decoder, is_control, n_records)?;
+                let mut decoder = Charged::new(Cursor::new(output), budget);
+                let records = Self::read_records(&mut decoder, is_control, n_records, budget)?;
 
                 // Check that there's no data left within the uncompressed block.
                 ensure_eof(&mut decoder, "Data left in Snappy block")?;
@@ -696,16 +791,39 @@ where
                 // Vejas patch (ADR-0044): the zstd decoder of ruzstd, in pure
                 // Rust, in place of libzstd's. ruzstd refuses a frame cut
                 // short. It reads the XXH64 content checksum a frame may carry
-                // but does not compare it, so the comparison is below, as
-                // libzstd made it. Unlike libzstd, nothing compares the
-                // content size a frame header may declare (PATCHES.md).
-                let mut decoder = ruzstd::decoding::StreamingDecoder::new(reader)
+                // but does not compare it, and it does not compare the content
+                // size a frame header may declare with what the frame holds.
+                // Both comparisons are below, as libzstd made them.
+                let decoder = ruzstd::decoding::StreamingDecoder::new(FrameStart::new(reader))
                     .map_err(|e| ReadError::Malformed(Box::new(e)))?;
-                let records = Self::read_records(&mut decoder, is_control, n_records)?;
+                let declared = decoder
+                    .get_ref()
+                    .declares_content_size()
+                    .then(|| decoder.decoder.content_size());
+                // a frame that declares more than what is left of the budget is
+                // refused before it is decoded
+                if let Some(size) = declared {
+                    budget
+                        .check(usize::try_from(size).unwrap_or(usize::MAX))
+                        .map_err(|e| ReadError::Malformed(Box::new(e)))?;
+                }
+                let mut decoder = Charged::new(decoder, budget);
+                let records = Self::read_records(&mut decoder, is_control, n_records, budget)?;
 
                 ensure_frame_end(&mut decoder, "zstd")?;
+                if let Some(size) = declared {
+                    if decoder.handed_out != size {
+                        return Err(ReadError::Malformed(
+                            format!(
+                                "zstd frame declares {size} bytes of content but holds {}",
+                                decoder.handed_out
+                            )
+                            .into(),
+                        ));
+                    }
+                }
                 // read to its end, the frame's every byte went through the hash
-                let frame = decoder.into_frame_decoder();
+                let frame = decoder.inner.into_frame_decoder();
                 if let Some(declared) = frame.get_checksum_from_data() {
                     if frame.get_calculated_checksum() != Some(declared) {
                         return Err(ReadError::Malformed(
@@ -783,7 +901,22 @@ impl RecordBatchBodyRef<'_> {
         W: Write,
     {
         match records {
-            ControlBatchOrRecords::ControlBatch(control_batch) => control_batch.write(writer),
+            ControlBatchOrRecords::ControlBatch(control_batch) => {
+                // Vejas patch (ADR-0044): a control batch holds one record. Its
+                // key is the control record; its value, a version and the
+                // coordinator's epoch, is written as a broker writes it, with
+                // epoch 0.
+                let mut key = vec![];
+                control_batch.write(&mut key)?;
+                Record {
+                    timestamp_delta: 0,
+                    offset_delta: 0,
+                    key: Some(key),
+                    value: Some(vec![0; 6]),
+                    headers: vec![],
+                }
+                .write(writer)
+            }
             ControlBatchOrRecords::Records(records) => {
                 for record in records {
                     record.write(writer)?;
@@ -909,6 +1042,250 @@ where
         }
 
         Ok(())
+    }
+}
+
+/// Vejas patch (ADR-0044): the batches of a fetched record set, read in order
+/// up to the first that cannot be read.
+#[derive(Debug)]
+pub struct RecordSet {
+    pub batches: Vec<RecordBatch>,
+    /// The batch the reading stopped at, when it stopped before the end.
+    pub unread: Option<UnreadBatch>,
+}
+
+/// Vejas patch (ADR-0044): a whole batch that could not be read, and why.
+#[derive(Debug)]
+pub struct UnreadBatch {
+    /// Its first offset, from its header.
+    pub base_offset: i64,
+    /// Its last offset, from its header, when its CRC, which covers it, holds.
+    pub last_offset: Option<i64>,
+    pub error: ReadError,
+}
+
+impl UnreadBatch {
+    fn new(batch: &[u8], error: ReadError) -> Self {
+        let int = |at: usize, n: usize| {
+            batch[at..at + n]
+                .iter()
+                .fold(0i64, |v, b| (v << 8) | i64::from(*b))
+        };
+        // baseOffset (8), batchLength (4), partitionLeaderEpoch (4),
+        // magic (1), CRC (4) of every byte after it, attributes (2),
+        // lastOffsetDelta (4)
+        let base_offset = int(0, 8);
+        let sealed = batch.len() >= 27
+            && batch[16] == 2
+            && crc32c::crc32c(&batch[21..]) == int(17, 4) as u32;
+        let last_offset = sealed
+            .then(|| int(23, 4) as i32)
+            .filter(|delta| *delta >= 0)
+            .and_then(|delta| base_offset.checked_add(i64::from(delta)));
+        Self {
+            base_offset,
+            last_offset,
+            error,
+        }
+    }
+}
+
+/// Vejas patch (ADR-0044): splits the record set of a fetch response into its
+/// batches, by their length fields, and reads each with what is left of
+/// `budget`. Reading stops at the first whole batch that cannot be read, or
+/// whose records would go past the budget.
+///
+/// A batch the record set ends inside of is one the broker cut at the fetch's
+/// size limit, and is left out: the next fetch starts at it. Since fetch v3
+/// the broker sends the first batch whole whatever the limit (KIP-74), so a
+/// record set that ends inside its first batch is an error. Upstream took any
+/// end of input met while reading a batch for that cut, an end met inside a
+/// whole batch whose records are malformed too, and then handed out the
+/// batches before it with no error: a consumer fetched that batch again, and
+/// again, and never got past it.
+pub fn read_record_set(bytes: &[u8], budget: &DecodeBudget) -> Result<RecordSet, ReadError> {
+    let mut batches = vec![];
+    let mut rest = bytes;
+    let unread = loop {
+        if rest.is_empty() {
+            break None;
+        }
+        let size = match rest.get(8..12) {
+            // baseOffset and batchLength, then batchLength bytes; a negative
+            // length is the batch reader's to refuse
+            Some(len) => {
+                let len = i32::from_be_bytes(len.try_into().expect("4 bytes"));
+                usize::try_from(len).map_or(12, |len| len.saturating_add(12))
+            }
+            None => usize::MAX,
+        };
+        if size > rest.len() {
+            if batches.is_empty() {
+                return Err(ReadError::Malformed(
+                    format!(
+                        "the record set ends inside its first batch: {} bytes of it",
+                        rest.len()
+                    )
+                    .into(),
+                ));
+            }
+            break None;
+        }
+        let (batch, after) = rest.split_at(size);
+        match RecordBatch::read_within(&mut Cursor::new(batch), budget) {
+            Ok(read) => {
+                batches.push(read);
+                rest = after;
+            }
+            Err(error) => break Some(UnreadBatch::new(batch, error)),
+        }
+    };
+    Ok(RecordSet { batches, unread })
+}
+
+/// Vejas patch (ADR-0044): what the records of one fetch may take in memory
+/// once decoded, unless the client is told otherwise.
+pub const DEFAULT_MAX_DECODED_BYTES: usize = 64 * 1024 * 1024;
+
+/// Vejas patch (ADR-0044): the memory the records read from one fetch may
+/// take once decoded. Every byte a batch's records are read from is charged,
+/// as its codec's decoder hands it out, and each record and each header is
+/// charged the memory it takes before it is allocated: a record of an empty
+/// key and value is 7 bytes on the wire and 88 in memory.
+#[derive(Debug)]
+pub struct DecodeBudget {
+    limit: usize,
+    used: Cell<usize>,
+    exceeded: Cell<bool>,
+}
+
+impl DecodeBudget {
+    pub fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            used: Cell::new(0),
+            exceeded: Cell::new(false),
+        }
+    }
+
+    pub fn limit(&self) -> usize {
+        self.limit
+    }
+
+    /// Whether a charge went past the limit.
+    pub fn exceeded(&self) -> bool {
+        self.exceeded.get()
+    }
+
+    /// Takes `n` bytes, or fails when fewer are left.
+    pub fn charge(&self, n: usize) -> Result<(), DecodeLimitExceeded> {
+        self.check(n)?;
+        self.used.set(self.used.get() + n);
+        Ok(())
+    }
+
+    /// Fails as [`charge`](Self::charge) would, and takes nothing.
+    fn check(&self, n: usize) -> Result<(), DecodeLimitExceeded> {
+        match self.used.get().checked_add(n) {
+            Some(used) if used <= self.limit => Ok(()),
+            _ => {
+                self.exceeded.set(true);
+                Err(DecodeLimitExceeded { limit: self.limit })
+            }
+        }
+    }
+}
+
+/// Vejas patch (ADR-0044): the error, inside [`ReadError::Malformed`], that
+/// refuses a batch whose records would take more than what is left of its
+/// fetch's [`DecodeBudget`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("the records would take more than {limit} bytes once decoded")]
+pub struct DecodeLimitExceeded {
+    pub limit: usize,
+}
+
+impl DecodeLimitExceeded {
+    /// The limit `error` reports, when it is this one.
+    pub fn find(error: &ReadError) -> Option<Self> {
+        match error {
+            ReadError::Malformed(e) => e.downcast_ref::<Self>().copied(),
+            _ => None,
+        }
+    }
+}
+
+/// Vejas patch (ADR-0044): charges the budget the memory of something about
+/// to be allocated.
+type Charge<'a> = dyn Fn(usize) -> Result<(), ReadError> + 'a;
+
+/// Vejas patch (ADR-0044): hands out what a decoder decodes, and charges the
+/// budget each byte it hands out.
+struct Charged<'a, R> {
+    inner: R,
+    budget: &'a DecodeBudget,
+    handed_out: u64,
+}
+
+impl<'a, R> Charged<'a, R> {
+    fn new(inner: R, budget: &'a DecodeBudget) -> Self {
+        Self {
+            inner,
+            budget,
+            handed_out: 0,
+        }
+    }
+}
+
+impl<R> Read for Charged<'_, R>
+where
+    R: Read,
+{
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.budget.charge(n).map_err(std::io::Error::other)?;
+        self.handed_out += n as u64;
+        Ok(n)
+    }
+}
+
+/// Vejas patch (ADR-0044): keeps the first five bytes read through it, a zstd
+/// frame's magic number and its frame header descriptor.
+#[cfg(feature = "compression-zstd")]
+struct FrameStart<R> {
+    inner: R,
+    head: [u8; 5],
+    seen: usize,
+}
+
+#[cfg(feature = "compression-zstd")]
+impl<R> FrameStart<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            inner,
+            head: [0; 5],
+            seen: 0,
+        }
+    }
+
+    /// Whether the frame header declares the content size: its
+    /// Frame_Content_Size_flag, or its Single_Segment_flag, is set.
+    fn declares_content_size(&self) -> bool {
+        self.seen == 5 && (self.head[4] >> 6 != 0 || self.head[4] & 0x20 != 0)
+    }
+}
+
+#[cfg(feature = "compression-zstd")]
+impl<R> Read for FrameStart<R>
+where
+    R: Read,
+{
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        let keep = n.min(self.head.len() - self.seen);
+        self.head[self.seen..self.seen + keep].copy_from_slice(&buf[..keep]);
+        self.seen += keep;
+        Ok(n)
     }
 }
 
@@ -1808,7 +2185,321 @@ mod tests {
             data[HEADER - 4..HEADER].copy_from_slice(&(count - 1).to_be_bytes());
             let what = format!("{codec}: {count} records under a count of {}", count - 1);
             let err = refused(data, &what);
-            assert!(err.contains(&format!("Data left in {codec} block")), "{what}: {err}");
+            assert!(
+                err.contains(&format!("Data left in {codec} block")),
+                "{what}: {err}"
+            );
         }
+    }
+
+    /// Vejas patch (ADR-0044): reads `batch` with a budget of `limit` bytes,
+    /// and returns the limit that refused it.
+    fn refused_by_limit(batch: &[u8], limit: usize, what: &str) -> DecodeLimitExceeded {
+        let err = RecordBatch::read_within(&mut Cursor::new(batch), &DecodeBudget::new(limit))
+            .err()
+            .unwrap_or_else(|| panic!("{what}: read within {limit} bytes"));
+        DecodeLimitExceeded::find(&err).unwrap_or_else(|| panic!("{what}: refused for {err}"))
+    }
+
+    /// Vejas patch (ADR-0044): a batch of one record whose value is
+    /// `value_len` bytes of `A`, written by the client in `compression`.
+    fn one_big_value(compression: RecordBatchCompression, value_len: usize) -> Vec<u8> {
+        let batch = RecordBatch {
+            base_offset: 0,
+            partition_leader_epoch: 0,
+            last_offset_delta: 0,
+            first_timestamp: 0,
+            max_timestamp: 0,
+            producer_id: -1,
+            producer_epoch: -1,
+            base_sequence: -1,
+            records: ControlBatchOrRecords::Records(vec![Record {
+                timestamp_delta: 0,
+                offset_delta: 0,
+                key: None,
+                value: Some(vec![b'A'; value_len]),
+                headers: vec![],
+            }]),
+            compression,
+            is_transactional: false,
+            timestamp_type: RecordBatchTimestampType::CreateTime,
+        };
+        let mut data = vec![];
+        batch.write(&mut data).unwrap();
+        data
+    }
+
+    /// Vejas patch (ADR-0044): a batch whose records would take more than its
+    /// budget once decoded is refused, in each codec, and so is one that
+    /// declares more than the budget before it is decoded (snappy).
+    #[test]
+    fn test_a_batch_past_the_decode_limit_is_refused_in_each_codec() {
+        const MIB: usize = 1024 * 1024;
+        for compression in [
+            RecordBatchCompression::NoCompression,
+            #[cfg(feature = "compression-gzip")]
+            RecordBatchCompression::Gzip,
+            #[cfg(feature = "compression-lz4")]
+            RecordBatchCompression::Lz4,
+            #[cfg(feature = "compression-snappy")]
+            RecordBatchCompression::Snappy,
+            #[cfg(feature = "compression-zstd")]
+            RecordBatchCompression::Zstd,
+        ] {
+            let what = format!("{compression:?}");
+            let batch = one_big_value(compression, 4 * MIB);
+            // the batch reads within a budget that holds it
+            RecordBatch::read_within(&mut Cursor::new(&batch), &DecodeBudget::new(5 * MIB))
+                .unwrap_or_else(|e| panic!("{what}: {e}"));
+            let refusal = refused_by_limit(&batch, MIB, &what);
+            assert_eq!(refusal, DecodeLimitExceeded { limit: MIB }, "{what}");
+        }
+    }
+
+    /// Vejas patch (ADR-0044): the review's zstd bomb, by hand: one record
+    /// whose value is `value_len` bytes of `A`, in RLE blocks of 128 KiB, a
+    /// 128 KiB window: 4 bytes on the wire for each 128 KiB of value. With
+    /// `declared`, the frame header declares that content size instead
+    /// (single segment).
+    #[cfg(feature = "compression-zstd")]
+    fn rle_zstd_batch(value_len: usize, declared: Option<i64>) -> Vec<u8> {
+        let mut head = vec![];
+        Int8(0).write(&mut head).unwrap(); // attributes
+        Varlong(0).write(&mut head).unwrap(); // timestampDelta
+        Varint(0).write(&mut head).unwrap(); // offsetDelta
+        Varint(-1).write(&mut head).unwrap(); // no key
+        Varint(i32::try_from(value_len).unwrap())
+            .write(&mut head)
+            .unwrap();
+        let record_len = head.len() + value_len + 1; // and the header count
+        let mut record = vec![];
+        Varint(i32::try_from(record_len).unwrap())
+            .write(&mut record)
+            .unwrap();
+        record.extend(head);
+        let content = record.len() + value_len + 1;
+
+        let block = |last: bool, kind: u32, size: usize| -> [u8; 3] {
+            let h = u32::from(last) | (kind << 1) | ((size as u32) << 3);
+            [h as u8, (h >> 8) as u8, (h >> 16) as u8]
+        };
+        let mut frame = vec![0x28, 0xb5, 0x2f, 0xfd];
+        match declared {
+            // Single_Segment_flag, and a content size of four bytes
+            Some(size) => {
+                frame.push(0xa0);
+                frame.extend((size as u32).to_le_bytes());
+            }
+            // no content size, and a window of 128 KiB
+            None => frame.extend([0x00, 7 << 3]),
+        }
+        frame.extend(block(false, 0, record.len()));
+        frame.extend(&record);
+        let rle = 128 * 1024;
+        let mut left = value_len;
+        while left > 0 {
+            let n = left.min(rle);
+            frame.extend(block(false, 1, n));
+            frame.push(b'A');
+            left -= n;
+        }
+        frame.extend(block(true, 0, 1));
+        frame.push(0); // no headers
+
+        // a batch header of one record, zstd, then the frame
+        let mut batch = vec![0u8; HEADER];
+        batch[21..23].copy_from_slice(&4i16.to_be_bytes());
+        batch[43..53].fill(0xff); // producerId -1, producerEpoch -1
+        batch[53..57].copy_from_slice(&(-1i32).to_be_bytes());
+        batch[57..61].copy_from_slice(&1i32.to_be_bytes());
+        batch[16] = 2; // magic
+        batch.extend(frame);
+        let batch = reseal(batch);
+        assert!(content > 0);
+        batch
+    }
+
+    /// Vejas patch (ADR-0044): the bomb of the review of PR #83. Upstream, and
+    /// this client before the limit, read 64 MiB, or 1 GiB, from it; now the
+    /// default limit refuses it once 64 MiB are decoded.
+    #[cfg(feature = "compression-zstd")]
+    #[test]
+    fn test_the_zstd_bomb_is_refused() {
+        const MIB: usize = 1024 * 1024;
+        let bomb = rle_zstd_batch(65 * MIB, None);
+        assert!(bomb.len() < 2_200, "{} bytes on the wire", bomb.len());
+        let err = RecordBatch::read(&mut Cursor::new(&bomb)).unwrap_err();
+        assert_eq!(
+            DecodeLimitExceeded::find(&err),
+            Some(DecodeLimitExceeded {
+                limit: DEFAULT_MAX_DECODED_BYTES
+            }),
+            "{err}"
+        );
+
+        // a smaller one reads whole within a budget that holds it, and is
+        // refused by one that does not
+        let small = rle_zstd_batch(2 * MIB, None);
+        RecordBatch::read_within(&mut Cursor::new(&small), &DecodeBudget::new(3 * MIB)).unwrap();
+        refused_by_limit(&small, MIB, "2 MiB in a budget of 1 MiB");
+    }
+
+    /// Vejas patch (ADR-0044): a zstd frame whose header declares a content
+    /// size reads only when it holds that much, as libzstd reads it. ruzstd
+    /// alone does not compare. A frame that declares more than the budget is
+    /// refused before it is decoded.
+    #[cfg(feature = "compression-zstd")]
+    #[test]
+    fn test_zstd_declared_content_size_is_compared() {
+        let value_len = 256 * 1024;
+        // the record's length, its head and the header count, as built above
+        let content = |batch: &[u8]| -> i64 {
+            let mut frame = vec![];
+            ruzstd::decoding::StreamingDecoder::new(&batch[HEADER..])
+                .unwrap()
+                .read_to_end(&mut frame)
+                .unwrap();
+            frame.len() as i64
+        };
+        let actual = content(&rle_zstd_batch(value_len, None));
+        RecordBatch::read(&mut Cursor::new(rle_zstd_batch(value_len, Some(actual)))).unwrap();
+        for declared in [actual + 1, actual - 1] {
+            let what = format!("{actual} bytes declared as {declared}");
+            let err =
+                RecordBatch::read(&mut Cursor::new(rle_zstd_batch(value_len, Some(declared))))
+                    .err()
+                    .unwrap_or_else(|| panic!("{what}: read"))
+                    .to_string();
+            assert!(err.contains("declares"), "{what}: {err}");
+        }
+        let refusal = refused_by_limit(
+            &rle_zstd_batch(value_len, Some(actual)),
+            value_len / 2,
+            "declared past the budget",
+        );
+        assert_eq!(refusal.limit, value_len / 2);
+    }
+
+    /// Vejas patch (ADR-0044): a record is charged the memory it takes, not
+    /// only its bytes: an empty record is 7 bytes on the wire and 88 in
+    /// memory, an empty header 2 and 48. A batch of many is refused by a
+    /// budget its bytes fit in.
+    #[test]
+    fn test_records_and_headers_are_charged_their_size_in_memory() {
+        let batch = |records: Vec<Record>| {
+            let mut data = vec![];
+            RecordBatch {
+                base_offset: 0,
+                partition_leader_epoch: 0,
+                last_offset_delta: records.len() as i32 - 1,
+                first_timestamp: 0,
+                max_timestamp: 0,
+                producer_id: -1,
+                producer_epoch: -1,
+                base_sequence: -1,
+                records: ControlBatchOrRecords::Records(records),
+                compression: RecordBatchCompression::NoCompression,
+                is_transactional: false,
+                timestamp_type: RecordBatchTimestampType::CreateTime,
+            }
+            .write(&mut data)
+            .unwrap();
+            data
+        };
+        let empty = |offset_delta: i32, headers: usize| Record {
+            timestamp_delta: 0,
+            offset_delta,
+            key: None,
+            value: None,
+            headers: (0..headers)
+                .map(|_| RecordHeader {
+                    key: String::new(),
+                    value: vec![],
+                })
+                .collect(),
+        };
+        const LIMIT: usize = 1024 * 1024;
+
+        let records = batch((0..20_000).map(|n| empty(n % 64, 0)).collect());
+        assert!(records.len() < LIMIT / 4, "{} bytes", records.len());
+        refused_by_limit(&records, LIMIT, "20,000 empty records");
+
+        let headers = batch(vec![empty(0, 40_000)]);
+        assert!(headers.len() < LIMIT / 4, "{} bytes", headers.len());
+        refused_by_limit(&headers, LIMIT, "40,000 empty headers");
+    }
+
+    /// Vejas patch (ADR-0044): the budget is the fetch's. Batches that each
+    /// fit in it but not all together are read up to the one that would go
+    /// past it, and the reading stops there; a batch past it alone stops the
+    /// reading at once.
+    #[test]
+    fn test_the_budget_is_shared_by_the_batches_of_a_record_set() {
+        const KIB: usize = 1024;
+        let mut set = vec![];
+        for base_offset in 0..3 {
+            let mut data = one_big_value(RecordBatchCompression::NoCompression, 100 * KIB);
+            data[..8].copy_from_slice(&(base_offset as i64).to_be_bytes());
+            set.extend(data);
+        }
+        let read = read_record_set(&set, &DecodeBudget::new(250 * KIB)).unwrap();
+        assert_eq!(read.batches.len(), 2);
+        let unread = read.unread.expect("the third batch is past the budget");
+        assert_eq!((unread.base_offset, unread.last_offset), (2, Some(2)));
+        assert!(
+            DecodeLimitExceeded::find(&unread.error).is_some(),
+            "{}",
+            unread.error
+        );
+
+        let read = read_record_set(&set, &DecodeBudget::new(50 * KIB)).unwrap();
+        assert!(read.batches.is_empty());
+        assert_eq!(read.unread.unwrap().base_offset, 0);
+    }
+
+    /// Vejas patch (ADR-0044): a whole batch whose records end before its
+    /// record count is refused, and the batches before it are read. Upstream
+    /// took the end of input met inside it for a batch the broker cut short,
+    /// and handed out the batches before it with no error.
+    #[test]
+    fn test_a_whole_batch_whose_records_end_early_is_refused() {
+        let first = one_big_value(RecordBatchCompression::NoCompression, 10);
+        let mut second = first.clone();
+        second[..8].copy_from_slice(&1i64.to_be_bytes());
+        // two records counted, one there: the second's length is read past
+        // the end of the batch
+        second[HEADER - 4..HEADER].copy_from_slice(&2i32.to_be_bytes());
+        let second = reseal(second);
+        let set = [first.as_slice(), second.as_slice()].concat();
+
+        let read = read_record_set(&set, &DecodeBudget::new(DEFAULT_MAX_DECODED_BYTES)).unwrap();
+        assert_eq!(read.batches.len(), 1);
+        let unread = read.unread.expect("the second batch is refused");
+        assert_eq!((unread.base_offset, unread.last_offset), (1, Some(1)));
+
+        // a batch the record set ends inside of is one the broker cut short
+        let cut = &set[..set.len() - 1];
+        let read = read_record_set(cut, &DecodeBudget::new(DEFAULT_MAX_DECODED_BYTES)).unwrap();
+        assert_eq!(read.batches.len(), 1);
+        assert!(read.unread.is_none());
+        // unless it is the first: since fetch v3 the broker sends it whole
+        read_record_set(&first[..first.len() - 1], &DecodeBudget::new(1024)).unwrap_err();
+    }
+
+    /// Vejas patch (ADR-0044): a batch whose CRC does not hold gives no last
+    /// offset: its header's lastOffsetDelta is not to be trusted.
+    #[test]
+    fn test_a_batch_whose_crc_fails_gives_no_last_offset() {
+        let mut batch = one_big_value(RecordBatchCompression::NoCompression, 10);
+        let at = batch.len() - 2;
+        batch[at] ^= 0xff;
+        let read = read_record_set(&batch, &DecodeBudget::new(1024)).unwrap();
+        let unread = read.unread.expect("refused");
+        assert_eq!((unread.base_offset, unread.last_offset), (0, None));
+        assert!(
+            unread.error.to_string().contains("CRC error"),
+            "{}",
+            unread.error
+        );
     }
 }

@@ -11,9 +11,10 @@ use crate::{
         messages::{
             DeleteRecordsRequest, DeleteRecordsResponse, DeleteRequestPartition,
             DeleteRequestTopic, DeleteResponsePartition, FetchRequest, FetchRequestPartition,
-            FetchRequestTopic, FetchResponse, FetchResponsePartition, IsolationLevel,
-            ListOffsetsRequest, ListOffsetsRequestPartition, ListOffsetsRequestTopic,
-            ListOffsetsResponse, ListOffsetsResponsePartition, NORMAL_CONSUMER, ProduceRequest,
+            FetchRequestTopic, FetchResponse, FetchResponseAbortedTransaction,
+            FetchResponsePartition, IsolationLevel, ListOffsetsRequest,
+            ListOffsetsRequestPartition, ListOffsetsRequestTopic, ListOffsetsResponse,
+            ListOffsetsResponsePartition, NORMAL_CONSUMER, ProduceRequest,
             ProduceRequestPartitionData, ProduceRequestTopicData, ProduceResponse,
         },
         primitives::*,
@@ -25,13 +26,17 @@ use crate::{
 };
 use chrono::{DateTime, LocalResult, TimeZone, Utc};
 use std::{
+    collections::HashSet,
     ops::{ControlFlow, Deref, Range},
     sync::Arc,
 };
 use tokio::sync::Mutex;
 use tracing::{debug, error, info};
 
-use super::{error::ServerErrorResponse, metadata_cache::MetadataCacheGeneration};
+use super::{
+    error::{BatchRefusal, ServerErrorResponse},
+    metadata_cache::MetadataCacheGeneration,
+};
 
 /// How strongly a [`PartitionClient`] is bound to a partition.
 ///
@@ -130,6 +135,26 @@ pub struct PartitionClient {
     current_broker: Mutex<CurrentBroker>,
 
     unknown_topic_handling: UnknownTopicHandling,
+
+    /// Vejas patch (ADR-0044): what the records of one fetch may take once
+    /// decoded.
+    max_decoded_bytes: usize,
+}
+
+/// Vejas patch (ADR-0044): what one fetch got.
+#[derive(Debug)]
+pub struct FetchedRecords {
+    /// The records from the offset fetched on. The records of aborted
+    /// transactions are left out, and so are the transaction markers.
+    pub records: Vec<RecordAndOffset>,
+
+    /// Where the next fetch starts: past every batch this one read, the
+    /// records it left out included. A fetch that gets only transaction
+    /// markers, or aborted records, hands out no record and still moves on.
+    pub next_offset: i64,
+
+    /// The partition's high watermark.
+    pub high_watermark: i64,
 }
 
 impl std::fmt::Debug for PartitionClient {
@@ -145,6 +170,7 @@ impl PartitionClient {
         brokers: Arc<BrokerConnector>,
         unknown_topic_handling: UnknownTopicHandling,
         backoff_config: Arc<BackoffConfig>,
+        max_decoded_bytes: usize,
     ) -> Result<Self> {
         let p = Self {
             topic,
@@ -158,6 +184,7 @@ impl PartitionClient {
                 gen_leader_from_self: None,
             }),
             unknown_topic_handling,
+            max_decoded_bytes,
         };
 
         // Force discover and establish a cached connection to the leader
@@ -230,6 +257,11 @@ impl PartitionClient {
     ///
     /// Returns the records, and the current high watermark.
     ///
+    /// Vejas patch (ADR-0044): a consumer that fetches next from the offset
+    /// after the last record it got stays in place when a fetch gets only
+    /// transaction markers, or aborted records. [`fetch`](Self::fetch) says
+    /// where to fetch next.
+    ///
     ///
     /// # Error Handling
     /// Fetching records outside the range known the to broker (marked by low and high watermark) will lead to a
@@ -241,6 +273,27 @@ impl PartitionClient {
         bytes: Range<i32>,
         max_wait_ms: i32,
     ) -> Result<(Vec<RecordAndOffset>, i64)> {
+        let fetched = self.fetch(offset, bytes, max_wait_ms).await?;
+        Ok((fetched.records, fetched.high_watermark))
+    }
+
+    /// Vejas patch (ADR-0044): [`fetch_records`](Self::fetch_records), and
+    /// where the next fetch starts.
+    ///
+    /// The fetch reads committed records only: the records of aborted
+    /// transactions are left out, as the Java consumer leaves them out, and
+    /// the transaction markers too. The records of one fetch take at most
+    /// [`ClientBuilder::max_decoded_bytes`](crate::client::ClientBuilder::max_decoded_bytes)
+    /// once decoded: the fetch stops before the batch that would go past it,
+    /// or before a batch that cannot be read, and hands out the records before
+    /// it. A first batch that cannot be read, or that goes past the limit
+    /// alone, is an [`Error::BatchRefused`] that gives its offsets.
+    pub async fn fetch(
+        &self,
+        offset: i64,
+        bytes: Range<i32>,
+        max_wait_ms: i32,
+    ) -> Result<FetchedRecords> {
         let request = &build_fetch_request(offset, bytes, max_wait_ms, self.partition, &self.topic);
 
         let partition = maybe_retry(
@@ -264,9 +317,13 @@ impl PartitionClient {
         )
         .await?;
 
-        let records = extract_records(partition.records.0, offset)?;
-
-        Ok((records, partition.high_watermark.0))
+        read_fetched(
+            &self.topic,
+            self.partition,
+            partition,
+            offset,
+            self.max_decoded_bytes,
+        )
     }
 
     /// Get offset for this partition.
@@ -833,16 +890,109 @@ fn process_fetch_response(
     Ok(response_partition)
 }
 
+/// Vejas patch (ADR-0044): the records of a fetched partition, read within
+/// `max_decoded_bytes`.
+fn read_fetched(
+    topic: &str,
+    partition: i32,
+    fetched: FetchResponsePartition,
+    offset: i64,
+    max_decoded_bytes: usize,
+) -> Result<FetchedRecords> {
+    let budget = DecodeBudget::new(max_decoded_bytes);
+    let set = read_record_set(&fetched.records, &budget).map_err(|e| {
+        Error::InvalidResponse(format!(
+            "Fetch at offset {offset} of {topic}/{partition}: {e}"
+        ))
+    })?;
+    if let (Some(unread), true) = (&set.unread, set.batches.is_empty()) {
+        return Err(Error::BatchRefused {
+            topic: topic.to_owned(),
+            partition,
+            first_offset: unread.base_offset,
+            last_offset: unread.last_offset,
+            reason: match DecodeLimitExceeded::find(&unread.error) {
+                Some(e) => BatchRefusal::DecodeLimit { limit: e.limit },
+                None => BatchRefusal::Malformed(unread.error.to_string()),
+            },
+        });
+    }
+    // the batches before one that cannot be read are handed out, and the next
+    // fetch starts at it, and meets it first
+    let next_offset = next_offset(&set.batches, offset);
+    let records = extract_records(set.batches, offset, &fetched.aborted_transactions)?;
+
+    Ok(FetchedRecords {
+        records,
+        next_offset,
+        high_watermark: fetched.high_watermark.0,
+    })
+}
+
+/// Vejas patch (ADR-0044): the offset after the last batch read, or the offset
+/// fetched when no batch was.
+fn next_offset(batches: &[RecordBatch], request_offset: i64) -> i64 {
+    batches
+        .last()
+        .map(|batch| {
+            batch
+                .base_offset
+                .saturating_add(i64::from(batch.last_offset_delta))
+                .saturating_add(1)
+        })
+        .map_or(request_offset, |next| next.max(request_offset))
+}
+
 fn extract_records(
     partition_records: Vec<RecordBatch>,
     request_offset: i64,
+    aborted_transactions: &[FetchResponseAbortedTransaction],
 ) -> Result<Vec<RecordAndOffset>> {
     let mut records = vec![];
 
+    // Vejas patch (ADR-0044): the fetch asks for committed records only
+    // (read_committed), and the broker lists the transactions aborted in the
+    // range it sent, each by its producer and its first offset. As the Java
+    // consumer does (CompletedFetch): a producer joins the aborting set once a
+    // batch of it reaches the first offset of one of its aborted
+    // transactions; its transactional batches are left out from there, up to
+    // its ABORT marker, which takes it out of the set again.
+    let mut aborted: Vec<(i64, i64)> = aborted_transactions
+        .iter()
+        .map(|t| (t.first_offset.0, t.producer_id.0))
+        .collect();
+    aborted.sort_unstable();
+    let mut aborted = aborted.into_iter().peekable();
+    let mut aborting = HashSet::new();
+
     for batch in partition_records {
+        // a batch with a producer id: idempotent, or transactional
+        if batch.producer_id != -1 {
+            let last_offset = batch
+                .base_offset
+                .saturating_add(i64::from(batch.last_offset_delta));
+            while let Some((_, producer_id)) = aborted.next_if(|(first, _)| *first <= last_offset) {
+                aborting.insert(producer_id);
+            }
+            if matches!(
+                batch.records,
+                ControlBatchOrRecords::ControlBatch(ControlBatchRecord::Abort)
+            ) {
+                aborting.remove(&batch.producer_id);
+            } else if batch.is_transactional && aborting.contains(&batch.producer_id) {
+                debug!(
+                    producer_id = batch.producer_id,
+                    base_offset = batch.base_offset,
+                    last_offset,
+                    "Leaving out a batch of an aborted transaction",
+                );
+                continue;
+            }
+        }
+
         match batch.records {
             ControlBatchOrRecords::ControlBatch(_) => {
-                // ignore
+                // a transaction marker, never handed out
             }
             ControlBatchOrRecords::Records(protocol_records) => {
                 records.reserve(protocol_records.len());
@@ -1113,21 +1263,21 @@ mod tests {
     #[test]
     fn a_create_time_batch_gives_each_record_its_producers_time() {
         let records =
-            extract_records(vec![batch(RecordBatchTimestampType::CreateTime)], 0).unwrap();
+            extract_records(vec![batch(RecordBatchTimestampType::CreateTime)], 0, &[]).unwrap();
         assert_eq!(millis(&records), vec![1_005, 1_007]);
     }
 
     #[test]
     fn a_log_append_time_batch_gives_every_record_the_brokers_time() {
         let records =
-            extract_records(vec![batch(RecordBatchTimestampType::LogAppendTime)], 0).unwrap();
+            extract_records(vec![batch(RecordBatchTimestampType::LogAppendTime)], 0, &[]).unwrap();
         assert_eq!(millis(&records), vec![9_000, 9_000]);
     }
 
     #[test]
     fn a_header_name_sent_twice_keeps_both_values_in_order() {
         let records =
-            extract_records(vec![batch(RecordBatchTimestampType::CreateTime)], 0).unwrap();
+            extract_records(vec![batch(RecordBatchTimestampType::CreateTime)], 0, &[]).unwrap();
         let headers: Vec<(&str, &[u8])> = records[0]
             .record
             .headers
@@ -1148,8 +1298,276 @@ mod tests {
         );
         // the records before the offset asked for are left out
         let records =
-            extract_records(vec![batch(RecordBatchTimestampType::CreateTime)], 11).unwrap();
+            extract_records(vec![batch(RecordBatchTimestampType::CreateTime)], 11, &[]).unwrap();
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].offset, 11);
+    }
+
+    /// Vejas patch (ADR-0044): two fetch responses (v4, read_committed) that
+    /// Apache Kafka 3.7.2 sent, as they came off the wire after the
+    /// correlation id. Two transactional producers of librdkafka 2.13.0, t1
+    /// (producer id 5) and t2 (6), wrote LZ4 batches, and an idempotent one
+    /// (11) plain batches, to partition 0, in this order:
+    ///
+    /// | offsets | batch                                    |
+    /// |---------|------------------------------------------|
+    /// | 0-1     | a0 a1, t1's first transaction            |
+    /// | 2       | b0, t2's transaction                     |
+    /// | 3       | c0, the idempotent producer              |
+    /// | 4       | a2, t1                                   |
+    /// | 5-6     | b1 b2, t2                                |
+    /// | 7, 8    | t2's ABORT marker, then t1's COMMIT      |
+    /// | 9       | a3, t1's second transaction              |
+    /// | 10      | t1's ABORT marker                        |
+    /// | 11      | c1, the idempotent producer              |
+    ///
+    /// The broker lists two aborted transactions: t2's from offset 2 and t1's
+    /// from offset 9. The first response answers a fetch from offset 0, the
+    /// second a fetch from offset 5.
+    const TXN_FROM_0: &str = "\
+        0000000000000001000474786e3300000001000000000000000000000000000c\
+        000000000000000c000000020000000000000006000000000000000200000000\
+        0000000500000000000000090000037c00000000000000000000006300000000\
+        022e64c2bf001300000001000001a235c29f87000001a235c29f870000000000\
+        0000050002000000000000000204224d1860408223000000cf8c010000000261\
+        7e61303a7801002810004800100248001f314800265078787878000000000000\
+        00000000000002000000560000000002a436672e001300000000000001a235c2\
+        9f8f000001a235c29f8f00000000000000060002000000000000000104224d18\
+        60408216000000cf8c0100000002627e62303a78010024507878787800000000\
+        0000000000000000030000003b00000000026db532df000000000000000001a2\
+        35c29f97000001a235c29f97000000000000000b000000000000000000011200\
+        00000263046330000000000000000004000000560000000002775f5dc8001300\
+        000000000001a235c29f9a000001a235c29f9a00000000000000050002000000\
+        020000000104224d1860408216000000cf8c0100000002617e61323a78010024\
+        50787878780000000000000000000000000500000063000000000239912b3600\
+        1300000001000001a235c29f9b000001a235c29f9b0000000000000006000200\
+        0000010000000204224d1860408223000000cf8c0100000002627e62313a7801\
+        002810004800100248001f324800265078787878000000000000000000000000\
+        07000000420000000002890a0844003000000000000001a235c29f9f000001a2\
+        35c29f9f00000000000000060002ffffffff000000012000000008000000000c\
+        00000000000000000000000000000800000042000000000299ffecaf00300000\
+        0000000001a235c29fa1000001a235c29fa100000000000000050002ffffffff\
+        000000012000000008000000010c000000000000000000000000000009000000\
+        560000000002ba36a4bd001300000000000001a235c29fa1000001a235c29fa1\
+        00000000000000050002000000030000000104224d1860408216000000cf8c01\
+        00000002617e61333a7801002450787878780000000000000000000000000a00\
+        00004200000000020e538b98003000000000000001a235c29faa000001a235c2\
+        9faa00000000000000050002ffffffff000000012000000008000000000c0000\
+        0000000000000000000000000b0000003b0000000002eff85d6b000000000000\
+        000001a235c29faa000001a235c29faa000000000000000b0000000000010000\
+        000112000000026304633100\
+    ";
+
+    const TXN_FROM_5: &str = "\
+        0000000000000001000474786e3300000001000000000000000000000000000c\
+        000000000000000c000000020000000000000006000000000000000200000000\
+        0000000500000000000000090000020200000000000000050000006300000000\
+        0239912b36001300000001000001a235c29f9b000001a235c29f9b0000000000\
+        0000060002000000010000000204224d1860408223000000cf8c010000000262\
+        7e62313a7801002810004800100248001f324800265078787878000000000000\
+        00000000000007000000420000000002890a0844003000000000000001a235c2\
+        9f9f000001a235c29f9f00000000000000060002ffffffff0000000120000000\
+        08000000000c00000000000000000000000000000800000042000000000299ff\
+        ecaf003000000000000001a235c29fa1000001a235c29fa10000000000000005\
+        0002ffffffff000000012000000008000000010c000000000000000000000000\
+        000009000000560000000002ba36a4bd001300000000000001a235c29fa10000\
+        01a235c29fa100000000000000050002000000030000000104224d1860408216\
+        000000cf8c0100000002617e61333a7801002450787878780000000000000000\
+        000000000a0000004200000000020e538b98003000000000000001a235c29faa\
+        000001a235c29faa00000000000000050002ffffffff00000001200000000800\
+        0000000c00000000000000000000000000000b0000003b0000000002eff85d6b\
+        000000000000000001a235c29faa000001a235c29faa000000000000000b0000\
+        000000010000000112000000026304633100\
+    ";
+
+    fn from_hex(s: &str) -> Vec<u8> {
+        let s: String = s.split_whitespace().collect();
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    fn fetched_partition(hex: &str) -> FetchResponsePartition {
+        use crate::protocol::{api_version::ApiVersion, messages::ReadVersionedType};
+
+        let response = FetchResponse::read_versioned(
+            &mut std::io::Cursor::new(from_hex(hex)),
+            ApiVersion(Int16(4)),
+        )
+        .unwrap();
+        process_fetch_response(0, "txn3", response, 0).unwrap()
+    }
+
+    /// The values the records hold, up to the padding of the transactional
+    /// ones, and their offsets.
+    fn values(records: &[RecordAndOffset]) -> Vec<(i64, String)> {
+        records
+            .iter()
+            .map(|r| {
+                let value = String::from_utf8(r.record.value.clone().unwrap()).unwrap();
+                let value = value.split(':').next().unwrap().to_string();
+                (r.offset, value)
+            })
+            .collect()
+    }
+
+    /// Vejas patch (ADR-0044): the transaction markers a broker writes read as
+    /// control batches. Upstream read the control record where the record
+    /// starts, and a fetch that met a marker failed whole.
+    #[test]
+    fn the_transaction_markers_a_broker_writes_are_read() {
+        let partition = fetched_partition(TXN_FROM_0);
+        let set = read_record_set(
+            &partition.records,
+            &DecodeBudget::new(DEFAULT_MAX_DECODED_BYTES),
+        )
+        .unwrap();
+        assert!(set.unread.is_none(), "{:?}", set.unread);
+        let markers: Vec<(i64, i64, ControlBatchRecord)> = set
+            .batches
+            .iter()
+            .filter_map(|b| match b.records {
+                ControlBatchOrRecords::ControlBatch(marker) => {
+                    Some((b.base_offset, b.producer_id, marker))
+                }
+                ControlBatchOrRecords::Records(_) => None,
+            })
+            .collect();
+        assert_eq!(
+            markers,
+            vec![
+                (7, 6, ControlBatchRecord::Abort),
+                (8, 5, ControlBatchRecord::Commit),
+                (10, 5, ControlBatchRecord::Abort),
+            ]
+        );
+        assert_eq!(set.batches.len(), 10);
+    }
+
+    /// Vejas patch (ADR-0044): a fetch hands out the committed records only,
+    /// as the Java consumer does with read_committed, and moves on past the
+    /// markers and the aborted records.
+    #[test]
+    fn the_records_of_aborted_transactions_are_left_out() {
+        let committed = |hex: &str, offset: i64| {
+            let partition = fetched_partition(hex);
+            let set = read_record_set(
+                &partition.records,
+                &DecodeBudget::new(DEFAULT_MAX_DECODED_BYTES),
+            )
+            .unwrap();
+            let next = next_offset(&set.batches, offset);
+            let records =
+                extract_records(set.batches, offset, &partition.aborted_transactions).unwrap();
+            (values(&records), next)
+        };
+        let all = |pairs: &[(i64, &str)]| {
+            pairs
+                .iter()
+                .map(|(o, v)| (*o, v.to_string()))
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(
+            committed(TXN_FROM_0, 0),
+            (
+                all(&[(0, "a0"), (1, "a1"), (3, "c0"), (4, "a2"), (11, "c1")]),
+                12
+            )
+        );
+        // t2's transaction began before offset 5: the broker still lists it
+        assert_eq!(committed(TXN_FROM_5, 5), (all(&[(11, "c1")]), 12));
+
+        // without the broker's list, the aborted records would be handed out
+        let partition = fetched_partition(TXN_FROM_0);
+        let set = read_record_set(
+            &partition.records,
+            &DecodeBudget::new(DEFAULT_MAX_DECODED_BYTES),
+        )
+        .unwrap();
+        assert_eq!(
+            values(&extract_records(set.batches, 0, &[]).unwrap()).len(),
+            9
+        );
+    }
+
+    /// Vejas patch (ADR-0044): a fetch whose batches hold only markers, or
+    /// aborted records, hands out no record and still says where to go on.
+    #[test]
+    fn a_fetch_of_markers_only_moves_on() {
+        let partition = fetched_partition(TXN_FROM_0);
+        let set = read_record_set(
+            &partition.records,
+            &DecodeBudget::new(DEFAULT_MAX_DECODED_BYTES),
+        )
+        .unwrap();
+        // offsets 7 to 10: two markers, an aborted batch, a marker
+        let tail: Vec<RecordBatch> = set
+            .batches
+            .into_iter()
+            .filter(|b| (7..=10).contains(&b.base_offset))
+            .collect();
+        assert_eq!(next_offset(&tail, 7), 11);
+        let records = extract_records(tail, 7, &partition.aborted_transactions).unwrap();
+        assert!(records.is_empty(), "{:?}", values(&records));
+    }
+
+    /// Vejas patch (ADR-0044): a first batch past the decode limit is refused
+    /// with its offsets and the limit, for a consumer to set aside; a later
+    /// one ends the fetch before it, and the next fetch starts at it.
+    #[test]
+    fn a_batch_past_the_decode_limit_is_refused_with_its_offsets() {
+        let err = read_fetched("txn3", 0, fetched_partition(TXN_FROM_0), 0, 100).unwrap_err();
+        match err {
+            Error::BatchRefused {
+                topic,
+                partition,
+                first_offset,
+                last_offset,
+                reason,
+            } => {
+                assert_eq!((topic.as_str(), partition), ("txn3", 0));
+                assert_eq!((first_offset, last_offset), (0, Some(1)));
+                assert_eq!(reason, BatchRefusal::DecodeLimit { limit: 100 });
+            }
+            e => panic!("{e}"),
+        }
+
+        // enough for the first batches, not for all of them
+        let fetched = read_fetched("txn3", 0, fetched_partition(TXN_FROM_0), 0, 600).unwrap();
+        let read = values(&fetched.records);
+        assert!(!read.is_empty());
+        assert!(fetched.next_offset < 12, "{}", fetched.next_offset);
+        assert!(
+            read.iter().all(|(o, _)| *o < fetched.next_offset),
+            "{read:?}"
+        );
+    }
+
+    /// Vejas patch (ADR-0044): a first batch that cannot be read is refused
+    /// with its offsets, and the reason.
+    #[test]
+    fn a_malformed_first_batch_is_refused_with_its_offsets() {
+        let mut partition = fetched_partition(TXN_FROM_0);
+        // the first batch's record count, the last field of its header, one
+        // more than it holds; and its CRC computed again
+        partition.records[57..61].copy_from_slice(&3i32.to_be_bytes());
+        let len = 12 + i32::from_be_bytes(partition.records[8..12].try_into().unwrap()) as usize;
+        let crc = crc32c::crc32c(&partition.records[21..len]);
+        partition.records[17..21].copy_from_slice(&crc.to_be_bytes());
+
+        match read_fetched("txn3", 0, partition, 0, DEFAULT_MAX_DECODED_BYTES).unwrap_err() {
+            Error::BatchRefused {
+                first_offset,
+                last_offset,
+                reason: BatchRefusal::Malformed(reason),
+                ..
+            } => {
+                assert_eq!((first_offset, last_offset), (0, Some(1)));
+                assert!(!reason.is_empty());
+            }
+            e => panic!("{e}"),
+        }
     }
 }

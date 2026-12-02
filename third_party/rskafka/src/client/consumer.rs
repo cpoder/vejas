@@ -60,7 +60,7 @@ use crate::{
     record::RecordAndOffset,
 };
 
-use super::partition::OffsetAt;
+use super::partition::{FetchedRecords, OffsetAt};
 
 /// At which position shall the stream start.
 #[derive(Debug, Clone, Copy)]
@@ -158,6 +158,7 @@ struct FetchResultOk {
     records_and_offsets: Vec<RecordAndOffset>,
     watermark: i64,
     used_offset: i64,
+    next_offset: i64,
 }
 
 type FetchResult = Result<FetchResultOk>;
@@ -166,13 +167,13 @@ type FetchResult = Result<FetchResultOk>;
 trait FetchClient: std::fmt::Debug + Send + Sync {
     /// Fetch records.
     ///
-    /// Arguments are identical to [`PartitionClient::fetch_records`].
-    fn fetch_records(
+    /// Arguments are identical to [`PartitionClient::fetch`].
+    fn fetch(
         &self,
         offset: i64,
         bytes: Range<i32>,
         max_wait_ms: i32,
-    ) -> BoxFuture<'_, Result<(Vec<RecordAndOffset>, i64)>>;
+    ) -> BoxFuture<'_, Result<FetchedRecords>>;
 
     /// Get offset.
     ///
@@ -181,13 +182,13 @@ trait FetchClient: std::fmt::Debug + Send + Sync {
 }
 
 impl FetchClient for PartitionClient {
-    fn fetch_records(
+    fn fetch(
         &self,
         offset: i64,
         bytes: Range<i32>,
         max_wait_ms: i32,
-    ) -> BoxFuture<'_, Result<(Vec<RecordAndOffset>, i64)>> {
-        Box::pin(self.fetch_records(offset, bytes, max_wait_ms))
+    ) -> BoxFuture<'_, Result<FetchedRecords>> {
+        Box::pin(self.fetch(offset, bytes, max_wait_ms))
     }
 
     fn get_offset(&self, at: OffsetAt) -> BoxFuture<'_, Result<i64>> {
@@ -268,12 +269,12 @@ impl Stream for StreamConsumer {
                         },
                     };
 
-                    let (records_and_offsets, watermark) =
-                        client.fetch_records(offset, bytes, max_wait_ms).await?;
+                    let fetched = client.fetch(offset, bytes, max_wait_ms).await?;
                     Ok(FetchResultOk {
-                        records_and_offsets,
-                        watermark,
+                        records_and_offsets: fetched.records,
+                        watermark: fetched.high_watermark,
                         used_offset: offset,
+                        next_offset: fetched.next_offset,
                     })
                 }));
             }
@@ -286,6 +287,7 @@ impl Stream for StreamConsumer {
                         mut records_and_offsets,
                         watermark,
                         used_offset,
+                        next_offset,
                     } = inner;
                     trace!(
                         high_watermark = watermark,
@@ -297,6 +299,12 @@ impl Stream for StreamConsumer {
                     // earliest / latest offset for every try. Also fetching the latest offset might be racy otherwise,
                     // since we'll never be in a position where the latest one can actually be fetched.
                     self.next_offset = Some(used_offset);
+                    // Vejas patch (ADR-0044): past the transaction markers and
+                    // the aborted records the fetch read and left out, so that
+                    // a fetch that gets only those moves on
+                    if next_offset > used_offset {
+                        self.next_offset = Some(next_offset);
+                    }
 
                     // Sort records by offset in case they aren't in order
                     records_and_offsets.sort_by_key(|x| x.offset);
@@ -408,12 +416,12 @@ mod tests {
     }
 
     impl FetchClient for MockFetch {
-        fn fetch_records(
+        fn fetch(
             &self,
             start_offset: i64,
             bytes: Range<i32>,
             max_wait_ms: i32,
-        ) -> BoxFuture<'_, Result<(Vec<RecordAndOffset>, i64)>> {
+        ) -> BoxFuture<'_, Result<FetchedRecords>> {
             let inner = Arc::clone(&self.inner);
             Box::pin(async move {
                 if let Some(err) = inner.lock().await.next_err.take() {
@@ -491,7 +499,12 @@ mod tests {
 
                 inner.batch_sizes.push(buffer.len());
 
-                Ok((buffer, inner.buffer.len() as i64 - 1))
+                let next_offset = buffer.last().map_or(start_offset, |r| r.offset + 1);
+                Ok(FetchedRecords {
+                    records: buffer,
+                    next_offset,
+                    high_watermark: inner.buffer.len() as i64 - 1,
+                })
             })
         }
 
@@ -508,6 +521,71 @@ mod tests {
                 }
             })
         }
+    }
+
+    /// Vejas patch (ADR-0044): a partition whose offsets 0 to 2 hold
+    /// transaction markers and aborted records, which a fetch leaves out, and
+    /// offset 3 a record.
+    #[derive(Debug)]
+    struct MarkersFirst {
+        record: Record,
+    }
+
+    impl FetchClient for MarkersFirst {
+        fn fetch(
+            &self,
+            offset: i64,
+            _bytes: Range<i32>,
+            _max_wait_ms: i32,
+        ) -> BoxFuture<'_, Result<FetchedRecords>> {
+            let fetched = if offset < 3 {
+                FetchedRecords {
+                    records: vec![],
+                    next_offset: 3,
+                    high_watermark: 4,
+                }
+            } else {
+                FetchedRecords {
+                    records: vec![RecordAndOffset {
+                        record: self.record.clone(),
+                        offset: 3,
+                    }],
+                    next_offset: 4,
+                    high_watermark: 4,
+                }
+            };
+            Box::pin(async move { Ok(fetched) })
+        }
+
+        fn get_offset(&self, _at: OffsetAt) -> BoxFuture<'_, Result<i64>> {
+            Box::pin(async { Ok(0) })
+        }
+    }
+
+    /// Vejas patch (ADR-0044): the stream moves on past a fetch that hands out
+    /// no record, where it fetched the same offset again, and again.
+    #[tokio::test]
+    async fn the_stream_moves_on_past_a_fetch_of_markers_only() {
+        let record = Record {
+            key: None,
+            value: Some(b"committed".to_vec()),
+            headers: Default::default(),
+            timestamp: Utc.timestamp_millis_opt(1337).unwrap(),
+        };
+        let client = Arc::new(MarkersFirst {
+            record: record.clone(),
+        });
+        let mut stream = StreamConsumerBuilder::new_with_client(client, StartOffset::At(0))
+            .with_max_wait_ms(1)
+            .build();
+
+        let (got, _) = tokio::time::timeout(Duration::from_secs(5), stream.next())
+            .await
+            .expect("the stream never got past the markers")
+            .unwrap()
+            .unwrap();
+        assert_eq!(got.offset, 3);
+        assert_eq!(got.record, record);
     }
 
     #[tokio::test]
