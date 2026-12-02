@@ -535,7 +535,7 @@ impl Drop for Share {
         writes.extend(marks.iter().map(|&index| (None, KvWrite::Delete(inner.marker_key(index)))));
         for (said, write) in writes {
             let back = back.clone();
-            inner.kv.send(&[], write, move |outcome| {
+            inner.kv.send(&[], write, move |outcome, _| {
                 let _ = back.send((said, outcome));
             });
         }
@@ -624,8 +624,9 @@ struct Part {
     /// The revision it was taken at, which names this holding.
     taken: u64,
     revision: u64,
-    /// When the write that took it or last renewed it went out: the key ages
-    /// out a TTL after the server stored it, which is later.
+    /// When the write that last stored its key for this holder went out: the
+    /// last step of the take, or the last renewal that came back. The key
+    /// ages out a TTL after the server stored it, which is later.
     renewed: Instant,
     /// Given up, why and when.
     give_up: Option<(GiveUp, Instant)>,
@@ -700,13 +701,16 @@ struct Out {
     sent: Instant,
 }
 
+/// A write's number, its outcome, and when the write that made it went out.
+type Back = (u64, Result<u64, String>, Instant);
+
 /// The writes of the thread's on the bus, by number, and the channel their
 /// outcomes come back on.
 struct Outs {
     out: HashMap<u64, Out>,
     next: u64,
-    back: mpsc::Sender<(u64, Result<u64, String>)>,
-    came: mpsc::Receiver<(u64, Result<u64, String>)>,
+    back: mpsc::Sender<Back>,
+    came: mpsc::Receiver<Back>,
 }
 
 impl Outs {
@@ -969,21 +973,21 @@ impl Inner {
             let (number, back) = (outs.next, outs.back.clone());
             outs.next += 1;
             outs.out.insert(number, Out { write, key, sent });
-            self.kv.send(self.id.as_bytes(), kv_write, move |outcome| {
-                let _ = back.send((number, outcome));
+            self.kv.send(self.id.as_bytes(), kv_write, move |outcome, stored| {
+                let _ = back.send((number, outcome, stored));
             });
         }
     }
 
     /// Take in the writes that came back. A write that took something after
-    /// the owner let the unit go is undone at once: nothing is left behind
-    /// for a TTL.
-    fn collect(&self, outs: &mut Outs, came: Vec<(u64, Result<u64, String>)>, view: Option<&View>) {
-        let back: Vec<(Out, Result<u64, String>)> = came
+    /// the owner let the unit go is undone at once, as is a take whose answer
+    /// came back past the deadline: nothing is left behind for a TTL.
+    fn collect(&self, outs: &mut Outs, came: Vec<Back>, view: Option<&View>) {
+        let back: Vec<(Out, Result<u64, String>, Instant)> = came
             .into_iter()
-            .filter_map(|(number, result)| Some((outs.out.remove(&number)?, result)))
+            .filter_map(|(number, result, stored)| Some((outs.out.remove(&number)?, result, stored)))
             .collect();
-        let (mut acquired, mut late) = (Vec::new(), Vec::new());
+        let (mut acquired, mut late, mut slow) = (Vec::new(), Vec::new(), Vec::new());
         let mut lost = std::mem::take(&mut self.state().unsaid);
         if back.is_empty() && lost.is_empty() {
             return;
@@ -991,7 +995,7 @@ impl Inner {
         {
             let mut state = self.state();
             let stopped = self.stop.load(Ordering::SeqCst);
-            for (sent, result) in back {
+            for (sent, result, stored) in back {
                 match (sent.write, result) {
                     (Write::Renew(held), result) => match self.renewed(&mut state, held, sent.sent, result) {
                         Renewed::Held | Renewed::NotHeld(None) => {}
@@ -1004,13 +1008,20 @@ impl Inner {
                     (Write::Take(..), Ok(revision)) if stopped || self.lost.load(Ordering::SeqCst) => {
                         late.push((sent.key, revision))
                     }
+                    // dated from the write that stored the key, the last step
+                    // of a create over a deleted key: the key ages out a TTL
+                    // after it
+                    (Write::Take(..), Ok(revision)) if stored.elapsed() >= self.deadline() => {
+                        slow.push((sent.key.clone(), stored.elapsed()));
+                        late.push((sent.key, revision));
+                    }
                     (Write::Take(index, above), Ok(revision)) => {
                         state.held.insert(
                             index,
                             Part {
                                 taken: revision,
                                 revision,
-                                renewed: sent.sent,
+                                renewed: stored,
                                 give_up: None,
                                 failing: None,
                                 busy: false,
@@ -1031,6 +1042,14 @@ impl Inner {
                     self.who
                 );
             }
+        }
+        for (key, after) in slow {
+            eprintln!(
+                "[{}] lease {key}: taken, but the answer came {:.1} s after the write that took it, too late to run it ({:.1} s at most); it is deleted at once",
+                self.who,
+                after.as_secs_f64(),
+                self.deadline().as_secs_f64()
+            );
         }
         for (key, revision) in late {
             self.undo(key, revision);
@@ -1072,7 +1091,7 @@ impl Inner {
     /// Delete a key this instance wrote and does not hold, on the revision it
     /// wrote: sent, never waited for.
     fn undo(&self, key: String, revision: u64) {
-        self.kv.send(&[], KvWrite::DeleteIf(key, revision), |_| {});
+        self.kv.send(&[], KvWrite::DeleteIf(key, revision), |_, _| {});
     }
 
     /// Free parts to take, lowest first, up to `ceil(P / M)`. Above it,
@@ -2575,5 +2594,56 @@ mod tests {
         let thawed = last.elapsed();
         assert!(thawed < Duration::from_millis(2900), "the server goes on before the key could age out: {thawed:?}");
         until("the key is gone", Duration::from_secs(1), || holder(&bucket, "solo_u").is_none());
+    }
+
+    /// A take over a deleted key is three round trips: an update on revision
+    /// 0, the key's entry, an update on the delete marker's revision. It is
+    /// dated from the last, the write that took the key. At a TTL of 3 s,
+    /// with every answer 0.88 s late, it comes back 2.6 s after its first
+    /// step, past the deadline of 2.4 s, and 0.88 s after the write that took
+    /// the key: the holder keeps it, its renewals going out back to back.
+    #[test]
+    #[ignore]
+    fn a_take_over_a_deleted_key_is_dated_from_the_write_that_took_it() {
+        let server = Server::start();
+        let direct = bucket(&server, 3);
+        let (slow, delay) = slow_bucket(&server, 3);
+        drop(acquire_as(&direct, "solo_m", "test", "A", || true).expect("A takes it"));
+        assert_eq!(holder(&direct, "solo_m"), None, "released: a delete marker");
+        delay.store(880, Ordering::SeqCst);
+        let start = Instant::now();
+        let b = acquire_as(&slow, "solo_m", "test", "B", || start.elapsed() < Duration::from_secs(6)).expect("B takes it");
+        let took = start.elapsed();
+        assert!(!b.lost(), "B holds it");
+        assert!(took >= Duration::from_millis(2640), "three round trips: {took:?}");
+        let held = Instant::now();
+        while held.elapsed() < Duration::from_secs(3) {
+            assert!(!b.lost(), "renewed, each answer 0.88 s late");
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(holder(&direct, "solo_m").as_deref(), Some("B"));
+    }
+
+    /// A take whose answer comes back past the deadline, counted from the
+    /// write that took the key, is not held: its key is deleted as the answer
+    /// comes, and not left a TTL with nobody running the unit. TTL 4 s, every
+    /// answer 3.4 s late, past the deadline of 3.2 s. Once the link is fast
+    /// again, the next take holds.
+    #[test]
+    #[ignore]
+    fn a_take_that_comes_back_past_the_deadline_is_undone() {
+        let server = Server::start();
+        let direct = bucket(&server, 4);
+        let (slow, delay) = slow_bucket(&server, 4);
+        delay.store(3400, Ordering::SeqCst);
+        let b = thread::spawn(move || acquire_as(&slow, "solo_l", "test", "B", || true));
+        until("B's take lands", Duration::from_secs(2), || holder(&direct, "solo_l").is_some());
+        let landed = Instant::now();
+        until("its key is deleted", Duration::from_secs(5), || holder(&direct, "solo_l").is_none());
+        let gone = landed.elapsed();
+        delay.store(0, Ordering::SeqCst);
+        assert!(gone < Duration::from_millis(3800), "deleted as the answer came, not aged out 4 s after the take: {gone:?}");
+        let lease = b.join().unwrap().expect("B takes it at last");
+        assert!(!lease.lost(), "B's late take was never held, and the next one holds");
     }
 }

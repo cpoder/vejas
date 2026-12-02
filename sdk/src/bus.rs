@@ -2115,7 +2115,7 @@ impl Kv {
     }
 
     fn create_bytes(&self, key: &str, value: Bytes) -> Result<u64, String> {
-        wait(self.store.create(key, value)).map_err(|e| e.to_string())
+        wait(create(&self.store, key, value)).0
     }
 
     /// Compare-and-set: fails unless `revision` is still the key's latest.
@@ -2142,23 +2142,25 @@ impl Kv {
     /// that write one, and return at once: writes sent one after the other are
     /// on the bus together, and none waits for another. `then` gets the
     /// outcome when it comes, the revision written (0 for a delete) or the
-    /// error, within the write's own timeout. It runs on the bus's runtime and
-    /// must not block: hand the outcome to a channel.
-    pub fn send(&self, value: &[u8], write: KvWrite, then: impl FnOnce(Result<u64, String>) + Send + 'static) {
+    /// error, within the write's own timeout, and the time the write that made
+    /// it went out: the server stored it later. A create over a deleted key
+    /// takes three steps, and that time is the last one's. `then` runs on the
+    /// bus's runtime and must not block: hand the outcome to a channel.
+    pub fn send(&self, value: &[u8], write: KvWrite, then: impl FnOnce(Result<u64, String>, Instant) + Send + 'static) {
         let (store, value) = (self.store.clone(), Bytes::copy_from_slice(value));
         runtime().spawn(async move {
-            let outcome = match write {
-                KvWrite::Create(key) => store.create(key, value).await.map_err(|e| e.to_string()),
-                KvWrite::Update(key, revision) => store.update(key, value, revision).await.map_err(|e| e.to_string()),
-                KvWrite::Put(key) => store.put(key, value).await.map_err(|e| e.to_string()),
-                KvWrite::Delete(key) => store.delete(key).await.map(|()| 0).map_err(|e| e.to_string()),
-                KvWrite::DeleteIf(key, revision) => store
-                    .delete_expect_revision(key, Some(revision))
-                    .await
-                    .map(|()| 0)
-                    .map_err(|e| e.to_string()),
+            let sent = Instant::now();
+            let (outcome, sent) = match write {
+                KvWrite::Create(key) => create(&store, &key, value).await,
+                KvWrite::Update(key, revision) => (store.update(key, value, revision).await.map_err(|e| e.to_string()), sent),
+                KvWrite::Put(key) => (store.put(key, value).await.map_err(|e| e.to_string()), sent),
+                KvWrite::Delete(key) => (store.delete(key).await.map(|()| 0).map_err(|e| e.to_string()), sent),
+                KvWrite::DeleteIf(key, revision) => (
+                    store.delete_expect_revision(key, Some(revision)).await.map(|()| 0).map_err(|e| e.to_string()),
+                    sent,
+                ),
             };
-            then(outcome);
+            then(outcome, sent);
         });
     }
 
@@ -2193,6 +2195,30 @@ impl Kv {
         let watch = wait(self.store.watch_with_history(">")).map_err(|e| e.to_string())?;
         Ok(KvWatch { watch })
     }
+}
+
+/// Create-if-absent in async-nats's three steps, its errors too, and the time
+/// the write that stored the value went out. First an update on revision 0,
+/// which a key that holds nothing takes. Else the key's entry: a delete
+/// marker, and an update on the marker's revision takes the key; a value, and
+/// the key exists.
+async fn create(store: &kv::Store, key: &str, value: Bytes) -> (Result<u64, String>, Instant) {
+    let sent = Instant::now();
+    let first = match store.update(key, value.clone(), 0).await {
+        Ok(revision) => return (Ok(revision), sent),
+        Err(e) => e,
+    };
+    let outcome = match store.entry(key).await {
+        Ok(Some(entry)) if matches!(entry.operation, kv::Operation::Delete | kv::Operation::Purge) => {
+            let sent = Instant::now();
+            let stored = store.update(key, value, entry.revision).await;
+            return (stored.map_err(|e| kv::CreateError::from(e).to_string()), sent);
+        }
+        Ok(Some(_)) => Err(kv::CreateError::new(kv::CreateErrorKind::AlreadyExists)),
+        Ok(None) => Err(kv::CreateError::from(first)),
+        Err(e) => Err(kv::CreateError::from(e)),
+    };
+    (outcome.map_err(|e| e.to_string()), sent)
 }
 
 pub struct KvWatch {
