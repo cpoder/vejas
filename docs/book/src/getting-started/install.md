@@ -30,7 +30,7 @@ The release also carries a stripped Linux binary and its SHA-256:
 
 ```bash
 git clone --depth 1 https://github.com/cpoder/vejas && cd vejas
-docker compose up          # nats + the last release, about 45 MB to pull
+docker compose up          # nats + the last release, about 50 MB to pull
 ```
 
 This one runs the last release's image, so the first start takes seconds.

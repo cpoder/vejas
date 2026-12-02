@@ -47,6 +47,10 @@ any concurrency, so steady-state latency is now measured **paced**
 
 Every hop persisted in JetStream throughout — the guarantee never moved.
 
+The binary sizes in these tables were measured on the builds of their day. The
+v0.8.0 release binary, `vejas-runtime-0.8.0-linux-x86_64`, is 12.2 MB
+(12 219 760 bytes).
+
 ### Since ADR-0035
 
 The sync `nats` client left for `async-nats` behind `core/src/bus.rs`, so findings

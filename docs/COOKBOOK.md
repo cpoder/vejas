@@ -13,7 +13,7 @@ claude mcp add --transport http vejas http://localhost:8686/mcp   # or any MCP c
 Each recipe below is a **prompt you say to your agent**, the **file that
 lands**, and how to check it. The flows shown are real files from this repo.
 
-**Every prompt marked ✓ was replayed on 2026-08-22 by a real agent
+**Every prompt marked ✓ was replayed on 2026-08-22 (recipe 0 on 2026-12-02) by a real agent
 (`claude -p`, MCP only, no repo access) against a fresh local runtime — and
 validated on the outcome**: the file landed, parsed, and behaved (fixtures
 run, API answered, tables corrected). Agents routinely landed *more* than
@@ -21,6 +21,54 @@ the recipe shows: normalized inputs, DRY-RUN sinks with the `secret()` line
 ready, staleness envelopes — each choice argued in their report.
 
 ---
+
+## 0 · Large orders to Slack, the README's example ✓
+
+> Take the orders that arrive on `vx.demo.orders`. Each order carries
+> `total_cents` and `customer.email`. Flag every order above 1,000 euros and
+> post it to Slack with the customer's email.
+
+What landed, on the v0.8.0 image that `docker compose up` pulls,
+`flows/large_order_alerts.vjs`:
+
+```
+# flow: large_order_alerts
+source "vx.demo.orders"
+
+# Only orders strictly above this amount (in euros) are flagged on Slack.
+ALERT_THRESHOLD_EUR = 1000
+UNKNOWN_EMAIL = "email inconnu"
+
+total_eur = round(total_cents / 100, 2)
+customer_email = customer?.email ?? UNKNOWN_EMAIL
+order_ref = event.id ?? event.order_id ?? "?"
+
+if total_cents > ALERT_THRESHOLD_EUR * 100:
+    emit "vx.slack.out", {text: f"Grosse commande {order_ref} : {total_eur} € — client {customer_email}"}
+end
+```
+
+The agent read the language reference, looked at the topology and at the other
+flows, wrote this file and ran it once in preview on a sample order of 1,250 €.
+The threshold is a named value, so the panel lists it with the flow's business
+values. The message is in French because the demo's other alert flows are. The
+agent's report said the rest: an order of exactly 1,000 € is not flagged, the
+order number is read from `id` or `order_id`, and the Slack channel will now
+see customer emails.
+
+Check it:
+
+```bash
+curl -X POST localhost:8787/ingest/demo.orders \
+  -d '{"total_cents":125000,"customer":{"email":"a@b.co"}}'
+# in the panel, Activity, open the order: slack_out answered
+# DRY-RUN: Grosse commande ? : 1250 € — client a@b.co
+```
+
+The payload has no order number, hence the `?`. On the flow's page, click the
+1000 next to `ALERT_THRESHOLD_EUR`, type 500 and press *Check on recent
+events*: the panel replays the last orders with 500 and says which ones would
+now go to Slack. Press *Make it live*, and the next order of 600 € does.
 
 ## 1 · Your first flow — ticket alerts ✓
 
