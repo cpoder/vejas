@@ -38,7 +38,22 @@ the TTL after the one before it: the instance stalled, or the bus was slow,
 and it came close to losing it). An instance whose renewals stop coming back
 counts its lease lost a fifth of the TTL before its key could age out, 8 s
 after the last renewal at the default TTL, error or not: cut off from the
-bus, it stops before another instance can take the unit.
+bus, it stops before another instance can take the unit. A renewal goes out
+once the one before it is back, so on a bus that answers every write late,
+each answer must come back within about 0.4 TTL, 4 s at the default. Past
+that an instance loses its lease though its writes land, and the unit moves:
+raise the TTL on such a bus. A TTL under 4 s leaves too short a margin, and
+the log says so once.
+
+A unit stops when its driver returns, and a driver blocked inside a call
+returns when the call does: `http-poll` within 30 s (its HTTP timeout), the
+IBM MQ and AMQP sources within their get's wait, 3 s by default
+(`VEJAS_MQ_WAIT_SECS`, `VEJAS_AMQP_WAIT_SECS`). An instance that lost its
+lease may so finish one call while another instance runs the unit: one more
+poll, published if the bus takes it, or two readers on a queue for one get,
+which can change the order of its messages and duplicates none, since a
+source publishes a message before it takes it off the queue. These are the
+bounded duplicates of ADR-0020: at-least-once stays the contract.
 
 In a cluster, a singleton never runs without its lease. When the bucket
 cannot be opened (the bus is connected but does not answer, say), the
