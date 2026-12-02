@@ -345,9 +345,13 @@ pub struct OauthBearerCredentials {
 
 impl Debug for OauthBearerCredentials {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Vejas patch (ADR-0044): the keys of `bearer_kvs` only, as the
+        // errors of `oauthbearer_message` print none of the values: a value
+        // may be a secret
+        let keys: Vec<&str> = self.bearer_kvs.iter().map(|(k, _)| k.as_str()).collect();
         f.debug_struct("OauthBearerCredentials")
             .field("authz_id", &self.authz_id)
-            .field("bearer_kvs", &self.bearer_kvs)
+            .field("bearer_kvs", &keys)
             .finish_non_exhaustive()
     }
 }
@@ -667,6 +671,25 @@ mod tests {
         ] {
             assert!(printed.contains("alice"), "{printed}");
             assert!(!printed.contains("s3cret"), "{printed}");
+        }
+    }
+
+    /// Vejas patch (ADR-0044): the Debug of OAUTHBEARER's credentials prints
+    /// the keys of the extensions it sends, not their values.
+    #[test]
+    fn oauthbearer_credentials_print_no_extension_value() {
+        let credentials = OauthBearerCredentials {
+            callback: Arc::new(|| Box::pin(async { Ok("token".to_string()) })),
+            authz_id: Some("admin".to_string()),
+            bearer_kvs: vec![("traceId".to_string(), "kept-out-of-logs".to_string())],
+        };
+        for printed in [
+            format!("{credentials:?}"),
+            format!("{:?}", SaslConfig::Oauthbearer(credentials.clone())),
+        ] {
+            assert!(printed.contains("traceId"), "{printed}");
+            assert!(printed.contains("admin"), "{printed}");
+            assert!(!printed.contains("kept-out-of-logs"), "{printed}");
         }
     }
 }

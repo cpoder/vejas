@@ -290,9 +290,12 @@ longer log in. OAUTHBEARER's extra keys must be letters only (RFC 7628,
 `1*ALPHA`) and not `auth`, and their values printable ASCII, space, tab, CR or
 LF, as the broker's Java client checks them
 (`OAuthBearerClientInitialResponse`). Upstream checked them for `^A` only.
-The error prints neither: a value may be a secret. Tests:
+The error prints neither: a value may be a secret. For the same reason, the
+`Debug` of `OauthBearerCredentials` prints the keys of `bearer_kvs` and not
+their values, which upstream printed. Tests:
 `an_iteration_count_above_the_maximum_or_not_a_number_is_refused`, where 16385
-and 1,000,000 are refused now, and `oauthbearer_keys_and_values_are_checked`.
+and 1,000,000 are refused now, `oauthbearer_keys_and_values_are_checked` and
+`oauthbearer_credentials_print_no_extension_value`.
 
 **rand and thiserror.** Upstream moved to both after 0.6.0. Taking them early
 means the runtime links one version of each. The backoff test's constant RNG
@@ -433,7 +436,8 @@ Not filed yet. Each could go as an issue as it stands.
   300 lines on `ring`, which rustls brings already. rsasl and its SASLprep
   tables go, about 0.4 MB of binary in our build.
 - **Credentials' Debug prints the password.** `SaslConfig`'s derived `Debug`
-  shows it; a manual `Debug` that masks it is enough.
+  shows it, and OAUTHBEARER's the values of its extensions; a manual `Debug`
+  that masks them is enough.
 - **Transaction markers fail a fetch.** The control record is read where the
   record starts, though a marker keeps it in the record's key, so a fetch that
   meets a marker fails. Read from the key, a newer key version or an unknown
