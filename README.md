@@ -1,17 +1,38 @@
 # Vejas
 
-An integration platform with no builder UI. Flows are **VejasScript** — plain,
-readable code written by your coding agent, reviewed in git, and run natively by
-a single Rust binary on NATS. Humans keep two screens: monitoring for operators,
-and a business panel where non-technical experts validate and correct
-transcoding tables and thresholds. The agent owns *how*; the human owns *what it
-means*. The whole platform is drivable over MCP. Detection over time — a
-sequence of events, a window, an absence — is a **detect unit**: a VPL program
-run by the Varpulis CEP engine, embedded as a library
-([ADR-0031](docs/adr/0031-pattern-detection-unit-varpulis-engine.md)).
+Tell your coding agent what should happen to your events. It writes the flow as
+plain code that you review in git, and one Rust binary runs it on NATS. The
+people who know the business adjust its tables and thresholds in a panel,
+without touching the code.
 
-Vėjas is the old Baltic god of the wind. Wind moves things without anyone
-drawing the route.
+## From nothing to a running flow
+
+```bash
+git clone --depth 1 https://github.com/cpoder/vejas && cd vejas
+docker compose up -d     # NATS and the last release, about 50 MB to pull
+claude mcp add --transport http vejas http://localhost:8686/mcp   # or any MCP client
+```
+
+Then say to your agent:
+
+> Take the orders that arrive on `vx.demo.orders`. Each order carries
+> `total_cents` and `customer.email`. Flag every order above 1,000 euros and
+> post it to Slack with the customer's email.
+
+It reads the language reference over MCP, writes the flow, tests it on a sample
+and deploys it. Send it an order:
+
+```bash
+curl -X POST localhost:8787/ingest/demo.orders \
+  -d '{"total_cents":125000,"customer":{"email":"a@b.co"}}'
+```
+
+The panel at http://localhost:8686 lists the order under Activity. Open it to
+see the Slack message the flow would send, as a dry run until you set
+`SLACK_WEBHOOK_URL` in `docker-compose.yml`. The threshold is in the panel too,
+where a sales lead can change it after checking the change on the last orders.
+The [cookbook](docs/COOKBOOK.md) shows what the agent wrote, and thirteen more
+prompts, ten of them replayed by a real agent.
 
 **Status: young.** Vejas is the evidence-collection engine of Reglyze (NIS2
 compliance) and has run in its production since August 2026: Microsoft 365 and
@@ -23,6 +44,18 @@ Interfaces still move fast. Start here: **[the documentation](https://vejas.dev/
 [ADRs](docs/adr/). The bet, long-form:
 [MANIFESTO.md](MANIFESTO.md).
 
+## Measured
+
+| On one Linux x86_64 machine | |
+|---|---|
+| From spawn to a flow running | 10.9 ms |
+| Memory under load | 10 MB |
+| Binary, v0.8.0 | 12.2 MB |
+
+The method and the other numbers are in [bench/README.md](bench/README.md).
+
+## What it looks like
+
 **The demo, 45 seconds** — a real SAP NetWeaver and a real Salesforce org,
 bridged both ways by two readable flows; a domain expert corrects a business
 rule on screen, the change is shadow-replayed on the real events, promoted,
@@ -31,14 +64,6 @@ end-to-end test ([the script](e2e/bridge-film.mjs)) — the video cannot lie.
 [Full video (mp4)](docs/demo/vejas-bridge-film.mp4).
 
 ![The expert corrects the meaning; the pipes never move](docs/demo/bridge-teaser.gif)
-
-**Measured, not claimed** — reproducible on an 8-core dev machine
-([methodology and comparisons](bench/)): cold start **11–13 ms**, **10 MB**
-RSS under load (38 MB with fifty live flows), **11.2 MB** binary / **40 MB**
-image to pull, end-to-end p50 **2 ms** uncongested / p50 14 ms at a paced 1 900/s
-sustained with **every event hop persisted** in JetStream, **2 070/s** through a
-real MQTT broker and back (QoS 1 both ways, PUBACK-gated). Same order of
-magnitude as engines that persist nothing, in ~20× less memory.
 
 ![The map: connectors, subjects, flows and services, drawn from the code itself](docs/screenshots/panel-top.png)
 
@@ -51,6 +76,19 @@ without touching code:
 ![A flow read top to bottom; a threshold being changed and checked on recent events](docs/screenshots/panel-vjs-editor.png)
 
 ## How it works
+
+An integration platform with no builder UI. Flows are **VejasScript** — plain,
+readable code written by your coding agent, reviewed in git, and run natively by
+a single Rust binary on NATS. Humans keep two screens: monitoring for operators,
+and a business panel where non-technical experts validate and correct
+transcoding tables and thresholds. The agent owns *how*; the human owns *what it
+means*. The whole platform is drivable over MCP. Detection over time — a
+sequence of events, a window, an absence — is a **detect unit**: a VPL program
+run by the Varpulis CEP engine, embedded as a library
+([ADR-0031](docs/adr/0031-pattern-detection-unit-varpulis-engine.md)).
+
+Vėjas is the old Baltic god of the wind. Wind moves things without anyone
+drawing the route.
 
 - **Runtime** — one Rust binary. Runs VejasScript flows in-process (a durable
   NATS consumer + the interpreter per flow), hot-reloads on edit, serves the
@@ -114,16 +152,7 @@ without touching code:
   OpenAPI document. The platform grows its own tool and API surface as you
   write flows. (ADR-0006, [docs/MCP.md](docs/MCP.md))
 
-## Quickstart
-
-```bash
-git clone --depth 1 https://github.com/cpoder/vejas && cd vejas
-docker compose up                              # nats + the last release, about 45 MB to pull
-claude mcp add --transport http vejas http://localhost:8686/mcp   # or any MCP client
-# then ask your agent for a flow: it reads the language reference over MCP
-# (vejas_language), writes the .vjs, tests it, and it lands running.
-# The panel: http://localhost:8686 — a webhook entry: POST :8787/ingest/<subject>
-```
+## Build and run
 
 `docker compose up` runs the last release's image, `ghcr.io/cpoder/vejas-runtime`;
 `docker compose up --build` builds this checkout instead. A Linux x86_64 binary is
