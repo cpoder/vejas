@@ -1514,6 +1514,7 @@ impl View {
 mod tests {
     use super::*;
     use crate::bus::live::Server;
+    use std::sync::atomic::AtomicU64;
 
     #[test]
     fn queue_key_is_namespaced_and_sanitised() {
@@ -2466,5 +2467,113 @@ mod tests {
         let took = crashed.elapsed();
         assert!(took >= Duration::from_millis(3900), "not before A's key aged out: {took:?}");
         assert!(took < Duration::from_millis(6000), "once it aged out, not a TTL after B joined: {took:?}");
+    }
+
+    /// A link to `upstream` whose answers come late: what the client sends
+    /// goes through at once, and what the server sends comes `delay` ms late,
+    /// in order, the delay read as each piece arrives. Its port.
+    fn slow_proxy(upstream: u16, delay: Arc<AtomicU64>) -> u16 {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        thread::spawn(move || {
+            for client in listener.incoming() {
+                let (Ok(client), Ok(server)) = (client, TcpStream::connect(("127.0.0.1", upstream))) else { continue };
+                let (mut from_client, mut to_server) = (client.try_clone().unwrap(), server.try_clone().unwrap());
+                thread::spawn(move || {
+                    let _ = std::io::copy(&mut from_client, &mut to_server);
+                });
+                let (mut from_server, mut to_client) = (server, client);
+                let (pieces, due) = mpsc::channel::<(Instant, Vec<u8>)>();
+                let delay = delay.clone();
+                thread::spawn(move || {
+                    let mut buf = [0u8; 65536];
+                    loop {
+                        let n = match from_server.read(&mut buf) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => n,
+                        };
+                        let at = Instant::now() + Duration::from_millis(delay.load(Ordering::SeqCst));
+                        if pieces.send((at, buf[..n].to_vec())).is_err() {
+                            break;
+                        }
+                    }
+                });
+                thread::spawn(move || {
+                    for (at, piece) in due {
+                        thread::sleep(at.saturating_duration_since(Instant::now()));
+                        if to_client.write_all(&piece).is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        port
+    }
+
+    /// The bucket on `server`, with a TTL of `secs`, through a link whose
+    /// answers come late, and that link's delay, none yet.
+    fn slow_bucket(server: &Server, secs: u64) -> (Bucket, Arc<AtomicU64>) {
+        let delay = Arc::new(AtomicU64::new(0));
+        let port = slow_proxy(server.port(), delay.clone());
+        (bucket_at(&format!("nats://127.0.0.1:{port}"), secs), delay)
+    }
+
+    /// A renewal is dated from its send, not from its answer: the server
+    /// stored it as it came, and the key ages out a TTL after. At a TTL of
+    /// 3 s one renewal's answer comes 0.9 s late, and the server stops before
+    /// the next one: the holder counts its lease lost 2.4 s after that
+    /// renewal went out, before its key can age out. Dated from its answer it
+    /// would run until 3.3 s.
+    #[test]
+    #[ignore]
+    fn a_renewal_is_dated_from_its_send() {
+        let server = Server::start();
+        let _made = bucket(&server, 3);
+        let (slow, delay) = slow_bucket(&server, 3);
+        let a = acquire_as(&slow, "solo_r", "test", "A", || true).expect("A holds it");
+        let renewed = || a.share.inner.state().held.get(&0).map(|part| part.renewed);
+        let before = renewed();
+        until("A renews", Duration::from_secs(3), || renewed() != before);
+        let last = renewed().expect("held");
+        // the next renewal goes out a third of a TTL after this one, within a
+        // tick; the server answers it at once, the link 0.9 s later, and the
+        // server stops before the renewal after it
+        delay.store(900, Ordering::SeqCst);
+        thread::sleep(Duration::from_millis(1500).saturating_sub(last.elapsed()));
+        server.freeze(true);
+        until("the late answer comes back", Duration::from_secs(2), || renewed().is_some_and(|at| at != last));
+        let sent = Instant::now() - Duration::from_millis(900);
+        until("A counts its lease lost", Duration::from_secs(3), || a.lost());
+        let after = sent.elapsed();
+        server.freeze(false);
+        assert!(after >= Duration::from_millis(2300), "lost {after:?} after the renewal went out, before the deadline");
+        assert!(after < Duration::from_millis(2900), "lost {after:?} after the renewal went out: its key ages out 3 s after");
+    }
+
+    /// A renewal that comes back to a lease its holder counted lost is
+    /// undone. The server stops (SIGSTOP) under a singleton, at a TTL of 3 s,
+    /// and the holder counts its lease lost at the deadline. The server goes
+    /// on and stores the renewal that waited, which would keep the key 3 s
+    /// more with nobody running the unit: its holder deletes it as it comes
+    /// back.
+    #[test]
+    #[ignore]
+    fn a_late_renewal_of_a_lost_lease_is_undone() {
+        let server = Server::start();
+        let bucket = bucket(&server, 3);
+        let a = acquire_as(&bucket, "solo_u", "test", "A", || true).expect("A holds it");
+        let renewed = || a.share.inner.state().held.get(&0).map(|part| part.renewed);
+        let before = renewed();
+        until("A renews", Duration::from_secs(3), || renewed() != before);
+        let last = renewed().expect("held");
+        server.freeze(true);
+        until("A counts its lease lost", Duration::from_secs(4), || a.lost());
+        server.freeze(false);
+        let thawed = last.elapsed();
+        assert!(thawed < Duration::from_millis(2900), "the server goes on before the key could age out: {thawed:?}");
+        until("the key is gone", Duration::from_secs(1), || holder(&bucket, "solo_u").is_none());
     }
 }
