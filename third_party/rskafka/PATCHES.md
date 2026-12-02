@@ -260,10 +260,28 @@ refused one byte below.
 
 The budget leaves out the compressed bytes too, which `max_bytes` bounds:
 reading the response copies them two or three times for a moment, before
-anything decodes. While a fetch decodes, it takes at most about `max_bytes`,
-plus `max_decoded_bytes`, plus one snappy buffer or one zstd history, each
-within what the budget had left (the zstd history rounded up to a power of
-two), and half as much more for a moment while the zstd buffer doubles.
+anything decodes. Upstream then copied each batch to check its CRC, and read
+a value, a key, a list of records and a list of headers in blocks of 10 MiB,
+which it copied into one vector once read: a fetch held its records twice for
+a moment, and an uncompressed one its batch once more (the second review of
+#90). A batch is read where it lies in the response now (`read_record_set`),
+and each of those is allocated whole once the budget lets it through.
+
+So while a fetch decodes, it holds the response's bytes, its records, within
+`max_decoded_bytes`, and the buffer of the decoder at work. Snappy's output
+stays within what the budget had left, and snappy copies its compressed
+bytes twice more. zstd's history stays within what the budget had left
+rounded up to a power of two, plus 256 KiB, and takes half as much again while
+it doubles. An LZ4 frame holds two of its blocks and 64 KiB, whatever the
+budget: 0.13 MiB for the 64 KB blocks the Java producer writes, 12 MiB for the
+largest, 4 MiB blocks linked. gzip holds 32 KiB. A fetch takes at most about
+twice `max_decoded_bytes`, plus the response's bytes, plus 12 MiB.
+
+Measured with a counting allocator, in process, at the default budget, one
+value of 60 MiB takes 60.0 MiB uncompressed (upstream 180.0), 60.1 in LZ4
+(120.4), 60.1 in gzip (120.1), 60.3 in zstd as the client writes it (120.3),
+124.3 in a zstd frame that declares a window of 128 MiB, and 122.8 in snappy
+(185.6). 660,000 empty records in LZ4 take 55.5 MiB (113.4).
 
 Tests, in `record.rs`: `test_the_zstd_bomb_is_refused`, the review's batch
 built again (a zstd frame of repeated blocks, about 4 bytes on the wire for
@@ -271,6 +289,8 @@ each 128 KiB of value); `test_a_zstd_window_past_the_budget_is_cut_to_it`,
 the second review's, with a window of 128 MiB, and two single-segment frames,
 each read at three budgets with the heap counted (`test_utils::heap`);
 `test_a_decoder_error_in_a_cut_window_is_the_budgets`;
+`test_a_fetch_holds_its_records_once`, a value, a list of records and a list
+of headers, with the heap counted;
 `test_the_window_descriptor_is_cut_to_what_is_left`;
 `test_java_level_22_reads_with_its_window_cut`, a batch Kafka 4.4.0's Java
 producer wrote at level 22;

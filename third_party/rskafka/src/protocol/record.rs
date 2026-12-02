@@ -78,6 +78,8 @@ impl RecordHeader {
 /// Vejas patch (ADR-0044): reads a key, a value or a header's name of `len`
 /// bytes. One longer than what is left of `budget` is refused before anything
 /// is allocated for it: its bytes would go past the budget as they are read.
+/// One within it is read into a vector of its length: read in blocks, as
+/// upstream read it, a large value was copied into one vector once read.
 fn read_bytes<R>(reader: &mut R, len: i32, budget: &DecodeBudget) -> Result<Vec<u8>, ReadError>
 where
     R: Read,
@@ -86,9 +88,16 @@ where
     budget
         .check(len)
         .map_err(|e| ReadError::Malformed(Box::new(e)))?;
-    let mut bytes = VecBuilder::new(len);
-    bytes = bytes.read_exact(reader)?;
-    Ok(bytes.into())
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(len)
+        .map_err(|e| ReadError::Malformed(Box::new(e)))?;
+    // the pages are touched as the bytes come, not before
+    Read::take(&mut *reader, len as u64).read_to_end(&mut bytes)?;
+    if bytes.len() != len {
+        return Err(ReadError::IO(std::io::ErrorKind::UnexpectedEof.into()));
+    }
+    Ok(bytes)
 }
 
 impl<W> WriteType<W> for RecordHeader
@@ -182,7 +191,10 @@ impl Record {
         budget
             .charge(n_headers.saturating_mul(std::mem::size_of::<RecordHeader>()))
             .map_err(|e| ReadError::Malformed(Box::new(e)))?;
-        let mut headers = VecBuilder::new(n_headers);
+        let mut headers = Vec::new();
+        headers
+            .try_reserve_exact(n_headers)
+            .map_err(|e| ReadError::Malformed(Box::new(e)))?;
         for _ in 0..n_headers {
             headers.push(RecordHeader::read_within(reader, budget)?);
         }
@@ -199,7 +211,7 @@ impl Record {
             offset_delta,
             key,
             value,
-            headers: headers.into(),
+            headers,
         })
     }
 }
@@ -456,6 +468,40 @@ impl RecordBatch {
     where
         R: Read,
     {
+        let head = Self::read_head(reader)?;
+
+        // data
+        let mut data = VecBuilder::new(head.len);
+        data = data.read_exact(reader)?;
+        let data: Vec<u8> = data.into();
+        Self::read_sealed(head, &data, budget)
+    }
+
+    /// Vejas patch (ADR-0044): reads the one batch `batch` holds whole, where
+    /// it lies. [`read_within`](Self::read_within) copies a batch to check
+    /// its CRC before it reads the records from the copy.
+    fn read_whole(batch: &[u8], budget: &DecodeBudget) -> Result<Self, ReadError> {
+        let mut reader = Cursor::new(batch);
+        let head = Self::read_head(&mut reader)?;
+        let data = &batch[reader.position() as usize..];
+        if data.len() != head.len {
+            return Err(ReadError::Malformed(
+                format!(
+                    "Record batch of {} bytes after its CRC holds {}",
+                    head.len,
+                    data.len()
+                )
+                .into(),
+            ));
+        }
+        Self::read_sealed(head, data, budget)
+    }
+
+    /// The fields of a batch up to its CRC, and the length of what follows.
+    fn read_head<R>(reader: &mut R) -> Result<BatchHead, ReadError>
+    where
+        R: Read,
+    {
         // baseOffset
         let base_offset = Int64::read(reader)?.0;
 
@@ -490,11 +536,23 @@ impl RecordBatch {
         let crc = Int32::read(reader)?.0;
         let crc = u32::from_be_bytes(crc.to_be_bytes());
 
-        // data
-        let mut data = VecBuilder::new(len);
-        data = data.read_exact(reader)?;
-        let data: Vec<u8> = data.into();
-        let actual_crc = crc32c::crc32c(&data);
+        Ok(BatchHead {
+            base_offset,
+            partition_leader_epoch,
+            crc,
+            len,
+        })
+    }
+
+    /// Checks the CRC of what follows a batch's head, and reads it.
+    fn read_sealed(head: BatchHead, data: &[u8], budget: &DecodeBudget) -> Result<Self, ReadError> {
+        let BatchHead {
+            base_offset,
+            partition_leader_epoch,
+            crc,
+            ..
+        } = head;
+        let actual_crc = crc32c::crc32c(data);
         if crc != actual_crc {
             return Err(ReadError::Malformed(
                 format!("CRC error, got 0x{:x}, expected 0x{:x}", actual_crc, crc).into(),
@@ -534,6 +592,15 @@ impl RecordBatch {
             records: body.records,
         })
     }
+}
+
+/// Vejas patch (ADR-0044): the fields of a batch up to its CRC, and the length
+/// of what follows.
+struct BatchHead {
+    base_offset: i64,
+    partition_leader_epoch: i32,
+    crc: u32,
+    len: usize,
 }
 
 impl<W> WriteType<W> for RecordBatch
@@ -662,11 +729,16 @@ impl RecordBatchBody {
             budget
                 .charge(n_records.saturating_mul(std::mem::size_of::<Record>()))
                 .map_err(|e| ReadError::Malformed(Box::new(e)))?;
-            let mut records = VecBuilder::new(n_records);
+            // Vejas patch (ADR-0044): charged, the list is allocated whole:
+            // in blocks, it was copied into one vector once read
+            let mut records = Vec::new();
+            records
+                .try_reserve_exact(n_records)
+                .map_err(|e| ReadError::Malformed(Box::new(e)))?;
             for _ in 0..n_records {
                 records.push(Record::read_within(reader, budget)?);
             }
-            Ok(ControlBatchOrRecords::Records(records.into()))
+            Ok(ControlBatchOrRecords::Records(records))
         }
     }
 }
@@ -1246,7 +1318,7 @@ pub fn read_record_set(bytes: &[u8], budget: &DecodeBudget) -> Result<RecordSet,
             break None;
         }
         let (batch, after) = rest.split_at(size);
-        match RecordBatch::read_within(&mut Cursor::new(batch), budget) {
+        match RecordBatch::read_whole(batch, budget) {
             Ok(read) => {
                 batches.push(read);
                 rest = after;
@@ -2583,6 +2655,98 @@ mod tests {
         let mut data = vec![];
         batch.write(&mut data).unwrap();
         data
+    }
+
+    /// Vejas patch (ADR-0044): a fetch holds its records once. Upstream read a
+    /// value, a list of records and a list of headers in blocks of 10 MiB,
+    /// then copied them into one vector, and copied each batch to check its
+    /// CRC: a value of 60 MiB took 180 MiB uncompressed, 120 MiB in LZ4, and
+    /// 660,000 empty records 113 MiB (the second review of #90). Each is
+    /// allocated whole now, once the budget let it through, and a batch is
+    /// read where it lies.
+    #[test]
+    fn test_a_fetch_holds_its_records_once() {
+        use crate::protocol::test_utils::heap;
+        const MIB: usize = 1024 * 1024;
+        let written = |compression: RecordBatchCompression, records: Vec<Record>| {
+            let mut data = vec![];
+            RecordBatch {
+                base_offset: 0,
+                partition_leader_epoch: 0,
+                last_offset_delta: i32::try_from(records.len()).unwrap() - 1,
+                first_timestamp: 0,
+                max_timestamp: 0,
+                producer_id: -1,
+                producer_epoch: -1,
+                base_sequence: -1,
+                records: ControlBatchOrRecords::Records(records),
+                compression,
+                is_transactional: false,
+                timestamp_type: RecordBatchTimestampType::CreateTime,
+            }
+            .write(&mut data)
+            .unwrap();
+            data
+        };
+        let empty = |offset_delta: i32, headers: usize| Record {
+            timestamp_delta: 0,
+            offset_delta,
+            key: None,
+            value: None,
+            headers: (0..headers)
+                .map(|_| RecordHeader {
+                    key: String::new(),
+                    value: vec![],
+                })
+                .collect(),
+        };
+        #[cfg(feature = "compression-lz4")]
+        let compressed = RecordBatchCompression::Lz4;
+        #[cfg(not(feature = "compression-lz4"))]
+        let compressed = RecordBatchCompression::NoCompression;
+
+        let value = 24 * MIB;
+        let n_records = 300_000;
+        let n_headers = 250_000;
+        let cases = [
+            (
+                "a value of 24 MiB, uncompressed",
+                one_big_value(RecordBatchCompression::NoCompression, value),
+                value,
+            ),
+            (
+                "a value of 24 MiB, compressed",
+                one_big_value(compressed, value),
+                value,
+            ),
+            (
+                "300,000 empty records",
+                written(compressed, (0..n_records).map(|i| empty(i, 0)).collect()),
+                300_000 * std::mem::size_of::<Record>(),
+            ),
+            (
+                "a record of 250,000 empty headers",
+                written(compressed, vec![empty(0, n_headers)]),
+                250_000 * std::mem::size_of::<RecordHeader>(),
+            ),
+            #[cfg(feature = "compression-zstd")]
+            (
+                "a value of 24 MiB, zstd",
+                one_big_value(RecordBatchCompression::Zstd, value),
+                value,
+            ),
+        ];
+        for (what, batch, held) in cases {
+            let (read, peak) = heap::peak(|| read_record_set(&batch, &DecodeBudget::new(32 * MIB)));
+            let read = read.unwrap();
+            assert!(read.unread.is_none(), "{what}");
+            assert!(
+                peak <= held + MIB,
+                "{what}: {:.1} MiB for {:.1} MiB of records",
+                peak as f64 / MIB as f64,
+                held as f64 / MIB as f64
+            );
+        }
     }
 
     /// Vejas patch (ADR-0044): a batch whose records would take more than its
