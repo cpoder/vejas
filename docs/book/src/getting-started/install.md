@@ -29,12 +29,13 @@ The release also carries a stripped Linux binary and its SHA-256:
 ## Docker compose, to try it in one command
 
 ```bash
-git clone https://github.com/cpoder/vejas && cd vejas
-docker compose up          # nats + vejas — nothing else
+git clone --depth 1 https://github.com/cpoder/vejas && cd vejas
+docker compose up          # nats + the last release, about 45 MB to pull
 ```
 
-This one builds the image locally from the checkout, so it follows your
-working tree rather than the last release.
+This one runs the last release's image, so the first start takes seconds.
+`docker compose up --build` builds the image from the checkout instead, so it
+follows your working tree.
 
 The panel is at <http://localhost:8686>. The webhook entry listens on
 `:8787` — `POST /ingest/<subject>` publishes the JSON body on the bus.

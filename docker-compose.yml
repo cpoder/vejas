@@ -7,6 +7,9 @@ services:
       - "4222:4222"
 
   vejas:
+    # `docker compose up` pulls the last release, about 40 MB, so the first start
+    # takes seconds. `docker compose up --build` builds this checkout instead.
+    image: ghcr.io/cpoder/vejas-runtime:latest
     build: .
     environment:
       NATS_URL: nats://nats:4222

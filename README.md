@@ -117,15 +117,17 @@ without touching code:
 ## Quickstart
 
 ```bash
-docker compose up                              # nats + vejas, nothing else
+git clone --depth 1 https://github.com/cpoder/vejas && cd vejas
+docker compose up                              # nats + the last release, about 45 MB to pull
 claude mcp add --transport http vejas http://localhost:8686/mcp   # or any MCP client
 # then ask your agent for a flow: it reads the language reference over MCP
 # (vejas_language), writes the .vjs, tests it, and it lands running.
 # The panel: http://localhost:8686 — a webhook entry: POST :8787/ingest/<subject>
 ```
 
-`docker compose up` builds from source. Prebuilt: `ghcr.io/cpoder/vejas-runtime`
-and a Linux x86_64 binary on [Releases](https://github.com/cpoder/vejas/releases/latest).
+`docker compose up` runs the last release's image, `ghcr.io/cpoder/vejas-runtime`;
+`docker compose up --build` builds this checkout instead. A Linux x86_64 binary is
+on [Releases](https://github.com/cpoder/vejas/releases/latest).
 
 Develop and test:
 
