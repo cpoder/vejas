@@ -913,6 +913,7 @@ fn read_fetched(
             partition,
             first_offset: unread.base_offset,
             last_offset: unread.last_offset,
+            unverified_last_offset: unread.unverified_last_offset,
             reason: match DecodeLimitExceeded::find(&unread.error) {
                 Some(e) => BatchRefusal::DecodeLimit { limit: e.limit },
                 None => BatchRefusal::Malformed(unread.error.to_string()),
@@ -1703,10 +1704,12 @@ mod tests {
                 partition,
                 first_offset,
                 last_offset,
+                unverified_last_offset,
                 reason,
             } => {
                 assert_eq!((topic.as_str(), partition), ("txn4", 0));
                 assert_eq!((first_offset, last_offset), (0, Some(1)));
+                assert_eq!(unverified_last_offset, None);
                 assert_eq!(reason, BatchRefusal::DecodeLimit { limit: 100 });
             }
             e => panic!("{e}"),
@@ -1744,6 +1747,33 @@ mod tests {
             } => {
                 assert_eq!((first_offset, last_offset), (0, Some(1)));
                 assert!(!reason.is_empty());
+            }
+            e => panic!("{e}"),
+        }
+    }
+
+    /// Vejas patch (ADR-0044): a first batch whose CRC fails is refused with
+    /// no last offset, and its header's last offset as an unverified hint.
+    #[test]
+    fn a_first_batch_whose_crc_fails_is_refused_with_a_hint() {
+        let mut partition = fetched_partition(TXN_FROM_0);
+        // a bit flipped in the first batch's last record
+        let len = 12 + i32::from_be_bytes(partition.records[8..12].try_into().unwrap()) as usize;
+        partition.records[len - 1] ^= 0x01;
+
+        match read_fetched("txn4", 0, partition, 0, DEFAULT_MAX_DECODED_BYTES).unwrap_err() {
+            Error::BatchRefused {
+                first_offset,
+                last_offset,
+                unverified_last_offset,
+                reason: BatchRefusal::Malformed(reason),
+                ..
+            } => {
+                assert_eq!(
+                    (first_offset, last_offset, unverified_last_offset),
+                    (0, None, Some(1))
+                );
+                assert!(reason.contains("CRC error"), "{reason}");
             }
             e => panic!("{e}"),
         }

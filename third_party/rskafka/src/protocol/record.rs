@@ -1168,6 +1168,9 @@ pub struct UnreadBatch {
     pub base_offset: i64,
     /// Its last offset, from its header, when its CRC, which covers it, holds.
     pub last_offset: Option<i64>,
+    /// Its last offset as its header gives it, when its CRC fails: not
+    /// checked, a hint, and only when above its first offset.
+    pub unverified_last_offset: Option<i64>,
     pub error: ReadError,
 }
 
@@ -1182,16 +1185,20 @@ impl UnreadBatch {
         // magic (1), CRC (4) of every byte after it, attributes (2),
         // lastOffsetDelta (4)
         let base_offset = int(0, 8);
-        let sealed = batch.len() >= 27
-            && batch[16] == 2
-            && crc32c::crc32c(&batch[21..]) == int(17, 4) as u32;
+        let v2 = batch.len() >= 27 && batch[16] == 2;
+        let sealed = v2 && crc32c::crc32c(&batch[21..]) == int(17, 4) as u32;
         let last_offset = sealed
             .then(|| int(23, 4) as i32)
             .filter(|delta| *delta >= 0)
             .and_then(|delta| base_offset.checked_add(i64::from(delta)));
+        let unverified_last_offset = (v2 && !sealed)
+            .then(|| int(23, 4) as i32)
+            .filter(|delta| *delta > 0)
+            .and_then(|delta| base_offset.checked_add(i64::from(delta)));
         Self {
             base_offset,
             last_offset,
+            unverified_last_offset,
             error,
         }
     }
@@ -2983,19 +2990,54 @@ mod tests {
     }
 
     /// Vejas patch (ADR-0044): a batch whose CRC does not hold gives no last
-    /// offset: its header's lastOffsetDelta is not to be trusted.
+    /// offset: its header's lastOffsetDelta is not to be trusted. It gives
+    /// that offset as an unverified hint instead, when it is above the first
+    /// one, for a consumer to skip the batch by.
     #[test]
     fn test_a_batch_whose_crc_fails_gives_no_last_offset() {
         let mut batch = one_big_value(RecordBatchCompression::NoCompression, 10);
+        batch[0..8].copy_from_slice(&40i64.to_be_bytes());
         let at = batch.len() - 2;
         batch[at] ^= 0xff;
-        let read = read_record_set(&batch, &DecodeBudget::new(1024)).unwrap();
-        let unread = read.unread.expect("refused");
-        assert_eq!((unread.base_offset, unread.last_offset), (0, None));
+        let unread = |batch: &[u8]| {
+            let read = read_record_set(batch, &DecodeBudget::new(1024)).unwrap();
+            read.unread.expect("refused")
+        };
+        let refused = unread(&batch);
+        assert_eq!(
+            (refused.base_offset, refused.last_offset, refused.unverified_last_offset),
+            (40, None, None),
+            "lastOffsetDelta 0: no hint"
+        );
         assert!(
-            unread.error.to_string().contains("CRC error"),
+            refused.error.to_string().contains("CRC error"),
             "{}",
-            unread.error
+            refused.error
+        );
+
+        // lastOffsetDelta 6, under the same failed CRC
+        batch[23..27].copy_from_slice(&6i32.to_be_bytes());
+        let refused = unread(&batch);
+        assert_eq!(
+            (refused.last_offset, refused.unverified_last_offset),
+            (None, Some(46))
+        );
+        // a negative one gives none
+        batch[23..27].copy_from_slice(&(-6i32).to_be_bytes());
+        assert_eq!(unread(&batch).unverified_last_offset, None);
+
+        // a batch whose CRC holds, refused for a record count one more than
+        // it holds, gives its last offset, and no hint
+        let mut sealed = batch.clone();
+        sealed[at] ^= 0xff;
+        sealed[23..27].copy_from_slice(&6i32.to_be_bytes());
+        sealed[57..61].copy_from_slice(&2i32.to_be_bytes());
+        let refused = unread(&reseal(sealed));
+        assert_eq!(
+            (refused.last_offset, refused.unverified_last_offset),
+            (Some(46), None),
+            "{}",
+            refused.error
         );
     }
 

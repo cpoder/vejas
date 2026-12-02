@@ -212,9 +212,15 @@ the first batch goes past the budget alone, or cannot be read, the fetch fails
 with `Error::BatchRefused`: the topic, the partition, the batch's first and
 last offsets and the reason, `BatchRefusal::DecodeLimit { limit }` or
 `BatchRefusal::Malformed`. The last offset is `None` when the batch's CRC
-fails, since its header cannot be trusted then. kafka-in dead-letters those
-coordinates, as ADR-0044's point 3 does for a record the bus refuses, and
-fetches on from the last offset plus one. Since fetch v3 the broker sends the
+fails, since its header cannot be trusted then; `unverified_last_offset` then
+gives the header's last offset as a hint, when it is above the first, and
+nothing checks it. kafka-in dead-letters those coordinates, as ADR-0044's
+point 3 does for a record the bus refuses, and fetches on from the last offset
+plus one; with no last offset, from the hint plus one, or from the first
+offset plus one when there is no hint. A fetch from inside a batch gets the
+whole batch again: when it meets the same batch, the hint fell inside it, and
+kafka-in steps one offset further. A hint past the batch's end would skip the
+records in between; the CRC that would tell is the one that failed. Since fetch v3 the broker sends the
 first batch whole, even past `max_bytes` (KIP-74), so a record set that ends
 inside its first batch is an `InvalidResponse`.
 
@@ -274,9 +280,10 @@ producer wrote at level 22;
 `test_records_and_headers_are_charged_their_size_in_memory`;
 `test_the_budget_is_shared_by_the_batches_of_a_record_set`;
 `test_a_whole_batch_whose_records_end_early_is_refused`;
-`test_a_batch_whose_crc_fails_gives_no_last_offset`. In `partition.rs`:
-`a_batch_past_the_decode_limit_is_refused_with_its_offsets` and
-`a_malformed_first_batch_is_refused_with_its_offsets`.
+`test_a_batch_whose_crc_fails_gives_no_last_offset`, and the hint. In
+`partition.rs`: `a_batch_past_the_decode_limit_is_refused_with_its_offsets`,
+`a_malformed_first_batch_is_refused_with_its_offsets` and
+`a_first_batch_whose_crc_fails_is_refused_with_a_hint`.
 
 **The SASL bounds.** `src/connection/transport/sasl.rs`. SCRAM derives its key
 with PBKDF2 on the task that connects, and patch 4 allowed up to 1,000,000
@@ -344,7 +351,8 @@ Patches 6 and 7 and the fixes the review of step 1 found are above. Open:
   The Java client stops at once there too (`SslAuthenticationException`).
 - **kafka-in (step 3b)** bounds how many batches decode at once in one
   instance: the memory one fetch may take, above, counts that many times at
-  most.
+  most. It skips a batch refused with no last offset by
+  `unverified_last_offset`, as above.
 - **A control batch of more than one record** is still refused, as upstream
   refused it. The Java consumer reads the first record and skips the batch.
   Brokers write markers of one record, and the log cleaner leaves them with

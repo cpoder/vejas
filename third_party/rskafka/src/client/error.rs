@@ -96,8 +96,11 @@ pub enum Error {
 
     /// Vejas patch (ADR-0044): the first batch a fetch got cannot be read. It
     /// stays in the partition, and every fetch from an offset inside it meets
-    /// it first; a consumer that sets it aside fetches next from
-    /// `last_offset + 1`.
+    /// it first. A consumer that sets it aside fetches next from
+    /// `last_offset + 1`. When the batch's CRC fails, `last_offset` is `None`:
+    /// it fetches next from `unverified_last_offset + 1`, or from
+    /// `first_offset + 1` when there is no hint. If that fetch meets the same
+    /// batch again, the hint fell inside it: it steps one offset further.
     #[error("Record batch at offset {first_offset} of {topic}/{partition} refused: {reason}")]
     BatchRefused {
         topic: String,
@@ -107,6 +110,12 @@ pub enum Error {
         /// The batch's last offset, from its header, when the batch's CRC,
         /// which covers it, holds.
         last_offset: Option<i64>,
+        /// The batch's last offset as its header gives it, when its CRC fails
+        /// and `last_offset` is `None`. Nothing checks it: it is a hint for
+        /// skipping the batch, given only when it is above `first_offset`. A
+        /// header the failed CRC covers may be wrong, and a hint past the
+        /// batch's end skips the records in between.
+        unverified_last_offset: Option<i64>,
         reason: BatchRefusal,
     },
 
