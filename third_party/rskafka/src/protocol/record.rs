@@ -21,7 +21,9 @@
 //! [KIP-98]: https://cwiki.apache.org/confluence/display/KAFKA/KIP-98+-+Exactly+Once+Delivery+and+Transactional+Messaging
 use std::{
     cell::Cell,
+    collections::BTreeSet,
     io::{Cursor, Read, Write},
+    sync::{Mutex, PoisonError},
 };
 
 #[cfg(test)]
@@ -256,6 +258,10 @@ where
 pub enum ControlBatchRecord {
     Abort,
     Commit,
+    /// Vejas patch (ADR-0044): a marker of a type this client does not know,
+    /// which a fetch skips, as the Java consumer does.
+    #[cfg_attr(test, proptest(skip))]
+    Unknown(i16),
 }
 
 impl<R> ReadType<R> for ControlBatchRecord
@@ -263,24 +269,68 @@ where
     R: Read,
 {
     fn read(reader: &mut R) -> Result<Self, ReadError> {
-        // version
+        // Vejas patch (ADR-0044): read as the Java consumer reads a control
+        // record (ControlRecordType.parse). A key version above 0 is read as
+        // version 0, with the type after it, so an ABORT or a COMMIT keeps its
+        // meaning; a type other than those two is a marker the fetch skips.
+        // Upstream refused both, so a broker newer than the client would have
+        // made the marker of every transaction a batch to set aside. Each new
+        // version or type is logged once. A negative version is a broken
+        // record, as Java has it.
         let version = Int16::read(reader)?.0;
-        if version != 0 {
+        if version < 0 {
             return Err(ReadError::Malformed(
-                format!("Unknown control batch record version: {}", version).into(),
+                format!("Invalid control batch record version: {version}").into(),
             ));
         }
+        if version > 0 {
+            note_unknown_marker(UnknownMarker::KeyVersion(version));
+        }
 
-        // type
         let t = Int16::read(reader)?.0;
         match t {
             0 => Ok(Self::Abort),
             1 => Ok(Self::Commit),
-            _ => Err(ReadError::Malformed(
-                format!("Unknown control batch record type: {}", t).into(),
-            )),
+            _ => {
+                note_unknown_marker(UnknownMarker::Type(t));
+                Ok(Self::Unknown(t))
+            }
         }
     }
+}
+
+/// Vejas patch (ADR-0044): what a control record holds that this client does
+/// not know.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum UnknownMarker {
+    KeyVersion(i16),
+    Type(i16),
+}
+
+/// Vejas patch (ADR-0044): logs a key version or a type of control record that
+/// this client does not know, once for the whole process: a broker newer than
+/// the client would write one in every transaction. Returns whether it logged.
+fn note_unknown_marker(marker: UnknownMarker) -> bool {
+    static SEEN: Mutex<BTreeSet<UnknownMarker>> = Mutex::new(BTreeSet::new());
+    let first = SEEN
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(marker);
+    if first {
+        match marker {
+            UnknownMarker::KeyVersion(version) => tracing::warn!(
+                version,
+                "A transaction marker's key has a version this client does not know: \
+                 read as version 0, as the Java consumer reads it (logged once)"
+            ),
+            UnknownMarker::Type(marker_type) => tracing::warn!(
+                marker_type,
+                "A transaction marker of a type this client does not know: skipped, \
+                 as the Java consumer skips it (logged once)"
+            ),
+        }
+    }
+    first
 }
 
 impl<W> WriteType<W> for ControlBatchRecord
@@ -295,6 +345,7 @@ where
         let t = match self {
             Self::Abort => 0,
             Self::Commit => 1,
+            Self::Unknown(t) => *t,
         };
         Int16(t).write(writer)?;
 
@@ -1484,34 +1535,68 @@ mod tests {
 
     test_roundtrip!(ControlBatchRecord, test_control_batch_record_roundtrip);
 
-    #[test]
-    fn test_control_batch_record_unknown_version() {
+    /// A control record's key: its version and its type, then what else a
+    /// newer version may carry.
+    fn control_key(version: i16, t: i16, more: &[u8]) -> Cursor<Vec<u8>> {
         let mut buf = Cursor::new(Vec::<u8>::new());
-        Int16(1).write(&mut buf).unwrap();
-        Int16(0).write(&mut buf).unwrap();
+        Int16(version).write(&mut buf).unwrap();
+        Int16(t).write(&mut buf).unwrap();
+        buf.write_all(more).unwrap();
         buf.set_position(0);
+        buf
+    }
 
-        let err = ControlBatchRecord::read(&mut buf).unwrap_err();
-        assert_matches!(err, ReadError::Malformed(_));
+    /// Vejas patch (ADR-0044): a key version above 0 is read as version 0, as
+    /// the Java consumer reads it, so an ABORT stays an ABORT. Upstream
+    /// refused it.
+    #[test]
+    fn test_control_batch_record_newer_version_is_read_as_version_0() {
+        let read = |version, t, more: &[u8]| {
+            ControlBatchRecord::read(&mut control_key(version, t, more)).unwrap()
+        };
+        assert_eq!(read(1, 0, &[]), ControlBatchRecord::Abort);
+        assert_eq!(read(3, 1, &[0, 42]), ControlBatchRecord::Commit);
+    }
+
+    /// Vejas patch (ADR-0044): a type other than ABORT and COMMIT is a marker
+    /// the fetch skips, as the Java consumer skips it. Upstream refused it.
+    #[test]
+    fn test_control_batch_record_unknown_type_is_read() {
         assert_eq!(
-            err.to_string(),
-            "Malformed data: Unknown control batch record version: 1",
+            ControlBatchRecord::read(&mut control_key(0, 2, &[])).unwrap(),
+            ControlBatchRecord::Unknown(2)
         );
     }
 
+    /// Vejas patch (ADR-0044): a negative version is a broken record, as the
+    /// Java consumer has it.
     #[test]
-    fn test_control_batch_record_unknown_type() {
-        let mut buf = Cursor::new(Vec::<u8>::new());
-        Int16(0).write(&mut buf).unwrap();
-        Int16(2).write(&mut buf).unwrap();
-        buf.set_position(0);
-
-        let err = ControlBatchRecord::read(&mut buf).unwrap_err();
+    fn test_control_batch_record_negative_version_is_refused() {
+        let err = ControlBatchRecord::read(&mut control_key(-1, 0, &[])).unwrap_err();
         assert_matches!(err, ReadError::Malformed(_));
         assert_eq!(
             err.to_string(),
-            "Malformed data: Unknown control batch record type: 2",
+            "Malformed data: Invalid control batch record version: -1",
         );
+    }
+
+    /// Vejas patch (ADR-0044): a key version or a type the client does not
+    /// know is logged once for the process, however many markers carry it.
+    /// The values are this test's own, since the tests share one process.
+    #[test]
+    fn test_an_unknown_marker_is_logged_once() {
+        for _ in 0..2 {
+            assert_eq!(
+                ControlBatchRecord::read(&mut control_key(4241, 4242, &[])).unwrap(),
+                ControlBatchRecord::Unknown(4242)
+            );
+        }
+        // reading them noted them: neither is logged again
+        assert!(!note_unknown_marker(UnknownMarker::KeyVersion(4241)));
+        assert!(!note_unknown_marker(UnknownMarker::Type(4242)));
+        // a value not met yet is logged, once
+        assert!(note_unknown_marker(UnknownMarker::Type(4243)));
+        assert!(!note_unknown_marker(UnknownMarker::Type(4243)));
     }
 
     test_roundtrip!(RecordBatchBody, test_record_batch_body_roundtrip);

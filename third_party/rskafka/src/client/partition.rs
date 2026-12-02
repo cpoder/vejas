@@ -1539,6 +1539,82 @@ mod tests {
         assert!(records.is_empty(), "{:?}", values(&records));
     }
 
+    /// Vejas patch (ADR-0044): markers as a broker newer than the client may
+    /// write them, read as the Java consumer reads them. An ABORT or a COMMIT
+    /// whose key has a newer version keeps its meaning, and a marker of a type
+    /// the client does not know is skipped. Upstream refused both, and the
+    /// fetch stopped there.
+    #[test]
+    fn markers_of_a_newer_broker_are_read_as_the_java_consumer_reads_them() {
+        use crate::protocol::traits::WriteType;
+
+        let batch = |offset: i64, producer_id: i64, value: Option<&str>, key: Option<&[u8]>| {
+            let record = ProtocolRecord {
+                timestamp_delta: 0,
+                offset_delta: 0,
+                key: key.map(<[u8]>::to_vec),
+                // a marker's value: its version, then the coordinator's epoch
+                value: Some(value.map_or(vec![0; 6], |v| v.as_bytes().to_vec())),
+                headers: vec![],
+            };
+            let mut bytes = vec![];
+            RecordBatch {
+                base_offset: offset,
+                partition_leader_epoch: 0,
+                last_offset_delta: 0,
+                first_timestamp: 1_000,
+                max_timestamp: 1_000,
+                producer_id,
+                producer_epoch: 0,
+                base_sequence: 0,
+                records: ControlBatchOrRecords::Records(vec![record]),
+                compression: RecordBatchCompression::NoCompression,
+                is_transactional: true,
+                timestamp_type: RecordBatchTimestampType::CreateTime,
+            }
+            .write(&mut bytes)
+            .unwrap();
+            if key.is_some() {
+                // a marker: the control flag in the attributes, and the CRC
+                // computed again
+                bytes[22] |= 0x20;
+                let crc = crc32c::crc32c(&bytes[21..]);
+                bytes[17..21].copy_from_slice(&crc.to_be_bytes());
+            }
+            bytes
+        };
+        let records = [
+            // producer 5's first transaction, aborted
+            batch(0, 5, Some("a0"), None),
+            // its ABORT, the key at version 1
+            batch(1, 5, None, Some(&[0, 1, 0, 0])),
+            // a marker of type 7, which the client does not know
+            batch(2, 5, None, Some(&[0, 0, 0, 7])),
+            // producer 5's next transaction, committed: its COMMIT's key is at
+            // version 2, with a field more
+            batch(3, 5, Some("c0"), None),
+            batch(4, 5, None, Some(&[0, 2, 0, 1, 0, 9])),
+            // version 5 and type 7, from another producer
+            batch(5, 9, None, Some(&[0, 5, 0, 7])),
+        ]
+        .concat();
+        let partition = FetchResponsePartition {
+            partition_index: Int32(0),
+            error_code: None,
+            high_watermark: Int64(6),
+            last_stable_offset: Some(Int64(6)),
+            aborted_transactions: vec![FetchResponseAbortedTransaction {
+                producer_id: Int64(5),
+                first_offset: Int64(0),
+            }],
+            records,
+        };
+
+        let fetched = read_fetched("t", 0, partition, 0, DEFAULT_MAX_DECODED_BYTES).unwrap();
+        assert_eq!(values(&fetched.records), vec![(3, "c0".to_string())]);
+        assert_eq!(fetched.next_offset, 6);
+    }
+
     /// Vejas patch (ADR-0044): a first batch past the decode limit is refused
     /// with its offsets and the limit, for a consumer to set aside; a later
     /// one ends the fetch before it, and the next fetch starts at it.
