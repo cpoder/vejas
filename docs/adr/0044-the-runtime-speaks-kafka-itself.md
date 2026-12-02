@@ -204,17 +204,23 @@ The copy lives in `third_party/rskafka`, and the runtime takes it through
   take the same leases for their slices when they run on several instances
   (ADR-0031 point 6).
 
-**Amendment A (2026-12-02), after the review of step 2:**
+**Amendment A (2026-12-02), after the two reviews of step 2:**
 
 - **A part given up for failing moves, and stays moved.** The instance that
   gives a part up because its work kept failing marks it with a key,
-  `u.failing.<p>.<instance>`, renewed with its member key for as long as it
-  runs the share. Another instance may take a marked part above its share.
-  It keeps that part, and gives up its excess among its other parts. The
-  instance that gave the part up does not take it again for three TTLs, nor
-  above its share while its mark lives. Without the mark, with every member
-  at its share (`P = M = 2`), no other instance could take the part, and the
-  one that gave it up took it back.
+  `u.failing.<p>.<instance>`, for three TTLs: its cool-down, during which it
+  does not take the part again. It renews the mark with its member key, and
+  deletes it when the cool-down ends; it may then take the part again within
+  its share. Every instance ignores a mark older than three TTLs, by its age
+  in its watch, so that a mark left behind counts for nobody. Another
+  instance may take a marked part above its share when no live member
+  without a mark on that part is below its share: such a member takes it
+  within its own share, and no healthy part moves. The instance that takes a
+  part above its share keeps it, and gives up its excess among its other
+  parts. Without the mark, with every member at its share (`P = M = 2`), no
+  other instance could take the part, and the one that gave it up took it
+  back. A part that fails everywhere is tried by each instance in turn, each
+  once per cool-down.
 - **`ceil(P / M)` can leave a member idle.** With `P = 4` and `M = 3` the
   share is 2, and two members can hold all four parts while the third holds
   none until one of them leaves. Every part runs; an even spread is not
