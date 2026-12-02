@@ -268,20 +268,26 @@ a moment, and an uncompressed one its batch once more (the second review of
 and each of those is allocated whole once the budget lets it through.
 
 So while a fetch decodes, it holds the response's bytes, its records, within
-`max_decoded_bytes`, and the buffer of the decoder at work. Snappy's output
-stays within what the budget had left, and snappy copies its compressed
-bytes twice more. zstd's history stays within what the budget had left
-rounded up to a power of two, plus 256 KiB, and takes half as much again while
-it doubles. An LZ4 frame holds two of its blocks and 64 KiB, whatever the
-budget: 0.13 MiB for the 64 KB blocks the Java producer writes, 12 MiB for the
-largest, 4 MiB blocks linked. gzip holds 32 KiB. A fetch takes at most about
-twice `max_decoded_bytes`, plus the response's bytes, plus 12 MiB.
+`max_decoded_bytes`, and the buffer of the decoder at work. Snappy decodes a
+batch whole, within what the budget had left. Java-framed snappy, as the Java
+producer writes it, now decodes into one buffer of the length its chunks
+declare: upstream appended each chunk to a buffer that doubled as it grew.
+Snappy also holds one more copy of its batch, two while it decodes one that is
+not Java-framed. zstd's history stays within what the budget had left rounded
+up to a power of two, plus 256 KiB, and takes half as much again while it
+doubles. An LZ4 frame holds two of its blocks, three and 64 KiB when they are
+linked, whatever the budget: 0.13 MiB for the 64 KB blocks the Java producer
+writes, 12 MiB for the largest, 4 MiB blocks linked. gzip holds 74 KiB. A
+fetch takes at most about twice `max_decoded_bytes`, plus the response's
+bytes, plus 12 MiB for an LZ4 frame or two copies of a snappy batch.
 
 Measured with a counting allocator, in process, at the default budget, one
 value of 60 MiB takes 60.0 MiB uncompressed (upstream 180.0), 60.1 in LZ4
 (120.4), 60.1 in gzip (120.1), 60.3 in zstd as the client writes it (120.3),
-124.3 in a zstd frame that declares a window of 128 MiB, and 122.8 in snappy
-(185.6). 660,000 empty records in LZ4 take 55.5 MiB (113.4).
+124.3 in a zstd frame that declares a window of 128 MiB, and 122.8 in snappy,
+Java-framed or not. Upstream took 185.6 in raw snappy, 126.8 in Java-framed
+chunks of 32 KiB, and 180.8 in a chunk of 59 MiB then one of 1 MiB. 660,000
+empty records in LZ4 take 55.5 MiB (113.4).
 
 Tests, in `record.rs`: `test_the_zstd_bomb_is_refused`, the review's batch
 built again (a zstd frame of repeated blocks, about 4 bytes on the wire for
@@ -291,6 +297,7 @@ each read at three budgets with the heap counted (`test_utils::heap`);
 `test_a_decoder_error_in_a_cut_window_is_the_budgets`;
 `test_a_fetch_holds_its_records_once`, a value, a list of records and a list
 of headers, with the heap counted;
+`test_java_framed_snappy_decodes_into_one_buffer`;
 `test_the_window_descriptor_is_cut_to_what_is_left`;
 `test_java_level_22_reads_with_its_window_cut`, a batch Kafka 4.4.0's Java
 producer wrote at level 22;

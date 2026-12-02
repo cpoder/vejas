@@ -880,12 +880,13 @@ impl RecordBatchBody {
                 // once, into a buffer of the length the block declares. A
                 // block that declares more than what is left of the budget is
                 // refused before that buffer is allocated.
-                let within = |block: &[u8], held: usize| -> Result<(), ReadError> {
+                let within = |block: &[u8], held: usize| -> Result<usize, ReadError> {
                     let len = snap::raw::decompress_len(block)
                         .map_err(|e| ReadError::Malformed(Box::new(e)))?;
                     budget
                         .check(held.saturating_add(len))
-                        .map_err(|e| ReadError::Malformed(Box::new(e)))
+                        .map_err(|e| ReadError::Malformed(Box::new(e)))?;
+                    Ok(len)
                 };
 
                 const JAVA_MAGIC: &[u8] = &[0x82, b'S', b'N', b'A', b'P', b'P', b'Y', 0];
@@ -912,23 +913,33 @@ impl RecordBatchBody {
                         ));
                     }
 
+                    // Vejas patch (ADR-0044): the chunks are walked twice, to
+                    // sum the lengths they declare within the budget, then to
+                    // decode each in its place in one buffer of that sum.
+                    // Upstream appended each decoded chunk to a buffer that
+                    // doubled as it grew: a chunk of 59 MiB, then one of 1
+                    // MiB, left 118 MiB allocated for 60.
+                    let chunks = &cursor_content[cursor.position() as usize..];
+                    let mut total = 0usize;
+                    for chunk in java_snappy_chunks(chunks) {
+                        total = total.saturating_add(within(chunk?, total)?);
+                    }
                     let mut output = vec![];
-                    while cursor.position() < cursor.get_ref().len() as u64 {
-                        let mut buf_chunk_length = [0u8; 4];
-                        cursor.read_exact(&mut buf_chunk_length)?;
-                        let chunk_length = u32::from_be_bytes(buf_chunk_length) as usize;
-                        let bytes_left = cursor_content.len() - (cursor.position() as usize);
-                        if chunk_length > bytes_left {
-                            // do NOT try to allocate massive buffer for `chunk_data` but instead fail early
-                            return Err(ReadError::Malformed(format!("Java-specific Snappy-compressed data has illegal chunk length, got {chunk_length} bytes but only {bytes_left} bytes are left.").into()));
-                        }
-
-                        let mut chunk_data = vec![0u8; chunk_length];
-                        cursor.read_exact(&mut chunk_data)?;
-
-                        within(&chunk_data, output.len())?;
-                        let mut buf = carefully_decompress_snappy(&chunk_data, DEFAULT_BLOCK_SIZE)?;
-                        output.append(&mut buf);
+                    output
+                        .try_reserve_exact(total)
+                        .map_err(|e| ReadError::Malformed(Box::new(e)))?;
+                    output.resize(total, 0);
+                    let mut decoder = snap::raw::Decoder::new();
+                    let mut at = 0;
+                    for chunk in java_snappy_chunks(chunks) {
+                        let chunk = chunk?;
+                        let len = snap::raw::decompress_len(chunk)
+                            .map_err(|e| ReadError::Malformed(Box::new(e)))?;
+                        // snap checks the chunk decodes to the length it declares
+                        decoder
+                            .decompress(chunk, &mut output[at..at + len])
+                            .map_err(|e| ReadError::Malformed(Box::new(e)))?;
+                        at += len;
                     }
 
                     output
@@ -1652,6 +1663,31 @@ where
         }
         Ok(n)
     }
+}
+
+/// Vejas patch (ADR-0044): the chunks of Java-framed snappy, after its magic,
+/// version and compatibility flags: each a length of 4 bytes, then that many.
+#[cfg(feature = "compression-snappy")]
+fn java_snappy_chunks(mut rest: &[u8]) -> impl Iterator<Item = Result<&[u8], ReadError>> {
+    std::iter::from_fn(move || {
+        if rest.is_empty() {
+            return None;
+        }
+        let Some((length, after)) = rest.split_first_chunk::<4>() else {
+            rest = &[];
+            return Some(Err(ReadError::IO(std::io::ErrorKind::UnexpectedEof.into())));
+        };
+        let chunk_length = u32::from_be_bytes(*length) as usize;
+        let bytes_left = after.len();
+        if chunk_length > bytes_left {
+            rest = &[];
+            // do NOT try to allocate massive buffer for `chunk_data` but instead fail early
+            return Some(Err(ReadError::Malformed(format!("Java-specific Snappy-compressed data has illegal chunk length, got {chunk_length} bytes but only {bytes_left} bytes are left.").into())));
+        }
+        let (chunk, after) = after.split_at(chunk_length);
+        rest = after;
+        Some(Ok(chunk))
+    })
 }
 
 /// Try to decompress a snappy message without blindly believing the uncompressed size encoded at the start of the
@@ -3289,6 +3325,63 @@ mod tests {
 
         let refusal = refused_by_limit(&batch, 1024 * 1024, "600 KiB, then 600 KiB more");
         assert_eq!(refusal.limit, 1024 * 1024);
+    }
+
+    /// Java-framed snappy of an uncompressed batch's records, in chunks of
+    /// the sizes `sizes` gives, then one of the rest.
+    #[cfg(feature = "compression-snappy")]
+    fn java_snappy_batch(plain: &[u8], sizes: &[usize]) -> Vec<u8> {
+        let mut records = &plain[HEADER..];
+        let mut framed = vec![
+            0x82, b'S', b'N', b'A', b'P', b'P', b'Y', 0, 0, 0, 0, 1, 0, 0, 0, 1,
+        ];
+        let mut sizes = sizes.iter();
+        while !records.is_empty() {
+            let size = sizes
+                .next()
+                .map_or(records.len(), |size| (*size).min(records.len()));
+            let (chunk, rest) = records.split_at(size);
+            let block = snap::raw::Encoder::new().compress_vec(chunk).unwrap();
+            framed.extend(u32::try_from(block.len()).unwrap().to_be_bytes());
+            framed.extend(block);
+            records = rest;
+        }
+        let mut head = plain[..HEADER].to_vec();
+        head[21..23].copy_from_slice(&2i16.to_be_bytes()); // snappy
+        reseal([head, framed].concat())
+    }
+
+    /// Vejas patch (ADR-0044): Java-framed snappy decodes into one buffer of
+    /// the length its chunks declare. Upstream appended each chunk to a
+    /// buffer that doubled as it grew: a chunk of 23 MiB, then one of 1 MiB,
+    /// left 46 MiB allocated for 24, on top of the records.
+    #[cfg(feature = "compression-snappy")]
+    #[test]
+    fn test_java_framed_snappy_decodes_into_one_buffer() {
+        use crate::protocol::test_utils::heap;
+        const MIB: usize = 1024 * 1024;
+        let value = 24 * MIB;
+        let plain = one_big_value(RecordBatchCompression::NoCompression, value);
+        for sizes in [&[23 * MIB][..], &[32 * 1024; 24 * 32 + 1][..], &[]] {
+            let batch = java_snappy_batch(&plain, sizes);
+            let (read, peak) = heap::peak(|| read_record_set(&batch, &DecodeBudget::new(32 * MIB)));
+            let read = read.unwrap();
+            assert!(read.unread.is_none(), "{} chunks", sizes.len() + 1);
+            let records = &read.batches[0].records;
+            assert!(
+                matches!(records, ControlBatchOrRecords::Records(records)
+                    if records[0].value.as_deref() == Some(&vec![b'A'; value][..])),
+                "{} chunks",
+                sizes.len() + 1
+            );
+            // the records, the decoded chunks, and a copy of the batch
+            assert!(
+                peak <= 2 * value + batch.len() + MIB,
+                "{} chunks: {:.1} MiB",
+                sizes.len() + 1,
+                peak as f64 / MIB as f64
+            );
+        }
     }
 
     /// Vejas patch (ADR-0044): a zstd frame that declares more content than
