@@ -46,7 +46,7 @@
 //! bus's runtime: [`stand_by`], [`Bucket::open`], [`Share::renew`],
 //! [`Share::release`], and dropping a [`Share`] or a [`Lease`]. Inside a tokio
 //! runtime the first four panic. A drop does not: it blocks the runtime's
-//! thread while it releases, up to two [`DRAIN`]s (12 s) on a slow bus. A
+//! thread while it releases, up to two `DRAIN`s (12 s) on a slow bus. A
 //! driver whose work is async makes them from a thread of its own, or from
 //! `spawn_blocking`.
 
