@@ -3021,4 +3021,62 @@ mod tests {
         let refusal = refused_by_limit(&lying, 1024 * 1024, "1 GiB declared");
         assert_eq!(refusal.limit, 1024 * 1024);
     }
+
+    /// Vejas patch (ADR-0044): in Java's framing, each chunk is checked
+    /// before it is decoded, with what the chunks before it took: a batch of
+    /// many chunks is refused at the first that goes past the budget, before
+    /// it is decoded. The second chunk here would go past it, and does not
+    /// decode: refused for the limit, not as malformed.
+    #[cfg(feature = "compression-snappy")]
+    #[test]
+    fn test_a_java_framed_snappy_chunk_past_the_budget_is_refused_before_decoding() {
+        use crate::protocol::primitives::UnsignedVarint;
+
+        let chunk = |block: Vec<u8>| [&(block.len() as u32).to_be_bytes()[..], &block].concat();
+        let first = snap::raw::Encoder::new()
+            .compress_vec(&vec![b'A'; 600 * 1024])
+            .unwrap();
+        // declares 600 KiB, then a copy from 4 GiB back
+        let mut second = vec![];
+        UnsignedVarint(600 * 1024).write(&mut second).unwrap();
+        second.extend([0xff; 16]);
+        let framed = [
+            &[0x82, b'S', b'N', b'A', b'P', b'P', b'Y', 0, 0, 0, 0, 1, 0, 0, 0, 1][..],
+            &chunk(first),
+            &chunk(second),
+        ]
+        .concat();
+        let mut head = vec![0u8; HEADER];
+        head[16] = 2; // magic
+        head[21..23].copy_from_slice(&2i16.to_be_bytes()); // snappy
+        head[43..53].fill(0xff); // producerId -1, producerEpoch -1
+        head[53..57].copy_from_slice(&(-1i32).to_be_bytes());
+        head[57..61].copy_from_slice(&1i32.to_be_bytes());
+        let batch = reseal([head, framed].concat());
+
+        let refusal = refused_by_limit(&batch, 1024 * 1024, "600 KiB, then 600 KiB more");
+        assert_eq!(refusal.limit, 1024 * 1024);
+    }
+
+    /// Vejas patch (ADR-0044): a zstd frame that declares more content than
+    /// what is left of the budget is refused before it is decoded. This one
+    /// declares 2 MiB, then a block of the reserved type, which does not
+    /// decode: refused for the limit, not as malformed.
+    #[cfg(feature = "compression-zstd")]
+    #[test]
+    fn test_a_zstd_content_size_past_the_budget_is_refused_before_decoding() {
+        let batch = rle_zstd_batch(16, ZstdHeader::SingleSegment(2 * 1024 * 1024));
+        // the frame header is 9 bytes, then the first block's header: make
+        // it a last block of the reserved type 3
+        let mut batch = batch;
+        batch[HEADER + 9] = 0b111;
+        let batch = reseal(batch);
+
+        let refusal = refused_by_limit(&batch, 1024 * 1024, "2 MiB declared");
+        assert_eq!(refusal.limit, 1024 * 1024);
+        // within a budget that holds what it declares, the block is refused
+        let err = RecordBatch::read_within(&mut Cursor::new(&batch), &DecodeBudget::new(4 << 20))
+            .unwrap_err();
+        assert!(DecodeLimitExceeded::find(&err).is_none(), "{err}");
+    }
 }
