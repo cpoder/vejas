@@ -69,12 +69,12 @@ says why at start and to each request.
   the method or the route, and what became of it, never an argument.
   `vejas_agent_calls_total` counts them by outcome: `served`; refused by
   the `door`, past the `rate`, as a `batch` past its bound, on a route
-  `closed` to it, or with every request `slots` it may hold taken; and
-  `budget`, served while a bound of its code or of its runs stopped it. A
-  refusal the rate does not bound (`rate`, `batch`, `closed`, `slots`)
-  writes 20 lines a minute at most: past that, a line says the next ones
-  that minute are counted and not written. The line says which tool was
-  called, not what it read.
+  `closed` to it, or with its share of the request `slots` taken, or every
+  slot; and `budget`, served while a bound of its code or of its runs
+  stopped it. A refusal the rate does not bound (`rate`, `batch`, `closed`,
+  `slots`) writes 20 lines a minute at most: past that, a line says the
+  next ones that minute are counted and not written. The line says which
+  tool was called, not what it read.
 - **Its code has a bound.** A call takes at most 1 MiB of code, the flow a
   literal patches included, code nests at most 64 levels, and each run, a
   time travel's or a canary's as a live one, has a budget of steps, memory

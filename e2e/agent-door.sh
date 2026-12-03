@@ -13,8 +13,9 @@
 #     calls at most: past either, the call is refused with the reason. A
 #     refused batch counts no call, and a call with no id counts;
 #   - each call and request on it leaves a line in the log, never an
-#     argument, and a count by outcome; a refusal the rate does not bound
-#     writes 20 lines a minute at most;
+#     argument, and a count by outcome, a request past its slots or that
+#     finds every slot held by others included; a refusal the rate does not
+#     bound writes 20 lines a minute at most;
 #   - in governed mode tools/list shows the door: the built-in tools it
 #     serves and the tools flows declare. A tool lives in a file the runtime
 #     runs, its name is what clients take, and a name two files give, or two
@@ -28,8 +29,8 @@ cd "$(dirname "$0")/.."
 BIN="${BIN:-$PWD/core/target/release/vejas-runtime}"
 [ -x "$BIN" ] || { echo "build first" >&2; exit 1; }
 S=$(mktemp -d); R=$(mktemp -d)
-RT=""; NP=""
-trap 'kill $RT $NP 2>/dev/null; wait $RT $NP 2>/dev/null; rm -rf "$S" "$R"' EXIT
+RT=""; NP=""; SLOW=""
+trap 'kill $RT $NP $SLOW 2>/dev/null; wait $RT $NP 2>/dev/null; rm -rf "$S" "$R"' EXIT
 fail=0
 ok(){ echo "  ✓ $1"; }
 ko(){ echo "  ✗ $1"; fail=1; }
@@ -69,7 +70,8 @@ chmod +x "$S/agent-cli"
 
 # the environment a runtime starts from: none of the settings this script sets
 CLEAN=(-u VEJAS_TOKEN -u VEJAS_APPROVAL_TOKEN -u VEJAS_AGENT_TOKEN -u VEJAS_AGENT_RATE
-  -u VEJAS_REQUIRE_APPROVAL -u VEJAS_CLUSTER -u VEJAS_AGENT_CMD)
+  -u VEJAS_REQUIRE_APPROVAL -u VEJAS_CLUSTER -u VEJAS_AGENT_CMD -u VEJAS_HTTP_MAX_INFLIGHT
+  -u VEJAS_AGENT_INFLIGHT)
 
 echo "── three credentials that are not all different stop the start"
 # what the runtime must say as it refuses, then its environment; a runtime
@@ -334,6 +336,31 @@ for _ in $(seq 50); do [ "$(lines 'POST /mcp: refused (slots)')" = 1 ] && break;
 curl -s -m 10 "$H/metrics" > "$S/metrics"
 [ "$C" = 429 ] && [ "$(lines 'POST /mcp: refused (slots)')" = 1 ] && [ "$(count slots)" = 1 ] \
   && ok "at VEJAS_HTTP_MAX_INFLIGHT=1: 429, a line, and slots 1" || ko "past the slots: $C, slots $(count slots)"
+
+echo "── a request of the agent that finds every slot held by others leaves a line and a count"
+# a CLI that answers when it is told to: two calls of the operator hold both
+# slots of a runtime set to two with it
+printf '#!/bin/sh\necho started >> %s/cli.started\ni=0\nwhile [ ! -e %s/cli.go ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done\necho "source \\"vx.fresh\\""\n' \
+  "$S" "$S" > "$S/slow-cli"
+chmod +x "$S/slow-cli"
+rm -f "$S/cli.started" "$S/cli.go"
+start VEJAS_TOKEN="$OPER" VEJAS_AGENT_TOKEN="$AGENT" VEJAS_HTTP_MAX_INFLIGHT=2 VEJAS_AGENT_CMD="$S/slow-cli"
+NEW=$(call vejas_new_flow '{"prompt": "a flow"}')
+for _ in 1 2; do
+  curl -s -m 120 -o /dev/null -X POST "${J[@]}" -H "Authorization: Bearer $OPER" -d "$NEW" "$H/mcp" & SLOW="$SLOW $!"
+done
+started(){ cat "$S/cli.started" 2>/dev/null | wc -l; }
+for _ in $(seq 100); do [ "$(started)" -ge 2 ] && break; sleep 0.1; done
+HELD=$(started)
+C=$(rpc "$AGENT" "$LIST")
+for _ in $(seq 50); do [ "$(lines 'POST /mcp: refused (slots)')" = 1 ] && break; sleep 0.1; done
+# /metrics takes a slot too: it is read once the operator's calls end
+touch "$S/cli.go"
+wait $SLOW 2>/dev/null; SLOW=""
+curl -s -m 10 "$H/metrics" > "$S/metrics"
+[ "$HELD" -ge 2 ] && [ "$C" = 503 ] && [ "$(lines 'POST /mcp: refused (slots)')" = 1 ] && [ "$(count slots)" = 1 ] \
+  && ok "both slots held by the operator: the agent gets 503, a line, and slots 1" \
+  || ko "every slot held by others: $C with $HELD calls held, $(lines 'POST /mcp: refused (slots)') line(s), slots $(count slots)"
 
 echo "── in governed mode without the agent's credential, /mcp is closed and says why"
 start VEJAS_REQUIRE_APPROVAL=1 VEJAS_TOKEN="$OPER" VEJAS_APPROVAL_TOKEN="$HUMAN"

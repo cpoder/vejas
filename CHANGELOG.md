@@ -242,9 +242,9 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   included, leaves a line in the log, with the tool, the method or the
   route and what became of it, never an argument, and counts in
   `vejas_agent_calls_total{outcome}`: `served`, `door`, `rate`, `batch`,
-  `closed` (a route other than `/mcp`), `slots` (every request slot the
-  agent may hold was taken) and `budget` (served, and a bound of its code
-  or its runs stopped it). A refusal its rate does not bound writes 20
+  `closed` (a route other than `/mcp`), `slots` (the agent held its share
+  of the request slots, or others held every slot) and `budget` (served,
+  and a bound of its code or its runs stopped it). A refusal its rate does not bound writes 20
   lines a minute at most, then one line that says the next ones are
   counted only. An agent that probed the door used to leave no trace until
   it proposed something.
