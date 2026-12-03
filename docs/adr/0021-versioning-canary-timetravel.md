@@ -121,8 +121,10 @@ the panel's poll of the queue deleted each new one within seconds. Now:
   a delete on the revision it read: the first detector wins, writes the one
   audit record (`overlay-evicted`, reason `superseded`), and a version
   promoted since is kept.
-- A proposal's baseline, time travel and the canary take a flow's file
-  (`flows/` or a package's `flows/`) and refuse any other, in every mode.
+- Time travel and the canary take a flow's file (`flows/` or a package's
+  `flows/`) and refuse any other, in every mode. A proposal takes a flow's
+  file, its baseline the flow's effective source, and outside a cluster a
+  service's file, its baseline the file the engine reads (ADR-0024).
 - The changeover: the version watch evicts, once, each entry whose key names
   no flow's file, with an audit record (reason `changeover`) and a note at
   `GET /evictions`. A version promoted before the upgrade stops running then;

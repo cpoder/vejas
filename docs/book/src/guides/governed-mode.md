@@ -83,9 +83,10 @@ a credential of its own.
 3. **On approve** — the change executes exactly as a normal promote would
    (hot-reload, or a [cluster-wide version](change-safely.md) in 20 ms) and
    is recorded. A proposal names a flow's file, `flows/<name>.vjs` or
-   `packages/<pkg>/flows/<name>.vjs`, and any other is refused: a change to a
-   service or a connector goes through git. Until 2026-12 a proposal for a
-   service's literal was queued.
+   `packages/<pkg>/flows/<name>.vjs`, or outside a cluster a service's file,
+   `services/<name>.vjs` or `packages/<pkg>/services/<name>.vjs`. Any other
+   is refused, and a change to it goes through git. In a cluster only a
+   flow reads its version, so a change to a service goes through git too.
 
 ## Two safeguards
 

@@ -123,9 +123,6 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   and the flow runs its file. The content stays in `VEJAS_VERSIONS`
   history: promote it again once every instance runs this release, and
   promote nothing while both releases run.
-- **A proposal names a flow's file, in a single instance too.** A single
-  instance queued a proposal for a service's literal; it is now refused,
-  and a change to a service goes through git.
 - **`envelope` is the runtime's name in a bus flow** (ADR-0042): a flow
   that read an event field named `envelope` as a bare variable now reads its
   message's key, headers, time and id there, and reads the field as
@@ -241,8 +238,9 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   record, and the panel's poll of the queue deleted each new one. A reader
   now leaves a stale version where it is; the flow's own supervisor evicts
   it on the revision it read and audits it. A version's key is its flow's
-  file path, hashed, so two files never share one. A proposal, time travel
-  and the canary take a flow's file and refuse any other.
+  file path, hashed, so two files never share one. Time travel and the
+  canary take a flow's file and refuse any other. A proposal takes a
+  flow's file, or outside a cluster a service's file.
 
 ## [0.8.0] — 2026-11-27
 

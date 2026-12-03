@@ -6,8 +6,9 @@
 # key came from the file's stem: proposing a change to a flow's fixture
 # (flows/fixtures/<flow>.json) deleted the flow's promoted version, with no
 # audit, and the flow ran its git version again. Now:
-#   - a proposal, time travel and the canary take a flow's file and refuse
-#     any other, in a single instance too;
+#   - time travel and the canary take a flow's file and refuse any other, in
+#     a single instance too; a proposal takes a flow's file, and outside a
+#     cluster a service's file, whose approval writes the file;
 #   - a reader ignores a stale overlay and leaves it; the flow's supervisor
 #     evicts it when the flow starts on another file, and audits it;
 #   - an overlay's key is its file's path, hashed: two files never share one;
@@ -251,20 +252,31 @@ audited '"changeover"' && ok "the changeover eviction is audited" \
   || ko "no audit record of the changeover eviction"
 curl -s "$H/evictions" | grep -q 'flow_route' && ok "GET /evictions shows it" || ko "GET /evictions: $(curl -s "$H/evictions" | head -c 200)"
 
-echo "── in a single instance too, a proposal names a flow's file"
+echo "── a single instance: a proposal names a flow's file or a service's"
 kill $RT 2>/dev/null; wait $RT 2>/dev/null
 mkdir -p "$R/services"
 printf '# service: label\nPREFIX = "old"\nlabel = f"{PREFIX}-{x}"\n' > "$R/services/label.vjs"
 SINGLE=1 start
 OUT=$(mcp vejas_propose '{"kind":"set_literal","payload":{"file":"flows/fixtures/route.json","name":"LEVEL","key":"-","value":9}}')
 refused "a single instance: vejas_propose on the fixture" "$OUT"
-OUT=$(mcp vejas_propose '{"kind":"set_literal","payload":{"file":"services/label.vjs","name":"PREFIX","key":"-","value":"new"}}')
-refused "a single instance: vejas_propose on a service" "$OUT"
 OUT=$(mcp vejas_propose '{"kind":"set_literal","payload":{"file":"flows/route.vjs","name":"LEVEL","key":"-","value":9}}')
 case "$OUT" in
   "OK "*'"id":"p-'*) ok "a single instance: a proposal for a flow is queued" ;;
   *) ko "a single instance: vejas_propose on flows/route.vjs answered: ${OUT:0:160}" ;;
 esac
+# outside a cluster, approving a proposal writes the file the engine reads,
+# so a service's literal can be proposed and approved
+OUT=$(mcp vejas_propose '{"kind":"set_literal","payload":{"file":"services/label.vjs","name":"PREFIX","key":"-","value":"new"}}')
+ID=$(printf '%s' "${OUT#OK }" | python3 -c 'import json, sys; print(json.load(sys.stdin)["id"])' 2>/dev/null)
+if [ "${OUT:0:3}" = "OK " ] && [ -n "$ID" ]; then
+  ok "a single instance: a proposal for a service is queued"
+  C=$(post -H "X-Approval-Token: $HUMAN" "$H/proposals/$ID/approve")
+  [ "$C" = 200 ] && grep -q 'PREFIX = "new"' "$R/services/label.vjs" \
+    && ok "a single instance: approving it writes the service's file" \
+    || ko "a single instance: approving it answered $C: $(head -c 200 "$S/body"); the file holds $(grep PREFIX "$R/services/label.vjs")"
+else
+  ko "a single instance: vejas_propose on services/label.vjs answered: ${OUT:0:160}"
+fi
 
 [ $fail -eq 0 ] && echo "READING A SOURCE CHANGES NOTHING" || echo "OVERLAY REGRESSION — do not ship"
 exit $fail
