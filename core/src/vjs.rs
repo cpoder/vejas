@@ -105,13 +105,29 @@ fn err_at(pos: usize, src: &str, msg: &str) -> String {
 pub fn lex(src: &str) -> Result<Vec<Spanned>, String> {
     // a byte-order mark, which some editors write, is not code
     let from = if src.as_bytes().starts_with(&[0xEF, 0xBB, 0xBF]) { 3 } else { 0 };
-    lex_from(src, from)
+    lex_from(src, from, 0)
+}
+
+/// How deep code nests, at most: blocks, parentheses, brackets and braces,
+/// f-strings in f-strings, and each operator, field read, index and call of
+/// an expression count one level each. Each level is a frame of the stack
+/// when the code is read, walked and run, so deeper code is refused as it
+/// is read, wherever it comes from. The flows of the repository's tests and
+/// examples nest at most a dozen levels.
+pub const CODE_DEPTH: usize = 64;
+
+fn too_deep() -> String {
+    format!(
+        "the code nests deeper than {CODE_DEPTH} levels, the most it may: blocks, brackets and \
+         each operator of an expression count one level each. Give a part of it a name of its own"
+    )
 }
 
 /// The tokens of `src` from `from` to its end, at their places in `src`. An
 /// f-string's `{…}` is lexed in place, `src` cut at its closing brace, so that
 /// an error in it, and the parser's after it, say the line of the file.
-fn lex_from(src: &str, from: usize) -> Result<Vec<Spanned>, String> {
+/// `within` counts the f-strings `src` is in.
+fn lex_from(src: &str, from: usize, within: usize) -> Result<Vec<Spanned>, String> {
     let b = src.as_bytes();
     let mut out = Vec::new();
     let mut i = from;
@@ -134,7 +150,7 @@ fn lex_from(src: &str, from: usize) -> Result<Vec<Spanned>, String> {
                 i = ni;
             }
             'f' if i + 1 < b.len() && b[i + 1] == b'"' => {
-                let (parts, ni) = lex_fstring(src, i + 1)?;
+                let (parts, ni) = lex_fstring(src, i + 1, within)?;
                 out.push(Spanned { tok: Tok::FStr(parts), pos: i });
                 i = ni;
             }
@@ -315,7 +331,7 @@ pub(crate) fn word_of(tok: &Tok) -> Option<String> {
     Some(w.into())
 }
 
-fn lex_fstring(src: &str, quote: usize) -> Result<(Vec<FPart>, usize), String> {
+fn lex_fstring(src: &str, quote: usize, within: usize) -> Result<(Vec<FPart>, usize), String> {
     let b = src.as_bytes();
     let mut parts = Vec::new();
     let mut lit: Vec<u8> = Vec::new();
@@ -356,7 +372,10 @@ fn lex_fstring(src: &str, quote: usize) -> Result<(Vec<FPart>, usize), String> {
                 if depth != 0 {
                     return Err(err_at(i, src, "unterminated { in f-string"));
                 }
-                let inner = lex_from(&src[..j - 1], start)?;
+                if within >= CODE_DEPTH {
+                    return Err(err_at(i, src, &too_deep()));
+                }
+                let inner = lex_from(&src[..j - 1], start, within + 1)?;
                 parts.push(FPart::Expr(inner));
                 i = j;
             }
@@ -1266,9 +1285,37 @@ struct Parser<'a> {
     /// Each `remember` window a constant holds, with where it is named: the
     /// constant is checked once the file is read, wherever it is written.
     windows: Vec<(String, usize)>,
+    /// The levels the code being read is in: blocks, and the expressions an
+    /// expression is part of (`CODE_DEPTH`).
+    depth: usize,
 }
 
 impl<'a> Parser<'a> {
+    /// What `read` reads, one level deeper than here: refused past
+    /// `CODE_DEPTH` before it is read, so that the parser's own stack stays
+    /// within the bound.
+    fn deeper<T>(&mut self, read: impl FnOnce(&mut Self) -> Result<T, String>) -> Result<T, String> {
+        if self.depth >= CODE_DEPTH {
+            return Err(self.err(&too_deep()));
+        }
+        self.depth += 1;
+        let out = read(self);
+        self.depth -= 1;
+        out
+    }
+
+    /// An expression `depth` levels deep, read at this level: refused when it
+    /// puts code past `CODE_DEPTH`. A chain of operators, field reads or
+    /// indexes deepens it with no recursion of the parser's, so a chain is
+    /// checked as it grows, and so is what recursion gives back.
+    fn fits(&self, depth: usize) -> Result<usize, String> {
+        // the expression being read is the last level `self.depth` counts
+        if self.depth.saturating_sub(1) + depth > CODE_DEPTH {
+            return Err(self.err(&too_deep()));
+        }
+        Ok(depth)
+    }
+
     fn peek(&self) -> &Tok {
         self.toks.get(self.i).map(|s| &s.tok).unwrap_or(&Tok::Newline)
     }
@@ -1575,6 +1622,10 @@ impl<'a> Parser<'a> {
     /// recorded positions of the next token; for in-place editing this is
     /// good enough because we splice [start..end_of_literal_token_next).
     fn literal_value(&mut self) -> Result<(Value, Vec<(String, (usize, usize))>, usize), String> {
+        self.deeper(Self::literal_here)
+    }
+
+    fn literal_here(&mut self) -> Result<(Value, Vec<(String, (usize, usize))>, usize), String> {
         match self.next() {
             Tok::Str(_) | Tok::Num(_) | Tok::True | Tok::False | Tok::Null => {
                 let v = match &self.toks[self.i - 1].tok {
@@ -1633,6 +1684,10 @@ impl<'a> Parser<'a> {
     }
 
     fn block(&mut self) -> Result<Block, String> {
+        self.deeper(Self::block_here)
+    }
+
+    fn block_here(&mut self) -> Result<Block, String> {
         let mut block = Block::default();
         loop {
             self.skip_newlines();
@@ -1651,7 +1706,9 @@ impl<'a> Parser<'a> {
         Ok(block)
     }
 
-    fn invoke_args(&mut self) -> Result<(String, Vec<(String, Expr)>), String> {
+    /// An invoke's service and arguments, and how deep its deepest argument
+    /// is.
+    fn invoke_args(&mut self) -> Result<(String, Vec<(String, Expr)>, usize), String> {
         let mut name = match self.next() {
             Tok::Ident(n) => n,
             _ => return Err(self.err("expected service name after invoke")),
@@ -1667,16 +1724,19 @@ impl<'a> Parser<'a> {
         }
         self.eat(Tok::LParen, "(")?;
         let mut args = Vec::new();
+        let mut deepest = 0;
         while *self.peek() != Tok::RParen {
             let key = self.word("argument name")?;
             self.eat(Tok::Colon, ":")?;
-            args.push((key, self.expr(0)?));
+            let (arg, depth) = self.expr_deep(0)?;
+            deepest = deepest.max(depth);
+            args.push((key, arg));
             if *self.peek() == Tok::Comma {
                 self.next();
             }
         }
         self.next();
-        Ok((name, args))
+        Ok((name, args, deepest))
     }
 
     fn stmt(&mut self) -> Result<Stmt, String> {
@@ -1705,7 +1765,7 @@ impl<'a> Parser<'a> {
             }
             Tok::Invoke => {
                 self.next();
-                let (name, args) = self.invoke_args()?;
+                let (name, args, _) = self.deeper(Self::invoke_args)?;
                 Ok(Stmt::InvokeMerge(name, args))
             }
             Tok::If => {
@@ -1798,11 +1858,13 @@ impl<'a> Parser<'a> {
                 while *self.peek() == Tok::Dot {
                     self.next();
                     path.push(self.word("field name")?);
+                    // a field set at a path nests the variable as deep
+                    self.fits(path.len())?;
                 }
                 self.eat(Tok::Eq, "=")?;
                 if *self.peek() == Tok::Invoke {
                     self.next();
-                    let (name, args) = self.invoke_args()?;
+                    let (name, args, _) = self.deeper(Self::invoke_args)?;
                     return Ok(Stmt::Assign(path, Expr::Invoke(name, args)));
                 }
                 let value = self.expr(0)?;
@@ -1813,48 +1875,78 @@ impl<'a> Parser<'a> {
     }
 
     fn expr(&mut self, min_bp: u8) -> Result<Expr, String> {
-        let mut lhs = match self.next() {
-            Tok::Num(n) => Expr::Lit(num(n)),
-            Tok::Str(s) => Expr::Lit(Value::String(s)),
-            Tok::True => Expr::Lit(Value::Bool(true)),
-            Tok::False => Expr::Lit(Value::Bool(false)),
-            Tok::Null => Expr::Lit(Value::Null),
+        self.expr_deep(min_bp).map(|(expr, _)| expr)
+    }
+
+    /// An expression, and how deep it nests: a name or a literal is one
+    /// level, and what holds an expression one more than it.
+    fn expr_deep(&mut self, min_bp: u8) -> Result<(Expr, usize), String> {
+        self.deeper(|p| p.expr_here(min_bp))
+    }
+
+    fn expr_here(&mut self, min_bp: u8) -> Result<(Expr, usize), String> {
+        let (mut lhs, mut depth) = match self.next() {
+            Tok::Num(n) => (Expr::Lit(num(n)), 1),
+            Tok::Str(s) => (Expr::Lit(Value::String(s)), 1),
+            Tok::True => (Expr::Lit(Value::Bool(true)), 1),
+            Tok::False => (Expr::Lit(Value::Bool(false)), 1),
+            Tok::Null => (Expr::Lit(Value::Null), 1),
             Tok::FStr(parts) => {
                 let mut out = Vec::new();
+                let mut deepest = 0;
                 for p in parts {
                     match p {
                         FPart::Lit(s) => out.push(FStringPart::Lit(s)),
                         FPart::Expr(toks) => {
-                            let mut sub = Parser { toks: &toks, i: 0, src: self.src, newlines: self.newlines, windows: Vec::new() };
-                            out.push(FStringPart::Expr(sub.expr(0)?));
+                            let mut sub = Parser {
+                                toks: &toks,
+                                i: 0,
+                                src: self.src,
+                                newlines: self.newlines,
+                                windows: Vec::new(),
+                                depth: self.depth,
+                            };
+                            let (expr, depth) = sub.expr_deep(0)?;
+                            deepest = deepest.max(depth);
+                            out.push(FStringPart::Expr(expr));
                         }
                     }
                 }
-                Expr::FString(out)
+                (Expr::FString(out), deepest + 1)
             }
-            Tok::Not => Expr::Unary(UnOp::Not, Box::new(self.expr(9)?)),
-            Tok::Minus => Expr::Unary(UnOp::Neg, Box::new(self.expr(9)?)),
+            Tok::Not => {
+                let (expr, depth) = self.expr_deep(9)?;
+                (Expr::Unary(UnOp::Not, Box::new(expr)), depth + 1)
+            }
+            Tok::Minus => {
+                let (expr, depth) = self.expr_deep(9)?;
+                (Expr::Unary(UnOp::Neg, Box::new(expr)), depth + 1)
+            }
             // source/tool/driver are contextual directives (line-start only):
             // in expression position they are ordinary variable reads — an
             // invoke argument named `source` (EvidenceFact) must be readable.
-            Tok::Source => Expr::Var("source".into()),
-            Tok::Tool => Expr::Var("tool".into()),
-            Tok::Driver => Expr::Var("driver".into()),
-            Tok::Api => Expr::Var("api".into()),
+            Tok::Source => (Expr::Var("source".into()), 1),
+            Tok::Tool => (Expr::Var("tool".into()), 1),
+            Tok::Driver => (Expr::Var("driver".into()), 1),
+            Tok::Api => (Expr::Var("api".into()), 1),
             Tok::Invoke => {
-                let (name, args) = self.invoke_args()?;
-                Expr::Invoke(name, args)
+                let (name, args, depth) = self.invoke_args()?;
+                (Expr::Invoke(name, args), depth + 1)
             }
             Tok::LParen => {
-                let e = self.expr(0)?;
+                let (expr, depth) = self.expr_deep(0)?;
                 self.eat(Tok::RParen, ")")?;
-                e
+                // a parenthesis is a level, as a bracket is
+                (expr, depth + 1)
             }
             Tok::LBrack => {
                 let mut items = Vec::new();
+                let mut deepest = 0;
                 self.skip_newlines();
                 while *self.peek() != Tok::RBrack {
-                    items.push(self.expr(0)?);
+                    let (item, depth) = self.expr_deep(0)?;
+                    deepest = deepest.max(depth);
+                    items.push(item);
                     self.skip_newlines();
                     if *self.peek() == Tok::Comma {
                         self.next();
@@ -1862,15 +1954,18 @@ impl<'a> Parser<'a> {
                     }
                 }
                 self.next();
-                Expr::Array(items)
+                (Expr::Array(items), deepest + 1)
             }
             Tok::LBrace => {
                 let mut fields = Vec::new();
+                let mut deepest = 0;
                 self.skip_newlines();
                 while *self.peek() != Tok::RBrace {
                     let key = self.word("key")?;
                     self.eat(Tok::Colon, ":")?;
-                    fields.push((key, self.expr(0)?));
+                    let (value, depth) = self.expr_deep(0)?;
+                    deepest = deepest.max(depth);
+                    fields.push((key, value));
                     self.skip_newlines();
                     if *self.peek() == Tok::Comma {
                         self.next();
@@ -1878,26 +1973,30 @@ impl<'a> Parser<'a> {
                     }
                 }
                 self.next();
-                Expr::Doc(fields)
+                (Expr::Doc(fields), deepest + 1)
             }
             Tok::Ident(name) => {
                 if *self.peek() == Tok::LParen {
                     self.next();
                     let mut args = Vec::new();
+                    let mut deepest = 0;
                     while *self.peek() != Tok::RParen {
-                        args.push(self.expr(0)?);
+                        let (arg, depth) = self.expr_deep(0)?;
+                        deepest = deepest.max(depth);
+                        args.push(arg);
                         if *self.peek() == Tok::Comma {
                             self.next();
                         }
                     }
                     self.next();
-                    Expr::Call(name, args)
+                    (Expr::Call(name, args), deepest + 1)
                 } else {
-                    Expr::Var(name)
+                    (Expr::Var(name), 1)
                 }
             }
             other => return Err(self.err(&format!("unexpected {other:?} in expression"))),
         };
+        self.fits(depth)?;
 
         loop {
             match self.peek() {
@@ -1905,19 +2004,22 @@ impl<'a> Parser<'a> {
                     self.next();
                     let f = self.word("field name")?;
                     lhs = Expr::Field(Box::new(lhs), f, false);
+                    depth = self.fits(depth + 1)?;
                 }
                 Tok::QDot => {
                     self.next();
                     let f = self.word("field name")?;
                     lhs = Expr::Field(Box::new(lhs), f, true);
+                    depth = self.fits(depth + 1)?;
                 }
                 Tok::LBrack => {
                     self.next();
                     if *self.peek() == Tok::RBrack {
                         self.next();
                         lhs = Expr::Projection(Box::new(lhs));
+                        depth = self.fits(depth + 1)?;
                     } else {
-                        let inner = self.expr(0)?;
+                        let (inner, inner_depth) = self.expr_deep(0)?;
                         self.eat(Tok::RBrack, "]")?;
                         let is_filter = matches!(
                             inner,
@@ -1940,6 +2042,7 @@ impl<'a> Parser<'a> {
                         } else {
                             Expr::Index(Box::new(lhs), Box::new(inner))
                         };
+                        depth = self.fits(depth.max(inner_depth) + 1)?;
                     }
                 }
                 _ => break,
@@ -1968,10 +2071,11 @@ impl<'a> Parser<'a> {
                 break;
             }
             self.next();
-            let rhs = self.expr(bp)?;
+            let (rhs, rhs_depth) = self.expr_deep(bp)?;
             lhs = Expr::Bin(op, Box::new(lhs), Box::new(rhs));
+            depth = self.fits(depth.max(rhs_depth) + 1)?;
         }
-        Ok(lhs)
+        Ok((lhs, depth))
     }
 }
 
@@ -2116,7 +2220,7 @@ fn expr_writes_bus(e: &Expr) -> bool {
 pub fn parse(src: &str) -> Result<Program, String> {
     let toks = lex(src)?;
     let newlines: Vec<usize> = src.bytes().enumerate().filter(|(_, b)| *b == b'\n').map(|(i, _)| i).collect();
-    let mut p = Parser { toks: &toks, i: 0, src, newlines: &newlines, windows: Vec::new() };
+    let mut p = Parser { toks: &toks, i: 0, src, newlines: &newlines, windows: Vec::new(), depth: 0 };
     p.program()
 }
 
@@ -5612,5 +5716,51 @@ end
         let literal = parse("driver \"http-out\"\nHEADERS = {\"X-Tenant\": \"t\"}\n").unwrap();
         assert_eq!(literal.doc_names("HEADERS"), Some(vec!["X-Tenant".to_string()]));
         assert_eq!(literal.doc_names("ENV"), None);
+    }
+}
+
+#[cfg(test)]
+mod nesting_tests {
+    //! How deep code may nest: the parser refuses deeper code with an error
+    //! that names the limit, before its own stack is taken.
+    use super::*;
+
+    /// The code of each form that nests, `n` levels around a leaf.
+    fn nested(n: usize) -> Vec<(&'static str, String)> {
+        let mut fstring = "1".to_string();
+        for _ in 0..n {
+            fstring = format!("f\"{{{fstring}}}\"");
+        }
+        vec![
+            ("brackets", format!("x = {}1{}\n", "(".repeat(n), ")".repeat(n))),
+            ("signs", format!("x = {}1\n", "-".repeat(n))),
+            ("nots", format!("x = {}true\n", "not ".repeat(n))),
+            ("lists", format!("x = {}1{}\n", "[".repeat(n), "]".repeat(n))),
+            ("docs", format!("x = {}1{}\n", "{a: ".repeat(n), "}".repeat(n))),
+            ("calls", format!("x = {}1{}\n", "abs(".repeat(n), ")".repeat(n))),
+            ("operators", format!("x = 1{}\n", " + 1".repeat(n))),
+            ("fields", format!("x = y{}\n", ".f".repeat(n))),
+            ("indexes", format!("x = y{}\n", "[0]".repeat(n))),
+            ("a path", format!("x{} = 1\n", ".f".repeat(n))),
+            ("constants", format!("X = {}1{}\n", "[".repeat(n), "]".repeat(n))),
+            ("blocks", format!("{}x = 1\n{}", "if true:\n".repeat(n), "end\n".repeat(n))),
+            ("f-strings", format!("x = {fstring}\n")),
+        ]
+    }
+
+    #[test]
+    fn code_nests_at_most_its_limit_in_every_form() {
+        // a leaf and the levels around it
+        for (form, src) in nested(CODE_DEPTH - 1) {
+            parse(&src).unwrap_or_else(|e| panic!("{form}, {CODE_DEPTH} levels: {e}"));
+        }
+        // one level more, and the 20,000 brackets that overflowed the stack
+        for n in [CODE_DEPTH, 20_000] {
+            for (form, src) in nested(n) {
+                let e = parse(&src).err().unwrap_or_else(|| panic!("{form}, {n} levels: parsed"));
+                assert!(e.contains(&too_deep()), "{form}, {n} levels: {e}");
+            }
+        }
+        assert!(too_deep().contains("64 levels"), "the refusal names the limit: {}", too_deep());
     }
 }

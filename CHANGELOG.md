@@ -235,6 +235,15 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   them word for word, and a unit test fails when they drift apart.
 
 ### Security
+- **Code nests at most 64 levels, and a call takes at most 1 MiB of code**
+  (the review of ADR-0045 point 7). Code nested deeper is refused as it is
+  read, with an error that names the limit: a block, a bracket and each
+  operator of an expression is a level. Deeply nested code used to
+  overflow the parser's stack, which stopped the process, and an agent's
+  candidate is code the runtime reads. `vejas_time_travel`,
+  `vejas_canary_start`, a version's `vejas_propose`, `vejas_write_flow` and
+  the panel's editor take at most 1 MiB of code. `e2e/run-budget.sh` checks
+  each rule.
 - **The agent holds a credential of its own** (ADR-0045 point 7).
   `VEJAS_AGENT_TOKEN` opens `/mcp` and nothing else: every other route
   answers it `403`, the reads, the `api` flows and the approval routes

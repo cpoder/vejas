@@ -18,8 +18,9 @@ pub const MAX_LINES: usize = 500;
 /// The most bytes a change's text holds, for the same reason: a few long
 /// lines can be too much to read as well.
 pub const MAX_BYTES: usize = 64 * 1024;
-/// The largest source a change is computed from.
-const MAX_SOURCE: usize = 1024 * 1024;
+/// The largest source a change is computed from, and the most code a call
+/// takes.
+pub const MAX_SOURCE: usize = 1024 * 1024;
 /// Unchanged lines shown around a change.
 const CONTEXT: usize = 3;
 /// What a masked part reads as in the text an approval names.

@@ -185,6 +185,8 @@ jobs:
         run: e2e/governed-agent.sh
       - name: The agent's credential opens /mcp alone, with a rate (ADR-0045)
         run: e2e/agent-door.sh
+      - name: The agent's code has a bound (ADR-0045 point 7)
+        run: e2e/run-budget.sh
       - name: A cluster promotes flows only, since only a flow reads its overlay (ADR-0021)
         run: e2e/cluster-overlays.sh
       - name: Reading a flow's source changes nothing; its supervisor evicts a stale version (ADR-0021)
