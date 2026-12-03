@@ -466,6 +466,7 @@ fn replay_literal(
     let path = guard_path(root, file).ok_or("path not allowed")?;
     let src = fs::read_to_string(&path).map_err(|e| e.to_string())?;
     let patched = vjs::set_literal(&src, name, key, value)?;
+    code_within("the patched flow", &patched)?;
     let before = vjs::parse(&src)?;
     let after = vjs::parse(&patched)?;
     let proc = flow_proc_name(&path);
@@ -1451,6 +1452,45 @@ fn agent_rate_set() -> Result<usize, String> {
         Err(env::VarError::NotPresent) => agent_rate(None),
         Err(env::VarError::NotUnicode(_)) => {
             Err("VEJAS_AGENT_RATE is not text: it takes a whole number. Refusing to start.".into())
+        }
+    }
+}
+
+/// The requests the agent's credential may hold in flight when
+/// `VEJAS_AGENT_INFLIGHT` is not set. A call may hold a run's memory and the
+/// results it shows (`budget::MEMORY`, `budget::SHOWN`): two keep the agent's
+/// calls at once under a GiB (the review of ADR-0045 point 7).
+const AGENT_INFLIGHT_DEFAULT: usize = 2;
+
+/// `VEJAS_AGENT_INFLIGHT`, as the runtime reads it: a whole number from 1 to
+/// the request slots, `slots` (`VEJAS_HTTP_MAX_INFLIGHT`), or no value for
+/// the default. Any other value stops the start, named.
+fn agent_inflight(value: Option<&str>, slots: usize) -> Result<usize, String> {
+    match value {
+        None | Some("") => Ok(AGENT_INFLIGHT_DEFAULT),
+        Some(v) => v
+            .parse::<usize>()
+            .ok()
+            .filter(|n| v.bytes().all(|b| b.is_ascii_digit()) && (1..=slots).contains(n))
+            .ok_or_else(|| {
+                format!(
+                    "VEJAS_AGENT_INFLIGHT is {v:?}: it takes the requests the agent's credential \
+                     may hold in flight, a whole number from 1 to {slots}, the request slots \
+                     (VEJAS_HTTP_MAX_INFLIGHT), or no value for {AGENT_INFLIGHT_DEFAULT}. \
+                     Refusing to start."
+                )
+            }),
+    }
+}
+
+/// `VEJAS_AGENT_INFLIGHT` from the environment, for `slots` request slots;
+/// one that is not text is refused.
+fn agent_inflight_set(slots: usize) -> Result<usize, String> {
+    match env::var("VEJAS_AGENT_INFLIGHT") {
+        Ok(v) => agent_inflight(Some(&v), slots),
+        Err(env::VarError::NotPresent) => agent_inflight(None, slots),
+        Err(env::VarError::NotUnicode(_)) => {
+            Err("VEJAS_AGENT_INFLIGHT is not text: it takes a whole number. Refusing to start.".into())
         }
     }
 }
@@ -7528,6 +7568,7 @@ fn mcp_call(root: &Path, registry: &Registry, name: &str, args: &Value) -> Resul
             let src = fs::read_to_string(&path).map_err(|e| e.to_string())?;
             let before = vjs::get_literal(&src, lname, key).unwrap_or(Value::Null);
             let new_src = vjs::set_literal(&src, lname, key, &args["value"])?;
+            code_within("the patched flow", &new_src)?;
             fs::write(&path, new_src).map_err(|e| e.to_string())?;
             record_promote(root, file, lname, key, &before, &args["value"], "mcp");
             let _ = reload(registry, root);
@@ -8691,14 +8732,44 @@ fn refuse_request(request: Unanswered, status: u16, why: String) {
     }
 }
 
+/// The requests the panel/MCP port handles at once
+/// (`VEJAS_HTTP_MAX_INFLIGHT`), one thread each. Lower on a public runtime,
+/// whatever is asked: strangers share it.
+fn http_max_inflight() -> usize {
+    env::var("VEJAS_HTTP_MAX_INFLIGHT")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(256)
+        .min(if public::on() { public::REQUESTS_IN_FLIGHT_MAX } else { usize::MAX })
+        .max(1)
+}
+
+/// The requests the agent's credential may hold in flight, of `slots`: at
+/// most `set` (`VEJAS_AGENT_INFLIGHT`), and never the last slot, which stays
+/// for a request that is not the agent's: the panel's, a person's approval or
+/// the business API (ADR-0045 point 7).
+fn agent_share(slots: usize, set: usize) -> usize {
+    set.min(slots.saturating_sub(1))
+}
+
 /// What a request on the agent's credential is answered when the agent
-/// holds `agent_max` requests in flight already, the slots less one.
+/// holds its share of the `slots` already, `agent_max` requests, with the
+/// bound that holds.
 fn agent_inflight_refusal(agent_max: usize, slots: usize) -> String {
-    format!(
-        "refused: the agent's credential holds at most {agent_max} requests in flight, so that \
-         one of the {slots} request slots (VEJAS_HTTP_MAX_INFLIGHT) stays for a request that is \
-         not the agent's; nothing waits (ADR-0045)"
-    )
+    let requests = if agent_max == 1 { "request" } else { "requests" };
+    if agent_max < slots.saturating_sub(1) {
+        format!(
+            "refused: the agent's credential holds at most {agent_max} {requests} in flight \
+             (VEJAS_AGENT_INFLIGHT), so that its calls at once stay within the runtime's memory; \
+             nothing waits (ADR-0045)"
+        )
+    } else {
+        format!(
+            "refused: the agent's credential holds at most {agent_max} {requests} in flight, so \
+             that one of the {slots} request slots (VEJAS_HTTP_MAX_INFLIGHT) stays for a request \
+             that is not the agent's; nothing waits (ADR-0045)"
+        )
+    }
 }
 
 fn serve_http(registry: Registry, root: PathBuf, addr: String) {
@@ -8722,19 +8793,12 @@ fn serve_http(registry: Registry, root: PathBuf, addr: String) {
     }
     eprintln!("[vejas] panel + monitoring on http://{addr}");
     // One thread per request, so a slow /flows/new never blocks monitoring, and a
-    // bound on them, so a burst costs a 503 instead of this loop. Lower on a
-    // public runtime, whatever is asked: strangers share it.
-    let max_inflight = env::var("VEJAS_HTTP_MAX_INFLIGHT")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(256)
-        .min(if public::on() { public::REQUESTS_IN_FLIGHT_MAX } else { usize::MAX })
-        .max(1);
+    // bound on them, so a burst costs a 503 instead of this loop.
+    let max_inflight = http_max_inflight();
     let inflight = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    // The agent's requests in flight never take the last slot: one stays for
-    // a request that is not the agent's, the panel's, a person's approval or
-    // the business API (ADR-0045 point 7).
-    let agent_max = max_inflight - 1;
+    // The agent's requests in flight are its share: VEJAS_AGENT_INFLIGHT, and
+    // never the last slot (ADR-0045 point 7). The start refused any other value.
+    let agent_max = agent_share(max_inflight, agent_inflight_set(max_inflight).unwrap_or(AGENT_INFLIGHT_DEFAULT));
     let agent_inflight = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     for request in server.incoming_requests() {
         // This thread dispatches: it never writes to a client, which a client
@@ -8972,6 +9036,10 @@ fn main() {
         std::process::exit(1);
     }
     if let Err(why) = agent_rate_set() {
+        eprintln!("[vejas] {why}");
+        std::process::exit(1);
+    }
+    if let Err(why) = agent_inflight_set(http_max_inflight()) {
         eprintln!("[vejas] {why}");
         std::process::exit(1);
     }
@@ -11105,6 +11173,35 @@ mod agent_door_tests {
             let why = agent_rate(Some(bad)).expect_err(bad);
             assert!(why.starts_with(&format!("VEJAS_AGENT_RATE is {bad:?}: ")), "{why}");
         }
+    }
+
+    #[test]
+    fn the_agents_share_of_the_request_slots_is_a_whole_number() {
+        assert_eq!(agent_inflight(None, 256), Ok(AGENT_INFLIGHT_DEFAULT));
+        assert_eq!(agent_inflight(Some(""), 256), Ok(2));
+        assert_eq!(agent_inflight(Some("1"), 256), Ok(1));
+        assert_eq!(agent_inflight(Some("256"), 256), Ok(256));
+        assert_eq!(agent_inflight(Some("32"), 32), Ok(32), "a public runtime's slots");
+        for bad in ["0", "257", "abc", "+2", " 2", "2 ", "-1", "1.5", "99999999999999999999999"] {
+            let why = agent_inflight(Some(bad), 256).expect_err(bad);
+            assert!(why.starts_with(&format!("VEJAS_AGENT_INFLIGHT is {bad:?}: ")), "{why}");
+            assert!(why.contains("from 1 to 256") && why.ends_with("Refusing to start."), "{why}");
+        }
+        assert!(agent_inflight(Some("33"), 32).is_err(), "past a public runtime's slots");
+    }
+
+    #[test]
+    fn the_agent_holds_its_share_and_never_the_last_slot() {
+        assert_eq!(agent_share(256, AGENT_INFLIGHT_DEFAULT), 2, "the default binds");
+        assert_eq!(agent_share(3, 2), 2);
+        assert_eq!(agent_share(2, 2), 1, "the last slot binds");
+        assert_eq!(agent_share(1, 2), 0, "one slot: none for the agent");
+        assert_eq!(agent_share(256, 256), 255);
+        // the refusal names the bound that holds
+        let why = agent_inflight_refusal(agent_share(256, 2), 256);
+        assert!(why.contains("at most 2 requests in flight (VEJAS_AGENT_INFLIGHT)"), "{why}");
+        let why = agent_inflight_refusal(agent_share(2, 2), 2);
+        assert!(why.contains("at most 1 request in flight, so that one of the 2 request slots (VEJAS_HTTP_MAX_INFLIGHT)"), "{why}");
     }
 
     #[test]

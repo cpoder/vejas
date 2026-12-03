@@ -2,13 +2,16 @@
 # No call of the agent stops or starves the runtime (ADR-0045 point 7):
 #   - code that nests deeper than the parser's limit is refused, and the
 #     refusal names the limit;
-#   - a call takes at most 1 MiB of code;
+#   - a call takes at most 1 MiB of code, and a literal that would make its
+#     flow pass it is refused;
 #   - each run has a budget, of steps and of memory, shown runs and live runs
 #     alike: a run past it fails with an error that names the budget, and the
 #     runtime keeps serving;
-#   - the agent's requests in flight never take the last request slot: one
-#     stays for a request that is not the agent's, and the agent is answered
-#     429 with the reason. A call runs to its end after its client goes away.
+#   - the agent's requests in flight are at most VEJAS_AGENT_INFLIGHT, 2 by
+#     default, and never take the last request slot: one stays for a request
+#     that is not the agent's, and the agent is answered 429 with the reason.
+#     A call runs to its end after its client goes away. A value outside 1 to
+#     the request slots stops the start.
 # The runtime runs under a memory limit (ulimit -v), as a host may give it
 # one: a Rust process aborts on an allocation that fails, so the budget has
 # to refuse a value before it is allocated.
@@ -64,7 +67,7 @@ end
 emit "vx.loop.out", {n: n}
 VJS
 # an agent CLI that answers when it is told to, for a call that takes long
-printf '#!/bin/sh\ntouch %s/cli.started\ni=0\nwhile [ ! -e %s/cli.go ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done\necho "source \\"vx.fresh\\""\n' \
+printf '#!/bin/sh\necho started >> %s/cli.started\ni=0\nwhile [ ! -e %s/cli.go ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done\necho "source \\"vx.fresh\\""\n' \
   "$S" "$S" > "$S/slow-cli"
 chmod +x "$S/slow-cli"
 
@@ -79,7 +82,8 @@ done
 URL="nats://127.0.0.1:$NATS_PORT"
 
 CLEAN=(-u VEJAS_TOKEN -u VEJAS_APPROVAL_TOKEN -u VEJAS_AGENT_TOKEN -u VEJAS_AGENT_RATE
-  -u VEJAS_REQUIRE_APPROVAL -u VEJAS_CLUSTER -u VEJAS_AGENT_CMD -u VEJAS_HTTP_MAX_INFLIGHT)
+  -u VEJAS_REQUIRE_APPROVAL -u VEJAS_CLUSTER -u VEJAS_AGENT_CMD -u VEJAS_HTTP_MAX_INFLIGHT
+  -u VEJAS_AGENT_INFLIGHT)
 # start a runtime on a free port, under the memory limit, with these
 # settings: sets H and RT, the log in $S/rt.log
 start() {
@@ -178,6 +182,16 @@ C=$(curl -s -m 30 -o "$S/set.out" -w "%{http_code}" -X POST -H "Authorization: B
   -H 'Content-Type: application/json' --data-binary @"$(args "{'path': 'flows/big.vjs', 'content': $BIG}")" "$H/file/set")
 [ "$C" = 422 ] && grep -q "the content holds .* bytes" "$S/set.out" && [ ! -e "$R/flows/big.vjs" ] \
   && ok "POST /file/set: refused (422), with the cap, and nothing written" || ko "POST /file/set on 1 MiB and more: $C $(head -c 200 "$S/set.out")"
+# a literal that makes its flow pass the cap: the replay runs nothing, the set
+# writes nothing
+cp "$R/flows/loop.vjs" "$S/loop.before"
+LIT='"x" * (1 << 20)'
+C=$(call vejas_replay_literal "$(args "{'file': 'flows/loop.vjs', 'name': 'ITEMS', 'value': $LIT, 'n': 5}")")
+[ "$C" = 200 ] && said | grep -q "^ERR .*the patched flow holds .* bytes, and a call takes at most 1024 KiB of code" \
+  && ok "vejas_replay_literal: refused, with the cap" || ko "vejas_replay_literal of 1 MiB and more: $C $(said | head -c 200)"
+C=$(call vejas_set_literal "$(args "{'file': 'flows/loop.vjs', 'name': 'ITEMS', 'value': $LIT}")")
+[ "$C" = 200 ] && said | grep -q "^ERR .*the patched flow holds .* bytes" && cmp -s "$R/flows/loop.vjs" "$S/loop.before" \
+  && ok "vejas_set_literal: refused, with the cap, and nothing written" || ko "vejas_set_literal of 1 MiB and more: $C $(said | head -c 200)"
 
 echo "── a run past its budget fails with an error that names it, and the runtime serves"
 C=$(call vejas_time_travel "$(args "{'file': 'flows/route.vjs', 'candidate': $DOUBLE, 'n': 5}")")
@@ -238,7 +252,7 @@ curl -s -m 120 -o "$S/slow.out" -w "%{http_code}" -X POST -H 'Content-Type: appl
 for _ in $(seq 100); do [ -e "$S/cli.started" ] && break; sleep 0.1; done
 [ -e "$S/cli.started" ] || ko "the slow call never started its CLI"
 C=$(call vejas_topology "$(args '{}')")
-[ "$C" = 429 ] && grep -q "holds at most 1 requests in flight" "$S/rpc.out" \
+[ "$C" = 429 ] && grep -q "holds at most 1 request in flight, so that one of the 2 request slots" "$S/rpc.out" \
   && ok "a second call of the agent: 429, with the reason" || ko "a second call of the agent: $C $(head -c 200 "$S/rpc.out")"
 C=$(curl -s -m 10 -o /dev/null -w '%{http_code}' "$H/healthz")
 [ "$C" = 200 ] && ok "/healthz is served (200)" || ko "/healthz while the agent holds its slot: $C"
@@ -255,6 +269,44 @@ for _ in $(seq 100); do
   sleep 0.1
 done
 [ "$C" = 200 ] && ok "the call ended: the agent's next call is served (200)" || ko "after the slow call ended: $C"
+
+echo "── the agent holds VEJAS_AGENT_INFLIGHT requests in flight at most, 2 by default"
+OUT=$(env "${CLEAN[@]}" VEJAS_HTTP_MAX_INFLIGHT=4 VEJAS_AGENT_INFLIGHT=5 NATS_URL="$URL" VEJAS_ROOT="$R" \
+  VEJAS_HTTP_ADDR="127.0.0.1:$(free_port)" timeout 20 "$BIN" 2>&1); C=$?
+[ "$C" = 1 ] && grep -q 'VEJAS_AGENT_INFLIGHT is "5": .*from 1 to 4, .*Refusing to start' <<< "$OUT" \
+  && ok "5 of 4 request slots: the start is refused, with why" || ko "VEJAS_AGENT_INFLIGHT=5 of 4 slots: exit $C, $(tail -2 <<< "$OUT")"
+rm -f "$S/cli.started" "$S/cli.go"
+start VEJAS_TOKEN="$OPER" VEJAS_AGENT_TOKEN="$AGENT" VEJAS_AGENT_CMD="$S/slow-cli"
+# two calls that hold their slots until the CLIs they start are told to answer
+for i in 1 2; do
+  curl -s -m 120 -o "$S/slow$i.out" -w "%{http_code}" -X POST -H 'Content-Type: application/json' \
+    -H "Authorization: Bearer $AGENT" --data-binary @"$S/slow.in" "$H/mcp" > "$S/slow$i.code" & SLOW="$SLOW $!"
+done
+started(){ cat "$S/cli.started" 2>/dev/null | wc -l; }
+for _ in $(seq 100); do [ "$(started)" -ge 2 ] && break; sleep 0.1; done
+[ "$(started)" -ge 2 ] || ko "the two slow calls never started their CLIs ($(started))"
+C=$(call vejas_topology "$(args '{}')")
+[ "$C" = 429 ] && grep -q "holds at most 2 requests in flight (VEJAS_AGENT_INFLIGHT)" "$S/rpc.out" \
+  && ok "a third call of the agent, of 256 slots: 429, with the reason" || ko "a third call of the agent: $C $(head -c 200 "$S/rpc.out")"
+C=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $OPER" "$H/topology")
+[ "$C" = 200 ] && ok "the operator's read is served (200)" || ko "the operator while the agent holds its share: $C"
+touch "$S/cli.go"
+wait $SLOW 2>/dev/null; SLOW=""
+[ "$(cat "$S/slow1.code" "$S/slow2.code")" = "200200" ] && ok "the two calls end (200, 200)" \
+  || ko "the two slow calls: $(cat "$S/slow1.code" "$S/slow2.code")"
+C=$(call vejas_topology "$(args '{}')")
+[ "$C" = 200 ] && ok "the agent's next call is served (200)" || ko "after the two calls ended: $C"
+# the share is what VEJAS_AGENT_INFLIGHT says
+rm -f "$S/cli.started" "$S/cli.go"
+start VEJAS_TOKEN="$OPER" VEJAS_AGENT_TOKEN="$AGENT" VEJAS_AGENT_CMD="$S/slow-cli" VEJAS_AGENT_INFLIGHT=1
+curl -s -m 120 -o "$S/slow1.out" -w "%{http_code}" -X POST -H 'Content-Type: application/json' \
+  -H "Authorization: Bearer $AGENT" --data-binary @"$S/slow.in" "$H/mcp" > "$S/slow1.code" & SLOW="$SLOW $!"
+for _ in $(seq 100); do [ "$(started)" -ge 1 ] && break; sleep 0.1; done
+C=$(call vejas_topology "$(args '{}')")
+[ "$C" = 429 ] && grep -q "holds at most 1 request in flight (VEJAS_AGENT_INFLIGHT)" "$S/rpc.out" \
+  && ok "VEJAS_AGENT_INFLIGHT=1: a second call of the agent, 429" || ko "VEJAS_AGENT_INFLIGHT=1, a second call: $C $(head -c 200 "$S/rpc.out")"
+touch "$S/cli.go"
+wait $SLOW 2>/dev/null; SLOW=""
 
 if [ $fail -ne 0 ]; then
   echo "--- runtime log (tail)"; tail -20 "$S/rt.log"
