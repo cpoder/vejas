@@ -15,7 +15,7 @@ invariant is wrong, that is the finding we want.
 | Actor | Reaches | Should be able to |
 |---|---|---|
 | **Operator** | The write API (panel, `/mcp`, HTTP mutations) with `VEJAS_TOKEN` | Everything: write flows, promote, set secrets — this is the admin |
-| **Agent** | `/mcp` with `VEJAS_TOKEN` | Propose and (outside governed mode) mutate; in governed mode, *propose only* — never approve |
+| **Agent** | `/mcp` with its own credential, `VEJAS_AGENT_TOKEN` (or `VEJAS_TOKEN` outside governed mode) | Propose and (outside governed mode) mutate; in governed mode, *propose only* — never approve. Its credential opens `/mcp` and nothing else |
 | **Approver (human)** | `/proposals/{id}/approve` and `/dlq/replay`, `/dlq/purge` with `VEJAS_APPROVAL_TOKEN` | Approve/reject in governed mode, and replay or discard dead letters; nothing else |
 | **Event source** | `http-in` on its own port, **no auth** | Publish a JSON body to one subject — nothing else |
 | **Bus peer** | NATS/JetStream | Governed by NATS's own auth (deployment-owned) |
@@ -37,7 +37,12 @@ pressure-test.
 - **Claimed invariant:** when `VEJAS_TOKEN` is set, *every* POST (the whole
   mutating surface, `/mcp` included) requires `Authorization: Bearer <token>`;
   reads stay open and expose no secret values. With no token set, the write
-  API is open — for a `127.0.0.1`/trusted-network deployment only.
+  API is open — for a `127.0.0.1`/trusted-network deployment only. The
+  agent's credential, `VEJAS_AGENT_TOKEN`, opens `/mcp` and nothing else:
+  every other route, reads included, answers it `403`. When set, it differs
+  from `VEJAS_TOKEN` and `VEJAS_APPROVAL_TOKEN` or the runtime does not start,
+  and no child process inherits it. Its calls have a rate
+  (`VEJAS_AGENT_RATE`), refused past it, never queued.
 - **How to test:** enumerate every `POST` route and every `/mcp` mutating
   tool; confirm each returns `401` without the bearer and only executes with
   it. Probe for routes that bypass the gate (path normalization, casing,
@@ -58,8 +63,13 @@ pressure-test.
 - **Threat:** the proposing agent approves its own change; a stale or
   tampered proposal executes.
 - **Claimed invariant:** with `VEJAS_REQUIRE_APPROVAL=1`, the runtime
-  **refuses to start** unless `VEJAS_TOKEN` (the agent's, for `/mcp`) and
-  `VEJAS_APPROVAL_TOKEN` (the human's) are both set and differ. Until
+  **refuses to start** unless `VEJAS_TOKEN` (the operator's) and
+  `VEJAS_APPROVAL_TOKEN` (the human's) are both set and differ. `/mcp` takes
+  the agent's credential, `VEJAS_AGENT_TOKEN`, alone: it refuses
+  `VEJAS_TOKEN`, stays closed without the agent's credential, and takes a
+  JSON-RPC batch of 10 calls at most. `tools/list` shows the tools the list
+  serves and the flow tools; a flow tool lives in a file the runtime runs,
+  and a name two files give serves neither. Until
   2026-12 it refused only a missing approval token, although this section
   said it refused a shared one: it started with no `VEJAS_TOKEN`, which left
   the business API and every write open to any caller, and with the two tokens
@@ -83,9 +93,12 @@ pressure-test.
   at approval, on the values. Approve takes a confirmation that names the
   proposal, and the review page does not move under the pointer. Approvals of
   one file run one at a time, within one runtime.
-- **Known open doors:** `VEJAS_TOKEN` also opens the business API (`/api`
-  flows run live) and `POST /reload`, so an agent that holds it and reaches
-  the port over plain HTTP calls both. When `VEJAS_TENANT` is set, the
+- **Known open doors:** the reads take no credential, so an agent that
+  reaches the port reads them; the governed-mode guide lists them. The line
+  assumes the agent holds nothing else: no `VEJAS_TOKEN`, no NATS
+  credential, no shell on the runtime's host. Until 2026-12 the agent held
+  `VEJAS_TOKEN`, which also opened the business API and `POST /reload`. When
+  `VEJAS_TENANT` is set, the
   control channel (`docs/CONTROL.md`) runs `probe` (a connector's probe, which
   can act on the system it reaches), `reload`, `restart` (a unit) and
   `rotate_requested` (a secret flagged for rotation in the panel) for whoever
@@ -104,7 +117,11 @@ pressure-test.
   (`e2e/approval-shows-change.sh`).
   Confirm the audit record (`VEJAS_AUDIT`) survives the proposal aging out of the KV
   queue. Call every built-in tool with the agent's token and confirm each
-  answer matches the list. Confirm no mutation door (MCP or raw HTTP) other
+  answer matches the list. Present the agent's token on every route but
+  `/mcp` (each must answer `403`), and `VEJAS_TOKEN` on governed `/mcp`
+  (must be refused); start with the agent's token equal to either other
+  (must refuse to start); send an 11-call batch and pass the rate
+  (`e2e/agent-door.sh`). Confirm no mutation door (MCP or raw HTTP) other
   than the known open doors skips the gate.
 
 ### S3 — Exec drivers (`exec-source`, `exec-stream-source`, `exec-sink`, `exec-rpc`)

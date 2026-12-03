@@ -11,7 +11,7 @@ directory is a complete system.
 | `NATS_URL` | `nats://127.0.0.1:4222` | The bus. The only infrastructure dependency (ADR-0002). |
 | `VEJAS_ROOT` | `.` | Root directory: `flows/`, `connectors/`, `services/`, `packages/`, `tests/vjs/`. |
 | `VEJAS_HTTP_ADDR` | `127.0.0.1:8686` (the image sets `0.0.0.0:8686`) | Panel + HTTP API + `/mcp` listen address. Past loopback with no `VEJAS_TOKEN`, the runtime warns at boot. |
-| `VEJAS_TOKEN` | *(unset)* | When set, the whole mutating surface (including `/mcp`) requires `Authorization: Bearer`. |
+| `VEJAS_TOKEN` | *(unset)* | When set, the whole mutating surface (including `/mcp`) requires `Authorization: Bearer`. In governed mode `/mcp` refuses it and takes `VEJAS_AGENT_TOKEN` alone. |
 | `VEJAS_SUBJECT_ROOT` | `vx` | Bus subject prefix. |
 | `VEJAS_STREAM` | `VEJAS` | JetStream stream name the runtime creates/uses. |
 | `VEJAS_ACK_WAIT_SECS` | `30` | Redelivery window per consumer. Floor is 1s — JetStream silently rejects less. Cluster guidance: 3–5s. |
@@ -49,6 +49,8 @@ directory is a complete system.
 |---|---|
 | `VEJAS_REQUIRE_APPROVAL=1` | Agents propose, a human approves: a change through `/mcp` or HTTP is refused, a tool says what to do instead (a proposal, or a change a human makes in the repository or the secret store), and `/mcp` serves its list of tools ([governed mode](../guides/governed-mode.md)). Needs `VEJAS_TOKEN` and `VEJAS_APPROVAL_TOKEN`, set and different. `1` or `true` turns it on, `0`, `false` or no value leaves it off, and the runtime refuses to start on any other value. |
 | `VEJAS_APPROVAL_TOKEN` | The **human** approval credential (`X-Approval-Token` header). In governed mode the runtime refuses to start without it, without `VEJAS_TOKEN`, or with the two equal. |
+| `VEJAS_AGENT_TOKEN` | The **agent's** credential (`Authorization: Bearer`, ADR-0045). It opens `/mcp` and nothing else: every other route answers it 403. In governed mode `/mcp` takes it alone, and stays closed without it. Outside governed mode `/mcp` takes it or `VEJAS_TOKEN`. When set, it must differ from `VEJAS_TOKEN` and `VEJAS_APPROVAL_TOKEN`, in every mode, or the runtime refuses to start. No process the runtime starts inherits it. |
+| `VEJAS_AGENT_RATE` | Calls a minute on the agent's credential, each call of a batch included: `60` by default, a whole number from 1 to 10000, and the runtime refuses to start on any other value. Past it a call is refused with the reason (429), and nothing waits. Each instance of a cluster counts its own. In governed mode a batch holds 10 calls at most. |
 
 ## Observability (ADR-0016)
 

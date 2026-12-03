@@ -146,7 +146,8 @@ drawing the route.
 - **Governed mode** — with `VEJAS_REQUIRE_APPROVAL=1`, agents propose and a
   human approves. A change to a flow, a connector or a secret, through MCP or
   HTTP, must be proposed; the MCP tools that reach a system are refused; and
-  approval takes a token the agent never holds. (ADR-0024)
+  approval takes a token the agent never holds. The agent's own credential
+  opens the MCP endpoint and nothing else. (ADR-0024, ADR-0045)
 - **MCP & API** — the runtime is its own MCP server; a flow that declares
   `tool "…"` becomes a first-class MCP tool, and one that declares
   `api "VERB /path"` becomes a synchronous HTTP endpoint with an auto-generated
@@ -173,8 +174,9 @@ surface can write flows and run commands (exec connectors). The binary listens o
 publishes the port on localhost only. The image binds `0.0.0.0` inside the
 container, so a bare `docker run -p 8686:8686` exposes it: set `VEJAS_TOKEN` first,
 and the runtime warns at boot if you did not. With `VEJAS_TOKEN` set, every write
-(POST, `/mcp` included) requires `Authorization: Bearer <token>`. The webhook port
-(8787) only publishes events onto the bus.
+(POST, `/mcp` included) requires `Authorization: Bearer <token>`. An agent can hold
+its own credential, `VEJAS_AGENT_TOKEN`, which opens `/mcp` and nothing else. The
+webhook port (8787) only publishes events onto the bus.
 
 ## License
 

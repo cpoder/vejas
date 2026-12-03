@@ -9,22 +9,47 @@ agents **propose**, a human **approves** (ADR-0024).
 
 ```
 VEJAS_REQUIRE_APPROVAL=1
-VEJAS_TOKEN=<the agent's credential>
-VEJAS_APPROVAL_TOKEN=<the human's credential, a different value>
+VEJAS_TOKEN=<the operator's credential>
+VEJAS_APPROVAL_TOKEN=<the human's credential, for approvals>
+VEJAS_AGENT_TOKEN=<the agent's credential, for /mcp>
 ```
 
-The runtime **refuses to start** in governed mode unless both tokens are set
-and differ. The agent holds `VEJAS_TOKEN` to reach `/mcp`, so with one value
-for both it would approve its own change. Without `VEJAS_TOKEN`, the business
-API (`/api`), `/mcp` and every write take no credential at all. Earlier
-versions checked only that `VEJAS_APPROVAL_TOKEN` was set, although this page
-said they refused a shared one.
+The runtime **refuses to start** in governed mode unless `VEJAS_TOKEN` and
+`VEJAS_APPROVAL_TOKEN` are both set and differ. Without `VEJAS_TOKEN`, the
+business API (`/api`) and every write take no credential at all, and with
+one value for both, whoever deploys also approves. Earlier versions checked
+only that `VEJAS_APPROVAL_TOKEN` was set, although this page said they
+refused a shared one.
+
+`VEJAS_AGENT_TOKEN`, when set, must differ from the two others, in every
+mode, or the runtime refuses to start. Without it, governed mode keeps
+`/mcp` closed, and says why at start and to each request.
+
+## The agent's credential
+
+- **It opens `/mcp` and nothing else.** In governed mode `/mcp` takes it
+  alone and refuses `VEJAS_TOKEN`. Every other route refuses it with `403`:
+  the routes that write, the business API (`/api`), the approval routes and
+  the reads. Earlier versions gave the agent `VEJAS_TOKEN`: an MCP client set
+  up that way must now present `VEJAS_AGENT_TOKEN`. Outside governed mode
+  `/mcp` takes either.
+- **No process the runtime starts inherits it.** A connector's command and
+  the agent CLI get neither it, nor `VEJAS_TOKEN`, nor the approval token.
+- **It has a rate**, `VEJAS_AGENT_RATE` calls a minute: 60 by default, a
+  whole number from 1 to 10000, and any other value stops the start. Each
+  call counts, each call of a batch too. Past the rate a call is refused
+  with the reason and the time until the next one is taken: `429` for a
+  single call, an error for each call of a batch. Nothing waits. Each
+  instance of a cluster counts its own.
+- **A batch holds 10 calls at most.** In governed mode a longer JSON-RPC
+  batch is refused whole, with `400`, and none of its calls runs.
 
 ## What changes
 
 **The agent's door is a list.** In governed mode `/mcp` serves each built-in
 tool as the runtime's list says, and refuses a built-in tool the list does not
-name:
+name. `tools/list` shows the tools served and the tools flows declare, and
+nothing else:
 
 - **Served:** the tools that read the runtime's state or run in shadow:
   `vejas_topology`, `vejas_graph`, `vejas_surface`, `vejas_language`,
@@ -33,7 +58,10 @@ name:
   `vejas_drivers`, `vejas_secrets` (statuses, never values), `vejas_trace`,
   `vejas_dlq`, `vejas_propose`, `vejas_proposals`, and `sap_list` and
   `sap_describe`, which read the remote system's catalog. A tool a flow
-  declares (`tool "…"`) runs in shadow, a dry run.
+  declares (`tool "…"`) runs in shadow, a dry run. It lives in a file the
+  runtime runs: a file of a disabled package, or whose name starts with
+  `_`, gives no tool. When two files give one name, neither is served, and
+  a call names both ([MCP tools](../reference/mcp-tools.md)).
 - **Proposed instead:** the tools that change a literal
   (`vejas_set_literal`, `vejas_rollback_literal`) answer:
 
@@ -71,11 +99,31 @@ refused, and `POST /dlq/replay|purge`, `/hold/release|probe` and
 `/connectors/test` answer 409 without the `X-Approval-Token` header. The panel
 asks for the token when it needs it.
 
-**What it does not gate yet.** `VEJAS_TOKEN` also opens the business API,
-where an `api` flow runs live, and `POST /reload`, the operator's reload after
-a deploy. An agent that holds `VEJAS_TOKEN` and reaches the port over plain
-HTTP can call both. Keep the port off the agent's network until the agent has
-a credential of its own.
+## What stays open to the agent
+
+The line holds while the agent holds its credential and nothing else: no
+`VEJAS_TOKEN`, no NATS credential, no shell on the runtime's host, and no
+way to post to an `http-in` source or to publish on a subject a connector
+consumes. A publish on a sink's subject is an action.
+
+The reads take no credential, so an agent that reaches the port can call
+them. Its own credential is refused there, as everywhere but `/mcp`.
+
+| Read | What it shows |
+|---|---|
+| `GET /`, `GET /panel` | the panel |
+| `GET /healthz`, `GET /metrics`, `GET /evictions` | health, metrics, version evictions |
+| `GET /topology`, `GET /graph`, `GET /drivers` | what runs, how it connects, the drivers |
+| `GET /surface`, `GET /surface/canary` | the business surface, the canary's state |
+| `GET /file`, `GET /fixture`, `GET /preview`, `GET /rules`, `GET /shape` | a file under the root as written, its fixture, and what the runtime reads of it |
+| `GET /events`, `GET /dlq`, `GET /traces`, `GET /traces/{id}` | recent messages, dead letters, the trace record |
+| `GET /secrets` | each secret's status, never its value |
+| `GET /proposals` | the queue |
+| `GET /api/openapi.json`, an `api` flow on `GET` that writes nothing to the bus | the business API's reads |
+
+`GET /file` shows a credential written in a file: keep credentials in the
+secret store. Where these reads must stay out of the agent's reach, put a
+proxy in front that lets the agent's network reach `/mcp` alone.
 
 ## The flow
 

@@ -245,11 +245,13 @@ actual broker and back.
 > From here on, no agent lands a change directly. Everything goes through
 > me.
 
-Two env vars make governance a product step instead of a convention
-(ADR-0024): `VEJAS_REQUIRE_APPROVAL=1`, and `VEJAS_APPROVAL_TOKEN` — a
-credential **distinct from the agent's** `VEJAS_TOKEN`, so holding the MCP
-key never implies holding the approve key. The runtime refuses to start
-governed without both, or with the two equal. Then, validated live:
+Three env vars make governance a product step instead of a convention
+(ADR-0024, ADR-0045): `VEJAS_REQUIRE_APPROVAL=1`; `VEJAS_APPROVAL_TOKEN`, the
+human's credential, **distinct from** `VEJAS_TOKEN`; and `VEJAS_AGENT_TOKEN`,
+the agent's own, which opens `/mcp` and nothing else. Holding the MCP key
+never implies holding the approve key. The runtime refuses to start governed
+without `VEJAS_TOKEN` and `VEJAS_APPROVAL_TOKEN`, or with two of the three
+equal, and keeps `/mcp` closed without the agent's. Then, validated live:
 
 1. Any direct write — agent tool or `POST /surface/set` — answers with the
    didactic refusal: *"approval required: submit a proposal (vejas_propose,

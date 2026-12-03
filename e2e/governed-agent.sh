@@ -1,6 +1,7 @@
 #!/bin/bash
-# What an agent holding only VEJAS_TOKEN can reach in governed mode, and what an
-# open GET can read at all (ADR-0008, ADR-0024). Secret values are write-only:
+# What an agent holding only its own credential, VEJAS_AGENT_TOKEN, can reach in
+# governed mode, and what an open GET can read at all (ADR-0008, ADR-0024,
+# ADR-0045). Secret values are write-only:
 # every path that SHOWS a run evaluates it in shadow, so a secret comes back as
 # the placeholder <secret:path/key>, while a real run still gets the value. A
 # time-travel candidate is arbitrary code, so this cannot be a filter on the
@@ -24,6 +25,7 @@ ko(){ echo "  ✗ $1"; fail=1; }
 SECRET="canary-s3cret-$$"
 AGENT="agent-tok-$$"
 HUMAN="human-tok-$$"
+OPER="operator-tok-$$"
 H="http://127.0.0.1:8749"
 URL=nats://127.0.0.1:4278
 PLACEHOLDER='<secret:demo/key>'
@@ -45,7 +47,8 @@ printf '# connector: exec_env\ndriver "exec-sink"\nSUBJECT = "vx.execenv"\nENV =
 nats-server -js -sd "$S/n" -a 127.0.0.1 -p 4278 > /dev/null 2>&1 & NP=$!
 sleep 0.5
 NATS_URL=$URL VEJAS_ROOT="$R" VEJAS_HTTP_ADDR=127.0.0.1:8749 \
-  VEJAS_REQUIRE_APPROVAL=1 VEJAS_TOKEN=$AGENT VEJAS_APPROVAL_TOKEN=$HUMAN \
+  VEJAS_REQUIRE_APPROVAL=1 VEJAS_TOKEN=$OPER VEJAS_APPROVAL_TOKEN=$HUMAN \
+  VEJAS_AGENT_TOKEN=$AGENT VEJAS_AGENT_RATE=10000 \
   VEJAS_SECRET_DEMO_KEY=$SECRET "$BIN" > "$S/rt.log" 2>&1 & RT=$!
 until curl -sf -o /dev/null "$H/healthz"; do sleep 0.1; done
 
@@ -119,6 +122,7 @@ bury(){ # a dead letter on the bus, as the runtime parks one
     > /dev/null 2>&1
 }
 BEARER="Authorization: Bearer $AGENT"
+OPERATOR="Authorization: Bearer $OPER"
 JSON='Content-Type: application/json'
 dead_letters > /dev/null   # ensures the stream
 bury 9
@@ -128,9 +132,13 @@ mcp vejas_dlq_purge '{"unit":"flow:sdemo"}' | grep -q 'human action' \
 mcp vejas_dlq_replay '{"unit":"flow:sdemo"}' | grep -q 'human action' \
   && ok "vejas_dlq_replay refused" || ko "vejas_dlq_replay NOT governed"
 C=$(code -X POST -H "$BEARER" -H "$JSON" -d '{}' "$H/dlq/purge")
-[ "$C" = "409" ] && ok "POST /dlq/purge with the agent's token: $C" || ko "/dlq/purge NOT governed ($C)"
+[ "$C" = "403" ] && ok "POST /dlq/purge with the agent's token: $C" || ko "/dlq/purge on the agent's token ($C)"
 C=$(code -X POST -H "$BEARER" -H "$JSON" -d '{}' "$H/dlq/replay")
-[ "$C" = "409" ] && ok "POST /dlq/replay with the agent's token: $C" || ko "/dlq/replay NOT governed ($C)"
+[ "$C" = "403" ] && ok "POST /dlq/replay with the agent's token: $C" || ko "/dlq/replay on the agent's token ($C)"
+C=$(code -X POST -H "$OPERATOR" -H "$JSON" -d '{}' "$H/dlq/purge")
+[ "$C" = "409" ] && ok "POST /dlq/purge with VEJAS_TOKEN: $C" || ko "/dlq/purge NOT governed ($C)"
+C=$(code -X POST -H "$OPERATOR" -H "$JSON" -d '{}' "$H/dlq/replay")
+[ "$C" = "409" ] && ok "POST /dlq/replay with VEJAS_TOKEN: $C" || ko "/dlq/replay NOT governed ($C)"
 C=$(code -X POST -H "X-Approval-Token: wrong" -H "$JSON" -d '{}' "$H/dlq/purge")
 [ "$C" = "401" ] && ok "a wrong approval token: $C" || ko "a wrong approval token got $C"
 C=$(code -X POST -H "$JSON" -d '{}' "$H/dlq/purge")
@@ -157,7 +165,7 @@ nats -s $URL pub vx.execenv '{}' > /dev/null 2>&1
 for _ in $(seq 1 50); do [ -s "$S/child.env" ] && break; sleep 0.1; done
 [ -s "$S/child.env" ] || ko "the exec child never ran"
 grep -q "^DECLARED=$SECRET" "$S/child.env" && ok "a declared secret reaches it" || ko "the declared secret is gone"
-LEAKS=$(grep -cE "^VEJAS_(TOKEN|APPROVAL_TOKEN|SECRET_)|$HUMAN|$AGENT" "$S/child.env")
+LEAKS=$(grep -cE "^VEJAS_(TOKEN|APPROVAL_TOKEN|AGENT_TOKEN|SECRET_)|$HUMAN|$AGENT|$OPER" "$S/child.env")
 [ "$LEAKS" = "0" ] && ok "no runtime credential by inheritance" || ko "$LEAKS credential line(s) inherited"
 
 echo "── the human can decide from the panel with both tokens set"
@@ -165,7 +173,9 @@ C=$(code -X POST -H "X-Approval-Token: $HUMAN" "$H/proposals/nope/approve")
 [ "$C" = "422" ] && ok "approve passes the write gate on the approval token alone ($C: no such proposal)" \
   || ko "approve got $C"
 C=$(code -X POST -H "$BEARER" "$H/proposals/nope/approve")
-[ "$C" = "401" ] && ok "the agent's token still cannot approve ($C)" || ko "the agent's token got $C on approve"
+[ "$C" = "403" ] && ok "the agent's token still cannot approve ($C)" || ko "the agent's token got $C on approve"
+C=$(code -X POST -H "$OPERATOR" "$H/proposals/nope/approve")
+[ "$C" = "401" ] && ok "nor can VEJAS_TOKEN ($C)" || ko "VEJAS_TOKEN got $C on approve"
 
 [ $fail -eq 0 ] && echo "GOVERNED AGENT SURFACE HOLDS" || echo "GOVERNED AGENT SURFACE REGRESSION — do not ship"
 exit $fail
