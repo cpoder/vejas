@@ -10,7 +10,9 @@ use std::time::{Duration, Instant};
 
 use rskafka::client::error::{Error as KafkaError, ProtocolError};
 use rskafka::client::partition::{OffsetAt, PartitionClient, RawFetch, UnknownTopicHandling};
-use tokio::sync::watch;
+use std::future::Future;
+
+use tokio::sync::{watch, Semaphore};
 use vejas_connector::lease::Held;
 use vejas_connector::HopEvent;
 
@@ -295,13 +297,10 @@ pub(super) async fn run(unit: Arc<Unit>, held: Held, mut stop: watch::Receiver<b
         if raw.is_empty() {
             continue;
         }
-        let permit = tokio::select! {
-            biased;
-            _ = stop.changed() => return Exit::Stopped { next: Some(next), committed: commits.committed },
-            permit = super::decodes().acquire_owned() => permit.expect("the decodes semaphore is never closed"),
+        let published = under_permit(super::decodes(), &mut stop, task.publish(raw, refused_before, next)).await;
+        let Some((outcome, tally)) = published else {
+            return Exit::Stopped { next: Some(next), committed: commits.committed };
         };
-        let (outcome, tally) = task.publish(raw, refused_before, next).await;
-        drop(permit);
         task.count(tally);
         match outcome {
             // a response with bytes and no batch read whole: fetched again at
@@ -348,6 +347,20 @@ fn hint(e: &KafkaError) -> String {
     } else {
         text
     }
+}
+
+/// Run `work` under a permit of `decodes`, the instance's bound on the
+/// fetches that decode at once (rule 5); None when told to stop while it
+/// waits for one.
+async fn under_permit<T>(decodes: Arc<Semaphore>, stop: &mut watch::Receiver<bool>, work: impl Future<Output = T>) -> Option<T> {
+    let permit = tokio::select! {
+        biased;
+        _ = stop.changed() => return None,
+        permit = decodes.acquire_owned() => permit.expect("the decodes semaphore is never closed"),
+    };
+    let done = work.await;
+    drop(permit);
+    Some(done)
 }
 
 /// Wait `pause`, or until told to stop: true when told.
@@ -412,14 +425,7 @@ impl Task {
     async fn commit(&self, next: i64) -> Fenced {
         let unit = self.unit.clone();
         let held = self.held;
-        blocking(move || {
-            fence_then_put(
-                || unit.share.renew(held),
-                || unit.offsets.put(&unit.offset_key(held.part), next.to_string()).map(drop),
-            )
-        })
-        .await
-        .unwrap_or_else(Fenced::Failed)
+        blocking(move || unit.commit(held, next)).await.unwrap_or_else(Fenced::Failed)
     }
 
     /// A client for the partition, tried again until it comes, or the unit
@@ -619,6 +625,50 @@ mod tests {
         assert_eq!(fence_then_put(|| true, || { put += 1; Ok(()) }), Fenced::Committed);
         assert_eq!(put, 1);
         assert_eq!(fence_then_put(|| true, || Err("down".into())), Fenced::Failed("down".into()));
+    }
+
+    // Rule 5: the fetches that decode at once, across the partitions and
+    // the units of an instance, are the permits of one semaphore.
+    #[tokio::test(flavor = "current_thread")]
+    async fn no_more_fetches_decode_at_once_than_the_permits() {
+        use std::sync::atomic::AtomicUsize;
+        let decodes = Arc::new(Semaphore::new(2));
+        let (inside, most) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let (_tell, stop) = watch::channel(false);
+        let mut tasks = Vec::new();
+        for _ in 0..6 {
+            let (decodes, inside, most, mut stop) = (decodes.clone(), inside.clone(), most.clone(), stop.clone());
+            tasks.push(tokio::spawn(async move {
+                under_permit(decodes, &mut stop, async {
+                    most.fetch_max(inside.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    inside.fetch_sub(1, Ordering::SeqCst);
+                })
+                .await
+            }));
+        }
+        for task in tasks {
+            assert_eq!(task.await.unwrap(), Some(()));
+        }
+        assert_eq!(most.load(Ordering::SeqCst), 2);
+        // told to stop while it waits for a permit: it stops waiting
+        let all = decodes.clone().acquire_many_owned(2).await.unwrap();
+        let (tell, mut stop) = watch::channel(false);
+        let waiting = tokio::spawn(async move { under_permit(decodes, &mut stop, async {}).await });
+        tell.send(true).unwrap();
+        assert_eq!(waiting.await.unwrap(), None);
+        drop(all);
+    }
+
+    // The broker refused the login: the unit stops. A failure on the way
+    // there, a token that could not be fetched, may clear.
+    #[test]
+    fn a_refused_login_is_told_from_a_failure_that_may_clear() {
+        use rskafka::{ConnectionError, SaslError};
+        let refused = KafkaError::Connection(ConnectionError::SaslFailed(SaslError::Mechanism("the server's proof is wrong".into())));
+        assert_eq!(refused_login(&refused).as_deref(), Some("Sasl handshake failed: SASL exchange failed: the server's proof is wrong"));
+        let callback = KafkaError::Connection(ConnectionError::SaslFailed(SaslError::Callback("the token endpoint is down".into())));
+        assert_eq!(refused_login(&callback), None);
     }
 
     // Rule 3: the fetch waits well under a fifth of the lease TTL.

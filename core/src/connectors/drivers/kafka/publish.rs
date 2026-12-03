@@ -349,6 +349,8 @@ pub(super) mod tests {
         pub copies: Vec<i64>,
         pub confirms: usize,
         pub limit: usize,
+        /// The dead letters cannot be parked.
+        pub unparked: bool,
     }
 
     fn offset_of(envelope: &Envelope) -> i64 {
@@ -385,6 +387,9 @@ pub(super) mod tests {
             Ok(answered)
         }
         fn dead_letter(&mut self, reason: &str, size: usize, from: &[(&str, &str)]) -> Result<(), String> {
+            if self.unparked {
+                return Err("the dead-letter stream does not answer".into());
+            }
             self.letters.push((reason.into(), size, from.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()));
             Ok(())
         }
@@ -705,6 +710,27 @@ pub(super) mod tests {
         let outcome = again.run(raw(15, 100, corrupt(five())), &mut out, &mut tally);
         assert_eq!(outcome, Outcome::Skipped { next: 16, first: 10 });
         assert_eq!((out.letters.len(), tally.batches_refused), (1, 1));
+    }
+
+    // The dead letter comes before the move past what it holds (ADR-0044,
+    // point 3): when it cannot be parked, the partition holds there, and
+    // nothing past it is committed.
+    #[test]
+    fn a_letter_that_cannot_be_parked_holds_the_partition() {
+        let hops = Hops::default();
+        let mut out = Fake { refuse: vec![(12, true)], unparked: true, ..Fake::default() };
+        let mut tally = Tally::default();
+        let outcome = fetch(&hops).run(raw(10, 15, five()), &mut out, &mut tally);
+        let Outcome::Held { next, reason } = outcome else { panic!("{outcome:?}") };
+        assert_eq!(next, 12);
+        assert!(reason.contains("could not be parked"), "{reason}");
+        assert_eq!(tally.refused, 0);
+        // a batch it cannot read: held at the offset fetched
+        let mut out = Fake { unparked: true, ..Fake::default() };
+        let mut tally = Tally::default();
+        let outcome = fetch(&hops).run(raw(10, 100, corrupt(five())), &mut out, &mut tally);
+        assert!(matches!(outcome, Outcome::Held { next: 10, .. }), "{outcome:?}");
+        assert_eq!(tally.batches_refused, 0);
     }
 
     #[test]

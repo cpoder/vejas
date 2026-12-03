@@ -88,7 +88,7 @@ use crate::connectors::{Ctx, Driver};
 use crate::metrics;
 
 use connection::Connection;
-use partition::{Exit, FirstStart, Health};
+use partition::{Exit, Fenced, FirstStart, Health};
 
 /// The decode budget of one fetch, unless VEJAS_KAFKA_DECODE_BYTES says.
 const DECODE_BYTES: usize = 32 << 20;
@@ -227,6 +227,23 @@ impl Unit {
     /// Where a partition's next offset is kept.
     pub fn offset_key(&self, part: u32) -> String {
         format!("{}.{part}", self.keys)
+    }
+
+    /// Every commit of a partition's offset: the lease renewed first, and
+    /// nothing written when it is lost (rule 2). It waits on the bus, so it
+    /// runs on the unit's thread or in `spawn_blocking` (rule 1).
+    pub fn commit(&self, held: Held, next: i64) -> Fenced {
+        let fenced = partition::fence_then_put(
+            || self.share.renew(held),
+            || self.offsets.put(&self.offset_key(held.part), next.to_string()).map(drop),
+        );
+        if fenced == Fenced::Lost {
+            eprintln!(
+                "[{}] kafka-in {}/{}: the lease is lost, so offset {next} is not committed; the instance that holds the partition now reads on from its own commit",
+                self.name, self.settings.topic, held.part
+            );
+        }
+        fenced
     }
 }
 
@@ -390,7 +407,7 @@ fn steps(ctx: &Ctx, rt: &tokio::runtime::Runtime, unit: &Arc<Unit>, mut parts: u
         }
         let now = seen.load(Ordering::Relaxed);
         if now != parts {
-            eprintln!("[{}] kafka-in topic {}: {parts} partitions, {now} now", unit.name, unit.settings.topic);
+            eprintln!("[{}] kafka-in topic {}: {now} partitions now, {parts} before", unit.name, unit.settings.topic);
             parts = now;
             unit.share.set_parts(parts);
         }
@@ -435,7 +452,8 @@ fn steps(ctx: &Ctx, rt: &tokio::runtime::Runtime, unit: &Arc<Unit>, mut parts: u
             }
         }
         metrics::kafka(&unit.name, |k| k.held = tasks.len() as u64);
-        rt.block_on(tokio::time::sleep(STEP));
+        // the sleep is made inside the runtime, whose timer it needs
+        rt.block_on(async { tokio::time::sleep(STEP).await });
     };
     // stop: every task, each committed behind its fence
     let _ = metadata_stop.send(true);
@@ -465,11 +483,7 @@ fn steps(ctx: &Ctx, rt: &tokio::runtime::Runtime, unit: &Arc<Unit>, mut parts: u
 fn settle(unit: &Unit, held: Held, exit: Exit) {
     if let Exit::Stopped { next: Some(next), committed } = exit {
         if committed != Some(next) {
-            let fenced = partition::fence_then_put(
-                || unit.share.renew(held),
-                || unit.offsets.put(&unit.offset_key(held.part), next.to_string()).map(drop),
-            );
-            if let partition::Fenced::Failed(e) = fenced {
+            if let Fenced::Failed(e) = unit.commit(held, next) {
                 eprintln!("[{}] kafka-in {}/{}: the commit of offset {next} failed: {e}", unit.name, unit.settings.topic, held.part);
             }
         }
