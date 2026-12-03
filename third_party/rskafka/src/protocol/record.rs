@@ -3505,10 +3505,6 @@ mod tests {
         refused_by_limit(&headers, LIMIT, "40,000 empty headers");
     }
 
-    /// Vejas patch (ADR-0044): the budget is the fetch's. Batches that each
-    /// fit in it but not all together are read up to the one that would go
-    /// past it, and the reading stops there; a batch past it alone stops the
-    /// reading at once.
     /// Vejas patch (ADR-0044): the count that sizes the batches' list stops
     /// at a length no batch has, below the 49 bytes of a header with no
     /// record, so a response of short entries reserves nothing for them.
@@ -3553,6 +3549,10 @@ mod tests {
         assert!(held < 64 * 1024, "{held} bytes held for a set of no batch");
     }
 
+    /// Vejas patch (ADR-0044): the budget is the fetch's. Batches that each
+    /// fit in it but not all together are read up to the one that would go
+    /// past it, and the reading stops there; a batch past it alone stops the
+    /// reading at once.
     #[test]
     fn test_the_budget_is_shared_by_the_batches_of_a_record_set() {
         const KIB: usize = 1024;
