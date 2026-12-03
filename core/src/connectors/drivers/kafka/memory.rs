@@ -1,11 +1,9 @@
 //! What one fetch takes while it decodes and publishes, measured (ADR-0044,
 //! rule 5): the `N·(B + S + max(P + 4 MiB, 2K + m))` term of the driver's
 //! bound, one permit's share, for the inputs that reach each of its parts.
-//! The heap of this thread is counted by a counting allocator, the process's
-//! for every test of the runtime, which counts only while a measure runs.
+//! The heap of this thread is counted by the runtime's allocator, which
+//! counts what each thread holds (`crate::budget`).
 
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::cell::Cell;
 use std::io::Write;
 
 use bytes::Bytes;
@@ -17,70 +15,11 @@ use super::mapping::Mapping;
 use super::publish::tests::{records_body, sealed};
 use super::publish::{Fetch, Out, Outcome, Skips, Tally, CHUNK_BYTES};
 
-struct Counting;
-
-thread_local! {
-    /// What this thread allocated less what it freed since its measure
-    /// began, and the peak of that; none when no measure runs.
-    static HELD: Cell<Option<(isize, isize)>> = const { Cell::new(None) };
-}
-
-fn count(bytes: isize) {
-    // a thread being torn down counts nothing
-    let _ = HELD.try_with(|held| {
-        if let Some((now, peak)) = held.get() {
-            let now = now + bytes;
-            held.set(Some((now, peak.max(now))));
-        }
-    });
-}
-
-fn signed(n: usize) -> isize {
-    isize::try_from(n).unwrap_or(isize::MAX)
-}
-
-// SAFETY: each call is the system allocator's, with the same arguments
-unsafe impl GlobalAlloc for Counting {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let p = unsafe { System.alloc(layout) };
-        if !p.is_null() {
-            count(signed(layout.size()));
-        }
-        p
-    }
-
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        let p = unsafe { System.alloc_zeroed(layout) };
-        if !p.is_null() {
-            count(signed(layout.size()));
-        }
-        p
-    }
-
-    unsafe fn dealloc(&self, p: *mut u8, layout: Layout) {
-        unsafe { System.dealloc(p, layout) };
-        count(-signed(layout.size()));
-    }
-
-    unsafe fn realloc(&self, p: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        let q = unsafe { System.realloc(p, layout, new_size) };
-        if !q.is_null() {
-            count(signed(new_size) - signed(layout.size()));
-        }
-        q
-    }
-}
-
-#[global_allocator]
-static COUNTING: Counting = Counting;
-
 /// Run `f`, and give what it returned and the most the heap held, on this
 /// thread, above what it held before.
 fn peak<T>(f: impl FnOnce() -> T) -> (T, usize) {
-    HELD.with(|held| held.set(Some((0, 0))));
-    let out = f();
-    let (_, peak) = HELD.with(|held| held.take()).expect("a measure runs");
-    (out, usize::try_from(peak).unwrap_or(0))
+    let (out, _, peak) = crate::budget::held_while(f);
+    (out, peak)
 }
 
 const MIB: usize = 1 << 20;
@@ -277,10 +216,7 @@ fn a_response_of_small_batches_stays_within_the_bound() {
 
 /// The heap held once `f` returns, and its peak while it ran.
 fn held_and_peak<T>(f: impl FnOnce() -> T) -> (T, isize, usize) {
-    HELD.with(|held| held.set(Some((0, 0))));
-    let out = f();
-    let (now, peak) = HELD.with(|held| held.take()).expect("a measure runs");
-    (out, now, usize::try_from(peak).unwrap_or(0))
+    crate::budget::held_while(f)
 }
 
 /// One record whose only header stays in Kafka: its name `name_len` bytes

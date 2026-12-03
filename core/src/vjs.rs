@@ -2304,6 +2304,9 @@ pub struct Engine {
     /// service gave, which a call to it answers with, and which its catch
     /// takes now, whatever its deliveries.
     releasing: Option<crate::connectors::answer::Failure>,
+    /// What the run spends of its budget (`crate::budget`): started anew by
+    /// each run, and spent by the services it invokes as well.
+    meter: crate::budget::Meter,
 }
 
 /// The keys a flow's runs remembered (ADR-0039, point 4), which `seen` reads.
@@ -2344,10 +2347,29 @@ pub fn window_of(text: &str) -> Result<std::time::Duration, String> {
 
 /// The text of a key `seen` and `remember` take: a string as it is, another
 /// value as JSON writes it. Null is no key.
-fn key_of(value: &Value, what: &str) -> Result<String, String> {
+fn key_of(value: Value, what: &str, meter: &mut crate::budget::Meter) -> Result<String, String> {
     match value {
         Value::Null => Err(format!("{what} takes a key, and this one is null")),
-        other => Ok(to_display(other)),
+        other => text_of(other, meter),
+    }
+}
+
+/// A value as a text: a string as it is, null as nothing, another value as
+/// JSON writes it, within the budget of one value (`budget::VALUE`).
+fn text_of(v: Value, meter: &mut crate::budget::Meter) -> Result<String, String> {
+    match v {
+        Value::Null => Ok(String::new()),
+        Value::String(s) => Ok(s),
+        other => meter.json_text(&other),
+    }
+}
+
+/// A value as an error names it: its JSON, cut past 120 bytes, so that an
+/// error never holds a whole value.
+fn brief(v: &Value) -> String {
+    match crate::budget::json_head(v, 120) {
+        (text, false) => text,
+        (text, true) => text + "…",
     }
 }
 
@@ -2710,7 +2732,12 @@ impl Engine {
             delivery: None,
             memory: None,
             releasing: None,
+            meter: crate::budget::Meter::start(crate::budget::STEPS),
         }
+    }
+    /// The steps the last run took.
+    pub fn spent(&self) -> u64 {
+        self.meter.spent()
     }
     /// Call a service that answers (ADR-0032), carrying the trace of `hop`, the
     /// invoke's span, or else of the run. A run that is shown calls nothing: it
@@ -2729,7 +2756,7 @@ impl Engine {
                 let settings: Vec<&str> = declared.settings.iter().map(String::as_str).collect();
                 crate::connectors::answer::fits(url, &given, &settings).map_err(|e| format!("{name}: {e}"))?;
             }
-            let mut call: String = args.iter().map(|(k, v)| format!("{k}: {v}")).collect::<Vec<_>>().join(", ");
+            let mut call: String = args.iter().map(|(k, v)| format!("{k}: {}", brief(v))).collect::<Vec<_>>().join(", ");
             if call.len() > 200 {
                 let cut = (0..=200).rev().find(|&i| call.is_char_boundary(i)).unwrap_or(0);
                 call.truncate(cut);
@@ -2805,7 +2832,8 @@ impl Engine {
     /// delivery may answer fails the run, so that the message comes back,
     /// and so does a call a run that is shown could not make.
     fn caught(&mut self, error: &str) -> Option<Value> {
-        if self.unrecorded.is_some() {
+        // a run past its budget ends there
+        if self.unrecorded.is_some() || self.meter.over() {
             return None;
         }
         let attempt = self.delivery.unwrap_or(1);
@@ -3331,7 +3359,7 @@ fn emit_options(options: Value) -> Result<Option<vejas_connector::Envelope>, Str
     let fields = match options {
         Value::Null => return Ok(None),
         Value::Object(fields) => fields,
-        other => return Err(format!("an emit's options are a doc: {{key, headers, time}}, got {other}")),
+        other => return Err(format!("an emit's options are a doc: {{key, headers, time}}, got {}", brief(&other))),
     };
     let mut envelope = vejas_connector::Envelope::default();
     for (name, value) in fields {
@@ -3341,7 +3369,7 @@ fn emit_options(options: Value) -> Result<Option<vejas_connector::Envelope>, Str
                     Value::Null => None,
                     Value::String(s) => Some(s),
                     n @ Value::Number(_) => Some(to_display(&n)),
-                    other => return Err(format!("an emit's key is a text, got {other}")),
+                    other => return Err(format!("an emit's key is a text, got {}", brief(&other))),
                 }
             }
             "headers" => match value {
@@ -3352,12 +3380,12 @@ fn emit_options(options: Value) -> Result<Option<vejas_connector::Envelope>, Str
                             Value::Null => continue,
                             Value::String(s) => s,
                             v @ (Value::Number(_) | Value::Bool(_)) => to_display(&v),
-                            other => return Err(format!("the header {header:?} of an emit is a text, got {other}")),
+                            other => return Err(format!("the header {header:?} of an emit is a text, got {}", brief(&other))),
                         };
                         envelope.headers.push((header, value));
                     }
                 }
-                other => return Err(format!("an emit's headers are a doc of names and values, got {other}")),
+                other => return Err(format!("an emit's headers are a doc of names and values, got {}", brief(&other))),
             },
             "time" => {
                 envelope.time = match value {
@@ -3372,7 +3400,7 @@ fn emit_options(options: Value) -> Result<Option<vejas_connector::Envelope>, Str
                     Value::String(t) => Some(vejas_connector::envelope::rfc3339_millis(&t).ok_or_else(|| {
                         format!("an emit's time is milliseconds or an RFC 3339 text with its offset, not {t:?}")
                     })?),
-                    other => return Err(format!("an emit's time is milliseconds or an RFC 3339 text, got {other}")),
+                    other => return Err(format!("an emit's time is milliseconds or an RFC 3339 text, got {}", brief(&other))),
                 }
             }
             other => return Err(format!("an emit's options take key, headers and time, not {other:?}")),
@@ -3403,6 +3431,8 @@ pub fn run(prog: &Program, event: &Value, engine: &mut Engine) -> Result<Ctx, St
 /// flow's path parameters and its `request` (ADR-0039).
 pub fn run_with(prog: &Program, event: &Value, given: Map<String, Value>, engine: &mut Engine) -> Result<Ctx, String> {
     engine.failure = None;
+    // each run has its budget, from its first copy of the event on
+    engine.meter = crate::budget::Meter::start(crate::budget::STEPS);
     let mut vars = Map::new();
     if let Value::Object(obj) = event {
         for (k, v) in obj {
@@ -3492,13 +3522,24 @@ fn run_service(name: &str, args: Map<String, Value>, engine: &mut Engine, caller
     caller.emits.append(&mut ctx.emits);
     caller.marks.append(&mut ctx.marks);
     ctx.vars.remove("event");
-    Ok(Value::Object(ctx.vars))
+    let out = Value::Object(ctx.vars);
+    // what a service gives back is a doc of its variables, a level deeper
+    // than they are: a loop that invokes it on what it gave back would
+    // nest without end
+    engine.meter.nests(0, &out)?;
+    Ok(out)
 }
 
 fn exec_block(block: &Block, ctx: &mut Ctx, engine: &mut Engine) -> Result<(), String> {
+    engine.meter.deeper()?;
+    exec_statements(block, ctx, engine)
+}
+
+fn exec_statements(block: &Block, ctx: &mut Ctx, engine: &mut Engine) -> Result<(), String> {
     for (stmt, &line) in block.stmts.iter().zip(&block.lines) {
         let step = if line > 0 { engine.step(What::Line(line)) } else { None };
-        if let Err(e) = exec_stmt(stmt, step, ctx, engine) {
+        // a statement is a step of the run's budget
+        if let Err(e) = engine.meter.tick().and_then(|()| exec_stmt(stmt, step, ctx, engine)) {
             engine.failed_on(step, line);
             return Err(e);
         }
@@ -3514,6 +3555,8 @@ fn exec_stmt(stmt: &Stmt, step: Option<u64>, ctx: &mut Ctx, engine: &mut Engine)
             if path.len() == 1 {
                 ctx.vars.insert(path[0].clone(), v);
             } else {
+                // set at a path, it is as deep in the variable as the path
+                engine.meter.nests(path.len() - 1, &v)?;
                 let root = ctx
                     .vars
                     .entry(path[0].clone())
@@ -3560,12 +3603,14 @@ fn exec_stmt(stmt: &Stmt, step: Option<u64>, ctx: &mut Ctx, engine: &mut Engine)
         Stmt::Emit(subj, payload, options) => {
             let s = match eval(subj, ctx, engine)? {
                 Value::String(s) => s,
-                other => return Err(format!("emit subject must be a string, got {other}")),
+                other => return Err(format!("emit subject must be a string, got {}", brief(&other))),
             };
             if !valid_subject(&s) {
                 return Err(format!("emit subject {s:?} is not a valid subject"));
             }
             let p = eval(payload, ctx, engine)?;
+            // what the run emits is held, and sent as JSON, once it ends
+            engine.meter.emit(&p)?;
             let options = match options {
                 Some(o) => emit_options(eval(o, ctx, engine)?)?,
                 None => None,
@@ -3597,16 +3642,19 @@ fn exec_stmt(stmt: &Stmt, step: Option<u64>, ctx: &mut Ctx, engine: &mut Engine)
             }
         }
         Stmt::Remember(key, window) => {
-            let key = key_of(&eval(key, ctx, engine)?, "remember")?;
+            let key = eval(key, ctx, engine)?;
+            let key = key_of(key, "remember", &mut engine.meter)?;
             let window = match eval(window, ctx, engine)? {
                 Value::String(text) => window_of(&text)?,
-                other => return Err(format!("the window of remember is a duration, as \"7d\": got {other}")),
+                other => return Err(format!("the window of remember is a duration, as \"7d\": got {}", brief(&other))),
             };
             ctx.marks.push((key, window));
         }
         Stmt::Respond(status, body) => {
             let st = eval(status, ctx, engine)?;
             let b = eval(body, ctx, engine)?;
+            // sent as JSON once the run ends
+            engine.meter.json(&b)?;
             // a service's `respond` answers no one: run_service drops it
             if engine.in_service.is_none() {
                 let code = http_status(&st);
@@ -3648,17 +3696,30 @@ fn set_path(root: &mut Value, path: &[String], v: Value) {
     }
 }
 
+/// An expression's value: a step of the run's budget, and a level of its
+/// stack.
 fn eval(e: &Expr, ctx: &mut Ctx, engine: &mut Engine) -> Result<Value, String> {
+    engine.meter.tick()?;
+    engine.meter.deeper()?;
+    eval_here(e, ctx, engine)
+}
+
+fn eval_here(e: &Expr, ctx: &mut Ctx, engine: &mut Engine) -> Result<Value, String> {
     Ok(match e {
         Expr::Lit(v) => v.clone(),
         Expr::Var(name) => ctx.vars.get(name).cloned().unwrap_or(Value::Null),
         Expr::FString(parts) => {
             let mut s = String::new();
             for p in parts {
-                match p {
-                    FStringPart::Lit(l) => s.push_str(l),
-                    FStringPart::Expr(e) => s.push_str(&to_display(&eval(e, ctx, engine)?)),
-                }
+                let part = match p {
+                    FStringPart::Lit(l) => l.clone(),
+                    FStringPart::Expr(e) => {
+                        let v = eval(e, ctx, engine)?;
+                        text_of(v, &mut engine.meter)?
+                    }
+                };
+                engine.meter.room(s.len() + part.len())?;
+                s.push_str(&part);
             }
             Value::String(s)
         }
@@ -3667,14 +3728,20 @@ fn eval(e: &Expr, ctx: &mut Ctx, engine: &mut Engine) -> Result<Value, String> {
             for (k, v) in fields {
                 m.insert(k.clone(), eval(v, ctx, engine)?);
             }
-            Value::Object(m)
+            let doc = Value::Object(m);
+            engine.meter.built(&doc)?;
+            doc
         }
-        Expr::Array(items) => Value::Array(
-            items
-                .iter()
-                .map(|i| eval(i, ctx, engine))
-                .collect::<Result<Vec<_>, _>>()?,
-        ),
+        Expr::Array(items) => {
+            let list = Value::Array(
+                items
+                    .iter()
+                    .map(|i| eval(i, ctx, engine))
+                    .collect::<Result<Vec<_>, _>>()?,
+            );
+            engine.meter.built(&list)?;
+            list
+        }
         Expr::Invoke(name, args) => {
             let mut arg_map = Map::new();
             for (k, e) in args {
@@ -3694,7 +3761,7 @@ fn eval(e: &Expr, ctx: &mut Ctx, engine: &mut Engine) -> Result<Value, String> {
                 ),
                 Value::Null => Value::Null,
                 _ if *safe => Value::Null,
-                other => return Err(format!("cannot read field {f:?} of {other}")),
+                other => return Err(format!("cannot read field {f:?} of {}", brief(other))),
             }
         }
         Expr::Index(base, key) => {
@@ -3754,7 +3821,7 @@ fn eval(e: &Expr, ctx: &mut Ctx, engine: &mut Engine) -> Result<Value, String> {
                 .map(|a| eval(a, ctx, engine))
                 .collect::<Result<Vec<_>, _>>()?;
             if name == "seen" {
-                let key = key_of(vals.first().unwrap_or(&Value::Null), "seen()")?;
+                let key = key_of(vals.into_iter().next().unwrap_or(Value::Null), "seen()", &mut engine.meter)?;
                 Value::Bool(engine.seen(&key)?)
             } else if name == "secret" {
                 // resolve a secret at run time; never a literal, never exposed.
@@ -3776,7 +3843,7 @@ fn eval(e: &Expr, ctx: &mut Ctx, engine: &mut Engine) -> Result<Value, String> {
                 })?;
                 Value::String(value)
             } else {
-                builtin(name, &vals)?
+                builtin(name, &vals, &mut engine.meter)?
             }
         }
         Expr::Unary(op, e) => {
@@ -3840,17 +3907,24 @@ fn eval(e: &Expr, ctx: &mut Ctx, engine: &mut Engine) -> Result<Value, String> {
                     },
                     _ => Value::Bool(false),
                 },
-                BinOp::Add => match (&lv, &rv) {
+                BinOp::Add => match (lv, rv) {
                     (Value::Number(a), Value::Number(b)) => {
                         num(a.as_f64().unwrap_or(0.0) + b.as_f64().unwrap_or(0.0))
                     }
-                    (Value::Array(a), Value::Array(b)) => {
+                    (Value::Array(mut a), Value::Array(b)) => {
                         // array concatenation: how lists are built in a loop
-                        let mut out = a.clone();
-                        out.extend(b.clone());
-                        Value::Array(out)
+                        a.extend(b);
+                        let list = Value::Array(a);
+                        engine.meter.built(&list)?;
+                        list
                     }
-                    _ => Value::String(format!("{}{}", to_display(&lv), to_display(&rv))),
+                    (lv, rv) => {
+                        let mut text = text_of(lv, &mut engine.meter)?;
+                        let more = text_of(rv, &mut engine.meter)?;
+                        engine.meter.room(text.len() + more.len())?;
+                        text.push_str(&more);
+                        Value::String(text)
+                    }
                 },
                 BinOp::Sub | BinOp::Mul | BinOp::Div => match (lv.as_f64(), rv.as_f64()) {
                     (Some(a), Some(b)) => match op {
@@ -3872,18 +3946,24 @@ fn eval(e: &Expr, ctx: &mut Ctx, engine: &mut Engine) -> Result<Value, String> {
     })
 }
 
-fn builtin(name: &str, args: &[Value]) -> Result<Value, String> {
+/// A function of the language. What it builds is checked against the budget
+/// of one value before it is built, from what it is given (`budget::VALUE`).
+fn builtin(name: &str, args: &[Value], meter: &mut crate::budget::Meter) -> Result<Value, String> {
     let arg = |i: usize| args.get(i).cloned().unwrap_or(Value::Null);
     Ok(match name {
-        "upper" => match arg(0) {
-            Value::String(s) => Value::String(s.to_uppercase()),
+        "upper" | "lower" => match arg(0) {
             Value::Null => Value::Null,
-            v => Value::String(to_display(&v).to_uppercase()),
-        },
-        "lower" => match arg(0) {
-            Value::String(s) => Value::String(s.to_lowercase()),
-            Value::Null => Value::Null,
-            v => Value::String(to_display(&v).to_lowercase()),
+            v => {
+                let text = text_of(v, meter)?;
+                // a character may change its length as its case changes
+                let size: usize = if name == "upper" {
+                    text.chars().map(|c| c.to_uppercase().map(char::len_utf8).sum::<usize>()).sum()
+                } else {
+                    text.chars().map(|c| c.to_lowercase().map(char::len_utf8).sum::<usize>()).sum()
+                };
+                meter.room(size)?;
+                Value::String(if name == "upper" { text.to_uppercase() } else { text.to_lowercase() })
+            }
         },
         "trim" => match arg(0) {
             Value::String(s) => Value::String(s.trim().to_string()),
@@ -3895,7 +3975,7 @@ fn builtin(name: &str, args: &[Value]) -> Result<Value, String> {
             Value::Object(o) => num(o.len() as f64),
             _ => num(0.0),
         },
-        "str" => Value::String(to_display(&arg(0))),
+        "str" => Value::String(text_of(arg(0), meter)?),
         "num" => match arg(0) {
             Value::Number(n) => Value::Number(n),
             Value::String(s) => s.trim().parse::<f64>().map(num).unwrap_or(Value::Null),
@@ -3903,21 +3983,33 @@ fn builtin(name: &str, args: &[Value]) -> Result<Value, String> {
             _ => Value::Null,
         },
         "split" => match (arg(0), arg(1)) {
-            (Value::String(s), Value::String(sep)) => Value::Array(
-                s.split(sep.as_str())
-                    .map(|p| Value::String(p.to_string()))
-                    .collect(),
-            ),
+            (Value::String(s), Value::String(sep)) => {
+                // an empty separator cuts before and after each character
+                let pieces = if sep.is_empty() { s.chars().count() + 2 } else { s.matches(sep.as_str()).count() + 1 };
+                meter.room(pieces.saturating_mul(std::mem::size_of::<Value>()).saturating_add(s.len()))?;
+                Value::Array(s.split(sep.as_str()).map(|p| Value::String(p.to_string())).collect())
+            }
             _ => Value::Null,
         },
         "join" => match (arg(0), arg(1)) {
             (Value::Array(a), Value::String(sep)) => {
-                Value::String(a.iter().map(to_display).collect::<Vec<_>>().join(&sep))
+                let mut out = String::new();
+                for (i, item) in a.into_iter().enumerate() {
+                    let text = text_of(item, meter)?;
+                    let between = if i > 0 { sep.as_str() } else { "" };
+                    meter.room(out.len() + between.len() + text.len())?;
+                    out.push_str(between);
+                    out.push_str(&text);
+                }
+                Value::String(out)
             }
             _ => Value::Null,
         },
         "replace" => match (arg(0), arg(1), arg(2)) {
             (Value::String(s), Value::String(from), Value::String(to)) => {
+                // an empty `from` stands before and after each character
+                let count = if from.is_empty() { s.chars().count() + 1 } else { s.matches(from.as_str()).count() };
+                meter.room((s.len() - count * from.len()).saturating_add(count.saturating_mul(to.len())))?;
                 Value::String(s.replace(&from, &to))
             }
             _ => Value::Null,
@@ -3936,7 +4028,8 @@ fn builtin(name: &str, args: &[Value]) -> Result<Value, String> {
         "base64" => match arg(0) {
             Value::Null => Value::Null,
             v => {
-                let text = to_display(&v);
+                let text = text_of(v, meter)?;
+                meter.room(text.len().div_ceil(3).saturating_mul(4))?;
                 let encoded = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &text);
                 // a credential in it is masked in its base64 as in the clear
                 crate::secrets::derived(&text, &encoded);
@@ -5718,7 +5811,6 @@ end
         assert_eq!(literal.doc_names("ENV"), None);
     }
 }
-
 #[cfg(test)]
 mod nesting_tests {
     //! How deep code may nest: the parser refuses deeper code with an error
@@ -5762,5 +5854,154 @@ mod nesting_tests {
             }
         }
         assert!(too_deep().contains("64 levels"), "the refusal names the limit: {}", too_deep());
+    }
+}
+
+#[cfg(test)]
+mod budget_tests {
+    //! What one run may spend (`crate::budget`): each guard refuses with an
+    //! error that names its budget, before the stack or the memory it guards
+    //! is taken.
+    use super::*;
+    use crate::budget::{held_while, memory_error, stack_error, steps_error, value_depth_error, value_error, STEPS, VALUE};
+    use serde_json::json;
+
+    /// The error of a run of `src` on `event`, in a project at `root`.
+    fn refused_in(root: &std::path::Path, src: &str, event: Value) -> String {
+        let prog = parse(src).unwrap();
+        let mut engine = Engine::live(root.to_path_buf(), "default".into());
+        match run(&prog, &event, &mut engine) {
+            Err(e) => e,
+            Ok(ctx) => {
+                let tail = src.lines().rev().take(2).collect::<Vec<_>>();
+                panic!("the run did not fail, {} emits: {tail:?}", ctx.emits.len())
+            }
+        }
+    }
+
+    fn refused(src: &str) -> String {
+        refused_in(&std::env::temp_dir(), src, json!({}))
+    }
+
+    /// A text of `2^n` copies of `unit`, built by doubling it.
+    fn doubled(name: &str, unit: &str, n: usize) -> String {
+        format!("{name} = \"{unit}\"\nfor i in [{}]:\n  {name} = {name} + {name}\nend\n", vec!["1"; n].join(","))
+    }
+
+    #[test]
+    fn a_run_past_its_steps_fails_and_names_the_budget() {
+        let l = (0..1000).map(|i| i.to_string()).collect::<Vec<_>>().join(",");
+        let src = format!("L = [{l}]\nn = 0\nfor a in L:\n  for b in L:\n    for c in L:\n      n = 1\n    end\n  end\nend\n");
+        assert!(refused(&src).ends_with(&steps_error(STEPS)), "loops: {}", refused(&src));
+        // one statement: a list filtered once for each of its items, each
+        // expression a step
+        let docs = vec!["{v: 1}"; 2000].join(",");
+        let src = format!("L = [{docs}]\nx = len(L[len(L[v > 0]) > 0])\n");
+        assert!(refused(&src).ends_with(&steps_error(STEPS)), "a filter: {}", refused(&src));
+    }
+
+    #[test]
+    fn a_value_is_refused_before_it_is_built() {
+        // the reviewer's text doubled 32 times reached 1.5 GiB: it stops at
+        // the size of one value, and the run never holds much more
+        let src = doubled("s", "x", 32);
+        let (e, _, peak) = held_while(|| refused(&src));
+        assert!(e.ends_with(&value_error()), "{e}");
+        assert!(peak < 4 * VALUE, "the run held {} MiB", peak >> 20);
+        // each way of making a text larger than what it is made of
+        let mib = doubled("m", "x", 20); // 1 MiB
+        let cases = [
+            ("an f-string", format!("{}x = f\"{{s}}{{s}}{{s}}\"\n", doubled("s", "x", 23))),
+            ("replace()", format!("{mib}x = replace(\"{}\", \"\", m)\n", "y".repeat(1024))),
+            ("split()", format!("{}x = split(s, \"\")\n", doubled("s", "x", 23))),
+            ("join()", format!("{mib}x = join([{}], m)\n", vec!["1"; 100].join(","))),
+            // a character whose upper case is longer than it: 2 bytes to 3,
+            // and 16 MiB to 24
+            ("upper()", format!("{}x = upper(s)\n", doubled("s", "\u{149}", 23))),
+            // 16 MiB, and a third more in base64
+            ("base64()", format!("{}{}x = base64(s + m + m)\n", doubled("s", "x", 23), doubled("m", "x", 22))),
+            // a quote takes two bytes in JSON: the text of the list is 16 MiB and more
+            ("str()", format!("{}x = str([s])\n", doubled("s", "\\\"", 23))),
+            // a list of texts of 1 MiB, doubled: its texts and its items
+            ("a list", format!("{mib}l = [m]\nfor i in [1,1,1,1,1,1]:\n  l = l + l\nend\n")),
+        ];
+        for (how, src) in cases {
+            let (e, _, peak) = held_while(|| refused(&src));
+            assert!(e.ends_with(&value_error()), "{how}: {e}");
+            assert!(peak < 4 * VALUE, "{how}: the run held {} MiB", peak >> 20);
+        }
+    }
+
+    #[test]
+    fn a_run_holds_at_most_its_memory() {
+        // each value is within its budget, and together they are not
+        let fields = (0..40).map(|i| format!("d.k{i} = s\n")).collect::<String>();
+        let src = format!("{}d = {{}}\n{fields}", doubled("s", "x", 23));
+        let (e, _, peak) = held_while(|| refused(&src));
+        assert!(e.ends_with(&memory_error()), "{e}");
+        assert!(peak < crate::budget::MEMORY + 4 * VALUE, "the run held {} MiB", peak >> 20);
+    }
+
+    #[test]
+    fn a_value_nests_at_most_its_depth() {
+        let l = vec!["1"; 200].join(",");
+        let lists = format!("v = 1\nfor i in [{l}]:\n  v = [v]\nend\n");
+        let docs = format!("v = 1\nfor i in [{l}]:\n  v = {{a: v}}\nend\n");
+        let path = format!("v = 1\nfor i in [{}]:\n  v = [v]\nend\nx.a.b = v\n", vec!["1"; 127].join(","));
+        for (how, src) in [("lists", lists), ("docs", docs), ("a path", path)] {
+            let e = refused(&src);
+            assert!(e.ends_with(&value_depth_error()), "{how}: {e}");
+        }
+        // a service gives back its variables, its arguments among them:
+        // invoked on what it gave, it nests one level a call
+        let root = std::env::temp_dir().join(format!("vejas-budget-wrap-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("services")).unwrap();
+        std::fs::write(root.join("services").join("wrap.vjs"), "n = 1\n").unwrap();
+        let src = format!("v = 1\nfor i in [{l}]:\n  v = invoke wrap(x: v)\nend\n");
+        let e = refused_in(&root, &src, json!({}));
+        assert!(e.ends_with(&value_depth_error()), "invoked: {e}");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn a_run_takes_at_most_its_stack() {
+        // services that each nest 50 levels and invoke the next: each level is
+        // a frame, and their sum is past the stack a run may take
+        let root = std::env::temp_dir().join(format!("vejas-budget-stack-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("services")).unwrap();
+        for i in 0..30 {
+            let body = format!("r = {}invoke s{}(){}\n", "abs(".repeat(50), i + 1, ")".repeat(50));
+            std::fs::write(root.join("services").join(format!("s{i}.vjs")), body).unwrap();
+        }
+        std::fs::write(root.join("services").join("s30.vjs"), "r = 1\n").unwrap();
+        let e = refused_in(&root, "x = invoke s0()\n", json!({}));
+        assert!(e.ends_with(&stack_error()), "{e}");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn a_catch_does_not_take_a_budget_error() {
+        let src = format!(
+            "try:\n  {}catch e:\n  emit \"vx.caught\", {{why: e.error}}\nend\n",
+            doubled("s", "x", 32).replace('\n', "\n  ")
+        );
+        let e = refused(&src);
+        assert!(e.ends_with(&value_error()), "{e}");
+    }
+
+    #[test]
+    fn what_a_run_sends_takes_at_most_one_value_as_json() {
+        // eight million quotes: 8 MiB held, 16 MiB and more as JSON
+        let quotes = doubled("s", "\\\"", 23);
+        let emit = format!("{quotes}emit \"vx.out\", {{s: s}}\n");
+        assert!(refused(&emit).ends_with(&value_error()), "an emit: {}", refused(&emit));
+        let respond = format!("api \"POST /x\"\n{quotes}respond 200, {{s: s}}\n");
+        assert!(refused(&respond).ends_with(&value_error()), "a response: {}", refused(&respond));
+        let remember = format!("{quotes}remember {{s: s}} for \"1d\"\n");
+        assert!(refused(&remember).ends_with(&value_error()), "a key: {}", refused(&remember));
+        // the JSON of the emits a run holds counts in its memory: forty emits
+        // of 4 MiB hold 160 MiB, and their JSON 320 MiB more
+        let many = format!("{}for i in [{}]:\n  emit \"vx.out\", {{s: s}}\nend\n", doubled("s", "\\\"", 22), vec!["1"; 40].join(","));
+        assert!(refused(&many).ends_with(&memory_error()), "emits: {}", refused(&many));
     }
 }

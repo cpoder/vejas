@@ -1,0 +1,532 @@
+//! What one run of VejasScript may spend. An agent's code runs in the
+//! runtime: in a time travel, a canary or a preview, and once a person
+//! approves it, live. Without a bound, one run could stop the runtime and
+//! every flow with it: a stack that overflows aborts the process, and so does
+//! an allocation that fails. Each run has a budget, live and shadow alike,
+//! and stops with an error that names the budget it went past:
+//!
+//! - steps: an expression evaluated or a statement run is a step, and so is
+//!   each KiB the run allocates, so that a run that copies a lot stops as
+//!   soon as one that loops ([`STEPS`]);
+//! - memory: what the run holds at once, as the allocator counts it on the
+//!   run's thread, with the JSON its emits are sent as ([`MEMORY`]);
+//! - one value: a text, a list or a doc an expression builds, and the JSON
+//!   of one emit or response ([`VALUE`]), checked before it is built, since
+//!   an allocation that fails aborts;
+//! - depth: how deep a value nests ([`VALUE_DEPTH`]), each level a frame of
+//!   the code that copies, compares or writes it;
+//! - stack: what the expressions, blocks and invoked services a run is in
+//!   take of its thread's stack ([`STACK`]), each a frame.
+//!
+//! Code itself nests at most `vjs::CODE_DEPTH` levels, refused as it is read.
+//! A failed run takes its usual path: a live message goes to the dead
+//! letters as any failed run's does, and a shadow run shows the error.
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+
+/// The steps one run may take. The runs of the repository's tests, golden
+/// cases and e2e flows take 2,200 at most.
+pub const STEPS: u64 = 10_000_000;
+/// The bytes one run may hold at once. Those runs hold 0.5 MiB at most.
+pub const MEMORY: usize = 256 << 20;
+/// The bytes of one value an expression builds, or of the JSON of one emit or
+/// response: sixteen times the bus's largest message by default.
+pub const VALUE: usize = 16 << 20;
+/// How deep a value an expression builds may nest, lists and docs: as deep
+/// as a JSON event may (`serde_json` reads 128 levels at most).
+pub const VALUE_DEPTH: usize = 128;
+/// The stack a run may take from where it starts: the expressions, blocks and
+/// services it is in, each a frame. A thread that runs code has 2 MiB, and
+/// takes less than 100 KiB before a run starts; what a run does past its last
+/// check stays within the rest, the read of a service it invokes for the
+/// first time included. A build with optimisations goes about 400 levels deep
+/// in it, and one without about 45; the repository's flows go 8 deep.
+pub const STACK: usize = 512 << 10;
+
+pub fn steps_error(max: u64) -> String {
+    format!(
+        "the run went past its budget of {max} steps: each expression and statement is a step, \
+         and so is each KiB the run allocates"
+    )
+}
+
+pub fn memory_error() -> String {
+    format!(
+        "the run went past its memory budget: a run holds at most {} MiB at once, the JSON of \
+         its emits included",
+        MEMORY >> 20
+    )
+}
+
+pub fn value_error() -> String {
+    format!(
+        "a value went past its size budget: a text, a list or a doc an expression builds, and the \
+         JSON of an emit or a response, take at most {} MiB",
+        VALUE >> 20
+    )
+}
+
+pub fn value_depth_error() -> String {
+    format!("a value went past its depth budget: lists and docs nest at most {VALUE_DEPTH} levels")
+}
+
+pub fn stack_error() -> String {
+    format!(
+        "the run went past its stack budget: the expressions, blocks and invoked services it is \
+         in take at most {} KiB of stack",
+        STACK >> 10
+    )
+}
+
+/// Where this thread's stack is now: the address of a local. A stack grows
+/// down, so what a run took is where it started less where it is.
+#[inline(never)]
+fn stack_here() -> usize {
+    let here = 0u8;
+    std::hint::black_box(&here) as *const u8 as usize
+}
+
+/// What one thread allocated: what it holds now (what it allocated less what
+/// it freed, a value it took from another thread freed here included), the
+/// most it held, and all it ever allocated.
+#[derive(Clone, Copy)]
+struct Counts {
+    held: isize,
+    peak: isize,
+    taken: u64,
+}
+
+thread_local! {
+    static COUNTS: Cell<Counts> = const { Cell::new(Counts { held: 0, peak: 0, taken: 0 }) };
+}
+
+fn count(more: usize, less: usize) {
+    // a const thread local with nothing to drop lives as long as its thread;
+    // `try_with` keeps a thread being torn down from failing all the same
+    let _ = COUNTS.try_with(|counts| {
+        let mut n = counts.get();
+        // a layout's size fits an isize
+        n.held = n.held.wrapping_add(more as isize).wrapping_sub(less as isize);
+        n.peak = n.peak.max(n.held);
+        n.taken = n.taken.wrapping_add(more as u64);
+        counts.set(n);
+    });
+}
+
+fn counts() -> Counts {
+    COUNTS.try_with(Cell::get).unwrap_or(Counts { held: 0, peak: 0, taken: 0 })
+}
+
+/// The system's allocator, counting on each thread what it allocates and
+/// frees.
+struct Counting;
+
+// SAFETY: each call is the system allocator's, with the same arguments; the
+// count allocates nothing and never unwinds
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let p = unsafe { System.alloc(layout) };
+        if !p.is_null() {
+            count(layout.size(), 0);
+        }
+        p
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        let p = unsafe { System.alloc_zeroed(layout) };
+        if !p.is_null() {
+            count(layout.size(), 0);
+        }
+        p
+    }
+
+    unsafe fn dealloc(&self, p: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(p, layout) };
+        count(0, layout.size());
+    }
+
+    unsafe fn realloc(&self, p: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        let q = unsafe { System.realloc(p, layout, new_size) };
+        if !q.is_null() {
+            count(new_size, layout.size());
+        }
+        q
+    }
+}
+
+#[global_allocator]
+static COUNTING: Counting = Counting;
+
+/// Run `f`, and give what it returned, what this thread holds after it above
+/// what it held before, and the most it held while `f` ran, above the same.
+#[cfg(test)]
+pub fn held_while<T>(f: impl FnOnce() -> T) -> (T, isize, usize) {
+    let before = counts().held;
+    let _ = COUNTS.try_with(|counts| {
+        let mut n = counts.get();
+        n.peak = n.held;
+        counts.set(n);
+    });
+    let out = f();
+    let after = counts();
+    (out, after.held - before, usize::try_from(after.peak - before).unwrap_or(0))
+}
+
+
+/// One run's budget as it spends it, on the thread that runs it.
+pub struct Meter {
+    held_at: isize,
+    taken_at: u64,
+    stack_at: usize,
+    steps: u64,
+    max: u64,
+    /// The bytes of JSON the run's emits are sent as.
+    emitted: usize,
+    /// Whether the run went past its budget: a `catch` does not take that.
+    over: bool,
+}
+
+impl Meter {
+    /// A run that may take `max` steps starts now, on this thread.
+    pub fn start(max: u64) -> Meter {
+        let now = counts();
+        Meter { held_at: now.held, taken_at: now.taken, stack_at: stack_here(), steps: 0, max, emitted: 0, over: false }
+    }
+
+    /// Whether the run went past its budget. It ends: a `catch` does not
+    /// take that error, and any step after it would be refused as well.
+    pub fn over(&self) -> bool {
+        self.over
+    }
+
+    /// The run went past its budget, for `why`.
+    pub fn refuse(&mut self, why: String) -> String {
+        self.over = true;
+        why
+    }
+
+    /// The steps the run took: those it made, and the KiB it allocated.
+    pub fn spent(&self) -> u64 {
+        self.spent_at(counts())
+    }
+
+    fn spent_at(&self, now: Counts) -> u64 {
+        self.steps.saturating_add(now.taken.wrapping_sub(self.taken_at) / 1024)
+    }
+
+    /// What the run holds, above what its thread held when it started, with
+    /// the JSON of its emits.
+    fn held_at(&self, now: Counts) -> usize {
+        let held = usize::try_from(now.held.wrapping_sub(self.held_at)).unwrap_or(0);
+        held.saturating_add(self.emitted)
+    }
+
+    /// One step, refused past the budget of steps or of memory.
+    pub fn tick(&mut self) -> Result<(), String> {
+        self.steps += 1;
+        let now = counts();
+        if self.spent_at(now) > self.max {
+            return Err(self.refuse(steps_error(self.max)));
+        }
+        if self.held_at(now) > MEMORY {
+            return Err(self.refuse(memory_error()));
+        }
+        Ok(())
+    }
+
+    /// One level deeper in the run: refused when the run takes more of the
+    /// stack than its budget.
+    pub fn deeper(&mut self) -> Result<(), String> {
+        if self.stack_at.saturating_sub(stack_here()) > STACK {
+            return Err(self.refuse(stack_error()));
+        }
+        Ok(())
+    }
+
+    /// Whether a value of `bytes` may be built: refused past the budget of
+    /// one value. What the run holds is checked at its next step, so it goes
+    /// past its memory by one value at most.
+    pub fn room(&mut self, bytes: usize) -> Result<(), String> {
+        if bytes > VALUE {
+            return Err(self.refuse(value_error()));
+        }
+        Ok(())
+    }
+
+    /// A value an expression built: refused when it takes more than one
+    /// value may, or nests deeper.
+    pub fn built(&mut self, v: &serde_json::Value) -> Result<(), String> {
+        let (bytes, depth) = measure(v, VALUE);
+        if depth > VALUE_DEPTH {
+            return Err(self.refuse(value_depth_error()));
+        }
+        if bytes > VALUE {
+            return Err(self.refuse(value_error()));
+        }
+        Ok(())
+    }
+
+    /// `v` put `levels` deep in a value: refused when that nests deeper than
+    /// a value may.
+    pub fn nests(&mut self, levels: usize, v: &serde_json::Value) -> Result<(), String> {
+        if levels + measure(v, usize::MAX).1 > VALUE_DEPTH {
+            return Err(self.refuse(value_depth_error()));
+        }
+        Ok(())
+    }
+
+    /// The bytes of `v` as JSON: refused past the budget of one value.
+    pub fn json(&mut self, v: &serde_json::Value) -> Result<usize, String> {
+        json_len(v, VALUE).ok_or_else(|| self.refuse(value_error()))
+    }
+
+    /// `v` as JSON, as a text the run builds.
+    pub fn json_text(&mut self, v: &serde_json::Value) -> Result<String, String> {
+        let len = self.json(v)?;
+        self.room(len)?;
+        let mut out = Vec::with_capacity(len);
+        serde_json::to_writer(&mut out, v).map_err(|e| e.to_string())?;
+        String::from_utf8(out).map_err(|e| e.to_string())
+    }
+
+    /// An emit of `payload`: the run holds its JSON until it is sent.
+    pub fn emit(&mut self, payload: &serde_json::Value) -> Result<(), String> {
+        let json = self.json(payload)?;
+        self.emitted = self.emitted.saturating_add(json);
+        if self.held_at(counts()) > MEMORY {
+            return Err(self.refuse(memory_error()));
+        }
+        Ok(())
+    }
+}
+
+/// The budget the runs of one call share: a time travel or a replay runs
+/// each event twice. Each run has its own budget, whole; the call starts no
+/// event once its runs took [`STEPS`] between them, so that it holds a
+/// request slot a bounded time. A call runs to its end when its client goes
+/// away, and this bounds that too.
+#[derive(Default)]
+pub struct Call {
+    spent: u64,
+}
+
+impl Call {
+    /// What a run of the call took.
+    pub fn spend(&mut self, steps: u64) {
+        self.spent = self.spent.saturating_add(steps);
+    }
+
+    /// Why the call runs no more events, if it does not.
+    pub fn over(&self) -> Option<String> {
+        (self.spent >= STEPS).then(|| {
+            format!("the runs of one call share a budget of {STEPS} steps, and those before took it")
+        })
+    }
+}
+
+/// The JSON a call shows of its runs, at most: a time travel's or a replay's
+/// results, or what a canary keeps. A result that would take it past is
+/// shown by its sequence and whether it changed.
+pub const SHOWN: usize = 64 << 20;
+
+/// Bytes, counted as `serde_json` writes them, refused past a bound: what a
+/// value takes as JSON, known without writing it.
+struct Count {
+    n: usize,
+    max: usize,
+}
+
+impl std::io::Write for Count {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.n += buf.len();
+        if self.n > self.max {
+            return Err(std::io::Error::other("past the bound"));
+        }
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The bytes of `v` as JSON, None past `max`. It allocates nothing.
+pub fn json_len(v: &serde_json::Value, max: usize) -> Option<usize> {
+    let mut count = Count { n: 0, max };
+    serde_json::to_writer(&mut count, v).ok().map(|()| count.n)
+}
+
+/// The first `max` bytes at most of `v` as JSON, cut where a character
+/// ends, and whether it was cut: what an error shows of a value.
+pub fn json_head(v: &serde_json::Value, max: usize) -> (String, bool) {
+    struct Head {
+        out: Vec<u8>,
+        max: usize,
+    }
+    impl std::io::Write for Head {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            let room = self.max - self.out.len();
+            if buf.len() > room {
+                self.out.extend_from_slice(&buf[..room]);
+                return Err(std::io::Error::other("past the bound"));
+            }
+            self.out.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut head = Head { out: Vec::new(), max };
+    let cut = serde_json::to_writer(&mut head, v).is_err();
+    let whole = std::str::from_utf8(&head.out).map_or_else(|e| e.valid_up_to(), str::len);
+    head.out.truncate(whole);
+    (String::from_utf8(head.out).unwrap_or_default(), cut)
+}
+
+/// What a value an expression builds takes, as the budget counts it: its
+/// bytes, a text's own and an item's or a key's place, and how deep it nests.
+/// It stops counting past `max` bytes or [`VALUE_DEPTH`] levels, so that it
+/// goes no deeper than the bound into a value that came from elsewhere.
+pub fn measure(v: &serde_json::Value, max: usize) -> (usize, usize) {
+    fn walk(v: &serde_json::Value, max: usize, depth: usize, bytes: &mut usize) -> usize {
+        use serde_json::Value;
+        const SLOT: usize = std::mem::size_of::<Value>();
+        if depth > VALUE_DEPTH || *bytes > max {
+            return depth;
+        }
+        match v {
+            Value::String(s) => {
+                *bytes += s.len();
+                depth
+            }
+            Value::Array(items) => {
+                let mut deepest = depth + 1;
+                for item in items {
+                    *bytes += SLOT;
+                    deepest = deepest.max(walk(item, max, depth + 1, bytes));
+                    if deepest > VALUE_DEPTH || *bytes > max {
+                        break;
+                    }
+                }
+                deepest
+            }
+            Value::Object(map) => {
+                let mut deepest = depth + 1;
+                for (key, item) in map {
+                    *bytes += SLOT + std::mem::size_of::<String>() + key.len();
+                    deepest = deepest.max(walk(item, max, depth + 1, bytes));
+                    if deepest > VALUE_DEPTH || *bytes > max {
+                        break;
+                    }
+                }
+                deepest
+            }
+            _ => depth,
+        }
+    }
+    let mut bytes = 0;
+    let depth = walk(v, max, 0, &mut bytes);
+    (bytes, depth)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn the_allocator_counts_what_a_thread_holds_and_frees() {
+        let (kept, held, peak) = held_while(|| {
+            let big = vec![0u8; 1 << 20];
+            drop(big);
+            vec![1u8; 4096]
+        });
+        assert_eq!(kept.len(), 4096);
+        assert!((4096..1 << 20).contains(&held), "held {held}");
+        assert!(peak >= 1 << 20, "peak {peak}");
+    }
+
+    #[test]
+    fn a_meter_refuses_past_its_steps_and_counts_a_kib_as_one() {
+        let mut meter = Meter::start(10);
+        for _ in 0..10 {
+            meter.tick().unwrap();
+        }
+        assert_eq!(meter.tick().unwrap_err(), steps_error(10));
+        let mut meter = Meter::start(100);
+        let bytes = vec![0u8; 200 * 1024];
+        assert_eq!(meter.tick().unwrap_err(), steps_error(100), "{} KiB allocated", bytes.len() / 1024);
+    }
+
+    #[test]
+    fn a_meter_refuses_past_its_memory() {
+        let mut meter = Meter::start(u64::MAX);
+        // zeroed, so that the pages are not touched
+        let held = vec![0u8; MEMORY + 1];
+        assert_eq!(meter.tick().unwrap_err(), memory_error());
+        assert!(meter.over(), "a refusal ends the run");
+        drop(held);
+        let mut meter = Meter::start(u64::MAX);
+        meter.tick().unwrap();
+        assert!(!meter.over());
+        assert_eq!(meter.room(VALUE + 1).unwrap_err(), value_error());
+        let mut meter = Meter::start(u64::MAX);
+        meter.room(VALUE).unwrap();
+        // a payload whose JSON is VALUE bytes: a string of VALUE - 2 and its quotes
+        let payload = serde_json::Value::String("x".repeat(VALUE - 2));
+        let over = serde_json::Value::String("x".repeat(VALUE - 1));
+        assert_eq!(meter.emit(&over).unwrap_err(), value_error());
+        let mut meter = Meter::start(u64::MAX);
+        let mut emits = 0;
+        let refused = loop {
+            match meter.emit(&payload) {
+                Ok(()) => emits += 1,
+                Err(e) => break e,
+            }
+        };
+        assert_eq!(refused, memory_error(), "the emits' JSON counts as held");
+        assert!(emits >= MEMORY / VALUE - 2, "{emits} emits");
+    }
+
+    #[test]
+    fn a_call_stops_when_its_runs_took_its_steps() {
+        let mut call = Call::default();
+        assert!(call.over().is_none());
+        call.spend(STEPS - 1);
+        assert!(call.over().is_none());
+        call.spend(1);
+        assert!(call.over().unwrap().contains("share a budget"));
+    }
+
+    #[test]
+    fn json_is_measured_without_being_written() {
+        let v = json!({"a": [1, "two", null], "b": "\u{1}"});
+        let text = serde_json::to_string(&v).unwrap();
+        assert_eq!(json_len(&v, usize::MAX), Some(text.len()));
+        assert_eq!(json_len(&v, text.len()), Some(text.len()));
+        assert_eq!(json_len(&v, text.len() - 1), None);
+        assert_eq!(json_head(&v, usize::MAX), (text.clone(), false));
+        assert_eq!(json_head(&v, 3), (text[..3].to_string(), true));
+        // cut where a character ends, not in its middle
+        let (head, cut) = json_head(&json!("éé"), 2);
+        assert_eq!((head.as_str(), cut), ("\"", true));
+        let mut meter = Meter::start(u64::MAX);
+        assert_eq!(meter.json_text(&v).unwrap(), text);
+    }
+
+    #[test]
+    fn a_value_is_measured_to_its_bound_and_no_further() {
+        let (bytes, depth) = measure(&json!({"a": ["xyz", [1]]}), usize::MAX);
+        assert_eq!(depth, 3);
+        assert!(bytes > 3, "{bytes}");
+        let mut deep = json!(1);
+        for _ in 0..VALUE_DEPTH + 10 {
+            deep = json!([deep]);
+        }
+        assert_eq!(measure(&deep, usize::MAX).1, VALUE_DEPTH + 1, "it stops one level past the bound");
+        let wide = json!(vec!["x".repeat(1000); 1000]);
+        assert!(measure(&wide, 10_000).0 > 10_000);
+        assert!(measure(&wide, 10_000).0 < 20_000, "it stops counting past the bound");
+    }
+}
