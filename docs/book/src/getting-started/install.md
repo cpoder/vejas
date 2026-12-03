@@ -67,6 +67,8 @@ up.
 The panel/MCP port (8686) binds to **localhost** by default — that surface
 writes flows and can run commands (exec connectors), so expose it
 deliberately. Set `VEJAS_TOKEN` and every write (`/mcp` included) requires
-`Authorization: Bearer`. The webhook port (8787) only publishes events.
+`Authorization: Bearer`. An agent can hold its own credential,
+`VEJAS_AGENT_TOKEN`, which opens `/mcp` and nothing else. The webhook port
+(8787) only publishes events.
 For a "no agent lands anything alone" posture, see
 [governed mode](../guides/governed-mode.md).

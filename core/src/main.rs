@@ -39,7 +39,7 @@ mod signature;
 mod versions;
 mod vjs;
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -1191,9 +1191,6 @@ fn emit_proposal_event(js: &bus::JetStream, transition: &str, proposal: &Value) 
     let _ = js.publish(&subject, serde_json::to_vec(&ev).unwrap_or_default());
 }
 
-/// The distinct approval credential (ADR-0024). A shared VEJAS_TOKEN is what the
-/// agent already holds for /mcp, so approve/reject require their OWN token —
-/// otherwise governance is decorative.
 /// The actor to attribute a mutation to in the audit trail (ADR-0030): the
 /// `X-Vejas-Actor` header when present (the enterprise auth proxy sets it to the
 /// authenticated user, so the single core token does not collapse every action
@@ -1227,8 +1224,155 @@ fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+/// The human's approval credential (ADR-0024), distinct from `VEJAS_TOKEN` and
+/// from the agent's own: approve and reject take it, so the agent that
+/// proposes never approves.
 fn approval_token() -> Option<String> {
     env::var("VEJAS_APPROVAL_TOKEN").ok().filter(|t| !t.is_empty())
+}
+
+/// The agent's own credential (ADR-0045 point 7): `Authorization: Bearer` on
+/// `/mcp`, and on no other route. In governed mode `/mcp` takes no other.
+fn agent_token() -> Option<String> {
+    env::var("VEJAS_AGENT_TOKEN").ok().filter(|t| !t.is_empty())
+}
+
+/// Why the runtime does not start with the agent's credential it was given,
+/// None when it does (ADR-0045 point 7). It must differ from the two others,
+/// in every mode: equal to `VEJAS_TOKEN`, the agent would hold every write;
+/// equal to the approval token, it would approve its own proposals.
+fn agent_token_refusal(agent: Option<&str>, write: Option<&str>, approval: Option<&str>) -> Option<&'static str> {
+    let agent = agent?;
+    if write.is_some_and(|w| ct_eq(agent, w)) {
+        return Some(
+            "VEJAS_AGENT_TOKEN and VEJAS_TOKEN are equal: refusing to start. The agent's \
+             credential opens /mcp and nothing else, and VEJAS_TOKEN opens every write: with \
+             one value, the agent holds both (ADR-0045). Give them different values and restart.",
+        );
+    }
+    if approval.is_some_and(|a| ct_eq(agent, a)) {
+        return Some(
+            "VEJAS_AGENT_TOKEN and VEJAS_APPROVAL_TOKEN are equal: refusing to start. With one \
+             value the agent would approve its own proposals (ADR-0024). Give them different \
+             values and restart.",
+        );
+    }
+    None
+}
+
+/// What governed mode says when `/mcp` has no credential to take: at start, and
+/// to each request (ADR-0045 point 7).
+const MCP_CLOSED: &str = "/mcp is closed: in governed mode it takes the agent's own credential \
+    only, VEJAS_AGENT_TOKEN, and it is not set. Set it, different from VEJAS_TOKEN and \
+    VEJAS_APPROVAL_TOKEN, and restart (ADR-0045).";
+
+/// What a route other than `/mcp` answers the agent's credential.
+const AGENT_ONLY_MCP: &str = "refused: the agent's credential (VEJAS_AGENT_TOKEN) opens /mcp and \
+    nothing else (ADR-0045)";
+
+/// Who `/mcp` serves a request for (ADR-0045 point 7).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum McpCaller {
+    /// The agent's own credential: each call counts against its rate.
+    Agent,
+    /// `VEJAS_TOKEN`, outside governed mode.
+    Operator,
+    /// No credential is set, outside governed mode: an open runtime.
+    Open,
+}
+
+/// Whom `/mcp` serves a request for, or the status and the reason it refuses
+/// it with. `presents(token)` says whether the request carries
+/// `Authorization: Bearer <token>`. In governed mode only the agent's
+/// credential opens it, and without one it is closed. Outside, it takes
+/// `VEJAS_TOKEN` or the agent's credential, and is open when neither is set.
+fn mcp_door(
+    governed: bool,
+    agent: Option<&str>,
+    write: Option<&str>,
+    presents: impl Fn(&str) -> bool,
+) -> Result<McpCaller, (u16, String)> {
+    if agent.is_some_and(&presents) {
+        return Ok(McpCaller::Agent);
+    }
+    let unauthorized = |what: &str| (401, format!("unauthorized: set Authorization: Bearer <{what}>"));
+    if governed {
+        return Err(match agent {
+            None => (403, MCP_CLOSED.into()),
+            Some(_) if write.is_some_and(&presents) => (
+                403,
+                "refused: in governed mode /mcp takes the agent's own credential, \
+                 VEJAS_AGENT_TOKEN, and not VEJAS_TOKEN (ADR-0045)"
+                    .into(),
+            ),
+            Some(_) => unauthorized("VEJAS_AGENT_TOKEN"),
+        });
+    }
+    if write.is_some_and(&presents) {
+        return Ok(McpCaller::Operator);
+    }
+    match (agent, write) {
+        (None, None) => Ok(McpCaller::Open),
+        (Some(_), None) => Err(unauthorized("VEJAS_AGENT_TOKEN")),
+        (None, Some(_)) => Err(unauthorized("VEJAS_TOKEN")),
+        (Some(_), Some(_)) => Err(unauthorized("VEJAS_AGENT_TOKEN> or <VEJAS_TOKEN")),
+    }
+}
+
+/// The calls the agent's credential may make in any minute when
+/// `VEJAS_AGENT_RATE` is not set, and the most it may be set to.
+const AGENT_RATE_DEFAULT: usize = 60;
+const AGENT_RATE_MAX: usize = 10_000;
+
+/// `VEJAS_AGENT_RATE`, as the runtime reads it: a whole number from 1 to
+/// `AGENT_RATE_MAX`, or no value for the default. Any other value stops the
+/// start, named.
+fn agent_rate(value: Option<&str>) -> Result<usize, String> {
+    match value {
+        None | Some("") => Ok(AGENT_RATE_DEFAULT),
+        Some(v) => v
+            .parse::<usize>()
+            .ok()
+            .filter(|n| v.bytes().all(|b| b.is_ascii_digit()) && (1..=AGENT_RATE_MAX).contains(n))
+            .ok_or_else(|| {
+                format!(
+                    "VEJAS_AGENT_RATE is {v:?}: it takes the calls the agent's credential may make \
+                     in a minute, a whole number from 1 to {AGENT_RATE_MAX}, or no value for \
+                     {AGENT_RATE_DEFAULT}. Refusing to start."
+                )
+            }),
+    }
+}
+
+/// `VEJAS_AGENT_RATE` from the environment; one that is not text is refused.
+fn agent_rate_set() -> Result<usize, String> {
+    match env::var("VEJAS_AGENT_RATE") {
+        Ok(v) => agent_rate(Some(&v)),
+        Err(env::VarError::NotPresent) => agent_rate(None),
+        Err(env::VarError::NotUnicode(_)) => {
+            Err("VEJAS_AGENT_RATE is not text: it takes a whole number. Refusing to start.".into())
+        }
+    }
+}
+
+/// The calls the agent's credential made in the last minute, oldest first.
+static AGENT_CALLS: Mutex<VecDeque<Instant>> = Mutex::new(VecDeque::new());
+
+/// Take one call of the agent's credential at `now` when the calls of the
+/// minute before it are fewer than `rate`; otherwise how long until one of
+/// them is a minute old. A call past the rate is refused, never queued
+/// (ADR-0045 point 7).
+fn agent_call(calls: &mut VecDeque<Instant>, rate: usize, now: Instant) -> Result<(), Duration> {
+    const MINUTE: Duration = Duration::from_secs(60);
+    while calls.front().is_some_and(|t| now.saturating_duration_since(*t) >= MINUTE) {
+        calls.pop_front();
+    }
+    if calls.len() >= rate {
+        let oldest = calls.front().copied().unwrap_or(now);
+        return Err(MINUTE.saturating_sub(now.saturating_duration_since(oldest)));
+    }
+    calls.push_back(now);
+    Ok(())
 }
 
 /// The optional write credential. When set (and non-empty), the mutating surface
@@ -1265,10 +1409,10 @@ fn approval_authorized(request: &tiny_http::Request) -> bool {
 
 /// The doors that belong to the human, not to the agent: deciding a proposal,
 /// replaying or discarding dead letters, releasing a held message and probing a
-/// system. The panel holds the approval token and never the agent's
-/// `VEJAS_TOKEN`, so on these routes a valid approval token answers the write
-/// gate too. Otherwise a deployment with both tokens set, the posture governed
-/// mode requires, leaves the human unable to approve from the panel.
+/// system. The panel holds the approval token, and need not hold `VEJAS_TOKEN`,
+/// so on these routes a valid approval token answers the write gate too.
+/// Otherwise a deployment with both tokens set, the posture governed mode
+/// requires, leaves the human unable to approve from the panel.
 fn is_human_route(path: &str) -> bool {
     matches!(path, "/dlq/replay" | "/dlq/purge" | "/hold/release" | "/hold/probe" | "/connectors/test")
         || (path.starts_with("/proposals/")
@@ -1521,7 +1665,7 @@ const DLQ_HUMAN_ACT: &str = "approval required: replaying or discarding dead let
     action in governed mode: the panel, or X-Approval-Token (ADR-0024)";
 
 /// Replaying or discarding dead letters in governed mode. No proposal carries
-/// them, and an agent holds `VEJAS_TOKEN`, so they sit on the human credential:
+/// them, so they sit on the human credential:
 /// a replay re-runs side effects, and a purge destroys what the agent would be
 /// judged on. A dead letter is also untrusted content the agent reads, so these
 /// are the last things it should be able to reach.
@@ -1648,11 +1792,12 @@ fn approval_gate() -> Result<(), String> {
     }
 }
 
-/// Why governed mode does not start, if it does not (ADR-0024). The agent
-/// holds `VEJAS_TOKEN` for `/mcp`; without it the business API (`/api`), `/mcp`
-/// and every write take no credential at all, so an agent that reaches the
-/// port acts through `/api` with nothing in hand. The approval token is the
-/// human's: equal to `VEJAS_TOKEN`, the agent that proposes also approves.
+/// Why governed mode does not start, if it does not (ADR-0024). Without
+/// `VEJAS_TOKEN` the business API (`/api`) and every write take no credential
+/// at all, so whoever reaches the port, the agent included, acts through
+/// `/api` with nothing in hand. The approval token is the human's: equal to
+/// `VEJAS_TOKEN`, whoever deploys also approves. The agent holds a third
+/// credential, `VEJAS_AGENT_TOKEN`, which `agent_token_refusal` checks.
 fn governed_start_refusal(write: Option<&str>, approval: Option<&str>) -> Option<&'static str> {
     match (write, approval) {
         (_, None) => Some(
@@ -1662,14 +1807,14 @@ fn governed_start_refusal(write: Option<&str>, approval: Option<&str>) -> Option
         ),
         (None, _) => Some(
             "VEJAS_REQUIRE_APPROVAL is set but VEJAS_TOKEN is not: refusing to start. Without \
-             it the business API (/api), /mcp and every write take no credential, so an agent \
-             that reaches this port acts through /api with no approval (ADR-0024). Set \
+             it the business API (/api) and every write take no credential, so whoever reaches \
+             this port, an agent included, acts through /api with no approval (ADR-0024). Set \
              VEJAS_TOKEN, different from VEJAS_APPROVAL_TOKEN, and restart.",
         ),
         (Some(write), Some(approval)) if ct_eq(write, approval) => Some(
             "VEJAS_REQUIRE_APPROVAL is set but VEJAS_TOKEN and VEJAS_APPROVAL_TOKEN are equal: \
-             refusing to start. The agent holds VEJAS_TOKEN, so with one value it would approve \
-             its own proposals (ADR-0024). Give them different values and restart.",
+             refusing to start. With one value, whoever holds VEJAS_TOKEN would approve \
+             proposals (ADR-0024). Give them different values and restart.",
         ),
         _ => None,
     }
@@ -4934,6 +5079,10 @@ fn reload(registry: &Registry, root: &Path) -> (usize, usize, usize) {
     for spec in scan_all(root) {
         wanted.insert(spec.name.clone(), spec);
     }
+    // a tool name two files give serves none of them, and says so (ADR-0045)
+    for (name, files) in flow_tools(root).1 {
+        eprintln!("[vejas] {}", tool_collision(root, &name, &files));
+    }
     let mut started = 0;
     let mut stopped = 0;
     let current: HashMap<String, (bool, u64)> = {
@@ -7061,10 +7210,24 @@ fn openapi_json(root: &Path) -> Value {
     })
 }
 
-/// Flows/services that declare `tool "..."`, as (mcp_tool_name, file, description).
-fn tool_flows(root: &Path) -> Vec<(String, String, String)> {
-    let mut out = Vec::new();
+/// The tools that flows and services declare (`tool "..."`), as (name, file,
+/// description), and the names more than one file gives, with those files
+/// (ADR-0045 point 7). A tool lives in a file the runtime runs: under flows/
+/// or services/, of the root or of an enabled package, with a name that does
+/// not start with `_`. Its name comes from its file, `flow_<file>` or
+/// `flow_<package>_<file>`, and is unique: a name two files give is no tool.
+fn flow_tools(root: &Path) -> (Vec<(String, String, String)>, BTreeMap<String, Vec<String>>) {
+    let mut enabled: HashMap<PathBuf, bool> = HashMap::new();
+    let mut by_name: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
     for (path, pkg) in vjs_files(root) {
+        if path.file_name().is_some_and(|f| f.to_string_lossy().starts_with('_')) {
+            continue;
+        }
+        // flows/ or services/, of the root or of packages/<pkg>/
+        let unit_root = path.parent().and_then(Path::parent).unwrap_or(root).to_path_buf();
+        if unit_root != root && !*enabled.entry(unit_root.clone()).or_insert_with(|| package_enabled(&unit_root)) {
+            continue;
+        }
         let Ok(src) = fs::read_to_string(&path) else { continue };
         let Ok(prog) = vjs::parse(&src) else { continue };
         let Some(desc) = prog.tool else { continue };
@@ -7074,13 +7237,58 @@ fn tool_flows(root: &Path) -> Vec<(String, String, String)> {
         } else {
             format!("flow_{pkg}_{stem}")
         };
-        out.push((name, path.display().to_string(), desc));
+        by_name.entry(name).or_default().push((path.display().to_string(), desc));
     }
-    out
+    let (mut tools, mut collisions) = (Vec::new(), BTreeMap::new());
+    for (name, mut files) in by_name {
+        if files.len() == 1 {
+            let (file, desc) = files.remove(0);
+            tools.push((name, file, desc));
+        } else {
+            collisions.insert(name, files.into_iter().map(|(file, _)| file).collect());
+        }
+    }
+    (tools, collisions)
 }
 
-fn mcp_tools(root: &Path) -> Value {
-    let mut tools = builtin_tools(agent_available());
+/// The tools flows and services declare and the runtime serves, as (name,
+/// file, description).
+fn tool_flows(root: &Path) -> Vec<(String, String, String)> {
+    flow_tools(root).0
+}
+
+/// Why a tool name more than one file gives is refused, naming the files from
+/// the root.
+fn tool_collision(root: &Path, name: &str, files: &[String]) -> String {
+    let shown: Vec<String> = files
+        .iter()
+        .map(|f| Path::new(f).strip_prefix(root).map_or_else(|_| f.clone(), |p| p.display().to_string()))
+        .collect();
+    format!(
+        "refused: the tool {name} is declared by {}: a tool's name is unique, so none of them \
+         is served until all but one are renamed (ADR-0045)",
+        shown.join(" and ")
+    )
+}
+
+/// The file of the flow tool `name`, None when no file the runtime runs
+/// declares it. A name more than one file gives is refused, with the files.
+fn flow_tool_file(root: &Path, name: &str) -> Result<Option<String>, String> {
+    let (tools, collisions) = flow_tools(root);
+    if let Some(files) = collisions.get(name) {
+        return Err(tool_collision(root, name, files));
+    }
+    Ok(tools.into_iter().find(|(n, _, _)| n == name).map(|(_, file, _)| file))
+}
+
+/// The tools `/mcp` lists. In governed mode the list is the agent's door: the
+/// built-in tools `AGENT_DOOR` serves, and the tools flows declare (ADR-0045
+/// point 7).
+fn mcp_tools(root: &Path, governed: bool) -> Value {
+    let mut tools: Vec<Value> = builtin_tools(agent_available())
+        .into_iter()
+        .filter(|t| !governed || t["name"].as_str().and_then(agent_door) == Some(AgentDoor::Serves))
+        .collect();
     // flow-as-tool: dynamic tools declared by `tool "..."` in a flow/service
     for (name, _file, desc) in tool_flows(root) {
         tools.push(json!({
@@ -7145,12 +7353,14 @@ fn builtin_tools(with_agent: bool) -> Vec<Value> {
 
 fn mcp_call(root: &Path, registry: &Registry, name: &str, args: &Value) -> Result<Value, String> {
     let text = |v: String| Ok(json!({"content": [{"type": "text", "text": v}]}));
+    // A name the list does not know is a flow's tool, by the name tools/list
+    // shows, and none when two files give it (ADR-0045 point 7).
+    let flow_file = if agent_door(name).is_none() { flow_tool_file(root, name)? } else { None };
     // Governed mode serves what its list says, and a tool it does not know only
     // when a flow declares it (ADR-0024): the arms below gate their own writes
     // too, and this stops the tools that act before any of them runs.
     if require_approval() {
-        let flow_tool = agent_door(name).is_none() && tool_flows(root).iter().any(|(n, _, _)| n == name);
-        if let Some(why) = governed_refusal(name, flow_tool) {
+        if let Some(why) = governed_refusal(name, flow_file.is_some()) {
             return Err(why);
         }
     }
@@ -7376,7 +7586,7 @@ fn mcp_call(root: &Path, registry: &Registry, name: &str, args: &Value) -> Resul
         }
         other => {
             // flow-as-tool: run the declaring flow on the arguments
-            if let Some((_, file, _)) = tool_flows(root).into_iter().find(|(n, _, _)| n == other) {
+            if let Some(file) = flow_file {
                 let emits = run_flow_on_input(root, &file, args, None)?;
                 text(json!({"emits": emits}).to_string())
             } else {
@@ -7403,7 +7613,7 @@ fn mcp_dispatch(root: &Path, registry: &Registry, req: &Value) -> Option<Value> 
         })),
         "notifications/initialized" | "notifications/cancelled" => None, // notifications: no reply
         "ping" => ok(json!({})),
-        "tools/list" => ok(json!({"tools": mcp_tools(root)})),
+        "tools/list" => ok(json!({"tools": mcp_tools(root, require_approval())})),
         "tools/call" => {
             let params = &req["params"];
             let name = params["name"].as_str().unwrap_or("");
@@ -7582,12 +7792,23 @@ fn handle_request(mut request: tiny_http::Request, registry: Registry, root: Pat
     if public::on() && !public::allows(method == tiny_http::Method::Get, &path_only) {
         return respond(request, 404, "not found".into(), "text/plain");
     }
+    // `/mcp` has a door of its own (ADR-0045 point 7): in governed mode it takes
+    // the agent's credential only. The agent's credential opens nothing else:
+    // every other route refuses it, a read, an `api` flow and a human's route
+    // included.
+    if path_only == "/mcp" {
+        return serve_mcp(request, &registry, &root);
+    }
+    if agent_token().is_some_and(|t| bearer_authorized(&request, &t)) {
+        return respond(request, 403, AGENT_ONLY_MCP.into(), "text/plain");
+    }
     // Optional write protection: when VEJAS_TOKEN is set, every MUTATING request
     // requires `Authorization: Bearer <token>`. A mutation is any non-read method
-    // — POST (the whole built-in surface, /mcp included), and PUT/PATCH/DELETE on
-    // the /api flow surface. GET/HEAD are reads and stay open (they expose no
-    // secret values by design) — with ONE exception handled in the /api branch: a
-    // read-method flow that emits to the bus is itself a write, and is gated there.
+    // — POST (the whole built-in surface but /mcp, gated above), and
+    // PUT/PATCH/DELETE on the /api flow surface. GET/HEAD are reads and stay
+    // open (they expose no secret values by design) — with ONE exception
+    // handled in the /api branch: a read-method flow that emits to the bus is
+    // itself a write, and is gated there.
     // (Finding A: the earlier gate keyed on the POST verb, so `api "DELETE /x"` and
     // an emitting `api "GET /x"` slipped past — a bus write with no token.)
     let wtoken = write_token();
@@ -7712,7 +7933,7 @@ fn handle_request(mut request: tiny_http::Request, registry: Registry, root: Pat
             match approval_token() {
                 None => {
                     return respond(request, 403,
-                        "approval requires VEJAS_APPROVAL_TOKEN (a credential distinct from the agent's VEJAS_TOKEN)".into(),
+                        "approval requires VEJAS_APPROVAL_TOKEN (a credential distinct from VEJAS_TOKEN and from the agent's)".into(),
                         "text/plain");
                 }
                 Some(_) if !approval_authorized(&request) => {
@@ -8231,27 +8452,76 @@ fn handle_request(mut request: tiny_http::Request, registry: Registry, root: Pat
                 "application/json",
             )
         }
-        (tiny_http::Method::Post, "/mcp") => {
-            let body = read_body(&mut request);
-            // support a JSON-RPC batch or a single request
-            let out = if let Some(arr) = body.as_array() {
-                let replies: Vec<Value> = arr
-                    .iter()
-                    .filter_map(|r| mcp_dispatch(&root, &registry, r))
-                    .collect();
-                if replies.is_empty() {
-                    return respond(request, 202, String::new(), "application/json");
-                }
-                Value::Array(replies)
-            } else {
-                match mcp_dispatch(&root, &registry, &body) {
-                    Some(reply) => reply,
-                    None => return respond(request, 202, String::new(), "application/json"),
-                }
-            };
-            respond(request, 200, out.to_string(), "application/json")
-        }
         _ => respond(request, 404, "not found".into(), "text/plain"),
+    }
+}
+
+/// At most this many calls in one JSON-RPC batch on governed `/mcp`
+/// (ADR-0045 point 7).
+const MCP_BATCH_MAX: usize = 10;
+
+/// `/mcp`: JSON-RPC 2.0, one call or a batch, behind its door (`mcp_door`).
+/// In governed mode a batch holds `MCP_BATCH_MAX` calls at most, and each call
+/// on the agent's credential, in every mode, counts against its rate
+/// (`VEJAS_AGENT_RATE`): past it, the call is refused with the reason, and
+/// nothing waits.
+fn serve_mcp(mut request: tiny_http::Request, registry: &Registry, root: &Path) {
+    if *request.method() != tiny_http::Method::Post {
+        return respond(request, 404, "not found".into(), "text/plain");
+    }
+    let governed = require_approval();
+    let door = mcp_door(governed, agent_token().as_deref(), write_token().as_deref(), |t| {
+        bearer_authorized(&request, t)
+    });
+    let caller = match door {
+        Ok(caller) => caller,
+        Err((code, why)) => return respond(request, code, why, "text/plain"),
+    };
+    let body = read_body(&mut request);
+    let (batch, calls) = match body {
+        Value::Array(calls) => (true, calls),
+        one => (false, vec![one]),
+    };
+    if governed && calls.len() > MCP_BATCH_MAX {
+        let why = format!(
+            "refused: governed /mcp takes at most {MCP_BATCH_MAX} calls in one batch, and this \
+             one holds {} (ADR-0045)",
+            calls.len()
+        );
+        let reply = json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32600, "message": why}});
+        return respond(request, 400, reply.to_string(), "application/json");
+    }
+    let rate = agent_rate_set().unwrap_or(AGENT_RATE_DEFAULT);
+    let mut limited = false;
+    let replies: Vec<Value> = calls
+        .iter()
+        .filter_map(|call| {
+            if caller == McpCaller::Agent {
+                let mut made = AGENT_CALLS.lock().unwrap_or_else(|e| e.into_inner());
+                if let Err(wait) = agent_call(&mut made, rate, Instant::now()) {
+                    limited = true;
+                    let why = format!(
+                        "refused: the agent's credential takes at most {rate} calls a minute \
+                         (VEJAS_AGENT_RATE), and the next is taken in {} s; nothing waits \
+                         (ADR-0045)",
+                        (wait.as_millis() as u64).div_ceil(1000).max(1)
+                    );
+                    let id = call.get("id").cloned().unwrap_or(Value::Null);
+                    return Some(json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32000, "message": why}}));
+                }
+            }
+            mcp_dispatch(root, registry, call)
+        })
+        .collect();
+    if batch {
+        if replies.is_empty() {
+            return respond(request, 202, String::new(), "application/json");
+        }
+        return respond(request, 200, Value::Array(replies).to_string(), "application/json");
+    }
+    match replies.into_iter().next() {
+        Some(reply) => respond(request, if limited { 429 } else { 200 }, reply.to_string(), "application/json"),
+        None => respond(request, 202, String::new(), "application/json"),
     }
 }
 
@@ -8540,15 +8810,29 @@ fn main() {
     }
 
     // Governed-change mode (ADR-0024): refuse to boot without both credentials, or
-    // with one value for both. A governance mode whose approve door shares the
-    // agent's VEJAS_TOKEN is a governance mode in name only (the agent that
-    // proposes could also approve), and one without VEJAS_TOKEN leaves the
-    // business API open to anyone, the agent included.
+    // with one value for both. A governance mode whose approve door shares
+    // VEJAS_TOKEN is a governance mode in name only (whoever deploys could also
+    // approve), and one without VEJAS_TOKEN leaves the business API open to
+    // anyone, the agent included.
     if require_approval() {
         if let Some(why) = governed_start_refusal(write_token().as_deref(), approval_token().as_deref()) {
             eprintln!("[vejas] {why}");
             std::process::exit(1);
         }
+    }
+    // The agent's own credential (ADR-0045 point 7), in every mode: when set, it
+    // differs from the two others, and its rate is a number.
+    if let Some(why) = agent_token_refusal(
+        agent_token().as_deref(),
+        write_token().as_deref(),
+        approval_token().as_deref(),
+    ) {
+        eprintln!("[vejas] {why}");
+        std::process::exit(1);
+    }
+    if let Err(why) = agent_rate_set() {
+        eprintln!("[vejas] {why}");
+        std::process::exit(1);
     }
     // kafka-in's instance settings (ADR-0044): a decode budget that is no
     // power of two takes close to three times itself
@@ -8559,8 +8843,12 @@ fn main() {
     if require_approval() {
         eprintln!(
             "[vejas] governed-change mode — direct mutations refused; agents submit \
-             proposals, a human approves with VEJAS_APPROVAL_TOKEN (ADR-0024)"
+             proposals, a human approves with VEJAS_APPROVAL_TOKEN (ADR-0024); the agent's \
+             credential, VEJAS_AGENT_TOKEN, opens /mcp and nothing else (ADR-0045)"
         );
+        if agent_token().is_none() {
+            eprintln!("[vejas] {MCP_CLOSED}");
+        }
     }
 
     // Traces to an OTLP collector iff OTEL_EXPORTER_OTLP_ENDPOINT is set; metrics
@@ -10549,5 +10837,187 @@ mod governed_doors_tests {
         assert!(flow_source(&root, off, "time travel").expect_err(off).contains("is not a flow"));
         assert!(overlay_refusal(&root, off).is_err());
         let _ = fs::remove_dir_all(&root);
+    }
+}
+
+/// The agent's door (ADR-0045 point 7): a credential of its own that opens
+/// `/mcp` and nothing else, a rate, a list that shows the door, and tools that
+/// live in the files the runtime runs.
+#[cfg(test)]
+mod agent_door_tests {
+    use super::*;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("vejas-door-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// The door's answer to a request that presents `given`.
+    fn door(governed: bool, agent: Option<&str>, write: Option<&str>, given: Option<&str>) -> Result<McpCaller, (u16, String)> {
+        mcp_door(governed, agent, write, |t| given == Some(t))
+    }
+
+    #[test]
+    fn in_governed_mode_mcp_takes_the_agents_credential_alone() {
+        let governed = |agent, given| door(true, agent, Some("operator"), given);
+        assert_eq!(governed(Some("agent"), Some("agent")), Ok(McpCaller::Agent));
+        let (code, why) = governed(Some("agent"), Some("operator")).unwrap_err();
+        assert_eq!(code, 403);
+        assert!(why.contains("not VEJAS_TOKEN"), "{why}");
+        for given in [Some("human"), Some("agent "), None] {
+            let (code, why) = governed(Some("agent"), given).unwrap_err();
+            assert_eq!(code, 401, "{given:?}");
+            assert!(why.contains("<VEJAS_AGENT_TOKEN>"), "{why}");
+        }
+        // without the agent's credential, /mcp is closed, and says why
+        for given in [Some("operator"), Some("agent"), None] {
+            assert_eq!(governed(None, given), Err((403, MCP_CLOSED.to_string())), "{given:?}");
+        }
+    }
+
+    #[test]
+    fn outside_governed_mode_mcp_takes_either_credential() {
+        assert_eq!(door(false, None, None, None), Ok(McpCaller::Open));
+        assert_eq!(door(false, None, None, Some("x")), Ok(McpCaller::Open));
+        assert_eq!(door(false, Some("agent"), None, Some("agent")), Ok(McpCaller::Agent));
+        assert_eq!(door(false, Some("agent"), None, None).unwrap_err().0, 401);
+        assert_eq!(door(false, None, Some("operator"), Some("operator")), Ok(McpCaller::Operator));
+        assert_eq!(door(false, None, Some("operator"), Some("x")).unwrap_err().0, 401);
+        let both = |given| door(false, Some("agent"), Some("operator"), given);
+        assert_eq!(both(Some("agent")), Ok(McpCaller::Agent));
+        assert_eq!(both(Some("operator")), Ok(McpCaller::Operator));
+        assert_eq!(both(Some("human")).unwrap_err().0, 401);
+    }
+
+    #[test]
+    fn the_agents_credential_differs_from_the_two_others() {
+        assert_eq!(agent_token_refusal(None, Some("w"), Some("a")), None);
+        assert_eq!(agent_token_refusal(Some("g"), Some("w"), Some("a")), None);
+        assert_eq!(agent_token_refusal(Some("g"), None, None), None);
+        let why = agent_token_refusal(Some("same"), Some("same"), Some("a")).unwrap();
+        assert!(why.starts_with("VEJAS_AGENT_TOKEN and VEJAS_TOKEN are equal"), "{why}");
+        let why = agent_token_refusal(Some("same"), Some("w"), Some("same")).unwrap();
+        assert!(why.starts_with("VEJAS_AGENT_TOKEN and VEJAS_APPROVAL_TOKEN are equal"), "{why}");
+        // the refusal never shows a value
+        assert!(!why.contains("same"), "{why}");
+    }
+
+    #[test]
+    fn the_agents_rate_is_a_whole_number() {
+        assert_eq!(agent_rate(None), Ok(AGENT_RATE_DEFAULT));
+        assert_eq!(agent_rate(Some("")), Ok(AGENT_RATE_DEFAULT));
+        assert_eq!(agent_rate(Some("1")), Ok(1));
+        assert_eq!(agent_rate(Some("10000")), Ok(AGENT_RATE_MAX));
+        for bad in ["0", "10001", "abc", "+5", " 5", "5 ", "-1", "1.5", "60/min"] {
+            let why = agent_rate(Some(bad)).expect_err(bad);
+            assert!(why.starts_with(&format!("VEJAS_AGENT_RATE is {bad:?}: ")), "{why}");
+        }
+    }
+
+    #[test]
+    fn past_its_rate_a_call_is_refused_and_nothing_waits() {
+        let mut calls = VecDeque::new();
+        let start = Instant::now();
+        for _ in 0..3 {
+            assert_eq!(agent_call(&mut calls, 3, start), Ok(()));
+        }
+        assert_eq!(agent_call(&mut calls, 3, start), Err(Duration::from_secs(60)));
+        let later = start + Duration::from_secs(59);
+        assert_eq!(agent_call(&mut calls, 3, later), Err(Duration::from_secs(1)));
+        // a refused call is not counted: a minute after the three, one more goes
+        let minute = start + Duration::from_secs(60);
+        assert_eq!(agent_call(&mut calls, 3, minute), Ok(()));
+        assert_eq!(calls.len(), 1);
+    }
+
+    #[test]
+    fn in_governed_mode_tools_list_shows_the_door() {
+        let root = scratch("list");
+        fs::create_dir_all(root.join("flows")).unwrap();
+        fs::write(root.join("flows/lookup.vjs"), "tool \"look an order up\"\nrespond 200, {}\n").unwrap();
+        let names = |governed| -> Vec<String> {
+            mcp_tools(&root, governed)
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| t["name"].as_str().unwrap().to_string())
+                .collect()
+        };
+        let mut served: Vec<String> = builtin_tools(agent_available())
+            .iter()
+            .map(|t| t["name"].as_str().unwrap().to_string())
+            .filter(|n| agent_door(n) == Some(AgentDoor::Serves))
+            .collect();
+        served.push("flow_lookup".into());
+        assert_eq!(names(true), served);
+        let all = names(false);
+        for refused in ["sap_call", "sap_send_idoc", "vejas_test_connector", "vejas_reload", "vejas_set_literal", "vejas_dlq_purge", "vejas_set_secret"] {
+            assert!(!names(true).contains(&refused.to_string()), "{refused} listed in governed mode");
+            assert!(all.contains(&refused.to_string()), "{refused} missing outside governed mode");
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_tool_lives_in_a_file_the_runtime_runs() {
+        let root = scratch("files");
+        let tool = |file: &str| {
+            let path = root.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, format!("tool \"{file}\"\nrespond 200, {{}}\n")).unwrap();
+        };
+        for file in ["flows/a.vjs", "flows/_b.vjs", "services/s.vjs", "services/_t.vjs", "packages/on/flows/c.vjs", "packages/off/flows/d.vjs", "packages/off/services/e.vjs"] {
+            tool(file);
+        }
+        fs::write(root.join("packages/on/package.vjs"), "ENABLED = true\n").unwrap();
+        fs::write(root.join("packages/off/package.vjs"), "ENABLED = false\n").unwrap();
+        let (tools, collisions) = flow_tools(&root);
+        let names: Vec<&str> = tools.iter().map(|(n, _, _)| n.as_str()).collect();
+        assert_eq!(names, ["flow_a", "flow_on_c", "flow_s"]);
+        assert!(collisions.is_empty(), "{collisions:?}");
+        for name in ["flow__b", "flow__t", "flow_off_d", "flow_off_e"] {
+            assert_eq!(flow_tool_file(&root, name), Ok(None), "{name} served");
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_tool_name_two_files_give_serves_neither() {
+        let root = scratch("collide");
+        for file in ["flows/x.vjs", "services/x.vjs", "packages/a/flows/b_c.vjs", "packages/a_b/flows/c.vjs", "flows/y.vjs"] {
+            let path = root.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "tool \"t\"\nrespond 200, {}\n").unwrap();
+        }
+        let (tools, collisions) = flow_tools(&root);
+        let names: Vec<&str> = tools.iter().map(|(n, _, _)| n.as_str()).collect();
+        assert_eq!(names, ["flow_y"]);
+        assert_eq!(collisions.keys().collect::<Vec<_>>(), ["flow_a_b_c", "flow_x"]);
+        let why = flow_tool_file(&root, "flow_x").unwrap_err();
+        assert!(why.contains("flows/x.vjs and services/x.vjs") && why.contains("unique"), "{why}");
+        let why = flow_tool_file(&root, "flow_a_b_c").unwrap_err();
+        assert!(why.contains("packages/a/flows/b_c.vjs") && why.contains("packages/a_b/flows/c.vjs"), "{why}");
+        // in every mode: the call is refused before any list is looked at
+        let registry: Registry = Arc::new(Mutex::new(HashMap::new()));
+        let why = mcp_call(&root, &registry, "flow_x", &json!({})).unwrap_err();
+        assert!(why.starts_with("refused: the tool flow_x is declared by"), "{why}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// The book's MCP reference is what an agent reads in `tools/list`, tool by
+    /// tool and word for word, a `<` written `\<` so that the page shows it.
+    #[test]
+    fn the_book_lists_the_tools_agents_see() {
+        let book = include_str!("../../docs/book/src/reference/mcp-tools.md");
+        let mut sections = book.split("\n## `").skip(1);
+        for tool in builtin_tools(true) {
+            let name = tool["name"].as_str().unwrap();
+            let want = format!("{name}`\n\n{}\n", tool["description"].as_str().unwrap().replace('<', "\\<"));
+            let got = sections.next().unwrap_or_else(|| panic!("the book stops before {name}"));
+            assert_eq!(got.trim_end_matches('\n').to_string() + "\n", want, "docs/book/src/reference/mcp-tools.md, {name}");
+        }
+        assert!(sections.next().is_none(), "the book lists a tool the runtime does not serve");
     }
 }

@@ -1,13 +1,49 @@
 # MCP tools
 
 The runtime **is** the MCP server: JSON-RPC 2.0 over `POST /mcp` (ADR-0006).
-Point any MCP client at `http://<host>:8686/mcp`; when `VEJAS_TOKEN` is set,
-send it as `Authorization: Bearer <token>`. The list below is generated from
-the tool descriptions the agent actually sees — they are the contract.
+Point any MCP client at `http://<host>:8686/mcp`, with its credential as
+`Authorization: Bearer <token>`.
+
+## Which credential `/mcp` takes
+
+- **Outside governed mode**, `VEJAS_TOKEN`, or the agent's own credential,
+  `VEJAS_AGENT_TOKEN`, when it is set. With neither set, `/mcp` is open, as
+  every write is.
+- **In governed mode** (`VEJAS_REQUIRE_APPROVAL=1`), `VEJAS_AGENT_TOKEN`
+  only: `/mcp` refuses `VEJAS_TOKEN`. Without `VEJAS_AGENT_TOKEN`, `/mcp` is
+  closed, and the runtime says why at start and to each request.
+- The agent's credential opens `/mcp` and nothing else. Every other route
+  refuses it, the reads, the `api` flows and the approval routes included.
+  When set, it must differ from `VEJAS_TOKEN` and `VEJAS_APPROVAL_TOKEN`, or
+  the runtime refuses to start. No process the runtime starts inherits it.
+- Each call made with the agent's credential counts against its rate,
+  `VEJAS_AGENT_RATE` (60 calls a minute by default). Past it, the call is
+  refused with the reason, and nothing waits. In governed mode a JSON-RPC
+  batch holds 10 calls at most, and a longer one is refused whole.
+
+## What `tools/list` shows
+
+Outside governed mode, every tool below. In governed mode, only the tools the
+agent may call ([governed mode](../guides/governed-mode.md)). In both, the
+tools flows declare.
+
+A flow or a service that declares `tool "…"` is a tool named after its file:
+`flow_<file>`, or `flow_<package>_<file>` in a package. It lives in a file the
+runtime runs, so a file in a disabled package (`ENABLED = false`) or whose
+name starts with `_` gives no tool. A name is unique: when two files give the
+same name, neither is served, and a call names both files.
+
+`vejas_new_flow` and `vejas_new_connector` are listed only where an agent CLI
+is installed (`VEJAS_AGENT_CMD`).
+
+## The built-in tools
+
+Each section is the description the agent reads, word for word. A unit test
+fails when they drift apart (`the_book_lists_the_tools_agents_see`).
 
 ## `vejas_topology`
 
-List running flows and connectors with their status.
+List running flows and connectors with their status, and for a flow that holds its message while a system is down its `hold`: the service, since when, the last error, the probes, the next one, the messages behind (ADR-0040).
 
 ## `vejas_graph`
 
@@ -31,7 +67,7 @@ Read a script file (.vjs) or fixture (.json).
 
 ## `vejas_write_flow`
 
-Create or overwrite a .vjs script (parse-validated, hot-reloaded) or a .json fixture. path under flows/, connectors/, or packages/`<pkg>`/flows|services|fixtures.
+Create or overwrite a .vjs script (parse-validated, hot-reloaded) or a .json fixture. path under flows/, connectors/, or packages/\<pkg>/flows|services|fixtures.
 
 ## `vejas_set_literal`
 
@@ -43,15 +79,15 @@ Roll a business-surface literal back to the value it held before its most recent
 
 ## `vejas_time_travel`
 
-Time-travel (ADR-0021): replay a window of REAL persisted traffic through a whole CANDIDATE version of a flow and diff its emissions against the current effective version, joined by stream sequence. Read-only, the bus untouched, a candidate's emits never reach a real subject. Use to preview an arbitrary rewrite (not just one literal) before promoting it. Returns {events, changed, not_recorded, results:[{seq, before, after, changed, hidden?}]}: `not_recorded` counts the events left out of the comparison because a run called a system whose answer is not recorded, named in that run's `not_recorded`. The replayed events are masked as the record masks them, flags and nulls kept: `hidden` names a field the code reads that the run did not see, and a rule on it may go another way live. `file` is a flow's file, flows/<name>.vjs or packages/<pkg>/flows/<name>.vjs: any other is refused.
+Time-travel (ADR-0021): replay a window of REAL persisted traffic through a whole CANDIDATE version of a flow and diff its emissions against the current effective version, joined by stream sequence. Read-only, the bus untouched, a candidate's emits never reach a real subject. Use to preview an arbitrary rewrite (not just one literal) before promoting it. Returns {events, changed, not_recorded, results:[{seq, before, after, changed, hidden?}]}: `not_recorded` counts the events left out of the comparison because a run called a system whose answer is not recorded, named in that run's `not_recorded`. The replayed events are masked as the record masks them, flags and nulls kept: `hidden` names a field the code reads that the run did not see, and a rule on it may go another way live. `file` is a flow's file, flows/\<name>.vjs or packages/\<pkg>/flows/\<name>.vjs: any other is refused.
 
 ## `vejas_canary_start`
 
-Start a canary (ADR-0021): shadow-follow a flow's LIVE traffic and diff a candidate version against the current effective version as events arrive, accumulating a diff. Read-only (shadow — no real emit). Refuses if a canary is already running for the flow. Auto-stops if the live version changes under it (reason in status). `file` is a flow's file, flows/<name>.vjs or packages/<pkg>/flows/<name>.vjs: any other is refused.
+Start a canary (ADR-0021): shadow-follow a flow's LIVE traffic and diff a candidate version against the current effective version as events arrive, accumulating a diff. Read-only (shadow — no real emit). Refuses if a canary is already running for the flow. Auto-stops if the live version changes under it (reason in status). `file` is a flow's file, flows/\<name>.vjs or packages/\<pkg>/flows/\<name>.vjs: any other is refused.
 
 ## `vejas_canary_status`
 
-Read a canary's accumulating diff: {running, events, changed, stop_reason, results:[{seq, before, after, changed, hidden?}]}. The replayed events are masked as the record masks them, flags and nulls kept: `hidden` names a field the code reads that the run did not see, and a rule on it may go another way live.
+Read a canary's accumulating diff: {running, events, changed, not_recorded, stop_reason, results:[{seq, before, after, changed, hidden?}]}. `not_recorded` counts the events left out of the comparison because a run called a system whose answer is not recorded. The replayed events are masked as the record masks them, flags and nulls kept: `hidden` names a field the code reads that the run did not see, and a rule on it may go another way live.
 
 ## `vejas_canary_stop`
 
@@ -59,7 +95,7 @@ Stop a running canary for a flow (its shadow consumer exits; the last diff stays
 
 ## `vejas_propose`
 
-Submit a governed change PROPOSAL for a human to approve in the panel (ADR-0024) — you can propose but never approve. kind='set_literal' (payload {file, name, key, value}) or kind='version' (payload {file, candidate: whole source}). `file` is a flow's file, flows/<name>.vjs or packages/<pkg>/flows/<name>.vjs, or outside a cluster a service's file, services/<name>.vjs or packages/<pkg>/services/<name>.vjs: any other is refused, and so is a file that declares a driver, or a version whose candidate declares one. The proposal is kept under the file's path from the root, as the runtime names it (flows//x.vjs is kept as flows/x.vjs). A version's candidate must parse. The proposal carries the change a person reads before approving it: a line diff of what approving writes against the source the flow runs (its version when one runs, otherwise its file), every line, a credential masked at its own value; approving writes where that source comes from. A change past 500 lines or 64 KiB is refused, so propose it in smaller parts. A proposal never changes a value the panel masks, a credential, nor which of two definitions of one runs: it is refused, and a person changes one in the secret store or in the repository. Attach `evidence` you gathered (vejas_time_travel results, vejas_canary stats) — the panel shows it below the change, marked as yours, and flags 'no evidence' loudly. The proposal is pinned to the current baseline and auto-expires if a deploy/promote moves it. Returns the stored proposal (id, status:pending, change).
+Submit a governed change PROPOSAL for a human to approve in the panel (ADR-0024) — you can propose but never approve. kind='set_literal' (payload {file, name, key, value}) or kind='version' (payload {file, candidate: whole source}). `file` is a flow's file, flows/\<name>.vjs or packages/\<pkg>/flows/\<name>.vjs, or outside a cluster a service's file, services/\<name>.vjs or packages/\<pkg>/services/\<name>.vjs: any other is refused, and so is a file that declares a driver, or a version whose candidate declares one. The proposal is kept under the file's path from the root, as the runtime names it (flows//x.vjs is kept as flows/x.vjs). A version's candidate must parse. The proposal carries the change a person reads before approving it: a line diff of what approving writes against the source the flow runs (its version when one runs, otherwise its file), every line, a credential masked at its own value; approving writes where that source comes from. A change past 500 lines or 64 KiB is refused, so propose it in smaller parts. A proposal never changes a value the panel masks, a credential, nor which of two definitions of one runs: it is refused, and a person changes one in the secret store or in the repository. Attach `evidence` you gathered (vejas_time_travel results, vejas_canary stats) — the panel shows it below the change, marked as yours, and flags 'no evidence' loudly. The proposal is pinned to the current baseline and auto-expires if a deploy/promote moves it. Returns the stored proposal (id, status:pending, change).
 
 ## `vejas_proposals`
 
@@ -67,7 +103,7 @@ List the proposal queue with status (pending/approved/rejected/expired) and evid
 
 ## `vejas_replay_literal`
 
-Shadow-replay a proposed literal change against REAL persisted traffic: hydrate the flow's recent events from JetStream (read-only, the bus untouched — falls back to the in-memory trace ring when the stream is empty or the flow has no bus source), rerun them against the current AND the patched script, and return the before/after emit diff (with `source`: jetstream|trace-ring). The replayed events are masked as the record masks them, flags and nulls kept: `hidden` names a field the code reads that the run did not see, and a rule on it may go another way live. Nothing is written — promote with vejas_set_literal.
+Shadow-replay a proposed literal change against REAL persisted traffic: hydrate the flow's recent events from JetStream (read-only, the bus untouched — falls back to the in-memory trace ring when the stream is empty or the flow has no bus source), rerun them against the current AND the patched script, and return the before/after emit diff (with `source`: jetstream|trace-ring). `not_recorded` counts the events left out of the comparison because a run called a system whose answer is not recorded. The replayed events are masked as the record masks them, flags and nulls kept: `hidden` names a field the code reads that the run did not see, and a rule on it may go another way live. Nothing is written — promote with vejas_set_literal.
 
 ## `vejas_preview`
 
@@ -75,7 +111,7 @@ Run a flow on its fixture and return the emitted messages plus the final pipelin
 
 ## `vejas_run_flow`
 
-Run any flow on a supplied input event and return its emits (does not touch the bus).
+Run any flow on a supplied input event and return its emits with their options (does not touch the bus). A flow that reads `envelope` is given the optional envelope ({key, headers, time, id, subject}), else an empty one.
 
 ## `vejas_events`
 
@@ -103,31 +139,7 @@ Synchronously test one connector instance: evaluate its manifest with the real s
 
 ## `vejas_provision`
 
-Instantiate a tenant package from a template (templates/`<name>`/, ${param} substitution, every file parse-checked, hot-started). Returns created files, started units and the secret references left to write. Refuses an existing package unless force (which overwrites template-rendered files).
-
-## `vejas_trace`
-
-What happened to one business event, end to end, from the trace record (ADR-0034). With `trace_id` (32 hex digits, as /events, vejas_events and every dead letter give it): every hop the event went through, in the order they started: unit, subject, delivery attempt, flow version, the subjects it emitted, the payload it received (credential-named keys masked, vault values taken out), the statements each flow ran with their line of code, a sink's downstream answer, the error and whether it was dead-lettered. With `search` instead (an order number, a customer id, any text): the latest traces whose payloads, subjects, units or errors mention it, newest first; read one of them by its trace_id. Answer from the record, not from a guess.
-
-## `vejas_dlq`
-
-List dead letters — poison messages parked in the DLQ (ADR-0015) instead of dropped: unit, original subject, attempts, last error, payload, each with a `seq` for replay/purge. Newest first, at most 200; a payload past 16 KB is cut there.
-
-## `vejas_dlq_replay`
-
-Replay dead letters — re-inject each to its ORIGINAL subject, for the unit it died in alone (no other consumer of the subject runs it), so the (now corrected) flow reprocesses it, then remove it from the DLQ. The letter of an alert a stream refused (`emit`) goes to its subject for every reader. A letter that no unit would take (its unit removed, or reading another subject now) stays, and `errors` says why, as does one whose payload was cut to fit (`cut`). Target one by `seq`, a whole `unit`, or all (omit both). Do this AFTER fixing the cause (vejas_set_literal, previewed with vejas_replay_literal). Refused in governed mode: a human replays them in the panel, after approving the fix.
-
-## `vejas_dlq_purge`
-
-Discard dead letters without replaying — by `seq`, by `unit`, or all (omit both). Refused in governed mode: a human discards them in the panel.
-
-## `vejas_new_flow`
-
-Ask the agent to write a new VejasScript flow from a natural-language request; it lands running.
-
-## `vejas_new_connector`
-
-Ask the agent to write a new connector manifest from a natural-language request (picks a driver, writes config, uses secret() for credentials); it lands running.
+Instantiate a tenant package from a template (templates/\<name>/, ${param} substitution, every file parse-checked, hot-started). Returns created files, started units and the secret references left to write. Refuses an existing package unless force (which overwrites template-rendered files).
 
 ## `sap_list`
 
@@ -144,3 +156,27 @@ Call a SAP function module (BAPI/RFC) on the live system and return its outputs.
 ## `sap_send_idoc`
 
 Send an IDoc INTO SAP via transactional RFC (exactly-once). `control` is the EDI_DC40 control record (e.g. {TABNAM:"EDI_DC40", IDOCTYP:"MATMAS05", MESTYP:"MATMAS", SNDPRN, SNDPRT:"LS", RCVPRN, RCVPRT:"LS", DIRECT:"2"}); `data` is the array of EDI_DD40 segments ({SEGNAM, SDATA}). Pass a stable `tid` (24 chars) derived from an idempotency key for dedup across retries; omit for a fresh one. Returns the transaction id. Refused in governed mode: no human approved the send.
+
+## `vejas_trace`
+
+What happened to one business event, end to end, from the trace record (ADR-0034). With `trace_id` (32 hex digits, as /events, vejas_events and every dead letter give it): every hop the event went through, in the order they started: unit, subject, delivery attempt, flow version, the subjects it emitted, the payload it received (credential-named keys masked, vault values taken out), the statements each flow ran with their line of code, a sink's downstream answer, the error and whether it was dead-lettered. With `search` instead (an order number, a customer id, any text): the latest traces whose payloads, subjects, units or errors mention it, newest first; read one of them by its trace_id. Answer from the record, not from a guess.
+
+## `vejas_dlq`
+
+List dead letters — poison messages parked in the DLQ (ADR-0015) instead of dropped: unit, original subject, attempts, last error, payload, each with a `seq` for replay/purge. Newest first, at most 200; a payload past 16 KB is cut there.
+
+## `vejas_dlq_replay`
+
+Replay dead letters — re-inject each to its ORIGINAL subject, for the unit it died in alone (no other consumer of the subject runs it), so the (now corrected) flow reprocesses it, then remove it from the DLQ. The letter of an alert a stream refused (`emit`) goes to its subject for every reader. A letter that no unit would take (its unit removed, or reading another subject now) stays, and `errors` says why, as does one whose payload was cut to fit (`cut`). Target one by `seq`, a whole `unit`, or all (omit both); several go back in the order their events came on the bus. Do this AFTER fixing the cause (vejas_set_literal, previewed with vejas_replay_literal). Refused in governed mode: a human replays them in the panel, after approving the fix.
+
+## `vejas_dlq_purge`
+
+Discard dead letters without replaying — by `seq`, by `unit`, or all (omit both). Refused in governed mode: a human discards them in the panel.
+
+## `vejas_new_flow`
+
+Ask the agent to write a new VejasScript flow from a natural-language request; it lands running.
+
+## `vejas_new_connector`
+
+Ask the agent to write a new connector manifest from a natural-language request (picks a driver, writes config, uses secret() for credentials); it lands running.

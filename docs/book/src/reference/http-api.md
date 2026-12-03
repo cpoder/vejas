@@ -3,7 +3,9 @@
 One listener (`VEJAS_HTTP_ADDR`, default `127.0.0.1:8686`) serves the panel, the API
 and MCP. With `VEJAS_TOKEN` set, every mutating route requires
 `Authorization: Bearer <token>`. In governed mode (ADR-0024) mutating routes
-answer with a didactic refusal pointing at the proposal queue.
+answer with a didactic refusal pointing at the proposal queue. The agent's
+credential, `VEJAS_AGENT_TOKEN`, opens `/mcp` and nothing else: every other
+route answers it `403` (ADR-0045).
 
 What the API gives of the bus (`/events`, `/dlq`, the last errors in
 `/topology`, shadow replays, time travel and canary results, the evidence of
@@ -16,7 +18,7 @@ is given as its start.
 
 | Header | On | Purpose |
 |---|---|---|
-| `Authorization: Bearer <token>` | every mutating route | Write protection, when `VEJAS_TOKEN` is set. |
+| `Authorization: Bearer <token>` | every mutating route, and `/mcp` | Write protection, when `VEJAS_TOKEN` is set. `/mcp` takes `VEJAS_TOKEN` or `VEJAS_AGENT_TOKEN`, and in governed mode `VEJAS_AGENT_TOKEN` alone. |
 | `X-Approval-Token: <token>` | `/proposals/{id}/approve\|reject`; in governed mode `/dlq/replay\|purge`, `/hold/release\|probe`, `/connectors/test` | The human approval credential, distinct from `VEJAS_TOKEN` (ADR-0024). |
 | `X-Vejas-Actor: <id>` | any mutating route | *Optional.* Records **who** made the change in the audit trail; absent, the actor is `panel`. The enterprise auth proxy sets it after authenticating a user (ADR-0030) — useful open too, for a single operator naming themselves. Trimmed, capped at 128 chars. |
 
@@ -85,5 +87,5 @@ is given as its start.
 
 | Route | Purpose |
 |---|---|
-| `POST /mcp` | JSON-RPC 2.0 — the runtime **is** the MCP server. See [MCP tools](mcp-tools.md). |
+| `POST /mcp` | JSON-RPC 2.0 — the runtime **is** the MCP server. It takes `VEJAS_TOKEN` or `VEJAS_AGENT_TOKEN`. In governed mode it takes `VEJAS_AGENT_TOKEN` alone, is closed (403) without it, and refuses a batch of more than 10 calls (400). A call on the agent's credential past `VEJAS_AGENT_RATE` is refused (429). See [MCP tools](mcp-tools.md). |
 | `POST /ingest/<suffix>` *(http-in connector, own port)* | Webhook ingestion → `vx.<suffix>` on the bus, 202 after the JetStream pub-ack, answering `{"published":"vx.<suffix>","trace_id":"…"}`; a caller's `traceparent` is continued. At most `MAX_CONNECTIONS` at once (default 512), then 503. The body is what `Content-Length` says, or, without one, what came with the head. A request over 1 MiB, head and body, gets 413, a `Content-Length` that is not one number 400, a chunked body 411, and the connection closes. A body larger than the bus takes (its server's `max_payload`) gets 413 too; the request headers that go on the bus with it (ADR-0042) give way first. With `SIGNATURE` in the manifest, a request without its sender's valid signature gets 401 and is not published (see [expose an API](../guides/expose-an-api.md)). |

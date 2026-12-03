@@ -230,8 +230,30 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   runs before the held message nor gave the rest back: their emits and
   acks waited on the hold, and the rest stayed in the flow's hands. A hold
   now settles and gives back in any round.
+- **The MCP tools reference is what an agent reads.** Seven of its entries
+  had drifted from the descriptions `tools/list` gives. The page now carries
+  them word for word, and a unit test fails when they drift apart.
 
 ### Security
+- **The agent holds a credential of its own** (ADR-0045 point 7).
+  `VEJAS_AGENT_TOKEN` opens `/mcp` and nothing else: every other route
+  answers it `403`, the reads, the `api` flows and the approval routes
+  included. In governed mode `/mcp` takes it alone and refuses
+  `VEJAS_TOKEN`; without it `/mcp` stays closed and says why, at start and
+  to each request. Outside governed mode `/mcp` takes either. When set, it
+  must differ from `VEJAS_TOKEN` and `VEJAS_APPROVAL_TOKEN`, in every mode,
+  or the runtime refuses to start, and no process the runtime starts
+  inherits it. Its calls have a rate, `VEJAS_AGENT_RATE` (60 a minute by
+  default, a whole number from 1 to 10000, any other value stops the
+  start): past it a call is refused with the reason, and nothing waits. In
+  governed mode a JSON-RPC batch holds 10 calls at most, and `tools/list`
+  shows only the tools served and the flow tools. A flow tool lives in a
+  file the runtime runs: a file of a disabled package, or whose name starts
+  with `_`, gives none, and when two files give one name neither is served
+  and a call names both. The first one found used to run. **Breaking:** an
+  MCP client set up with `VEJAS_TOKEN` on a governed runtime must present
+  `VEJAS_AGENT_TOKEN` instead, and set it on the runtime; until then
+  governed `/mcp` refuses it. `e2e/agent-door.sh` checks each rule.
 - **A response's time on the HTTP port follows what the client takes in.**
   A response gets the timeout, plus a second per 16 KiB that has left the
   socket since it began: on Linux, what was written less what the socket

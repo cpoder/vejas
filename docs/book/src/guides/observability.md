@@ -315,7 +315,8 @@ hops. `bench/trace-cost.sh` and `bench/pairs.sh` measure it.
 **Who can read it.** The record holds payloads, masked but otherwise as they
 came. `GET /traces` is a read, open like `GET /events` and `GET /dlq`: keep
 the panel on loopback (the default) or behind your proxy's authentication.
-With `VEJAS_TOKEN` set, `vejas_trace` needs it like every MCP call. When your
+`vejas_trace` takes the credential every MCP call takes: `VEJAS_TOKEN` or
+the agent's own, and in governed mode the agent's alone. When your
 events carry personal data, so does the record: its limits are your
 retention policy for it, and `VEJAS_TRACES_PAYLOADS=off` keeps the data out.
 

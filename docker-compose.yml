@@ -15,6 +15,7 @@ services:
       NATS_URL: nats://nats:4222
       # SLACK_WEBHOOK_URL: https://hooks.slack.com/services/...   # optional; DRY-RUN without it
       # VEJAS_TOKEN: change-me   # when set, every write (POST, /mcp included) needs Authorization: Bearer
+      # VEJAS_AGENT_TOKEN: change-me-too   # the agent's own: opens /mcp and nothing else (ADR-0045)
     ports:
       # panel + MCP: local-only by default — this surface can write flows and
       # run commands (exec connectors). Expose it deliberately, with VEJAS_TOKEN.

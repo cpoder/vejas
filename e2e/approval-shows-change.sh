@@ -64,7 +64,7 @@ ok(){ echo "  ✓ $1"; }
 ko(){ echo "  ✗ $1"; fail=1; }
 free_port() { python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'; }
 
-AGENT="agent-tok-$$"; HUMAN="human-tok-$$"
+AGENT="agent-tok-$$"; HUMAN="human-tok-$$"; OPER="operator-tok-$$"
 mkdir -p "$R/flows" "$R/services"
 cat > "$R/flows/route.vjs" <<'VJS'
 # flow: route
@@ -127,13 +127,15 @@ done
 NATS="nats://127.0.0.1:$NATS_PORT"
 PORT=$(free_port); H="http://127.0.0.1:$PORT"
 
-# governed mode: the agent holds VEJAS_TOKEN, the person the approval token;
+# governed mode: the agent holds its own credential, the person the approval
+# token, and VEJAS_TOKEN is the operator's;
 # a single instance, or a cluster's with CLUSTER=1
 start(){
   local cluster=(-u VEJAS_CLUSTER)
   [ "${CLUSTER:-}" = 1 ] && cluster=(VEJAS_CLUSTER=1 VEJAS_INSTANCE=a)
-  env "${cluster[@]}" NATS_URL="$NATS" VEJAS_ROOT="$R" VEJAS_REQUIRE_APPROVAL=1 VEJAS_TOKEN="$AGENT" \
-    VEJAS_APPROVAL_TOKEN="$HUMAN" VEJAS_HTTP_ADDR="127.0.0.1:$PORT" "$BIN" >> "$S/rt.log" 2>&1 & RT=$!
+  env "${cluster[@]}" NATS_URL="$NATS" VEJAS_ROOT="$R" VEJAS_REQUIRE_APPROVAL=1 VEJAS_TOKEN="$OPER" \
+    VEJAS_APPROVAL_TOKEN="$HUMAN" VEJAS_AGENT_TOKEN="$AGENT" VEJAS_AGENT_RATE=10000 \
+    VEJAS_HTTP_ADDR="127.0.0.1:$PORT" "$BIN" >> "$S/rt.log" 2>&1 & RT=$!
   for _ in $(seq 300); do
     curl -sf -o /dev/null "$H/healthz" && return 0
     kill -0 $RT 2>/dev/null || { echo "the runtime exited: $(tail -3 "$S/rt.log")" >&2; exit 1; }

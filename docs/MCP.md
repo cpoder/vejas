@@ -42,6 +42,12 @@ When the runtime is started with `VEJAS_TOKEN` set, every write (POST,
 `/mcp` included) requires `Authorization: Bearer <token>` — e.g.
 `claude mcp add --transport http vejas <url> --header "Authorization: Bearer <token>"`.
 
+An agent can hold a credential of its own, `VEJAS_AGENT_TOKEN`, that opens
+`/mcp` and nothing else. In governed mode `/mcp` takes it alone and refuses
+`VEJAS_TOKEN`, so an MCP client set up with `VEJAS_TOKEN` must switch. Its
+calls have a rate, `VEJAS_AGENT_RATE` (ADR-0045, and the
+[MCP tools](book/src/reference/mcp-tools.md) reference).
+
 ## Flow-as-tool
 
 A flow or service that declares a description is exposed as a first-class MCP
@@ -57,7 +63,9 @@ emit "vx.classify.result", {severity: severity}
 
 `tools/list` now includes `flow_classify_ticket`; calling it runs the flow on
 the arguments and returns its emits. The MCP surface grows as you write flows —
-no server code to touch.
+no server code to touch. A tool lives in a file the runtime runs: a file of a
+disabled package, or whose name starts with `_`, gives none, and when two
+files give one name, neither is served.
 
 ## Flow-as-API
 
