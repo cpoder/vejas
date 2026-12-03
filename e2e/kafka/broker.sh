@@ -14,6 +14,12 @@
 #                                                 flip the last byte of the batch
 #                                                 at <offset> of partition 0, on
 #                                                 disk: its CRC fails
+#   e2e/kafka/broker.sh delta <dir> <topic> <offset> <delta>
+#                                                 write <delta> as the last offset
+#                                                 delta of that batch, on disk:
+#                                                 its CRC fails, and its header
+#                                                 gives a last offset it does
+#                                                 not have
 #   e2e/kafka/broker.sh stop <dir>
 #
 # <dir> gets the certificates, the configuration, the container's name and an
@@ -248,6 +254,25 @@ SH
   echo "broker.sh: the batch at $topic-0@$offset ($size bytes at $pos) has its last byte flipped"
 }
 
+# The batch that starts at <offset> in partition 0 of <topic>, its last
+# offset delta (4 bytes at 23, under the CRC) rewritten in the segment on disk.
+delta() {
+  local dir=$1 topic=$2 offset=$3 delta=$4 name seg line pos bytes
+  name=$(cat "$dir/container")
+  seg=$(docker exec "$name" sh -c "ls /tmp/kraft-logs/$topic-0/*.log" | head -1)
+  [ -n "$seg" ] || die "no segment for $topic-0"
+  line=$(docker exec "$name" /opt/kafka/bin/kafka-dump-log.sh --files "$seg" 2>/dev/null \
+    | grep -E "^baseOffset: $offset " || true)
+  [ -n "$line" ] || die "no batch starts at offset $offset in $seg"
+  pos=$(echo "$line" | grep -oE 'position: [0-9]+' | grep -oE '[0-9]+$')
+  bytes=$(python3 -c 'import sys; print("".join("\\%03o" % b for b in int(sys.argv[1]).to_bytes(4, "big", signed=True)))' "$delta")
+  docker exec -i "$name" sh -s "$seg" "$((pos + 23))" "$bytes" <<'SH'
+seg=$1 at=$2 bytes=$3
+printf "$bytes" | dd of="$seg" bs=1 seek="$at" count=4 conv=notrunc 2>/dev/null
+SH
+  echo "broker.sh: the batch at $topic-0@$offset (at $pos) says its last offset delta is $delta"
+}
+
 stop() {
   local dir=$1
   # -v: the image declares anonymous volumes, which would outlive the container
@@ -259,6 +284,7 @@ case "${1:-}" in
   start) [ $# -eq 3 ] || die "usage: start <image tag> <dir>"; start "$2" "$3" ;;
   java-check) [ $# -eq 2 ] || die "usage: java-check <dir>"; java_check "$2" ;;
   corrupt) [ $# -eq 4 ] || die "usage: corrupt <dir> <topic> <offset>"; corrupt "$2" "$3" "$4" ;;
+  delta) [ $# -eq 5 ] || die "usage: delta <dir> <topic> <offset> <delta>"; delta "$2" "$3" "$4" "$5" ;;
   stop) [ $# -eq 2 ] || die "usage: stop <dir>"; stop "$2" ;;
-  *) die "usage: start <image tag> <dir> | java-check <dir> | corrupt <dir> <topic> <offset> | stop <dir>" ;;
+  *) die "usage: start <image tag> <dir> | java-check <dir> | corrupt <dir> <topic> <offset> | delta <dir> <topic> <offset> <delta> | stop <dir>" ;;
 esac

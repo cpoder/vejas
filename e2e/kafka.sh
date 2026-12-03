@@ -11,14 +11,17 @@
 #     with their key, their headers in order (a repeated name twice), their
 #     time, their bytes, the trace their traceparent names, and an id; a
 #     header that carries a secret is masked in the trace record;
-#   - a tombstone is an empty payload, and its hop says null;
+#   - a tombstone is an empty payload with the header Kafka-Tombstone: true,
+#     and its hop says null;
 #   - a CreateTime topic gives the producer's time, a LogAppendTime topic
 #     the broker's;
 #   - two units on one topic both store every record; TIME_FIELD gives the
 #     time from the payload, and Vejas-Time-Source says so;
 #   - a record over the bus's largest message is dead-lettered with its
 #     offset and no payload, and the partition goes on;
-#   - a batch whose CRC fails is dead-lettered with its offsets and skipped;
+#   - a batch whose CRC fails is dead-lettered once with its offsets, and the
+#     batches after it are read; one whose header claims offsets it does not
+#     have, inside the log or past its end, makes no readable record skipped;
 #   - SCRAM over TLS, OAUTHBEARER with a client-credentials token, and mutual
 #     TLS read the topic; a wrong password stops the unit, and its supervisor
 #     tries again after 1, 2, 4 s and so on, with no storm of retries;
@@ -27,8 +30,10 @@
 #     earliest one, and the loss is counted; an offset past the end of a
 #     recreated topic restarts at the earliest one, and no loss is counted;
 #   - a kill -9 in the middle of a stream leaves no gap and no duplicate;
-#   - two instances share the partitions; one is killed, the other takes
-#     them all, and no record is lost or stored twice;
+#   - two instances share the partitions; one stalls past its lease, and
+#     back, commits nothing past its fence: no stored offset moves back; one
+#     is killed, the other takes them all, and no record is lost or stored
+#     twice;
 #   - a full stream holds the partition; once there is room, every record is
 #     stored once;
 #   - no password, client secret, token or key reaches a log, the events or
@@ -57,9 +62,9 @@ fi
 TTL=6
 S=$(mktemp -d)
 declare -A PID PORT
-NP=""; NP2=""; MOCK=""; FEED=""
+NP=""; NP2=""; MOCK=""; FEED=""; WATCH=""
 # KEEP=<dir>: the runtimes' logs are copied there at the end
-trap '{ kill -9 ${PID[*]} $FEED; kill $NP $NP2 $MOCK; wait; } 2>/dev/null; [ -n "${KEEP:-}" ] && mkdir -p "$KEEP" && cp "$S"/*.log "$KEEP"/; rm -rf "$S"' EXIT
+trap '{ kill -9 ${PID[*]} $FEED; kill $NP $NP2 $MOCK $WATCH; wait; } 2>/dev/null; [ -n "${KEEP:-}" ] && mkdir -p "$KEEP" && cp "$S"/*.log "$KEEP"/; rm -rf "$S"' EXIT
 FAILED=0
 ok() { echo "  ok: $*"; }
 ko() { echo "  FAIL: $*"; FAILED=1; }
@@ -259,6 +264,18 @@ python3 -c 'print("src:e2e\tk-big|" + "x" * 1500000); print("src:e2e\tk-after|{\
 topic corrupt 1
 for b in 0 1 2; do printf 'src:e2e\tc|{"batch":%s,"n":0}\nsrc:e2e\tc|{"batch":%s,"n":1}\n' "$b" "$b" | produce corrupt none; done
 e2e/kafka/broker.sh corrupt "$DIR" "$P-corrupt" 2 | sed 's/^/  /'
+# one batch a call: 0-1, 2, 3-4, 5-6, 7-8, 9-10, 11-12. The header of the
+# batch at 2 then claims offsets up to 10, inside the log, or up to 2^31 + 1,
+# past its end, and its CRC fails (the review of #96)
+fill() { # topic
+  printf 'src:e2e\tr|r0\nsrc:e2e\tr|r1\n' | produce "$1" none
+  printf 'src:e2e\tr|r2\n' | produce "$1" none
+  for b in 3 5 7 9 11; do printf 'src:e2e\tr|r%s\nsrc:e2e\tr|r%s\n' "$b" "$((b + 1))" | produce "$1" none; done
+}
+topic hint 1; topic again 1
+fill hint & FILL=$!; fill again; wait "$FILL"
+e2e/kafka/broker.sh delta "$DIR" "$P-hint" 2 8 | sed 's/^/  /'
+e2e/kafka/broker.sh delta "$DIR" "$P-again" 2 2147483647 | sed 's/^/  /'
 topic retained 1
 many retained 10 none
 topic recreated 1
@@ -282,6 +299,8 @@ plain orders orders.a | unit "$RA" orders_a
 { plain orders orders.b; echo 'TIME_FIELD = "at"'; } | unit "$RA" orders_b
 plain big big | unit "$RA" big_in
 plain corrupt corrupt | unit "$RA" corrupt_in
+plain hint hint | unit "$RA" hint_in
+plain again again | unit "$RA" again_in
 plain retained retained | unit "$RA" retained_in
 plain recreated recreated | unit "$RA" recreated_in
 plain grow grow | unit "$RA" grow_in
@@ -338,6 +357,7 @@ for s in in.none in.gzip in.lz4 in.snappy in.zstd ctime lat scram oauth mtls; do
 await_count tomb 2 30 || ko "vx.kafka.tomb"
 await_count orders.a 4 30 && await_count orders.b 4 30 || ko "vx.kafka.orders.*"
 await_count corrupt 4 30 || ko "vx.kafka.corrupt"
+await_count hint 12 30 && await_count again 12 30 || ko "vx.kafka.hint, again"
 await_count retained 10 30 && await_count recreated 5 30 || ko "vx.kafka.retained, recreated"
 await_count big 1 30 || ko "vx.kafka.big"
 
@@ -374,11 +394,13 @@ for n, r in enumerate(rows):
 ' "$c" "$T0" "$P"
 done
 
-check "a tombstone is an empty payload" tomb '
+check "a tombstone is an empty payload, Kafka-Tombstone: true" tomb '
 import json, sys
 rows = [json.loads(l) for l in sys.stdin]
 assert [r["size"] for r in rows] == [7, 0], rows
-assert dict(rows[1]["headers"])["Vejas-Key"] == "k-gone"'
+assert dict(rows[1]["headers"])["Vejas-Key"] == "k-gone"
+assert dict(rows[1]["headers"]).get("Kafka-Tombstone") == "true", rows[1]
+assert "Kafka-Tombstone" not in dict(rows[0]["headers"]), rows[0]'
 events A tomb_in | grep -q "$P-tomb/0@1 · null value" && ok "the tombstone's hop says null" \
   || ko "no hop says null: $(events A tomb_in | head -c 400)"
 
@@ -427,14 +449,43 @@ import json, sys
 letters = [l for l in json.load(open(sys.argv[1]))["dead_letters"] if l.get("unit") == "connector:corrupt_in"]
 assert len(letters) == 1, letters
 text = json.dumps(letters[0])
-assert '"first_offset": "2"' in text and "its CRC fails" in text, text
+# the batch after it, read in the same response, gives its last offset
+assert '"first_offset": "2"' in text and '"last_offset": "3"' in text and "CRC" in text, text
 PY
 check "the records around it are stored, the batch skipped" corrupt '
 import json, sys
 offsets = [dict(json.loads(l)["headers"])["Nats-Msg-Id"].rsplit(":", 3)[2] for l in sys.stdin]
 assert offsets == ["0", "1", "4", "5"], offsets'
-[ "$(metric A vejas_kafka_batches_refused_total corrupt_in)" = 1 ] && ok "vejas_kafka_batches_refused_total 1" \
-  || ko "batches refused: $(metric A vejas_kafka_batches_refused_total corrupt_in)"
+[ "$(metric A vejas_kafka_batches_refused_total corrupt_in)" = 1 ] && [ "$(metric A vejas_kafka_records_lost_total corrupt_in)" = 0 ] \
+  && ok "vejas_kafka_batches_refused_total 1, nothing lost" \
+  || ko "batches refused: $(metric A vejas_kafka_batches_refused_total corrupt_in), lost $(metric A vejas_kafka_records_lost_total corrupt_in)"
+
+# rule 4 (the review of #96): the header of the batch at 2 claims offsets up
+# to 10, inside the log, or past its end. The batches after it are read in
+# the same response, and the skip stops at the first of them: no readable
+# record is skipped, nothing is counted lost, and one letter gives offset 2.
+# A broker that finds a batch by the last offset its header claims (3.x)
+# sends it first again for a later offset: it is passed over
+for t in hint again; do printf 'src:e2e\tr|r13\nsrc:e2e\tr|r14\n' | produce "$t" none; done
+for t in hint again; do
+  await_count "$t" 14 30 || ko "vx.kafka.$t after r13 and r14"
+  check "$t: every readable record stored once, in order" "$t" '
+import json, sys
+values = [json.loads(l)["text"] for l in sys.stdin]
+assert values == ["r%d" % n for n in range(15) if n != 2], values'
+  refused=$(metric A vejas_kafka_batches_refused_total "${t}_in"); lost=$(metric A vejas_kafka_records_lost_total "${t}_in")
+  [ "$refused" = 1 ] && [ "$lost" = 0 ] && ok "$t: one batch refused, nothing lost" || ko "$t: refused $refused, lost $lost"
+done
+curl -sf "http://127.0.0.1:${PORT[A]}/dlq" > "$S/dlq-rule4.json"
+python3 - "$S/dlq-rule4.json" <<'PY' && ok "hint, again: one letter each, for offset 2 exactly" || ko "the letters of hint and again"
+import json, sys
+dead = json.load(open(sys.argv[1]))["dead_letters"]
+for t in ("hint", "again"):
+    letters = [l for l in dead if l.get("unit") == "connector:%s_in" % t]
+    assert len(letters) == 1, (t, letters)
+    text = json.dumps(letters[0])
+    assert '"first_offset": "2"' in text and '"last_offset": "2"' in text, (t, text)
+PY
 
 for s in scram oauth mtls; do
   check "$s: the topic read" "$s" '
@@ -595,11 +646,30 @@ many shared 4000 none --value-prefix 1 --repeating-keys 16 --throughput 400 & FE
 sleep 3
 kill -STOP "${PID[C]}"
 held_by D 4 30 && ok "C stalled: D took its partitions after the TTL" || ko "D never took C's partitions"
+# every offset the store takes from here, as it takes it: one C committed
+# past its fence would move a partition back from where D took it
+nats -s "$URL" kv watch VEJAS_OFFSETS "kafka.connector=3Ashared_in.$P-shared.*" > "$S/commits" 2>&1 & WATCH=$!
+sleep 1
 kill -CONT "${PID[C]}"
 LOST="kafka-in $P-shared/[0-3]: the lease is lost, so offset [0-9]* is not committed"
 for _ in $(seq 40); do grep -q "$LOST" "$S/C.log" && break; sleep 0.5; done
-grep -q "$LOST" "$S/C.log" && ok "C, back, committed nothing past its fence: $(grep -c "$LOST" "$S/C.log") partitions said the lease was lost" \
+grep -q "$LOST" "$S/C.log" && ok "C, back, said its leases were lost: $(grep -c "$LOST" "$S/C.log") partitions" \
   || ko "C never said a lease was lost"
+sleep 3
+kill "$WATCH"; wait "$WATCH" 2>/dev/null; WATCH=""
+python3 - "$S/commits" <<'PY' && ok "C committed nothing past its fence" || ko "a stored offset moved back"
+import re, sys
+last, n = {}, 0
+for line in open(sys.argv[1]):
+    m = re.search(r"PUT VEJAS_OFFSETS > (\S+): (-?\d+)$", line.strip())
+    if not m:
+        continue
+    key, at = m.group(1), int(m.group(2))
+    assert at >= last.get(key, at), "%s went back from %d to %d" % (key, last[key], at)
+    last[key], n = at, n + 1
+assert len(last) == 4, sorted(last)
+print("%d offsets stored while C came back, none moved back" % n, end="")
+PY
 wait "$FEED"; FEED=""
 held_by C 2 30 && held_by D 2 30 && ok "C shares again: 2 partitions each" || ko "C and D do not share again"
 

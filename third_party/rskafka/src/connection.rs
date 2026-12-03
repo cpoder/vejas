@@ -958,18 +958,23 @@ mod tests {
     async fn a_broker_that_never_answers_is_passed_over_and_named() {
         let bound = Some(std::time::Duration::from_millis(200));
         // whatever the order the two are tried in
+        let most = std::time::Duration::from_secs(10);
         for _ in 0..4 {
-            let conn = connect_to_a_broker_with_retry(
-                vec![Fake2::Hangs, Fake2::Answers],
-                Arc::from(DEFAULT_CLIENT_ID),
-                &Default::default(),
-                Default::default(),
-                Default::default(),
-                Default::default(),
-                Default::default(),
-                bound,
+            let conn = tokio::time::timeout(
+                most,
+                connect_to_a_broker_with_retry(
+                    vec![Fake2::Hangs, Fake2::Answers],
+                    Arc::from(DEFAULT_CLIENT_ID),
+                    &Default::default(),
+                    Default::default(),
+                    Default::default(),
+                    Default::default(),
+                    Default::default(),
+                    bound,
+                ),
             )
             .await
+            .expect("the broker that never answers held the client")
             .unwrap();
             assert_eq!(*conn, FakeConn);
         }
@@ -977,17 +982,21 @@ mod tests {
             deadline: Some(std::time::Duration::from_millis(500)),
             ..Default::default()
         };
-        let error = connect_to_a_broker_with_retry(
-            vec![Fake2::Hangs],
-            Arc::from(DEFAULT_CLIENT_ID),
-            &backoff,
-            Default::default(),
-            Default::default(),
-            Default::default(),
-            Default::default(),
-            bound,
+        let error = tokio::time::timeout(
+            most,
+            connect_to_a_broker_with_retry(
+                vec![Fake2::Hangs],
+                Arc::from(DEFAULT_CLIENT_ID),
+                &backoff,
+                Default::default(),
+                Default::default(),
+                Default::default(),
+                Default::default(),
+                bound,
+            ),
         )
         .await
+        .expect("the broker that never answers held the client")
         .unwrap_err();
         assert!(
             error.to_string().contains("broker \"hangs:9092\" did not answer within 200ms"),

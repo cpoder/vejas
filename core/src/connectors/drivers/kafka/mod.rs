@@ -14,6 +14,13 @@
 //! the bus and the lease module wait on runtimes of their own and are never
 //! called from async code.
 //!
+//! **The start.** Each step of it (the cluster's connection and metadata,
+//! the topic's metadata, a partition's latest offset) has 30 s, its error
+//! naming the brokers, and gives way to a stop within a step. The client
+//! passes over a broker that does not finish its connection, handshake and
+//! login within 10 s, by its address. The metadata's partitions must be 0
+//! to n-1, 10,000 at most.
+//!
 //! **One partition.** A fetch waits 500 ms at most for one record or more
 //! and takes at most FETCH_MAX_BYTES of batches. A permit of the process's
 //! decodes semaphore (VEJAS_KAFKA_DECODES, 2 by default) is held from the
@@ -22,6 +29,20 @@
 //! renewal of the partition's lease that must say it still holds, then the
 //! next offset written to VEJAS_OFFSETS, at most once a second and only when
 //! it moved; and when the partition stops. No commit follows a lost lease.
+//!
+//! **A batch it cannot read** (`publish.rs`, rule 4, amendment B of the
+//! ADR). The client reads past it, its length field framing it, and the
+//! skip goes up to the first batch read after it, whose CRC holds: the
+//! letter gives those offsets exactly. Met again behind the cursor, as a
+//! broker that finds a batch by the last offset its header claims sends it,
+//! it is passed over. With nothing readable after it, the partition fetches
+//! again at the frame cap; then it skips by its header's last offset, when
+//! below the high watermark, the letter saying the last offset is unknown
+//! and every offset past the first counted lost. A batch whose offsets a log
+//! cannot have holds the partition, dead-lettered once; one at the high
+//! watermark that starts at the cursor is one the log took while the broker
+//! read, left for the next fetch. Nothing at or past the high watermark is
+//! stored or committed.
 //!
 //! **Order.** A refusal that may clear (a full stream, no leader) holds the
 //! partition at that record, and it is sent again with what follows it. The
@@ -163,7 +184,7 @@ impl Driver for KafkaIn {
         "source:kafka"
     }
     fn about(&self) -> &'static str {
-        "Reads a Kafka topic onto SUBJECT (ADR-0044), its partitions shared among the instances that run it, each partition under a lease. Offsets are kept in VEJAS_OFFSETS (no consumer group), committed after the stream confirmed each record; each record carries an id the stream drops a copy by. Value as the payload, a UTF-8 key as the key, headers in order, the record's time (or TIME_FIELD's) as the time, the trace from traceparent. Config: BROKERS (host:port, comma-separated), TOPIC, SUBJECT, SECURITY (PLAINTEXT, SSL, SASL_PLAINTEXT, SASL_SSL), SASL_MECHANISM (PLAIN, SCRAM-SHA-256, SCRAM-SHA-512, OAUTHBEARER), USERNAME/PASSWORD (secret()), TOKEN_URL/CLIENT_ID/CLIENT_SECRET (secret())/SCOPE for OAUTHBEARER, CA (a PEM file; public roots otherwise), CLIENT_CERT and CLIENT_KEY (secret()) for mutual TLS, START (earliest or latest, the unit's first start only; earliest by default), TIME_FIELD, FETCH_MAX_BYTES (1048576). Kerberos: kcat and the exec drivers."
+        "Reads a Kafka topic onto SUBJECT (ADR-0044), its partitions shared among the instances that run it, each partition under a lease. Offsets are kept in VEJAS_OFFSETS (no consumer group), committed after the stream confirmed each record; each record carries an id the stream drops a copy by. Value as the payload (a tombstone: empty, with the header Kafka-Tombstone: true), a UTF-8 key as the key, headers in order, the record's time (or TIME_FIELD's) as the time, the trace from traceparent, recorded as the runtime samples. A batch it cannot read is dead-lettered with its offsets, and the batches after it are read. Config: BROKERS (host:port, comma-separated), TOPIC, SUBJECT, SECURITY (PLAINTEXT, SSL, SASL_PLAINTEXT, SASL_SSL), SASL_MECHANISM (PLAIN, SCRAM-SHA-256, SCRAM-SHA-512, OAUTHBEARER), USERNAME/PASSWORD (secret()), TOKEN_URL/CLIENT_ID/CLIENT_SECRET (secret())/SCOPE for OAUTHBEARER, CA (a PEM file; public roots otherwise), CLIENT_CERT and CLIENT_KEY (secret()) for mutual TLS, START (earliest or latest, the unit's first start only; earliest by default), TIME_FIELD, FETCH_MAX_BYTES (1048576). Kerberos: kcat and the exec drivers."
     }
     fn run(&self, ctx: &Ctx) -> Result<(), String> {
         run(ctx)
