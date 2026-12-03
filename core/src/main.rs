@@ -771,8 +771,7 @@ fn canaries() -> &'static Mutex<Canaries> {
 
 /// The canaries that run at once when `VEJAS_CANARIES` is not set. Each
 /// runs its candidate on each message of its flow, in a thread of its own,
-/// and a run may hold `budget::MEMORY`: two keep the canaries' runs at once
-/// near half a GiB, with the results they keep (`budget::SHOWN`).
+/// and a run may hold `budget::MEMORY`.
 const CANARIES_DEFAULT: usize = 2;
 
 /// The canaries that may run at once, whatever the setting.
@@ -818,27 +817,48 @@ fn canaries_refusal(most: usize) -> String {
 }
 
 /// The place of a canary's thread among those that run at once, given back
-/// when the thread ends, however it ends.
-struct CanaryPlace;
+/// when the thread ends, however it ends. Its flow names it in the log.
+struct CanaryPlace(String);
 
 impl Drop for CanaryPlace {
     fn drop(&mut self) {
         canaries().lock().unwrap_or_else(|e| e.into_inner()).leave();
-        give_back_freed_memory();
+        // what the thread held at most, on the thread that ends
+        let peak = budget::peak();
+        let gave = peak > TRIM_PAST && give_back_freed_memory();
+        eprintln!(
+            "canary {}: ended; its thread held {} MiB at most{}",
+            self.0,
+            peak >> 20,
+            if gave { ", and the allocator gave the memory it freed back to the system" } else { "" }
+        );
     }
 }
 
-/// Give the system back the memory freed and kept by the allocator. glibc
-/// keeps what a thread frees in that thread's arena, one arena for each
-/// thread that allocated at once: the runs of a canary that ended would
-/// stay in its arena.
-fn give_back_freed_memory() {
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+/// What a canary's thread holds at most past which the memory it freed is
+/// given back when it ends. A trim takes the allocator's lock of each arena
+/// in turn, and a flow thread that allocates in an arena while it is trimmed
+/// waits for it, some tens of ms for each 256 MiB freed there: a canary
+/// whose runs held little leaves little to give back. A canary whose
+/// candidate emits a text of 8 MiB on each message holds 56 to 64 MiB at
+/// most, and one whose candidate emits an id holds less than 1 MiB.
+const TRIM_PAST: usize = 32 << 20;
+
+/// Give the system back the memory freed and kept by the allocator, and say
+/// whether it gave some. glibc keeps what a thread frees in that thread's
+/// arena, one arena for each thread that allocated at once: the runs of a
+/// canary that ended would stay in its arena.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn give_back_freed_memory() -> bool {
     // SAFETY: malloc_trim takes no pointer: it walks the allocator's free
     // memory under the allocator's locks.
-    unsafe {
-        libc::malloc_trim(0);
-    }
+    unsafe { libc::malloc_trim(0) == 1 }
+}
+
+/// Another allocator gives back what it gives back by itself.
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn give_back_freed_memory() -> bool {
+    false
 }
 
 thread_local! {
@@ -990,7 +1010,7 @@ fn canary_start(root: &Path, file: &str, candidate_src: &str) -> Result<Value, S
         );
         id
     };
-    let place = CanaryPlace;
+    let place = CanaryPlace(unit.clone());
     let (root, pkg, path, rel_t, store_t, flow) = (root.to_path_buf(), pkg, path.clone(), rel, store, unit.clone());
     thread::spawn(move || {
         // its place comes back when the thread ends
@@ -1004,7 +1024,12 @@ fn canary_start(root: &Path, file: &str, candidate_src: &str) -> Result<Value, S
         };
         let sub = match js.pull_ephemeral(&stream, &cfg) {
             Ok(s) => s,
-            Err(_) => return,
+            Err(e) => {
+                // the status says why the canary stopped before it ran
+                *stop_reason.lock().unwrap() = Some(format!("the bus refused the canary its reader: {e}"));
+                running.store(false, Ordering::SeqCst);
+                return;
+            }
         };
         while running.load(Ordering::SeqCst) && RUNNING.load(Ordering::SeqCst) {
             // Auto-stop if the live version changed under us (a promote or an
@@ -2472,6 +2497,7 @@ fn rollback_literal(
     let src = fs::read_to_string(&path).map_err(|e| e.to_string())?;
     let current = vjs::get_literal(&src, name, key).unwrap_or(Value::Null);
     let new_src = vjs::set_literal(&src, name, key, &restore)?;
+    code_within("the patched flow", &new_src)?;
     fs::write(&path, new_src).map_err(|e| e.to_string())?;
     record_promote(root, file, name, key, &current, &restore, actor);
     Ok(json!({
@@ -6094,7 +6120,7 @@ Rules:
 - A service in `services/` is VejasScript, or the declaration of a system that answers: `driver "http-rpc"`, `URL = "{BASE_URL}/orders/{id}"` and its settings (see Composing services). `o = invoke get_order(id: x)` then gives `{status, body, headers}` with the arguments, and a call that gets no answer fails the run with the service's name and the cause. A flow on the bus holds its message while the system is down (`WHEN_DOWN = "hold"`, the default; `HEALTH_URL`, `PROBE_MAX_MS`), or sends it back until it is a dead letter (`WHEN_DOWN = "dead-letter"`) (ADR-0040). Every argument but `body` fills a `{name}` of the URL, and none takes the name of a setting.
 - `try:` ... `catch e:` ... `end`: the catch takes a failure no later delivery may change: an error in the code, a call the service does not try again, or, for a service that says `WHEN_DOWN = "dead-letter"`, a call on the delivery that spends the service's `ATTEMPTS` (5 deliveries at most). Before that the run fails and the message comes back after the service's delay, as without `try`. A service that holds (the default) keeps the message in hand while its system is down, and the catch takes the failure when a person releases it (ADR-0040): the run is made again, the held service answers with the failure it gave and is not called, and the calls before it in the flow are made again. A `secret()` or a `seen()` whose store does not answer is a failure a later delivery may change: the catch takes it on the fifth delivery. A secret the store says it does not have is an error in the code. An `api` flow's request has no later delivery: its catch takes the failure at once. In `e`, `service` is null for an error in the code, `status` is null when the system gave no answer, and `attempts` is the delivery's number (1 for a request). What the `try` emitted, remembered or responded before the failure is dropped; the variables it set stay. A failure in the catch fails the run, or goes to the `try` around it. A run that is SHOWN makes no call, so its catch takes no call's failure.
 - `seen(key)` is true when a run of this flow said `remember key for "<window>"` and the window has not passed. The mark is written once the run's emits are stored: a run that fails marks nothing, so a message that comes back is processed again, and a catch marks only what it remembers. The window is a number and s, m, h or d, up to 3650d, written in the statement or in an UPPERCASE constant that the flow sets once. A key is any value but null; a number or a document is read as its JSON text. A copy of a message finds the mark of a run before it, also in the same batch, but two copies that run at the same instant, on two instances or as two requests, can both pass. Where a run is SHOWN, `seen` is false for every key. `remember` is a write: a read-method `api` flow that remembers needs the token, as one that emits. A flow whose memory does not answer fails its run, as a call that may answer later does (an `api` flow answers 503).
-- A run has a budget, live and shown alike: 10000000 steps (each expression and statement is one, and so is each KiB the run allocates), 256 MiB held at once, the JSON of its emits included, 16 MiB for a text, a list or a doc it builds and for the JSON of an emit or a response, 128 levels for a list or a doc, and 512 KiB of stack for the expressions, blocks and invoked services it is in. A run past one fails with an error that names it, and no `catch` takes that error: a live run fails as one with an error in its code does, and its message reaches the DLQ after its deliveries. A read copies only the value it keeps: `event.currency` in a loop copies the currency, never the event, and `x = x + [..]` or `x = x + ".."` adds to the list or the text in `x` where it is, so a loop over 10000 lines takes steps in proportion to them. Code nests at most 64 levels (a block, a bracket and each operator of an expression is one), and a call takes at most 1 MiB of code.
+- A run has a budget, live and shown alike: 10000000 steps (each expression and statement is one, and so is each KiB the run allocates, or walks where it is: a text that `len` or `==` reads, a list that `in` searches), 256 MiB held at once, the JSON of its emits included, 16 MiB for a text, a list or a doc it builds and for the JSON of an emit or a response, 128 levels for a list or a doc, and 512 KiB of stack for the expressions, blocks and invoked services it is in. A run past one fails with an error that names it, and no `catch` takes that error: a live run fails as one with an error in its code does, and its message reaches the DLQ after its deliveries. A read copies only the value it keeps: `event.currency` in a loop copies the currency, never the event, and `x = x + [..]` or `x = x + ".."` adds to the list or the text in `x` where it is, so a loop over 10000 lines takes steps in proportion to them. Code nests at most 64 levels (a block, a bracket and each operator of an expression is one), and a call takes at most 1 MiB of code.
 - A connector manifest's first line is `# connector: <name>`, then `driver "<name>"` (catalog: vejas_drivers) and UPPERCASE literal config; any credential uses secret("path/key"), never a literal."#;
 
 const CONTRACT_VJS: &str = r#"You write ONE VejasScript file for the Vejas integration platform. Reply with ONLY the file content (no markdown fences, no commentary).
@@ -8908,6 +8934,9 @@ fn handle_request(mut request: tiny_http::Request, registry: Registry, root: Pat
             let before = vjs::get_literal(&src, &name, &key).unwrap_or(Value::Null);
             match vjs::set_literal(&src, &name, &key, &value) {
                 Ok(new_src) => {
+                    if let Err(e) = code_within("the patched flow", &new_src) {
+                        return respond(request, 422, e, "text/plain");
+                    }
                     if let Err(e) = fs::write(&p, new_src) {
                         return respond(request, 500, e.to_string(), "text/plain");
                     }

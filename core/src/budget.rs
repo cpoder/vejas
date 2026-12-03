@@ -6,8 +6,9 @@
 //! and stops with an error that names the budget it went past:
 //!
 //! - steps: an expression evaluated or a statement run is a step, and so is
-//!   each KiB the run allocates, so that a run that copies a lot stops as
-//!   soon as one that loops ([`STEPS`]);
+//!   each KiB the run allocates, or walks where it is without a copy, so that
+//!   a run that copies or compares a lot stops as soon as one that loops
+//!   ([`STEPS`]);
 //! - memory: what the run holds at once, as the allocator counts it on the
 //!   run's thread, with the JSON its emits are sent as ([`MEMORY`]);
 //! - one value: a text, a list or a doc an expression builds, and the JSON
@@ -47,7 +48,7 @@ pub const STACK: usize = 512 << 10;
 pub fn steps_error(max: u64) -> String {
     format!(
         "the run went past its budget of {max} steps: each expression and statement is a step, \
-         and so is each KiB the run allocates"
+         and so is each KiB the run allocates or walks"
     )
 }
 
@@ -173,6 +174,10 @@ pub fn held_while<T>(f: impl FnOnce() -> T) -> (T, isize, usize) {
     (out, after.held - before, usize::try_from(after.peak - before).unwrap_or(0))
 }
 
+/// The most this thread held at once since it started, in bytes.
+pub fn peak() -> usize {
+    usize::try_from(counts().peak).unwrap_or(0)
+}
 
 /// One run's budget as it spends it, on the thread that runs it.
 pub struct Meter {
@@ -180,6 +185,9 @@ pub struct Meter {
     taken_at: u64,
     stack_at: usize,
     steps: u64,
+    /// The bytes the run walked where they are, without a copy: a text it
+    /// compared, a list it searched.
+    walked: u64,
     max: u64,
     /// The bytes of JSON the run's emits are sent as.
     emitted: usize,
@@ -191,7 +199,16 @@ impl Meter {
     /// A run that may take `max` steps starts now, on this thread.
     pub fn start(max: u64) -> Meter {
         let now = counts();
-        Meter { held_at: now.held, taken_at: now.taken, stack_at: stack_here(), steps: 0, max, emitted: 0, over: false }
+        Meter {
+            held_at: now.held,
+            taken_at: now.taken,
+            stack_at: stack_here(),
+            steps: 0,
+            walked: 0,
+            max,
+            emitted: 0,
+            over: false,
+        }
     }
 
     /// Whether the run went past its budget. It ends: a `catch` does not
@@ -207,13 +224,15 @@ impl Meter {
         why
     }
 
-    /// The steps the run took: those it made, and the KiB it allocated.
+    /// The steps the run took: those it made, and the KiB it allocated or
+    /// walked.
     pub fn spent(&self) -> u64 {
         self.spent_at(counts())
     }
 
     fn spent_at(&self, now: Counts) -> u64 {
-        self.steps.saturating_add(now.taken.wrapping_sub(self.taken_at) / 1024)
+        let bytes = now.taken.wrapping_sub(self.taken_at).saturating_add(self.walked);
+        self.steps.saturating_add(bytes / 1024)
     }
 
     /// What the run holds, above what its thread held when it started, with
@@ -232,6 +251,17 @@ impl Meter {
         }
         if self.held_at(now) > MEMORY {
             return Err(self.refuse(memory_error()));
+        }
+        Ok(())
+    }
+
+    /// `bytes` the run walks where they are, without copying them: a step
+    /// for each KiB, as an allocation takes, refused past the budget of
+    /// steps. An operation that knows what it walks says so before it walks.
+    pub fn walk(&mut self, bytes: usize) -> Result<(), String> {
+        self.walked = self.walked.saturating_add(bytes as u64);
+        if self.spent_at(counts()) > self.max {
+            return Err(self.refuse(steps_error(self.max)));
         }
         Ok(())
     }

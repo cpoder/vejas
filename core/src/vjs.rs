@@ -3412,8 +3412,9 @@ fn emit_options(options: Value) -> Result<Option<vejas_connector::Envelope>, Str
 }
 
 pub struct Ctx {
-    /// The run's variables. A statement writes them through `set`, `unset`
-    /// and `set_at`, which forget what `grown` knows of what they write.
+    /// The run's variables. A statement writes them through `set` and
+    /// `set_at`, which forget what `grown` knows of what they write, and a
+    /// filter through `unset`.
     pub vars: Map<String, Value>,
     pub emits: Vec<(String, Value)>,
     /// The options of the emits that have some (ADR-0042), each with its
@@ -3424,33 +3425,36 @@ pub struct Ctx {
     /// What the run remembers, each key with its window: the runtime marks
     /// them once the run's emits are stored (ADR-0039, point 4).
     pub marks: Vec<(String, std::time::Duration)>,
-    /// The lists that grew where they are (`grow`), each with what it takes.
-    grown: Vec<Grown>,
-}
-
-/// A list that grew where it is, at `path` in the run's variables, and what
-/// it takes, as `budget::measure` counts it: the next `x = x + [..]` on it
-/// measures only what it adds.
-struct Grown {
-    path: Vec<String>,
-    bytes: usize,
-    depth: usize,
+    /// The lists that grew where they are (`grow`), each by its path in the
+    /// run's variables, with what it takes as `budget::measure` counts it,
+    /// bytes and depth: the next `x = x + [..]` on it measures only what it
+    /// adds. Kept in order of their paths, so that a write finds the lists
+    /// it changes without looking at the others.
+    grown: std::collections::BTreeMap<Vec<String>, (usize, usize)>,
 }
 
 impl Ctx {
     fn new(vars: Map<String, Value>) -> Ctx {
-        Ctx { vars, emits: Vec::new(), options: Vec::new(), response: None, marks: Vec::new(), grown: Vec::new() }
+        Ctx {
+            vars,
+            emits: Vec::new(),
+            options: Vec::new(),
+            response: None,
+            marks: Vec::new(),
+            grown: std::collections::BTreeMap::new(),
+        }
     }
 
     /// Set the variable `name`, and give back what it held.
     fn set(&mut self, name: String, v: Value) -> Option<Value> {
-        self.forget(&[name.as_str()]);
+        self.forget(std::slice::from_ref(&name));
         self.vars.insert(name, v)
     }
 
-    /// Unset the variable `name`.
+    /// Unset the variable `name`, as a filter does once its condition ran:
+    /// `set` forgot what was known of `name` before, and a condition grows
+    /// no list.
     fn unset(&mut self, name: &str) {
-        self.forget(&[name]);
         self.vars.remove(name);
     }
 
@@ -3463,9 +3467,25 @@ impl Ctx {
     }
 
     /// Forget what is known of the lists that a write at `path` changes:
-    /// the one at `path`, those in it, and the one it is in.
-    fn forget<S: AsRef<str>>(&mut self, path: &[S]) {
-        self.grown.retain(|g| !g.path.iter().zip(path).all(|(a, b)| a.as_str() == b.as_ref()));
+    /// the one at `path` and those in it, whose paths start with `path` and
+    /// come together in order from it. A list that a write goes into is a
+    /// doc after it (`set_path`), and is known again only once it is a list
+    /// again, written at its own path or one before it.
+    fn forget(&mut self, path: &[String]) {
+        if self.grown.is_empty() {
+            return;
+        }
+        use std::ops::Bound;
+        let inside: Vec<Vec<String>> = self
+            .grown
+            .range::<[String], _>((Bound::Included(path), Bound::Unbounded))
+            .map(|(known, _)| known)
+            .take_while(|known| known.starts_with(path))
+            .cloned()
+            .collect();
+        for known in inside {
+            self.grown.remove(&known);
+        }
     }
 }
 
@@ -3897,15 +3917,25 @@ fn eval_here(e: &Expr, ctx: &mut Ctx, engine: &mut Engine) -> Result<Value, Stri
                 return add(l.value(&ctx.vars), r.value(&ctx.vars), &mut engine.meter);
             }
             let (lv, rv) = (l.get(&ctx.vars), r.get(&ctx.vars));
+            // what an operation walks where it is takes a step a KiB, as the
+            // copy it no longer makes did
+            let meter = &mut engine.meter;
             match op {
-                BinOp::Eq => Value::Bool(lv == rv),
-                BinOp::Ne => Value::Bool(lv != rv),
+                BinOp::Eq | BinOp::Ne => {
+                    let mut walked: usize = 0;
+                    let same = equal(lv, rv, &mut walked);
+                    meter.walk(walked)?;
+                    Value::Bool(same == (*op == BinOp::Eq))
+                }
                 BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
                     let ord = match (lv, rv) {
                         (Value::Number(a), Value::Number(b)) => a
                             .as_f64()
                             .and_then(|x| b.as_f64().and_then(|y| x.partial_cmp(&y))),
-                        (Value::String(a), Value::String(b)) => Some(a.cmp(b)),
+                        (Value::String(a), Value::String(b)) => {
+                            meter.walk(a.len().min(b.len()))?;
+                            Some(a.cmp(b))
+                        }
                         _ => None,
                     };
                     let Some(ord) = ord else {
@@ -3919,13 +3949,27 @@ fn eval_here(e: &Expr, ctx: &mut Ctx, engine: &mut Engine) -> Result<Value, Stri
                     })
                 }
                 BinOp::In => match rv {
-                    Value::Array(a) => Value::Bool(a.contains(lv)),
+                    Value::Array(a) => {
+                        let mut walked: usize = 0;
+                        let found = a.iter().any(|item| {
+                            walked = walked.saturating_add(SLOT);
+                            equal(item, lv, &mut walked)
+                        });
+                        meter.walk(walked)?;
+                        Value::Bool(found)
+                    }
                     Value::String(s) => match lv {
-                        Value::String(needle) => Value::Bool(s.contains(needle.as_str())),
+                        Value::String(needle) => {
+                            meter.walk(s.len().saturating_add(needle.len()))?;
+                            Value::Bool(s.contains(needle.as_str()))
+                        }
                         _ => Value::Bool(false),
                     },
                     Value::Object(o) => match lv {
-                        Value::String(k) => Value::Bool(o.contains_key(k)),
+                        Value::String(k) => {
+                            meter.walk(lookup_walk(k, o.len()))?;
+                            Value::Bool(o.contains_key(k))
+                        }
                         _ => Value::Bool(false),
                     },
                     _ => Value::Bool(false),
@@ -3992,6 +4036,19 @@ impl Read {
     }
 }
 
+/// The value at `path` in the variable `name`, as [`at`] gives it, adding to
+/// `walked` what the search for each key walks ([`lookup_walk`]).
+fn at_walked<'v>(vars: &'v Map<String, Value>, name: &str, path: &[Seg], walked: &mut usize) -> Option<&'v Value> {
+    path.iter().try_fold(vars.get(name)?, |v, seg| match (seg, v) {
+        (Seg::Key(k), Value::Object(o)) => {
+            *walked = walked.saturating_add(lookup_walk(k, o.len()));
+            o.get(k)
+        }
+        (Seg::Item(i), Value::Array(a)) => a.get(*i),
+        _ => None,
+    })
+}
+
 /// The value at `path` in the variable `name`, if there is one.
 fn at<'v>(vars: &'v Map<String, Value>, name: &str, path: &[Seg]) -> Option<&'v Value> {
     path.iter().try_fold(vars.get(name)?, |v, seg| match (seg, v) {
@@ -4021,7 +4078,7 @@ fn read_here(e: &Expr, ctx: &mut Ctx, engine: &mut Engine) -> Result<Read, Strin
         Expr::Var(name) => Read::At(name.clone(), Vec::new()),
         Expr::Projection(base) => read(base, ctx, engine)?,
         Expr::Field(base, f, safe) => match read(base, ctx, engine)? {
-            Read::At(name, mut path) => match at(&ctx.vars, &name, &path) {
+            Read::At(name, mut path) => match walk_to(&name, &path, ctx, engine)? {
                 Some(Value::Object(_)) => {
                     path.push(Seg::Key(f.clone()));
                     Read::At(name, path)
@@ -4056,7 +4113,7 @@ fn read_here(e: &Expr, ctx: &mut Ctx, engine: &mut Engine) -> Result<Read, Strin
             let item = |n: &Number| usize::try_from(n.as_i64().unwrap_or(-1)).ok();
             match b {
                 Read::At(name, mut path) => {
-                    let seg = match (at(&ctx.vars, &name, &path), &k) {
+                    let seg = match (walk_to(&name, &path, ctx, engine)?, &k) {
                         (Some(Value::Object(_)), Value::String(s)) => Some(Seg::Key(s.clone())),
                         (Some(Value::Array(_)), Value::Number(n)) => item(n).map(Seg::Item),
                         _ => None,
@@ -4081,6 +4138,16 @@ fn read_here(e: &Expr, ctx: &mut Ctx, engine: &mut Engine) -> Result<Read, Strin
         }
         _ => Read::Got(eval_here(e, ctx, engine)?),
     })
+}
+
+/// The value at `path` in the variable `name`, where a read finds it: each
+/// read of a path walks its keys from the variable on, and takes a step for
+/// each KiB of them.
+fn walk_to<'v>(name: &str, path: &[Seg], ctx: &'v Ctx, engine: &mut Engine) -> Result<Option<&'v Value>, String> {
+    let mut walked = 0;
+    let found = at_walked(&ctx.vars, name, path, &mut walked);
+    engine.meter.walk(walked)?;
+    Ok(found)
 }
 
 /// `path = l + more`, where `l` reads `path` itself: a list there takes the
@@ -4108,10 +4175,14 @@ fn grow(path: &[String], l: &Read, more: Value, ctx: &mut Ctx, engine: &mut Engi
         }
         Value::Array(_) if more.is_array() => {
             use crate::budget::{end_to_end, measure, VALUE};
-            let known = ctx.grown.iter().position(|g| g.path == path);
-            let measured = match known {
-                Some(i) => (ctx.grown[i].bytes, ctx.grown[i].depth),
-                None => measure(place, VALUE),
+            let measured = match ctx.grown.get(path) {
+                Some(&known) => known,
+                None => {
+                    // nothing is known of it: the run walks it whole
+                    let walked = measure(place, VALUE);
+                    engine.meter.walk(walked.0)?;
+                    walked
+                }
             };
             // the tests check what is known against the list itself
             #[cfg(test)]
@@ -4124,14 +4195,53 @@ fn grow(path: &[String], l: &Read, more: Value, ctx: &mut Ctx, engine: &mut Engi
             if let (Value::Array(list), Value::Array(more)) = (place, more) {
                 list.extend(more);
             }
-            match known {
-                Some(i) => (ctx.grown[i].bytes, ctx.grown[i].depth) = (bytes, depth),
-                None => ctx.grown.push(Grown { path: path.to_vec(), bytes, depth }),
+            match ctx.grown.get_mut(path) {
+                Some(known) => *known = (bytes, depth),
+                None => _ = ctx.grown.insert(path.to_vec(), (bytes, depth)),
             }
         }
         _ => return Ok(Some(more)),
     }
     Ok(None)
+}
+
+/// The place a value takes in a list or a doc.
+const SLOT: usize = std::mem::size_of::<Value>();
+
+/// `a == b`, as `Value`'s `==` gives it, adding to `walked` the bytes it
+/// walks: the place of each item and each field it visits in a list or a
+/// doc, the field's key, and each text it compares byte for byte.
+fn equal(a: &Value, b: &Value, walked: &mut usize) -> bool {
+    match (a, b) {
+        (Value::Array(x), Value::Array(y)) => {
+            x.len() == y.len()
+                && x.iter().zip(y).all(|(x, y)| {
+                    *walked = walked.saturating_add(SLOT);
+                    equal(x, y, walked)
+                })
+        }
+        (Value::Object(x), Value::Object(y)) => {
+            x.len() == y.len()
+                && x.iter().zip(y).all(|((kx, vx), (ky, vy))| {
+                    *walked = walked.saturating_add(SLOT + kx.len().min(ky.len()));
+                    kx == ky && equal(vx, vy, walked)
+                })
+        }
+        (Value::String(x), Value::String(y)) => {
+            // texts of two lengths differ without a look at their bytes
+            if x.len() == y.len() {
+                *walked = walked.saturating_add(x.len());
+            }
+            x == y
+        }
+        _ => a == b,
+    }
+}
+
+/// What a search for the key `k` among the `n` fields of a doc walks: the
+/// key, compared with about one field for each time `n` halves.
+fn lookup_walk(k: &str, n: usize) -> usize {
+    k.len().saturating_mul(1 + n.saturating_add(1).ilog2() as usize)
 }
 
 /// `l + r`: numbers add up, lists go end to end, and anything else is put
@@ -4188,11 +4298,17 @@ fn builtin(name: &str, args: &[&Value], meter: &mut crate::budget::Meter) -> Res
             }
         },
         "trim" => match arg(0) {
-            Value::String(s) => Value::String(s.trim().to_string()),
+            Value::String(s) => {
+                meter.walk(s.len())?;
+                Value::String(s.trim().to_string())
+            }
             v => v.clone(),
         },
         "len" => match arg(0) {
-            Value::String(s) => num(s.chars().count() as f64),
+            Value::String(s) => {
+                meter.walk(s.len())?;
+                num(s.chars().count() as f64)
+            }
             Value::Array(a) => num(a.len() as f64),
             Value::Object(o) => num(o.len() as f64),
             _ => num(0.0),
@@ -4200,7 +4316,10 @@ fn builtin(name: &str, args: &[&Value], meter: &mut crate::budget::Meter) -> Res
         "str" => Value::String(text_ref(arg(0), meter)?.into_owned()),
         "num" => match arg(0) {
             Value::Number(n) => Value::Number(n.clone()),
-            Value::String(s) => s.trim().parse::<f64>().map(num).unwrap_or(Value::Null),
+            Value::String(s) => {
+                meter.walk(s.len())?;
+                s.trim().parse::<f64>().map(num).unwrap_or(Value::Null)
+            }
             Value::Bool(b) => num(if *b { 1.0 } else { 0.0 }),
             _ => Value::Null,
         },
@@ -4208,13 +4327,15 @@ fn builtin(name: &str, args: &[&Value], meter: &mut crate::budget::Meter) -> Res
             (Value::String(s), Value::String(sep)) => {
                 // an empty separator cuts before and after each character
                 let pieces = if sep.is_empty() { s.chars().count() + 2 } else { s.matches(sep.as_str()).count() + 1 };
-                meter.room(pieces.saturating_mul(std::mem::size_of::<Value>()).saturating_add(s.len()))?;
+                meter.room(pieces.saturating_mul(SLOT).saturating_add(s.len()))?;
                 Value::Array(s.split(sep.as_str()).map(|p| Value::String(p.to_string())).collect())
             }
             _ => Value::Null,
         },
         "join" => match (arg(0), arg(1)) {
             (Value::Array(a), Value::String(sep)) => {
+                // a list of empty texts is walked with nothing to copy
+                meter.walk(a.len().saturating_mul(SLOT))?;
                 let mut out = String::new();
                 for (i, item) in a.iter().enumerate() {
                     let text = text_ref(item, meter)?;
@@ -6153,12 +6274,13 @@ mod read_tests {
                    a = [1]\nb = a\na = a + [2]\nb = b + [3]\n\
                    d = {l: [1]}\nl = d.l\nl = l + [2]\nd.l = d.l + [3]\n\
                    e = [0]\ne = b + [7]\nd2 = {x: [1], y: [2]}\nd2.y = d2.x + [3]\n\
+                   g = {k: [1]}\ng.k = g + [2]\nh = {k: {k: [1]}}\nh.k.k = h.k + [2]\n\
                    s = \"x\"\nt = s\ns = s + \"y\"\nt = t + \"z\"\n\
                    kept = lines\nlines = lines + [9]\nevent.lines = event.lines + [8]\n\
                    for x in a:\n  a = a + [x]\nend\n\
                    c = a\na = a + [5]\n\
                    items = [{a: 0}, {a: 1}]\nones = items[a == 1]\na = a + [6]\n\
-                   emit \"vx.out\", {a: a, b: b, c: c, d: d, e: e, d2: d2, l: l, s: s, t: t, kept: kept, lines: lines, event_lines: event.lines, ones: ones}\n";
+                   emit \"vx.out\", {a: a, b: b, c: c, d: d, e: e, d2: d2, g: g, h: h, l: l, s: s, t: t, kept: kept, lines: lines, event_lines: event.lines, ones: ones}\n";
         let (emits, _, _) = ran(src, &json!({"lines": [7]}));
         assert_eq!(
             emits[0].1,
@@ -6166,6 +6288,9 @@ mod read_tests {
                 "a": [1, 2, 1, 2, 5, 6], "b": [1, 3], "c": [1, 2, 1, 2], "d": {"l": [1, 3]}, "l": [1, 2],
                 // a list made of another goes in its own place
                 "e": [1, 3, 7], "d2": {"x": [1], "y": [1, 3]},
+                // a variable that holds the path is no list there: it is
+                // put together with the list as text
+                "g": {"k": "{\"k\":[1]}[2]"}, "h": {"k": {"k": "{\"k\":[1]}[2]"}},
                 "s": "xy", "t": "xz", "kept": [7], "lines": [7, 9], "event_lines": [7, 8], "ones": [{"a": 1}],
             })
         );
@@ -6251,6 +6376,67 @@ mod budget_tests {
         let docs = vec!["{v: 1}"; 2000].join(",");
         let src = format!("L = [{docs}]\nx = len(L[len(L[v > 0]) > 0])\n");
         assert!(refused(&src).ends_with(&steps_error(STEPS)), "a filter: {}", refused(&src));
+    }
+
+    /// The steps a run of `src` on `event` took.
+    fn spent_on(src: &str, event: Value) -> u64 {
+        let prog = parse(src).unwrap();
+        let mut engine = Engine::live(std::env::temp_dir(), "default".into());
+        run(&prog, &event, &mut engine).unwrap();
+        engine.meter.spent()
+    }
+
+    /// A list of `2^n` copies of `item`, built by doubling it.
+    fn listed(name: &str, item: &str, n: usize) -> String {
+        format!("{name} = [{item}]\nfor i in [{}]:\n  {name} = {name} + {name}\nend\n", vec!["1"; n].join(","))
+    }
+
+    #[test]
+    fn an_operation_takes_a_step_for_each_kib_it_walks_where_it_is() {
+        // each operation walks 1 MiB or more where it is, 64 times, and
+        // copies nothing: a text of 1 MiB, a list of 32,768 items
+        const TIMES: u64 = 64;
+        let times = |body: &str| format!("for i in [{}]:\n  {body}\nend\n", vec!["1"; TIMES as usize].join(","));
+        let text = doubled("t", "x", 20);
+        let blank = doubled("t", " ", 20);
+        let list = listed("l", "0", 15);
+        let fields: Map<String, Value> = (0..1 << 15).map(|i| (format!("k{i}"), json!(i))).collect();
+        let key = "x".repeat(1 << 20);
+        let mut nested = json!(1);
+        for _ in 0..16 {
+            nested = json!({"a": nested});
+        }
+        let cases = [
+            ("len of a text", format!("{text}{}", times("n = len(t)")), json!({}), 1),
+            ("num of a text", format!("{blank}{}", times("n = num(t)")), json!({}), 1),
+            ("trim of a text", format!("{blank}{}", times("n = trim(t)")), json!({}), 1),
+            ("a text in a text", format!("{text}{}", times("n = \"zz\" in t")), json!({}), 1),
+            ("texts in order", format!("{text}u = t + \"\"\n{}", times("n = t < u")), json!({}), 1),
+            ("texts equal", format!("{text}u = t + \"\"\n{}", times("n = t == u")), json!({}), 1),
+            ("lists equal", format!("{list}m = l + []\n{}", times("n = l != m")), json!({}), 1),
+            ("docs equal", format!("e = d\n{}", times("n = d == e")), json!({"d": fields}), 1),
+            ("an item in a list", format!("{list}{}", times("n = 1 in l")), json!({}), 1),
+            ("a key in a doc", format!("{}d = {{a: 1}}\n{}", doubled("k", "x", 20), times("n = k in d")), json!({}), 1),
+            (
+                "a list of empty texts joined",
+                format!("{}{}", listed("l", "\"\"", 15), times("n = join(l, \"\")")),
+                json!({}),
+                1,
+            ),
+            // each field of the read walks the key again, from the doc on
+            ("a path read", times(&format!("n = o[k]{}", ".a".repeat(16))), json!({"o": {&key: nested}, "k": key}), 16),
+            // the filter writes `l`: nothing is known of the list it grows
+            (
+                "a list grown after a write",
+                format!("{list}items = [{{l: 0}}]\n{}", times("z = items[l == 0]\n  l = l + []")),
+                json!({}),
+                1,
+            ),
+        ];
+        for (what, src, event, mib) in cases {
+            let spent = spent_on(&src, event);
+            assert!(spent >= TIMES * mib * 1024, "{what}: {spent} steps");
+        }
     }
 
     #[test]
