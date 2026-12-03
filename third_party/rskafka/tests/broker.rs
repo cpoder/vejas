@@ -26,7 +26,7 @@ use rskafka::{
     client::{
         Client, ClientBuilder, Credentials, OauthBearerCredentials, OauthCallback, SaslConfig,
         error::{Error as ClientError, ProtocolError},
-        partition::{Compression, UnknownTopicHandling},
+        partition::{Compression, Fetched, FetchedRecord, UnknownTopicHandling},
     },
     record::Record,
 };
@@ -493,6 +493,21 @@ async fn a_raw_fetch_decodes_on_a_thread_of_its_own() {
     .join()
     .unwrap();
     assert_eq!(next, 3);
+    // the batch's offsets, then its records
+    assert_eq!(
+        got[0],
+        Fetched::Batch {
+            first_offset: 0,
+            last_offset: 2
+        }
+    );
+    let got: Vec<FetchedRecord> = got
+        .into_iter()
+        .filter_map(|fetched| match fetched {
+            Fetched::Record(record) => Some(record),
+            _ => None,
+        })
+        .collect();
     assert_eq!(got.len(), 3);
     for (n, (record, sent)) in got.iter().zip(&sent).enumerate() {
         assert_eq!(record.offset, n as i64);
