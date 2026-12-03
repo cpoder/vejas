@@ -32,11 +32,12 @@ jobs:
   # The Kafka client vendored for ADR-0044 (third_party/rskafka/PATCHES.md):
   # its unit tests, then its tests against a real broker on the first and the
   # latest line of the official Apache Kafka image, then the Java consumer
-  # reading what it wrote. It builds on the versions the runtime ships: the
+  # reading what it wrote, then kafka-in reading the broker onto the bus
+  # (e2e/kafka.sh). The client builds on the versions the runtime ships: the
   # crate's lockfile is made from core/Cargo.lock, and cargo runs --locked.
   kafka-client:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -60,6 +61,22 @@ jobs:
 
       - name: The Java consumer reads what the client wrote, in each codec
         run: e2e/kafka/broker.sh java-check "$RUNNER_TEMP/kafka"
+
+      - name: Build the runtime
+        run: cargo build --manifest-path core/Cargo.toml
+
+      # the server as the connector-crate job installs it; the CLI as the
+      # admission job does
+      - name: Install NATS (server + CLI)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          scripts/nats-server.sh
+          gh release download -R nats-io/natscli -p '*linux-amd64.zip' -O nc.zip
+          unzip -q nc.zip && sudo mv nats-*-linux-amd64/nats /usr/local/bin/
+
+      - name: kafka-in reads the broker onto the bus, and loses nothing in silence (ADR-0044 step 3)
+        run: e2e/kafka.sh "$RUNNER_TEMP/kafka"
 
       - name: The broker's log
         if: failure()
