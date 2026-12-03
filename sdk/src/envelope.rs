@@ -341,19 +341,43 @@ pub fn reserved(name: &str) -> bool {
 /// A header a flow may set: a name that is an HTTP token, not reserved, at
 /// most [`MAX_NAME`] bytes, and a value with no line break.
 pub fn check_header(name: &str, value: &str) -> Result<(), String> {
+    // the name as a message shows it: a sender's name may take megabytes
+    let shown = || quoted(name, SHOWN_MAX);
     if name.is_empty() || !name.bytes().all(token_byte) {
-        return Err(format!("{name:?} is not a header name: letters, digits and !#$%&'*+-.^_`|~ only"));
+        return Err(format!("{} is not a header name: letters, digits and !#$%&'*+-.^_`|~ only", shown()));
     }
     if name.len() > MAX_NAME {
-        return Err(format!("a header name is at most {MAX_NAME} bytes, {name:?} is {}", name.len()));
+        return Err(format!("a header name is at most {MAX_NAME} bytes, {} is {}", shown(), name.len()));
     }
     if reserved(name) {
-        return Err(format!("{name:?} is the bus's or the runtime's: an emit cannot set it"));
+        return Err(format!("{} is the bus's or the runtime's: an emit cannot set it", shown()));
     }
     if value.contains(['\r', '\n', '\0']) {
-        return Err(format!("the value of header {name:?} holds a line break"));
+        return Err(format!("the value of header {} holds a line break", shown()));
     }
     Ok(())
+}
+
+/// How much of a name a message shows, once escaped: [`quoted`].
+pub const SHOWN_MAX: usize = 64;
+
+/// `text` quoted and escaped as `{:?}` writes it, cut once the escaped text
+/// would pass `max` bytes, the cut saying how long the text is. A name a
+/// sender chose may take megabytes, and a control byte takes six once
+/// escaped: a message, a hop or a log line that quotes one keeps to this.
+pub fn quoted(text: &str, max: usize) -> String {
+    let mut out = String::with_capacity(max.min(text.len().saturating_mul(6)) + 2);
+    out.push('"');
+    for c in text.chars() {
+        let escaped = c.escape_debug();
+        if out.len() - 1 + escaped.len() > max {
+            out.push_str(&format!("…\" ({} bytes)", text.len()));
+            return out;
+        }
+        out.extend(escaped);
+    }
+    out.push('"');
+    out
 }
 
 /// A byte of an HTTP token (RFC 9110, 5.6.2).
@@ -443,6 +467,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_name_is_quoted_cut_once_escaped() {
+        assert_eq!(quoted("abc", SHOWN_MAX), "\"abc\"");
+        assert_eq!(quoted("a\"b", SHOWN_MAX), "\"a\\\"b\"");
+        let long = "a".repeat(100);
+        assert_eq!(quoted(&long, SHOWN_MAX), format!("\"{}…\" (100 bytes)", "a".repeat(64)));
+        // five bytes a control byte, escaped: twelve of them fit in 64
+        let controls = "\u{1}".repeat(1000);
+        assert_eq!(quoted(&controls, SHOWN_MAX), format!("\"{}…\" (1000 bytes)", "\\u{1}".repeat(12)));
+        // a character is never split
+        let wide = "é".repeat(40);
+        let shown = quoted(&wide, SHOWN_MAX);
+        assert!(shown.starts_with(&format!("\"{}…", "é".repeat(32))), "{shown}");
+        assert_eq!(quoted("", SHOWN_MAX), "\"\"");
+    }
+
+    #[test]
     fn an_rfc3339_time_reads_as_milliseconds() {
         assert_eq!(rfc3339_millis("1970-01-01T00:00:00Z"), Some(0));
         assert_eq!(rfc3339_millis("2026-11-27T10:15:00.123Z"), Some(1_795_774_500_123));
@@ -471,6 +511,12 @@ mod tests {
         assert!(check_header("", "x").is_err());
         assert!(check_header("ok", "two\r\nlines").is_err());
         assert!(check_header(&"n".repeat(MAX_NAME + 1), "x").is_err());
+        // a name of megabytes is quoted cut, escapes and all
+        for name in ["\u{1}".repeat(30 << 20), "n".repeat(30 << 20), "a b".repeat(1 << 20)] {
+            let e = check_header(&name, "x").unwrap_err();
+            assert!(e.len() < 200, "{} bytes: {}", e.len(), &e[..200]);
+            assert!(e.contains(&format!("({} bytes)", name.len())), "{e}");
+        }
     }
 
     #[test]

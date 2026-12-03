@@ -2,12 +2,13 @@
 //!
 //! | Kafka record | Bus message |
 //! |--------------|-------------|
-//! | value | payload, byte for byte; a null value (a tombstone) is an empty payload, and the hop says null |
+//! | value | payload, byte for byte |
+//! | a null value (a tombstone) | an empty payload with the header `Kafka-Tombstone: true`, which a flow reads in `envelope.headers` to tell a deleted key from an empty value; the hop says null. The header is the driver's: a producer's of that name stays in Kafka |
 //! | key, UTF-8 text | key (`Vejas-Key`) |
 //! | key, binary | not carried; the hop says so |
 //! | headers the bus takes | headers, in order, a repeated name kept |
 //! | a reserved name (`Nats-*`, `Vejas-*`) or a binary value | stays in Kafka; the hop names it |
-//! | `traceparent`, `tracestate` | the trace continues from them |
+//! | `traceparent`, `tracestate` | the trace continues from them, sampled as the runtime samples (the producer's flag is not followed) |
 //! | timestamp | `Vejas-Time` in ms, unless `TIME_FIELD` gives it (`Vejas-Time-Source: field`); none below 0 |
 //! | topic, partition, offset | the id, `Nats-Msg-Id`, and the hop |
 
@@ -16,8 +17,17 @@ use std::fmt;
 use bytes::Bytes;
 use rskafka::client::partition::FetchedRecord;
 use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
-use vejas_connector::envelope::{self, Envelope, MAX_BYTES, MAX_HEADERS};
+use vejas_connector::envelope::{self, Envelope, MAX_BYTES, MAX_HEADERS, SHOWN_MAX};
 use vejas_connector::trace;
+
+/// The header a tombstone carries, for a flow to tell a deleted key from an
+/// empty value.
+pub(super) const TOMBSTONE: &str = "Kafka-Tombstone";
+
+/// What stayed in Kafka is listed up to this many, then counted: a record
+/// may carry thousands of headers, and the list goes to the hop, the events
+/// and the trace record.
+pub(super) const NOT_SENT_LISTED: usize = 16;
 
 /// What a record becomes on the bus.
 pub(super) struct Mapped {
@@ -29,7 +39,8 @@ pub(super) struct Mapped {
     /// The trace the record's `traceparent` names.
     pub incoming: Option<trace::Context>,
     /// What stayed in Kafka, as the hop names it: `key (binary)`,
-    /// `header x-sig (binary)`.
+    /// `header x-sig (binary)`. 16 at most, then `and N more`; a name cut at
+    /// 64 bytes once escaped.
     pub not_sent: Vec<String>,
     /// Why the message has no time, or not the one `TIME_FIELD` names.
     pub time_note: Option<String>,
@@ -52,19 +63,19 @@ impl Mapping<'_> {
         let size = key.as_ref().map_or(0, Vec::len)
             + value.as_ref().map_or(0, Vec::len)
             + headers.iter().map(|(name, value)| name.len() + value.len()).sum::<usize>();
-        let mut not_sent = Vec::new();
+        let mut not_sent = NotSent::default();
         let key = match key.map(String::from_utf8) {
             None => None,
             Some(Err(_)) => {
-                not_sent.push("key (binary)".to_string());
+                not_sent.push(|| "key (binary)".to_string());
                 None
             }
             Some(Ok(key)) if key.contains(['\r', '\n', '\0']) => {
-                not_sent.push("key (a line break)".to_string());
+                not_sent.push(|| "key (a line break)".to_string());
                 None
             }
             Some(Ok(key)) if key.len() > MAX_BYTES => {
-                not_sent.push(format!("key ({} bytes, past {MAX_BYTES})", key.len()));
+                not_sent.push(|| format!("key ({} bytes, past {MAX_BYTES})", key.len()));
                 None
             }
             Some(Ok(key)) => Some(key),
@@ -72,6 +83,10 @@ impl Mapping<'_> {
         let (mut traceparent, mut tracestate) = (None, None);
         let mut carried: Vec<(String, String)> = Vec::new();
         let mut room = MAX_BYTES - key.as_ref().map_or(0, String::len);
+        if value.is_none() {
+            carried.push((TOMBSTONE.to_string(), "true".to_string()));
+            room = room.saturating_sub(TOMBSTONE.len() + 4);
+        }
         for (name, value) in headers {
             if name.eq_ignore_ascii_case(trace::TRACEPARENT) {
                 if traceparent.is_none() {
@@ -86,25 +101,33 @@ impl Mapping<'_> {
                 continue;
             }
             if envelope::reserved(&name) {
-                not_sent.push(format!("header {} (reserved)", shown(&name)));
+                not_sent.push(|| format!("header {} (reserved)", shown(&name)));
+                continue;
+            }
+            if name.eq_ignore_ascii_case(TOMBSTONE) {
+                not_sent.push(|| format!("header {} (the driver's: it marks a tombstone)", shown(&name)));
                 continue;
             }
             let Ok(value) = String::from_utf8(value) else {
-                not_sent.push(format!("header {} (binary)", shown(&name)));
+                not_sent.push(|| format!("header {} (binary)", shown(&name)));
                 continue;
             };
             if envelope::check_header(&name, &value).is_err() {
-                not_sent.push(format!("header {} (not a header the bus takes)", shown(&name)));
+                not_sent.push(|| format!("header {} (not a header the bus takes)", shown(&name)));
                 continue;
             }
             if carried.len() == MAX_HEADERS || name.len() + value.len() > room {
-                not_sent.push(format!("header {} (past {MAX_HEADERS} headers or {MAX_BYTES} bytes)", shown(&name)));
+                not_sent.push(|| format!("header {} (past {MAX_HEADERS} headers or {MAX_BYTES} bytes)", shown(&name)));
                 continue;
             }
             room -= name.len() + value.len();
             carried.push((name, value));
         }
-        let incoming = traceparent.and_then(|parent| trace::Context::parse(&parent, tracestate.as_deref()));
+        // the producer's trace, recorded as the runtime records: whether it
+        // is traced is not the producer's to say
+        let incoming = traceparent
+            .and_then(|parent| trace::Context::parse(&parent, tracestate.as_deref()))
+            .map(trace::Context::sampled_here);
         let mut time_note = None;
         let field = match (self.time_field, &value) {
             (Some(field), Some(value)) => field_time(value, field),
@@ -144,7 +167,7 @@ impl Mapping<'_> {
                 time_from_field,
             },
             incoming,
-            not_sent,
+            not_sent: not_sent.into_list(),
             time_note,
             size,
         }
@@ -187,13 +210,43 @@ impl Mapping<'_> {
     }
 }
 
-/// A header name as a hop shows it: quoted when it is no plain token.
+/// What stayed in Kafka: listed up to `NOT_SENT_LISTED`, then counted. Each
+/// entry is written only when it is listed.
+#[derive(Default)]
+struct NotSent {
+    listed: Vec<String>,
+    more: usize,
+}
+
+impl NotSent {
+    fn push(&mut self, entry: impl FnOnce() -> String) {
+        if self.listed.len() < NOT_SENT_LISTED {
+            self.listed.push(entry());
+        } else {
+            self.more += 1;
+        }
+    }
+
+    fn into_list(mut self) -> Vec<String> {
+        if self.more > 0 {
+            self.listed.push(format!("and {} more", self.more));
+        }
+        self.listed
+    }
+}
+
+/// A header name as a hop shows it: as it is when it is a plain token,
+/// quoted and escaped otherwise, and cut at 64 bytes either way, the cut
+/// saying how long it is.
 fn shown(name: &str) -> String {
     if !name.is_empty() && name.bytes().all(|b| b.is_ascii_graphic()) {
-        name.to_string()
-    } else {
-        format!("{name:?}")
+        if name.len() <= SHOWN_MAX {
+            return name.to_string();
+        }
+        // ASCII: any byte is a character's boundary
+        return format!("{}\u{2026} ({} bytes)", &name[..SHOWN_MAX], name.len());
     }
+    envelope::quoted(name, SHOWN_MAX)
 }
 
 /// The time the top-level field `field` of a JSON object gives, in ms: an
@@ -450,8 +503,21 @@ mod tests {
         assert_eq!(incoming.trace_id, 0x4bf92f3577b34da6a3ce929d0e0e4736);
         assert_eq!(incoming.span_id, 0x00f067aa0ba902b7);
         assert_eq!(incoming.state.as_deref(), Some("congo=t61rcWkgMzE"));
+        assert!(incoming.sampled);
         // the trace rides the bus as the bus writes it, not as a header
         assert!(m.envelope.headers.is_empty() && m.not_sent.is_empty());
+    }
+
+    // A producer's flag does not turn the record off: the runtime records
+    // as its own setting says (the tests run with the default, all), and the
+    // trace id is kept.
+    #[test]
+    fn a_producers_sampled_flag_is_not_followed() {
+        let mut r = record(1);
+        r.headers = vec![("traceparent".into(), b"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00".to_vec())];
+        let incoming = mapping(None).map(r).incoming.expect("a context");
+        assert_eq!(incoming.trace_id, 0x4bf92f3577b34da6a3ce929d0e0e4736);
+        assert!(incoming.sampled, "the producer's 00 is not followed");
     }
 
     // Kafka's -1 is no time (the review of #93): the message gets no
@@ -477,10 +543,50 @@ mod tests {
     fn a_null_value_is_an_empty_payload_said_null() {
         let mut r = record(1);
         r.value = None;
+        r.headers = vec![("kafka-tombstone".into(), b"false".to_vec()), ("kept".into(), b"yes".to_vec())];
         let m = mapping(Some("ts")).map(r);
         assert!(m.null);
         assert!(m.payload.is_empty());
         assert_eq!(m.envelope.time, Some(1_764_000_000_123));
+        // a flow tells a deleted key from an empty value by the header
+        assert_eq!(
+            m.envelope.headers,
+            vec![(TOMBSTONE.to_string(), "true".to_string()), ("kept".to_string(), "yes".to_string())]
+        );
+        assert_eq!(m.not_sent, vec!["header kafka-tombstone (the driver's: it marks a tombstone)"]);
+        // an empty value has no such header, nor a producer's of that name
+        let mut r = record(1);
+        r.value = Some(Vec::new());
+        r.headers = vec![("Kafka-Tombstone".into(), b"true".to_vec())];
+        let m = mapping(None).map(r);
+        assert!(!m.null);
+        assert!(m.envelope.headers.is_empty());
+    }
+
+    // The review of #96: one record with a header name of 30 MiB took 556
+    // MiB to say so, and the events ring kept 150 MiB of it. A name is shown
+    // cut at 64 bytes once escaped, the cut giving its length, and 16 entries
+    // are listed at most.
+    #[test]
+    fn what_stays_in_kafka_is_listed_within_bounds() {
+        let mut r = record(1);
+        let huge = "\u{1}".repeat(30 << 20);
+        let long = "a".repeat(30 << 20);
+        r.headers = vec![(huge.clone(), b"v".to_vec()), (long.clone(), vec![0xff])];
+        let m = mapping(None).map(r);
+        assert_eq!(
+            m.not_sent,
+            vec![
+                format!("header \"{}…\" ({} bytes) (not a header the bus takes)", "\\u{1}".repeat(12), huge.len()),
+                format!("header {}… ({} bytes) (binary)", "a".repeat(64), long.len()),
+            ]
+        );
+        let mut r = record(1);
+        r.headers = (0..40).map(|i| (format!("nats-{i}"), b"v".to_vec())).collect();
+        let m = mapping(None).map(r);
+        assert_eq!(m.not_sent.len(), NOT_SENT_LISTED + 1);
+        assert_eq!(m.not_sent[NOT_SENT_LISTED - 1], "header nats-15 (reserved)");
+        assert_eq!(m.not_sent[NOT_SENT_LISTED], "and 24 more");
     }
 
     #[test]

@@ -274,3 +274,55 @@ fn a_response_of_small_batches_stays_within_the_bound() {
     let (r, peak) = measured(set, n);
     say(&format!("{n} batches of one record"), r, peak, bound(0, n));
 }
+
+/// The heap held once `f` returns, and its peak while it ran.
+fn held_and_peak<T>(f: impl FnOnce() -> T) -> (T, isize, usize) {
+    HELD.with(|held| held.set(Some((0, 0))));
+    let out = f();
+    let (now, peak) = HELD.with(|held| held.take()).expect("a measure runs");
+    (out, now, usize::try_from(peak).unwrap_or(0))
+}
+
+/// One record whose only header stays in Kafka: its name `name_len` bytes
+/// of `byte`, its value `value`.
+fn one_header_left_in_kafka(unit: &str, byte: u8, name_len: usize, value: &[u8], host: &dyn Host) -> (Outcome, isize, usize) {
+    let name = String::from_utf8(vec![byte; name_len]).unwrap();
+    let headers: Vec<(&str, &[u8])> = vec![(name.as_str(), value)];
+    let records: Vec<(Option<&[u8]>, Option<&[u8]>, &[(&str, &[u8])])> = vec![(None, Some(&b"{}"[..]), headers.as_slice())];
+    let set = sealed(0, 0, 1, 1, &records_body(&records));
+    drop(records);
+    drop(headers);
+    drop(name);
+    let raw = RawFetch::from_record_set("orders", 0, 0, 1, set, B);
+    let fetch = Fetch {
+        mapping: Mapping { unit, topic: "orders", partition: 0, time_field: None },
+        subject: "vx.orders.in",
+        host,
+        decode_bytes: B,
+    };
+    let mut out = Sending::default();
+    held_and_peak(|| fetch.run(raw, &mut out, &mut Tally::default(), &mut Skips::default()))
+}
+
+// The review of #96: a header name of 30 MiB that stays in Kafka took 556
+// MiB to say so (control bytes, escaped), 90 MiB as a plain name, and the
+// events ring kept 150 MiB. The hop names it cut at 64 bytes.
+#[test]
+fn a_header_name_of_30_mib_left_in_kafka_stays_within_the_bound() {
+    let bound = bound(0, 1);
+    let (outcome, _, peak) = one_header_left_in_kafka("connector:orders_in", 1, 30 << 20, b"v", &Quiet);
+    assert_eq!(outcome, Outcome::Done { next: 1 });
+    say("a header name of 30 MiB of control bytes", 30 << 20, peak, bound);
+    let (outcome, _, peak) = one_header_left_in_kafka("connector:orders_in", b'a', 30 << 20, &[0xff], &Quiet);
+    assert_eq!(outcome, Outcome::Done { next: 1 });
+    say("a header name of 30 MiB, a binary value", 30 << 20, peak, bound);
+    // through the runtime's host: the events ring keeps the hop
+    let unit = "connector:memory_name_in";
+    let host = crate::connectors::host();
+    let (outcome, _, peak) = one_header_left_in_kafka(unit, 1, 30 << 20, b"v", host.as_ref());
+    assert_eq!(outcome, Outcome::Done { next: 1 });
+    say("a header name of 30 MiB, the runtime's host", 30 << 20, peak, bound);
+    let ring = crate::events_json(Some(unit));
+    assert!(ring.len() < 2048, "the ring keeps {} bytes: {}", ring.len(), &ring[..ring.len().min(600)]);
+    assert!(ring.contains("(31457280 bytes) (not a header the bus takes)"), "{ring}");
+}

@@ -80,6 +80,14 @@ impl Context {
         Some(Context { trace_id, span_id, sampled: flags & 1 == 1, state })
     }
 
+    /// The same trace, sampled as this process samples a trace it starts,
+    /// by its id: the sender's flag is not followed. A source whose senders
+    /// should not choose what is recorded (kafka-in) takes this: recording
+    /// stays the runtime's setting, and the trace id is kept.
+    pub fn sampled_here(self) -> Context {
+        Context { sampled: sampler().starts(self.trace_id), ..self }
+    }
+
     pub fn traceparent(&self) -> String {
         format!("00-{:032x}-{:016x}-{:02x}", self.trace_id, self.span_id, self.sampled as u8)
     }
