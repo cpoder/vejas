@@ -969,33 +969,55 @@ impl RecordBatchBody {
                 // A frame that declares more content than what is left of the
                 // budget is refused before it is decoded, and the window of
                 // one that declares a larger window than that is cut down to
-                // it (`FrameStart`).
+                // it (`FrameStart`). One that declares a window past 128 MiB
+                // is refused at every limit.
                 let check = |declared: Option<u64>| match declared {
                     Some(size) => budget
                         .check(usize::try_from(size).unwrap_or(usize::MAX))
                         .map_err(|e| ReadError::Malformed(Box::new(e))),
                     None => Ok(()),
                 };
+                let too_large = |declared: u64| {
+                    ReadError::Malformed(
+                        format!(
+                            "zstd frame declares a window of {declared} bytes, past the \
+                             {ZSTD_MAX_WINDOW} bytes libzstd decodes at its defaults"
+                        )
+                        .into(),
+                    )
+                };
                 let mut start = FrameStart::new(reader, budget.left());
                 let decoder = match ruzstd::decoding::StreamingDecoder::new(&mut start) {
                     Ok(decoder) => decoder,
                     Err(e) => {
+                        if let Some(declared) = start.too_large {
+                            return Err(too_large(declared));
+                        }
                         // ruzstd refuses a single-segment frame of more than
                         // 128 MiB: that is past the budget first
                         check(start.content_size())?;
                         return Err(ReadError::Malformed(Box::new(e)));
                     }
                 };
+                if let Some(declared) = decoder.get_ref().too_large {
+                    return Err(too_large(declared));
+                }
                 let declared = decoder.get_ref().content_size();
                 check(declared)?;
-                let window_cut = decoder.get_ref().cut.is_some();
+                let cut = decoder.get_ref().cut;
                 let mut decoder = Charged::new(decoder, budget);
                 let read = Self::read_records(&mut decoder, is_control, n_records, budget)
                     .and_then(|records| ensure_frame_end(&mut decoder, "zstd").map(|()| records));
                 let records = match read {
                     // with its window cut to what was left of the budget, the
                     // frame needed more than that
-                    Err(_) if window_cut && decoder.failed => {
+                    Err(e)
+                        if decoder.failed
+                            && cut.is_some_and(|cut| {
+                                let collectable = decoder.inner.decoder.can_collect();
+                                short_window(&e, cut, decoder.handed_out, collectable)
+                            }) =>
+                    {
                         return Err(ReadError::Malformed(Box::new(budget.spent())));
                     }
                     read => read?,
@@ -1478,9 +1500,14 @@ where
 /// budget saw a byte. A frame refers back only to what it decoded before, and
 /// one that fits the budget decodes no more than what is left of it, so the
 /// cut window still decodes every frame that fits. One that does not fit may
-/// fail in the decoder, which is the budget's refusal. A single-segment frame
-/// has no window descriptor: its window is its content size, which is
-/// checked against the budget before anything is decoded.
+/// fail in the decoder, which is the budget's refusal when the error comes
+/// from the cut ([`short_window`]). A single-segment frame has no window
+/// descriptor: its window is its content size, which is checked against the
+/// budget before anything is decoded.
+///
+/// A frame that declares a window past [`ZSTD_MAX_WINDOW`] is not cut: it is
+/// refused at every limit, as libzstd refuses it at its defaults. Cut, it
+/// would read under a limit of 128 MiB or less and be refused above.
 #[cfg(feature = "compression-zstd")]
 struct FrameStart<R> {
     inner: R,
@@ -1492,7 +1519,15 @@ struct FrameStart<R> {
     /// The window the frame declared and the one the decoder was given, when
     /// the window was cut.
     cut: Option<(u64, u64)>,
+    /// The window the frame declared, when past [`ZSTD_MAX_WINDOW`].
+    too_large: Option<u64>,
 }
+
+/// Vejas patch (ADR-0044): the largest window a zstd frame may declare,
+/// 128 MiB: libzstd's default limit (`ZSTD_WINDOWLOG_LIMIT_DEFAULT`, 27), with
+/// which the Java consumer decodes, and ruzstd's (`DEFAULT_MAX_WINDOW_SIZE`).
+#[cfg(feature = "compression-zstd")]
+const ZSTD_MAX_WINDOW: u64 = 1 << 27;
 
 /// Magic_Number (4), Frame_Header_Descriptor (1), Window_Descriptor (1),
 /// Dictionary_ID (4 at most), Frame_Content_Size (8 at most).
@@ -1508,6 +1543,7 @@ impl<R> FrameStart<R> {
             head: [0; ZSTD_MAX_HEADER],
             seen: 0,
             cut: None,
+            too_large: None,
         }
     }
 
@@ -1567,6 +1603,78 @@ fn zstd_window_descriptor(size: u64) -> u8 {
         .unwrap_or(u8::MAX)
 }
 
+/// Vejas patch (ADR-0044): whether a decoder error comes from a window cut
+/// down to the budget. The frame declares a window of `declared` bytes and
+/// decodes with one of `window`. The decoder failed once it had handed out
+/// `handed_out` bytes, holding `collectable` bytes past the window.
+///
+/// The cut window lowers what a block may decode to under 128 KiB, and drops
+/// what lies further back than it as the decoder hands bytes out. Two errors
+/// come from it, and would not have come at the declared window: a block
+/// within the frame's own limit, the smaller of its window and 128 KiB, and a
+/// back-reference within the declared window that reaches into the bytes
+/// handed out. The frame then decodes to more than the budget had left. Any
+/// other error is the frame's own, a reference past the window it declares or
+/// to before its start among them: the frame is malformed.
+#[cfg(feature = "compression-zstd")]
+fn short_window(
+    error: &ReadError,
+    (declared, window): (u64, u64),
+    handed_out: u64,
+    collectable: usize,
+) -> bool {
+    use ruzstd::decoding::errors::{
+        DecodeBufferError, DecompressBlockError, ExecuteSequencesError,
+    };
+
+    let io = match error {
+        ReadError::IO(e) => e,
+        ReadError::Malformed(e) => match e.downcast_ref::<std::io::Error>() {
+            Some(e) => e,
+            None => return false,
+        },
+        _ => return false,
+    };
+    let bytes = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
+    let block_limit = declared.min(128 * 1024);
+    let mut source = io
+        .get_ref()
+        .map(|e| e as &(dyn std::error::Error + 'static));
+    while let Some(e) = source {
+        if let Some(e) = e.downcast_ref::<DecodeBufferError>() {
+            // how far back the reference reached, and what the decoder held.
+            // ruzstd names it one way or the other as it had counted more
+            // than the window or not: it counts literals and matches, not raw
+            // and RLE blocks
+            let (offset, held) = match e {
+                DecodeBufferError::OffsetTooBig { offset, buf_len } => {
+                    (bytes(*offset), bytes(*buf_len))
+                }
+                // `need` is how far it reached past what was held, and once
+                // bytes were handed out, the decoder holds the window and
+                // what it could hand out next
+                DecodeBufferError::NotEnoughBytesInDictionary { need, .. } => {
+                    let held = window.saturating_add(bytes(collectable));
+                    (bytes(*need).saturating_add(held), held)
+                }
+                _ => return false,
+            };
+            return offset <= declared && offset.saturating_sub(held) <= handed_out;
+        }
+        if let Some(ExecuteSequencesError::TooManyBytesGenerated { decoded, .. }) = e.downcast_ref()
+        {
+            return bytes(*decoded) <= block_limit;
+        }
+        if let Some(DecompressBlockError::DecompressedSizeTooLarge { at_least, .. }) =
+            e.downcast_ref()
+        {
+            return bytes(*at_least) <= block_limit;
+        }
+        source = e.source();
+    }
+    false
+}
+
 #[cfg(feature = "compression-zstd")]
 impl<R> Read for FrameStart<R>
 where
@@ -1585,7 +1693,9 @@ where
                 // the Window_Descriptor
                 let declared = zstd_window_size(*byte);
                 let cut = zstd_window_descriptor(self.left);
-                if zstd_window_size(cut) < declared {
+                if declared > ZSTD_MAX_WINDOW {
+                    self.too_large = Some(declared);
+                } else if zstd_window_size(cut) < declared {
                     *byte = cut;
                     self.cut = Some((declared, zstd_window_size(cut)));
                 }
@@ -2825,8 +2935,12 @@ mod tests {
     enum ZstdHeader {
         /// No content size, and a window of 2 to this power.
         Window(u8),
+        /// No content size, and this Window_Descriptor.
+        Descriptor(u8),
         /// The Single_Segment_flag, and this content size on four bytes.
         SingleSegment(i64),
+        /// The Single_Segment_flag, and the frame's own content size.
+        SingleSegmentWhole,
     }
 
     /// Vejas patch (ADR-0044): the reviews' zstd bomb, by hand: one record
@@ -2834,21 +2948,44 @@ mod tests {
     /// bytes on the wire for each 128 KiB of value.
     #[cfg(feature = "compression-zstd")]
     fn rle_zstd_batch(value_len: usize, header: ZstdHeader) -> Vec<u8> {
-        let mut head = vec![];
-        Int8(0).write(&mut head).unwrap(); // attributes
-        Varlong(0).write(&mut head).unwrap(); // timestampDelta
-        Varint(0).write(&mut head).unwrap(); // offsetDelta
-        Varint(-1).write(&mut head).unwrap(); // no key
-        Varint(i32::try_from(value_len).unwrap())
-            .write(&mut head)
-            .unwrap();
-        let record_len = head.len() + value_len + 1; // and the header count
-        let mut record = vec![];
-        Varint(i32::try_from(record_len).unwrap())
-            .write(&mut record)
-            .unwrap();
-        record.extend(head);
-        let content = record.len() + value_len + 1;
+        rle_zstd_records(&[value_len], header)
+    }
+
+    /// Vejas patch (ADR-0044): a record for each of `values`, as
+    /// [`rle_zstd_batch`] writes one.
+    #[cfg(feature = "compression-zstd")]
+    fn rle_zstd_records(values: &[usize], header: ZstdHeader) -> Vec<u8> {
+        // each record's head in a raw block, its value in RLE blocks, then
+        // its header count in a raw block
+        let mut pieces: Vec<(u32, Vec<u8>, usize)> = vec![];
+        for (offset_delta, value_len) in values.iter().copied().enumerate() {
+            let mut head = vec![];
+            Int8(0).write(&mut head).unwrap(); // attributes
+            Varlong(0).write(&mut head).unwrap(); // timestampDelta
+            Varint(i32::try_from(offset_delta).unwrap())
+                .write(&mut head)
+                .unwrap();
+            Varint(-1).write(&mut head).unwrap(); // no key
+            Varint(i32::try_from(value_len).unwrap())
+                .write(&mut head)
+                .unwrap();
+            let record_len = head.len() + value_len + 1; // and the header count
+            let mut record = vec![];
+            Varint(i32::try_from(record_len).unwrap())
+                .write(&mut record)
+                .unwrap();
+            record.extend(head);
+            let n = record.len();
+            pieces.push((0, record, n));
+            let mut left = value_len;
+            while left > 0 {
+                let n = left.min(128 * 1024);
+                pieces.push((1, vec![b'A'], n));
+                left -= n;
+            }
+            pieces.push((0, vec![0], 1)); // no headers
+        }
+        let content: usize = pieces.iter().map(|(_, _, size)| size).sum();
 
         let block = |last: bool, kind: u32, size: usize| -> [u8; 3] {
             let h = u32::from(last) | (kind << 1) | ((size as u32) << 3);
@@ -2857,30 +2994,30 @@ mod tests {
         let mut frame = vec![0x28, 0xb5, 0x2f, 0xfd];
         match header {
             ZstdHeader::Window(log) => frame.extend([0x00, (log - 10) << 3]),
+            ZstdHeader::Descriptor(descriptor) => frame.extend([0x00, descriptor]),
             ZstdHeader::SingleSegment(size) => {
                 frame.push(0xa0);
                 frame.extend((size as u32).to_le_bytes());
             }
+            ZstdHeader::SingleSegmentWhole => {
+                frame.push(0xa0);
+                frame.extend(u32::try_from(content).unwrap().to_le_bytes());
+            }
         }
-        frame.extend(block(false, 0, record.len()));
-        frame.extend(&record);
-        let rle = 128 * 1024;
-        let mut left = value_len;
-        while left > 0 {
-            let n = left.min(rle);
-            frame.extend(block(false, 1, n));
-            frame.push(b'A');
-            left -= n;
+        let last = pieces.len() - 1;
+        for (i, (kind, bytes, size)) in pieces.into_iter().enumerate() {
+            frame.extend(block(i == last, kind, size));
+            frame.extend(bytes);
         }
-        frame.extend(block(true, 0, 1));
-        frame.push(0); // no headers
 
-        // a batch header of one record, zstd, then the frame
+        // a batch header of these records, zstd, then the frame
+        let n_records = i32::try_from(values.len()).unwrap();
         let mut batch = vec![0u8; HEADER];
         batch[21..23].copy_from_slice(&4i16.to_be_bytes());
+        batch[23..27].copy_from_slice(&(n_records - 1).to_be_bytes());
         batch[43..53].fill(0xff); // producerId -1, producerEpoch -1
         batch[53..57].copy_from_slice(&(-1i32).to_be_bytes());
-        batch[57..61].copy_from_slice(&1i32.to_be_bytes());
+        batch[57..61].copy_from_slice(&n_records.to_be_bytes());
         batch[16] = 2; // magic
         batch.extend(frame);
         let batch = reseal(batch);
@@ -3404,5 +3541,419 @@ mod tests {
         let err = RecordBatch::read_within(&mut Cursor::new(&batch), &DecodeBudget::new(4 << 20))
             .unwrap_err();
         assert!(DecodeLimitExceeded::find(&err).is_none(), "{err}");
+    }
+
+    /// Vejas patch (ADR-0044): an uncompressed batch made a zstd batch by
+    /// hand, in a frame that declares the Window_Descriptor `descriptor`:
+    /// blocks of 16 KiB, but for one compressed block at `at` that holds
+    /// `literals`, then one match of `length` bytes from `offset` bytes back.
+    /// The match's three codes are RLE, so its bit stream holds only their
+    /// extra bits: the offset's, then the match length's, read from the end.
+    /// The blocks around it are raw, or, when `counted`, compressed blocks of
+    /// literals alone: ruzstd counts those in its output, and not raw blocks.
+    #[cfg(feature = "compression-zstd")]
+    fn zstd_batch_with_a_match(
+        plain: &[u8],
+        descriptor: u8,
+        counted: bool,
+        at: usize,
+        literals: &[u8],
+        offset: u32,
+        length: u32,
+    ) -> Vec<u8> {
+        let block = |last: bool, kind: u32, size: usize| -> [u8; 3] {
+            let h = u32::from(last) | (kind << 1) | ((size as u32) << 3);
+            [h as u8, (h >> 8) as u8, (h >> 16) as u8]
+        };
+        let raw = |frame: &mut Vec<u8>, bytes: &[u8], last: bool| {
+            let pieces: Vec<&[u8]> = bytes.chunks(16 * 1024).collect();
+            for (i, piece) in pieces.iter().enumerate() {
+                let last = last && i + 1 == pieces.len();
+                if counted {
+                    // raw literals, their size on 20 bits, then no sequence
+                    let size = piece.len();
+                    frame.extend(block(last, 2, 3 + size + 1));
+                    frame.extend([0x0c | ((size & 0xf) as u8) << 4, (size >> 4) as u8]);
+                    frame.push((size >> 12) as u8);
+                    frame.extend(*piece);
+                    frame.push(0);
+                } else {
+                    frame.extend(block(last, 0, piece.len()));
+                    frame.extend(*piece);
+                }
+            }
+        };
+        // the baselines and extra bits of Match_Length codes 32 to 52
+        const ML: [(u32, u32); 21] = [
+            (35, 1),
+            (37, 1),
+            (39, 1),
+            (41, 1),
+            (43, 2),
+            (47, 2),
+            (51, 3),
+            (59, 3),
+            (67, 4),
+            (83, 4),
+            (99, 5),
+            (131, 7),
+            (259, 8),
+            (515, 9),
+            (1027, 10),
+            (2051, 11),
+            (4099, 12),
+            (8195, 13),
+            (16387, 14),
+            (32771, 15),
+            (65539, 16),
+        ];
+        let (ml_code, ml_bits, ml_extra) = if length < 35 {
+            (length - 3, 0, 0)
+        } else {
+            let i = ML.iter().rposition(|(base, _)| *base <= length).unwrap();
+            (32 + i as u32, ML[i].1, length - ML[i].0)
+        };
+        assert!(ml_extra < 1 << ml_bits);
+        // past the three repeat offsets
+        let of_value = offset + 3;
+        let of_code = 31 - of_value.leading_zeros();
+        let of_extra = of_value - (1 << of_code);
+        // a Literals_Length code of no extra bit
+        assert!(literals.len() < 16);
+        let bits = of_code + ml_bits;
+        let stream = u64::from(ml_extra) | (u64::from(of_extra) << ml_bits) | (1u64 << bits);
+        // raw literals, their size on five bits
+        let mut content = vec![(literals.len() as u8) << 3];
+        content.extend(literals);
+        // one sequence, its codes RLE: literals length, offset, match length
+        content.extend([1, 0x54, literals.len() as u8, of_code as u8, ml_code as u8]);
+        content.extend(&stream.to_le_bytes()[..bits as usize / 8 + 1]);
+
+        let records = &plain[HEADER..];
+        let after = at + literals.len() + length as usize;
+        assert!(after < records.len());
+        let mut frame = vec![0x28, 0xb5, 0x2f, 0xfd, 0x00, descriptor];
+        raw(&mut frame, &records[..at], false);
+        frame.extend(block(false, 2, content.len()));
+        frame.extend(content);
+        raw(&mut frame, &records[after..], true);
+        let mut head = plain[..HEADER].to_vec();
+        head[21..23].copy_from_slice(&4i16.to_be_bytes()); // zstd
+        reseal([head, frame].concat())
+    }
+
+    /// Vejas patch (ADR-0044): an uncompressed batch of `n` records, each
+    /// value `value_len` bytes of `A`.
+    #[cfg(feature = "compression-zstd")]
+    fn plain_batch(n: i32, value_len: usize) -> Vec<u8> {
+        let mut data = vec![];
+        RecordBatch {
+            base_offset: 0,
+            partition_leader_epoch: 0,
+            last_offset_delta: n - 1,
+            first_timestamp: 0,
+            max_timestamp: 0,
+            producer_id: -1,
+            producer_epoch: -1,
+            base_sequence: -1,
+            records: ControlBatchOrRecords::Records(
+                (0..n)
+                    .map(|offset_delta| Record {
+                        timestamp_delta: 0,
+                        offset_delta,
+                        key: None,
+                        value: Some(vec![b'A'; value_len]),
+                        headers: vec![],
+                    })
+                    .collect(),
+            ),
+            compression: RecordBatchCompression::NoCompression,
+            is_transactional: false,
+            timestamp_type: RecordBatchTimestampType::CreateTime,
+        }
+        .write(&mut data)
+        .unwrap();
+        data
+    }
+
+    /// Vejas patch (ADR-0044): a decoder error the cut window does not cause
+    /// stays malformed. The third review of #90 found every decoder error
+    /// read as past the limit once the window was cut, under every limit up to
+    /// 120 MiB for a frame that declares 128 MiB. Its batch: such a frame,
+    /// whose last block has the reserved type.
+    #[cfg(feature = "compression-zstd")]
+    #[test]
+    fn test_a_decoder_error_the_cut_does_not_cause_is_malformed() {
+        const MIB: usize = 1024 * 1024;
+        let corrupt = from_hex(
+            "00000000000000000000004a0000000002f1df8961000400000000000001a2368fe0c6\
+             000001a2368fe0c6ffffffffffffffffffffffffffff0000000128b52ffd0088400000\
+             9e03000000019003420600410f000000",
+        );
+        assert_eq!(corrupt.len(), 86);
+        // the same frame whose last block is raw
+        let mut sound = corrupt.clone();
+        sound[82] = 0x09;
+        let sound = reseal(sound);
+        for limit in [4 * MIB, 64 * MIB, 65 * MIB, 127 * MIB, 129 * MIB, 200 * MIB] {
+            let budget = DecodeBudget::new(limit);
+            let err = RecordBatch::read_within(&mut Cursor::new(&corrupt), &budget).unwrap_err();
+            assert!(DecodeLimitExceeded::find(&err).is_none(), "{limit}: {err}");
+            assert!(err.to_string().contains("Reserved block"), "{limit}: {err}");
+            RecordBatch::read_within(&mut Cursor::new(&sound), &DecodeBudget::new(limit)).unwrap();
+        }
+    }
+
+    /// Vejas patch (ADR-0044): the errors a window cut down to the budget
+    /// causes are the budget's, and the same errors past what the frame itself
+    /// declares are malformed. Each frame is made by hand, and the sound ones
+    /// read once the limit holds their window.
+    #[cfg(feature = "compression-zstd")]
+    #[test]
+    fn test_the_errors_a_cut_window_causes_are_the_budgets() {
+        const KIB: usize = 1024;
+        let read = |batch: &[u8], limit: usize| {
+            RecordBatch::read_within(&mut Cursor::new(batch), &DecodeBudget::new(limit))
+        };
+        let limit_of = |batch: &[u8], limit: usize, what: &str| -> bool {
+            let err = read(batch, limit).expect_err(what);
+            DecodeLimitExceeded::find(&err).is_some()
+        };
+        // refused as malformed, for the decoder error `error`
+        let malformed = |batch: &[u8], limit: usize, error: &[&str], what: &str| {
+            let err = read(batch, limit).expect_err(what);
+            assert!(DecodeLimitExceeded::find(&err).is_none(), "{what}: {err}");
+            let err = err.to_string();
+            assert!(error.iter().any(|e| err.contains(e)), "{what}: {err}");
+        };
+
+        // a back-reference of 100 KiB, to records of 2 KiB values of A
+        let plain = plain_batch(100, 2 * KIB);
+        let records = &plain[HEADER..];
+        let all_a = |from: usize| records[from..from + 32].iter().all(|b| *b == b'A');
+        let back = 100 * KIB;
+        let at = (back + 4 * KIB..)
+            .find(|at| all_a(*at) && all_a(*at - back))
+            .unwrap();
+        let expected = RecordBatch::read(&mut Cursor::new(&plain)).unwrap().records;
+        // around raw blocks, ruzstd names the reference as one to a
+        // dictionary; around literals, as an offset too big
+        for (counted, reference) in [
+            (false, "NotEnoughBytesInDictionary"),
+            (true, "OffsetTooBig"),
+        ] {
+            // a window of 1 MiB: cut to 64 KiB, the reference reaches past it
+            let within =
+                zstd_batch_with_a_match(&plain, 10 << 3, counted, at, &[], back as u32, 32);
+            assert!(limit_of(&within, 64 * KIB, "100 KiB back, in 1 MiB"));
+            assert_eq!(read(&within, 1024 * KIB).unwrap().records, expected);
+            // a window of 96 KiB: the reference reaches past it too
+            let past =
+                zstd_batch_with_a_match(&plain, (6 << 3) | 4, counted, at, &[], back as u32, 32);
+            malformed(
+                &past,
+                64 * KIB,
+                &[reference],
+                "100 KiB back, in 96 KiB, cut",
+            );
+            malformed(&past, 1024 * KIB, &[reference], "100 KiB back, in 96 KiB");
+            // one byte past a window of 96 KiB, after a literal: past the
+            // window, though not past the window and the literal the decoder
+            // holds (ruzstd follows it at the declared window, from bytes it
+            // has not handed out yet)
+            let a_byte_past = zstd_batch_with_a_match(
+                &plain,
+                (6 << 3) | 4,
+                counted,
+                at,
+                b"A",
+                96 * KIB as u32 + 1,
+                32,
+            );
+            malformed(
+                &a_byte_past,
+                64 * KIB,
+                &[reference],
+                "a byte past 96 KiB, cut",
+            );
+            // to before the frame's start, after bytes were handed out
+            let before = zstd_batch_with_a_match(
+                &plain,
+                10 << 3,
+                counted,
+                at,
+                &[],
+                (at + 8 * KIB) as u32,
+                32,
+            );
+            malformed(
+                &before,
+                64 * KIB,
+                &[reference],
+                "before the frame, cut, handed out",
+            );
+            let reference = ["NotEnoughBytesInDictionary"];
+            malformed(
+                &before,
+                1024 * KIB,
+                &reference,
+                "before the frame, handed out",
+            );
+        }
+        // a reference to before the frame, decoded before anything was
+        // handed out: under a window cut to 64 KiB, the frame holds 8 KiB
+        let plain_small = plain_batch(4, 2 * KIB);
+        let records_small = &plain_small[HEADER..];
+        let at = (5 * KIB..)
+            .find(|at| records_small[*at..*at + 32].iter().all(|b| *b == b'A'))
+            .unwrap();
+        for counted in [false, true] {
+            let before = zstd_batch_with_a_match(
+                &plain_small,
+                10 << 3,
+                counted,
+                at,
+                &[],
+                6 * KIB as u32,
+                32,
+            );
+            // nothing handed out, ruzstd counted less than the window
+            let reference = ["NotEnoughBytesInDictionary"];
+            malformed(&before, 64 * KIB, &reference, "before the frame, cut");
+            malformed(&before, 1024 * KIB, &reference, "before the frame");
+        }
+
+        // a compressed block of 40,001 bytes: one literal, then 40,000 more
+        let plain = plain_batch(1, 48 * KIB);
+        let at = plain[HEADER..].iter().position(|b| *b == b'A').unwrap();
+        // a window of 1 MiB: cut to 32 KiB, the block outgrows it
+        let within = zstd_batch_with_a_match(&plain, 10 << 3, false, at, b"A", 1, 40_000);
+        assert!(limit_of(&within, 32 * KIB, "40,001 bytes, in 1 MiB"));
+        let expected = RecordBatch::read(&mut Cursor::new(&plain)).unwrap().records;
+        assert_eq!(read(&within, 1024 * KIB).unwrap().records, expected);
+        // a window of 32 KiB: the block outgrows it too
+        let past = zstd_batch_with_a_match(&plain, 5 << 3, false, at, b"A", 1, 40_000);
+        let too_many = ["TooManyBytesGenerated"];
+        malformed(&past, 16 * KIB, &too_many, "40,001 bytes, in 32 KiB, cut");
+        malformed(&past, 1024 * KIB, &too_many, "40,001 bytes, in 32 KiB");
+
+        // an RLE block of 4 KiB in a window of 2 KiB: past it, cut or not
+        // (`test_a_decoder_error_in_a_cut_window_is_the_budgets` has it in a
+        // window of 128 MiB)
+        let past = rle_zstd_batch(4 * KIB, ZstdHeader::Window(11));
+        let too_large = ["DecompressedSizeTooLarge"];
+        malformed(
+            &past,
+            KIB,
+            &too_large,
+            "an RLE block of 4 KiB, in 2 KiB, cut",
+        );
+        malformed(
+            &past,
+            1024 * KIB,
+            &too_large,
+            "an RLE block of 4 KiB, in 2 KiB",
+        );
+    }
+
+    /// Vejas patch (ADR-0044): a frame that declares a window past 128 MiB is
+    /// refused at every limit, as libzstd refuses it at its defaults. The
+    /// third review of #90 found such frames read once their window was cut,
+    /// under a limit of 128 MiB or less: windows of 144 MiB, 256 MiB and the
+    /// largest (3.75 TiB).
+    #[cfg(feature = "compression-zstd")]
+    #[test]
+    fn test_a_window_past_128_mib_is_refused_at_every_limit() {
+        const MIB: usize = 1024 * 1024;
+        let limits = [4 * MIB, 64 * MIB, 65 * MIB, 127 * MIB, 129 * MIB, 200 * MIB];
+        for descriptor in [(17 << 3) | 1, 18 << 3, u8::MAX] {
+            let batch = rle_zstd_batch(3 * MIB, ZstdHeader::Descriptor(descriptor));
+            for limit in limits {
+                let budget = DecodeBudget::new(limit);
+                let err = RecordBatch::read_within(&mut Cursor::new(&batch), &budget).unwrap_err();
+                assert!(
+                    DecodeLimitExceeded::find(&err).is_none(),
+                    "{descriptor:#x} at {limit}: {err}"
+                );
+                assert!(
+                    err.to_string().contains("declares a window of"),
+                    "{descriptor:#x} at {limit}: {err}"
+                );
+            }
+        }
+        // 128 MiB reads, its window cut or not
+        let batch = rle_zstd_batch(3 * MIB, ZstdHeader::Descriptor(17 << 3));
+        for limit in limits {
+            RecordBatch::read_within(&mut Cursor::new(&batch), &DecodeBudget::new(limit)).unwrap();
+        }
+    }
+
+    /// Vejas patch (ADR-0044): while a zstd frame decodes, a fetch takes at
+    /// most its limit, plus `P`, plus 512 KiB, where `P` is the window ruzstd
+    /// decodes with, less 128 KiB, rounded up to a power of two: its ring
+    /// buffer ends at `P` and 256 KiB, and holds the one before, half as large,
+    /// while it doubles. That is about twice the limit at a power of two, and
+    /// close to three times just above one (the third review of #90).
+    #[cfg(feature = "compression-zstd")]
+    #[test]
+    fn test_a_zstd_frame_takes_at_most_its_limit_and_its_ring_buffer() {
+        use crate::protocol::test_utils::heap;
+        const MIB: usize = 1024 * 1024;
+        let bound = |limit: usize, window: usize| {
+            limit + (window - 128 * 1024).next_power_of_two() + 512 * 1024
+        };
+        let cut = |limit: usize| zstd_window_size(zstd_window_descriptor(limit as u64)) as usize;
+        for (what, batch, limit, window, reads) in [
+            (
+                "65 MiB less 1 KiB at 65 MiB",
+                rle_zstd_batch(65 * MIB - 1024, ZstdHeader::Window(27)),
+                65 * MIB,
+                cut(65 * MIB),
+                true,
+            ),
+            (
+                "60 MiB at 64 MiB",
+                rle_zstd_batch(60 * MIB, ZstdHeader::Window(27)),
+                64 * MIB,
+                cut(64 * MIB),
+                true,
+            ),
+            (
+                "the bomb at 33 MiB",
+                rle_zstd_batch(129 * MIB, ZstdHeader::Window(27)),
+                33 * MIB,
+                cut(33 * MIB),
+                false,
+            ),
+            (
+                "60 MiB then 64 MiB, at 64 MiB",
+                rle_zstd_records(&[60 * MIB, 64 * MIB], ZstdHeader::Window(27)),
+                64 * MIB,
+                cut(64 * MIB),
+                false,
+            ),
+            (
+                "a single segment of 66 MiB at 66.5 MiB",
+                rle_zstd_batch(66 * MIB, ZstdHeader::SingleSegmentWhole),
+                66 * MIB + MIB / 2,
+                66 * MIB + 13,
+                true,
+            ),
+        ] {
+            let (read, peak) = heap::peak(|| read_record_set(&batch, &DecodeBudget::new(limit)));
+            let read = read.unwrap();
+            assert_eq!(read.unread.is_none(), reads, "{what}");
+            eprintln!(
+                "{what}: {:.1} MiB, bound {:.1} MiB",
+                peak as f64 / MIB as f64,
+                bound(limit, window) as f64 / MIB as f64
+            );
+            assert!(
+                peak <= bound(limit, window),
+                "{what}: {:.1} MiB, bound {:.1} MiB",
+                peak as f64 / MIB as f64,
+                bound(limit, window) as f64 / MIB as f64
+            );
+        }
     }
 }
