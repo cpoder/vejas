@@ -12,8 +12,17 @@
 //! (a deploy) or the flow was git-deleted, **git wins and the overlay is evicted
 //! loudly** — never the inverse (a silent overlay masking a deploy, or a ghost
 //! flow after `git rm`).
+//!
+//! Reading a source changes nothing. `resolve_source` gives the overlay when it
+//! forked from the file it is handed, and the file otherwise; it deletes
+//! nothing. The supervisor of the overlay's own flow evicts a stale one
+//! (`evict`), on the revision it read, and audits it. The version watch evicts
+//! an entry that is not the overlay of the file its key names (`evict_foreign`):
+//! the keys of an earlier release, once, at the changeover.
 
 use std::sync::{Mutex, OnceLock};
+
+use serde_json::{json, Value};
 
 use crate::bus;
 
@@ -36,11 +45,43 @@ pub fn hash_content(s: &str) -> String {
     format!("{hash:016x}")
 }
 
-/// A flow name as a KV key token (KV keys disallow the same characters as subjects).
-fn key_of(flow: &str) -> String {
-    flow.chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
-        .collect()
+/// The key of a flow's overlay: the path of its file from the root, each
+/// character a key does not take written `_`, then the start of the path's
+/// SHA-256, as a memory bucket's name is made (`memory::bucket_name`). Two
+/// files never share one. Until 2026-12 the key came from the flow's name:
+/// `flows/a_b.vjs` and `packages/a/flows/b.vjs` had one key, and a fixture or a
+/// service with a flow's stem had that flow's.
+pub fn key_for(file: &str) -> String {
+    let readable: String = file
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .collect();
+    let digest = ring::digest::digest(&ring::digest::SHA256, file.as_bytes());
+    let short: String = digest.as_ref()[..4].iter().map(|b| format!("{b:02x}")).collect();
+    format!("{readable}_{short}")
+}
+
+/// What the overlay readers and evictions need of the bucket: a read with the
+/// revision it saw, a write, and a delete on a revision. `bus::Kv` in the
+/// runtime.
+pub trait Store {
+    fn entry(&self, key: &str) -> Result<Option<(Vec<u8>, u64)>, String>;
+    fn put(&self, key: &str, value: &str) -> Result<u64, String>;
+    fn delete_if(&self, key: &str, revision: u64) -> Result<(), String>;
+}
+
+impl Store for bus::Kv {
+    fn entry(&self, key: &str) -> Result<Option<(Vec<u8>, u64)>, String> {
+        bus::Kv::entry(self, key).map(|entry| entry.map(|(value, revision)| (value.to_vec(), revision)))
+    }
+
+    fn put(&self, key: &str, value: &str) -> Result<u64, String> {
+        bus::Kv::put(self, key, value)
+    }
+
+    fn delete_if(&self, key: &str, revision: u64) -> Result<(), String> {
+        bus::Kv::delete_if(self, key, revision)
+    }
 }
 
 /// Open (or create) the shared version bucket. None if JetStream KV is
@@ -54,27 +95,34 @@ pub fn open_store(js: &bus::JetStream) -> Option<bus::Kv> {
     })
 }
 
-/// The current overlay for a flow, if any (the parsed snapshot value).
-pub fn get_version(store: &bus::Kv, flow: &str) -> Option<serde_json::Value> {
-    store
-        .get(&key_of(flow))
-        .ok()
-        .flatten()
-        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+/// The overlay promoted over a flow's file, if there is one, with the revision
+/// it was read at: the record under the file's key that names this file.
+fn overlay_of<S: Store + ?Sized>(store: &S, file: &str) -> Option<(Value, u64)> {
+    let (value, revision) = store.entry(&key_for(file)).ok()??;
+    let record = serde_json::from_slice::<Value>(&value).ok()?;
+    (record["file"].as_str() == Some(file)).then_some((record, revision))
 }
 
-/// Publish a new version for a flow: the new source, the baseline it forked from,
-/// its content hash, the actor, and a timestamp. `ts` is passed in (the language
-/// and this layer have no clock of their own — the caller stamps it).
-pub fn put_version(
-    store: &bus::Kv,
+/// The current overlay of a flow's file, if any (the parsed snapshot value).
+pub fn get_version<S: Store + ?Sized>(store: &S, file: &str) -> Option<Value> {
+    overlay_of(store, file).map(|(record, _)| record)
+}
+
+/// Publish a new version of a flow: its file, its name, the new source, the
+/// baseline it forked from, its content hash, the actor and a timestamp. `ts`
+/// is passed in (the language and this layer have no clock of their own — the
+/// caller stamps it).
+pub fn put_version<S: Store + ?Sized>(
+    store: &S,
+    file: &str,
     flow: &str,
     source: &str,
     parent_hash: &str,
     actor: &str,
     ts: u64,
 ) -> Result<u64, String> {
-    let record = serde_json::json!({
+    let record = json!({
+        "file": file,
         "flow": flow,
         "source": source,
         "parent": parent_hash,
@@ -82,35 +130,35 @@ pub fn put_version(
         "actor": actor,
         "ts": ts,
     });
-    store
-        .put(&key_of(flow), record.to_string())
-        .map_err(|e| e.to_string())
+    store.put(&key_for(file), &record.to_string())
 }
 
-/// What `resolve_source` did — so the caller can audit an eviction.
+/// What `resolve_source` found.
 pub enum Outcome {
+    /// No overlay: the file runs.
     Baseline,
+    /// The overlay forked from this file: it runs.
     Overlay,
-    Evicted { parent: String, baseline: String },
+    /// An overlay forked from another version of the file, read at `revision`:
+    /// the file runs, and only the flow's supervisor evicts it (`evict`).
+    Stale { parent: String, baseline: String, revision: u64 },
 }
 
 /// Recent overlay evictions, newest last, capped — the panel reads these to show
 /// a banner ("your live promote was superseded by a deploy"). In memory: an
 /// eviction is a transient operator signal, not durable state.
-static EVICTIONS: OnceLock<Mutex<Vec<serde_json::Value>>> = OnceLock::new();
+static EVICTIONS: OnceLock<Mutex<Vec<Value>>> = OnceLock::new();
 
-fn note_eviction(flow: &str, parent: &str, baseline: &str, ts: u64) {
+fn note_eviction(note: Value) {
     let mut v = EVICTIONS.get_or_init(|| Mutex::new(Vec::new())).lock().unwrap();
-    v.push(serde_json::json!({
-        "flow": flow, "parent": parent, "baseline": baseline, "ts": ts,
-    }));
+    v.push(note);
     while v.len() > 50 {
         v.remove(0);
     }
 }
 
 /// The recent evictions, for the panel banner.
-pub fn recent_evictions() -> Vec<serde_json::Value> {
+pub fn recent_evictions() -> Vec<Value> {
     EVICTIONS
         .get_or_init(|| Mutex::new(Vec::new()))
         .lock()
@@ -118,47 +166,228 @@ pub fn recent_evictions() -> Vec<serde_json::Value> {
         .clone()
 }
 
-/// The EFFECTIVE source for a flow: the overlay if it is valid against the current
-/// baseline, else the baseline. A stale overlay (baseline advanced or flow gone)
-/// is evicted here — git wins, loudly (logged + noted for the panel; the caller
-/// also writes an ADR-0018 audit record on `Evicted`). Returns (source, outcome).
-pub fn resolve_source(
-    store: Option<&bus::Kv>,
-    flow: &str,
-    baseline: &str,
-    ts: u64,
-) -> (String, Outcome) {
-    let Some(store) = store else {
+/// The EFFECTIVE source of a flow's file: its overlay if it forked from this
+/// baseline, else the baseline. A stale overlay (the baseline moved since the
+/// promote) is left where it is: reading changes nothing, and `Stale` says what
+/// the flow's supervisor needs to evict it. `file` is the flow's path from the
+/// root, as `key_for` takes it.
+pub fn resolve_source<S: Store + ?Sized>(store: Option<&S>, file: &str, baseline: &str) -> (String, Outcome) {
+    let Some((record, revision)) = store.and_then(|store| overlay_of(store, file)) else {
         return (baseline.to_string(), Outcome::Baseline);
     };
-    let Some(ov) = get_version(store, flow) else {
-        return (baseline.to_string(), Outcome::Baseline);
-    };
-    let parent = ov["parent"].as_str().unwrap_or("").to_string();
+    let parent = record["parent"].as_str().unwrap_or("").to_string();
     let base_hash = hash_content(baseline);
-    if parent == base_hash {
-        // overlay forked from exactly this baseline → it applies
-        let src = ov["source"].as_str().unwrap_or(baseline).to_string();
-        (src, Outcome::Overlay)
-    } else {
-        // baseline moved (a deploy) or the flow changed under it → git wins.
-        // Evict the overlay loudly; the content stays in KV history, re-promotable.
-        let _ = store.delete(&key_of(flow));
-        eprintln!(
-            "[vejas] overlay for {flow} EVICTED — superseded by a deploy \
-             (overlay parent {parent}, current baseline {base_hash}); git wins, \
-             content kept in VEJAS_VERSIONS history"
-        );
-        note_eviction(flow, &parent, &base_hash, ts);
-        (
-            baseline.to_string(),
-            Outcome::Evicted { parent, baseline: base_hash },
-        )
+    match record["source"].as_str() {
+        // forked from exactly this baseline: it applies
+        Some(source) if parent == base_hash => (source.to_string(), Outcome::Overlay),
+        // the baseline moved under it (a deploy): git wins, once its own
+        // supervisor evicts it
+        _ => (baseline.to_string(), Outcome::Stale { parent, baseline: base_hash, revision }),
     }
 }
 
-/// A flow name as its version KV key token — for the version watch to map a KV
-/// key back to a supervised unit.
-pub fn key_token(flow: &str) -> String {
-    key_of(flow)
+/// Evict a flow's stale overlay, which only the flow's own supervisor does: a
+/// delete on the revision it read, so that of the instances that find it stale
+/// one evicts it and writes the audit record, and a version promoted since
+/// stays. The content stays in the bucket's history, re-promotable. True when
+/// this call evicted it; the caller then audits it (ADR-0018).
+pub fn evict<S: Store + ?Sized>(
+    store: &S,
+    file: &str,
+    flow: &str,
+    revision: u64,
+    parent: &str,
+    baseline: &str,
+    ts: u64,
+) -> bool {
+    let key = key_for(file);
+    if store.delete_if(&key, revision).is_err() {
+        return false;
+    }
+    eprintln!(
+        "[vejas] overlay for {flow} EVICTED — superseded by a deploy \
+         (overlay parent {parent}, current baseline {baseline}); git wins, \
+         content kept in VEJAS_VERSIONS history"
+    );
+    note_eviction(json!({
+        "flow": flow, "file": file, "key": key, "reason": "superseded",
+        "parent": parent, "baseline": baseline, "ts": ts,
+    }));
+    true
+}
+
+/// An entry of the bucket that is not the overlay of the file its key names:
+/// an overlay under a key of a release before 2026-12, which came from the
+/// flow's name, or anything else no reader takes. No flow reads it, so the
+/// version watch evicts it once, on the revision it read (`evict`'s rule), and
+/// notes it. The note, for the audit, when this call evicted it.
+pub fn evict_foreign<S: Store + ?Sized>(store: &S, key: &str, ts: u64) -> Option<Value> {
+    let (value, revision) = store.entry(key).ok()??;
+    let record = serde_json::from_slice::<Value>(&value).unwrap_or(Value::Null);
+    if record["file"].as_str().is_some_and(|file| key_for(file) == key) {
+        return None;
+    }
+    store.delete_if(key, revision).ok()?;
+    let note = json!({
+        "flow": record["flow"], "key": key, "reason": "changeover",
+        "parent": record["parent"], "ts": ts,
+    });
+    eprintln!(
+        "[vejas] VEJAS_VERSIONS entry {key} EVICTED — it is stored under a key of an \
+         earlier release; its flow runs its file, content kept in VEJAS_VERSIONS history"
+    );
+    note_eviction(note.clone());
+    Some(note)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::{Cell, RefCell};
+    use std::collections::HashMap;
+
+    /// A bucket in memory: each write takes the next revision, and a delete on
+    /// a revision that is not the key's last is refused, as JetStream does.
+    #[derive(Default)]
+    struct Bucket {
+        entries: RefCell<HashMap<String, (Vec<u8>, u64)>>,
+        last: Cell<u64>,
+        deleted: RefCell<Vec<String>>,
+    }
+
+    impl Store for Bucket {
+        fn entry(&self, key: &str) -> Result<Option<(Vec<u8>, u64)>, String> {
+            Ok(self.entries.borrow().get(key).cloned())
+        }
+
+        fn put(&self, key: &str, value: &str) -> Result<u64, String> {
+            self.last.set(self.last.get() + 1);
+            self.entries.borrow_mut().insert(key.to_string(), (value.as_bytes().to_vec(), self.last.get()));
+            Ok(self.last.get())
+        }
+
+        fn delete_if(&self, key: &str, revision: u64) -> Result<(), String> {
+            let mut entries = self.entries.borrow_mut();
+            match entries.get(key) {
+                Some((_, last)) if *last == revision => {
+                    entries.remove(key);
+                    self.last.set(self.last.get() + 1);
+                    self.deleted.borrow_mut().push(key.to_string());
+                    Ok(())
+                }
+                _ => Err("wrong last sequence".into()),
+            }
+        }
+    }
+
+    const ROUTE: &str = "flows/route.vjs";
+    const V1: &str = "source \"vx.in\"\nLEVEL = 1\n";
+    const PROMOTED: &str = "source \"vx.in\"\nLEVEL = 2\n";
+    const V5: &str = "source \"vx.in\"\nLEVEL = 5\n";
+
+    fn level_of(source: &str) -> &str {
+        source.rsplit("LEVEL = ").next().unwrap().trim()
+    }
+
+    #[test]
+    fn reading_a_stale_overlay_changes_nothing() {
+        let store = Bucket::default();
+        put_version(&store, ROUTE, "flow:route", PROMOTED, &hash_content(V1), "panel", 1).unwrap();
+        let (source, outcome) = resolve_source(Some(&store), ROUTE, V1);
+        assert_eq!(level_of(&source), "2");
+        assert!(matches!(outcome, Outcome::Overlay));
+        // a deploy moved the file: the file runs, and the overlay stays
+        let (source, outcome) = resolve_source(Some(&store), ROUTE, V5);
+        assert_eq!(level_of(&source), "5");
+        let Outcome::Stale { parent, baseline, revision } = outcome else {
+            panic!("a stale overlay reads as stale")
+        };
+        assert_eq!((parent, baseline, revision), (hash_content(V1), hash_content(V5), 1));
+        assert!(store.deleted.borrow().is_empty(), "a reader deleted {:?}", store.deleted.borrow());
+        assert!(get_version(&store, ROUTE).is_some());
+        // no bucket, or nothing in it: the file
+        assert_eq!(resolve_source(None::<&Bucket>, ROUTE, V5).0, V5);
+        assert!(matches!(resolve_source(Some(&Bucket::default()), ROUTE, V5).1, Outcome::Baseline));
+    }
+
+    #[test]
+    fn the_supervisor_evicts_on_the_revision_it_read() {
+        let store = Bucket::default();
+        put_version(&store, ROUTE, "flow:route", PROMOTED, &hash_content(V1), "panel", 1).unwrap();
+        let Outcome::Stale { parent, baseline, revision } = resolve_source(Some(&store), ROUTE, V5).1 else {
+            panic!("stale")
+        };
+        // a version promoted on the new file since: the eviction leaves it
+        put_version(&store, ROUTE, "flow:route", "source \"vx.in\"\nLEVEL = 6\n", &hash_content(V5), "panel", 2).unwrap();
+        assert!(!evict(&store, ROUTE, "flow:route", revision, &parent, &baseline, 3));
+        let (source, outcome) = resolve_source(Some(&store), ROUTE, V5);
+        assert_eq!(level_of(&source), "6");
+        assert!(matches!(outcome, Outcome::Overlay));
+        // stale again, read again: evicted once, noted once
+        let Outcome::Stale { parent, baseline, revision } = resolve_source(Some(&store), ROUTE, V1).1 else {
+            panic!("stale")
+        };
+        // (the notes are the process's, shared with the other tests: these
+        // carry times of their own)
+        assert!(evict(&store, ROUTE, "flow:route", revision, &parent, &baseline, 4004));
+        assert!(!evict(&store, ROUTE, "flow:route", revision, &parent, &baseline, 4005), "a second instance finds it gone");
+        assert!(get_version(&store, ROUTE).is_none());
+        let notes = recent_evictions();
+        let mine: Vec<&Value> = notes.iter().filter(|n| n["ts"] == 4004 || n["ts"] == 4005).collect();
+        assert_eq!(mine.len(), 1, "{notes:?}");
+        assert_eq!(
+            (mine[0]["flow"].as_str(), mine[0]["file"].as_str(), mine[0]["reason"].as_str()),
+            (Some("flow:route"), Some(ROUTE), Some("superseded"))
+        );
+    }
+
+    #[test]
+    fn two_files_never_share_a_key() {
+        for (a, b) in [
+            ("flows/a_b.vjs", "packages/a/flows/b.vjs"),
+            ("flows/a.b.vjs", "flows/a_b.vjs"),
+            ("flows/route.vjs", "flows/fixtures/route.json"),
+            ("flows/route.vjs", "services/route.vjs"),
+            ("flows/route.vjs", "packages/p/flows/route.vjs"),
+        ] {
+            assert_ne!(key_for(a), key_for(b), "{a} and {b}");
+        }
+        // a key a bucket takes, readable
+        let key = key_for("packages/sh op/flows/\u{e9}.vjs");
+        assert!(key.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'), "{key}");
+        assert!(key_for(ROUTE).starts_with("flows_route_vjs_"));
+        // a version of one file is not read for another
+        let store = Bucket::default();
+        put_version(&store, "flows/a_b.vjs", "flow:a_b", PROMOTED, &hash_content(V1), "panel", 1).unwrap();
+        assert!(matches!(resolve_source(Some(&store), "packages/a/flows/b.vjs", V1).1, Outcome::Baseline));
+        assert!(matches!(resolve_source(Some(&store), "flows/a_b.vjs", V1).1, Outcome::Overlay));
+        // a record under a file's key that names another file is not its overlay
+        let other = json!({"file": "flows/other.vjs", "flow": "flow:other", "source": PROMOTED, "parent": hash_content(V1)});
+        store.put(&key_for(ROUTE), &other.to_string()).unwrap();
+        assert!(matches!(resolve_source(Some(&store), ROUTE, V1).1, Outcome::Baseline));
+    }
+
+    #[test]
+    fn the_changeover_evicts_what_no_file_names_once() {
+        let store = Bucket::default();
+        // an overlay of the release before, keyed by the flow's name
+        let legacy = json!({"flow": "flow:route", "source": PROMOTED, "parent": hash_content(V1), "hash": "0", "actor": "panel", "ts": 1});
+        store.put("flow_route", &legacy.to_string()).unwrap();
+        put_version(&store, ROUTE, "flow:route", PROMOTED, &hash_content(V1), "panel", 2).unwrap();
+        // a record whose file is not the one its key names
+        let moved = json!({"file": "flows/other.vjs", "flow": "flow:other", "source": PROMOTED, "parent": hash_content(V1)});
+        store.put("flows_moved_vjs_00000000", &moved.to_string()).unwrap();
+        let note = evict_foreign(&store, "flow_route", 3).expect("the old key is evicted");
+        assert_eq!(
+            (note["flow"].as_str(), note["reason"].as_str(), note["key"].as_str()),
+            (Some("flow:route"), Some("changeover"), Some("flow_route"))
+        );
+        assert!(evict_foreign(&store, "flow_route", 4).is_none(), "once");
+        assert!(store.entry("flow_route").unwrap().is_none());
+        assert!(evict_foreign(&store, "flows_moved_vjs_00000000", 5).is_some());
+        // the overlay under its file's key stays, and still applies
+        assert!(evict_foreign(&store, &key_for(ROUTE), 6).is_none());
+        assert!(matches!(resolve_source(Some(&store), ROUTE, V1).1, Outcome::Overlay));
+        assert!(recent_evictions().iter().any(|n| n["key"] == "flow_route" && n["reason"] == "changeover"));
+    }
 }

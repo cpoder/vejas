@@ -82,9 +82,15 @@ a credential of its own.
    ("No evidence attached") — approving blind is a deliberate act.
 3. **On approve** — the change executes exactly as a normal promote would
    (hot-reload, or a [cluster-wide version](change-safely.md) in 20 ms) and
-   is recorded. In a cluster only a flow can be proposed and approved, since
-   only a flow reads its version: a change to a service or a connector goes
-   through git.
+   is recorded. A proposal names a flow's file, `flows/<name>.vjs` or
+   `packages/<pkg>/flows/<name>.vjs` of an enabled package, or outside a
+   cluster a service's file, `services/<name>.vjs` or
+   `packages/<pkg>/services/<name>.vjs`. Any other is refused, and a change
+   to it goes through git. A file that declares a `driver` is refused too, in
+   every mode: a connector's manifest, or an answering service such as an
+   `http-rpc` one. A driver decides what a unit reaches and with which
+   credentials, and a version cannot add one to a file. In a cluster only a
+   flow reads its version, so a change to a service goes through git too.
 
 ## Two safeguards
 
