@@ -25,6 +25,10 @@ The numbers are those of ADR-0044, point 1.
 | 6 | Transaction markers read, and the records of aborted transactions left out | not offered yet |
 | 7 | A refused login fails at once, with the broker's reason | not offered yet |
 | | A bound on what one fetch decodes | to report privately first |
+| | A fetch's request and its decode apart | not offered yet |
+| | A fetch's records handed out one at a time | not offered yet |
+| | A refused batch gives the high watermark and its size | goes with the bound |
+| | No request asks the broker to create a topic; the partitions of one topic | not offered yet |
 | | SCRAM's iterations bounded at 16384, OAUTHBEARER's keys and values checked | goes with 4 |
 | | `rand` 0.10 and `thiserror` 2 | on upstream main: e4127a16 and [#265] |
 | | The manifest, see below | packaging only |
@@ -366,6 +370,81 @@ producer wrote at level 22;
 `a_malformed_first_batch_is_refused_with_its_offsets` and
 `a_first_batch_whose_crc_fails_is_refused_with_a_hint`.
 
+**A fetch's request and its decode apart.** `src/client/partition.rs`.
+`PartitionClient::fetch` sent the request and read the records in one call,
+on the task that awaited it. `fetch_raw` sends the request now and returns a
+`RawFetch`: what the broker sent, its records not read, with the offset
+fetched, the high watermark and the size of the record set. `RawFetch::decode`
+reads the records, within the budget, and fails as `fetch` fails for them.
+The request waits on the network and the decode takes the CPU and the memory,
+so kafka-in awaits the first on its partition's task and runs the second on a
+thread of its own, under a bound on how many fetches decode at once. A fetch
+that got no batch says so (`is_empty`) before anything decodes. `fetch` is
+`fetch_raw`, then `decode`, then the list below. `RawFetch::from_record_set`
+makes one from a record set a fetch did not get, for kafka-in's tests of what
+a decode takes.
+
+Tests. `a_raw_fetch_decodes_off_any_runtime_as_the_fetch_reads` decodes the
+Kafka 3.7.2 transactional fetch above on a thread with no runtime, record for
+record as `fetch` reads it. Against a broker,
+`a_raw_fetch_decodes_on_a_thread_of_its_own`: three LZ4 records, a header
+name twice among them, decoded on a thread of its own, then a fetch at the end
+that waits its time and gets no batch.
+
+**A fetch's records handed out one at a time.** `src/client/partition.rs` and
+`read_record_set` in `src/protocol/record.rs`. `extract_records` moved every
+record of a fetch into one list, which doubled as it grew, beside the batches
+the records came from, and `read_record_set` gathered the batches in a list
+that doubled too. `RawFetch::decode` gives a `DecodedFetch` now, an iterator:
+each record leaves its batch as it is handed out, as a `FetchedRecord`, and a
+batch's list goes once its last record is out. The aborted transactions and
+the markers are left out as before (patch 6). `FetchedRecord` gives its time
+in milliseconds as the protocol has it, `None` when the batch's first time and
+the record's delta overflow: upstream failed the whole fetch on such a time,
+and on one past what a date holds, so a consumer never got past it. `fetch`
+still fails there: it builds upstream's list from the iterator, allocated
+once, for the most the batches can hand out. The batches' list is allocated
+once too, at the count their length fields give.
+
+Measured with the counting allocator, a fetch of 4,097 batches of 16 empty
+records takes 5.8 MiB handed out one at a time, the batches alone. In one
+list it takes 11.1 MiB, where upstream's two lists took 12.0. A record of a
+large value takes the same either way: its bytes move, and are not copied.
+
+Tests. `a_decoded_fetch_hands_out_its_records_without_a_list`, those counts:
+a list that doubles, or a batches' list that doubles, fails it.
+`a_time_that_overflows_is_handed_out_as_none`.
+
+**What a refused batch gives.** `Error::BatchRefused` in
+`src/client/error.rs`, `UnreadBatch` in `src/protocol/record.rs`. It gives the
+partition's high watermark, as the fetch that met the batch saw it, and the
+batch's size on the wire. kafka-in checks a hint against the first before it
+skips by it (above), and dead-letters the batch's coordinates with the second.
+The batch's length field is outside the CRC, and is what split the record set,
+so the size holds when the CRC fails. Tests: the three refusal tests above
+check both.
+
+**No topic made up.** `src/protocol/messages/metadata.rs` and
+`Client::describe_topic` in `src/client/mod.rs`. A metadata request may let
+the broker create the topics it names (`allow_auto_topic_creation`, version
+4), and upstream let it whenever the caller left the field unset, which every
+caller in the crate does. A partition client for a topic that is missing, or
+was deleted, then had a broker with `auto.create.topics.enable`, its default,
+create it with its defaults. The field unset is written as false now. Before
+version 4 a request has no such field, and a broker creates each topic it
+names: such a request is refused. A broker that reads record batches takes
+version 4 (Kafka 0.11). `Client::describe_topic` gives the partitions of one
+topic from a request that names it alone, or `None` when the broker does not
+know it, where `list_topics` asks for every topic of the cluster. kafka-in
+reads its topic's partitions every 30 s with it, and stops when the topic is
+gone.
+
+Tests. `a_request_never_asks_for_a_topic_to_be_created`, the bytes written.
+Against a broker, `a_missing_topic_is_never_created`: broker.sh enables the
+broker's topic creation now, and a description, a partition client, a fetch
+and an offset request for a missing topic leave it missing. With true written
+again, the test fails: the broker creates the topic.
+
 **The SASL bounds.** `src/connection/transport/sasl.rs`. SCRAM derives its key
 with PBKDF2 on the task that connects, and patch 4 allowed up to 1,000,000
 iterations. The bound is the broker's own now, 16384, the most Kafka stores a
@@ -435,12 +514,13 @@ Patches 6 and 7 and the fixes the review of step 1 found are above. Open:
   most. It skips a batch refused with no last offset by
   `unverified_last_offset`, as above. Two notes from the third review of #90:
   - The batches' own structs are not charged against the budget: a million
-    batches of 68 bytes, one empty record each, take 139.3 MiB at a budget of
-    64 MiB. kafka-in bounds the batches of a fetch, or the fetch's size.
+    batches of 68 bytes, one empty record each, took 139.3 MiB at a budget of
+    64 MiB. Their list is allocated once now, at 80 bytes a batch, and
+    kafka-in bounds the fetch's size, so the batches it holds.
   - The hint follows a corrupt header: a last offset delta of `i32::MAX`
-    points 2^31 offsets ahead. kafka-in checks a hint against the partition's
-    high watermark before it trusts it, and otherwise skips to the first
-    offset plus one.
+    points 2^31 offsets ahead. kafka-in checks a hint against the high
+    watermark `BatchRefused` gives before it trusts it, and otherwise skips
+    to the first offset plus one.
 - **A control batch of more than one record** is still refused, as upstream
   refused it. The Java consumer reads the first record and skips the batch.
   Brokers write markers of one record, and the log cleaner leaves them with
@@ -468,7 +548,9 @@ Patches 6 and 7 and the fixes the review of step 1 found are above. Open:
   - the broker's time, and ordered headers;
   - the decode budget, transaction markers and aborted transactions, a
     refused login at each place that retries, SCRAM's bound and OAUTHBEARER's
-    keys and values: each under its patch above. The tests that bound what a
+    keys and values, the fetch apart, the records one at a time, what a
+    refused batch gives and the topic never made up: each under its patch
+    above. The tests that bound what a
     decode takes count the heap of their own thread with a test allocator
     (`src/protocol/test_utils.rs`).
 - Against a real broker: `tests/broker.rs`, with `e2e/kafka/broker.sh`. CI runs
@@ -549,3 +631,9 @@ Not filed yet. Each could go as an issue as it stands.
   broker's reason only reaches a debug line.
 - **Nothing bounds what a batch decompresses to.** This one goes to upstream
   privately first, as a GitHub security advisory.
+- **A metadata request lets the broker create the topic.** The field unset is
+  written as `allow_auto_topic_creation = true`, so a partition client for a
+  missing topic creates it on a broker with its default settings.
+- **A record's time can stop a partition.** A time that overflows, or that no
+  `DateTime` holds, fails the whole fetch, and every fetch from there meets
+  it again.

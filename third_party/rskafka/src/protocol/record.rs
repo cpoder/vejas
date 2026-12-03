@@ -1290,6 +1290,8 @@ pub struct UnreadBatch {
     /// Its last offset as its header gives it, when its CRC fails: not
     /// checked, a hint, and only when above its first offset.
     pub unverified_last_offset: Option<i64>,
+    /// Its size in the record set, in bytes, as its length field gives it.
+    pub size: usize,
     pub error: ReadError,
 }
 
@@ -1318,6 +1320,7 @@ impl UnreadBatch {
             base_offset,
             last_offset,
             unverified_last_offset,
+            size: batch.len(),
             error,
         }
     }
@@ -1337,7 +1340,10 @@ impl UnreadBatch {
 /// batches before it with no error: a consumer fetched that batch again, and
 /// again, and never got past it.
 pub fn read_record_set(bytes: &[u8], budget: &DecodeBudget) -> Result<RecordSet, ReadError> {
-    let mut batches = vec![];
+    // Vejas patch (ADR-0044): the batches' list is allocated once, at the
+    // count their length fields give, where it doubled as it grew. The
+    // budget does not charge a batch's own struct: a fetch's size bounds them.
+    let mut batches = Vec::with_capacity(batch_count(bytes));
     let mut rest = bytes;
     let unread = loop {
         if rest.is_empty() {
@@ -1374,6 +1380,28 @@ pub fn read_record_set(bytes: &[u8], budget: &DecodeBudget) -> Result<RecordSet,
         }
     };
     Ok(RecordSet { batches, unread })
+}
+
+/// Vejas patch (ADR-0044): how many whole batches a record set holds, by
+/// their length fields alone.
+fn batch_count(bytes: &[u8]) -> usize {
+    let mut count = 0;
+    let mut rest = bytes;
+    while let Some(len) = rest.get(8..12) {
+        let len = i32::from_be_bytes(len.try_into().expect("4 bytes"));
+        let Some(size) = usize::try_from(len)
+            .ok()
+            .and_then(|len| len.checked_add(12))
+        else {
+            break;
+        };
+        if size > rest.len() {
+            break;
+        }
+        count += 1;
+        rest = &rest[size..];
+    }
+    count
 }
 
 /// Vejas patch (ADR-0044): what the records of one fetch may take in memory

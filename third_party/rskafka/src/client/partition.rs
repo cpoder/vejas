@@ -157,6 +157,157 @@ pub struct FetchedRecords {
     pub high_watermark: i64,
 }
 
+/// Vejas patch (ADR-0044): what one fetch got, its records not read yet
+/// ([`PartitionClient::fetch_raw`]). [`decode`](Self::decode) reads them.
+/// Its `Debug` gives sizes, not the records.
+pub struct RawFetch {
+    topic: String,
+    partition: i32,
+    offset: i64,
+    fetched: FetchResponsePartition,
+    max_decoded_bytes: usize,
+}
+
+impl RawFetch {
+    /// What a fetch of `topic`'s `partition` from `offset` would have got:
+    /// `records`, a record set as a broker sends it, and the partition's
+    /// high watermark. For tests and tools that decode record sets a fetch
+    /// did not get, kafka-in's among them.
+    pub fn from_record_set(
+        topic: impl Into<String>,
+        partition: i32,
+        offset: i64,
+        high_watermark: i64,
+        records: Vec<u8>,
+        max_decoded_bytes: usize,
+    ) -> Self {
+        Self {
+            topic: topic.into(),
+            partition,
+            offset,
+            fetched: FetchResponsePartition {
+                partition_index: Int32(partition),
+                error_code: None,
+                high_watermark: Int64(high_watermark),
+                last_stable_offset: None,
+                aborted_transactions: vec![],
+                records,
+            },
+            max_decoded_bytes,
+        }
+    }
+
+    /// The offset fetched from.
+    pub fn offset(&self) -> i64 {
+        self.offset
+    }
+
+    /// The partition's high watermark.
+    pub fn high_watermark(&self) -> i64 {
+        self.fetched.high_watermark.0
+    }
+
+    /// The bytes of record batches the broker sent, which
+    /// [`decode`](Self::decode) reads.
+    pub fn len(&self) -> usize {
+        self.fetched.records.len()
+    }
+
+    /// Whether the broker sent no batch: the fetch waited, and nothing came.
+    pub fn is_empty(&self) -> bool {
+        self.fetched.records.is_empty()
+    }
+
+    /// Reads the batches, within
+    /// [`ClientBuilder::max_decoded_bytes`](crate::client::ClientBuilder::max_decoded_bytes),
+    /// as [`PartitionClient::fetch`] reads them, and fails as it fails for
+    /// its records: [`Error::BatchRefused`] for a first batch that cannot be
+    /// read or that goes past the limit alone. It takes the CPU and the
+    /// memory of the fetch, and no runtime: a consumer may run it on a thread
+    /// of its own, and bound how many fetches decode at once.
+    pub fn decode(self) -> Result<DecodedFetch> {
+        decode_fetched(
+            &self.topic,
+            self.partition,
+            self.fetched,
+            self.offset,
+            self.max_decoded_bytes,
+        )
+    }
+}
+
+/// Vejas patch (ADR-0044): the records of one fetch, handed out one at a time
+/// from the batches they were read into ([`RawFetch::decode`]).
+///
+/// Upstream moved every record into one list, which doubled as it grew,
+/// while the batches they came from were still held. Each record leaves its
+/// batch as it is handed out now, and a batch's list goes once its last
+/// record is out. The records of aborted transactions and the transaction
+/// markers are left out, as [`PartitionClient::fetch`] leaves them out. Its
+/// `Debug` gives counts, not the records.
+pub struct DecodedFetch {
+    batches: std::vec::IntoIter<RecordBatch>,
+    open: Option<OpenBatch>,
+    request_offset: i64,
+    aborted: std::iter::Peekable<std::vec::IntoIter<(i64, i64)>>,
+    aborting: HashSet<i64>,
+    /// The records still in the batches, those to be left out among them.
+    left: usize,
+    next_offset: i64,
+    high_watermark: i64,
+}
+
+/// A batch whose records are being handed out.
+struct OpenBatch {
+    base_offset: i64,
+    first_timestamp: i64,
+    /// The broker's time, in a batch it timed (LogAppendTime).
+    log_append_time: Option<i64>,
+    records: std::vec::IntoIter<ProtocolRecord>,
+}
+
+/// Vejas patch (ADR-0044): a record as [`DecodedFetch`] hands it out, with
+/// its time in milliseconds as the protocol gives it, where [`Record`] takes
+/// a date.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FetchedRecord {
+    pub offset: i64,
+    pub key: Option<Vec<u8>>,
+    /// `None` for a null value: a tombstone, on a compacted topic.
+    pub value: Option<Vec<u8>>,
+    /// In the producer's order, a name sent twice kept twice (patch 3).
+    pub headers: Vec<(String, Vec<u8>)>,
+    /// Milliseconds since 1970-01-01 UTC: the broker's time in a batch it
+    /// timed (LogAppendTime, patch 2), or else the batch's first time plus
+    /// the record's delta, `None` when that sum overflows. Upstream failed
+    /// the whole fetch on such a time, and on a time past what a date holds,
+    /// so a consumer never got past the record; [`PartitionClient::fetch`]
+    /// still fails there.
+    pub timestamp_millis: Option<i64>,
+}
+
+impl std::fmt::Debug for RawFetch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RawFetch")
+            .field("topic", &self.topic)
+            .field("partition", &self.partition)
+            .field("offset", &self.offset)
+            .field("high_watermark", &self.high_watermark())
+            .field("bytes", &self.len())
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for DecodedFetch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DecodedFetch")
+            .field("records_left_at_most", &self.left)
+            .field("next_offset", &self.next_offset)
+            .field("high_watermark", &self.high_watermark)
+            .finish()
+    }
+}
+
 impl std::fmt::Debug for PartitionClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "PartitionClient({}:{})", self.topic, self.partition)
@@ -294,6 +445,24 @@ impl PartitionClient {
         bytes: Range<i32>,
         max_wait_ms: i32,
     ) -> Result<FetchedRecords> {
+        self.fetch_raw(offset, bytes, max_wait_ms)
+            .await?
+            .decode()?
+            .into_fetched_records()
+    }
+
+    /// Vejas patch (ADR-0044): the request of [`fetch`](Self::fetch) alone.
+    /// It gives what the broker sent, its records not read yet, and fails as
+    /// [`fetch`](Self::fetch) fails, but for the errors of the records,
+    /// which [`RawFetch::decode`] gives. The request waits on the network,
+    /// the decode takes the CPU and the memory: a consumer runs each where it
+    /// suits.
+    pub async fn fetch_raw(
+        &self,
+        offset: i64,
+        bytes: Range<i32>,
+        max_wait_ms: i32,
+    ) -> Result<RawFetch> {
         let request = &build_fetch_request(offset, bytes, max_wait_ms, self.partition, &self.topic);
 
         let partition = maybe_retry(
@@ -317,13 +486,13 @@ impl PartitionClient {
         )
         .await?;
 
-        read_fetched(
-            &self.topic,
-            self.partition,
-            partition,
+        Ok(RawFetch {
+            topic: self.topic.clone(),
+            partition: self.partition,
             offset,
-            self.max_decoded_bytes,
-        )
+            fetched: partition,
+            max_decoded_bytes: self.max_decoded_bytes,
+        })
     }
 
     /// Get offset for this partition.
@@ -892,16 +1061,17 @@ fn process_fetch_response(
     Ok(response_partition)
 }
 
-/// Vejas patch (ADR-0044): the records of a fetched partition, read within
-/// `max_decoded_bytes`.
-fn read_fetched(
+/// Vejas patch (ADR-0044): reads the batches of a fetched partition within
+/// `max_decoded_bytes`, to hand out their records one at a time.
+fn decode_fetched(
     topic: &str,
     partition: i32,
     fetched: FetchResponsePartition,
     offset: i64,
     max_decoded_bytes: usize,
-) -> Result<FetchedRecords> {
+) -> Result<DecodedFetch> {
     let budget = DecodeBudget::new(max_decoded_bytes);
+    let high_watermark = fetched.high_watermark.0;
     let set = read_record_set(&fetched.records, &budget).map_err(|e| {
         Error::InvalidResponse(format!(
             "Fetch at offset {offset} of {topic}/{partition}: {e}"
@@ -914,22 +1084,43 @@ fn read_fetched(
             first_offset: unread.base_offset,
             last_offset: unread.last_offset,
             unverified_last_offset: unread.unverified_last_offset,
+            high_watermark,
+            batch_size: unread.size,
             reason: match DecodeLimitExceeded::find(&unread.error) {
                 Some(e) => BatchRefusal::DecodeLimit { limit: e.limit },
                 None => BatchRefusal::Malformed(unread.error.to_string()),
             },
         });
     }
+    // the response's bytes go before a record is handed out: the batches
+    // hold what was read from them
+    let FetchResponsePartition {
+        records,
+        aborted_transactions,
+        ..
+    } = fetched;
+    drop(records);
     // the batches before one that cannot be read are handed out, and the next
     // fetch starts at it, and meets it first
-    let next_offset = next_offset(&set.batches, offset);
-    let records = extract_records(set.batches, offset, &fetched.aborted_transactions)?;
+    Ok(DecodedFetch::new(
+        set.batches,
+        offset,
+        &aborted_transactions,
+        high_watermark,
+    ))
+}
 
-    Ok(FetchedRecords {
-        records,
-        next_offset,
-        high_watermark: fetched.high_watermark.0,
-    })
+/// Vejas patch (ADR-0044): the records of a fetched partition, read within
+/// `max_decoded_bytes`, in one list.
+#[cfg(test)]
+fn read_fetched(
+    topic: &str,
+    partition: i32,
+    fetched: FetchResponsePartition,
+    offset: i64,
+    max_decoded_bytes: usize,
+) -> Result<FetchedRecords> {
+    decode_fetched(topic, partition, fetched, offset, max_decoded_bytes)?.into_fetched_records()
 }
 
 /// Vejas patch (ADR-0044): the offset after the last batch read, or the offset
@@ -946,120 +1137,222 @@ fn next_offset(batches: &[RecordBatch], request_offset: i64) -> i64 {
         .map_or(request_offset, |next| next.max(request_offset))
 }
 
+/// The records of `batches` from `request_offset` on, in one list.
+#[cfg(test)]
 fn extract_records(
-    partition_records: Vec<RecordBatch>,
+    batches: Vec<RecordBatch>,
     request_offset: i64,
     aborted_transactions: &[FetchResponseAbortedTransaction],
 ) -> Result<Vec<RecordAndOffset>> {
-    let mut records = vec![];
+    Ok(
+        DecodedFetch::new(batches, request_offset, aborted_transactions, 0)
+            .into_fetched_records()?
+            .records,
+    )
+}
 
-    // Vejas patch (ADR-0044): the fetch asks for committed records only
-    // (read_committed), and the broker lists the transactions aborted in the
-    // range it sent, each by its producer and its first offset. As the Java
-    // consumer does (CompletedFetch): a producer joins the aborting set once a
-    // batch of it reaches the first offset of one of its aborted
-    // transactions; its transactional batches are left out from there, up to
-    // its ABORT marker, which takes it out of the set again.
-    let mut aborted: Vec<(i64, i64)> = aborted_transactions
-        .iter()
-        .map(|t| (t.first_offset.0, t.producer_id.0))
-        .collect();
-    aborted.sort_unstable();
-    let mut aborted = aborted.into_iter().peekable();
-    let mut aborting = HashSet::new();
+impl DecodedFetch {
+    fn new(
+        batches: Vec<RecordBatch>,
+        request_offset: i64,
+        aborted_transactions: &[FetchResponseAbortedTransaction],
+        high_watermark: i64,
+    ) -> Self {
+        let next_offset = next_offset(&batches, request_offset);
+        let left = batches
+            .iter()
+            .map(|batch| match &batch.records {
+                ControlBatchOrRecords::Records(records) => records.len(),
+                ControlBatchOrRecords::ControlBatch(_) => 0,
+            })
+            .sum();
+        // Vejas patch (ADR-0044): the fetch asks for committed records only
+        // (read_committed), and the broker lists the transactions aborted in
+        // the range it sent, each by its producer and its first offset. As
+        // the Java consumer does (CompletedFetch): a producer joins the
+        // aborting set once a batch of it reaches the first offset of one of
+        // its aborted transactions; its transactional batches are left out
+        // from there, up to its ABORT marker, which takes it out of the set
+        // again.
+        let mut aborted: Vec<(i64, i64)> = aborted_transactions
+            .iter()
+            .map(|t| (t.first_offset.0, t.producer_id.0))
+            .collect();
+        aborted.sort_unstable();
+        Self {
+            batches: batches.into_iter(),
+            open: None,
+            request_offset,
+            aborted: aborted.into_iter().peekable(),
+            aborting: HashSet::new(),
+            left,
+            next_offset,
+            high_watermark,
+        }
+    }
 
-    for batch in partition_records {
+    /// Where the next fetch starts: past every batch this one read, the
+    /// records it leaves out included. A fetch that got only transaction
+    /// markers, or aborted records, hands out no record and still moves on.
+    pub fn next_offset(&self) -> i64 {
+        self.next_offset
+    }
+
+    /// The partition's high watermark, as the fetch saw it.
+    pub fn high_watermark(&self) -> i64 {
+        self.high_watermark
+    }
+
+    /// The batch's records to hand out: none for a transaction marker, or
+    /// for a batch of an aborted transaction.
+    fn admit(&mut self, batch: RecordBatch) -> Option<OpenBatch> {
         // a batch with a producer id: idempotent, or transactional
         if batch.producer_id != -1 {
             let last_offset = batch
                 .base_offset
                 .saturating_add(i64::from(batch.last_offset_delta));
-            while let Some((_, producer_id)) = aborted.next_if(|(first, _)| *first <= last_offset) {
-                aborting.insert(producer_id);
+            while let Some((_, producer_id)) =
+                self.aborted.next_if(|(first, _)| *first <= last_offset)
+            {
+                self.aborting.insert(producer_id);
             }
             if matches!(
                 batch.records,
                 ControlBatchOrRecords::ControlBatch(ControlBatchRecord::Abort)
             ) {
-                aborting.remove(&batch.producer_id);
-            } else if batch.is_transactional && aborting.contains(&batch.producer_id) {
+                self.aborting.remove(&batch.producer_id);
+            } else if batch.is_transactional && self.aborting.contains(&batch.producer_id) {
                 debug!(
                     producer_id = batch.producer_id,
                     base_offset = batch.base_offset,
                     last_offset,
                     "Leaving out a batch of an aborted transaction",
                 );
-                continue;
+                if let ControlBatchOrRecords::Records(records) = &batch.records {
+                    self.left -= records.len();
+                }
+                return None;
             }
         }
 
         match batch.records {
-            ControlBatchOrRecords::ControlBatch(_) => {
-                // a transaction marker, never handed out
-            }
-            ControlBatchOrRecords::Records(protocol_records) => {
-                records.reserve(protocol_records.len());
+            // a transaction marker, never handed out
+            ControlBatchOrRecords::ControlBatch(_) => None,
+            ControlBatchOrRecords::Records(records) => Some(OpenBatch {
+                base_offset: batch.base_offset,
+                first_timestamp: batch.first_timestamp,
+                // Vejas patch (ADR-0044): in a batch whose broker sets the
+                // time (LogAppendTime), the batch's max timestamp is the
+                // broker's time, and the records' deltas are still the
+                // producer's. Every record of it takes the broker's time.
+                log_append_time: (batch.timestamp_type == RecordBatchTimestampType::LogAppendTime)
+                    .then_some(batch.max_timestamp),
+                records: records.into_iter(),
+            }),
+        }
+    }
 
-                for record in protocol_records {
-                    let offset = batch.base_offset + record.offset_delta as i64;
-                    if offset < request_offset {
+    /// Every record in one list, its time a date, as upstream's fetch hands
+    /// them out. The list is allocated once, for the most the batches hold:
+    /// it does not double as it grows.
+    fn into_fetched_records(self) -> Result<FetchedRecords> {
+        let (next_offset, high_watermark) = (self.next_offset, self.high_watermark);
+        let mut records = Vec::with_capacity(self.left);
+        for record in self {
+            records.push(record.into_record_and_offset()?);
+        }
+        Ok(FetchedRecords {
+            records,
+            next_offset,
+            high_watermark,
+        })
+    }
+}
+
+impl Iterator for DecodedFetch {
+    type Item = FetchedRecord;
+
+    fn next(&mut self) -> Option<FetchedRecord> {
+        loop {
+            if let Some(open) = &mut self.open {
+                for record in open.records.by_ref() {
+                    self.left -= 1;
+                    let offset = open
+                        .base_offset
+                        .saturating_add(i64::from(record.offset_delta));
+                    if offset < self.request_offset {
                         // Kafka does not split record batches on the server side, so we need to do this filtering on
                         // the client side
                         continue;
                     }
-
-                    // Vejas patch (ADR-0044): in a batch whose broker sets the
-                    // time (LogAppendTime), the batch's max timestamp is the
-                    // broker's time, and the records' deltas are still the
-                    // producer's. Every record of it takes the broker's time.
-                    let timestamp_millis = match batch.timestamp_type {
-                        RecordBatchTimestampType::LogAppendTime => Some(batch.max_timestamp),
-                        RecordBatchTimestampType::CreateTime => {
-                            batch.first_timestamp.checked_add(record.timestamp_delta)
-                        }
-                    };
-                    let timestamp_millis = match timestamp_millis {
-                        Some(ts) => ts,
-                        None => {
-                            return Err(Error::InvalidResponse(format!(
-                                "Timestamp overflow (first_timestamp={}, delta={}",
-                                batch.first_timestamp, record.timestamp_delta
-                            )));
-                        }
-                    };
-                    let timestamp = match Utc.timestamp_millis_opt(timestamp_millis) {
-                        LocalResult::None => {
-                            return Err(Error::InvalidResponse(format!(
-                                "Not a valid timestamp ({timestamp_millis})"
-                            )));
-                        }
-                        LocalResult::Single(ts) => ts,
-                        LocalResult::Ambiguous(a, b) => {
-                            return Err(Error::InvalidResponse(format!(
-                                "Ambiguous timestamp ({timestamp_millis}): {a} or {b}"
-                            )));
-                        }
-                    };
-
-                    records.push(RecordAndOffset {
-                        record: Record {
-                            key: record.key,
-                            value: record.value,
-                            headers: record
-                                .headers
-                                .into_iter()
-                                .map(|header| (header.key, header.value))
-                                .collect(),
-                            timestamp,
-                        },
-                        offset,
-                    })
+                    return Some(open.hand_out(record, offset));
                 }
+                // the batch's list goes with it
+                self.open = None;
             }
+            let batch = self.batches.next()?;
+            self.open = self.admit(batch);
         }
     }
 
-    Ok(records)
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (0, Some(self.left))
+    }
+}
+
+impl OpenBatch {
+    fn hand_out(&self, record: ProtocolRecord, offset: i64) -> FetchedRecord {
+        FetchedRecord {
+            offset,
+            key: record.key,
+            value: record.value,
+            // in place: a header and the pair take the same memory
+            headers: record
+                .headers
+                .into_iter()
+                .map(|header| (header.key, header.value))
+                .collect(),
+            timestamp_millis: match self.log_append_time {
+                Some(broker) => Some(broker),
+                None => self.first_timestamp.checked_add(record.timestamp_delta),
+            },
+        }
+    }
+}
+
+impl FetchedRecord {
+    /// The record as upstream's fetch hands it out, its time a date: a time
+    /// no date holds fails, as upstream failed the fetch there.
+    fn into_record_and_offset(self) -> Result<RecordAndOffset> {
+        let Some(timestamp_millis) = self.timestamp_millis else {
+            return Err(Error::InvalidResponse(format!(
+                "Timestamp overflow at offset {}",
+                self.offset
+            )));
+        };
+        let timestamp = match Utc.timestamp_millis_opt(timestamp_millis) {
+            LocalResult::None => {
+                return Err(Error::InvalidResponse(format!(
+                    "Not a valid timestamp ({timestamp_millis})"
+                )));
+            }
+            LocalResult::Single(ts) => ts,
+            LocalResult::Ambiguous(a, b) => {
+                return Err(Error::InvalidResponse(format!(
+                    "Ambiguous timestamp ({timestamp_millis}): {a} or {b}"
+                )));
+            }
+        };
+        Ok(RecordAndOffset {
+            record: Record {
+                key: self.key,
+                value: self.value,
+                headers: self.headers,
+                timestamp,
+            },
+            offset: self.offset,
+        })
+    }
 }
 
 fn build_list_offsets_request(partition: i32, topic: &str, at: OffsetAt) -> ListOffsetsRequest {
@@ -1700,12 +1993,222 @@ mod tests {
         assert_eq!(fetched.next_offset, 8);
     }
 
+    /// Vejas patch (ADR-0044): the request and the decode of a fetch apart.
+    /// What the broker sent is held as it came, and decodes on any thread,
+    /// with no runtime, to the records the whole fetch hands out.
+    #[test]
+    fn a_raw_fetch_decodes_off_any_runtime_as_the_fetch_reads() {
+        let raw = |offset| RawFetch {
+            topic: "txn4".into(),
+            partition: 0,
+            offset,
+            fetched: fetched_partition(TXN_FROM_0),
+            max_decoded_bytes: DEFAULT_MAX_DECODED_BYTES,
+        };
+        let fetch = raw(0);
+        assert_eq!((fetch.offset(), fetch.high_watermark()), (0, 14));
+        assert_eq!(fetch.len(), fetched_partition(TXN_FROM_0).records.len());
+        assert!(!fetch.is_empty());
+
+        let decoded = std::thread::spawn(move || {
+            let decoded = fetch.decode().unwrap();
+            let (next, high) = (decoded.next_offset(), decoded.high_watermark());
+            (decoded.collect::<Vec<FetchedRecord>>(), next, high)
+        })
+        .join()
+        .unwrap();
+        let listed = read_fetched(
+            "txn4",
+            0,
+            fetched_partition(TXN_FROM_0),
+            0,
+            DEFAULT_MAX_DECODED_BYTES,
+        )
+        .unwrap();
+        let (records, next, high) = decoded;
+        assert_eq!((next, high), (listed.next_offset, listed.high_watermark));
+        assert_eq!(records.len(), listed.records.len());
+        for (one, other) in records.iter().zip(&listed.records) {
+            assert_eq!(one.offset, other.offset);
+            assert_eq!(one.key, other.record.key);
+            assert_eq!(one.value, other.record.value);
+            assert_eq!(one.headers, other.record.headers);
+            assert_eq!(
+                one.timestamp_millis,
+                Some(other.record.timestamp.timestamp_millis())
+            );
+        }
+
+        // nothing came: no record to read
+        let nothing =
+            RawFetch::from_record_set("txn4", 0, 14, 14, vec![], DEFAULT_MAX_DECODED_BYTES);
+        assert!(nothing.is_empty());
+        let decoded = nothing.decode().unwrap();
+        assert_eq!(decoded.next_offset(), 14);
+        assert_eq!(decoded.count(), 0);
+
+        // a record set a fetch did not get reads as one it got, but for the
+        // aborted transactions, which only a broker's answer lists
+        let set = fetched_partition(TXN_FROM_0).records;
+        let given = RawFetch::from_record_set("txn4", 0, 0, 14, set, DEFAULT_MAX_DECODED_BYTES)
+            .decode()
+            .unwrap();
+        assert_eq!((given.next_offset(), given.high_watermark()), (14, 14));
+        assert_eq!(given.count(), 10, "the aborted records with the others");
+    }
+
+    /// Vejas patch (ADR-0044): a time the batch's first time and the record's
+    /// delta cannot sum to is handed out as none, and the records after it
+    /// still are. The whole fetch still fails there, as upstream's did.
+    #[test]
+    fn a_time_that_overflows_is_handed_out_as_none() {
+        use crate::protocol::traits::WriteType;
+
+        let record = |offset_delta: i32, timestamp_delta: i64| ProtocolRecord {
+            timestamp_delta,
+            offset_delta,
+            key: None,
+            value: Some(vec![b'v']),
+            headers: vec![],
+        };
+        let mut records = vec![];
+        RecordBatch {
+            base_offset: 0,
+            partition_leader_epoch: 0,
+            last_offset_delta: 1,
+            first_timestamp: i64::MAX - 10,
+            max_timestamp: i64::MAX,
+            producer_id: -1,
+            producer_epoch: -1,
+            base_sequence: -1,
+            records: ControlBatchOrRecords::Records(vec![record(0, 100), record(1, -10)]),
+            compression: RecordBatchCompression::NoCompression,
+            is_transactional: false,
+            timestamp_type: RecordBatchTimestampType::CreateTime,
+        }
+        .write(&mut records)
+        .unwrap();
+        let partition = || FetchResponsePartition {
+            partition_index: Int32(0),
+            error_code: None,
+            high_watermark: Int64(2),
+            last_stable_offset: Some(Int64(2)),
+            aborted_transactions: vec![],
+            records: records.clone(),
+        };
+        let times: Vec<Option<i64>> =
+            decode_fetched("t", 0, partition(), 0, DEFAULT_MAX_DECODED_BYTES)
+                .unwrap()
+                .map(|r| r.timestamp_millis)
+                .collect();
+        assert_eq!(times, vec![None, Some(i64::MAX - 20)]);
+        assert!(matches!(
+            read_fetched("t", 0, partition(), 0, DEFAULT_MAX_DECODED_BYTES),
+            Err(Error::InvalidResponse(_))
+        ));
+    }
+
+    /// Vejas patch (ADR-0044): a decoded fetch holds its batches and no list
+    /// of its records beside them. Upstream moved each record into one list
+    /// that doubled as it grew, the batches still held: 96 bytes more for
+    /// each record, up to twice that while it doubled.
+    #[test]
+    fn a_decoded_fetch_hands_out_its_records_without_a_list() {
+        use crate::protocol::{test_utils::heap, traits::WriteType};
+
+        // 4,097 batches of 16 empty records: a list that doubles ends at
+        // twice what it holds, and the batches' own list too
+        let (batches, per_batch) = (4097, 16);
+        let mut records = vec![];
+        for b in 0..batches {
+            RecordBatch {
+                base_offset: b * per_batch,
+                partition_leader_epoch: 0,
+                last_offset_delta: per_batch as i32 - 1,
+                first_timestamp: 0,
+                max_timestamp: 0,
+                producer_id: -1,
+                producer_epoch: -1,
+                base_sequence: -1,
+                records: ControlBatchOrRecords::Records(
+                    (0..per_batch as i32)
+                        .map(|i| ProtocolRecord {
+                            timestamp_delta: 0,
+                            offset_delta: i,
+                            key: None,
+                            value: None,
+                            headers: vec![],
+                        })
+                        .collect(),
+                ),
+                compression: RecordBatchCompression::NoCompression,
+                is_transactional: false,
+                timestamp_type: RecordBatchTimestampType::CreateTime,
+            }
+            .write(&mut records)
+            .unwrap();
+        }
+        let n = (batches * per_batch) as usize;
+        let partition = || FetchResponsePartition {
+            partition_index: Int32(0),
+            error_code: None,
+            high_watermark: Int64(n as i64),
+            last_stable_offset: Some(Int64(n as i64)),
+            aborted_transactions: vec![],
+            records: records.clone(),
+        };
+        let wire = records.len();
+
+        // handed out one at a time, each dropped: the batches alone
+        let given = partition();
+        let (count, lazy) = heap::peak(move || {
+            decode_fetched("t", 0, given, 0, DEFAULT_MAX_DECODED_BYTES)
+                .unwrap()
+                .fold(0, |count, record| {
+                    assert!(record.value.is_none());
+                    count + 1
+                })
+        });
+        assert_eq!(count, n);
+        let batches_held = n * std::mem::size_of::<ProtocolRecord>()
+            + batches as usize * std::mem::size_of::<RecordBatch>();
+        assert!(
+            lazy <= batches_held + 64 * 1024,
+            "{lazy} bytes held, the batches take {batches_held}"
+        );
+
+        // in one list, allocated once, once the response's bytes are gone:
+        // the batches, and the list beside them
+        let given = partition();
+        let (listed, in_list) = heap::peak(move || {
+            read_fetched("t", 0, given, 0, DEFAULT_MAX_DECODED_BYTES)
+                .unwrap()
+                .records
+                .len()
+        });
+        assert_eq!(listed, n);
+        let list = n * std::mem::size_of::<RecordAndOffset>();
+        assert!(
+            in_list >= batches_held + list - wire,
+            "{in_list} bytes held, the batches and the list take {}",
+            batches_held + list
+        );
+        assert!(
+            in_list <= batches_held + list - wire + 64 * 1024,
+            "{in_list} bytes held: the list doubled, or the batches' list did"
+        );
+    }
+
     /// Vejas patch (ADR-0044): a first batch past the decode limit is refused
     /// with its offsets and the limit, for a consumer to set aside; a later
     /// one ends the fetch before it, and the next fetch starts at it.
     #[test]
     fn a_batch_past_the_decode_limit_is_refused_with_its_offsets() {
-        let err = read_fetched("txn4", 0, fetched_partition(TXN_FROM_0), 0, 100).unwrap_err();
+        let fetched = fetched_partition(TXN_FROM_0);
+        let first_len =
+            12 + i32::from_be_bytes(fetched.records[8..12].try_into().unwrap()) as usize;
+        let high_watermark = fetched.high_watermark.0;
+        let err = read_fetched("txn4", 0, fetched, 0, 100).unwrap_err();
         match err {
             Error::BatchRefused {
                 topic,
@@ -1713,11 +2216,17 @@ mod tests {
                 first_offset,
                 last_offset,
                 unverified_last_offset,
+                high_watermark: seen,
+                batch_size,
                 reason,
             } => {
                 assert_eq!((topic.as_str(), partition), ("txn4", 0));
                 assert_eq!((first_offset, last_offset), (0, Some(1)));
                 assert_eq!(unverified_last_offset, None);
+                // Vejas patch (ADR-0044): what a consumer needs to skip it,
+                // and to say what it skipped
+                assert_eq!((seen, batch_size), (high_watermark, first_len));
+                assert_eq!(high_watermark, 14);
                 assert_eq!(reason, BatchRefusal::DecodeLimit { limit: 100 });
             }
             e => panic!("{e}"),
@@ -1774,6 +2283,8 @@ mod tests {
                 first_offset,
                 last_offset,
                 unverified_last_offset,
+                high_watermark,
+                batch_size,
                 reason: BatchRefusal::Malformed(reason),
                 ..
             } => {
@@ -1781,6 +2292,8 @@ mod tests {
                     (first_offset, last_offset, unverified_last_offset),
                     (0, None, Some(1))
                 );
+                // the length field is outside the CRC, and split the set
+                assert_eq!((high_watermark, batch_size), (14, len));
                 assert!(reason.contains("CRC error"), "{reason}");
             }
             e => panic!("{e}"),

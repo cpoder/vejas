@@ -23,6 +23,10 @@ pub struct MetadataRequest {
     /// If this is true, the broker may auto-create topics that we requested
     /// which do not already exist, if it is configured to do so.
     ///
+    /// Vejas patch (ADR-0044): `None` is written as false, where upstream
+    /// wrote true. The client never sets it, so no request it sends asks the
+    /// broker to create a topic.
+    ///
     /// Added in version 4
     pub allow_auto_topic_creation: Option<Boolean>,
 }
@@ -57,12 +61,31 @@ where
                 field: "allow_auto_topic_creation".to_string(),
             });
         }
+        // Vejas patch (ADR-0044): before version 4 a request cannot say no,
+        // and a broker that creates topics on demand creates each topic a
+        // request names. Such a request is refused; one for every topic names
+        // none. A broker that reads record batches, which the client needs,
+        // takes version 4 (Kafka 0.11).
+        if v < 4
+            && self
+                .topics
+                .as_ref()
+                .is_some_and(|topics| !topics.is_empty())
+        {
+            return Err(WriteVersionedError::FieldNotAvailable {
+                version,
+                field: "allow_auto_topic_creation".to_string(),
+            });
+        }
 
         write_versioned_array(writer, version, self.topics.as_deref())?;
         if v >= 4 {
             match self.allow_auto_topic_creation {
-                // The default behaviour is to allow topic creation
-                None => Boolean(true).write(writer)?,
+                // Vejas patch (ADR-0044): upstream allowed topic creation
+                // here, as the Java consumer does by default. A request for a
+                // topic that is missing, or was deleted, would have the broker
+                // make it up, with the broker's defaults.
+                None => Boolean(false).write(writer)?,
                 Some(b) => b.write(writer)?,
             }
         }
@@ -236,5 +259,51 @@ where
             replica_nodes: Array::read(reader)?,
             isr_nodes: Array::read(reader)?,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Vejas patch (ADR-0044): no request the client writes asks the broker
+    /// to create a topic.
+    #[test]
+    fn a_request_never_asks_for_a_topic_to_be_created() {
+        let named = MetadataRequest {
+            topics: Some(vec![MetadataRequestTopic {
+                name: String_("t".to_string()),
+            }]),
+            allow_auto_topic_creation: None,
+        };
+        let mut written = vec![];
+        named
+            .write_versioned(&mut written, ApiVersion(Int16(4)))
+            .unwrap();
+        // the topics' count, the name's length and the name, then false
+        assert_eq!(written, vec![0, 0, 0, 1, 0, 1, b't', 0]);
+
+        // below version 4 a request naming a topic cannot say no: refused
+        for v in 0..4 {
+            assert!(
+                named
+                    .write_versioned(&mut vec![], ApiVersion(Int16(v)))
+                    .is_err(),
+                "version {v}"
+            );
+        }
+        // one for every topic names none
+        let all = MetadataRequest {
+            topics: None,
+            allow_auto_topic_creation: None,
+        };
+        assert!(
+            all.write_versioned(&mut vec![], ApiVersion(Int16(1)))
+                .is_ok()
+        );
+        let mut written = vec![];
+        all.write_versioned(&mut written, ApiVersion(Int16(4)))
+            .unwrap();
+        assert_eq!(written.last(), Some(&0));
     }
 }
