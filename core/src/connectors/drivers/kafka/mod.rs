@@ -102,6 +102,17 @@ const STEP: Duration = Duration::from_millis(200);
 const METADATA_EVERY: Duration = Duration::from_secs(30);
 /// How long a stopping unit waits for its tasks.
 const STOP_WAIT: Duration = Duration::from_secs(5);
+/// The most a step of the start may take: the cluster's connection and its
+/// metadata, the topic's metadata, a partition's latest offset. A broker that
+/// takes the connection and never answers held the start for good, a stop
+/// unheard (the review of #96).
+const START_BOUND: Duration = Duration::from_secs(30);
+/// The most one broker's connection, handshake and login may take before the
+/// next broker is tried.
+const CONNECT_BOUND: Duration = Duration::from_secs(10);
+/// The most partitions a topic kafka-in reads may have: the share walks
+/// each.
+const MAX_PARTS: usize = 10_000;
 
 /// VEJAS_KAFKA_DECODE_BYTES: what the records of one fetch may take once
 /// decoded. A power of two: zstd's window takes the next one, and a budget
@@ -280,7 +291,16 @@ fn run(ctx: &Ctx) -> Result<(), String> {
     let bucket = lease::Bucket::open(&js, "vejas")
         .map_err(|e| format!("kafka-in shares the topic's partitions under leases, and their bucket cannot be opened: {e}"))?;
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string())?;
-    let client = match rt.block_on(settings.connection.client(&ctx.name, frame_bytes, decode_bytes)) {
+    let alive = || ctx.alive();
+    let brokers = settings.connection.shown();
+    let made = settings.connection.client(&ctx.name, frame_bytes, decode_bytes);
+    let Some(made) = bounded(&alive, &rt, START_BOUND, made, || {
+        format!("no answer from {brokers} within {}s: the connection, its handshake, its login or the cluster's metadata", START_BOUND.as_secs())
+    })?
+    else {
+        return Ok(());
+    };
+    let client = match made {
         Ok(client) => client,
         Err(e) => {
             if let Some(reason) = partition::refused_login(&e) {
@@ -290,9 +310,9 @@ fn run(ctx: &Ctx) -> Result<(), String> {
             return Err(format!("no connection to {}: {e}", settings.connection.shown()));
         }
     };
-    let parts = topic_parts(&rt, &client, &settings.topic)?;
+    let Some(parts) = topic_parts(&alive, &rt, &client, &settings.topic, &brokers)? else { return Ok(()) };
     let keys = format!("kafka.{}.{}", token(&ctx.name), token(&settings.topic));
-    let first = first_start(&rt, &client, &offsets, &keys, &settings, parts)?;
+    let Some(first) = first_start(&alive, &rt, &client, &offsets, &keys, &settings, parts)? else { return Ok(()) };
     let share = Share::join(&bucket, &ctx.name, "vejas");
     share.set_parts(parts);
     eprintln!(
@@ -329,17 +349,76 @@ fn run(ctx: &Ctx) -> Result<(), String> {
     ran
 }
 
+/// `step` on the unit's runtime, within `bound`, giving way to a stop: the
+/// unit's `alive` is looked at every STEP. `None` when the unit stopped, an
+/// error, `late`'s, when the bound passed.
+fn bounded<T>(
+    alive: &dyn Fn() -> bool,
+    rt: &tokio::runtime::Runtime,
+    bound: Duration,
+    step: impl std::future::Future<Output = T>,
+    late: impl FnOnce() -> String,
+) -> Result<Option<T>, String> {
+    rt.block_on(async {
+        tokio::pin!(step);
+        let until = tokio::time::Instant::now() + bound;
+        loop {
+            if !alive() {
+                return Ok(None);
+            }
+            let now = tokio::time::Instant::now();
+            if now >= until {
+                return Err(late());
+            }
+            tokio::select! {
+                done = &mut step => return Ok(Some(done)),
+                _ = tokio::time::sleep(STEP.min(until - now)) => {}
+            }
+        }
+    })
+}
+
 /// How many partitions the topic has; an error when it has none or is not
-/// there: kafka-in creates no topic (decision 1).
-fn topic_parts(rt: &tokio::runtime::Runtime, client: &Client, topic: &str) -> Result<u32, String> {
-    match rt.block_on(client.describe_topic(topic)) {
-        Ok(Some(t)) => match t.partitions.iter().max() {
-            Some(last) => u32::try_from(*last + 1).map_err(|_| format!("topic {topic} names a partition {last}")),
-            None => Err(format!("topic {topic} has no partition")),
-        },
-        Ok(None) => Err(format!("topic {topic} does not exist: kafka-in creates no topic, and starts once it is there")),
-        Err(e) => Err(format!("the metadata of topic {topic} cannot be read: {e}")),
+/// there: kafka-in creates no topic (decision 1). `None` when the unit
+/// stopped.
+fn topic_parts(
+    alive: &dyn Fn() -> bool,
+    rt: &tokio::runtime::Runtime,
+    client: &Client,
+    topic: &str,
+    brokers: &str,
+) -> Result<Option<u32>, String> {
+    let read = bounded(alive, rt, START_BOUND, client.describe_topic(topic), || {
+        format!("the metadata of topic {topic} had no answer from {brokers} within {}s", START_BOUND.as_secs())
+    })?;
+    match read {
+        None => Ok(None),
+        Some(Ok(Some(t))) => parts_of(topic, &t.partitions).map(Some),
+        Some(Ok(None)) => Err(format!("topic {topic} does not exist: kafka-in creates no topic, and starts once it is there")),
+        Some(Err(e)) => Err(format!("the metadata of topic {topic} cannot be read: {e}")),
     }
+}
+
+/// The partitions' count, from the indices the metadata lists: 0 to n-1,
+/// and at most MAX_PARTS. Any other list is a broker's error, refused: the
+/// share would walk up to the largest index, 2^31 of them at most.
+fn parts_of(topic: &str, partitions: &std::collections::BTreeSet<i32>) -> Result<u32, String> {
+    let n = partitions.len();
+    let (Some(first), Some(last)) = (partitions.first(), partitions.last()) else {
+        return Err(format!("topic {topic} has no partition"));
+    };
+    if n > MAX_PARTS {
+        return Err(format!("topic {topic} has {n} partitions: kafka-in reads a topic of {MAX_PARTS} at most"));
+    }
+    // distinct indices, as many as the count: 0 to n-1 when the first is 0
+    // and the last n-1
+    if *first != 0 || usize::try_from(*last).ok() != Some(n - 1) {
+        return Err(format!(
+            "the metadata of topic {topic} lists {n} partitions from {first} to {last}, where a topic has 0 to {}: the broker's metadata is not one kafka-in can follow",
+            n - 1
+        ));
+    }
+    Ok(n as u32)
 }
 
 /// The unit's first start, kept as `<keys>.start` (decision 4): made with a
@@ -348,13 +427,14 @@ fn topic_parts(rt: &tokio::runtime::Runtime, client: &Client, topic: &str) -> Re
 /// then, so that a crash between a first lease and its first commit does not
 /// make `latest` a later moment, skipping records in silence.
 fn first_start(
+    alive: &dyn Fn() -> bool,
     rt: &tokio::runtime::Runtime,
     client: &Client,
     offsets: &bus::Kv,
     keys: &str,
     settings: &Settings,
     parts: u32,
-) -> Result<FirstStart, String> {
+) -> Result<Option<FirstStart>, String> {
     let key = format!("{keys}.start");
     let read = |offsets: &bus::Kv| -> Result<Option<FirstStart>, String> {
         let Some(kept) = offsets.get(&key)? else { return Ok(None) };
@@ -366,26 +446,32 @@ fn first_start(
         Ok(Some(FirstStart { parts: kept["parts"].as_u64().unwrap_or(0) as u32, latest }))
     };
     if let Some(first) = read(offsets)? {
-        return Ok(first);
+        return Ok(Some(first));
     }
     let mut first = FirstStart { parts, latest: BTreeMap::new() };
     if settings.start_latest {
+        let topic = &settings.topic;
         for part in 0..parts {
-            let at = rt
-                .block_on(async {
-                    let client = client.partition_client(settings.topic.clone(), part as i32, UnknownTopicHandling::Retry).await?;
-                    client.get_offset(OffsetAt::Latest).await
-                })
-                .map_err(|e| format!("the latest offset of {}/{part} cannot be read: {e}", settings.topic))?;
+            let latest = async {
+                let client = client.partition_client(topic.clone(), part as i32, UnknownTopicHandling::Retry).await?;
+                client.get_offset(OffsetAt::Latest).await
+            };
+            let Some(at) = bounded(alive, rt, START_BOUND, latest, || {
+                format!("the latest offset of {topic}/{part} had no answer within {}s: its leader does not answer", START_BOUND.as_secs())
+            })?
+            else {
+                return Ok(None);
+            };
+            let at = at.map_err(|e| format!("the latest offset of {topic}/{part} cannot be read: {e}"))?;
             first.latest.insert(part, at);
         }
     }
     let latest: serde_json::Map<String, Value> = first.latest.iter().map(|(p, at)| (p.to_string(), json!(at))).collect();
     let kept = json!({"parts": parts, "start": if settings.start_latest { "latest" } else { "earliest" }, "latest": latest});
     match offsets.create(&key, kept.to_string()) {
-        Ok(_) => Ok(first),
+        Ok(_) => Ok(Some(first)),
         // another instance came first: its first start is the unit's
-        Err(_) => read(offsets)?.ok_or_else(|| format!("{key} in {OFFSET_BUCKET} can be neither made nor read")),
+        Err(_) => read(offsets)?.map(Some).ok_or_else(|| format!("{key} in {OFFSET_BUCKET} can be neither made nor read")),
     }
 }
 
@@ -507,11 +593,13 @@ async fn watch_topic(unit: Arc<Unit>, seen: Arc<AtomicU32>, fatal: Arc<Mutex<Opt
             _ = tokio::time::sleep(METADATA_EVERY) => {}
         }
         match tokio::time::timeout(partition::FETCH_BOUND, unit.client.describe_topic(topic)).await {
-            Ok(Ok(Some(t))) => {
-                if let Some(last) = t.partitions.iter().max() {
-                    seen.fetch_max(u32::try_from(*last + 1).unwrap_or(0), Ordering::Relaxed);
+            Ok(Ok(Some(t))) => match parts_of(topic, &t.partitions) {
+                Ok(parts) => {
+                    seen.fetch_max(parts, Ordering::Relaxed);
                 }
-            }
+                // the partitions it reads go on; the next reading may be right
+                Err(e) => eprintln!("[{}] kafka-in: {e}; the partitions stay as they were", unit.name),
+            },
             Ok(Ok(None)) => {
                 *fatal.lock().unwrap() =
                     Some(format!("topic {topic} is gone from the cluster: kafka-in creates no topic, and starts again once it is back"));
@@ -571,6 +659,61 @@ mod tests {
         assert!(refused(&[("START", json!("now"))]).starts_with("START is earliest or latest"));
         assert!(refused(&[("FETCH_MAX_BYTES", json!(10))]).starts_with("FETCH_MAX_BYTES"));
         assert!(refused(&[("TIME_FIELD", json!(""))]).starts_with("TIME_FIELD"));
+    }
+
+    /// A broker that takes the connection and never answers: its address.
+    fn black_hole() -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = listener.local_addr().unwrap().to_string();
+        std::thread::spawn(move || {
+            let mut held = Vec::new();
+            for conn in listener.incoming().flatten() {
+                held.push(conn);
+            }
+        });
+        at
+    }
+
+    // The review of #96: a broker that took the connection and never
+    // answered held the start for good, and a stop went unheard. The start's
+    // steps have a bound, which names the brokers, and give way to a stop.
+    #[test]
+    fn a_broker_that_never_answers_ends_the_start_and_a_stop_is_heard() {
+        let hole = black_hole();
+        let settings = Settings::read(&ctx(&[("BROKERS", json!(hole.clone()))])).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let brokers = settings.connection.shown();
+        let late = || format!("no answer from {brokers}");
+        let started = std::time::Instant::now();
+        let made = bounded(&|| true, &rt, Duration::from_millis(1500), settings.connection.client("t", 2 << 20, 1 << 20), late);
+        let waited = started.elapsed();
+        assert_eq!(made.err().as_deref(), Some(format!("no answer from {hole} (Plaintext)").as_str()));
+        assert!(waited >= Duration::from_millis(1500) && waited < Duration::from_secs(5), "{waited:?}");
+        // a stop, half a second in: heard within a step
+        let started = std::time::Instant::now();
+        let alive = || started.elapsed() < Duration::from_millis(500);
+        let made = bounded(&alive, &rt, START_BOUND, settings.connection.client("t", 2 << 20, 1 << 20), late);
+        let waited = started.elapsed();
+        assert!(matches!(made, Ok(None)), "the stop ends the start");
+        assert!(waited < Duration::from_millis(500) + 2 * STEP, "{waited:?}");
+    }
+
+    // The review of #96: the share walked every index up to the largest the
+    // metadata named, 2^31 at most.
+    #[test]
+    fn the_metadatas_partitions_are_checked() {
+        let parts = |list: &[i32]| parts_of("t", &list.iter().copied().collect());
+        assert_eq!(parts(&[0, 1, 2]), Ok(3));
+        assert_eq!(parts(&[0]), Ok(1));
+        assert_eq!(parts(&[]).unwrap_err(), "topic t has no partition");
+        for odd in [&[1, 2][..], &[0, 2], &[0, i32::MAX], &[-1, 0], &[i32::MIN, 0, 1]] {
+            let e = parts(odd).unwrap_err();
+            assert!(e.contains("not one kafka-in can follow"), "{odd:?}: {e}");
+        }
+        let many: Vec<i32> = (0..=MAX_PARTS as i32).collect();
+        assert!(parts(&many).unwrap_err().contains("10000 at most"));
+        let most: Vec<i32> = (0..MAX_PARTS as i32).collect();
+        assert_eq!(parts(&most), Ok(MAX_PARTS as u32));
     }
 
     #[test]

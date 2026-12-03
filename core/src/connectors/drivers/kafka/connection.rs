@@ -99,12 +99,15 @@ impl Connection {
     /// OAUTHBEARER tokens are masked as its own. A request is tried again
     /// for 10 s at most, and a login the broker refused is not tried again
     /// (ADR-0044, patch 7): the unit stops with the broker's reason, and its
-    /// supervisor starts it again after 1 s, then 2, up to 30.
+    /// supervisor starts it again after 1 s, then 2, up to 30. A broker that
+    /// does not finish its connection, handshake and login within
+    /// `CONNECT_BOUND` is passed over, by its address.
     pub async fn client(&self, holder: &str, frame_bytes: usize, decode_bytes: usize) -> Result<Client, rskafka::client::error::Error> {
         let mut builder = ClientBuilder::new(self.brokers.clone())
             .client_id(format!("vejas-{}", holder.replace([':', ' '], "-")))
             .max_message_size(frame_bytes)
             .max_decoded_bytes(decode_bytes)
+            .connect_timeout(super::CONNECT_BOUND)
             .backoff_config(BackoffConfig {
                 init_backoff: Duration::from_millis(100),
                 max_backoff: Duration::from_secs(2),

@@ -51,6 +51,7 @@ pub struct ClientBuilder {
     sasl_config: Option<SaslConfig>,
     backoff_config: Arc<BackoffConfig>,
     max_decoded_bytes: usize,
+    connect_timeout: Option<std::time::Duration>,
 }
 
 impl ClientBuilder {
@@ -65,6 +66,7 @@ impl ClientBuilder {
             sasl_config: None,
             backoff_config: Default::default(),
             max_decoded_bytes: DEFAULT_MAX_DECODED_BYTES,
+            connect_timeout: None,
         }
     }
 
@@ -141,6 +143,16 @@ impl ClientBuilder {
         self
     }
 
+    /// Vejas patch (ADR-0044): the most a broker's connection, its handshake
+    /// and its login may take. Past it, the broker is said not to answer,
+    /// by its address, and the next one is tried. None by default, as
+    /// upstream, where a broker that took the connection and never answered
+    /// held the client for good.
+    pub fn connect_timeout(mut self, bound: std::time::Duration) -> Self {
+        self.connect_timeout = Some(bound);
+        self
+    }
+
     /// Build [`Client`].
     pub async fn build(self) -> Result<Client> {
         let brokers = Arc::new(BrokerConnector::new(
@@ -152,6 +164,7 @@ impl ClientBuilder {
             self.sasl_config,
             self.max_message_size,
             Arc::clone(&self.backoff_config),
+            self.connect_timeout,
         ));
         brokers.refresh_metadata().await?;
 

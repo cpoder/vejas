@@ -4,6 +4,7 @@ use std::fmt::Display;
 use std::future::Future;
 use std::ops::ControlFlow;
 use std::sync::Arc;
+use std::time::Duration;
 use thiserror::Error;
 use tokio::{io::BufStream, sync::Mutex};
 use tracing::{debug, error, info, warn};
@@ -53,6 +54,13 @@ pub enum Error {
 
     #[error("Sasl handshake failed: {0}")]
     SaslFailed(#[from] crate::messenger::SaslError),
+
+    /// Vejas patch (ADR-0044): a broker that did not finish its connection,
+    /// its handshake and its login within the client's bound.
+    #[error(
+        "broker \"{broker}\" did not answer within {after:?}: its connection, handshake or login did not finish"
+    )]
+    NoAnswer { broker: String, after: Duration },
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
@@ -98,6 +106,37 @@ trait ConnectionHandler {
         sasl_config: Option<SaslConfig>,
         max_message_size: usize,
     ) -> impl Future<Output = Result<Arc<Self::R>>> + Send;
+
+    /// Vejas patch (ADR-0044): the broker, as an error names it.
+    fn shown(&self) -> String {
+        "a broker".to_string()
+    }
+}
+
+/// Vejas patch (ADR-0044): [`ConnectionHandler::connect`], within `bound`
+/// when there is one. Upstream, a broker that took the connection and never
+/// answered held the client for good, and the brokers after it were never
+/// tried.
+#[allow(clippy::too_many_arguments)]
+async fn connect_within<B>(
+    broker: &B,
+    bound: Option<Duration>,
+    client_id: Arc<str>,
+    tls_config: TlsConfig,
+    socks5_proxy: Option<String>,
+    sasl_config: Option<SaslConfig>,
+    max_message_size: usize,
+) -> Result<Arc<B::R>>
+where
+    B: ConnectionHandler + Send + Sync,
+{
+    let connecting = broker.connect(client_id, tls_config, socks5_proxy, sasl_config, max_message_size);
+    match bound {
+        None => connecting.await,
+        Some(after) => tokio::time::timeout(after, connecting)
+            .await
+            .unwrap_or_else(|_| Err(Error::NoAnswer { broker: broker.shown(), after })),
+    }
 }
 
 /// Defines the possible request modes of metadata retrieval.
@@ -180,6 +219,10 @@ impl ConnectionHandler for BrokerRepresentation {
         }
         Ok(Arc::new(messenger))
     }
+
+    fn shown(&self) -> String {
+        self.url()
+    }
 }
 
 /// Caches the broker topology and provides the ability to
@@ -222,9 +265,14 @@ pub struct BrokerConnector {
 
     /// Maximum message size for framing protocol.
     max_message_size: usize,
+
+    /// Vejas patch (ADR-0044): the most a broker's connection, handshake and
+    /// login may take.
+    connect_timeout: Option<Duration>,
 }
 
 impl BrokerConnector {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         bootstrap_brokers: Vec<String>,
         client_id: Arc<str>,
@@ -233,6 +281,7 @@ impl BrokerConnector {
         sasl_config: Option<SaslConfig>,
         max_message_size: usize,
         backoff_config: Arc<BackoffConfig>,
+        connect_timeout: Option<Duration>,
     ) -> Self {
         Self {
             bootstrap_brokers,
@@ -245,6 +294,7 @@ impl BrokerConnector {
             socks5_proxy,
             sasl_config,
             max_message_size,
+            connect_timeout,
         }
     }
 
@@ -334,15 +384,16 @@ impl BrokerConnector {
     pub async fn connect(&self, broker_id: i32) -> Result<Option<BrokerConnection>> {
         match self.topology.get_broker(broker_id).await {
             Some(broker) => {
-                let connection = BrokerRepresentation::Topology(broker)
-                    .connect(
-                        Arc::clone(&self.client_id),
-                        self.tls_config.clone(),
-                        self.socks5_proxy.clone(),
-                        self.sasl_config.clone(),
-                        self.max_message_size,
-                    )
-                    .await?;
+                let connection = connect_within(
+                    &BrokerRepresentation::Topology(broker),
+                    self.connect_timeout,
+                    Arc::clone(&self.client_id),
+                    self.tls_config.clone(),
+                    self.socks5_proxy.clone(),
+                    self.sasl_config.clone(),
+                    self.max_message_size,
+                )
+                .await?;
                 Ok(Some(connection))
             }
             None => Ok(None),
@@ -455,6 +506,7 @@ impl BrokerCache for &BrokerConnector {
             self.socks5_proxy.clone(),
             self.sasl_config.clone(),
             self.max_message_size,
+            self.connect_timeout,
         )
         .await?;
 
@@ -483,6 +535,7 @@ impl BrokerCache for &BrokerConnector {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn connect_to_a_broker_with_retry<B>(
     mut brokers: Vec<B>,
     client_id: Arc<str>,
@@ -491,6 +544,7 @@ async fn connect_to_a_broker_with_retry<B>(
     socks5_proxy: Option<String>,
     sasl_config: Option<SaslConfig>,
     max_message_size: usize,
+    connect_timeout: Option<Duration>,
 ) -> Result<Arc<B::R>>
 where
     B: ConnectionHandler + Send + Sync,
@@ -504,15 +558,16 @@ where
         .retry_with_backoff("broker_connect", || async {
             let mut errors = Vec::<Box<dyn std::error::Error + Send + Sync>>::new();
             for broker in &brokers {
-                let conn = broker
-                    .connect(
-                        Arc::clone(&client_id),
-                        tls_config.clone(),
-                        socks5_proxy.clone(),
-                        sasl_config.clone(),
-                        max_message_size,
-                    )
-                    .await;
+                let conn = connect_within(
+                    broker,
+                    connect_timeout,
+                    Arc::clone(&client_id),
+                    tls_config.clone(),
+                    socks5_proxy.clone(),
+                    sasl_config.clone(),
+                    max_message_size,
+                )
+                .await;
 
                 let connection = match conn {
                     // Vejas patch (ADR-0044): a refused login ends the
@@ -856,11 +911,88 @@ mod tests {
             Default::default(),
             Default::default(),
             Default::default(),
+                None,
         )
         .await
         .unwrap();
 
         assert_eq!(*conn, FakeConn);
+    }
+
+    /// A broker that takes the connection and never answers, or one that
+    /// answers.
+    enum Fake2 {
+        Hangs,
+        Answers,
+    }
+
+    impl ConnectionHandler for Fake2 {
+        type R = FakeConn;
+
+        async fn connect(
+            &self,
+            _client_id: Arc<str>,
+            _tls_config: TlsConfig,
+            _socks5_proxy: Option<String>,
+            _sasl_config: Option<SaslConfig>,
+            _max_message_size: usize,
+        ) -> Result<Arc<Self::R>> {
+            match self {
+                Self::Hangs => std::future::pending().await,
+                Self::Answers => Ok(Arc::new(FakeConn)),
+            }
+        }
+
+        fn shown(&self) -> String {
+            match self {
+                Self::Hangs => "hangs:9092".into(),
+                Self::Answers => "answers:9092".into(),
+            }
+        }
+    }
+
+    /// Vejas patch (ADR-0044): a broker that takes the connection and never
+    /// answers is passed over after the bound, by its address, and the next
+    /// one is tried.
+    #[tokio::test]
+    async fn a_broker_that_never_answers_is_passed_over_and_named() {
+        let bound = Some(std::time::Duration::from_millis(200));
+        // whatever the order the two are tried in
+        for _ in 0..4 {
+            let conn = connect_to_a_broker_with_retry(
+                vec![Fake2::Hangs, Fake2::Answers],
+                Arc::from(DEFAULT_CLIENT_ID),
+                &Default::default(),
+                Default::default(),
+                Default::default(),
+                Default::default(),
+                Default::default(),
+                bound,
+            )
+            .await
+            .unwrap();
+            assert_eq!(*conn, FakeConn);
+        }
+        let backoff = BackoffConfig {
+            deadline: Some(std::time::Duration::from_millis(500)),
+            ..Default::default()
+        };
+        let error = connect_to_a_broker_with_retry(
+            vec![Fake2::Hangs],
+            Arc::from(DEFAULT_CLIENT_ID),
+            &backoff,
+            Default::default(),
+            Default::default(),
+            Default::default(),
+            Default::default(),
+            bound,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("broker \"hangs:9092\" did not answer within 200ms"),
+            "{error}"
+        );
     }
 
     /// Vejas patch (ADR-0044): a refused login ends the attempts at once, with
@@ -894,6 +1026,7 @@ mod tests {
                 Default::default(),
                 Default::default(),
                 Default::default(),
+                None,
             ),
         )
         .await
@@ -933,6 +1066,7 @@ mod tests {
             Default::default(),
             Default::default(),
             Default::default(),
+                None,
         )
         .await
         .unwrap();
