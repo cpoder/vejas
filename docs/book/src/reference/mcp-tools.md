@@ -23,7 +23,7 @@ The VejasScript reference: grammar, builtins, and the rules for flow files and c
 
 ## `vejas_vpl_check`
 
-Check a detect unit (a VPL program under detects/, run by the embedded Varpulis engine — ADR-0031): the engine's own verdict, the same refusal a running unit would give. Returns {ok} or {ok:false, error}.
+Check a detect unit (a VPL program in detects/ or in a package's detects/, run by the embedded Varpulis engine — ADR-0031): the engine's own verdict, the same refusal a running unit would give. Reads a .vpl file of 1 MiB at most in those directories, and no other file. Returns {ok} or {ok:false, error}.
 
 ## `vejas_read`
 
@@ -83,7 +83,7 @@ The most recent events processed by the flows — subject, ok/error, emitted sub
 
 ## `vejas_reload`
 
-Rescan flows and packages; start new, stop removed, restart changed.
+Rescan flows and packages; start new, stop removed, restart changed. Refused in governed mode, where a human decides when code starts: a change an approval applies reloads on its own.
 
 ## `vejas_drivers`
 
@@ -99,7 +99,7 @@ Write one secret value into the store (rotation included) and restart the units 
 
 ## `vejas_test_connector`
 
-Synchronously test one connector instance: evaluate its manifest with the real secrets, reach the remote side with the driver's probe, touch nothing. Returns {ok, detail} in plain words.
+Synchronously test one connector instance: evaluate its manifest with the real secrets and reach the remote side with the driver's probe, which can act there (an http-out probe POSTs its TEST_BODY, an exec probe runs its CMD). Returns {ok, detail} in plain words. Refused in governed mode: a human tests a connector from the panel, with the approval token.
 
 ## `vejas_provision`
 
@@ -139,8 +139,8 @@ Describe a SAP function module's interface: every parameter's name, direction (i
 
 ## `sap_call`
 
-Call a SAP function module (BAPI/RFC) on the live system and return its outputs. `import` values may be scalars, structures (a JSON object) or tables (an array of row objects); every EXPORT/CHANGING scalar & structure and every TABLES parameter comes back auto-marshalled from metadata. `max_rows` caps table output. E.g. func="RFC_READ_TABLE", import={"QUERY_TABLE":"T000"}.
+Call a SAP function module (BAPI/RFC) on the live system and return its outputs. `import` values may be scalars, structures (a JSON object) or tables (an array of row objects); every EXPORT/CHANGING scalar & structure and every TABLES parameter comes back auto-marshalled from metadata. `max_rows` caps table output. E.g. func="RFC_READ_TABLE", import={"QUERY_TABLE":"T000"}. Refused in governed mode: a function can change the system, and no human approved the call.
 
 ## `sap_send_idoc`
 
-Send an IDoc INTO SAP via transactional RFC (exactly-once). `control` is the EDI_DC40 control record (e.g. {TABNAM:"EDI_DC40", IDOCTYP:"MATMAS05", MESTYP:"MATMAS", SNDPRN, SNDPRT:"LS", RCVPRN, RCVPRT:"LS", DIRECT:"2"}); `data` is the array of EDI_DD40 segments ({SEGNAM, SDATA}). Pass a stable `tid` (24 chars) derived from an idempotency key for dedup across retries; omit for a fresh one. Returns the transaction id.
+Send an IDoc INTO SAP via transactional RFC (exactly-once). `control` is the EDI_DC40 control record (e.g. {TABNAM:"EDI_DC40", IDOCTYP:"MATMAS05", MESTYP:"MATMAS", SNDPRN, SNDPRT:"LS", RCVPRN, RCVPRT:"LS", DIRECT:"2"}); `data` is the array of EDI_DD40 segments ({SEGNAM, SDATA}). Pass a stable `tid` (24 chars) derived from an idempotency key for dedup across retries; omit for a fresh one. Returns the transaction id. Refused in governed mode: no human approved the send.

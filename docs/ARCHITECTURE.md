@@ -140,7 +140,7 @@ recent traffic the change applies directly.
 | `GET /events?flow=` | the last events processed (in-memory ring, 50 per unit; sinks include the downstream response summary) |
 | `GET /drivers` | the connector driver catalog |
 | `GET /secrets` · `POST /secrets/set` | secret references + resolve-status (never values) · write one value (write-only) and restart its users |
-| `POST /connectors/test` | probe one connector instance end to end (real secrets, remote reached, nothing written) |
+| `POST /connectors/test` | probe one connector instance end to end (real secrets, remote reached; some probes act there: an `http-out` probe POSTs its `TEST_BODY`). The approval token in governed mode |
 | `POST /provision` | instantiate a tenant package from a template (render, parse-check, hot-start) |
 | `GET /preview?file=` | run a flow on its fixture → emits + pipeline |
 | `GET /file?path=` · `POST /file/set` | read / write a script (parse-validated) |

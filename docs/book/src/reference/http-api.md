@@ -17,7 +17,7 @@ is given as its start.
 | Header | On | Purpose |
 |---|---|---|
 | `Authorization: Bearer <token>` | every mutating route | Write protection, when `VEJAS_TOKEN` is set. |
-| `X-Approval-Token: <token>` | `/proposals/{id}/approve\|reject` | The human approval credential, distinct from `VEJAS_TOKEN` (ADR-0024). |
+| `X-Approval-Token: <token>` | `/proposals/{id}/approve\|reject`; in governed mode `/dlq/replay\|purge`, `/hold/release\|probe`, `/connectors/test` | The human approval credential, distinct from `VEJAS_TOKEN` (ADR-0024). |
 | `X-Vejas-Actor: <id>` | any mutating route | *Optional.* Records **who** made the change in the audit trail; absent, the actor is `panel`. The enterprise auth proxy sets it after authenticating a user (ADR-0030) — useful open too, for a single operator naming themselves. Trimmed, capped at 128 chars. |
 
 ## Health & introspection
@@ -47,7 +47,7 @@ is given as its start.
 | `GET /fixture` · `POST /fixture/set` | Per-flow test fixtures. |
 | `POST /preview` | Run a flow against a fixture without publishing. |
 | `POST /flows/new` · `POST /connectors/new` | Create from the panel/agent. |
-| `POST /connectors/test` | Connector probe (auth reachability, no writes). |
+| `POST /connectors/test` | Connector probe: reaches the system with the real secrets, and some probes act there (an `http-out` probe POSTs its `TEST_BODY`, an exec probe runs its `CMD`). In governed mode it wants `X-Approval-Token`. |
 | `POST /reload` | Reload units after out-of-band file changes. |
 
 ## Failure handling

@@ -39,7 +39,7 @@ directory is a complete system.
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `VEJAS_CLUSTER` | *(off)* | Enables the cluster guard: local file mutations are refused (409) — changes go through versions or proposals. A singleton source never runs without its lease: when the lease bucket cannot be opened, it stands by and tries again. The IBM MQ and AMQP connectors read it too. |
+| `VEJAS_CLUSTER` | *(off)* | Enables the cluster guard: local file mutations are refused (409) — changes go through versions or proposals. A singleton source never runs without its lease: when the lease bucket cannot be opened, it stands by and tries again. The IBM MQ and AMQP connectors read it too. `1` or `true` turns it on, `0`, `false` or no value leaves it off, and the runtime refuses to start on any other value. |
 | `VEJAS_INSTANCE` | host and pid | Instance identity for leases and audit. |
 | `VEJAS_LEASE_TTL_SECS` | `10` | Singleton-lease TTL: crash-failover bound. The lease bucket keeps the TTL of the instance that made it. |
 
@@ -47,8 +47,8 @@ directory is a complete system.
 
 | Variable | Purpose |
 |---|---|
-| `VEJAS_REQUIRE_APPROVAL=1` | Every mutating path answers "submit a proposal instead". |
-| `VEJAS_APPROVAL_TOKEN` | The **human** approval credential (`X-Approval-Token` header) — deliberately distinct from the agent's `VEJAS_TOKEN`. The runtime refuses to start governed mode without it. |
+| `VEJAS_REQUIRE_APPROVAL=1` | Agents propose, a human approves: a change to a flow, a connector or a secret, through `/mcp` or HTTP, answers "submit a proposal instead", and `/mcp` serves its list of tools ([governed mode](../guides/governed-mode.md)). Needs `VEJAS_TOKEN` and `VEJAS_APPROVAL_TOKEN`, set and different. `1` or `true` turns it on, `0`, `false` or no value leaves it off, and the runtime refuses to start on any other value. |
+| `VEJAS_APPROVAL_TOKEN` | The **human** approval credential (`X-Approval-Token` header). In governed mode the runtime refuses to start without it, without `VEJAS_TOKEN`, or with the two equal. |
 
 ## Observability (ADR-0016)
 

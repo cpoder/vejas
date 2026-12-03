@@ -188,6 +188,35 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   the pattern, and to equality, order and range conditions. The matches one
   event completes are now emitted in the order their sequences opened.
 
+### Security
+- **Governed mode serves an agent a list of tools, and starts only on two
+  tokens** (the review of ADR-0045). `/mcp` serves the tools its list names
+  and refuses any other, so a tool added later is refused until the list
+  classifies it. `sap_call`, `sap_send_idoc`, `vejas_test_connector` and
+  `vejas_reload` are refused with the reason: each one reaches a system or
+  changes what runs with no human in the loop. `POST /connectors/test`
+  takes `X-Approval-Token`, as `/hold/probe` does, and the panel asks for
+  it. **Breaking:** a governed runtime refuses to start unless `VEJAS_TOKEN`
+  and `VEJAS_APPROVAL_TOKEN` are both set and differ. It used to start
+  without `VEJAS_TOKEN`, which left `/api` and `/mcp` open, and the guide
+  said it refused a shared token when it did not. `VEJAS_TOKEN` still opens
+  `/api` and `POST /reload`: the governed-mode guide lists what stays open.
+- **`VEJAS_REQUIRE_APPROVAL` and `VEJAS_CLUSTER` take `1`, `true`, `0` or
+  `false`, or no value.** **Breaking:** the runtime refuses to start on any
+  other value and names the variable and the value it read. `yes`, `TRUE`,
+  or `1 ` with a space from an env file used to read as off without a word:
+  a runtime with no governance, or one instance running its files while its
+  peers ran promoted versions.
+- **`vejas_vpl_check` reads a `.vpl` file in `detects/` or a package's
+  `detects/`, 1 MiB at most.** It used to read any path the host allowed,
+  `/etc/passwd`, or `/dev/zero` until the instance ran out of memory, and
+  said whether a file outside the project existed.
+- **In a cluster, promoting, proposing or approving a change to a file that
+  is not a flow is refused, with the reason.** Only a flow reads its promoted
+  version: the engine reads a service from its file and a connector reads
+  its manifest, so these changes ran nowhere while the audit and the queue
+  said they had.
+
 ## [0.8.0] — 2026-11-27
 
 ### Added

@@ -134,9 +134,34 @@ pub fn instance_id() -> &'static str {
 }
 
 /// True when clustering is declared (`VEJAS_CLUSTER=1`, ADR-0020): several
-/// instances run on one bus, and a singleton never runs without its lease.
+/// instances run on one bus, and a singleton never runs without its lease. A
+/// value [`flag`] refuses reads as no here; the runtime refuses to start on it.
 pub fn clustered() -> bool {
-    std::env::var("VEJAS_CLUSTER").map(|v| v == "1" || v == "true").unwrap_or(false)
+    flag("VEJAS_CLUSTER").unwrap_or(false)
+}
+
+/// A yes-or-no setting of the environment, such as `VEJAS_CLUSTER` or
+/// `VEJAS_REQUIRE_APPROVAL`: unset, `0` or `false` is no, `1` or `true` is
+/// yes. Any other value is an error that names the variable and the value
+/// read, for a process to refuse to start on. `yes`, `TRUE`, or `1 ` from an
+/// env file used to read as no without a word, and so turned governance or
+/// the cluster off.
+pub fn flag(name: &str) -> Result<bool, String> {
+    match std::env::var_os(name) {
+        None => Ok(false),
+        Some(value) => flag_value(name, &value.to_string_lossy()),
+    }
+}
+
+fn flag_value(name: &str, value: &str) -> Result<bool, String> {
+    match value {
+        "1" | "true" => Ok(true),
+        "0" | "false" => Ok(false),
+        _ => Err(format!(
+            "{name} is {value:?}: it takes 1 or true to turn it on, 0 or false to leave it off, \
+             or no value. Refusing to start."
+        )),
+    }
 }
 
 /// The TTL a new bucket gets as its `max_age`: `VEJAS_LEASE_TTL_SECS`, 10 s
@@ -1618,6 +1643,18 @@ mod tests {
     use super::*;
     use crate::bus::live::Server;
     use std::sync::atomic::AtomicU64;
+
+    #[test]
+    fn a_flag_takes_1_true_0_or_false_and_names_any_other_value() {
+        for (value, on) in [("1", true), ("true", true), ("0", false), ("false", false)] {
+            assert_eq!(flag_value("VEJAS_X", value), Ok(on), "{value:?}");
+        }
+        for value in ["yes", "TRUE", "on", "1 ", " 1", "", "2"] {
+            let why = flag_value("VEJAS_X", value).expect_err(value);
+            assert!(why.starts_with(&format!("VEJAS_X is {value:?}: ")), "{why}");
+        }
+        assert_eq!(flag("VEJAS_TEST_A_FLAG_NOBODY_SETS"), Ok(false));
+    }
 
     #[test]
     fn queue_key_is_namespaced_and_sanitised() {

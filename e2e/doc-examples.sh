@@ -173,17 +173,17 @@ curl -sf http://127.0.0.1:8740/dlq | python3 -c 'import json,sys; json.load(sys.
 
 say "guides/governed-mode — refusal, propose, 401, approve (fresh runtime)"
 kill $RT 2>/dev/null; wait $RT 2>/dev/null
-NATS_URL=nats://127.0.0.1:4270 VEJAS_ROOT="$R" VEJAS_REQUIRE_APPROVAL=1 \
+NATS_URL=nats://127.0.0.1:4270 VEJAS_ROOT="$R" VEJAS_REQUIRE_APPROVAL=1 VEJAS_TOKEN=agentonly \
   VEJAS_APPROVAL_TOKEN=humansonly VEJAS_HTTP_ADDR=127.0.0.1:8742 "$BIN" > "$S/rt2.log" 2>&1 &
 RT=$!
 until curl -sf -o /dev/null http://127.0.0.1:8742/healthz; do sleep 0.1; done
 sleep 1
-R1=$(curl -s -X POST http://127.0.0.1:8742/surface/set -H 'content-type: application/json' \
+R1=$(curl -s -X POST http://127.0.0.1:8742/surface/set -H 'content-type: application/json' -H 'Authorization: Bearer agentonly' \
   -d '{"file":"flows/helpdesk_ticket_alerts.vjs","name":"SEVERITY_CODES","key":"critique","value":"P0"}')
 echo "$R1" | grep -q "approval required" \
   && ok "direct write refused didactically" \
   || ko "governed refusal wording ($R1)" "guides/governed-mode.md"
-PID=$(curl -s -X POST http://127.0.0.1:8742/mcp -H 'content-type: application/json' \
+PID=$(curl -s -X POST http://127.0.0.1:8742/mcp -H 'content-type: application/json' -H 'Authorization: Bearer agentonly' \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"vejas_propose","arguments":{"kind":"set_literal","payload":{"file":"flows/helpdesk_ticket_alerts.vjs","name":"SEVERITY_CODES","key":"critique","value":"P0"}}}}' \
   | python3 -c 'import json,sys; print(json.loads(json.load(sys.stdin)["result"]["content"][0]["text"])["id"])')
 [ -n "$PID" ] && ok "vejas_propose returns a pending proposal" || ko "vejas_propose" "guides/governed-mode.md"

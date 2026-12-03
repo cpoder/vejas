@@ -9,32 +9,66 @@ agents **propose**, a human **approves** (ADR-0024).
 
 ```
 VEJAS_REQUIRE_APPROVAL=1
-VEJAS_APPROVAL_TOKEN=<a secret distinct from VEJAS_TOKEN>
+VEJAS_TOKEN=<the agent's credential>
+VEJAS_APPROVAL_TOKEN=<the human's credential, a different value>
 ```
 
-The approval token **must differ** from the agent's `VEJAS_TOKEN` — the
-agent holds `VEJAS_TOKEN` to reach `/mcp`, so a shared secret would let it
-approve its own change. The runtime **refuses to start** if
-`VEJAS_REQUIRE_APPROVAL` is set without a distinct `VEJAS_APPROVAL_TOKEN`: a
-governance mode with a shared key is governance in name only.
+The runtime **refuses to start** in governed mode unless both tokens are set
+and differ. The agent holds `VEJAS_TOKEN` to reach `/mcp`, so with one value
+for both it would approve its own change. Without `VEJAS_TOKEN`, the business
+API (`/api`), `/mcp` and every write take no credential at all. Earlier
+versions checked only that `VEJAS_APPROVAL_TOKEN` was set, although this page
+said they refused a shared one.
 
 ## What changes
 
-With it on, **every** mutation door — the mutating MCP tools *and* the raw
-HTTP endpoints (`/surface/set`, `/flows/new`, `/secrets/set`, …) — stops
-executing and answers:
+**The agent's door is a list.** In governed mode `/mcp` serves each built-in
+tool as the runtime's list says, and refuses a built-in tool the list does not
+name:
 
-```
-409  approval required: submit a proposal (vejas_propose, or the panel)
-```
+- **Served:** the tools that read the runtime's state or run in shadow:
+  `vejas_topology`, `vejas_graph`, `vejas_surface`, `vejas_language`,
+  `vejas_vpl_check`, `vejas_read`, `vejas_events`, `vejas_time_travel`, the
+  canary tools, `vejas_replay_literal`, `vejas_preview`, `vejas_run_flow`,
+  `vejas_drivers`, `vejas_secrets` (statuses, never values), `vejas_trace`,
+  `vejas_dlq`, `vejas_propose`, `vejas_proposals`, and `sap_list` and
+  `sap_describe`, which read the remote system's catalog. A tool a flow
+  declares (`tool "…"`) runs in shadow, a dry run.
+- **Proposed instead:** the tools that change a flow, a connector, a secret or
+  a package (`vejas_write_flow`, `vejas_set_literal`,
+  `vejas_rollback_literal`, `vejas_set_secret`, `vejas_provision`,
+  `vejas_new_flow`, `vejas_new_connector`) answer:
 
-Reads stay open. A direct write is never silently accepted; it is turned
+  ```
+  approval required: submit a proposal (vejas_propose, or the panel)
+  ```
+
+- **Refused, with the reason:** the tools that reach a system and can act
+  there, and the one that changes what runs. `sap_call` runs a remote
+  function and `sap_send_idoc` sends a business document; a flow does that,
+  as code a human approved. `vejas_test_connector` runs a probe, and a probe
+  can act (an `http-out` probe POSTs its `TEST_BODY`, an exec probe runs its
+  `CMD`). `vejas_reload` starts, stops and restarts units; an approved change
+  reloads on its own.
+
+The HTTP routes that write a file or start code (`/surface/set`,
+`/surface/rollback`, `/flows/new`, `/connectors/new`, `/secrets/set`,
+`/provision`, `/file/set`, `/fixture/set`, `/events/golden`) answer `409` with
+the same refusal. A direct write is never silently accepted; it is turned
 into a request.
 
-Two things cannot be proposed, so they sit on the approval token instead:
-replaying and discarding dead letters. `vejas_dlq_replay` and
-`vejas_dlq_purge` are refused, and `POST /dlq/replay|purge` answer 409 without
-the `X-Approval-Token` header. The panel asks for the token when it needs it.
+Some acts cannot be proposed, so they sit on the approval token instead:
+replaying and discarding dead letters, releasing a held message or probing its
+system, and testing a connector. `vejas_dlq_replay` and `vejas_dlq_purge` are
+refused, and `POST /dlq/replay|purge`, `/hold/release|probe` and
+`/connectors/test` answer 409 without the `X-Approval-Token` header. The panel
+asks for the token when it needs it.
+
+**What it does not gate yet.** `VEJAS_TOKEN` also opens the business API,
+where an `api` flow runs live, and `POST /reload`, the operator's reload after
+a deploy. An agent that holds `VEJAS_TOKEN` and reaches the port over plain
+HTTP can call both. Keep the port off the agent's network until the agent has
+a credential of its own.
 
 ## The flow
 
@@ -48,7 +82,9 @@ the `X-Approval-Token` header. The panel asks for the token when it needs it.
    ("No evidence attached") — approving blind is a deliberate act.
 3. **On approve** — the change executes exactly as a normal promote would
    (hot-reload, or a [cluster-wide version](change-safely.md) in 20 ms) and
-   is recorded.
+   is recorded. In a cluster only a flow can be proposed and approved, since
+   only a flow reads its version: a change to a service or a connector goes
+   through git.
 
 ## Two safeguards
 

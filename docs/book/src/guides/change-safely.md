@@ -56,6 +56,10 @@ the promote was made against, the overlay is **evicted loudly** (git wins;
 the promoted content is kept in version history to re-promote) — visible at
 `GET /evictions`. You never get a half-cluster running two meanings.
 
+Only a flow reads its version. The engine reads a service from its file and a
+connector from its manifest, so in a cluster a promote, a proposal or an
+approval for one of them is refused with that reason: change it through git.
+
 ## The whole loop
 
 Fix a [dead letter](dlq-replay.md): read the failure, draft the change,
