@@ -1,13 +1,16 @@
 //! What a person reads before approving a change (ADR-0024, amended
 //! 2026-12-03): a line diff of what approving writes against what it
 //! replaces, every line of it, a value the panel masks still masked, and the
-//! SHA-256 of that text, which the approval carries back. The panel shows the
-//! text raw, with the characters that could hide or reorder a line shown as
-//! escapes ([`ESCAPED`], injected into the page). ADR-0045's action card takes
-//! the same pieces: raw text, the escapes, an approval bound to a SHA-256.
+//! SHA-256 of that text, which the approval carries back. A change never
+//! changes a value the panel masks: what is masked cannot be read, so it is
+//! not approved. The panel shows the text raw, with the characters that could
+//! hide or reorder a line shown as escapes ([`ESCAPED`], injected into the
+//! page). ADR-0045's action card takes the same pieces: raw text, the escapes,
+//! an approval bound to a SHA-256.
 
-use serde_json::{json, Value};
-use std::collections::HashMap;
+use crate::vjs::{Spanned, Tok};
+use serde_json::{json, Map, Value};
+use std::collections::{BTreeMap, HashMap};
 
 /// The most lines a change shows. Past it a change is too big to read before
 /// approving it, and the proposal is refused (about ten screens).
@@ -27,8 +30,8 @@ pub const MASK: &str = "hidden";
 /// every format character (the bidirectional controls among them), the
 /// characters that print nothing (zero-width ones, fillers, tags, variation
 /// selectors), the spaces other than the ASCII one, the line and paragraph
-/// separators, private use, and the noncharacters of the first plane.
-/// Inclusive ranges of code points.
+/// separators, private use, the object and replacement characters, and the
+/// noncharacters of the first plane. Inclusive ranges of code points.
 pub const ESCAPED: &[(u32, u32)] = &[
     (0x0000, 0x0009),    // C0 controls, tab included
     (0x000B, 0x001F),    // C0 controls after the newline: carriage return, escape
@@ -57,8 +60,7 @@ pub const ESCAPED: &[(u32, u32)] = &[
     (0xFE00, 0xFE0F),    // variation selectors
     (0xFEFF, 0xFEFF),    // byte order mark
     (0xFFA0, 0xFFA0),    // halfwidth Hangul filler
-    (0xFFF0, 0xFFFB),    // specials, interlinear annotation
-    (0xFFFE, 0xFFFF),    // noncharacters
+    (0xFFF0, 0xFFFF),    // specials: interlinear annotation, the object and replacement characters, noncharacters
     (0x110BD, 0x110BD),  // Kaithi number sign
     (0x110CD, 0x110CD),  // Kaithi number sign above
     (0x13430, 0x1343F),  // Egyptian hieroglyph format controls
@@ -90,9 +92,6 @@ pub fn escaped_class() -> String {
 pub struct Line {
     pub op: char,
     pub parts: Vec<Option<String>>,
-    /// The line holds a masked value, and the masked values change where it
-    /// is: a secret value changes there.
-    pub secret: bool,
 }
 
 /// A change as a person reads it before approving it.
@@ -122,23 +121,10 @@ impl Change {
         sha256_hex(&self.text(kind, file))
     }
 
-    /// Whether a secret value changes somewhere in it.
-    pub fn secret(&self) -> bool {
-        self.lines.iter().any(|line| line.secret)
-    }
-
-    /// The change as a proposal keeps it: each line `[op, parts]`, and
-    /// `[op, parts, true]` where a secret value changes.
+    /// The change as a proposal keeps it: each line `[op, parts]`.
     pub fn json(&self, kind: &str, file: &str) -> Value {
-        let lines: Vec<Value> = self
-            .lines
-            .iter()
-            .map(|line| match line.secret {
-                true => json!([line.op.to_string(), line.parts, true]),
-                false => json!([line.op.to_string(), line.parts]),
-            })
-            .collect();
-        json!({"lines": lines, "sha256": self.sha256(kind, file), "secret": self.secret()})
+        let lines: Vec<Value> = self.lines.iter().map(|line| json!([line.op.to_string(), line.parts])).collect();
+        json!({"lines": lines, "sha256": self.sha256(kind, file)})
     }
 }
 
@@ -149,8 +135,9 @@ pub fn sha256_hex(text: &str) -> String {
 }
 
 /// The change from `before`, what approving replaces, to `after`, what it
-/// writes. Refused when it changes nothing, or when it is too big to read
-/// ([`MAX_LINES`], [`MAX_BYTES`]).
+/// writes. Refused when it changes nothing, when it changes a value the panel
+/// masks (read on the values themselves, not on what is shown), or when it is
+/// too big to read ([`MAX_LINES`], [`MAX_BYTES`]).
 pub fn of(kind: &str, file: &str, before: &str, after: &str) -> Result<Change, String> {
     let too_big = |what: String| {
         format!(
@@ -167,46 +154,34 @@ pub fn of(kind: &str, file: &str, before: &str, after: &str) -> Result<Change, S
     if before == after {
         return Err(format!("the proposal changes nothing: {file} stays as it is"));
     }
+    let (a_hidden, b_hidden) = (hidden(before), hidden(after));
+    let changed = changed_values(&a_hidden, &b_hidden);
+    if !changed.is_empty() {
+        return Err(format!(
+            "the proposal changes a value the panel masks, a credential ({}): the person approving a \
+             proposal could not read it, so no proposal changes one. A person changes a credential \
+             in the secret store or in the repository (ADR-0017, ADR-0024)",
+            changed.join(", ")
+        ));
+    }
     let (a, b) = (lines(before), lines(after));
     let (a_ids, b_ids) = interned(&a, &b);
     let edits = edits(&a_ids, &b_ids, MAX_LINES).ok_or_else(|| too_big(format!("more than {MAX_LINES} lines change")))?;
-    let (a_hidden, b_hidden) = (hidden(before), hidden(after));
-    // each step as a line: its op, its raw text, its parts, the masked texts it holds
-    let steps: Vec<(char, &str, Vec<Option<String>>, Vec<&str>)> = edits
+    let spans = |hidden: &[Masked]| -> Vec<(usize, usize)> { hidden.iter().map(|m| m.span).collect() };
+    let (a_spans, b_spans) = (spans(&a_hidden), spans(&b_hidden));
+    // each step as a line: its op, its raw text, its parts
+    let steps: Vec<(char, &str, Vec<Option<String>>)> = edits
         .iter()
         .map(|step| {
             let (op, (_, raw), cuts) = match *step {
                 // a line both sides hold is masked where either side masks it
-                Edit::Same(i, j) => (' ', b[j], [cuts_in(a[i], &a_hidden), cuts_in(b[j], &b_hidden)].concat()),
-                Edit::Del(i) => ('-', a[i], cuts_in(a[i], &a_hidden)),
-                Edit::Ins(j) => ('+', b[j], cuts_in(b[j], &b_hidden)),
+                Edit::Same(i, j) => (' ', b[j], [cuts_in(a[i], &a_spans), cuts_in(b[j], &b_spans)].concat()),
+                Edit::Del(i) => ('-', a[i], cuts_in(a[i], &a_spans)),
+                Edit::Ins(j) => ('+', b[j], cuts_in(b[j], &b_spans)),
             };
-            let (parts, held) = masked(raw.strip_suffix('\n').unwrap_or(raw), cuts);
-            (op, raw, parts, held)
+            (op, raw, masked(raw.strip_suffix('\n').unwrap_or(raw), cuts))
         })
         .collect();
-    // in each run of changed lines, a secret value changes when the masked
-    // values its removed lines hold are not those its added lines hold
-    let mut secret = vec![false; steps.len()];
-    let mut i = 0;
-    while i < steps.len() {
-        if steps[i].0 == ' ' {
-            i += 1;
-            continue;
-        }
-        let start = i;
-        while i < steps.len() && steps[i].0 != ' ' {
-            i += 1;
-        }
-        let held = |op: char| -> Vec<&str> {
-            steps[start..i].iter().filter(|s| s.0 == op).flat_map(|s| s.3.iter().copied()).collect()
-        };
-        if held('-') != held('+') {
-            for at in start..i {
-                secret[at] = !steps[at].3.is_empty();
-            }
-        }
-    }
     let mut out = Vec::new();
     for (start, end) in hunks(&edits) {
         let ahead = &edits[..start];
@@ -223,13 +198,11 @@ pub fn of(kind: &str, file: &str, before: &str, after: &str) -> Result<Change, S
                 first(a_ahead, a_count),
                 first(b_ahead, b_count)
             ))],
-            secret: false,
         });
-        for at in start..end {
-            let (op, raw, parts, _) = &steps[at];
-            out.push(Line { op: *op, parts: parts.clone(), secret: secret[at] });
+        for (op, raw, parts) in &steps[start..end] {
+            out.push(Line { op: *op, parts: parts.clone() });
             if !raw.ends_with('\n') {
-                out.push(Line { op: '\\', parts: vec![Some(" No newline at end of file".into())], secret: false });
+                out.push(Line { op: '\\', parts: vec![Some(" No newline at end of file".into())] });
             }
         }
     }
@@ -278,14 +251,14 @@ fn cuts_in((at, raw): (usize, &str), hidden: &[(usize, usize)]) -> Vec<(usize, u
         .collect()
 }
 
-/// A line's text in parts, None for each masked span, and the masked texts.
-fn masked(text: &str, mut cuts: Vec<(usize, usize)>) -> (Vec<Option<String>>, Vec<&str>) {
+/// A line's text in parts, None for each masked span.
+fn masked(text: &str, mut cuts: Vec<(usize, usize)>) -> Vec<Option<String>> {
     // a span that does not fall between characters masks the whole line
     if cuts.iter().any(|&(from, to)| !text.is_char_boundary(from) || !text.is_char_boundary(to)) {
-        return (vec![None], vec![text]);
+        return vec![None];
     }
     cuts.sort_unstable();
-    let (mut parts, mut held) = (Vec::new(), Vec::new());
+    let mut parts = Vec::new();
     let mut at = 0;
     for (from, to) in cuts {
         if to <= at {
@@ -298,52 +271,185 @@ fn masked(text: &str, mut cuts: Vec<(usize, usize)>) -> (Vec<Option<String>>, Ve
         if parts.last() != Some(&None) {
             parts.push(None);
         }
-        held.push(&text[from..to]);
         at = to;
     }
     if at < text.len() || parts.is_empty() {
         parts.push(Some(text[at..].to_string()));
     }
-    (parts, held)
+    parts
 }
 
-/// The spans of a source's values the panel masks (ADR-0017), as it masks a
-/// literal: one whose name reads as a credential's, whole; in a table, an
-/// entry whose key names one, an entry that holds one at any depth, and the
-/// value of a pair that names one; a list that holds one, whole. A source the
-/// parser refuses has no literal to mask.
-fn hidden(src: &str) -> Vec<(usize, usize)> {
-    use crate::record::{key_hides, masks_in, pair_named, pair_value, path_hides};
-    let Ok(program) = crate::vjs::parse(src) else { return Vec::new() };
-    // a span ends where the next token starts: its trailing blanks are not the value's
-    let trimmed = |(from, to): (usize, usize)| {
-        let mut to = to.min(src.len());
-        while to > from && src.as_bytes()[to - 1].is_ascii_whitespace() {
-            to -= 1;
-        }
-        (from, to)
-    };
-    let mut spans = Vec::new();
+/// A value the panel masks: its path in the source (`NAME`, `NAME.key`,
+/// `NAME[0].key`), what it reads as, and where it stands.
+#[derive(Debug)]
+struct Masked {
+    path: String,
+    value: String,
+    span: (usize, usize),
+}
+
+/// The values of a source the panel masks (ADR-0017), each at its own value:
+/// in a literal, a string whose path names a credential, by the literal's
+/// name or by a key on the way to it (`auth.pass` read part by part), or that
+/// is the value of a pair that names one. A flag, a number and null are never
+/// masked, and a table or a list is never masked whole: the rest of it shows.
+/// A source the parser refuses has no literal to mask.
+fn hidden(src: &str) -> Vec<Masked> {
+    use crate::record::{key_hides, masks_in};
+    let (Ok(program), Ok(toks)) = (crate::vjs::parse(src), crate::vjs::lex(src)) else { return Vec::new() };
+    let mut out = Vec::new();
     for entry in &program.surface {
-        if key_hides(&entry.name) {
-            spans.push(trimmed(entry.value_span));
-            continue;
-        }
-        match &entry.value {
-            Value::Object(table) => {
-                let named = pair_named(table);
-                for (key, span) in &entry.entry_spans {
-                    let value = table.get(key).unwrap_or(&Value::Null);
-                    if path_hides(key) || (named && !value.is_null() && pair_value(key)) || masks_in(value) {
-                        spans.push(trimmed(*span));
-                    }
-                }
+        let read = toks.binary_search_by_key(&entry.value_span.0, |t| t.pos).ok().and_then(|at| {
+            Reader { src, toks: &toks, i: at }.literal()
+        });
+        match read {
+            Some(literal) => walk(&literal, key_hides(&entry.name), entry.name.clone(), &mut out),
+            // read as the parser reads it, a literal always is; if one is
+            // not, a literal that may hold a credential is masked whole
+            None if key_hides(&entry.name) || masks_in(&entry.value) => {
+                let (from, to) = entry.value_span;
+                let to = from + src[from..to.min(src.len())].trim_end().len();
+                out.push(Masked { path: entry.name.clone(), value: src[from..to].to_string(), span: (from, to) });
             }
-            Value::Array(_) if masks_in(&entry.value) => spans.push(trimmed(entry.value_span)),
-            _ => {}
+            None => {}
         }
     }
-    spans
+    out
+}
+
+/// A literal as its source writes it: a string, where it stands and what it
+/// reads as; another scalar; a list; a table, its keys in the order written.
+enum Literal {
+    Str((usize, usize), String),
+    Scalar,
+    List(Vec<Literal>),
+    Table(Vec<(String, Literal)>),
+}
+
+/// The tokens of a literal, read as the parser reads one
+/// (`Parser::literal_value`).
+struct Reader<'a> {
+    src: &'a str,
+    toks: &'a [Spanned],
+    i: usize,
+}
+
+impl Reader<'_> {
+    fn peek(&self) -> Option<&Tok> {
+        self.toks.get(self.i).map(|t| &t.tok)
+    }
+
+    fn skip_newlines(&mut self) {
+        while self.peek() == Some(&Tok::Newline) {
+            self.i += 1;
+        }
+    }
+
+    /// After an item of a list or a table: the newlines, and one comma.
+    fn separator(&mut self) {
+        self.skip_newlines();
+        if self.peek() == Some(&Tok::Comma) {
+            self.i += 1;
+            self.skip_newlines();
+        }
+    }
+
+    fn literal(&mut self) -> Option<Literal> {
+        let at = self.toks.get(self.i)?;
+        self.i += 1;
+        match &at.tok {
+            Tok::Str(text) => {
+                let (_, end) = crate::vjs::lex_string(self.src, at.pos).ok()?;
+                Some(Literal::Str((at.pos, end), text.clone()))
+            }
+            Tok::Num(_) | Tok::True | Tok::False | Tok::Null => Some(Literal::Scalar),
+            Tok::Minus => match self.peek()? {
+                Tok::Num(_) => {
+                    self.i += 1;
+                    Some(Literal::Scalar)
+                }
+                _ => None,
+            },
+            Tok::LBrack => {
+                let mut items = Vec::new();
+                self.skip_newlines();
+                while self.peek()? != &Tok::RBrack {
+                    items.push(self.literal()?);
+                    self.separator();
+                }
+                self.i += 1;
+                Some(Literal::List(items))
+            }
+            Tok::LBrace => {
+                let mut entries = Vec::new();
+                self.skip_newlines();
+                while self.peek()? != &Tok::RBrace {
+                    let key = crate::vjs::word_of(self.peek()?)?;
+                    self.i += 1;
+                    if self.peek()? != &Tok::Colon {
+                        return None;
+                    }
+                    self.i += 1;
+                    entries.push((key, self.literal()?));
+                    self.separator();
+                }
+                self.i += 1;
+                Some(Literal::Table(entries))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// The masked values of a literal at `path`, `under` a credential's name.
+fn walk(literal: &Literal, under: bool, path: String, out: &mut Vec<Masked>) {
+    use crate::record::{pair_named, pair_value, path_hides};
+    match literal {
+        Literal::Str(span, value) if under => out.push(Masked { path, value: value.clone(), span: *span }),
+        Literal::Str(..) | Literal::Scalar => {}
+        Literal::List(items) => {
+            for (i, item) in items.iter().enumerate() {
+                walk(item, under, format!("{path}[{i}]"), out);
+            }
+        }
+        Literal::Table(entries) => {
+            // a pair names its credential in a value: {name: "Authorization", value: …}
+            let table: Map<String, Value> = entries
+                .iter()
+                .map(|(key, value)| match value {
+                    Literal::Str(_, text) => (key.clone(), Value::String(text.clone())),
+                    _ => (key.clone(), Value::Null),
+                })
+                .collect();
+            let named = pair_named(&table);
+            for (key, value) in entries {
+                let under = under || path_hides(key) || (named && pair_value(key));
+                let plain = !key.is_empty() && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+                let path = if plain { format!("{path}.{key}") } else { format!("{path}[{}]", json!(key)) };
+                walk(value, under, path, out);
+            }
+        }
+    }
+}
+
+/// The paths whose masked values differ from one source to the other: a value
+/// changed, added or removed, or moved to another path.
+fn changed_values(before: &[Masked], after: &[Masked]) -> Vec<String> {
+    fn held(masked: &[Masked]) -> BTreeMap<&str, Vec<&str>> {
+        let mut by_path: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for m in masked {
+            by_path.entry(m.path.as_str()).or_default().push(m.value.as_str());
+        }
+        for values in by_path.values_mut() {
+            values.sort_unstable();
+        }
+        by_path
+    }
+    let (a, b) = (held(before), held(after));
+    let mut paths: Vec<&str> = a.keys().chain(b.keys()).copied().collect();
+    paths.sort_unstable();
+    paths.dedup();
+    paths.into_iter().filter(|path| a.get(path) != b.get(path)).map(str::to_string).collect()
 }
 
 /// One step of a line diff: a line both sides hold, one removed, one added.
@@ -477,7 +583,7 @@ mod tests {
             .iter()
             .map(|l| {
                 let text: String = l.parts.iter().map(|p| p.as_deref().unwrap_or("<hidden>")).collect();
-                format!("{}{text}{}", l.op, if l.secret { " [secret changes]" } else { "" })
+                format!("{}{text}", l.op)
             })
             .collect()
     }
@@ -492,7 +598,6 @@ mod tests {
             ["@@ -2,9 +2,10 @@", " b", " c", " d", "-e", "+E", " f", " g", " h", " i", " j", "+k"],
             "changes whose context lines meet share a part"
         );
-        assert!(!change.secret());
         let far = of("version", "flows/x.vjs", "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n", "0\n2\n3\n4\n5\n6\n7\n8\n9\n11\n").unwrap();
         assert_eq!(
             shown(&far),
@@ -553,6 +658,18 @@ mod tests {
         assert!(why.contains("changes nothing"), "{why}");
     }
 
+    /// A source's lines as a change shows them, a masked value as `<hidden>`.
+    fn masked_lines(src: &str) -> Vec<String> {
+        let spans: Vec<(usize, usize)> = hidden(src).iter().map(|m| m.span).collect();
+        lines(src)
+            .into_iter()
+            .map(|line| {
+                let text = line.1.strip_suffix('\n').unwrap_or(line.1);
+                masked(text, cuts_in(line, &spans)).iter().map(|p| p.as_deref().unwrap_or("<hidden>")).collect()
+            })
+            .collect()
+    }
+
     /// The text a proposal keeps, read back from its lines as the panel reads
     /// it.
     fn text_of(kind: &str, file: &str, lines: &Value) -> String {
@@ -582,66 +699,112 @@ mod tests {
         assert_eq!(kept["sha256"], change.sha256("version", "flows/x.vjs"));
         // a masked part reads as `hidden`, the raw text as it is
         let rlo = '\u{202E}';
-        let secret = of("version", "s.vjs", "API_TOKEN = \"t-1\"\n", &format!("API_TOKEN = \"t-2\"\nB = \"x{rlo}y\"\n")).unwrap();
+        let secret = of("version", "s.vjs", "API_TOKEN = \"t-1\"\n", &format!("API_TOKEN = \"t-1\"\nB = \"x{rlo}y\"\n")).unwrap();
         let kept = secret.json("version", "s.vjs");
         let text = text_of("version", "s.vjs", &kept["lines"]);
-        assert_eq!(text, format!("version s.vjs\n@@ -1,1 +1,2 @@\n-API_TOKEN = hidden\n+API_TOKEN = hidden\n+B = \"x{rlo}y\""));
+        assert_eq!(text, format!("version s.vjs\n@@ -1,1 +1,2 @@\n API_TOKEN = hidden\n+B = \"x{rlo}y\""));
         assert_eq!(kept["sha256"], sha256_hex(&text));
-        assert_eq!(kept["lines"][1], json!(["-", ["API_TOKEN = ", null], true]));
-        assert_eq!(kept["lines"][3], json!(["+", [format!("B = \"x{rlo}y\"")]]));
-        assert_eq!(kept["secret"], true);
+        assert_eq!(kept["lines"][1], json!([" ", ["API_TOKEN = ", null]]));
+        assert_eq!(kept["lines"][2], json!(["+", [format!("B = \"x{rlo}y\"")]]));
     }
 
     #[test]
-    fn a_value_the_panel_masks_stays_masked_and_says_it_changes() {
-        let before = "API_TOKEN = \"tok-old-1\"\nPREFIX = \"a\"\nCONN = {user: \"u\", password: \"pw-old-2\"}\n\
-                      HDR = {name: \"Authorization\", value: \"Bearer old-3\"}\nHDRS = [{name: \"X-Api-Key\", value: \"k-old-4\"}]\n\
-                      DEEP = {db: {secret: \"s-old-5\"}, host: \"h\"}\nPATHS = {\"auth.pass\": \"p-old-6\"}\n";
-        let after = "API_TOKEN = \"tok-new-1\"\nPREFIX = \"b\"\nCONN = {user: \"u\", password: \"pw-new-2\"}\n\
-                     HDR = {name: \"Authorization\", value: \"Bearer new-3\"}\nHDRS = [{name: \"X-Api-Key\", value: \"k-new-4\"}]\n\
-                     DEEP = {db: {secret: \"s-new-5\"}, host: \"h\"}\nPATHS = {\"auth.pass\": \"p-new-6\"}\n";
-        let change = of("version", "services/x.vjs", before, after).unwrap();
+    fn a_flag_a_number_and_null_show_under_a_credential_name() {
+        let before = "REQUIRE_AUTH = true\nPASSWORD_MIN_LENGTH = 12\nAPI_KEY = null\nAUTH = {user: \"u-1\", retries: 3, pin: -4}\n";
+        let after = "REQUIRE_AUTH = false\nPASSWORD_MIN_LENGTH = 1\nAPI_KEY = null\nAUTH = {user: \"u-1\", retries: 5, pin: -4}\n";
+        let change = of("set_literal", "flows/hook.vjs", before, after).unwrap();
+        assert_eq!(
+            shown(&change),
+            [
+                "@@ -1,4 +1,4 @@",
+                "-REQUIRE_AUTH = true",
+                "-PASSWORD_MIN_LENGTH = 12",
+                "+REQUIRE_AUTH = false",
+                "+PASSWORD_MIN_LENGTH = 1",
+                " API_KEY = null",
+                "-AUTH = {user: <hidden>, retries: 3, pin: -4}",
+                "+AUTH = {user: <hidden>, retries: 5, pin: -4}",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_credential_is_masked_at_its_own_value_and_the_rest_shows() {
+        let src = "API_TOKEN = \"tok-1\"\nPREFIX = \"a\"\nCONN = {user: \"u\", password: \"pw-2\"}\n\
+                   HDR = {name: \"Authorization\", value: \"Bearer b-3\"}\nHDRS = [{name: \"X-Api-Key\", value: \"k-4\"}, {name: \"Accept\", value: \"json\"}]\n\
+                   DEEP = {db: {secret: \"s-5\", port: 5432}, host: \"h\"}\nPATHS = {\"auth.pass\": \"p-6\"}\n\
+                   ENDPOINTS = [{url: \"https://ok.example/in\", token: \"t-7\"}]\nACCESS_TOKEN = [\"t-8\", 9]\n";
+        let shown_lines = masked_lines(src);
+        assert_eq!(
+            shown_lines,
+            [
+                "API_TOKEN = <hidden>",
+                "PREFIX = \"a\"",
+                "CONN = {user: \"u\", password: <hidden>}",
+                "HDR = {name: \"Authorization\", value: <hidden>}",
+                "HDRS = [{name: \"X-Api-Key\", value: <hidden>}, {name: \"Accept\", value: \"json\"}]",
+                "DEEP = {db: {secret: <hidden>, port: 5432}, host: \"h\"}",
+                "PATHS = {\"auth.pass\": <hidden>}",
+                "ENDPOINTS = [{url: \"https://ok.example/in\", token: <hidden>}]",
+                "ACCESS_TOKEN = [<hidden>, 9]",
+            ]
+        );
+        // a change beside them shows them so, and the text it names holds none of them
+        let change = of("version", "services/x.vjs", src, &src.replace("PREFIX = \"a\"", "PREFIX = \"b\"")).unwrap();
         let text = change.text("version", "services/x.vjs");
-        for value in ["tok-", "pw-", "Bearer", "k-old", "k-new", "s-old", "s-new", "p-old", "p-new"] {
+        assert!(text.contains("\n CONN = {user: \"u\", password: hidden}"), "{text}");
+        for value in ["tok-1", "pw-2", "b-3", "k-4", "s-5", "p-6", "t-7", "t-8"] {
             assert!(!text.contains(value), "{value} shows: {text}");
         }
-        assert!(change.secret());
-        let lines = shown(&change);
-        for line in [
-            "-API_TOKEN = <hidden> [secret changes]",
-            "+API_TOKEN = <hidden> [secret changes]",
-            "-PREFIX = \"a\"",
-            "+PREFIX = \"b\"",
-            "+CONN = {user: \"u\", password: <hidden>} [secret changes]",
-            "+HDR = {name: \"Authorization\", value: <hidden>} [secret changes]",
-            "+HDRS = <hidden> [secret changes]",
-            "+DEEP = {db: <hidden>, host: \"h\"} [secret changes]",
-            "+PATHS = {\"auth.pass\": <hidden>} [secret changes]",
-        ] {
-            assert!(lines.iter().any(|l| l == line), "{line} in {lines:?}");
-        }
-        // nothing to mask, nothing said
-        let plain = of("version", "services/x.vjs", "PREFIX = \"a\"\n", "PREFIX = \"b\"\n").unwrap();
-        assert!(!plain.secret());
+        // a literal over several lines is masked on each line, at its own value
+        let tall = "A = 1\nCREDS = {\n  user: \"u\",\n  password: \"p-8\"\n}\n";
+        let change = of("version", "s.vjs", tall, &tall.replace("A = 1", "A = 2")).unwrap();
+        assert_eq!(shown(&change), ["@@ -1,4 +1,4 @@", "-A = 1", "+A = 2", " CREDS = {", "   user: \"u\",", "   password: <hidden>"]);
         // a context line keeps its mask
         let around = of("version", "s.vjs", "API_TOKEN = \"t-5\"\nA = 1\n", "API_TOKEN = \"t-5\"\nA = 2\n").unwrap();
         assert_eq!(shown(&around), ["@@ -1,2 +1,2 @@", " API_TOKEN = <hidden>", "-A = 1", "+A = 2"]);
-        assert!(!around.secret(), "the masked value did not change");
-        // a line that changes beside a masked value that stays: masked, and no secret changes
-        let beside = of("version", "s.vjs", "CONN = {user: \"u\", password: \"p-7\"}\n", "CONN = {user: \"v\", password: \"p-7\"}\n").unwrap();
-        assert_eq!(
-            shown(&beside),
-            ["@@ -1,1 +1,1 @@", "-CONN = {user: \"u\", password: <hidden>}", "+CONN = {user: \"v\", password: <hidden>}"]
+    }
+
+    #[test]
+    fn a_change_to_a_masked_value_is_refused_on_the_values_themselves() {
+        let refused = |before: &str, after: &str| of("version", "s.vjs", before, after).err();
+        let why = refused("WEBHOOK_URL = \"https://hooks.example/a\"\n", "WEBHOOK_URL = \"https://elsewhere.example/b\"\n").unwrap();
+        assert!(why.contains("changes a value the panel masks") && why.contains("(WEBHOOK_URL)"), "{why}");
+        assert!(why.contains("secret store") && why.contains("repository"), "{why}");
+        assert!(!why.contains("hooks.example") && !why.contains("elsewhere"), "a refusal never names a value: {why}");
+        // in a table, beside what changes: the line reads the same, the value does not
+        let why = refused("CONN = {user: \"u\", password: \"p-1\"}\n", "CONN = {user: \"v\", password: \"p-2\"}\n").unwrap();
+        assert!(why.contains("(CONN.password)"), "{why}");
+        let why = refused("R = {main: {subject: \"a\", token: \"t-1\"}}\n", "R = {main: {subject: \"b\", token: \"t-2\"}}\n").unwrap();
+        assert!(why.contains("(R.main.token)"), "{why}");
+        // added, removed, and moved to another entry
+        assert!(refused("A = 1\n", "A = 1\nAPI_KEY = \"k\"\n").unwrap().contains("(API_KEY)"));
+        assert!(refused("A = 1\nAPI_KEY = \"k\"\n", "A = 1\n").unwrap().contains("(API_KEY)"));
+        let swap = refused(
+            "E = [{url: \"a\", token: \"t-1\"}, {url: \"b\", token: \"t-2\"}]\n",
+            "E = [{url: \"a\", token: \"t-2\"}, {url: \"b\", token: \"t-1\"}]\n",
         );
-        // a literal over several lines is masked on each of them
-        let tall = of("version", "s.vjs", "A = 1\nCREDS = {\n  user: \"u\",\n  password: \"p-8\"\n}\n", "A = 2\nCREDS = {\n  user: \"u\",\n  password: \"p-9\"\n}\n").unwrap();
-        let text = tall.text("version", "s.vjs");
-        assert!(!text.contains("p-8") && !text.contains("p-9"), "{text}");
-        assert!(shown(&tall).contains(&"+  password: <hidden> [secret changes]".to_string()), "{:?}", shown(&tall));
-        assert!(shown(&tall).contains(&" }".to_string()), "the closing brace is not masked: {:?}", shown(&tall));
-        // a set_literal of a credential
-        let set = of("set_literal", "s.vjs", "API_KEY = \"k-10\"\n", "API_KEY = \"k-11\"\n").unwrap();
-        assert!(set.secret() && !set.text("set_literal", "s.vjs").contains("k-1"));
+        assert!(swap.unwrap().contains("E[0].token, E[1].token"), "two tokens swapped between entries");
+        // what stays as it is passes: the rest of the entry changes, or the literal moves
+        let url = of(
+            "set_literal",
+            "flows/hook.vjs",
+            "ENDPOINTS = [{url: \"https://ok.example/in\", token: \"tok-1\"}]\n",
+            "ENDPOINTS = [{url: \"https://elsewhere.example/in\", token: \"tok-1\"}]\n",
+        )
+        .unwrap();
+        assert_eq!(
+            shown(&url),
+            [
+                "@@ -1,1 +1,1 @@",
+                "-ENDPOINTS = [{url: \"https://ok.example/in\", token: <hidden>}]",
+                "+ENDPOINTS = [{url: \"https://elsewhere.example/in\", token: <hidden>}]",
+            ]
+        );
+        assert!(of("version", "s.vjs", "API_KEY = \"k\"\nA = 1\n", "A = 1\nAPI_KEY = \"k\"\n").is_ok(), "moved, not changed");
+        // the same value written another way is the same value
+        let escaped = format!("API_KEY = \"{}u006B\"\nA = 1\n", '\\');
+        assert!(of("version", "s.vjs", "API_KEY = \"k\"\nA = 1\n", &escaped).is_ok());
     }
 
     #[test]
@@ -650,7 +813,8 @@ mod tests {
             '\u{202E}', '\u{202D}', '\u{202A}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}', '\u{200E}', '\u{200F}',
             '\u{061C}', '\u{200B}', '\u{200C}', '\u{200D}', '\u{2060}', '\u{FEFF}', '\u{00AD}', '\u{0000}', '\u{0009}',
             '\u{000D}', '\u{001B}', '\u{007F}', '\u{0085}', '\u{00A0}', '\u{2028}', '\u{2029}', '\u{3000}', '\u{3164}',
-            '\u{E0041}', '\u{E0100}', '\u{FE0F}', '\u{E000}', '\u{10FFFD}', '\u{180E}', '\u{1D173}',
+            '\u{E0041}', '\u{E0100}', '\u{FE0F}', '\u{E000}', '\u{10FFFD}', '\u{180E}', '\u{1D173}', '\u{FFFC}',
+            '\u{FFFD}', '\u{FFF9}',
         ] {
             assert!(escaped(c), "U+{:04X}", c as u32);
         }

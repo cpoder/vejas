@@ -61,8 +61,10 @@ trace id. A hop that went through can be kept as a golden test
 - **Dead letters**: events a connector or a flow could not handle, kept
   instead of lost. Fix the cause, then replay them
   ([DLQ & replay](../guides/dlq-replay.md)).
-- **Changes proposed by agents**: in governed mode, each proposal with its
-  evidence, to approve or reject with the approval token
+- **Changes proposed by agents**: in governed mode, each proposal with the
+  whole change it makes and its evidence, to approve or reject with the
+  approval token. Approve opens a confirmation that names the proposal, and
+  what arrives meanwhile waits behind "N new: show"
   ([governed mode](../guides/governed-mode.md)).
 
 ## Setup

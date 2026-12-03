@@ -267,7 +267,9 @@ fn unescape(src: &str, at: usize, out: &mut Vec<u8>) -> Result<usize, String> {
     Ok(2)
 }
 
-fn lex_string(src: &str, start: usize) -> Result<(String, usize), String> {
+/// A string from its opening quote at `start`: what it reads as, and where
+/// it ends, past its closing quote.
+pub(crate) fn lex_string(src: &str, start: usize) -> Result<(String, usize), String> {
     let b = src.as_bytes();
     let mut s: Vec<u8> = Vec::new();
     let mut i = start + 1;
@@ -282,6 +284,35 @@ fn lex_string(src: &str, start: usize) -> Result<(String, usize), String> {
         }
     }
     Err(err_at(start, src, "unterminated string"))
+}
+
+/// A token in key position read as a name (`Parser::word`): a name, a
+/// string, or a keyword, which a key may be.
+pub(crate) fn word_of(tok: &Tok) -> Option<String> {
+    let w = match tok {
+        Tok::Ident(s) | Tok::Str(s) => return Some(s.clone()),
+        Tok::If => "if",
+        Tok::Elif => "elif",
+        Tok::Else => "else",
+        Tok::End => "end",
+        Tok::For => "for",
+        Tok::In => "in",
+        Tok::And => "and",
+        Tok::Or => "or",
+        Tok::Not => "not",
+        Tok::Emit => "emit",
+        Tok::Invoke => "invoke",
+        Tok::Source => "source",
+        Tok::Tool => "tool",
+        Tok::Driver => "driver",
+        Tok::Api => "api",
+        Tok::Respond => "respond",
+        Tok::True => "true",
+        Tok::False => "false",
+        Tok::Null => "null",
+        _ => return None,
+    };
+    Some(w.into())
 }
 
 fn lex_fstring(src: &str, quote: usize) -> Result<(Vec<FPart>, usize), String> {
@@ -1285,30 +1316,7 @@ impl<'a> Parser<'a> {
     /// EvidenceFact has a field literally called `source`; real-world JSON has
     /// keys named `in`, `end`, `tool`…) — but never as variable names.
     fn word(&mut self, what: &str) -> Result<String, String> {
-        let w = match self.peek() {
-            Tok::Ident(s) | Tok::Str(s) => Some(s.clone()),
-            Tok::If => Some("if".into()),
-            Tok::Elif => Some("elif".into()),
-            Tok::Else => Some("else".into()),
-            Tok::End => Some("end".into()),
-            Tok::For => Some("for".into()),
-            Tok::In => Some("in".into()),
-            Tok::And => Some("and".into()),
-            Tok::Or => Some("or".into()),
-            Tok::Not => Some("not".into()),
-            Tok::Emit => Some("emit".into()),
-            Tok::Invoke => Some("invoke".into()),
-            Tok::Source => Some("source".into()),
-            Tok::Tool => Some("tool".into()),
-            Tok::Driver => Some("driver".into()),
-            Tok::Api => Some("api".into()),
-            Tok::Respond => Some("respond".into()),
-            Tok::True => Some("true".into()),
-            Tok::False => Some("false".into()),
-            Tok::Null => Some("null".into()),
-            _ => None,
-        };
-        match w {
+        match word_of(self.peek()) {
             Some(w) => {
                 self.i += 1;
                 Ok(w)

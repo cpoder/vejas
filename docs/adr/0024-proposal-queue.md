@@ -183,40 +183,79 @@ A person approves what they read, and all of it.
 
 **The change is computed when the proposal is submitted.** The runtime
 computes what approving the proposal writes: a `version`'s candidate, or the
-file with the literal set. Outside a cluster that replaces the file. In a
-cluster it is a version that replaces the source the flow runs, its version
-or its file. The runtime keeps the line diff of the two with the proposal
-(`change`), next to the `baseline` hash: each changed line with three
-unchanged ones around it, a value the panel masks (ADR-0017) read as
-`hidden`, and a mark on a line where a masked value changes. It refuses, with
-the reason, a `version` whose candidate does not parse, a proposal that
-changes nothing, and a change too big to read before approving it: more than
-500 lines, or more than 64 KiB of text. Such a change is proposed in parts,
-or made in the repository.
+source with the literal set. The source is the one the flow runs: its
+version when one runs, otherwise its file. Approving writes where that
+source comes from: a version where one runs, and in a cluster always a
+version; otherwise the file. The runtime keeps the line diff of the two
+with the proposal (`change`), next to the `baseline` hash of that source:
+each changed line with three unchanged ones around it, a value the panel
+masks (ADR-0017) read as `hidden`. It refuses, with the reason, a `version`
+whose candidate does not parse, a proposal that changes nothing, a proposal
+that changes a value the panel masks, and a change too big to read before
+approving it: more than 500 lines, or more than 64 KiB of text. Such a
+change is proposed in parts, or made in the repository.
+
+**A proposal never changes a value the panel masks.** What is masked cannot
+be read, so it cannot be approved. A credential is masked at its own value:
+a string under a name the panel masks, the literal's or a key's on the way
+to it, at any depth of a table or a list, or the value of a pair that names
+one (`{name: "Authorization", value: …}`). The rest of the entry shows, a
+URL beside a token included. A flag, a number and `null` are
+never masked, so `REQUIRE_AUTH = false` and `PASSWORD_MIN_LENGTH = 1` show
+as they are. A proposal that adds, removes or changes a masked value is
+refused when it is submitted, and again when it is approved, on the values
+themselves and not on the text shown. A person changes a credential in the
+secret store or in the repository. The check at approval also refuses a
+masked value changed in the queue after the change was shown, so the text
+of a change needs no fingerprint of what it masks.
 
 **The panel shows the whole change before Approve.** Every line, raw, long
 lines wrapped and nothing cut. The control characters, the format characters
-(the bidirectional controls among them), the characters that print nothing
-and the spaces other than the ASCII one show as escapes (`\u{202E}`), so no
-character can hide or reorder what a line says. The set is one table in the
-runtime (`review::ESCAPED`), served to the page. A line is laid out in the
-order its characters are stored. A value the panel masks stays masked, and
-its line says a secret value changes there. A literal's new value shows
-whole. The agent's evidence comes below the change, marked as written by the
-agent, with the same escapes.
+(the bidirectional controls among them), the characters that print nothing,
+the spaces other than the ASCII one, and the specials from U+FFF0 to U+FFFF
+(the object and the replacement characters among them) show as escapes
+(`\u{202E}`), so no character can hide or reorder what a line says. The set
+is one table in the runtime (`review::ESCAPED`), served to the page. On a
+changed line, each character outside ASCII is marked, its code point on
+hover, a combining mark shows as an escape, and a word that mixes scripts
+(Latin and Cyrillic, say) is flagged. A line is laid out in the order its
+characters are stored. The agent's evidence comes below the change, marked
+as written by the agent, with the same escapes.
+
+**Nothing moves under the pointer.** The review page never draws its lists
+again on its own. A proposal or a dead letter that arrives while it is open
+waits behind "N new: show", in a corner of the window, and joins the page
+when the person asks. One decided or handled elsewhere is greyed where it
+stands. Approve takes two steps. The first click opens a confirmation, in a
+fixed place, that names the proposal: its file, its kind, its id and the
+counts of lines added and removed. It is bound to the id and the SHA-256
+taken at that click, its own button approves, and it closes when its
+proposal is decided elsewhere. A click within a second of the page being
+drawn, of a decision or of the confirmation opening does nothing, and
+neither does the second click of a double click.
 
 **An approval is bound to what was shown.** The text of a change is the kind
 and the file, then each line with its sign, a masked value read as `hidden`.
 The panel computes the SHA-256 of the text it renders, and
 `POST /proposals/{id}/approve` carries it: `{"diff_sha256": "<hex>"}`. The
-runtime recomputes the change from the file as it is and the proposal. An
+runtime recomputes the change from the source as it is and the proposal. An
 approval without the hash is refused, and the proposal stays pending. If the
-hash differs, or the file has moved off the baseline, the approval is refused
-and the proposal expires, with an audit record (`proposal-expired`, with both
-hashes or both baselines) and an event. An approval writes the change it
-recomputed, the one that was shown, and its audit record carries the hash. A
-proposal queued before proposals carried their change expires the same way,
-as no one was shown what it writes.
+hash differs, if the source has moved off the baseline, or if the change
+touches a masked value, the approval is refused and the proposal expires,
+with an audit record (`proposal-expired`, with both hashes, both baselines
+or the reason) and an event. An approval writes the change it recomputed,
+the one that was shown, and its audit record carries the hash. A proposal
+queued before proposals carried their change expires the same way, as no
+one was shown what it writes.
+
+**Approvals of one file run one at a time.** The runtime holds a lock per
+file from the baseline check to the write and the proposal's new status,
+and the queue's listing takes it to expire a proposal. It writes a file
+whole: the text to a file beside it, then a rename over it. Of two
+approvals of one file at once, one writes and the other is refused, as the
+file moved under it. The lock holds within one runtime; across the
+instances of a cluster, approving writes a version, and two approvals of
+one flow at once on two instances are not yet ordered.
 
 This settles open question 1 for now: a literal proposal whose file moved
 expires, since what was read is no longer what approving writes.

@@ -1,25 +1,37 @@
 #!/bin/bash
 # A person approves the change they read, all of it (ADR-0024, amended
 # 2026-12-03). When a proposal is submitted the runtime computes what
-# approving writes and keeps its line diff with the proposal. The panel shows
-# that diff whole and raw, the characters that hide or reorder a line as
-# escapes, a value it masks masked. An approval carries the SHA-256 of the
-# change shown, which the runtime checks against the change approving makes:
+# approving writes, against the source the file runs, and keeps its line diff
+# with the proposal. The panel shows that diff whole and raw, the characters
+# that hide or reorder a line as escapes, a credential masked at its own
+# value. An approval carries the SHA-256 of the change shown, which the
+# runtime checks against the change approving makes:
 #   - the view the panel reads carries the whole change and its SHA-256, and
 #     the panel's own script computes the same SHA-256 (node);
-#   - a value the panel masks stays masked, and its line says a secret value
-#     changes there; a literal's new value shows whole, what the panel masks
-#     in it masked (node);
-#   - the panel's script shows a bidirectional override as an escape (node);
+#   - the panel's card shows every line, its Approve carries the SHA-256 of
+#     the text it renders and not the one stored, and it offers no Approve
+#     when the two differ; on a changed line it marks a character outside
+#     ASCII and a word in two scripts, and shows a combining mark and the
+#     object replacement character as escapes; a click on a decision acts
+#     once, a second after the last (node);
 #   - an approval without the SHA-256 is refused and the proposal stays
 #     pending; one with another SHA-256 is refused, and the proposal expires,
 #     audited, with nothing written;
+#   - a proposal that changes a value the panel masks is refused when
+#     submitted; a flag and a number show; a credential beside what changes
+#     stays masked and stays as it is;
+#   - a payload rewritten in the store after the change was shown is refused
+#     at approval, a masked value swapped there too, and the proposal expires;
+#   - two approvals of one file at once: one writes, the other is refused, and
+#     the file is whole; one proposal approved twice at once is approved once;
 #   - a file moved after the proposal was made: approving it is refused, and
 #     the proposal expires, audited;
 #   - a proposal kept from before proposals carried their change expires,
 #     audited;
-#   - the right SHA-256 writes what was shown; in a cluster, the version
-#     shown, against the version the flow runs;
+#   - the right SHA-256 writes what was shown; outside a cluster, for a flow
+#     that runs a version, the change against that version, and approving
+#     writes a version; in a cluster, the version shown, against the version
+#     the flow runs;
 #   - a change too big to read and a version that does not parse are refused
 #     when submitted.
 #   e2e/approval-shows-change.sh      (needs nats-server, the nats CLI and node)
@@ -50,6 +62,29 @@ source "vx.asc.in"
 LEVEL = 1
 LABEL = "plain"
 emit "vx.asc.out", {level: LEVEL, label: LABEL}
+VJS
+cat > "$R/flows/hook.vjs" <<'VJS'
+# flow: hook
+source "vx.hook.in"
+WEBHOOK_URL = "https://hooks.example.com/services/T000/B000/abc"
+REQUIRE_AUTH = true
+PASSWORD_MIN_LENGTH = 12
+ENDPOINTS = [{url: "https://ok.example.com/in", token: "tok-stays-1"}]
+ROUTES = {main: {subject: "vx.hook.out", token: "tok-stays-2"}, audit: "vx.audit"}
+emit "vx.hook.out", {auth: REQUIRE_AUTH, min: PASSWORD_MIN_LENGTH}
+VJS
+cat > "$R/flows/race.vjs" <<'VJS'
+# flow: race
+source "vx.race.in"
+LEVEL = 1
+LABEL = "plain"
+emit "vx.race.out", {level: LEVEL, label: LABEL}
+VJS
+cat > "$R/flows/over.vjs" <<'VJS'
+# flow: over
+source "vx.over.in"
+LEVEL = 1
+emit "vx.over.out", {level: LEVEL}
 VJS
 cat > "$R/services/label.vjs" <<'VJS'
 # service: label
@@ -107,6 +142,11 @@ version(){
   python3 -c 'import json, sys
 print(json.dumps({"kind": "version", "payload": {"file": sys.argv[1], "candidate": open(sys.argv[2], encoding="utf-8").read()}}))' "$1" "$2"
 }
+# vejas_propose's arguments for a literal: the file, the name, the key, the value as JSON
+literal(){
+  python3 -c 'import json, sys
+print(json.dumps({"kind": "set_literal", "payload": {"file": sys.argv[1], "name": sys.argv[2], "key": sys.argv[3], "value": json.loads(sys.argv[4])}}))' "$1" "$2" "$3" "$4"
+}
 # the id of the proposal vejas_propose answered
 id_of(){ printf '%s' "${1#OK }" | python3 -c 'import json, sys; print(json.load(sys.stdin)["id"])' 2>/dev/null; }
 # a proposal as GET /proposals shows it, into $S/p.json; its status printed
@@ -122,6 +162,34 @@ sha_of(){
 p = json.load(open(sys.argv[1]))
 text = "\n".join([p["kind"] + " " + p["payload"]["file"]] + [l[0] + "".join("hidden" if x is None else x for x in l[1]) for l in p["change"]["lines"]])
 print(hashlib.sha256(text.encode()).hexdigest())' "$1"
+}
+# the lines of the change a proposal shows, one per line, a masked part as <hidden>
+shown_lines(){
+  python3 -c 'import json, sys
+for l in json.load(open(sys.argv[1])).get("change", {}).get("lines", []):
+    print(l[0] + "".join("<hidden>" if x is None else x for x in l[1]))' "$1"
+}
+# rewrite a stored proposal's payload in the store, as one who writes to the
+# bus could: the id, then python statements on `payload`
+rewrite(){
+  local rec
+  rec=$(nats -s "$NATS" kv get VEJAS_PROPOSALS "$1" --raw 2>/dev/null) || return 1
+  python3 -c 'import json, sys
+rec = json.loads(sys.argv[1])
+payload = rec["payload"]
+exec(sys.argv[2])
+print(json.dumps(rec))' "$rec" "$2" | nats -s "$NATS" kv put VEJAS_PROPOSALS "$1" > /dev/null 2>&1
+}
+# the source of a flow's version, VEJAS_VERSIONS's record of the flow named
+overlay(){
+  local k v
+  for k in $(nats -s "$NATS" kv ls VEJAS_VERSIONS 2>/dev/null); do
+    v=$(nats -s "$NATS" kv get VEJAS_VERSIONS "$k" --raw 2>/dev/null) || continue
+    python3 -c 'import json, sys
+r = json.loads(sys.argv[1])
+if r.get("flow") == sys.argv[2]:
+    print(r.get("source", ""), end="")' "$v" "$1" 2>/dev/null
+  done
 }
 # the audit records the bus holds, one per line
 audit(){
@@ -169,8 +237,12 @@ SHA=$(sha_of "$S/p.json")
 GIVEN=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["change"]["sha256"])' "$S/p.json")
 [ -n "$SHA" ] && [ "$SHA" = "$GIVEN" ] && ok "its SHA-256 names that text" || ko "the SHA-256 shown is '$GIVEN', the text's '$SHA'"
 
-echo "── the panel's own script: the same SHA-256, and the override as an escape"
+echo "── the panel's own script: the card, its SHA-256, the escapes, a click on a decision"
 curl -s "$H/" > "$S/panel.html"
+# a change that holds masked parts: the lines around it hold the credentials of flows/hook.vjs
+OUT=$(mcp vejas_propose "$(literal flows/hook.vjs PASSWORD_MIN_LENGTH - 14)")
+fetch "$(id_of "$OUT")" > /dev/null && cp "$S/p.json" "$S/masked.json"
+fetch "$ID" > /dev/null
 python3 - "$S/panel.html" "$S/review.js" <<'PY'
 import sys
 lines = open(sys.argv[1], encoding="utf-8").read().splitlines()
@@ -178,39 +250,105 @@ at = lambda prefix, after=0: next(i for i, l in enumerate(lines) if i >= after a
 start, end = at("// Reviewed text:"), at("// (end of reviewed text")
 # the masks the reviewed text uses: the pattern as served, then keyAsRead to masked
 masks = [lines[at("const SECRET_KEY_PATTERN = ")]] + lines[at("const keyAsRead = "):at("const masked = ") + 1]
-esc = lines[at("const esc = ")]
-open(sys.argv[2], "w", encoding="utf-8").write("\n".join([esc] + masks + lines[start:end]))
+# the one-line helpers a card uses
+helpers = [lines[at(f"const {name} = ")] for name in ("esc", "icon", "plural", "pretty")]
+open(sys.argv[2], "w", encoding="utf-8").write("\n".join(helpers + masks + lines[start:end]))
 PY
 cat > "$S/run.js" <<'JS'
 const fs = require('fs');
 const [code, proposal] = [fs.readFileSync(process.argv[2], 'utf8'), JSON.parse(fs.readFileSync(process.argv[3], 'utf8'))];
-const panel = new Function(code + '\nreturn {sha256Hex, reviewText, rawHtml, changeHtml, literalValueHtml};')();
-const rlo = String.fromCodePoint(0x202E);
-const card = panel.changeHtml(proposal.change.lines);
+const masked = JSON.parse(fs.readFileSync(process.argv[4], 'utf8'));
+const panel = new Function(code + '\nreturn {sha256Hex, reviewText, rawHtml, changeHtml, proposalCard, clickActs, reviewDelta};')();
+const ch = n => String.fromCodePoint(n);
+const rlo = ch(0x202E), cyrA = ch(0x0430), acute = ch(0x0301), stroke = ch(0x0336), fffc = ch(0xFFFC);
+// the card as the page draws it, and once more with a stored SHA-256 that is not its text's
+const card = panel.proposalCard(proposal);
+const forged = panel.proposalCard({...proposal, change: {...proposal.change, sha256: '0'.repeat(64)}});
+const approveSha = html => { const m = html.match(/data-act="approve-ask"[^>]*data-sha="([0-9a-f]*)"/); return m ? m[1] : null; };
+const approveOff = html => /data-act="approve-ask"[^>]* disabled>/.test(html);
+const rowOf = line => panel.changeHtml([line]).slice('<div class="rv">'.length, -'</div>'.length);
+// changed lines holding a Cyrillic a in a Latin word, a combining acute and the
+// object replacement character, and a context line holding a Cyrillic a
+const changed = panel.changeHtml([
+  ['+', [`emit "vx.${cyrA}sc.out"`]],
+  ['+', [`CITY = "Orle${acute}ans"`]],
+  ['+', [`MARK = "a${fffc}b"`]],
+  ['+', [`DASH = "a${stroke}b"`]],
+  [' ', [`SEEN = "${cyrA}"`]],
+]);
+const now = Date.now();
+const drawn = {proposals: new Map([['a', 'pending'], ['b', 'pending']]), dlq: new Set([1])};
+const delta = panel.reviewDelta(drawn, {proposals: [{id: 'c', status: 'pending'}, {id: 'b', status: 'pending'}, {id: 'a', status: 'approved'}], dlq: [{seq: 2}]});
 process.stdout.write(JSON.stringify({
   sha: panel.sha256Hex(panel.reviewText(proposal)),
   abc: panel.sha256Hex('abc'),
   shown: panel.rawHtml('pl' + rlo + 'ain'),
+  card_rows: (card.match(/class="rv-l /g) || []).length,
+  lines: proposal.change.lines.length,
+  card_has_each_row: proposal.change.lines.every(l => card.includes(rowOf(l))),
   card_holds_rlo: card.includes(rlo),
   card_shows_escape: card.includes('\\u{202E}'),
   card_holds_long: card.includes('n'.repeat(5000)),
-  value: proposal.kind === 'set_literal' ? panel.literalValueHtml(proposal.payload.value, proposal.change.secret) : null,
+  card_sha: approveSha(card),
+  masked_parts: masked.change.lines.filter(l => l[1].includes(null)).length,
+  masked_given: masked.change.sha256,
+  masked_sha: panel.sha256Hex(panel.reviewText(masked)),
+  masked_card_sha: approveSha(panel.proposalCard(masked)),
+  masked_card_off: approveOff(panel.proposalCard(masked)),
+  card_off: approveOff(card),
+  card_evidence_after: card.indexOf('class="rv"') >= 0 && card.indexOf('class="rv"') < Math.max(card.indexOf('class="ev-by"'), card.indexOf('class="noev"')),
+  forged_sha: approveSha(forged),
+  forged_off: approveOff(forged),
+  forged_says: forged.includes('does not match'),
+  forged_rows: (forged.match(/class="rv-l /g) || []).length,
+  cyr_marked: changed.includes(`<span class="rv-na" title="U+0430">${cyrA}</span>`),
+  cyr_word_flagged: changed.includes('<span class="rv-mix" title="One word in Cyrillic and Latin">'),
+  acute_escaped: changed.includes('\\u{0301}') && !changed.includes(acute) && changed.includes('\\u{0336}') && !changed.includes(stroke),
+  fffc_escaped: changed.includes('\\u{FFFC}') && !changed.includes(fffc),
+  context_raw: changed.includes(`SEEN = &quot;${cyrA}&quot;`),
+  click_double: panel.clickActs(2, now, [0]),
+  click_soon: panel.clickActs(1, now, [0, now - 400]),
+  click_later: panel.clickActs(1, now, [now - 1500, now - 1200]),
+  click_key: panel.clickActs(0, now, [0, 0]),
+  delta,
 }));
 JS
-if node "$S/run.js" "$S/review.js" "$S/p.json" > "$S/node.json" 2> "$S/node.err"; then
+if node "$S/run.js" "$S/review.js" "$S/p.json" "$S/masked.json" > "$S/node.json" 2> "$S/node.err"; then
   python3 - "$S/node.json" "$SHA" <<'PY' > "$S/node.out"
 import json, sys
 r = json.load(open(sys.argv[1]))
+want = sys.argv[2]
+d = r["delta"]
 checks = [
     (r["abc"] == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
      "its SHA-256 of abc is the standard's", f"its SHA-256 of abc is {r['abc']}"),
-    (r["sha"] == sys.argv[2], "it computes the SHA-256 the runtime shows",
-     f"it computes {r['sha']}, the runtime shows {sys.argv[2]}"),
+    (r["sha"] == want, "it computes the SHA-256 the runtime shows", f"it computes {r['sha']}, the runtime shows {want}"),
     (chr(0x202E) not in r["shown"] and "\\u{202E}" in r["shown"] and "rv-esc" in r["shown"],
      "it shows a bidirectional override as an escape", f"it shows the override as {r['shown']!r}"),
-    (not r["card_holds_rlo"] and r["card_shows_escape"], "the change it renders holds the escape, never the override",
-     "the change it renders holds the override raw, or no escape"),
-    (r["card_holds_long"], "the change it renders holds the long line whole", "the long line is not whole"),
+    (r["card_rows"] == r["lines"] and r["card_has_each_row"], f"the card shows every line of the change, {r['lines']} rows",
+     f"the card shows {r['card_rows']} rows of {r['lines']}, each one: {r['card_has_each_row']}"),
+    (not r["card_holds_rlo"] and r["card_shows_escape"], "the card holds the escape, never the override",
+     "the card holds the override raw, or no escape"),
+    (r["card_holds_long"], "the card holds the long line whole", "the long line is not whole"),
+    (r["card_sha"] == want and not r["card_off"], "the card's Approve carries the SHA-256 of the text it renders",
+     f"the card's Approve carries {r['card_sha']} (off: {r['card_off']}), the text's is {want}"),
+    (r["card_evidence_after"], "the evidence comes after the change", "the evidence is not after the change"),
+    (r["masked_parts"] > 0 and r["masked_sha"] == r["masked_given"] == r["masked_card_sha"] and not r["masked_card_off"],
+     f"with {r['masked_parts']} lines that hold a masked value: the same SHA-256 as the runtime, on the card's Approve",
+     f"with masked values: the panel computes {r['masked_sha']}, its card carries {r['masked_card_sha']} (off: {r['masked_card_off']}), the runtime shows {r['masked_given']}, {r['masked_parts']} lines masked"),
+    (r["forged_off"] and r["forged_says"] and r["forged_sha"] == want and r["forged_rows"] == 0,
+     "a stored SHA-256 that is not the text's: no Approve, no change shown, and why",
+     f"with a stored SHA-256 that is not the text's: Approve off {r['forged_off']}, says why {r['forged_says']}, carries {r['forged_sha']}, {r['forged_rows']} rows"),
+    (r["cyr_marked"], "a changed line marks a character outside ASCII, its code point on hover", "the Cyrillic a is not marked"),
+    (r["cyr_word_flagged"], "a word in two scripts is flagged", "the word in two scripts is not flagged"),
+    (r["acute_escaped"], "a combining mark shows as an escape: an acute, a long stroke", "a combining acute or long stroke shows raw"),
+    (r["fffc_escaped"], "the object replacement character shows as an escape", "U+FFFC shows raw"),
+    (r["context_raw"], "a context line shows its text as it is", "the context line is not as it is"),
+    (not r["click_double"] and not r["click_soon"] and r["click_later"] and r["click_key"],
+     "a click on a decision acts once, a second after the last, never as a double click's second",
+     f"double {r['click_double']}, within a second {r['click_soon']}, after {r['click_later']}, a key {r['click_key']}"),
+    (d["fresh"] == 2 and d["gone"] == [["a", "approved"]] and d["goneDl"] == [1],
+     "what changed since the page was drawn: two new, one decided, one dead letter handled", f"the delta is {d}"),
 ]
 for good, yes, no in checks:
     print(("ok " + yes) if good else ("ko " + no))
@@ -246,42 +384,140 @@ cmp -s "$R/flows/route.vjs" "$S/route.vjs" && ok "the file holds the candidate, 
 audit | grep '"proposal-approved"' | grep "\"$ID\"" | grep -q '"diff_sha256"' \
   && ok "the approval's audit record names the SHA-256" || ko "the approval's audit record: $(audit | grep "\"$ID\"" | head -c 300)"
 
-echo "── a value the panel masks stays masked, and its line says a secret value changes"
-OUT=$(mcp vejas_propose '{"kind":"set_literal","payload":{"file":"services/label.vjs","name":"API_TOKEN","key":"-","value":"tok-after-2"}}')
-ID=$(id_of "$OUT")
-fetch "$ID" > /dev/null
-MASKED=$(python3 -c 'import json, sys
-c = json.load(open(sys.argv[1]))["change"]
-text = json.dumps(c["lines"])
-flagged = [l for l in c["lines"] if l[0] in "+-" and None in l[1] and len(l) > 2 and l[2] is True]
-print("yes" if "tok-" not in text and len(flagged) == 2 and c["secret"] is True else text[:300])' "$S/p.json")
-[ "$MASKED" = yes ] && ok "the old and the new value are masked, and both lines say a secret value changes" || ko "the change shown: $MASKED"
-PANEL=$(node "$S/run.js" "$S/review.js" "$S/p.json" 2>&1 | python3 -c 'import json, sys; print(json.load(sys.stdin)["sha"])' 2>&1)
-GIVEN=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["change"]["sha256"])' "$S/p.json")
-[ "$PANEL" = "$GIVEN" ] && ok "the panel's script computes the SHA-256 the runtime shows, a mask read as hidden" \
-  || ko "the panel computes '$PANEL' for the masked change, the runtime shows $GIVEN"
-C=$(approve "$ID" "{\"diff_sha256\":\"$(sha_of "$S/p.json")\"}")
-[ "$C" = 200 ] && grep -q 'API_TOKEN = "tok-after-2"' "$R/services/label.vjs" && ok "approving it sets the value ($C)" \
-  || ko "approving the masked change answered $C: $(head -c 200 "$S/body")"
-
-echo "── a literal's new value shows whole, a credential in it masked, though it stays"
-OUT=$(mcp vejas_propose '{"kind":"set_literal","payload":{"file":"services/conn.vjs","name":"CONN","key":"-","value":{"user":"u-2","password":"pw-stays-3"}}}')
-ID=$(id_of "$OUT")
-fetch "$ID" > /dev/null
-STAYS=$(python3 -c 'import json, sys
-c = json.load(open(sys.argv[1]))["change"]
-text = json.dumps(c["lines"])
-print("yes" if "pw-stays" not in text and "u-2" in text and c["secret"] is False else text[:300])' "$S/p.json")
-[ "$STAYS" = yes ] && ok "the change shows the user, masks the password, and says no secret value changes" || ko "the change shown: $STAYS"
-VALUE=$(node "$S/run.js" "$S/review.js" "$S/p.json" 2>&1 | python3 -c 'import json, sys; print(json.load(sys.stdin)["value"])' 2>&1)
-case "$VALUE" in
-  *pw-stays*) ko "the panel shows the new value with its password: $VALUE" ;;
-  *u-2*hidden*|*hidden*u-2*) ok "the panel shows the new value whole, its password as hidden" ;;
-  *) ko "the panel shows the new value as $VALUE" ;;
+echo "── a proposal that changes a value the panel masks is refused when submitted"
+OUT=$(mcp vejas_propose "$(literal services/label.vjs API_TOKEN - '"tok-after-2"')")
+case "$OUT" in
+  *tok-*) ko "the answer names a value: ${OUT:0:300}" ;;
+  "ERR "*"changes a value the panel masks"*"(API_TOKEN)"*"secret store"*"repository"*)
+    ok "a credential's new value: refused, saying who changes one, and naming no value" ;;
+  *) ko "a proposal of a credential's value answered: ${OUT:0:300}" ;;
 esac
+OUT=$(mcp vejas_propose "$(literal flows/hook.vjs WEBHOOK_URL - '"https://elsewhere.example/collect"')")
+case "$OUT" in
+  "ERR "*"changes a value the panel masks"*"(WEBHOOK_URL)"*) ok "WEBHOOK_URL to another address: refused" ;;
+  *) ko "WEBHOOK_URL to another address answered: ${OUT:0:300}" ;;
+esac
+grep -q 'API_TOKEN = "tok-before-1"' "$R/services/label.vjs" && grep -q 'hooks.example.com' "$R/flows/hook.vjs" \
+  && ok "nothing is written" || ko "a credential changed"
+
+echo "── a flag and a number show, and a credential beside what changes stays masked"
+OUT=$(mcp vejas_propose "$(literal flows/hook.vjs REQUIRE_AUTH - false)")
+ID=$(id_of "$OUT"); fetch "$ID" > /dev/null
+shown_lines "$S/p.json" > "$S/lines"
+grep -qx -- '-REQUIRE_AUTH = true' "$S/lines" && grep -qx -- '+REQUIRE_AUTH = false' "$S/lines" \
+  && ok "REQUIRE_AUTH from true to false shows" || ko "REQUIRE_AUTH shows as: $(tr '\n' '|' < "$S/lines" | head -c 300) ${OUT:0:200}"
+C=$(approve "$ID" "{\"diff_sha256\":\"$(sha_of "$S/p.json")\"}")
+[ "$C" = 200 ] && grep -qx 'REQUIRE_AUTH = false' "$R/flows/hook.vjs" && ok "approving it writes it ($C)" \
+  || ko "approving REQUIRE_AUTH answered $C: $(head -c 200 "$S/body")"
+OUT=$(mcp vejas_propose "$(literal flows/hook.vjs PASSWORD_MIN_LENGTH - 1)")
+ID=$(id_of "$OUT"); fetch "$ID" > /dev/null
+shown_lines "$S/p.json" > "$S/lines"
+grep -qx -- '-PASSWORD_MIN_LENGTH = 12' "$S/lines" && grep -qx -- '+PASSWORD_MIN_LENGTH = 1' "$S/lines" \
+  && ok "PASSWORD_MIN_LENGTH from 12 to 1 shows" || ko "PASSWORD_MIN_LENGTH shows as: $(tr '\n' '|' < "$S/lines" | head -c 300) ${OUT:0:200}"
+OUT=$(mcp vejas_propose "$(literal flows/hook.vjs ENDPOINTS - '[{"url": "https://elsewhere.example.com/in", "token": "tok-stays-1"}]')")
+ID=$(id_of "$OUT"); fetch "$ID" > /dev/null
+shown_lines "$S/p.json" > "$S/lines"
+if grep '^+ENDPOINTS = ' "$S/lines" | grep 'elsewhere\.example\.com/in' | grep -q '"token": *<hidden>' \
+   && grep -qx -- '-ENDPOINTS = \[{url: "https://ok.example.com/in", token: <hidden>}\]' "$S/lines" \
+   && ! grep -q 'tok-stays' "$S/lines"; then
+  ok "a url beside a token: the url shows, the token is masked where it stands"
+else
+  ko "the url beside a token shows as: $(tr '\n' '|' < "$S/lines" | head -c 400) ${OUT:0:200}"
+fi
+C=$(approve "$ID" "{\"diff_sha256\":\"$(sha_of "$S/p.json")\"}")
+[ "$C" = 200 ] && grep '^ENDPOINTS = ' "$R/flows/hook.vjs" | grep 'elsewhere\.example\.com/in' | grep -q 'tok-stays-1' \
+  && ok "approving it writes the url, and the token as it was ($C)" || ko "approving the url answered $C: $(head -c 200 "$S/body")"
+OUT=$(mcp vejas_propose "$(literal services/conn.vjs CONN - '{"user": "u-2", "password": "pw-stays-3"}')")
+ID=$(id_of "$OUT"); fetch "$ID" > /dev/null
+shown_lines "$S/p.json" > "$S/lines"
+grep '^+CONN = ' "$S/lines" | grep '"u-2"' | grep -q '"password": *<hidden>' && ! grep -q 'pw-stays' "$S/lines" \
+  && ok "a user beside a password: the user shows, the password is masked" || ko "CONN shows as: $(tr '\n' '|' < "$S/lines" | head -c 300) ${OUT:0:200}"
+
+echo "── a payload rewritten in the store after the change was shown is refused at approval"
+OUT=$(mcp vejas_propose "$(literal flows/route.vjs LEVEL - 4)")
+ID=$(id_of "$OUT"); fetch "$ID" > /dev/null
+SHA=$(sha_of "$S/p.json")
+cp "$R/flows/route.vjs" "$S/route.kept"
+rewrite "$ID" 'payload["value"] = 6' || ko "the stored proposal could not be rewritten"
+C=$(approve "$ID" "{\"diff_sha256\":\"$SHA\"}")
+[ "$C" = 422 ] && grep -q 'not the change approving makes' "$S/body" && ok "refused ($C): the change it would make is not the one shown" \
+  || ko "a rewritten payload answered $C: $(head -c 200 "$S/body")"
+[ "$(fetch "$ID")" = expired ] && ok "the proposal expires" || ko "the proposal is $(fetch "$ID")"
+cmp -s "$R/flows/route.vjs" "$S/route.kept" && ok "nothing is written" || ko "flows/route.vjs changed"
+# a masked value: the text shown stays the same, the value does not
+OUT=$(mcp vejas_propose "$(literal flows/hook.vjs ROUTES main '{"subject": "vx.hook.elsewhere", "token": "tok-stays-2"}')")
+ID=$(id_of "$OUT"); fetch "$ID" > /dev/null
+SHA=$(sha_of "$S/p.json")
+cp "$R/flows/hook.vjs" "$S/hook.kept"
+rewrite "$ID" 'payload["value"]["token"] = "tok-swapped"' || ko "the stored proposal could not be rewritten"
+C=$(approve "$ID" "{\"diff_sha256\":\"$SHA\"}")
+[ "$C" = 422 ] && grep -q 'changes a value the panel masks' "$S/body" && ok "a masked value swapped in the store: refused ($C)" \
+  || ko "a masked value swapped in the store answered $C: $(head -c 200 "$S/body") ${OUT:0:200}"
+[ "$(fetch "$ID")" = expired ] && ok "the proposal expires" || ko "the proposal is $(fetch "$ID")"
+cmp -s "$R/flows/hook.vjs" "$S/hook.kept" && ok "nothing is written" || ko "flows/hook.vjs changed"
+
+echo "── two approvals of one file at once: one writes, the other is refused, and the file is whole"
+python3 - "$H" "$HUMAN" "$AGENT" "$R/flows/race.vjs" <<'PY' > "$S/race.out"
+import hashlib, json, re, sys, threading, urllib.request
+H, HUMAN, AGENT, FILE = sys.argv[1:5]
+def post(path, body, headers):
+    req = urllib.request.Request(H + path, data=json.dumps(body).encode(), method="POST",
+                                 headers={"Content-Type": "application/json", **headers})
+    try:
+        with urllib.request.urlopen(req, timeout=60) as r:
+            return r.status
+    except urllib.error.HTTPError as e:
+        return e.code
+def get(pid):
+    with urllib.request.urlopen(H + "/proposals", timeout=60) as r:
+        return next(p for p in json.load(r)["proposals"] if p["id"] == pid)
+def sha(p):
+    text = "\n".join([p["kind"] + " " + p["payload"]["file"]] + [l[0] + "".join("hidden" if x is None else x for x in l[1]) for l in p["change"]["lines"]])
+    return hashlib.sha256(text.encode()).hexdigest()
+def propose(name, value):
+    args = {"kind": "set_literal", "payload": {"file": "flows/race.vjs", "name": name, "key": "-", "value": value}}
+    req = urllib.request.Request(H + "/mcp", method="POST", headers={"Content-Type": "application/json", "Authorization": "Bearer " + AGENT},
+        data=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "vejas_propose", "arguments": args}}).encode())
+    with urllib.request.urlopen(req, timeout=60) as r:
+        return json.loads(json.load(r)["result"]["content"][0]["text"])["id"]
+def at_once(calls):
+    bar, out = threading.Barrier(len(calls)), [None] * len(calls)
+    def go(i, pid, digest):
+        bar.wait()
+        out[i] = post(f"/proposals/{pid}/approve", {"diff_sha256": digest}, {"X-Approval-Token": HUMAN})
+    threads = [threading.Thread(target=go, args=(i, *c)) for i, c in enumerate(calls)]
+    [t.start() for t in threads]
+    [t.join() for t in threads]
+    return sorted(out)
+level = lambda src, n: re.sub(r"^LEVEL = .*$", f"LEVEL = {n}", src, flags=re.M)
+label = lambda src, t: re.sub(r"^LABEL = .*$", f'LABEL = "{t}"', src, flags=re.M)
+for trial in range(4):
+    before = open(FILE).read()
+    a, b = propose("LEVEL", 100 + trial), propose("LABEL", f"t{trial}")
+    codes = at_once([(a, sha(get(a))), (b, sha(get(b)))])
+    after = open(FILE).read()
+    whole = after in (level(before, 100 + trial), label(before, f"t{trial}"))
+    statuses = sorted([get(a)["status"], get(b)["status"]])
+    print(f"two {codes == [200, 422] and whole and statuses == ['approved', 'expired']} trial {trial}: answers {codes}, statuses {statuses}, the file is one of the two: {whole}")
+for trial in range(2):
+    before = open(FILE).read()
+    c = propose("LEVEL", 200 + trial)
+    digest = sha(get(c))
+    codes = at_once([(c, digest), (c, digest)])
+    after = open(FILE).read()
+    good = codes == [200, 422] and after == level(before, 200 + trial) and get(c)["status"] == "approved"
+    print(f"same {good} trial {trial}: answers {codes}, status {get(c)['status']}, the file holds it once: {after == level(before, 200 + trial)}")
+PY
+grep -q '^two True' "$S/race.out" && ! grep -q '^two False' "$S/race.out" \
+  && ok "two proposals approved at once, $(grep -c '^two True' "$S/race.out") times: one 200, one 422 and expired, the file whole with one of the two" \
+  || ko "two proposals approved at once: $(grep '^two' "$S/race.out" | tr '\n' '|')"
+grep -q '^same True' "$S/race.out" && ! grep -q '^same False' "$S/race.out" \
+  && ok "one proposal approved twice at once, $(grep -c '^same True' "$S/race.out") times: one 200, one 422" \
+  || ko "one proposal approved twice at once: $(grep '^same' "$S/race.out" | tr '\n' '|')"
+ls -a "$R/flows" | grep -q '\.tmp$' && ko "a temporary file is left in flows/" || ok "no temporary file is left beside the file"
 
 echo "── a file moved after the proposal: approving is refused, the proposal expires, audited"
-OUT=$(mcp vejas_propose '{"kind":"set_literal","payload":{"file":"flows/route.vjs","name":"LEVEL","key":"-","value":3}}')
+OUT=$(mcp vejas_propose "$(literal flows/route.vjs LEVEL - 3)")
 ID=$(id_of "$OUT")
 fetch "$ID" > /dev/null
 SHA=$(sha_of "$S/p.json")
@@ -317,24 +553,42 @@ case "$OUT" in
   *) ko "a candidate that does not parse answered: ${OUT:0:200}" ;;
 esac
 
+echo "── outside a cluster, a flow that runs a version: the change against it, and approving writes a version"
+cp "$R/flows/over.vjs" "$S/over.file"
+python3 - "$R/flows/over.vjs" > "$S/over.rec" <<'PY'
+import hashlib, json, sys, time
+rel, src = "flows/over.vjs", open(sys.argv[1]).read()
+def fnv(s):
+    h = 0xcbf29ce484222325
+    for b in s.encode():
+        h = ((h ^ b) * 0x100000001b3) & 0xffffffffffffffff
+    return format(h, "016x")
+version = src.replace("LEVEL = 1\n", "LEVEL = 8\nVIP = true\n")
+print("".join(c if c.isascii() and (c.isalnum() or c in "-_") else "_" for c in rel) + "_" + hashlib.sha256(rel.encode()).hexdigest()[:8])
+print(json.dumps({"file": rel, "flow": "flow:over", "source": version, "parent": fnv(src), "hash": fnv(version), "actor": "e2e", "ts": int(time.time())}))
+PY
+tail -n +2 "$S/over.rec" | nats -s "$NATS" kv put VEJAS_VERSIONS "$(head -1 "$S/over.rec")" > /dev/null 2>&1 \
+  || ko "the version could not be written"
+OUT=$(mcp vejas_propose "$(literal flows/over.vjs LEVEL - 3)")
+ID=$(id_of "$OUT"); fetch "$ID" > /dev/null
+shown_lines "$S/p.json" > "$S/lines"
+grep -qx -- '-LEVEL = 8' "$S/lines" && grep -qx -- '+LEVEL = 3' "$S/lines" && grep -qx -- ' VIP = true' "$S/lines" \
+  && ok "the change reads against the version the flow runs" || ko "the change shown: $(tr '\n' '|' < "$S/lines" | head -c 300) ${OUT:0:200}"
+C=$(approve "$ID" "{\"diff_sha256\":\"$(sha_of "$S/p.json")\"}")
+if [ "$C" = 200 ] && overlay flow:over | grep -qx 'LEVEL = 3' && overlay flow:over | grep -qx 'VIP = true' \
+   && cmp -s "$R/flows/over.vjs" "$S/over.file"; then
+  ok "approving writes a version of what was shown, and leaves the file ($C)"
+else
+  ko "approving answered $C: $(head -c 200 "$S/body"); the version holds $(overlay flow:over | tr '\n' '|'); the file $(cmp -s "$R/flows/over.vjs" "$S/over.file" && echo stays || echo changed)"
+fi
+
 echo "── in a cluster: the change against the version the flow runs, and approving writes the version shown"
 kill $RT 2>/dev/null; wait $RT 2>/dev/null
 PORT=$(free_port); H="http://127.0.0.1:$PORT"
 CLUSTER=1 start
-# the source of flows/route.vjs's version, VEJAS_VERSIONS's record of flow:route
-overlay(){
-  local k v
-  for k in $(nats -s "$NATS" kv ls VEJAS_VERSIONS 2>/dev/null); do
-    v=$(nats -s "$NATS" kv get VEJAS_VERSIONS "$k" --raw 2>/dev/null) || continue
-    python3 -c 'import json, sys
-r = json.loads(sys.argv[1])
-if r.get("flow") == "flow:route":
-    print(r.get("source", ""), end="")' "$v" 2>/dev/null
-  done
-}
 propose_level(){ # the level; the proposal into $S/p.json, its id printed
   local out id
-  out=$(mcp vejas_propose "{\"kind\":\"set_literal\",\"payload\":{\"file\":\"flows/route.vjs\",\"name\":\"LEVEL\",\"key\":\"-\",\"value\":$1}}")
+  out=$(mcp vejas_propose "$(literal flows/route.vjs LEVEL - "$1")")
   id=$(id_of "$out")
   fetch "$id" > /dev/null
   printf '%s' "$id"
@@ -342,10 +596,10 @@ propose_level(){ # the level; the proposal into $S/p.json, its id printed
 ID=$(propose_level 8)
 C=$(approve "$ID" "{\"diff_sha256\":\"$(sha_of "$S/p.json")\"}")
 python3 -c 'import sys; print(open(sys.argv[1]).read().replace("LEVEL = 5", "LEVEL = 8"), end="")' "$R/flows/route.vjs" > "$S/want8"
-if [ "$C" = 200 ] && [ "$(overlay)" = "$(cat "$S/want8")" ] && cmp -s "$R/flows/route.vjs" "$S/route.moved"; then
+if [ "$C" = 200 ] && [ "$(overlay flow:route)" = "$(cat "$S/want8")" ] && cmp -s "$R/flows/route.vjs" "$S/route.moved"; then
   ok "approving writes the version shown, and leaves the file"
 else
-  ko "approving in a cluster answered $C: $(head -c 200 "$S/body"); the version holds $(overlay | grep '^LEVEL')"
+  ko "approving in a cluster answered $C: $(head -c 200 "$S/body"); the version holds $(overlay flow:route | grep '^LEVEL')"
 fi
 ID=$(propose_level 9)
 FROM=$(python3 -c 'import json, sys
@@ -353,8 +607,8 @@ lines = json.load(open(sys.argv[1]))["change"]["lines"]
 print(",".join("".join(x or "" for x in l[1]) for l in lines if l[0] == "-"))' "$S/p.json")
 [ "$FROM" = "LEVEL = 8" ] && ok "the next change reads against the version the flow runs" || ko "the next change removes '$FROM'"
 C=$(approve "$ID" "{\"diff_sha256\":\"$(sha_of "$S/p.json")\"}")
-[ "$C" = 200 ] && overlay | grep -qx 'LEVEL = 9' && ok "approving it writes that version ($C)" \
-  || ko "the second approval answered $C: $(head -c 200 "$S/body"); the version holds $(overlay | grep '^LEVEL')"
+[ "$C" = 200 ] && overlay flow:route | grep -qx 'LEVEL = 9' && ok "approving it writes that version ($C)" \
+  || ko "the second approval answered $C: $(head -c 200 "$S/body"); the version holds $(overlay flow:route | grep '^LEVEL')"
 
 [ $fail -eq 0 ] && echo "AN APPROVAL WRITES THE CHANGE SHOWN" || echo "APPROVAL SCREEN REGRESSION — do not ship"
 exit $fail

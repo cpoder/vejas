@@ -1062,17 +1062,19 @@ const UNSHOWN: &str = "the proposal was made before proposals carried the change
     one was shown what approving it writes: it has to be proposed again";
 
 /// A proposal's file as it is now, and what approving the proposal replaces
-/// (ADR-0024): outside a cluster the file, which approving writes; in a
-/// cluster the source a flow runs, its version or its file, which a version
-/// replaces (ADR-0021).
+/// (ADR-0024): the source the file runs, in every mode. A flow runs its
+/// version when one forked from its file (ADR-0021), otherwise its file, and
+/// approving writes where that source comes from: a version, or the file.
 struct Target {
     path: PathBuf,
     /// A flow's path from the root.
     rel: Option<String>,
-    /// The file as it is: a version's parent in a cluster.
+    /// The file as it is: a version's parent.
     file_src: String,
-    /// What approving replaces.
+    /// What approving replaces: the source the file runs.
     before: String,
+    /// The flow runs a version, not its file.
+    runs_version: bool,
     /// The hash of the source the file runs, the baseline a proposal is pinned
     /// to (ADR-0021/0024): a flow's effective source, its version or its
     /// file, and a service's file.
@@ -1083,13 +1085,46 @@ struct Target {
 fn proposal_target(js: &bus::JetStream, root: &Path, file: &str, clustered: bool) -> Result<Target, String> {
     let (path, rel) = proposal_file(root, file, clustered)?;
     let file_src = fs::read_to_string(&path).map_err(|e| e.to_string())?;
-    let effective = match &rel {
-        Some(rel) => versions::resolve_source(versions::open_store(js).as_ref(), rel, &file_src).0,
-        None => file_src.clone(),
+    let (before, outcome) = match &rel {
+        Some(rel) => versions::resolve_source(versions::open_store(js).as_ref(), rel, &file_src),
+        None => (file_src.clone(), versions::Outcome::Baseline),
     };
-    let baseline = versions::hash_content(&effective);
-    let before = if clustered { effective } else { file_src.clone() };
-    Ok(Target { path, rel, file_src, before, baseline })
+    let baseline = versions::hash_content(&before);
+    let runs_version = matches!(outcome, versions::Outcome::Overlay);
+    Ok(Target { path, rel, file_src, before, runs_version, baseline })
+}
+
+/// One decision on a file at a time (ADR-0024): an approval holds it from the
+/// baseline check to the write and the proposal's new status, and the queue's
+/// listing holds it to expire a proposal, so that two approvals of one file
+/// cannot both pass the check, and none lands between a check and a write.
+/// Within this process; the file is the one the path names.
+fn decision_lock(root: &Path, file: &str) -> Arc<Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> = OnceLock::new();
+    let key = guard_path(root, file).map_or_else(|| file.to_string(), |path| path.display().to_string());
+    let mut locks = LOCKS.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    locks.entry(key).or_default().clone()
+}
+
+/// Write a file whole or not at all: the text to a file beside it, then a
+/// rename over it, so that no reader sees it half written. It keeps the
+/// file's permissions.
+fn write_whole(path: &Path, text: &str) -> Result<(), String> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let name = path.file_name().ok_or("no file name")?.to_string_lossy();
+    // not a `.vjs`: nothing reads it as a unit
+    let tmp = path.with_file_name(format!(".{name}.{}-{}.tmp", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+    let written = fs::write(&tmp, text).and_then(|()| match fs::metadata(path) {
+        Ok(meta) => fs::set_permissions(&tmp, meta.permissions()),
+        Err(_) => Ok(()),
+    });
+    match written.and_then(|()| fs::rename(&tmp, path)) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let _ = fs::remove_file(&tmp);
+            Err(e.to_string())
+        }
+    }
 }
 
 /// The hash of the source a proposal's file runs: the baseline it is pinned to.
@@ -1273,6 +1308,15 @@ fn reconcile_and_list(root: &Path) -> Result<Vec<Value>, String> {
     let mut out = Vec::new();
     for p in proposals::list(&store) {
         let mut p = p;
+        // a decision on its file runs to its end first, and the proposal is
+        // read again after it: an approval writes before it says approved
+        let lock = (p["status"] == "pending").then(|| decision_lock(root, p["payload"]["file"].as_str().unwrap_or("")));
+        let _decision = lock.as_ref().map(|lock| lock.lock().unwrap_or_else(|e| e.into_inner()));
+        if lock.is_some() {
+            if let Some(now) = p["id"].as_str().and_then(|id| proposals::get(&store, id)) {
+                p = now;
+            }
+        }
         if p["status"] == "pending" {
             if let Err(why) = proposal_refusal(root, p["kind"].as_str().unwrap_or(""), &p["payload"], cluster::clustered()) {
                 if let Some(updated) = expire_refused(&store, &js, &p, &why) {
@@ -1298,10 +1342,12 @@ fn reconcile_and_list(root: &Path) -> Result<Vec<Value>, String> {
 }
 
 /// Write what an approved proposal was shown to write, `after` in place of
-/// `target.before` (ADR-0024): outside a cluster the file, which is then
-/// reloaded; in a cluster a version of the flow (ADR-0021), forked from its
-/// file. A literal's change is also audited as a promote (ADR-0018). The
-/// caller has checked the baseline and the change shown.
+/// `target.before` (ADR-0024), where the source it replaces comes from: in a
+/// cluster, or for a flow that runs a version, a version of the flow
+/// (ADR-0021), forked from its file; otherwise the file, whole, which is then
+/// reloaded. A literal's change is also audited as a promote (ADR-0018). The
+/// caller has checked the baseline and the change shown, and holds the
+/// file's `decision_lock`.
 fn apply_approved(
     registry: &Registry,
     js: &bus::JetStream,
@@ -1323,7 +1369,7 @@ fn apply_approved(
         "version" => None,
         other => return Err(format!("unknown proposal kind {other:?}")),
     };
-    let result = if cluster::clustered() {
+    let result = if cluster::clustered() || target.runs_version {
         let rel = target.rel.as_deref().ok_or("clustered: a proposal takes a flow's file")?;
         let store = versions::open_store(js).ok_or("version store unavailable")?;
         let unit = flow_proc_name(&target.path);
@@ -1334,7 +1380,7 @@ fn apply_approved(
             None => json!({"ok": true, "versioned": true, "flow": unit}),
         }
     } else {
-        fs::write(&target.path, after).map_err(|e| e.to_string())?;
+        write_whole(&target.path, after)?;
         let _ = reload(registry, root);
         match &literal {
             Some((name, key, _)) => json!({"ok": true, "file": file, "name": name, "key": key}),
@@ -1366,6 +1412,12 @@ fn decide_proposal(
     let url = env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into());
     let js = bus::connect(&url).map_err(|e| format!("NATS unreachable: {e}"))?.jetstream();
     let store = proposals::open_store(&js).ok_or("proposal store unavailable")?;
+    let file = proposals::get(&store, id).ok_or("proposal not found")?["payload"]["file"].as_str().unwrap_or("").to_string();
+    // the checks, the change, the write and the new status under the file's
+    // lock, and the proposal read under it: a decision made while this one
+    // waited stands
+    let lock = decision_lock(root, &file);
+    let _decision = lock.lock().unwrap_or_else(|e| e.into_inner());
     let proposal = proposals::get(&store, id).ok_or("proposal not found")?;
     if proposal["status"] != "pending" {
         return Err(format!("proposal already {}", proposal["status"]));
@@ -7027,7 +7079,7 @@ fn builtin_tools(with_agent: bool) -> Vec<Value> {
         json!({"name": "vejas_canary_start", "description": "Start a canary (ADR-0021): shadow-follow a flow's LIVE traffic and diff a candidate version against the current effective version as events arrive, accumulating a diff. Read-only (shadow — no real emit). Refuses if a canary is already running for the flow. Auto-stops if the live version changes under it (reason in status). `file` is a flow's file, flows/<name>.vjs or packages/<pkg>/flows/<name>.vjs: any other is refused.", "inputSchema": obj(json!({"file": {"type": "string"}, "candidate": {"type": "string", "description": "the whole candidate VejasScript source"}}), vec!["file", "candidate"])}),
         json!({"name": "vejas_canary_status", "description": "Read a canary's accumulating diff: {running, events, changed, not_recorded, stop_reason, results:[{seq, before, after, changed, hidden?}]}. `not_recorded` counts the events left out of the comparison because a run called a system whose answer is not recorded. The replayed events are masked as the record masks them, flags and nulls kept: `hidden` names a field the code reads that the run did not see, and a rule on it may go another way live.", "inputSchema": obj(json!({"file": {"type": "string"}}), vec!["file"])}),
         json!({"name": "vejas_canary_stop", "description": "Stop a running canary for a flow (its shadow consumer exits; the last diff stays readable).", "inputSchema": obj(json!({"file": {"type": "string"}}), vec!["file"])}),
-        json!({"name": "vejas_propose", "description": "Submit a governed change PROPOSAL for a human to approve in the panel (ADR-0024) — you can propose but never approve. kind='set_literal' (payload {file, name, key, value}) or kind='version' (payload {file, candidate: whole source}). `file` is a flow's file, flows/<name>.vjs or packages/<pkg>/flows/<name>.vjs, or outside a cluster a service's file, services/<name>.vjs or packages/<pkg>/services/<name>.vjs: any other is refused, and so is a file that declares a driver, or a version whose candidate declares one. A version's candidate must parse. The proposal carries the change a person reads before approving it: a line diff of what approving writes against the file as it is (in a cluster, the version the flow runs), every line, with the values the panel masks masked; a change past 500 lines or 64 KiB is refused, so propose it in smaller parts. Attach `evidence` you gathered (vejas_time_travel results, vejas_canary stats) — the panel shows it below the change, marked as yours, and flags 'no evidence' loudly. The proposal is pinned to the current baseline and auto-expires if a deploy/promote moves it. Returns the stored proposal (id, status:pending, change).", "inputSchema": obj(json!({"kind": {"type": "string"}, "payload": {"type": "object"}, "evidence": {"type": "object"}}), vec!["kind", "payload"])}),
+        json!({"name": "vejas_propose", "description": "Submit a governed change PROPOSAL for a human to approve in the panel (ADR-0024) — you can propose but never approve. kind='set_literal' (payload {file, name, key, value}) or kind='version' (payload {file, candidate: whole source}). `file` is a flow's file, flows/<name>.vjs or packages/<pkg>/flows/<name>.vjs, or outside a cluster a service's file, services/<name>.vjs or packages/<pkg>/services/<name>.vjs: any other is refused, and so is a file that declares a driver, or a version whose candidate declares one. A version's candidate must parse. The proposal carries the change a person reads before approving it: a line diff of what approving writes against the source the flow runs (its version when one runs, otherwise its file), every line, a credential masked at its own value; approving writes where that source comes from. A change past 500 lines or 64 KiB is refused, so propose it in smaller parts. A proposal never changes a value the panel masks, a credential: it is refused, and a person changes one in the secret store or in the repository. Attach `evidence` you gathered (vejas_time_travel results, vejas_canary stats) — the panel shows it below the change, marked as yours, and flags 'no evidence' loudly. The proposal is pinned to the current baseline and auto-expires if a deploy/promote moves it. Returns the stored proposal (id, status:pending, change).", "inputSchema": obj(json!({"kind": {"type": "string"}, "payload": {"type": "object"}, "evidence": {"type": "object"}}), vec!["kind", "payload"])}),
         json!({"name": "vejas_proposals", "description": "List the proposal queue with status (pending/approved/rejected/expired) and evidence. Read-only. Approve/reject are human panel actions, not tools.", "inputSchema": obj(json!({}), vec![])}),
         json!({"name": "vejas_replay_literal", "description": "Shadow-replay a proposed literal change against REAL persisted traffic: hydrate the flow's recent events from JetStream (read-only, the bus untouched — falls back to the in-memory trace ring when the stream is empty or the flow has no bus source), rerun them against the current AND the patched script, and return the before/after emit diff (with `source`: jetstream|trace-ring). `not_recorded` counts the events left out of the comparison because a run called a system whose answer is not recorded. The replayed events are masked as the record masks them, flags and nulls kept: `hidden` names a field the code reads that the run did not see, and a rule on it may go another way live. Nothing is written — promote with vejas_set_literal.", "inputSchema": obj(json!({"file": {"type": "string"}, "name": {"type": "string"}, "key": {"type": "string", "description": "entry key, or '-' for a whole constant"}, "value": {}, "n": {"type": "integer", "description": "how many recent events to replay (default 20)"}}), vec!["file", "name", "value"])}),
         json!({"name": "vejas_preview", "description": "Run a flow on its fixture and return the emitted messages plus the final pipeline.", "inputSchema": obj(json!({"file": {"type": "string"}}), vec!["file"])}),
@@ -8911,6 +8963,26 @@ mod tests {
         assert_eq!(out("open_hook"), json!(["vx.>"]), "without ALLOW a webhook reaches any vx subject");
         assert_eq!(out("shop_hook"), json!(["vx.shop", "vx.shop.>"]), "an ALLOW entry allows itself and below");
         assert_eq!(out("tick"), json!(["vx.ops.ping"]));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_approval_writes_a_file_whole_beside_it_then_over_it() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let root = std::env::temp_dir().join(format!("vejas-whole-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("route.vjs");
+        fs::write(&path, "LEVEL = 1\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+        let before = fs::metadata(&path).unwrap().ino();
+        write_whole(&path, "LEVEL = 2\n").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "LEVEL = 2\n");
+        let meta = fs::metadata(&path).unwrap();
+        assert_ne!(meta.ino(), before, "a new file renamed over the old one, never the old one rewritten in place");
+        assert_eq!(meta.permissions().mode() & 0o777, 0o640, "the file keeps its permissions");
+        let left: Vec<_> = fs::read_dir(&root).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(left, vec![std::ffi::OsString::from("route.vjs")], "nothing is left beside it");
         let _ = fs::remove_dir_all(&root);
     }
 

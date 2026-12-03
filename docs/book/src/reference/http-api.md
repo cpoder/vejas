@@ -71,7 +71,7 @@ is given as its start.
 | Route | Purpose |
 |---|---|
 | `GET /proposals` | The proposal queue. Each proposal carries `change`: the line diff approving writes (`lines`), and the SHA-256 of its text (`sha256`). |
-| `POST /proposals/{id}/approve` · `/reject` | Human decision — requires `X-Approval-Token` (distinct credential). Approve takes `{"diff_sha256": "<hex>"}`, the SHA-256 of the change shown: without it the approval is refused, and with another one the proposal expires. |
+| `POST /proposals/{id}/approve` · `/reject` | Human decision — requires `X-Approval-Token` (distinct credential). Approve takes `{"diff_sha256": "<hex>"}`, the SHA-256 of the change shown: without it the approval is refused (422), and with another one, on a source that moved, or on a change to a masked value, the proposal expires (422). Approvals of one file run one at a time. |
 
 ## Curation & provisioning
 

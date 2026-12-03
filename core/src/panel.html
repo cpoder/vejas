@@ -318,11 +318,28 @@
      the agent's evidence, and only then the decision (ADR-0024). */
   .prop { padding: 14px 18px; }
   .prop .acts { margin-top: 14px; }
-  .prop-value { margin-top: 8px; font-size: 14px; }
+  /* what was decided or handled since the page was drawn: greyed where it
+     stands, said in a place kept for it, so that nothing moves */
+  .dl, .prop { position: relative; }
+  .gone > :not(.gone-as) { opacity: .45; }
+  .gone-as { position: absolute; top: 10px; right: 14px; font: 600 12.5px/1.4 var(--sans); color: var(--ink);
+             background: var(--sunk); border-radius: 4px; padding: 1px 8px; }
+  .gone-as:empty { display: none; }
+  /* what is new while the page is open: in a corner of the window, whatever
+     the scroll, and taking no place in the page */
+  .review-new { position: fixed; top: 16px; right: 18px; z-index: 6; box-shadow: 0 6px 24px rgba(0, 0, 0, .18); border-radius: 8px; }
+  .review-new:empty { display: none; }
+  /* Approve's second step, in a fixed place, naming what it approves */
+  .confirm { position: fixed; left: 50%; bottom: 18px; transform: translateX(-50%); z-index: 6;
+             width: min(600px, calc(100vw - 32px)); padding: 12px 16px; border-radius: 10px; font-size: 14px;
+             background: var(--surface); border: 1px solid var(--line2); box-shadow: 0 8px 28px rgba(0, 0, 0, .2); }
+  .confirm[hidden] { display: none; }
+  .confirm p { margin: 0 0 6px; }
+  .confirm .acts { display: flex; gap: 6px; margin-top: 10px; }
   /* reviewed text: raw, every line, wrapped, read in the order it is stored */
   .rv { margin-top: 10px; font: 12.5px/1.6 var(--mono); background: var(--surface); border: 1px solid var(--line2);
         border-radius: 8px; overflow: hidden; }
-  .rv-l { display: grid; grid-template-columns: 1.4em minmax(0, 1fr) auto; column-gap: 6px; padding: 0 10px; overflow: hidden; }
+  .rv-l { display: grid; grid-template-columns: 1.4em minmax(0, 1fr); column-gap: 6px; padding: 0 10px; overflow: hidden; }
   .rv-l > .rv-t, .rv-raw { white-space: pre-wrap; overflow-wrap: anywhere; direction: ltr; unicode-bidi: bidi-override; }
   .rv-add { background: var(--ok-wash); }
   .rv-del { background: var(--err-wash); }
@@ -334,8 +351,10 @@
   .rv-esc { border: 1px solid var(--edit-line); background: var(--edit-hi); color: var(--edit-ink); border-radius: 3px;
             padding: 0 2px; margin: 0 1px; font: inherit; }
   .rv-mask { color: var(--ink3); font-style: italic; }
-  .rv-note { align-self: start; margin: 2px 0; font: 600 11.5px/1.5 var(--sans); color: var(--warn-ink); background: var(--warn);
-             border-radius: 4px; padding: 0 6px; white-space: nowrap; }
+  /* on a changed line: a character outside ASCII, its code point on hover, and
+     a word written in more than one script */
+  .rv-na { text-decoration: underline dotted var(--warn-ink); text-decoration-thickness: 2px; text-underline-offset: 3px; }
+  .rv-mix { background: var(--warn); border-radius: 3px; outline: 1px solid var(--warn-ink); }
   .ev-by { margin: 12px 0 0; font-size: 13.5px; font-weight: 600; color: var(--ink2); }
   .dl-err { margin-top: 2px; }
   .token { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin: 0 0 12px; font-size: 14px; }
@@ -407,7 +426,8 @@
   .demo-note p { margin: 0; }
   body.public .item.add, body.public .rail [data-key="secrets"], body.public a[href^="#/new"], body.public a[href="#/secrets"],
   body.public [data-act="edit-sample"], body.public [data-act="test-con"], body.public [data-act="golden"],
-  body.public [data-act="dlq"], body.public [data-act="decide"], body.public .filebox .bar .primary { display: none; }
+  body.public [data-act="dlq"], body.public [data-act="decide"], body.public [data-act="approve-ask"],
+  body.public .filebox .bar .primary { display: none; }
   .val.ro { cursor: default; background: var(--sunk); border-color: var(--line2); }
   .val.ro .n { color: var(--ink3); }
   #toast { position: fixed; bottom: 18px; right: 18px; max-width: 440px; padding: 11px 16px; border-radius: 10px;
@@ -604,18 +624,68 @@ const masked = v => maskDeep(parsed(v));
 // reorder what a line says show as escapes; their class is injected at serve
 // time from review::ESCAPED, one definition.
 const ESCAPED_RE = new RegExp(String.raw`{{ESCAPED}}`, 'gu');
+const ESCAPED_ONE = new RegExp(`^(?:${ESCAPED_RE.source})$`, 'u');
+// A character's code point, as U+0430.
+const codeOf = c => 'U+' + c.codePointAt(0).toString(16).toUpperCase().padStart(4, '0');
 // A character as it shows: \t, \r, else its code point in hex.
 const escapeOf = c => c === '\t' ? '\\t' : c === '\r' ? '\\r'
   : '\\u{' + c.codePointAt(0).toString(16).toUpperCase().padStart(4, '0') + '}';
+const MOVES = 'a character that prints nothing or moves text';
+const escapeHtml = (c, why) => `<span class="rv-esc" title="${codeOf(c)}, ${why}">${esc(escapeOf(c))}</span>`;
 // Raw text as HTML: each character as it is, but those as visible escapes.
 function rawHtml(text) {
   const s = String(text);
   let out = '', at = 0;
   for (const m of s.matchAll(ESCAPED_RE)) {
-    out += esc(s.slice(at, m.index)) + `<span class="rv-esc" title="U+${m[0].codePointAt(0).toString(16).toUpperCase().padStart(4, '0')}, a character that prints nothing or moves text">${esc(escapeOf(m[0]))}</span>`;
+    out += esc(s.slice(at, m.index)) + escapeHtml(m[0], MOVES);
     at = m.index + m[0].length;
   }
   return out + esc(s.slice(at));
+}
+// A changed line shows what each character is: one outside ASCII marked, its
+// code point on hover, so that a character that looks like another shows as
+// what it is; a mark that combines with the character before it as an escape;
+// and a word written in more than one script flagged.
+const MARK_RE = /\p{M}/u;
+const LETTER_RE = /\p{L}/u;
+const WORD_RE = /[\p{L}\p{M}\p{N}_]+/gu;
+const SCRIPTS = ['Latin', 'Greek', 'Cyrillic', 'Armenian', 'Georgian', 'Cherokee', 'Coptic', 'Hebrew', 'Arabic', 'Syriac',
+  'Thaana', 'Devanagari', 'Bengali', 'Gurmukhi', 'Gujarati', 'Oriya', 'Tamil', 'Telugu', 'Kannada', 'Malayalam', 'Sinhala',
+  'Thai', 'Lao', 'Tibetan', 'Myanmar', 'Khmer', 'Mongolian', 'Ethiopic', 'Runic', 'Ogham', 'Han', 'Hiragana', 'Katakana',
+  'Bopomofo', 'Hangul'].map(n => [n, new RegExp(`\\p{Script=${n}}`, 'u')]);
+// scripts that one language writes together read as one: Han with kana or Hangul
+const ONE_LANGUAGE = {Hiragana: 'Han', Katakana: 'Han', Bopomofo: 'Han', Hangul: 'Han'};
+// The scripts of a word's letters.
+function scriptsOf(word) {
+  const found = new Set();
+  for (const c of word) {
+    if (!LETTER_RE.test(c)) continue;
+    const s = c < '\x80' ? 'Latin' : (SCRIPTS.find(([, re]) => re.test(c)) || ['another script'])[0];
+    found.add(ONE_LANGUAGE[s] || s);
+  }
+  return [...found];
+}
+function charsHtml(s) {
+  let out = '';
+  for (const c of s) {
+    if (ESCAPED_ONE.test(c)) out += escapeHtml(c, MOVES);
+    else if (c < '\x80') out += esc(c);
+    else if (MARK_RE.test(c)) out += escapeHtml(c, 'a mark that combines with the character before it');
+    else out += `<span class="rv-na" title="${codeOf(c)}">${esc(c)}</span>`;
+  }
+  return out;
+}
+function changedHtml(text) {
+  const s = String(text);
+  let out = '', at = 0;
+  for (const m of s.matchAll(WORD_RE)) {
+    const scripts = /[^\x00-\x7f]/.test(m[0]) ? scriptsOf(m[0]) : [];
+    const word = charsHtml(m[0]);
+    out += charsHtml(s.slice(at, m.index)) + (scripts.length > 1
+      ? `<span class="rv-mix" title="One word in ${esc(scripts.join(' and '))}">${word}</span>` : word);
+    at = m.index + m[0].length;
+  }
+  return out + charsHtml(s.slice(at));
 }
 // SHA-256 of a text's UTF-8 bytes, in hex: what an approval names. Written out,
 // as a page served over plain HTTP has no crypto.subtle.
@@ -661,21 +731,72 @@ function sha256Hex(text) {
 const reviewText = p => [`${p.kind} ${(p.payload || {}).file}`,
   ...p.change.lines.map(([op, parts]) => op + parts.map(x => x === null ? 'hidden' : x).join(''))].join('\n');
 // A change as the person approving it reads it: every line, raw, the escapes
-// visible, a masked value as `hidden`, and where a secret value changes.
+// visible, a masked value as `hidden`, and on a changed line what each
+// character outside ASCII is.
 function changeHtml(lines) {
-  return `<div class="rv">${lines.map(([op, parts, secret]) => {
-    const text = parts.map(x => x === null ? '<span class="rv-mask">hidden</span>' : rawHtml(x)).join('');
+  return `<div class="rv">${lines.map(([op, parts]) => {
+    const changed = op === '+' || op === '-';
+    const text = parts.map(x => x === null ? '<span class="rv-mask">hidden</span>' : changed ? changedHtml(x) : rawHtml(x)).join('');
     if (op === '@' || op === '\\') return `<div class="rv-l ${op === '@' ? 'rv-at' : 'rv-nl'}"><span class="rv-t">${esc(op)}${text}</span></div>`;
     const kind = op === '+' ? 'rv-add' : op === '-' ? 'rv-del' : 'rv-ctx';
-    return `<div class="rv-l ${kind}"><span class="rv-op">${esc(op)}</span><span class="rv-t">${text}</span>${secret ? '<span class="rv-note">a secret value changes here</span>' : '<span></span>'}</div>`;
+    return `<div class="rv-l ${kind}"><span class="rv-op">${esc(op)}</span><span class="rv-t">${text}</span></div>`;
   }).join('')}</div>`;
 }
-// A literal's new value, whole: what the panel masks masked (maskDeep), and the
-// value hidden when a secret value changes.
-const literalValueHtml = (value, secret) => secret ? '<span class="rv-mask">hidden</span>, a secret value changes'
-  : `<code class="rv-raw">${rawHtml(JSON.stringify(maskDeep(value === undefined ? null : value)))}</code>`;
+const ago = ts => { const s = Math.max(0, Math.floor(Date.now() / 1000) - (ts || 0));
+  return s < 60 ? `${s} s` : s < 3600 ? `${Math.floor(s / 60)} min` : `${Math.floor(s / 3600)} h`; };
+// Evidence is the whole point of the queue: show it, below the change and as the
+// agent's own words, and if there is none say so plainly (approving blind is a
+// decision the operator should make on purpose).
+function evidenceBlock(p) {
+  const e = p.evidence;
+  const empty = e == null || e === '' || (Array.isArray(e) && !e.length) || (typeof e === 'object' && !Array.isArray(e) && !Object.keys(e).length);
+  if (empty) return `<p class="noev">${icon('alert')}No evidence attached: approving it is a blind change.</p>`;
+  return `<p class="ev-by">Evidence, written by the agent that proposed the change. Vejas has not checked it.</p>
+    <pre class="json rv-raw">${rawHtml(pretty(masked(e)))}</pre>`;
+}
+// A pending proposal as the person deciding it reads it, top to bottom: what it
+// changes, every line of it, the agent's evidence, then Approve. Approve opens
+// a confirmation bound to the change shown: the SHA-256 of its text as this
+// page read it, which the runtime checks against the change approving makes
+// (ADR-0024).
+function proposalCard(p) {
+  const pl = p.payload || {};
+  const lines = p.change && Array.isArray(p.change.lines) ? p.change.lines : null;
+  const sha = lines ? sha256Hex(reviewText(p)) : '';
+  const intact = !!lines && sha === p.change.sha256;
+  const count = op => lines ? lines.filter(l => l[0] === op).length : 0;
+  const what = p.kind === 'version' ? `A new version of <code>${rawHtml(pl.file || '?')}</code>`
+    : `<code>${rawHtml(pl.name || '?')}${pl.key && pl.key !== '-' ? '.' + rawHtml(pl.key) : ''}</code> in <code>${rawHtml(pl.file || '?')}</code>`;
+  const change = !lines ? `<p class="noev">${icon('alert')}This proposal holds no change to show, as it was made before proposals carried one. It cannot be approved: reject it, and propose it again.</p>`
+    : !intact ? `<p class="noev">${icon('alert')}The change shown here does not match the change the runtime holds. Reload the page before deciding.</p>`
+    : changeHtml(lines);
+  return `<div class="it prop" data-key="p-${esc(p.id)}"><span class="gone-as"></span>
+      <div>${what}</div>
+      <div class="muted">Proposed by <code>${esc(p.author || '?')}</code>, ${ago(p.created_at)} ago${lines ? ` · ${plural(count('+'), 'line')} added, ${count('-')} removed` : ''}</div>
+      ${change}${evidenceBlock(p)}
+      <div class="acts"><button class="btn small primary" type="button" data-act="approve-ask" data-id="${esc(p.id)}" data-sha="${esc(sha)}" data-file="${esc(pl.file || '')}" data-kind="${esc(p.kind)}" data-added="${count('+')}" data-removed="${count('-')}"${intact ? '' : ' disabled'}>Approve…</button><button class="btn small quiet" type="button" data-act="decide" data-id="${esc(p.id)}" data-do="reject">Reject</button></div></div>`;
+}
+// A decision takes a deliberate click (ADR-0024): never the second click of a
+// double click, nor one within a second of `since`: a decision made here, the
+// list drawn again, the confirmation opened.
+const SETTLE_MS = 1000;
+const clickActs = (detail, now, since) => detail <= 1 && since.every(t => !(now - t < SETTLE_MS));
+// What changed since the review page was drawn (`drawn`: the proposals then
+// pending, by id, and the dead letters, by sequence): how many proposals and
+// dead letters are new, the proposals drawn that were decided or expired
+// since, and the dead letters drawn that were replayed or discarded.
+function reviewDelta(drawn, now) {
+  const status = new Map(now.proposals.map(p => [p.id, p.status]));
+  const seqs = new Set(now.dlq.map(d => Number(d.seq)));
+  const fresh = now.proposals.filter(p => p.status === 'pending' && !drawn.proposals.has(p.id)).length
+    + now.dlq.filter(d => !drawn.dlq.has(Number(d.seq))).length;
+  const gone = [...drawn.proposals].filter(([id, was]) => was === 'pending' && status.get(id) !== 'pending')
+    .map(([id]) => [id, status.get(id) || 'gone']);
+  const goneDl = [...drawn.dlq].filter(seq => !seqs.has(seq));
+  return {fresh, gone, goneDl};
+}
 // (end of reviewed text: e2e/approval-shows-change.sh runs the lines above, from
-// "Reviewed text", under node, with the masks above them)
+// "Reviewed text", under node, with the masks and the helpers they use)
 
 // A live region rewritten under the reader keeps their place: the control they
 // had focused gets the focus back, the <details> they had opened stay open.
@@ -2051,84 +2172,77 @@ async function saveGolden(btn) {
 
 /* ---------- to review: dead letters and proposed changes ---------- */
 let approvalToken = '';
-let reviewSig = '';
+// The review page as it was drawn: the proposals pending then, by id, and the
+// dead letters, by sequence. A poll never draws it again (ADR-0024): what is
+// new waits behind "N new: show", and what was decided or handled since is
+// greyed where it stands, so that nothing moves under the pointer. Only the
+// person's "show" draws it again.
+let REVIEW = null;
+// Whether the dead letters and the proposals were read once: a page drawn
+// before that is drawn again, whole, by the poll that first reads them.
+let REVIEW_READ = false;
+// The approval the confirmation is bound to, taken at Approve's first click:
+// the id, the SHA-256 of the change the card showed, what it names, when it opened.
+let CONFIRM = null;
+let DECIDED_AT = 0, DRAWN_AT = 0, DECIDING = false;
 async function pageReview(view, r, hooks) {
   document.title = 'To review · Vejas';
-  reviewSig = '';
+  REVIEW = null; CONFIRM = null;
   view.innerHTML = `<div class="head"><h1>To review</h1></div>
     <p class="lede">What needs a person: events that could not be handled, and changes an agent proposes.</p>
-    <div id="review-body"></div>`;
+    <div id="review-body"></div>
+    <div id="review-new" class="review-new" aria-live="polite"></div>
+    <div id="confirm" class="confirm" role="dialog" aria-labelledby="confirm-title" hidden></div>`;
   hooks.after = () => reviewRefresh(true);
 }
-const ago = ts => { const s = Math.max(0, Math.floor(Date.now() / 1000) - (ts || 0));
-  return s < 60 ? `${s} s` : s < 3600 ? `${Math.floor(s / 60)} min` : `${Math.floor(s / 3600)} h`; };
-// A proposal that changes a credential: its value, and what it changes, stay hidden.
-// A proposal that sets a credential: by the literal's name, by the path of its
-// key, or as the value of a pair the literal holds ({name: 'Authorization',
-// value: …}, its `value`).
-function changesSecret(p) {
-  if (p.kind !== 'set_literal' && p.kind !== 'version') return false;
-  const pl = p.payload || {};
-  if (isSecretKey(pl.name || '') || secretPath(pl.key || '')) return true;
-  if (!pl.key || pl.key === '-') return false;
-  return S.surface.some(e => e.name === pl.name && baseName(e.file || '') === baseName(pl.file || '')
-    && hiddenAt(e.value, pl.key));
-}
-// A decided proposal in one line, keyed on its kind.
+// A decided proposal in one line, keyed on its kind: what it changed, and how
+// many lines.
 function proposalChange(p) {
   const pl = p.payload || {};
-  if (p.kind === 'version') return `A new version of <code>${rawHtml(baseName(pl.file || '?'))}</code>`;
+  const lines = p.change && Array.isArray(p.change.lines) ? p.change.lines : [];
+  const size = lines.length ? ` (${lines.filter(l => l[0] === '+').length} added, ${lines.filter(l => l[0] === '-').length} removed)` : '';
+  if (p.kind === 'version') return `A new version of <code>${rawHtml(baseName(pl.file || '?'))}</code>${size}`;
   if (p.kind === 'set_literal') {
-    const target = `${rawHtml(baseName(pl.file || '?'))}: ${rawHtml(pl.name || '?')}` + (pl.key && pl.key !== '-' ? '.' + rawHtml(pl.key) : '');
-    const secret = changesSecret(p) || (p.change && p.change.secret);
-    return `<code>${target}</code> ${icon('chev', 'sep')} <code>${secret ? 'hidden' : rawHtml(trunc(maskDeep(pl.value), 60))}</code>`;
+    return `<code>${rawHtml(baseName(pl.file || '?'))}: ${rawHtml(pl.name || '?')}${pl.key && pl.key !== '-' ? '.' + rawHtml(pl.key) : ''}</code>${size}`;
   }
-  return `<code>${esc(p.kind)}</code> ${rawHtml(trunc(JSON.stringify(maskDeep(pl)), 80))}`;
+  return `<code>${esc(p.kind)}</code>`;
 }
-// Evidence is the whole point of the queue: show it, below the change and as the
-// agent's own words, and if there is none say so plainly (approving blind is a
-// decision the operator should make on purpose).
-function evidenceBlock(p) {
-  const e = p.evidence;
-  const empty = e == null || e === '' || (Array.isArray(e) && !e.length) || (typeof e === 'object' && !Array.isArray(e) && !Object.keys(e).length);
-  if (empty) return `<p class="noev">${icon('alert')}No evidence attached: approving it is a blind change.</p>`;
-  // what the flow made before and after can carry the credential itself
-  if (changesSecret(p) || (p.change && p.change.secret)) return '<p class="muted">Evidence attached, not shown: the value it changes is a credential.</p>';
-  return `<p class="ev-by">Evidence, written by the agent that proposed the change. Vejas has not checked it.</p>
-    <pre class="json rv-raw">${rawHtml(pretty(masked(e)))}</pre>`;
-}
-// A pending proposal as the person deciding it reads it, top to bottom: what it
-// changes, every line of it (the new value whole for a literal), the agent's
-// evidence, then Approve. Approve names the change shown: the SHA-256 of its
-// text as this page read it, which the runtime checks against the change
-// approving makes (ADR-0024).
-function proposalCard(p) {
-  const pl = p.payload || {};
-  const lines = p.change && Array.isArray(p.change.lines) ? p.change.lines : null;
-  const sha = lines ? sha256Hex(reviewText(p)) : '';
-  const intact = !!lines && sha === p.change.sha256;
-  const count = op => lines ? lines.filter(l => l[0] === op).length : 0;
-  const what = p.kind === 'version' ? `A new version of <code>${rawHtml(pl.file || '?')}</code>`
-    : `<code>${rawHtml(pl.name || '?')}${pl.key && pl.key !== '-' ? '.' + rawHtml(pl.key) : ''}</code> in <code>${rawHtml(pl.file || '?')}</code>`;
-  const secret = changesSecret(p) || (p.change && p.change.secret);
-  const value = p.kind === 'set_literal' ? `<div class="prop-value">New value: ${literalValueHtml(pl.value, secret)}</div>` : '';
-  const change = !lines ? `<p class="noev">${icon('alert')}This proposal holds no change to show, as it was made before proposals carried one. It cannot be approved: reject it, and propose it again.</p>`
-    : !intact ? `<p class="noev">${icon('alert')}The change shown here does not match the change the runtime holds. Reload the page before deciding.</p>`
-    : changeHtml(lines);
-  return `<div class="it prop" data-key="p-${esc(p.id)}">
-      <div>${what}</div>
-      <div class="muted">Proposed by <code>${esc(p.author || '?')}</code>, ${ago(p.created_at)} ago${lines ? ` · ${plural(count('+'), 'line')} added, ${count('-')} removed` : ''}</div>
-      ${value}${change}${evidenceBlock(p)}
-      <div class="acts"><button class="btn small primary" type="button" data-act="decide" data-id="${esc(p.id)}" data-do="approve" data-sha="${esc(sha)}"${intact ? '' : ' disabled'}>Approve</button><button class="btn small quiet" type="button" data-act="decide" data-id="${esc(p.id)}" data-do="reject">Reject</button></div></div>`;
-}
+// The review page: drawn whole when forced (the page opens, the person asks
+// to see what is new), else what changed since marked where it stands.
 function reviewRefresh(force) {
   const body = $('#review-body');
   if (!body) return;
-  const sig = JSON.stringify([S.dlq.map(d => d.seq), S.proposals.map(p => p.id + p.status)]);
-  if (!force && sig === reviewSig) return;
-  // never pull the token field from under the cursor
-  if (!force && body.contains(document.activeElement) && document.activeElement.tagName === 'INPUT') return;
-  reviewSig = sig;
+  if (force || !REVIEW || !REVIEW.read) { reviewDraw(body); return; }
+  const d = reviewDelta(REVIEW, S);
+  for (const [id, status] of d.gone) {
+    REVIEW.proposals.set(id, status);
+    markGone($$('.prop', body).find(c => c.dataset.key === 'p-' + id), status);
+    if (CONFIRM && CONFIRM.id === id) closeConfirm();
+  }
+  for (const seq of d.goneDl) {
+    REVIEW.dlq.delete(seq);
+    markGone($$('.dl', body).find(c => c.dataset.key === 'dl-' + seq), 'handled');
+  }
+  const el = $('#review-new');
+  if (el) el.innerHTML = d.fresh ? `<button class="btn small" type="button" data-act="review-show">${d.fresh} new: show</button>` : '';
+}
+// A proposal or a dead letter decided or handled since the page was drawn:
+// greyed where it stands, its buttons off, what became of it said in a place
+// kept for it.
+function markGone(card, status) {
+  if (!card || card.classList.contains('gone')) return;
+  card.classList.add('gone');
+  for (const b of $$('button', card)) b.disabled = true;
+  const as = $('.gone-as', card);
+  if (as) as.textContent = status;
+}
+function reviewDraw(body) {
+  REVIEW = {proposals: new Map(S.proposals.filter(p => p.status === 'pending').map(p => [p.id, 'pending'])),
+            dlq: new Set(S.dlq.map(d => Number(d.seq))), read: REVIEW_READ};
+  DRAWN_AT = Date.now();
+  const fresh = $('#review-new');
+  if (fresh) fresh.innerHTML = '';
+  if (!REVIEW_READ) { body.innerHTML = '<p class="muted">Reading what needs a person…</p>'; return; }
   if (!S.dlq.length && !S.proposals.length) {
     body.innerHTML = `<div class="empty">${icon('inbox')}<p><b>Nothing to review.</b> Events that could not be handled, and changes agents propose, land here.</p></div>`;
     return;
@@ -2137,7 +2251,7 @@ function reviewRefresh(force) {
   const decided = S.proposals.filter(p => p.status !== 'pending').slice(0, 8);
   let html = `<section class="section" style="margin-top:0"><h2>Dead letters <span class="count">${S.dlq.length}</span></h2>
     <p>Events a connector or a flow could not handle, kept instead of lost. ${PUBLIC ? 'On this demo they stay as they are.' : 'Fix the cause first, then replay them. Discarding deletes them for good.'}</p>`;
-  html += S.dlq.length ? `<div class="list">${S.dlq.map(e => `<div class="it dl" data-key="dl-${Number(e.seq)}"><div>
+  html += S.dlq.length ? `<div class="list">${S.dlq.map(e => `<div class="it dl" data-key="dl-${Number(e.seq)}"><span class="gone-as"></span><div>
         <div>${unitLink(e.unit)} could not handle an event on <span class="subject">${esc(e.original_subject || '')}</span></div>
         <div class="dl-err bad">${esc(e.last_error || '')}</div>
         <details class="more"><summary>The event</summary><pre class="json">${esc(pretty(masked(e.payload || '')))}</pre></details></div>
@@ -2147,7 +2261,7 @@ function reviewRefresh(force) {
   html += '</section>';
   if (S.proposals.length) {
     html += `<section class="section"><h2>Changes proposed by agents <span class="count">${pending.length}</span></h2>
-      <p>An agent proposes, a person decides. Read the whole change before approving it: approving applies exactly the change shown, at once, and is refused if the file moved since. It takes the approval token, which is not the agent's: the agent that proposed cannot approve itself.</p>
+      <p>An agent proposes, a person decides. Read the whole change before approving it: approving applies exactly the change shown, at once, and is refused if the file moved since. A proposal never changes a credential: a person changes one in the secret store or in the repository. Approving takes the approval token, which is not the agent's: the agent that proposed cannot approve itself.</p>
       <div class="token"><label for="approval-token">Approval token</label><input type="password" id="approval-token" autocomplete="off" value="${esc(approvalToken)}"><span class="muted">Kept in this tab only, never stored.</span></div>
       ${pending.length ? `<div class="list">${pending.map(proposalCard).join('')}</div>`
         : '<p class="muted">No change is waiting for a decision.</p>'}
@@ -2186,24 +2300,61 @@ async function dlqAction(path, body) {
     const errs = r.errors || [];
     if (errs.length) toast((r.replayed ? `Replayed ${r.replayed}. ` : 'Not replayed. ') + errs[0], true);
     else toast(path.endsWith('replay') ? 'Replayed.' : 'Discarded.');
+    // what was handled is greyed where it stands
     await pollReview();
-    reviewRefresh(true);
   } catch (e) { fail(e); }
+}
+// Approve, first step: the confirmation opens in its fixed place, bound to the
+// proposal and to the SHA-256 of the change its card shows, taken now.
+function askApprove(b, ev) {
+  if (DECIDING || !clickActs(ev.detail, Date.now(), [DECIDED_AT, DRAWN_AT])) return;
+  if (!approvalToken) { toast('Enter the approval token first.', true); const t = $('#approval-token'); if (t) t.focus(); return; }
+  const el = $('#confirm');
+  if (!el) return;
+  const d = b.dataset;
+  CONFIRM = {id: d.id, sha: d.sha, file: d.file, kind: d.kind, added: Number(d.added), removed: Number(d.removed), at: Date.now()};
+  el.innerHTML = `<p id="confirm-title"><b>Approve this change?</b></p>
+    <p><code>${rawHtml(CONFIRM.file)}</code>, ${esc(CONFIRM.kind)}, proposal <code>${esc(CONFIRM.id)}</code>: ${plural(CONFIRM.added, 'line')} added, ${CONFIRM.removed} removed.</p>
+    <div class="acts"><button class="btn small primary" type="button" data-act="approve-confirm" disabled>Approve it</button><button class="btn small quiet" type="button" data-act="approve-cancel">Cancel</button></div>`;
+  el.hidden = false;
+  // it takes a click in its second second, not the one that opened it
+  const opened = CONFIRM;
+  setTimeout(() => { const go = $('[data-act="approve-confirm"]', el); if (go && CONFIRM === opened) go.disabled = false; }, SETTLE_MS);
+}
+function closeConfirm() {
+  CONFIRM = null;
+  const el = $('#confirm');
+  if (el) { el.hidden = true; el.innerHTML = ''; }
+}
+// Approve, second step: what the confirmation names, and nothing else.
+function confirmApprove(ev) {
+  if (!CONFIRM || DECIDING || !clickActs(ev.detail, Date.now(), [DECIDED_AT, DRAWN_AT, CONFIRM.at])) return;
+  const {id, sha} = CONFIRM;
+  closeConfirm();
+  decideProposal(id, 'approve', sha);
 }
 async function decideProposal(id, action, sha) {
   if (!approvalToken) { toast('Enter the approval token first.', true); const t = $('#approval-token'); if (t) t.focus(); return; }
   // an approval names the change shown, by the SHA-256 the card computed
   if (action === 'approve' && !/^[0-9a-f]{64}$/.test(sha || '')) { toast('This change cannot be approved from here: reload the page.', true); return; }
+  DECIDING = true; DECIDED_AT = Date.now();
   try {
     const res = await fetch('/proposals/' + enc(id) + '/' + action, {method: 'POST',
       headers: {'X-Approval-Token': approvalToken, 'Content-Type': 'application/json'},
       body: JSON.stringify(action === 'approve' ? {diff_sha256: sha} : {})});
     if (!res.ok) throw new Error(await res.text());
     toast(action === 'approve' ? 'Approved. The change is live.' : 'Rejected.');
-    await pollReview();
-    reviewRefresh(true);
+    // greyed where it stands: the list does not move
+    const status = action === 'approve' ? 'approved' : 'rejected';
+    if (REVIEW) REVIEW.proposals.set(id, status);
+    const body = $('#review-body');
+    if (body) markGone($$('.prop', body).find(c => c.dataset.key === 'p-' + id), status);
     if (action === 'approve') await loadCore();
   } catch (e) { fail(e); }
+  finally {
+    DECIDING = false; DECIDED_AT = Date.now();
+    await pollReview();
+  }
 }
 
 /* ---------- secrets: references and status, values write-only ---------- */
@@ -2283,7 +2434,11 @@ const ACTIONS = {
     if (purge && !confirm(seq ? 'Discard this event for good?' : 'Discard every dead letter for good?')) return;
     dlqAction(b.dataset.path, seq ? {seq: Number(seq)} : {});
   },
-  'decide': b => decideProposal(b.dataset.id, b.dataset.do, b.dataset.sha),
+  'decide': (b, ev) => { if (!DECIDING && clickActs(ev.detail, Date.now(), [DECIDED_AT, DRAWN_AT])) decideProposal(b.dataset.id, b.dataset.do); },
+  'approve-ask': (b, ev) => askApprove(b, ev),
+  'approve-confirm': (b, ev) => confirmApprove(ev),
+  'approve-cancel': () => closeConfirm(),
+  'review-show': () => reviewRefresh(true),
   'secret-set': b => setSecretRow(b),
   'test-con': b => testConnector(b),
   'map-clear': () => MAP && MAP.clear(),
@@ -2293,8 +2448,9 @@ document.addEventListener('click', ev => {
   const val = ev.target.closest('.val');
   if (val && !PUBLIC) { ev.preventDefault(); toggleEditor(val); return; }
   const b = ev.target.closest('[data-act]');
-  if (b && ACTIONS[b.dataset.act]) { ev.preventDefault(); ACTIONS[b.dataset.act](b); }
+  if (b && ACTIONS[b.dataset.act]) { ev.preventDefault(); ACTIONS[b.dataset.act](b, ev); }
 });
+document.addEventListener('keydown', ev => { if (ev.key === 'Escape' && CONFIRM) closeConfirm(); });
 
 /* ---------- live data ---------- */
 // What the page reads from the events ring. Activity reads the newest of all,
@@ -2331,12 +2487,16 @@ async function pollReview() {
   try {
     const [d, p] = await Promise.all([getJSON('/dlq'), PUBLIC ? {proposals: []} : getJSON('/proposals')]);
     S.dlq = d.dead_letters || []; S.proposals = p.proposals || [];
+    REVIEW_READ = true;
   } catch { return; }
   renderReviewCount();
   if (SHOWN && SHOWN.page === 'review') reviewRefresh();
 }
-// A live promote superseded by a git deploy (ADR-0021).
+// A live promote superseded by a git deploy (ADR-0021). Not on the review
+// page, where the banner would move the cards under the pointer: it shows when
+// the person leaves it.
 async function pollEvictions() {
+  if (SHOWN && SHOWN.page === 'review') return;
   try {
     const evs = (await getJSON('/evictions')).evictions || [];
     const el = $('#banner');

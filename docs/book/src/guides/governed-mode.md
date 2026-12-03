@@ -85,18 +85,25 @@ a credential of its own.
 2. **Human decides** — in the panel's **To review** page, or
    `POST /proposals/{id}/approve|reject` with the `X-Approval-Token`
    header, which is enough on its own even when `VEJAS_TOKEN` is set. The page
-   shows the whole change before Approve: every line it makes, raw, the
-   characters that print nothing or move text shown as escapes, the values it
-   masks masked. Below it comes the evidence, marked as the agent's. A
-   proposal with none is flagged loudly ("No evidence attached") — approving
-   blind is a deliberate act. An approval names the change it read:
-   `{"diff_sha256": "<hex>"}`, the SHA-256 of the change shown
-   (`change.sha256` in `GET /proposals`). Without it the approval is refused;
-   with another one, or on a file that moved since, the proposal expires.
+   shows the whole change before Approve, against the source the flow runs:
+   every line it makes, raw, the characters that print nothing or move text
+   shown as escapes, a character outside ASCII on a changed line marked, a
+   credential masked at its own value. Below it comes the evidence, marked
+   as the agent's. A proposal with none is flagged loudly ("No evidence
+   attached") — approving blind is a deliberate act. The page does not move
+   on its own: a new proposal waits behind "N new: show". Approve opens a
+   confirmation that names the proposal, and its own button approves. An
+   approval names the change it read: `{"diff_sha256": "<hex>"}`, the
+   SHA-256 of the change shown (`change.sha256` in `GET /proposals`).
+   Without it the approval is refused; with another one, or on a source that
+   moved since, the proposal expires.
 3. **On approve** — the change shown executes as a normal promote would
    (hot-reload, or a [cluster-wide version](change-safely.md) in 20 ms) and
-   is recorded. A version whose candidate does not parse, and a change past
-   500 lines or 64 KiB, are refused when proposed. A proposal names a flow's
+   is recorded. It is written where the source the flow runs comes from: a
+   version where one runs, otherwise the file. A version whose candidate
+   does not parse, a change past 500 lines or 64 KiB, and a change to a
+   credential are refused when proposed: a person changes a credential in
+   the secret store or in the repository. A proposal names a flow's
    file, `flows/<name>.vjs` or
    `packages/<pkg>/flows/<name>.vjs` of an enabled package, or outside a
    cluster a service's file, `services/<name>.vjs` or
