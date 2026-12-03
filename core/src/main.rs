@@ -839,6 +839,52 @@ fn canary_stop(root: &Path, file: &str) -> Result<Value, String> {
     }
 }
 
+/// Whether `inner`, a path relative to the root, names a file in `dir/` or in
+/// a package's `dir/`: `<dir>/<file>` or `packages/<pkg>/<dir>/<file>`, plain
+/// components only.
+fn in_unit_dir(inner: &Path, dir: &str) -> bool {
+    use std::path::Component;
+    let parts: Option<Vec<&std::ffi::OsStr>> = inner
+        .components()
+        .map(|c| match c {
+            Component::Normal(part) => Some(part),
+            _ => None,
+        })
+        .collect();
+    let is = |part: &std::ffi::OsStr, name: &str| part == std::ffi::OsStr::new(name);
+    match parts.as_deref() {
+        Some([d, _file]) => is(d, dir),
+        Some([packages, _pkg, d, _file]) => is(packages, "packages") && is(d, dir),
+        _ => false,
+    }
+}
+
+/// A flow's file, as `scan_all` runs one: `flows/<name>.vjs` or
+/// `packages/<pkg>/flows/<name>.vjs`, a name that does not start with `_`,
+/// under the path guard.
+fn flow_file(root: &Path, rel: &str) -> Option<PathBuf> {
+    let path = guard_path(root, rel)?;
+    let inner = path.strip_prefix(root).ok()?;
+    let name = inner.file_name()?.to_str()?;
+    (in_unit_dir(inner, "flows") && name.ends_with(".vjs") && !name.starts_with('_')).then_some(path)
+}
+
+/// In a cluster a promotion is a version overlay (ADR-0021), and only a flow's
+/// supervisor reads one. The engine reads a service from its file and a
+/// connector reads its manifest, so an overlay of either would change nothing
+/// that runs while the queue and the audit said it had.
+fn overlay_refusal(root: &Path, file: &str) -> Result<(), String> {
+    if flow_file(root, file).is_some() {
+        return Ok(());
+    }
+    Err(format!(
+        "clustered: {file} is not a flow, and in a cluster a promotion is a version overlay that \
+         only a flow reads. The engine reads a service from its file, and a connector reads its \
+         manifest, so this promotion would change nothing that runs. Change it through git \
+         (ADR-0020)."
+    ))
+}
+
 /// Promote a literal change as a cluster-wide VERSION (ADR-0021) instead of a
 /// local file write: compute the new source by applying set_literal to the
 /// current EFFECTIVE source (overlay-or-baseline), then publish it to
@@ -853,6 +899,7 @@ fn promote_version(
     actor: &str,
 ) -> Result<Value, String> {
     let path = guard_path(root, file).ok_or("path not allowed")?;
+    overlay_refusal(root, file)?;
     let baseline = fs::read_to_string(&path).map_err(|e| e.to_string())?;
     let unit = flow_proc_name(&path);
     let url = env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into());
@@ -969,13 +1016,13 @@ fn approval_authorized(request: &tiny_http::Request) -> bool {
 }
 
 /// The doors that belong to the human, not to the agent: deciding a proposal,
-/// and replaying or discarding dead letters. The panel holds the approval token
-/// and never the agent's `VEJAS_TOKEN`, so on these routes a valid approval
-/// token answers the write gate too. Otherwise a deployment with both tokens
-/// set, the documented production posture, leaves the human unable to approve
-/// from the panel.
+/// replaying or discarding dead letters, releasing a held message and probing a
+/// system. The panel holds the approval token and never the agent's
+/// `VEJAS_TOKEN`, so on these routes a valid approval token answers the write
+/// gate too. Otherwise a deployment with both tokens set, the posture governed
+/// mode requires, leaves the human unable to approve from the panel.
 fn is_human_route(path: &str) -> bool {
-    matches!(path, "/dlq/replay" | "/dlq/purge" | "/hold/release" | "/hold/probe")
+    matches!(path, "/dlq/replay" | "/dlq/purge" | "/hold/release" | "/hold/probe" | "/connectors/test")
         || (path.starts_with("/proposals/")
             && (path.ends_with("/approve") || path.ends_with("/reject")))
 }
@@ -1013,6 +1060,11 @@ fn submit_proposal(
         return Err("kind must be set_literal or version".into());
     }
     let file = payload["file"].as_str().ok_or("payload.file required")?.to_string();
+    // the approval would be refused (`apply_approved`): say so now, before a
+    // human reads the proposal
+    if cluster::clustered() {
+        overlay_refusal(root, &file)?;
+    }
     let url = env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into());
     let js = bus::connect(&url).map_err(|e| format!("NATS unreachable: {e}"))?.jetstream();
     let baseline = effective_source_hash(&js, root, &file)?;
@@ -1093,6 +1145,7 @@ fn apply_approved(
             let url = env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into());
             let js = bus::connect(&url)?.jetstream();
             if cluster::clustered() {
+                overlay_refusal(root, file)?;
                 let store = versions::open_store(&js).ok_or("version store unavailable")?;
                 let parent = versions::hash_content(&baseline);
                 versions::put_version(&store, &unit, candidate, &parent, actor, now_secs())?;
@@ -1185,13 +1238,31 @@ const HOLD_HUMAN_ACT: &str = "approval required: releasing a held message or pro
 /// Releasing a held message, or probing now (ADR-0040, point 5): human acts in
 /// governed mode, as a DLQ replay is.
 fn hold_http_gate(request: &tiny_http::Request) -> Result<(), (u16, String)> {
+    human_http_gate(request, HOLD_HUMAN_ACT)
+}
+
+const PROBE_HUMAN_ACT: &str = "approval required: testing a connector reaches its system, and a \
+    probe can act there (an http-out probe POSTs its TEST_BODY, an exec probe runs its CMD): a \
+    human action in governed mode: the panel, or X-Approval-Token (ADR-0024)";
+
+/// Testing a connector (`POST /connectors/test`): its probe reaches the
+/// system, as probing a held message does, so it is a human act in governed
+/// mode too.
+fn probe_http_gate(request: &tiny_http::Request) -> Result<(), (u16, String)> {
+    human_http_gate(request, PROBE_HUMAN_ACT)
+}
+
+/// A door that is the human's in governed mode: open outside it, and in it
+/// only to the approval credential. A wrong credential is 401, none is 409
+/// with `why`.
+fn human_http_gate(request: &tiny_http::Request, why: &str) -> Result<(), (u16, String)> {
     if !require_approval() || approval_authorized(request) {
         return Ok(());
     }
     if request.headers().iter().any(|h| h.field.equiv("x-approval-token")) {
         return Err((401, "unauthorized: X-Approval-Token required".into()));
     }
-    Err((409, HOLD_HUMAN_ACT.into()))
+    Err((409, why.into()))
 }
 
 /// Release the message a flow holds, or have it probe now (ADR-0040, point 5),
@@ -1254,13 +1325,149 @@ fn require_approval() -> bool {
         .map(|v| v == "1" || v == "true")
         .unwrap_or(false)
 }
+const APPROVAL_REQUIRED: &str = "approval required: submit a proposal (vejas_propose, or the panel) — \
+     a human approves it, see ADR-0024";
+
 fn approval_gate() -> Result<(), String> {
     if require_approval() {
-        Err("approval required: submit a proposal (vejas_propose, or the panel) — \
-             a human approves it, see ADR-0024"
-            .into())
+        Err(APPROVAL_REQUIRED.into())
     } else {
         Ok(())
+    }
+}
+
+/// Why governed mode does not start, if it does not (ADR-0024). The agent
+/// holds `VEJAS_TOKEN` for `/mcp`; without it the business API (`/api`), `/mcp`
+/// and every write take no credential at all, so an agent that reaches the
+/// port acts through `/api` with nothing in hand. The approval token is the
+/// human's: equal to `VEJAS_TOKEN`, the agent that proposes also approves.
+fn governed_start_refusal(write: Option<&str>, approval: Option<&str>) -> Option<&'static str> {
+    match (write, approval) {
+        (_, None) => Some(
+            "VEJAS_REQUIRE_APPROVAL is set but VEJAS_APPROVAL_TOKEN is not: refusing to start. \
+             The human approves with a credential of their own (ADR-0024). Set \
+             VEJAS_APPROVAL_TOKEN, different from VEJAS_TOKEN, and restart.",
+        ),
+        (None, _) => Some(
+            "VEJAS_REQUIRE_APPROVAL is set but VEJAS_TOKEN is not: refusing to start. Without \
+             it the business API (/api), /mcp and every write take no credential, so an agent \
+             that reaches this port acts through /api with no approval (ADR-0024). Set \
+             VEJAS_TOKEN, different from VEJAS_APPROVAL_TOKEN, and restart.",
+        ),
+        (Some(write), Some(approval)) if ct_eq(write, approval) => Some(
+            "VEJAS_REQUIRE_APPROVAL is set but VEJAS_TOKEN and VEJAS_APPROVAL_TOKEN are equal: \
+             refusing to start. The agent holds VEJAS_TOKEN, so with one value it would approve \
+             its own proposals (ADR-0024). Give them different values and restart.",
+        ),
+        _ => None,
+    }
+}
+
+/// What governed mode does with each built-in MCP tool (ADR-0024). The
+/// agent's door is this list: a tool that reads the runtime's state or runs in
+/// shadow is served; a change is refused, to be proposed instead; a human act
+/// waits for the approval credential; a tool that reaches a system and can act
+/// there is refused. A built-in tool the list does not name is refused too, so
+/// the list fails closed, and `the_governed_list_classifies_every_builtin_tool`
+/// fails on a tool `builtin_tools` lists and this does not. A tool a flow
+/// declares (`flow_…`) is not built in: it runs in shadow, a dry run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AgentDoor {
+    /// Reads the runtime's own state, or runs in shadow: served.
+    Serves,
+    /// A change: refused, and proposed instead (`approval_gate`).
+    Proposes,
+    /// A human act, on the approval credential (`dlq_agent_gate`).
+    HumanAct,
+    /// Reaches a system and can act there, or changes what runs: refused,
+    /// with why.
+    Refused(&'static str),
+}
+
+const AGENT_DOOR: &[(&str, AgentDoor)] = &[
+    ("vejas_topology", AgentDoor::Serves),
+    ("vejas_graph", AgentDoor::Serves),
+    ("vejas_surface", AgentDoor::Serves),
+    ("vejas_language", AgentDoor::Serves),
+    ("vejas_vpl_check", AgentDoor::Serves),
+    ("vejas_read", AgentDoor::Serves),
+    ("vejas_events", AgentDoor::Serves),
+    ("vejas_time_travel", AgentDoor::Serves),
+    ("vejas_canary_start", AgentDoor::Serves),
+    ("vejas_canary_status", AgentDoor::Serves),
+    ("vejas_canary_stop", AgentDoor::Serves),
+    ("vejas_propose", AgentDoor::Serves),
+    ("vejas_proposals", AgentDoor::Serves),
+    ("vejas_replay_literal", AgentDoor::Serves),
+    ("vejas_preview", AgentDoor::Serves),
+    ("vejas_run_flow", AgentDoor::Serves),
+    ("vejas_drivers", AgentDoor::Serves),
+    ("vejas_secrets", AgentDoor::Serves),
+    ("vejas_trace", AgentDoor::Serves),
+    ("vejas_dlq", AgentDoor::Serves),
+    ("sap_list", AgentDoor::Serves),
+    ("sap_describe", AgentDoor::Serves),
+    ("vejas_write_flow", AgentDoor::Proposes),
+    ("vejas_set_literal", AgentDoor::Proposes),
+    ("vejas_rollback_literal", AgentDoor::Proposes),
+    ("vejas_set_secret", AgentDoor::Proposes),
+    ("vejas_provision", AgentDoor::Proposes),
+    ("vejas_new_flow", AgentDoor::Proposes),
+    ("vejas_new_connector", AgentDoor::Proposes),
+    ("vejas_dlq_replay", AgentDoor::HumanAct),
+    ("vejas_dlq_purge", AgentDoor::HumanAct),
+    (
+        "sap_call",
+        AgentDoor::Refused(
+            "sap_call runs a function on the system behind the exec-rpc connector, and a \
+             function can change that system: an effect no human approved. Here a flow calls \
+             it, as code a human approved.",
+        ),
+    ),
+    (
+        "sap_send_idoc",
+        AgentDoor::Refused(
+            "sap_send_idoc sends a business document to the system behind the exec-rpc \
+             connector: an effect no human approved. Here a flow sends it, as code a human \
+             approved.",
+        ),
+    ),
+    (
+        "vejas_test_connector",
+        AgentDoor::Refused(
+            "a probe reaches the connector's system and can act there (an http-out probe \
+             POSTs its TEST_BODY, an exec probe runs its CMD). A human tests a connector from \
+             the panel, with the approval token.",
+        ),
+    ),
+    (
+        "vejas_reload",
+        AgentDoor::Refused(
+            "a reload starts, stops and restarts units, and in governed mode a human decides \
+             when code starts: a change an approval applies reloads on its own, and after a \
+             deploy the operator reloads.",
+        ),
+    ),
+];
+
+/// The list's word on a built-in tool, None when it names none.
+fn agent_door(name: &str) -> Option<AgentDoor> {
+    AGENT_DOOR.iter().find(|(n, _)| *n == name).map(|(_, door)| *door)
+}
+
+/// Why governed mode refuses a call of the tool `name`, None when it serves
+/// it. `flow_tool` says whether a flow declares a tool of that name.
+fn governed_refusal(name: &str, flow_tool: bool) -> Option<String> {
+    match agent_door(name) {
+        Some(AgentDoor::Serves) => None,
+        Some(AgentDoor::Proposes) => Some(APPROVAL_REQUIRED.into()),
+        Some(AgentDoor::HumanAct) => Some(DLQ_HUMAN_ACT.into()),
+        Some(AgentDoor::Refused(why)) => Some(format!("refused in governed mode: {why}")),
+        None if flow_tool => None,
+        None => Some(format!(
+            "refused in governed mode: {name} is not on the list of the tools an agent may call \
+             (ADR-0024)"
+        )),
     }
 }
 
@@ -4813,6 +5020,63 @@ fn guard_path(root: &Path, rel: &str) -> Option<PathBuf> {
     }
 }
 
+/// The largest detect unit `vejas_vpl_check` reads.
+const DETECT_READ_MAX: u64 = 1 << 20;
+
+/// `read_detect`'s one answer to a path outside the detect tree.
+fn detect_refusal(rel: &str) -> String {
+    format!("vejas_vpl_check reads a .vpl file in detects/ or in a package's detects/: {rel} is not one")
+}
+
+/// The source of a detect unit, for `vejas_vpl_check`: a `.vpl` file in
+/// `detects/` or in a package's `detects/`, a regular file whose directory is
+/// under the root, of 1 MiB at most. Any other path gets one answer, the same
+/// whether a file is there or not, so the check says nothing of the files
+/// outside that tree. It used to read any path the host let it, `/dev/zero`
+/// until the instance ran out of memory.
+fn read_detect(root: &Path, rel: &str) -> Result<String, String> {
+    use std::io::Read;
+    let refused = || detect_refusal(rel);
+    if rel.contains("..") {
+        return Err(refused());
+    }
+    let mut inner = rel.trim_start_matches("./");
+    if let Ok(stripped) = Path::new(inner).strip_prefix(root) {
+        inner = stripped.to_str().ok_or_else(refused)?;
+    }
+    if !in_unit_dir(Path::new(inner), "detects") || !inner.ends_with(".vpl") {
+        return Err(refused());
+    }
+    let path = root.join(inner);
+    // Its directory is the root's, whatever links lead there, and the file is
+    // no link itself: then the file is in the tree, and what follows may say
+    // whether it is there.
+    let canon_root = root.canonicalize().map_err(|_| refused())?;
+    let dir = path.parent().and_then(|d| d.canonicalize().ok()).ok_or_else(refused)?;
+    if !dir.starts_with(&canon_root) {
+        return Err(refused());
+    }
+    let meta = match fs::symlink_metadata(&path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(format!("no detect unit at {rel}"));
+        }
+        Err(_) => return Err(refused()),
+    };
+    // symlink_metadata does not follow a link: a link is no file here
+    if !meta.file_type().is_file() {
+        return Err(refused());
+    }
+    let mut bytes = Vec::new();
+    fs::File::open(&path)
+        .and_then(|file| file.take(DETECT_READ_MAX + 1).read_to_end(&mut bytes))
+        .map_err(|_| refused())?;
+    if bytes.len() as u64 > DETECT_READ_MAX {
+        return Err(format!("{rel} is larger than 1 MiB: vejas_vpl_check reads 1 MiB at most"));
+    }
+    String::from_utf8(bytes).map_err(|_| format!("{rel} is not UTF-8 text"))
+}
+
 // ───────────────────────── agent generation ─────────────────────────
 
 /// The single-source VejasScript reference: served to agents over MCP
@@ -6443,6 +6707,22 @@ fn tool_flows(root: &Path) -> Vec<(String, String, String)> {
 }
 
 fn mcp_tools(root: &Path) -> Value {
+    let mut tools = builtin_tools(agent_available());
+    // flow-as-tool: dynamic tools declared by `tool "..."` in a flow/service
+    for (name, _file, desc) in tool_flows(root) {
+        tools.push(json!({
+            "name": name,
+            "description": desc,
+            "inputSchema": {"type": "object", "description": "the input event for this flow"},
+        }));
+    }
+    Value::Array(tools)
+}
+
+/// The tools the runtime itself serves over MCP. `with_agent` adds those that
+/// generate by prompt, which need an agent CLI. Governed mode serves them as
+/// `AGENT_DOOR` says.
+fn builtin_tools(with_agent: bool) -> Vec<Value> {
     let obj = |props: Value, req: Vec<&str>| {
         json!({"type": "object", "properties": props, "required": req})
     };
@@ -6451,7 +6731,7 @@ fn mcp_tools(root: &Path) -> Value {
         json!({"name": "vejas_graph", "description": "The pipeline graph: sources, flows, composed services, destinations, connectors.", "inputSchema": obj(json!({}), vec![])}),
         json!({"name": "vejas_surface", "description": "The business surface of every flow: mappings, transcoding tables, constants.", "inputSchema": obj(json!({}), vec![])}),
         json!({"name": "vejas_language", "description": "The VejasScript reference: grammar, builtins, and the rules for flow files and connector manifests. Read this before writing any .vjs.", "inputSchema": obj(json!({}), vec![])}),
-        json!({"name": "vejas_vpl_check", "description": "Check a detect unit (a VPL program under detects/, run by the embedded Varpulis engine — ADR-0031): the engine's own verdict, the same refusal a running unit would give. Returns {ok} or {ok:false, error}.", "inputSchema": obj(json!({"file": {"type": "string", "description": "path of the .vpl file"}}), vec!["file"])}),
+        json!({"name": "vejas_vpl_check", "description": "Check a detect unit (a VPL program in detects/ or in a package's detects/, run by the embedded Varpulis engine — ADR-0031): the engine's own verdict, the same refusal a running unit would give. Reads a .vpl file of 1 MiB at most in those directories, and no other file. Returns {ok} or {ok:false, error}.", "inputSchema": obj(json!({"file": {"type": "string", "description": "path of the .vpl file, as detects/<name>.vpl or packages/<pkg>/detects/<name>.vpl"}}), vec!["file"])}),
         json!({"name": "vejas_read", "description": "Read a script file (.vjs) or fixture (.json).", "inputSchema": obj(json!({"path": {"type": "string"}}), vec!["path"])}),
         json!({"name": "vejas_write_flow", "description": "Create or overwrite a .vjs script (parse-validated, hot-reloaded) or a .json fixture. path under flows/, connectors/, or packages/<pkg>/flows|services|fixtures.", "inputSchema": obj(json!({"path": {"type": "string"}, "content": {"type": "string"}}), vec!["path", "content"])}),
         json!({"name": "vejas_set_literal", "description": "Rewrite one literal of the business surface in place (constant, or a table/mapping entry via key).", "inputSchema": obj(json!({"file": {"type": "string"}, "name": {"type": "string"}, "key": {"type": "string", "description": "entry key, or '-' for a whole constant"}, "value": {}}), vec!["file", "name", "value"])}),
@@ -6466,16 +6746,16 @@ fn mcp_tools(root: &Path) -> Value {
         json!({"name": "vejas_preview", "description": "Run a flow on its fixture and return the emitted messages plus the final pipeline.", "inputSchema": obj(json!({"file": {"type": "string"}}), vec!["file"])}),
         json!({"name": "vejas_run_flow", "description": "Run any flow on a supplied input event and return its emits with their options (does not touch the bus). A flow that reads `envelope` is given the optional envelope ({key, headers, time, id, subject}), else an empty one.", "inputSchema": obj(json!({"file": {"type": "string"}, "input": {"type": "object"}, "envelope": {"type": "object"}}), vec!["file", "input"])}),
         json!({"name": "vejas_events", "description": "The most recent events processed by the flows — subject, ok/error, emitted subjects, payload preview — newest first. Optional filter: flow (e.g. \"flow:stripe_alerts\").", "inputSchema": obj(json!({"flow": {"type": "string"}}), vec![])}),
-        json!({"name": "vejas_reload", "description": "Rescan flows and packages; start new, stop removed, restart changed.", "inputSchema": obj(json!({}), vec![])}),
+        json!({"name": "vejas_reload", "description": "Rescan flows and packages; start new, stop removed, restart changed. Refused in governed mode, where a human decides when code starts: a change an approval applies reloads on its own.", "inputSchema": obj(json!({}), vec![])}),
         json!({"name": "vejas_drivers", "description": "List the available connector drivers (name, kind, description) for writing connector manifests.", "inputSchema": obj(json!({}), vec![])}),
         json!({"name": "vejas_secrets", "description": "The secret references declared by flows and connectors, who uses each, and whether it RESOLVES against the store — references and statuses only, never values.", "inputSchema": obj(json!({}), vec![])}),
         json!({"name": "vejas_set_secret", "description": "Write one secret value into the store (rotation included) and restart the units that reference it. WRITE-ONLY: no surface ever returns the value.", "inputSchema": obj(json!({"ref": {"type": "string", "description": "the secret(\"path/key\") reference"}, "value": {"type": "string"}}), vec!["ref", "value"])}),
-        json!({"name": "vejas_test_connector", "description": "Synchronously test one connector instance: evaluate its manifest with the real secrets, reach the remote side with the driver's probe, touch nothing. Returns {ok, detail} in plain words.", "inputSchema": obj(json!({"file": {"type": "string"}}), vec!["file"])}),
+        json!({"name": "vejas_test_connector", "description": "Synchronously test one connector instance: evaluate its manifest with the real secrets and reach the remote side with the driver's probe, which can act there (an http-out probe POSTs its TEST_BODY, an exec probe runs its CMD). Returns {ok, detail} in plain words. Refused in governed mode: a human tests a connector from the panel, with the approval token.", "inputSchema": obj(json!({"file": {"type": "string"}}), vec!["file"])}),
         json!({"name": "vejas_provision", "description": "Instantiate a tenant package from a template (templates/<name>/, ${param} substitution, every file parse-checked, hot-started). Returns created files, started units and the secret references left to write. Refuses an existing package unless force (which overwrites template-rendered files).", "inputSchema": obj(json!({"template": {"type": "string"}, "tenant_slug": {"type": "string"}, "params": {"type": "object"}, "force": {"type": "boolean"}}), vec!["template", "tenant_slug"])}),
         json!({"name": "sap_list", "description": "List SAP function modules (BAPIs/RFCs) on the live system whose name matches a pattern (SAP wildcards, e.g. \"BAPI_USER*\"). Needs an exec-rpc SAP connector running (driver \"exec-rpc\").", "inputSchema": obj(json!({"pattern": {"type": "string"}}), vec![])}),
         json!({"name": "sap_describe", "description": "Describe a SAP function module's interface: every parameter's name, direction (import/export/changing/tables), type and length. Read this before sap_call.", "inputSchema": obj(json!({"func": {"type": "string"}}), vec!["func"])}),
-        json!({"name": "sap_call", "description": "Call a SAP function module (BAPI/RFC) on the live system and return its outputs. `import` values may be scalars, structures (a JSON object) or tables (an array of row objects); every EXPORT/CHANGING scalar & structure and every TABLES parameter comes back auto-marshalled from metadata. `max_rows` caps table output. E.g. func=\"RFC_READ_TABLE\", import={\"QUERY_TABLE\":\"T000\"}.", "inputSchema": obj(json!({"func": {"type": "string"}, "import": {"type": "object"}, "max_rows": {"type": "integer"}}), vec!["func"])}),
-        json!({"name": "sap_send_idoc", "description": "Send an IDoc INTO SAP via transactional RFC (exactly-once). `control` is the EDI_DC40 control record (e.g. {TABNAM:\"EDI_DC40\", IDOCTYP:\"MATMAS05\", MESTYP:\"MATMAS\", SNDPRN, SNDPRT:\"LS\", RCVPRN, RCVPRT:\"LS\", DIRECT:\"2\"}); `data` is the array of EDI_DD40 segments ({SEGNAM, SDATA}). Pass a stable `tid` (24 chars) derived from an idempotency key for dedup across retries; omit for a fresh one. Returns the transaction id.", "inputSchema": obj(json!({"control": {"type": "object"}, "data": {"type": "array"}, "tid": {"type": "string"}}), vec!["control", "data"])}),
+        json!({"name": "sap_call", "description": "Call a SAP function module (BAPI/RFC) on the live system and return its outputs. `import` values may be scalars, structures (a JSON object) or tables (an array of row objects); every EXPORT/CHANGING scalar & structure and every TABLES parameter comes back auto-marshalled from metadata. `max_rows` caps table output. E.g. func=\"RFC_READ_TABLE\", import={\"QUERY_TABLE\":\"T000\"}. Refused in governed mode: a function can change the system, and no human approved the call.", "inputSchema": obj(json!({"func": {"type": "string"}, "import": {"type": "object"}, "max_rows": {"type": "integer"}}), vec!["func"])}),
+        json!({"name": "sap_send_idoc", "description": "Send an IDoc INTO SAP via transactional RFC (exactly-once). `control` is the EDI_DC40 control record (e.g. {TABNAM:\"EDI_DC40\", IDOCTYP:\"MATMAS05\", MESTYP:\"MATMAS\", SNDPRN, SNDPRT:\"LS\", RCVPRN, RCVPRT:\"LS\", DIRECT:\"2\"}); `data` is the array of EDI_DD40 segments ({SEGNAM, SDATA}). Pass a stable `tid` (24 chars) derived from an idempotency key for dedup across retries; omit for a fresh one. Returns the transaction id. Refused in governed mode: no human approved the send.", "inputSchema": obj(json!({"control": {"type": "object"}, "data": {"type": "array"}, "tid": {"type": "string"}}), vec!["control", "data"])}),
         json!({"name": "vejas_trace", "description": "What happened to one business event, end to end, from the trace record (ADR-0034). With `trace_id` (32 hex digits, as /events, vejas_events and every dead letter give it): every hop the event went through, in the order they started: unit, subject, delivery attempt, flow version, the subjects it emitted, the payload it received (credential-named keys masked, vault values taken out), the statements each flow ran with their line of code, a sink's downstream answer, the error and whether it was dead-lettered. With `search` instead (an order number, a customer id, any text): the latest traces whose payloads, subjects, units or errors mention it, newest first; read one of them by its trace_id. Answer from the record, not from a guess.", "inputSchema": obj(json!({"trace_id": {"type": "string"}, "search": {"type": "string"}, "limit": {"type": "integer"}}), vec![])}),
         json!({"name": "vejas_dlq", "description": "List dead letters — poison messages parked in the DLQ (ADR-0015) instead of dropped: unit, original subject, attempts, last error, payload, each with a `seq` for replay/purge. Newest first, at most 200; a payload past 16 KB is cut there.", "inputSchema": obj(json!({"limit": {"type": "integer"}}), vec![])}),
         json!({"name": "vejas_dlq_replay", "description": "Replay dead letters — re-inject each to its ORIGINAL subject, for the unit it died in alone (no other consumer of the subject runs it), so the (now corrected) flow reprocesses it, then remove it from the DLQ. The letter of an alert a stream refused (`emit`) goes to its subject for every reader. A letter that no unit would take (its unit removed, or reading another subject now) stays, and `errors` says why, as does one whose payload was cut to fit (`cut`). Target one by `seq`, a whole `unit`, or all (omit both); several go back in the order their events came on the bus. Do this AFTER fixing the cause (vejas_set_literal, previewed with vejas_replay_literal). Refused in governed mode: a human replays them in the panel, after approving the fix.", "inputSchema": obj(json!({"seq": {"type": "integer"}, "unit": {"type": "string"}}), vec![])}),
@@ -6483,23 +6763,24 @@ fn mcp_tools(root: &Path) -> Value {
     ];
     // generation-by-prompt shells out to the agent CLI: only advertised where
     // one exists (the stock container has none — external agents write .vjs)
-    if agent_available() {
+    if with_agent {
         tools.push(json!({"name": "vejas_new_flow", "description": "Ask the agent to write a new VejasScript flow from a natural-language request; it lands running.", "inputSchema": obj(json!({"prompt": {"type": "string"}}), vec!["prompt"])}));
         tools.push(json!({"name": "vejas_new_connector", "description": "Ask the agent to write a new connector manifest from a natural-language request (picks a driver, writes config, uses secret() for credentials); it lands running.", "inputSchema": obj(json!({"prompt": {"type": "string"}}), vec!["prompt"])}));
     }
-    // flow-as-tool: dynamic tools declared by `tool "..."` in a flow/service
-    for (name, _file, desc) in tool_flows(root) {
-        tools.push(json!({
-            "name": name,
-            "description": desc,
-            "inputSchema": {"type": "object", "description": "the input event for this flow"},
-        }));
-    }
-    Value::Array(tools)
+    tools
 }
 
 fn mcp_call(root: &Path, registry: &Registry, name: &str, args: &Value) -> Result<Value, String> {
     let text = |v: String| Ok(json!({"content": [{"type": "text", "text": v}]}));
+    // Governed mode serves what its list says, and a tool it does not know only
+    // when a flow declares it (ADR-0024): the arms below gate their own writes
+    // too, and this stops the tools that act before any of them runs.
+    if require_approval() {
+        let flow_tool = agent_door(name).is_none() && tool_flows(root).iter().any(|(n, _, _)| n == name);
+        if let Some(why) = governed_refusal(name, flow_tool) {
+            return Err(why);
+        }
+    }
     match name {
         "vejas_topology" => text(as_shown(topology_json(registry)).to_string()),
         "vejas_graph" => text(graph_json(root).to_string()),
@@ -6512,9 +6793,7 @@ fn mcp_call(root: &Path, registry: &Registry, name: &str, args: &Value) -> Resul
         "vejas_language" => text(LANGUAGE_VJS.to_string()),
         "vejas_vpl_check" => {
             let file = args["file"].as_str().ok_or("file required")?;
-            let src = fs::read_to_string(root.join(file))
-                .or_else(|_| fs::read_to_string(file))
-                .map_err(|e| e.to_string())?;
+            let src = read_detect(root, file)?;
             match check_detect(&src) {
                 Ok(()) => text(json!({"ok": true, "file": file}).to_string()),
                 Err(e) => text(json!({"ok": false, "file": file, "error": e}).to_string()),
@@ -7262,6 +7541,9 @@ fn handle_request(mut request: tiny_http::Request, registry: Registry, root: Pat
             }
         }
         (tiny_http::Method::Post, "/connectors/test") => {
+            if let Err((code, e)) = probe_http_gate(&request) {
+                return respond(request, code, e, "text/plain");
+            }
             let body = read_body(&mut request);
             let Some(file) = body["file"].as_str() else {
                 return respond(request, 400, "need file".into(), "text/plain");
@@ -7871,16 +8153,16 @@ fn main() {
     let addr = env::var("VEJAS_HTTP_ADDR").unwrap_or_else(|_| DEFAULT_HTTP_ADDR.into());
     let registry: Registry = Arc::new(Mutex::new(HashMap::new()));
 
-    // Governed-change mode (ADR-0024): refuse to boot without the DISTINCT approval
-    // credential. A governance mode whose approve door shares the agent's VEJAS_TOKEN
-    // is a governance mode in name only — the agent that proposes could also approve.
-    if require_approval() && approval_token().is_none() {
-        eprintln!(
-            "[vejas] VEJAS_REQUIRE_APPROVAL is set but VEJAS_APPROVAL_TOKEN is not — \
-             refusing to start: the approval credential MUST be distinct from the \
-             agent's VEJAS_TOKEN (ADR-0024). Set VEJAS_APPROVAL_TOKEN and restart."
-        );
-        std::process::exit(1);
+    // Governed-change mode (ADR-0024): refuse to boot without both credentials, or
+    // with one value for both. A governance mode whose approve door shares the
+    // agent's VEJAS_TOKEN is a governance mode in name only (the agent that
+    // proposes could also approve), and one without VEJAS_TOKEN leaves the
+    // business API open to anyone, the agent included.
+    if require_approval() {
+        if let Some(why) = governed_start_refusal(write_token().as_deref(), approval_token().as_deref()) {
+            eprintln!("[vejas] {why}");
+            std::process::exit(1);
+        }
     }
     if require_approval() {
         eprintln!(
@@ -9499,5 +9781,175 @@ mod http_limits_tests {
         drop(held);
         thread::sleep(Duration::from_millis(200));
         assert!(healthz(addr).contains("200 OK"), "back once they are gone");
+    }
+}
+
+/// The doors governed mode keeps (ADR-0024): what an agent may call, the start
+/// it refuses, the detect reader and what a cluster promotes.
+#[cfg(test)]
+mod governed_doors_tests {
+    use super::*;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("vejas-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn the_governed_list_classifies_every_builtin_tool() {
+        let tools = builtin_tools(true);
+        let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+        for name in &names {
+            assert!(
+                agent_door(name).is_some(),
+                "{name} is a built-in tool AGENT_DOOR does not classify: say what governed mode does with it"
+            );
+        }
+        for (name, _) in AGENT_DOOR {
+            assert!(names.contains(name), "AGENT_DOOR names {name}, which no built-in tool is");
+            assert_eq!(AGENT_DOOR.iter().filter(|(n, _)| n == name).count(), 1, "{name} twice");
+        }
+    }
+
+    #[test]
+    fn governed_mode_refuses_the_tools_that_reach_a_system_or_change_what_runs() {
+        for name in ["sap_call", "sap_send_idoc", "vejas_test_connector", "vejas_reload"] {
+            let why = governed_refusal(name, false).unwrap_or_else(|| panic!("{name} served"));
+            assert!(why.starts_with("refused in governed mode: "), "{name}: {why}");
+        }
+        for name in ["vejas_write_flow", "vejas_set_literal", "vejas_rollback_literal", "vejas_set_secret", "vejas_provision", "vejas_new_flow", "vejas_new_connector"] {
+            assert_eq!(governed_refusal(name, false).as_deref(), Some(APPROVAL_REQUIRED), "{name}");
+        }
+        for name in ["vejas_dlq_replay", "vejas_dlq_purge"] {
+            assert_eq!(governed_refusal(name, false).as_deref(), Some(DLQ_HUMAN_ACT), "{name}");
+        }
+        for name in ["vejas_topology", "vejas_read", "vejas_vpl_check", "vejas_propose", "vejas_time_travel", "sap_list", "sap_describe"] {
+            assert_eq!(governed_refusal(name, false), None, "{name}");
+        }
+    }
+
+    #[test]
+    fn governed_mode_refuses_a_tool_its_list_does_not_name() {
+        // a built-in added without its line in AGENT_DOOR is refused (fails closed)
+        let why = governed_refusal("vejas_brand_new", false).expect("an unlisted tool served");
+        assert!(why.contains("not on the list"), "{why}");
+        // a tool a flow declares keeps its shadow run
+        assert_eq!(governed_refusal("flow_orders", true), None);
+        // a flow_ name no flow declares is no flow tool
+        assert!(governed_refusal("flow_orders", false).is_some());
+    }
+
+    #[test]
+    fn governed_mode_starts_only_with_two_different_tokens() {
+        let refusal = |w: Option<&str>, a: Option<&str>| governed_start_refusal(w, a);
+        assert!(refusal(None, None).unwrap().contains("VEJAS_APPROVAL_TOKEN is not"));
+        assert!(refusal(Some("agent"), None).unwrap().contains("VEJAS_APPROVAL_TOKEN is not"));
+        assert!(refusal(None, Some("human")).unwrap().contains("VEJAS_TOKEN is not"));
+        assert!(refusal(Some("same"), Some("same")).unwrap().contains("are equal"));
+        assert_eq!(refusal(Some("agent"), Some("human")), None);
+    }
+
+    #[test]
+    fn a_connector_test_is_a_human_route() {
+        assert!(is_human_route("/connectors/test"));
+        assert!(!is_human_route("/connectors/new"));
+    }
+
+    #[test]
+    fn vpl_check_reads_a_detect_unit_and_nothing_else() {
+        let root = scratch("vplread");
+        let outside = scratch("vplread-out");
+        fs::create_dir_all(root.join("detects")).unwrap();
+        fs::create_dir_all(root.join("packages/p/detects")).unwrap();
+        fs::create_dir_all(root.join("flows")).unwrap();
+        fs::write(root.join("detects/a.vpl"), "event A:\n    id: str\n").unwrap();
+        fs::write(root.join("packages/p/detects/b.vpl"), "event B:\n    id: str\n").unwrap();
+        fs::write(root.join("flows/c.vpl"), "event C:\n    id: str\n").unwrap();
+        fs::write(root.join("detects/notes.txt"), "x").unwrap();
+        fs::create_dir_all(root.join("detects/d.vpl")).unwrap();
+        fs::create_dir_all(root.join("detects/sub")).unwrap();
+        fs::write(root.join("detects/sub/e.vpl"), "x").unwrap();
+        fs::write(outside.join("secret.vpl"), "TOP SECRET").unwrap();
+        fs::create_dir_all(root.join("notpackages/p/detects")).unwrap();
+        fs::write(root.join("notpackages/p/detects/b.vpl"), "x").unwrap();
+
+        // a detect unit, however its path is written
+        assert!(read_detect(&root, "detects/a.vpl").unwrap().starts_with("event A"));
+        assert!(read_detect(&root, "./detects/a.vpl").is_ok());
+        assert!(read_detect(&root, root.join("detects/a.vpl").to_str().unwrap()).is_ok());
+        assert!(read_detect(&root, "packages/p/detects/b.vpl").unwrap().starts_with("event B"));
+        // a missing one inside the tree says so
+        assert!(read_detect(&root, "detects/missing.vpl").unwrap_err().contains("no detect unit"));
+
+        // anything else gets one answer, whether a file is there or not
+        let refused = |rel: &str| assert_eq!(read_detect(&root, rel), Err(detect_refusal(rel)), "{rel}");
+        refused("/nonexistent-vejas/x.vpl");
+        let secret = outside.join("secret.vpl");
+        for rel in [
+            secret.to_str().unwrap(),
+            "/etc/passwd",
+            "/dev/zero",
+            "flows/c.vpl",
+            "detects/notes.txt",
+            "detects/d.vpl",
+            "detects/sub/e.vpl",
+            "detects/../flows/c.vpl",
+            "packages/p/../../detects/a.vpl",
+            "packages/p/flows/x.vpl",
+            "packages/detects/a.vpl",
+            "notpackages/p/detects/b.vpl",
+            "detects",
+            "",
+        ] {
+            refused(rel);
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            // a link to a file outside the root, in detects/
+            symlink(&secret, root.join("detects/link.vpl")).unwrap();
+            refused("detects/link.vpl");
+            // a link in detects/ to a detect unit is no unit either
+            symlink(root.join("detects/a.vpl"), root.join("detects/inner.vpl")).unwrap();
+            refused("detects/inner.vpl");
+            // a package's detects/ that leads outside the root
+            fs::create_dir_all(root.join("packages/q")).unwrap();
+            symlink(&outside, root.join("packages/q/detects")).unwrap();
+            refused("packages/q/detects/secret.vpl");
+            refused("packages/q/detects/absent.vpl");
+        }
+
+        // 1 MiB at most
+        fs::write(root.join("detects/full.vpl"), vec![b'a'; DETECT_READ_MAX as usize]).unwrap();
+        assert_eq!(read_detect(&root, "detects/full.vpl").unwrap().len(), DETECT_READ_MAX as usize);
+        fs::write(root.join("detects/big.vpl"), vec![b'a'; DETECT_READ_MAX as usize + 1]).unwrap();
+        assert!(read_detect(&root, "detects/big.vpl").unwrap_err().contains("larger than 1 MiB"));
+
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn a_cluster_promotes_a_flow_only() {
+        let root = scratch("overlay-scope");
+        for dir in ["flows/fixtures", "services", "connectors", "packages/p/flows", "packages/p/services"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        for file in ["flows/f.vjs", "flows/_helper.vjs", "services/s.vjs", "connectors/c.vjs", "packages/p/flows/g.vjs", "packages/p/services/t.vjs"] {
+            fs::write(root.join(file), "const N = 1\n").unwrap();
+        }
+        fs::write(root.join("flows/fixtures/f.json"), "{}").unwrap();
+        for file in ["flows/f.vjs", "./flows/f.vjs", "packages/p/flows/g.vjs"] {
+            assert!(overlay_refusal(&root, file).is_ok(), "{file}");
+        }
+        assert!(overlay_refusal(&root, root.join("flows/f.vjs").to_str().unwrap()).is_ok());
+        for file in ["services/s.vjs", "packages/p/services/t.vjs", "connectors/c.vjs", "flows/_helper.vjs", "flows/fixtures/f.json", "flows/../services/s.vjs", "/etc/passwd"] {
+            let why = overlay_refusal(&root, file).expect_err(file);
+            assert!(why.contains("is not a flow"), "{file}: {why}");
+        }
+        let _ = fs::remove_dir_all(&root);
     }
 }

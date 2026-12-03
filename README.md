@@ -144,7 +144,8 @@ drawing the route.
   dead letter is announced on `vx.dlq.events`, so a flow can wake someone.
   (ADR-0015)
 - **Governed mode** — with `VEJAS_REQUIRE_APPROVAL=1`, agents propose and a
-  human approves. Every mutating path, MCP and HTTP, refuses a direct write, and
+  human approves. A change to a flow, a connector or a secret, through MCP or
+  HTTP, must be proposed; the MCP tools that reach a system are refused; and
   approval takes a token the agent never holds. (ADR-0024)
 - **MCP & API** — the runtime is its own MCP server; a flow that declares
   `tool "…"` becomes a first-class MCP tool, and one that declares

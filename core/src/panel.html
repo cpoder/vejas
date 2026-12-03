@@ -1679,7 +1679,10 @@ async function testConnector(btn) {
   const label = btn.innerHTML;
   btn.disabled = true; btn.textContent = 'Testing…';
   try {
-    const v = await (await post('/connectors/test', {file: PAGE.file})).json();
+    // a probe reaches the system: a human act in governed mode (ADR-0024)
+    const res = await humanPost('/connectors/test', {file: PAGE.file});
+    if (!res) { btn.disabled = false; btn.innerHTML = label; return; }
+    const v = await res.json();
     $('#test-result').innerHTML = `<div class="result flat">${icon(v.ok ? 'check' : 'x', v.ok ? 'ok-i' : 'err-i')}<p><b>${v.ok ? 'It works.' : 'It failed.'}</b> ${esc(v.detail || '')}</p></div>`;
   } catch (e) { fail(e); }
   btn.disabled = false; btn.innerHTML = label;
@@ -2033,20 +2036,27 @@ function reviewRefresh(force) {
   const tok = $('#approval-token');
   if (tok) tok.addEventListener('input', ev => { approvalToken = ev.target.value.trim(); });
 }
-// In governed mode a replay or a discard is a human act (ADR-0024): the server
-// answers 409 or 401 and the approval token goes with the retry. Outside it the
-// same prompt takes the write token, so the one value is sent as both.
+// In governed mode a replay, a discard or a connector test is a human act
+// (ADR-0024): the server answers 409 or 401 and the approval token goes with the
+// retry. Outside it the same prompt takes the write token, so the one value is
+// sent as both. Null when the prompt is dismissed.
+async function humanPost(path, body) {
+  if (PUBLIC) throw new Error('This is a read-only demo: nothing can be changed here.');
+  let tok = approvalToken;
+  let res = await send(path, body, tok ? {'X-Approval-Token': tok} : {});
+  if ((res.status === 409 || res.status === 401) && !tok) {
+    tok = (prompt('Approval token in governed mode, otherwise the write token') || '').trim();
+    if (!tok) return null;
+    res = await send(path, body, {'X-Approval-Token': tok, Authorization: `Bearer ${tok}`});
+    if (res.ok) approvalToken = tok;
+  }
+  if (!res.ok) throw new Error(await res.text());
+  return res;
+}
 async function dlqAction(path, body) {
   try {
-    let tok = approvalToken;
-    let res = await send(path, body, tok ? {'X-Approval-Token': tok} : {});
-    if ((res.status === 409 || res.status === 401) && !tok) {
-      tok = (prompt('Approval token in governed mode, otherwise the write token') || '').trim();
-      if (!tok) return;
-      res = await send(path, body, {'X-Approval-Token': tok, Authorization: `Bearer ${tok}`});
-      if (res.ok) approvalToken = tok;
-    }
-    if (!res.ok) throw new Error(await res.text());
+    const res = await humanPost(path, body);
+    if (!res) return;
     // a replay answers 200 with what it could not do: a letter that stayed says why
     const r = path.endsWith('replay') ? await res.json().catch(() => ({})) : {};
     const errs = r.errors || [];

@@ -47,8 +47,8 @@ directory is a complete system.
 
 | Variable | Purpose |
 |---|---|
-| `VEJAS_REQUIRE_APPROVAL=1` | Every mutating path answers "submit a proposal instead". |
-| `VEJAS_APPROVAL_TOKEN` | The **human** approval credential (`X-Approval-Token` header) — deliberately distinct from the agent's `VEJAS_TOKEN`. The runtime refuses to start governed mode without it. |
+| `VEJAS_REQUIRE_APPROVAL=1` | Agents propose, a human approves: a change to a flow, a connector or a secret, through `/mcp` or HTTP, answers "submit a proposal instead", and `/mcp` serves its list of tools ([governed mode](../guides/governed-mode.md)). Needs `VEJAS_TOKEN` and `VEJAS_APPROVAL_TOKEN`, set and different. |
+| `VEJAS_APPROVAL_TOKEN` | The **human** approval credential (`X-Approval-Token` header). In governed mode the runtime refuses to start without it, without `VEJAS_TOKEN`, or with the two equal. |
 
 ## Observability (ADR-0016)
 

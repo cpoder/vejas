@@ -57,17 +57,41 @@ pressure-test.
 
 - **Threat:** the proposing agent approves its own change; a stale or
   tampered proposal executes.
-- **Claimed invariant:** with `VEJAS_REQUIRE_APPROVAL=1`, every mutation is
-  refused (`409`, "submit a proposal") and approval requires
-  `VEJAS_APPROVAL_TOKEN` — a credential **distinct** from `VEJAS_TOKEN` (the
-  agent holds the latter for `/mcp`). The runtime **refuses to start** if the
-  distinct token is absent. At approve time the baseline is re-checked
+- **Claimed invariant:** with `VEJAS_REQUIRE_APPROVAL=1`, the runtime
+  **refuses to start** unless `VEJAS_TOKEN` (the agent's, for `/mcp`) and
+  `VEJAS_APPROVAL_TOKEN` (the human's) are both set and differ. Until
+  2026-12 it refused only a missing approval token, although this section
+  said it refused a shared one: it started with no `VEJAS_TOKEN`, which left
+  the business API and every write open to any caller, and with the two tokens
+  equal. `/mcp` serves an explicit list of built-in tools: reads and shadow
+  runs are served, a change answers `409` ("submit a proposal"), and a tool
+  that reaches a system and can act there (`sap_call`, `sap_send_idoc`,
+  `vejas_test_connector`) or that changes what runs (`vejas_reload`) is
+  refused with the reason. A built-in tool the list does not name is refused,
+  and a unit test fails on a built-in tool the list does not classify. The
+  HTTP routes that write a file or start code answer `409`. Replaying or
+  discarding dead letters, releasing a held message, and probing a system
+  (`/hold/probe`, `/connectors/test`) take the approval token. Approval
+  requires `VEJAS_APPROVAL_TOKEN`. At approve time the baseline is re-checked
   (TOCTOU): a proposal whose surface moved since submission auto-expires.
+- **Known open doors:** `VEJAS_TOKEN` also opens the business API (`/api`
+  flows run live) and `POST /reload`, so an agent that holds it and reaches
+  the port over plain HTTP calls both. When `VEJAS_TENANT` is set, the
+  control channel (`docs/CONTROL.md`) runs `probe` and `reload` for whoever
+  publishes on its command subject: the operator's hub, or anything else on
+  the local bus. Until 2026-12 the claimed invariant said every
+  mutation was refused, while `sap_call`, `sap_send_idoc`,
+  `vejas_test_connector`, `POST /connectors/test` and `vejas_reload` ran in
+  governed mode.
 - **How to test:** with both tokens set, attempt approve using `VEJAS_TOKEN`
   (must fail), a missing token (must fail), the distinct token (must succeed).
+  Start governed mode without `VEJAS_TOKEN`, without `VEJAS_APPROVAL_TOKEN`,
+  and with the two equal (each must refuse to start; `e2e/governed-gate.sh`).
   Race a promote against an approve to exercise the baseline re-check. Confirm
   the audit record (`VEJAS_AUDIT`) survives the proposal aging out of the KV
-  queue. Confirm no mutation door (MCP or raw HTTP) skips the gate.
+  queue. Call every built-in tool with the agent's token and confirm each
+  answer matches the list. Confirm no mutation door (MCP or raw HTTP) other
+  than the known open doors skips the gate.
 
 ### S3 — Exec drivers (`exec-source`, `exec-stream-source`, `exec-sink`, `exec-rpc`)
 
@@ -255,11 +279,13 @@ re-deriving these — they are fixed and regression-tested; instead, try to
   connector (an exec driver = arbitrary `CMD`) with no human approval:
   governance bypass **and** RCE. Fixed to mirror `/flows/new`;
   `e2e/governed-gate.sh` in CI. Sibling-checked: the HTTP twin, all mutating
-  MCP tools, and `/provision` are gated; `connectors/test` is operational
-  (write-token, not approval) by design. `dlq/replay` and `dlq/purge` were
-  too until 2026-11-06, when ADR-0024 Amendment A moved them to the approval
-  token: an agent that reads dead letters reads untrusted content, and must
-  not hold what destroys them.
+  MCP tools, and `/provision` are gated. `connectors/test` was operational
+  (write-token, not approval) until 2026-12: a probe can act on the system it
+  reaches, so in governed mode it now takes the approval token, as
+  `/hold/probe` does. `dlq/replay` and `dlq/purge` were operational too until
+  2026-11-06, when ADR-0024 Amendment A moved them to the approval token: an
+  agent that reads dead letters reads untrusted content, and must not hold
+  what destroys them.
 
 - **G — protocol injection through an `emit` subject (HIGH, fixed).** A subject
   built from an event field reached the NATS wire as it was, so a line break in

@@ -6,6 +6,9 @@
 # exfiltrated every secret. Fixed by canonicalizing the resolved path under
 # root.canonicalize() (83dfc34). This guards the invariant forever: every
 # escape refused, every legitimate in-root access still works.
+# vejas_vpl_check once read any path the host let it (L1, the review of
+# ADR-0045): it now reads a .vpl in detects/ or a package's detects/, and
+# answers anything else the same way, whether a file is there or not.
 #   e2e/security-traversal.sh          (needs the nats CLI)
 set -uo pipefail
 cd "$(dirname "$0")/.."
@@ -53,6 +56,48 @@ curl -sf "http://127.0.0.1:8746/file?path=flows/ok.vjs" | grep -q 'vx.x' \
   && ok "real file reads" || ko "real file blocked (over-correction)"
 curl -sf "http://127.0.0.1:8746/file?path=flows/link-within.vjs" | grep -q 'vx.within' \
   && ok "symlink WITHIN root reads (allowed)" || ko "in-root symlink over-blocked"
+
+echo "── vejas_vpl_check reads a detect unit and nothing else (L1)"
+mkdir -p "$R/detects"
+cat > "$R/detects/big_orders.vpl" <<'VPL'
+connector Bus = nats (
+    url: "ignored-by-vejas: the bus is NATS_URL"
+)
+
+event Order:
+    id: str
+    total: float
+
+stream Orders = Order
+    .from(Bus, topic: "vx.orders")
+
+stream Big = Order
+    .where(total > 100.0)
+    .emit(id: id)
+    .to(Bus, topic: "vx.big")
+VPL
+# a tools/call: the tool, then its arguments; prints "ERR <text>" or "OK <text>"
+check(){
+  python3 -c 'import json, sys; print(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+    "params": {"name": "vejas_vpl_check", "arguments": {"file": sys.argv[1]}}}))' "$1" \
+    | curl -s --max-time 20 -X POST -H 'Content-Type: application/json' -d @- http://127.0.0.1:8746/mcp \
+    | python3 -c 'import json, sys
+r = json.load(sys.stdin).get("result", {})
+print(("ERR " if r.get("isError") else "OK ") + r.get("content", [{}])[0].get("text", ""))'
+}
+OUT=$(check detects/big_orders.vpl)
+case "$OUT" in
+  "OK "*'"ok":true'*) ok "a detect unit is checked" ;;
+  *) ko "detects/big_orders.vpl: ${OUT:0:200}" ;;
+esac
+for p in /etc/passwd /etc/no-such-file-$$ "$S/outside-secret.txt" flows/ok.vjs flows/passwd.vjs detects/../flows/ok.vjs; do
+  OUT=$(check "$p")
+  if [ "$OUT" = "ERR error: vejas_vpl_check reads a .vpl file in detects/ or in a package's detects/: $p is not one" ]; then
+    ok "refused, one answer: $p"
+  else
+    ko "vejas_vpl_check on $p: ${OUT:0:200}"
+  fi
+done
 
 [ $fail -eq 0 ] && echo "TRAVERSAL CONTAINED" || echo "TRAVERSAL REGRESSION — do not ship"
 exit $fail

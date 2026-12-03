@@ -248,7 +248,8 @@ actual broker and back.
 Two env vars make governance a product step instead of a convention
 (ADR-0024): `VEJAS_REQUIRE_APPROVAL=1`, and `VEJAS_APPROVAL_TOKEN` — a
 credential **distinct from the agent's** `VEJAS_TOKEN`, so holding the MCP
-key never implies holding the approve key. Then, validated live:
+key never implies holding the approve key. The runtime refuses to start
+governed without both, or with the two equal. Then, validated live:
 
 1. Any direct write — agent tool or `POST /surface/set` — answers with the
    didactic refusal: *"approval required: submit a proposal (vejas_propose,
