@@ -11,8 +11,9 @@
 //! e2e/kafka/broker.sh stop /tmp/kafka-test
 //! ```
 //!
-//! KAFKA_PLAINTEXT, KAFKA_SASL_PLAINTEXT and KAFKA_SASL_SSL are host:port, and
-//! KAFKA_CA is the PEM file of the CA that signed the broker's certificate.
+//! KAFKA_PLAINTEXT, KAFKA_SASL_PLAINTEXT and KAFKA_SASL_SSL are host:port,
+//! KAFKA_CA is the PEM file of the CA that signed the broker's certificate, and
+//! KAFKA_TXN_TOPIC names the topic the broker's transactional copier wrote.
 use std::{
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -193,9 +194,25 @@ const CODECS: [(&str, Compression); 5] = [
 ];
 
 const DEADLINE: Duration = Duration::from_secs(30);
-/// rskafka retries a refused login like any connection error, until the
-/// deadline: a short one for the tests that expect the refusal.
-const REFUSAL_DEADLINE: Duration = Duration::from_secs(2);
+
+/// A refused login ends the attempts at once (patch 7): well before the
+/// deadline, which upstream retried it up to.
+const REFUSED_WITHIN: Duration = Duration::from_secs(5);
+
+/// The error of a client that cannot log in, and checks that it came at once.
+async fn refused(listener: Listener, sasl: SaslConfig, what: &str) -> String {
+    let started = std::time::Instant::now();
+    let error = match sasl_client(listener, sasl, DEADLINE).await {
+        Ok(_) => panic!("{what} over {listener:?}: logged in"),
+        Err(e) => e.to_string(),
+    };
+    assert!(
+        started.elapsed() < REFUSED_WITHIN,
+        "{what} over {listener:?}: refused after {:?}: {error}",
+        started.elapsed()
+    );
+    error
+}
 
 #[tokio::test]
 #[ignore = "needs the broker of e2e/kafka/broker.sh"]
@@ -318,6 +335,57 @@ async fn a_log_append_time_topic_gives_the_brokers_time() {
     assert!(got.windows(2).all(|w| w[0].timestamp == w[1].timestamp));
 }
 
+/// Patch 6, against a broker: its transactional copier copied the 60 records
+/// of txn-in into the topic KAFKA_TXN_TOPIC names, in transactions of 3,
+/// aborting some at random and copying their records again; broker.sh runs it
+/// until the log holds aborted records. Fetched a few hundred bytes at a time,
+/// the topic gives txn-in once and in order: the records of the aborted
+/// transactions are left out, and the fetches move on past the markers.
+#[tokio::test]
+#[ignore = "needs the broker of e2e/kafka/broker.sh"]
+async fn aborted_transactions_of_a_java_producer_are_left_out() {
+    let client = builder(&env("KAFKA_PLAINTEXT"), DEADLINE)
+        .build()
+        .await
+        .unwrap();
+    let topic = env("KAFKA_TXN_TOPIC");
+    let partition = client
+        .partition_client(topic.as_str(), 0, UnknownTopicHandling::Retry)
+        .await
+        .unwrap();
+    let (mut offset, mut got, mut fetches, mut empty) = (0, vec![], 0, 0);
+    let high_watermark = loop {
+        let fetched = partition.fetch(offset, 1..300, 100).await.unwrap();
+        fetches += 1;
+        assert!(fetches < 500, "still fetching at offset {offset}");
+        if fetched.records.is_empty() {
+            empty += 1;
+        }
+        got.extend(
+            fetched
+                .records
+                .into_iter()
+                .map(|r| String::from_utf8(r.record.value.unwrap()).unwrap()),
+        );
+        assert!(fetched.next_offset > offset || offset >= fetched.high_watermark);
+        offset = fetched.next_offset;
+        if offset >= fetched.high_watermark {
+            break fetched.high_watermark;
+        }
+    };
+    let want: Vec<String> = (0..60).map(|n| format!("t{n}")).collect();
+    assert_eq!(got, want);
+    // 60 records and 20 COMMIT markers, and what the aborted transactions
+    // left: their records and their ABORT markers
+    assert!(
+        high_watermark > 80,
+        "no transaction was aborted: {high_watermark} offsets"
+    );
+    println!(
+        "{topic}: {high_watermark} offsets, {fetches} fetches, {empty} of them with no record"
+    );
+}
+
 async fn sasl_round_trips(listener: Listener) {
     for (name, sasl) in mechanisms(PASSWORD) {
         let client = sasl_client(listener, sasl, DEADLINE)
@@ -347,12 +415,14 @@ async fn sasl_over_tls() {
 async fn a_wrong_password_is_refused() {
     for listener in [Listener::SaslPlaintext, Listener::SaslSsl] {
         for (name, sasl) in mechanisms("not-the-password") {
-            let error = match sasl_client(listener, sasl, REFUSAL_DEADLINE).await {
-                Ok(_) => panic!("{name} over {listener:?}: a wrong password was taken"),
-                Err(e) => format!("{e:?}"),
-            };
+            let error = refused(listener, sasl, name).await;
             assert!(
                 error.contains("SaslAuthenticationFailed"),
+                "{name} over {listener:?}: {error}"
+            );
+            // the broker's own reason, which upstream only logged
+            assert!(
+                error.contains("Authentication failed"),
                 "{name} over {listener:?}: {error}"
             );
         }
@@ -382,10 +452,7 @@ async fn oauthbearer_with_an_expired_token_is_refused() {
     let now = now_millis() / 1_000;
     for listener in [Listener::SaslPlaintext, Listener::SaslSsl] {
         let sasl = bearer(unsigned_token(now - 7_200, now - 3_600));
-        let error = match sasl_client(listener, sasl, REFUSAL_DEADLINE).await {
-            Ok(_) => panic!("OAUTHBEARER over {listener:?}: an expired token was taken"),
-            Err(e) => format!("{e:?}"),
-        };
+        let error = refused(listener, sasl, "an expired token").await;
         assert!(
             error.contains("invalid_token"),
             "over {listener:?}: {error}"

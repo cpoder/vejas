@@ -32,7 +32,8 @@ jobs:
   # The Kafka client vendored for ADR-0044 (third_party/rskafka/PATCHES.md):
   # its unit tests, then its tests against a real broker on the first and the
   # latest line of the official Apache Kafka image, then the Java consumer
-  # reading what it wrote.
+  # reading what it wrote. It builds on the versions the runtime ships: the
+  # crate's lockfile is made from core/Cargo.lock, and cargo runs --locked.
   kafka-client:
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -43,8 +44,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: The client's lockfile pins the runtime's versions
+        run: python3 scripts/vendored-lock.py third_party/rskafka/Cargo.lock
+
       - name: The client's unit and doc tests
-        run: cargo test --manifest-path third_party/rskafka/Cargo.toml --features transport-tls
+        run: cargo test --locked --manifest-path third_party/rskafka/Cargo.toml --features transport-tls
 
       - name: Apache Kafka ${{ matrix.kafka }}, one node
         run: |
@@ -52,7 +56,7 @@ jobs:
           cat "$RUNNER_TEMP/kafka/env" >> "$GITHUB_ENV"
 
       - name: The client against the broker
-        run: cargo test --manifest-path third_party/rskafka/Cargo.toml --features transport-tls --test broker -- --ignored
+        run: cargo test --locked --manifest-path third_party/rskafka/Cargo.toml --features transport-tls --test broker -- --ignored
 
       - name: The Java consumer reads what the client wrote, in each codec
         run: e2e/kafka/broker.sh java-check "$RUNNER_TEMP/kafka"

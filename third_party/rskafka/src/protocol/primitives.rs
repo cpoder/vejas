@@ -4,7 +4,7 @@
 //! - <https://kafka.apache.org/protocol#protocol_types>
 //! - <https://cwiki.apache.org/confluence/display/KAFKA/KIP-482%3A+The+Kafka+Protocol+should+Support+Optional+Tagged+Fields#KIP482:TheKafkaProtocolshouldSupportOptionalTaggedFields-UnsignedVarints>
 
-use std::io::{Cursor, Read, Write};
+use std::io::{Read, Write};
 
 use integer_encoding::{VarIntReader, VarIntWriter};
 
@@ -12,7 +12,7 @@ use integer_encoding::{VarIntReader, VarIntWriter};
 use proptest::prelude::*;
 
 use super::{
-    record::RecordBatch,
+    record::{DEFAULT_MAX_DECODED_BYTES, DecodeBudget, RecordBatch, read_record_set},
     traits::{ReadError, ReadType, WriteError, WriteType},
     vec_builder::VecBuilder,
 };
@@ -813,25 +813,16 @@ where
 {
     fn read(reader: &mut R) -> Result<Self, ReadError> {
         let buf = NullableBytes::read(reader)?.0.unwrap_or_default();
-        let len = u64::try_from(buf.len())?;
-        let mut buf = Cursor::new(buf);
 
-        let mut batches = vec![];
-        while buf.position() < len {
-            let batch = match RecordBatch::read(&mut buf) {
-                Ok(batch) => batch,
-                Err(ReadError::IO(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
-                    // Record batch got cut off, likely due to `FetchRequest::max_bytes`.
-                    break;
-                }
-                Err(e) => {
-                    return Err(e);
-                }
-            };
-            batches.push(batch);
+        // Vejas patch (ADR-0044): the batches split by their length fields
+        // (`read_record_set`), so that only a batch the record set ends inside
+        // of is taken for one the broker cut short. A whole batch that cannot
+        // be read is an error.
+        let set = read_record_set(&buf, &DecodeBudget::new(DEFAULT_MAX_DECODED_BYTES))?;
+        match set.unread {
+            Some(unread) => Err(unread.error),
+            None => Ok(Self(set.batches)),
         }
-
-        Ok(Self(batches))
     }
 }
 

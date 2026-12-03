@@ -24,9 +24,12 @@ use crate::messenger::SaslError;
 /// attack, so the exchange stops there.
 pub(crate) const MIN_ITERATIONS: u32 = 4096;
 
-/// The most: a server that asked for more would make each connection spend
-/// seconds of CPU. The broker's own ceiling is 16384.
-pub(crate) const MAX_ITERATIONS: u32 = 1_000_000;
+/// The most: the broker's own ceiling, 16384, which it refuses to store a
+/// credential above (KIP-554). The key is derived on the task that connects:
+/// 16384 rounds of SHA-512 take about 10 ms in a release build, where the
+/// 1,000,000 this patch allowed first, 61 times more, held the unit's
+/// current-thread runtime for over half a second (Vejas patch, ADR-0044).
+pub(crate) const MAX_ITERATIONS: u32 = 16384;
 
 #[derive(Debug, Clone)]
 pub enum SaslConfig {
@@ -104,15 +107,33 @@ pub(crate) fn oauthbearer_message(
 ) -> Result<Vec<u8>, SaslError> {
     // ^A separates the parts: a part that holds one would split the message
     let holds_separator = std::iter::once(token)
-        .chain(
-            c.bearer_kvs
-                .iter()
-                .flat_map(|(k, v)| [k.as_str(), v.as_str()]),
-        )
         .chain(c.authz_id.as_deref())
         .any(|p| p.contains('\x01'));
     if holds_separator {
-        return Err(fail("an OAUTHBEARER token, key or value holds a ^A"));
+        return Err(fail("an OAUTHBEARER token or authzid holds a ^A"));
+    }
+    // Vejas patch (ADR-0044): a key is letters only (RFC 7628, `1*ALPHA`), a
+    // value printable ASCII, space, tab, CR or LF, and `auth` is the token's
+    // own key, as the broker's Java client checks them
+    // (OAuthBearerClientInitialResponse). Neither is printed: a value may be
+    // a secret.
+    for (k, v) in &c.bearer_kvs {
+        if k.is_empty() || !k.bytes().all(|b| b.is_ascii_alphabetic()) {
+            return Err(fail("an OAUTHBEARER key is not letters only"));
+        }
+        if k == "auth" {
+            return Err(fail("auth is the token's own OAUTHBEARER key"));
+        }
+        if v.is_empty()
+            || !v
+                .bytes()
+                .all(|b| matches!(b, 0x21..=0x7e | b' ' | b'\t' | b'\r' | b'\n'))
+        {
+            return Err(fail(&format!(
+                "the value of OAUTHBEARER key {k} is empty, or holds a byte \
+                 other than printable ASCII, space, tab, CR or LF"
+            )));
+        }
     }
     let authz = c
         .authz_id
@@ -324,9 +345,13 @@ pub struct OauthBearerCredentials {
 
 impl Debug for OauthBearerCredentials {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Vejas patch (ADR-0044): the keys of `bearer_kvs` only, as the
+        // errors of `oauthbearer_message` print none of the values: a value
+        // may be a secret
+        let keys: Vec<&str> = self.bearer_kvs.iter().map(|(k, _)| k.as_str()).collect();
         f.debug_struct("OauthBearerCredentials")
             .field("authz_id", &self.authz_id)
-            .field("bearer_kvs", &self.bearer_kvs)
+            .field("bearer_kvs", &keys)
             .finish_non_exhaustive()
     }
 }
@@ -510,7 +535,8 @@ mod tests {
     #[test]
     fn an_iteration_count_above_the_maximum_or_not_a_number_is_refused() {
         for i in [
-            "1000001",
+            "16385",
+            "1000000",
             "4294967295",
             "4294967296",
             "-4096",
@@ -611,6 +637,30 @@ mod tests {
         assert!(oauthbearer_message(&bearer(None, &[("k", "v\x01")]), "t0ken").is_err());
     }
 
+    /// Vejas patch (ADR-0044): a key of letters only, never `auth`, and a
+    /// value of printable ASCII, space, tab, CR or LF, as RFC 7628 and the
+    /// broker's Java client want them.
+    #[test]
+    fn oauthbearer_keys_and_values_are_checked() {
+        let message = |k: &str, v: &str| oauthbearer_message(&bearer(None, &[(k, v)]), "t0ken");
+        assert_eq!(
+            message("logicalCluster", "lkc-1 \t\r\n~").unwrap(),
+            b"n,,\x01auth=Bearer t0ken\x01logicalCluster=lkc-1 \t\r\n~\x01\x01"
+        );
+        for key in ["", "k1", "a-b", "a b", "a=b", "cl\u{e9}", "auth"] {
+            let error = message(key, "v").unwrap_err().to_string();
+            assert!(error.contains("OAUTHBEARER key"), "{key:?}: {error}");
+        }
+        for value in ["", "v\x01", "v\x00", "v\x7f", "caf\u{e9}"] {
+            let error = message("k", value).unwrap_err().to_string();
+            assert!(
+                error.contains("the value of OAUTHBEARER key k"),
+                "{value:?}: {error}"
+            );
+            assert!(!error.contains(value) || value.is_empty(), "{error}");
+        }
+    }
+
     #[test]
     fn credentials_never_print_their_password() {
         let c = Credentials::new("alice".to_string(), "s3cret-pass".to_string());
@@ -621,6 +671,25 @@ mod tests {
         ] {
             assert!(printed.contains("alice"), "{printed}");
             assert!(!printed.contains("s3cret"), "{printed}");
+        }
+    }
+
+    /// Vejas patch (ADR-0044): the Debug of OAUTHBEARER's credentials prints
+    /// the keys of the extensions it sends, not their values.
+    #[test]
+    fn oauthbearer_credentials_print_no_extension_value() {
+        let credentials = OauthBearerCredentials {
+            callback: Arc::new(|| Box::pin(async { Ok("token".to_string()) })),
+            authz_id: Some("admin".to_string()),
+            bearer_kvs: vec![("traceId".to_string(), "kept-out-of-logs".to_string())],
+        };
+        for printed in [
+            format!("{credentials:?}"),
+            format!("{:?}", SaslConfig::Oauthbearer(credentials.clone())),
+        ] {
+            assert!(printed.contains("traceId"), "{printed}");
+            assert!(printed.contains("admin"), "{printed}");
+            assert!(!printed.contains("kept-out-of-logs"), "{printed}");
         }
     }
 }

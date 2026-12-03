@@ -7,7 +7,7 @@ use crate::{
     build_info::DEFAULT_CLIENT_ID,
     client::partition::PartitionClient,
     connection::{BrokerConnector, MetadataLookupMode, TlsConfig},
-    protocol::primitives::Boolean,
+    protocol::{primitives::Boolean, record::DEFAULT_MAX_DECODED_BYTES},
     topic::Topic,
 };
 
@@ -48,6 +48,7 @@ pub struct ClientBuilder {
     tls_config: TlsConfig,
     sasl_config: Option<SaslConfig>,
     backoff_config: Arc<BackoffConfig>,
+    max_decoded_bytes: usize,
 }
 
 impl ClientBuilder {
@@ -61,6 +62,7 @@ impl ClientBuilder {
             tls_config: TlsConfig::default(),
             sasl_config: None,
             backoff_config: Default::default(),
+            max_decoded_bytes: DEFAULT_MAX_DECODED_BYTES,
         }
     }
 
@@ -77,6 +79,37 @@ impl ClientBuilder {
     /// failures all over the place since metadata requests cannot be handled any longer.
     pub fn max_message_size(mut self, max_message_size: usize) -> Self {
         self.max_message_size = max_message_size;
+        self
+    }
+
+    /// Vejas patch (ADR-0044): sets the most memory the records of one fetch
+    /// may take once decoded, 64 MiB unless set. Each decompressed byte is
+    /// counted as its decoder hands it out, and each record and header the
+    /// memory it takes. A fetch is cut before the batch that would go past
+    /// the limit, and a batch that goes past it alone is refused with
+    /// [`Error::BatchRefused`].
+    ///
+    /// A fetch holds more than its records while it decodes: its compressed
+    /// bytes, its batches' own structs, which the limit leaves out (75 MiB
+    /// for 706,409 batches of one empty record), and the decoder at work.
+    /// gzip holds 74 KiB, LZ4 the blocks of its frame, 12 MiB at most, and
+    /// snappy a batch's whole output, at most what the limit had left, and
+    /// two copies of the batch. zstd holds a ring buffer of `P` and 256 KiB,
+    /// where `P` is the frame's window rounded up to a power of two. The
+    /// buffer doubles as it fills, and holds the one before for a moment,
+    /// before the frame hands out a byte. The client cuts the window down to
+    /// what the limit had left, rounded up to a size a frame header can
+    /// declare, an eighth more at most. So a fetch of zstd batches takes at
+    /// most the limit, plus `P`, plus 4 MiB for the decoder's tables (512 KiB
+    /// in every frame measured).
+    ///
+    /// When the limit is a power of two, `P` is at most the limit: a record
+    /// of 60 MiB took 124.3 MiB at the default. Just above a power of two,
+    /// `P` is twice the power below, and a fetch takes close to three times
+    /// the limit: a record of 65 MiB took 193.3 MiB at a limit of 65 MiB.
+    /// Choose a power of two.
+    pub fn max_decoded_bytes(mut self, max_decoded_bytes: usize) -> Self {
+        self.max_decoded_bytes = max_decoded_bytes;
         self
     }
 
@@ -123,6 +156,7 @@ impl ClientBuilder {
         Ok(Client {
             brokers,
             backoff_config: self.backoff_config,
+            max_decoded_bytes: self.max_decoded_bytes,
         })
     }
 }
@@ -143,6 +177,7 @@ impl std::fmt::Debug for ClientBuilder {
 pub struct Client {
     brokers: Arc<BrokerConnector>,
     backoff_config: Arc<BackoffConfig>,
+    max_decoded_bytes: usize,
 }
 
 impl Client {
@@ -167,6 +202,7 @@ impl Client {
             Arc::clone(&self.brokers),
             unknown_topic_handling,
             Arc::clone(&self.backoff_config),
+            self.max_decoded_bytes,
         )
         .await
     }

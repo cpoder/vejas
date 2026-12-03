@@ -57,6 +57,15 @@ pub enum Error {
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
+impl Error {
+    /// Vejas patch (ADR-0044): whether the broker refused the login (see
+    /// [`SaslError::is_refusal`](crate::SaslError::is_refusal)). Such an error
+    /// is not retried.
+    pub fn is_login_refused(&self) -> bool {
+        matches!(self, Self::SaslFailed(e) if e.is_refusal())
+    }
+}
+
 #[derive(Debug, Error)]
 pub struct MultiError(Vec<Box<dyn std::error::Error + Send + Sync>>);
 
@@ -506,6 +515,12 @@ where
                     .await;
 
                 let connection = match conn {
+                    // Vejas patch (ADR-0044): a refused login ends the
+                    // attempts at once, with the broker's reason
+                    Err(e) if e.is_login_refused() => {
+                        error!(%e, "The broker refused the login");
+                        return ControlFlow::Break(Err(e));
+                    }
                     Ok(transport) => transport,
                     Err(e) => {
                         warn!(%e, "Failed to connect to broker");
@@ -514,14 +529,14 @@ where
                     }
                 };
 
-                return ControlFlow::Break(connection);
+                return ControlFlow::Break(Ok(connection));
             }
             let err = Box::<dyn std::error::Error + Send + Sync>::from(MultiError(errors));
             let err: Arc<dyn std::error::Error + Send + Sync> = err.into();
             ControlFlow::Continue(ErrorOrThrottle::Error(err))
         })
         .await
-        .map_err(Error::RetryFailed)
+        .map_err(Error::RetryFailed)?
 }
 
 async fn metadata_request_with_retry<A>(
@@ -846,5 +861,81 @@ mod tests {
         .unwrap();
 
         assert_eq!(*conn, FakeConn);
+    }
+
+    /// Vejas patch (ADR-0044): a refused login ends the attempts at once, with
+    /// the broker's reason, where upstream retried it until the backoff
+    /// deadline, and has none by default.
+    #[tokio::test]
+    async fn a_refused_login_is_not_retried() {
+        use crate::{messenger::SaslError, protocol::error::Error as ApiError};
+        use std::sync::atomic::AtomicUsize;
+
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&attempts);
+        let brokers = vec![FakeBrokerRepresentation {
+            conn: Box::new(move || {
+                counted.fetch_add(1, Ordering::SeqCst);
+                Err(Error::SaslFailed(SaslError::Refused {
+                    error: ApiError::SaslAuthenticationFailed,
+                    message: Some("Authentication failed: Invalid username or password".into()),
+                }))
+            }),
+        }];
+
+        // the default backoff: no deadline
+        let error = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            connect_to_a_broker_with_retry(
+                brokers,
+                Arc::from(DEFAULT_CLIENT_ID),
+                &Default::default(),
+                Default::default(),
+                Default::default(),
+                Default::default(),
+                Default::default(),
+            ),
+        )
+        .await
+        .expect("the refused login was retried")
+        .unwrap_err();
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        assert!(error.is_login_refused());
+        assert!(
+            error.to_string().contains("Invalid username or password"),
+            "{error}"
+        );
+
+        // a connection that failed on the wire is still retried
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&attempts);
+        let brokers = vec![FakeBrokerRepresentation {
+            conn: Box::new(move || {
+                if counted.fetch_add(1, Ordering::SeqCst) < 2 {
+                    Err(Error::SaslFailed(SaslError::RequestError(
+                        arbitrary_recoverable_error(),
+                    )))
+                } else {
+                    Ok(Arc::new(FakeConn))
+                }
+            }),
+        }];
+        let backoff = BackoffConfig {
+            init_backoff: std::time::Duration::from_millis(1),
+            max_backoff: std::time::Duration::from_millis(1),
+            ..Default::default()
+        };
+        connect_to_a_broker_with_retry(
+            brokers,
+            Arc::from(DEFAULT_CLIENT_ID),
+            &backoff,
+            Default::default(),
+            Default::default(),
+            Default::default(),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(attempts.load(Ordering::SeqCst), 3);
     }
 }

@@ -5,7 +5,7 @@ use crate::protocol::{
     api_version::{ApiVersion, ApiVersionRange},
     error::Error as ApiError,
     messages::{IsolationLevel, read_versioned_array, write_versioned_array},
-    primitives::{Int8, Int16, Int32, Int64, Records, String_},
+    primitives::{Int8, Int16, Int32, Int64, NullableBytes, String_},
     traits::{ReadType, WriteType},
 };
 
@@ -213,7 +213,11 @@ pub struct FetchResponsePartition {
     pub aborted_transactions: Vec<FetchResponseAbortedTransaction>,
 
     /// The record data.
-    pub records: Records,
+    ///
+    /// Vejas patch (ADR-0044): as the broker sent it. The client splits it
+    /// into batches (`record::read_record_set`), with the decode limit it was
+    /// given and the list of aborted transactions above at hand.
+    pub records: Vec<u8>,
 }
 
 impl<R> ReadVersionedType<R> for FetchResponsePartition
@@ -234,7 +238,7 @@ where
                 .transpose()?
                 .flatten()
                 .unwrap_or_default(),
-            records: Records::read(reader)?,
+            records: NullableBytes::read(reader)?.0.unwrap_or_default(),
         })
     }
 }

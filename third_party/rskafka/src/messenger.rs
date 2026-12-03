@@ -191,6 +191,17 @@ pub enum SaslError {
     #[error("API error: {0}")]
     ApiError(#[from] ApiError),
 
+    /// Vejas patch (ADR-0044): the broker refused the SaslAuthenticate
+    /// request, and gave its reason, which upstream only logged.
+    #[error(
+        "API error: {error}: {}",
+        message.as_deref().unwrap_or("the broker gave no reason")
+    )]
+    Refused {
+        error: ApiError,
+        message: Option<String>,
+    },
+
     /// Vejas patch (ADR-0044): one variant for the exchange itself, which
     /// rsasl's three error types covered
     #[error("SASL exchange failed: {0}")]
@@ -201,6 +212,23 @@ pub enum SaslError {
 
     #[error("unsupported sasl mechanism")]
     UnsupportedSaslMechanism,
+}
+
+impl SaslError {
+    /// Vejas patch (ADR-0044): whether the broker refused the login, or the
+    /// exchange cannot succeed: the credentials, the mechanism or the broker's
+    /// answers are wrong, and trying again gives the same answer. The Java
+    /// client does not retry these either (KIP-152). A request that failed on
+    /// the wire, or a token callback that failed, may succeed next time.
+    pub fn is_refusal(&self) -> bool {
+        match self {
+            Self::ApiError(_)
+            | Self::Refused { .. }
+            | Self::Mechanism(_)
+            | Self::UnsupportedSaslMechanism => true,
+            Self::RequestError(_) | Self::Callback(_) => false,
+        }
+    }
 }
 
 impl<RW> Messenger<RW>
@@ -553,11 +581,12 @@ where
     ) -> Result<SaslAuthenticateResponse, SaslError> {
         let req = SaslAuthenticateRequest::new(auth_bytes);
         let resp = self.request(req).await?;
-        if let Some(err) = resp.error_code {
-            if let Some(s) = resp.error_message.0 {
-                debug!("Sasl auth error message: {s}");
-            }
-            return Err(SaslError::ApiError(err));
+        if let Some(error) = resp.error_code {
+            // Vejas patch (ADR-0044): the broker's reason goes into the error
+            return Err(SaslError::Refused {
+                error,
+                message: resp.error_message.0,
+            });
         }
 
         Ok(resp)
@@ -1419,5 +1448,48 @@ mod tests {
             // this will drop the future and therefore tx which will close th streams
             self.join_handle.abort();
         }
+    }
+
+    /// Vejas patch (ADR-0044): a refused login gives the broker's reason,
+    /// which upstream only logged.
+    #[tokio::test]
+    async fn a_refused_login_gives_the_brokers_reason() {
+        use crate::{
+            connection::{Credentials, SaslConfig},
+            protocol::primitives::{Bytes, NullableString, String_},
+        };
+
+        let (sim, rx) = MessageSimulator::new();
+        let mut messenger = Messenger::new(rx, 1_000, Arc::from(DEFAULT_CLIENT_ID));
+        let v = |n| ApiVersionRange::new(ApiVersion(Int16(n)), ApiVersion(Int16(n)));
+        messenger.set_version_ranges(HashMap::from([
+            (ApiKey::SaslHandshake, v(1)),
+            (ApiKey::SaslAuthenticate, v(0)),
+        ]));
+
+        // SaslHandshake v1: no error, PLAIN offered
+        let mut msg = vec![];
+        Int32(0).write(&mut msg).unwrap(); // correlation id
+        Int16(0).write(&mut msg).unwrap();
+        Int32(1).write(&mut msg).unwrap();
+        String_("PLAIN".to_string()).write(&mut msg).unwrap();
+        sim.push(msg);
+        // SaslAuthenticate v0: refused, and why
+        let reason = "Authentication failed: Invalid username or password";
+        let mut msg = vec![];
+        Int32(1).write(&mut msg).unwrap();
+        Int16(58).write(&mut msg).unwrap(); // SASL_AUTHENTICATION_FAILED
+        NullableString(Some(reason.to_string()))
+            .write(&mut msg)
+            .unwrap();
+        Bytes(vec![]).write(&mut msg).unwrap();
+        sim.push(msg);
+
+        let config = SaslConfig::Plain(Credentials::new("u".to_string(), "p".to_string()));
+        let error = messenger.do_sasl(config).await.unwrap_err();
+        assert!(error.is_refusal());
+        let error = error.to_string();
+        assert!(error.contains("SaslAuthenticationFailed"), "{error}");
+        assert!(error.contains(reason), "{error}");
     }
 }
