@@ -11,7 +11,9 @@
 # dead letter, or have the flow probe now; both take the write token. A
 # status no later try changes is a dead letter at once, and a service that
 # says `WHEN_DOWN = "dead-letter"` keeps today's path. A stop gives the held
-# message back at once, and the next start runs it first.
+# message back at once, and the next start runs it first. A flow that takes
+# its messages in rounds settles what ran before the held one and gives back
+# the rest, in the round after its first call too.
 #   e2e/flow-holds.sh                            (needs the nats CLI)
 set -uo pipefail
 cd "$(dirname "$0")/.."
@@ -31,7 +33,8 @@ TOK="e2e-holds-$$"
 
 # A system that is down (503) until the file up exists, answers 404 for an id
 # with GONE in it, and has a health URL, and one that never answers 2xx. Down,
-# an id with SLOW in it answers after 6 s; b1, b2, b4 and b5 answer anyway.
+# an id with SLOW in it answers after 6 s; b1, b2, b4, b5, f0, f1, f3 and f4
+# answer anyway.
 # /dl/ is another system, up once dl.up exists. It writes down each path asked.
 cat > "$S/system.py" <<'PY'
 import http.server, json, os, sys, time
@@ -47,7 +50,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             status = 503
         elif self.path.startswith("/dl/"):
             status = 200 if os.path.exists(calls + ".dl.up") else 503
-        elif self.path.rsplit("/", 1)[-1] in ("b1", "b2", "b4", "b5"):
+        elif self.path.rsplit("/", 1)[-1] in ("b1", "b2", "b4", "b5", "f0", "f1", "f3", "f4"):
             status = 200
         else:
             if "SLOW" in self.path and not live:
@@ -157,6 +160,12 @@ source "vx.fh.batch"
 o = invoke quote(id: event.id)
 emit "vx.fh.batched", {id: event.id}
 V
+cat > "$R/flows/flipy.vjs" <<'V'
+# flow: flipy
+source "vx.fh.flip"
+o = invoke quote(id: event.id)
+emit "vx.fh.flipped", {id: event.id}
+V
 cat > "$R/flows/pay.vjs" <<'V'
 # flow: pay
 source "vx.fh.pay"
@@ -185,7 +194,7 @@ start(){
   until curl -sf -o /dev/null "http://127.0.0.1:${2:-$HP}/healthz"; do sleep 0.1; done
   for _ in $(seq 1 100); do [ "$(grep -c 'consuming vx.fh' "$S/rt${2:-}.log")" -ge "$1" ] && break; sleep 0.1; done
 }
-start 7
+start 8
 nats -s $URL sub 'vx.>' > "$S/bus" 2>/dev/null & SUB=$!
 sleep 0.5
 
@@ -220,6 +229,42 @@ for l in sys.stdin:
 print(n)' "$1" "$2"; }
 gauge(){ curl -s "$H/metrics" | grep "^vejas_flow_held{unit=\"$1\"" | awk '{print $2}'; }
 act(){ curl -s -m 5 -w ' %{http_code}' -X POST -H 'Content-Type: application/json' "$@"; }
+# at_once SUBJECT ID...: the messages {"id": ID} in one write, which the
+# server stores together, so that a flow takes several of them in a round.
+at_once(){ python3 - "$PORT" "$@" <<'PY'
+import socket, sys
+port, subject, ids = int(sys.argv[1]), sys.argv[2], sys.argv[3:]
+s = socket.create_connection(("127.0.0.1", port), timeout=5)
+f = s.makefile("rb")
+f.readline()  # INFO
+out = b'CONNECT {"verbose":false,"pedantic":false}\r\n'
+for i in ids:
+    data = b'{"id":"%s"}' % i.encode()
+    out += b"PUB %s %d\r\n%s\r\n" % (subject.encode(), len(data), data)
+s.sendall(out + b"PING\r\n")
+while True:
+    line = f.readline()
+    if not line or line.startswith(b"PONG"):
+        break
+PY
+}
+# taken CONSUMER: the deliveries acked in a row from the first (the ack
+# floor), and the messages delivered and not acked, given back ones included.
+taken(){ nats -s $URL consumer info VEJAS "$1" -j 2>/dev/null | python3 -c 'import json,sys
+d = json.load(sys.stdin)
+print(d["ack_floor"]["consumer_seq"], d["num_ack_pending"])'; }
+# free CONSUMER: the ids of the messages another reader gets at once, those
+# the flow gave back (read here and not acked: they come back after the ack
+# wait). A message the flow keeps in hand is not among them.
+free(){ nats -s $URL consumer next VEJAS "$1" --count 2 --no-ack --timeout 1s 2>/dev/null \
+  | python3 -c 'import json,sys
+ids = []
+for line in sys.stdin:
+    try:
+        ids.append(json.loads(line)["id"])
+    except (ValueError, KeyError, TypeError):
+        pass
+print(" ".join(ids))'; }
 
 echo "── a system down: the flow holds its message, and the others wait"
 down
@@ -314,18 +359,47 @@ ATTEMPTS = 1
 DELAY_MS = 200
 PROBE_MAX_MS = 500
 V
-sleep 1.5   # the flow reads its services again at most once a second
+sleep 1.5   # the flows read their services again at most once a second
 down
-nats -s $URL pub vx.fh.batch '{"id":"b{{Count}}"}' --count 5 > /dev/null 2>&1
+# The five in one write. The server shares them out between the two rounds
+# the flow has asked for, not the same way every run, and the flow may take
+# b4 and b5 before it holds b3, or not: what follows holds either way. A
+# message given back is still pending until it is delivered again.
+at_once vx.fh.batch b1 b2 b3 b4 b5
 held_until flow:batchy
 sleep 0.5
-PEND=$(nats -s $URL consumer info VEJAS flow_batchy -j 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin)["num_ack_pending"])')
-[ "$(ids vx.fh.batched)" = "b1 b2" ] && [ "$PEND" = 1 ] \
-  && ok "held on b3: b1 and b2 are out and acked, b4 and b5 went back ($PEND pending)" \
-  || ko "batch held: out $(ids vx.fh.batched), $PEND pending"
+read FLOOR PEND < <(taken flow_batchy)
+FREE=$(free flow_batchy)
+[ "$(ids vx.fh.batched)" = "b1 b2" ] && [ "$FLOOR" = 2 ] && [ "$(echo $FREE | wc -w)" = $((PEND - 1)) ] \
+  && ! echo "$FREE" | grep -q 'b[123]' \
+  && ok "held on b3: b1 and b2 are out and acked, and what the flow took behind it went back: ${FREE:-nothing taken}" \
+  || ko "batch held: out $(ids vx.fh.batched), acked to delivery $FLOOR, $PEND pending, another reader gets ${FREE:-nothing}"
 up
 until_sent vx.fh.batched b5
 [ "$(ids vx.fh.batched)" = "b1 b2 b3 b4 b5" ] && ok "back: b3, b4, b5 in order" || ko "batch after: $(ids vx.fh.batched)"
+
+echo "── the round after a flow's first call was asked for in rounds: a hold there settles the run before it, and the rest go back"
+down
+# f0 alone, just after the flow asked for its next two rounds: the first
+# round ends with f0, and its call turns the flow to one message at a time.
+# The second round was asked for before, in rounds, and f1 to f4 go to it in
+# one write: it runs f1 and holds on f2. However many of them it takes, what
+# follows holds.
+timeout 5 nats -s $URL sub '$JS.API.CONSUMER.MSG.NEXT.VEJAS.flow_flipy' --count 1 > /dev/null 2>&1
+nats -s $URL pub vx.fh.flip '{"id":"f0"}' > /dev/null 2>&1
+for _ in $(seq 1 100); do grep -q 'on "vx.fh.flipped"' "$S/bus" && break; sleep 0.02; done
+at_once vx.fh.flip f1 f2 f3 f4
+held_until flow:flipy
+sleep 0.5
+read FLOOR PEND < <(taken flow_flipy)
+FREE=$(free flow_flipy)
+[ "$(ids vx.fh.flipped)" = "f0 f1" ] && [ "$FLOOR" = 2 ] && [ "$(echo $FREE | wc -w)" = $((PEND - 1)) ] \
+  && ! echo "$FREE" | grep -q 'f[012]' \
+  && ok "held on f2: f0 and f1 are out and acked, and what the flow took behind it went back: ${FREE:-nothing taken}" \
+  || ko "round after the first call held: out $(ids vx.fh.flipped), acked to delivery $FLOOR, $PEND pending, another reader gets ${FREE:-nothing}"
+up
+until_sent vx.fh.flipped f4
+[ "$(ids vx.fh.flipped)" = "f0 f1 f2 f3 f4" ] && ok "back: f2, f3, f4 in order" || ko "after the first call: $(ids vx.fh.flipped)"
 
 echo "── a rerun is no delivery: a service that says dead-letter keeps its attempts after a hold"
 down
@@ -342,7 +416,7 @@ A=$(msgs vx.fh.mix_rejected | grep m1)
 
 echo "── held through calls that outlast the ack wait, with another instance reading"
 down
-start 7 $HP2
+start 8 $HP2
 nats -s $URL pub vx.fh.slow '{"id":"SLOW-1"}' > /dev/null 2>&1
 sleep 14   # two runs of 5 s in hand, then held, probes of 5 s
 up
@@ -368,7 +442,7 @@ sleep 0.3
 echo "$NEXT" | grep -q '"id":"s1"' && [ "$(event stopped flow:pay)" = $((STOPPED + 1)) ] \
   && ok "stopped: the held message went back at once, and the hold says it stopped" || ko "after the stop: $NEXT, stopped events $(event stopped flow:pay)"
 up
-start 7
+start 8
 until_sent vx.fh.paid s2
 [ "$(ids vx.fh.paid | tr ' ' '\n' | grep '^s' | tr '\n' ' ')" = "s1 s2 " ] \
   && ok "the next start ran s1, then s2" || ko "after the restart: $(ids vx.fh.paid)"

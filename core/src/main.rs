@@ -2252,45 +2252,46 @@ fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                                 None => rest.nak(),
                             };
                         };
-                        // A flow that took its messages in rounds (a service
-                        // edited to call a system): the messages after this one
-                        // go back, those of the round asked for ahead too, and
-                        // what already ran in the round is settled now, so that
-                        // none waits on the hold unkept (ADR-0040).
-                        if !one_by_one {
-                            one_by_one = true;
-                            // the round asked for ahead first: drained, it asks
-                            // for nothing more, and none given back comes into it
-                            if let Some(ahead) = next.take() {
-                                for rest in ahead {
-                                    give_back(rest);
-                                }
-                            }
-                            for rest in fetch.by_ref() {
+                        // The messages after this one go back, those of the
+                        // round asked for ahead too, and what already ran in
+                        // the round is settled now, so that none waits on the
+                        // hold unkept (ADR-0040). A flow that takes its
+                        // messages in rounds (a service edited to call a
+                        // system) can have both, in the round after its first
+                        // call too: that round was asked for ahead, in rounds,
+                        // before the call. A round of one has neither.
+                        one_by_one = true;
+                        // the round asked for ahead first: drained, it asks
+                        // for nothing more, and none given back comes into it
+                        if let Some(ahead) = next.take() {
+                            for rest in ahead {
                                 give_back(rest);
                             }
-                            let confirmed = batch.confirm_answered();
-                            if let Err(e) = &confirmed {
-                                eprintln!("[vejas] {}: flush before ack failed: {e} (batch redelivers)", handle.spec.name);
-                            }
-                            let unit = Unit {
-                                handle: &handle,
-                                file: &code_file,
-                                version: &flow_version,
-                                overlay_of: overlay_of.as_ref(),
-                                js: &js,
-                                durable: &durable,
-                                memory: &memory,
-                            };
-                            let acked = settle(std::mem::take(&mut ran), &confirmed, &unit);
-                            for done in &acked {
-                                settled.add(done);
-                            }
-                            if let Err(e) = nc.ack_all(&acked) {
-                                eprintln!("[vejas] {}: ack: {e} (redelivers)", handle.spec.name);
-                            }
-                            held = batch.held();
                         }
+                        for rest in fetch.by_ref() {
+                            give_back(rest);
+                        }
+                        let confirmed = batch.confirm_answered();
+                        if let Err(e) = &confirmed {
+                            eprintln!("[vejas] {}: flush before ack failed: {e} (batch redelivers)", handle.spec.name);
+                        }
+                        let unit = Unit {
+                            handle: &handle,
+                            file: &code_file,
+                            version: &flow_version,
+                            overlay_of: overlay_of.as_ref(),
+                            js: &js,
+                            durable: &durable,
+                            memory: &memory,
+                        };
+                        let acked = settle(std::mem::take(&mut ran), &confirmed, &unit);
+                        for done in &acked {
+                            settled.add(done);
+                        }
+                        if let Err(e) = nc.ack_all(&acked) {
+                            eprintln!("[vejas] {}: ack: {e} (redelivers)", handle.spec.name);
+                        }
+                        held = batch.held();
                         let (first, error) = (first.clone(), error.clone());
                         let mut holding = Holding {
                             handle: &handle,

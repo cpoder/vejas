@@ -215,6 +215,13 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   now say that a human adds the file in the repository, or writes the
   secret in the secret store; `vejas_write_flow` also says that a flow's
   file that exists is proposed whole (`vejas_propose`, kind `version`).
+- **A hold in the round after a flow's first call settles what ran before
+  it** (ADR-0040). A flow that takes its messages in rounds turns to one at
+  a time after the round of its first call, and the round after it was
+  already asked for in rounds. A hold in that round neither settled the
+  runs before the held message nor gave the rest back: their emits and
+  acks waited on the hold, and the rest stayed in the flow's hands. A hold
+  now settles and gives back in any round.
 
 ### Security
 - **Governed mode serves an agent a list of tools, and starts only on two
