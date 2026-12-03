@@ -329,6 +329,8 @@ pub struct RefusedBatch {
     /// Its size on the wire, in bytes: its length field and the 12 bytes
     /// before it. The record set was split by it, CRC or not.
     pub size: usize,
+    /// Whether its CRC holds.
+    pub crc_holds: bool,
     pub reason: BatchRefusal,
 }
 
@@ -350,6 +352,7 @@ impl RefusedBatch {
             unverified_last_offset: batch.unverified_last_offset,
             after,
             size: batch.size,
+            crc_holds: batch.crc_holds,
             reason,
         }
     }

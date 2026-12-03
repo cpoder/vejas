@@ -3,9 +3,11 @@
 //! hop per record. It runs in `spawn_blocking`, under a permit of the
 //! decodes semaphore: the bus waits on a runtime of its own.
 
+use std::collections::VecDeque;
+
 use bytes::Bytes;
-use rskafka::client::error::{BatchRefusal, Error as KafkaError};
-use rskafka::client::partition::RawFetch;
+use rskafka::client::error::BatchRefusal;
+use rskafka::client::partition::{After, Fetched, RawFetch, RefusedBatch};
 use vejas_connector::envelope::Envelope;
 use vejas_connector::span::{now_nanos, Kind, Span};
 use vejas_connector::{bus, dlq, trace, trace_preview, HopEvent, Host};
@@ -61,24 +63,81 @@ pub(super) struct Tally {
     pub refused: u64,
     /// Dropped by the stream as copies of records it holds.
     pub duplicates: u64,
+    /// Batches it could not read, dead-lettered with the offsets they
+    /// leave out, and skipped.
     pub batches_refused: u64,
     /// Stored after a record the stream held back: out of their order.
     pub out_of_order: u64,
+    /// Offsets skipped that no letter gives exactly: past a batch it could
+    /// not read, whose last offset is not known.
+    pub lost: u64,
+    /// Batches whose offsets a log cannot have, dead-lettered once: the
+    /// partition holds before them.
+    pub outside_log: u64,
 }
 
 /// Where the partition goes on after a fetch.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Outcome {
-    /// Every record before `next` is stored, or dead-lettered.
+    /// Every offset before `next` is settled: stored, dead-lettered, or
+    /// counted lost. `next` is the offset fetched when nothing moved.
     Done { next: i64 },
+    /// A batch it cannot read, with nothing it can read after it in the
+    /// response: fetched again at once from `next`, at the frame cap, for
+    /// the batch after it to come whole (rule 4).
+    Again { next: i64 },
     /// The record at `next` met a refusal that may clear (a full stream, no
-    /// leader), or its dead letter could not be parked: the partition holds
-    /// there, without a commit past it.
+    /// leader), or a dead letter could not be parked, or a batch gives
+    /// offsets the log cannot have: the partition holds there, without a
+    /// commit past it.
     Held { next: i64, reason: String },
-    /// The first batch could not be read: dead-lettered, and skipped to `next`.
-    Skipped { next: i64, first: i64 },
     /// Nothing moved: the response could not be read.
     Failed { reason: String },
+}
+
+/// How many letters of batches a partition keeps in mind, to park none of
+/// them twice.
+const LETTERS_KEPT: usize = 64;
+
+/// What a partition keeps from one fetch to the next of the batches it could
+/// not read (rule 4).
+#[derive(Debug, Default)]
+pub(super) struct Skips {
+    /// The batches dead-lettered, by the first offset their header gives and
+    /// their size: met again, they get no second letter.
+    lettered: VecDeque<(i64, usize)>,
+    /// The next fetch asks for the frame cap: the last one ended at a batch
+    /// it could not read, with nothing it could read after it.
+    pub at_cap: bool,
+}
+
+impl Skips {
+    fn lettered(&self, batch: &RefusedBatch) -> bool {
+        self.lettered.contains(&(batch.first_offset, batch.size))
+    }
+
+    fn letter(&mut self, batch: &RefusedBatch) {
+        if self.lettered.len() == LETTERS_KEPT {
+            self.lettered.pop_front();
+        }
+        self.lettered.push_back((batch.first_offset, batch.size));
+    }
+}
+
+/// What a text a producer's bytes may reach is cut to, in a dead letter, a
+/// hop or a log line.
+pub(super) const TEXT_KEPT: usize = 1024;
+
+/// `text`, cut at `TEXT_KEPT` bytes on a character's boundary.
+pub(super) fn clip(text: &str) -> String {
+    if text.len() <= TEXT_KEPT {
+        return text.to_string();
+    }
+    let mut end = TEXT_KEPT;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}… ({} bytes)", &text[..end], text.len())
 }
 
 /// One fetch of one partition, and where its records go.
@@ -88,9 +147,14 @@ pub(super) struct Fetch<'a> {
     pub host: &'a dyn Host,
     /// The decode budget, named in the dead letter of a batch past it.
     pub decode_bytes: usize,
-    /// The first offset of the batch the last fetch refused: met again, the
-    /// fetch steps one offset further and parks no second letter.
-    pub refused_before: Option<i64>,
+}
+
+/// Where the fetch goes on after a batch it cannot read.
+enum Step {
+    /// On through the response, from this offset.
+    On(i64),
+    /// The response ends here.
+    End(Outcome),
 }
 
 /// A record on its way, until the stream answers for it.
@@ -112,65 +176,53 @@ enum Verdict {
 }
 
 impl Fetch<'_> {
-    pub fn run(&self, raw: RawFetch, out: &mut dyn Out, tally: &mut Tally) -> Outcome {
+    /// Reads the fetch, publishes its records and settles what the stream
+    /// answered. The batches it cannot read follow rule 4: see
+    /// [`refused`](Self::refused). `skips` is the partition's, from one
+    /// fetch to the next.
+    pub fn run(&self, raw: RawFetch, out: &mut dyn Out, tally: &mut Tally, skips: &mut Skips) -> Outcome {
         let fetched = raw.offset();
+        let at_cap = std::mem::take(&mut skips.at_cap);
         let decoded = match raw.decode() {
             Ok(decoded) => decoded,
-            Err(KafkaError::BatchRefused {
-                first_offset,
-                last_offset,
-                unverified_last_offset,
-                high_watermark,
-                batch_size,
-                reason,
-                ..
-            }) => {
-                let again = self.refused_before == Some(first_offset);
-                let next = super::partition::skip_to(
-                    fetched,
-                    first_offset,
-                    last_offset,
-                    unverified_last_offset,
-                    high_watermark,
-                    again,
-                );
-                if !again {
-                    let why = self.refusal(&reason);
-                    let (partition, first) = (self.mapping.partition.to_string(), first_offset.to_string());
-                    let last = last_offset.map_or_else(|| "unknown: its CRC fails".to_string(), |l| l.to_string());
-                    let from = [
-                        ("topic", self.mapping.topic),
-                        ("partition", partition.as_str()),
-                        ("first_offset", first.as_str()),
-                        ("last_offset", last.as_str()),
-                    ];
-                    if let Err(e) = out.dead_letter(&why, batch_size, &from) {
-                        // the bus, not Kafka: the partition holds, and tries again
-                        return Outcome::Held {
-                            next: fetched,
-                            reason: format!("the batch at offset {first_offset} cannot be read, and its dead letter could not be parked: {e}"),
-                        };
-                    }
-                    tally.batches_refused += 1;
-                    self.host.hop(HopEvent {
-                        unit: self.mapping.unit,
-                        subject: self.subject,
-                        error: Some(format!(
-                            "{}/{}: the batch at offset {first_offset} ({batch_size} bytes) cannot be read: {why}. Dead-lettered with its offsets; the partition goes on at {next}",
-                            self.mapping.topic, self.mapping.partition
-                        )),
-                        dead_lettered: true,
-                        ..HopEvent::default()
-                    });
-                }
-                return Outcome::Skipped { next, first: first_offset };
-            }
-            Err(e) => return Outcome::Failed { reason: e.to_string() },
+            Err(e) => return Outcome::Failed { reason: clip(&e.to_string()) },
         };
-        let next = decoded.next_offset();
+        let high_watermark = decoded.high_watermark();
+        // the cursor: every offset before it is settled once the chunk is
+        let mut at = fetched;
+        // whether an item of this response moved the cursor: what follows it
+        // in the response lies past it
+        let mut moved = false;
         let mut chunk: Vec<Entry> = Vec::new();
         let (mut bytes, mut index) = (0usize, 0usize);
-        for record in decoded {
+        for fetched in decoded {
+            let record = match fetched {
+                Fetched::Batch { last_offset, .. } => {
+                    if last_offset >= at {
+                        at = last_offset.saturating_add(1);
+                        moved = true;
+                    }
+                    continue;
+                }
+                Fetched::Refused(batch) => {
+                    // what came before it is settled first
+                    if let Some(held) = self.settle(&mut chunk, out, tally) {
+                        return held;
+                    }
+                    (bytes, index) = (0, 0);
+                    match self.refused(batch, at, moved, high_watermark, at_cap, out, tally, skips) {
+                        Step::On(next) => {
+                            if next > at {
+                                at = next;
+                                moved = true;
+                            }
+                        }
+                        Step::End(outcome) => return outcome,
+                    }
+                    continue;
+                }
+                Fetched::Record(record) => record,
+            };
             let start = now_nanos();
             let mut mapped = self.mapping.map(record);
             tally.records += 1;
@@ -193,9 +245,174 @@ impl Fetch<'_> {
                 (bytes, index) = (0, 0);
             }
         }
-        match self.settle(&mut chunk, out, tally) {
-            Some(held) => held,
-            None => Outcome::Done { next },
+        if let Some(held) = self.settle(&mut chunk, out, tally) {
+            return held;
+        }
+        // batches that all lie before the cursor, below the high watermark:
+        // the broker answers from a batch it finds first, and the batches at
+        // the cursor may come with a larger response
+        if at == fetched && at < high_watermark && !at_cap {
+            return Outcome::Again { next: at };
+        }
+        Outcome::Done { next: at }
+    }
+
+    /// A batch the fetch cannot read, met at the cursor `at` (rule 4, and
+    /// the offsets of ADR-0044's amendment B):
+    ///
+    /// - Offsets a log cannot have: one at the high watermark that starts at
+    ///   the cursor is one the log took while the broker read, after it read
+    ///   its high watermark, and the next fetch reads it. Any other holds the
+    ///   partition at the cursor, and is dead-lettered once.
+    /// - A batch whose CRC holds and whose last offset is before the cursor,
+    ///   or with a batch the fetch read after it at or before the cursor, is
+    ///   behind it: passed over.
+    /// - Met again (dead-lettered before, or first in the response with a
+    ///   first offset before the cursor): no second letter. The offsets up to
+    ///   the batch read after it are counted lost, since no letter gave them
+    ///   exactly; with none, the fetch goes on at the cursor.
+    /// - Otherwise it is dead-lettered with the offsets it leaves out: up to
+    ///   the batch read after it, or its own last offset when its CRC holds,
+    ///   both exact. With neither, the response is fetched again at the frame
+    ///   cap; at the cap, the fetch goes on past the hint its header gives
+    ///   when the hint is below the high watermark, or else one offset on,
+    ///   the letter saying its last offset is unknown, and the offsets
+    ///   skipped past the first counted lost. Nothing at or past the high
+    ///   watermark is ever skipped to.
+    #[allow(clippy::too_many_arguments)]
+    fn refused(
+        &self,
+        batch: RefusedBatch,
+        at: i64,
+        moved: bool,
+        high_watermark: i64,
+        at_cap: bool,
+        out: &mut dyn Out,
+        tally: &mut Tally,
+        skips: &mut Skips,
+    ) -> Step {
+        let (topic, part) = (self.mapping.topic, self.mapping.partition);
+        if let BatchRefusal::OffsetsOutsideLog(outside) = &batch.reason {
+            if batch.appended_while_read(at, high_watermark) {
+                return Step::End(Outcome::Done { next: at });
+            }
+            let why = outside.to_string();
+            if !skips.lettered(&batch) {
+                let (partition, first, last, held) =
+                    (part.to_string(), outside.first_offset.to_string(), outside.last_offset.to_string(), at.to_string());
+                let from = [
+                    ("topic", topic),
+                    ("partition", partition.as_str()),
+                    ("first_offset", first.as_str()),
+                    ("last_offset", last.as_str()),
+                    ("held_at", held.as_str()),
+                ];
+                if let Err(e) = out.dead_letter(&why, batch.size, &from) {
+                    return Step::End(Outcome::Held {
+                        next: at,
+                        reason: format!("a batch gives offsets the log cannot have, and its dead letter could not be parked: {}", clip(&e)),
+                    });
+                }
+                skips.letter(&batch);
+                tally.outside_log += 1;
+                self.host.hop(HopEvent {
+                    unit: self.mapping.unit,
+                    subject: self.subject,
+                    error: Some(format!(
+                        "{topic}/{part}: a batch of {} bytes cannot be taken: {why}. Dead-lettered; the partition holds at {at}, and commits nothing past it",
+                        batch.size
+                    )),
+                    dead_lettered: true,
+                    ..HopEvent::default()
+                });
+            }
+            return Step::End(Outcome::Held {
+                next: at,
+                reason: format!(
+                    "a batch of {} bytes gives offsets the log cannot have: {why}. It is dead-lettered; the partition commits nothing past {at}",
+                    batch.size
+                ),
+            });
+        }
+        let behind = match batch.after {
+            After::Batch(next) => next <= at,
+            After::Nothing => false,
+        } || batch.last_offset.is_some_and(|last| last < at);
+        if behind {
+            return Step::On(at);
+        }
+        if skips.lettered(&batch) || (!moved && batch.first_offset < at) {
+            return match batch.after {
+                After::Batch(next) => {
+                    tally.lost += u64::try_from(next - at).unwrap_or(0);
+                    Step::On(next)
+                }
+                After::Nothing if !at_cap && at < high_watermark => Step::End(Outcome::Again { next: at }),
+                After::Nothing => Step::On(at),
+            };
+        }
+        if at >= high_watermark {
+            // nothing at or past the high watermark is skipped to
+            return Step::On(at);
+        }
+        // the last offset it leaves out, and whether a batch whose CRC holds
+        // says so
+        let (last, exact) = match (batch.after, batch.last_offset) {
+            (After::Batch(next), _) => (next - 1, true),
+            (After::Nothing, Some(last)) => (last, true),
+            (After::Nothing, None) if !at_cap => return Step::End(Outcome::Again { next: at }),
+            (After::Nothing, None) => match batch.unverified_last_offset.filter(|hint| (at..high_watermark).contains(hint)) {
+                Some(hint) => (hint, false),
+                None => (at, false),
+            },
+        };
+        let why = clip(&self.refusal(&batch.reason));
+        let (partition, first) = (part.to_string(), at.to_string());
+        let last_said = if exact {
+            last.to_string()
+        } else if !batch.crc_holds {
+            "unknown: its CRC fails".to_string()
+        } else {
+            "unknown".to_string()
+        };
+        let from = [
+            ("topic", topic),
+            ("partition", partition.as_str()),
+            ("first_offset", first.as_str()),
+            ("last_offset", last_said.as_str()),
+        ];
+        if let Err(e) = out.dead_letter(&why, batch.size, &from) {
+            // the bus, not Kafka: the partition holds, and tries again
+            return Step::End(Outcome::Held {
+                next: at,
+                reason: format!("the batch at offset {at} cannot be read, and its dead letter could not be parked: {}", clip(&e)),
+            });
+        }
+        skips.letter(&batch);
+        tally.batches_refused += 1;
+        let next = last.saturating_add(1);
+        let lost = if exact { 0 } else { u64::try_from(last - at).unwrap_or(0) };
+        tally.lost += lost;
+        let skipped = if exact {
+            format!("offsets {at} to {last}")
+        } else {
+            format!("offset {at}, its last offset unknown; {lost} offsets after it counted lost")
+        };
+        self.host.hop(HopEvent {
+            unit: self.mapping.unit,
+            subject: self.subject,
+            error: Some(format!(
+                "{topic}/{part}: a batch of {} bytes cannot be read: {why}. Dead-lettered with {skipped}; the partition goes on at {next}",
+                batch.size
+            )),
+            dead_lettered: true,
+            ..HopEvent::default()
+        });
+        if exact {
+            Step::On(next)
+        } else {
+            // a skip nothing verified ends the response
+            Step::End(Outcome::Done { next })
         }
     }
 
@@ -512,7 +729,6 @@ pub(super) mod tests {
             subject: "vx.orders.in",
             host,
             decode_bytes: 32 << 20,
-            refused_before: None,
         }
     }
 
@@ -532,7 +748,7 @@ pub(super) mod tests {
         let hops = Hops::default();
         let mut out = Fake::default();
         let mut tally = Tally::default();
-        let outcome = fetch(&hops).run(raw(10, 15, five()), &mut out, &mut tally);
+        let outcome = fetch(&hops).run(raw(10, 15, five()), &mut out, &mut tally, &mut Skips::default());
         assert_eq!(outcome, Outcome::Done { next: 15 });
         assert_eq!(out.stored.len(), 5);
         assert_eq!(out.stored[2].0, b"v2");
@@ -547,7 +763,7 @@ pub(super) mod tests {
     fn a_fetch_from_inside_a_batch_publishes_from_the_offset_fetched() {
         let hops = Hops::default();
         let mut out = Fake::default();
-        let outcome = fetch(&hops).run(raw(12, 15, five()), &mut out, &mut Tally::default());
+        let outcome = fetch(&hops).run(raw(12, 15, five()), &mut out, &mut Tally::default(), &mut Skips::default());
         assert_eq!(outcome, Outcome::Done { next: 15 });
         assert_eq!(out.stored.iter().map(|(p, _)| p.clone()).collect::<Vec<_>>(), vec![b"v2".to_vec(), b"v3".to_vec(), b"v4".to_vec()]);
     }
@@ -559,7 +775,7 @@ pub(super) mod tests {
         let hops = Hops::default();
         let mut out = Fake { refuse: vec![(12, true)], ..Fake::default() };
         let mut tally = Tally::default();
-        let outcome = fetch(&hops).run(raw(10, 15, five()), &mut out, &mut tally);
+        let outcome = fetch(&hops).run(raw(10, 15, five()), &mut out, &mut tally, &mut Skips::default());
         assert_eq!(outcome, Outcome::Done { next: 15 });
         assert_eq!(out.stored.len(), 4);
         assert_eq!(out.letters.len(), 1);
@@ -578,7 +794,7 @@ pub(super) mod tests {
         let hops = Hops::default();
         let mut out = Fake { limit: 1, ..Fake::default() };
         let mut tally = Tally::default();
-        let outcome = fetch(&hops).run(raw(10, 15, five()), &mut out, &mut tally);
+        let outcome = fetch(&hops).run(raw(10, 15, five()), &mut out, &mut tally, &mut Skips::default());
         assert_eq!(outcome, Outcome::Done { next: 15 });
         assert_eq!((out.stored.len(), out.letters.len(), tally.refused), (0, 5, 5));
     }
@@ -590,7 +806,7 @@ pub(super) mod tests {
         let hops = Hops::default();
         let mut out = Fake { refuse: vec![(12, false)], ..Fake::default() };
         let mut tally = Tally::default();
-        let outcome = fetch(&hops).run(raw(10, 15, five()), &mut out, &mut tally);
+        let outcome = fetch(&hops).run(raw(10, 15, five()), &mut out, &mut tally, &mut Skips::default());
         let Outcome::Held { next, reason } = outcome else { panic!("{outcome:?}") };
         assert_eq!(next, 12);
         assert!(reason.contains("maximum messages exceeded"), "{reason}");
@@ -599,7 +815,7 @@ pub(super) mod tests {
         // sent again from there: the stream holds 13 and 14, and drops them
         let mut again = Fake { copies: vec![13, 14], ..Fake::default() };
         let mut tally = Tally::default();
-        let outcome = fetch(&hops).run(raw(12, 15, five()), &mut again, &mut tally);
+        let outcome = fetch(&hops).run(raw(12, 15, five()), &mut again, &mut tally, &mut Skips::default());
         assert_eq!(outcome, Outcome::Done { next: 15 });
         assert_eq!((again.stored.len(), tally.duplicates, tally.out_of_order), (1, 2, 0));
     }
@@ -619,7 +835,7 @@ pub(super) mod tests {
             }
         }
         let hops = Hops::default();
-        let outcome = fetch(&hops).run(raw(11, 15, five()), &mut Down(Fake::default()), &mut Tally::default());
+        let outcome = fetch(&hops).run(raw(11, 15, five()), &mut Down(Fake::default()), &mut Tally::default(), &mut Skips::default());
         assert_eq!(outcome, Outcome::Held { next: 11, reason: "the bus did not confirm: the connection is down".into() });
     }
 
@@ -631,7 +847,7 @@ pub(super) mod tests {
             values.iter().map(|v| (None, Some(v.as_slice()), &[][..])).collect();
         let hops = Hops::default();
         let mut out = Fake::default();
-        let outcome = fetch(&hops).run(raw(0, n as i64, batch(0, &records, 1)), &mut out, &mut Tally::default());
+        let outcome = fetch(&hops).run(raw(0, n as i64, batch(0, &records, 1)), &mut out, &mut Tally::default(), &mut Skips::default());
         assert_eq!(outcome, Outcome::Done { next: n as i64 });
         assert_eq!((out.stored.len(), out.confirms), (n, 3));
     }
@@ -643,7 +859,7 @@ pub(super) mod tests {
         let hops = Hops::default();
         let mut out = Fake::default();
         let set = batch(7, &[(Some(&b"gone"[..]), None, &[][..])], 1);
-        assert_eq!(fetch(&hops).run(raw(7, 8, set), &mut out, &mut Tally::default()), Outcome::Done { next: 8 });
+        assert_eq!(fetch(&hops).run(raw(7, 8, set), &mut out, &mut Tally::default(), &mut Skips::default()), Outcome::Done { next: 8 });
         assert_eq!(out.stored[0].0, b"");
         assert_eq!(out.stored[0].1.key.as_deref(), Some("gone"));
         assert_eq!(hops.0.lock().unwrap()[0].1.as_deref(), Some("orders/0@7 · null value"));
@@ -662,7 +878,7 @@ pub(super) mod tests {
             ("eventType", b"order.accepted"),
         ];
         let set = batch(3, &[(Some(&b"order-7"[..]), Some(&br#"{"id":7}"#[..]), headers)], 1_764_000_000_000);
-        assert_eq!(fetch(&recorded).run(raw(3, 4, set), &mut out, &mut Tally::default()), Outcome::Done { next: 4 });
+        assert_eq!(fetch(&recorded).run(raw(3, 4, set), &mut out, &mut Tally::default(), &mut Skips::default()), Outcome::Done { next: 4 });
         // the bus gets them as they are: the mask is the record's
         assert_eq!(out.stored[0].1.headers[0], ("Authorization".to_string(), "Bearer s3cr3t-kafka-token".to_string()));
         let lines = recorded.0.lock().unwrap();
@@ -686,30 +902,200 @@ pub(super) mod tests {
         set
     }
 
-    // Rule 4: a batch it cannot read is dead-lettered with its offsets and
-    // the reason, once, and skipped.
+    /// One record a batch at each offset given, `v<offset>` its value.
+    fn valid(base: i64, n: i64) -> Vec<u8> {
+        let v: Vec<Vec<u8>> = (base..base + n).map(|i| format!("v{i}").into_bytes()).collect();
+        let records: Vec<(Option<&[u8]>, Option<&[u8]>, &[(&str, &[u8])])> =
+            v.iter().map(|v| (None, Some(v.as_slice()), &[][..])).collect();
+        batch(base, &records, 1)
+    }
+
+    /// A batch of one record at `base` whose header says `delta + 1`
+    /// records: the delta is under the CRC, which then fails, as a byte
+    /// rewritten on a broker's disk leaves it.
+    fn hinting(base: i64, delta: i32) -> Vec<u8> {
+        let mut b = valid(base, 1);
+        b[23..27].copy_from_slice(&delta.to_be_bytes());
+        b
+    }
+
+    fn values(out: &Fake) -> Vec<String> {
+        out.stored.iter().map(|(p, _)| String::from_utf8(p.clone()).unwrap()).collect()
+    }
+
+    fn letter(out: &Fake, n: usize) -> (String, String) {
+        let from = &out.letters[n].2;
+        let field = |name: &str| from.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone()).unwrap_or_default();
+        (field("first_offset"), field("last_offset"))
+    }
+
+    fn at_cap() -> Skips {
+        Skips { at_cap: true, ..Skips::default() }
+    }
+
+    // Rule 4: the batches after one it cannot read are read in the same
+    // response. The skip goes up to the first of them, whose CRC holds, and
+    // the letter gives the offsets exactly; the hint (40 records, under a CRC
+    // that fails) is not followed. The review of #96 lost offsets 11 to 50
+    // here under one letter that said "last unknown".
     #[test]
-    fn a_batch_it_cannot_read_is_dead_lettered_once_and_skipped() {
+    fn the_batches_after_one_it_cannot_read_are_read() {
         let hops = Hops::default();
         let mut out = Fake::default();
         let mut tally = Tally::default();
-        let outcome = fetch(&hops).run(raw(10, 100, corrupt(five())), &mut out, &mut tally);
-        // no last offset (the CRC fails): the hint, 14, is below the high watermark
-        assert_eq!(outcome, Outcome::Skipped { next: 15, first: 10 });
+        let set = [hinting(10, 40), valid(11, 5), valid(16, 5)].concat();
+        let outcome = fetch(&hops).run(raw(10, 100, set), &mut out, &mut tally, &mut Skips::default());
+        assert_eq!(outcome, Outcome::Done { next: 21 });
+        assert_eq!(values(&out), (11..21).map(|i| format!("v{i}")).collect::<Vec<_>>());
         assert_eq!(out.letters.len(), 1);
-        let (reason, size, from) = &out.letters[0];
-        assert!(reason.contains("CRC") || reason.contains("crc"), "{reason}");
-        assert_eq!(*size, five().len());
-        assert_eq!(from[2], ("first_offset".into(), "10".into()));
-        assert_eq!(from[3], ("last_offset".into(), "unknown: its CRC fails".into()));
-        assert_eq!(tally.batches_refused, 1);
-        assert!(hops.0.lock().unwrap()[0].3);
-        // the same batch met again: one offset further, no second letter
-        let mut again = fetch(&hops);
-        again.refused_before = Some(10);
-        let outcome = again.run(raw(15, 100, corrupt(five())), &mut out, &mut tally);
-        assert_eq!(outcome, Outcome::Skipped { next: 16, first: 10 });
-        assert_eq!((out.letters.len(), tally.batches_refused), (1, 1));
+        assert_eq!(letter(&out, 0), ("10".into(), "10".into()));
+        assert!(out.letters[0].0.contains("CRC"), "{}", out.letters[0].0);
+        assert_eq!((tally.batches_refused, tally.lost), (1, 0));
+        assert!(hops.0.lock().unwrap()[0].3, "the hop says dead-lettered");
+    }
+
+    // Rule 4, met again: a broker finds a batch by the last offset its header
+    // gives (Kafka 3.x), so the bad batch comes first again for an offset
+    // after it, with the batches it already read. It is passed over: no
+    // second letter, no skip. The review of #96 lost one readable record per
+    // fetch here, in silence.
+    #[test]
+    fn a_batch_met_again_behind_the_cursor_is_passed_over() {
+        let hops = Hops::default();
+        let mut out = Fake::default();
+        let mut tally = Tally::default();
+        let mut skips = Skips::default();
+        let set = [hinting(10, i32::MAX), valid(11, 5), valid(16, 2)].concat();
+        let first = fetch(&hops).run(raw(10, 18, set.clone()), &mut out, &mut tally, &mut skips);
+        assert_eq!(first, Outcome::Done { next: 18 });
+        assert_eq!(letter(&out, 0), ("10".into(), "10".into()));
+        // from 13, and from 18: the same batch first
+        let again = fetch(&hops).run(raw(13, 18, set.clone()), &mut out, &mut tally, &mut skips);
+        assert_eq!(again, Outcome::Done { next: 18 });
+        assert_eq!(values(&out)[7..], ["v13", "v14", "v15", "v16", "v17"]);
+        let caught_up = fetch(&hops).run(raw(18, 18, set), &mut out, &mut tally, &mut skips);
+        assert_eq!(caught_up, Outcome::Done { next: 18 });
+        assert_eq!((out.letters.len(), tally.batches_refused, tally.lost), (1, 1, 0));
+        // a restart forgets the letters: behind the cursor all the same
+        let set = [hinting(10, i32::MAX), valid(11, 5), valid(16, 2), valid(18, 1)].concat();
+        let restarted = fetch(&hops).run(raw(18, 19, set), &mut out, &mut tally, &mut Skips::default());
+        assert_eq!(restarted, Outcome::Done { next: 19 });
+        assert_eq!((out.letters.len(), tally.lost), (1, 0));
+    }
+
+    // Rule 4, nothing it can read after the batch: fetched again at the
+    // frame cap, then the hint below the high watermark, the letter saying
+    // the last offset is unknown, and every offset skipped past the first
+    // counted lost. A hint at or past the high watermark: one offset on.
+    #[test]
+    fn with_nothing_readable_after_it_the_hint_below_the_high_watermark_is_counted() {
+        let hops = Hops::default();
+        let mut out = Fake::default();
+        let mut tally = Tally::default();
+        let mut skips = Skips::default();
+        let outcome = fetch(&hops).run(raw(10, 100, hinting(10, 4)), &mut out, &mut tally, &mut skips);
+        assert_eq!(outcome, Outcome::Again { next: 10 });
+        assert!(out.letters.is_empty(), "no letter before the cap");
+        skips.at_cap = true;
+        let outcome = fetch(&hops).run(raw(10, 100, hinting(10, 4)), &mut out, &mut tally, &mut skips);
+        assert_eq!(outcome, Outcome::Done { next: 15 });
+        assert_eq!(letter(&out, 0), ("10".into(), "unknown: its CRC fails".into()));
+        assert_eq!((tally.batches_refused, tally.lost), (1, 4));
+        assert!(!skips.at_cap, "the cap is for one fetch");
+
+        // met again from 15, still nothing after it, even at the cap: no
+        // second letter, no further skip
+        let again = fetch(&hops).run(raw(15, 100, hinting(10, 4)), &mut out, &mut tally, &mut skips);
+        assert_eq!(again, Outcome::Again { next: 15 });
+        skips.at_cap = true;
+        let again = fetch(&hops).run(raw(15, 100, hinting(10, 4)), &mut out, &mut tally, &mut skips);
+        assert_eq!(again, Outcome::Done { next: 15 });
+        assert_eq!((out.letters.len(), tally.lost), (1, 4));
+        // then a batch after it: the offsets up to it are counted, since no
+        // letter gave them exactly
+        let set = [hinting(10, 4), valid(17, 1)].concat();
+        let after = fetch(&hops).run(raw(15, 100, set), &mut out, &mut tally, &mut skips);
+        assert_eq!(after, Outcome::Done { next: 18 });
+        assert_eq!((out.letters.len(), tally.lost), (1, 6));
+
+        // a hint at the high watermark, and past it: one offset on
+        for hint in [90, i32::MAX] {
+            let mut out = Fake::default();
+            let mut tally = Tally::default();
+            let outcome = fetch(&hops).run(raw(10, 100, hinting(10, hint)), &mut out, &mut tally, &mut at_cap());
+            assert_eq!(outcome, Outcome::Done { next: 11 }, "hint {hint}");
+            assert_eq!(letter(&out, 0), ("10".into(), "unknown: its CRC fails".into()));
+            assert_eq!(tally.lost, 0);
+        }
+        // a hint just below it: up to the high watermark, never past it
+        let mut tally = Tally::default();
+        let outcome = fetch(&hops).run(raw(10, 100, hinting(10, 89)), &mut Fake::default(), &mut tally, &mut at_cap());
+        assert_eq!(outcome, Outcome::Done { next: 100 });
+        assert_eq!(tally.lost, 89);
+    }
+
+    // Offsets a log cannot have (amendment B): a batch at the high watermark
+    // that starts at the cursor is one the log took while the broker read,
+    // after it read the high watermark, and the next fetch reads it. Nothing
+    // is lettered, and nothing at or past the high watermark is stored.
+    #[test]
+    fn a_batch_appended_while_the_broker_read_is_left_for_the_next_fetch() {
+        let hops = Hops::default();
+        let mut out = Fake::default();
+        let mut tally = Tally::default();
+        let set = [valid(3, 2), valid(5, 2)].concat();
+        let outcome = fetch(&hops).run(raw(3, 5, set), &mut out, &mut tally, &mut Skips::default());
+        assert_eq!(outcome, Outcome::Done { next: 5 });
+        assert_eq!(values(&out), ["v3", "v4"]);
+        let outcome = fetch(&hops).run(raw(5, 5, valid(5, 2)), &mut out, &mut tally, &mut Skips::default());
+        assert_eq!(outcome, Outcome::Done { next: 5 });
+        assert_eq!((out.letters.len(), out.stored.len(), tally.outside_log), (0, 2, 0));
+    }
+
+    // Any other batch whose offsets a log cannot have holds the partition at
+    // the cursor, with no skip, and is dead-lettered once: the review of #96
+    // stored two records under offsets 1,000,000 and 1,000,001, in a
+    // partition whose high watermark was 5, and moved on to 1,000,002.
+    #[test]
+    fn a_batch_whose_offsets_the_log_cannot_have_holds_the_partition() {
+        let hops = Hops::default();
+        let mut out = Fake::default();
+        let mut tally = Tally::default();
+        let mut skips = Skips::default();
+        for _ in 0..3 {
+            let outcome = fetch(&hops).run(raw(3, 5, valid(1_000_000, 2)), &mut out, &mut tally, &mut skips);
+            let Outcome::Held { next, reason } = outcome else { panic!("{outcome:?}") };
+            assert_eq!(next, 3);
+            assert!(reason.contains("the log does not have"), "{reason}");
+        }
+        assert!(out.stored.is_empty());
+        assert_eq!((out.letters.len(), tally.outside_log, tally.batches_refused), (1, 1, 0));
+        let (_, _, from) = &out.letters[0];
+        assert!(from.contains(&("held_at".into(), "3".into())), "{from:?}");
+        // at the high watermark, but past the cursor
+        let outcome = fetch(&hops).run(raw(3, 5, valid(5, 1)), &mut Fake::default(), &mut Tally::default(), &mut Skips::default());
+        assert!(matches!(outcome, Outcome::Held { next: 3, .. }), "{outcome:?}");
+        // back: a batch that does not start past the one before it. The
+        // records before it are stored, and the partition holds after them
+        let mut out = Fake::default();
+        let set = [valid(5, 3), valid(7, 1), valid(9, 1)].concat();
+        let outcome = fetch(&hops).run(raw(5, 20, set), &mut out, &mut Tally::default(), &mut Skips::default());
+        assert!(matches!(outcome, Outcome::Held { next: 8, .. }), "{outcome:?}");
+        assert_eq!(values(&out), ["v5", "v6", "v7"]);
+        assert!(out.letters[0].0.contains("do not come after the batch before it"), "{}", out.letters[0].0);
+    }
+
+    // A compacted topic has gaps between its batches: no reason for a letter.
+    #[test]
+    fn a_gap_between_batches_is_no_reason_for_a_letter() {
+        let hops = Hops::default();
+        let mut out = Fake::default();
+        let mut tally = Tally::default();
+        let set = [valid(5, 1), valid(9, 2), valid(30, 1)].concat();
+        let outcome = fetch(&hops).run(raw(5, 31, set), &mut out, &mut tally, &mut Skips::default());
+        assert_eq!(outcome, Outcome::Done { next: 31 });
+        assert_eq!(values(&out), ["v5", "v9", "v10", "v30"]);
+        assert_eq!((out.letters.len(), tally.lost), (0, 0));
     }
 
     // The dead letter comes before the move past what it holds (ADR-0044,
@@ -720,7 +1106,7 @@ pub(super) mod tests {
         let hops = Hops::default();
         let mut out = Fake { refuse: vec![(12, true)], unparked: true, ..Fake::default() };
         let mut tally = Tally::default();
-        let outcome = fetch(&hops).run(raw(10, 15, five()), &mut out, &mut tally);
+        let outcome = fetch(&hops).run(raw(10, 15, five()), &mut out, &mut tally, &mut Skips::default());
         let Outcome::Held { next, reason } = outcome else { panic!("{outcome:?}") };
         assert_eq!(next, 12);
         assert!(reason.contains("could not be parked"), "{reason}");
@@ -728,9 +1114,16 @@ pub(super) mod tests {
         // a batch it cannot read: held at the offset fetched
         let mut out = Fake { unparked: true, ..Fake::default() };
         let mut tally = Tally::default();
-        let outcome = fetch(&hops).run(raw(10, 100, corrupt(five())), &mut out, &mut tally);
+        let mut skips = at_cap();
+        let outcome = fetch(&hops).run(raw(10, 100, corrupt(five())), &mut out, &mut tally, &mut skips);
         assert!(matches!(outcome, Outcome::Held { next: 10, .. }), "{outcome:?}");
         assert_eq!(tally.batches_refused, 0);
+        // and parks it at the next try
+        let mut out = Fake::default();
+        let mut skips = at_cap();
+        let outcome = fetch(&hops).run(raw(10, 100, corrupt(five())), &mut out, &mut tally, &mut skips);
+        assert_eq!(outcome, Outcome::Done { next: 15 });
+        assert_eq!((out.letters.len(), tally.batches_refused), (1, 1));
     }
 
     #[test]
@@ -742,7 +1135,11 @@ pub(super) mod tests {
         let raw = RawFetch::from_record_set("orders", 0, 3, 4, set, 1024);
         let mut f = fetch(&hops);
         f.decode_bytes = 1024;
-        assert_eq!(f.run(raw, &mut out, &mut Tally::default()), Outcome::Skipped { next: 4, first: 3 });
+        // its CRC holds: its offsets are exact, and nothing is lost
+        let mut tally = Tally::default();
+        assert_eq!(f.run(raw, &mut out, &mut tally, &mut Skips::default()), Outcome::Done { next: 4 });
         assert!(out.letters[0].0.contains("VEJAS_KAFKA_DECODE_BYTES"), "{}", out.letters[0].0);
+        assert_eq!(letter(&out, 0), ("3".into(), "3".into()));
+        assert_eq!((tally.batches_refused, tally.lost), (1, 0));
     }
 }

@@ -92,6 +92,7 @@ pub struct Kafka {
     pub duplicates: u64,
     pub batches_refused: u64,
     pub out_of_order: u64,
+    pub outside_log: u64,
     pub lag: std::collections::BTreeMap<u32, i64>,
 }
 
@@ -577,17 +578,18 @@ fn render_kafka(out: &mut String, map: &HashMap<String, Unit>) {
     if units.is_empty() {
         return;
     }
-    let families: [(&str, &str, &str, fn(&Kafka) -> u64); 10] = [
+    let families: [(&str, &str, &str, fn(&Kafka) -> u64); 11] = [
         ("vejas_kafka_records_in_total", "counter", "Records a kafka-in unit read from Kafka.", |k| k.records_in),
         ("vejas_kafka_bytes_in_total", "counter", "Bytes of key, value and headers a kafka-in unit read from Kafka.", |k| k.bytes_in),
         ("vejas_kafka_fetch_errors_total", "counter", "Fetches of a kafka-in unit that failed, with the requests a fetch needs: a connection to the leader, an offset.", |k| k.fetch_errors),
         ("vejas_kafka_auth_errors_total", "counter", "Logins the brokers refused a kafka-in unit.", |k| k.auth_errors),
         ("vejas_kafka_partitions_held", "gauge", "Partitions of its topic a kafka-in unit holds on this instance.", |k| k.held),
-        ("vejas_kafka_records_lost_total", "counter", "Records retention removed before a kafka-in unit read them.", |k| k.lost),
+        ("vejas_kafka_records_lost_total", "counter", "Offsets a kafka-in unit skipped with no letter that gives them exactly: removed by retention before it read them, or past a batch it could not read whose last offset is not known.", |k| k.lost),
         ("vejas_kafka_records_refused_total", "counter", "Records the bus refused for good, dead-lettered with their offsets.", |k| k.refused),
         ("vejas_kafka_duplicates_total", "counter", "Records the stream dropped as copies of records it holds, by their id.", |k| k.duplicates),
         ("vejas_kafka_batches_refused_total", "counter", "Record batches a kafka-in unit could not read, dead-lettered with their offsets and skipped.", |k| k.batches_refused),
         ("vejas_kafka_out_of_order_total", "counter", "Records stored before one the stream held back, out of their order.", |k| k.out_of_order),
+        ("vejas_kafka_batches_outside_log_total", "counter", "Record batches whose offsets a log cannot have, dead-lettered once: the partition holds before them, and commits nothing past them.", |k| k.outside_log),
     ];
     for (name, kind, help, value) in families {
         out.push_str(&format!("# HELP {name} {help}\n# TYPE {name} {kind}\n"));

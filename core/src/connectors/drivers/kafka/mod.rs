@@ -224,6 +224,12 @@ struct Unit {
 }
 
 impl Unit {
+    /// The most a fetch asks for: the frame cap less the 1 MiB it keeps for
+    /// the response around the records (rule 4).
+    pub fn cap_bytes(&self) -> i32 {
+        i32::try_from(self.settings.fetch_max_bytes as usize + self.decode_bytes).unwrap_or(i32::MAX)
+    }
+
     /// Where a partition's next offset is kept.
     pub fn offset_key(&self, part: u32) -> String {
         format!("{}.{part}", self.keys)

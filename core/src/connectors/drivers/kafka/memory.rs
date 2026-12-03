@@ -15,7 +15,7 @@ use vejas_connector::{bus, trace, HopEvent, Host};
 
 use super::mapping::Mapping;
 use super::publish::tests::{records_body, sealed};
-use super::publish::{Fetch, Out, Outcome, Tally, CHUNK_BYTES};
+use super::publish::{Fetch, Out, Outcome, Skips, Tally, CHUNK_BYTES};
 
 struct Counting;
 
@@ -151,10 +151,9 @@ fn measured(set: Vec<u8>, records: usize) -> (usize, usize) {
         subject: "vx.orders.in",
         host: &Quiet,
         decode_bytes: B,
-        refused_before: None,
     };
     let mut out = Sending::default();
-    let (outcome, peak) = peak(|| fetch.run(raw, &mut out, &mut Tally::default()));
+    let (outcome, peak) = peak(|| fetch.run(raw, &mut out, &mut Tally::default(), &mut Skips::default()));
     assert_eq!(outcome, Outcome::Done { next: records as i64 });
     assert_eq!(out.sent, records);
     (r, peak)

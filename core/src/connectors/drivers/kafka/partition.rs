@@ -1,8 +1,9 @@
 //! One partition's task (ADR-0044, points 2 and 3): fetch, hand the fetch to
 //! the blocking half, fence, commit. And the rules it follows, apart, so that
-//! a test reads each: where a partition starts, where a refused batch skips
-//! to, where an offset out of range restarts, when a commit is due, and that
-//! no commit follows a lost lease.
+//! a test reads each: where a partition starts, where an offset out of range
+//! restarts, when a commit is due, and that no commit follows a lost lease.
+//! Where a batch it cannot read leaves the partition is the blocking half's
+//! (`publish.rs`, rule 4).
 
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
@@ -16,7 +17,7 @@ use tokio::sync::{watch, Semaphore};
 use vejas_connector::lease::Held;
 use vejas_connector::HopEvent;
 
-use super::publish::{BusOut, Fetch, Outcome, Tally};
+use super::publish::{BusOut, Fetch, Outcome, Skips, Tally};
 use super::Unit;
 use crate::metrics;
 
@@ -65,33 +66,6 @@ pub(super) fn start(committed: Option<i64>, part: u32, first: &FirstStart) -> St
         Some(at) if part < first.parts => Start::At(*at),
         _ => Start::Earliest,
     }
-}
-
-/// Where the fetch goes on after a batch it cannot read (rule 4): past its
-/// last offset; with no last offset (its CRC fails), past the hint when the
-/// hint is below the high watermark, or else one past its first offset.
-/// `again`: the fetch from the last skip met the same batch, so the hint
-/// fell inside it, and the fetch steps one offset further. The base offset
-/// is outside the CRC, so the target is kept within the offset fetched plus
-/// one and the high watermark.
-pub(super) fn skip_to(
-    fetched: i64,
-    first: i64,
-    last: Option<i64>,
-    hint: Option<i64>,
-    high_watermark: i64,
-    again: bool,
-) -> i64 {
-    let floor = fetched.saturating_add(1);
-    if again {
-        return floor;
-    }
-    let target = match (last, hint) {
-        (Some(last), _) => last.saturating_add(1),
-        (None, Some(hint)) if hint < high_watermark => hint.saturating_add(1),
-        (None, _) => first.saturating_add(1),
-    };
-    target.clamp(floor, high_watermark.max(floor))
 }
 
 /// Where a partition restarts when the broker no longer has its offset.
@@ -236,7 +210,7 @@ pub(super) async fn run(unit: Arc<Unit>, held: Held, mut stop: watch::Receiver<b
         },
     };
     let mut commits = Commits::new(committed);
-    let mut refused_before = None;
+    let mut skips = Skips::default();
     let mut hold = PAUSE_FIRST;
     loop {
         if commits.due(next, Instant::now()) {
@@ -252,7 +226,9 @@ pub(super) async fn run(unit: Arc<Unit>, held: Held, mut stop: watch::Receiver<b
         if *stop.borrow() {
             return Exit::Stopped { next: Some(next), committed: commits.committed };
         }
-        let fetch_max = task.unit.settings.fetch_max_bytes;
+        // rule 4: a batch it cannot read, with nothing it can read after it,
+        // is fetched again with the most a response may bring
+        let fetch_max = if skips.at_cap { task.unit.cap_bytes() } else { task.unit.settings.fetch_max_bytes };
         let fetched = tokio::select! {
             biased;
             _ = stop.changed() => return Exit::Stopped { next: Some(next), committed: commits.committed },
@@ -290,37 +266,45 @@ pub(super) async fn run(unit: Arc<Unit>, held: Held, mut stop: watch::Receiver<b
         };
         task.health.set(false);
         task.pause = PAUSE_FIRST;
-        let lag = raw.high_watermark() - commits.committed.unwrap_or(next);
+        let high_watermark = raw.high_watermark();
+        let lag = high_watermark - commits.committed.unwrap_or(next);
         metrics::kafka(&task.unit.name, |k| {
             k.lag.insert(held.part, lag.max(0));
         });
         if raw.is_empty() {
             continue;
         }
-        let published = under_permit(super::decodes(), &mut stop, task.publish(raw, refused_before, next)).await;
-        let Some((outcome, tally)) = published else {
+        let published = under_permit(super::decodes(), &mut stop, task.publish(raw, skips, next)).await;
+        let Some((outcome, tally, kept)) = published else {
             return Exit::Stopped { next: Some(next), committed: commits.committed };
         };
+        skips = kept;
         task.count(tally);
         match outcome {
-            // a response with bytes and no batch read whole: fetched again at
-            // once, it would come back the same, in a loop
+            // nothing moved: batches before the offset only, or one the log
+            // took while the broker read. The broker answered at once: a
+            // fetch again at once would come back the same, in a loop
             Outcome::Done { next: at } if at <= next => {
-                task.fetch_failed(&format!("a fetch at offset {next} brought no batch it could read whole"));
-                if task.wait(&mut stop).await {
+                if next < high_watermark {
+                    task.say(&format!(
+                        "holds at offset {next}, below its high watermark {high_watermark}: the broker answers from a batch before it, one it cannot read and dead-lettered, and sends none from {next} on, even at the largest fetch"
+                    ));
+                }
+                if pause(&mut stop, Duration::from_millis(MAX_WAIT_MS as u64)).await {
                     return Exit::Stopped { next: Some(next), committed: commits.committed };
                 }
             }
             Outcome::Done { next: at } => {
                 next = at;
-                refused_before = None;
                 hold = PAUSE_FIRST;
             }
-            Outcome::Skipped { next: at, first } => {
+            Outcome::Again { next: at } => {
                 next = at;
-                refused_before = Some(first);
+                skips.at_cap = true;
             }
-            // the bus, not Kafka: the share is not told (decision 8)
+            // the bus, or a batch whose offsets a log cannot have, not the
+            // broker's connection: the share is not told (decision 8), since
+            // another instance would read the same
             Outcome::Held { next: at, reason } => {
                 next = at;
                 task.say(&format!("holds at offset {at}: {reason}"));
@@ -503,7 +487,7 @@ impl Task {
         Ok(Some(said.0))
     }
 
-    async fn publish(&self, raw: RawFetch, refused_before: Option<i64>, next: i64) -> (Outcome, Tally) {
+    async fn publish(&self, raw: RawFetch, mut skips: Skips, next: i64) -> (Outcome, Tally, Skips) {
         let unit = self.unit.clone();
         let part = self.held.part;
         blocking(move || {
@@ -523,14 +507,13 @@ impl Task {
                 subject: &unit.subject,
                 host: unit.host.as_ref(),
                 decode_bytes: unit.decode_bytes,
-                refused_before,
             };
             let mut tally = Tally::default();
-            let outcome = fetch.run(raw, &mut out, &mut tally);
-            (outcome, tally)
+            let outcome = fetch.run(raw, &mut out, &mut tally, &mut skips);
+            (outcome, tally, skips)
         })
         .await
-        .unwrap_or_else(|e| (Outcome::Held { next, reason: format!("the publish stopped: {e}") }, Tally::default()))
+        .unwrap_or_else(|e| (Outcome::Held { next, reason: format!("the publish stopped: {e}") }, Tally::default(), Skips::default()))
     }
 
     fn count(&self, t: Tally) {
@@ -544,6 +527,8 @@ impl Task {
             k.duplicates += t.duplicates;
             k.batches_refused += t.batches_refused;
             k.out_of_order += t.out_of_order;
+            k.lost += t.lost;
+            k.outside_log += t.outside_log;
         });
     }
 }
@@ -551,29 +536,6 @@ impl Task {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    // Rule 4, and its clamp: the base offset is outside the CRC.
-    #[test]
-    fn a_refused_batch_is_skipped_past_its_last_offset_or_by_its_hint() {
-        // a last offset: one past it
-        assert_eq!(skip_to(10, 10, Some(14), None, 100, false), 15);
-        // no last offset: the hint below the high watermark
-        assert_eq!(skip_to(10, 10, None, Some(14), 100, false), 15);
-        // a hint at or past the high watermark: one past the first offset
-        assert_eq!(skip_to(10, 10, None, Some(100), 100, false), 11);
-        assert_eq!(skip_to(10, 10, None, Some(i64::from(i32::MAX) + 10), 100, false), 11);
-        assert_eq!(skip_to(10, 10, None, None, 100, false), 11);
-        // met again from the skip: one offset further than the fetch
-        assert_eq!(skip_to(15, 10, None, Some(14), 100, true), 16);
-        // met again after a skip the high watermark clamped: one offset
-        // further, not on to the last offset its header claims
-        assert_eq!(skip_to(100, 10, Some(5_000), None, 6_000, true), 101);
-        // the clamp: never back, never past the high watermark
-        assert_eq!(skip_to(10, 3, Some(5), None, 100, false), 11);
-        assert_eq!(skip_to(10, 10, Some(5_000), None, 100, false), 100);
-        assert_eq!(skip_to(10, 9_000, None, None, 100, false), 100);
-        assert_eq!(skip_to(i64::MAX, 0, Some(i64::MAX), None, 5, false), i64::MAX);
-    }
 
     #[test]
     fn an_offset_out_of_range_restarts_at_the_earliest() {

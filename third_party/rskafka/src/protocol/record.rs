@@ -1326,6 +1326,9 @@ pub struct UnreadBatch {
     pub unverified_last_offset: Option<i64>,
     /// Its size in the record set, in bytes, as its length field gives it.
     pub size: usize,
+    /// Whether its CRC holds: it covers every byte after it, its last offset
+    /// among them, and not its first offset nor its length.
+    pub crc_holds: bool,
     pub error: ReadError,
 }
 
@@ -1355,6 +1358,7 @@ impl UnreadBatch {
             last_offset,
             unverified_last_offset,
             size: batch.len(),
+            crc_holds: sealed,
             error,
         }
     }
