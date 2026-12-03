@@ -565,6 +565,9 @@ mod tests {
         assert_eq!(skip_to(10, 10, None, None, 100, false), 11);
         // met again from the skip: one offset further than the fetch
         assert_eq!(skip_to(15, 10, None, Some(14), 100, true), 16);
+        // met again after a skip the high watermark clamped: one offset
+        // further, not on to the last offset its header claims
+        assert_eq!(skip_to(100, 10, Some(5_000), None, 6_000, true), 101);
         // the clamp: never back, never past the high watermark
         assert_eq!(skip_to(10, 3, Some(5), None, 100, false), 11);
         assert_eq!(skip_to(10, 10, Some(5_000), None, 100, false), 100);

@@ -501,11 +501,12 @@ stop A
 # ------------------------------------------- phase 3: kill -9 mid-stream
 echo "== phase 3: a kill -9 in the middle of a stream"
 topic stream 1
-many stream 30000 lz4
 RB=$S/b
 plain stream stream | unit "$RB" stream_in
 start B "$RB" || exit 1
-# killed once it has committed in the middle of the stream
+# records written while B reads them, 5,000 a second: B is killed once it
+# has committed, in the middle of the stream, whatever its build's pace
+many stream 30000 lz4 --throughput 5000 & FEED=$!
 OFFSET_KEY="kafka.connector=3Astream_in.$P-stream.0"
 committed() { nats -s "$URL" kv get VEJAS_OFFSETS "$OFFSET_KEY" --raw 2>/dev/null || echo 0; }
 for _ in $(seq 240); do
@@ -517,6 +518,7 @@ sleep 1
 STORED=$(count stream); FROM=$(committed)
 echo "  killed B: $STORED messages stored, offset $FROM committed"
 [ "$FROM" -gt 0 ] && [ "$STORED" -lt 30000 ] || ko "B was not killed in the middle of the stream"
+wait "$FEED"; FEED=""
 start B "$RB" || exit 1
 await_count stream 30000 120 || ko "vx.kafka.stream after the restart"
 sleep 3
