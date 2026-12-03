@@ -260,13 +260,17 @@ governed without both, or with the two equal. Then, validated live:
    deploy or promote moves the baseline first, it **expires loudly** rather
    than landing on a base the evidence never saw.
 3. The queue is one list for everyone — `GET /proposals`, the panel card, or
-   the agent's read-only `vejas_proposals`. The panel shows the evidence
-   next to Approve, and flags **"no evidence"** loudly when absent.
+   the agent's read-only `vejas_proposals`. Each proposal carries the change
+   approving it writes, computed when it was submitted. The panel shows that
+   change whole before Approve, then the evidence, and flags
+   **"no evidence"** loudly when absent.
 4. A human approves in the panel or with the token —
    `POST /proposals/{id}/approve` (or `/reject`) with `X-Approval-Token`.
-   Without the header: 401. On approve, the existing paths execute — a
-   `version` proposal promotes cluster-wide through ADR-0021 — and the audit
-   record carries the proposal id.
+   Without the header: 401. An approval carries `{"diff_sha256": "<hex>"}`,
+   the SHA-256 of the change shown; the runtime checks it against the change
+   approving makes. On approve, that change is written — a `version`
+   proposal promotes cluster-wide through ADR-0021 — and the audit record
+   carries the proposal id.
 
 Every transition emits on `vx.proposals.events` — so "notify on-call when a
 proposal is pending" is just a flow, routed to Slack or PagerDuty with the

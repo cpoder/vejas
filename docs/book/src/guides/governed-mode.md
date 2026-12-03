@@ -85,15 +85,41 @@ a credential of its own.
 2. **Human decides** — in the panel's **To review** page, or
    `POST /proposals/{id}/approve|reject` with the `X-Approval-Token`
    header, which is enough on its own even when `VEJAS_TOKEN` is set. The page
-   shows the evidence; a proposal with none is flagged loudly
-   ("No evidence attached") — approving blind is a deliberate act.
-3. **On approve** — the change executes exactly as a normal promote would
+   shows the whole change before Approve, against the source the flow runs:
+   every line it makes, raw, the characters that print nothing or move text
+   shown as escapes, a character outside ASCII on a changed line marked, a
+   credential masked at its own value. A credential is masked when it is a
+   string. A number is never masked, even under a name such as
+   `DB_PASSWORD`: `DB_PASSWORD = 87654321` shows as it is in every change to
+   its file, so keep a credential as a string, or better in the secret
+   store. Below the change comes the evidence, marked
+   as the agent's. A proposal with none is flagged loudly ("No evidence
+   attached") — approving blind is a deliberate act. The page does not move
+   on its own: a new proposal waits behind "N new: show", and joins the end
+   of the page when you ask, below every card already drawn. Each card shows
+   its proposal's id. Approve opens a confirmation that names the proposal,
+   its id included, and its own button approves. An
+   approval names the change it read: `{"diff_sha256": "<hex>"}`, the
+   SHA-256 of the change shown (`change.sha256` in `GET /proposals`).
+   Without it the approval is refused; with another one, or on a source that
+   moved since, the proposal expires.
+3. **On approve** — the change shown executes as a normal promote would
    (hot-reload, or a [cluster-wide version](change-safely.md) in 20 ms) and
-   is recorded. A proposal names a flow's file, `flows/<name>.vjs` or
+   is recorded. It is written where the source the flow runs comes from: a
+   version where one runs, otherwise the file. A version whose candidate
+   does not parse, a change past 500 lines or 64 KiB, and a change to a
+   credential are refused when proposed. Of a name or a key written twice the
+   last one runs, so a change that adds, removes or moves a definition of a
+   credential among the others is refused as well. A person changes a
+   credential in the secret store or in the repository. A proposal names a
+   flow's file, `flows/<name>.vjs` or
    `packages/<pkg>/flows/<name>.vjs` of an enabled package, or outside a
    cluster a service's file, `services/<name>.vjs` or
    `packages/<pkg>/services/<name>.vjs`. Any other is refused, and a change
-   to it goes through git. A file that declares a `driver` is refused too, in
+   to it goes through git. The proposal keeps the file's path from the root,
+   as the runtime names it: `flows//route.vjs` is kept as `flows/route.vjs`.
+   A file that is a link stays one: approving writes the file it leads to,
+   and a link that leads out of the root is refused. A file that declares a `driver` is refused too, in
    every mode: a connector's manifest, or an answering service such as an
    `http-rpc` one. A driver decides what a unit reaches and with which
    credentials, and a version cannot add one to a file. In a cluster only a

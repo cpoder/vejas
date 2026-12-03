@@ -75,7 +75,14 @@ pressure-test.
   discarding dead letters, releasing a held message, and probing a system
   (`/hold/probe`, `/connectors/test`) take the approval token. Approval
   requires `VEJAS_APPROVAL_TOKEN`. At approve time the baseline is re-checked
-  (TOCTOU): a proposal whose surface moved since submission auto-expires.
+  (TOCTOU): a proposal whose surface moved since submission auto-expires. An
+  approval carries the SHA-256 of the change the person read, which the panel
+  shows whole with invisible characters as escapes; the runtime recomputes it
+  and a mismatch expires the proposal (ADR-0024, amended 2026-12-03). A
+  proposal never changes a value the panel masks: refused when submitted and
+  at approval, on the values. Approve takes a confirmation that names the
+  proposal, and the review page does not move under the pointer. Approvals of
+  one file run one at a time, within one runtime.
 - **Known open doors:** `VEJAS_TOKEN` also opens the business API (`/api`
   flows run live) and `POST /reload`, so an agent that holds it and reaches
   the port over plain HTTP calls both. When `VEJAS_TENANT` is set, the
@@ -91,8 +98,11 @@ pressure-test.
   (must fail), a missing token (must fail), the distinct token (must succeed).
   Start governed mode without `VEJAS_TOKEN`, without `VEJAS_APPROVAL_TOKEN`,
   and with the two equal (each must refuse to start; `e2e/governed-gate.sh`).
-  Race a promote against an approve to exercise the baseline re-check. Confirm
-  the audit record (`VEJAS_AUDIT`) survives the proposal aging out of the KV
+  Race a promote against an approve to exercise the baseline re-check.
+  Approve with no SHA-256 and with another one, change a masked value in the
+  queue after it was shown, and approve two proposals of one file at once
+  (`e2e/approval-shows-change.sh`).
+  Confirm the audit record (`VEJAS_AUDIT`) survives the proposal aging out of the KV
   queue. Call every built-in tool with the agent's token and confirm each
   answer matches the list. Confirm no mutation door (MCP or raw HTTP) other
   than the known open doors skips the gate.

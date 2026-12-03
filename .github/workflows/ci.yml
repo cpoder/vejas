@@ -187,6 +187,8 @@ jobs:
         run: e2e/cluster-overlays.sh
       - name: Reading a flow's source changes nothing; its supervisor evicts a stale version (ADR-0021)
         run: e2e/overlay-reads.sh
+      - name: A person approves the change they read, all of it (ADR-0024)
+        run: e2e/approval-shows-change.sh
       - name: An emit subject cannot carry protocol
         run: e2e/emit-subject.sh
       - name: http-in survives a burst and a thread limit

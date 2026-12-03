@@ -37,7 +37,8 @@ pub fn new_id(ts: u64) -> String {
     format!("p-{ts}-{}", SEQ.fetch_add(1, Ordering::Relaxed))
 }
 
-/// Submit a proposal (status "pending"). Returns the stored record.
+/// Submit a proposal (status "pending"), with the change a person reads
+/// before approving it (`review::Change::json`). Returns the stored record.
 #[allow(clippy::too_many_arguments)]
 pub fn submit(
     store: &bus::Kv,
@@ -47,6 +48,7 @@ pub fn submit(
     author: &str,
     baseline: &str,
     evidence: serde_json::Value,
+    change: serde_json::Value,
     ts: u64,
 ) -> Result<serde_json::Value, String> {
     let record = serde_json::json!({
@@ -57,6 +59,7 @@ pub fn submit(
         "created_at": ts,
         "baseline": baseline,
         "evidence": evidence,
+        "change": change,
         "status": "pending",
     });
     store
