@@ -9075,8 +9075,8 @@ fn serve_http(registry: Registry, root: PathBuf, addr: String) {
 /// `/proc/<pid>/environ`: a connector's command could, from its parent's.
 /// Not dumpable, the runtime's `/proc/<pid>` files that show its memory are
 /// root's, no process of its user attaches to it with ptrace or perf, and a
-/// crash leaves no core its user can read, which would hold the credentials
-/// too. A command it starts is dumpable again, as `execve` makes it.
+/// crash leaves no core, which would hold the credentials too. A command it
+/// starts is dumpable again, as `execve` makes it.
 #[cfg(target_os = "linux")]
 fn not_dumpable() {
     // SAFETY: PR_SET_DUMPABLE takes integers and no pointer, and sets a flag of

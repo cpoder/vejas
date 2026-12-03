@@ -40,8 +40,8 @@ says why at start and to each request.
   On Linux they cannot read them from the runtime either: the runtime makes
   itself not dumpable as it starts, so its `/proc/<pid>/environ` and its
   memory are root's. No process of its user reads them or attaches to it, a
-  debugger or a profiler included, and a crash leaves no core its user can
-  read, which would hold them too. A profiler attaches as root, or starts the runtime
+  debugger or a profiler included, and a crash leaves no core, which would
+  hold them too. A profiler attaches as root, or starts the runtime
   (`perf stat -- vejas-runtime`). Root reads them all the same: in a
   container, where the image runs the runtime as root, they hold as long
   as the container has no `CAP_SYS_PTRACE`, which Docker does not give by

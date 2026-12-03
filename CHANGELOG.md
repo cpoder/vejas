@@ -257,10 +257,10 @@ is `0`, minor versions may carry breaking changes — they are called out here.
 - **No process the runtime starts reads its credentials from `/proc`.** On
   Linux the runtime makes itself not dumpable as it starts: its
   `/proc/<pid>/environ` and memory are root's, no process of its user
-  attaches to it, and a crash leaves no core its user can read. A
-  connector's command could read the three credentials from its parent's
-  environment. In a container this holds as long as it has no
-  `CAP_SYS_PTRACE`. A profiler attaches as root, or starts the runtime.
+  attaches to it, and a crash leaves no core. A connector's command could
+  read the three credentials from its parent's environment. In a container
+  this holds as long as it has no `CAP_SYS_PTRACE`. A profiler attaches as
+  root, or starts the runtime.
 - **The `sap_*` tools reach the connector that runs the SAP bridge, and no
   other.** They take an `exec-rpc` connector whose `CMD` starts
   `vejas-sap-rfc`, and refuse with none or with several, saying why. They
