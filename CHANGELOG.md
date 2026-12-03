@@ -205,6 +205,14 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   event completes are now emitted in the order their sequences opened.
 
 ### Fixed
+- **The panel's page no longer waits 30 s on some loads.** The HTTP
+  server's pool queued a new connection whenever one of its threads waited,
+  even a thread already woken for another connection. Of the six
+  connections a browser opens at once, one or two then waited with no
+  thread until a connection being served closed, at the 30 s timeout: some
+  loads of the panel, about one in ten in a headless browser, showed
+  nothing for 30 s. A connection now gets a thread of its own when no free
+  one is left.
 - **The trace view shows the code of a version promoted in a cluster.** It
   looked the version up under a key no promote wrote, so the steps of a
   promoted flow kept their line numbers without code.

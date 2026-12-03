@@ -30,6 +30,10 @@ Upstream 0.12.0 let one request take the runtime down or pin it:
 - A request line or a header line had no length bound and the headers no count.
 - One `accept()` error (`EMFILE`) stopped the accept loop for good, and a
   refused thread panicked it.
+- The task pool queued a new connection whenever one of its threads waited,
+  even a thread already woken for another connection. Of the connections a
+  browser opens at once, some waited with no thread until a connection being
+  served closed, at the timeout: the panel's page waited 30 s.
 
 ## What changed
 
@@ -80,6 +84,9 @@ Upstream 0.12.0 let one request take the runtime down or pin it:
   handshake. Past `max_connections`, a new connection is closed as accepted.
 - The task pool spawns with `thread::Builder` and drops the connection when the
   OS refuses a thread; the accept loop logs an `accept()` error and goes on.
+- The task pool counts a waiting thread as free only when no queued task is
+  promised to it (a woken thread counts as waiting until it takes its task),
+  and otherwise gives the connection a thread of its own.
 
 A request holds a handler for at most the timeout to read its body, and its
 response for the timeout plus its write allowance. The timeout bounds the whole
