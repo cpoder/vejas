@@ -1382,8 +1382,15 @@ pub fn read_record_set(bytes: &[u8], budget: &DecodeBudget) -> Result<RecordSet,
     Ok(RecordSet { batches, unread })
 }
 
+/// Vejas patch (ADR-0044): the least a v2 batch takes after its length
+/// field: its header, with no record. 61 bytes in all, as the log cleaner
+/// leaves an emptied marker.
+const MIN_BATCH_AFTER_LENGTH: usize = 49;
+
 /// Vejas patch (ADR-0044): how many whole batches a record set holds, by
-/// their length fields alone.
+/// their length fields alone. A length shorter than any batch ends the count,
+/// as it ends the reading: a response of short entries reserves no list for
+/// them, where counting each of 12 bytes reserved 80 bytes for it.
 fn batch_count(bytes: &[u8]) -> usize {
     let mut count = 0;
     let mut rest = bytes;
@@ -1391,6 +1398,7 @@ fn batch_count(bytes: &[u8]) -> usize {
         let len = i32::from_be_bytes(len.try_into().expect("4 bytes"));
         let Some(size) = usize::try_from(len)
             .ok()
+            .filter(|len| *len >= MIN_BATCH_AFTER_LENGTH)
             .and_then(|len| len.checked_add(12))
         else {
             break;
@@ -3501,6 +3509,50 @@ mod tests {
     /// fit in it but not all together are read up to the one that would go
     /// past it, and the reading stops there; a batch past it alone stops the
     /// reading at once.
+    /// Vejas patch (ADR-0044): the count that sizes the batches' list stops
+    /// at a length no batch has, below the 49 bytes of a header with no
+    /// record, so a response of short entries reserves nothing for them.
+    /// Counted, 1 MiB of entries of 12 bytes reserved 7 MiB (the review of
+    /// #93).
+    #[test]
+    fn test_short_entries_reserve_no_batch() {
+        let smallest = from_hex(
+            "00000000000000010000003100000000028fe5ad72003000000000ffffffffffffffff\
+             000001a2362c0b8500000000000000070001ffffffff00000000",
+        );
+        let entry = |len: i32| {
+            let mut e = vec![0u8; 12];
+            e[8..12].copy_from_slice(&len.to_be_bytes());
+            e.resize(12 + usize::try_from(len).unwrap_or(0), 0);
+            e
+        };
+        let many = |e: Vec<u8>, n: usize| e.repeat(n);
+
+        assert_eq!(batch_count(&many(entry(0), 1000)), 0);
+        assert_eq!(batch_count(&many(entry(48), 1000)), 0);
+        assert_eq!(batch_count(&many(entry(-1), 1000)), 0);
+        // a length of 49 may be a batch, and counts
+        assert_eq!(batch_count(&many(entry(49), 1000)), 1000);
+        assert_eq!(batch_count(&smallest), 1);
+        // the count ends at the first short one, as the reading does
+        let mut set = many(smallest.clone(), 3);
+        set.extend(many(entry(0), 1000));
+        set.extend(smallest.clone());
+        assert_eq!(batch_count(&set), 3);
+        let read = read_record_set(&set, &DecodeBudget::new(DEFAULT_MAX_DECODED_BYTES)).unwrap();
+        assert_eq!(read.batches.len(), 3);
+        assert!(read.unread.is_some());
+
+        // 1 MiB of entries of 12 bytes: no list for them
+        let flood = many(entry(0), 1024 * 1024 / 12);
+        let (read, held) = crate::protocol::test_utils::heap::peak(|| {
+            read_record_set(&flood, &DecodeBudget::new(DEFAULT_MAX_DECODED_BYTES))
+                .map(|set| set.batches.len())
+        });
+        assert!(matches!(read, Err(_) | Ok(0)), "{read:?}");
+        assert!(held < 64 * 1024, "{held} bytes held for a set of no batch");
+    }
+
     #[test]
     fn test_the_budget_is_shared_by_the_batches_of_a_record_set() {
         const KIB: usize = 1024;

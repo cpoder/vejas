@@ -404,7 +404,10 @@ the record's delta overflow: upstream failed the whole fetch on such a time,
 and on one past what a date holds, so a consumer never got past it. `fetch`
 still fails there: it builds upstream's list from the iterator, allocated
 once, for the most the batches can hand out. The batches' list is allocated
-once too, at the count their length fields give.
+once too, at the count their length fields give. The count stops at a length
+below 49 bytes, the least a batch takes after its length field, as the reading
+stops there: a response of short entries would otherwise reserve a batch of 80
+bytes for each 12 of them, 7 MiB for 1 MiB of entries.
 
 Measured with the counting allocator, a fetch of 4,097 batches of 16 empty
 records takes 5.8 MiB handed out one at a time, the batches alone. In one
@@ -414,6 +417,8 @@ large value takes the same either way: its bytes move, and are not copied.
 Tests. `a_decoded_fetch_hands_out_its_records_without_a_list`, those counts:
 a list that doubles, or a batches' list that doubles, fails it.
 `a_time_that_overflows_is_handed_out_as_none`.
+`test_short_entries_reserve_no_batch`: a count that takes any length, or one
+that skips a batch of 49 bytes, fails it.
 
 **What a refused batch gives.** `Error::BatchRefused` in
 `src/client/error.rs`, `UnreadBatch` in `src/protocol/record.rs`. It gives the
