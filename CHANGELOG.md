@@ -232,6 +232,16 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   now settles and gives back in any round.
 
 ### Security
+- **A response's time on the HTTP port follows what the client takes in.**
+  A response gets the timeout, plus a second per 16 KiB that has left the
+  socket since it began: on Linux, what was written less what the socket
+  still holds unacknowledged (`TIOCOUTQ`). It counted what the server's
+  kernel accepted, which a client need not take in, so a response could hold
+  its connection and its `VEJAS_HTTP_MAX_INFLIGHT` slot well past the
+  timeout, the longer the larger it was. Elsewhere, and over TLS, it counts
+  what was written, as before. `e2e/http-limits.sh` checks it with clients
+  that never read, one of them asking for 4 MB: all are closed at the
+  timeout.
 - **Governed mode serves an agent a list of tools, and starts only on two
   tokens** (the review of ADR-0045). `/mcp` serves the tools its list names
   and refuses any other, so a tool added later is refused until the list

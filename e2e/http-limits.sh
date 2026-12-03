@@ -270,26 +270,45 @@ python3 -c "import sys; sys.exit(0 if float('$OUT') <= $TIMEOUT + 1.5 else 1)" \
 
 echo "── clients that pipeline and never read do not stall the server"
 # How long the server gives one response (MIN_WRITE_RATE in its stream): the
-# timeout, plus a second per 16 KiB written. The kernel takes what its send
-# buffer holds from a client that never reads, more than a page, so the page
-# in progress can be all written when the writes stop: the bound is the
-# timeout, plus the page (its head and chunk sizes too) at 16 KiB a second,
-# plus a second for the close. It grows with the page.
-PAGE=$(curl -s "$H/" | wc -c)
-BOUND=$((TIMEOUT + (PAGE + 1024 + 16383) / 16384 + 1))
-python3 - "$PORT" "$((BOUND + 5))" <<'PY' &
+# timeout, plus a second per 16 KiB that has left its socket, which is what
+# the client took in. These clients take in 4 KiB or so and never read, so the
+# server closes each at the timeout, whatever it asked for: two ask for the
+# panel, one for a file of 4 MB, more than a kernel's send buffer holds. The
+# bound is the timeout, plus a second for the close.
+mkdir -p "$R/flows/fixtures"
+python3 -c 'import json, sys; json.dump({"rows": ["x" * 1000] * 4000}, open(sys.argv[1], "w"))' "$R/flows/fixtures/big.json"
+BIG=$(curl -s "$H/file?path=flows/fixtures/big.json" | wc -c)
+BOUND=$((TIMEOUT + 2))
+rm -f "$S/sent"
+python3 - "$PORT" "$((BOUND + 5))" "$S/sent" <<'PY' &
 import socket, sys, time
 port = int(sys.argv[1]); socks = []
-for _ in range(3):
+for path in ["/", "/", "/file?path=flows/fixtures/big.json"]:
     s = socket.socket()
     s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
     s.connect(("127.0.0.1", port))
-    s.sendall(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n" * 30)  # the panel, 30 times, never read
+    s.sendall(f"GET {path} HTTP/1.1\r\nHost: x\r\n\r\n".encode() * 30)  # 30 times, never read
     socks.append(s)
+with open(sys.argv[3], "w") as sent:  # their ports, once all is sent
+    sent.write(" ".join(str(s.getsockname()[1]) for s in socks))
 time.sleep(int(sys.argv[2]))  # open past the server's bound: the server closes them
 PY
 PIPE=$!
+for _ in $(seq 1 50); do [ -s "$S/sent" ] && break; sleep 0.1; done
+[ -s "$S/sent" ] || { ko "the pipelining clients did not connect"; exit 1; }
+read -r P1 P2 P3 < "$S/sent"
 T0=$(date +%s.%N)
+# The server's side of these three connections, watched from now on, while
+# /healthz is asked below.
+( while :; do
+    LEFT=$(ss -Htn state established "( sport = :$PORT and ( dport = :$P1 or dport = :$P2 or dport = :$P3 ) )" | wc -l)
+    AT=$(python3 -c "print(round($(date +%s.%N) - $T0, 1))")
+    [ "$LEFT" = "0" ] && break
+    python3 -c "import sys; sys.exit(0 if $AT < $BOUND else 1)" || break
+    sleep 0.2
+  done
+  echo "$LEFT $AT" > "$S/closed" ) &
+WATCH=$!
 sleep 1
 SLOWEST=0; CODES=""
 for _ in 1 2 3 4 5 6; do
@@ -302,16 +321,12 @@ done
 python3 -c "import sys; sys.exit(0 if $SLOWEST < 1 else 1)" && [ "${CODES# }" = "200 200 200 200 200 200" ] \
   && ok "/healthz answered 200 every time under 3 such clients, the slowest in ${SLOWEST}s" \
   || ko "/healthz under pipelining clients: ${CODES# }, slowest ${SLOWEST}s"
-while :; do
-  LEFT=$(ss -Htn state established "( sport = :$PORT )" | wc -l)
-  AT=$(python3 -c "print(round($(date +%s.%N) - $T0, 1))")
-  [ "$LEFT" = "0" ] && break
-  python3 -c "import sys; sys.exit(0 if $AT < $BOUND else 1)" || break
-  sleep 0.2
-done
-[ "$LEFT" = "0" ] && ok "the server closed all 3 pipelining connections in ${AT}s (its bound for a page of $PAGE bytes: ${BOUND}s)" \
-  || ko "$LEFT server sockets still established after ${AT}s (its bound for a page of $PAGE bytes: ${BOUND}s)"
+wait $WATCH
+read -r LEFT AT < "$S/closed"
+[ "$LEFT" = "0" ] && ok "the server closed all 3 pipelining connections in ${AT}s, one of them asking for $BIG bytes (the timeout: ${TIMEOUT}s)" \
+  || ko "$LEFT server sockets still established after ${AT}s, one of them asking for $BIG bytes (the bound: ${BOUND}s)"
 wait $PIPE
+rm -f "$R/flows/fixtures/big.json"
 [ "$(healthz)" = "200" ] && ok "/healthz is 200 again" || ko "/healthz after pipelining"
 
 # A fresh runtime: the slots above may still be closing their connections.

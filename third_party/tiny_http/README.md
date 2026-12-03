@@ -56,9 +56,15 @@ Upstream 0.12.0 let one request take the runtime down or pin it:
   a body never takes more than the timeout. Before the first byte, the connection
   may idle for the timeout. A socket timeout (`WouldBlock` on Linux) reads as
   `TimedOut`. Over TLS only the plain socket timeouts apply.
-- A response may take the timeout, plus one second per 16 KiB it has written,
-  up to its flush; each write waits at most the timeout. A response that could
-  not be written ends the connection.
+- A response may take the timeout, plus one second per 16 KiB that has left
+  the socket since it began, up to its flush; each write waits at most the
+  timeout. On Linux, what has left is what was written less what the socket
+  still holds (`TIOCOUTQ`, through `libc`), the bytes the client has not
+  acknowledged: a client that takes nothing in gets the timeout, however much
+  the kernel's send buffer took. Elsewhere, and over TLS, what was written
+  counts. A response that could not be written ends the connection. That
+  `ioctl` is the crate's one `unsafe` call: the crate denies `unsafe_code`
+  (upstream forbade it) and allows it there.
 - No request head is read before the previous response on the connection is
   written: a connection has at most one request in flight.
 - A chunked body is read by `ChunkedReader` (`src/util/chunked.rs`), in place of
