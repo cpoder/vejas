@@ -855,6 +855,13 @@ impl Canaries {
         while canary.results.len() > rows {
             self.kept -= canary.results.pop_front().map_or(0, |r| r.bytes);
         }
+        self.make_room(bytes);
+    }
+
+    /// Results let go until those kept take `bytes` at most: a stopped
+    /// canary's first, then a running one's, oldest first, and each canary
+    /// counts its results let go.
+    fn make_room(&mut self, bytes: usize) {
         while self.kept > bytes {
             let Some(flow) = self.first_to_go() else { break };
             let Some(canary) = self.by_flow.get_mut(&flow) else { break };
@@ -866,16 +873,21 @@ impl Canaries {
     /// The canary on `unit` as its status shows it, its newest hundred
     /// results written from their texts: a status read copies their bytes
     /// and nothing more. A result kept before the masks learned of a value
-    /// handed out is masked again first, and counted at its new size.
-    fn read(&mut self, unit: &str, scrub: &record::Shown) -> String {
-        let Some(c) = self.by_flow.get_mut(unit) else {
+    /// handed out is masked again first, and counted at its new size: a
+    /// value of a few bytes masked can make it longer, and the results kept
+    /// stay within `bytes` all the same.
+    fn read(&mut self, unit: &str, scrub: &record::Shown, bytes: usize) -> String {
+        if let Some(c) = self.by_flow.get_mut(unit) {
+            for kept in c.results.iter_mut().rev().take(100) {
+                kept.result.as_masks_stand(scrub);
+                self.kept = self.kept.saturating_sub(kept.bytes) + kept.result.len();
+                kept.bytes = kept.result.len();
+            }
+        }
+        self.make_room(bytes);
+        let Some(c) = self.by_flow.get(unit) else {
             return as_shown_with(json!({"running": false, "flow": unit, "events": 0}), scrub).to_string();
         };
-        for kept in c.results.iter_mut().rev().take(100) {
-            kept.result.as_masks_stand(scrub);
-            self.kept = self.kept.saturating_sub(kept.bytes) + kept.result.len();
-            kept.bytes = kept.result.len();
-        }
         let head = json!({
             "running": c.running.load(Ordering::SeqCst),
             "flow": unit,
@@ -1226,7 +1238,7 @@ fn canary_read(root: &Path, file: &str) -> Result<String, String> {
     let path = guard_path(root, file).ok_or("path not allowed")?;
     let unit = flow_proc_name(&path);
     let scrub = record::shown();
-    Ok(canaries().lock().unwrap().read(&unit, &scrub))
+    Ok(canaries().lock().unwrap().read(&unit, &scrub, budget::SHOWN))
 }
 
 /// Stop a running canary (the shadow consumer thread exits; state is kept for a
@@ -9934,14 +9946,35 @@ mod call_budget_tests {
         let result = json!({"seq": 1, "after": {"emits": [{"subject": "vx.out", "payload": {"note": later}}]}});
         all.keep("flow:late", 1, ShownResult::of(result, &record::shown()), 10, usize::MAX);
         let before = all.kept;
-        assert!(all.read("flow:late", &record::shown()).contains(later), "no store handed it out yet");
+        assert!(all.read("flow:late", &record::shown(), usize::MAX).contains(later), "no store handed it out yet");
         crate::secrets::hand_out(later);
-        let read = all.read("flow:late", &record::shown());
+        let read = all.read("flow:late", &record::shown(), usize::MAX);
         assert!(!read.contains(later), "{read}");
         // kept at its new size, and counted so
         let now = all.by_flow["flow:late"].results[0].result.len();
         assert!(now < before, "{now} bytes, from {before}");
         assert_eq!((all.kept, all.by_flow["flow:late"].results[0].bytes), (now, now));
+    }
+
+    #[test]
+    fn the_results_masked_again_stay_within_the_bound_of_the_canaries() {
+        // four bytes shown as `<secret>`, eight: each result grows when the
+        // masks learn of them
+        let short = "Rv5%";
+        let result = |seq: u64| json!({"seq": seq, "after": {"emits": [{"subject": "vx.out", "payload": {"k": vec![short; 50]}}]}});
+        let mut all = Canaries::default();
+        all.start("flow:grows".into(), a_canary(1, true));
+        let size = ShownResult::of(result(1), &record::shown()).len();
+        for seq in 1..=3 {
+            all.keep("flow:grows", 1, ShownResult::of(result(seq), &record::shown()), 10, 3 * size);
+        }
+        assert_eq!((all.kept, all.by_flow["flow:grows"].dropped), (3 * size, 0));
+        crate::secrets::hand_out(short);
+        let read: Value = serde_json::from_str(&all.read("flow:grows", &record::shown(), 3 * size)).unwrap();
+        // the oldest went: the two newest, masked, take more than three did
+        assert!(all.kept <= 3 * size, "{} bytes kept, past {}", all.kept, 3 * size);
+        assert_eq!(read["dropped"], 1, "{read}");
+        assert_eq!(read["results"].as_array().map(|r| r.iter().map(|r| r["seq"].clone()).collect::<Vec<_>>()), Some(vec![json!(3), json!(2)]));
     }
 
     #[test]

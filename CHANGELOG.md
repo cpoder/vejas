@@ -296,11 +296,12 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   when they are made, so that 64 MiB bounds what they hold: a shown run's
   emits go into its result without a copy, and a status is written from the
   texts kept. A result kept before a store handed out a value it holds is
-  masked again when it is shown. The agent's requests in flight are at most
-  `VEJAS_AGENT_INFLIGHT`, 2 by default, since each may hold a run's memory,
-  and never `VEJAS_HTTP_MAX_INFLIGHT` less one, so that one slot stays for a
-  request that is not the agent's; past that, the agent gets `429` with the
-  reason. A value of `VEJAS_AGENT_INFLIGHT` outside 1 to
+  masked again when it is shown, and the canaries' results stay within their
+  64 MiB when it comes out longer. The agent's requests in flight are at
+  most `VEJAS_AGENT_INFLIGHT`, 2 by default, since each may hold a run's
+  memory, and never `VEJAS_HTTP_MAX_INFLIGHT` less one, so that one slot
+  stays for a request that is not the agent's; past that, the agent gets
+  `429` with the reason. A value of `VEJAS_AGENT_INFLIGHT` outside 1 to
   `VEJAS_HTTP_MAX_INFLIGHT` stops the start. Two slow calls of the agent
   used to take both slots of a runtime set to two, and a person's approval
   got `503`. A call runs to its end when its client goes away.
