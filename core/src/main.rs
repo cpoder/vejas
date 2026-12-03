@@ -702,9 +702,27 @@ struct Canaries {
     seq: u64,
     /// The canaries started.
     started: u64,
+    /// The canaries whose thread runs: a stopped one's until its current
+    /// run ends.
+    live: usize,
 }
 
 impl Canaries {
+    /// Take a place for a canary's thread, of `most` that run at once:
+    /// false when every place is taken.
+    fn place(&mut self, most: usize) -> bool {
+        if self.live >= most {
+            return false;
+        }
+        self.live += 1;
+        true
+    }
+
+    /// Give back the place of a canary's thread that ended.
+    fn leave(&mut self) {
+        self.live = self.live.saturating_sub(1);
+    }
+
     /// Put `canary` in its flow's place: the results of the one before it
     /// go with it.
     fn start(&mut self, flow: String, canary: Canary) {
@@ -749,6 +767,95 @@ impl Canaries {
 static CANARIES: OnceLock<Mutex<Canaries>> = OnceLock::new();
 fn canaries() -> &'static Mutex<Canaries> {
     CANARIES.get_or_init(|| Mutex::new(Canaries::default()))
+}
+
+/// The canaries that run at once when `VEJAS_CANARIES` is not set. Each
+/// runs its candidate on each message of its flow, in a thread of its own,
+/// and a run may hold `budget::MEMORY`: two keep the canaries' runs at once
+/// near half a GiB, with the results they keep (`budget::SHOWN`).
+const CANARIES_DEFAULT: usize = 2;
+
+/// The canaries that may run at once, whatever the setting.
+const CANARIES_MAX: usize = 64;
+
+/// `VEJAS_CANARIES`, as the runtime reads it: a whole number from 1 to 64,
+/// or no value for the default. Any other value stops the start, named.
+fn canaries_at_once(value: Option<&str>) -> Result<usize, String> {
+    match value {
+        None | Some("") => Ok(CANARIES_DEFAULT),
+        Some(v) => v
+            .parse::<usize>()
+            .ok()
+            .filter(|n| v.bytes().all(|b| b.is_ascii_digit()) && (1..=CANARIES_MAX).contains(n))
+            .ok_or_else(|| {
+                format!(
+                    "VEJAS_CANARIES is {v:?}: it takes the canaries that run at once, a whole \
+                     number from 1 to {CANARIES_MAX}, or no value for {CANARIES_DEFAULT}. Refusing to start."
+                )
+            }),
+    }
+}
+
+/// `VEJAS_CANARIES` from the environment; one that is not text is refused.
+fn canaries_at_once_set() -> Result<usize, String> {
+    match env::var("VEJAS_CANARIES") {
+        Ok(v) => canaries_at_once(Some(&v)),
+        Err(env::VarError::NotPresent) => canaries_at_once(None),
+        Err(env::VarError::NotUnicode(_)) => {
+            Err("VEJAS_CANARIES is not text: it takes a whole number. Refusing to start.".into())
+        }
+    }
+}
+
+/// What a start is answered when `most` canaries run already.
+fn canaries_refusal(most: usize) -> String {
+    let (canaries, run) = if most == 1 { ("canary runs", "it runs") } else { ("canaries run", "they run") };
+    format!(
+        "refused: at most {most} {canaries} at once (VEJAS_CANARIES), so that their runs at once \
+         stay within the runtime's memory, and {run}: stop one first, nothing waits. A canary \
+         stopped gives its place back once its current run ends"
+    )
+}
+
+/// The place of a canary's thread among those that run at once, given back
+/// when the thread ends, however it ends.
+struct CanaryPlace;
+
+impl Drop for CanaryPlace {
+    fn drop(&mut self) {
+        canaries().lock().unwrap_or_else(|e| e.into_inner()).leave();
+        give_back_freed_memory();
+    }
+}
+
+/// Give the system back the memory freed and kept by the allocator. glibc
+/// keeps what a thread frees in that thread's arena, one arena for each
+/// thread that allocated at once: the runs of a canary that ended would
+/// stay in its arena.
+fn give_back_freed_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: malloc_trim takes no pointer: it walks the allocator's free
+    // memory under the allocator's locks.
+    unsafe {
+        libc::malloc_trim(0);
+    }
+}
+
+thread_local! {
+    /// A call on this thread was refused for want of a place: the agent's
+    /// trace says `slots` of it.
+    static NO_PLACE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// A call on this thread was refused for want of a place.
+fn note_no_place() {
+    let _ = NO_PLACE.try_with(|no_place| no_place.set(true));
+}
+
+/// Whether a call on this thread was refused for want of a place since this
+/// was last asked.
+fn noted_no_place() -> bool {
+    NO_PLACE.try_with(|no_place| no_place.replace(false)).unwrap_or(false)
 }
 
 /// Run one event through a parsed version in shadow, returning its emits (never
@@ -858,6 +965,12 @@ fn canary_start(root: &Path, file: &str, candidate_src: &str) -> Result<Value, S
                 return Err("canary already running for this flow — stop it first".into());
             }
         }
+        // the canaries run at once at most, whoever starts them
+        let most = canaries_at_once_set().unwrap_or(CANARIES_DEFAULT);
+        if !all.place(most) {
+            note_no_place();
+            return Err(canaries_refusal(most));
+        }
         all.started += 1;
         let id = all.started;
         all.start(
@@ -877,8 +990,11 @@ fn canary_start(root: &Path, file: &str, candidate_src: &str) -> Result<Value, S
         );
         id
     };
+    let place = CanaryPlace;
     let (root, pkg, path, rel_t, store_t, flow) = (root.to_path_buf(), pkg, path.clone(), rel, store, unit.clone());
     thread::spawn(move || {
+        // its place comes back when the thread ends
+        let _place = place;
         let stream = env::var("VEJAS_STREAM").unwrap_or_else(|_| "VEJAS".into());
         // Only the live tail, and never acked: read-only.
         let cfg = bus::EphemeralConfig {
@@ -1457,7 +1573,8 @@ enum AgentOutcome {
     Batch,
     /// A route other than `/mcp`, which the agent's credential does not open.
     Closed,
-    /// Every request slot the agent may hold was taken.
+    /// Every request slot the agent may hold was taken, or every place of a
+    /// canary (`VEJAS_CANARIES`).
     Slots,
     /// Served, and a bound stopped it: its code past its size or its depth,
     /// a run past its budget, or the call past its steps.
@@ -7707,7 +7824,7 @@ fn builtin_tools(with_agent: bool) -> Vec<Value> {
         json!({"name": "vejas_set_literal", "description": "Rewrite one literal of the business surface in place (constant, or a table/mapping entry via key).", "inputSchema": obj(json!({"file": {"type": "string"}, "name": {"type": "string"}, "key": {"type": "string", "description": "entry key, or '-' for a whole constant"}, "value": {}}), vec!["file", "name", "value"])}),
         json!({"name": "vejas_rollback_literal", "description": "Roll a business-surface literal back to the value it held before its most recent promote (from the VEJAS_AUDIT trail). Rollback is itself an audited promote to the recorded previous value — forward-only, hot-reloaded, previewable first with vejas_replay_literal. Returns {restored, was, rolled_back_promote_ts}.", "inputSchema": obj(json!({"file": {"type": "string"}, "name": {"type": "string"}, "key": {"type": "string", "description": "entry key, or '-' for a whole constant"}}), vec!["file", "name"])}),
         json!({"name": "vejas_time_travel", "description": "Time-travel (ADR-0021): replay a window of REAL persisted traffic through a whole CANDIDATE version of a flow and diff its emissions against the current effective version, joined by stream sequence. Read-only, the bus untouched, a candidate's emits never reach a real subject. Use to preview an arbitrary rewrite (not just one literal) before promoting it. Returns {events, changed, not_recorded, results:[{seq, before, after, changed, hidden?}]}: `not_recorded` counts the events left out of the comparison because a run called a system whose answer is not recorded, named in that run's `not_recorded`. The replayed events are masked as the record masks them, flags and nulls kept: `hidden` names a field the code reads that the run did not see, and a rule on it may go another way live. Each run has the budget any run has (vejas_language), and the runs of one call share 10000000 steps: once they took them, the call runs no more events, and `stopped` says how many it left. The results show 64 MiB of JSON at most: a result past it keeps its seq and whether it changed, and `cut` says why. The candidate takes at most 1 MiB. `file` is a flow's file, flows/<name>.vjs or packages/<pkg>/flows/<name>.vjs: any other is refused.", "inputSchema": obj(json!({"file": {"type": "string"}, "candidate": {"type": "string", "description": "the whole candidate VejasScript source"}, "n": {"type": "integer", "description": "how many recent events to replay (default 20)"}}), vec!["file", "candidate"])}),
-        json!({"name": "vejas_canary_start", "description": "Start a canary (ADR-0021): shadow-follow a flow's LIVE traffic and diff a candidate version against the current effective version as events arrive, accumulating a diff. Read-only (shadow — no real emit). Refuses if a canary is already running for the flow. Auto-stops if the live version changes under it (reason in status). Each run has the budget any run has (vejas_language), and the canary keeps its last 500 results. The canaries keep 64 MiB of results' JSON at most between them: when room is needed, a stopped canary's results go first, oldest first, then a running one's. The candidate takes at most 1 MiB. `file` is a flow's file, flows/<name>.vjs or packages/<pkg>/flows/<name>.vjs: any other is refused.", "inputSchema": obj(json!({"file": {"type": "string"}, "candidate": {"type": "string", "description": "the whole candidate VejasScript source"}}), vec!["file", "candidate"])}),
+        json!({"name": "vejas_canary_start", "description": "Start a canary (ADR-0021): shadow-follow a flow's LIVE traffic and diff a candidate version against the current effective version as events arrive, accumulating a diff. Read-only (shadow — no real emit). Refuses if a canary is already running for the flow. At most VEJAS_CANARIES canaries run at once, 2 by default: past that a start is refused with the reason, and nothing waits; a stopped canary gives its place back once its current run ends. Auto-stops if the live version changes under it (reason in status). Each run has the budget any run has (vejas_language), and the canary keeps its last 500 results. The canaries keep 64 MiB of results' JSON at most between them: when room is needed, a stopped canary's results go first, oldest first, then a running one's. The candidate takes at most 1 MiB. `file` is a flow's file, flows/<name>.vjs or packages/<pkg>/flows/<name>.vjs: any other is refused.", "inputSchema": obj(json!({"file": {"type": "string"}, "candidate": {"type": "string", "description": "the whole candidate VejasScript source"}}), vec!["file", "candidate"])}),
         json!({"name": "vejas_canary_status", "description": "Read a canary's accumulating diff: {running, events, changed, not_recorded, dropped, stop_reason, results:[{seq, before, after, changed, hidden?}]}. `not_recorded` counts the events left out of the comparison because a run called a system whose answer is not recorded. `dropped` counts its results let go to keep the canaries' results within 64 MiB. The replayed events are masked as the record masks them, flags and nulls kept: `hidden` names a field the code reads that the run did not see, and a rule on it may go another way live.", "inputSchema": obj(json!({"file": {"type": "string"}}), vec!["file"])}),
         json!({"name": "vejas_canary_stop", "description": "Stop a running canary for a flow (its shadow consumer exits; the last diff stays readable).", "inputSchema": obj(json!({"file": {"type": "string"}}), vec!["file"])}),
         json!({"name": "vejas_propose", "description": "Submit a governed change PROPOSAL for a human to approve in the panel (ADR-0024) — you can propose but never approve. kind='set_literal' (payload {file, name, key, value}) or kind='version' (payload {file, candidate: whole source}). `file` is a flow's file, flows/<name>.vjs or packages/<pkg>/flows/<name>.vjs, or outside a cluster a service's file, services/<name>.vjs or packages/<pkg>/services/<name>.vjs: any other is refused, and so is a file that declares a driver, or a version whose candidate declares one. The proposal is kept under the file's path from the root, as the runtime names it (flows//x.vjs is kept as flows/x.vjs). A version's candidate must parse, and takes at most 1 MiB. The proposal carries the change a person reads before approving it: a line diff of what approving writes against the source the flow runs (its version when one runs, otherwise its file), every line, a credential masked at its own value; approving writes where that source comes from. A change past 500 lines or 64 KiB is refused, so propose it in smaller parts. A proposal never changes a value the panel masks, a credential, nor which of two definitions of one runs: it is refused, and a person changes one in the secret store or in the repository. Attach `evidence` you gathered (vejas_time_travel results, vejas_canary stats) — the panel shows it below the change, marked as yours, and flags 'no evidence' loudly. The proposal is pinned to the current baseline and auto-expires if a deploy/promote moves it. Returns the stored proposal (id, status:pending, change).", "inputSchema": obj(json!({"kind": {"type": "string"}, "payload": {"type": "object"}, "evidence": {"type": "object"}}), vec!["kind", "payload"])}),
@@ -8026,11 +8143,19 @@ fn mcp_dispatch(root: &Path, registry: &Registry, req: &Value) -> (Option<Value>
             };
             // what an earlier call left noted is not this one's
             budget::noted();
+            noted_no_place();
             let reply = match mcp_call(root, registry, name, &args, flow_file) {
                 Ok(result) => ok(result),
                 Err(e) => failed(e),
             };
-            return (reply, if budget::noted() { AgentOutcome::Budget } else { AgentOutcome::Served });
+            let outcome = if noted_no_place() {
+                AgentOutcome::Slots
+            } else if budget::noted() {
+                AgentOutcome::Budget
+            } else {
+                AgentOutcome::Served
+            };
+            return (reply, outcome);
         }
         _ => err(-32601, format!("method not found: {method}")),
     };
@@ -8735,6 +8860,8 @@ fn handle_request(mut request: tiny_http::Request, registry: Registry, root: Pat
                 Ok(out) => respond(request, 200, as_shown(out).to_string(), "application/json"),
                 // a double-start is refused, not silently replaced
                 Err(e) if e.contains("already running") => respond(request, 409, e, "text/plain"),
+                // every place is taken, and nothing waits
+                Err(e) if e.contains("(VEJAS_CANARIES)") => respond(request, 429, e, "text/plain"),
                 Err(e) => respond(request, 422, e, "text/plain"),
             }
         }
@@ -9350,6 +9477,10 @@ fn main() {
         eprintln!("[vejas] {why}");
         std::process::exit(1);
     }
+    if let Err(why) = canaries_at_once_set() {
+        eprintln!("[vejas] {why}");
+        std::process::exit(1);
+    }
     // kafka-in's instance settings (ADR-0044): a decode budget that is no
     // power of two takes close to three times itself
     if let Err(e) = connectors::kafka_check_instance() {
@@ -9559,6 +9690,36 @@ mod call_budget_tests {
         all.keep("c", 3, row(10), 100, usize::MAX);
         assert!(seqs(&all, "c").is_empty());
         assert_eq!(all.kept, 2 * size);
+    }
+
+    #[test]
+    fn the_canaries_run_two_at_once_and_a_thread_ended_gives_its_place_back() {
+        let mut all = Canaries::default();
+        assert_eq!(canaries_at_once(None), Ok(CANARIES_DEFAULT));
+        assert_eq!(CANARIES_DEFAULT, 2);
+        assert!(all.place(2) && all.place(2), "two places");
+        assert!(!all.place(2), "a third canary");
+        assert_eq!(all.live, 2, "a canary refused takes no place");
+        all.leave();
+        assert!(all.place(2), "the place of a thread that ended");
+        assert!(!all.place(2));
+        assert!(all.place(3), "a third place when three run at once");
+        // the refusal says what bounds it and that nothing waits
+        let why = canaries_refusal(2);
+        assert!(why.contains("at most 2 canaries run at once (VEJAS_CANARIES)") && why.contains("nothing waits"), "{why}");
+        assert!(canaries_refusal(1).contains("at most 1 canary runs at once"), "{}", canaries_refusal(1));
+    }
+
+    #[test]
+    fn the_canaries_at_once_are_a_whole_number_from_1_to_64() {
+        assert_eq!(canaries_at_once(Some("")), Ok(2));
+        assert_eq!(canaries_at_once(Some("1")), Ok(1));
+        assert_eq!(canaries_at_once(Some("64")), Ok(64));
+        for bad in ["0", "65", "abc", "+2", " 2", "2 ", "-1", "1.5", "99999999999999999999999"] {
+            let why = canaries_at_once(Some(bad)).expect_err(bad);
+            assert!(why.starts_with(&format!("VEJAS_CANARIES is {bad:?}: ")), "{why}");
+            assert!(why.contains("from 1 to 64") && why.ends_with("Refusing to start."), "{why}");
+        }
     }
 }
 

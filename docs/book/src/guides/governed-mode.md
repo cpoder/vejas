@@ -64,13 +64,20 @@ says why at start and to each request.
   end when its client goes away: the budget of each run bounds how long a
   call that runs code holds its slot, and a call that waits on something
   else holds it until that answers.
+- **Two canaries run at once.** A canary runs its candidate on each message
+  of its flow, in a thread of its own, after the call that started it has
+  ended, so the requests in flight do not bound it. `VEJAS_CANARIES` sets
+  how many run at once, whoever starts them, 2 by default, a whole number
+  from 1 to 64, and any other value stops the start. Past it a start is
+  refused with the reason, and nothing waits: `429` on the panel's route.
+  A canary stopped gives its place back once its current run ends.
 - **Each call leaves a trace.** Each call and each request on the agent's
   credential, a refused one included, leaves a line in the log: the tool,
   the method or the route, and what became of it, never an argument.
   `vejas_agent_calls_total` counts them by outcome: `served`; refused by
   the `door`, past the `rate`, as a `batch` past its bound, on a route
   `closed` to it, or with its share of the request `slots` taken, or every
-  slot; and `budget`, served while a bound of its code or of its runs
+  slot, or every place of a canary; and `budget`, served while a bound of its code or of its runs
   stopped it. A refusal the rate does not bound (`rate`, `batch`, `closed`,
   `slots`) writes 20 lines a minute at most: past that, a line says the
   next ones that minute are counted and not written. The line says which

@@ -12,6 +12,10 @@
 #     what it keeps, and a list grows where it is;
 #   - the canaries keep 64 MiB of results at most between them, a stopped
 #     canary's going first, and each says how many of its results went;
+#   - at most VEJAS_CANARIES canaries run at once, 2 by default, whoever
+#     starts them: past that a start is refused with the reason, the agent's
+#     trace says slots, and a stopped canary gives its place back. A value
+#     outside 1 to 64 stops the start;
 #   - the agent's requests in flight are at most VEJAS_AGENT_INFLIGHT, 2 by
 #     default, and never take the last request slot: one stays for a request
 #     that is not the agent's, and the agent is answered 429 with the reason.
@@ -71,8 +75,8 @@ for a in ITEMS:
 end
 emit "vx.loop.out", {n: n}
 VJS
-# two flows for two canaries
-for n in 1 2; do
+# three flows for the canaries
+for n in 1 2 3; do
   printf '# flow: c%s\nsource "vx.c%s.in"\nemit "vx.c%s.out", {id: id}\n' $n $n $n > "$R/flows/c$n.vjs"
 done
 # a batch flow: it reads a field of its event in its loop, and builds its
@@ -103,7 +107,7 @@ URL="nats://127.0.0.1:$NATS_PORT"
 
 CLEAN=(-u VEJAS_TOKEN -u VEJAS_APPROVAL_TOKEN -u VEJAS_AGENT_TOKEN -u VEJAS_AGENT_RATE
   -u VEJAS_REQUIRE_APPROVAL -u VEJAS_CLUSTER -u VEJAS_AGENT_CMD -u VEJAS_HTTP_MAX_INFLIGHT
-  -u VEJAS_AGENT_INFLIGHT)
+  -u VEJAS_AGENT_INFLIGHT -u VEJAS_CANARIES)
 # start a runtime on a free port, under the memory limit, with these
 # settings: sets H and RT, the log in $S/rt.log
 start() {
@@ -164,7 +168,7 @@ start VEJAS_TOKEN="$OPER" VEJAS_AGENT_TOKEN="$AGENT"
 # before that is lost, and time travel then has nothing to run
 for _ in $(seq 100); do
   call vejas_topology "$(args '{}')" > /dev/null
-  [ "$(grep -o 'running' "$S/rpc.out" | wc -l)" -ge 6 ] && break
+  [ "$(grep -o 'running' "$S/rpc.out" | wc -l)" -ge 7 ] && break
   sleep 0.1
 done
 for id in 1 2 3; do
@@ -310,6 +314,39 @@ canary 2
   || ko "the two canaries: c1 $(kept 1), c2 $(kept 2) (results kept, dropped)"
 call vejas_canary_stop "$(args "{'file': 'flows/c2.vjs'}")" > /dev/null
 serving "the runtime serves after it"
+
+echo "── at most VEJAS_CANARIES canaries run at once, 2 by default, whoever starts them"
+# a candidate that runs fast: the places are what counts here
+SAME='"source \"vx.c@.in\"\nemit \"vx.c@.out\", {id: id}\n"'
+begin(){ call vejas_canary_start "$(args "{'file': 'flows/c$1.vjs', 'candidate': ($SAME).replace('@', '$1')}")"; }
+slots(){ grep -c 'agent tools/call vejas_canary_start: refused (slots)' "$S/rt.log"; }
+# the threads of the canaries stopped above give their places back once
+# their runs end
+for n in 1 2; do
+  for _ in $(seq 100); do C=$(begin $n); [ "$C" = 200 ] && said | grep -q '^OK' && break; sleep 0.1; done
+  [ "$C" = 200 ] && said | grep -q '^OK' || ko "the canary on c$n did not start: $C $(said | head -c 200)"
+done
+BEFORE=$(slots)
+C=$(begin 3)
+[ "$C" = 200 ] && said | grep -q '^ERR .*at most 2 canaries run at once (VEJAS_CANARIES)' \
+  && ok "a third canary: refused, with the reason" || ko "a third canary: $C $(said | head -c 200)"
+[ "$(slots)" = $((BEFORE + 1)) ] && ok "the agent's trace says slots" \
+  || ko "the agent's trace: $(grep 'tools/call vejas_canary_start' "$S/rt.log" | tail -2)"
+# a person's start through the panel takes the same places
+C=$(curl -s -o "$S/panel.out" -w '%{http_code}' -X POST -H "Authorization: Bearer $OPER" \
+  -H 'Content-Type: application/json' --data-binary @"$(args "{'file': 'flows/c3.vjs', 'candidate': ($SAME).replace('@', '3')}")" \
+  "$H/surface/canary/start")
+[ "$C" = 429 ] && grep -q 'at most 2 canaries run at once' "$S/panel.out" \
+  && ok "the panel's start: refused ($C), with the reason" || ko "the panel's start: $C $(head -c 200 "$S/panel.out")"
+call vejas_canary_stop "$(args "{'file': 'flows/c1.vjs'}")" > /dev/null
+for _ in $(seq 100); do C=$(begin 3); [ "$C" = 200 ] && said | grep -q '^OK' && break; sleep 0.1; done
+[ "$C" = 200 ] && said | grep -q '^OK' && ok "a canary stopped gives its place back" || ko "after a stop: $C $(said | head -c 200)"
+for n in 2 3; do call vejas_canary_stop "$(args "{'file': 'flows/c$n.vjs'}")" > /dev/null; done
+serving "the runtime serves after it"
+OUT=$(env "${CLEAN[@]}" VEJAS_CANARIES=65 NATS_URL="$URL" VEJAS_ROOT="$R" \
+  VEJAS_HTTP_ADDR="127.0.0.1:$(free_port)" timeout 20 "$BIN" 2>&1); C=$?
+[ "$C" = 1 ] && grep -q 'VEJAS_CANARIES is "65": .*from 1 to 64, .*Refusing to start' <<< "$OUT" \
+  && ok "VEJAS_CANARIES=65: the start is refused, with why" || ko "VEJAS_CANARIES=65: exit $C, $(tail -2 <<< "$OUT")"
 
 echo "── the agent's requests in flight leave one slot to a request that is not the agent's"
 start VEJAS_TOKEN="$OPER" VEJAS_AGENT_TOKEN="$AGENT" VEJAS_HTTP_MAX_INFLIGHT=2 VEJAS_AGENT_CMD="$S/slow-cli"

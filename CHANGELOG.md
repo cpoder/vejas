@@ -299,6 +299,17 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   used to take both slots of a runtime set to two, and a person's approval
   got `503`. A call runs to its end when its client goes away.
   `e2e/run-budget.sh` checks each rule under a memory limit.
+- **At most two canaries run at once** (the review of ADR-0045 point 7). A
+  canary runs its candidate on each message of its flow, in a thread of
+  its own, after the call that started it has ended: the agent's requests
+  in flight did not bound it, and canaries on twelve flows could each hold
+  a run's memory at once. `VEJAS_CANARIES` sets how many run at once,
+  whoever starts them, 2 by default, a whole number from 1 to 64; any other
+  value stops the start. Past it a start is refused with the reason, `429`
+  on the panel's route, and nothing waits; the agent's trace says `slots`.
+  A canary stopped gives its place back once its current run ends, and the
+  memory its runs freed goes back to the system then.
+  `e2e/run-budget.sh` checks each rule.
 - **Code nests at most 64 levels, and a call takes at most 1 MiB of code**
   (the review of ADR-0045 point 7). Code nested deeper is refused as it is
   read, with an error that names the limit: a block, a bracket and each

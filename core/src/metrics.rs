@@ -322,8 +322,8 @@ pub fn inc_signature_failure(unit: &str, reason: &str) {
 /// What became of a call on the agent's credential (ADR-0045 point 7), the
 /// label of `vejas_agent_calls_total`: served; refused by the door, past the
 /// rate, as a batch past its bound, on a route closed to it, or with every
-/// request slot it may hold taken; or served, and a bound of its code or its
-/// runs stopped it.
+/// request slot it may hold taken, or every place of a canary; or served,
+/// and a bound of its code or its runs stopped it.
 pub const AGENT_OUTCOMES: [&str; 7] = ["served", "door", "rate", "batch", "closed", "slots", "budget"];
 
 static AGENT_CALLS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
