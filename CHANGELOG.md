@@ -310,7 +310,7 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   stops the start. Past it a start is refused with the reason, `429` on the
   panel's route, and nothing waits; the agent's trace says `slots`. A canary
   stopped gives its place back once its current run ends. A canary whose
-  thread held more than 32 MiB gives the memory its runs freed back to the
+  thread held more than 16 MiB gives the memory its runs freed back to the
   system when it ends, and a flow thread that allocates at that moment can
   wait for it, some tens of ms for each 256 MiB given back. A canary the bus
   refuses a reader stops, and its status says why. `e2e/run-budget.sh`

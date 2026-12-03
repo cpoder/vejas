@@ -12,7 +12,7 @@
 #     what it keeps, and a list grows where it is;
 #   - the canaries keep 64 MiB of results at most between them, a stopped
 #     canary's going first, and each says how many of its results went. A
-#     canary whose thread held more than 32 MiB gives the memory it freed
+#     canary whose thread held more than 16 MiB gives the memory it freed
 #     back to the system when it ends, and one that held less does not;
 #   - at most VEJAS_CANARIES canaries run at once, 2 by default, whoever
 #     starts them: past that a start is refused with the reason, the agent's
@@ -344,7 +344,7 @@ canary 1
 call vejas_canary_stop "$(args "{'file': 'flows/c1.vjs'}")" > /dev/null
 for _ in $(seq 100); do [ -n "$(ended 1)" ] && break; sleep 0.1; done
 ended 1 | grep -q "the allocator gave the memory it freed back to the system" \
-  && ok "its thread held more than 32 MiB: it gives the memory it freed back ($(ended 1 | grep -o '[0-9]* MiB'))" \
+  && ok "its thread held more than 16 MiB: it gives the memory it freed back ($(ended 1 | grep -o '[0-9]* MiB'))" \
   || ko "the end of the canary on c1: $(ended 1)"
 canary 2
 [ "$(kept 2)" = "5 0" ] && [ "$(kept 1)" = "2 3" ] \

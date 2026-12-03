@@ -840,9 +840,9 @@ impl Drop for CanaryPlace {
 /// in turn, and a flow thread that allocates in an arena while it is trimmed
 /// waits for it, some tens of ms for each 256 MiB freed there: a canary
 /// whose runs held little leaves little to give back. A canary whose
-/// candidate emits a text of 8 MiB on each message holds 56 to 64 MiB at
+/// candidate emits a text of 8 MiB on each message holds 32 to 72 MiB at
 /// most, and one whose candidate emits an id holds less than 1 MiB.
-const TRIM_PAST: usize = 32 << 20;
+const TRIM_PAST: usize = 16 << 20;
 
 /// Give the system back the memory freed and kept by the allocator, and say
 /// whether it gave some. glibc keeps what a thread frees in that thread's
