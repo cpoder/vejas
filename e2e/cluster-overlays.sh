@@ -7,7 +7,8 @@
 #   - promoting a literal of a service (POST /surface/set),
 #   - queuing a proposal for one (vejas_propose),
 #   - approving a proposal for one left in the queue, a version or a literal;
-# and a flow still promotes.
+# and a flow still promotes, and a literal that would make its flow pass the
+# 1 MiB a call takes of code is refused there too.
 #   e2e/cluster-overlays.sh          (needs nats-server and the nats CLI)
 #   BIN=path/to/vejas-runtime e2e/cluster-overlays.sh
 set -uo pipefail
@@ -84,6 +85,20 @@ C=$(post -d '{"file":"flows/route.vjs","name":"LEVEL","key":"-","value":2}' "$H/
 [ "$C" = "200" ] && grep -q '"versioned":true' "$S/body" \
   && ok "flows/route.vjs promoted ($C)" || ko "a flow's promote: $C $(head -c 200 "$S/body")"
 overlay flow:route | grep -q 'LEVEL = 2' && ok "its overlay holds the new value" || ko "no overlay for flow:route"
+
+echo "── a literal that makes its flow pass 1 MiB is not promoted"
+python3 -c 'import json, sys
+args = {"file": "flows/route.vjs", "name": "LEVEL", "key": "-", "value": "x" * (1 << 20)}
+json.dump({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "vejas_set_literal", "arguments": args}},
+  open(sys.argv[1], "w"))
+json.dump(args, open(sys.argv[2], "w"))' "$S/big-mcp.json" "$S/big-set.json"
+C=$(post --data-binary @"$S/big-mcp.json" "$H/mcp")
+grep -q '"isError":true' "$S/body" && grep -q 'the patched flow holds [0-9]* bytes, and a call takes at most 1024 KiB of code' "$S/body" \
+  && ok "vejas_set_literal refused, with the cap" || ko "vejas_set_literal of 1 MiB and more: $C $(head -c 300 "$S/body")"
+C=$(post --data-binary @"$S/big-set.json" "$H/surface/set")
+[ "$C" = "422" ] && grep -q 'the patched flow holds [0-9]* bytes' "$S/body" \
+  && ok "POST /surface/set refused ($C), with the cap" || ko "POST /surface/set of 1 MiB and more: $C $(head -c 300 "$S/body")"
+overlay flow:route | grep -q 'LEVEL = 2' && ok "the overlay is still the one before" || ko "the overlay of flow:route changed"
 
 echo "── a service's literal is not promoted"
 C=$(post -d '{"file":"services/label.vjs","name":"PREFIX","key":"-","value":"new"}' "$H/surface/set")

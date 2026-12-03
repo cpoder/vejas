@@ -273,26 +273,31 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   name, and the whole server with it. Two names that differ only in case
   are one name, so neither is served. **Breaking:** a tool from a file
   named outside those characters must be renamed.
-- **Each run has a budget, and the agent never takes the last request
-  slot** (the review of ADR-0045 point 7). A run, live or shown, takes at
-  most 10,000,000 steps (an expression, a statement, a KiB allocated), holds
-  at most 256 MiB at once with the JSON of its emits, builds no value past
+- **Each run has a budget, and the agent never takes the last request slot**
+  (the review of ADR-0045 point 7). A run, live or shown, takes at most
+  10,000,000 steps (an expression, a statement, a KiB allocated), holds at
+  most 256 MiB at once with the JSON of its emits, builds no value past
   16 MiB, a text, a list or a doc, nor sends one past it as the JSON of an
   emit or a response, nests a list or a doc at most 128 levels, and takes at
   most 512 KiB of stack. A value is measured before it is built, since a
   process aborts on an allocation that fails: a text doubled in a loop used
-  to grow until one failed. A run past its budget fails with an error that
-  names it, a `catch` does not take that error, and a live run takes the
-  path of any run that fails. The runs of one call share 10,000,000 steps,
-  and its results show 64 MiB of JSON at most; a canary keeps 64 MiB of
-  them. The agent's requests in flight are at most `VEJAS_AGENT_INFLIGHT`,
-  2 by default, since each may hold a run's memory, and never
-  `VEJAS_HTTP_MAX_INFLIGHT` less one, so that one slot stays for a request
-  that is not the agent's; past that, the agent gets `429` with the reason.
-  A value of `VEJAS_AGENT_INFLIGHT` outside 1 to `VEJAS_HTTP_MAX_INFLIGHT`
-  stops the start. Two slow calls of the agent used to take both slots of a
-  runtime set to two, and a person's approval got `503`. A call runs to its
-  end when its client goes away.
+  to grow until one failed. A read copies only the value it keeps, and
+  `x = x + [..]` grows the list or the text in `x` where it is: a batch flow
+  that reads `event.currency` in its loop over 10,000 lines, or builds its
+  list line by line, takes steps in proportion to its lines. A run past its
+  budget fails with an error that names it, a `catch` does not take that
+  error, and a live run takes the path of any run that fails. The runs of
+  one call share 10,000,000 steps, and its results show 64 MiB of JSON at
+  most. The canaries keep 64 MiB of results between them: when room is
+  needed, a stopped canary's results go first, oldest first, and a canary's
+  status counts its results let go (`dropped`). The agent's requests in
+  flight are at most `VEJAS_AGENT_INFLIGHT`, 2 by default, since each may
+  hold a run's memory, and never `VEJAS_HTTP_MAX_INFLIGHT` less one, so that
+  one slot stays for a request that is not the agent's; past that, the agent
+  gets `429` with the reason. A value of `VEJAS_AGENT_INFLIGHT` outside 1 to
+  `VEJAS_HTTP_MAX_INFLIGHT` stops the start. Two slow calls of the agent
+  used to take both slots of a runtime set to two, and a person's approval
+  got `503`. A call runs to its end when its client goes away.
   `e2e/run-budget.sh` checks each rule under a memory limit.
 - **Code nests at most 64 levels, and a call takes at most 1 MiB of code**
   (the review of ADR-0045 point 7). Code nested deeper is refused as it is
@@ -302,8 +307,9 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   candidate is code the runtime reads. `vejas_time_travel`,
   `vejas_canary_start`, a version's `vejas_propose`, `vejas_write_flow` and
   the panel's editor take at most 1 MiB of code, and `vejas_replay_literal`
-  and `vejas_set_literal` refuse a literal that makes its flow pass it.
-  `e2e/run-budget.sh` checks each rule.
+  and `vejas_set_literal` refuse a literal that makes its flow pass it, in
+  a cluster too, where the panel's literal route refuses it as well.
+  `e2e/run-budget.sh` and `e2e/cluster-overlays.sh` check each rule.
 - **The agent holds a credential of its own** (ADR-0045 point 7).
   `VEJAS_AGENT_TOKEN` opens `/mcp` and nothing else: every other route
   answers it `403`, the reads, the `api` flows and the approval routes

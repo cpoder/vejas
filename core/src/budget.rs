@@ -259,6 +259,12 @@ impl Meter {
     /// value may, or nests deeper.
     pub fn built(&mut self, v: &serde_json::Value) -> Result<(), String> {
         let (bytes, depth) = measure(v, VALUE);
+        self.within(bytes, depth)
+    }
+
+    /// A value built that takes `bytes` and nests `depth` levels, as
+    /// [`measure`] counts them: refused as [`Meter::built`] refuses it.
+    pub fn within(&mut self, bytes: usize, depth: usize) -> Result<(), String> {
         if depth > VALUE_DEPTH {
             return Err(self.refuse(value_depth_error()));
         }
@@ -271,7 +277,13 @@ impl Meter {
     /// `v` put `levels` deep in a value: refused when that nests deeper than
     /// a value may.
     pub fn nests(&mut self, levels: usize, v: &serde_json::Value) -> Result<(), String> {
-        if levels + measure(v, usize::MAX).1 > VALUE_DEPTH {
+        self.nested(levels + measure(v, usize::MAX).1)
+    }
+
+    /// A value that nests `depth` levels from its variable on: refused past
+    /// the depth a value may take.
+    pub fn nested(&mut self, depth: usize) -> Result<(), String> {
+        if depth > VALUE_DEPTH {
             return Err(self.refuse(value_depth_error()));
         }
         Ok(())
@@ -345,8 +357,9 @@ pub fn noted() -> bool {
 }
 
 /// The JSON a call shows of its runs, at most: a time travel's or a replay's
-/// results, or what a canary keeps. A result that would take it past is
-/// shown by its sequence and whether it changed.
+/// results. A result that would take it past is shown by its sequence and
+/// whether it changed. The canaries keep as much of their results between
+/// them, a stopped canary's going first when room is needed.
 pub const SHOWN: usize = 64 << 20;
 
 /// Bytes, counted as `serde_json` writes them, refused past a bound: what a
@@ -403,6 +416,33 @@ pub fn json_head(v: &serde_json::Value, max: usize) -> (String, bool) {
     (String::from_utf8(head.out).unwrap_or_default(), cut)
 }
 
+#[cfg(test)]
+thread_local! {
+    static WALKED: Cell<u64> = const { Cell::new(0) };
+}
+
+/// The values [`measure`] walked on this thread: what a run measured, for
+/// the tests.
+#[cfg(test)]
+pub fn walked() -> u64 {
+    WALKED.with(Cell::get)
+}
+
+/// What two lists take put end to end, as [`measure`] counts the list they
+/// make, with the first one's measure `known`: the second is measured only
+/// as far as the walk of the list they make would go past the first. It
+/// gives what `measure` gives of that list, so that a list that grows by
+/// its end is measured by what it takes on.
+pub fn end_to_end(known: (usize, usize), more: &serde_json::Value, max: usize) -> (usize, usize) {
+    let (bytes, depth) = known;
+    if bytes > max || depth > VALUE_DEPTH {
+        // the walk stops in the first list
+        return known;
+    }
+    let (more_bytes, more_depth) = measure(more, max - bytes);
+    (bytes + more_bytes, depth.max(more_depth))
+}
+
 /// What a value an expression builds takes, as the budget counts it: its
 /// bytes, a text's own and an item's or a key's place, and how deep it nests.
 /// It stops counting past `max` bytes or [`VALUE_DEPTH`] levels, so that it
@@ -411,6 +451,8 @@ pub fn measure(v: &serde_json::Value, max: usize) -> (usize, usize) {
     fn walk(v: &serde_json::Value, max: usize, depth: usize, bytes: &mut usize) -> usize {
         use serde_json::Value;
         const SLOT: usize = std::mem::size_of::<Value>();
+        #[cfg(test)]
+        WALKED.with(|walked| walked.set(walked.get() + 1));
         if depth > VALUE_DEPTH || *bytes > max {
             return depth;
         }
@@ -547,5 +589,29 @@ mod tests {
         let wide = json!(vec!["x".repeat(1000); 1000]);
         assert!(measure(&wide, 10_000).0 > 10_000);
         assert!(measure(&wide, 10_000).0 < 20_000, "it stops counting past the bound");
+    }
+
+    #[test]
+    fn two_lists_end_to_end_measure_as_the_list_they_make() {
+        let mut deep = json!(1);
+        for _ in 0..VALUE_DEPTH + 2 {
+            deep = json!([deep]);
+        }
+        let lists = [
+            json!([]),
+            json!([1, "two", {"a": [3]}]),
+            json!(vec!["x".repeat(100); 50]),
+            json!([{"k": "v".repeat(300)}, [[["n"]]]]),
+            json!([deep, "after"]),
+        ];
+        for a in &lists {
+            for b in &lists {
+                let both: Vec<serde_json::Value> = a.as_array().unwrap().iter().chain(b.as_array().unwrap()).cloned().collect();
+                let both = serde_json::Value::Array(both);
+                for max in [0, 10, 100, 1000, 5000, 10_000, usize::MAX] {
+                    assert_eq!(end_to_end(measure(a, max), b, max), measure(&both, max), "within {max}");
+                }
+            }
+        }
     }
 }

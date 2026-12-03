@@ -585,19 +585,6 @@ fn shown_within(result: Value, left: &mut usize, brief: impl FnOnce() -> Value) 
     }
 }
 
-/// Keep `result` last in a canary's `ring`, whose results take `sizes` bytes
-/// of JSON each, and let the oldest go while it keeps more than `rows` or
-/// more than `bytes` of JSON between them.
-fn keep_within(ring: &mut VecDeque<Value>, sizes: &mut VecDeque<usize>, result: Value, rows: usize, bytes: usize) {
-    sizes.push_back(budget::json_len(&result, usize::MAX).unwrap_or(0));
-    ring.push_back(result);
-    let mut total: usize = sizes.iter().sum();
-    while ring.len() > rows || total > bytes {
-        ring.pop_front();
-        total -= sizes.pop_front().unwrap_or(0);
-    }
-}
-
 /// Time-travel (ADR-0021): replay a window of REAL persisted traffic through both
 /// the current effective version and a whole CANDIDATE version, and return the
 /// side-by-side emit diff joined by the source message's stream sequence. This is
@@ -675,6 +662,9 @@ fn time_travel(root: &Path, file: &str, candidate_src: &str, n: usize) -> Result
 // time-travel. Recordings are an in-memory bounded ring for v1.
 
 struct Canary {
+    /// Which start of a canary on the flow this is: its thread keeps its
+    /// results only while it is the flow's.
+    id: u64,
     candidate_hash: String,
     started_at: u64,
     running: Arc<AtomicBool>,
@@ -682,15 +672,83 @@ struct Canary {
     changed: Arc<AtomicU64>,
     /// Events left out: a run made a call whose answer is not recorded.
     not_recorded: Arc<AtomicU64>,
-    ring: Arc<Mutex<VecDeque<Value>>>,
+    /// The results it keeps, oldest first.
+    results: VecDeque<Kept>,
+    /// Its results let go so that the canaries keep `budget::SHOWN` bytes
+    /// of results at most between them.
+    dropped: u64,
     // set when the canary auto-stops (the live version changed under it, so the
     // accumulated diff would compare against a stale baseline) — never a silently
     // wrong diff.
     stop_reason: Arc<Mutex<Option<String>>>,
 }
-static CANARIES: OnceLock<Mutex<HashMap<String, Canary>>> = OnceLock::new();
-fn canaries() -> &'static Mutex<HashMap<String, Canary>> {
-    CANARIES.get_or_init(|| Mutex::new(HashMap::new()))
+
+/// A result a canary keeps, the bytes of its JSON, and its place among the
+/// results of all canaries.
+struct Kept {
+    result: Value,
+    bytes: usize,
+    seq: u64,
+}
+
+/// The canaries, one by flow, a stopped one kept for its last read until a
+/// canary starts again on the flow, and the results they keep between them.
+#[derive(Default)]
+struct Canaries {
+    by_flow: HashMap<String, Canary>,
+    /// The bytes of JSON of all the results the canaries keep.
+    kept: usize,
+    /// The place of the next result kept.
+    seq: u64,
+    /// The canaries started.
+    started: u64,
+}
+
+impl Canaries {
+    /// Put `canary` in its flow's place: the results of the one before it
+    /// go with it.
+    fn start(&mut self, flow: String, canary: Canary) {
+        if let Some(old) = self.by_flow.insert(flow, canary) {
+            self.kept -= old.results.iter().map(|r| r.bytes).sum::<usize>();
+        }
+    }
+
+    /// Keep `result` last among the results of the canary `id` on `flow`,
+    /// while it is the flow's. Its ring keeps `rows` results at most, and
+    /// all rings `bytes` of JSON at most between them: when room is needed,
+    /// a stopped canary's results go first, oldest first, then a running
+    /// one's, oldest first, and each canary counts its results let go.
+    fn keep(&mut self, flow: &str, id: u64, result: Value, rows: usize, bytes: usize) {
+        let Some(canary) = self.by_flow.get_mut(flow).filter(|c| c.id == id) else { return };
+        let size = budget::json_len(&result, usize::MAX).unwrap_or(0);
+        canary.results.push_back(Kept { result, bytes: size, seq: self.seq });
+        self.seq += 1;
+        self.kept += size;
+        while canary.results.len() > rows {
+            self.kept -= canary.results.pop_front().map_or(0, |r| r.bytes);
+        }
+        while self.kept > bytes {
+            let Some(flow) = self.first_to_go() else { break };
+            let Some(canary) = self.by_flow.get_mut(&flow) else { break };
+            self.kept -= canary.results.pop_front().map_or(0, |r| r.bytes);
+            canary.dropped += 1;
+        }
+    }
+
+    /// The flow whose oldest result goes first when room is needed: a
+    /// stopped canary's before a running one's, and the oldest first.
+    fn first_to_go(&self) -> Option<String> {
+        self.by_flow
+            .iter()
+            .filter_map(|(flow, c)| c.results.front().map(|r| (c.running.load(Ordering::SeqCst), r.seq, flow)))
+            .min()
+            .map(|(_, _, flow)| flow.clone())
+    }
+}
+
+static CANARIES: OnceLock<Mutex<Canaries>> = OnceLock::new();
+fn canaries() -> &'static Mutex<Canaries> {
+    CANARIES.get_or_init(|| Mutex::new(Canaries::default()))
 }
 
 /// Run one event through a parsed version in shadow, returning its emits (never
@@ -790,32 +848,36 @@ fn canary_start(root: &Path, file: &str, candidate_src: &str) -> Result<Value, S
     let total = Arc::new(AtomicU64::new(0));
     let changed = Arc::new(AtomicU64::new(0));
     let not_recorded = Arc::new(AtomicU64::new(0));
-    let ring = Arc::new(Mutex::new(VecDeque::new()));
     let stop_reason = Arc::new(Mutex::new(None::<String>));
-    {
-        let mut map = canaries().lock().unwrap();
+    let id = {
+        let mut all = canaries().lock().unwrap();
         // Refuse a double start: a running canary vanishing without trace would
         // surprise the operator watching it. Stop it first.
-        if let Some(prev) = map.get(&unit) {
+        if let Some(prev) = all.by_flow.get(&unit) {
             if prev.running.load(Ordering::SeqCst) {
                 return Err("canary already running for this flow — stop it first".into());
             }
         }
-        map.insert(
+        all.started += 1;
+        let id = all.started;
+        all.start(
             unit.clone(),
             Canary {
+                id,
                 candidate_hash: candidate_hash.clone(),
                 started_at: now_secs(),
                 running: running.clone(),
                 total: total.clone(),
                 changed: changed.clone(),
                 not_recorded: not_recorded.clone(),
-                ring: ring.clone(),
+                results: VecDeque::new(),
+                dropped: 0,
                 stop_reason: stop_reason.clone(),
             },
         );
-    }
-    let (root, pkg, path, rel_t, store_t) = (root.to_path_buf(), pkg, path.clone(), rel, store);
+        id
+    };
+    let (root, pkg, path, rel_t, store_t, flow) = (root.to_path_buf(), pkg, path.clone(), rel, store, unit.clone());
     thread::spawn(move || {
         let stream = env::var("VEJAS_STREAM").unwrap_or_else(|_| "VEJAS".into());
         // Only the live tail, and never acked: read-only.
@@ -828,8 +890,6 @@ fn canary_start(root: &Path, file: &str, candidate_src: &str) -> Result<Value, S
             Ok(s) => s,
             Err(_) => return,
         };
-        // the JSON of each result the ring keeps, oldest first
-        let mut sizes: VecDeque<usize> = VecDeque::new();
         while running.load(Ordering::SeqCst) && RUNNING.load(Ordering::SeqCst) {
             // Auto-stop if the live version changed under us (a promote or an
             // overlay eviction): the accumulated diff would otherwise silently
@@ -875,7 +935,9 @@ fn canary_start(root: &Path, file: &str, candidate_src: &str) -> Result<Value, S
                     &mut left,
                     || json!({"seq": seq, "changed": ch == Some(true)}),
                 );
-                keep_within(&mut ring.lock().unwrap(), &mut sizes, result, 500, budget::SHOWN);
+                // the last 500 of its results, and those of all canaries
+                // within the bytes a call shows
+                canaries().lock().unwrap().keep(&flow, id, result, 500, budget::SHOWN);
             }
         }
     });
@@ -886,14 +948,11 @@ fn canary_start(root: &Path, file: &str, candidate_src: &str) -> Result<Value, S
 fn canary_read(root: &Path, file: &str) -> Result<Value, String> {
     let path = guard_path(root, file).ok_or("path not allowed")?;
     let unit = flow_proc_name(&path);
-    let map = canaries().lock().unwrap();
-    let Some(c) = map.get(&unit) else {
+    let all = canaries().lock().unwrap();
+    let Some(c) = all.by_flow.get(&unit) else {
         return Ok(json!({"running": false, "flow": unit, "events": 0}));
     };
-    let results: Vec<Value> = {
-        let r = c.ring.lock().unwrap();
-        r.iter().rev().take(100).cloned().collect()
-    };
+    let results: Vec<Value> = c.results.iter().rev().take(100).map(|r| r.result.clone()).collect();
     Ok(json!({
         "running": c.running.load(Ordering::SeqCst),
         "flow": unit,
@@ -902,6 +961,7 @@ fn canary_read(root: &Path, file: &str) -> Result<Value, String> {
         "events": c.total.load(Ordering::SeqCst),
         "changed": c.changed.load(Ordering::SeqCst),
         "not_recorded": c.not_recorded.load(Ordering::SeqCst),
+        "dropped": c.dropped,
         "stop_reason": *c.stop_reason.lock().unwrap(),
         "results": results,
     }))
@@ -912,8 +972,8 @@ fn canary_read(root: &Path, file: &str) -> Result<Value, String> {
 fn canary_stop(root: &Path, file: &str) -> Result<Value, String> {
     let path = guard_path(root, file).ok_or("path not allowed")?;
     let unit = flow_proc_name(&path);
-    let map = canaries().lock().unwrap();
-    match map.get(&unit) {
+    let all = canaries().lock().unwrap();
+    match all.by_flow.get(&unit) {
         Some(c) => {
             c.running.store(false, Ordering::SeqCst);
             Ok(json!({"ok": true, "flow": unit, "stopped": true}))
@@ -1067,6 +1127,7 @@ fn promote_version(
     let (current, _) = versions::resolve_source(Some(&store), &rel, &baseline);
     let before = vjs::get_literal(&current, name, key).unwrap_or(Value::Null);
     let new_src = vjs::set_literal(&current, name, key, value)?;
+    code_within("the patched flow", &new_src)?;
     // overlays always fork from the GIT baseline, so a deploy that moves the
     // baseline evicts the whole overlay chain (the flow's supervisor does). A
     // stale overlay is replaced here, and stays in the bucket's history.
@@ -5916,7 +5977,7 @@ Rules:
 - A service in `services/` is VejasScript, or the declaration of a system that answers: `driver "http-rpc"`, `URL = "{BASE_URL}/orders/{id}"` and its settings (see Composing services). `o = invoke get_order(id: x)` then gives `{status, body, headers}` with the arguments, and a call that gets no answer fails the run with the service's name and the cause. A flow on the bus holds its message while the system is down (`WHEN_DOWN = "hold"`, the default; `HEALTH_URL`, `PROBE_MAX_MS`), or sends it back until it is a dead letter (`WHEN_DOWN = "dead-letter"`) (ADR-0040). Every argument but `body` fills a `{name}` of the URL, and none takes the name of a setting.
 - `try:` ... `catch e:` ... `end`: the catch takes a failure no later delivery may change: an error in the code, a call the service does not try again, or, for a service that says `WHEN_DOWN = "dead-letter"`, a call on the delivery that spends the service's `ATTEMPTS` (5 deliveries at most). Before that the run fails and the message comes back after the service's delay, as without `try`. A service that holds (the default) keeps the message in hand while its system is down, and the catch takes the failure when a person releases it (ADR-0040): the run is made again, the held service answers with the failure it gave and is not called, and the calls before it in the flow are made again. A `secret()` or a `seen()` whose store does not answer is a failure a later delivery may change: the catch takes it on the fifth delivery. A secret the store says it does not have is an error in the code. An `api` flow's request has no later delivery: its catch takes the failure at once. In `e`, `service` is null for an error in the code, `status` is null when the system gave no answer, and `attempts` is the delivery's number (1 for a request). What the `try` emitted, remembered or responded before the failure is dropped; the variables it set stay. A failure in the catch fails the run, or goes to the `try` around it. A run that is SHOWN makes no call, so its catch takes no call's failure.
 - `seen(key)` is true when a run of this flow said `remember key for "<window>"` and the window has not passed. The mark is written once the run's emits are stored: a run that fails marks nothing, so a message that comes back is processed again, and a catch marks only what it remembers. The window is a number and s, m, h or d, up to 3650d, written in the statement or in an UPPERCASE constant that the flow sets once. A key is any value but null; a number or a document is read as its JSON text. A copy of a message finds the mark of a run before it, also in the same batch, but two copies that run at the same instant, on two instances or as two requests, can both pass. Where a run is SHOWN, `seen` is false for every key. `remember` is a write: a read-method `api` flow that remembers needs the token, as one that emits. A flow whose memory does not answer fails its run, as a call that may answer later does (an `api` flow answers 503).
-- A run has a budget, live and shown alike: 10000000 steps (each expression and statement is one, and so is each KiB the run allocates), 256 MiB held at once, the JSON of its emits included, 16 MiB for a text, a list or a doc it builds and for the JSON of an emit or a response, 128 levels for a list or a doc, and 512 KiB of stack for the expressions, blocks and invoked services it is in. A run past one fails with an error that names it, and no `catch` takes that error: a live run fails as one with an error in its code does, and its message reaches the DLQ after its deliveries. Code nests at most 64 levels (a block, a bracket and each operator of an expression is one), and a call takes at most 1 MiB of code.
+- A run has a budget, live and shown alike: 10000000 steps (each expression and statement is one, and so is each KiB the run allocates), 256 MiB held at once, the JSON of its emits included, 16 MiB for a text, a list or a doc it builds and for the JSON of an emit or a response, 128 levels for a list or a doc, and 512 KiB of stack for the expressions, blocks and invoked services it is in. A run past one fails with an error that names it, and no `catch` takes that error: a live run fails as one with an error in its code does, and its message reaches the DLQ after its deliveries. A read copies only the value it keeps: `event.currency` in a loop copies the currency, never the event, and `x = x + [..]` or `x = x + ".."` adds to the list or the text in `x` where it is, so a loop over 10000 lines takes steps in proportion to them. Code nests at most 64 levels (a block, a bracket and each operator of an expression is one), and a call takes at most 1 MiB of code.
 - A connector manifest's first line is `# connector: <name>`, then `driver "<name>"` (catalog: vejas_drivers) and UPPERCASE literal config; any credential uses secret("path/key"), never a literal."#;
 
 const CONTRACT_VJS: &str = r#"You write ONE VejasScript file for the Vejas integration platform. Reply with ONLY the file content (no markdown fences, no commentary).
@@ -7646,8 +7707,8 @@ fn builtin_tools(with_agent: bool) -> Vec<Value> {
         json!({"name": "vejas_set_literal", "description": "Rewrite one literal of the business surface in place (constant, or a table/mapping entry via key).", "inputSchema": obj(json!({"file": {"type": "string"}, "name": {"type": "string"}, "key": {"type": "string", "description": "entry key, or '-' for a whole constant"}, "value": {}}), vec!["file", "name", "value"])}),
         json!({"name": "vejas_rollback_literal", "description": "Roll a business-surface literal back to the value it held before its most recent promote (from the VEJAS_AUDIT trail). Rollback is itself an audited promote to the recorded previous value — forward-only, hot-reloaded, previewable first with vejas_replay_literal. Returns {restored, was, rolled_back_promote_ts}.", "inputSchema": obj(json!({"file": {"type": "string"}, "name": {"type": "string"}, "key": {"type": "string", "description": "entry key, or '-' for a whole constant"}}), vec!["file", "name"])}),
         json!({"name": "vejas_time_travel", "description": "Time-travel (ADR-0021): replay a window of REAL persisted traffic through a whole CANDIDATE version of a flow and diff its emissions against the current effective version, joined by stream sequence. Read-only, the bus untouched, a candidate's emits never reach a real subject. Use to preview an arbitrary rewrite (not just one literal) before promoting it. Returns {events, changed, not_recorded, results:[{seq, before, after, changed, hidden?}]}: `not_recorded` counts the events left out of the comparison because a run called a system whose answer is not recorded, named in that run's `not_recorded`. The replayed events are masked as the record masks them, flags and nulls kept: `hidden` names a field the code reads that the run did not see, and a rule on it may go another way live. Each run has the budget any run has (vejas_language), and the runs of one call share 10000000 steps: once they took them, the call runs no more events, and `stopped` says how many it left. The results show 64 MiB of JSON at most: a result past it keeps its seq and whether it changed, and `cut` says why. The candidate takes at most 1 MiB. `file` is a flow's file, flows/<name>.vjs or packages/<pkg>/flows/<name>.vjs: any other is refused.", "inputSchema": obj(json!({"file": {"type": "string"}, "candidate": {"type": "string", "description": "the whole candidate VejasScript source"}, "n": {"type": "integer", "description": "how many recent events to replay (default 20)"}}), vec!["file", "candidate"])}),
-        json!({"name": "vejas_canary_start", "description": "Start a canary (ADR-0021): shadow-follow a flow's LIVE traffic and diff a candidate version against the current effective version as events arrive, accumulating a diff. Read-only (shadow — no real emit). Refuses if a canary is already running for the flow. Auto-stops if the live version changes under it (reason in status). Each run has the budget any run has (vejas_language), and the canary keeps its last 500 results, 64 MiB of JSON at most between them. The candidate takes at most 1 MiB. `file` is a flow's file, flows/<name>.vjs or packages/<pkg>/flows/<name>.vjs: any other is refused.", "inputSchema": obj(json!({"file": {"type": "string"}, "candidate": {"type": "string", "description": "the whole candidate VejasScript source"}}), vec!["file", "candidate"])}),
-        json!({"name": "vejas_canary_status", "description": "Read a canary's accumulating diff: {running, events, changed, not_recorded, stop_reason, results:[{seq, before, after, changed, hidden?}]}. `not_recorded` counts the events left out of the comparison because a run called a system whose answer is not recorded. The replayed events are masked as the record masks them, flags and nulls kept: `hidden` names a field the code reads that the run did not see, and a rule on it may go another way live.", "inputSchema": obj(json!({"file": {"type": "string"}}), vec!["file"])}),
+        json!({"name": "vejas_canary_start", "description": "Start a canary (ADR-0021): shadow-follow a flow's LIVE traffic and diff a candidate version against the current effective version as events arrive, accumulating a diff. Read-only (shadow — no real emit). Refuses if a canary is already running for the flow. Auto-stops if the live version changes under it (reason in status). Each run has the budget any run has (vejas_language), and the canary keeps its last 500 results. The canaries keep 64 MiB of results' JSON at most between them: when room is needed, a stopped canary's results go first, oldest first, then a running one's. The candidate takes at most 1 MiB. `file` is a flow's file, flows/<name>.vjs or packages/<pkg>/flows/<name>.vjs: any other is refused.", "inputSchema": obj(json!({"file": {"type": "string"}, "candidate": {"type": "string", "description": "the whole candidate VejasScript source"}}), vec!["file", "candidate"])}),
+        json!({"name": "vejas_canary_status", "description": "Read a canary's accumulating diff: {running, events, changed, not_recorded, dropped, stop_reason, results:[{seq, before, after, changed, hidden?}]}. `not_recorded` counts the events left out of the comparison because a run called a system whose answer is not recorded. `dropped` counts its results let go to keep the canaries' results within 64 MiB. The replayed events are masked as the record masks them, flags and nulls kept: `hidden` names a field the code reads that the run did not see, and a rule on it may go another way live.", "inputSchema": obj(json!({"file": {"type": "string"}}), vec!["file"])}),
         json!({"name": "vejas_canary_stop", "description": "Stop a running canary for a flow (its shadow consumer exits; the last diff stays readable).", "inputSchema": obj(json!({"file": {"type": "string"}}), vec!["file"])}),
         json!({"name": "vejas_propose", "description": "Submit a governed change PROPOSAL for a human to approve in the panel (ADR-0024) — you can propose but never approve. kind='set_literal' (payload {file, name, key, value}) or kind='version' (payload {file, candidate: whole source}). `file` is a flow's file, flows/<name>.vjs or packages/<pkg>/flows/<name>.vjs, or outside a cluster a service's file, services/<name>.vjs or packages/<pkg>/services/<name>.vjs: any other is refused, and so is a file that declares a driver, or a version whose candidate declares one. The proposal is kept under the file's path from the root, as the runtime names it (flows//x.vjs is kept as flows/x.vjs). A version's candidate must parse, and takes at most 1 MiB. The proposal carries the change a person reads before approving it: a line diff of what approving writes against the source the flow runs (its version when one runs, otherwise its file), every line, a credential masked at its own value; approving writes where that source comes from. A change past 500 lines or 64 KiB is refused, so propose it in smaller parts. A proposal never changes a value the panel masks, a credential, nor which of two definitions of one runs: it is refused, and a person changes one in the secret store or in the repository. Attach `evidence` you gathered (vejas_time_travel results, vejas_canary stats) — the panel shows it below the change, marked as yours, and flags 'no evidence' loudly. The proposal is pinned to the current baseline and auto-expires if a deploy/promote moves it. Returns the stored proposal (id, status:pending, change).", "inputSchema": obj(json!({"kind": {"type": "string"}, "payload": {"type": "object"}, "evidence": {"type": "object"}}), vec!["kind", "payload"])}),
         json!({"name": "vejas_proposals", "description": "List the proposal queue with status (pending/approved/rejected/expired) and evidence. Read-only. Approve/reject are human panel actions, not tools.", "inputSchema": obj(json!({}), vec![])}),
@@ -9448,21 +9509,56 @@ mod call_budget_tests {
         assert_eq!(left, 10, "a result cut takes nothing");
     }
 
+    /// A canary that keeps nothing yet, running or stopped.
+    fn a_canary(id: u64, running: bool) -> Canary {
+        Canary {
+            id,
+            candidate_hash: String::new(),
+            started_at: 0,
+            running: Arc::new(AtomicBool::new(running)),
+            total: Arc::default(),
+            changed: Arc::default(),
+            not_recorded: Arc::default(),
+            results: VecDeque::new(),
+            dropped: 0,
+            stop_reason: Arc::default(),
+        }
+    }
+
     #[test]
-    fn a_canary_keeps_its_last_results_within_its_bounds() {
-        let (mut ring, mut sizes) = (VecDeque::new(), VecDeque::new());
+    fn the_canaries_keep_their_last_results_within_their_bounds() {
         let row = |i: usize| json!({"seq": i, "text": "x".repeat(90)});
         let size = budget::json_len(&row(1), usize::MAX).unwrap();
+        let seqs = |all: &Canaries, flow: &str| {
+            all.by_flow[flow].results.iter().map(|r| r.result["seq"].as_u64().unwrap()).collect::<Vec<_>>()
+        };
+        let mut all = Canaries::default();
+        all.start("a".into(), a_canary(1, true));
         for i in 1..=5 {
-            keep_within(&mut ring, &mut sizes, row(i), 3, usize::MAX);
+            all.keep("a", 1, row(i), 3, usize::MAX);
         }
-        let seqs = |ring: &VecDeque<Value>| ring.iter().map(|r| r["seq"].as_u64().unwrap()).collect::<Vec<_>>();
-        assert_eq!(seqs(&ring), [3, 4, 5], "the last rows");
-        for i in 6..=8 {
-            keep_within(&mut ring, &mut sizes, row(i), 100, 2 * size);
-        }
-        assert_eq!(seqs(&ring), [7, 8], "the last bytes");
-        assert_eq!(sizes.len(), ring.len());
+        assert_eq!(seqs(&all, "a"), [3, 4, 5], "the last rows");
+        assert_eq!((all.by_flow["a"].dropped, all.kept), (0, 3 * size), "a ring past its rows drops nothing");
+        // all rings within the bytes: a stopped canary's results go first,
+        // oldest first, then a running one's, oldest first
+        all.start("b".into(), a_canary(2, false));
+        all.keep("b", 2, row(6), 100, 5 * size);
+        all.keep("b", 2, row(7), 100, 5 * size);
+        all.start("c".into(), a_canary(3, true));
+        all.keep("c", 3, row(8), 100, 5 * size);
+        assert_eq!((seqs(&all, "a"), seqs(&all, "b"), seqs(&all, "c")), (vec![3, 4, 5], vec![7], vec![8]));
+        assert_eq!((all.by_flow["a"].dropped, all.by_flow["b"].dropped, all.kept), (0, 1, 5 * size));
+        all.keep("c", 3, row(9), 100, 4 * size);
+        assert_eq!((seqs(&all, "a"), seqs(&all, "b"), seqs(&all, "c")), (vec![4, 5], vec![], vec![8, 9]));
+        let dropped = |all: &Canaries| ["a", "b", "c"].map(|f| all.by_flow[f].dropped);
+        assert_eq!((dropped(&all), all.kept), ([1, 2, 0], 4 * size));
+        // a canary started again on a flow lets go of what the one before
+        // kept, and the thread of the one before keeps nothing more
+        all.start("c".into(), a_canary(4, true));
+        assert_eq!(all.kept, 2 * size);
+        all.keep("c", 3, row(10), 100, usize::MAX);
+        assert!(seqs(&all, "c").is_empty());
+        assert_eq!(all.kept, 2 * size);
     }
 }
 

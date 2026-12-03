@@ -3412,6 +3412,8 @@ fn emit_options(options: Value) -> Result<Option<vejas_connector::Envelope>, Str
 }
 
 pub struct Ctx {
+    /// The run's variables. A statement writes them through `set`, `unset`
+    /// and `set_at`, which forget what `grown` knows of what they write.
     pub vars: Map<String, Value>,
     pub emits: Vec<(String, Value)>,
     /// The options of the emits that have some (ADR-0042), each with its
@@ -3422,6 +3424,49 @@ pub struct Ctx {
     /// What the run remembers, each key with its window: the runtime marks
     /// them once the run's emits are stored (ADR-0039, point 4).
     pub marks: Vec<(String, std::time::Duration)>,
+    /// The lists that grew where they are (`grow`), each with what it takes.
+    grown: Vec<Grown>,
+}
+
+/// A list that grew where it is, at `path` in the run's variables, and what
+/// it takes, as `budget::measure` counts it: the next `x = x + [..]` on it
+/// measures only what it adds.
+struct Grown {
+    path: Vec<String>,
+    bytes: usize,
+    depth: usize,
+}
+
+impl Ctx {
+    fn new(vars: Map<String, Value>) -> Ctx {
+        Ctx { vars, emits: Vec::new(), options: Vec::new(), response: None, marks: Vec::new(), grown: Vec::new() }
+    }
+
+    /// Set the variable `name`, and give back what it held.
+    fn set(&mut self, name: String, v: Value) -> Option<Value> {
+        self.forget(&[name.as_str()]);
+        self.vars.insert(name, v)
+    }
+
+    /// Unset the variable `name`.
+    fn unset(&mut self, name: &str) {
+        self.forget(&[name]);
+        self.vars.remove(name);
+    }
+
+    /// Set what is at `path`, as `x.a.b = v` does: a doc is made where the
+    /// path finds none.
+    fn set_at(&mut self, path: &[String], v: Value) {
+        self.forget(path);
+        let root = self.vars.entry(path[0].clone()).or_insert_with(|| Value::Object(Map::new()));
+        set_path(root, &path[1..], v);
+    }
+
+    /// Forget what is known of the lists that a write at `path` changes:
+    /// the one at `path`, those in it, and the one it is in.
+    fn forget<S: AsRef<str>>(&mut self, path: &[S]) {
+        self.grown.retain(|g| !g.path.iter().zip(path).all(|(a, b)| a.as_str() == b.as_ref()));
+    }
 }
 
 pub fn run(prog: &Program, event: &Value, engine: &mut Engine) -> Result<Ctx, String> {
@@ -3442,7 +3487,7 @@ pub fn run_with(prog: &Program, event: &Value, given: Map<String, Value>, engine
     }
     vars.extend(given);
     vars.insert("event".into(), event.clone());
-    let mut ctx = Ctx { vars, emits: Vec::new(), options: Vec::new(), response: None, marks: Vec::new() };
+    let mut ctx = Ctx::new(vars);
     exec_block(&prog.stmts, &mut ctx, engine)?;
     Ok(ctx)
 }
@@ -3482,7 +3527,7 @@ fn run_service(name: &str, args: Map<String, Value>, engine: &mut Engine, caller
     });
     // The invoked service's own invokes resolve within ITS package.
     let saved_pkg = std::mem::replace(&mut engine.caller_pkg, pkg);
-    let mut ctx = Ctx { vars: Map::new(), emits: Vec::new(), options: Vec::new(), response: None, marks: Vec::new() };
+    let mut ctx = Ctx::new(Map::new());
     let result = match &service.answers {
         Some(declared) => {
             let hop = span.as_ref().map(|(hop, _)| hop);
@@ -3552,17 +3597,27 @@ fn exec_statements(block: &Block, ctx: &mut Ctx, engine: &mut Engine) -> Result<
 fn exec_stmt(stmt: &Stmt, step: Option<u64>, ctx: &mut Ctx, engine: &mut Engine) -> Result<(), String> {
     match stmt {
         Stmt::Assign(path, e) => {
-            let v = eval(e, ctx, engine)?;
+            let v = match e {
+                Expr::Bin(BinOp::Add, l, r) => {
+                    // the step and the level `eval` takes for `l + r`
+                    engine.meter.tick()?;
+                    engine.meter.deeper()?;
+                    let l = read(l, ctx, engine)?;
+                    let more = eval(r, ctx, engine)?;
+                    // `x = x + more`: the list or the text grows where it is
+                    match grow(path, &l, more, ctx, engine)? {
+                        None => return Ok(()),
+                        Some(more) => add(l.value(&ctx.vars), more, &mut engine.meter)?,
+                    }
+                }
+                _ => eval(e, ctx, engine)?,
+            };
             if path.len() == 1 {
-                ctx.vars.insert(path[0].clone(), v);
+                ctx.set(path[0].clone(), v);
             } else {
                 // set at a path, it is as deep in the variable as the path
                 engine.meter.nests(path.len() - 1, &v)?;
-                let root = ctx
-                    .vars
-                    .entry(path[0].clone())
-                    .or_insert_with(|| Value::Object(Map::new()));
-                set_path(root, &path[1..], v);
+                ctx.set_at(path, v);
             }
         }
         Stmt::InvokeMerge(name, args) => {
@@ -3573,14 +3628,14 @@ fn exec_stmt(stmt: &Stmt, step: Option<u64>, ctx: &mut Ctx, engine: &mut Engine)
             let out = run_service(name, arg_map, engine, ctx)?;
             if let Value::Object(o) = out {
                 for (k, v) in o {
-                    ctx.vars.insert(k, v);
+                    ctx.set(k, v);
                 }
             }
         }
         Stmt::If(arms, otherwise) => {
             let mut done = false;
             for (cond, _span, body) in arms {
-                if truthy(&eval(cond, ctx, engine)?) {
+                if read(cond, ctx, engine)?.is_true(&ctx.vars) {
                     exec_block(body, ctx, engine)?;
                     done = true;
                     break;
@@ -3596,7 +3651,7 @@ fn exec_stmt(stmt: &Stmt, step: Option<u64>, ctx: &mut Ctx, engine: &mut Engine)
             let items = eval(iter, ctx, engine)?;
             if let Value::Array(items) = items {
                 for item in items {
-                    ctx.vars.insert(var.clone(), item);
+                    ctx.set(var.clone(), item);
                     exec_block(body, ctx, engine)?;
                 }
             }
@@ -3637,7 +3692,7 @@ fn exec_stmt(stmt: &Stmt, step: Option<u64>, ctx: &mut Ctx, engine: &mut Engine)
                     steps.dropped_since(first);
                 }
                 if let Some(name) = name {
-                    ctx.vars.insert(name.clone(), failure);
+                    ctx.set(name.clone(), failure);
                 }
                 exec_block(handler, ctx, engine)?;
             }
@@ -3713,14 +3768,12 @@ fn eval_here(e: &Expr, ctx: &mut Ctx, engine: &mut Engine) -> Result<Value, Stri
             let mut s = String::new();
             for p in parts {
                 let part = match p {
-                    FStringPart::Lit(l) => l.clone(),
-                    FStringPart::Expr(e) => {
-                        let v = eval(e, ctx, engine)?;
-                        text_of(v, &mut engine.meter)?
-                    }
+                    FStringPart::Lit(l) => Read::Got(Value::String(l.clone())),
+                    FStringPart::Expr(e) => read(e, ctx, engine)?,
                 };
-                engine.meter.room(s.len() + part.len())?;
-                s.push_str(&part);
+                let text = text_ref(part.get(&ctx.vars), &mut engine.meter)?;
+                engine.meter.room(s.len() + text.len())?;
+                s.push_str(&text);
             }
             Value::String(s)
         }
@@ -3750,38 +3803,7 @@ fn eval_here(e: &Expr, ctx: &mut Ctx, engine: &mut Engine) -> Result<Value, Stri
             }
             run_service(name, arg_map, engine, ctx)?
         }
-        Expr::Field(base, f, safe) => {
-            let b = eval(base, ctx, engine)?;
-            match &b {
-                Value::Object(o) => o.get(f).cloned().unwrap_or(Value::Null),
-                Value::Array(items) => Value::Array(
-                    items
-                        .iter()
-                        .map(|it| it.get(f).cloned().unwrap_or(Value::Null))
-                        .collect(),
-                ),
-                Value::Null => Value::Null,
-                _ if *safe => Value::Null,
-                other => return Err(format!("cannot read field {f:?} of {}", brief(other))),
-            }
-        }
-        Expr::Index(base, key) => {
-            let b = eval(base, ctx, engine)?;
-            let k = eval(key, ctx, engine)?;
-            match (&b, &k) {
-                (Value::Object(o), Value::String(s)) => o.get(s).cloned().unwrap_or(Value::Null),
-                (Value::Array(a), Value::Number(n)) => {
-                    let i = n.as_i64().unwrap_or(-1);
-                    if i >= 0 {
-                        a.get(i as usize).cloned().unwrap_or(Value::Null)
-                    } else {
-                        Value::Null
-                    }
-                }
-                _ => Value::Null,
-            }
-        }
-        Expr::Projection(base) => eval(base, ctx, engine)?,
+        Expr::Field(..) | Expr::Index(..) | Expr::Projection(_) => read_here(e, ctx, engine)?.value(&ctx.vars),
         Expr::Filter(base, cond) => {
             let b = eval(base, ctx, engine)?;
             let Value::Array(items) = b else {
@@ -3789,40 +3811,35 @@ fn eval_here(e: &Expr, ctx: &mut Ctx, engine: &mut Engine) -> Result<Value, Stri
             };
             let mut out = Vec::new();
             for item in items {
-                let saved: Vec<(String, Option<Value>)> = if let Value::Object(o) = &item {
-                    let saved = o
-                        .keys()
-                        .map(|k| (k.clone(), ctx.vars.get(k).cloned()))
-                        .collect();
-                    for (k, v) in o {
-                        ctx.vars.insert(k.clone(), v.clone());
-                    }
-                    saved
-                } else {
-                    vec![]
+                // the item's fields are variables while its condition runs,
+                // and the flow's own of those names wait aside
+                let saved: Vec<(String, Option<Value>)> = match &item {
+                    Value::Object(o) => o.iter().map(|(k, v)| (k.clone(), ctx.set(k.clone(), v.clone()))).collect(),
+                    _ => vec![],
                 };
-                let keep = eval(cond, ctx, engine);
+                // read while the item's fields are there
+                let keep = read(cond, ctx, engine).map(|keep| keep.is_true(&ctx.vars));
                 // the flow's own variables come back, also when the condition
                 // failed: a catch runs with them
                 for (k, old) in saved {
                     match old {
-                        Some(v) => ctx.vars.insert(k, v),
-                        None => ctx.vars.remove(&k),
-                    };
+                        Some(v) => {
+                            ctx.set(k, v);
+                        }
+                        None => ctx.unset(&k),
+                    }
                 }
-                if truthy(&keep?) {
+                if keep? {
                     out.push(item);
                 }
             }
             Value::Array(out)
         }
         Expr::Call(name, args) => {
-            let vals: Vec<Value> = args
-                .iter()
-                .map(|a| eval(a, ctx, engine))
-                .collect::<Result<Vec<_>, _>>()?;
+            let reads = args.iter().map(|a| read(a, ctx, engine)).collect::<Result<Vec<_>, _>>()?;
+            let vals: Vec<&Value> = reads.iter().map(|r| r.get(&ctx.vars)).collect();
             if name == "seen" {
-                let key = key_of(vals.into_iter().next().unwrap_or(Value::Null), "seen()", &mut engine.meter)?;
+                let key = key_of(vals.first().map_or(Value::Null, |v| Value::clone(v)), "seen()", &mut engine.meter)?;
                 Value::Bool(engine.seen(&key)?)
             } else if name == "secret" {
                 // resolve a secret at run time; never a literal, never exposed.
@@ -3848,9 +3865,10 @@ fn eval_here(e: &Expr, ctx: &mut Ctx, engine: &mut Engine) -> Result<Value, Stri
             }
         }
         Expr::Unary(op, e) => {
-            let v = eval(e, ctx, engine)?;
+            let v = read(e, ctx, engine)?;
+            let v = v.get(&ctx.vars);
             match op {
-                UnOp::Not => Value::Bool(!truthy(&v)),
+                UnOp::Not => Value::Bool(!truthy(v)),
                 UnOp::Neg => match v.as_f64() {
                     Some(f) => num(-f),
                     None => Value::Null,
@@ -3860,26 +3878,30 @@ fn eval_here(e: &Expr, ctx: &mut Ctx, engine: &mut Engine) -> Result<Value, Stri
         Expr::Bin(op, l, r) => {
             match op {
                 BinOp::And => {
-                    let lv = eval(l, ctx, engine)?;
-                    return Ok(if truthy(&lv) { eval(r, ctx, engine)? } else { lv });
+                    let lv = read(l, ctx, engine)?;
+                    return Ok(if lv.is_true(&ctx.vars) { eval(r, ctx, engine)? } else { lv.value(&ctx.vars) });
                 }
                 BinOp::Or => {
-                    let lv = eval(l, ctx, engine)?;
-                    return Ok(if truthy(&lv) { lv } else { eval(r, ctx, engine)? });
+                    let lv = read(l, ctx, engine)?;
+                    return Ok(if lv.is_true(&ctx.vars) { lv.value(&ctx.vars) } else { eval(r, ctx, engine)? });
                 }
                 BinOp::Coalesce => {
-                    let lv = eval(l, ctx, engine)?;
-                    return Ok(if lv.is_null() { eval(r, ctx, engine)? } else { lv });
+                    let lv = read(l, ctx, engine)?;
+                    return Ok(if lv.get(&ctx.vars).is_null() { eval(r, ctx, engine)? } else { lv.value(&ctx.vars) });
                 }
                 _ => {}
             }
-            let lv = eval(l, ctx, engine)?;
-            let rv = eval(r, ctx, engine)?;
+            let l = read(l, ctx, engine)?;
+            let r = read(r, ctx, engine)?;
+            if let BinOp::Add = op {
+                return add(l.value(&ctx.vars), r.value(&ctx.vars), &mut engine.meter);
+            }
+            let (lv, rv) = (l.get(&ctx.vars), r.get(&ctx.vars));
             match op {
                 BinOp::Eq => Value::Bool(lv == rv),
                 BinOp::Ne => Value::Bool(lv != rv),
                 BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
-                    let ord = match (&lv, &rv) {
+                    let ord = match (lv, rv) {
                         (Value::Number(a), Value::Number(b)) => a
                             .as_f64()
                             .and_then(|x| b.as_f64().and_then(|y| x.partial_cmp(&y))),
@@ -3896,36 +3918,17 @@ fn eval_here(e: &Expr, ctx: &mut Ctx, engine: &mut Engine) -> Result<Value, Stri
                         _ => ord != std::cmp::Ordering::Less,
                     })
                 }
-                BinOp::In => match &rv {
-                    Value::Array(a) => Value::Bool(a.contains(&lv)),
-                    Value::String(s) => match &lv {
+                BinOp::In => match rv {
+                    Value::Array(a) => Value::Bool(a.contains(lv)),
+                    Value::String(s) => match lv {
                         Value::String(needle) => Value::Bool(s.contains(needle.as_str())),
                         _ => Value::Bool(false),
                     },
-                    Value::Object(o) => match &lv {
+                    Value::Object(o) => match lv {
                         Value::String(k) => Value::Bool(o.contains_key(k)),
                         _ => Value::Bool(false),
                     },
                     _ => Value::Bool(false),
-                },
-                BinOp::Add => match (lv, rv) {
-                    (Value::Number(a), Value::Number(b)) => {
-                        num(a.as_f64().unwrap_or(0.0) + b.as_f64().unwrap_or(0.0))
-                    }
-                    (Value::Array(mut a), Value::Array(b)) => {
-                        // array concatenation: how lists are built in a loop
-                        a.extend(b);
-                        let list = Value::Array(a);
-                        engine.meter.built(&list)?;
-                        list
-                    }
-                    (lv, rv) => {
-                        let mut text = text_of(lv, &mut engine.meter)?;
-                        let more = text_of(rv, &mut engine.meter)?;
-                        engine.meter.room(text.len() + more.len())?;
-                        text.push_str(&more);
-                        Value::String(text)
-                    }
                 },
                 BinOp::Sub | BinOp::Mul | BinOp::Div => match (lv.as_f64(), rv.as_f64()) {
                     (Some(a), Some(b)) => match op {
@@ -3947,15 +3950,233 @@ fn eval_here(e: &Expr, ctx: &mut Ctx, engine: &mut Engine) -> Result<Value, Stri
     })
 }
 
-/// A function of the language. What it builds is checked against the budget
-/// of one value before it is built, from what it is given (`budget::VALUE`).
-fn builtin(name: &str, args: &[Value], meter: &mut crate::budget::Meter) -> Result<Value, String> {
-    let arg = |i: usize| args.get(i).cloned().unwrap_or(Value::Null);
+/// What an expression reads: a variable, and the keys and places that lead
+/// to the value read in it, or the value the expression gave. A variable is
+/// read where it is, and only the value read is copied, when it is kept
+/// (F3): a field of the event read in a loop copies the field, not the
+/// event. An expression leaves the run's variables as it found them (a
+/// filter puts back those it hid), so that a place read stays the value it
+/// was while the expression that read it ends.
+enum Read {
+    At(String, Vec<Seg>),
+    Got(Value),
+}
+
+/// A step into a value: a doc's key, or a list's place.
+enum Seg {
+    Key(String),
+    Item(usize),
+}
+
+static NULL: Value = Value::Null;
+
+impl Read {
+    /// What is read, where it is: null where nothing is.
+    fn get<'v>(&'v self, vars: &'v Map<String, Value>) -> &'v Value {
+        match self {
+            Read::At(name, path) => at(vars, name, path).unwrap_or(&NULL),
+            Read::Got(v) => v,
+        }
+    }
+
+    /// What is read, to keep: the value read is copied, and nothing around it.
+    fn value(self, vars: &Map<String, Value>) -> Value {
+        match self {
+            Read::At(name, path) => at(vars, &name, &path).cloned().unwrap_or(Value::Null),
+            Read::Got(v) => v,
+        }
+    }
+
+    fn is_true(&self, vars: &Map<String, Value>) -> bool {
+        truthy(self.get(vars))
+    }
+}
+
+/// The value at `path` in the variable `name`, if there is one.
+fn at<'v>(vars: &'v Map<String, Value>, name: &str, path: &[Seg]) -> Option<&'v Value> {
+    path.iter().try_fold(vars.get(name)?, |v, seg| match (seg, v) {
+        (Seg::Key(k), Value::Object(o)) => o.get(k),
+        (Seg::Item(i), Value::Array(a)) => a.get(*i),
+        // a path goes through docs and lists only, as `read` makes it
+        _ => None,
+    })
+}
+
+/// The value at `path`, a variable and the keys of the docs in it, to
+/// change where it is, if there is one.
+fn at_mut<'v>(vars: &'v mut Map<String, Value>, path: &[String]) -> Option<&'v mut Value> {
+    path[1..].iter().try_fold(vars.get_mut(&path[0])?, |v, k| v.as_object_mut()?.get_mut(k))
+}
+
+/// What `e` reads, a step of the run's budget and a level of its stack as
+/// `eval` counts it.
+fn read(e: &Expr, ctx: &mut Ctx, engine: &mut Engine) -> Result<Read, String> {
+    engine.meter.tick()?;
+    engine.meter.deeper()?;
+    read_here(e, ctx, engine)
+}
+
+fn read_here(e: &Expr, ctx: &mut Ctx, engine: &mut Engine) -> Result<Read, String> {
+    Ok(match e {
+        Expr::Var(name) => Read::At(name.clone(), Vec::new()),
+        Expr::Projection(base) => read(base, ctx, engine)?,
+        Expr::Field(base, f, safe) => match read(base, ctx, engine)? {
+            Read::At(name, mut path) => match at(&ctx.vars, &name, &path) {
+                Some(Value::Object(_)) => {
+                    path.push(Seg::Key(f.clone()));
+                    Read::At(name, path)
+                }
+                // the field of each item, a list as long
+                Some(Value::Array(items)) => {
+                    Read::Got(Value::Array(items.iter().map(|it| it.get(f).cloned().unwrap_or(Value::Null)).collect()))
+                }
+                Some(Value::Null) | None => Read::Got(Value::Null),
+                Some(_) if *safe => Read::Got(Value::Null),
+                Some(other) => return Err(format!("cannot read field {f:?} of {}", brief(other))),
+            },
+            Read::Got(b) => Read::Got(match b {
+                Value::Object(mut o) => o.remove(f).unwrap_or(Value::Null),
+                Value::Array(items) => Value::Array(
+                    items
+                        .into_iter()
+                        .map(|it| match it {
+                            Value::Object(mut o) => o.remove(f).unwrap_or(Value::Null),
+                            _ => Value::Null,
+                        })
+                        .collect(),
+                ),
+                Value::Null => Value::Null,
+                _ if *safe => Value::Null,
+                other => return Err(format!("cannot read field {f:?} of {}", brief(&other))),
+            }),
+        },
+        Expr::Index(base, key) => {
+            let b = read(base, ctx, engine)?;
+            let k = eval(key, ctx, engine)?;
+            let item = |n: &Number| usize::try_from(n.as_i64().unwrap_or(-1)).ok();
+            match b {
+                Read::At(name, mut path) => {
+                    let seg = match (at(&ctx.vars, &name, &path), &k) {
+                        (Some(Value::Object(_)), Value::String(s)) => Some(Seg::Key(s.clone())),
+                        (Some(Value::Array(_)), Value::Number(n)) => item(n).map(Seg::Item),
+                        _ => None,
+                    };
+                    match seg {
+                        Some(seg) => {
+                            path.push(seg);
+                            Read::At(name, path)
+                        }
+                        None => Read::Got(Value::Null),
+                    }
+                }
+                Read::Got(b) => Read::Got(match (b, &k) {
+                    (Value::Object(mut o), Value::String(s)) => o.remove(s).unwrap_or(Value::Null),
+                    (Value::Array(mut a), Value::Number(n)) => match item(n) {
+                        Some(i) if i < a.len() => a.swap_remove(i),
+                        _ => Value::Null,
+                    },
+                    _ => Value::Null,
+                }),
+            }
+        }
+        _ => Read::Got(eval_here(e, ctx, engine)?),
+    })
+}
+
+/// `path = l + more`, where `l` reads `path` itself: a list there takes the
+/// items of the list `more` at its end, or a text there takes `more` as
+/// text, where it is and with nothing copied, as the variable is the only
+/// one to hold it (F3). The bounds are those of `l + more` set at `path`. A
+/// list that grew so is known by what it takes, so that only `more` is
+/// measured the next time. Gives `more` back when `path` holds neither.
+fn grow(path: &[String], l: &Read, more: Value, ctx: &mut Ctx, engine: &mut Engine) -> Result<Option<Value>, String> {
+    let Read::At(name, segs) = l else { return Ok(Some(more)) };
+    let here = *name == path[0]
+        && segs.len() + 1 == path.len()
+        && segs.iter().zip(&path[1..]).all(|(seg, key)| matches!(seg, Seg::Key(k) if k == key));
+    if !here {
+        return Ok(Some(more));
+    }
+    let Some(place) = at_mut(&mut ctx.vars, path) else { return Ok(Some(more)) };
+    let levels = path.len() - 1;
+    match place {
+        Value::String(text) => {
+            let more = text_of(more, &mut engine.meter)?;
+            engine.meter.room(text.len() + more.len())?;
+            engine.meter.nested(levels)?;
+            text.push_str(&more);
+        }
+        Value::Array(_) if more.is_array() => {
+            use crate::budget::{end_to_end, measure, VALUE};
+            let known = ctx.grown.iter().position(|g| g.path == path);
+            let measured = match known {
+                Some(i) => (ctx.grown[i].bytes, ctx.grown[i].depth),
+                None => measure(place, VALUE),
+            };
+            // the tests check what is known against the list itself
+            #[cfg(test)]
+            if place.as_array().is_some_and(|list| list.len() <= 1000) {
+                assert_eq!(measured, measure(place, VALUE), "what is known of the list at {path:?}");
+            }
+            let (bytes, depth) = end_to_end(measured, &more, VALUE);
+            engine.meter.within(bytes, depth)?;
+            engine.meter.nested(levels + depth)?;
+            if let (Value::Array(list), Value::Array(more)) = (place, more) {
+                list.extend(more);
+            }
+            match known {
+                Some(i) => (ctx.grown[i].bytes, ctx.grown[i].depth) = (bytes, depth),
+                None => ctx.grown.push(Grown { path: path.to_vec(), bytes, depth }),
+            }
+        }
+        _ => return Ok(Some(more)),
+    }
+    Ok(None)
+}
+
+/// `l + r`: numbers add up, lists go end to end, and anything else is put
+/// together as text.
+fn add(l: Value, r: Value, meter: &mut crate::budget::Meter) -> Result<Value, String> {
+    Ok(match (l, r) {
+        (Value::Number(a), Value::Number(b)) => num(a.as_f64().unwrap_or(0.0) + b.as_f64().unwrap_or(0.0)),
+        (Value::Array(mut a), Value::Array(b)) => {
+            // array concatenation: how lists are built in a loop
+            a.extend(b);
+            let list = Value::Array(a);
+            meter.built(&list)?;
+            list
+        }
+        (l, r) => {
+            let mut text = text_of(l, meter)?;
+            let more = text_of(r, meter)?;
+            meter.room(text.len() + more.len())?;
+            text.push_str(&more);
+            Value::String(text)
+        }
+    })
+}
+
+/// A value as text, as `text_of` gives it, read where it is: a text is
+/// not copied.
+fn text_ref<'v>(v: &'v Value, meter: &mut crate::budget::Meter) -> Result<std::borrow::Cow<'v, str>, String> {
+    use std::borrow::Cow;
+    Ok(match v {
+        Value::Null => Cow::Borrowed(""),
+        Value::String(s) => Cow::Borrowed(s),
+        other => Cow::Owned(meter.json_text(other)?),
+    })
+}
+
+/// A function of the language, on its arguments where they are. What it
+/// builds is checked against the budget of one value before it is built,
+/// from what it is given (`budget::VALUE`).
+fn builtin(name: &str, args: &[&Value], meter: &mut crate::budget::Meter) -> Result<Value, String> {
+    let arg = |i: usize| args.get(i).copied().unwrap_or(&NULL);
     Ok(match name {
         "upper" | "lower" => match arg(0) {
             Value::Null => Value::Null,
             v => {
-                let text = text_of(v, meter)?;
+                let text = text_ref(v, meter)?;
                 // a character may change its length as its case changes
                 let size: usize = if name == "upper" {
                     text.chars().map(|c| c.to_uppercase().map(char::len_utf8).sum::<usize>()).sum()
@@ -3968,7 +4189,7 @@ fn builtin(name: &str, args: &[Value], meter: &mut crate::budget::Meter) -> Resu
         },
         "trim" => match arg(0) {
             Value::String(s) => Value::String(s.trim().to_string()),
-            v => v,
+            v => v.clone(),
         },
         "len" => match arg(0) {
             Value::String(s) => num(s.chars().count() as f64),
@@ -3976,11 +4197,11 @@ fn builtin(name: &str, args: &[Value], meter: &mut crate::budget::Meter) -> Resu
             Value::Object(o) => num(o.len() as f64),
             _ => num(0.0),
         },
-        "str" => Value::String(text_of(arg(0), meter)?),
+        "str" => Value::String(text_ref(arg(0), meter)?.into_owned()),
         "num" => match arg(0) {
-            Value::Number(n) => Value::Number(n),
+            Value::Number(n) => Value::Number(n.clone()),
             Value::String(s) => s.trim().parse::<f64>().map(num).unwrap_or(Value::Null),
-            Value::Bool(b) => num(if b { 1.0 } else { 0.0 }),
+            Value::Bool(b) => num(if *b { 1.0 } else { 0.0 }),
             _ => Value::Null,
         },
         "split" => match (arg(0), arg(1)) {
@@ -3995,8 +4216,8 @@ fn builtin(name: &str, args: &[Value], meter: &mut crate::budget::Meter) -> Resu
         "join" => match (arg(0), arg(1)) {
             (Value::Array(a), Value::String(sep)) => {
                 let mut out = String::new();
-                for (i, item) in a.into_iter().enumerate() {
-                    let text = text_of(item, meter)?;
+                for (i, item) in a.iter().enumerate() {
+                    let text = text_ref(item, meter)?;
                     let between = if i > 0 { sep.as_str() } else { "" };
                     meter.room(out.len() + between.len() + text.len())?;
                     out.push_str(between);
@@ -4011,7 +4232,7 @@ fn builtin(name: &str, args: &[Value], meter: &mut crate::budget::Meter) -> Resu
                 // an empty `from` stands before and after each character
                 let count = if from.is_empty() { s.chars().count() + 1 } else { s.matches(from.as_str()).count() };
                 meter.room((s.len() - count * from.len()).saturating_add(count.saturating_mul(to.len())))?;
-                Value::String(s.replace(&from, &to))
+                Value::String(s.replace(from.as_str(), to))
             }
             _ => Value::Null,
         },
@@ -4029,9 +4250,9 @@ fn builtin(name: &str, args: &[Value], meter: &mut crate::budget::Meter) -> Resu
         "base64" => match arg(0) {
             Value::Null => Value::Null,
             v => {
-                let text = text_of(v, meter)?;
+                let text = text_ref(v, meter)?;
                 meter.room(text.len().div_ceil(3).saturating_mul(4))?;
-                let encoded = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &text);
+                let encoded = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, text.as_bytes());
                 // a credential in it is masked in its base64 as in the clear
                 crate::secrets::derived(&text, &encoded);
                 Value::String(encoded)
@@ -5859,6 +6080,137 @@ mod nesting_tests {
 }
 
 #[cfg(test)]
+mod read_tests {
+    //! A read copies what it keeps, and nothing around it (F3): a batch flow
+    //! that reads the event's fields in its loop, or that builds a list or a
+    //! text line by line, takes steps in proportion to its lines.
+    use super::*;
+    use serde_json::json;
+
+    /// What a run of `src` on `event` emitted, the steps it took, and the
+    /// values the budget walked to measure what it built.
+    fn ran(src: &str, event: &Value) -> (Vec<(String, Value)>, u64, u64) {
+        ran_in(&std::env::temp_dir(), src, event)
+    }
+
+    fn ran_in(root: &std::path::Path, src: &str, event: &Value) -> (Vec<(String, Value)>, u64, u64) {
+        let prog = parse(src).unwrap();
+        let mut engine = Engine::live(root.to_path_buf(), "default".into());
+        let walked = crate::budget::walked();
+        let ctx = run(&prog, event, &mut engine).unwrap_or_else(|e| panic!("{e}"));
+        (ctx.emits, engine.spent(), crate::budget::walked() - walked)
+    }
+
+    /// An order of `n` lines.
+    fn order(n: usize) -> Value {
+        let lines: Vec<Value> =
+            (0..n).map(|i| json!({"sku": format!("SKU-{i:06}"), "qty": i % 7 + 1, "note": "n".repeat(40)})).collect();
+        json!({"id": "o-1", "currency": "EUR", "lines": lines})
+    }
+
+    /// The review's three batch flows, and one that builds a text.
+    const BATCHES: [(&str, &str); 4] = [
+        (
+            "a field of the event in the loop",
+            "source \"vx.in\"\ntotal = 0\nfor line in event.lines:\n  total = total + line.qty\n  c = event.currency\nend\nemit \"vx.out\", {total: total, currency: c}\n",
+        ),
+        (
+            "a variable in the loop",
+            "source \"vx.in\"\ntotal = 0\ncurrency = event.currency\nfor line in event.lines:\n  total = total + line.qty\n  c = currency\nend\nemit \"vx.out\", {total: total, currency: c}\n",
+        ),
+        (
+            "a list built line by line",
+            "source \"vx.in\"\nout = []\nfor line in event.lines:\n  out = out + [{sku: line.sku, qty: line.qty}]\nend\nemit \"vx.out\", {n: len(out), last: out[len(out) - 1]}\n",
+        ),
+        (
+            "a text built line by line",
+            "source \"vx.in\"\ncsv = \"\"\nfor line in event.lines:\n  csv = csv + f\"{line.sku};{line.qty}\\n\"\nend\nemit \"vx.out\", {size: len(csv)}\n",
+        ),
+    ];
+
+    #[test]
+    fn a_batch_flow_takes_steps_in_proportion_to_its_lines() {
+        for (how, src) in BATCHES {
+            let (_, half, half_walked) = ran(src, &order(5_000));
+            let (emits, whole, walked) = ran(src, &order(10_000));
+            assert_eq!(emits.len(), 1, "{how}");
+            assert!(whole < crate::budget::STEPS / 20, "{how}: 10,000 lines took {whole} steps");
+            assert!(whole * 10 < half * 25, "{how}: 5,000 lines took {half} steps, and 10,000 took {whole}");
+            // a list that grows is measured by what it takes on
+            assert!(walked * 10 <= half_walked * 25, "{how}: measures walked {half_walked} values, then {walked}");
+        }
+        let (emits, _, _) = ran(BATCHES[0].1, &order(10_000));
+        assert_eq!(emits[0].1, json!({"total": 39_994, "currency": "EUR"}));
+        let (emits, _, _) = ran(BATCHES[2].1, &order(10_000));
+        assert_eq!(emits[0].1, json!({"n": 10_000, "last": {"sku": "SKU-009999", "qty": 4}}));
+        let (emits, _, _) = ran(BATCHES[3].1, &order(10_000));
+        assert_eq!(emits[0].1, json!({"size": 10_000 * 13}));
+    }
+
+    #[test]
+    fn a_value_two_variables_hold_never_changes_through_the_other() {
+        let src = "source \"vx.in\"\n\
+                   a = [1]\nb = a\na = a + [2]\nb = b + [3]\n\
+                   d = {l: [1]}\nl = d.l\nl = l + [2]\nd.l = d.l + [3]\n\
+                   e = [0]\ne = b + [7]\nd2 = {x: [1], y: [2]}\nd2.y = d2.x + [3]\n\
+                   s = \"x\"\nt = s\ns = s + \"y\"\nt = t + \"z\"\n\
+                   kept = lines\nlines = lines + [9]\nevent.lines = event.lines + [8]\n\
+                   for x in a:\n  a = a + [x]\nend\n\
+                   c = a\na = a + [5]\n\
+                   items = [{a: 0}, {a: 1}]\nones = items[a == 1]\na = a + [6]\n\
+                   emit \"vx.out\", {a: a, b: b, c: c, d: d, e: e, d2: d2, l: l, s: s, t: t, kept: kept, lines: lines, event_lines: event.lines, ones: ones}\n";
+        let (emits, _, _) = ran(src, &json!({"lines": [7]}));
+        assert_eq!(
+            emits[0].1,
+            json!({
+                "a": [1, 2, 1, 2, 5, 6], "b": [1, 3], "c": [1, 2, 1, 2], "d": {"l": [1, 3]}, "l": [1, 2],
+                // a list made of another goes in its own place
+                "e": [1, 3, 7], "d2": {"x": [1], "y": [1, 3]},
+                "s": "xy", "t": "xz", "kept": [7], "lines": [7, 9], "event_lines": [7, 8], "ones": [{"a": 1}],
+            })
+        );
+        // a service is given a copy: what it grows is its own
+        let root = std::env::temp_dir().join(format!("vejas-reads-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("services")).unwrap();
+        std::fs::write(root.join("services").join("push.vjs"), "l = l + [9]\n").unwrap();
+        let src = "source \"vx.in\"\na = [1]\nr = invoke push(l: a)\nemit \"vx.out\", {a: a, r: r.l}\n";
+        let (emits, _, _) = ran_in(&root, src, &json!({}));
+        std::fs::remove_dir_all(&root).ok();
+        assert_eq!(emits[0].1, json!({"a": [1], "r": [1, 9]}));
+    }
+
+    #[test]
+    fn a_read_gives_what_the_copy_gave() {
+        // each form of read, on a variable and on a value an expression gave
+        let src = "source \"vx.in\"\n\
+                   d = {a: {b: [10, {c: \"x\"}]}, l: [{k: 1}, {k: 2}, {j: 3}], n: null, s: \"t\"}\n\
+                   emit \"vx.out\", {\n\
+                     field: d.a.b, item: d.a.b[1].c, key: d[\"s\"], each: d.l.k, missing: d.x.y, null_field: d.n.f,\n\
+                     safe: d.s?.f, past: d.a.b[5], negative: d.a.b[-1], not_a_key: d.a[0], half: d.a.b[0.5],\n\
+                     given: {a: {b: 2}}.a.b, given_item: [1, [2, 3]][1][0], given_each: [{k: 1}, 7].k,\n\
+                     length: len(d.l), text: upper(d.s), has: \"t\" in d.s, same: d.a == {b: [10, {c: \"x\"}]},\n\
+                     either: d.n ?? d.s, both: d.s and d.a.b[0], not: not d.n, f: f\"{d.s}-{d.a.b[0]}-{d.l[2]}\"\n\
+                   }\n";
+        let (emits, _, _) = ran(src, &json!({}));
+        assert_eq!(
+            emits[0].1,
+            json!({
+                "field": [10, {"c": "x"}], "item": "x", "key": "t", "each": [1, 2, null], "missing": null,
+                "null_field": null, "safe": null, "past": null, "negative": null, "not_a_key": null, "half": null,
+                "given": 2, "given_item": 2, "given_each": [1, null],
+                "length": 3, "text": "T", "has": true, "same": true,
+                "either": "t", "both": 10, "not": true, "f": "t-10-{\"j\":3}",
+            })
+        );
+        // a field of a text is an error, as it was
+        let prog = parse("source \"vx.in\"\ns = \"t\"\nx = s.f\n").unwrap();
+        let mut engine = Engine::live(std::env::temp_dir(), "default".into());
+        let e = run(&prog, &json!({}), &mut engine).err().unwrap();
+        assert!(e.contains("cannot read field \"f\" of \"t\""), "{e}");
+    }
+}
+
+#[cfg(test)]
 mod budget_tests {
     //! What one run may spend (`crate::budget`): each guard refuses with an
     //! error that names its budget, before the stack or the memory it guards
@@ -5949,7 +6301,9 @@ mod budget_tests {
         let lists = format!("v = 1\nfor i in [{l}]:\n  v = [v]\nend\n");
         let docs = format!("v = 1\nfor i in [{l}]:\n  v = {{a: v}}\nend\n");
         let path = format!("v = 1\nfor i in [{}]:\n  v = [v]\nend\nx.a.b = v\n", vec!["1"; 127].join(","));
-        for (how, src) in [("lists", lists), ("docs", docs), ("a path", path)] {
+        // a list that grows where it is, one level into its variable
+        let grown = format!("v = 1\nfor i in [{}]:\n  v = [v]\nend\nx = {{a: []}}\nx.a = x.a + [v]\n", vec!["1"; 127].join(","));
+        for (how, src) in [("lists", lists), ("docs", docs), ("a path", path), ("a list grown at a path", grown)] {
             let e = refused(&src);
             assert!(e.ends_with(&value_depth_error()), "{how}: {e}");
         }
@@ -5978,6 +6332,27 @@ mod budget_tests {
         let e = refused_in(&root, "x = invoke s0()\n", json!({}));
         assert!(e.ends_with(&stack_error()), "{e}");
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn a_write_forgets_what_is_known_of_a_list_grown_in_place() {
+        // a list grows small, then a write puts 15 MiB of texts where it is:
+        // the next growth measures it whole, and is refused past one value
+        let start = format!(
+            "{}big = [{}]\nl = []\nl = l + [1]\nd = {{l: []}}\nd.l = d.l + [1]\n",
+            doubled("m", "x", 20),
+            vec!["m"; 15].join(", ")
+        );
+        let writes = [
+            ("the variable set", "l = big\nl = l + [m]\n"),
+            ("the place set", "d.l = big\nd.l = d.l + [m]\n"),
+            ("the doc around it set", "d = {l: big}\nd.l = d.l + [m]\n"),
+            ("the loop's variable", "for l in [big]:\n  l = l + [m]\nend\n"),
+        ];
+        for (how, write) in writes {
+            let e = refused(&format!("{start}{write}"));
+            assert!(e.ends_with(&value_error()), "{how}: {e}");
+        }
     }
 
     #[test]

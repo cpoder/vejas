@@ -7,6 +7,11 @@
 #   - each run has a budget, of steps and of memory, shown runs and live runs
 #     alike: a run past it fails with an error that names the budget, and the
 #     runtime keeps serving;
+#   - a batch flow that reads its event's fields in its loop and builds its
+#     list line by line runs on 10,000 lines, shown and live: a read copies
+#     what it keeps, and a list grows where it is;
+#   - the canaries keep 64 MiB of results at most between them, a stopped
+#     canary's going first, and each says how many of its results went;
 #   - the agent's requests in flight are at most VEJAS_AGENT_INFLIGHT, 2 by
 #     default, and never take the last request slot: one stays for a request
 #     that is not the agent's, and the agent is answered 429 with the reason.
@@ -65,6 +70,21 @@ for a in ITEMS:
   end
 end
 emit "vx.loop.out", {n: n}
+VJS
+# two flows for two canaries
+for n in 1 2; do
+  printf '# flow: c%s\nsource "vx.c%s.in"\nemit "vx.c%s.out", {id: id}\n' $n $n $n > "$R/flows/c$n.vjs"
+done
+# a batch flow: it reads a field of its event in its loop, and builds its
+# list line by line
+cat > "$R/flows/batch.vjs" <<'VJS'
+# flow: batch
+source "vx.batch.in"
+out = []
+for line in event.lines:
+  out = out + [{sku: line.sku, qty: line.qty, currency: event.currency}]
+end
+emit "vx.batch.out", {n: len(out), last: out[len(out) - 1]}
 VJS
 # an agent CLI that answers when it is told to, for a call that takes long
 printf '#!/bin/sh\necho started >> %s/cli.started\ni=0\nwhile [ ! -e %s/cli.go ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done\necho "source \\"vx.fresh\\""\n' \
@@ -144,7 +164,7 @@ start VEJAS_TOKEN="$OPER" VEJAS_AGENT_TOKEN="$AGENT"
 # before that is lost, and time travel then has nothing to run
 for _ in $(seq 100); do
   call vejas_topology "$(args '{}')" > /dev/null
-  [ "$(grep -o 'running' "$S/rpc.out" | wc -l)" -ge 3 ] && break
+  [ "$(grep -o 'running' "$S/rpc.out" | wc -l)" -ge 6 ] && break
   sleep 0.1
 done
 for id in 1 2 3; do
@@ -240,6 +260,55 @@ nats -s "$URL" pub vx.grow.in '{"times": [1, 1, 1]}' > /dev/null 2>&1
 for _ in $(seq 100); do [ -s "$S/grow.out" ] && break; sleep 0.1; done
 kill $SUB 2>/dev/null
 grep -q '"n":8' "$S/grow.out" && ok "the flow runs the next message" || ko "the flow after its failure: $(cat "$S/grow.out")"
+serving "the runtime serves after it"
+
+echo "── a batch flow reads its event's fields in its loop and builds its list line by line"
+# 10,000 lines, 0.7 MB: a read of a field copies the field and not the
+# event, and the list grows where it is
+python3 -c 'import json, sys
+lines = [{"sku": "SKU-%06d" % i, "qty": i % 7 + 1, "note": "n" * 40} for i in range(10000)]
+json.dump({"id": "o-1", "currency": "EUR", "lines": lines}, open(sys.argv[1], "w"))' "$S/order.json"
+LAST='"last":{"currency":"EUR","qty":4,"sku":"SKU-009999"},"n":10000'
+T0=$(date +%s%N)
+C=$(call vejas_run_flow "$(args "{'file': 'flows/batch.vjs', 'input': json.load(open('$S/order.json'))}")")
+MS=$(( ($(date +%s%N) - T0) / 1000000 ))
+[ "$C" = 200 ] && said | grep -q "^OK" && said | grep -qF "$LAST" \
+  && ok "shown, on 10,000 lines: the list of 10,000 ($MS ms)" || ko "the batch flow, shown: $C $(said | head -c 300)"
+nats -s "$URL" sub vx.batch.out --count=1 --raw > "$S/batch.out" 2>/dev/null & SUB=$!
+sleep 0.5
+T0=$(date +%s%N)
+nats -s "$URL" pub vx.batch.in --force-stdin < "$S/order.json" > /dev/null 2>&1
+for _ in $(seq 600); do [ -s "$S/batch.out" ] && break; sleep 0.1; done
+MS=$(( ($(date +%s%N) - T0) / 1000000 ))
+kill $SUB 2>/dev/null
+grep -qF "$LAST" "$S/batch.out" && ok "live, on 10,000 lines: the list of 10,000 ($MS ms)" \
+  || ko "the batch flow, live: $(head -c 300 "$S/batch.out") $(grep -i batch "$S/rt.log" | tail -2)"
+
+echo "── the canaries keep 64 MiB of results at most between them, a stopped one's going first"
+# each candidate emits a text of 8 MiB: each of its results takes 8 MiB of
+# JSON, and seven of them fit in 64 MiB
+EIGHT='"source \"vx.c@.in\"\ns = \"x\"\nfor i in [" + ",".join(["1"] * 23) + "]:\n  s = s + s\nend\nemit \"vx.c@.out\", {a: s}\n"'
+# canary n: its results kept, and those it let go, from its status
+kept(){ call vejas_canary_status "$(args "{'file': 'flows/c$1.vjs'}")" > /dev/null
+  python3 -c 'import json, sys
+r = json.loads(json.load(open(sys.argv[1]))["result"]["content"][0]["text"])
+print(len(r.get("results", [])), r.get("dropped"))' "$S/rpc.out" 2>/dev/null; }
+canary(){ # n: start a canary on flow cn, send it 5 events, and wait for its 5 results
+  local C; C=$(call vejas_canary_start "$(args "{'file': 'flows/c$1.vjs', 'candidate': ($EIGHT).replace('@', '$1')}")")
+  [ "$C" = 200 ] && said | grep -q "^OK" || ko "the canary on c$1 did not start: $C $(said | head -c 200)"
+  sleep 0.5
+  for id in 1 2 3 4 5; do nats -s "$URL" pub "vx.c$1.in" "{\"id\": $id}" > /dev/null 2>&1; done
+  # each status holds up to 40 MiB: it is read twice a second
+  for _ in $(seq 120); do [ "$(kept $1)" = "5 0" ] && break; sleep 0.5; done
+}
+canary 1
+[ "$(kept 1)" = "5 0" ] && ok "a canary keeps its 5 results of 8 MiB" || ko "the canary on c1: $(kept 1)"
+call vejas_canary_stop "$(args "{'file': 'flows/c1.vjs'}")" > /dev/null
+canary 2
+[ "$(kept 2)" = "5 0" ] && [ "$(kept 1)" = "2 3" ] \
+  && ok "a second canary's results take the room of the stopped one's: 2 of them kept, and dropped 3" \
+  || ko "the two canaries: c1 $(kept 1), c2 $(kept 2) (results kept, dropped)"
+call vejas_canary_stop "$(args "{'file': 'flows/c2.vjs'}")" > /dev/null
 serving "the runtime serves after it"
 
 echo "── the agent's requests in flight leave one slot to a request that is not the agent's"
