@@ -61,6 +61,10 @@ rskafka = { version = "=0.6.0", default-features = false, features = ["compressi
 # too, the payload a publish holds without a copy.
 tokio = { version = "1", default-features = false, features = ["rt", "time", "sync", "macros", "net"] }
 bytes = "1"
+# prctl(PR_SET_DUMPABLE), which the standard library does not wrap: no process
+# of the runtime's user reads its credentials from /proc. In the tree already,
+# under tiny_http, tokio and ring, so no new binary weight.
+libc = "0.2"
 
 [dev-dependencies]
 # kafka-in's memory test writes LZ4 frames of 4 MiB linked blocks, as the

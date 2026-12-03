@@ -205,6 +205,8 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   event completes are now emitted in the order their sequences opened.
 
 ### Fixed
+- **The HTTP reference gives `GET /preview?file=<path>`**, the route the
+  runtime serves. It said `POST /preview`.
 - **The panel's page no longer waits 30 s on some loads.** The HTTP
   server's pool queued a new connection whenever one of its threads waited,
   even a thread already woken for another connection. Of the six
@@ -235,6 +237,42 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   them word for word, and a unit test fails when they drift apart.
 
 ### Security
+- **Each call of the agent leaves a trace** (the review of ADR-0045 point
+  7). Each call and each request on `VEJAS_AGENT_TOKEN`, a refused one
+  included, leaves a line in the log, with the tool, the method or the
+  route and what became of it, never an argument, and counts in
+  `vejas_agent_calls_total{outcome}`: `served`, `door`, `rate`, `batch`,
+  `closed` (a route other than `/mcp`), `slots` (the agent held its share
+  of the request slots, or others held every slot) and `budget` (served,
+  and a bound of its code or its runs stopped it). A refusal its rate does not bound writes 20
+  lines a minute at most, then one line that says the next ones are
+  counted only. An agent that probed the door used to leave no trace until
+  it proposed something.
+- **The agent's credential needs `VEJAS_TOKEN`.** Set without it, the
+  runtime refuses to start: every route that writes was open, and the
+  agent's credential confined nothing. The reference now says that outside
+  governed mode it does on `/mcp` what `VEJAS_TOKEN` does. **Breaking:** a
+  runtime started with `VEJAS_AGENT_TOKEN` alone must set `VEJAS_TOKEN`
+  too.
+- **No process the runtime starts reads its credentials from `/proc`.** On
+  Linux the runtime makes itself not dumpable as it starts: its
+  `/proc/<pid>/environ` and memory are root's, no process of its user
+  attaches to it, and a crash leaves no core. A connector's command could
+  read the three credentials from its parent's environment. In a container
+  this holds as long as it has no `CAP_SYS_PTRACE`. A profiler attaches as
+  root, or starts the runtime.
+- **The `sap_*` tools reach the connector that runs the SAP bridge, and no
+  other.** They take an `exec-rpc` connector whose `CMD` starts
+  `vejas-sap-rfc`, and refuse with none or with several, saying why. They
+  used to send their caller's text to the first `exec-rpc` connector found,
+  whatever program it ran. **Breaking:** an `exec-rpc` connector that runs
+  the bridge under another name is no longer reached.
+- **A flow tool's name is what MCP clients take**: letters, digits, `_` and
+  `-`, 64 characters at most. A file whose name gives another is no tool,
+  and the start and a call of the name say why: a client may refuse such a
+  name, and the whole server with it. Two names that differ only in case
+  are one name, so neither is served. **Breaking:** a tool from a file
+  named outside those characters must be renamed.
 - **Each run has a budget, and the agent never takes the last request
   slot** (the review of ADR-0045 point 7). A run, live or shown, takes at
   most 10,000,000 steps (an expression, a statement, a KiB allocated), holds

@@ -1256,6 +1256,7 @@ const CODE_MAX: usize = review::MAX_SOURCE;
 /// smaller, and what reads code takes time and memory with its size.
 fn code_within(what: &str, code: &str) -> Result<(), String> {
     if code.len() > CODE_MAX {
+        budget::note();
         return Err(format!(
             "{what} holds {} bytes, and a call takes at most {} KiB of code",
             code.len(),
@@ -1344,7 +1345,15 @@ fn agent_token() -> Option<String> {
 /// equal to the approval token, it would approve its own proposals.
 fn agent_token_refusal(agent: Option<&str>, write: Option<&str>, approval: Option<&str>) -> Option<&'static str> {
     let agent = agent?;
-    if write.is_some_and(|w| ct_eq(agent, w)) {
+    let Some(write) = write else {
+        return Some(
+            "VEJAS_AGENT_TOKEN is set and VEJAS_TOKEN is not: refusing to start. Without \
+             VEJAS_TOKEN every route that writes is open, to the agent as to anyone, and its \
+             credential confines nothing. Set VEJAS_TOKEN too, to another value, and restart \
+             (ADR-0045).",
+        );
+    };
+    if ct_eq(agent, write) {
         return Some(
             "VEJAS_AGENT_TOKEN and VEJAS_TOKEN are equal: refusing to start. The agent's \
              credential opens /mcp and nothing else, and VEJAS_TOKEN opens every write: with \
@@ -1370,6 +1379,103 @@ const MCP_CLOSED: &str = "/mcp is closed: in governed mode it takes the agent's 
 /// What a route other than `/mcp` answers the agent's credential.
 const AGENT_ONLY_MCP: &str = "refused: the agent's credential (VEJAS_AGENT_TOKEN) opens /mcp and \
     nothing else (ADR-0045)";
+
+/// What became of a call on the agent's credential (ADR-0045 point 7): each
+/// one leaves a line in the log and counts in `vejas_agent_calls_total`, by
+/// the label `metrics::AGENT_OUTCOMES` gives it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AgentOutcome {
+    /// Served: what the call answered, an error included.
+    Served,
+    /// Refused by the door: a tool governed mode does not serve, or a name
+    /// it cannot take.
+    Door,
+    /// Refused past the agent's rate, `VEJAS_AGENT_RATE`.
+    Rate,
+    /// A batch past its bound, refused whole.
+    Batch,
+    /// A route other than `/mcp`, which the agent's credential does not open.
+    Closed,
+    /// Every request slot the agent may hold was taken.
+    Slots,
+    /// Served, and a bound stopped it: its code past its size or its depth,
+    /// a run past its budget, or the call past its steps.
+    Budget,
+}
+
+impl AgentOutcome {
+    fn label(self) -> &'static str {
+        metrics::AGENT_OUTCOMES[self as usize]
+    }
+
+    /// Whether the rate leaves this outcome unbounded: a call past the rate
+    /// or a request refused before any call is counted.
+    fn past_the_rate(self) -> bool {
+        matches!(self, AgentOutcome::Rate | AgentOutcome::Batch | AgentOutcome::Closed | AgentOutcome::Slots)
+    }
+}
+
+/// The lines a minute that each outcome the rate does not bound writes: past
+/// them, its calls are counted and not written, and one line says so.
+const AGENT_LINES_A_MINUTE: u32 = 20;
+
+/// For each outcome, when its minute started and the lines written in it.
+static AGENT_LINES: Mutex<[(Option<Instant>, u32); 7]> = Mutex::new([(None, 0); 7]);
+
+/// The place of a line in its outcome's minute, which starts again a minute
+/// after it started.
+fn in_its_minute(minute: &mut (Option<Instant>, u32), now: Instant) -> u32 {
+    let (since, n) = minute;
+    if since.is_none_or(|at| now.duration_since(at) >= Duration::from_secs(60)) {
+        *since = Some(now);
+        *n = 0;
+    }
+    *n = n.saturating_add(1);
+    *n
+}
+
+/// What the agent's text names in a log line: 100 characters at most, and
+/// any outside printable ASCII escaped, so that no line it writes is two.
+fn agent_named(text: &str) -> String {
+    let mut named: String = text
+        .chars()
+        .take(100)
+        .map(|c| if c == ' ' || c.is_ascii_graphic() { c.to_string() } else { c.escape_unicode().to_string() })
+        .collect();
+    if text.chars().nth(100).is_some() {
+        named.push_str("...");
+    }
+    named
+}
+
+/// The trace of a call or a request on the agent's credential: `what` it
+/// was, the tool, the method or the route, and never an argument; and its
+/// outcome. A line in the log, and a count in `vejas_agent_calls_total`.
+fn agent_trace(what: &str, outcome: AgentOutcome) {
+    metrics::inc_agent_call(outcome.label());
+    let line = match outcome {
+        AgentOutcome::Served => format!("[vejas] agent {}: served", agent_named(what)),
+        AgentOutcome::Budget => format!("[vejas] agent {}: served (budget)", agent_named(what)),
+        refused => format!("[vejas] agent {}: refused ({})", agent_named(what), refused.label()),
+    };
+    if !outcome.past_the_rate() {
+        eprintln!("{line}");
+        return;
+    }
+    let written = {
+        let mut lines = AGENT_LINES.lock().unwrap_or_else(|e| e.into_inner());
+        in_its_minute(&mut lines[outcome as usize], Instant::now())
+    };
+    if written <= AGENT_LINES_A_MINUTE {
+        eprintln!("{line}");
+    } else if written == AGENT_LINES_A_MINUTE + 1 {
+        eprintln!(
+            "[vejas] agent: more than {AGENT_LINES_A_MINUTE} refusals ({}) in a minute: the next \
+             ones this minute are counted in vejas_agent_calls_total, and not written",
+            outcome.label()
+        );
+    }
+}
 
 /// Who `/mcp` serves a request for (ADR-0045 point 7).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -5230,9 +5336,11 @@ fn reload(registry: &Registry, root: &Path) -> (usize, usize, usize) {
     for spec in scan_all(root) {
         wanted.insert(spec.name.clone(), spec);
     }
-    // a tool name two files give serves none of them, and says so (ADR-0045)
-    for (name, files) in flow_tools(root).1 {
-        eprintln!("[vejas] {}", tool_collision(root, &name, &files));
+    // a tool name refused serves none of the files that give it, and says so
+    // once (ADR-0045)
+    let refused: std::collections::BTreeSet<String> = flow_tools(root).1.into_values().collect();
+    for why in refused {
+        eprintln!("[vejas] {why}");
     }
     let mut started = 0;
     let mut stopped = 0;
@@ -6211,35 +6319,61 @@ fn connector_manifest_paths(root: &Path) -> Vec<PathBuf> {
     out
 }
 
-/// Drive the interactive SAP connector over the bus: send one JSON op to the
-/// exec-rpc connector's REQUEST_SUBJECT (found by evaluating connector
-/// manifests, secret()-resolved) via NATS request/reply, return its reply. This
-/// is how the sap_* MCP tools reach the live SAP without holding any state here.
-fn sap_rpc_request(root: &Path, op: &Value) -> Result<Value, String> {
-    let mut subject = None;
+/// The program the `sap_*` tools speak to: the SAP bridge of
+/// `connectors/sap-rfc`, which reads each request as one of its operations.
+const SAP_BRIDGE: &str = "vejas-sap-rfc";
+
+/// Whether a connector's CMD starts the SAP bridge: its first word names the
+/// program.
+fn starts_sap_bridge(cmd: &str) -> bool {
+    cmd.split_whitespace().next().and_then(|program| Path::new(program).file_name()).is_some_and(|name| name == SAP_BRIDGE)
+}
+
+/// The REQUEST_SUBJECT of the one connector the `sap_*` tools reach: an
+/// `exec-rpc` connector the runtime runs whose CMD starts the SAP bridge.
+/// The tools send their caller's text, so they reach no other program.
+/// Read from the manifests' literals, with no secret resolved. With none, or
+/// with several, the call is refused, with why.
+fn sap_subject(root: &Path) -> Result<String, String> {
+    let mut enabled: HashMap<PathBuf, bool> = HashMap::new();
+    let mut found = Vec::new();
     for path in connector_manifest_paths(root) {
-        let Ok(src) = fs::read_to_string(&path) else { continue };
-        let Ok(prog) = vjs::parse(&src) else { continue };
-        if prog.driver.as_deref() != Some("exec-rpc") {
+        // connectors/ of the root or of a package, which runs when enabled
+        let unit_root = path.parent().and_then(Path::parent).unwrap_or(root).to_path_buf();
+        if unit_root != root && !*enabled.entry(unit_root.clone()).or_insert_with(|| package_enabled(&unit_root)) {
             continue;
         }
-        let mut engine = vjs::Engine::live(root.to_path_buf(), pkg_of_path(&path));
-        let cfg = vjs::run(&prog, &Value::Object(serde_json::Map::new()), &mut engine)
-            .map_err(|e| connectors::humanize(&e))?;
-        for (k, v) in cfg.vars {
-            if k == "REQUEST_SUBJECT" {
-                if let Value::String(s) = v {
-                    subject = Some(s);
-                }
-            }
+        let Ok(src) = fs::read_to_string(&path) else { continue };
+        let Ok(prog) = vjs::parse(&src) else { continue };
+        let literal = |name: &str| prog.surface.iter().find(|e| e.name == name).and_then(|e| e.value.as_str().map(str::to_string));
+        if prog.driver.as_deref() != Some("exec-rpc") || !literal("CMD").is_some_and(|cmd| starts_sap_bridge(&cmd)) {
+            continue;
         }
-        if subject.is_some() {
-            break;
-        }
+        found.push((from_root(root, &path.display().to_string()), literal("REQUEST_SUBJECT")));
     }
-    let subject = subject.ok_or(
-        "no exec-rpc SAP connector found — add a manifest with driver \"exec-rpc\" and REQUEST_SUBJECT (see docs/examples/sap_rpc.vjs.example)",
-    )?;
+    match found.as_slice() {
+        [] => Err(format!(
+            "no connector runs the SAP bridge: the sap_* tools reach only an exec-rpc connector \
+             whose CMD starts {SAP_BRIDGE}, with its REQUEST_SUBJECT (see \
+             docs/examples/sap_rpc.vjs.example)"
+        )),
+        [(_, Some(subject))] => Ok(subject.clone()),
+        [(file, None)] => Err(format!("{file} runs the SAP bridge with no REQUEST_SUBJECT given as a text")),
+        several => Err(format!(
+            "{} connectors run the SAP bridge, {}: the sap_* tools reach one, and would not know \
+             which system they reach. Keep one",
+            several.len(),
+            several.iter().map(|(file, _)| file.as_str()).collect::<Vec<_>>().join(" and ")
+        )),
+    }
+}
+
+/// Drive the interactive SAP connector over the bus: send one JSON op to the
+/// REQUEST_SUBJECT of the connector that runs the SAP bridge (`sap_subject`)
+/// via NATS request/reply, return its reply. This is how the sap_* MCP tools
+/// reach the live SAP without holding any state here.
+fn sap_rpc_request(root: &Path, op: &Value) -> Result<Value, String> {
+    let subject = sap_subject(root)?;
     let url = env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into());
     let nc = bus::connect(&url)?;
     let payload = serde_json::to_vec(op).map_err(|e| e.to_string())?;
@@ -7363,14 +7497,17 @@ fn openapi_json(root: &Path) -> Value {
 }
 
 /// The tools that flows and services declare (`tool "..."`), as (name, file,
-/// description), and the names more than one file gives, with those files
-/// (ADR-0045 point 7). A tool lives in a file the runtime runs: under flows/
-/// or services/, of the root or of an enabled package, with a name that does
-/// not start with `_`. Its name comes from its file, `flow_<file>` or
-/// `flow_<package>_<file>`, and is unique: a name two files give is no tool.
-fn flow_tools(root: &Path) -> (Vec<(String, String, String)>, BTreeMap<String, Vec<String>>) {
+/// description), and the names refused, with why (ADR-0045 point 7). A tool
+/// lives in a file the runtime runs: under flows/ or services/, of the root
+/// or of an enabled package, with a name that does not start with `_`. Its
+/// name comes from its file, `flow_<file>` or `flow_<package>_<file>`. It is
+/// what clients take, `[A-Za-z0-9_-]` and 64 characters at most, and unique
+/// even to a client that ignores case: a name two files give is no tool.
+fn flow_tools(root: &Path) -> (Vec<(String, String, String)>, BTreeMap<String, String>) {
     let mut enabled: HashMap<PathBuf, bool> = HashMap::new();
-    let mut by_name: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+    let mut refused = BTreeMap::new();
+    // by the name as a client that ignores case reads it
+    let mut by_name: BTreeMap<String, Vec<(String, String, String)>> = BTreeMap::new();
     for (path, pkg) in vjs_files(root) {
         if path.file_name().is_some_and(|f| f.to_string_lossy().starts_with('_')) {
             continue;
@@ -7389,18 +7526,51 @@ fn flow_tools(root: &Path) -> (Vec<(String, String, String)>, BTreeMap<String, V
         } else {
             format!("flow_{pkg}_{stem}")
         };
-        by_name.entry(name).or_default().push((path.display().to_string(), desc));
+        let file = path.display().to_string();
+        if let Some(why) = tool_name_refusal(root, &name, &file) {
+            refused.insert(name, why);
+            continue;
+        }
+        by_name.entry(name.to_ascii_lowercase()).or_default().push((name, file, desc));
     }
-    let (mut tools, mut collisions) = (Vec::new(), BTreeMap::new());
-    for (name, mut files) in by_name {
-        if files.len() == 1 {
-            let (file, desc) = files.remove(0);
-            tools.push((name, file, desc));
+    let mut tools = Vec::new();
+    for (_, mut given) in by_name {
+        if given.len() == 1 {
+            tools.push(given.remove(0));
         } else {
-            collisions.insert(name, files.into_iter().map(|(file, _)| file).collect());
+            let why = tool_collision(root, &given);
+            for (name, _, _) in given {
+                refused.insert(name, why.clone());
+            }
         }
     }
-    (tools, collisions)
+    (tools, refused)
+}
+
+/// A file named from the root, for a refusal.
+fn from_root(root: &Path, file: &str) -> String {
+    Path::new(file).strip_prefix(root).map_or_else(|_| file.to_string(), |p| p.display().to_string())
+}
+
+/// Why `name`, the tool `file` declares, is refused for what it holds: a
+/// client may refuse a name outside `[A-Za-z0-9_-]{1,64}`, and with it the
+/// whole server. Outside ASCII, no two names that look alike can both pass.
+fn tool_name_refusal(root: &Path, name: &str, file: &str) -> Option<String> {
+    let file = from_root(root, file);
+    if !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
+        return Some(format!(
+            "refused: the tool name {name:?}, of {file:?}, holds a character outside A-Z, a-z, 0-9, \
+             _ and -, and a client may refuse such a name and the whole server with it: rename \
+             the file (ADR-0045)"
+        ));
+    }
+    (name.len() > 64).then(|| {
+        format!(
+            "refused: the tool name {name}, of {file}, takes {} characters, and a client takes 64 \
+             at most: rename the file (ADR-0045)",
+            name.len()
+        )
+    })
 }
 
 /// The tools flows and services declare and the runtime serves, as (name,
@@ -7409,26 +7579,32 @@ fn tool_flows(root: &Path) -> Vec<(String, String, String)> {
     flow_tools(root).0
 }
 
-/// Why a tool name more than one file gives is refused, naming the files from
-/// the root.
-fn tool_collision(root: &Path, name: &str, files: &[String]) -> String {
-    let shown: Vec<String> = files
-        .iter()
-        .map(|f| Path::new(f).strip_prefix(root).map_or_else(|_| f.clone(), |p| p.display().to_string()))
-        .collect();
+/// Why a tool name more than one file gives, as (name, file, description),
+/// is refused, naming the files from the root. Names that differ only in
+/// case are one name to a client that ignores it.
+fn tool_collision(root: &Path, given: &[(String, String, String)]) -> String {
+    let mut files: Vec<String> = given.iter().map(|(_, file, _)| from_root(root, file)).collect();
+    files.sort_unstable();
+    let mut names: Vec<&str> = given.iter().map(|(name, _, _)| name.as_str()).collect();
+    names.sort_unstable();
+    names.dedup();
+    let named = match names.as_slice() {
+        [name] => format!("the tool {name} is"),
+        _ => format!("the tools {}, one name to a client that ignores case, are", names.join(" and ")),
+    };
     format!(
-        "refused: the tool {name} is declared by {}: a tool's name is unique, so none of them \
-         is served until all but one are renamed (ADR-0045)",
-        shown.join(" and ")
+        "refused: {named} declared by {}: a tool's name is unique, so none of them is served \
+         until all but one are renamed (ADR-0045)",
+        files.join(" and ")
     )
 }
 
 /// The file of the flow tool `name`, None when no file the runtime runs
-/// declares it. A name more than one file gives is refused, with the files.
+/// declares it. A name refused is refused here too, with why.
 fn flow_tool_file(root: &Path, name: &str) -> Result<Option<String>, String> {
-    let (tools, collisions) = flow_tools(root);
-    if let Some(files) = collisions.get(name) {
-        return Err(tool_collision(root, name, files));
+    let (tools, refused) = flow_tools(root);
+    if let Some(why) = refused.get(name) {
+        return Err(why.clone());
     }
     Ok(tools.into_iter().find(|(n, _, _)| n == name).map(|(_, file, _)| file))
 }
@@ -7485,7 +7661,7 @@ fn builtin_tools(with_agent: bool) -> Vec<Value> {
         json!({"name": "vejas_set_secret", "description": "Write one secret value into the store (rotation included) and restart the units that reference it. WRITE-ONLY: no surface ever returns the value.", "inputSchema": obj(json!({"ref": {"type": "string", "description": "the secret(\"path/key\") reference"}, "value": {"type": "string"}}), vec!["ref", "value"])}),
         json!({"name": "vejas_test_connector", "description": "Synchronously test one connector instance: evaluate its manifest with the real secrets and reach the remote side with the driver's probe, which can act there (an http-out probe POSTs its TEST_BODY, an exec probe runs its CMD). Returns {ok, detail} in plain words. Refused in governed mode: a human tests a connector from the panel, with the approval token.", "inputSchema": obj(json!({"file": {"type": "string"}}), vec!["file"])}),
         json!({"name": "vejas_provision", "description": "Instantiate a tenant package from a template (templates/<name>/, ${param} substitution, every file parse-checked, hot-started). Returns created files, started units and the secret references left to write. Refuses an existing package unless force (which overwrites template-rendered files).", "inputSchema": obj(json!({"template": {"type": "string"}, "tenant_slug": {"type": "string"}, "params": {"type": "object"}, "force": {"type": "boolean"}}), vec!["template", "tenant_slug"])}),
-        json!({"name": "sap_list", "description": "List SAP function modules (BAPIs/RFCs) on the live system whose name matches a pattern (SAP wildcards, e.g. \"BAPI_USER*\"). Needs an exec-rpc SAP connector running (driver \"exec-rpc\").", "inputSchema": obj(json!({"pattern": {"type": "string"}}), vec![])}),
+        json!({"name": "sap_list", "description": "List SAP function modules (BAPIs/RFCs) on the live system whose name matches a pattern (SAP wildcards, e.g. \"BAPI_USER*\"). Needs one exec-rpc connector whose CMD starts the SAP bridge, vejas-sap-rfc: with none, or with several, the sap_* tools are refused.", "inputSchema": obj(json!({"pattern": {"type": "string"}}), vec![])}),
         json!({"name": "sap_describe", "description": "Describe a SAP function module's interface: every parameter's name, direction (import/export/changing/tables), type and length. Read this before sap_call.", "inputSchema": obj(json!({"func": {"type": "string"}}), vec!["func"])}),
         json!({"name": "sap_call", "description": "Call a SAP function module (BAPI/RFC) on the live system and return its outputs. `import` values may be scalars, structures (a JSON object) or tables (an array of row objects); every EXPORT/CHANGING scalar & structure and every TABLES parameter comes back auto-marshalled from metadata. `max_rows` caps table output. E.g. func=\"RFC_READ_TABLE\", import={\"QUERY_TABLE\":\"T000\"}. Refused in governed mode: a function can change the system, and no human approved the call.", "inputSchema": obj(json!({"func": {"type": "string"}, "import": {"type": "object"}, "max_rows": {"type": "integer"}}), vec!["func"])}),
         json!({"name": "sap_send_idoc", "description": "Send an IDoc INTO SAP via transactional RFC (exactly-once). `control` is the EDI_DC40 control record (e.g. {TABNAM:\"EDI_DC40\", IDOCTYP:\"MATMAS05\", MESTYP:\"MATMAS\", SNDPRN, SNDPRT:\"LS\", RCVPRN, RCVPRT:\"LS\", DIRECT:\"2\"}); `data` is the array of EDI_DD40 segments ({SEGNAM, SDATA}). Pass a stable `tid` (24 chars) derived from an idempotency key for dedup across retries; omit for a fresh one. Returns the transaction id. Refused in governed mode: no human approved the send.", "inputSchema": obj(json!({"control": {"type": "object"}, "data": {"type": "array"}, "tid": {"type": "string"}}), vec!["control", "data"])}),
@@ -7503,19 +7679,27 @@ fn builtin_tools(with_agent: bool) -> Vec<Value> {
     tools
 }
 
-fn mcp_call(root: &Path, registry: &Registry, name: &str, args: &Value) -> Result<Value, String> {
-    let text = |v: String| Ok(json!({"content": [{"type": "text", "text": v}]}));
+/// The file of the flow whose tool `name` is, None for a built-in tool; or
+/// why the door refuses the call before any tool runs (ADR-0045 point 7).
+fn mcp_tool_door(root: &Path, name: &str) -> Result<Option<String>, String> {
     // A name the list does not know is a flow's tool, by the name tools/list
-    // shows, and none when two files give it (ADR-0045 point 7).
+    // shows, and none when two files give it or clients may not take it.
     let flow_file = if agent_door(name).is_none() { flow_tool_file(root, name)? } else { None };
     // Governed mode serves what its list says, and a tool it does not know only
-    // when a flow declares it (ADR-0024): the arms below gate their own writes
-    // too, and this stops the tools that act before any of them runs.
+    // when a flow declares it (ADR-0024): the arms of `mcp_call` gate their
+    // own writes too, and this stops the tools that act before any of them runs.
     if require_approval() {
         if let Some(why) = governed_refusal(name, flow_file.is_some()) {
             return Err(why);
         }
     }
+    Ok(flow_file)
+}
+
+/// Call the tool `name`, past its door (`mcp_tool_door`): `flow_file` is the
+/// flow whose tool it is, None for a built-in tool.
+fn mcp_call(root: &Path, registry: &Registry, name: &str, args: &Value, flow_file: Option<String>) -> Result<Value, String> {
+    let text = |v: String| Ok(json!({"content": [{"type": "text", "text": v}]}));
     match name {
         "vejas_topology" => text(as_shown(topology_json(registry)).to_string()),
         "vejas_graph" => text(graph_json(root).to_string()),
@@ -7750,7 +7934,9 @@ fn mcp_call(root: &Path, registry: &Registry, name: &str, args: &Value) -> Resul
     }
 }
 
-fn mcp_dispatch(root: &Path, registry: &Registry, req: &Value) -> Option<Value> {
+/// Answer one JSON-RPC call, and say what became of it for the agent's
+/// trace: served, refused by the door, or served and stopped by a bound.
+fn mcp_dispatch(root: &Path, registry: &Registry, req: &Value) -> (Option<Value>, AgentOutcome) {
     let id = req.get("id").cloned();
     let method = req["method"].as_str().unwrap_or("");
     let ok = |result: Value| {
@@ -7759,7 +7945,8 @@ fn mcp_dispatch(root: &Path, registry: &Registry, req: &Value) -> Option<Value> 
     let err = |code: i64, msg: String| {
         Some(json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": msg}}))
     };
-    match method {
+    let failed = |e: String| ok(json!({"content": [{"type": "text", "text": format!("error: {e}")}], "isError": true}));
+    let served = match method {
         "initialize" => ok(json!({
             "protocolVersion": "2024-11-05",
             "capabilities": {"tools": {"listChanged": true}},
@@ -7772,12 +7959,30 @@ fn mcp_dispatch(root: &Path, registry: &Registry, req: &Value) -> Option<Value> 
             let params = &req["params"];
             let name = params["name"].as_str().unwrap_or("");
             let args = params.get("arguments").cloned().unwrap_or(json!({}));
-            match mcp_call(root, registry, name, &args) {
+            let flow_file = match mcp_tool_door(root, name) {
+                Ok(file) => file,
+                Err(why) => return (failed(why), AgentOutcome::Door),
+            };
+            // what an earlier call left noted is not this one's
+            budget::noted();
+            let reply = match mcp_call(root, registry, name, &args, flow_file) {
                 Ok(result) => ok(result),
-                Err(e) => ok(json!({"content": [{"type": "text", "text": format!("error: {e}")}], "isError": true})),
-            }
+                Err(e) => failed(e),
+            };
+            return (reply, if budget::noted() { AgentOutcome::Budget } else { AgentOutcome::Served });
         }
         _ => err(-32601, format!("method not found: {method}")),
+    };
+    (served, AgentOutcome::Served)
+}
+
+/// What a JSON-RPC call names in the agent's trace: its method, and the tool
+/// a `tools/call` calls. Never its arguments.
+fn mcp_named(call: &Value) -> String {
+    let method = call.get("method").and_then(Value::as_str).unwrap_or("(no method)");
+    match call.pointer("/params/name").and_then(Value::as_str) {
+        Some(tool) if method == "tools/call" => format!("{method} {tool}"),
+        _ => method.to_string(),
     }
 }
 
@@ -7954,6 +8159,7 @@ fn handle_request(mut request: tiny_http::Request, registry: Registry, root: Pat
         return serve_mcp(request, &registry, &root);
     }
     if agent_token().is_some_and(|t| bearer_authorized(&request, &t)) {
+        agent_trace(&format!("{method} {path_only}"), AgentOutcome::Closed);
         return respond(request, 403, AGENT_ONLY_MCP.into(), "text/plain");
     }
     // Optional write protection: when VEJAS_TOKEN is set, every MUTATING request
@@ -8621,6 +8827,10 @@ const MCP_BATCH_MAX: usize = 10;
 /// nothing waits.
 fn serve_mcp(mut request: tiny_http::Request, registry: &Registry, root: &Path) {
     if *request.method() != tiny_http::Method::Post {
+        // no route, for the agent's credential as for any
+        if agent_token().is_some_and(|t| bearer_authorized(&request, &t)) {
+            agent_trace(&format!("{} /mcp", request.method()), AgentOutcome::Closed);
+        }
         return respond(request, 404, "not found".into(), "text/plain");
     }
     let governed = require_approval();
@@ -8636,7 +8846,11 @@ fn serve_mcp(mut request: tiny_http::Request, registry: &Registry, root: &Path) 
         Value::Array(calls) => (true, calls),
         one => (false, vec![one]),
     };
+    let agent = caller == McpCaller::Agent;
     if governed && calls.len() > MCP_BATCH_MAX {
+        if agent {
+            agent_trace(&format!("a batch of {} calls", calls.len()), AgentOutcome::Batch);
+        }
         let why = format!(
             "refused: governed /mcp takes at most {MCP_BATCH_MAX} calls in one batch, and this \
              one holds {} (ADR-0045)",
@@ -8650,10 +8864,14 @@ fn serve_mcp(mut request: tiny_http::Request, registry: &Registry, root: &Path) 
     let replies: Vec<Value> = calls
         .iter()
         .filter_map(|call| {
-            if caller == McpCaller::Agent {
-                let mut made = AGENT_CALLS.lock().unwrap_or_else(|e| e.into_inner());
-                if let Err(wait) = agent_call(&mut made, rate, Instant::now()) {
+            if agent {
+                let refused = {
+                    let mut made = AGENT_CALLS.lock().unwrap_or_else(|e| e.into_inner());
+                    agent_call(&mut made, rate, Instant::now()).err()
+                };
+                if let Some(wait) = refused {
                     limited = true;
+                    agent_trace(&mcp_named(call), AgentOutcome::Rate);
                     let why = format!(
                         "refused: the agent's credential takes at most {rate} calls a minute \
                          (VEJAS_AGENT_RATE), and the next is taken in {} s; nothing waits \
@@ -8664,7 +8882,11 @@ fn serve_mcp(mut request: tiny_http::Request, registry: &Registry, root: &Path) 
                     return Some(json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32000, "message": why}}));
                 }
             }
-            mcp_dispatch(root, registry, call)
+            let (reply, outcome) = mcp_dispatch(root, registry, call);
+            if agent {
+                agent_trace(&mcp_named(call), outcome);
+            }
+            reply
         })
         .collect();
     if batch {
@@ -8718,9 +8940,13 @@ impl Drop for Unanswered {
 }
 
 /// Answer `request` `status` and `why`, on a thread of its own, and close
-/// its connection rather than read what is left of a body.
-fn refuse_request(request: Unanswered, status: u16, why: String) {
+/// its connection rather than read what is left of a body. A request of the
+/// agent's leaves its trace there, `agent` naming it.
+fn refuse_request(request: Unanswered, status: u16, why: String, agent: Option<String>) {
     let spawned = thread::Builder::new().name("http-busy".into()).spawn(move || {
+        if let Some(what) = agent {
+            agent_trace(&what, AgentOutcome::Slots);
+        }
         let mut request = request;
         let Some(request) = request.0.take() else { return };
         let header = tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"text/plain"[..]).unwrap();
@@ -8809,10 +9035,11 @@ fn serve_http(registry: Registry, root: PathBuf, addr: String) {
         // head before the last response is written), so the 503 threads are
         // at most VEJAS_HTTP_MAX_CONNECTIONS, each held at most the timeout.
         let agent = agent_token().is_some_and(|token| bearer_authorized(&request, &token));
+        let named = agent.then(|| format!("{} {}", request.method(), request.url().split('?').next().unwrap_or("")));
         let request = Unanswered(Some(request));
         let agent_slot = if agent {
             let Some(slot) = connectors::Slot::try_take(&agent_inflight, agent_max) else {
-                refuse_request(request, 429, agent_inflight_refusal(agent_max, max_inflight));
+                refuse_request(request, 429, agent_inflight_refusal(agent_max, max_inflight), named);
                 continue;
             };
             Some(slot)
@@ -8821,7 +9048,7 @@ fn serve_http(registry: Registry, root: PathBuf, addr: String) {
         };
         let Some(slot) = connectors::Slot::try_take(&inflight, max_inflight) else {
             metrics::inc_rejected("panel");
-            refuse_request(request, 503, "too many requests in flight".into());
+            refuse_request(request, 503, "too many requests in flight".into(), named);
             continue;
         };
         let registry = registry.clone();
@@ -8843,7 +9070,26 @@ fn serve_http(registry: Registry, root: PathBuf, addr: String) {
     }
 }
 
+/// Make the runtime not dumpable (Linux). A process of the runtime's user
+/// reads its environment, and with it its credentials, from
+/// `/proc/<pid>/environ`: a connector's command could, from its parent's.
+/// Not dumpable, the runtime's `/proc/<pid>` files that show its memory are
+/// root's, no process of its user attaches to it with ptrace or perf, and a
+/// crash leaves no core, which would hold the credentials too. A command it
+/// starts is dumpable again, as `execve` makes it.
+#[cfg(target_os = "linux")]
+fn not_dumpable() {
+    // SAFETY: PR_SET_DUMPABLE takes integers and no pointer, and sets a flag of
+    // this process alone
+    if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0 as libc::c_ulong, 0 as libc::c_ulong, 0 as libc::c_ulong, 0 as libc::c_ulong) } != 0 {
+        eprintln!("[vejas] the runtime could not make itself not dumpable: {}", std::io::Error::last_os_error());
+    }
+}
+
 fn main() {
+    // before anything starts: no child yet, and no credential read
+    #[cfg(target_os = "linux")]
+    not_dumpable();
     // vjs one-shot helpers for scripting/tests:
     //   vejas-runtime vjs-check <file>
     //   vejas-runtime vjs-run <file> <fixture.json>
@@ -11151,10 +11397,110 @@ mod agent_door_tests {
     }
 
     #[test]
+    fn each_call_says_what_became_of_it() {
+        let root = scratch("outcomes");
+        for file in ["flows/x.vjs", "services/x.vjs"] {
+            fs::create_dir_all(root.join(file).parent().unwrap()).unwrap();
+            fs::write(root.join(file), "tool \"t\"\nrespond 200, {}\n").unwrap();
+        }
+        let registry: Registry = Arc::new(Mutex::new(HashMap::new()));
+        let call = |name: &str, args: Value| {
+            mcp_dispatch(&root, &registry, &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": args}}))
+        };
+        let (_, outcome) = mcp_dispatch(&root, &registry, &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}));
+        assert_eq!(outcome, AgentOutcome::Served);
+        // a name two files give: refused by the door, in every mode
+        let (reply, outcome) = call("flow_x", json!({}));
+        assert_eq!(outcome, AgentOutcome::Door, "{reply:?}");
+        // code past its size: served, and a bound stopped it
+        let big = "#".repeat(CODE_MAX + 1);
+        let (reply, outcome) = call("vejas_time_travel", json!({"file": "flows/x.vjs", "candidate": big}));
+        assert_eq!(outcome, AgentOutcome::Budget, "{reply:?}");
+        // what an earlier call left noted on the thread is not this one's
+        budget::note();
+        let (reply, outcome) = call("vejas_language", json!({}));
+        assert_eq!(outcome, AgentOutcome::Served, "{reply:?}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_trace_names_the_call_and_never_its_arguments() {
+        let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "vejas_read", "arguments": {"file": "flows/secret-path.vjs"}}});
+        assert_eq!(mcp_named(&call), "tools/call vejas_read");
+        assert_eq!(mcp_named(&json!({"method": "tools/list", "params": {"name": "x"}})), "tools/list");
+        assert_eq!(mcp_named(&json!({"id": 1})), "(no method)");
+        // one line each, whatever the agent's text holds
+        assert_eq!(agent_named("tools/call a\nb\u{202e}"), "tools/call a\\u{a}b\\u{202e}");
+        let long = "x".repeat(150);
+        assert_eq!(agent_named(&long), format!("{}...", "x".repeat(100)));
+    }
+
+    #[test]
+    fn a_refusal_past_the_rate_writes_twenty_lines_a_minute() {
+        let start = Instant::now();
+        let mut minute = (None, 0);
+        for n in 1..=25 {
+            assert_eq!(in_its_minute(&mut minute, start + Duration::from_secs(n / 2)), n as u32);
+        }
+        // a minute after it started, another starts
+        assert_eq!(in_its_minute(&mut minute, start + Duration::from_secs(60)), 1);
+        assert_eq!(AGENT_LINES_A_MINUTE, 20);
+        let unbounded: Vec<&str> = [
+            AgentOutcome::Served,
+            AgentOutcome::Door,
+            AgentOutcome::Rate,
+            AgentOutcome::Batch,
+            AgentOutcome::Closed,
+            AgentOutcome::Slots,
+            AgentOutcome::Budget,
+        ]
+        .into_iter()
+        .filter(|o| o.past_the_rate())
+        .map(AgentOutcome::label)
+        .collect();
+        assert_eq!(unbounded, ["rate", "batch", "closed", "slots"]);
+    }
+
+    #[test]
+    fn the_sap_tools_reach_the_sap_bridge_alone() {
+        let root = scratch("sap");
+        let manifest = |file: &str, driver: &str, cmd: &str, subject: &str| {
+            let path = root.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, format!("# connector: c\ndriver \"{driver}\"\nREQUEST_SUBJECT = \"{subject}\"\nCMD = \"{cmd}\"\n")).unwrap();
+        };
+        manifest("connectors/orders.vjs", "exec-rpc", "/usr/local/bin/orders-rpc", "vxrpc.orders");
+        manifest("connectors/idocs.vjs", "exec-stream-source", "/opt/vejas/vejas-sap-rfc idoc-server", "vxrpc.idocs");
+        let why = sap_subject(&root).unwrap_err();
+        assert!(why.starts_with("no connector runs the SAP bridge: the sap_* tools reach only an exec-rpc connector whose CMD starts vejas-sap-rfc"), "{why}");
+        manifest("connectors/sap.vjs", "exec-rpc", "/opt/vejas/vejas-sap-rfc", "vxrpc.sap");
+        assert_eq!(sap_subject(&root), Ok("vxrpc.sap".to_string()));
+        // a package that is off runs no connector
+        manifest("packages/off/connectors/sap.vjs", "exec-rpc", "vejas-sap-rfc", "vxrpc.off");
+        fs::write(root.join("packages/off/package.vjs"), "ENABLED = false\n").unwrap();
+        assert_eq!(sap_subject(&root), Ok("vxrpc.sap".to_string()));
+        manifest("packages/on/connectors/sap.vjs", "exec-rpc", "vejas-sap-rfc --trace", "vxrpc.on");
+        let why = sap_subject(&root).unwrap_err();
+        assert!(why.starts_with("2 connectors run the SAP bridge, "), "{why}");
+        assert!(why.contains("connectors/sap.vjs") && why.contains("packages/on/connectors/sap.vjs"), "{why}");
+        for cmd in ["/opt/vejas-sap-rfc-wrapper", "sh -c vejas-sap-rfc", "", "vejas-sap-rfc.sh"] {
+            assert!(!starts_sap_bridge(cmd), "{cmd}");
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn the_agents_credential_differs_from_the_two_others() {
         assert_eq!(agent_token_refusal(None, Some("w"), Some("a")), None);
         assert_eq!(agent_token_refusal(Some("g"), Some("w"), Some("a")), None);
-        assert_eq!(agent_token_refusal(Some("g"), None, None), None);
+        assert_eq!(agent_token_refusal(Some("g"), Some("w"), None), None);
+        // without VEJAS_TOKEN every write is open, and the agent's credential
+        // confines nothing
+        for approval in [None, Some("a")] {
+            let why = agent_token_refusal(Some("g"), None, approval).unwrap();
+            assert!(why.starts_with("VEJAS_AGENT_TOKEN is set and VEJAS_TOKEN is not: refusing to start"), "{why}");
+            assert!(why.contains("Set VEJAS_TOKEN too"), "{why}");
+        }
         let why = agent_token_refusal(Some("same"), Some("same"), Some("a")).unwrap();
         assert!(why.starts_with("VEJAS_AGENT_TOKEN and VEJAS_TOKEN are equal"), "{why}");
         let why = agent_token_refusal(Some("same"), Some("w"), Some("same")).unwrap();
@@ -11272,6 +11618,35 @@ mod agent_door_tests {
     }
 
     #[test]
+    fn a_tool_name_is_what_clients_take() {
+        let root = scratch("names");
+        let long = "x".repeat(60);
+        let stems = ["a.b", "a b", "Foo", "foo", "caf\u{e9}", "cafe\u{301}", long.as_str(), "ok-1_x"];
+        fs::create_dir_all(root.join("flows")).unwrap();
+        for stem in stems {
+            fs::write(root.join(format!("flows/{stem}.vjs")), "tool \"t\"\nrespond 200, {}\n").unwrap();
+        }
+        let (tools, refused) = flow_tools(&root);
+        let names: Vec<&str> = tools.iter().map(|(n, _, _)| n.as_str()).collect();
+        assert_eq!(names, ["flow_ok-1_x"]);
+        assert_eq!(refused.len(), 7, "{refused:?}");
+        for stem in ["a.b", "a b", "caf\u{e9}", "cafe\u{301}"] {
+            let why = flow_tool_file(&root, &format!("flow_{stem}")).unwrap_err();
+            assert!(why.contains("holds a character outside A-Z, a-z, 0-9, _ and -"), "{why}");
+        }
+        let why = flow_tool_file(&root, &format!("flow_{long}")).unwrap_err();
+        assert!(why.contains("takes 65 characters, and a client takes 64 at most"), "{why}");
+        // one name to a client that ignores case: neither is served
+        for name in ["flow_Foo", "flow_foo"] {
+            let why = flow_tool_file(&root, name).unwrap_err();
+            assert!(why.starts_with("refused: the tools flow_Foo and flow_foo, one name to a client that ignores case"), "{why}");
+            assert!(why.contains("flows/Foo.vjs") && why.contains("flows/foo.vjs"), "{why}");
+        }
+        assert!(flow_tool_file(&root, "flow_ok-1_x").unwrap().is_some());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn a_tool_name_two_files_give_serves_neither() {
         let root = scratch("collide");
         for file in ["flows/x.vjs", "services/x.vjs", "packages/a/flows/b_c.vjs", "packages/a_b/flows/c.vjs", "flows/y.vjs"] {
@@ -11288,8 +11663,7 @@ mod agent_door_tests {
         let why = flow_tool_file(&root, "flow_a_b_c").unwrap_err();
         assert!(why.contains("packages/a/flows/b_c.vjs") && why.contains("packages/a_b/flows/c.vjs"), "{why}");
         // in every mode: the call is refused before any list is looked at
-        let registry: Registry = Arc::new(Mutex::new(HashMap::new()));
-        let why = mcp_call(&root, &registry, "flow_x", &json!({})).unwrap_err();
+        let why = mcp_tool_door(&root, "flow_x").unwrap_err();
         assert!(why.starts_with("refused: the tool flow_x is declared by"), "{why}");
         let _ = fs::remove_dir_all(&root);
     }

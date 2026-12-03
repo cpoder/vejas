@@ -280,7 +280,8 @@ the record's thread, which the flow does not wait for.
 CPU time moves with whatever else the machine does; the instructions a
 thread runs hardly do. `perf stat -e instructions:u --per-thread` on the
 runtime over the same run, three runs each (thousands of instructions per
-event, the same to 0.1 k from run to run):
+event, the same to 0.1 k from run to run). The runtime is not dumpable, so
+`perf stat -p` attaches to it as root (`sudo`):
 
 | | Record off | Record on | Flow's thread, on | Record's thread |
 |---|---|---|---|---|

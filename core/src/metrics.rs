@@ -319,6 +319,22 @@ pub fn inc_signature_failure(unit: &str, reason: &str) {
     map.entry(unit.to_string()).or_default().signature_failures[at] += 1;
 }
 
+/// What became of a call on the agent's credential (ADR-0045 point 7), the
+/// label of `vejas_agent_calls_total`: served; refused by the door, past the
+/// rate, as a batch past its bound, on a route closed to it, or with every
+/// request slot it may hold taken; or served, and a bound of its code or its
+/// runs stopped it.
+pub const AGENT_OUTCOMES: [&str; 7] = ["served", "door", "rate", "batch", "closed", "slots", "budget"];
+
+static AGENT_CALLS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+
+/// A call on the agent's credential ended so, one of `AGENT_OUTCOMES`.
+pub fn inc_agent_call(outcome: &str) {
+    if let Some(at) = AGENT_OUTCOMES.iter().position(|o| *o == outcome) {
+        AGENT_CALLS[at].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 fn esc(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n")
 }
@@ -518,6 +534,12 @@ pub fn render(gauges: &[(String, String, u64)]) -> String {
     }
 
     render_kafka(&mut out, &map);
+
+    out.push_str("# HELP vejas_agent_calls_total Calls and requests on the agent's credential, by what became of them (ADR-0045).\n");
+    out.push_str("# TYPE vejas_agent_calls_total counter\n");
+    for (outcome, n) in AGENT_OUTCOMES.iter().zip(&AGENT_CALLS) {
+        out.push_str(&format!("vejas_agent_calls_total{{outcome=\"{outcome}\"}} {}\n", n.load(Ordering::Relaxed)));
+    }
 
     out.push_str("# HELP vejas_spans_exported_total Spans the OTLP exporter delivered to the collector.\n");
     out.push_str("# TYPE vejas_spans_exported_total counter\n");
@@ -1097,6 +1119,17 @@ pub(crate) fn json_string(out: &mut String, s: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_outcome_of_the_agents_calls_is_counted() {
+        inc_agent_call("door");
+        inc_agent_call("no such outcome");
+        let text = render(&[]);
+        for outcome in AGENT_OUTCOMES {
+            assert!(text.contains(&format!("vejas_agent_calls_total{{outcome=\"{outcome}\"}} ")), "{outcome}");
+        }
+        assert!(!text.contains("vejas_agent_calls_total{outcome=\"door\"} 0"), "{text}");
+    }
 
     #[test]
     fn detect_losses_add_up_and_are_said_once_a_minute() {

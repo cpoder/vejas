@@ -21,6 +21,16 @@ supervision registry; the flow hot path adds counters and latency
 histograms. Point your Prometheus at the panel port and you have unit
 health, throughput, and error rate with no configuration.
 
+The agent's calls (`VEJAS_AGENT_TOKEN`) are counted by what became of them,
+refusals included, and each leaves a line in the log
+([governed mode](governed-mode.md)):
+
+```
+vejas_agent_calls_total{outcome="served"} 112
+vejas_agent_calls_total{outcome="door"} 3
+vejas_agent_calls_total{outcome="rate"} 0
+```
+
 ## Traces — OTLP
 
 Every event the runtime lets in gets one trace, and every hop it crosses adds

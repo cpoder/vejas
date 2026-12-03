@@ -21,9 +21,11 @@ one value for both, whoever deploys also approves. Earlier versions checked
 only that `VEJAS_APPROVAL_TOKEN` was set, although this page said they
 refused a shared one.
 
-`VEJAS_AGENT_TOKEN`, when set, must differ from the two others, in every
-mode, or the runtime refuses to start. Without it, governed mode keeps
-`/mcp` closed, and says why at start and to each request.
+`VEJAS_AGENT_TOKEN`, when set, must differ from the two others and needs
+`VEJAS_TOKEN`, in every mode, or the runtime refuses to start: without
+`VEJAS_TOKEN` every route that writes is open, and the agent's credential
+would confine nothing. Without it, governed mode keeps `/mcp` closed, and
+says why at start and to each request.
 
 ## The agent's credential
 
@@ -35,6 +37,15 @@ mode, or the runtime refuses to start. Without it, governed mode keeps
   `/mcp` takes either.
 - **No process the runtime starts inherits it.** A connector's command and
   the agent CLI get neither it, nor `VEJAS_TOKEN`, nor the approval token.
+  On Linux they cannot read them from the runtime either: the runtime makes
+  itself not dumpable as it starts, so its `/proc/<pid>/environ` and its
+  memory are root's. No process of its user reads them or attaches to it, a
+  debugger or a profiler included, and a crash leaves no core, which would
+  hold them too. A profiler attaches as root, or starts the runtime
+  (`perf stat -- vejas-runtime`). Root reads them all the same: in a
+  container, where the image runs the runtime as root, they hold as long
+  as the container has no `CAP_SYS_PTRACE`, which Docker does not give by
+  default.
 - **It has a rate**, `VEJAS_AGENT_RATE` calls a minute: 60 by default, a
   whole number from 1 to 10000, and any other value stops the start. Each
   call counts, each call of a batch too. Past the rate a call is refused
@@ -53,6 +64,17 @@ mode, or the runtime refuses to start. Without it, governed mode keeps
   end when its client goes away: the budget of each run bounds how long a
   call that runs code holds its slot, and a call that waits on something
   else holds it until that answers.
+- **Each call leaves a trace.** Each call and each request on the agent's
+  credential, a refused one included, leaves a line in the log: the tool,
+  the method or the route, and what became of it, never an argument.
+  `vejas_agent_calls_total` counts them by outcome: `served`; refused by
+  the `door`, past the `rate`, as a `batch` past its bound, on a route
+  `closed` to it, or with its share of the request `slots` taken, or every
+  slot; and `budget`, served while a bound of its code or of its runs
+  stopped it. A refusal the rate does not bound (`rate`, `batch`, `closed`,
+  `slots`) writes 20 lines a minute at most: past that, a line says the
+  next ones that minute are counted and not written. The line says which
+  tool was called, not what it read.
 - **Its code has a bound.** A call takes at most 1 MiB of code, the flow a
   literal patches included, code nests at most 64 levels, and each run, a
   time travel's or a canary's as a live one, has a budget of steps, memory

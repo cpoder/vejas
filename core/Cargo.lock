@@ -1787,6 +1787,7 @@ dependencies = [
  "bytes",
  "ctrlc",
  "fnv",
+ "libc",
  "lz4_flex",
  "regex",
  "ring",
