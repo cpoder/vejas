@@ -14,7 +14,7 @@ use crate::{
             FetchRequestTopic, FetchResponse, FetchResponseAbortedTransaction,
             FetchResponsePartition, IsolationLevel, ListOffsetsRequest,
             ListOffsetsRequestPartition, ListOffsetsRequestTopic, ListOffsetsResponse,
-            ListOffsetsResponsePartition, NORMAL_CONSUMER, ProduceRequest,
+            ListOffsetsResponsePartition, MetadataResponse, NORMAL_CONSUMER, ProduceRequest,
             ProduceRequestPartitionData, ProduceRequestTopicData, ProduceResponse,
         },
         primitives::*,
@@ -572,6 +572,27 @@ impl PartitionClient {
             .request_metadata(&metadata_mode, Some(vec![self.topic.clone()]))
             .await?;
 
+        // Vejas patch (ADR-0044): the cache holds the topics as the client
+        // saw them when it was built, and only a request for every topic
+        // fills it again. A partition added to the topic since is missing
+        // from it, and the error below came back from the cache on every
+        // try. Such an entry is invalidated, and the topic asked of a broker.
+        let (metadata, r#gen) = match r#gen {
+            Some(cached) if !holds_partition(&metadata, &self.topic, self.partition) => {
+                self.brokers.invalidate_metadata_cache(
+                    "partition client: a partition the cached metadata does not have",
+                    cached,
+                );
+                self.brokers
+                    .request_metadata(
+                        &MetadataLookupMode::ArbitraryBroker,
+                        Some(vec![self.topic.clone()]),
+                    )
+                    .await?
+            }
+            _ => (metadata, r#gen),
+        };
+
         let topic = metadata
             .topics
             .exactly_one()
@@ -1123,6 +1144,16 @@ fn read_fetched(
     decode_fetched(topic, partition, fetched, offset, max_decoded_bytes)?.into_fetched_records()
 }
 
+/// Vejas patch (ADR-0044): whether a metadata response describes `partition`
+/// of `topic`.
+fn holds_partition(metadata: &MetadataResponse, topic: &str, partition: i32) -> bool {
+    metadata
+        .topics
+        .iter()
+        .filter(|t| t.name.0 == topic)
+        .any(|t| t.partitions.iter().any(|p| p.partition_index.0 == partition))
+}
+
 /// Vejas patch (ADR-0044): the offset after the last batch read, or the offset
 /// fetched when no batch was.
 fn next_offset(batches: &[RecordBatch], request_offset: i64) -> i64 {
@@ -1508,6 +1539,39 @@ fn process_delete_records_response(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::messages::{MetadataResponsePartition, MetadataResponseTopic};
+
+    // A partition added to a topic after the client cached its metadata is
+    // not in the cached entry: the partition client then asks a broker.
+    #[test]
+    fn a_partition_missing_from_metadata_is_seen_missing() {
+        let topic = |name: &str, parts: i32| MetadataResponseTopic {
+            name: String_(name.to_string()),
+            error: None,
+            is_internal: None,
+            partitions: (0..parts)
+                .map(|p| MetadataResponsePartition {
+                    error: None,
+                    partition_index: Int32(p),
+                    leader_id: Int32(1),
+                    replica_nodes: Array(Some(vec![Int32(1)])),
+                    isr_nodes: Array(Some(vec![Int32(1)])),
+                })
+                .collect(),
+        };
+        let metadata = MetadataResponse {
+            throttle_time_ms: None,
+            brokers: vec![],
+            cluster_id: None,
+            controller_id: None,
+            topics: vec![topic("orders", 1), topic("audit", 4)],
+        };
+        assert!(holds_partition(&metadata, "orders", 0));
+        assert!(!holds_partition(&metadata, "orders", 1));
+        assert!(holds_partition(&metadata, "audit", 3));
+        assert!(!holds_partition(&metadata, "audit", 4));
+        assert!(!holds_partition(&metadata, "billing", 0));
+    }
 
     fn batch(timestamp_type: RecordBatchTimestampType) -> RecordBatch {
         let header = |key: &str, value: &[u8]| RecordHeader {

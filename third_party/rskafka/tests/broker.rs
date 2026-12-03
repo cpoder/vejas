@@ -563,3 +563,61 @@ async fn a_missing_topic_is_never_created() {
         vec![0]
     );
 }
+
+/// A partition the topic gained after the client was built. The client
+/// caches every topic as it is built, and that entry lacks the partition: its
+/// partition client asks a broker now, where it failed on the cached entry on
+/// every try. rskafka sends no request that adds a partition, so the topic is
+/// deleted and made again with two.
+#[tokio::test]
+#[ignore = "needs the broker of e2e/kafka/broker.sh"]
+async fn a_partition_added_after_the_client_was_built_is_found() {
+    let admin = builder(&env("KAFKA_PLAINTEXT"), DEADLINE)
+        .build()
+        .await
+        .unwrap();
+    let topic = format!("grown-{}", now_millis());
+    create_topic(&admin, &topic).await;
+    // its cache: the topic with one partition
+    let client = builder(&env("KAFKA_PLAINTEXT"), DEADLINE)
+        .build()
+        .await
+        .unwrap();
+    let controller = admin.controller_client().unwrap();
+    controller.delete_topic(topic.as_str(), 10_000).await.unwrap();
+    let until = Instant::now() + Duration::from_secs(30);
+    loop {
+        match controller.create_topic(topic.as_str(), 2, 1, 10_000).await {
+            Ok(()) => break,
+            // the deletion is still going on
+            Err(e) if Instant::now() < until => {
+                let _ = e;
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            Err(e) => panic!("{topic} with two partitions: {e}"),
+        }
+    }
+    // made, and in the broker's metadata
+    while admin
+        .describe_topic(&topic)
+        .await
+        .unwrap()
+        .is_none_or(|t| t.partitions.len() < 2)
+    {
+        assert!(Instant::now() < until, "{topic} never showed two partitions");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let partition = client
+        .partition_client(topic.as_str(), 1, UnknownTopicHandling::Error)
+        .await
+        .expect("a partition the cache lacks is asked of a broker");
+    partition
+        .produce(records(), Compression::NoCompression)
+        .await
+        .unwrap();
+    let (got, _) = partition
+        .fetch_records(0, 1..1_000_000, 1_000)
+        .await
+        .unwrap();
+    assert_eq!(got.len(), 3);
+}

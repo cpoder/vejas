@@ -29,6 +29,7 @@ The numbers are those of ADR-0044, point 1.
 | | A fetch's records handed out one at a time | not offered yet |
 | | A refused batch gives the high watermark and its size | goes with the bound |
 | | No request asks the broker to create a topic; the partitions of one topic | not offered yet |
+| | A partition added after the client was built is found | not offered yet |
 | | SCRAM's iterations bounded at 16384, OAUTHBEARER's keys and values checked | goes with 4 |
 | | `rand` 0.10 and `thiserror` 2 | on upstream main: e4127a16 and [#265] |
 | | The manifest, see below | packaging only |
@@ -450,6 +451,21 @@ broker's topic creation now, and a description, a partition client, a fetch
 and an offset request for a missing topic leave it missing. With true written
 again, the test fails: the broker creates the topic.
 
+**A partition added later.** `get_leader` in `src/client/partition.rs`. The
+client caches the metadata of every topic when it is built, and only a
+request for every topic fills the cache again. A partition client looks its
+leader up in that cache first, so for a partition the topic gained since, it
+failed with "Could not find metadata for partition", from the cache, on
+every try. kafka-in starts such a partition when the topic's metadata says
+it grew (step 3b, e2e/kafka.sh), and never read it. A cached entry that lacks
+the partition is invalidated now, and the topic asked of a broker.
+
+Tests. `a_partition_missing_from_metadata_is_seen_missing`, the check. Against
+a broker, `a_partition_added_after_the_client_was_built_is_found`: a client
+caches a topic of one partition, the topic is made again with two, and the
+client reads and writes its partition 1. Without the patch, the test fails
+with the error above.
+
 **The SASL bounds.** `src/connection/transport/sasl.rs`. SCRAM derives its key
 with PBKDF2 on the task that connects, and patch 4 allowed up to 1,000,000
 iterations. The bound is the broker's own now, 16384, the most Kafka stores a
@@ -554,8 +570,8 @@ Patches 6 and 7 and the fixes the review of step 1 found are above. Open:
   - the decode budget, transaction markers and aborted transactions, a
     refused login at each place that retries, SCRAM's bound and OAUTHBEARER's
     keys and values, the fetch apart, the records one at a time, what a
-    refused batch gives and the topic never made up: each under its patch
-    above. The tests that bound what a
+    refused batch gives, the topic never made up and a partition added
+    later: each under its patch above. The tests that bound what a
     decode takes count the heap of their own thread with a test allocator
     (`src/protocol/test_utils.rs`).
 - Against a real broker: `tests/broker.rs`, with `e2e/kafka/broker.sh`. CI runs
@@ -639,6 +655,9 @@ Not filed yet. Each could go as an issue as it stands.
 - **A metadata request lets the broker create the topic.** The field unset is
   written as `allow_auto_topic_creation = true`, so a partition client for a
   missing topic creates it on a broker with its default settings.
+- **A partition added to a topic is never found** by a client built before
+  it: the partition client reads its leader from the cached metadata, which
+  lacks it, and the error never invalidates the cache.
 - **A record's time can stop a partition.** A time that overflows, or that no
   `DateTime` holds, fails the whole fetch, and every fetch from there meets
   it again.
