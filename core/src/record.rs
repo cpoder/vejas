@@ -3225,6 +3225,7 @@ mod tests {
             time: None,
             id: Some("VEJAS:41:0:flow:upstream:00000000000000ff".into()),
             implicit: false,
+            time_from_field: false,
         };
         let extras = Extras::new().options(Some(options)).envelope(Some(given));
         let r = rendered(&span(), extras, &[]);
