@@ -3979,7 +3979,7 @@ fn eval_here(e: &Expr, ctx: &mut Ctx, engine: &mut Engine) -> Result<Value, Stri
                     }
                     Value::String(s) => match lv {
                         Value::String(needle) => {
-                            meter.walk(s.len().saturating_add(needle.len()))?;
+                            meter.walk(search_walk(s, needle))?;
                             Value::Bool(s.contains(needle.as_str()))
                         }
                         _ => Value::Bool(false),
@@ -4263,6 +4263,31 @@ fn lookup_walk(k: &str, n: usize) -> usize {
     k.len().saturating_mul(1 + n.saturating_add(1).ilog2() as usize)
 }
 
+/// What a search for `needle` in `text` walks, as a step's KiB count it: the
+/// two-way search of std reads the needle some times over before it starts,
+/// and goes back over the text where the needle repeats itself (`x…xy` in
+/// `x…x`). Measured in release: 2.3 ns a byte of the text and 4.2 ns a byte
+/// of the needle at worst, where an operation that walks takes about 0.5 ns
+/// a byte at its KiB a step.
+pub(crate) fn search_walk(text: &str, needle: &str) -> usize {
+    text.len().saturating_mul(4).saturating_add(needle.len().saturating_mul(8))
+}
+
+/// A text without the spaces around it. Each character taken off is read
+/// and tested on its own, `TRIMMED` times what a walk takes a byte:
+/// measured in release, 1.6 ns a byte of spaces.
+fn trimmed<'s>(s: &'s str, meter: &mut crate::budget::Meter) -> Result<&'s str, String> {
+    const TRIMMED: usize = 4;
+    let kept = s.trim();
+    meter.walk(s.len().saturating_add((s.len() - kept.len()).saturating_mul(TRIMMED)))?;
+    Ok(kept)
+}
+
+/// What changing the case of a character past ASCII walks: it goes through
+/// the tables of Unicode, and a final sigma looks around it. Measured in
+/// release: 30 ns for `ı`, 70 ns for `Σ`, against 0.6 ns a byte of ASCII.
+const CASED: usize = 256;
+
 /// `l + r`: numbers add up, lists go end to end, and anything else is put
 /// together as text.
 fn add(l: Value, r: Value, meter: &mut crate::budget::Meter) -> Result<Value, String> {
@@ -4306,21 +4331,29 @@ fn builtin(name: &str, args: &[&Value], meter: &mut crate::budget::Meter) -> Res
             Value::Null => Value::Null,
             v => {
                 let text = text_ref(v, meter)?;
-                // a character may change its length as its case changes
-                let size: usize = if name == "upper" {
-                    text.chars().map(|c| c.to_uppercase().map(char::len_utf8).sum::<usize>()).sum()
+                // ASCII changes case in place; each character past it walks
+                // `CASED` bytes
+                let wide = if text.is_ascii() { 0 } else { text.chars().filter(|c| !c.is_ascii()).count() };
+                meter.walk(text.len().saturating_add(wide.saturating_mul(CASED)))?;
+                // a character may change its length as its case changes, to
+                // three times at most: a text that may then pass a value is
+                // sized before it is made, which walks it once more
+                let size: usize = if wide == 0 || text.len().saturating_mul(3) <= crate::budget::VALUE {
+                    text.len()
                 } else {
-                    text.chars().map(|c| c.to_lowercase().map(char::len_utf8).sum::<usize>()).sum()
+                    meter.walk(text.len().saturating_add(wide.saturating_mul(CASED)))?;
+                    if name == "upper" {
+                        text.chars().map(|c| c.to_uppercase().map(char::len_utf8).sum::<usize>()).sum()
+                    } else {
+                        text.chars().map(|c| c.to_lowercase().map(char::len_utf8).sum::<usize>()).sum()
+                    }
                 };
                 meter.room(size)?;
                 Value::String(if name == "upper" { text.to_uppercase() } else { text.to_lowercase() })
             }
         },
         "trim" => match arg(0) {
-            Value::String(s) => {
-                meter.walk(s.len())?;
-                Value::String(s.trim().to_string())
-            }
+            Value::String(s) => Value::String(trimmed(s, meter)?.to_string()),
             v => v.clone(),
         },
         "len" => match arg(0) {
@@ -4335,15 +4368,15 @@ fn builtin(name: &str, args: &[&Value], meter: &mut crate::budget::Meter) -> Res
         "str" => Value::String(text_ref(arg(0), meter)?.into_owned()),
         "num" => match arg(0) {
             Value::Number(n) => Value::Number(n.clone()),
-            Value::String(s) => {
-                meter.walk(s.len())?;
-                s.trim().parse::<f64>().map(num).unwrap_or(Value::Null)
-            }
+            Value::String(s) => trimmed(s, meter)?.parse::<f64>().map(num).unwrap_or(Value::Null),
             Value::Bool(b) => num(if *b { 1.0 } else { 0.0 }),
             _ => Value::Null,
         },
         "split" => match (arg(0), arg(1)) {
             (Value::String(s), Value::String(sep)) => {
+                // the text is searched to count its pieces, and again to cut
+                // them, which may copy nothing
+                meter.walk(search_walk(s, sep).saturating_mul(2))?;
                 // an empty separator cuts before and after each character
                 let pieces = if sep.is_empty() { s.chars().count() + 2 } else { s.matches(sep.as_str()).count() + 1 };
                 meter.room(pieces.saturating_mul(SLOT).saturating_add(s.len()))?;
@@ -4369,8 +4402,14 @@ fn builtin(name: &str, args: &[&Value], meter: &mut crate::budget::Meter) -> Res
         },
         "replace" => match (arg(0), arg(1), arg(2)) {
             (Value::String(s), Value::String(from), Value::String(to)) => {
+                // the text is searched to count what it replaces, and again to
+                // replace it, which may copy nothing
+                meter.walk(search_walk(s, from).saturating_mul(2))?;
                 // an empty `from` stands before and after each character
                 let count = if from.is_empty() { s.chars().count() + 1 } else { s.matches(from.as_str()).count() };
+                // and each place replaced is a step of its own, whatever
+                // takes it
+                meter.walk(count.saturating_mul(SLOT))?;
                 meter.room((s.len() - count * from.len()).saturating_add(count.saturating_mul(to.len())))?;
                 Value::String(s.replace(from.as_str(), to))
             }
@@ -4392,9 +4431,12 @@ fn builtin(name: &str, args: &[&Value], meter: &mut crate::budget::Meter) -> Res
             v => {
                 let text = text_ref(v, meter)?;
                 meter.room(text.len().div_ceil(3).saturating_mul(4))?;
+                // the text is read to be encoded
+                meter.walk(text.len())?;
                 let encoded = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, text.as_bytes());
-                // a credential in it is masked in its base64 as in the clear
-                crate::secrets::derived(&text, &encoded);
+                // a credential in it is masked in its base64 as in the clear;
+                // each value looked for in it walks it
+                meter.walk(crate::secrets::derived(&text, &encoded))?;
                 Value::String(encoded)
             }
         },
@@ -6422,7 +6464,8 @@ mod budget_tests {
     #[test]
     fn an_operation_takes_a_step_for_each_kib_it_walks_where_it_is() {
         // each operation walks 1 MiB or more where it is, 64 times, and
-        // copies nothing: a text of 1 MiB, a list of 32,768 items
+        // copies nothing: a text of 1 MiB, a list of 32,768 items. `upper`
+        // and `lower` copy their text as well.
         const TIMES: u64 = 64;
         let times = |body: &str| format!("for i in [{}]:\n  {body}\nend\n", vec!["1"; TIMES as usize].join(","));
         let text = doubled("t", "x", 20);
@@ -6430,21 +6473,48 @@ mod budget_tests {
         let list = listed("l", "0", 15);
         let fields: Map<String, Value> = (0..1 << 15).map(|i| (format!("k{i}"), json!(i))).collect();
         let key = "x".repeat(1 << 20);
+        // 16 keys of 64 KiB: what equal walks is the keys, not the fields
+        let long_keys: Map<String, Value> =
+            (0..16).map(|i| (format!("{i:02}{}", "k".repeat((1 << 16) - 2)), json!(i))).collect();
         let mut nested = json!(1);
         for _ in 0..16 {
             nested = json!({"a": nested});
         }
         let cases = [
             ("len of a text", format!("{text}{}", times("n = len(t)")), json!({}), 1),
-            ("num of a text", format!("{blank}{}", times("n = num(t)")), json!({}), 1),
-            ("trim of a text", format!("{blank}{}", times("n = trim(t)")), json!({}), 1),
-            ("a text in a text", format!("{text}{}", times("n = \"zz\" in t")), json!({}), 1),
+            // each space taken off walks four times more (`trimmed`)
+            ("num of a text", format!("{blank}{}", times("n = num(t)")), json!({}), 5),
+            ("trim of a text", format!("{blank}{}", times("n = trim(t)")), json!({}), 5),
+            // 65,536 pieces of JSON, a number or a comma each, written twice
+            ("a list as a text", format!("{list}{}", times("n = str(l)")), json!({}), 4),
+            // and once for a response
+            ("a list in a response", format!("{list}{}", times("respond 200, l")), json!({}), 2),
+            // a search walks the text four times over, and what it looks
+            // for eight times (`search_walk`)
+            ("a text in a text", format!("{text}{}", times("n = \"zz\" in t")), json!({}), 4),
+            ("a text in itself", format!("{text}{}", times("n = t in t")), json!({}), 12),
             ("texts in order", format!("{text}u = t + \"\"\n{}", times("n = t < u")), json!({}), 1),
             ("texts equal", format!("{text}u = t + \"\"\n{}", times("n = t == u")), json!({}), 1),
             ("lists equal", format!("{list}m = l + []\n{}", times("n = l != m")), json!({}), 1),
             ("docs equal", format!("e = d\n{}", times("n = d == e")), json!({"d": fields}), 1),
+            ("docs equal on long keys", format!("e = d\n{}", times("n = d == e")), json!({"d": long_keys}), 1),
             ("an item in a list", format!("{list}{}", times("n = 1 in l")), json!({}), 1),
             ("a key in a doc", format!("{}d = {{a: 1}}\n{}", doubled("k", "x", 20), times("n = k in d")), json!({}), 1),
+            // counted, then replaced: the text is searched twice
+            ("a text replaced by nothing", format!("{text}{}", times("n = replace(t, t, \"\")")), json!({}), 24),
+            // 32,768 places in a text of 32 KiB
+            (
+                "each place a replace takes",
+                format!("{}{}", doubled("t", "x", 15), times("n = replace(t, \"x\", \"\")")),
+                json!({}),
+                1,
+            ),
+            ("a text split where it holds nothing", format!("{text}{}", times("n = split(t, t)")), json!({}), 24),
+            ("upper of a text", format!("{text}{}", times("n = upper(t)")), json!({}), 2),
+            // read, and written a third longer
+            ("base64 of a text", format!("{text}{}", times("n = base64(t)")), json!({}), 2),
+            // 524,288 characters past ASCII, each `CASED` bytes
+            ("lower of a text past ASCII", format!("{}{}", doubled("t", "\u{c9}", 19), times("n = lower(t)")), json!({}), 128),
             (
                 "a list of empty texts joined",
                 format!("{}{}", listed("l", "\"\"", 15), times("n = join(l, \"\")")),
@@ -6465,6 +6535,28 @@ mod budget_tests {
             let spent = spent_on(&src, event);
             assert!(spent >= TIMES * mib * 1024, "{what}: {spent} steps");
         }
+    }
+
+    #[test]
+    fn a_change_of_case_that_may_pass_a_value_is_sized_first() {
+        // 4,194,304 characters past ASCII, 8 MiB: changed, a text may take
+        // three times its bytes, so it is sized before it is made
+        let src = format!("{}n = lower(t)\n", doubled("t", "\u{c9}", 22));
+        let spent = spent_on(&src, json!({}));
+        let walk = (8 << 20) + (4 << 20) * CASED;
+        assert!(spent >= 2 * walk as u64 / 1024, "{spent} steps");
+    }
+
+    #[test]
+    fn base64_pays_for_each_value_it_looks_for_in_its_text() {
+        for i in 0..64 {
+            crate::secrets::hand_out(&format!("Bw7-looked-for-{i:04}-value"));
+        }
+        let text = "y".repeat(200);
+        let src = format!("for i in [{}]:\n  n = base64(\"{text}\")\nend\n", vec!["1"; 64].join(","));
+        let spent = spent_on(&src, json!({}));
+        // 64 values at least, searched for 64 times in 200 bytes
+        assert!(spent >= 64 * 64 * search_walk(&text, "Bw7-looked-for-0000-value") as u64 / 1024, "{spent} steps");
     }
 
     #[test]

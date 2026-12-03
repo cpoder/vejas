@@ -321,12 +321,17 @@ impl Meter {
 
     /// The bytes of `v` as JSON: refused past the budget of one value.
     pub fn json(&mut self, v: &serde_json::Value) -> Result<usize, String> {
-        json_len(v, VALUE).ok_or_else(|| self.refuse(value_error()))
+        let (bytes, pieces) = json_count(v, VALUE).ok_or_else(|| self.refuse(value_error()))?;
+        // the value is written to be counted, which walks it
+        self.walk(written(bytes, pieces))?;
+        Ok(bytes)
     }
 
     /// `v` as JSON, as a text the run builds.
     pub fn json_text(&mut self, v: &serde_json::Value) -> Result<String, String> {
-        let len = self.json(v)?;
+        let (len, pieces) = json_count(v, VALUE).ok_or_else(|| self.refuse(value_error()))?;
+        // written once to be counted, and once more to be made
+        self.walk(written(len, pieces).saturating_mul(2))?;
         self.room(len)?;
         let mut out = Vec::with_capacity(len);
         serde_json::to_writer(&mut out, v).map_err(|e| e.to_string())?;
@@ -394,15 +399,18 @@ pub fn noted() -> bool {
 pub const SHOWN: usize = 64 << 20;
 
 /// Bytes, counted as `serde_json` writes them, refused past a bound: what a
-/// value takes as JSON, known without writing it.
+/// value takes as JSON, known without writing it. It counts the pieces it
+/// is written in as well: a mark, a number, a text.
 struct Count {
     n: usize,
     max: usize,
+    pieces: usize,
 }
 
 impl std::io::Write for Count {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         self.n += buf.len();
+        self.pieces += 1;
         if self.n > self.max {
             return Err(std::io::Error::other("past the bound"));
         }
@@ -415,8 +423,24 @@ impl std::io::Write for Count {
 
 /// The bytes of `v` as JSON, None past `max`. It allocates nothing.
 pub fn json_len(v: &serde_json::Value, max: usize) -> Option<usize> {
-    let mut count = Count { n: 0, max };
-    serde_json::to_writer(&mut count, v).ok().map(|()| count.n)
+    json_count(v, max).map(|(bytes, _)| bytes)
+}
+
+/// The bytes of `v` as JSON and the pieces `serde_json` writes it in, None
+/// past `max` bytes.
+fn json_count(v: &serde_json::Value, max: usize) -> Option<(usize, usize)> {
+    let mut count = Count { n: 0, max, pieces: 0 };
+    serde_json::to_writer(&mut count, v).ok().map(|()| (count.n, count.pieces))
+}
+
+/// What writing a value as JSON walks, as [`Meter::walk`] counts it: each
+/// byte twice, and the place of a value in a list for each piece, since a
+/// number is formatted and each mark is written on its own. Measured in
+/// release: 0.6 ns a byte of a text, 14 to 18 ns a piece in a list of
+/// numbers, where a walk takes about 0.5 ns a byte.
+fn written(bytes: usize, pieces: usize) -> usize {
+    const SLOT: usize = std::mem::size_of::<serde_json::Value>();
+    bytes.saturating_mul(2).saturating_add(pieces.saturating_mul(SLOT))
 }
 
 /// The first `max` bytes at most of `v` as JSON, cut where a character

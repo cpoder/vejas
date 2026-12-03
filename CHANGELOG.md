@@ -276,13 +276,17 @@ is `0`, minor versions may carry breaking changes — they are called out here.
 - **Each run has a budget, and the agent never takes the last request slot**
   (the review of ADR-0045 point 7). A run, live or shown, takes at most
   10,000,000 steps (an expression, a statement, a KiB allocated, or a KiB an
-  operation walks where it is: a text that `len` or `==` reads, a list that
-  `in` searches), holds at most 256 MiB at once with the JSON of its emits,
-  builds no value past 16 MiB, a text, a list or a doc, nor sends one past
-  it as the JSON of an emit or a response, nests a list or a doc at most 128
-  levels, and takes at most 512 KiB of stack. A value is measured before it
-  is built, since a process aborts on an allocation that fails: a text
-  doubled in a loop used to grow until one failed. A read copies only the
+  operation walks where it is: a text that `len` or `==` reads, that `in`,
+  `split` or `replace` searches, or that `trim`, `upper`, `lower` or
+  `base64` reads, a list that `in` searches, a value written as JSON; a
+  search and a change of case count what they cost, several KiB for one
+  where it reads back or goes through the tables of Unicode), holds at most
+  256 MiB at once with the JSON of its emits, builds no value past 16 MiB, a
+  text, a list or a doc, nor sends one past it as the JSON of an emit or a
+  response, nests a list or a doc at most 128 levels, and takes at most 512
+  KiB of stack. A value is measured before it is built, since a process
+  aborts on an allocation that fails: a text doubled in a loop used to grow
+  until one failed. A read copies only the
   value it keeps, and `x = x + [..]` grows the list or the text in `x` where
   it is: a batch flow that reads `event.currency` in its loop over 10,000
   lines, or builds its list line by line, takes steps in proportion to its
