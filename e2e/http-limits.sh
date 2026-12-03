@@ -269,7 +269,15 @@ python3 -c "import sys; sys.exit(0 if float('$OUT') <= $TIMEOUT + 1.5 else 1)" \
 [ "$(healthz)" = "200" ] && ok "/healthz answers once they are cut" || ko "/healthz after slow extensions"
 
 echo "── clients that pipeline and never read do not stall the server"
-python3 - "$PORT" <<'PY' &
+# How long the server gives one response (MIN_WRITE_RATE in its stream): the
+# timeout, plus a second per 16 KiB written. The kernel takes what its send
+# buffer holds from a client that never reads, more than a page, so the page
+# in progress can be all written when the writes stop: the bound is the
+# timeout, plus the page (its head and chunk sizes too) at 16 KiB a second,
+# plus a second for the close. It grows with the page.
+PAGE=$(curl -s "$H/" | wc -c)
+BOUND=$((TIMEOUT + (PAGE + 1024 + 16383) / 16384 + 1))
+python3 - "$PORT" "$((BOUND + 5))" <<'PY' &
 import socket, sys, time
 port = int(sys.argv[1]); socks = []
 for _ in range(3):
@@ -278,9 +286,10 @@ for _ in range(3):
     s.connect(("127.0.0.1", port))
     s.sendall(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n" * 30)  # the panel, 30 times, never read
     socks.append(s)
-time.sleep(14)
+time.sleep(int(sys.argv[2]))  # open past the server's bound: the server closes them
 PY
 PIPE=$!
+T0=$(date +%s.%N)
 sleep 1
 SLOWEST=0; CODES=""
 for _ in 1 2 3 4 5 6; do
@@ -293,10 +302,15 @@ done
 python3 -c "import sys; sys.exit(0 if $SLOWEST < 1 else 1)" && [ "${CODES# }" = "200 200 200 200 200 200" ] \
   && ok "/healthz answered 200 every time under 3 such clients, the slowest in ${SLOWEST}s" \
   || ko "/healthz under pipelining clients: ${CODES# }, slowest ${SLOWEST}s"
-sleep 6  # 10 s from the start: past the write timeout twice, and its linger
-LEFT=$(ss -Htn state established "( sport = :$PORT )" | wc -l)
-[ "$LEFT" = "0" ] && ok "the server closed all 3 pipelining connections within 10s" \
-  || ko "$LEFT server sockets still established after 10s"
+while :; do
+  LEFT=$(ss -Htn state established "( sport = :$PORT )" | wc -l)
+  AT=$(python3 -c "print(round($(date +%s.%N) - $T0, 1))")
+  [ "$LEFT" = "0" ] && break
+  python3 -c "import sys; sys.exit(0 if $AT < $BOUND else 1)" || break
+  sleep 0.2
+done
+[ "$LEFT" = "0" ] && ok "the server closed all 3 pipelining connections in ${AT}s (its bound for a page of $PAGE bytes: ${BOUND}s)" \
+  || ko "$LEFT server sockets still established after ${AT}s (its bound for a page of $PAGE bytes: ${BOUND}s)"
 wait $PIPE
 [ "$(healthz)" = "200" ] && ok "/healthz is 200 again" || ko "/healthz after pipelining"
 
