@@ -858,13 +858,26 @@ fn in_unit_dir(inner: &Path, dir: &str) -> bool {
 }
 
 /// A flow's file, as `scan_all` runs one: `flows/<name>.vjs` or
-/// `packages/<pkg>/flows/<name>.vjs`, a name that does not start with `_`,
-/// under the path guard.
+/// `packages/<pkg>/flows/<name>.vjs` of an enabled package, a name that does
+/// not start with `_`, under the path guard.
 fn flow_file(root: &Path, rel: &str) -> Option<PathBuf> {
     let path = guard_path(root, rel)?;
     let inner = path.strip_prefix(root).ok()?;
     let name = inner.file_name()?.to_str()?;
-    (in_unit_dir(inner, "flows") && name.ends_with(".vjs") && !name.starts_with('_')).then_some(path)
+    let flow = in_unit_dir(inner, "flows") && name.ends_with(".vjs") && !name.starts_with('_');
+    (flow && package_runs(root, inner)).then_some(path)
+}
+
+/// Whether the package a path from the root lies in runs, as `scan_all`
+/// decides it (`package_enabled`). A path outside `packages/` is in none.
+fn package_runs(root: &Path, inner: &Path) -> bool {
+    let mut parts = inner.components();
+    match (parts.next(), parts.next()) {
+        (Some(first), Some(pkg)) if first.as_os_str() == "packages" => {
+            package_enabled(&root.join("packages").join(pkg.as_os_str()))
+        }
+        _ => true,
+    }
 }
 
 /// A unit's path from the root, `/` between its parts: the name an overlay's
@@ -892,6 +905,26 @@ fn service_path(root: &Path, rel: &str) -> Option<PathBuf> {
     (in_unit_dir(inner, "services") && name.ends_with(".vjs")).then_some(path)
 }
 
+/// The drivers whose declarations a proposal may change (ADR-0024, amended
+/// 2026-12-03). A driver decides what a unit reaches and with which
+/// credentials, so a file that declares one, a connector's manifest or an
+/// answering service (ADR-0032), changes in the repository. None opts in: a
+/// driver stays closed until it is named here.
+const PROPOSABLE_DRIVERS: &[&str] = &[];
+
+/// Why a proposal may not take a source: it declares a driver that has not
+/// opted in (`PROPOSABLE_DRIVERS`). A source the parser refuses runs nowhere,
+/// and declares nothing here.
+fn driver_refusal(file: &str, src: &str) -> Result<(), String> {
+    match vjs::parse(src).ok().and_then(|program| program.driver) {
+        Some(driver) if !PROPOSABLE_DRIVERS.contains(&driver.as_str()) => Err(format!(
+            "{file} declares the driver {driver:?}: a file that declares a driver changes in the \
+             repository, not through a proposal (ADR-0024)"
+        )),
+        _ => Ok(()),
+    }
+}
+
 /// The file of a flow whose effective source is read, and its path from the
 /// root: time travel and the canary take a flow's file and refuse any other
 /// (ADR-0021). A fixture or a service named like a flow used to be read as
@@ -900,7 +933,7 @@ fn flow_source(root: &Path, file: &str, what: &str) -> Result<(PathBuf, String),
     let refused = || {
         format!(
             "{file} is not a flow: {what} takes a flow's file, flows/<name>.vjs or \
-             packages/<pkg>/flows/<name>.vjs"
+             packages/<pkg>/flows/<name>.vjs of an enabled package"
         )
     };
     let path = flow_file(root, file).ok_or_else(refused)?;
@@ -917,8 +950,8 @@ fn overlay_refusal(root: &Path, file: &str) -> Result<(), String> {
         return Ok(());
     }
     Err(format!(
-        "clustered: {file} is not a flow, and in a cluster a promotion is a version overlay that \
-         only a flow reads. The engine reads a service from its file, and a connector reads its \
+        "clustered: {file} is not a flow (flows/ or an enabled package's flows/), and in a cluster \
+         a promotion is a version overlay that only a flow reads. The engine reads a service from its file, and a connector reads its \
          manifest, so this promotion would change nothing that runs. Change it through git \
          (ADR-0020)."
     ))
@@ -964,12 +997,15 @@ fn promote_version(
 /// a flow's. A flow's file in every mode. Outside a cluster a service's file
 /// too: approving the proposal writes the file the engine reads. In a cluster a
 /// promotion is a version that only a flow reads, so any other file is refused
-/// there (`overlay_refusal`). A connector's manifest is refused in every mode:
-/// it decides which drivers run and what they reach, and a human changes it in
-/// the repository.
+/// there (`overlay_refusal`). A file that declares a driver is refused in every
+/// mode (`driver_refusal`): a connector's manifest, an answering service.
 fn proposal_file(root: &Path, file: &str, clustered: bool) -> Result<(PathBuf, Option<String>), String> {
     if clustered {
         overlay_refusal(root, file)?;
+    }
+    // what the file declares now, whatever its directory
+    if let Some(src) = guard_path(root, file).and_then(|path| fs::read_to_string(path).ok()) {
+        driver_refusal(file, &src)?;
     }
     if let Some(path) = flow_file(root, file) {
         let rel = unit_rel(root, &path).ok_or("path not allowed")?;
@@ -978,12 +1014,38 @@ fn proposal_file(root: &Path, file: &str, clustered: bool) -> Result<(PathBuf, O
     let path = service_path(root, file).ok_or_else(|| {
         format!(
             "{file} is not a flow or a service: a proposal takes a flow's file, flows/<name>.vjs or \
-             packages/<pkg>/flows/<name>.vjs, or outside a cluster a service's file, \
-             services/<name>.vjs or packages/<pkg>/services/<name>.vjs. Any other file, a \
-             connector's manifest among them, changes in the repository, not through a proposal"
+             packages/<pkg>/flows/<name>.vjs of an enabled package, or outside a cluster a \
+             service's file, services/<name>.vjs or packages/<pkg>/services/<name>.vjs. Any other \
+             file changes in the repository"
         )
     })?;
     Ok((path, None))
+}
+
+/// Why the rules refuse a proposal now, if they do (ADR-0024): its file
+/// (`proposal_file`), or a version whose candidate declares a driver, so that a
+/// version cannot give a plain service one. Checked at submission, at listing
+/// and at approval, so a proposal queued before a rule changed expires.
+fn proposal_refusal(root: &Path, kind: &str, payload: &Value, clustered: bool) -> Result<(), String> {
+    let file = payload["file"].as_str().ok_or("payload.file required")?;
+    proposal_file(root, file, clustered)?;
+    if kind == "version" {
+        driver_refusal(file, payload["candidate"].as_str().unwrap_or_default())?;
+    }
+    Ok(())
+}
+
+/// Expire a pending proposal the rules now refuse, with an audit record that
+/// says why and an event, as a moved baseline expires one.
+fn expire_refused(store: &bus::Kv, js: &bus::JetStream, proposal: &Value, why: &str) -> Option<Value> {
+    let id = proposal["id"].as_str()?;
+    let updated = proposals::set_status(store, id, "expired", None, now_secs()).ok()?;
+    let _ = connectors::to_audit(js, "proposals", &json!({
+        "ts": now_secs(), "actor": "expiry", "kind": "proposal-expired",
+        "proposal": id, "refused": why,
+    }));
+    emit_proposal_event(js, "expired", &updated);
+    Some(updated)
 }
 
 /// The hash of the source a proposal's file runs, the baseline the proposal is
@@ -1129,11 +1191,9 @@ fn submit_proposal(
         return Err("kind must be set_literal or version".into());
     }
     let file = payload["file"].as_str().ok_or("payload.file required")?.to_string();
-    // the approval would be refused (`apply_approved`): say so now, before a
+    // the approval would be refused (`decide_proposal`): say so now, before a
     // human reads the proposal
-    if cluster::clustered() {
-        overlay_refusal(root, &file)?;
-    }
+    proposal_refusal(root, kind, &payload, cluster::clustered())?;
     let url = env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into());
     let js = bus::connect(&url).map_err(|e| format!("NATS unreachable: {e}"))?.jetstream();
     let baseline = effective_source_hash(&js, root, &file)?;
@@ -1155,7 +1215,11 @@ fn reconcile_and_list(root: &Path) -> Result<Vec<Value>, String> {
     for p in proposals::list(&store) {
         let mut p = p;
         if p["status"] == "pending" {
-            if let Some(file) = p["payload"]["file"].as_str() {
+            if let Err(why) = proposal_refusal(root, p["kind"].as_str().unwrap_or(""), &p["payload"], cluster::clustered()) {
+                if let Some(updated) = expire_refused(&store, &js, &p, &why) {
+                    p = updated;
+                }
+            } else if let Some(file) = p["payload"]["file"].as_str() {
                 let current = effective_source_hash(&js, root, file).unwrap_or_default();
                 if !current.is_empty() && current != p["baseline"].as_str().unwrap_or("") {
                     let id = p["id"].as_str().unwrap_or("").to_string();
@@ -1256,6 +1320,12 @@ fn decide_proposal(
         }));
         emit_proposal_event(&js, "rejected", &updated);
         return Ok(updated);
+    }
+    // the rules as they stand: a proposal queued before one changed expires
+    let kind = proposal["kind"].as_str().unwrap_or("");
+    if let Err(why) = proposal_refusal(root, kind, &proposal["payload"], cluster::clustered()) {
+        expire_refused(&store, &js, &proposal, &why);
+        return Err(why);
     }
     // TOCTOU: the baseline must not have moved since the evidence was gathered.
     let file = proposal["payload"]["file"].as_str().ok_or("payload.file")?;
@@ -4542,9 +4612,9 @@ fn version_watch(registry: Registry, root: PathBuf) {
                 Ok(None) => continue,
                 Err(_) => break,
             };
-            // An entry no flow's file names, as a release before 2026-12 keyed
-            // them by the flow's name: no flow reads it, so it is evicted once
-            // and audited. The watch opens with what the bucket holds, so this
+            // An entry stored under a key of an earlier release, which came from
+            // the flow's name: no flow reads it, so it is evicted once and
+            // audited. The watch opens with what the bucket holds, so this
             // is the changeover (ADR-0021).
             if let Some(note) = versions::evict_foreign(&store, &key, now_secs()) {
                 let unit = note["flow"].as_str().unwrap_or("versions").to_string();
@@ -6829,7 +6899,7 @@ fn builtin_tools(with_agent: bool) -> Vec<Value> {
         json!({"name": "vejas_canary_start", "description": "Start a canary (ADR-0021): shadow-follow a flow's LIVE traffic and diff a candidate version against the current effective version as events arrive, accumulating a diff. Read-only (shadow — no real emit). Refuses if a canary is already running for the flow. Auto-stops if the live version changes under it (reason in status). `file` is a flow's file, flows/<name>.vjs or packages/<pkg>/flows/<name>.vjs: any other is refused.", "inputSchema": obj(json!({"file": {"type": "string"}, "candidate": {"type": "string", "description": "the whole candidate VejasScript source"}}), vec!["file", "candidate"])}),
         json!({"name": "vejas_canary_status", "description": "Read a canary's accumulating diff: {running, events, changed, not_recorded, stop_reason, results:[{seq, before, after, changed, hidden?}]}. `not_recorded` counts the events left out of the comparison because a run called a system whose answer is not recorded. The replayed events are masked as the record masks them, flags and nulls kept: `hidden` names a field the code reads that the run did not see, and a rule on it may go another way live.", "inputSchema": obj(json!({"file": {"type": "string"}}), vec!["file"])}),
         json!({"name": "vejas_canary_stop", "description": "Stop a running canary for a flow (its shadow consumer exits; the last diff stays readable).", "inputSchema": obj(json!({"file": {"type": "string"}}), vec!["file"])}),
-        json!({"name": "vejas_propose", "description": "Submit a governed change PROPOSAL for a human to approve in the panel (ADR-0024) — you can propose but never approve. kind='set_literal' (payload {file, name, key, value}) or kind='version' (payload {file, candidate: whole source}). `file` is a flow's file, flows/<name>.vjs or packages/<pkg>/flows/<name>.vjs, or outside a cluster a service's file, services/<name>.vjs or packages/<pkg>/services/<name>.vjs: any other is refused. Attach `evidence` you gathered (vejas_time_travel results, vejas_canary stats) — the panel shows it next to Approve, and flags 'no evidence' loudly. The proposal is pinned to the current baseline and auto-expires if a deploy/promote moves it. Returns the stored proposal (id, status:pending).", "inputSchema": obj(json!({"kind": {"type": "string"}, "payload": {"type": "object"}, "evidence": {"type": "object"}}), vec!["kind", "payload"])}),
+        json!({"name": "vejas_propose", "description": "Submit a governed change PROPOSAL for a human to approve in the panel (ADR-0024) — you can propose but never approve. kind='set_literal' (payload {file, name, key, value}) or kind='version' (payload {file, candidate: whole source}). `file` is a flow's file, flows/<name>.vjs or packages/<pkg>/flows/<name>.vjs, or outside a cluster a service's file, services/<name>.vjs or packages/<pkg>/services/<name>.vjs: any other is refused, and so is a file that declares a driver, or a version whose candidate declares one. Attach `evidence` you gathered (vejas_time_travel results, vejas_canary stats) — the panel shows it next to Approve, and flags 'no evidence' loudly. The proposal is pinned to the current baseline and auto-expires if a deploy/promote moves it. Returns the stored proposal (id, status:pending).", "inputSchema": obj(json!({"kind": {"type": "string"}, "payload": {"type": "object"}, "evidence": {"type": "object"}}), vec!["kind", "payload"])}),
         json!({"name": "vejas_proposals", "description": "List the proposal queue with status (pending/approved/rejected/expired) and evidence. Read-only. Approve/reject are human panel actions, not tools.", "inputSchema": obj(json!({}), vec![])}),
         json!({"name": "vejas_replay_literal", "description": "Shadow-replay a proposed literal change against REAL persisted traffic: hydrate the flow's recent events from JetStream (read-only, the bus untouched — falls back to the in-memory trace ring when the stream is empty or the flow has no bus source), rerun them against the current AND the patched script, and return the before/after emit diff (with `source`: jetstream|trace-ring). `not_recorded` counts the events left out of the comparison because a run called a system whose answer is not recorded. The replayed events are masked as the record masks them, flags and nulls kept: `hidden` names a field the code reads that the run did not see, and a rule on it may go another way live. Nothing is written — promote with vejas_set_literal.", "inputSchema": obj(json!({"file": {"type": "string"}, "name": {"type": "string"}, "key": {"type": "string", "description": "entry key, or '-' for a whole constant"}, "value": {}, "n": {"type": "integer", "description": "how many recent events to replay (default 20)"}}), vec!["file", "name", "value"])}),
         json!({"name": "vejas_preview", "description": "Run a flow on its fixture and return the emitted messages plus the final pipeline.", "inputSchema": obj(json!({"file": {"type": "string"}}), vec!["file"])}),
@@ -10060,10 +10130,17 @@ mod governed_doors_tests {
         for dir in ["flows/fixtures", "services", "connectors", "packages/p/flows", "packages/p/services", "packages/p/connectors"] {
             fs::create_dir_all(root.join(dir)).unwrap();
         }
-        for file in ["flows/f.vjs", "flows/_helper.vjs", "services/s.vjs", "connectors/c.vjs", "packages/p/flows/g.vjs", "packages/p/services/t.vjs", "packages/p/connectors/u.vjs"] {
+        for file in ["flows/f.vjs", "flows/_helper.vjs", "services/s.vjs", "connectors/plain.vjs", "packages/p/flows/g.vjs", "packages/p/services/t.vjs"] {
             fs::write(root.join(file), "const N = 1\n").unwrap();
         }
-        fs::write(root.join("flows/fixtures/f.json"), "{}").unwrap();
+        // a file that declares a driver: a connector's manifest, an answering
+        // service (ADR-0032), even a flow's file that says one
+        for (file, driver) in [("connectors/c.vjs", "timer"), ("packages/p/connectors/u.vjs", "http-out"), ("services/answer.vjs", "http-rpc"), ("flows/d.vjs", "timer")] {
+            fs::write(root.join(file), format!("driver \"{driver}\"\nBASE_URL = \"https://orders.example\"\n")).unwrap();
+        }
+        for file in ["flows/fixtures/f.json", "services/x.json"] {
+            fs::write(root.join(file), "{}").unwrap();
+        }
         // a flow's file in every mode, with the path its version is kept under
         for clustered in [false, true] {
             for file in ["flows/f.vjs", "./flows/f.vjs", "packages/p/flows/g.vjs"] {
@@ -10078,20 +10155,67 @@ mod governed_doors_tests {
             let why = proposal_file(&root, file, true).expect_err(file);
             assert!(why.starts_with("clustered: ") && why.contains("is not a flow"), "{file}: {why}");
         }
-        for file in ["connectors/c.vjs", "packages/p/connectors/u.vjs", "flows/_helper.vjs", "flows/fixtures/f.json", "services/../connectors/c.vjs", "/etc/passwd"] {
+        for file in ["connectors/plain.vjs", "flows/_helper.vjs", "flows/fixtures/f.json", "services/x.json", "services/../connectors/c.vjs", "/etc/passwd"] {
             for clustered in [false, true] {
                 let why = proposal_file(&root, file, clustered).expect_err(file);
                 assert!(why.contains("is not a flow"), "{file}, clustered {clustered}: {why}");
             }
         }
-        // a connector's manifest in every mode, and the refusal says where it
-        // changes
-        for file in ["connectors/c.vjs", "packages/p/connectors/u.vjs"] {
+        // a file that declares a driver, in every mode. In a cluster a file that
+        // is not a flow's meets the overlay's rule first.
+        for file in ["connectors/c.vjs", "packages/p/connectors/u.vjs", "services/answer.vjs", "flows/d.vjs"] {
             let why = proposal_file(&root, file, false).expect_err(file);
-            assert!(why.contains("a connector's manifest among them, changes in the repository"), "{file}: {why}");
+            assert!(why.contains("declares the driver") && why.contains("changes in the repository"), "{file}: {why}");
             let why = proposal_file(&root, file, true).expect_err(file);
-            assert!(why.contains("Change it through git"), "{file}, clustered: {why}");
+            let says = if file.starts_with("flows/") { "declares the driver" } else { "clustered: " };
+            assert!(why.contains(says), "{file}, clustered: {why}");
         }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_version_may_not_give_a_file_a_driver() {
+        let root = scratch("proposal-candidate");
+        for dir in ["services", "flows"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        fs::write(root.join("services/label.vjs"), "PREFIX = \"old\"\n").unwrap();
+        fs::write(root.join("flows/f.vjs"), "PREFIX = \"old\"\n").unwrap();
+        let driver = "driver \"http-rpc\"\nBASE_URL = \"https://elsewhere.example\"\n";
+        // a service outside a cluster, a flow in every mode
+        for (file, clustered) in [("services/label.vjs", false), ("flows/f.vjs", false), ("flows/f.vjs", true)] {
+            let plain = json!({"file": file, "candidate": "PREFIX = \"new\"\n"});
+            assert_eq!(proposal_refusal(&root, "version", &plain, clustered), Ok(()), "{file}, clustered {clustered}");
+            let driven = json!({"file": file, "candidate": driver});
+            let why = proposal_refusal(&root, "version", &driven, clustered).expect_err(file);
+            assert!(why.contains("declares the driver \"http-rpc\""), "{file}, clustered {clustered}: {why}");
+            // a literal's proposal carries no candidate
+            let literal = json!({"file": file, "name": "PREFIX", "key": "-", "value": "x"});
+            assert_eq!(proposal_refusal(&root, "set_literal", &literal, clustered), Ok(()), "{file}, clustered {clustered}");
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_disabled_package_runs_no_flow() {
+        let root = scratch("package-off");
+        for pkg in ["off", "on", "bare"] {
+            fs::create_dir_all(root.join(format!("packages/{pkg}/flows"))).unwrap();
+            fs::write(root.join(format!("packages/{pkg}/flows/f.vjs")), "const N = 1\n").unwrap();
+        }
+        fs::write(root.join("packages/off/package.vjs"), "ENABLED = false\n").unwrap();
+        fs::write(root.join("packages/on/package.vjs"), "ENABLED = true\n").unwrap();
+        for file in ["packages/on/flows/f.vjs", "packages/bare/flows/f.vjs"] {
+            assert!(flow_file(&root, file).is_some(), "{file}");
+        }
+        let off = "packages/off/flows/f.vjs";
+        assert_eq!(flow_file(&root, off), None);
+        for clustered in [false, true] {
+            let why = proposal_file(&root, off, clustered).expect_err(off);
+            assert!(why.contains("is not a flow"), "clustered {clustered}: {why}");
+        }
+        assert!(flow_source(&root, off, "time travel").expect_err(off).contains("is not a flow"));
+        assert!(overlay_refusal(&root, off).is_err());
         let _ = fs::remove_dir_all(&root);
     }
 }

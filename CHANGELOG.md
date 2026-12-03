@@ -123,10 +123,14 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   and the flow runs its file. The content stays in `VEJAS_VERSIONS`
   history: promote it again once every instance runs this release, and
   promote nothing while both releases run.
-- **A proposal no longer takes a connector's manifest, in any mode**
-  (ADR-0024): change it in the repository. A manifest decides which drivers
-  run and what they reach. Outside a cluster a proposal used to take one,
-  and approving it rewrote the manifest.
+- **A proposal no longer takes a file that declares a driver, in any mode**
+  (ADR-0024, amended): a connector's manifest, or an answering service such
+  as an `http-rpc` one (ADR-0032). Change it in the repository. A driver
+  decides what a unit reaches and with which credentials, and a `version`
+  whose candidate declares one is refused too. Outside a cluster a proposal
+  used to take both, and approving it rewrote the file. A pending proposal
+  the rules now refuse expires, with an audit record (`proposal-expired`,
+  with `refused`).
 - **`envelope` is the runtime's name in a bus flow** (ADR-0042): a flow
   that read an event field named `envelope` as a bare variable now reads its
   message's key, headers, time and id there, and reads the field as
@@ -243,8 +247,9 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   now leaves a stale version where it is; the flow's own supervisor evicts
   it on the revision it read and audits it. A version's key is its flow's
   file path, hashed, so two files never share one. Time travel and the
-  canary take a flow's file and refuse any other. A proposal takes a
-  flow's file, or outside a cluster a service's file.
+  canary take the file of a flow that runs, in `flows/` or an enabled
+  package's `flows/`, and refuse any other. A proposal takes such a file,
+  or outside a cluster a service's file.
 
 ## [0.8.0] — 2026-11-27
 

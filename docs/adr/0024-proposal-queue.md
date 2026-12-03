@@ -155,3 +155,24 @@ exactly one step: the meaning.
    Real RBAC/SSO is acte-5 territory — this ADR must not block on it, only
    leave the `approved_by` field ready.
 3. Bounds: KV history depth, expired-proposal retention.
+
+## Amendment (2026-12-03): a proposal does not take a file that declares a driver
+
+A driver decides what a unit reaches and with which credentials. A
+connector's manifest declares one, and so does an answering service
+(ADR-0032: `driver "http-rpc"`, its `BASE_URL`, and `HEADERS` that may carry
+`secret()`). A proposal does not take such a file, in any mode, and a
+`version` whose candidate declares a driver is refused too, so a version
+cannot give a plain service one. Such a file changes in the repository. A
+driver may opt in by name later (`PROPOSABLE_DRIVERS`). None does, so a new
+driver stays closed until it is named.
+
+In governed mode the panel's edit (`/surface/set`) is refused to everyone
+and the panel submits no proposal, so a human changes such a file in the
+repository there, as before.
+
+The rules are checked when a proposal is submitted, when the queue is
+listed and when a proposal is approved. A pending proposal they refuse, one
+queued before a rule changed, expires with an audit record
+(`proposal-expired`, with `refused`) and an event, as a moved baseline
+expires one.

@@ -121,16 +121,17 @@ the panel's poll of the queue deleted each new one within seconds. Now:
   a delete on the revision it read: the first detector wins, writes the one
   audit record (`overlay-evicted`, reason `superseded`), and a version
   promoted since is kept.
-- Time travel and the canary take a flow's file (`flows/` or a package's
-  `flows/`) and refuse any other, in every mode. A proposal takes a flow's
-  file, its baseline the flow's effective source, and outside a cluster a
-  service's file, its baseline the file the engine reads (ADR-0024).
-- The changeover: the version watch evicts, once, each entry whose key names
-  no flow's file, with an audit record (reason `changeover`) and a note at
-  `GET /evictions`. A version promoted before the upgrade stops running then;
-  its content stays in the history, to promote again. ADR-0024 accepted the
-  same cost for its hash change. An older instance reads only the old keys,
-  so nothing is promoted while both releases run.
+- Time travel and the canary take a flow's file (`flows/` or an enabled
+  package's `flows/`) and refuse any other, in every mode. A proposal takes
+  a flow's file, its baseline the flow's effective source, and outside a
+  cluster a service's file that declares no driver, its baseline the file
+  the engine reads (ADR-0024, amended 2026-12-03).
+- The changeover: the version watch evicts, once, each entry stored under a
+  key of an earlier release, with an audit record (reason `changeover`) and
+  a note at `GET /evictions`. A version promoted before the upgrade stops
+  running then; its content stays in the history, to promote again.
+  ADR-0024 accepted the same cost for its hash change. An older instance
+  reads only the old keys, so nothing is promoted while both releases run.
 
 ### Time-travel and canary are one shadow engine, two traffic sources
 

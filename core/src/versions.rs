@@ -233,9 +233,8 @@ pub fn evict_foreign<S: Store + ?Sized>(store: &S, key: &str, ts: u64) -> Option
         "parent": record["parent"], "ts": ts,
     });
     eprintln!(
-        "[vejas] VEJAS_VERSIONS entry {key} EVICTED — its key names no flow's file \
-         (an earlier release's key); its flow runs its file, content kept in \
-         VEJAS_VERSIONS history"
+        "[vejas] VEJAS_VERSIONS entry {key} EVICTED — it is stored under a key of an \
+         earlier release; its flow runs its file, content kept in VEJAS_VERSIONS history"
     );
     note_eviction(note.clone());
     Some(note)

@@ -69,7 +69,12 @@ system and never holds a real secret (ADR-0034).
    flow is checked. An argument may not take the name of a constant: the
    declaration's settings are its own, so a flow does not choose where the
    service's credentials go. The declaration's constants are business literals
-   (ADR-0016), so `BASE_URL` can change live like any other.
+   (ADR-0016), so `BASE_URL` can change live like any other: from the panel,
+   by whoever holds the write token, outside governed mode and outside a
+   cluster. An agent's proposal does not take it, in any mode: a file that
+   declares a driver is not proposable (ADR-0024, amended 2026-12-03). In
+   governed mode, where the panel's edit is refused to everyone, and in a
+   cluster, a human changes it in the repository.
 
 2. **What comes back.** For `http-rpc`, `{status, body, headers}`, with
    `body` parsed when the response is JSON and a text otherwise. A status

@@ -47,7 +47,8 @@ and its emits are *never* published. You are comparing outcomes, not
 double-sending them.
 
 Both take a flow's file, `flows/<name>.vjs` or
-`packages/<pkg>/flows/<name>.vjs`, and refuse any other.
+`packages/<pkg>/flows/<name>.vjs` of an enabled package, and refuse any
+other.
 
 ## In a cluster, a promote is a version
 

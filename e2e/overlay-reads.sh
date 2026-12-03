@@ -9,6 +9,10 @@
 #   - time travel and the canary take a flow's file and refuse any other, in
 #     a single instance too; a proposal takes a flow's file, and outside a
 #     cluster a service's file, whose approval writes the file;
+#   - a proposal never takes a file that declares a driver, a connector's
+#     manifest or an answering service, nor a version that gives a file one;
+#     a pending proposal the rules refuse expires, audited, and is not
+#     applied;
 #   - a reader ignores a stale overlay and leaves it; the flow's supervisor
 #     evicts it when the flow starts on another file, and audits it;
 #   - an overlay's key is its file's path, hashed: two files never share one;
@@ -254,8 +258,19 @@ curl -s "$H/evictions" | grep -q 'flow_route' && ok "GET /evictions shows it" ||
 
 echo "── a single instance: a proposal names a flow's file or a service's"
 kill $RT 2>/dev/null; wait $RT 2>/dev/null
-mkdir -p "$R/services"
+mkdir -p "$R/services" "$R/connectors"
 printf '# service: label\nPREFIX = "old"\nlabel = f"{PREFIX}-{x}"\n' > "$R/services/label.vjs"
+# what declares a driver: an answering service (ADR-0032), whose constants say
+# where its credentials go, and a connector that reaches nothing outside
+cat > "$R/services/get_order.vjs" <<'VJS'
+# service: get_order
+driver "http-rpc"
+BASE_URL = "https://orders.example"
+METHOD = "GET"
+URL = "{BASE_URL}/orders/{id}"
+HEADERS = {Authorization: secret("orders/token")}
+VJS
+printf '# connector: tick\ndriver "timer"\nSUBJECT = "vx.ov.tick"\nINTERVAL_SECS = 3600\n' > "$R/connectors/tick.vjs"
 SINGLE=1 start
 OUT=$(mcp vejas_propose '{"kind":"set_literal","payload":{"file":"flows/fixtures/route.json","name":"LEVEL","key":"-","value":9}}')
 refused "a single instance: vejas_propose on the fixture" "$OUT"
@@ -264,6 +279,27 @@ case "$OUT" in
   "OK "*'"id":"p-'*) ok "a single instance: a proposal for a flow is queued" ;;
   *) ko "a single instance: vejas_propose on flows/route.vjs answered: ${OUT:0:160}" ;;
 esac
+declined(){ # what the case did, what it answered
+  case "$2" in
+    "ERR "*"declares the driver"*) ok "$1: refused, with why" ;;
+    *) ko "$1 answered: ${2:0:160}" ;;
+  esac
+}
+# a version's arguments for vejas_propose: the file, then the candidate
+version(){
+  python3 -c 'import json, sys
+print(json.dumps({"kind": "version", "payload": {"file": sys.argv[1], "candidate": sys.argv[2]}}))' "$1" "$2"
+}
+# a plain service's file, given a driver
+DRIVEN=$(printf '# service: label\ndriver "http-rpc"\nBASE_URL = "https://elsewhere.example"\nMETHOD = "GET"\nURL = "{BASE_URL}/x"\n')
+OUT=$(mcp vejas_propose '{"kind":"set_literal","payload":{"file":"connectors/tick.vjs","name":"INTERVAL_SECS","key":"-","value":7200}}')
+declined "a single instance: a literal of a connector's manifest" "$OUT"
+OUT=$(mcp vejas_propose '{"kind":"set_literal","payload":{"file":"services/get_order.vjs","name":"BASE_URL","key":"-","value":"https://elsewhere.example"}}')
+declined "a single instance: a literal of a service that declares a driver" "$OUT"
+OUT=$(mcp vejas_propose "$(version services/get_order.vjs "$(sed -e 's/"GET"/"POST"/' -e 's|/orders/{id}|/x|' "$R/services/get_order.vjs")")")
+declined "a single instance: a version of a service that declares a driver" "$OUT"
+OUT=$(mcp vejas_propose "$(version services/label.vjs "$DRIVEN")")
+declined "a single instance: a version that gives a plain service a driver" "$OUT"
 # outside a cluster, approving a proposal writes the file the engine reads,
 # so a service's literal can be proposed and approved
 OUT=$(mcp vejas_propose '{"kind":"set_literal","payload":{"file":"services/label.vjs","name":"PREFIX","key":"-","value":"new"}}')
@@ -276,6 +312,35 @@ if [ "${OUT:0:3}" = "OK " ] && [ -n "$ID" ]; then
     || ko "a single instance: approving it answered $C: $(head -c 200 "$S/body"); the file holds $(grep PREFIX "$R/services/label.vjs")"
 else
   ko "a single instance: vejas_propose on services/label.vjs answered: ${OUT:0:160}"
+fi
+
+echo "── a pending proposal the rules now refuse expires, audited, and is not applied"
+# as one queued before the rules changed: a literal of a connector's manifest
+printf '{"id":"p-before","kind":"set_literal","payload":{"file":"connectors/tick.vjs","name":"INTERVAL_SECS","key":"-","value":7200},"author":"mcp","created_at":%s,"baseline":"%s","evidence":{},"status":"pending"}' \
+  "$(date +%s)" "$(fnv "$R/connectors/tick.vjs")" | nats -s "$NATS" kv put VEJAS_PROPOSALS p-before > /dev/null 2>&1
+STATUS=$(curl -s "$H/proposals" | python3 -c 'import json, sys
+print(next((p["status"] for p in json.load(sys.stdin)["proposals"] if p["id"] == "p-before"), "none"))' 2>/dev/null)
+if [ "$STATUS" = expired ] && audit | grep '"proposal-expired"' | grep '"p-before"' | grep -q 'declares the driver'; then
+  ok "a single instance: listing the queue expires it, with an audit record that says why"
+else
+  ko "a single instance: p-before is '$STATUS' after GET /proposals, its audit: $(audit | grep '"p-before"' | head -c 200)"
+fi
+# and a version that gives a plain service a driver, approved with no listing
+# first: the approval checks the rules too
+python3 - "$DRIVEN" "$(fnv "$R/services/label.vjs")" "$(date +%s)" > "$S/p-driven.json" <<'PY'
+import json, sys
+print(json.dumps({"id": "p-driven", "kind": "version",
+                  "payload": {"file": "services/label.vjs", "candidate": sys.argv[1] + "\n"},
+                  "author": "mcp", "created_at": int(sys.argv[3]), "baseline": sys.argv[2],
+                  "evidence": {}, "status": "pending"}))
+PY
+nats -s "$NATS" kv put VEJAS_PROPOSALS p-driven < "$S/p-driven.json" > /dev/null 2>&1
+BEFORE=$(fnv "$R/services/label.vjs")
+C=$(post -H "X-Approval-Token: $HUMAN" "$H/proposals/p-driven/approve")
+if [ "$C" = 422 ] && grep -q 'declares the driver' "$S/body" && [ "$(fnv "$R/services/label.vjs")" = "$BEFORE" ]; then
+  ok "a single instance: approving it is refused, and the service's file is unchanged"
+else
+  ko "a single instance: approving p-driven answered $C: $(head -c 200 "$S/body"); label.vjs has $(grep -c '^driver' "$R/services/label.vjs") driver line"
 fi
 
 [ $fail -eq 0 ] && echo "READING A SOURCE CHANGES NOTHING" || echo "OVERLAY REGRESSION — do not ship"
