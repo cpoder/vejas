@@ -263,6 +263,8 @@ fn envelope_of(properties: &AmqpProperties, dedupe: Option<(&str, &str)>) -> Env
         time: properties.timestamp().and_then(|secs| i64::try_from(secs).ok()).map(|secs| secs.saturating_mul(1000)),
         id,
         implicit,
+        // the message's own timestamp property
+        time_from_field: false,
     }
 }
 
@@ -1222,6 +1224,7 @@ mod tests {
             time: Some(1_000),
             id: Some("amqp:u:q:m-1".into()),
             implicit: true,
+            time_from_field: false,
         };
         assert_eq!(beside(&carried), 117);
         let (whole, without, alone) = ("w".repeat(60), "h".repeat(120), "a".repeat(150));
@@ -1444,6 +1447,7 @@ mod tests {
             time: Some(1_795_774_500_123),
             id: Some("VEJAS:42:0:flow:orders".into()),
             implicit: false,
+            time_from_field: false,
         };
         let (properties, notes) = properties_of(&carried);
         assert!(notes.is_empty());
@@ -1493,6 +1497,7 @@ mod tests {
             time: Some(1_000),
             id: Some("VEJAS:1".into()),
             implicit,
+            time_from_field: false,
         };
         // http-in's own request headers: no sink sends them on, and none says it drops them
         let let_in = came(true);

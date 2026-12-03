@@ -16,6 +16,13 @@ pub const MSG_ID: &str = "Nats-Msg-Id";
 /// The header that marks a message's headers as a source's own (http-in's
 /// request headers): a flow reads them, no sink sends them on ([`Envelope::implicit`]).
 pub const IMPLICIT: &str = "Vejas-Implicit";
+/// The header that says, beside [`TIME`], that the time was read from a
+/// field of the payload ([`Envelope::time_from_field`]), where kafka-in's
+/// `TIME_FIELD` names it (ADR-0044, point 4). Without it, the time is the
+/// one the source's protocol gave.
+pub const TIME_SOURCE: &str = "Vejas-Time-Source";
+/// The value of [`TIME_SOURCE`] for a time read from the payload.
+pub const TIME_FROM_FIELD: &str = "field";
 
 /// At most this many headers on one emit (ADR-0043, point 2).
 pub const MAX_HEADERS: usize = 64;
@@ -41,6 +48,12 @@ pub struct Envelope {
     /// on an emit (ADR-0042). A relay from http-in to a sink sends what it
     /// sent before headers went on the bus.
     pub implicit: bool,
+    /// The time was read from a field of the payload, not given by the
+    /// source's protocol: written as [`TIME_SOURCE`] beside [`TIME`]
+    /// (ADR-0044, point 4). A source sets it, never a flow: an emit's
+    /// options have no place for it, and [`TIME_SOURCE`] is a name an emit
+    /// cannot set. Without a time it means nothing.
+    pub time_from_field: bool,
 }
 
 /// Which parts of an envelope a sink has a place for (ADR-0043, point 3).
@@ -116,6 +129,7 @@ impl Envelope {
             time: self.time.filter(|_| carries.time),
             id: self.id.clone().filter(|_| carries.id),
             implicit: false,
+            time_from_field: self.time_from_field && carries.time && self.time.is_some(),
         }
     }
 
@@ -255,7 +269,9 @@ impl Envelope {
     }
 
     /// What a dead letter keeps of it, and a shown run lists: the parts set,
-    /// none of the others. Null when nothing is set.
+    /// none of the others. Null when nothing is set. A header name set twice,
+    /// as a Kafka record may carry it, keeps its values joined with ", " in
+    /// the order they came, as [`Envelope::own_headers`] reads them.
     pub fn to_kept(&self) -> serde_json::Value {
         if self.is_empty() {
             return serde_json::Value::Null;
@@ -265,15 +281,25 @@ impl Envelope {
             kept.insert("key".into(), key.clone().into());
         }
         if !self.headers.is_empty() {
-            kept.insert(
-                "headers".into(),
-                serde_json::Value::Object(
-                    self.headers.iter().map(|(n, v)| (n.clone(), serde_json::Value::String(v.clone()))).collect(),
-                ),
-            );
+            let mut headers = serde_json::Map::new();
+            for (name, value) in &self.headers {
+                match headers.get_mut(name) {
+                    Some(serde_json::Value::String(seen)) => {
+                        seen.push_str(", ");
+                        seen.push_str(value);
+                    }
+                    _ => {
+                        headers.insert(name.clone(), serde_json::Value::String(value.clone()));
+                    }
+                }
+            }
+            kept.insert("headers".into(), serde_json::Value::Object(headers));
         }
         if let Some(time) = self.time {
             kept.insert("time".into(), time.into());
+            if self.time_from_field {
+                kept.insert("time_source".into(), TIME_FROM_FIELD.into());
+            }
         }
         if let Some(id) = &self.id {
             kept.insert("id".into(), id.clone().into());
@@ -295,6 +321,7 @@ impl Envelope {
             time: kept["time"].as_i64(),
             id: kept["id"].as_str().map(str::to_string),
             implicit: kept["implicit"].as_bool().unwrap_or(false),
+            time_from_field: kept["time"].is_i64() && kept["time_source"].as_str() == Some(TIME_FROM_FIELD),
         }
     }
 }
@@ -459,7 +486,7 @@ mod tests {
 
     #[test]
     fn what_a_sink_does_not_carry_is_named() {
-        let e = Envelope { key: Some("k".into()), headers: vec![("h".into(), "v".into())], time: Some(1), id: Some("i".into()), implicit: false };
+        let e = Envelope { key: Some("k".into()), headers: vec![("h".into(), "v".into())], time: Some(1), id: Some("i".into()), ..Envelope::default() };
         assert_eq!(e.not_carried(Carries::NOTHING), vec!["key", "headers", "time"]);
         assert_eq!(e.not_carried(Carries { headers: true, ..Carries::NOTHING }), vec!["key", "time"]);
         assert!(e.not_carried(Carries::ALL).is_empty());
@@ -557,8 +584,50 @@ mod tests {
 
     #[test]
     fn a_kept_envelope_comes_back_the_same() {
-        let e = Envelope { key: Some("k".into()), headers: vec![("h".into(), "v".into())], time: Some(7), id: Some("s:1:0:u".into()), implicit: true };
+        let e = Envelope {
+            key: Some("k".into()),
+            headers: vec![("h".into(), "v".into())],
+            time: Some(7),
+            id: Some("s:1:0:u".into()),
+            implicit: true,
+            time_from_field: false,
+        };
         assert_eq!(Envelope::from_kept(&e.to_kept()), e);
         assert_eq!(Envelope::default().to_kept(), serde_json::Value::Null);
+        // a time read from the payload says so, kept and back
+        let field = Envelope { time_from_field: true, ..e.clone() };
+        assert_eq!(field.to_kept()["time_source"], "field");
+        assert_eq!(Envelope::from_kept(&field.to_kept()), field);
+        assert!(e.to_kept().get("time_source").is_none());
+        // with no time, the mark means nothing and is not kept
+        let untimed = Envelope { time: None, time_from_field: true, ..e };
+        assert!(untimed.to_kept().get("time_source").is_none());
+        assert!(!Envelope::from_kept(&untimed.to_kept()).time_from_field);
+    }
+
+    #[test]
+    fn a_repeated_header_is_kept_joined_in_the_order_it_came() {
+        let e = Envelope {
+            headers: vec![("b".into(), "1".into()), ("a".into(), "x".into()), ("b".into(), "2".into())],
+            ..Envelope::default()
+        };
+        assert_eq!(e.to_kept()["headers"], serde_json::json!({"a": "x", "b": "1, 2"}));
+        // read back as a message's own headers read: one name, its values joined
+        let mut back = Envelope::from_kept(&e.to_kept()).headers;
+        back.sort();
+        assert_eq!(back, vec![("a".to_string(), "x".to_string()), ("b".into(), "1, 2".into())]);
+    }
+
+    #[test]
+    fn the_time_source_follows_the_time_a_sink_sends() {
+        let e = Envelope { time: Some(5), time_from_field: true, ..Envelope::default() };
+        assert!(e.sent_by(Carries::ALL).time_from_field);
+        let untimed = e.sent_by(Carries { key: true, ..Carries::NOTHING });
+        assert_eq!((untimed.time, untimed.time_from_field), (None, false));
+        // the name is the runtime's: no flow sets it, no source lets it in
+        assert!(reserved(TIME_SOURCE));
+        assert!(check_header(TIME_SOURCE, TIME_FROM_FIELD).unwrap_err().contains("the bus's or the runtime's"));
+        let (own, left_out) = Envelope::own_headers_bounded(vec![(TIME_SOURCE.to_string(), TIME_FROM_FIELD.to_string())], 0);
+        assert_eq!((own.len(), left_out), (0, 0));
     }
 }

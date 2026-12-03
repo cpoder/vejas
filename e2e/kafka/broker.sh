@@ -81,7 +81,10 @@ start() {
     echo "transaction.state.log.replication.factor=1"
     echo "transaction.state.log.min.isr=1"
     echo "group.initial.rebalance.delay.ms=0"
-    echo "auto.create.topics.enable=false"
+    # the broker's default: it creates a topic a metadata request names and
+    # lets it create. The client never lets it (ADR-0044), and
+    # a_missing_topic_is_never_created checks that against this broker.
+    echo "auto.create.topics.enable=true"
   } > "$dir/server.properties"
 
   cat > "$dir/start.sh" <<START

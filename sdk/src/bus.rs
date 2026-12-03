@@ -1102,6 +1102,7 @@ fn envelope_headers(
     const TIME: HeaderName = HeaderName::from_static(envelope::TIME);
     const MSG_ID: HeaderName = HeaderName::from_static(envelope::MSG_ID);
     const IMPLICIT: HeaderName = HeaderName::from_static(envelope::IMPLICIT);
+    const TIME_SOURCE: HeaderName = HeaderName::from_static(envelope::TIME_SOURCE);
     let time = envelope.time.map(|t| t.to_string());
     let size = payload_len + 12 + envelope_len(envelope);
     if size > limit {
@@ -1112,15 +1113,21 @@ fn envelope_headers(
         .map(trace_headers)
         .filter(|traced| size + headers_len(traced) - 12 <= limit)
         .unwrap_or_default();
+    // appended: a name set twice, as a Kafka record may carry it, goes on
+    // the bus twice, in order, and a reader joins its values
+    // ([`Envelope::own_headers`])
     for (name, value) in &envelope.headers {
         let name: HeaderName = name.parse().map_err(|_| format!("{name:?} is not a header name"))?;
-        headers.insert(name, value.as_str());
+        headers.append(name, value.as_str());
     }
     if let Some(key) = &envelope.key {
         headers.insert(KEY, key.as_str());
     }
     if let Some(time) = time {
         headers.insert(TIME, time);
+        if envelope.time_from_field {
+            headers.insert(TIME_SOURCE, envelope::TIME_FROM_FIELD);
+        }
     }
     if let Some(id) = &envelope.id {
         headers.insert(MSG_ID, id.as_str());
@@ -1143,6 +1150,11 @@ fn envelope_len(envelope: &Envelope) -> usize {
     envelope.headers.iter().map(|(n, v)| line(n, v.len())).sum::<usize>()
         + envelope.key.as_deref().map_or(0, |k| line(envelope::KEY, k.len()))
         + envelope.time.map_or(0, |t| line(envelope::TIME, digits(t)))
+        + if envelope.time.is_some() && envelope.time_from_field {
+            line(envelope::TIME_SOURCE, envelope::TIME_FROM_FIELD.len())
+        } else {
+            0
+        }
         + envelope.id.as_deref().map_or(0, |i| line(envelope::MSG_ID, i.len()))
         + if envelope.implicit && !envelope.headers.is_empty() {
             line(envelope::IMPLICIT, IMPLICIT_HEADERS.len())
@@ -1179,9 +1191,12 @@ fn envelope_of(headers: Option<&HeaderMap>) -> Envelope {
             );
         }
     }
+    let time: Option<i64> = header(headers, envelope::TIME).and_then(|t| t.trim().parse().ok());
     Envelope {
         key,
-        time: header(headers, envelope::TIME).and_then(|t| t.trim().parse().ok()),
+        time_from_field: time.is_some()
+            && header(headers, envelope::TIME_SOURCE).is_some_and(|v| v.trim().eq_ignore_ascii_case(envelope::TIME_FROM_FIELD)),
+        time,
         id: header(headers, envelope::MSG_ID).map(str::to_string),
         implicit: !own.is_empty() && header(headers, envelope::IMPLICIT).is_some_and(|v| v.eq_ignore_ascii_case(IMPLICIT_HEADERS)),
         headers: own,
@@ -1674,10 +1689,11 @@ impl JetStream {
             headers.insert(REPLAY_OF, seq.to_string().as_str());
         }
         let own = envelope_headers(envelope, None, 0, usize::MAX)?.unwrap_or_default();
+        // appended: each value of a name set twice goes back
         let merge = |headers: &mut HeaderMap| {
             for (name, values) in own.iter() {
                 for value in values {
-                    headers.insert(name.clone(), value.clone());
+                    headers.append(name.clone(), value.clone());
                 }
             }
         };
@@ -2428,6 +2444,47 @@ mod tests {
     }
 
     #[test]
+    fn a_repeated_header_goes_on_the_wire_twice_and_reads_joined() {
+        let repeated = Envelope {
+            headers: vec![("h".into(), "1".into()), ("g".into(), "x".into()), ("h".into(), "2".into())],
+            ..Envelope::default()
+        };
+        let wire = envelope_headers(&repeated, None, 0, usize::MAX).unwrap().unwrap();
+        let values: Vec<&str> = wire.get_all("h").map(|v| v.as_str()).collect();
+        assert_eq!(values, vec!["1", "2"], "both values, in order");
+        assert_eq!(headers_len(&wire) - 12, envelope_len(&repeated));
+        let read = envelope_of(Some(&wire));
+        assert_eq!(read.headers, vec![("g".to_string(), "x".to_string()), ("h".into(), "1, 2".into())]);
+    }
+
+    #[test]
+    fn a_time_read_from_the_payload_says_so_on_the_bus() {
+        let field = Envelope { time: Some(1_795_774_500_123), time_from_field: true, ..Envelope::default() };
+        let wire = envelope_headers(&field, None, 0, usize::MAX).unwrap().unwrap();
+        assert_eq!(header(&wire, envelope::TIME_SOURCE), Some(envelope::TIME_FROM_FIELD));
+        assert_eq!(headers_len(&wire) - 12, envelope_len(&field));
+        assert_eq!(envelope_of(Some(&wire)), field);
+        // the protocol's time: no mark, and none read
+        let given = Envelope { time_from_field: false, ..field.clone() };
+        let wire = envelope_headers(&given, None, 0, usize::MAX).unwrap().unwrap();
+        assert_eq!(header(&wire, envelope::TIME_SOURCE), None);
+        assert_eq!(headers_len(&wire) - 12, envelope_len(&given));
+        assert_eq!(envelope_of(Some(&wire)), given);
+        // a mark with no time means nothing, either way
+        let untimed = Envelope { key: Some("k".into()), time: None, time_from_field: true, ..Envelope::default() };
+        let wire = envelope_headers(&untimed, None, 0, usize::MAX).unwrap().unwrap();
+        assert_eq!(header(&wire, envelope::TIME_SOURCE), None);
+        assert_eq!(headers_len(&wire) - 12, envelope_len(&untimed));
+        let mut alone = HeaderMap::new();
+        alone.insert(envelope::TIME_SOURCE, envelope::TIME_FROM_FIELD);
+        assert!(!envelope_of(Some(&alone)).time_from_field);
+        // and it is never one of the message's own headers
+        alone.insert(envelope::TIME, "5");
+        let read = envelope_of(Some(&alone));
+        assert!(read.time_from_field && read.headers.is_empty());
+    }
+
+    #[test]
     fn a_trace_header_is_read_whatever_its_case() {
         let tp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
         let written = trace_headers(&Carried(tp, Some("k=v")));
@@ -2918,6 +2975,7 @@ pub(crate) mod live {
             time: Some(1_795_774_500_123),
             id: Some("T:1:0:flow:f".into()),
             implicit: false,
+            time_from_field: false,
         };
         // the same emit twice, as a redelivery would make it: stored once,
         // and the second answer says the stream dropped it for a duplicate
@@ -2979,14 +3037,22 @@ pub(crate) mod live {
         let puller = js.pull_durable("T", "r", Some("t.in")).unwrap();
         let tp = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
         // headers a source let in stay its own on the replay (`implicit`)
-        let carried = Envelope { key: Some("k".into()), headers: vec![("h".into(), "v".into())], time: Some(5), id: None, implicit: true };
+        let carried = Envelope {
+            key: Some("k".into()),
+            headers: vec![("h".into(), "v".into()), ("h".into(), "w".into())],
+            time: Some(5),
+            id: None,
+            implicit: true,
+            time_from_field: true,
+        };
         js.publish_replay_with("t.in", "event", &Carried(tp, None), "flow:r", Some(3), &carried).unwrap();
         let mut got: Vec<Message> = Vec::new();
         let start = Instant::now();
         while got.is_empty() && start.elapsed() < Duration::from_secs(5) {
             got.extend(puller.round().unwrap());
         }
-        assert_eq!(got[0].envelope(), carried);
+        // both values of the name set twice went back, and read joined
+        assert_eq!(got[0].envelope(), Envelope { headers: vec![("h".into(), "v, w".into())], ..carried });
         assert_eq!(got[0].replay_for(), Some("flow:r"));
         assert_eq!(got[0].delivery().unwrap().replay_of, Some(3));
     }

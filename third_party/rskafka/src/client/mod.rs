@@ -18,7 +18,9 @@ pub(crate) mod metadata_cache;
 pub mod partition;
 pub mod producer;
 
-use error::{Error, Result};
+use error::{Error, RequestContext, Result};
+
+use crate::protocol::error::Error as ProtocolError;
 
 use self::{controller::ControllerClient, partition::UnknownTopicHandling};
 
@@ -205,6 +207,45 @@ impl Client {
             self.max_decoded_bytes,
         )
         .await
+    }
+
+    /// Vejas patch (ADR-0044): the partitions of one topic, from a metadata
+    /// request that names it alone; `None` when the broker does not know it.
+    /// No request the client sends asks the broker to create a topic, so a
+    /// consumer that reads a topic's partitions again and again does not make
+    /// one up once it is missing or deleted. [`list_topics`](Self::list_topics)
+    /// asks for every topic of the cluster.
+    pub async fn describe_topic(&self, name: &str) -> Result<Option<Topic>> {
+        let (response, _gen) = self
+            .brokers
+            .request_metadata(
+                &MetadataLookupMode::ArbitraryBroker,
+                Some(vec![name.to_owned()]),
+            )
+            .await?;
+        let Some(topic) = response.topics.into_iter().find(|t| t.name.0 == name) else {
+            return Err(Error::InvalidResponse(format!(
+                "The broker's metadata leaves out topic {name:?}, which the request named"
+            )));
+        };
+        match topic.error {
+            None => Ok(Some(Topic {
+                name: topic.name.0,
+                partitions: topic
+                    .partitions
+                    .into_iter()
+                    .map(|p| p.partition_index.0)
+                    .collect(),
+            })),
+            Some(ProtocolError::UnknownTopicOrPartition) => Ok(None),
+            Some(protocol_error) => Err(Error::ServerError {
+                protocol_error,
+                error_message: None,
+                request: RequestContext::Topic(name.to_owned()),
+                response: None,
+                is_virtual: false,
+            }),
+        }
     }
 
     /// Returns a list of topics in the cluster

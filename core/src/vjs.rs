@@ -5478,6 +5478,8 @@ end
             vec![("eventType".to_string(), "order.accepted".to_string()), ("n".into(), "3".into()), ("ok".into(), "true".into())]
         );
         assert_eq!(o.time, Some(1_795_774_500_123));
+        // a flow's time is the flow's: never one read from a payload field
+        assert!(!o.time_from_field);
         assert!(ctx.options_of(1).is_none());
         // built first, given after; null and an empty doc set nothing
         let ctx = run_options("meta = {key: \"k\", time: 5}\nemit \"vx.o\", {}, meta\nemit \"vx.o\", {}, null\nemit \"vx.o\", {}, {}\n", json!({})).unwrap();
@@ -5492,6 +5494,9 @@ end
             ("emit \"vx.o\", {}, {kye: 1}\n", "not \"kye\""),
             ("emit \"vx.o\", {}, {headers: {\"Nats-Msg-Id\": \"x\"}}\n", "the bus's or the runtime's"),
             ("emit \"vx.o\", {}, {headers: {traceparent: \"x\"}}\n", "the bus's or the runtime's"),
+            // a time read from the payload is a source's to say (ADR-0044, point 4)
+            ("emit \"vx.o\", {}, {headers: {\"Vejas-Time-Source\": \"field\"}}\n", "the bus's or the runtime's"),
+            ("emit \"vx.o\", {}, {time: 5, time_source: \"field\"}\n", "not \"time_source\""),
             ("emit \"vx.o\", {}, {headers: {\"a b\": \"x\"}}\n", "not a header name"),
             ("emit \"vx.o\", {}, {time: \"yesterday\"}\n", "RFC 3339"),
             ("emit \"vx.o\", {}, {key: [1]}\n", "key is a text"),
@@ -5514,6 +5519,8 @@ end
         for (event, says) in [
             (json!({"o": {"key": {"a": 1}}}), "key is a text"),
             (json!({"o": {"headers": {"Vejas-Key": "x"}}}), "the bus's or the runtime's"),
+            (json!({"o": {"headers": {"vejas-time-source": "field"}}}), "the bus's or the runtime's"),
+            (json!({"o": {"time": 5, "time_source": "field"}}), "not \"time_source\""),
             (json!({"o": {"headers": {"h": "two\nlines"}}}), "line break"),
             (json!({"o": {"headers": {"h": [1]}}}), "is a text"),
             (json!({"o": {"time": 1.5}}), "whole milliseconds"),

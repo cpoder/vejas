@@ -16,7 +16,7 @@
 //! KAFKA_TXN_TOPIC names the topic the broker's transactional copier wrote.
 use std::{
     sync::Arc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -458,4 +458,108 @@ async fn oauthbearer_with_an_expired_token_is_refused() {
             "over {listener:?}: {error}"
         );
     }
+}
+
+/// Vejas patch (ADR-0044): a fetch's request and its decode apart. The decode
+/// runs on a thread of its own, with no runtime, and hands out what the
+/// producer wrote; a fetch at the end waits, and gets no batch.
+#[tokio::test]
+#[ignore = "needs the broker of e2e/kafka/broker.sh"]
+async fn a_raw_fetch_decodes_on_a_thread_of_its_own() {
+    let client = builder(&env("KAFKA_PLAINTEXT"), DEADLINE)
+        .build()
+        .await
+        .unwrap();
+    let topic = format!("raw-{}", now_millis());
+    create_topic(&client, &topic).await;
+    let partition = client
+        .partition_client(topic.as_str(), 0, UnknownTopicHandling::Retry)
+        .await
+        .unwrap();
+    let sent = records();
+    partition
+        .produce(sent.clone(), Compression::Lz4)
+        .await
+        .unwrap();
+
+    let raw = partition.fetch_raw(0, 1..1_000_000, 1_000).await.unwrap();
+    assert!(!raw.is_empty());
+    assert_eq!((raw.offset(), raw.high_watermark()), (0, 3));
+    let (got, next) = std::thread::spawn(move || {
+        let decoded = raw.decode().unwrap();
+        let next = decoded.next_offset();
+        (decoded.collect::<Vec<_>>(), next)
+    })
+    .join()
+    .unwrap();
+    assert_eq!(next, 3);
+    assert_eq!(got.len(), 3);
+    for (n, (record, sent)) in got.iter().zip(&sent).enumerate() {
+        assert_eq!(record.offset, n as i64);
+        assert_eq!(record.key, sent.key);
+        assert_eq!(record.value, sent.value);
+        assert_eq!(record.headers, sent.headers, "a name twice, in order");
+        assert_eq!(
+            record.timestamp_millis,
+            Some(sent.timestamp.timestamp_millis())
+        );
+    }
+
+    let started = Instant::now();
+    let raw = partition.fetch_raw(3, 1..1_000_000, 300).await.unwrap();
+    assert!(raw.is_empty());
+    assert!(
+        started.elapsed() >= Duration::from_millis(250),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(raw.decode().unwrap().next_offset(), 3);
+}
+
+/// Vejas patch (ADR-0044): a topic the broker does not know is described as
+/// none, and no request makes it up, on a broker that creates topics on
+/// demand (broker.sh). Upstream's requests asked it to.
+#[tokio::test]
+#[ignore = "needs the broker of e2e/kafka/broker.sh"]
+async fn a_missing_topic_is_never_created() {
+    let client = builder(&env("KAFKA_PLAINTEXT"), DEADLINE)
+        .build()
+        .await
+        .unwrap();
+    let missing = format!("missing-{}", now_millis());
+    assert!(client.describe_topic(&missing).await.unwrap().is_none());
+    // a partition's client for it, and its requests, name it too
+    if let Ok(partition) = client
+        .partition_client(missing.as_str(), 0, UnknownTopicHandling::Error)
+        .await
+    {
+        assert!(partition.fetch_raw(0, 1..1_000_000, 10).await.is_err());
+        assert!(
+            partition
+                .get_offset(rskafka::client::partition::OffsetAt::Earliest)
+                .await
+                .is_err()
+        );
+    }
+    // the broker creates a topic at once when asked: give it time all the same
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(client.describe_topic(&missing).await.unwrap().is_none());
+    let names: Vec<String> = client
+        .list_topics()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|t| t.name)
+        .collect();
+    assert!(!names.contains(&missing), "{missing} was created");
+
+    // a topic the broker knows: its partitions
+    let known = format!("known-{}", now_millis());
+    create_topic(&client, &known).await;
+    let described = client.describe_topic(&known).await.unwrap().unwrap();
+    assert_eq!(described.name, known);
+    assert_eq!(
+        described.partitions.into_iter().collect::<Vec<_>>(),
+        vec![0]
+    );
 }
