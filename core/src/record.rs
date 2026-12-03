@@ -1272,7 +1272,7 @@ impl Scrub {
     /// environment variable is, so a product called "Secret Santa" keeps its
     /// price.
     fn names_credential(&self, name: &str) -> bool {
-        name.len() <= PAIR_NAME_MAX && !name.contains(char::is_whitespace) && self.hides(name)
+        key_shaped(name) && self.hides(name)
     }
 
     /// Does a JSON text hold, as it is, a value handed out that is a JSON
@@ -2392,6 +2392,64 @@ const PAIR_VALUES: [&str; 2] = ["value", "parametervalue"];
 
 /// The longest pair name read as a key: past it, a name is a text.
 const PAIR_NAME_MAX: usize = 128;
+
+/// Whether a pair's name is shaped like a key: one word, no space, as a header
+/// or an environment variable is, so a product called "Secret Santa" keeps
+/// its price.
+fn key_shaped(name: &str) -> bool {
+    name.len() <= PAIR_NAME_MAX && !name.contains(char::is_whitespace)
+}
+
+// The panel's mask by name (ADR-0017), for a text no record goes through: a
+// proposal's change (ADR-0024). As the panel does, it reads names only: it
+// looks for no value a store handed out.
+
+/// Whether a key reads as a credential's: the panel's `isSecretKey`.
+pub fn key_hides(key: &str) -> bool {
+    static KEYS: OnceLock<regex::Regex> = OnceLock::new();
+    KEYS.get_or_init(|| {
+        regex::RegexBuilder::new(crate::secrets::SECRET_KEY_PATTERN)
+            .case_insensitive(true)
+            .build()
+            .expect("SECRET_KEY_PATTERN is a valid pattern")
+    })
+    .is_match(&crate::secrets::key_as_read(key))
+}
+
+/// Whether a path to a value, `auth.pass` or `auth/pass`, names a credential
+/// in any of its parts: the panel's `secretPath`.
+pub fn path_hides(path: &str) -> bool {
+    path.split(['.', '/']).any(key_hides)
+}
+
+/// Whether a table names a credential in a pair, `{name: "Authorization",
+/// value: …}`: the panel's `pairNamed`.
+pub fn pair_named(table: &serde_json::Map<String, Value>) -> bool {
+    table.iter().any(|(key, name)| {
+        PAIR_NAMES.iter().any(|n| key.eq_ignore_ascii_case(n))
+            && name.as_str().is_some_and(|name| key_shaped(name) && key_hides(name))
+    })
+}
+
+/// Whether a key holds the value of a pair: `value`, `parameterValue`.
+pub fn pair_value(key: &str) -> bool {
+    PAIR_VALUES.iter().any(|n| key.eq_ignore_ascii_case(n))
+}
+
+/// Whether the panel masks anything in a value (`maskDeep`): a key that reads
+/// as a credential's, at any depth, or the value of a pair that names one.
+pub fn masks_in(value: &Value) -> bool {
+    match value {
+        Value::Array(items) => items.iter().any(masks_in),
+        Value::Object(table) => {
+            let named = pair_named(table);
+            table
+                .iter()
+                .any(|(key, v)| key_hides(key) || (named && !v.is_null() && pair_value(key)) || masks_in(v))
+        }
+        _ => false,
+    }
+}
 
 /// The value of a key that names the other half of a pair: written as any value
 /// is, and read for whether it names a credential.

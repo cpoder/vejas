@@ -183,15 +183,22 @@ R1=$(curl -s -X POST http://127.0.0.1:8742/surface/set -H 'content-type: applica
 echo "$R1" | grep -q "approval required" \
   && ok "direct write refused didactically" \
   || ko "governed refusal wording ($R1)" "guides/governed-mode.md"
-PID=$(curl -s -X POST http://127.0.0.1:8742/mcp -H 'content-type: application/json' -H 'Authorization: Bearer agentonly' \
+PROP=$(curl -s -X POST http://127.0.0.1:8742/mcp -H 'content-type: application/json' -H 'Authorization: Bearer agentonly' \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"vejas_propose","arguments":{"kind":"set_literal","payload":{"file":"flows/helpdesk_ticket_alerts.vjs","name":"SEVERITY_CODES","key":"critique","value":"P0"}}}}' \
-  | python3 -c 'import json,sys; print(json.loads(json.load(sys.stdin)["result"]["content"][0]["text"])["id"])')
+  | python3 -c 'import json,sys; print(json.load(sys.stdin)["result"]["content"][0]["text"])')
+PID=$(printf '%s' "$PROP" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
 [ -n "$PID" ] && ok "vejas_propose returns a pending proposal" || ko "vejas_propose" "guides/governed-mode.md"
+# the proposal shows the change it makes; the approval names it by its SHA-256
+SHA=$(curl -s http://127.0.0.1:8742/proposals | python3 -c 'import json,sys
+p = next(p for p in json.load(sys.stdin)["proposals"] if p["id"] == sys.argv[1])
+print(p["change"]["sha256"] if any(l[0] == "+" and "P0" in "".join(x or "" for x in l[1]) for l in p["change"]["lines"]) else "")' "$PID")
+[ -n "$SHA" ] && ok "GET /proposals shows the change, with its SHA-256" || ko "the proposal's change" "guides/governed-mode.md"
 CODE=$(curl -s -o /dev/null -w "%{http_code}" -X POST "http://127.0.0.1:8742/proposals/$PID/approve")
 [ "$CODE" = "401" ] && ok "approve without token → 401" || ko "approve sans token → $CODE" "guides/governed-mode.md"
 curl -sf -o /dev/null -X POST "http://127.0.0.1:8742/proposals/$PID/approve" -H "X-Approval-Token: humansonly" \
+  -H 'content-type: application/json' -d "{\"diff_sha256\":\"$SHA\"}" \
   && sleep 1 && grep -q '"critique": "P0"' "$R/flows/helpdesk_ticket_alerts.vjs" \
-  && ok "approve with X-Approval-Token applies the change" \
+  && ok "approve with X-Approval-Token and the change's SHA-256 applies the change" \
   || ko "approve+apply" "guides/governed-mode.md"
 
 [ $fail -eq 0 ] && echo "ALL DOCUMENTED CONTRACTS HOLD" || echo "DOC/CODE DIVERGENCE — fix the docs or the code WITH the change"

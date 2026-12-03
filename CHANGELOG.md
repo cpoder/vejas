@@ -274,6 +274,22 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   canary take the file of a flow that runs, in `flows/` or an enabled
   package's `flows/`, and refuse any other. A proposal takes such a file,
   or outside a cluster a service's file.
+- **A person approves the change they read, all of it** (ADR-0024,
+  amended). When a proposal is submitted the runtime computes what
+  approving it writes and keeps the line diff with it, against the file,
+  or in a cluster against the version the flow runs. A version whose
+  candidate does not parse, and a change past 500 lines or 64 KiB, are
+  refused then, with the reason. The panel shows the whole change before
+  Approve: every line, raw and wrapped, the control, format and invisible
+  characters as escapes (`\u{202E}`), a value it masks still masked with "a
+  secret value changes here" on its line, a literal's new value whole, and
+  the agent's evidence below, marked as the agent's. **Breaking:**
+  `POST /proposals/{id}/approve` takes `{"diff_sha256": "<hex>"}`, the
+  SHA-256 of the change shown. The runtime recomputes it from the file and
+  the proposal: without it the approval is refused and the proposal stays
+  pending; with another one, or on a file that moved since, the proposal
+  expires with an audit record. A proposal queued before this change
+  expires the same way, as no one was shown its change.
 
 ## [0.8.0] — 2026-11-27
 

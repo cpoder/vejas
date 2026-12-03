@@ -33,6 +33,7 @@ mod mqtt;
 mod proposals;
 mod public;
 mod record;
+mod review;
 mod secrets;
 mod signature;
 mod versions;
@@ -1035,34 +1036,87 @@ fn proposal_refusal(root: &Path, kind: &str, payload: &Value, clustered: bool) -
     Ok(())
 }
 
-/// Expire a pending proposal the rules now refuse, with an audit record that
-/// says why and an event, as a moved baseline expires one.
-fn expire_refused(store: &bus::Kv, js: &bus::JetStream, proposal: &Value, why: &str) -> Option<Value> {
+/// Expire a pending proposal, with an audit record that says why (`why`'s
+/// fields) and an event.
+fn expire_with(store: &bus::Kv, js: &bus::JetStream, proposal: &Value, why: Value) -> Option<Value> {
     let id = proposal["id"].as_str()?;
     let updated = proposals::set_status(store, id, "expired", None, now_secs()).ok()?;
-    let _ = connectors::to_audit(js, "proposals", &json!({
-        "ts": now_secs(), "actor": "expiry", "kind": "proposal-expired",
-        "proposal": id, "refused": why,
-    }));
+    let mut record = json!({"ts": now_secs(), "actor": "expiry", "kind": "proposal-expired", "proposal": id});
+    if let (Some(record), Value::Object(why)) = (record.as_object_mut(), why) {
+        record.extend(why);
+    }
+    let _ = connectors::to_audit(js, "proposals", &record);
     emit_proposal_event(js, "expired", &updated);
     Some(updated)
 }
 
-/// The hash of the source a proposal's file runs, the baseline the proposal is
-/// pinned to (ADR-0021/0024): a flow's effective source, its version or its
-/// file, and a service's file.
+/// Expire a pending proposal the rules now refuse, as a moved baseline
+/// expires one.
+fn expire_refused(store: &bus::Kv, js: &bus::JetStream, proposal: &Value, why: &str) -> Option<Value> {
+    expire_with(store, js, proposal, json!({"refused": why}))
+}
+
+/// Why a pending proposal made before proposals carried their change expires:
+/// no one was shown what approving it writes (ADR-0024).
+const UNSHOWN: &str = "the proposal was made before proposals carried the change they make, so no \
+    one was shown what approving it writes: it has to be proposed again";
+
+/// A proposal's file as it is now, and what approving the proposal replaces
+/// (ADR-0024): outside a cluster the file, which approving writes; in a
+/// cluster the source a flow runs, its version or its file, which a version
+/// replaces (ADR-0021).
+struct Target {
+    path: PathBuf,
+    /// A flow's path from the root.
+    rel: Option<String>,
+    /// The file as it is: a version's parent in a cluster.
+    file_src: String,
+    /// What approving replaces.
+    before: String,
+    /// The hash of the source the file runs, the baseline a proposal is pinned
+    /// to (ADR-0021/0024): a flow's effective source, its version or its
+    /// file, and a service's file.
+    baseline: String,
+}
+
+/// Read a proposal's file once: what approving replaces, and the baseline.
+fn proposal_target(js: &bus::JetStream, root: &Path, file: &str, clustered: bool) -> Result<Target, String> {
+    let (path, rel) = proposal_file(root, file, clustered)?;
+    let file_src = fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    let effective = match &rel {
+        Some(rel) => versions::resolve_source(versions::open_store(js).as_ref(), rel, &file_src).0,
+        None => file_src.clone(),
+    };
+    let baseline = versions::hash_content(&effective);
+    let before = if clustered { effective } else { file_src.clone() };
+    Ok(Target { path, rel, file_src, before, baseline })
+}
+
+/// The hash of the source a proposal's file runs: the baseline it is pinned to.
 fn effective_source_hash(
     js: &bus::JetStream,
     root: &Path,
     file: &str,
 ) -> Result<String, String> {
-    let (path, rel) = proposal_file(root, file, cluster::clustered())?;
-    let baseline = fs::read_to_string(&path).map_err(|e| e.to_string())?;
-    let src = match rel {
-        Some(rel) => versions::resolve_source(versions::open_store(js).as_ref(), &rel, &baseline).0,
-        None => baseline,
-    };
-    Ok(versions::hash_content(&src))
+    proposal_target(js, root, file, cluster::clustered()).map(|target| target.baseline)
+}
+
+/// What approving a proposal writes in place of `before`: a version's
+/// candidate, which must parse, or `before` with the literal set.
+fn proposed_source(kind: &str, payload: &Value, before: &str) -> Result<String, String> {
+    match kind {
+        "version" => {
+            let candidate = payload["candidate"].as_str().ok_or("payload.candidate required")?;
+            vjs::parse(candidate).map_err(|e| format!("the candidate does not parse: {e}"))?;
+            Ok(candidate.to_string())
+        }
+        "set_literal" => {
+            let name = payload["name"].as_str().ok_or("payload.name required")?;
+            let key = payload["key"].as_str().unwrap_or("-");
+            vjs::set_literal(before, name, key, &payload["value"])
+        }
+        other => Err(format!("unknown proposal kind {other:?}")),
+    }
 }
 
 /// Emit a proposal transition on the bus so a notification flow can route it
@@ -1191,15 +1245,20 @@ fn submit_proposal(
         return Err("kind must be set_literal or version".into());
     }
     let file = payload["file"].as_str().ok_or("payload.file required")?.to_string();
+    let clustered = cluster::clustered();
     // the approval would be refused (`decide_proposal`): say so now, before a
     // human reads the proposal
-    proposal_refusal(root, kind, &payload, cluster::clustered())?;
+    proposal_refusal(root, kind, &payload, clustered)?;
     let url = env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into());
     let js = bus::connect(&url).map_err(|e| format!("NATS unreachable: {e}"))?.jetstream();
-    let baseline = effective_source_hash(&js, root, &file)?;
+    // what approving writes, against what it replaces: the change a person
+    // reads before approving it, refused when it is too big to read
+    let target = proposal_target(&js, root, &file, clustered)?;
+    let after = proposed_source(kind, &payload, &target.before)?;
+    let change = review::of(kind, &file, &target.before, &after)?.json(kind, &file);
     let store = proposals::open_store(&js).ok_or("proposal store unavailable")?;
     let id = proposals::new_id(now_secs());
-    let rec = proposals::submit(&store, &id, kind, payload, author, &baseline, evidence, now_secs())?;
+    let rec = proposals::submit(&store, &id, kind, payload, author, &target.baseline, evidence, change, now_secs())?;
     emit_proposal_event(&js, "submitted", &rec);
     Ok(rec)
 }
@@ -1222,13 +1281,12 @@ fn reconcile_and_list(root: &Path) -> Result<Vec<Value>, String> {
             } else if let Some(file) = p["payload"]["file"].as_str() {
                 let current = effective_source_hash(&js, root, file).unwrap_or_default();
                 if !current.is_empty() && current != p["baseline"].as_str().unwrap_or("") {
-                    let id = p["id"].as_str().unwrap_or("").to_string();
-                    if let Ok(updated) = proposals::set_status(&store, &id, "expired", None, now_secs()) {
-                        let _ = connectors::to_audit(&js, "proposals", &json!({
-                            "ts": now_secs(), "actor": "expiry", "kind": "proposal-expired",
-                            "proposal": id, "baseline_was": p["baseline"], "baseline_now": current,
-                        }));
-                        emit_proposal_event(&js, "expired", &updated);
+                    let why = json!({"baseline_was": p["baseline"], "baseline_now": current});
+                    if let Some(updated) = expire_with(&store, &js, &p, why) {
+                        p = updated;
+                    }
+                } else if p.get("change").is_none() {
+                    if let Some(updated) = expire_refused(&store, &js, &p, UNSHOWN) {
                         p = updated;
                     }
                 }
@@ -1239,72 +1297,71 @@ fn reconcile_and_list(root: &Path) -> Result<Vec<Value>, String> {
     Ok(out)
 }
 
-/// Execute an approved proposal through the EXISTING paths (a set_literal or a
-/// whole-version promote), cluster-aware. The caller has already re-verified the
-/// baseline (TOCTOU).
+/// Write what an approved proposal was shown to write, `after` in place of
+/// `target.before` (ADR-0024): outside a cluster the file, which is then
+/// reloaded; in a cluster a version of the flow (ADR-0021), forked from its
+/// file. A literal's change is also audited as a promote (ADR-0018). The
+/// caller has checked the baseline and the change shown.
 fn apply_approved(
     registry: &Registry,
+    js: &bus::JetStream,
     root: &Path,
     proposal: &Value,
+    target: &Target,
+    after: &str,
     actor: &str,
 ) -> Result<Value, String> {
     let kind = proposal["kind"].as_str().unwrap_or("");
     let payload = &proposal["payload"];
     let file = payload["file"].as_str().ok_or("payload.file")?;
-    match kind {
+    let literal = match kind {
         "set_literal" => {
             let name = payload["name"].as_str().ok_or("payload.name")?;
             let key = payload["key"].as_str().unwrap_or("-");
-            let value = &payload["value"];
-            if cluster::clustered() {
-                promote_version(root, file, name, key, value, actor)
-            } else {
-                let path = guard_path(root, file).ok_or("path not allowed")?;
-                let src = fs::read_to_string(&path).map_err(|e| e.to_string())?;
-                let before = vjs::get_literal(&src, name, key).unwrap_or(Value::Null);
-                let new_src = vjs::set_literal(&src, name, key, value)?;
-                fs::write(&path, new_src).map_err(|e| e.to_string())?;
-                record_promote(root, file, name, key, &before, value, actor);
-                let _ = reload(registry, root);
-                Ok(json!({"ok": true, "file": file, "name": name, "key": key}))
-            }
+            Some((name, key, vjs::get_literal(&target.before, name, key).unwrap_or(Value::Null)))
         }
-        "version" => {
-            let candidate = payload["candidate"].as_str().ok_or("payload.candidate")?;
-            vjs::parse(candidate)?; // reject a malformed candidate before writing
-            let path = guard_path(root, file).ok_or("path not allowed")?;
-            let baseline = fs::read_to_string(&path).map_err(|e| e.to_string())?;
-            let unit = flow_proc_name(&path);
-            let url = env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into());
-            let js = bus::connect(&url)?.jetstream();
-            if cluster::clustered() {
-                overlay_refusal(root, file)?;
-                let rel = unit_rel(root, &path).ok_or("path not allowed")?;
-                let store = versions::open_store(&js).ok_or("version store unavailable")?;
-                let parent = versions::hash_content(&baseline);
-                versions::put_version(&store, &rel, &unit, candidate, &parent, actor, now_secs())?;
-                Ok(json!({"ok": true, "versioned": true, "flow": unit}))
-            } else {
-                fs::write(&path, candidate).map_err(|e| e.to_string())?;
-                let _ = reload(registry, root);
-                Ok(json!({"ok": true, "file": file, "written": true}))
-            }
+        "version" => None,
+        other => return Err(format!("unknown proposal kind {other:?}")),
+    };
+    let result = if cluster::clustered() {
+        let rel = target.rel.as_deref().ok_or("clustered: a proposal takes a flow's file")?;
+        let store = versions::open_store(js).ok_or("version store unavailable")?;
+        let unit = flow_proc_name(&target.path);
+        let parent = versions::hash_content(&target.file_src);
+        versions::put_version(&store, rel, &unit, after, &parent, actor, now_secs())?;
+        match literal {
+            Some(_) => json!({"ok": true, "versioned": true, "flow": unit, "parent": parent}),
+            None => json!({"ok": true, "versioned": true, "flow": unit}),
         }
-        other => Err(format!("unknown proposal kind {other:?}")),
+    } else {
+        fs::write(&target.path, after).map_err(|e| e.to_string())?;
+        let _ = reload(registry, root);
+        match &literal {
+            Some((name, key, _)) => json!({"ok": true, "file": file, "name": name, "key": key}),
+            None => json!({"ok": true, "file": file, "written": true}),
+        }
+    };
+    if let Some((name, key, before)) = literal {
+        record_promote(root, file, name, key, &before, &payload["value"], actor);
     }
+    Ok(result)
 }
 
-/// Approve or reject a proposal (ADR-0024). Approve re-verifies the baseline at
-/// execution (TOCTOU) — a race with a deploy/promote resolves to `expired`, never
-/// to landing a change the evidence never saw — then runs it through the existing
-/// paths, audits with the proposal id, and records the transition. `decided_by`
-/// is the approval channel.
+/// Approve or reject a proposal (ADR-0024). An approval names the change the
+/// person read, `shown`, the SHA-256 of its text (`review`). It re-checks at
+/// execution: the rules, the baseline (TOCTOU: a race with a deploy or a
+/// promote resolves to `expired`, never to landing a change the evidence
+/// never saw), and the change approving makes now against the one shown. A
+/// mismatch expires the proposal, audited. Then it writes what was shown,
+/// audits with the proposal id, and records the transition. `decided_by` is
+/// the approval channel.
 fn decide_proposal(
     registry: &Registry,
     root: &Path,
     id: &str,
     approve: bool,
     decided_by: &str,
+    shown: Option<&str>,
 ) -> Result<Value, String> {
     let url = env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into());
     let js = bus::connect(&url).map_err(|e| format!("NATS unreachable: {e}"))?.jetstream();
@@ -1323,22 +1380,51 @@ fn decide_proposal(
     }
     // the rules as they stand: a proposal queued before one changed expires
     let kind = proposal["kind"].as_str().unwrap_or("");
-    if let Err(why) = proposal_refusal(root, kind, &proposal["payload"], cluster::clustered()) {
+    let clustered = cluster::clustered();
+    if let Err(why) = proposal_refusal(root, kind, &proposal["payload"], clustered) {
         expire_refused(&store, &js, &proposal, &why);
         return Err(why);
     }
+    if proposal.get("change").is_none() {
+        expire_refused(&store, &js, &proposal, UNSHOWN);
+        return Err(UNSHOWN.into());
+    }
+    let Some(shown) = shown.filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit())) else {
+        return Err("an approval carries diff_sha256, the SHA-256 of the change the person read \
+            (ADR-0024): the proposal stays pending"
+            .into());
+    };
     // TOCTOU: the baseline must not have moved since the evidence was gathered.
     let file = proposal["payload"]["file"].as_str().ok_or("payload.file")?;
-    let current = effective_source_hash(&js, root, file)?;
-    if current != proposal["baseline"].as_str().unwrap_or("") {
-        let updated = proposals::set_status(&store, id, "expired", None, now_secs())?;
-        emit_proposal_event(&js, "expired", &updated);
+    let target = proposal_target(&js, root, file, clustered)?;
+    if target.baseline != proposal["baseline"].as_str().unwrap_or("") {
+        expire_with(&store, &js, &proposal, json!({"baseline_was": proposal["baseline"], "baseline_now": target.baseline}));
         return Err("baseline changed since the proposal was made — expired, re-propose".into());
     }
-    let result = apply_approved(registry, root, &proposal, decided_by)?;
+    // the change approving makes now, against the one the person read
+    let made = proposed_source(kind, &proposal["payload"], &target.before)
+        .and_then(|after| review::of(kind, file, &target.before, &after).map(|change| (after, change)));
+    let (after, change) = match made {
+        Ok(made) => made,
+        Err(why) => {
+            expire_refused(&store, &js, &proposal, &why);
+            return Err(why);
+        }
+    };
+    let now = change.sha256(kind, file);
+    if !shown.eq_ignore_ascii_case(&now) {
+        expire_with(&store, &js, &proposal, json!({
+            "refused": "the change approved is not the change approving makes",
+            "diff_sha256_approved": shown, "diff_sha256_now": now, "decided_by": decided_by,
+        }));
+        return Err("the change approved is not the change approving makes now, so the proposal \
+            expired: it has to be proposed again, and read again"
+            .into());
+    }
+    let result = apply_approved(registry, &js, root, &proposal, &target, &after, decided_by)?;
     let _ = connectors::to_audit(&js, "proposals", &json!({
         "ts": now_secs(), "actor": decided_by, "kind": "proposal-approved",
-        "proposal": id, "applied": result,
+        "proposal": id, "diff_sha256": now, "applied": result,
     }));
     let updated = proposals::set_status(&store, id, "approved", Some(decided_by), now_secs())?;
     emit_proposal_event(&js, "approved", &updated);
@@ -1743,6 +1829,8 @@ fn rollback_literal(
 fn panel_html() -> String {
     include_str!("panel.html")
         .replace("{{SECRET_PATTERN}}", secrets::SECRET_KEY_PATTERN)
+        // what a change shows as an escape, from its single definition (ADR-0024)
+        .replace("{{ESCAPED}}", &review::escaped_class())
         // the panel shows no action on a public runtime (ADR-0041)
         .replace("{{PUBLIC}}", if public::on() { "true" } else { "false" })
 }
@@ -6939,7 +7027,7 @@ fn builtin_tools(with_agent: bool) -> Vec<Value> {
         json!({"name": "vejas_canary_start", "description": "Start a canary (ADR-0021): shadow-follow a flow's LIVE traffic and diff a candidate version against the current effective version as events arrive, accumulating a diff. Read-only (shadow — no real emit). Refuses if a canary is already running for the flow. Auto-stops if the live version changes under it (reason in status). `file` is a flow's file, flows/<name>.vjs or packages/<pkg>/flows/<name>.vjs: any other is refused.", "inputSchema": obj(json!({"file": {"type": "string"}, "candidate": {"type": "string", "description": "the whole candidate VejasScript source"}}), vec!["file", "candidate"])}),
         json!({"name": "vejas_canary_status", "description": "Read a canary's accumulating diff: {running, events, changed, not_recorded, stop_reason, results:[{seq, before, after, changed, hidden?}]}. `not_recorded` counts the events left out of the comparison because a run called a system whose answer is not recorded. The replayed events are masked as the record masks them, flags and nulls kept: `hidden` names a field the code reads that the run did not see, and a rule on it may go another way live.", "inputSchema": obj(json!({"file": {"type": "string"}}), vec!["file"])}),
         json!({"name": "vejas_canary_stop", "description": "Stop a running canary for a flow (its shadow consumer exits; the last diff stays readable).", "inputSchema": obj(json!({"file": {"type": "string"}}), vec!["file"])}),
-        json!({"name": "vejas_propose", "description": "Submit a governed change PROPOSAL for a human to approve in the panel (ADR-0024) — you can propose but never approve. kind='set_literal' (payload {file, name, key, value}) or kind='version' (payload {file, candidate: whole source}). `file` is a flow's file, flows/<name>.vjs or packages/<pkg>/flows/<name>.vjs, or outside a cluster a service's file, services/<name>.vjs or packages/<pkg>/services/<name>.vjs: any other is refused, and so is a file that declares a driver, or a version whose candidate declares one. Attach `evidence` you gathered (vejas_time_travel results, vejas_canary stats) — the panel shows it next to Approve, and flags 'no evidence' loudly. The proposal is pinned to the current baseline and auto-expires if a deploy/promote moves it. Returns the stored proposal (id, status:pending).", "inputSchema": obj(json!({"kind": {"type": "string"}, "payload": {"type": "object"}, "evidence": {"type": "object"}}), vec!["kind", "payload"])}),
+        json!({"name": "vejas_propose", "description": "Submit a governed change PROPOSAL for a human to approve in the panel (ADR-0024) — you can propose but never approve. kind='set_literal' (payload {file, name, key, value}) or kind='version' (payload {file, candidate: whole source}). `file` is a flow's file, flows/<name>.vjs or packages/<pkg>/flows/<name>.vjs, or outside a cluster a service's file, services/<name>.vjs or packages/<pkg>/services/<name>.vjs: any other is refused, and so is a file that declares a driver, or a version whose candidate declares one. A version's candidate must parse. The proposal carries the change a person reads before approving it: a line diff of what approving writes against the file as it is (in a cluster, the version the flow runs), every line, with the values the panel masks masked; a change past 500 lines or 64 KiB is refused, so propose it in smaller parts. Attach `evidence` you gathered (vejas_time_travel results, vejas_canary stats) — the panel shows it below the change, marked as yours, and flags 'no evidence' loudly. The proposal is pinned to the current baseline and auto-expires if a deploy/promote moves it. Returns the stored proposal (id, status:pending, change).", "inputSchema": obj(json!({"kind": {"type": "string"}, "payload": {"type": "object"}, "evidence": {"type": "object"}}), vec!["kind", "payload"])}),
         json!({"name": "vejas_proposals", "description": "List the proposal queue with status (pending/approved/rejected/expired) and evidence. Read-only. Approve/reject are human panel actions, not tools.", "inputSchema": obj(json!({}), vec![])}),
         json!({"name": "vejas_replay_literal", "description": "Shadow-replay a proposed literal change against REAL persisted traffic: hydrate the flow's recent events from JetStream (read-only, the bus untouched — falls back to the in-memory trace ring when the stream is empty or the flow has no bus source), rerun them against the current AND the patched script, and return the before/after emit diff (with `source`: jetstream|trace-ring). `not_recorded` counts the events left out of the comparison because a run called a system whose answer is not recorded. The replayed events are masked as the record masks them, flags and nulls kept: `hidden` names a field the code reads that the run did not see, and a rule on it may go another way live. Nothing is written — promote with vejas_set_literal.", "inputSchema": obj(json!({"file": {"type": "string"}, "name": {"type": "string"}, "key": {"type": "string", "description": "entry key, or '-' for a whole constant"}, "value": {}, "n": {"type": "integer", "description": "how many recent events to replay (default 20)"}}), vec!["file", "name", "value"])}),
         json!({"name": "vejas_preview", "description": "Run a flow on its fixture and return the emitted messages plus the final pipeline.", "inputSchema": obj(json!({"file": {"type": "string"}}), vec!["file"])}),
@@ -7546,7 +7634,9 @@ fn handle_request(mut request: tiny_http::Request, registry: Registry, root: Pat
                 }
                 Some(_) => {}
             }
-            return match decide_proposal(&registry, &root, id, approve, &actor) {
+            // what the person read: the SHA-256 of the change shown (ADR-0024)
+            let shown = if approve { read_body(&mut request)["diff_sha256"].as_str().map(str::to_string) } else { None };
+            return match decide_proposal(&registry, &root, id, approve, &actor, shown.as_deref()) {
                 Ok(v) => respond(request, 200, proposal_shown(v, &record::shown()).to_string(), "application/json"),
                 Err(e) => respond(request, 422, e, "text/plain"),
             };

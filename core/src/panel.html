@@ -312,8 +312,31 @@
   .steps .did, .steps .gap { color: var(--ink3); }
   .steps .fail, .steps .fail .n { color: var(--err); font-weight: 600; }
 
-  .dl, .prop { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px 18px; padding: 14px 18px; }
+  .dl { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px 18px; padding: 14px 18px; }
   .dl .acts, .prop .acts { display: flex; gap: 6px; align-items: flex-start; }
+  /* A proposed change reads top to bottom: what it changes, every line of it,
+     the agent's evidence, and only then the decision (ADR-0024). */
+  .prop { padding: 14px 18px; }
+  .prop .acts { margin-top: 14px; }
+  .prop-value { margin-top: 8px; font-size: 14px; }
+  /* reviewed text: raw, every line, wrapped, read in the order it is stored */
+  .rv { margin-top: 10px; font: 12.5px/1.6 var(--mono); background: var(--surface); border: 1px solid var(--line2);
+        border-radius: 8px; overflow: hidden; }
+  .rv-l { display: grid; grid-template-columns: 1.4em minmax(0, 1fr) auto; column-gap: 6px; padding: 0 10px; overflow: hidden; }
+  .rv-l > .rv-t, .rv-raw { white-space: pre-wrap; overflow-wrap: anywhere; direction: ltr; unicode-bidi: bidi-override; }
+  .rv-add { background: var(--ok-wash); }
+  .rv-del { background: var(--err-wash); }
+  .rv-at, .rv-nl { color: var(--ink3); }
+  .rv-at { background: var(--sunk); }
+  .rv-at > .rv-t, .rv-nl > .rv-t { grid-column: 1 / -1; }
+  .rv-op { color: var(--ink3); }
+  .rv-add > .rv-op { color: var(--ok); } .rv-del > .rv-op { color: var(--err); }
+  .rv-esc { border: 1px solid var(--edit-line); background: var(--edit-hi); color: var(--edit-ink); border-radius: 3px;
+            padding: 0 2px; margin: 0 1px; font: inherit; }
+  .rv-mask { color: var(--ink3); font-style: italic; }
+  .rv-note { align-self: start; margin: 2px 0; font: 600 11.5px/1.5 var(--sans); color: var(--warn-ink); background: var(--warn);
+             border-radius: 4px; padding: 0 6px; white-space: nowrap; }
+  .ev-by { margin: 12px 0 0; font-size: 13.5px; font-weight: 600; color: var(--ink2); }
   .dl-err { margin-top: 2px; }
   .token { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin: 0 0 12px; font-size: 14px; }
   .token label { font-weight: 600; }
@@ -575,6 +598,84 @@ function hiddenAt(root, path) {
 }
 const parsed = s => { if (typeof s !== 'string') return s; try { return JSON.parse(s); } catch { return s; } };
 const masked = v => maskDeep(parsed(v));
+
+// Reviewed text: what a person approves, shown raw and whole (ADR-0024), and
+// what ADR-0045's action card shows. The characters that could hide or
+// reorder what a line says show as escapes; their class is injected at serve
+// time from review::ESCAPED, one definition.
+const ESCAPED_RE = new RegExp(String.raw`{{ESCAPED}}`, 'gu');
+// A character as it shows: \t, \r, else its code point in hex.
+const escapeOf = c => c === '\t' ? '\\t' : c === '\r' ? '\\r'
+  : '\\u{' + c.codePointAt(0).toString(16).toUpperCase().padStart(4, '0') + '}';
+// Raw text as HTML: each character as it is, but those as visible escapes.
+function rawHtml(text) {
+  const s = String(text);
+  let out = '', at = 0;
+  for (const m of s.matchAll(ESCAPED_RE)) {
+    out += esc(s.slice(at, m.index)) + `<span class="rv-esc" title="U+${m[0].codePointAt(0).toString(16).toUpperCase().padStart(4, '0')}, a character that prints nothing or moves text">${esc(escapeOf(m[0]))}</span>`;
+    at = m.index + m[0].length;
+  }
+  return out + esc(s.slice(at));
+}
+// SHA-256 of a text's UTF-8 bytes, in hex: what an approval names. Written out,
+// as a page served over plain HTTP has no crypto.subtle.
+const SHA_K = [0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2];
+function sha256Hex(text) {
+  const bytes = new TextEncoder().encode(text);
+  const n = (bytes.length + 72) & ~63;
+  const buf = new Uint8Array(n);
+  buf.set(bytes);
+  buf[bytes.length] = 0x80;
+  const dv = new DataView(buf.buffer);
+  dv.setUint32(n - 8, Math.floor(bytes.length / 0x20000000));
+  dv.setUint32(n - 4, (bytes.length * 8) >>> 0);
+  const H = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
+  const W = new Uint32Array(64);
+  const rotr = (x, r) => (x >>> r) | (x << (32 - r));
+  for (let off = 0; off < n; off += 64) {
+    for (let i = 0; i < 16; i++) W[i] = dv.getUint32(off + 4 * i);
+    for (let i = 16; i < 64; i++) {
+      const s0 = rotr(W[i - 15], 7) ^ rotr(W[i - 15], 18) ^ (W[i - 15] >>> 3);
+      const s1 = rotr(W[i - 2], 17) ^ rotr(W[i - 2], 19) ^ (W[i - 2] >>> 10);
+      W[i] = (W[i - 16] + s0 + W[i - 7] + s1) | 0;
+    }
+    let [a, b, c, d, e, f, g, h] = H;
+    for (let i = 0; i < 64; i++) {
+      const t1 = (h + (rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25)) + ((e & f) ^ (~e & g)) + SHA_K[i] + W[i]) | 0;
+      const t2 = ((rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22)) + ((a & b) ^ (a & c) ^ (b & c))) | 0;
+      h = g; g = f; f = e; e = (d + t1) | 0; d = c; c = b; b = a; a = (t1 + t2) | 0;
+    }
+    [a, b, c, d, e, f, g, h].forEach((x, i) => { H[i] = (H[i] + x) | 0; });
+  }
+  return H.map(x => (x >>> 0).toString(16).padStart(8, '0')).join('');
+}
+// The text an approval names (review::Change::text): the kind and the file,
+// then each line, its op first, a masked part read as `hidden`.
+const reviewText = p => [`${p.kind} ${(p.payload || {}).file}`,
+  ...p.change.lines.map(([op, parts]) => op + parts.map(x => x === null ? 'hidden' : x).join(''))].join('\n');
+// A change as the person approving it reads it: every line, raw, the escapes
+// visible, a masked value as `hidden`, and where a secret value changes.
+function changeHtml(lines) {
+  return `<div class="rv">${lines.map(([op, parts, secret]) => {
+    const text = parts.map(x => x === null ? '<span class="rv-mask">hidden</span>' : rawHtml(x)).join('');
+    if (op === '@' || op === '\\') return `<div class="rv-l ${op === '@' ? 'rv-at' : 'rv-nl'}"><span class="rv-t">${esc(op)}${text}</span></div>`;
+    const kind = op === '+' ? 'rv-add' : op === '-' ? 'rv-del' : 'rv-ctx';
+    return `<div class="rv-l ${kind}"><span class="rv-op">${esc(op)}</span><span class="rv-t">${text}</span>${secret ? '<span class="rv-note">a secret value changes here</span>' : '<span></span>'}</div>`;
+  }).join('')}</div>`;
+}
+// A literal's new value, whole: what the panel masks masked (maskDeep), and the
+// value hidden when a secret value changes.
+const literalValueHtml = (value, secret) => secret ? '<span class="rv-mask">hidden</span>, a secret value changes'
+  : `<code class="rv-raw">${rawHtml(JSON.stringify(maskDeep(value === undefined ? null : value)))}</code>`;
+// (end of reviewed text: e2e/approval-shows-change.sh runs the lines above, from
+// "Reviewed text", under node, with the masks above them)
 
 // A live region rewritten under the reader keeps their place: the control they
 // had focused gets the focus back, the <details> they had opened stay open.
@@ -1973,26 +2074,52 @@ function changesSecret(p) {
   return S.surface.some(e => e.name === pl.name && baseName(e.file || '') === baseName(pl.file || '')
     && hiddenAt(e.value, pl.key));
 }
-// What a proposal would change, in one line, keyed on its kind.
+// A decided proposal in one line, keyed on its kind.
 function proposalChange(p) {
   const pl = p.payload || {};
-  if (p.kind === 'set_literal' || p.kind === 'version') {
-    const target = `${esc(baseName(pl.file || '?'))}: ${esc(pl.name || '?')}` + (pl.key && pl.key !== '-' ? '.' + esc(pl.key) : '');
-    return `<code>${target}</code> ${icon('chev', 'sep')} <code>${esc(changesSecret(p) ? 'hidden' : trunc(maskDeep(pl.value), 60))}</code>`;
+  if (p.kind === 'version') return `A new version of <code>${rawHtml(baseName(pl.file || '?'))}</code>`;
+  if (p.kind === 'set_literal') {
+    const target = `${rawHtml(baseName(pl.file || '?'))}: ${rawHtml(pl.name || '?')}` + (pl.key && pl.key !== '-' ? '.' + rawHtml(pl.key) : '');
+    const secret = changesSecret(p) || (p.change && p.change.secret);
+    return `<code>${target}</code> ${icon('chev', 'sep')} <code>${secret ? 'hidden' : rawHtml(trunc(maskDeep(pl.value), 60))}</code>`;
   }
-  return `<code>${esc(p.kind)}</code> ${esc(trunc(JSON.stringify(maskDeep(pl)), 80))}`;
+  return `<code>${esc(p.kind)}</code> ${rawHtml(trunc(JSON.stringify(maskDeep(pl)), 80))}`;
 }
-// Evidence is the whole point of the queue: show it, and if there is none say so
-// plainly (approving blind is a decision the operator should make on purpose).
+// Evidence is the whole point of the queue: show it, below the change and as the
+// agent's own words, and if there is none say so plainly (approving blind is a
+// decision the operator should make on purpose).
 function evidenceBlock(p) {
   const e = p.evidence;
   const empty = e == null || e === '' || (Array.isArray(e) && !e.length) || (typeof e === 'object' && !Array.isArray(e) && !Object.keys(e).length);
   if (empty) return `<p class="noev">${icon('alert')}No evidence attached: approving it is a blind change.</p>`;
   // what the flow made before and after can carry the credential itself
-  if (changesSecret(p)) return '<p class="muted">Evidence attached, not shown: the value it changes is a credential.</p>';
-  const m = masked(e);
-  const oneLine = m && typeof m === 'object' ? Object.entries(m).map(([k, v]) => `${k}: ${trunc(v, 40)}`).join(', ') : String(m);
-  return `<details class="more" data-key="ev-${esc(p.id)}"><summary>Evidence: ${esc(trunc(oneLine, 90))}</summary><pre class="json">${esc(pretty(m))}</pre></details>`;
+  if (changesSecret(p) || (p.change && p.change.secret)) return '<p class="muted">Evidence attached, not shown: the value it changes is a credential.</p>';
+  return `<p class="ev-by">Evidence, written by the agent that proposed the change. Vejas has not checked it.</p>
+    <pre class="json rv-raw">${rawHtml(pretty(masked(e)))}</pre>`;
+}
+// A pending proposal as the person deciding it reads it, top to bottom: what it
+// changes, every line of it (the new value whole for a literal), the agent's
+// evidence, then Approve. Approve names the change shown: the SHA-256 of its
+// text as this page read it, which the runtime checks against the change
+// approving makes (ADR-0024).
+function proposalCard(p) {
+  const pl = p.payload || {};
+  const lines = p.change && Array.isArray(p.change.lines) ? p.change.lines : null;
+  const sha = lines ? sha256Hex(reviewText(p)) : '';
+  const intact = !!lines && sha === p.change.sha256;
+  const count = op => lines ? lines.filter(l => l[0] === op).length : 0;
+  const what = p.kind === 'version' ? `A new version of <code>${rawHtml(pl.file || '?')}</code>`
+    : `<code>${rawHtml(pl.name || '?')}${pl.key && pl.key !== '-' ? '.' + rawHtml(pl.key) : ''}</code> in <code>${rawHtml(pl.file || '?')}</code>`;
+  const secret = changesSecret(p) || (p.change && p.change.secret);
+  const value = p.kind === 'set_literal' ? `<div class="prop-value">New value: ${literalValueHtml(pl.value, secret)}</div>` : '';
+  const change = !lines ? `<p class="noev">${icon('alert')}This proposal holds no change to show, as it was made before proposals carried one. It cannot be approved: reject it, and propose it again.</p>`
+    : !intact ? `<p class="noev">${icon('alert')}The change shown here does not match the change the runtime holds. Reload the page before deciding.</p>`
+    : changeHtml(lines);
+  return `<div class="it prop" data-key="p-${esc(p.id)}">
+      <div>${what}</div>
+      <div class="muted">Proposed by <code>${esc(p.author || '?')}</code>, ${ago(p.created_at)} ago${lines ? ` · ${plural(count('+'), 'line')} added, ${count('-')} removed` : ''}</div>
+      ${value}${change}${evidenceBlock(p)}
+      <div class="acts"><button class="btn small primary" type="button" data-act="decide" data-id="${esc(p.id)}" data-do="approve" data-sha="${esc(sha)}"${intact ? '' : ' disabled'}>Approve</button><button class="btn small quiet" type="button" data-act="decide" data-id="${esc(p.id)}" data-do="reject">Reject</button></div></div>`;
 }
 function reviewRefresh(force) {
   const body = $('#review-body');
@@ -2020,12 +2147,9 @@ function reviewRefresh(force) {
   html += '</section>';
   if (S.proposals.length) {
     html += `<section class="section"><h2>Changes proposed by agents <span class="count">${pending.length}</span></h2>
-      <p>An agent proposes, a person decides. Approving applies the change at once. It takes the approval token, which is not the agent's: the agent that proposed cannot approve itself.</p>
+      <p>An agent proposes, a person decides. Read the whole change before approving it: approving applies exactly the change shown, at once, and is refused if the file moved since. It takes the approval token, which is not the agent's: the agent that proposed cannot approve itself.</p>
       <div class="token"><label for="approval-token">Approval token</label><input type="password" id="approval-token" autocomplete="off" value="${esc(approvalToken)}"><span class="muted">Kept in this tab only, never stored.</span></div>
-      ${pending.length ? `<div class="list">${pending.map(p => `<div class="it prop" data-key="p-${esc(p.id)}"><div>
-          <div>${proposalChange(p)}</div>
-          <div class="muted">Proposed by <code>${esc(p.author || '?')}</code>, ${ago(p.created_at)} ago</div>${evidenceBlock(p)}</div>
-        <div class="acts"><button class="btn small primary" type="button" data-act="decide" data-id="${esc(p.id)}" data-do="approve">Approve</button><button class="btn small quiet" type="button" data-act="decide" data-id="${esc(p.id)}" data-do="reject">Reject</button></div></div>`).join('')}</div>`
+      ${pending.length ? `<div class="list">${pending.map(proposalCard).join('')}</div>`
         : '<p class="muted">No change is waiting for a decision.</p>'}
       ${decided.length ? `<details class="more" data-key="decided"><summary>Decided recently</summary><ul class="history">${decided.map(p => `<li>${proposalChange(p)}: <b class="${p.status === 'approved' ? '' : p.status === 'expired' ? 'bad' : 'muted'}">${esc(p.status)}</b>${p.decided_by ? ` by <code>${esc(p.decided_by)}</code>` : ''}</li>`).join('')}</ul></details>` : ''}
     </section>`;
@@ -2066,10 +2190,14 @@ async function dlqAction(path, body) {
     reviewRefresh(true);
   } catch (e) { fail(e); }
 }
-async function decideProposal(id, action) {
+async function decideProposal(id, action, sha) {
   if (!approvalToken) { toast('Enter the approval token first.', true); const t = $('#approval-token'); if (t) t.focus(); return; }
+  // an approval names the change shown, by the SHA-256 the card computed
+  if (action === 'approve' && !/^[0-9a-f]{64}$/.test(sha || '')) { toast('This change cannot be approved from here: reload the page.', true); return; }
   try {
-    const res = await fetch('/proposals/' + enc(id) + '/' + action, {method: 'POST', headers: {'X-Approval-Token': approvalToken}});
+    const res = await fetch('/proposals/' + enc(id) + '/' + action, {method: 'POST',
+      headers: {'X-Approval-Token': approvalToken, 'Content-Type': 'application/json'},
+      body: JSON.stringify(action === 'approve' ? {diff_sha256: sha} : {})});
     if (!res.ok) throw new Error(await res.text());
     toast(action === 'approve' ? 'Approved. The change is live.' : 'Rejected.');
     await pollReview();
@@ -2155,7 +2283,7 @@ const ACTIONS = {
     if (purge && !confirm(seq ? 'Discard this event for good?' : 'Discard every dead letter for good?')) return;
     dlqAction(b.dataset.path, seq ? {seq: Number(seq)} : {});
   },
-  'decide': b => decideProposal(b.dataset.id, b.dataset.do),
+  'decide': b => decideProposal(b.dataset.id, b.dataset.do, b.dataset.sha),
   'secret-set': b => setSecretRow(b),
   'test-con': b => testConnector(b),
   'map-clear': () => MAP && MAP.clear(),

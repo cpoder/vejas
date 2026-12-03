@@ -70,8 +70,8 @@ is given as its start.
 
 | Route | Purpose |
 |---|---|
-| `GET /proposals` | The proposal queue. |
-| `POST /proposals/{id}/approve` · `/reject` | Human decision — requires `X-Approval-Token` (distinct credential). |
+| `GET /proposals` | The proposal queue. Each proposal carries `change`: the line diff approving writes (`lines`), and the SHA-256 of its text (`sha256`). |
+| `POST /proposals/{id}/approve` · `/reject` | Human decision — requires `X-Approval-Token` (distinct credential). Approve takes `{"diff_sha256": "<hex>"}`, the SHA-256 of the change shown: without it the approval is refused, and with another one the proposal expires. |
 
 ## Curation & provisioning
 

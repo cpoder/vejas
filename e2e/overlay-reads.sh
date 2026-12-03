@@ -304,9 +304,11 @@ declined "a single instance: a version that gives a plain service a driver" "$OU
 # so a service's literal can be proposed and approved
 OUT=$(mcp vejas_propose '{"kind":"set_literal","payload":{"file":"services/label.vjs","name":"PREFIX","key":"-","value":"new"}}')
 ID=$(printf '%s' "${OUT#OK }" | python3 -c 'import json, sys; print(json.load(sys.stdin)["id"])' 2>/dev/null)
+# the approval names the change shown (ADR-0024): the SHA-256 the proposal holds
+SHA=$(printf '%s' "${OUT#OK }" | python3 -c 'import json, sys; print(json.load(sys.stdin)["change"]["sha256"])' 2>/dev/null)
 if [ "${OUT:0:3}" = "OK " ] && [ -n "$ID" ]; then
   ok "a single instance: a proposal for a service is queued"
-  C=$(post -H "X-Approval-Token: $HUMAN" "$H/proposals/$ID/approve")
+  C=$(post -H "X-Approval-Token: $HUMAN" -d "{\"diff_sha256\":\"$SHA\"}" "$H/proposals/$ID/approve")
   [ "$C" = 200 ] && grep -q 'PREFIX = "new"' "$R/services/label.vjs" \
     && ok "a single instance: approving it writes the service's file" \
     || ko "a single instance: approving it answered $C: $(head -c 200 "$S/body"); the file holds $(grep PREFIX "$R/services/label.vjs")"

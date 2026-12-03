@@ -176,3 +176,52 @@ listed and when a proposal is approved. A pending proposal they refuse, one
 queued before a rule changed, expires with an audit record
 (`proposal-expired`, with `refused`) and an event, as a moved baseline
 expires one.
+
+## Amendment (2026-12-03): a person approves the change they read
+
+A person approves what they read, and all of it.
+
+**The change is computed when the proposal is submitted.** The runtime
+computes what approving the proposal writes: a `version`'s candidate, or the
+file with the literal set. Outside a cluster that replaces the file. In a
+cluster it is a version that replaces the source the flow runs, its version
+or its file. The runtime keeps the line diff of the two with the proposal
+(`change`), next to the `baseline` hash: each changed line with three
+unchanged ones around it, a value the panel masks (ADR-0017) read as
+`hidden`, and a mark on a line where a masked value changes. It refuses, with
+the reason, a `version` whose candidate does not parse, a proposal that
+changes nothing, and a change too big to read before approving it: more than
+500 lines, or more than 64 KiB of text. Such a change is proposed in parts,
+or made in the repository.
+
+**The panel shows the whole change before Approve.** Every line, raw, long
+lines wrapped and nothing cut. The control characters, the format characters
+(the bidirectional controls among them), the characters that print nothing
+and the spaces other than the ASCII one show as escapes (`\u{202E}`), so no
+character can hide or reorder what a line says. The set is one table in the
+runtime (`review::ESCAPED`), served to the page. A line is laid out in the
+order its characters are stored. A value the panel masks stays masked, and
+its line says a secret value changes there. A literal's new value shows
+whole. The agent's evidence comes below the change, marked as written by the
+agent, with the same escapes.
+
+**An approval is bound to what was shown.** The text of a change is the kind
+and the file, then each line with its sign, a masked value read as `hidden`.
+The panel computes the SHA-256 of the text it renders, and
+`POST /proposals/{id}/approve` carries it: `{"diff_sha256": "<hex>"}`. The
+runtime recomputes the change from the file as it is and the proposal. An
+approval without the hash is refused, and the proposal stays pending. If the
+hash differs, or the file has moved off the baseline, the approval is refused
+and the proposal expires, with an audit record (`proposal-expired`, with both
+hashes or both baselines) and an event. An approval writes the change it
+recomputed, the one that was shown, and its audit record carries the hash. A
+proposal queued before proposals carried their change expires the same way,
+as no one was shown what it writes.
+
+This settles open question 1 for now: a literal proposal whose file moved
+expires, since what was read is no longer what approving writes.
+
+**ADR-0045's action card reuses it.** That card shows text from the agent and
+from systems raw, with the same escapes, and binds an approval to the SHA-256
+of its preview. The panel's pieces (`rawHtml`, `sha256Hex`) and the
+runtime's (`review::escaped_class`, `review::sha256_hex`) serve both.

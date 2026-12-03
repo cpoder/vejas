@@ -85,11 +85,19 @@ a credential of its own.
 2. **Human decides** — in the panel's **To review** page, or
    `POST /proposals/{id}/approve|reject` with the `X-Approval-Token`
    header, which is enough on its own even when `VEJAS_TOKEN` is set. The page
-   shows the evidence; a proposal with none is flagged loudly
-   ("No evidence attached") — approving blind is a deliberate act.
-3. **On approve** — the change executes exactly as a normal promote would
+   shows the whole change before Approve: every line it makes, raw, the
+   characters that print nothing or move text shown as escapes, the values it
+   masks masked. Below it comes the evidence, marked as the agent's. A
+   proposal with none is flagged loudly ("No evidence attached") — approving
+   blind is a deliberate act. An approval names the change it read:
+   `{"diff_sha256": "<hex>"}`, the SHA-256 of the change shown
+   (`change.sha256` in `GET /proposals`). Without it the approval is refused;
+   with another one, or on a file that moved since, the proposal expires.
+3. **On approve** — the change shown executes as a normal promote would
    (hot-reload, or a [cluster-wide version](change-safely.md) in 20 ms) and
-   is recorded. A proposal names a flow's file, `flows/<name>.vjs` or
+   is recorded. A version whose candidate does not parse, and a change past
+   500 lines or 64 KiB, are refused when proposed. A proposal names a flow's
+   file, `flows/<name>.vjs` or
    `packages/<pkg>/flows/<name>.vjs` of an enabled package, or outside a
    cluster a service's file, `services/<name>.vjs` or
    `packages/<pkg>/services/<name>.vjs`. Any other is refused, and a change
