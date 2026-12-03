@@ -999,6 +999,9 @@ impl RecordBatchBody {
                         return Err(ReadError::Malformed(Box::new(e)));
                     }
                 };
+                // ruzstd 0.9.1 refuses such a window itself, past its
+                // `DEFAULT_MAX_WINDOW_SIZE` of 128 MiB, so a frame that
+                // declares one does not get here: this holds should that rise
                 if let Some(declared) = decoder.get_ref().too_large {
                     return Err(too_large(declared));
                 }
