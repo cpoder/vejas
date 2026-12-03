@@ -6,13 +6,21 @@
 #   - in governed mode /mcp takes it alone, refuses VEJAS_TOKEN, and without
 #     it stays closed and says why, at start and on each request; outside
 #     governed mode /mcp takes either;
-#   - it differs from VEJAS_TOKEN and VEJAS_APPROVAL_TOKEN, or the runtime
-#     does not start, and no process the runtime starts inherits it;
+#   - it differs from VEJAS_TOKEN and VEJAS_APPROVAL_TOKEN, and needs
+#     VEJAS_TOKEN, or the runtime does not start; no process the runtime
+#     starts inherits it, or reads it from the runtime's /proc entry;
 #   - its calls have a rate (VEJAS_AGENT_RATE), and a governed batch holds 10
-#     calls at most: past either, the call is refused with the reason;
+#     calls at most: past either, the call is refused with the reason. A
+#     refused batch counts no call, and a call with no id counts;
+#   - each call and request on it leaves a line in the log, never an
+#     argument, and a count by outcome; a refusal the rate does not bound
+#     writes 20 lines a minute at most;
 #   - in governed mode tools/list shows the door: the built-in tools it
 #     serves and the tools flows declare. A tool lives in a file the runtime
-#     runs, and a name two files give serves neither.
+#     runs, its name is what clients take, and a name two files give, or two
+#     that differ only in case, serves neither;
+#   - the sap_* tools reach the connector that runs the SAP bridge, and no
+#     other.
 # Every port is free and chosen at run time.
 #   e2e/agent-door.sh
 set -uo pipefail
@@ -39,9 +47,22 @@ printf 'source "vx.dup"\ntool "one of two"\nemit "vx.dup.out", {}\n' > "$R/flows
 printf 'tool "the other of two"\nrespond 200, {}\n' > "$R/services/dup.vjs"
 printf '# flow: echo\napi "POST /echo"\nrespond 200, {n: n}\n' > "$R/flows/echo.vjs"
 printf '# flow: ping\napi "GET /ping"\nrespond 200, {ok: true}\n' > "$R/flows/ping.vjs"
-# a child the runtime starts: it writes down the environment it was given
-printf '# connector: envdump\ndriver "exec-source"\nSUBJECT = "vx.envdump"\nINTERVAL_SECS = 3600\nCMD = "env > %s/child.env"\n' "$S" \
+# tool names a client may not take, and two that differ only in case
+for stem in a.b Case case "$(printf 'x%.0s' $(seq 60))"; do
+  printf 'tool "%s"\nrespond 200, {}\n' "$stem" > "$R/services/$stem.vjs"
+done
+# a child the runtime starts: it writes down the environment it was given,
+# and what it reads of its parent's
+printf '# connector: envdump\ndriver "exec-source"\nSUBJECT = "vx.envdump"\nINTERVAL_SECS = 3600\nCMD = "cat /proc/$PPID/environ > %s/parent.env 2> %s/parent.err; env > %s/child.env"\n' "$S" "$S" "$S" \
   > "$R/connectors/envdump.vjs"
+# two request/reply programs: one is not the SAP bridge, one is named as it.
+# Each writes down the requests it reads.
+mkdir -p "$S/bin"
+for prog in orders-rpc vejas-sap-rfc; do
+  printf '#!/bin/sh\necho "{\\"ok\\": true, \\"ready\\": true}"\nwhile IFS= read -r line; do\n  printf "%%s\\n" "$line" >> %s/%s.req\n  echo "{\\"ok\\": true, \\"functions\\": []}"\ndone\n' "$S" "$prog" > "$S/bin/$prog"
+  chmod +x "$S/bin/$prog"
+done
+printf '# connector: orders\ndriver "exec-rpc"\nREQUEST_SUBJECT = "vxrpc.orders"\nCMD = "%s/bin/orders-rpc"\n' "$S" > "$R/connectors/orders.vjs"
 # an agent CLI, for vejas_new_flow: it writes down its environment, and a flow
 printf '#!/bin/sh\nenv > %s/agent-cli.env\necho "source \\"vx.fresh\\""\n' "$S" > "$S/agent-cli"
 chmod +x "$S/agent-cli"
@@ -74,6 +95,9 @@ refuses "VEJAS_TOKEN and VEJAS_APPROVAL_TOKEN are equal" "${GOV[@]}" VEJAS_TOKEN
   && ok "VEJAS_TOKEN = the approval token: refuses to start, governed" || ko "starts with VEJAS_TOKEN = the approval token"
 refuses "VEJAS_AGENT_TOKEN and VEJAS_TOKEN are equal" VEJAS_TOKEN="$AGENT" VEJAS_AGENT_TOKEN="$AGENT" \
   && ok "the agent's = VEJAS_TOKEN: refuses to start outside governed mode too" || ko "starts ungoverned with the agent's = VEJAS_TOKEN"
+refuses "VEJAS_AGENT_TOKEN is set and VEJAS_TOKEN is not: refusing to start" VEJAS_AGENT_TOKEN="$AGENT" \
+  && ok "the agent's credential without VEJAS_TOKEN: refuses to start, and says to set it" \
+  || ko "starts with the agent's credential and no VEJAS_TOKEN"
 for rate in abc 0 10001 "5 "; do
   refuses "VEJAS_AGENT_RATE is \"$rate\": " VEJAS_AGENT_RATE="$rate" \
     && ok "VEJAS_AGENT_RATE=\"$rate\": refuses to start, naming it" || ko "VEJAS_AGENT_RATE=\"$rate\" starts"
@@ -168,6 +192,17 @@ case "$(said)" in
 esac
 grep -q "the tool flow_dup is declared by flows/dup.vjs and services/dup.vjs" "$S/rt.log" \
   && ok "the start says so too" || ko "the log says nothing of flow_dup"
+LONG="flow_$(printf 'x%.0s' $(seq 60))"
+for t in "flow_a.b:holds a character outside A-Z, a-z, 0-9, _ and -" "$LONG:takes 65 characters, and a client takes 64 at most" \
+  "flow_case:the tools flow_Case and flow_case, one name to a client that ignores case, are declared by services/Case.vjs and services/case.vjs"; do
+  name="${t%%:*}"; why="${t#*:}"
+  rpc "$AGENT" "$(call "$name")" > /dev/null
+  case "$(said)" in
+    "ERR "*"$why"*) grep -qF "$why" "$S/rt.log" && ok "${name:0:12}: refused, with why, and the start says so" \
+      || ko "the start says nothing of ${name:0:12}" ;;
+    *) ko "${name:0:12}: $(said | head -c 200)" ;;
+  esac
+done
 
 echo "── a governed batch holds 10 calls at most"
 batch(){ python3 -c 'import json, sys
@@ -204,9 +239,60 @@ for _ in $(seq 100); do [ -s "$S/child.env" ] && break; sleep 0.1; done
 if [ -s "$S/child.env" ]; then
   LEAKS=$(grep -cE "^VEJAS_(TOKEN|APPROVAL_TOKEN|AGENT_TOKEN)=|$AGENT|$HUMAN|$OPER" "$S/child.env")
   [ "$LEAKS" = 0 ] && ok "an exec child: none of the three" || ko "an exec child inherited $LEAKS credential line(s)"
+  # nor reads them from its parent, the runtime
+  LEAKS=$(tr '\0' '\n' < "$S/parent.env" | grep -cE "^VEJAS_(TOKEN|APPROVAL_TOKEN|AGENT_TOKEN)=|$AGENT|$HUMAN|$OPER")
+  [ "$LEAKS" = 0 ] && grep -q "Permission denied" "$S/parent.err" \
+    && ok "nor reads them from /proc/<runtime>/environ: permission denied" \
+    || ko "an exec child read $LEAKS credential line(s) from its parent: $(head -c 120 "$S/parent.err")"
 else
   ko "the exec child never ran"
 fi
+
+echo "── the sap_* tools reach the connector that runs the SAP bridge, and no other"
+rpc "$AGENT" "$(call sap_list '{"pattern": "Z*"}')" > /dev/null
+case "$(said)" in
+  "ERR error: no connector runs the SAP bridge: the sap_* tools reach only an exec-rpc connector whose CMD starts vejas-sap-rfc"*)
+    [ ! -e "$S/orders-rpc.req" ] && ok "with none: refused, with why, and the other program read nothing" \
+      || ko "orders-rpc read: $(head -c 120 "$S/orders-rpc.req")" ;;
+  *) ko "sap_list with no bridge: $(said | head -c 200)" ;;
+esac
+
+echo "── each call and request of the agent leaves a line and a count"
+MARK="arg-marker-$$"
+rpc "$AGENT" "$(call vejas_read "{\"path\": \"flows/$MARK.vjs\"}")" > /dev/null
+rpc "$AGENT" "$(call sap_call "{\"func\": \"$MARK\"}")" > /dev/null
+DEEP=$(python3 -c 'import json; print(json.dumps({"file": "flows/lookup.vjs", "candidate": "source \"vx.lookup.in\"\nx = " + "(" * 20000 + "1" + ")" * 20000 + "\n"}))')
+rpc "$AGENT" "$(call vejas_time_travel "$DEEP")" > /dev/null
+curl -s -m 10 "$H/metrics" > "$S/metrics"
+count(){ grep "^vejas_agent_calls_total{outcome=\"$1\"} " "$S/metrics" | awk '{print $2}'; }
+lines(){ grep -c "^\[vejas\] agent $1" "$S/rt.log"; }
+[ "$(lines 'tools/call vejas_read: served')" = 1 ] && ok "served: a line names the tool" || ko "no line for vejas_read: $(grep '\[vejas\] agent' "$S/rt.log" | tail -3)"
+[ "$(lines 'tools/call sap_call: refused (door)')" = 1 ] && ok "refused by the door: a line" || ko "no line for sap_call"
+[ "$(lines 'a batch of 11 calls: refused (batch)')" = 1 ] && [ "$(count batch)" = 1 ] \
+  && ok "a batch past its bound: a line, and batch 1" || ko "the refused batch: $(lines 'a batch of 11 calls') line(s), batch $(count batch)"
+[ "$(lines 'tools/call vejas_time_travel: served (budget)')" = 1 ] && [ "$(count budget)" = 1 ] \
+  && ok "code past its depth: a line, and budget 1" || ko "the deep candidate: budget $(count budget)"
+# 22 routes that write and 2 reads, on the agent's credential
+[ "$(lines '[A-Z]* /[^:]*: refused (closed)')" = 20 ] && [ "$(count closed)" = 24 ] \
+  && grep -q "more than 20 refusals (closed) in a minute: the next ones this minute are counted" "$S/rt.log" \
+  && ok "24 closed routes: 20 lines, one that says the rest are counted, and closed 24" \
+  || ko "closed routes: $(lines '[A-Z]* /[^:]*: refused (closed)') line(s), closed $(count closed)"
+[ "$(count door)" -ge 6 ] && [ "$(count served)" -ge 10 ] && ok "door $(count door), served $(count served)" \
+  || ko "door $(count door), served $(count served)"
+grep -q "$MARK" "$S/rt.log" && ko "the log holds an argument: $(grep "$MARK" "$S/rt.log" | head -1)" || ok "no line holds an argument"
+
+echo "── with one connector that runs the SAP bridge, the sap_* tools reach it"
+printf '# connector: sap\ndriver "exec-rpc"\nREQUEST_SUBJECT = "vxrpc.sap"\nCMD = "%s/bin/vejas-sap-rfc"\n' "$S" > "$R/connectors/sap.vjs"
+start VEJAS_REQUIRE_APPROVAL=1 VEJAS_TOKEN="$OPER" VEJAS_APPROVAL_TOKEN="$HUMAN" \
+  VEJAS_AGENT_TOKEN="$AGENT" VEJAS_AGENT_RATE=1000
+for _ in $(seq 100); do grep -q "vejas-sap-rfc. serving vxrpc.sap" "$S/rt.log" && break; sleep 0.1; done
+rpc "$AGENT" "$(call sap_list '{"pattern": "Z*"}')" > /dev/null
+case "$(said)" in
+  "OK "*) grep -q '"op":"list"' "$S/vejas-sap-rfc.req" 2>/dev/null && [ ! -e "$S/orders-rpc.req" ] \
+      && ok "sap_list reaches the bridge, and the other program reads nothing" \
+      || ko "the bridge read: $(head -c 120 "$S/vejas-sap-rfc.req" 2>/dev/null), the other: $(head -c 120 "$S/orders-rpc.req" 2>/dev/null)" ;;
+  *) ko "sap_list with the bridge: $(said | head -c 200)" ;;
+esac
 
 echo "── past its rate, the agent's call is refused and nothing waits"
 start VEJAS_REQUIRE_APPROVAL=1 VEJAS_TOKEN="$OPER" VEJAS_APPROVAL_TOKEN="$HUMAN" \
@@ -223,6 +309,31 @@ SPENT=$(python3 -c "print(round($(date +%s.%N) - $T0, 2))")
 C=$(rpc "$AGENT" "$(batch 2)")
 REFUSED=$(python3 -c 'import json, sys; print(sum("VEJAS_AGENT_RATE" in r.get("error", {}).get("message", "") for r in json.load(open(sys.argv[1]))))' "$S/rpc.out" 2>/dev/null)
 [ "$REFUSED" = 2 ] && ok "a batch past it: each call refused" || ko "a batch past the rate: $C $(head -c 160 "$S/rpc.out")"
+curl -s -m 10 "$H/metrics" > "$S/metrics"
+[ "$(lines 'tools/list: refused (rate)')" = 1 ] && [ "$(lines 'ping: refused (rate)')" = 2 ] && [ "$(count rate)" = 3 ] \
+  && ok "each call past the rate: a line, and rate 3" || ko "past the rate: rate $(count rate), $(grep -c 'refused (rate)' "$S/rt.log") line(s)"
+
+echo "── a refused batch counts no call, and a call with no id counts"
+start VEJAS_REQUIRE_APPROVAL=1 VEJAS_TOKEN="$OPER" VEJAS_APPROVAL_TOKEN="$HUMAN" \
+  VEJAS_AGENT_TOKEN="$AGENT" VEJAS_AGENT_RATE=3
+C=$(rpc "$AGENT" "$(batch 11)")
+CODES=""
+for _ in 1 2 3; do CODES="$CODES $(rpc "$AGENT" "$LIST")"; done
+[ "$C" = 400 ] && [ "${CODES# }" = "200 200 200" ] && ok "after an 11-call batch refused, 3 calls at a rate of 3: served" \
+  || ko "after the refused batch: $C, then$CODES"
+start VEJAS_REQUIRE_APPROVAL=1 VEJAS_TOKEN="$OPER" VEJAS_APPROVAL_TOKEN="$HUMAN" \
+  VEJAS_AGENT_TOKEN="$AGENT" VEJAS_AGENT_RATE=3
+for _ in 1 2 3; do rpc "$AGENT" '{"jsonrpc": "2.0", "method": "tools/call", "params": {"name": "vejas_language"}}' > /dev/null; done
+C=$(rpc "$AGENT" "$LIST")
+[ "$C" = 429 ] && ok "after 3 calls with no id at a rate of 3, the 4th: refused ($C)" || ko "after 3 calls with no id: $C"
+
+echo "── a request of the agent past its slots leaves a line and a count"
+start VEJAS_TOKEN="$OPER" VEJAS_AGENT_TOKEN="$AGENT" VEJAS_HTTP_MAX_INFLIGHT=1
+C=$(rpc "$AGENT" "$LIST")
+for _ in $(seq 50); do [ "$(lines 'POST /mcp: refused (slots)')" = 1 ] && break; sleep 0.1; done
+curl -s -m 10 "$H/metrics" > "$S/metrics"
+[ "$C" = 429 ] && [ "$(lines 'POST /mcp: refused (slots)')" = 1 ] && [ "$(count slots)" = 1 ] \
+  && ok "at VEJAS_HTTP_MAX_INFLIGHT=1: 429, a line, and slots 1" || ko "past the slots: $C, slots $(count slots)"
 
 echo "── in governed mode without the agent's credential, /mcp is closed and says why"
 start VEJAS_REQUIRE_APPROVAL=1 VEJAS_TOKEN="$OPER" VEJAS_APPROVAL_TOKEN="$HUMAN"

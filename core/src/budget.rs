@@ -203,6 +203,7 @@ impl Meter {
     /// The run went past its budget, for `why`.
     pub fn refuse(&mut self, why: String) -> String {
         self.over = true;
+        note();
         why
     }
 
@@ -320,9 +321,27 @@ impl Call {
     /// Why the call runs no more events, if it does not.
     pub fn over(&self) -> Option<String> {
         (self.spent >= STEPS).then(|| {
+            note();
             format!("the runs of one call share a budget of {STEPS} steps, and those before took it")
         })
     }
+}
+
+thread_local! {
+    static NOTED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// A bound stopped something on this thread: a run past its budget, a call
+/// past its steps, or code past its size or its depth. The agent's trace
+/// says so of the call it was in (ADR-0045 point 7).
+pub fn note() {
+    let _ = NOTED.try_with(|noted| noted.set(true));
+}
+
+/// Whether a bound stopped something on this thread since this was last
+/// asked.
+pub fn noted() -> bool {
+    NOTED.try_with(|noted| noted.replace(false)).unwrap_or(false)
 }
 
 /// The JSON a call shows of its runs, at most: a time travel's or a replay's

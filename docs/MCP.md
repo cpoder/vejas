@@ -43,9 +43,12 @@ When the runtime is started with `VEJAS_TOKEN` set, every write (POST,
 `claude mcp add --transport http vejas <url> --header "Authorization: Bearer <token>"`.
 
 An agent can hold a credential of its own, `VEJAS_AGENT_TOKEN`, that opens
-`/mcp` and nothing else. In governed mode `/mcp` takes it alone and refuses
-`VEJAS_TOKEN`, so an MCP client set up with `VEJAS_TOKEN` must switch. Its
-calls have a rate, `VEJAS_AGENT_RATE` (ADR-0045, and the
+`/mcp` and nothing else, and needs `VEJAS_TOKEN` set too. In governed mode
+`/mcp` takes it alone and refuses `VEJAS_TOKEN`, so an MCP client set up with
+`VEJAS_TOKEN` must switch. Outside governed mode it does on `/mcp` what
+`VEJAS_TOKEN` does: governed mode is what confines it. Its calls have a rate,
+`VEJAS_AGENT_RATE`, and each leaves a line in the log and a count in
+`vejas_agent_calls_total` (ADR-0045, and the
 [MCP tools](book/src/reference/mcp-tools.md) reference).
 
 ## Flow-as-tool

@@ -117,6 +117,7 @@ pub fn lex(src: &str) -> Result<Vec<Spanned>, String> {
 pub const CODE_DEPTH: usize = 64;
 
 fn too_deep() -> String {
+    crate::budget::note();
     format!(
         "the code nests deeper than {CODE_DEPTH} levels, the most it may: blocks, brackets and \
          each operator of an expression count one level each. Give a part of it a name of its own"

@@ -175,8 +175,10 @@ publishes the port on localhost only. The image binds `0.0.0.0` inside the
 container, so a bare `docker run -p 8686:8686` exposes it: set `VEJAS_TOKEN` first,
 and the runtime warns at boot if you did not. With `VEJAS_TOKEN` set, every write
 (POST, `/mcp` included) requires `Authorization: Bearer <token>`. An agent can hold
-its own credential, `VEJAS_AGENT_TOKEN`, which opens `/mcp` and nothing else. The
-webhook port (8787) only publishes events onto the bus.
+its own credential, `VEJAS_AGENT_TOKEN`, which opens `/mcp` and nothing else, and
+needs `VEJAS_TOKEN` set too. Outside governed mode it does on `/mcp` what
+`VEJAS_TOKEN` does: governed mode is what confines it. The webhook port (8787) only
+publishes events onto the bus.
 
 ## License
 

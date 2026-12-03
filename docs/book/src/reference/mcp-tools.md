@@ -14,12 +14,19 @@ Point any MCP client at `http://<host>:8686/mcp`, with its credential as
   closed, and the runtime says why at start and to each request.
 - The agent's credential opens `/mcp` and nothing else. Every other route
   refuses it, the reads, the `api` flows and the approval routes included.
-  When set, it must differ from `VEJAS_TOKEN` and `VEJAS_APPROVAL_TOKEN`, or
-  the runtime refuses to start. No process the runtime starts inherits it.
+  Outside governed mode it does on `/mcp` what `VEJAS_TOKEN` does, the
+  tools that write included: only governed mode confines it to the door.
+  When set, it must differ from `VEJAS_TOKEN` and `VEJAS_APPROVAL_TOKEN`,
+  and `VEJAS_TOKEN` must be set too, or the runtime refuses to start. No
+  process the runtime starts inherits it.
 - Each call made with the agent's credential counts against its rate,
   `VEJAS_AGENT_RATE` (60 calls a minute by default). Past it, the call is
   refused with the reason, and nothing waits. In governed mode a JSON-RPC
   batch holds 10 calls at most, and a longer one is refused whole.
+- Each call and request made with the agent's credential leaves a line in
+  the log, with the tool, the method or the route and what became of it,
+  never an argument, and counts in `vejas_agent_calls_total`
+  ([governed mode](../guides/governed-mode.md)).
 
 ## What `tools/list` shows
 
@@ -30,8 +37,12 @@ tools flows declare.
 A flow or a service that declares `tool "…"` is a tool named after its file:
 `flow_<file>`, or `flow_<package>_<file>` in a package. It lives in a file the
 runtime runs, so a file in a disabled package (`ENABLED = false`) or whose
-name starts with `_` gives no tool. A name is unique: when two files give the
-same name, neither is served, and a call names both files.
+name starts with `_` gives no tool. A name is what MCP clients take: letters,
+digits, `_` and `-`, 64 characters at most, since a client may refuse
+another name and the whole server with it. A file whose name gives another
+is no tool. A name is unique, even to a client that ignores case: when two
+files give the same name, or two that differ only in case, neither is
+served. The runtime says why at start, and so does a call of the name.
 
 `vejas_new_flow` and `vejas_new_connector` are listed only where an agent CLI
 is installed (`VEJAS_AGENT_CMD`).
@@ -143,7 +154,7 @@ Instantiate a tenant package from a template (templates/\<name>/, ${param} subst
 
 ## `sap_list`
 
-List SAP function modules (BAPIs/RFCs) on the live system whose name matches a pattern (SAP wildcards, e.g. "BAPI_USER*"). Needs an exec-rpc SAP connector running (driver "exec-rpc").
+List SAP function modules (BAPIs/RFCs) on the live system whose name matches a pattern (SAP wildcards, e.g. "BAPI_USER*"). Needs one exec-rpc connector whose CMD starts the SAP bridge, vejas-sap-rfc: with none, or with several, the sap_* tools are refused.
 
 ## `sap_describe`
 
