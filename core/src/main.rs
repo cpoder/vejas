@@ -1024,12 +1024,7 @@ fn canary_start(root: &Path, file: &str, candidate_src: &str) -> Result<Value, S
         };
         let sub = match js.pull_ephemeral(&stream, &cfg) {
             Ok(s) => s,
-            Err(e) => {
-                // the status says why the canary stopped before it ran
-                *stop_reason.lock().unwrap() = Some(format!("the bus refused the canary its reader: {e}"));
-                running.store(false, Ordering::SeqCst);
-                return;
-            }
+            Err(e) => return refused_a_reader(&running, &stop_reason, &e),
         };
         while running.load(Ordering::SeqCst) && RUNNING.load(Ordering::SeqCst) {
             // Auto-stop if the live version changed under us (a promote or an
@@ -1083,6 +1078,13 @@ fn canary_start(root: &Path, file: &str, candidate_src: &str) -> Result<Value, S
         }
     });
     Ok(json!({"ok": true, "flow": unit, "candidate_hash": candidate_hash}))
+}
+
+/// A canary the bus refuses a reader: it stops before it runs, so that a
+/// start on its flow is not refused as running, and its status says why.
+fn refused_a_reader(running: &AtomicBool, stop_reason: &Mutex<Option<String>>, e: &str) {
+    *stop_reason.lock().unwrap() = Some(format!("the bus refused the canary its reader: {e}"));
+    running.store(false, Ordering::SeqCst);
 }
 
 /// The accumulated diff of a running (or last) canary for a flow.
@@ -9737,6 +9739,22 @@ mod call_budget_tests {
         let why = canaries_refusal(2);
         assert!(why.contains("at most 2 canaries run at once (VEJAS_CANARIES)") && why.contains("nothing waits"), "{why}");
         assert!(canaries_refusal(1).contains("at most 1 canary runs at once"), "{}", canaries_refusal(1));
+    }
+
+    #[test]
+    fn a_canary_the_bus_refuses_a_reader_stops_and_says_why() {
+        let canary = a_canary(1, true);
+        refused_a_reader(&canary.running, &canary.stop_reason, "stream not found");
+        assert!(!canary.running.load(Ordering::SeqCst), "it stops");
+        let why = canary.stop_reason.lock().unwrap().clone();
+        assert_eq!(why.as_deref(), Some("the bus refused the canary its reader: stream not found"));
+        // stopped, its results go before a running canary's
+        let mut all = Canaries::default();
+        all.start("a".into(), a_canary(2, true));
+        all.keep("a", 2, json!({"seq": 1}), 10, usize::MAX);
+        all.start("b".into(), canary);
+        all.keep("b", 1, json!({"seq": 2}), 10, usize::MAX);
+        assert_eq!(all.first_to_go().as_deref(), Some("b"));
     }
 
     #[test]
