@@ -8,6 +8,7 @@
 #   e2e/http-in-bound.sh
 set -uo pipefail
 cd "$(dirname "$0")/.."
+. e2e/lib.sh
 BIN="$PWD/core/target/release/vejas-runtime"
 [ -x "$BIN" ] || { echo "build first" >&2; exit 1; }
 S=$(mktemp -d); R=$(mktemp -d); R2=$(mktemp -d)
@@ -24,7 +25,8 @@ ok(){ echo "  ✓ $1"; }
 ko(){ echo "  ✗ $1"; fail=1; }
 
 NP_PORT=4279; URL=nats://127.0.0.1:$NP_PORT
-IN=18789; H="http://127.0.0.1:8750"
+IN=18789; H="http://127.0.0.1:8750"; IN2=18790; H2="http://127.0.0.1:8751"   # IN2, H2: part 2
+ports_free "$NP_PORT" "$IN" 8750 "$IN2" 8751 || exit 1
 hold(){ # port, connections, seconds: idle sockets, as a burst leaves them
   python3 -c '
 import socket, sys, time
@@ -88,7 +90,6 @@ echo "── part 2: the OS has no more threads to give"
 if ! { command -v docker > /dev/null && docker info > /dev/null 2>&1; }; then
   echo "  - skipped: no docker"
 else
-  IN2=18790; H2="http://127.0.0.1:8751"
   mkdir -p "$R2/connectors"
   printf '# connector: http_in\ndriver "http-in"\nPORT = %s\n' $IN2 > "$R2/connectors/http_in.vjs"
   chmod -R a+rX "$R2"

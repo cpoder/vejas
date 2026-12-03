@@ -23,6 +23,7 @@
 #   e2e/transport/run.sh
 set -uo pipefail
 cd "$(dirname "$0")/../.."
+. e2e/lib.sh
 
 # Pick the NEWER of release/debug (a stale binary of the other kind silently
 # using the wrong ack-wait was a real footgun); print which, so it is never a
@@ -34,7 +35,8 @@ NATS="$(command -v nats || echo "$HOME/.local/bin/nats")"
 [ -x "$BIN" ] || { echo "build first: cargo build --manifest-path core/Cargo.toml" >&2; exit 1; }
 [ -x "$NATSD" ] || { echo "need nats-server on PATH or ~/.local/bin" >&2; exit 1; }
 
-NATS_P=4310; HTTP_P=8710
+NATS_P=4310; HTTP_P=8710; COL_P=8712; IN_P=8713   # COL_P, IN_P: T6
+ports_free "$NATS_P" "$HTTP_P" "$COL_P" "$IN_P" || exit 1
 URL="nats://127.0.0.1:$NATS_P"
 WORK="$(mktemp -d)"
 ROOT="$WORK/root"; mkdir -p "$ROOT/flows"
@@ -188,7 +190,6 @@ RT_PID=""   # already down
 
 # ── T6 — one trace per event, end to end (ADR-0034) ──────────────────────────
 echo "── T6 one trace per event"
-COL_P=8712; IN_P=8713
 T6="$WORK/t6"; mkdir -p "$T6/root/flows" "$T6/root/services" "$T6/root/connectors"
 : > "$T6/received"
 # The stub collector and HTTP sink target, in one listener: every POST lands

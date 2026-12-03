@@ -17,6 +17,7 @@
 #   e2e/emit-carriage.sh                      (needs the nats CLI)
 set -uo pipefail
 cd "$(dirname "$0")/.."
+. e2e/lib.sh
 BIN="${BIN:-$PWD/core/target/release/vejas-runtime}"
 [ -x "$BIN" ] || { echo "build first" >&2; exit 1; }
 S=$(mktemp -d); R=$(mktemp -d)
@@ -28,6 +29,7 @@ ko(){ echo "  ✗ $1"; fail=1; }
 
 PORT=4296; URL=nats://127.0.0.1:$PORT; H="http://127.0.0.1:8766"
 HOOK=18801; IN=18802
+ports_free "$PORT" 8766 "$HOOK" "$IN" || exit 1
 mkdir -p "$R/flows/fixtures" "$R/connectors" "$R/services"
 
 # a webhook that keeps what it got, one JSON line a request

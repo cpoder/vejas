@@ -11,6 +11,7 @@
 #   e2e/trace-record.sh                      (needs nats-server and the nats CLI)
 set -uo pipefail
 cd "$(dirname "$0")/.."
+. e2e/lib.sh
 BIN="${BIN:-$PWD/core/target/release/vejas-runtime}"
 [ -x "$BIN" ] || { echo "build first" >&2; exit 1; }
 S=$(mktemp -d); R=$(mktemp -d)
@@ -21,6 +22,7 @@ ok(){ echo "  ✓ $1"; }
 ko(){ echo "  ✗ $1"; fail=1; }
 
 URL=nats://127.0.0.1:4283; H="http://127.0.0.1:8755"; IN=18793; DOWN_PORT=18794; MON=8285
+ports_free 4283 8755 "$IN" "$DOWN_PORT" "$MON" 4284 8756 || exit 1
 VAULT_VALUE="vault-canary-7f3a9c41"
 mkdir -p "$R/flows" "$R/connectors"
 cat > "$R/connectors/rec_in.vjs" <<VJS

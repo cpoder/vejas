@@ -8,6 +8,7 @@
 #   e2e/public-mode.sh            (BIN=path/to/vejas-runtime to try another build)
 set -uo pipefail
 cd "$(dirname "$0")/.."
+. e2e/lib.sh
 BIN="${BIN:-core/target/release/vejas-runtime}"
 [ -x "$BIN" ] || { echo "build first" >&2; exit 1; }
 S=$(mktemp -d); R=$(mktemp -d)
@@ -43,9 +44,7 @@ printf '# connector: vaulted\ndriver "timer"\nSUBJECT = "vx.demo.vault"\nINTERVA
 # an http-in connector would open a port of its own: it must not start
 printf '# connector: inbound\ndriver "http-in"\nPORT = 8794\nSUBJECT = "vx.demo.inbound"\n' > "$R/connectors/inbound.vjs"
 
-for port in 4307 8792 8793 8794; do
-  (exec 3<>/dev/tcp/127.0.0.1/$port) 2>/dev/null && die "port $port is already taken: another run, or another process"
-done
+ports_free 4307 8792 8793 8794 || die "a port this suite binds, or must find closed, is already taken"
 nats-server -js -sd "$S/n" -a 127.0.0.1 -p 4307 > "$S/nats.log" 2>&1 & NP=$!
 for _ in $(seq 1 50); do nats -s $URL account info > /dev/null 2>&1 && break; sleep 0.1; done
 kill -0 $NP 2>/dev/null || die "nats-server did not start: $(tail -3 "$S/nats.log")"

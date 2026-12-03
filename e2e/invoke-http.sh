@@ -8,6 +8,7 @@
 #   e2e/invoke-http.sh                       (needs the nats CLI)
 set -uo pipefail
 cd "$(dirname "$0")/.."
+. e2e/lib.sh
 BIN="$PWD/core/target/release/vejas-runtime"
 [ -x "$BIN" ] || { echo "build first" >&2; exit 1; }
 S=$(mktemp -d); R=$(mktemp -d)
@@ -18,6 +19,7 @@ ok(){ echo "  ✓ $1"; }
 ko(){ echo "  ✗ $1"; fail=1; }
 
 URL=nats://127.0.0.1:4292; H="http://127.0.0.1:8763"; IN=18796; API_PORT=18797
+ports_free 4292 8763 "$IN" "$API_PORT" 9 || exit 1   # 9: the service that is down
 mkdir -p "$R/flows" "$R/connectors" "$R/services"
 printf '# connector: http_in\ndriver "http-in"\nPORT = %s\n' $IN > "$R/connectors/http_in.vjs"
 # today's path, not the hold (ADR-0040): e2e/flow-holds.sh tries the hold

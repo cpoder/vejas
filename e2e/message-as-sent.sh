@@ -15,6 +15,7 @@
 #   e2e/message-as-sent.sh                    (needs the nats CLI)
 set -uo pipefail
 cd "$(dirname "$0")/.."
+. e2e/lib.sh
 BIN="${BIN:-$PWD/core/target/release/vejas-runtime}"
 [ -x "$BIN" ] || { echo "build first" >&2; exit 1; }
 S=$(mktemp -d); R=$(mktemp -d)
@@ -25,6 +26,7 @@ ok(){ echo "  ✓ $1"; }
 ko(){ echo "  ✗ $1"; fail=1; }
 
 PORT=4298; URL=nats://127.0.0.1:$PORT; H="http://127.0.0.1:8771"
+ports_free "$PORT" 8771 || exit 1
 mkdir -p "$R/flows"
 cat > "$R/flows/bulk.vjs" <<'V'
 # flow: bulk

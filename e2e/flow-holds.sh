@@ -15,6 +15,7 @@
 #   e2e/flow-holds.sh                            (needs the nats CLI)
 set -uo pipefail
 cd "$(dirname "$0")/.."
+. e2e/lib.sh
 BIN="${BIN:-$PWD/core/target/release/vejas-runtime}"
 [ -x "$BIN" ] || { echo "build first" >&2; exit 1; }
 S=$(mktemp -d); R=$(mktemp -d)
@@ -24,7 +25,8 @@ fail=0
 ok(){ echo "  ✓ $1"; }
 ko(){ echo "  ✗ $1"; fail=1; }
 
-PORT=4306; URL=nats://127.0.0.1:$PORT; HP=8790; H="http://127.0.0.1:$HP"; SP=8791
+PORT=4306; URL=nats://127.0.0.1:$PORT; HP=8790; H="http://127.0.0.1:$HP"; SP=8791; HP2=8792
+ports_free "$PORT" "$HP" "$SP" "$HP2" || exit 1
 TOK="e2e-holds-$$"
 
 # A system that is down (503) until the file up exists, answers 404 for an id
@@ -340,7 +342,7 @@ A=$(msgs vx.fh.mix_rejected | grep m1)
 
 echo "── held through calls that outlast the ack wait, with another instance reading"
 down
-start 7 8792
+start 7 $HP2
 nats -s $URL pub vx.fh.slow '{"id":"SLOW-1"}' > /dev/null 2>&1
 sleep 14   # two runs of 5 s in hand, then held, probes of 5 s
 up

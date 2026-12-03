@@ -20,6 +20,7 @@
 # ─────────────────────────────────────────────────────────────────────────────
 set -uo pipefail
 cd "$(dirname "$0")/../.."
+. e2e/lib.sh
 HERE="$(cd "$(dirname "$0")" && pwd)"
 REL="core/target/release/vejas-runtime"; DBG="core/target/debug/vejas-runtime"
 if [ -x "$REL" ] && { [ ! -x "$DBG" ] || [ "$REL" -nt "$DBG" ]; }; then BIN="$REL"; else BIN="$DBG"; fi
@@ -30,6 +31,7 @@ NATS="$(command -v nats || echo "$HOME/.local/bin/nats")"
 [ -x "$NATSD" ] || { echo "need nats-server on PATH or ~/.local/bin" >&2; exit 1; }
 export LLMFORMAT=1
 NATS_P="${NATS_P:-4330}"; HTTP_P="${HTTP_P:-8730}"
+ports_free "$NATS_P" "$HTTP_P" || exit 1
 URL="nats://127.0.0.1:$NATS_P"
 PAUSE="${PAUSE:-0}"
 WORK="$(mktemp -d)"

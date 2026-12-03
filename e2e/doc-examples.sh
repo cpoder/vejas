@@ -9,9 +9,11 @@
 #   e2e/doc-examples.sh            (needs the nats CLI)
 set -uo pipefail
 cd "$(dirname "$0")/.."
+. e2e/lib.sh
 
 BIN="core/target/release/vejas-runtime"
 [ -x "$BIN" ] || { echo "build first" >&2; exit 1; }
+ports_free 4270 8740 8742 8787 8789 || exit 1
 S=$(mktemp -d); R=$(mktemp -d)
 trap 'kill $RT $NP 2>/dev/null; wait $RT $NP 2>/dev/null; rm -rf "$S" "$R"' EXIT
 fail=0
