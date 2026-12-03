@@ -105,6 +105,30 @@ impl Connection {
         };
     }
 
+    /// Vejas patch: what the socket still holds of what was written to it,
+    /// the bytes its peer has not acknowledged, sent or not (`TIOCOUTQ`). On
+    /// Linux, over TCP; None elsewhere, and when the system does not answer.
+    pub(crate) fn unsent(&self) -> Option<u64> {
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::Tcp(s) => {
+                use std::convert::TryFrom;
+                use std::os::unix::io::AsRawFd;
+                let mut held: libc::c_int = 0;
+                // SAFETY: TIOCOUTQ writes one int, at a pointer to one, about
+                // a socket this connection holds open.
+                #[allow(unsafe_code)]
+                let answer = unsafe { libc::ioctl(s.as_raw_fd(), libc::TIOCOUTQ, &mut held) };
+                if answer == 0 {
+                    u64::try_from(held).ok()
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
     /// Vejas patch: the read and write timeouts of the socket.
     pub(crate) fn set_timeouts(&self, timeout: Option<std::time::Duration>) {
         match self {

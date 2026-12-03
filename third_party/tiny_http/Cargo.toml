@@ -28,6 +28,11 @@ rustls = { version = "0.20", optional = true }
 rustls-pemfile = { version = "0.2.1", optional = true }
 zeroize = { version = "1", optional = true }
 
+# Vejas patch: what a socket still holds of what was written to it
+# (`TIOCOUTQ`), which a response's write allowance takes out.
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
 [package.metadata.docs.rs]
 # Enable just one SSL implementation
 features = ["ssl-openssl"]
