@@ -42,7 +42,9 @@
 //! cannot have holds the partition, dead-lettered once; one at the high
 //! watermark that starts at the cursor is one the log took while the broker
 //! read, left for the next fetch. Nothing at or past the high watermark is
-//! stored or committed.
+//! stored or committed. A batch met again with nothing readable after it,
+//! even at the frame cap, holds the partition: it says so once a minute,
+//! and the pause between its tries doubles, up to 5 s.
 //!
 //! **Order.** A refusal that may clear (a full stream, no leader) holds the
 //! partition at that record, and it is sent again with what follows it. The

@@ -507,7 +507,8 @@ there from ADR-0043 point 4 and says it in the hop.
   - a known limit: a broker answers from one segment. A batch that claims
     offsets past its segment, met again with nothing readable after it in
     that segment, holds the partition: it is passed over, and the fetch
-    comes back the same. The partition says so once a minute.
+    comes back the same. The partition says so once a minute. Each try
+    fetches at the frame cap, so the pause between tries doubles, up to 5 s.
 - **Offsets a log cannot have.** A batch's first offset is outside its CRC,
   so a broker's error or a byte rewritten on its disk could hand out records
   under offsets the log does not have (the review stored two at 1,000,000 in
