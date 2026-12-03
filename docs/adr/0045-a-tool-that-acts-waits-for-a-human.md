@@ -1,6 +1,7 @@
 # 0045 — A tool reads at once, and a tool that acts waits for a human
 
-- Status: Accepted, not built yet
+- Status: Accepted. Point 9 is built (#92, #94), and parts of points 7
+  and 8; the rest is not.
 - Date: 2026-12-03
 - Amends: ADR-0006 (what calling a tool does), ADR-0024 (a new kind in the
   queue, atomic transitions, retention)
@@ -25,34 +26,45 @@ agent acts in the open, under a governance a human can prove afterwards.
   the audit stream, and events on `vx.proposals.events`.
 - The trace record (ADR-0034), `invoke` of a connector-backed service
   (ADR-0032), and the emit id (ADR-0043).
+- The agent's door as a list (`AGENT_DOOR`, #92). A version keyed by its
+  file, and a read of a source that changes nothing (#94).
+- The review card of a change, an approval bound to the SHA-256 of what was
+  shown, two steps to approve, and a lock per file (#97, ADR-0024's
+  amendment of 2026-12-03).
 
-**What an independent review of this ADR found in the code today**, at
-master 7662d49:
-1. **Built-in tools reach systems.** `sap_call`, `sap_send_idoc` and
-   `vejas_test_connector`, and `POST /connectors/test`, stay open in
-   governed mode. An agent acts through them with no approval.
+**What an independent review of this ADR found in the code**, at master
+7662d49:
+1. **Built-in tools reached systems.** `sap_call`, `sap_send_idoc` and
+   `vejas_test_connector`, and `POST /connectors/test`, stayed open in
+   governed mode. An agent acted through them with no approval.
 2. **The business API is the agent's.**
    - The agent holds `VEJAS_TOKEN` to reach `/mcp` (ADR-0024), and that
      token runs any `/api` flow that writes.
-   - Governed mode starts without `VEJAS_TOKEN`, and then the business API
-     takes no credential at all.
-   - Nothing checks that the approval credential differs from the agent's.
-3. **Reading a source can delete a promoted version.**
-   `versions::resolve_source` deletes an overlay whose parent does not
-   match, and overlays are keyed by a file's stem. An agent that proposes
-   a change to `flows/fixtures/x.json` deletes the promoted version of
+   - Governed mode started without `VEJAS_TOKEN`, and then the business
+     API took no credential at all.
+   - Nothing checked that the approval credential differed from the
+     agent's.
+3. **Reading a source could delete a promoted version.**
+   `versions::resolve_source` deleted an overlay whose parent did not
+   match, and overlays were keyed by a file's stem. An agent that proposed
+   a change to `flows/fixtures/x.json` deleted the promoted version of
    `flows/x.vjs`, cluster-wide, with no audit record.
 4. **In a cluster, the engine never reads a service's overlay.** A
-   promoted literal of a service has no effect there.
+   promoted literal of a service had no effect there; #92 refuses it.
 5. **The queue.**
-   - Deciding is not atomic: approve, reject and expiry race, and two
-     approvals both apply.
+   - Deciding is not atomic across instances: approve, reject and expiry
+     race there, and two approvals on two instances both apply. Within one
+     runtime, #97's lock orders the decisions on one file.
    - Two instances can give two proposals the same id, and the second
      replaces the first.
    - The bucket has no retention bound.
 
-Points 1 to 4 exist without this ADR. They are fixed first, by their own
-PRs (point 9).
+Points 1 to 4 were fixed first, on 2026-12-03, by their own PRs (point 9):
+1, 4 and the last two bullets of 2 by #92, and 3 by #94. The first bullet
+of 2 holds until the agent has a credential of its own (point 7). Of point
+5, #97 orders the decisions on one file within one runtime, with a lock per
+file. Across instances they are not ordered, ids can collide, and the
+bucket has no bound.
 
 ## Decision
 
@@ -68,11 +80,15 @@ A tool reads when the whole of its run can change nothing:
 - the driver is `http-rpc`;
 - `METHOD` is written as the literal `GET` or `HEAD`;
 - `READS` and `METHOD` are each assigned once;
-- no header names a method, as a method override would.
+- `HEADERS`, if present, is a table whose names are written as literals,
+  and none of them names a method (`X-HTTP-Method-Override`,
+  `X-HTTP-Method`, `X-Method-Override`, in any case). With a `HEADERS`
+  built any other way, the service acts.
 
-Adding `READS = true` is a change like any other, approved by a human in
-governed mode, and the panel lists the services that carry it. An existing
-`GET` declaration gives the agent nothing until someone adds the line.
+Adding `READS = true` changes a file that declares a driver, so it is made
+in the repository and deployed, never proposed (ADR-0024, amendment of
+2026-12-03). The panel lists the services that carry it. An existing `GET`
+declaration gives the agent nothing until someone adds the line.
 
 Everything else acts. That includes:
 - a service the check cannot resolve, read or parse;
@@ -91,10 +107,15 @@ an effect must be counted here, or a tool that acts passes as a read.
 
 ### 2. One snapshot of the code
 
-The check, the preview and the run read one set of sources: the tool's file
-and every service it can reach. Each file is read once, through the
-resolver the engine uses, overlays included once the engine reads them for
-services.
+The check, the preview and the run read one set of sources: the tool's
+source and every service it can reach. Each file is read once.
+- The tool's own source is the one its flow runs: its version when one
+  runs, otherwise its file (ADR-0021, and ADR-0024's amendment of
+  2026-12-03). Tool discovery, the tool's name and its description read the
+  same source.
+- A service is read from its file, which is what the engine runs
+  (`Engine::service`).
+- The run's engine takes every source from the snapshot and reads no file.
 
 The action's baseline is a SHA-256 over each path and its content, in a
 fixed order.
@@ -108,9 +129,10 @@ fixed order.
   systems.
 - **Bounded.** A run makes at most `VEJAS_TOOL_CALLS_MAX` invokes (20 by
   default), and fails past that.
-- **No secret in its code.** The run resolves secrets only in connector
-  declarations, where the engine resolves them today. `secret()` in the
-  tool's code, and in the VejasScript services it reaches, yields the
+- **No secret in a tool's code.** Every run of a tool resolves secrets
+  only in connector declarations, where the engine resolves them today: a
+  read, the preview of an action and its approved run alike. `secret()` in
+  the tool's code, and in the VejasScript services it reaches, yields the
   placeholder of a shadow run.
 - **Its answer.** It answers with its `respond` body, as an `api` flow
   answers its caller, and with `{}` when it has none. The answer reaches the
@@ -135,18 +157,24 @@ steps.
    arguments in both.
 2. **It previews the run.** The preview is a run of its own;
    `vejas_preview` stays a shadow run.
-   - The reads are made, live.
+   - The reads are made, live. Secrets resolve as point 3 says.
    - The preview records, in order, everything the run takes from outside:
      each read with its answer or its failure, and each `seen` with its
      result. This includes those inside services.
-   - The emits are listed with their subject, payload and options.
+   - The emits are listed with their subject, payload and options, and
+     each `remember` with its key and its window.
    - The run stops at the first invoke that acts, wherever it sits, inside
      a service too. That invoke is listed with its arguments. A `catch`
      does not catch the stop.
-   - The preview remembers nothing.
+   - The preview writes no memory.
+   - What is masked cannot be read, so it cannot be approved (ADR-0024). A
+     preview whose emits, `remember`s or invoke that acts would carry a
+     value the card masks is refused. Nothing is stored, and the agent is
+     told which path, never the value. The masking is the review card's: at
+     the value, with a flag, a number and `null` shown.
 
-   A preview that lists no emit and reaches no invoke that acts answers as
-   a read (point 3), and nothing is stored.
+   A preview that lists no emit and no `remember`, and reaches no invoke
+   that acts, answers as a read (point 3), and nothing is stored.
 3. **It stores the action** in the proposal queue (`VEJAS_PROPOSALS`), kind
    `action`, with:
    - the tool, the snapshot's baseline, the input and the envelope;
@@ -156,8 +184,11 @@ steps.
 
    The raw answers serve the replay only. The instance that made the preview
    stores a masked copy beside them, and every display on every instance
-   shows that copy. Every write of the record is capped at 512 KB, and a
-   cut is said.
+   shows that copy. A preview whose record would pass 512 KB, or whose card
+   would pass the bound of a change (500 lines or 64 KiB of text,
+   ADR-0024), is refused: nothing is stored, and the agent is told why. A
+   tool whose reads answer more narrows them at the source. Nothing an
+   approval covers is cut.
 4. **It answers the agent at once** with `{action, status: "pending",
    preview, expires_at}`, the preview masked. The agent reads the outcome
    later with `vejas_proposals`, which takes an `id`.
@@ -172,8 +203,34 @@ why. The bound is soft: two instances can each admit one record past it.
   `VEJAS_APPROVAL_TOKEN`. No MCP tool approves. Outside governed mode, an
   agent can still write a flow that acts on its own, so there the approval
   guards against a mistake. Governed mode makes it a boundary (point 7).
-- **The human approves what they saw.** The approve request carries the
-  SHA-256 of the preview the human saw, and the runtime refuses a mismatch.
+- **The human approves what they saw.**
+  - **The text of an action** is `action {tool}`, then the snapshot's
+    SHA-256, then one line per part of the card, in a fixed order: the
+    input, each read with its answer and its time, each emit, each
+    `remember`, and the invoke that acts. Each part is canonical JSON, and a
+    masked value reads as `hidden`.
+  - **The hash the approval carries.** The panel computes the SHA-256 of
+    the text it renders. `POST /proposals/{id}/approve` carries it in
+    `diff_sha256`, as for a change.
+  - **The check.** The runtime recomputes the text from the stored masked
+    copy and the snapshot as it is now, never from a stored hash.
+  - **The answers.** Without the hash, the approval is refused and the
+    action stays pending. With another hash, or on a moved snapshot, it is
+    refused and the action expires, audited with both hashes or both
+    baselines, and announced.
+- **Approve takes two steps**, as for a change.
+  - The first click opens a confirmation in a fixed place. It names the
+    action: its tool, its id, the invoke that acts with its arguments, the
+    subjects of the emits, and the time left.
+  - The confirmation is bound to the id and to the SHA-256 taken at that
+    click. Its own button approves. It closes when the action is decided
+    elsewhere or expires.
+  - A click does nothing within a second of a draw, of a decision or of the
+    confirmation opening. Neither does the second click of a double click.
+  - Actions come first on the review page, since they expire. One that
+    arrives while the page is open waits behind "N new: show", then joins
+    at the end of the page. One decided or expired elsewhere is greyed
+    where it stands.
 - **The card shows:**
   - the tool's description and the input;
   - the reads, with their answers and when they were made;
@@ -181,12 +238,19 @@ why. The bound is soft: two instances can each admit one record past it.
   - where the preview stopped, and the code that runs after that point;
   - the files of the snapshot, and the time left.
 
-  It shows text from the agent and from systems as raw text, with control
-  characters made visible and lengths given, so that one host name cannot
-  pass for another.
+  It shows text from the agent and from systems as the review card shows a
+  change (ADR-0024, amendment of 2026-12-03):
+  - every line whole and raw, with nothing cut;
+  - the same escapes;
+  - each character outside ASCII marked, and a combining mark escaped;
+  - a word in two scripts flagged.
+
+  So one host name cannot pass for another. What the agent wrote is marked
+  as the agent's, and the card shows the action's id.
 - **An action expires** `VEJAS_ACTION_TTL` seconds (900 by default) after
   `created_at`, or when its snapshot moves. The expiry is audited and
-  announced. An action is a decision about the present.
+  announced, as a change's expiry is (`expire_with`). An action is a
+  decision about the present.
 
 ### 6. An approved action runs once, on what the preview read
 
@@ -195,11 +259,22 @@ why. The bound is soft: two instances can each admit one record past it.
   nothing and says so. Approve moves the action from `pending` to `running`
   only while `expires_at` has not passed and the snapshot still matches,
   checked in the same step.
+- **The files hold still.** Approve takes the lock of each file in the
+  snapshot (ADR-0024's `decision_lock`, keyed on the file itself), in the
+  order of the paths. It holds them from the snapshot check to the move to
+  `running`, and the run executes the snapshot it checked. So no approved
+  change to one of those files lands between the check and the run. The
+  locks are not held while the run calls a system. They hold within one
+  runtime; across instances, the compare-and-set orders the action's own
+  transitions. The snapshot names its files as the runtime does
+  (`proposal_name`).
 - **Recorded first.** Before the run, the approval is written to
   `VEJAS_AUDIT` with:
-  - the channel, and the actor only when the auth proxy set it (ADR-0030);
+  - the channel, and the actor from `X-Vejas-Actor` only on a request that
+    also carries `VEJAS_TOKEN`, the credential the auth proxy holds
+    (ADR-0030). Without it, the channel alone;
   - the action id;
-  - the preview's hash.
+  - the hash of the text the human approved.
 
   If the audit refuses the write, the action moves to `failed` ("not run:
   the audit refused it").
@@ -209,6 +284,8 @@ why. The bound is soft: two instances can each admit one record past it.
   including the first invoke that acts:
   - each emit with the preview's: subject, payload and options, as
     canonical JSON;
+  - each `remember` with the preview's: key and window. It is written when
+    the run ends, with the emits;
   - each invoke with the preview's: service and arguments.
 
   A difference, or a run that ends before that invoke, fails the action
@@ -216,8 +293,11 @@ why. The bound is soft: two instances can each admit one record past it.
 - **One effect that acts.** In version 1, an action makes the listed emits
   and one invoke that acts. After that invoke, the run computes and
   answers. It may emit only to subjects written as literals in its code,
-  which the card lists, and at most `VEJAS_TOOL_CALLS_MAX` times. A second
-  invoke that acts fails the run before it is made.
+  which the card lists, and at most `VEJAS_TOOL_CALLS_MAX` times. A read
+  is made live, as a tool that reads makes it, within the same bound. The
+  run writes no memory there: a `remember` after that invoke fails the run,
+  and the outcome says so. A second invoke that acts fails the run before
+  it is made.
 - **Each effect is audited.** Each invoke that acts is written to
   `VEJAS_AUDIT` before it is made, and again with its answer. The proof of
   an effect does not depend on the trace record's retention.
@@ -227,9 +307,10 @@ why. The bound is soft: two instances can each admit one record past it.
   - the masked `respond`;
   - the trace id.
 
-  It goes to the queue (capped), to `VEJAS_AUDIT` and to
-  `vx.proposals.events`. The raw answers are deleted when the action
-  reaches a final state.
+  The masked `respond` is the only part cut, and the cut is said. The
+  outcome goes to the queue and to `VEJAS_AUDIT`, and
+  `vx.proposals.events` announces the new status (point 8). The raw
+  answers are deleted when the action reaches a final state.
 - **At most once.** Nothing retries an action. If it fails, the agent
   proposes it again and a human approves again. An instance that dies while
   an action runs leaves it `running`. The panel then shows it as "outcome
@@ -239,7 +320,7 @@ why. The bound is soft: two instances can each admit one record past it.
 
 - **Two credentials are required.** `VEJAS_TOKEN` and
   `VEJAS_APPROVAL_TOKEN` must both be set and differ, or governed mode
-  refuses to start (point 9).
+  refuses to start (built, #92).
 - **The agent gets its own.**
   - `VEJAS_AGENT_TOKEN` opens `/mcp` and nothing else. In governed mode,
     `/mcp` takes only this token.
@@ -247,14 +328,20 @@ why. The bound is soft: two instances can each admit one record past it.
   - Without it, governed mode keeps `/mcp` closed and says why, at start
     and on each request.
   - It is a runtime credential: no child process inherits it.
-- **The door is a list.** In governed mode, `/mcp` serves:
+- **The door is a list**, `AGENT_DOOR` (#92). In governed mode, `/mcp`
+  serves:
   - the flow tools of point 1;
   - the built-in tools that read Vejas's own state or run in shadow;
-  - `vejas_propose` and `vejas_proposals`.
+  - `vejas_propose` and `vejas_proposals`;
+  - two tools that read a system's metadata through a fixed operation,
+    `sap_list` and `sap_describe`. Once tools that read exist, these two
+    are recorded as reads are (point 3), or refused.
 
-  A built-in tool that reaches a system (`sap_call`, `sap_send_idoc`,
-  `vejas_test_connector`) is refused there. A built-in tool added later is
-  refused until someone places it on the list (point 9).
+  A built-in tool that reaches a system and can act there (`sap_call`,
+  `sap_send_idoc`, `vejas_test_connector`) is refused, and so is
+  `vejas_reload`. A built-in tool added later is refused until someone
+  places it on the list, and a test fails until they do
+  (`the_governed_list_classifies_every_builtin_tool`).
 - **The door has a rate.** Governed `/mcp` takes at most 10 calls per
   JSON-RPC batch. The agent's credential has a rate, `VEJAS_AGENT_RATE`
   (60 calls a minute by default).
@@ -278,17 +365,34 @@ why. The bound is soft: two instances can each admit one record past it.
 
 - Every transition is a compare-and-set (point 6). A new id carries a random
   part, and `submit` creates its key and fails if it exists.
-- `VEJAS_PROPOSALS` gets a `max_age` (7 days by default) and a `max_bytes`.
-  The audit keeps the proof. This answers ADR-0024's open question 3.
-- `vx.proposals.events` carries the id, the kind, the tool, the status and
-  the times. It never carries the input, the preview or the outcome.
+- `VEJAS_PROPOSALS` gets a `max_age` (7 days by default) and a `max_bytes`,
+  set on a bucket that exists too, by an update of its stream that the
+  upgrade note names.
+  - A pending record expires, audited, before `max_age` removes it.
+  - A full bucket refuses every write, decisions included. So `max_bytes`
+    leaves room for the decisions on every record the cap admits, and a
+    submission past it is refused with the reason.
+  - The audit keeps the proof. This answers ADR-0024's open question 3.
+- `vx.proposals.events` carries the id, the kind, the file or the tool, the
+  status and the times. It never carries the input, the preview or the
+  outcome.
 - `GET /proposals` takes `VEJAS_TOKEN` or the approval credential in
-  governed mode, and shows only masked copies.
-- The sdk's KV gets a read that returns the revision.
+  governed mode, and shows an action's preview only as its masked copy. A
+  change's payload is shown as submitted, as today.
+- **The checks of the listing and of a decision are per kind.** The file's
+  rules (`proposal_refusal`), the change (`UNSHOWN`) and the file's lock
+  belong to `set_literal` and `version`. An action has its own checks: its
+  TTL, its snapshot and its effects (point 5). An instance from before this
+  ADR expires every action it lists, so a cluster takes actions once every
+  instance runs a release that knows them.
+- **The actor**, for every kind, comes from `X-Vejas-Actor` only on a
+  request that also carries `VEJAS_TOKEN` (point 6).
+- The sdk's KV has a read that returns the revision (`Kv::entry`, #94). It
+  also returns the time the bus stamped on that revision, for `created_at`.
 
-### 9. Fixed first, on master, before this ADR's code
+### 9. Fixed first, on master (done)
 
-- **`fix/governed-doors`:**
+- **#92 (`fix/governed-doors`, d393659):**
   - governed mode requires `VEJAS_TOKEN` and `VEJAS_APPROVAL_TOKEN`, set
     and different;
   - governed `/mcp` serves a list, refuses the built-in tools that reach a
@@ -297,12 +401,22 @@ why. The bound is soft: two instances can each admit one record past it.
     mode (it read any file on the host);
   - in a cluster, a promoted literal or version of a service is refused
     until the engine reads service overlays.
-- **`fix/versions-resolver`:**
+- **#94 (`fix/versions-resolver`, 020ad6c):**
   - reading a source changes nothing: `resolve_source` never deletes, and
     the supervisor of an overlay's own flow evicts it and audits that;
   - an overlay's key is its unit's file path, hashed;
-  - the baseline of a proposal, time travel and the canary takes a flow's
-    file and refuses any other.
+  - time travel and the canary take a flow's file. A proposal takes a
+    flow's file, or outside a cluster a service's, and never a file that
+    declares a driver. Any other is refused.
+
+  #94 left open what point 2 meets: an `api` or `tool` flow serves its
+  file, never its version.
+- **#97 (`fix/approval-shows-change`, d51bec1):** the review card shows the
+  whole change, the approval is bound to the SHA-256 of what was shown and
+  takes two steps, and a lock per file orders the decisions within one
+  runtime. Point 5 reuses the card for actions.
+- **#98 (73d12cb):** a refused tool says who makes the change instead, and
+  the bridges read `VEJAS_CLUSTER` strictly.
 
 ### 10. Order of the work
 
@@ -320,11 +434,15 @@ why. The bound is soft: two instances can each admit one record past it.
    - a run whose read or effect differs from the preview stops before it;
    - a second invoke that acts fails the run before it is made;
    - a preview with no effect stores nothing;
+   - a preview whose effect would carry a masked value, or past the bound
+     of point 4, is refused, and nothing is stored;
+   - a `remember` is on the card, and a run whose `remember` differs from
+     the preview's stops before it;
+   - listing the queue leaves an action pending;
    - a tool that reads is recorded even with `traceparent` flags `00`;
    - its answer carries no secret;
-   - in governed mode, every built-in tool called with the agent's
-     credential is served or refused as the list says, and `/mcp` refuses
-     `VEJAS_TOKEN`.
+   - in governed mode, `/mcp` refuses `VEJAS_TOKEN`, and serves or refuses
+     each flow tool as point 1 says.
 
 Steps 3 and 4 open a new way to write, so each gets an independent security
 review before it merges.
@@ -337,20 +455,25 @@ review before it merges.
   - A tool that emits no longer returns its emits: it becomes an action.
     Dry runs move to `vejas_run_flow`.
   - In governed mode, the agent needs `VEJAS_AGENT_TOKEN`, so an MCP client
-    set up with `VEJAS_TOKEN` must change. Governed mode also needs
-    `VEJAS_TOKEN`, distinct from the approval credential.
+    set up with `VEJAS_TOKEN` must change.
+  - `vx.proposals.events` no longer carries a proposal's record. A
+    notification flow reads the id, the kind, the file, the status and the
+    times, and asks `GET /proposals` for the rest.
   - A flow that acts cannot be a tool and an `api` flow at once. The shipped
     `docs/examples/rest-api/flows/orders_create.vjs` declares both and
     emits, and changes with the code. ADR-0006's "one declaration, multiple
     surfaces" no longer holds for a flow that acts.
+  - The audit takes a decision's actor from `X-Vejas-Actor` only on a
+    request that also carries `VEJAS_TOKEN` (point 8). A name sent without
+    it is no longer recorded, for a change as for an action.
 
   `docs/MCP.md`, `concepts/agents-mcp.md`, `reference/vejascript.md` and
   the governed-mode guide change with the code.
-- Every action costs a human a click. Version 1 has no list of tools that
-  act without approval. Something that must act without a human is a flow
-  with a source, written and approved as code.
+- Every action costs a human an approval, in two clicks. Version 1 has no
+  list of tools that act without approval. Something that must act without
+  a human is a flow with a source, written and approved as code.
 - No existing service becomes callable by the agent on its own:
-  `READS = true` is a line someone writes and a human approves.
+  `READS = true` is a line someone writes in the repository.
 - A preview cannot show what happens after the invoke that acts. Version 1
   bounds that part to computing, answering and emitting to literal subjects.
 - An action acts on facts read when the agent called, up to 15 minutes
@@ -360,7 +483,9 @@ review before it merges.
 - A tool that reads loads the systems it reads, within the rate of the
   agent's credential and the bound per run.
 - Governed mode needs the trace record on.
-- Decisions in the queue become atomic for `set_literal` and `version` too.
+- Decisions in the queue become atomic across instances for `set_literal`
+  and `version` too. Within one runtime, #97's lock already orders those on
+  one file.
 
 ## Alternatives considered
 

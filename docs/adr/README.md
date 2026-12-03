@@ -54,7 +54,7 @@ the old one.
 | [0042](0042-an-emit-carries-a-key-headers-and-a-time.md) | An emit carries a key, headers and a time, and a flow reads those of its message | Accepted (partial), amended by 0043: built but for IBM MQ message properties |
 | [0043](0043-an-emit-has-an-id-and-its-options-are-never-dropped-in-silence.md) | An emit has an id that drops its duplicates, and its options are never dropped in silence | Accepted (partial): built but for IBM MQ message properties |
 | [0044](0044-the-runtime-speaks-kafka-itself.md) | The runtime speaks Kafka itself, on a pure-Rust client | Accepted, not built yet |
-| [0045](0045-a-tool-that-acts-waits-for-a-human.md) | A tool reads at once, and a tool that acts waits for a human | Accepted, not built yet |
+| [0045](0045-a-tool-that-acts-waits-for-a-human.md) | A tool reads at once, and a tool that acts waits for a human | Accepted, partly built |
 
 ## Template
 
