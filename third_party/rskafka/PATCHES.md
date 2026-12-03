@@ -59,7 +59,9 @@ ruzstd take, so `src/protocol/record.rs` makes those checks itself.
   frame is read to its end, as libzstd did. A frame header may also declare
   the content size, which libzstd compared, and the bound on what a fetch
   decodes (below) compares it too. The Java producer and this client don't
-  declare it, Sarama and franz-go do.
+  declare it, Sarama and franz-go do. ruzstd does not check a compressed
+  block's literals against the 128 KiB a block may hold either, and libzstd
+  did: the bound below refuses them past it.
 - Both. Once the records are read, the decoder must be at the frame's end.
   Data still there refuses the batch: the frame holds more records than the
   batch header counts. In a frame without a content checksum, as the Java
@@ -216,13 +218,15 @@ fails, since its header cannot be trusted then; `unverified_last_offset` then
 gives the header's last offset as a hint, when it is above the first, and
 nothing checks it. kafka-in dead-letters those coordinates, as ADR-0044's
 point 3 does for a record the bus refuses, and fetches on from the last offset
-plus one; with no last offset, from the hint plus one, or from the first
-offset plus one when there is no hint. A fetch from inside a batch gets the
-whole batch again: when it meets the same batch, the hint fell inside it, and
-kafka-in steps one offset further. A hint past the batch's end would skip the
-records in between; the CRC that would tell is the one that failed. Since fetch v3 the broker sends the
-first batch whole, even past `max_bytes` (KIP-74), so a record set that ends
-inside its first batch is an `InvalidResponse`.
+plus one; with no last offset, from the hint plus one when the hint is below
+the partition's high watermark, or else from the first offset plus one. A
+fetch from inside a batch gets the whole batch again: when it meets the same
+batch, the hint fell inside it, and kafka-in steps one offset further. A hint
+past the batch's end would skip the records in between; the CRC that would
+tell is the one that failed. A corrupt last offset delta of `i32::MAX` points
+2^31 offsets ahead (the third review of #90). Since fetch v3 the broker sends
+the first batch whole, even past `max_bytes` (KIP-74), so a record set that
+ends inside its first batch is an `InvalidResponse`.
 
 The budget leaves out what a decoder holds while it decodes. Snappy's buffer
 holds a batch's whole output until its records are read, at most what the
@@ -239,24 +243,54 @@ The window a frame declares is now cut down to what is left of the budget as
 the header passes through (`FrameStart`), to the smallest window the
 descriptor can declare that holds it. A frame refers back only to what it
 decoded, and one that fits the budget decodes no more than what is left of
-it, so the cut window decodes every frame that fits. A frame the decoder fails
-after a cut needed more, and is refused as `DecodeLimit`. A single-segment
-frame has no window descriptor: its window is its content size, which is
-checked against the budget before anything is decoded, also when ruzstd
-refuses the frame as larger than 128 MiB. A key, a value or a header's name
-longer than what is left of the budget is refused before anything is
-allocated for it.
+it, so the cut window decodes every frame that fits. A single-segment frame
+has no window descriptor: its window is its content size, which is checked
+against the budget before anything is decoded, also when ruzstd refuses the
+frame as larger than 128 MiB. A key, a value or a header's name longer than
+what is left of the budget is refused before anything is allocated for it.
 
-ruzstd's buffer starts empty and doubles as the frame decodes, up to the
-window rounded up to a power of two, plus 256 KiB, and holds the old buffer
-and the new one while it doubles. Measured with a counting allocator, the
-bomb with a window of 128 MiB now takes 2.0, 12.5 and 96.5 MiB of heap at
-budgets of 1, 8 and 64 MiB, where it took 192.5 to 198.3 MiB. A frame that
-declares 128 MiB and holds a few bytes still takes a few KiB. Every zstd batch
-the review of step 1 kept (Java at levels 1, 3 and 22, librdkafka,
-franz-go and sarama: 42 batches in 9 segments) reads the
-same at the least budget it fits in, its window cut in 34 of them, and is
-refused one byte below.
+A frame that does not fit may fail in the decoder after a cut. Two errors come
+from the cut, and only these are refused as `DecodeLimit` (`short_window`): a
+block within the frame's own block limit, the smaller of its window and
+128 KiB, but past the cut window's; and a back-reference within the declared
+window that reaches into bytes the decoder handed out. Either way the frame
+decodes to more than the budget had left. ruzstd names that reference one of
+two ways, as it counted more than the window or not, and both are read with
+what the decoder held. Every other error is the frame's own and stays
+`Malformed`. At c867074 every decoder error after a cut read as the limit: the
+third review of #90 found a frame of 86 bytes, its last block of the reserved
+type, refused as past the limit at every limit up to 120 MiB, and 10 of 800
+fuzzed zstd frames moved from malformed to the limit. A reference past the
+declared window is the frame's own error too, though ruzstd follows one a
+little past it while it still holds those bytes, so such a frame may read at
+a limit that leaves its window whole.
+
+A frame that declares a window past 128 MiB is refused at every limit, before
+any cut (`ZSTD_MAX_WINDOW`), as libzstd refuses it at its defaults and as
+a393699 refused it. Cut, it read under a limit of 128 MiB and was refused
+above (the third review of #90).
+
+ruzstd's buffer starts empty and doubles as the frame decodes, up to `P` and
+256 KiB, where `P` is the window rounded up to a power of two, and holds the
+old buffer and the new one while it doubles. It doubles for the last time
+before the frame hands out a byte, and the half it then holds is within what
+the budget had left. ruzstd holds a whole block's output past the window,
+and does not check a compressed block's literals against the 128 KiB a block
+may hold: 1 MiB of literals at the window's edge made it round its buffer up
+once more, to twice the window, which no frame needs. A frame with a window
+of 4 MiB took 13.5 MiB that way at a budget of 4 MiB, and one with a window
+of 64 MiB took 193.5 MiB at 64 MiB. `FrameStart` walks the frame's blocks
+now, and refuses literals past 128 KiB as libzstd does: the frame with a
+window of 4 MiB takes 6.5 MiB, refused at that block.
+
+Measured with a counting allocator, the bomb with a window of 128 MiB now
+takes 2.0, 12.5 and 96.5 MiB of heap at budgets of 1, 8 and 64 MiB, where it
+took 192.5 to 198.3 MiB. A frame that declares 128 MiB and holds a few bytes
+still takes a few KiB. Every zstd batch the review of step 1 kept (Java at
+levels 1, 3 and 22, librdkafka, franz-go and sarama: 42 batches in 9
+segments) reads the same at the least budget it fits in, its window cut in
+34 of them, and is refused one byte below. These 42 and the 5 the third
+review of #90 added read through the walk of the blocks.
 
 The budget leaves out the compressed bytes too, which `max_bytes` bounds:
 reading the response copies them two or three times for a moment, before
@@ -268,18 +302,29 @@ a moment, and an uncompressed one its batch once more (the second review of
 and each of those is allocated whole once the budget lets it through.
 
 So while a fetch decodes, it holds the response's bytes, its records, within
-`max_decoded_bytes`, and the buffer of the decoder at work. Snappy decodes a
-batch whole, within what the budget had left. Java-framed snappy, as the Java
-producer writes it, now decodes into one buffer of the length its chunks
-declare: upstream appended each chunk to a buffer that doubled as it grew.
-Snappy also holds one more copy of its batch, two while it decodes one that is
-not Java-framed. zstd's history stays within what the budget had left rounded
-up to a power of two, plus 256 KiB, and takes half as much again while it
-doubles. An LZ4 frame holds two of its blocks, three and 64 KiB when they are
-linked, whatever the budget: 0.13 MiB for the 64 KB blocks the Java producer
-writes, 12 MiB for the largest, 4 MiB blocks linked. gzip holds 74 KiB. A
-fetch takes at most about twice `max_decoded_bytes`, plus the response's
-bytes, plus 12 MiB for an LZ4 frame or two copies of a snappy batch.
+`max_decoded_bytes`, its batches' own structs (see the notes for kafka-in),
+and the buffer of the decoder at work. Snappy decodes a batch whole, within
+what the budget had left. Java-framed snappy, as the Java producer writes
+it, now decodes into one buffer of the length its chunks declare: upstream
+appended each chunk to a buffer that doubled as it grew. Snappy also holds
+one more copy of its batch, two while it decodes one that is not
+Java-framed. An LZ4 frame holds two of its blocks, three and 64 KiB when they
+are linked, whatever the budget: 0.13 MiB for the 64 KB blocks the Java
+producer writes, 12 MiB for the largest, 4 MiB blocks linked. gzip holds
+74 KiB. zstd holds its buffer, `P` and 256 KiB, and the decoder's tables for
+a block, its sequences, its literals and its compressed bytes, 4 MiB at most.
+
+The window is cut to what the budget had left, rounded up to a size the
+descriptor can declare, an eighth more at most. So a fetch of zstd batches
+takes at most `max_decoded_bytes` plus `P` plus 4 MiB, and 512 KiB in place
+of 4 MiB in every frame measured. `P` is at most the budget when the budget
+is a power of two, and twice the power of two below it otherwise. A fetch
+then takes at most twice the budget at a power of two, and close to three
+times just above one. A record of 60 MiB takes 124.3 MiB at the default
+budget. A record of 65 MiB takes 193.3 MiB at a budget of 65 MiB, in process
+and through the 4.4.0 broker, where the formula gives 193.5. A
+single-segment frame of 66 MiB takes 194.3 MiB at 66.5 MiB, and the bomb
+96.5 MiB at 33 MiB. A power of two is the budget to choose.
 
 Measured with a counting allocator, in process, at the default budget, one
 value of 60 MiB takes 60.0 MiB uncompressed (upstream 180.0), 60.1 in LZ4
@@ -295,6 +340,15 @@ each 128 KiB of value); `test_a_zstd_window_past_the_budget_is_cut_to_it`,
 the second review's, with a window of 128 MiB, and two single-segment frames,
 each read at three budgets with the heap counted (`test_utils::heap`);
 `test_a_decoder_error_in_a_cut_window_is_the_budgets`;
+`test_the_errors_a_cut_window_causes_are_the_budgets`, each error the cut
+causes in frames made by hand, and the same errors past the frame's own
+window, `Malformed`;
+`test_a_decoder_error_the_cut_does_not_cause_is_malformed`, the third
+review's frame of 86 bytes;
+`test_a_window_past_128_mib_is_refused_at_every_limit`;
+`test_a_zstd_frame_takes_at_most_its_limit_and_its_ring_buffer`, the formula
+above against the heap;
+`test_a_zstd_block_whose_literals_pass_128_kib_is_refused`;
 `test_a_fetch_holds_its_records_once`, a value, a list of records and a list
 of headers, with the heap counted;
 `test_java_framed_snappy_decodes_into_one_buffer`;
@@ -379,7 +433,14 @@ Patches 6 and 7 and the fixes the review of step 1 found are above. Open:
 - **kafka-in (step 3b)** bounds how many batches decode at once in one
   instance: the memory one fetch may take, above, counts that many times at
   most. It skips a batch refused with no last offset by
-  `unverified_last_offset`, as above.
+  `unverified_last_offset`, as above. Two notes from the third review of #90:
+  - The batches' own structs are not charged against the budget: a million
+    batches of 68 bytes, one empty record each, take 139.3 MiB at a budget of
+    64 MiB. kafka-in bounds the batches of a fetch, or the fetch's size.
+  - The hint follows a corrupt header: a last offset delta of `i32::MAX`
+    points 2^31 offsets ahead. kafka-in checks a hint against the partition's
+    high watermark before it trusts it, and otherwise skips to the first
+    offset plus one.
 - **A control batch of more than one record** is still refused, as upstream
   refused it. The Java consumer reads the first record and skips the batch.
   Brokers write markers of one record, and the log cleaner leaves them with

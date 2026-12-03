@@ -87,15 +87,27 @@ impl ClientBuilder {
     /// counted as its decoder hands it out, and each record and header the
     /// memory it takes. A fetch is cut before the batch that would go past
     /// the limit, and a batch that goes past it alone is refused with
-    /// [`Error::BatchRefused`]. A decoder may hold more while it decodes: the
-    /// snappy decoder a batch's whole output, at most what the limit had
-    /// left, the zstd decoder its history, a window the client cuts down to
-    /// what the limit had left, and the LZ4 decoder the blocks of its frame,
-    /// 12 MiB at most. The zstd history is rounded up to a power of two, and
-    /// takes half as much again for a moment while it grows: about 96 MiB at
-    /// the default. A fetch takes at most about twice the limit, plus its
-    /// compressed bytes, plus 12 MiB for an LZ4 frame or two copies of a
-    /// snappy batch.
+    /// [`Error::BatchRefused`].
+    ///
+    /// A fetch holds more than its records while it decodes: its compressed
+    /// bytes, its batches' own structs, which the limit leaves out (75 MiB
+    /// for 706,409 batches of one empty record), and the decoder at work.
+    /// gzip holds 74 KiB, LZ4 the blocks of its frame, 12 MiB at most, and
+    /// snappy a batch's whole output, at most what the limit had left, and
+    /// two copies of the batch. zstd holds a ring buffer of `P` and 256 KiB,
+    /// where `P` is the frame's window rounded up to a power of two. The
+    /// buffer doubles as it fills, and holds the one before for a moment,
+    /// before the frame hands out a byte. The client cuts the window down to
+    /// what the limit had left, rounded up to a size a frame header can
+    /// declare, an eighth more at most. So a fetch of zstd batches takes at
+    /// most the limit, plus `P`, plus 4 MiB for the decoder's tables (512 KiB
+    /// in every frame measured).
+    ///
+    /// When the limit is a power of two, `P` is at most the limit: a record
+    /// of 60 MiB took 124.3 MiB at the default. Just above a power of two,
+    /// `P` is twice the power below, and a fetch takes close to three times
+    /// the limit: a record of 65 MiB took 193.3 MiB at a limit of 65 MiB.
+    /// Choose a power of two.
     pub fn max_decoded_bytes(mut self, max_decoded_bytes: usize) -> Self {
         self.max_decoded_bytes = max_decoded_bytes;
         self

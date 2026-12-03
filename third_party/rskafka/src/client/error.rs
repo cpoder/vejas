@@ -98,9 +98,10 @@ pub enum Error {
     /// stays in the partition, and every fetch from an offset inside it meets
     /// it first. A consumer that sets it aside fetches next from
     /// `last_offset + 1`. When the batch's CRC fails, `last_offset` is `None`:
-    /// it fetches next from `unverified_last_offset + 1`, or from
-    /// `first_offset + 1` when there is no hint. If that fetch meets the same
-    /// batch again, the hint fell inside it: it steps one offset further.
+    /// it fetches next from `unverified_last_offset + 1` when the hint is
+    /// below the partition's high watermark, or else from `first_offset + 1`.
+    /// If that fetch meets the same batch again, the hint fell inside it: it
+    /// steps one offset further.
     #[error("Record batch at offset {first_offset} of {topic}/{partition} refused: {reason}")]
     BatchRefused {
         topic: String,
@@ -114,7 +115,8 @@ pub enum Error {
         /// and `last_offset` is `None`. Nothing checks it: it is a hint for
         /// skipping the batch, given only when it is above `first_offset`. A
         /// header the failed CRC covers may be wrong, and a hint past the
-        /// batch's end skips the records in between.
+        /// batch's end skips the records in between: a last offset delta of
+        /// `i32::MAX` points 2^31 offsets ahead.
         unverified_last_offset: Option<i64>,
         reason: BatchRefusal,
     },
