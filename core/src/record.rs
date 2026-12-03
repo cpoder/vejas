@@ -2722,6 +2722,13 @@ fn shown_json(scrub: &Scrub, v: &Value) -> Value {
     Value::String(TAKEN_OUT.to_string())
 }
 
+/// Tests of a connector: the record a hop's span and extras make, as the
+/// record writes it, with no secret handed out.
+#[cfg(test)]
+pub(crate) fn rendered_line(span: &Span, extras: &Extras) -> String {
+    render(span, extras, &Scrub::new())
+}
+
 /// One record, written straight to JSON text: the span's ids, unit, kind,
 /// timing and attributes, then what the hop adds.
 fn render(span: &Span, extras: &Extras, scrub: &Scrub) -> String {

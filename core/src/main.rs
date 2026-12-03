@@ -7882,6 +7882,12 @@ fn main() {
         );
         std::process::exit(1);
     }
+    // kafka-in's instance settings (ADR-0044): a decode budget that is no
+    // power of two takes close to three times itself
+    if let Err(e) = connectors::kafka_check_instance() {
+        eprintln!("[vejas] {e}. Refusing to start.");
+        std::process::exit(1);
+    }
     if require_approval() {
         eprintln!(
             "[vejas] governed-change mode — direct mutations refused; agents submit \

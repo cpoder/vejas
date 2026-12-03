@@ -1,0 +1,509 @@
+//! From a Kafka record to a bus message (ADR-0044, point 4).
+//!
+//! | Kafka record | Bus message |
+//! |--------------|-------------|
+//! | value | payload, byte for byte; a null value (a tombstone) is an empty payload, and the hop says null |
+//! | key, UTF-8 text | key (`Vejas-Key`) |
+//! | key, binary | not carried; the hop says so |
+//! | headers the bus takes | headers, in order, a repeated name kept |
+//! | a reserved name (`Nats-*`, `Vejas-*`) or a binary value | stays in Kafka; the hop names it |
+//! | `traceparent`, `tracestate` | the trace continues from them |
+//! | timestamp | `Vejas-Time` in ms, unless `TIME_FIELD` gives it (`Vejas-Time-Source: field`); none below 0 |
+//! | topic, partition, offset | the id, `Nats-Msg-Id`, and the hop |
+
+use std::fmt;
+
+use bytes::Bytes;
+use rskafka::client::partition::FetchedRecord;
+use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use vejas_connector::envelope::{self, Envelope, MAX_BYTES, MAX_HEADERS};
+use vejas_connector::trace;
+
+/// What a record becomes on the bus.
+pub(super) struct Mapped {
+    pub offset: i64,
+    pub payload: Bytes,
+    /// The value was null, a tombstone: the payload is empty.
+    pub null: bool,
+    pub envelope: Envelope,
+    /// The trace the record's `traceparent` names.
+    pub incoming: Option<trace::Context>,
+    /// What stayed in Kafka, as the hop names it: `key (binary)`,
+    /// `header x-sig (binary)`.
+    pub not_sent: Vec<String>,
+    /// Why the message has no time, or not the one `TIME_FIELD` names.
+    pub time_note: Option<String>,
+    /// The record's bytes as fetched: its key, value and headers.
+    pub size: usize,
+}
+
+/// How one unit maps the records of one partition.
+pub(super) struct Mapping<'a> {
+    pub unit: &'a str,
+    pub topic: &'a str,
+    pub partition: i32,
+    pub time_field: Option<&'a str>,
+}
+
+impl Mapping<'_> {
+    pub fn map(&self, record: FetchedRecord) -> Mapped {
+        let id = self.id(&record);
+        let FetchedRecord { offset, key, value, headers, timestamp_millis } = record;
+        let size = key.as_ref().map_or(0, Vec::len)
+            + value.as_ref().map_or(0, Vec::len)
+            + headers.iter().map(|(name, value)| name.len() + value.len()).sum::<usize>();
+        let mut not_sent = Vec::new();
+        let key = match key.map(String::from_utf8) {
+            None => None,
+            Some(Err(_)) => {
+                not_sent.push("key (binary)".to_string());
+                None
+            }
+            Some(Ok(key)) if key.contains(['\r', '\n', '\0']) => {
+                not_sent.push("key (a line break)".to_string());
+                None
+            }
+            Some(Ok(key)) if key.len() > MAX_BYTES => {
+                not_sent.push(format!("key ({} bytes, past {MAX_BYTES})", key.len()));
+                None
+            }
+            Some(Ok(key)) => Some(key),
+        };
+        let (mut traceparent, mut tracestate) = (None, None);
+        let mut carried: Vec<(String, String)> = Vec::new();
+        let mut room = MAX_BYTES - key.as_ref().map_or(0, String::len);
+        for (name, value) in headers {
+            if name.eq_ignore_ascii_case(trace::TRACEPARENT) {
+                if traceparent.is_none() {
+                    traceparent = String::from_utf8(value).ok();
+                }
+                continue;
+            }
+            if name.eq_ignore_ascii_case(trace::TRACESTATE) {
+                if tracestate.is_none() {
+                    tracestate = String::from_utf8(value).ok();
+                }
+                continue;
+            }
+            if envelope::reserved(&name) {
+                not_sent.push(format!("header {} (reserved)", shown(&name)));
+                continue;
+            }
+            let Ok(value) = String::from_utf8(value) else {
+                not_sent.push(format!("header {} (binary)", shown(&name)));
+                continue;
+            };
+            if envelope::check_header(&name, &value).is_err() {
+                not_sent.push(format!("header {} (not a header the bus takes)", shown(&name)));
+                continue;
+            }
+            if carried.len() == MAX_HEADERS || name.len() + value.len() > room {
+                not_sent.push(format!("header {} (past {MAX_HEADERS} headers or {MAX_BYTES} bytes)", shown(&name)));
+                continue;
+            }
+            room -= name.len() + value.len();
+            carried.push((name, value));
+        }
+        let incoming = traceparent.and_then(|parent| trace::Context::parse(&parent, tracestate.as_deref()));
+        let mut time_note = None;
+        let field = match (self.time_field, &value) {
+            (Some(field), Some(value)) => field_time(value, field),
+            _ => None,
+        };
+        let (time, time_from_field) = match field {
+            Some(Some(time)) => (Some(time), true),
+            found => {
+                if found.is_some() {
+                    time_note = Some(format!("{} holds no time", self.time_field.unwrap_or_default()));
+                }
+                match timestamp_millis {
+                    Some(time) if time >= 0 => (Some(time), false),
+                    Some(time) => {
+                        let said = format!("no time: the record's timestamp is {time}");
+                        time_note = Some(time_note.map_or(said.clone(), |note| format!("{note}; {said}")));
+                        (None, false)
+                    }
+                    None => {
+                        let said = "no time: the record's timestamp overflows".to_string();
+                        time_note = Some(time_note.map_or(said.clone(), |note| format!("{note}; {said}")));
+                        (None, false)
+                    }
+                }
+            }
+        };
+        Mapped {
+            offset,
+            null: value.is_none(),
+            payload: value.map(Bytes::from).unwrap_or_default(),
+            envelope: Envelope {
+                key,
+                headers: carried,
+                time,
+                id: Some(id),
+                implicit: false,
+                time_from_field,
+            },
+            incoming,
+            not_sent,
+            time_note,
+            size,
+        }
+    }
+
+    /// The record's id on the bus (ADR-0044, point 3, in the form of
+    /// ADR-0043): `kafka:<unit>:<topic>:<partition>:<offset>:<hash>`. The unit
+    /// is in it because a stream drops a duplicate across all its subjects,
+    /// and two units may read one topic. The hash, FNV-1a of the key, the
+    /// value, the headers and the timestamp, keeps a topic that was recreated,
+    /// whose offsets start again, from having its records dropped as copies of
+    /// the old ones within the window. No header of the record gives the id.
+    pub fn id(&self, record: &FetchedRecord) -> String {
+        use std::hash::Hasher;
+        fn part(h: &mut fnv::FnvHasher, bytes: Option<&[u8]>) {
+            match bytes {
+                None => h.write(&u64::MAX.to_le_bytes()),
+                Some(bytes) => {
+                    h.write(&(bytes.len() as u64).to_le_bytes());
+                    h.write(bytes);
+                }
+            }
+        }
+        let mut h = fnv::FnvHasher::default();
+        part(&mut h, record.key.as_deref());
+        part(&mut h, record.value.as_deref());
+        for (name, value) in &record.headers {
+            h.write(b"h");
+            part(&mut h, Some(name.as_bytes()));
+            part(&mut h, Some(value));
+        }
+        match record.timestamp_millis {
+            Some(time) => {
+                h.write(b"t");
+                h.write(&time.to_le_bytes());
+            }
+            None => h.write(b"n"),
+        }
+        format!("kafka:{}:{}:{}:{}:{:016x}", self.unit, self.topic, self.partition, record.offset, h.finish())
+    }
+}
+
+/// A header name as a hop shows it: quoted when it is no plain token.
+fn shown(name: &str) -> String {
+    if !name.is_empty() && name.bytes().all(|b| b.is_ascii_graphic()) {
+        name.to_string()
+    } else {
+        format!("{name:?}")
+    }
+}
+
+/// The time the top-level field `field` of a JSON object gives, in ms: an
+/// RFC 3339 string or epoch milliseconds, at 0 or after. None when the value
+/// is no JSON object or has no such field; `Some(None)` when the field holds
+/// no time. The value is read without building it, its other fields skipped.
+pub(super) fn field_time(value: &[u8], field: &str) -> Option<Option<i64>> {
+    let mut de = serde_json::Deserializer::from_slice(value);
+    let found = Find(field).deserialize(&mut de).ok()?;
+    de.end().ok()?;
+    found
+}
+
+struct Find<'f>(&'f str);
+
+impl<'de> DeserializeSeed<'de> for Find<'_> {
+    type Value = Option<Option<i64>>;
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        d.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for Find<'_> {
+    type Value = Option<Option<i64>>;
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("a JSON value")
+    }
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut found = None;
+        while let Some(named) = map.next_key_seed(Named(self.0))? {
+            if named && found.is_none() {
+                found = Some(map.next_value_seed(Time)?);
+            } else {
+                map.next_value::<IgnoredAny>()?;
+            }
+        }
+        Ok(found)
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(None)
+    }
+    fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+    fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+    fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+    fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+    fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+}
+
+/// Whether a key is the field looked for, read in place.
+struct Named<'f>(&'f str);
+
+impl<'de> DeserializeSeed<'de> for Named<'_> {
+    type Value = bool;
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<bool, D::Error> {
+        d.deserialize_str(self)
+    }
+}
+
+impl<'de> Visitor<'de> for Named<'_> {
+    type Value = bool;
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("a key")
+    }
+    fn visit_str<E>(self, key: &str) -> Result<bool, E> {
+        Ok(key == self.0)
+    }
+}
+
+/// The time a field holds: None when it holds none.
+struct Time;
+
+impl<'de> DeserializeSeed<'de> for Time {
+    type Value = Option<i64>;
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Option<i64>, D::Error> {
+        d.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for Time {
+    type Value = Option<i64>;
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("a time")
+    }
+    fn visit_str<E>(self, text: &str) -> Result<Option<i64>, E> {
+        Ok(envelope::rfc3339_millis(text).filter(|ms| *ms >= 0))
+    }
+    fn visit_i64<E>(self, ms: i64) -> Result<Option<i64>, E> {
+        Ok((ms >= 0).then_some(ms))
+    }
+    fn visit_u64<E>(self, ms: u64) -> Result<Option<i64>, E> {
+        Ok(i64::try_from(ms).ok())
+    }
+    fn visit_f64<E>(self, _: f64) -> Result<Option<i64>, E> {
+        Ok(None)
+    }
+    fn visit_bool<E>(self, _: bool) -> Result<Option<i64>, E> {
+        Ok(None)
+    }
+    fn visit_unit<E>(self) -> Result<Option<i64>, E> {
+        Ok(None)
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Option<i64>, A::Error> {
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(None)
+    }
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Option<i64>, A::Error> {
+        while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+        Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn record(offset: i64) -> FetchedRecord {
+        FetchedRecord {
+            offset,
+            key: Some(b"order-7".to_vec()),
+            value: Some(br#"{"id":7}"#.to_vec()),
+            headers: vec![],
+            timestamp_millis: Some(1_764_000_000_123),
+        }
+    }
+
+    fn mapping(time_field: Option<&str>) -> Mapping<'_> {
+        Mapping { unit: "connector:orders_in", topic: "orders", partition: 2, time_field }
+    }
+
+    #[test]
+    fn a_record_maps_to_its_value_key_headers_time_and_id() {
+        let mut r = record(41);
+        r.headers = vec![
+            ("eventType".into(), b"order.accepted".to_vec()),
+            ("tag".into(), b"a".to_vec()),
+            ("tag".into(), b"b".to_vec()),
+        ];
+        let m = mapping(None).map(r.clone());
+        assert_eq!(m.offset, 41);
+        assert_eq!(&m.payload[..], br#"{"id":7}"#);
+        assert!(!m.null);
+        assert_eq!(m.envelope.key.as_deref(), Some("order-7"));
+        // in order, a repeated name kept twice (ADR-0044, point 4)
+        assert_eq!(
+            m.envelope.headers,
+            vec![
+                ("eventType".to_string(), "order.accepted".to_string()),
+                ("tag".to_string(), "a".to_string()),
+                ("tag".to_string(), "b".to_string())
+            ]
+        );
+        assert_eq!(m.envelope.time, Some(1_764_000_000_123));
+        assert!(!m.envelope.time_from_field);
+        let id = m.envelope.id.clone().unwrap();
+        assert!(id.starts_with("kafka:connector:orders_in:orders:2:41:"), "{id}");
+        assert_eq!(id, mapping(None).id(&r));
+        assert!(m.not_sent.is_empty() && m.time_note.is_none());
+        // key, value, and each header's name and value
+        assert_eq!(m.size, 7 + 8 + (9 + 14) + (3 + 1) + (3 + 1));
+    }
+
+    // The id names the unit, and the hash of what the record holds: two units
+    // reading one topic keep both copies, and a topic recreated, whose offsets
+    // start again, is no copy of the old one (decision 2 of the plan).
+    #[test]
+    fn the_id_names_the_unit_and_hashes_the_record() {
+        let r = record(41);
+        let one = mapping(None).id(&r);
+        let other_unit = Mapping { unit: "connector:audit_in", ..mapping(None) }.id(&r);
+        assert_ne!(one, other_unit);
+        let mut recreated = r.clone();
+        recreated.value = Some(br#"{"id":8}"#.to_vec());
+        assert_ne!(one, mapping(None).id(&recreated));
+        assert_eq!(one[..one.len() - 16], mapping(None).id(&recreated)[..one.len() - 16]);
+        let mut later = r.clone();
+        later.timestamp_millis = Some(1);
+        assert_ne!(one, mapping(None).id(&later));
+        // a header that claims an id does not give it
+        let mut claims = r.clone();
+        claims.headers = vec![("Nats-Msg-Id".into(), b"forged".to_vec())];
+        let m = mapping(None).map(claims);
+        assert!(m.envelope.id.unwrap().starts_with("kafka:"));
+    }
+
+    #[test]
+    fn reserved_and_binary_headers_stay_in_kafka_and_the_hop_names_them() {
+        let mut r = record(1);
+        r.key = Some(vec![0xff, 0x00, 0x10]);
+        r.headers = vec![
+            ("Nats-Msg-Id".into(), b"x".to_vec()),
+            ("Vejas-Time-Source".into(), b"field".to_vec()),
+            ("sig".into(), vec![0xc3, 0x28]),
+            ("bad name".into(), b"v".to_vec()),
+            ("ok".into(), b"line\nbreak".to_vec()),
+            ("kept".into(), b"yes".to_vec()),
+        ];
+        let m = mapping(None).map(r);
+        assert_eq!(m.envelope.key, None);
+        assert_eq!(m.envelope.headers, vec![("kept".to_string(), "yes".to_string())]);
+        assert!(!m.envelope.time_from_field, "a record's header never sets the time's source");
+        assert_eq!(
+            m.not_sent,
+            vec![
+                "key (binary)",
+                "header Nats-Msg-Id (reserved)",
+                "header Vejas-Time-Source (reserved)",
+                "header sig (binary)",
+                "header \"bad name\" (not a header the bus takes)",
+                "header ok (not a header the bus takes)",
+            ]
+        );
+    }
+
+    #[test]
+    fn headers_past_the_bounds_stay_in_kafka() {
+        let mut r = record(1);
+        r.headers = (0..70).map(|i| (format!("h{i}"), b"v".to_vec())).collect();
+        let m = mapping(None).map(r);
+        assert_eq!(m.envelope.headers.len(), MAX_HEADERS);
+        assert_eq!(m.not_sent.len(), 70 - MAX_HEADERS);
+        let mut r = record(1);
+        r.headers = vec![("big".into(), vec![b'a'; MAX_BYTES]), ("small".into(), b"v".to_vec())];
+        let m = mapping(None).map(r);
+        assert_eq!(m.envelope.headers, vec![("small".to_string(), "v".to_string())]);
+        assert!(m.not_sent[0].starts_with("header big (past"), "{:?}", m.not_sent);
+        let mut r = record(1);
+        r.key = Some(vec![b'k'; MAX_BYTES + 1]);
+        assert_eq!(mapping(None).map(r).not_sent, vec![format!("key ({} bytes, past {MAX_BYTES})", MAX_BYTES + 1)]);
+    }
+
+    #[test]
+    fn the_trace_continues_from_the_records_traceparent() {
+        let mut r = record(1);
+        r.headers = vec![
+            ("traceparent".into(), b"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01".to_vec()),
+            ("tracestate".into(), b"congo=t61rcWkgMzE".to_vec()),
+        ];
+        let m = mapping(None).map(r);
+        let incoming = m.incoming.expect("a context");
+        assert_eq!(incoming.trace_id, 0x4bf92f3577b34da6a3ce929d0e0e4736);
+        assert_eq!(incoming.span_id, 0x00f067aa0ba902b7);
+        assert_eq!(incoming.state.as_deref(), Some("congo=t61rcWkgMzE"));
+        // the trace rides the bus as the bus writes it, not as a header
+        assert!(m.envelope.headers.is_empty() && m.not_sent.is_empty());
+    }
+
+    // Kafka's -1 is no time (the review of #93): the message gets no
+    // Vejas-Time, and the hop says why.
+    #[test]
+    fn a_time_below_zero_is_no_time() {
+        let mut r = record(1);
+        r.timestamp_millis = Some(-1);
+        let m = mapping(None).map(r);
+        assert_eq!(m.envelope.time, None);
+        assert_eq!(m.time_note.as_deref(), Some("no time: the record's timestamp is -1"));
+        let mut r = record(1);
+        r.timestamp_millis = None;
+        let m = mapping(None).map(r);
+        assert_eq!(m.envelope.time, None);
+        assert_eq!(m.time_note.as_deref(), Some("no time: the record's timestamp overflows"));
+        let mut r = record(1);
+        r.timestamp_millis = Some(0);
+        assert_eq!(mapping(None).map(r).envelope.time, Some(0));
+    }
+
+    #[test]
+    fn a_null_value_is_an_empty_payload_said_null() {
+        let mut r = record(1);
+        r.value = None;
+        let m = mapping(Some("ts")).map(r);
+        assert!(m.null);
+        assert!(m.payload.is_empty());
+        assert_eq!(m.envelope.time, Some(1_764_000_000_123));
+    }
+
+    #[test]
+    fn time_field_gives_the_time_and_says_so() {
+        let at = |value: &str| {
+            let mut r = record(1);
+            r.value = Some(value.as_bytes().to_vec());
+            let m = mapping(Some("@timestamp")).map(r);
+            (m.envelope.time, m.envelope.time_from_field, m.time_note)
+        };
+        assert_eq!(at(r#"{"@timestamp":"2026-11-27T10:15:00.123Z","x":[1,{"y":2}]}"#), (Some(1_795_774_500_123), true, None));
+        assert_eq!(at(r#"{"x":{"@timestamp":5},"@timestamp":1795774500123}"#), (Some(1_795_774_500_123), true, None));
+        // no such field, or no JSON: the record's time, said nothing of
+        assert_eq!(at(r#"{"ts":"2026-11-27T10:15:00Z"}"#), (Some(1_764_000_000_123), false, None));
+        assert_eq!(at("not json"), (Some(1_764_000_000_123), false, None));
+        assert_eq!(at(r#"["@timestamp"]"#), (Some(1_764_000_000_123), false, None));
+        // a field that holds no time: the record's, and the hop says why
+        let (time, from_field, note) = at(r#"{"@timestamp":"yesterday"}"#);
+        assert_eq!((time, from_field), (Some(1_764_000_000_123), false));
+        assert_eq!(note.as_deref(), Some("@timestamp holds no time"));
+        assert_eq!(at(r#"{"@timestamp":-5}"#).1, false);
+        assert_eq!(at(r#"{"@timestamp":1.5e12}"#).1, false);
+        // an escaped name is the name
+        assert_eq!(at(r#"{"@timestamp":7}"#), (Some(7), true, None));
+    }
+}

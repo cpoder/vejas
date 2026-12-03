@@ -1,0 +1,630 @@
+//! One partition's task (ADR-0044, points 2 and 3): fetch, hand the fetch to
+//! the blocking half, fence, commit. And the rules it follows, apart, so that
+//! a test reads each: where a partition starts, where a refused batch skips
+//! to, where an offset out of range restarts, when a commit is due, and that
+//! no commit follows a lost lease.
+
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use rskafka::client::error::{Error as KafkaError, ProtocolError};
+use rskafka::client::partition::{OffsetAt, PartitionClient, RawFetch, UnknownTopicHandling};
+use tokio::sync::watch;
+use vejas_connector::lease::Held;
+use vejas_connector::HopEvent;
+
+use super::publish::{BusOut, Fetch, Outcome, Tally};
+use super::Unit;
+use crate::metrics;
+
+/// How long a fetch waits for records before it comes back empty: well
+/// under a fifth of the lease TTL (10 s by default), so that a fetch never
+/// keeps a part long after its lease is lost (rule 3).
+pub(super) const MAX_WAIT_MS: i32 = 500;
+/// A fetch with no answer by then is given up, and the partition opens a
+/// new connection: the client has no timeout of its own on a request.
+pub(super) const FETCH_BOUND: Duration = Duration::from_secs(30);
+/// A partition commits at most this often, and only when it moved on
+/// (decision 3): each commit is a fence, one write of the lease that every
+/// member's watch receives, and one write of the offset.
+pub(super) const COMMIT_EVERY: Duration = Duration::from_secs(1);
+const PAUSE_FIRST: Duration = Duration::from_millis(200);
+const PAUSE_MOST: Duration = Duration::from_secs(5);
+/// A failure is said in the log once a minute at most, per partition.
+const SAY_EVERY: Duration = Duration::from_secs(60);
+
+// ───────────────────────── the rules ─────────────────────────
+
+/// Where a partition with no commit starts (ADR-0044, point 2, and decision
+/// 4): START decides only for the partitions the topic had at the unit's
+/// first start, at the offsets resolved then; a partition added later
+/// starts at its earliest offset, since it may hold records written before
+/// the unit saw it.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Start {
+    At(i64),
+    Earliest,
+}
+
+/// The unit's first start, kept in VEJAS_OFFSETS: how many partitions the
+/// topic had, and for START=latest the offsets resolved for them then.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct FirstStart {
+    pub parts: u32,
+    pub latest: std::collections::BTreeMap<u32, i64>,
+}
+
+pub(super) fn start(committed: Option<i64>, part: u32, first: &FirstStart) -> Start {
+    if let Some(at) = committed {
+        return Start::At(at);
+    }
+    match first.latest.get(&part) {
+        Some(at) if part < first.parts => Start::At(*at),
+        _ => Start::Earliest,
+    }
+}
+
+/// Where the fetch goes on after a batch it cannot read (rule 4): past its
+/// last offset; with no last offset (its CRC fails), past the hint when the
+/// hint is below the high watermark, or else one past its first offset.
+/// `again`: the fetch from the last skip met the same batch, so the hint
+/// fell inside it, and the fetch steps one offset further. The base offset
+/// is outside the CRC, so the target is kept within the offset fetched plus
+/// one and the high watermark.
+pub(super) fn skip_to(
+    fetched: i64,
+    first: i64,
+    last: Option<i64>,
+    hint: Option<i64>,
+    high_watermark: i64,
+    again: bool,
+) -> i64 {
+    let floor = fetched.saturating_add(1);
+    if again {
+        return floor;
+    }
+    let target = match (last, hint) {
+        (Some(last), _) => last.saturating_add(1),
+        (None, Some(hint)) if hint < high_watermark => hint.saturating_add(1),
+        (None, _) => first.saturating_add(1),
+    };
+    target.clamp(floor, high_watermark.max(floor))
+}
+
+/// Where a partition restarts when the broker no longer has its offset.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Restart {
+    /// Retention passed the offset: the records in between are lost.
+    Lost { at: i64, lost: u64 },
+    /// The offset is past the log's end: the topic was recreated, or the log
+    /// truncated. Nothing is counted lost.
+    PastEnd { at: i64 },
+    /// The offset is within the log now: fetch it again.
+    Again,
+}
+
+pub(super) fn restart(next: i64, earliest: i64, latest: i64) -> Restart {
+    if next < earliest {
+        Restart::Lost { at: earliest, lost: u64::try_from(earliest - next).unwrap_or(u64::MAX) }
+    } else if next > latest {
+        Restart::PastEnd { at: earliest }
+    } else {
+        Restart::Again
+    }
+}
+
+/// The commits of one partition.
+#[derive(Debug, Default)]
+pub(super) struct Commits {
+    /// The offset last committed, None before the first.
+    pub committed: Option<i64>,
+    last: Option<Instant>,
+}
+
+impl Commits {
+    pub fn new(committed: Option<i64>) -> Commits {
+        Commits { committed, last: None }
+    }
+
+    /// Whether `next` is committed now: it moved, and the last commit, or
+    /// the last try, is a second old.
+    pub fn due(&self, next: i64, now: Instant) -> bool {
+        self.committed != Some(next) && self.last.is_none_or(|last| now.duration_since(last) >= COMMIT_EVERY)
+    }
+
+    pub fn tried(&mut self, now: Instant, committed: Option<i64>) {
+        self.last = Some(now);
+        if committed.is_some() {
+            self.committed = committed;
+        }
+    }
+}
+
+/// What a commit came to.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Fenced {
+    Committed,
+    /// The fence said the lease is lost: nothing was written.
+    Lost,
+    Failed(String),
+}
+
+/// A commit (rule 2): the fence first, `renew`, and the write only when it
+/// said the lease still holds.
+pub(super) fn fence_then_put(renew: impl FnOnce() -> bool, put: impl FnOnce() -> Result<(), String>) -> Fenced {
+    if !renew() {
+        return Fenced::Lost;
+    }
+    match put() {
+        Ok(()) => Fenced::Committed,
+        Err(e) => Fenced::Failed(e),
+    }
+}
+
+// ───────────────────────── the task ─────────────────────────
+
+/// How a partition's work goes, read by the unit's step, which tells the
+/// share: `failed` after a fetch failed, `worked` after one came back.
+#[derive(Default)]
+pub(super) struct Health(AtomicU8);
+
+impl Health {
+    fn set(&self, failing: bool) {
+        self.0.store(if failing { 2 } else { 1 }, Ordering::Relaxed);
+    }
+
+    /// Some(true) failing, Some(false) working, None before any fetch.
+    pub fn read(&self) -> Option<bool> {
+        match self.0.load(Ordering::Relaxed) {
+            1 => Some(false),
+            2 => Some(true),
+            _ => None,
+        }
+    }
+}
+
+/// How a partition's task ended.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Exit {
+    /// Told to stop. `next` is where it stopped, to commit if it moved and
+    /// the fence holds; None when it stopped before it knew where to start.
+    Stopped { next: Option<i64>, committed: Option<i64> },
+    /// The fence said the lease is lost: nothing is committed.
+    Lost,
+    /// The broker refused the login: the unit stops, with its reason.
+    Refused(String),
+}
+
+/// The broker's reason when it refused the login.
+pub(super) fn refused_login(e: &KafkaError) -> Option<String> {
+    match e {
+        KafkaError::Connection(c) if c.is_login_refused() => Some(c.to_string()),
+        _ => None,
+    }
+}
+
+/// A partition's task: its lease is `held`, and `stop` tells it to stop.
+pub(super) async fn run(unit: Arc<Unit>, held: Held, mut stop: watch::Receiver<bool>, health: Arc<Health>) -> Exit {
+    let mut task = Task { unit, held, health, said: None, pause: PAUSE_FIRST };
+    let stopped = |next| Exit::Stopped { next, committed: None };
+    let committed = loop {
+        match task.read_commit().await {
+            Ok(committed) => break committed,
+            Err(e) => {
+                task.say(&format!("its commit cannot be read: {e}"));
+                if task.wait(&mut stop).await {
+                    return stopped(None);
+                }
+            }
+        }
+    };
+    let mut client = match task.client(&mut stop).await {
+        Ok(client) => client,
+        Err(exit) => return exit,
+    };
+    let mut next = match start(committed, held.part, &task.unit.first) {
+        Start::At(at) => at,
+        Start::Earliest => loop {
+            match task.offset(&client, OffsetAt::Earliest, &mut stop).await {
+                Ok(Some(at)) => break at,
+                Ok(None) => return stopped(None),
+                Err(exit) => return exit,
+            }
+        },
+    };
+    let mut commits = Commits::new(committed);
+    let mut refused_before = None;
+    let mut hold = PAUSE_FIRST;
+    loop {
+        if commits.due(next, Instant::now()) {
+            match task.commit(next).await {
+                Fenced::Committed => commits.tried(Instant::now(), Some(next)),
+                Fenced::Lost => return Exit::Lost,
+                Fenced::Failed(e) => {
+                    commits.tried(Instant::now(), None);
+                    task.say(&format!("the commit of offset {next} failed: {e}"));
+                }
+            }
+        }
+        if *stop.borrow() {
+            return Exit::Stopped { next: Some(next), committed: commits.committed };
+        }
+        let fetch_max = task.unit.settings.fetch_max_bytes;
+        let fetched = tokio::select! {
+            biased;
+            _ = stop.changed() => return Exit::Stopped { next: Some(next), committed: commits.committed },
+            fetched = tokio::time::timeout(FETCH_BOUND, client.fetch_raw(next, 1..fetch_max, MAX_WAIT_MS)) => fetched,
+        };
+        let raw = match fetched {
+            Ok(Ok(raw)) => raw,
+            Ok(Err(e)) => {
+                if let Some(reason) = refused_login(&e) {
+                    return Exit::Refused(reason);
+                }
+                if matches!(e, KafkaError::ServerError { protocol_error: ProtocolError::OffsetOutOfRange, .. }) {
+                    match task.out_of_range(&client, next, &mut stop).await {
+                        Ok(Some(at)) => next = at,
+                        Ok(None) => return Exit::Stopped { next: Some(next), committed: commits.committed },
+                        Err(exit) => return exit,
+                    }
+                    continue;
+                }
+                task.fetch_failed(&format!("a fetch at offset {next} failed: {}", hint(&e)));
+                if task.wait(&mut stop).await {
+                    return Exit::Stopped { next: Some(next), committed: commits.committed };
+                }
+                continue;
+            }
+            Err(_) => {
+                task.fetch_failed(&format!("a fetch had no answer within {}s: the partition opens a new connection", FETCH_BOUND.as_secs()));
+                client = match task.client(&mut stop).await {
+                    Ok(client) => client,
+                    Err(Exit::Stopped { .. }) => return Exit::Stopped { next: Some(next), committed: commits.committed },
+                    Err(exit) => return exit,
+                };
+                continue;
+            }
+        };
+        task.health.set(false);
+        task.pause = PAUSE_FIRST;
+        let lag = raw.high_watermark() - commits.committed.unwrap_or(next);
+        metrics::kafka(&task.unit.name, |k| {
+            k.lag.insert(held.part, lag.max(0));
+        });
+        if raw.is_empty() {
+            continue;
+        }
+        let permit = tokio::select! {
+            biased;
+            _ = stop.changed() => return Exit::Stopped { next: Some(next), committed: commits.committed },
+            permit = super::decodes().acquire_owned() => permit.expect("the decodes semaphore is never closed"),
+        };
+        let (outcome, tally) = task.publish(raw, refused_before, next).await;
+        drop(permit);
+        task.count(tally);
+        match outcome {
+            // a response with bytes and no batch read whole: fetched again at
+            // once, it would come back the same, in a loop
+            Outcome::Done { next: at } if at <= next => {
+                task.fetch_failed(&format!("a fetch at offset {next} brought no batch it could read whole"));
+                if task.wait(&mut stop).await {
+                    return Exit::Stopped { next: Some(next), committed: commits.committed };
+                }
+            }
+            Outcome::Done { next: at } => {
+                next = at;
+                refused_before = None;
+                hold = PAUSE_FIRST;
+            }
+            Outcome::Skipped { next: at, first } => {
+                next = at;
+                refused_before = Some(first);
+            }
+            // the bus, not Kafka: the share is not told (decision 8)
+            Outcome::Held { next: at, reason } => {
+                next = at;
+                task.say(&format!("holds at offset {at}: {reason}"));
+                if pause(&mut stop, hold).await {
+                    return Exit::Stopped { next: Some(next), committed: commits.committed };
+                }
+                hold = (hold * 2).min(PAUSE_MOST);
+            }
+            Outcome::Failed { reason } => {
+                task.fetch_failed(&format!("a fetch at offset {next} cannot be read: {reason}"));
+                if task.wait(&mut stop).await {
+                    return Exit::Stopped { next: Some(next), committed: commits.committed };
+                }
+            }
+        }
+    }
+}
+
+/// A fetch error, and what to do of it when the response was too large.
+fn hint(e: &KafkaError) -> String {
+    let text = e.to_string();
+    if text.contains("too large") || text.contains("Too large") {
+        format!("{text}. The largest response a fetch reads is FETCH_MAX_BYTES plus VEJAS_KAFKA_DECODE_BYTES plus 1 MiB: a first batch past it could not be decoded within VEJAS_KAFKA_DECODE_BYTES either")
+    } else {
+        text
+    }
+}
+
+/// Wait `pause`, or until told to stop: true when told.
+async fn pause(stop: &mut watch::Receiver<bool>, pause: Duration) -> bool {
+    if *stop.borrow() {
+        return true;
+    }
+    tokio::select! {
+        biased;
+        _ = stop.changed() => true,
+        _ = tokio::time::sleep(pause) => *stop.borrow(),
+    }
+}
+
+/// Run `f` in the blocking pool: the bus and the lease module wait on a
+/// runtime of their own, and are never called from async code (rule 1).
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Result<T, String> {
+    tokio::task::spawn_blocking(f).await.map_err(|e| e.to_string())
+}
+
+struct Task {
+    unit: Arc<Unit>,
+    held: Held,
+    health: Arc<Health>,
+    said: Option<Instant>,
+    pause: Duration,
+}
+
+impl Task {
+    fn say(&mut self, what: &str) {
+        let now = Instant::now();
+        if self.said.is_none_or(|said| now.duration_since(said) >= SAY_EVERY) {
+            self.said = Some(now);
+            eprintln!("[{}] kafka-in {}/{}: {what}", self.unit.name, self.unit.settings.topic, self.held.part);
+        }
+    }
+
+    /// A fetch failed, or a request it needs (a connection to the leader, an
+    /// offset): the share hears it, and gives the part up after three TTLs
+    /// of nothing else (rule 6).
+    fn fetch_failed(&mut self, what: &str) {
+        self.health.set(true);
+        metrics::kafka(&self.unit.name, |k| k.fetch_errors += 1);
+        self.say(what);
+    }
+
+    /// Wait the pause, which doubles up to 5 s while failures last.
+    async fn wait(&mut self, stop: &mut watch::Receiver<bool>) -> bool {
+        let stopped = pause(stop, self.pause).await;
+        self.pause = (self.pause * 2).min(PAUSE_MOST);
+        stopped
+    }
+
+    async fn read_commit(&self) -> Result<Option<i64>, String> {
+        let unit = self.unit.clone();
+        let part = self.held.part;
+        blocking(move || unit.offsets.get(&unit.offset_key(part)))
+            .await?
+            .map(|value| value.and_then(|v| String::from_utf8_lossy(&v).trim().parse().ok()))
+    }
+
+    async fn commit(&self, next: i64) -> Fenced {
+        let unit = self.unit.clone();
+        let held = self.held;
+        blocking(move || {
+            fence_then_put(
+                || unit.share.renew(held),
+                || unit.offsets.put(&unit.offset_key(held.part), next.to_string()).map(drop),
+            )
+        })
+        .await
+        .unwrap_or_else(Fenced::Failed)
+    }
+
+    /// A client for the partition, tried again until it comes, or the unit
+    /// stops it.
+    async fn client(&mut self, stop: &mut watch::Receiver<bool>) -> Result<PartitionClient, Exit> {
+        loop {
+            let unit = &self.unit;
+            let made = tokio::select! {
+                biased;
+                _ = stop.changed() => return Err(Exit::Stopped { next: None, committed: None }),
+                made = tokio::time::timeout(
+                    FETCH_BOUND,
+                    unit.client.partition_client(unit.settings.topic.clone(), self.held.part as i32, UnknownTopicHandling::Error),
+                ) => made,
+            };
+            match made {
+                Ok(Ok(client)) => return Ok(client),
+                Ok(Err(e)) => {
+                    if let Some(reason) = refused_login(&e) {
+                        return Err(Exit::Refused(reason));
+                    }
+                    self.fetch_failed(&format!("no connection to its leader: {e}"));
+                }
+                Err(_) => self.fetch_failed("no connection to its leader within 30s"),
+            }
+            if self.wait(stop).await {
+                return Err(Exit::Stopped { next: None, committed: None });
+            }
+        }
+    }
+
+    /// The partition's earliest or latest offset; None when told to stop.
+    async fn offset(&mut self, client: &PartitionClient, at: OffsetAt, stop: &mut watch::Receiver<bool>) -> Result<Option<i64>, Exit> {
+        loop {
+            let read = tokio::select! {
+                biased;
+                _ = stop.changed() => return Ok(None),
+                read = tokio::time::timeout(FETCH_BOUND, client.get_offset(at)) => read,
+            };
+            match read {
+                Ok(Ok(offset)) => return Ok(Some(offset)),
+                Ok(Err(e)) => {
+                    if let Some(reason) = refused_login(&e) {
+                        return Err(Exit::Refused(reason));
+                    }
+                    self.fetch_failed(&format!("its {at:?} offset cannot be read: {e}"));
+                }
+                Err(_) => self.fetch_failed(&format!("its {at:?} offset was not read within 30s")),
+            }
+            if self.wait(stop).await {
+                return Ok(None);
+            }
+        }
+    }
+
+    /// OFFSET_OUT_OF_RANGE at `next`: where the partition goes on, the
+    /// records lost counted, and an event said.
+    async fn out_of_range(&mut self, client: &PartitionClient, next: i64, stop: &mut watch::Receiver<bool>) -> Result<Option<i64>, Exit> {
+        let Some(earliest) = self.offset(client, OffsetAt::Earliest, stop).await? else { return Ok(None) };
+        let Some(latest) = self.offset(client, OffsetAt::Latest, stop).await? else { return Ok(None) };
+        let (topic, part) = (&self.unit.settings.topic, self.held.part);
+        let said = match restart(next, earliest, latest) {
+            Restart::Lost { at, lost } => {
+                metrics::kafka(&self.unit.name, |k| k.lost += lost);
+                (at, format!("{topic}/{part}: offset {next} is gone, retention passed it. {lost} records lost; the partition restarts at its earliest offset, {at}"))
+            }
+            Restart::PastEnd { at } => (
+                at,
+                format!("{topic}/{part}: offset {next} is past the end of the log, {latest} (the topic was recreated, or its log truncated). The partition restarts at its earliest offset, {at}; no record is counted lost"),
+            ),
+            Restart::Again => return Ok(Some(next)),
+        };
+        eprintln!("[{}] kafka-in {}", self.unit.name, said.1);
+        self.unit.host.hop(HopEvent { unit: &self.unit.name, subject: &self.unit.subject, error: Some(said.1), ..HopEvent::default() });
+        Ok(Some(said.0))
+    }
+
+    async fn publish(&self, raw: RawFetch, refused_before: Option<i64>, next: i64) -> (Outcome, Tally) {
+        let unit = self.unit.clone();
+        let part = self.held.part;
+        blocking(move || {
+            let mut out = BusOut {
+                batch: unit.bus.batch_stored(&unit.subj_root),
+                js: unit.js.clone(),
+                unit: unit.name.clone(),
+                subject: unit.subject.clone(),
+            };
+            let fetch = Fetch {
+                mapping: super::mapping::Mapping {
+                    unit: &unit.name,
+                    topic: &unit.settings.topic,
+                    partition: part as i32,
+                    time_field: unit.settings.time_field.as_deref(),
+                },
+                subject: &unit.subject,
+                host: unit.host.as_ref(),
+                decode_bytes: unit.decode_bytes,
+                refused_before,
+            };
+            let mut tally = Tally::default();
+            let outcome = fetch.run(raw, &mut out, &mut tally);
+            (outcome, tally)
+        })
+        .await
+        .unwrap_or_else(|e| (Outcome::Held { next, reason: format!("the publish stopped: {e}") }, Tally::default()))
+    }
+
+    fn count(&self, t: Tally) {
+        if t == Tally::default() {
+            return;
+        }
+        metrics::kafka(&self.unit.name, |k| {
+            k.records_in += t.records;
+            k.bytes_in += t.bytes;
+            k.refused += t.refused;
+            k.duplicates += t.duplicates;
+            k.batches_refused += t.batches_refused;
+            k.out_of_order += t.out_of_order;
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Rule 4, and its clamp: the base offset is outside the CRC.
+    #[test]
+    fn a_refused_batch_is_skipped_past_its_last_offset_or_by_its_hint() {
+        // a last offset: one past it
+        assert_eq!(skip_to(10, 10, Some(14), None, 100, false), 15);
+        // no last offset: the hint below the high watermark
+        assert_eq!(skip_to(10, 10, None, Some(14), 100, false), 15);
+        // a hint at or past the high watermark: one past the first offset
+        assert_eq!(skip_to(10, 10, None, Some(100), 100, false), 11);
+        assert_eq!(skip_to(10, 10, None, Some(i64::from(i32::MAX) + 10), 100, false), 11);
+        assert_eq!(skip_to(10, 10, None, None, 100, false), 11);
+        // met again from the skip: one offset further than the fetch
+        assert_eq!(skip_to(15, 10, None, Some(14), 100, true), 16);
+        // the clamp: never back, never past the high watermark
+        assert_eq!(skip_to(10, 3, Some(5), None, 100, false), 11);
+        assert_eq!(skip_to(10, 10, Some(5_000), None, 100, false), 100);
+        assert_eq!(skip_to(10, 9_000, None, None, 100, false), 100);
+        assert_eq!(skip_to(i64::MAX, 0, Some(i64::MAX), None, 5, false), i64::MAX);
+    }
+
+    #[test]
+    fn an_offset_out_of_range_restarts_at_the_earliest() {
+        // retention passed it: lost, counted
+        assert_eq!(restart(100, 112, 500), Restart::Lost { at: 112, lost: 12 });
+        // past the end, after a topic recreated: nothing lost
+        assert_eq!(restart(900, 0, 40), Restart::PastEnd { at: 0 });
+        assert_eq!(restart(41, 3, 40), Restart::PastEnd { at: 3 });
+        // within the log again
+        assert_eq!(restart(40, 3, 40), Restart::Again);
+        assert_eq!(restart(3, 3, 40), Restart::Again);
+    }
+
+    // START decides at the first start only, for the partitions the topic
+    // had then, at the offsets resolved then (decision 4).
+    #[test]
+    fn start_decides_for_the_first_partitions_only() {
+        let latest = FirstStart { parts: 3, latest: [(0, 40), (1, 7), (2, 0)].into() };
+        assert_eq!(start(Some(12), 0, &latest), Start::At(12));
+        assert_eq!(start(None, 0, &latest), Start::At(40));
+        assert_eq!(start(None, 2, &latest), Start::At(0));
+        // a partition added later starts at its earliest
+        assert_eq!(start(None, 3, &latest), Start::Earliest);
+        let earliest = FirstStart { parts: 3, latest: Default::default() };
+        assert_eq!(start(None, 1, &earliest), Start::Earliest);
+        assert_eq!(start(Some(5), 1, &earliest), Start::At(5));
+    }
+
+    // Decision 3: at most once a second, and only when `next` moved.
+    #[test]
+    fn a_commit_is_due_once_a_second_when_next_moved() {
+        let t0 = Instant::now();
+        let mut c = Commits::new(None);
+        assert!(c.due(5, t0), "the first commit at once");
+        c.tried(t0, Some(5));
+        assert!(!c.due(5, t0 + Duration::from_secs(9)), "nothing moved");
+        assert!(!c.due(6, t0 + Duration::from_millis(999)));
+        assert!(c.due(6, t0 + COMMIT_EVERY));
+        // a failed try waits its second too
+        c.tried(t0 + COMMIT_EVERY, None);
+        assert_eq!(c.committed, Some(5));
+        assert!(!c.due(6, t0 + COMMIT_EVERY + Duration::from_millis(10)));
+        assert!(c.due(6, t0 + 2 * COMMIT_EVERY));
+    }
+
+    // Rule 2: no commit after a lost lease.
+    #[test]
+    fn no_commit_follows_a_fence_that_failed() {
+        let mut put = 0;
+        assert_eq!(fence_then_put(|| false, || { put += 1; Ok(()) }), Fenced::Lost);
+        assert_eq!(put, 0);
+        assert_eq!(fence_then_put(|| true, || { put += 1; Ok(()) }), Fenced::Committed);
+        assert_eq!(put, 1);
+        assert_eq!(fence_then_put(|| true, || Err("down".into())), Fenced::Failed("down".into()));
+    }
+
+    // Rule 3: the fetch waits well under a fifth of the lease TTL.
+    #[test]
+    fn a_fetch_waits_half_a_second() {
+        assert_eq!(MAX_WAIT_MS, 500);
+        assert!(Duration::from_millis(MAX_WAIT_MS as u64) * 5 < Duration::from_secs(10));
+    }
+}
