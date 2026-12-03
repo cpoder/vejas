@@ -208,6 +208,20 @@ is `0`, minor versions may carry breaking changes — they are called out here.
 - **The trace view shows the code of a version promoted in a cluster.** It
   looked the version up under a key no promote wrote, so the steps of a
   promoted flow kept their line numbers without code.
+- **In governed mode a tool whose change no proposal makes says who makes
+  it.** `vejas_new_flow`, `vejas_new_connector`, `vejas_provision`,
+  `vejas_write_flow` and `vejas_set_secret` answered "submit a proposal",
+  and a proposal cannot add a file, take a connector or set a secret. They
+  now say that a human adds the file in the repository, or writes the
+  secret in the secret store; `vejas_write_flow` also says that a flow's
+  file that exists is proposed whole (`vejas_propose`, kind `version`).
+- **A hold in the round after a flow's first call settles what ran before
+  it** (ADR-0040). A flow that takes its messages in rounds turns to one at
+  a time after the round of its first call, and the round after it was
+  already asked for in rounds. A hold in that round neither settled the
+  runs before the held message nor gave the rest back: their emits and
+  acks waited on the hold, and the rest stayed in the flow's hands. A hold
+  now settles and gives back in any round.
 
 ### Security
 - **Governed mode serves an agent a list of tools, and starts only on two
@@ -227,7 +241,9 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   other value and names the variable and the value it read. `yes`, `TRUE`,
   or `1 ` with a space from an env file used to read as off without a word:
   a runtime with no governance, or one instance running its files while its
-  peers ran promoted versions.
+  peers ran promoted versions. The AMQP and MQ bridges refuse to start on
+  such a value of `VEJAS_CLUSTER` too, exit code 2: one that could not open
+  the lease's bucket ran its queue unleased.
 - **`vejas_vpl_check` reads a `.vpl` file in `detects/` or a package's
   `detects/`, 1 MiB at most.** It used to read any path the host allowed,
   `/etc/passwd`, or `/dev/zero` until the instance ran out of memory, and

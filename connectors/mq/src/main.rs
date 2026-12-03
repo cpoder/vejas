@@ -239,6 +239,14 @@ fn source(cfg: &Config, js: &bus::JetStream) -> Result<(), String> {
 }
 
 fn main() {
+    // VEJAS_CLUSTER takes 1, true, 0 or false, as the runtime reads it. Any
+    // other value used to read as no: a bridge of a cluster that could not
+    // open the lease's bucket ran its queue unleased, while a peer could hold
+    // the lease (ADR-0020). It refuses the start.
+    if let Err(why) = lease::flag("VEJAS_CLUSTER") {
+        eprintln!("[vejas-mq] {why}");
+        std::process::exit(2);
+    }
     install_signals();
     let cfg = match load_config() {
         Ok(c) => c,

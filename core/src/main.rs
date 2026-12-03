@@ -1515,8 +1515,12 @@ fn governed_start_refusal(write: Option<&str>, approval: Option<&str>) -> Option
 enum AgentDoor {
     /// Reads the runtime's own state, or runs in shadow: served.
     Serves,
-    /// A change: refused, and proposed instead (`approval_gate`).
+    /// A change a proposal makes: refused, and proposed instead
+    /// (`approval_gate`).
     Proposes,
+    /// A change no proposal makes: refused, and the reason says who makes it
+    /// and where, a human in the repository or in the secret store.
+    HumanChanges(&'static str),
     /// A human act, on the approval credential (`dlq_agent_gate`).
     HumanAct,
     /// Reaches a system and can act there, or changes what runs: refused,
@@ -1547,13 +1551,47 @@ const AGENT_DOOR: &[(&str, AgentDoor)] = &[
     ("vejas_dlq", AgentDoor::Serves),
     ("sap_list", AgentDoor::Serves),
     ("sap_describe", AgentDoor::Serves),
-    ("vejas_write_flow", AgentDoor::Proposes),
     ("vejas_set_literal", AgentDoor::Proposes),
     ("vejas_rollback_literal", AgentDoor::Proposes),
-    ("vejas_set_secret", AgentDoor::Proposes),
-    ("vejas_provision", AgentDoor::Proposes),
-    ("vejas_new_flow", AgentDoor::Proposes),
-    ("vejas_new_connector", AgentDoor::Proposes),
+    (
+        "vejas_write_flow",
+        AgentDoor::HumanChanges(
+            "a change to a flow's file that exists, or outside a cluster a service's, is \
+             proposed whole (vejas_propose, kind version) and a human approves it. No proposal \
+             writes a new file, a connector's manifest or a fixture: a human changes it in the \
+             repository and deploys it.",
+        ),
+    ),
+    (
+        "vejas_new_flow",
+        AgentDoor::HumanChanges(
+            "a new flow is a new file, and no proposal adds a file: a human adds it in the \
+             repository and deploys it. A change to a flow that exists is proposed \
+             (vejas_propose).",
+        ),
+    ),
+    (
+        "vejas_new_connector",
+        AgentDoor::HumanChanges(
+            "a connector is a new file that declares a driver, and no proposal adds a file or \
+             takes one that declares a driver: a human adds it in the repository and deploys it.",
+        ),
+    ),
+    (
+        "vejas_provision",
+        AgentDoor::HumanChanges(
+            "provisioning adds a package's files, and no proposal adds a file: a human adds the \
+             package in the repository, from its template, and deploys it.",
+        ),
+    ),
+    (
+        "vejas_set_secret",
+        AgentDoor::HumanChanges(
+            "no proposal sets a secret: a human writes it in the secret store itself (Vault, the \
+             file VEJAS_SECRETS_FILE names, or the environment), and the units that read it take \
+             it when they next start.",
+        ),
+    ),
     ("vejas_dlq_replay", AgentDoor::HumanAct),
     ("vejas_dlq_purge", AgentDoor::HumanAct),
     (
@@ -1601,6 +1639,7 @@ fn governed_refusal(name: &str, flow_tool: bool) -> Option<String> {
     match agent_door(name) {
         Some(AgentDoor::Serves) => None,
         Some(AgentDoor::Proposes) => Some(APPROVAL_REQUIRED.into()),
+        Some(AgentDoor::HumanChanges(how)) => Some(format!("refused in governed mode: {how}")),
         Some(AgentDoor::HumanAct) => Some(DLQ_HUMAN_ACT.into()),
         Some(AgentDoor::Refused(why)) => Some(format!("refused in governed mode: {why}")),
         None if flow_tool => None,
@@ -2213,45 +2252,46 @@ fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                                 None => rest.nak(),
                             };
                         };
-                        // A flow that took its messages in rounds (a service
-                        // edited to call a system): the messages after this one
-                        // go back, those of the round asked for ahead too, and
-                        // what already ran in the round is settled now, so that
-                        // none waits on the hold unkept (ADR-0040).
-                        if !one_by_one {
-                            one_by_one = true;
-                            // the round asked for ahead first: drained, it asks
-                            // for nothing more, and none given back comes into it
-                            if let Some(ahead) = next.take() {
-                                for rest in ahead {
-                                    give_back(rest);
-                                }
-                            }
-                            for rest in fetch.by_ref() {
+                        // The messages after this one go back, those of the
+                        // round asked for ahead too, and what already ran in
+                        // the round is settled now, so that none waits on the
+                        // hold unkept (ADR-0040). A flow that takes its
+                        // messages in rounds (a service edited to call a
+                        // system) can have both, in the round after its first
+                        // call too: that round was asked for ahead, in rounds,
+                        // before the call. A round of one has neither.
+                        one_by_one = true;
+                        // the round asked for ahead first: drained, it asks
+                        // for nothing more, and none given back comes into it
+                        if let Some(ahead) = next.take() {
+                            for rest in ahead {
                                 give_back(rest);
                             }
-                            let confirmed = batch.confirm_answered();
-                            if let Err(e) = &confirmed {
-                                eprintln!("[vejas] {}: flush before ack failed: {e} (batch redelivers)", handle.spec.name);
-                            }
-                            let unit = Unit {
-                                handle: &handle,
-                                file: &code_file,
-                                version: &flow_version,
-                                overlay_of: overlay_of.as_ref(),
-                                js: &js,
-                                durable: &durable,
-                                memory: &memory,
-                            };
-                            let acked = settle(std::mem::take(&mut ran), &confirmed, &unit);
-                            for done in &acked {
-                                settled.add(done);
-                            }
-                            if let Err(e) = nc.ack_all(&acked) {
-                                eprintln!("[vejas] {}: ack: {e} (redelivers)", handle.spec.name);
-                            }
-                            held = batch.held();
                         }
+                        for rest in fetch.by_ref() {
+                            give_back(rest);
+                        }
+                        let confirmed = batch.confirm_answered();
+                        if let Err(e) = &confirmed {
+                            eprintln!("[vejas] {}: flush before ack failed: {e} (batch redelivers)", handle.spec.name);
+                        }
+                        let unit = Unit {
+                            handle: &handle,
+                            file: &code_file,
+                            version: &flow_version,
+                            overlay_of: overlay_of.as_ref(),
+                            js: &js,
+                            durable: &durable,
+                            memory: &memory,
+                        };
+                        let acked = settle(std::mem::take(&mut ran), &confirmed, &unit);
+                        for done in &acked {
+                            settled.add(done);
+                        }
+                        if let Err(e) = nc.ack_all(&acked) {
+                            eprintln!("[vejas] {}: ack: {e} (redelivers)", handle.spec.name);
+                        }
+                        held = batch.held();
                         let (first, error) = (first.clone(), error.clone());
                         let mut holding = Holding {
                             handle: &handle,
@@ -9995,7 +10035,7 @@ mod governed_doors_tests {
             let why = governed_refusal(name, false).unwrap_or_else(|| panic!("{name} served"));
             assert!(why.starts_with("refused in governed mode: "), "{name}: {why}");
         }
-        for name in ["vejas_write_flow", "vejas_set_literal", "vejas_rollback_literal", "vejas_set_secret", "vejas_provision", "vejas_new_flow", "vejas_new_connector"] {
+        for name in ["vejas_set_literal", "vejas_rollback_literal"] {
             assert_eq!(governed_refusal(name, false).as_deref(), Some(APPROVAL_REQUIRED), "{name}");
         }
         for name in ["vejas_dlq_replay", "vejas_dlq_purge"] {
@@ -10004,6 +10044,30 @@ mod governed_doors_tests {
         for name in ["vejas_topology", "vejas_read", "vejas_vpl_check", "vejas_propose", "vejas_time_travel", "sap_list", "sap_describe"] {
             assert_eq!(governed_refusal(name, false), None, "{name}");
         }
+    }
+
+    #[test]
+    fn a_change_no_proposal_makes_says_who_makes_it() {
+        // a proposal sets a literal or replaces a flow's file that exists
+        // (ADR-0024): these changes it cannot make, so the refusal says who
+        // does, and where, rather than "submit a proposal"
+        let who = |name: &str| {
+            let why = governed_refusal(name, false).unwrap_or_else(|| panic!("{name} served"));
+            assert!(why.starts_with("refused in governed mode: "), "{name}: {why}");
+            assert!(!why.contains("submit a proposal"), "{name} says to submit a proposal: {why}");
+            why
+        };
+        for name in ["vejas_new_flow", "vejas_new_connector", "vejas_provision"] {
+            let why = who(name);
+            assert!(why.contains("a human adds") && why.contains("in the repository"), "{name}: {why}");
+        }
+        let why = who("vejas_new_connector");
+        assert!(why.contains("declares a driver"), "{why}");
+        let why = who("vejas_set_secret");
+        assert!(why.contains("a human writes it in the secret store") && !why.contains("repository"), "{why}");
+        // a flow's file that exists is proposed whole; any other write is a human's
+        let why = who("vejas_write_flow");
+        assert!(why.contains("vejas_propose, kind version") && why.contains("a human changes it in the repository"), "{why}");
     }
 
     #[test]

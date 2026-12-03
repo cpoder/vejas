@@ -34,14 +34,21 @@ name:
   `vejas_dlq`, `vejas_propose`, `vejas_proposals`, and `sap_list` and
   `sap_describe`, which read the remote system's catalog. A tool a flow
   declares (`tool "…"`) runs in shadow, a dry run.
-- **Proposed instead:** the tools that change a flow, a connector, a secret or
-  a package (`vejas_write_flow`, `vejas_set_literal`,
-  `vejas_rollback_literal`, `vejas_set_secret`, `vejas_provision`,
-  `vejas_new_flow`, `vejas_new_connector`) answer:
+- **Proposed instead:** the tools that change a literal
+  (`vejas_set_literal`, `vejas_rollback_literal`) answer:
 
   ```
   approval required: submit a proposal (vejas_propose, or the panel)
   ```
+
+- **Made by a human:** a proposal sets a literal or replaces the file of a
+  flow that exists, so the other changes are refused with who makes them.
+  `vejas_new_flow`, `vejas_new_connector` and `vejas_provision` add files: a
+  human adds them in the repository and deploys them. `vejas_write_flow`
+  says that a flow's file that exists is proposed whole (`vejas_propose`,
+  kind `version`), and that a human makes any other write in the
+  repository. `vejas_set_secret` says that a human writes the secret in the
+  secret store itself.
 
 - **Refused, with the reason:** the tools that reach a system and can act
   there, and the one that changes what runs. `sap_call` runs a remote

@@ -178,9 +178,9 @@ PROBE_MAX_MS = 60000
   failed last.
 - The message stays in progress for the bus (`+WPI`, every third of the
   `ack_wait`) from its first failure until it is settled, through the runs
-  and the probes. A flow that took its messages in rounds and holds for the
-  first time settles the runs of the round before and gives the others
-  back.
+  and the probes. A flow that took its messages in rounds settles the runs
+  before the held message in its round and gives the others back, in the
+  round after its first call too.
 - An `api` flow is never held: it answers at once, 502 or 504, or its catch
   runs. A run that is shown makes no call.
 ## `invoke` — merge, or capture
