@@ -657,7 +657,7 @@ grep -q "$LOST" "$S/C.log" && ok "C, back, said its leases were lost: $(grep -c 
   || ko "C never said a lease was lost"
 sleep 3
 kill "$WATCH"; wait "$WATCH" 2>/dev/null; WATCH=""
-python3 - "$S/commits" <<'PY' && ok "C committed nothing past its fence" || ko "a stored offset moved back"
+if out=$(python3 - "$S/commits" 2>&1 <<'PY'
 import re, sys
 last, n = {}, 0
 for line in open(sys.argv[1]):
@@ -668,8 +668,9 @@ for line in open(sys.argv[1]):
     assert at >= last.get(key, at), "%s went back from %d to %d" % (key, last[key], at)
     last[key], n = at, n + 1
 assert len(last) == 4, sorted(last)
-print("%d offsets stored while C came back, none moved back" % n, end="")
+print("%d offsets stored while C came back, none moved back" % n)
 PY
+); then ok "C committed nothing past its fence: $out"; else ko "a stored offset moved back: $(echo "$out" | tail -1)"; fi
 wait "$FEED"; FEED=""
 held_by C 2 30 && held_by D 2 30 && ok "C shares again: 2 partitions each" || ko "C and D do not share again"
 
