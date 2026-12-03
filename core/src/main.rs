@@ -554,7 +554,7 @@ fn replay_literal(
 /// never publishes, so nothing a candidate emits reaches a real subject — and
 /// `Engine::shadow` holds no secret value, so a candidate cannot read one back.
 fn time_travel(root: &Path, file: &str, candidate_src: &str, n: usize) -> Result<Value, String> {
-    let path = guard_path(root, file).ok_or("path not allowed")?;
+    let (path, rel) = flow_source(root, file, "time travel")?;
     let baseline = fs::read_to_string(&path).map_err(|e| e.to_string())?;
     let unit = flow_proc_name(&path);
     let pkg = pkg_of_path(&path);
@@ -563,7 +563,7 @@ fn time_travel(root: &Path, file: &str, candidate_src: &str, n: usize) -> Result
     let js = bus::connect(&url).map_err(|e| format!("NATS unreachable: {e}"))?.jetstream();
     // diff against the CURRENT EFFECTIVE version (a live overlay if one is valid)
     let store = versions::open_store(&js);
-    let (current_src, _) = versions::resolve_source(store.as_ref(), &unit, &baseline, now_secs());
+    let (current_src, _) = versions::resolve_source(store.as_ref(), &rel, &baseline);
     let current = vjs::parse(&current_src)?;
     let candidate = vjs::parse(candidate_src)?;
     let source_subj = current
@@ -695,14 +695,14 @@ fn compared(before: &Value, after: &Value) -> Option<bool> {
 /// Start (or replace) a canary for a flow: shadow-follow the live source and diff
 /// the candidate against the current effective version.
 fn canary_start(root: &Path, file: &str, candidate_src: &str) -> Result<Value, String> {
-    let path = guard_path(root, file).ok_or("path not allowed")?;
+    let (path, rel) = flow_source(root, file, "the canary")?;
     let baseline = fs::read_to_string(&path).map_err(|e| e.to_string())?;
     let unit = flow_proc_name(&path);
     let pkg = pkg_of_path(&path);
     let url = env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into());
     let js = bus::connect(&url).map_err(|e| format!("NATS unreachable: {e}"))?.jetstream();
     let store = versions::open_store(&js);
-    let (current_src, _) = versions::resolve_source(store.as_ref(), &unit, &baseline, now_secs());
+    let (current_src, _) = versions::resolve_source(store.as_ref(), &rel, &baseline);
     let current = vjs::parse(&current_src)?;
     let candidate = vjs::parse(candidate_src)?;
     let reads = [vjs::event_reads(&current), vjs::event_reads(&candidate)].concat();
@@ -741,8 +741,7 @@ fn canary_start(root: &Path, file: &str, candidate_src: &str) -> Result<Value, S
             },
         );
     }
-    let (root, pkg, path, unit_t, store_t) =
-        (root.to_path_buf(), pkg, path.clone(), unit.clone(), store);
+    let (root, pkg, path, rel_t, store_t) = (root.to_path_buf(), pkg, path.clone(), rel, store);
     thread::spawn(move || {
         let stream = env::var("VEJAS_STREAM").unwrap_or_else(|_| "VEJAS".into());
         // Only the live tail, and never acked: read-only.
@@ -760,8 +759,7 @@ fn canary_start(root: &Path, file: &str, candidate_src: &str) -> Result<Value, S
             // overlay eviction): the accumulated diff would otherwise silently
             // compare the candidate against a stale baseline.
             if let Ok(baseline) = fs::read_to_string(&path) {
-                let (eff, _) =
-                    versions::resolve_source(store_t.as_ref(), &unit_t, &baseline, now_secs());
+                let (eff, _) = versions::resolve_source(store_t.as_ref(), &rel_t, &baseline);
                 if versions::hash_content(&eff) != current_hash {
                     *stop_reason.lock().unwrap() =
                         Some("baseline changed (live version promoted or overlay evicted)".into());
@@ -869,6 +867,38 @@ fn flow_file(root: &Path, rel: &str) -> Option<PathBuf> {
     (in_unit_dir(inner, "flows") && name.ends_with(".vjs") && !name.starts_with('_')).then_some(path)
 }
 
+/// A unit's path from the root, `/` between its parts: the name an overlay's
+/// key is made from (`versions::key_for`), the same on every instance whatever
+/// its root.
+fn unit_rel(root: &Path, path: &Path) -> Option<String> {
+    let parts: Option<Vec<&str>> = path
+        .strip_prefix(root)
+        .ok()?
+        .components()
+        .map(|c| match c {
+            std::path::Component::Normal(part) => part.to_str(),
+            _ => None,
+        })
+        .collect();
+    Some(parts?.join("/"))
+}
+
+/// The file of a flow whose effective source is read, and its path from the
+/// root: the baseline of a proposal, time travel and the canary take a flow's
+/// file and refuse any other (ADR-0021). A fixture or a service named like a
+/// flow used to be read as that flow, deleting its promoted version.
+fn flow_source(root: &Path, file: &str, what: &str) -> Result<(PathBuf, String), String> {
+    let refused = || {
+        format!(
+            "{file} is not a flow: {what} takes a flow's file, flows/<name>.vjs or \
+             packages/<pkg>/flows/<name>.vjs"
+        )
+    };
+    let path = flow_file(root, file).ok_or_else(refused)?;
+    let rel = unit_rel(root, &path).ok_or_else(refused)?;
+    Ok((path, rel))
+}
+
 /// In a cluster a promotion is a version overlay (ADR-0021), and only a flow's
 /// supervisor reads one. The engine reads a service from its file and a
 /// connector reads its manifest, so an overlay of either would change nothing
@@ -900,19 +930,21 @@ fn promote_version(
 ) -> Result<Value, String> {
     let path = guard_path(root, file).ok_or("path not allowed")?;
     overlay_refusal(root, file)?;
+    let rel = unit_rel(root, &path).ok_or("path not allowed")?;
     let baseline = fs::read_to_string(&path).map_err(|e| e.to_string())?;
     let unit = flow_proc_name(&path);
     let url = env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into());
     let js = bus::connect(&url).map_err(|e| format!("NATS unreachable: {e}"))?.jetstream();
     let store = versions::open_store(&js).ok_or("version store unavailable")?;
     // current effective source: a prior overlay if valid, else the baseline
-    let (current, _) = versions::resolve_source(Some(&store), &unit, &baseline, now_secs());
+    let (current, _) = versions::resolve_source(Some(&store), &rel, &baseline);
     let before = vjs::get_literal(&current, name, key).unwrap_or(Value::Null);
     let new_src = vjs::set_literal(&current, name, key, value)?;
     // overlays always fork from the GIT baseline, so a deploy that moves the
-    // baseline evicts the whole overlay chain (resolve_source).
+    // baseline evicts the whole overlay chain (the flow's supervisor does). A
+    // stale overlay is replaced here, and stays in the bucket's history.
     let parent = versions::hash_content(&baseline);
-    versions::put_version(&store, &unit, &new_src, &parent, actor, now_secs())?;
+    versions::put_version(&store, &rel, &unit, &new_src, &parent, actor, now_secs())?;
     record_promote(root, file, name, key, &before, value, actor);
     Ok(json!({"ok": true, "versioned": true, "flow": unit, "parent": parent}))
 }
@@ -920,17 +952,17 @@ fn promote_version(
 // ───────────────────────── proposal queue (ADR-0024) ─────────────────────────
 
 /// The current effective-source hash of a flow file — the baseline a proposal is
-/// pinned to (the overlay-or-baseline the evidence saw, ADR-0021/0024).
+/// pinned to (the overlay-or-baseline the evidence saw, ADR-0021/0024). A
+/// proposal names a flow's file: any other is refused.
 fn effective_source_hash(
     js: &bus::JetStream,
     root: &Path,
     file: &str,
 ) -> Result<String, String> {
-    let path = guard_path(root, file).ok_or("path not allowed")?;
+    let (path, rel) = flow_source(root, file, "a proposal")?;
     let baseline = fs::read_to_string(&path).map_err(|e| e.to_string())?;
-    let unit = flow_proc_name(&path);
     let store = versions::open_store(js);
-    let (src, _) = versions::resolve_source(store.as_ref(), &unit, &baseline, now_secs());
+    let (src, _) = versions::resolve_source(store.as_ref(), &rel, &baseline);
     Ok(versions::hash_content(&src))
 }
 
@@ -1146,9 +1178,10 @@ fn apply_approved(
             let js = bus::connect(&url)?.jetstream();
             if cluster::clustered() {
                 overlay_refusal(root, file)?;
+                let rel = unit_rel(root, &path).ok_or("path not allowed")?;
                 let store = versions::open_store(&js).ok_or("version store unavailable")?;
                 let parent = versions::hash_content(&baseline);
-                versions::put_version(&store, &unit, candidate, &parent, actor, now_secs())?;
+                versions::put_version(&store, &rel, &unit, candidate, &parent, actor, now_secs())?;
                 Ok(json!({"ok": true, "versioned": true, "flow": unit}))
             } else {
                 fs::write(&path, candidate).map_err(|e| e.to_string())?;
@@ -1792,34 +1825,36 @@ fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
             let baseline = fs::read_to_string(&handle.spec.path).map_err(|e| e.to_string())?;
             // Cluster-wide overlay (ADR-0021): a promoted version overrides the
             // file iff it forked from exactly this baseline; a stale overlay
-            // (baseline advanced / flow git-deleted) is evicted here — git wins.
-            // The git baseline's hash when a promoted version overrides it: the
-            // spans carry both (ADR-0034), the version being the provenance key.
+            // (baseline advanced) is evicted here, by this flow's supervisor and
+            // no reader — git wins. The git baseline's hash when a promoted
+            // version overrides it: the spans carry both (ADR-0034), the version
+            // being the provenance key.
             let mut overlay_of: Option<Arc<str>> = None;
             let src = {
                 let vconn = bus::connect(&url).ok().map(|bus| bus.jetstream());
                 let vstore = vconn.as_ref().and_then(versions::open_store);
-                let (s, outcome) = versions::resolve_source(
-                    vstore.as_ref(),
-                    &handle.spec.name,
-                    &baseline,
-                    now_secs(),
-                );
+                let rel = unit_rel(&root, &handle.spec.path).unwrap_or_default();
+                let (s, outcome) = versions::resolve_source(vstore.as_ref(), &rel, &baseline);
                 match outcome {
                     versions::Outcome::Overlay => {
                         overlay_of = Some(versions::hash_content(&baseline).into());
                         eprintln!("[vejas] {} on a promoted version (overlay)", handle.spec.name)
                     }
-                    versions::Outcome::Evicted { parent, baseline: base_hash } => {
-                        // audit the eviction (ADR-0018) so it is in the trail, not
-                        // only the log — best-effort.
-                        if let Some(js) = &vconn {
+                    versions::Outcome::Stale { parent, baseline: base_hash, revision } => {
+                        // a delete on the revision read: of the instances that find
+                        // it stale, one evicts it and audits it (ADR-0018), in the
+                        // trail and not only the log — best-effort.
+                        let name = &handle.spec.name;
+                        let evicted = vstore.as_ref().is_some_and(|store| {
+                            versions::evict(store, &rel, name, revision, &parent, &base_hash, now_secs())
+                        });
+                        if let (true, Some(js)) = (evicted, &vconn) {
                             let record = json!({
                                 "ts": now_secs(), "actor": "eviction",
-                                "unit": handle.spec.name, "kind": "overlay-evicted",
-                                "parent": parent, "baseline": base_hash,
+                                "unit": name, "kind": "overlay-evicted", "reason": "superseded",
+                                "file": rel, "parent": parent, "baseline": base_hash,
                             });
-                            let _ = connectors::to_audit(js, &handle.spec.name, &record);
+                            let _ = connectors::to_audit(js, name, &record);
                         }
                     }
                     versions::Outcome::Baseline => {}
@@ -4452,10 +4487,8 @@ fn supervise_connector(handle: Arc<Handle>, root: PathBuf) {
 fn version_watch(registry: Registry, root: PathBuf) {
     let url = env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into());
     while RUNNING.load(Ordering::SeqCst) {
-        let store = bus::connect(&url)
-            .ok()
-            .and_then(|bus| versions::open_store(&bus.jetstream()));
-        let Some(store) = store else {
+        let js = bus::connect(&url).ok().map(|bus| bus.jetstream());
+        let Some((js, store)) = js.and_then(|js| versions::open_store(&js).map(|store| (js, store))) else {
             thread::sleep(Duration::from_secs(2));
             continue;
         };
@@ -4472,12 +4505,30 @@ fn version_watch(registry: Registry, root: PathBuf) {
                 Ok(None) => continue,
                 Err(_) => break,
             };
-            // map the KV key token back to a supervised flow unit and restart it
+            // An entry no flow's file names, as a release before 2026-12 keyed
+            // them by the flow's name: no flow reads it, so it is evicted once
+            // and audited. The watch opens with what the bucket holds, so this
+            // is the changeover (ADR-0021).
+            if let Some(note) = versions::evict_foreign(&store, &key, now_secs()) {
+                let unit = note["flow"].as_str().unwrap_or("versions").to_string();
+                let _ = connectors::to_audit(&js, &unit, &json!({
+                    "ts": now_secs(), "actor": "eviction", "unit": unit,
+                    "kind": "overlay-evicted", "reason": "changeover",
+                    "key": key, "parent": note["parent"],
+                }));
+                continue;
+            }
+            // map the key back to the flow whose file it names and restart it
             // (it then re-resolves the overlay: apply on a promote, baseline on
             // an eviction/delete).
             let target = {
                 let reg = registry.lock().unwrap();
-                reg.keys().find(|n| versions::key_token(n) == key).cloned()
+                reg.values()
+                    .find(|handle| {
+                        matches!(handle.spec.kind, Kind::Flow)
+                            && unit_rel(&root, &handle.spec.path).is_some_and(|rel| versions::key_for(&rel) == key)
+                    })
+                    .map(|handle| handle.spec.name.clone())
             };
             if let Some(name) = target {
                 eprintln!("[vejas] version change for {name} → hot-reloading");
@@ -5691,9 +5742,11 @@ impl Sources {
     }
 
     /// The lines of the version promoted over a flow's file in a cluster
-    /// (ADR-0024), if the version store still holds it as `version`.
-    fn overlay(&mut self, flow: &str, version: &str) -> Option<Arc<Vec<String>>> {
-        if !self.overlays.contains_key(flow) {
+    /// (ADR-0024), if the version store still holds it as `version`. It is
+    /// under the file's key (`versions::key_for`); until 2026-12 this read the
+    /// flow's name, a key no promote wrote, and found none.
+    fn overlay(&mut self, file: &str, version: &str) -> Option<Arc<Vec<String>>> {
+        if !self.overlays.contains_key(file) {
             if self.overlays.len() >= JOIN_FILES_MAX {
                 return None;
             }
@@ -5701,11 +5754,11 @@ impl Sources {
             let store = self.store.get_or_insert_with(|| js.as_ref().and_then(versions::open_store));
             let source = store
                 .as_ref()
-                .and_then(|store| versions::get_version(store, flow))
+                .and_then(|store| versions::get_version(store, file))
                 .and_then(|overlay| overlay["source"].as_str().map(Source::of));
-            self.overlays.insert(flow.to_string(), source);
+            self.overlays.insert(file.to_string(), source);
         }
-        let source = self.overlays.get(flow)?.as_ref()?;
+        let source = self.overlays.get(file)?.as_ref()?;
         (source.version == version).then(|| source.lines.clone())
     }
 }
@@ -5738,8 +5791,7 @@ fn join_code(root: &Path, hop: &mut Value, sources: &mut Sources) {
         (Some(file), Some(version)) => sources.file(root, file, version).or_else(|| {
             // promoted in a cluster: the file is still the version it forked from
             let promoted = attrs["vejas.flow.baseline"].is_string();
-            let name = hop["unit"].as_str().and_then(|unit| unit.strip_prefix("flow:"));
-            name.filter(|_| promoted).and_then(|name| sources.overlay(name, version))
+            promoted.then(|| sources.overlay(file, version)).flatten()
         }),
         _ => None,
     };
@@ -6736,11 +6788,11 @@ fn builtin_tools(with_agent: bool) -> Vec<Value> {
         json!({"name": "vejas_write_flow", "description": "Create or overwrite a .vjs script (parse-validated, hot-reloaded) or a .json fixture. path under flows/, connectors/, or packages/<pkg>/flows|services|fixtures.", "inputSchema": obj(json!({"path": {"type": "string"}, "content": {"type": "string"}}), vec!["path", "content"])}),
         json!({"name": "vejas_set_literal", "description": "Rewrite one literal of the business surface in place (constant, or a table/mapping entry via key).", "inputSchema": obj(json!({"file": {"type": "string"}, "name": {"type": "string"}, "key": {"type": "string", "description": "entry key, or '-' for a whole constant"}, "value": {}}), vec!["file", "name", "value"])}),
         json!({"name": "vejas_rollback_literal", "description": "Roll a business-surface literal back to the value it held before its most recent promote (from the VEJAS_AUDIT trail). Rollback is itself an audited promote to the recorded previous value — forward-only, hot-reloaded, previewable first with vejas_replay_literal. Returns {restored, was, rolled_back_promote_ts}.", "inputSchema": obj(json!({"file": {"type": "string"}, "name": {"type": "string"}, "key": {"type": "string", "description": "entry key, or '-' for a whole constant"}}), vec!["file", "name"])}),
-        json!({"name": "vejas_time_travel", "description": "Time-travel (ADR-0021): replay a window of REAL persisted traffic through a whole CANDIDATE version of a flow and diff its emissions against the current effective version, joined by stream sequence. Read-only, the bus untouched, a candidate's emits never reach a real subject. Use to preview an arbitrary rewrite (not just one literal) before promoting it. Returns {events, changed, not_recorded, results:[{seq, before, after, changed, hidden?}]}: `not_recorded` counts the events left out of the comparison because a run called a system whose answer is not recorded, named in that run's `not_recorded`. The replayed events are masked as the record masks them, flags and nulls kept: `hidden` names a field the code reads that the run did not see, and a rule on it may go another way live.", "inputSchema": obj(json!({"file": {"type": "string"}, "candidate": {"type": "string", "description": "the whole candidate VejasScript source"}, "n": {"type": "integer", "description": "how many recent events to replay (default 20)"}}), vec!["file", "candidate"])}),
-        json!({"name": "vejas_canary_start", "description": "Start a canary (ADR-0021): shadow-follow a flow's LIVE traffic and diff a candidate version against the current effective version as events arrive, accumulating a diff. Read-only (shadow — no real emit). Refuses if a canary is already running for the flow. Auto-stops if the live version changes under it (reason in status).", "inputSchema": obj(json!({"file": {"type": "string"}, "candidate": {"type": "string", "description": "the whole candidate VejasScript source"}}), vec!["file", "candidate"])}),
+        json!({"name": "vejas_time_travel", "description": "Time-travel (ADR-0021): replay a window of REAL persisted traffic through a whole CANDIDATE version of a flow and diff its emissions against the current effective version, joined by stream sequence. Read-only, the bus untouched, a candidate's emits never reach a real subject. Use to preview an arbitrary rewrite (not just one literal) before promoting it. Returns {events, changed, not_recorded, results:[{seq, before, after, changed, hidden?}]}: `not_recorded` counts the events left out of the comparison because a run called a system whose answer is not recorded, named in that run's `not_recorded`. The replayed events are masked as the record masks them, flags and nulls kept: `hidden` names a field the code reads that the run did not see, and a rule on it may go another way live. `file` is a flow's file, flows/<name>.vjs or packages/<pkg>/flows/<name>.vjs: any other is refused.", "inputSchema": obj(json!({"file": {"type": "string"}, "candidate": {"type": "string", "description": "the whole candidate VejasScript source"}, "n": {"type": "integer", "description": "how many recent events to replay (default 20)"}}), vec!["file", "candidate"])}),
+        json!({"name": "vejas_canary_start", "description": "Start a canary (ADR-0021): shadow-follow a flow's LIVE traffic and diff a candidate version against the current effective version as events arrive, accumulating a diff. Read-only (shadow — no real emit). Refuses if a canary is already running for the flow. Auto-stops if the live version changes under it (reason in status). `file` is a flow's file, flows/<name>.vjs or packages/<pkg>/flows/<name>.vjs: any other is refused.", "inputSchema": obj(json!({"file": {"type": "string"}, "candidate": {"type": "string", "description": "the whole candidate VejasScript source"}}), vec!["file", "candidate"])}),
         json!({"name": "vejas_canary_status", "description": "Read a canary's accumulating diff: {running, events, changed, not_recorded, stop_reason, results:[{seq, before, after, changed, hidden?}]}. `not_recorded` counts the events left out of the comparison because a run called a system whose answer is not recorded. The replayed events are masked as the record masks them, flags and nulls kept: `hidden` names a field the code reads that the run did not see, and a rule on it may go another way live.", "inputSchema": obj(json!({"file": {"type": "string"}}), vec!["file"])}),
         json!({"name": "vejas_canary_stop", "description": "Stop a running canary for a flow (its shadow consumer exits; the last diff stays readable).", "inputSchema": obj(json!({"file": {"type": "string"}}), vec!["file"])}),
-        json!({"name": "vejas_propose", "description": "Submit a governed change PROPOSAL for a human to approve in the panel (ADR-0024) — you can propose but never approve. kind='set_literal' (payload {file, name, key, value}) or kind='version' (payload {file, candidate: whole source}). Attach `evidence` you gathered (vejas_time_travel results, vejas_canary stats) — the panel shows it next to Approve, and flags 'no evidence' loudly. The proposal is pinned to the current baseline and auto-expires if a deploy/promote moves it. Returns the stored proposal (id, status:pending).", "inputSchema": obj(json!({"kind": {"type": "string"}, "payload": {"type": "object"}, "evidence": {"type": "object"}}), vec!["kind", "payload"])}),
+        json!({"name": "vejas_propose", "description": "Submit a governed change PROPOSAL for a human to approve in the panel (ADR-0024) — you can propose but never approve. kind='set_literal' (payload {file, name, key, value}) or kind='version' (payload {file, candidate: whole source}). `file` is a flow's file, flows/<name>.vjs or packages/<pkg>/flows/<name>.vjs: any other is refused. Attach `evidence` you gathered (vejas_time_travel results, vejas_canary stats) — the panel shows it next to Approve, and flags 'no evidence' loudly. The proposal is pinned to the current baseline and auto-expires if a deploy/promote moves it. Returns the stored proposal (id, status:pending).", "inputSchema": obj(json!({"kind": {"type": "string"}, "payload": {"type": "object"}, "evidence": {"type": "object"}}), vec!["kind", "payload"])}),
         json!({"name": "vejas_proposals", "description": "List the proposal queue with status (pending/approved/rejected/expired) and evidence. Read-only. Approve/reject are human panel actions, not tools.", "inputSchema": obj(json!({}), vec![])}),
         json!({"name": "vejas_replay_literal", "description": "Shadow-replay a proposed literal change against REAL persisted traffic: hydrate the flow's recent events from JetStream (read-only, the bus untouched — falls back to the in-memory trace ring when the stream is empty or the flow has no bus source), rerun them against the current AND the patched script, and return the before/after emit diff (with `source`: jetstream|trace-ring). `not_recorded` counts the events left out of the comparison because a run called a system whose answer is not recorded. The replayed events are masked as the record masks them, flags and nulls kept: `hidden` names a field the code reads that the run did not see, and a rule on it may go another way live. Nothing is written — promote with vejas_set_literal.", "inputSchema": obj(json!({"file": {"type": "string"}, "name": {"type": "string"}, "key": {"type": "string", "description": "entry key, or '-' for a whole constant"}, "value": {}, "n": {"type": "integer", "description": "how many recent events to replay (default 20)"}}), vec!["file", "name", "value"])}),
         json!({"name": "vejas_preview", "description": "Run a flow on its fixture and return the emitted messages plus the final pipeline.", "inputSchema": obj(json!({"file": {"type": "string"}}), vec!["file"])}),
@@ -9325,7 +9377,7 @@ mod tests {
         let promoted = "source \"vx.in\"\nshipped = true\n";
         let mut overlaid = hop(&versions::hash_content(promoted), &versions::hash_content(service));
         overlaid["attributes"]["vejas.flow.baseline"] = json!(versions::hash_content(flow));
-        sources.overlays.insert("join_probe".into(), Some(Source::of(promoted)));
+        sources.overlays.insert("flows/join_probe.vjs".into(), Some(Source::of(promoted)));
         join_code(&root, &mut overlaid, &mut sources);
         assert_eq!(overlaid["steps"][0]["code"], "shipped = true");
         // without the baseline, a hop ran no overlay: no code from one

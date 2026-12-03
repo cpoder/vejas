@@ -46,6 +46,9 @@ Both obey the **shadow invariant**: the candidate runs in a shadow engine
 and its emits are *never* published. You are comparing outcomes, not
 double-sending them.
 
+Both take a flow's file, `flows/<name>.vjs` or
+`packages/<pkg>/flows/<name>.vjs`, and refuse any other, as a proposal does.
+
 ## In a cluster, a promote is a version
 
 With `VEJAS_CLUSTER=1`, a local file write is refused — a promote instead
@@ -55,6 +58,20 @@ convergence, lossless mid-burst). If a later git deploy moves the baseline
 the promote was made against, the overlay is **evicted loudly** (git wins;
 the promoted content is kept in version history to re-promote) — visible at
 `GET /evictions`. You never get a half-cluster running two meanings.
+
+A version is kept under its flow's file path, hashed, so two files never
+share one. Reading a flow's version changes nothing: time travel, the canary
+and the proposal queue read it and leave it. Only the flow evicts it, when it
+starts on a file the version did not fork from, and the eviction is written
+to the audit stream (`VEJAS_AUDIT`, kind `overlay-evicted`).
+
+**Upgrading from a release before 2026-12.** Versions used to be keyed by the
+flow's name. When this release starts, it evicts each version under an old
+key once, with an audit record (reason `changeover`) and a line at
+`GET /evictions`, and the flow runs its file. The content stays in the
+version history: promote it again once every instance runs this release, and
+promote nothing while instances of both releases run, since an older one
+reads only the old keys.
 
 Only a flow reads its version. The engine reads a service from its file and a
 connector from its manifest, so in a cluster a promote, a proposal or an

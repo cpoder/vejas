@@ -147,6 +147,15 @@ audit(){
       | python3 -c 'import base64, json, sys; print(base64.b64decode(json.load(sys.stdin)["data"]).decode())' 2>/dev/null
   done
 }
+# an eviction's audit record holding a text, within about 5 s
+audited(){
+  local _
+  for _ in $(seq 10); do
+    audit | grep '"overlay-evicted"' | grep -q "$1" && return 0
+    sleep 0.5
+  done
+  return 1
+}
 
 start
 
@@ -215,7 +224,7 @@ if await_level vx.ov.route.in vx.ov.route.out 5 && [ -z "$(overlay_level flow:ro
 else
   ko "after the reload flow:route emits '$(level vx.ov.route.in vx.ov.route.out)', its overlay holds '$(overlay_level flow:route)'"
 fi
-audit | grep '"overlay-evicted"' | grep -q '"flow:route"' && ok "the eviction is audited" \
+audited '"flow:route"' && ok "the eviction is audited" \
   || ko "no audit record of the eviction"
 
 echo "── the changeover: an overlay under an old key is evicted once, audited"
@@ -228,12 +237,17 @@ print(json.dumps({"flow": "flow:route", "source": src, "parent": sys.argv[2], "h
 PY
 nats -s "$NATS" kv put VEJAS_VERSIONS flow_route "$(cat "$S/legacy.json")" > /dev/null 2>&1
 start
-if await_level vx.ov.route.in vx.ov.route.out 5 && ! nats -s "$NATS" kv get VEJAS_VERSIONS flow_route > /dev/null 2>&1; then
+gone=no   # the version watch evicts it once it has started
+for _ in $(seq 40); do
+  nats -s "$NATS" kv get VEJAS_VERSIONS flow_route > /dev/null 2>&1 || { gone=yes; break; }
+  sleep 0.25
+done
+if [ $gone = yes ] && await_level vx.ov.route.in vx.ov.route.out 5; then
   ok "the old key is gone and flow:route runs its file"
 else
-  ko "after the changeover flow:route emits '$(level vx.ov.route.in vx.ov.route.out)'"
+  ko "after the changeover, the old key gone: $gone, flow:route emits '$(level vx.ov.route.in vx.ov.route.out)'"
 fi
-audit | grep '"overlay-evicted"' | grep -q '"changeover"' && ok "the changeover eviction is audited" \
+audited '"changeover"' && ok "the changeover eviction is audited" \
   || ko "no audit record of the changeover eviction"
 curl -s "$H/evictions" | grep -q 'flow_route' && ok "GET /evictions shows it" || ko "GET /evictions: $(curl -s "$H/evictions" | head -c 200)"
 

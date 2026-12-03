@@ -115,6 +115,17 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   them on the bus.
 
 ### Changed
+- **A version promoted in a cluster before this release stops running at
+  the upgrade** (ADR-0021, amended). A version's key came from its flow's
+  name and is now the flow's file path, hashed. The version watch evicts
+  each entry under an old key once, with an audit record
+  (`overlay-evicted`, reason `changeover`) and a line at `GET /evictions`,
+  and the flow runs its file. The content stays in `VEJAS_VERSIONS`
+  history: promote it again once every instance runs this release, and
+  promote nothing while both releases run.
+- **A proposal names a flow's file, in a single instance too.** A single
+  instance queued a proposal for a service's literal; it is now refused,
+  and a change to a service goes through git.
 - **`envelope` is the runtime's name in a bus flow** (ADR-0042): a flow
   that read an event field named `envelope` as a bare variable now reads its
   message's key, headers, time and id there, and reads the field as
@@ -188,6 +199,11 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   the pattern, and to equality, order and range conditions. The matches one
   event completes are now emitted in the order their sequences opened.
 
+### Fixed
+- **The trace view shows the code of a version promoted in a cluster.** It
+  looked the version up under a key no promote wrote, so the steps of a
+  promoted flow kept their line numbers without code.
+
 ### Security
 - **Governed mode serves an agent a list of tools, and starts only on two
   tokens** (the review of ADR-0045). `/mcp` serves the tools its list names
@@ -216,6 +232,17 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   version: the engine reads a service from its file and a connector reads
   its manifest, so these changes ran nowhere while the audit and the queue
   said they had.
+- **Reading a flow's effective source changes nothing** (the review of
+  ADR-0045, H4). In a cluster every reader of a flow's effective source
+  deleted the flow's promoted version when it had not forked from the file
+  it was handed, and a version's key came from the flow's name, which a
+  fixture, a service or another package's flow could share. `vejas_propose`
+  on a flow's fixture deleted the flow's promoted version with no audit
+  record, and the panel's poll of the queue deleted each new one. A reader
+  now leaves a stale version where it is; the flow's own supervisor evicts
+  it on the revision it read and audits it. A version's key is its flow's
+  file path, hashed, so two files never share one. A proposal, time travel
+  and the canary take a flow's file and refuse any other.
 
 ## [0.8.0] — 2026-11-27
 

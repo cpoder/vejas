@@ -61,8 +61,17 @@ done
 
 J=(-H 'Content-Type: application/json')
 post(){ curl -s -o "$S/body" -w "%{http_code}" -X POST "${J[@]}" "$@"; }
-# the overlay VEJAS_VERSIONS holds under a key, or nothing
-overlay(){ nats -s "$NATS" kv get VEJAS_VERSIONS "$1" --raw 2>/dev/null; }
+# the source of each overlay VEJAS_VERSIONS holds for a unit, whatever its key
+overlay(){
+  local k v
+  for k in $(nats -s "$NATS" kv ls VEJAS_VERSIONS 2>/dev/null); do
+    v=$(nats -s "$NATS" kv get VEJAS_VERSIONS "$k" --raw 2>/dev/null) || continue
+    python3 -c 'import json, sys
+r = json.loads(sys.argv[1])
+if r.get("flow") == sys.argv[2]:
+    print(r.get("source", ""))' "$v" "$1" 2>/dev/null
+  done
+}
 # the 64-bit FNV-1a of a file, as versions::hash_content gives it
 fnv(){ python3 -c 'import sys
 h = 0xcbf29ce484222325
@@ -74,13 +83,13 @@ echo "── a flow still promotes, as a version"
 C=$(post -d '{"file":"flows/route.vjs","name":"LEVEL","key":"-","value":2}' "$H/surface/set")
 [ "$C" = "200" ] && grep -q '"versioned":true' "$S/body" \
   && ok "flows/route.vjs promoted ($C)" || ko "a flow's promote: $C $(head -c 200 "$S/body")"
-overlay flow_route | grep -q 'LEVEL = 2' && ok "its overlay holds the new value" || ko "no overlay for flow:route"
+overlay flow:route | grep -q 'LEVEL = 2' && ok "its overlay holds the new value" || ko "no overlay for flow:route"
 
 echo "── a service's literal is not promoted"
 C=$(post -d '{"file":"services/label.vjs","name":"PREFIX","key":"-","value":"new"}' "$H/surface/set")
 [ "$C" = "422" ] && grep -q 'is not a flow' "$S/body" \
   && ok "refused, with why ($C)" || ko "a service's promote: $C $(head -c 200 "$S/body")"
-[ -z "$(overlay flow_label)" ] && ok "no overlay written" || ko "an overlay of services/label.vjs was written"
+[ -z "$(overlay flow:label)" ] && ok "no overlay written" || ko "an overlay of services/label.vjs was written"
 
 echo "── a proposal for a service is not queued"
 CAND='# service: label\nPREFIX = \"new\"\nlabel = f\"{PREFIX}-{x}\"\n'
@@ -102,7 +111,7 @@ for id in p-left-version p-left-literal; do
   [ "$C" = "422" ] && grep -q 'is not a flow' "$S/body" \
     && ok "$id: approval refused, with why ($C)" || ko "$id approved: $C $(head -c 200 "$S/body")"
 done
-[ -z "$(overlay flow_label)" ] && ok "no overlay written" || ko "an approval wrote an overlay of services/label.vjs"
+[ -z "$(overlay flow:label)" ] && ok "no overlay written" || ko "an approval wrote an overlay of services/label.vjs"
 
 [ $fail -eq 0 ] && echo "A CLUSTER PROMOTES FLOWS ONLY" || echo "CLUSTER OVERLAY REGRESSION — do not ship"
 exit $fail

@@ -2116,6 +2116,15 @@ impl Kv {
         wait(self.store.get(key)).map_err(|e| e.to_string())
     }
 
+    /// The value a key holds and its revision, for a compare-and-set on what
+    /// was read ([`Kv::update`], [`Kv::delete_if`]). A deleted key holds none.
+    pub fn entry(&self, key: &str) -> Result<Option<(Bytes, u64)>, String> {
+        match wait(self.store.entry(key)).map_err(|e| e.to_string())? {
+            Some(entry) if entry.operation == kv::Operation::Put => Ok(Some((entry.value, entry.revision))),
+            _ => Ok(None),
+        }
+    }
+
     pub fn put(&self, key: &str, value: impl AsRef<[u8]>) -> Result<u64, String> {
         self.put_bytes(key, Bytes::copy_from_slice(value.as_ref()))
     }
@@ -3285,6 +3294,28 @@ pub(crate) mod live {
         );
         kv.create("lease", "b").unwrap();
         assert_eq!(kv.keys().unwrap(), vec!["lease".to_string()]);
+    }
+
+    #[test]
+    #[ignore]
+    fn an_entry_gives_the_revision_a_delete_if_fences() {
+        let server = Server::start();
+        let js = connect(&server.url()).unwrap().jetstream();
+        let kv = js
+            .key_value(&KvConfig {
+                bucket: "T".into(),
+                history: 4,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(kv.entry("k").unwrap(), None);
+        let first = kv.put("k", "a").unwrap();
+        assert_eq!(kv.entry("k").unwrap(), Some((Bytes::from_static(b"a"), first)));
+        let second = kv.put("k", "b").unwrap();
+        assert!(kv.delete_if("k", first).is_err(), "a value written since stays");
+        assert_eq!(kv.entry("k").unwrap(), Some((Bytes::from_static(b"b"), second)));
+        kv.delete_if("k", second).unwrap();
+        assert_eq!(kv.entry("k").unwrap(), None, "a deleted key holds none");
     }
 
     #[test]

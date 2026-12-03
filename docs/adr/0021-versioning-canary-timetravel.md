@@ -102,6 +102,34 @@ mechanical — `set_literal` replays cleanly if the literal still exists — so 
 "auto-rebase of literal-overlays" could avoid the eviction in the common case.
 v1 evicts loudly: simple and safe first, clever later.
 
+**Amendment (2026-12-03): reading changes nothing, and a version's key is its
+file** (the review of ADR-0045, H4). The code had drifted from the rule
+above. Every reader of a flow's effective source evicted: a proposal's
+baseline, `GET /proposals`, time travel, the canary and a promote, most of
+them with no audit record and with a plain delete. The key came from
+the flow's name, which keeps only the package and the stem, with `:` folded
+into `_`: `flows/<f>.vjs`, `flows/fixtures/<f>.json` and `services/<f>.vjs`
+all read `<f>`'s version, and `flow:a_b` and `flow:a:b` shared one. So
+`vejas_propose` on a flow's fixture deleted the flow's promoted version, and
+the panel's poll of the queue deleted each new one within seconds. Now:
+
+- An overlay's key is its flow's file path from the root, hashed as a memory
+  bucket's name is (`versions::key_for`), and the record names the file.
+- `resolve_source` reads the overlay with its revision and gives the file
+  when the overlay is stale. It deletes nothing.
+- The flow's own supervisor evicts a stale overlay when the flow starts, with
+  a delete on the revision it read: the first detector wins, writes the one
+  audit record (`overlay-evicted`, reason `superseded`), and a version
+  promoted since is kept.
+- A proposal's baseline, time travel and the canary take a flow's file
+  (`flows/` or a package's `flows/`) and refuse any other, in every mode.
+- The changeover: the version watch evicts, once, each entry whose key names
+  no flow's file, with an audit record (reason `changeover`) and a note at
+  `GET /evictions`. A version promoted before the upgrade stops running then;
+  its content stays in the history, to promote again. ADR-0024 accepted the
+  same cost for its hash change. An older instance reads only the old keys,
+  so nothing is promoted while both releases run.
+
 ### Time-travel and canary are one shadow engine, two traffic sources
 
 Both reuse the ADR-0018 read-only hydration and extend it from a literal to a
