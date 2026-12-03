@@ -20,7 +20,7 @@ directory is a complete system.
 | `VEJAS_BUNDLE` | *(unset)* | Bundle path for provisioning (`vejas_provision`). |
 | `VEJAS_AGENT_CMD` | *(unset)* | Command the panel uses for its agent-assist box. |
 | `VEJAS_DLQ_EVENT_SECS` | `60` | At most one dead-letter event per unit per this many seconds on `vx.dlq.events`. `0` announces every letter. |
-| `VEJAS_HTTP_MAX_INFLIGHT` | `256` | Requests handled at once on the panel/MCP port, one thread each. Past it: 503, and the connection closes. |
+| `VEJAS_HTTP_MAX_INFLIGHT` | `256` | Requests handled at once on the panel/MCP port, one thread each. Past it: 503, and the connection closes. The agent's credential (`VEJAS_AGENT_TOKEN`) holds `VEJAS_AGENT_INFLIGHT` at most, and never more than this less one, so that one stays for a request that is not the agent's: past that, 429 with the reason. At 1, every request of the agent is refused. |
 | `VEJAS_HTTP_MAX_BODY_BYTES` | `8388608` | Largest request body on the panel/MCP/`api` port, declared or chunked (a chunked body's framing counts, up to 64 KiB more). Past it: 413. At most 1 GiB. |
 | `VEJAS_HTTP_TIMEOUT_SECS` | `30` | On that port: how long a connection may idle before a request, and how long a request's head and body together may take from its first byte (past it: 408, or the connection closes): the whole upload, so a body of 8 MiB needs about 280 KB/s at 30 s; a response gets it plus one second per 16 KiB the client has taken in (on Linux; elsewhere, per 16 KiB written). At most a day. |
 | `VEJAS_HTTP_MAX_CONNECTIONS` | `512` | Connections served at once on that port, one thread each, one request in flight each. Past it a new connection closes as it is accepted. At most 65536. |
@@ -51,6 +51,7 @@ directory is a complete system.
 | `VEJAS_APPROVAL_TOKEN` | The **human** approval credential (`X-Approval-Token` header). In governed mode the runtime refuses to start without it, without `VEJAS_TOKEN`, or with the two equal. |
 | `VEJAS_AGENT_TOKEN` | The **agent's** credential (`Authorization: Bearer`, ADR-0045). It opens `/mcp` and nothing else: every other route answers it 403. In governed mode `/mcp` takes it alone, and stays closed without it. Outside governed mode `/mcp` takes it or `VEJAS_TOKEN`. When set, it must differ from `VEJAS_TOKEN` and `VEJAS_APPROVAL_TOKEN`, in every mode, or the runtime refuses to start. No process the runtime starts inherits it. |
 | `VEJAS_AGENT_RATE` | Calls a minute on the agent's credential, each call of a batch included: `60` by default, a whole number from 1 to 10000, and the runtime refuses to start on any other value. Past it a call is refused with the reason (429), and nothing waits. Each instance of a cluster counts its own. In governed mode a batch holds 10 calls at most. |
+| `VEJAS_AGENT_INFLIGHT` | Requests the agent's credential holds in flight at once: `2` by default, a whole number from 1 to `VEJAS_HTTP_MAX_INFLIGHT`, and the runtime refuses to start on any other value. A call may hold a run's memory, 256 MiB, and 64 MiB of the results it shows: the default keeps the agent's calls at once under a GiB. It never holds the last request slot, whatever the value. Past it a request is refused with the reason (429), and nothing waits. |
 
 ## Observability (ADR-0016)
 

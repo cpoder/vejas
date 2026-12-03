@@ -43,6 +43,21 @@ mode, or the runtime refuses to start. Without it, governed mode keeps
   instance of a cluster counts its own.
 - **A batch holds 10 calls at most.** In governed mode a longer JSON-RPC
   batch is refused whole, with `400`, and none of its calls runs.
+- **It holds a few requests in flight, and never the last request slot.**
+  `VEJAS_AGENT_INFLIGHT` sets how many, 2 by default, a whole number from 1
+  to `VEJAS_HTTP_MAX_INFLIGHT`: a call may hold a run's memory, so this
+  bounds what the agent's calls take at once. Whatever the value, the
+  agent holds `VEJAS_HTTP_MAX_INFLIGHT` less one at most, so that a person's
+  approval, the panel and the business API always find a slot. Past its
+  share a request is refused with `429` and the reason. A call runs to its
+  end when its client goes away: the budget of each run bounds how long a
+  call that runs code holds its slot, and a call that waits on something
+  else holds it until that answers.
+- **Its code has a bound.** A call takes at most 1 MiB of code, the flow a
+  literal patches included, code nests at most 64 levels, and each run, a
+  time travel's or a canary's as a live one, has a budget of steps, memory
+  and stack: past it the run fails with an error that names the budget,
+  and the runtime goes on (see [VejasScript](../reference/vejascript.md)).
 
 ## What changes
 

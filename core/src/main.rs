@@ -24,6 +24,7 @@
 //   POST /flows/new                agent CLI writes a VejasScript flow
 //   POST /reload                   rescan; restart changed files (mtime)
 
+mod budget;
 mod cluster;
 mod connectors;
 mod control;
@@ -465,6 +466,7 @@ fn replay_literal(
     let path = guard_path(root, file).ok_or("path not allowed")?;
     let src = fs::read_to_string(&path).map_err(|e| e.to_string())?;
     let patched = vjs::set_literal(&src, name, key, value)?;
+    code_within("the patched flow", &patched)?;
     let before = vjs::parse(&src)?;
     let after = vjs::parse(&patched)?;
     let proc = flow_proc_name(&path);
@@ -518,7 +520,12 @@ fn replay_literal(
     let (mut changed_count, mut not_recorded) = (0, 0);
     let scrub = record::shown();
     let reads = [vjs::event_reads(&before), vjs::event_reads(&after)].concat();
-    for entry in &events {
+    let (mut call, mut shown, mut stopped) = (budget::Call::default(), budget::SHOWN, None);
+    for (i, entry) in events.iter().enumerate() {
+        if let Some(why) = call.over() {
+            stopped = Some(not_run(&why, events.len() - i));
+            break;
+        }
         let Some(ev) = entry.get("event").filter(|ev| !ev.is_null()) else {
             continue; // unparseable event of a bad-json trace: nothing to replay
         };
@@ -526,8 +533,8 @@ fn replay_literal(
         // the key, headers and time it came with, masked as the event is
         // (ADR-0042, point 5); none for an event of the trace ring
         let envelope = entry.get("envelope").filter(|e| e.is_object()).map(|e| shadow_envelope(e, &scrub, &mut hidden));
-        let b = shadow_emits(&before, &ev, root, &pkg, envelope.as_ref());
-        let a = shadow_emits(&after, &ev, root, &pkg, envelope.as_ref());
+        let b = shadow_emits(&before, &ev, root, &pkg, envelope.as_ref(), &mut call);
+        let a = shadow_emits(&after, &ev, root, &pkg, envelope.as_ref(), &mut call);
         let changed = compared(&b, &a);
         match changed {
             Some(true) => changed_count += 1,
@@ -538,13 +545,57 @@ fn replay_literal(
             "ts": entry["ts"], "subject": entry["subject"], "preview": trace_preview(entry),
             "before": b, "after": a, "changed": changed == Some(true),
         });
-        results.push(with_hidden(result, hidden));
+        results.push(shown_within(with_hidden(result, hidden), &mut shown, || {
+            json!({"ts": entry["ts"], "subject": entry["subject"], "changed": changed == Some(true)})
+        }));
     }
-    Ok(json!({
+    let mut out = json!({
         "file": file, "name": name, "key": key, "value": value,
         "source": replay_source,
         "events": results.len(), "changed": changed_count, "not_recorded": not_recorded, "results": results,
-    }))
+    });
+    if let Some(stopped) = stopped {
+        out["stopped"] = json!(stopped);
+    }
+    Ok(out)
+}
+
+/// Why a call left the last `left` of its events unrun.
+fn not_run(why: &str, left: usize) -> String {
+    format!("{why}: the {left} events after them were not run")
+}
+
+/// A result of a shown run as a call shows it: whole while the call has
+/// shown less than `budget::SHOWN`, else what `brief` gives, with why.
+fn shown_within(result: Value, left: &mut usize, brief: impl FnOnce() -> Value) -> Value {
+    match budget::json_len(&result, *left) {
+        Some(n) => {
+            *left -= n;
+            result
+        }
+        None => {
+            let mut brief = brief();
+            brief["cut"] = json!(format!(
+                "the call shows at most {} MiB of its results, and this one would go past it: what \
+                 names it and whether it changed are kept",
+                budget::SHOWN >> 20
+            ));
+            brief
+        }
+    }
+}
+
+/// Keep `result` last in a canary's `ring`, whose results take `sizes` bytes
+/// of JSON each, and let the oldest go while it keeps more than `rows` or
+/// more than `bytes` of JSON between them.
+fn keep_within(ring: &mut VecDeque<Value>, sizes: &mut VecDeque<usize>, result: Value, rows: usize, bytes: usize) {
+    sizes.push_back(budget::json_len(&result, usize::MAX).unwrap_or(0));
+    ring.push_back(result);
+    let mut total: usize = sizes.iter().sum();
+    while ring.len() > rows || total > bytes {
+        ring.pop_front();
+        total -= sizes.pop_front().unwrap_or(0);
+    }
 }
 
 /// Time-travel (ADR-0021): replay a window of REAL persisted traffic through both
@@ -581,11 +632,16 @@ fn time_travel(root: &Path, file: &str, candidate_src: &str, n: usize) -> Result
     let (mut changed, mut not_recorded) = (0, 0);
     let scrub = record::shown();
     let reads = [vjs::event_reads(&current), vjs::event_reads(&candidate)].concat();
-    for (seq, subject, (message, envelope)) in &rows {
+    let (mut call, mut shown, mut stopped) = (budget::Call::default(), budget::SHOWN, None);
+    for (i, (seq, subject, (message, envelope))) in rows.iter().enumerate() {
+        if let Some(why) = call.over() {
+            stopped = Some(not_run(&why, rows.len() - i));
+            break;
+        }
         let (event, mut hidden) = shadow_input(message.event(), &scrub, &reads);
         let envelope = shadow_envelope(&envelope.to_value(subject), &scrub, &mut hidden);
-        let b = message.shadow(&current, &event, root, &pkg, Some(&envelope));
-        let a = message.shadow(&candidate, &event, root, &pkg, Some(&envelope));
+        let b = message.shadow(&current, &event, root, &pkg, Some(&envelope), &mut call);
+        let a = message.shadow(&candidate, &event, root, &pkg, Some(&envelope), &mut call);
         let ch = compared(&b, &a);
         match ch {
             Some(true) => changed += 1,
@@ -596,12 +652,18 @@ fn time_travel(root: &Path, file: &str, candidate_src: &str, n: usize) -> Result
             "seq": seq, "subject": subject, "preview": preview_of(&event),
             "before": b, "after": a, "changed": ch == Some(true),
         });
-        results.push(with_hidden(result, hidden));
+        results.push(shown_within(with_hidden(result, hidden), &mut shown, || {
+            json!({"seq": seq, "subject": subject, "changed": ch == Some(true)})
+        }));
     }
-    Ok(json!({
+    let mut out = json!({
         "file": file, "flow": unit, "candidate_hash": versions::hash_content(candidate_src),
         "events": results.len(), "changed": changed, "not_recorded": not_recorded, "results": results,
-    }))
+    });
+    if let Some(stopped) = stopped {
+        out["stopped"] = json!(stopped);
+    }
+    Ok(out)
 }
 
 // ───────────────────────── canary (ADR-0021, inc 3) ─────────────────────────
@@ -636,12 +698,21 @@ fn canaries() -> &'static Mutex<HashMap<String, Canary>> {
 /// What a shown run of `prog` gives for one event: its emits, or its error. A
 /// run that made a call whose answer is not recorded names it as
 /// `not_recorded`: what it gave says nothing of the flow's outputs.
-fn shadow_emits(prog: &vjs::Program, ev: &Value, root: &Path, pkg: &str, envelope: Option<&Value>) -> Value {
+fn shadow_emits(
+    prog: &vjs::Program,
+    ev: &Value,
+    root: &Path,
+    pkg: &str,
+    envelope: Option<&Value>,
+    call: &mut budget::Call,
+) -> Value {
     let mut engine = vjs::Engine::shadow(root.to_path_buf(), pkg.to_string());
     // a flow that reads `envelope` is given the one its message came with
     // (ADR-0042, point 5), as it is live
     let given = envelope_given(prog, envelope, false);
-    let mut out = match vjs::run_with(prog, ev, given, &mut engine) {
+    let ran = vjs::run_with(prog, ev, given, &mut engine);
+    call.spend(engine.spent());
+    let mut out = match ran {
         Ok(ctx) => json!({
             "emits": ctx.shown_emits(),
             "error": Value::Null,
@@ -757,6 +828,8 @@ fn canary_start(root: &Path, file: &str, candidate_src: &str) -> Result<Value, S
             Ok(s) => s,
             Err(_) => return,
         };
+        // the JSON of each result the ring keeps, oldest first
+        let mut sizes: VecDeque<usize> = VecDeque::new();
         while running.load(Ordering::SeqCst) && RUNNING.load(Ordering::SeqCst) {
             // Auto-stop if the live version changed under us (a promote or an
             // overlay eviction): the accumulated diff would otherwise silently
@@ -773,6 +846,10 @@ fn canary_start(root: &Path, file: &str, candidate_src: &str) -> Result<Value, S
             let batch = connectors::fetch_round(&sub).unwrap_or_default();
             let scrub = record::shown();
             for m in &batch {
+                // a stop is heard at each message, not at each batch
+                if !running.load(Ordering::SeqCst) || !RUNNING.load(Ordering::SeqCst) {
+                    break;
+                }
                 let message = Message::of(&m.data);
                 if !message.runs_in(&current) && !message.runs_in(&candidate) {
                     continue;
@@ -780,8 +857,11 @@ fn canary_start(root: &Path, file: &str, candidate_src: &str) -> Result<Value, S
                 let (event, mut hidden) = shadow_input(message.event(), &scrub, &reads);
                 let envelope = shadow_envelope(&m.envelope().to_value(&m.subject), &scrub, &mut hidden);
                 let seq = m.delivery().map(|i| i.stream_seq).unwrap_or(0);
-                let b = message.shadow(&current, &event, &root, &pkg, Some(&envelope));
-                let a = message.shadow(&candidate, &event, &root, &pkg, Some(&envelope));
+                // each run has its budget: a candidate that loops takes its
+                // steps on each message, and no more
+                let mut call = budget::Call::default();
+                let b = message.shadow(&current, &event, &root, &pkg, Some(&envelope), &mut call);
+                let a = message.shadow(&candidate, &event, &root, &pkg, Some(&envelope), &mut call);
                 let ch = compared(&b, &a);
                 total.fetch_add(1, Ordering::SeqCst);
                 match ch {
@@ -789,11 +869,13 @@ fn canary_start(root: &Path, file: &str, candidate_src: &str) -> Result<Value, S
                     None => _ = not_recorded.fetch_add(1, Ordering::SeqCst),
                     Some(false) => {}
                 }
-                let mut r = ring.lock().unwrap();
-                r.push_back(with_hidden(json!({"seq": seq, "changed": ch == Some(true), "before": b, "after": a}), hidden));
-                while r.len() > 500 {
-                    r.pop_front();
-                }
+                let mut left = budget::SHOWN;
+                let result = shown_within(
+                    with_hidden(json!({"seq": seq, "changed": ch == Some(true), "before": b, "after": a}), hidden),
+                    &mut left,
+                    || json!({"seq": seq, "changed": ch == Some(true)}),
+                );
+                keep_within(&mut ring.lock().unwrap(), &mut sizes, result, 500, budget::SHOWN);
             }
         }
     });
@@ -1370,6 +1452,45 @@ fn agent_rate_set() -> Result<usize, String> {
         Err(env::VarError::NotPresent) => agent_rate(None),
         Err(env::VarError::NotUnicode(_)) => {
             Err("VEJAS_AGENT_RATE is not text: it takes a whole number. Refusing to start.".into())
+        }
+    }
+}
+
+/// The requests the agent's credential may hold in flight when
+/// `VEJAS_AGENT_INFLIGHT` is not set. A call may hold a run's memory and the
+/// results it shows (`budget::MEMORY`, `budget::SHOWN`): two keep the agent's
+/// calls at once under a GiB (the review of ADR-0045 point 7).
+const AGENT_INFLIGHT_DEFAULT: usize = 2;
+
+/// `VEJAS_AGENT_INFLIGHT`, as the runtime reads it: a whole number from 1 to
+/// the request slots, `slots` (`VEJAS_HTTP_MAX_INFLIGHT`), or no value for
+/// the default. Any other value stops the start, named.
+fn agent_inflight(value: Option<&str>, slots: usize) -> Result<usize, String> {
+    match value {
+        None | Some("") => Ok(AGENT_INFLIGHT_DEFAULT),
+        Some(v) => v
+            .parse::<usize>()
+            .ok()
+            .filter(|n| v.bytes().all(|b| b.is_ascii_digit()) && (1..=slots).contains(n))
+            .ok_or_else(|| {
+                format!(
+                    "VEJAS_AGENT_INFLIGHT is {v:?}: it takes the requests the agent's credential \
+                     may hold in flight, a whole number from 1 to {slots}, the request slots \
+                     (VEJAS_HTTP_MAX_INFLIGHT), or no value for {AGENT_INFLIGHT_DEFAULT}. \
+                     Refusing to start."
+                )
+            }),
+    }
+}
+
+/// `VEJAS_AGENT_INFLIGHT` from the environment, for `slots` request slots;
+/// one that is not text is refused.
+fn agent_inflight_set(slots: usize) -> Result<usize, String> {
+    match env::var("VEJAS_AGENT_INFLIGHT") {
+        Ok(v) => agent_inflight(Some(&v), slots),
+        Err(env::VarError::NotPresent) => agent_inflight(None, slots),
+        Err(env::VarError::NotUnicode(_)) => {
+            Err("VEJAS_AGENT_INFLIGHT is not text: it takes a whole number. Refusing to start.".into())
         }
     }
 }
@@ -3037,9 +3158,17 @@ impl Message {
 
     /// What a version of the flow does with it, `event` being the event as
     /// the shadow run reads it (`shadow_input`).
-    fn shadow(&self, prog: &vjs::Program, event: &Value, root: &Path, pkg: &str, envelope: Option<&Value>) -> Value {
+    fn shadow(
+        &self,
+        prog: &vjs::Program,
+        event: &Value,
+        root: &Path,
+        pkg: &str,
+        envelope: Option<&Value>,
+        call: &mut budget::Call,
+    ) -> Value {
         if self.runs_in(prog) {
-            shadow_emits(prog, event, root, pkg, envelope)
+            shadow_emits(prog, event, root, pkg, envelope, call)
         } else {
             json!({"emits": [], "error": "not JSON: a dead letter, since this version does not read `unreadable`"})
         }
@@ -5679,7 +5808,7 @@ Rules:
 - A service in `services/` is VejasScript, or the declaration of a system that answers: `driver "http-rpc"`, `URL = "{BASE_URL}/orders/{id}"` and its settings (see Composing services). `o = invoke get_order(id: x)` then gives `{status, body, headers}` with the arguments, and a call that gets no answer fails the run with the service's name and the cause. A flow on the bus holds its message while the system is down (`WHEN_DOWN = "hold"`, the default; `HEALTH_URL`, `PROBE_MAX_MS`), or sends it back until it is a dead letter (`WHEN_DOWN = "dead-letter"`) (ADR-0040). Every argument but `body` fills a `{name}` of the URL, and none takes the name of a setting.
 - `try:` ... `catch e:` ... `end`: the catch takes a failure no later delivery may change: an error in the code, a call the service does not try again, or, for a service that says `WHEN_DOWN = "dead-letter"`, a call on the delivery that spends the service's `ATTEMPTS` (5 deliveries at most). Before that the run fails and the message comes back after the service's delay, as without `try`. A service that holds (the default) keeps the message in hand while its system is down, and the catch takes the failure when a person releases it (ADR-0040): the run is made again, the held service answers with the failure it gave and is not called, and the calls before it in the flow are made again. A `secret()` or a `seen()` whose store does not answer is a failure a later delivery may change: the catch takes it on the fifth delivery. A secret the store says it does not have is an error in the code. An `api` flow's request has no later delivery: its catch takes the failure at once. In `e`, `service` is null for an error in the code, `status` is null when the system gave no answer, and `attempts` is the delivery's number (1 for a request). What the `try` emitted, remembered or responded before the failure is dropped; the variables it set stay. A failure in the catch fails the run, or goes to the `try` around it. A run that is SHOWN makes no call, so its catch takes no call's failure.
 - `seen(key)` is true when a run of this flow said `remember key for "<window>"` and the window has not passed. The mark is written once the run's emits are stored: a run that fails marks nothing, so a message that comes back is processed again, and a catch marks only what it remembers. The window is a number and s, m, h or d, up to 3650d, written in the statement or in an UPPERCASE constant that the flow sets once. A key is any value but null; a number or a document is read as its JSON text. A copy of a message finds the mark of a run before it, also in the same batch, but two copies that run at the same instant, on two instances or as two requests, can both pass. Where a run is SHOWN, `seen` is false for every key. `remember` is a write: a read-method `api` flow that remembers needs the token, as one that emits. A flow whose memory does not answer fails its run, as a call that may answer later does (an `api` flow answers 503).
-- Code nests at most 64 levels (a block, a bracket and each operator of an expression is one), and a call takes at most 1 MiB of code.
+- A run has a budget, live and shown alike: 10000000 steps (each expression and statement is one, and so is each KiB the run allocates), 256 MiB held at once, the JSON of its emits included, 16 MiB for a text, a list or a doc it builds and for the JSON of an emit or a response, 128 levels for a list or a doc, and 512 KiB of stack for the expressions, blocks and invoked services it is in. A run past one fails with an error that names it, and no `catch` takes that error: a live run fails as one with an error in its code does, and its message reaches the DLQ after its deliveries. Code nests at most 64 levels (a block, a bracket and each operator of an expression is one), and a call takes at most 1 MiB of code.
 - A connector manifest's first line is `# connector: <name>`, then `driver "<name>"` (catalog: vejas_drivers) and UPPERCASE literal config; any credential uses secret("path/key"), never a literal."#;
 
 const CONTRACT_VJS: &str = r#"You write ONE VejasScript file for the Vejas integration platform. Reply with ONLY the file content (no markdown fences, no commentary).
@@ -7340,13 +7469,13 @@ fn builtin_tools(with_agent: bool) -> Vec<Value> {
         json!({"name": "vejas_write_flow", "description": "Create or overwrite a .vjs script (parse-validated, hot-reloaded, 1 MiB at most) or a .json fixture. path under flows/, connectors/, or packages/<pkg>/flows|services|fixtures.", "inputSchema": obj(json!({"path": {"type": "string"}, "content": {"type": "string"}}), vec!["path", "content"])}),
         json!({"name": "vejas_set_literal", "description": "Rewrite one literal of the business surface in place (constant, or a table/mapping entry via key).", "inputSchema": obj(json!({"file": {"type": "string"}, "name": {"type": "string"}, "key": {"type": "string", "description": "entry key, or '-' for a whole constant"}, "value": {}}), vec!["file", "name", "value"])}),
         json!({"name": "vejas_rollback_literal", "description": "Roll a business-surface literal back to the value it held before its most recent promote (from the VEJAS_AUDIT trail). Rollback is itself an audited promote to the recorded previous value — forward-only, hot-reloaded, previewable first with vejas_replay_literal. Returns {restored, was, rolled_back_promote_ts}.", "inputSchema": obj(json!({"file": {"type": "string"}, "name": {"type": "string"}, "key": {"type": "string", "description": "entry key, or '-' for a whole constant"}}), vec!["file", "name"])}),
-        json!({"name": "vejas_time_travel", "description": "Time-travel (ADR-0021): replay a window of REAL persisted traffic through a whole CANDIDATE version of a flow and diff its emissions against the current effective version, joined by stream sequence. Read-only, the bus untouched, a candidate's emits never reach a real subject. Use to preview an arbitrary rewrite (not just one literal) before promoting it. Returns {events, changed, not_recorded, results:[{seq, before, after, changed, hidden?}]}: `not_recorded` counts the events left out of the comparison because a run called a system whose answer is not recorded, named in that run's `not_recorded`. The replayed events are masked as the record masks them, flags and nulls kept: `hidden` names a field the code reads that the run did not see, and a rule on it may go another way live. The candidate takes at most 1 MiB. `file` is a flow's file, flows/<name>.vjs or packages/<pkg>/flows/<name>.vjs: any other is refused.", "inputSchema": obj(json!({"file": {"type": "string"}, "candidate": {"type": "string", "description": "the whole candidate VejasScript source"}, "n": {"type": "integer", "description": "how many recent events to replay (default 20)"}}), vec!["file", "candidate"])}),
-        json!({"name": "vejas_canary_start", "description": "Start a canary (ADR-0021): shadow-follow a flow's LIVE traffic and diff a candidate version against the current effective version as events arrive, accumulating a diff. Read-only (shadow — no real emit). Refuses if a canary is already running for the flow. Auto-stops if the live version changes under it (reason in status). The candidate takes at most 1 MiB. `file` is a flow's file, flows/<name>.vjs or packages/<pkg>/flows/<name>.vjs: any other is refused.", "inputSchema": obj(json!({"file": {"type": "string"}, "candidate": {"type": "string", "description": "the whole candidate VejasScript source"}}), vec!["file", "candidate"])}),
+        json!({"name": "vejas_time_travel", "description": "Time-travel (ADR-0021): replay a window of REAL persisted traffic through a whole CANDIDATE version of a flow and diff its emissions against the current effective version, joined by stream sequence. Read-only, the bus untouched, a candidate's emits never reach a real subject. Use to preview an arbitrary rewrite (not just one literal) before promoting it. Returns {events, changed, not_recorded, results:[{seq, before, after, changed, hidden?}]}: `not_recorded` counts the events left out of the comparison because a run called a system whose answer is not recorded, named in that run's `not_recorded`. The replayed events are masked as the record masks them, flags and nulls kept: `hidden` names a field the code reads that the run did not see, and a rule on it may go another way live. Each run has the budget any run has (vejas_language), and the runs of one call share 10000000 steps: once they took them, the call runs no more events, and `stopped` says how many it left. The results show 64 MiB of JSON at most: a result past it keeps its seq and whether it changed, and `cut` says why. The candidate takes at most 1 MiB. `file` is a flow's file, flows/<name>.vjs or packages/<pkg>/flows/<name>.vjs: any other is refused.", "inputSchema": obj(json!({"file": {"type": "string"}, "candidate": {"type": "string", "description": "the whole candidate VejasScript source"}, "n": {"type": "integer", "description": "how many recent events to replay (default 20)"}}), vec!["file", "candidate"])}),
+        json!({"name": "vejas_canary_start", "description": "Start a canary (ADR-0021): shadow-follow a flow's LIVE traffic and diff a candidate version against the current effective version as events arrive, accumulating a diff. Read-only (shadow — no real emit). Refuses if a canary is already running for the flow. Auto-stops if the live version changes under it (reason in status). Each run has the budget any run has (vejas_language), and the canary keeps its last 500 results, 64 MiB of JSON at most between them. The candidate takes at most 1 MiB. `file` is a flow's file, flows/<name>.vjs or packages/<pkg>/flows/<name>.vjs: any other is refused.", "inputSchema": obj(json!({"file": {"type": "string"}, "candidate": {"type": "string", "description": "the whole candidate VejasScript source"}}), vec!["file", "candidate"])}),
         json!({"name": "vejas_canary_status", "description": "Read a canary's accumulating diff: {running, events, changed, not_recorded, stop_reason, results:[{seq, before, after, changed, hidden?}]}. `not_recorded` counts the events left out of the comparison because a run called a system whose answer is not recorded. The replayed events are masked as the record masks them, flags and nulls kept: `hidden` names a field the code reads that the run did not see, and a rule on it may go another way live.", "inputSchema": obj(json!({"file": {"type": "string"}}), vec!["file"])}),
         json!({"name": "vejas_canary_stop", "description": "Stop a running canary for a flow (its shadow consumer exits; the last diff stays readable).", "inputSchema": obj(json!({"file": {"type": "string"}}), vec!["file"])}),
         json!({"name": "vejas_propose", "description": "Submit a governed change PROPOSAL for a human to approve in the panel (ADR-0024) — you can propose but never approve. kind='set_literal' (payload {file, name, key, value}) or kind='version' (payload {file, candidate: whole source}). `file` is a flow's file, flows/<name>.vjs or packages/<pkg>/flows/<name>.vjs, or outside a cluster a service's file, services/<name>.vjs or packages/<pkg>/services/<name>.vjs: any other is refused, and so is a file that declares a driver, or a version whose candidate declares one. The proposal is kept under the file's path from the root, as the runtime names it (flows//x.vjs is kept as flows/x.vjs). A version's candidate must parse, and takes at most 1 MiB. The proposal carries the change a person reads before approving it: a line diff of what approving writes against the source the flow runs (its version when one runs, otherwise its file), every line, a credential masked at its own value; approving writes where that source comes from. A change past 500 lines or 64 KiB is refused, so propose it in smaller parts. A proposal never changes a value the panel masks, a credential, nor which of two definitions of one runs: it is refused, and a person changes one in the secret store or in the repository. Attach `evidence` you gathered (vejas_time_travel results, vejas_canary stats) — the panel shows it below the change, marked as yours, and flags 'no evidence' loudly. The proposal is pinned to the current baseline and auto-expires if a deploy/promote moves it. Returns the stored proposal (id, status:pending, change).", "inputSchema": obj(json!({"kind": {"type": "string"}, "payload": {"type": "object"}, "evidence": {"type": "object"}}), vec!["kind", "payload"])}),
         json!({"name": "vejas_proposals", "description": "List the proposal queue with status (pending/approved/rejected/expired) and evidence. Read-only. Approve/reject are human panel actions, not tools.", "inputSchema": obj(json!({}), vec![])}),
-        json!({"name": "vejas_replay_literal", "description": "Shadow-replay a proposed literal change against REAL persisted traffic: hydrate the flow's recent events from JetStream (read-only, the bus untouched — falls back to the in-memory trace ring when the stream is empty or the flow has no bus source), rerun them against the current AND the patched script, and return the before/after emit diff (with `source`: jetstream|trace-ring). `not_recorded` counts the events left out of the comparison because a run called a system whose answer is not recorded. The replayed events are masked as the record masks them, flags and nulls kept: `hidden` names a field the code reads that the run did not see, and a rule on it may go another way live. Nothing is written — promote with vejas_set_literal.", "inputSchema": obj(json!({"file": {"type": "string"}, "name": {"type": "string"}, "key": {"type": "string", "description": "entry key, or '-' for a whole constant"}, "value": {}, "n": {"type": "integer", "description": "how many recent events to replay (default 20)"}}), vec!["file", "name", "value"])}),
+        json!({"name": "vejas_replay_literal", "description": "Shadow-replay a proposed literal change against REAL persisted traffic: hydrate the flow's recent events from JetStream (read-only, the bus untouched — falls back to the in-memory trace ring when the stream is empty or the flow has no bus source), rerun them against the current AND the patched script, and return the before/after emit diff (with `source`: jetstream|trace-ring). `not_recorded` counts the events left out of the comparison because a run called a system whose answer is not recorded. The replayed events are masked as the record masks them, flags and nulls kept: `hidden` names a field the code reads that the run did not see, and a rule on it may go another way live. Each run has the budget any run has (vejas_language), and the runs of one call share 10000000 steps: once they took them, the call runs no more events, and `stopped` says how many it left. The results show 64 MiB of JSON at most: a result past it keeps its ts, its subject and whether it changed, and `cut` says why. Nothing is written — promote with vejas_set_literal.", "inputSchema": obj(json!({"file": {"type": "string"}, "name": {"type": "string"}, "key": {"type": "string", "description": "entry key, or '-' for a whole constant"}, "value": {}, "n": {"type": "integer", "description": "how many recent events to replay (default 20)"}}), vec!["file", "name", "value"])}),
         json!({"name": "vejas_preview", "description": "Run a flow on its fixture and return the emitted messages plus the final pipeline.", "inputSchema": obj(json!({"file": {"type": "string"}}), vec!["file"])}),
         json!({"name": "vejas_run_flow", "description": "Run any flow on a supplied input event and return its emits with their options (does not touch the bus). A flow that reads `envelope` is given the optional envelope ({key, headers, time, id, subject}), else an empty one.", "inputSchema": obj(json!({"file": {"type": "string"}, "input": {"type": "object"}, "envelope": {"type": "object"}}), vec!["file", "input"])}),
         json!({"name": "vejas_events", "description": "The most recent events processed by the flows — subject, ok/error, emitted subjects, payload preview — newest first. Optional filter: flow (e.g. \"flow:stripe_alerts\").", "inputSchema": obj(json!({"flow": {"type": "string"}}), vec![])}),
@@ -7439,6 +7568,7 @@ fn mcp_call(root: &Path, registry: &Registry, name: &str, args: &Value) -> Resul
             let src = fs::read_to_string(&path).map_err(|e| e.to_string())?;
             let before = vjs::get_literal(&src, lname, key).unwrap_or(Value::Null);
             let new_src = vjs::set_literal(&src, lname, key, &args["value"])?;
+            code_within("the patched flow", &new_src)?;
             fs::write(&path, new_src).map_err(|e| e.to_string())?;
             record_promote(root, file, lname, key, &before, &args["value"], "mcp");
             let _ = reload(registry, root);
@@ -8587,6 +8717,61 @@ impl Drop for Unanswered {
     }
 }
 
+/// Answer `request` `status` and `why`, on a thread of its own, and close
+/// its connection rather than read what is left of a body.
+fn refuse_request(request: Unanswered, status: u16, why: String) {
+    let spawned = thread::Builder::new().name("http-busy".into()).spawn(move || {
+        let mut request = request;
+        let Some(request) = request.0.take() else { return };
+        let header = tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"text/plain"[..]).unwrap();
+        let busy = tiny_http::Response::from_string(why).with_status_code(status).with_header(header);
+        let _ = request.respond_and_close(busy);
+    });
+    if let Err(e) = spawned {
+        eprintln!("[vejas] no thread to refuse a request: {e}");
+    }
+}
+
+/// The requests the panel/MCP port handles at once
+/// (`VEJAS_HTTP_MAX_INFLIGHT`), one thread each. Lower on a public runtime,
+/// whatever is asked: strangers share it.
+fn http_max_inflight() -> usize {
+    env::var("VEJAS_HTTP_MAX_INFLIGHT")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(256)
+        .min(if public::on() { public::REQUESTS_IN_FLIGHT_MAX } else { usize::MAX })
+        .max(1)
+}
+
+/// The requests the agent's credential may hold in flight, of `slots`: at
+/// most `set` (`VEJAS_AGENT_INFLIGHT`), and never the last slot, which stays
+/// for a request that is not the agent's: the panel's, a person's approval or
+/// the business API (ADR-0045 point 7).
+fn agent_share(slots: usize, set: usize) -> usize {
+    set.min(slots.saturating_sub(1))
+}
+
+/// What a request on the agent's credential is answered when the agent
+/// holds its share of the `slots` already, `agent_max` requests, with the
+/// bound that holds.
+fn agent_inflight_refusal(agent_max: usize, slots: usize) -> String {
+    let requests = if agent_max == 1 { "request" } else { "requests" };
+    if agent_max < slots.saturating_sub(1) {
+        format!(
+            "refused: the agent's credential holds at most {agent_max} {requests} in flight \
+             (VEJAS_AGENT_INFLIGHT), so that its calls at once stay within the runtime's memory; \
+             nothing waits (ADR-0045)"
+        )
+    } else {
+        format!(
+            "refused: the agent's credential holds at most {agent_max} {requests} in flight, so \
+             that one of the {slots} request slots (VEJAS_HTTP_MAX_INFLIGHT) stays for a request \
+             that is not the agent's; nothing waits (ADR-0045)"
+        )
+    }
+}
+
 fn serve_http(registry: Registry, root: PathBuf, addr: String) {
     let limits = http_limits(|k| env::var(k).ok());
     let server = match tiny_http::ConfigListenAddr::from_socket_addrs(addr.as_str())
@@ -8608,15 +8793,13 @@ fn serve_http(registry: Registry, root: PathBuf, addr: String) {
     }
     eprintln!("[vejas] panel + monitoring on http://{addr}");
     // One thread per request, so a slow /flows/new never blocks monitoring, and a
-    // bound on them, so a burst costs a 503 instead of this loop. Lower on a
-    // public runtime, whatever is asked: strangers share it.
-    let max_inflight = env::var("VEJAS_HTTP_MAX_INFLIGHT")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(256)
-        .min(if public::on() { public::REQUESTS_IN_FLIGHT_MAX } else { usize::MAX })
-        .max(1);
+    // bound on them, so a burst costs a 503 instead of this loop.
+    let max_inflight = http_max_inflight();
     let inflight = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    // The agent's requests in flight are its share: VEJAS_AGENT_INFLIGHT, and
+    // never the last slot (ADR-0045 point 7). The start refused any other value.
+    let agent_max = agent_share(max_inflight, agent_inflight_set(max_inflight).unwrap_or(AGENT_INFLIGHT_DEFAULT));
+    let agent_inflight = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     for request in server.incoming_requests() {
         // This thread dispatches: it never writes to a client, which a client
         // that does not read could make it wait on. Each request, a 503
@@ -8625,28 +8808,26 @@ fn serve_http(registry: Registry, root: PathBuf, addr: String) {
         // A connection has at most one request in flight (the server reads no
         // head before the last response is written), so the 503 threads are
         // at most VEJAS_HTTP_MAX_CONNECTIONS, each held at most the timeout.
+        let agent = agent_token().is_some_and(|token| bearer_authorized(&request, &token));
         let request = Unanswered(Some(request));
+        let agent_slot = if agent {
+            let Some(slot) = connectors::Slot::try_take(&agent_inflight, agent_max) else {
+                refuse_request(request, 429, agent_inflight_refusal(agent_max, max_inflight));
+                continue;
+            };
+            Some(slot)
+        } else {
+            None
+        };
         let Some(slot) = connectors::Slot::try_take(&inflight, max_inflight) else {
             metrics::inc_rejected("panel");
-            let spawned = thread::Builder::new().name("http-busy".into()).spawn(move || {
-                let mut request = request;
-                let Some(request) = request.0.take() else { return };
-                let header = tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"text/plain"[..]).unwrap();
-                let busy = tiny_http::Response::from_string("too many requests in flight")
-                    .with_status_code(503)
-                    .with_header(header);
-                // closes the connection rather than read what is left of a body
-                let _ = request.respond_and_close(busy);
-            });
-            if let Err(e) = spawned {
-                eprintln!("[vejas] no thread to refuse a request: {e}");
-            }
+            refuse_request(request, 503, "too many requests in flight".into());
             continue;
         };
         let registry = registry.clone();
         let root = root.clone();
         let spawned = thread::Builder::new().name("http-request".into()).spawn(move || {
-            let _slot = slot;
+            let _slots = (slot, agent_slot);
             let mut request = request;
             if let Some(request) = request.0.take() {
                 handle_request(request, registry, root)
@@ -8858,6 +9039,10 @@ fn main() {
         eprintln!("[vejas] {why}");
         std::process::exit(1);
     }
+    if let Err(why) = agent_inflight_set(http_max_inflight()) {
+        eprintln!("[vejas] {why}");
+        std::process::exit(1);
+    }
     // kafka-in's instance settings (ADR-0044): a decode budget that is no
     // power of two takes close to three times itself
     if let Err(e) = connectors::kafka_check_instance() {
@@ -9003,6 +9188,36 @@ mod call_budget_tests {
         let e = code_within("the candidate", &(most + "x")).unwrap_err();
         assert_eq!(e, format!("the candidate holds {} bytes, and a call takes at most 1024 KiB of code", CODE_MAX + 1));
     }
+
+    #[test]
+    fn a_call_shows_its_results_within_its_bound() {
+        let result = json!({"seq": 1, "after": {"emits": ["x".repeat(100)]}});
+        let size = budget::json_len(&result, usize::MAX).unwrap();
+        let mut left = size + 10;
+        assert_eq!(shown_within(result.clone(), &mut left, || json!({"seq": 1})), result);
+        assert_eq!(left, 10, "what it showed is taken from what is left");
+        let cut = shown_within(result, &mut left, || json!({"seq": 1, "changed": true}));
+        assert_eq!((cut["seq"].clone(), cut["changed"].clone()), (json!(1), json!(true)));
+        assert!(cut["cut"].as_str().unwrap().contains("at most 64 MiB"), "{cut}");
+        assert_eq!(left, 10, "a result cut takes nothing");
+    }
+
+    #[test]
+    fn a_canary_keeps_its_last_results_within_its_bounds() {
+        let (mut ring, mut sizes) = (VecDeque::new(), VecDeque::new());
+        let row = |i: usize| json!({"seq": i, "text": "x".repeat(90)});
+        let size = budget::json_len(&row(1), usize::MAX).unwrap();
+        for i in 1..=5 {
+            keep_within(&mut ring, &mut sizes, row(i), 3, usize::MAX);
+        }
+        let seqs = |ring: &VecDeque<Value>| ring.iter().map(|r| r["seq"].as_u64().unwrap()).collect::<Vec<_>>();
+        assert_eq!(seqs(&ring), [3, 4, 5], "the last rows");
+        for i in 6..=8 {
+            keep_within(&mut ring, &mut sizes, row(i), 100, 2 * size);
+        }
+        assert_eq!(seqs(&ring), [7, 8], "the last bytes");
+        assert_eq!(sizes.len(), ring.len());
+    }
 }
 
 #[cfg(test)]
@@ -9056,7 +9271,14 @@ mod sink_carriage_tests {
         assert_eq!(read["key"], "k-1");
         assert_eq!(hidden, vec!["envelope.headers.Authorization".to_string()]);
         let prog = vjs::parse("source \"vx.a\"\nemit \"vx.o\", {c: envelope.headers[\"x-correlation-id\"]}, {key: envelope.key}\n").unwrap();
-        let shown = super::shadow_emits(&prog, &serde_json::json!({}), &std::env::temp_dir(), "default", Some(&read));
+        let shown = super::shadow_emits(
+            &prog,
+            &serde_json::json!({}),
+            &std::env::temp_dir(),
+            "default",
+            Some(&read),
+            &mut crate::budget::Call::default(),
+        );
         assert_eq!(shown["emits"][0]["payload"], serde_json::json!({"c": "c-1"}), "{shown}");
         assert_eq!(shown["emits"][0]["options"], serde_json::json!({"key": "k-1"}), "{shown}");
     }
@@ -10951,6 +11173,35 @@ mod agent_door_tests {
             let why = agent_rate(Some(bad)).expect_err(bad);
             assert!(why.starts_with(&format!("VEJAS_AGENT_RATE is {bad:?}: ")), "{why}");
         }
+    }
+
+    #[test]
+    fn the_agents_share_of_the_request_slots_is_a_whole_number() {
+        assert_eq!(agent_inflight(None, 256), Ok(AGENT_INFLIGHT_DEFAULT));
+        assert_eq!(agent_inflight(Some(""), 256), Ok(2));
+        assert_eq!(agent_inflight(Some("1"), 256), Ok(1));
+        assert_eq!(agent_inflight(Some("256"), 256), Ok(256));
+        assert_eq!(agent_inflight(Some("32"), 32), Ok(32), "a public runtime's slots");
+        for bad in ["0", "257", "abc", "+2", " 2", "2 ", "-1", "1.5", "99999999999999999999999"] {
+            let why = agent_inflight(Some(bad), 256).expect_err(bad);
+            assert!(why.starts_with(&format!("VEJAS_AGENT_INFLIGHT is {bad:?}: ")), "{why}");
+            assert!(why.contains("from 1 to 256") && why.ends_with("Refusing to start."), "{why}");
+        }
+        assert!(agent_inflight(Some("33"), 32).is_err(), "past a public runtime's slots");
+    }
+
+    #[test]
+    fn the_agent_holds_its_share_and_never_the_last_slot() {
+        assert_eq!(agent_share(256, AGENT_INFLIGHT_DEFAULT), 2, "the default binds");
+        assert_eq!(agent_share(3, 2), 2);
+        assert_eq!(agent_share(2, 2), 1, "the last slot binds");
+        assert_eq!(agent_share(1, 2), 0, "one slot: none for the agent");
+        assert_eq!(agent_share(256, 256), 255);
+        // the refusal names the bound that holds
+        let why = agent_inflight_refusal(agent_share(256, 2), 256);
+        assert!(why.contains("at most 2 requests in flight (VEJAS_AGENT_INFLIGHT)"), "{why}");
+        let why = agent_inflight_refusal(agent_share(2, 2), 2);
+        assert!(why.contains("at most 1 request in flight, so that one of the 2 request slots (VEJAS_HTTP_MAX_INFLIGHT)"), "{why}");
     }
 
     #[test]
