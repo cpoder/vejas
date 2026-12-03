@@ -69,7 +69,13 @@ impl TaskPool {
     pub fn spawn(&self, code: Box<dyn FnMut() + Send>) {
         let mut queue = self.sharing.todo.lock().unwrap();
 
-        if self.sharing.waiting_tasks.load(Ordering::Acquire) == 0 {
+        // Vejas patch: a waiting thread is free only when no task already
+        // queued is promised to it; a woken thread counts as waiting until it
+        // takes its task. Upstream queued a task whenever one thread waited,
+        // and connections that came at once (a browser opens six) were left
+        // queued with no thread, until a connection being served closed: 30 s
+        // later, at the read timeout.
+        if self.sharing.waiting_tasks.load(Ordering::Acquire) <= queue.len() {
             self.add_thread(Some(code));
         } else {
             queue.push_back(code);
@@ -155,5 +161,46 @@ impl Drop for TaskPool {
             .active_tasks
             .store(999_999_999, Ordering::Release);
         self.sharing.condvar.notify_all();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    /// Connections that come at once each get a thread, however fast they
+    /// come: none waits for a thread already woken for another one.
+    #[test]
+    fn tasks_given_at_once_all_run_at_once() {
+        const TASKS: usize = 12;
+        for _ in 0..20 {
+            let pool = TaskPool::new();
+            // the pool's threads wait for work
+            thread::sleep(Duration::from_millis(50));
+            let (started, starts) = mpsc::channel();
+            let release = Arc::new((Mutex::new(false), Condvar::new()));
+            for _ in 0..TASKS {
+                let started = started.clone();
+                let release = release.clone();
+                // a connection kept open: it holds its thread until released
+                pool.spawn(Box::new(move || {
+                    let _ = started.send(());
+                    let (lock, cv) = &*release;
+                    let mut go = lock.lock().unwrap();
+                    while !*go {
+                        go = cv.wait(go).unwrap();
+                    }
+                }));
+            }
+            let mut running = 0;
+            while running < TASKS && starts.recv_timeout(Duration::from_secs(2)).is_ok() {
+                running += 1;
+            }
+            let (lock, cv) = &*release;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+            assert_eq!(running, TASKS, "every task given at once runs at once");
+        }
     }
 }
