@@ -64,10 +64,12 @@ pressure-test.
   said it refused a shared one: it started with no `VEJAS_TOKEN`, which left
   the business API and every write open to any caller, and with the two tokens
   equal. `/mcp` serves an explicit list of built-in tools: reads and shadow
-  runs are served, a change answers `409` ("submit a proposal"), and a tool
-  that reaches a system and can act there (`sap_call`, `sap_send_idoc`,
-  `vejas_test_connector`) or that changes what runs (`vejas_reload`) is
-  refused with the reason. A built-in tool the list does not name is refused,
+  runs are served, a change a proposal makes answers "submit a proposal", a
+  change no proposal makes (a new file, a connector, a package, a secret) is
+  refused with who makes it (a human, in the repository or the secret
+  store), and a tool that reaches a system and can act there (`sap_call`,
+  `sap_send_idoc`, `vejas_test_connector`) or that changes what runs
+  (`vejas_reload`) is refused with the reason. A built-in tool the list does not name is refused,
   and a unit test fails on a built-in tool the list does not classify. The
   HTTP routes that write a file or start code answer `409`. Replaying or
   discarding dead letters, releasing a held message, and probing a system

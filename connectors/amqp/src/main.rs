@@ -817,6 +817,14 @@ impl AmqpSink for AmqpPublisher<'_> {
 }
 
 fn main() {
+    // VEJAS_CLUSTER takes 1, true, 0 or false, as the runtime reads it. Any
+    // other value used to read as no: a bridge of a cluster that could not
+    // open the lease's bucket ran its queue unleased, while a peer could hold
+    // the lease (ADR-0020). It refuses the start.
+    if let Err(why) = lease::flag("VEJAS_CLUSTER") {
+        eprintln!("[vejas-amqp] {why}");
+        std::process::exit(2);
+    }
     install_signals();
     let sink = match env("VEJAS_AMQP_MODE").as_deref() {
         Some("sink") => true,
