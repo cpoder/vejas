@@ -279,9 +279,9 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   operation walks where it is: a text that `len` or `==` reads, a list that
   `in` searches), holds at most 256 MiB at once with the JSON of its emits,
   builds no value past 16 MiB, a text, a list or a doc, nor sends one past
-  it as the JSON of an emit or a response, nests a list or a doc at most
-  128 levels, and takes at most 512 KiB of stack. A value is measured before
-  it is built, since a process aborts on an allocation that fails: a text
+  it as the JSON of an emit or a response, nests a list or a doc at most 128
+  levels, and takes at most 512 KiB of stack. A value is measured before it
+  is built, since a process aborts on an allocation that fails: a text
   doubled in a loop used to grow until one failed. A read copies only the
   value it keeps, and `x = x + [..]` grows the list or the text in `x` where
   it is: a batch flow that reads `event.currency` in its loop over 10,000
@@ -291,16 +291,20 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   fails. The runs of one call share 10,000,000 steps, and its results show
   64 MiB of JSON at most. The canaries keep 64 MiB of results between them:
   when room is needed, a stopped canary's results go first, oldest first,
-  and a canary's status counts its results let go (`dropped`). The agent's
-  requests in flight are at most `VEJAS_AGENT_INFLIGHT`, 2 by default, since
-  each may hold a run's memory, and never `VEJAS_HTTP_MAX_INFLIGHT` less
-  one, so that one slot stays for a request that is not the agent's; past
-  that, the agent gets `429` with the reason. A value of
-  `VEJAS_AGENT_INFLIGHT` outside 1 to `VEJAS_HTTP_MAX_INFLIGHT` stops the
-  start. Two slow calls of the agent used to take both slots of a runtime
-  set to two, and a person's approval got `503`. A call runs to its end when
-  its client goes away. `e2e/run-budget.sh` checks each rule under a memory
-  limit.
+  and a canary's status counts its results let go (`dropped`). The results
+  of a call and those of the canaries are kept as their JSON text, masked
+  when they are made, so that 64 MiB bounds what they hold: a shown run's
+  emits go into its result without a copy, and a status is written from the
+  texts kept. A result kept before a store handed out a value it holds is
+  masked again when it is shown. The agent's requests in flight are at most
+  `VEJAS_AGENT_INFLIGHT`, 2 by default, since each may hold a run's memory,
+  and never `VEJAS_HTTP_MAX_INFLIGHT` less one, so that one slot stays for a
+  request that is not the agent's; past that, the agent gets `429` with the
+  reason. A value of `VEJAS_AGENT_INFLIGHT` outside 1 to
+  `VEJAS_HTTP_MAX_INFLIGHT` stops the start. Two slow calls of the agent
+  used to take both slots of a runtime set to two, and a person's approval
+  got `503`. A call runs to its end when its client goes away.
+  `e2e/run-budget.sh` checks each rule under a memory limit.
 - **At most two canaries run at once** (the review of ADR-0045 point 7). A
   canary runs its candidate on each message of its flow, in a thread of its
   own, after the call that started it has ended: the agent's requests in

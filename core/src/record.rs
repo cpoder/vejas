@@ -2672,6 +2672,21 @@ impl Shown {
         shown_json(&self.0, v)
     }
 
+    /// A JSON value as `json` shows it, given whole: it is let go once it
+    /// is written as text, before what is shown of it is read back, so that
+    /// a large value is not held twice.
+    pub fn json_owned(&self, v: Value) -> Value {
+        let bytes = serde_json::to_vec(&v).unwrap_or_default();
+        drop(v);
+        shown_json_bytes(&self.0, bytes)
+    }
+
+    /// Which values handed out the masks know: a text masked before this
+    /// changed may hold one they know now.
+    pub fn generation(&self) -> Option<u64> {
+        self.0.generation
+    }
+
     /// What a dead letter kept of its message beside the payload (its key,
     /// headers, time and id, ADR-0042): masked as the record masks an
     /// envelope (`headers_masked`, then as a payload is). A public page is
@@ -2770,9 +2785,16 @@ fn shown_error(scrub: &Scrub, error: &str) -> String {
 /// Whole, or nothing of it: when a value handed out is a JSON document that
 /// spans it, or it nests too deep to read, `v` is not shown at all.
 fn shown_json(scrub: &Scrub, v: &Value) -> Value {
-    let bytes = serde_json::to_vec(v).unwrap_or_default();
+    shown_json_bytes(scrub, serde_json::to_vec(v).unwrap_or_default())
+}
+
+/// A value's JSON text as `shown_json` shows the value: the text goes once
+/// it is scrubbed.
+fn shown_json_bytes(scrub: &Scrub, bytes: Vec<u8>) -> Value {
     let mut out = String::with_capacity(bytes.len() + 64);
-    if !scrub.spans_json(&bytes) && scrubbed_json(&bytes, &mut out, scrub, 0) {
+    let scrubbed = !scrub.spans_json(&bytes) && scrubbed_json(&bytes, &mut out, scrub, 0);
+    drop(bytes);
+    if scrubbed {
         if let Ok(shown) = serde_json::from_str(&out) {
             return shown;
         }

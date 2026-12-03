@@ -248,7 +248,12 @@ const PATH_HOPS_MAX: usize = 200;
 /// A dead letter's `carried` envelope is masked as the record masks one: a
 /// header whose name reads as a credential's too (ADR-0039), and a public
 /// page is shown none of its headers.
-fn as_shown(mut v: Value) -> Value {
+fn as_shown(v: Value) -> Value {
+    as_shown_with(v, &record::shown())
+}
+
+/// `v` as `as_shown` shows it, with the masks `scrub` holds.
+fn as_shown_with(mut v: Value, scrub: &record::Shown) -> Value {
     fn walk(v: &mut Value, scrub: &record::Shown) {
         match v {
             Value::Object(o) => {
@@ -263,8 +268,9 @@ fn as_shown(mut v: Value) -> Value {
                         // what went through: a dead letter's payload, as the
                         // record keeps a payload; an emitted event's, whole
                         ("payload", Value::String(s)) => *s = scrub.payload(s),
+                        // given whole, so that it is not held twice
                         ("payload" | "event", x) => {
-                            let shown = scrub.json(x);
+                            let shown = scrub.json_owned(x.take());
                             *x = shown;
                         }
                         // what a dead letter kept beside its payload, and the
@@ -293,7 +299,7 @@ fn as_shown(mut v: Value) -> Value {
             _ => {}
         }
     }
-    walk(&mut v, &record::shown());
+    walk(&mut v, scrub);
     v
 }
 
@@ -372,6 +378,110 @@ fn with_hidden(mut result: Value, hidden: Vec<String>) -> Value {
         result["hidden"] = json!(hidden);
     }
     result
+}
+
+/// A doc of `fields`, each value moved in: `json!` copies a value it is
+/// given by name.
+fn doc<const N: usize>(fields: [(&str, Value); N]) -> Value {
+    Value::Object(fields.into_iter().map(|(k, v)| (k.to_string(), v)).collect())
+}
+
+/// What two shown runs gave for one event, `head` naming the event: the
+/// emits of each are moved in, since they hold what their run held.
+fn run_result(head: Value, before: Value, after: Value, changed: bool, hidden: Vec<String>) -> Value {
+    let mut result = head;
+    if let Value::Object(fields) = &mut result {
+        fields.insert("before".into(), before);
+        fields.insert("after".into(), after);
+        fields.insert("changed".into(), Value::Bool(changed));
+    }
+    with_hidden(result, hidden)
+}
+
+/// A result of a shown run (a replay, time travel, a canary) as it is kept
+/// until it is shown: its JSON text, masked as pages and agents are shown
+/// what went through the bus (`as_shown`), and which values handed out the
+/// masks knew then. A text holds the bytes it shows, where a value can take
+/// 16 times its JSON.
+#[derive(Clone)]
+struct ShownResult {
+    text: Box<serde_json::value::RawValue>,
+    masks: Option<u64>,
+}
+
+impl ShownResult {
+    /// `result` masked and written: the value goes once it is written.
+    fn of(result: Value, scrub: &record::Shown) -> ShownResult {
+        let shown = as_shown_with(result, scrub);
+        ShownResult {
+            text: serde_json::value::to_raw_value(&shown).expect("a value is written as JSON"),
+            masks: scrub.generation(),
+        }
+    }
+
+    /// The bytes of its text.
+    fn len(&self) -> usize {
+        self.text.get().len()
+    }
+
+    /// Masked again when the masks learned of a value handed out since it
+    /// was masked, as everything a page or an agent reads is masked as the
+    /// masks stand. It is read back from its text for that, alone.
+    fn as_masks_stand(&mut self, scrub: &record::Shown) {
+        if self.masks == scrub.generation() {
+            return;
+        }
+        if let Ok(result) = serde_json::from_str::<Value>(self.text.get()) {
+            *self = ShownResult::of(result, scrub);
+        }
+    }
+}
+
+impl serde::Serialize for ShownResult {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        self.text.serialize(s)
+    }
+}
+
+/// An answer that lists the results of shown runs, as JSON text: its other
+/// fields masked as `as_shown` masks them, and its results under `results`,
+/// written from their texts, where that key goes among the others.
+fn with_results(head: Value, results: &[&ShownResult], scrub: &record::Shown) -> String {
+    struct Answer<'a>(&'a serde_json::Map<String, Value>, &'a [&'a ShownResult]);
+    impl serde::Serialize for Answer<'_> {
+        fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+            use serde::ser::SerializeMap;
+            let mut map = s.serialize_map(Some(self.0.len() + 1))?;
+            let mut results = Some(self.1);
+            for (key, value) in self.0 {
+                if key.as_str() > "results" {
+                    if let Some(results) = results.take() {
+                        map.serialize_entry("results", results)?;
+                    }
+                }
+                map.serialize_entry(key, value)?;
+            }
+            if let Some(results) = results {
+                map.serialize_entry("results", results)?;
+            }
+            map.end()
+        }
+    }
+    let head = match as_shown_with(head, scrub) {
+        Value::Object(fields) => fields,
+        _ => serde_json::Map::new(),
+    };
+    serde_json::to_string(&Answer(&head, results)).expect("an answer is written as JSON")
+}
+
+/// The answer of a call that ran `results`, as the masks stand when it is
+/// written: a result masked before they learned of a value is masked again.
+fn answer_with(head: Value, mut results: Vec<ShownResult>) -> String {
+    let scrub = record::shown();
+    for result in &mut results {
+        result.as_masks_stand(&scrub);
+    }
+    with_results(head, &results.iter().collect::<Vec<_>>(), &scrub)
 }
 
 fn events_out(flow: Option<&str>, paths: bool) -> String {
@@ -462,7 +572,7 @@ fn replay_literal(
     key: &str,
     value: &Value,
     n: usize,
-) -> Result<Value, String> {
+) -> Result<String, String> {
     let path = guard_path(root, file).ok_or("path not allowed")?;
     let src = fs::read_to_string(&path).map_err(|e| e.to_string())?;
     let patched = vjs::set_literal(&src, name, key, value)?;
@@ -541,23 +651,21 @@ fn replay_literal(
             None => not_recorded += 1,
             Some(false) => {}
         }
-        let result = json!({
-            "ts": entry["ts"], "subject": entry["subject"], "preview": trace_preview(entry),
-            "before": b, "after": a, "changed": changed == Some(true),
-        });
-        results.push(shown_within(with_hidden(result, hidden), &mut shown, || {
+        let head = json!({"ts": entry["ts"], "subject": entry["subject"], "preview": trace_preview(entry)});
+        let result = run_result(head, b, a, changed == Some(true), hidden);
+        results.push(shown_within(result, &mut shown, || {
             json!({"ts": entry["ts"], "subject": entry["subject"], "changed": changed == Some(true)})
         }));
     }
     let mut out = json!({
         "file": file, "name": name, "key": key, "value": value,
         "source": replay_source,
-        "events": results.len(), "changed": changed_count, "not_recorded": not_recorded, "results": results,
+        "events": results.len(), "changed": changed_count, "not_recorded": not_recorded,
     });
     if let Some(stopped) = stopped {
         out["stopped"] = json!(stopped);
     }
-    Ok(out)
+    Ok(answer_with(out, results))
 }
 
 /// Why a call left the last `left` of its events unrun.
@@ -566,23 +674,27 @@ fn not_run(why: &str, left: usize) -> String {
 }
 
 /// A result of a shown run as a call shows it: whole while the call has
-/// shown less than `budget::SHOWN`, else what `brief` gives, with why.
-fn shown_within(result: Value, left: &mut usize, brief: impl FnOnce() -> Value) -> Value {
-    match budget::json_len(&result, *left) {
-        Some(n) => {
-            *left -= n;
-            result
+/// shown less than `budget::SHOWN`, else what `brief` gives, with why. It is
+/// measured before it is written, then written once, masked
+/// (`ShownResult::of`): what counts against the bound is its text.
+fn shown_within(result: Value, left: &mut usize, brief: impl FnOnce() -> Value) -> ShownResult {
+    let scrub = record::shown();
+    if budget::json_len(&result, *left).is_some() {
+        let shown = ShownResult::of(result, &scrub);
+        if shown.len() <= *left {
+            *left -= shown.len();
+            return shown;
         }
-        None => {
-            let mut brief = brief();
-            brief["cut"] = json!(format!(
-                "the call shows at most {} MiB of its results, and this one would go past it: what \
-                 names it and whether it changed are kept",
-                budget::SHOWN >> 20
-            ));
-            brief
-        }
+    } else {
+        drop(result);
     }
+    let mut brief = brief();
+    brief["cut"] = json!(format!(
+        "the call shows at most {} MiB of its results, and this one would go past it: what \
+         names it and whether it changed are kept",
+        budget::SHOWN >> 20
+    ));
+    ShownResult::of(brief, &scrub)
 }
 
 /// Time-travel (ADR-0021): replay a window of REAL persisted traffic through both
@@ -592,7 +704,7 @@ fn shown_within(result: Value, left: &mut usize, brief: impl FnOnce() -> Value) 
 /// The shadow invariant holds by construction — `vjs::run` collects emits, it
 /// never publishes, so nothing a candidate emits reaches a real subject — and
 /// `Engine::shadow` holds no secret value, so a candidate cannot read one back.
-fn time_travel(root: &Path, file: &str, candidate_src: &str, n: usize) -> Result<Value, String> {
+fn time_travel(root: &Path, file: &str, candidate_src: &str, n: usize) -> Result<String, String> {
     code_within("the candidate", candidate_src)?;
     let (path, rel) = flow_source(root, file, "time travel")?;
     let baseline = fs::read_to_string(&path).map_err(|e| e.to_string())?;
@@ -635,22 +747,20 @@ fn time_travel(root: &Path, file: &str, candidate_src: &str, n: usize) -> Result
             None => not_recorded += 1,
             Some(false) => {}
         }
-        let result = json!({
-            "seq": seq, "subject": subject, "preview": preview_of(&event),
-            "before": b, "after": a, "changed": ch == Some(true),
-        });
-        results.push(shown_within(with_hidden(result, hidden), &mut shown, || {
+        let head = json!({"seq": seq, "subject": subject, "preview": preview_of(&event)});
+        let result = run_result(head, b, a, ch == Some(true), hidden);
+        results.push(shown_within(result, &mut shown, || {
             json!({"seq": seq, "subject": subject, "changed": ch == Some(true)})
         }));
     }
     let mut out = json!({
         "file": file, "flow": unit, "candidate_hash": versions::hash_content(candidate_src),
-        "events": results.len(), "changed": changed, "not_recorded": not_recorded, "results": results,
+        "events": results.len(), "changed": changed, "not_recorded": not_recorded,
     });
     if let Some(stopped) = stopped {
         out["stopped"] = json!(stopped);
     }
-    Ok(out)
+    Ok(answer_with(out, results))
 }
 
 // ───────────────────────── canary (ADR-0021, inc 3) ─────────────────────────
@@ -683,10 +793,10 @@ struct Canary {
     stop_reason: Arc<Mutex<Option<String>>>,
 }
 
-/// A result a canary keeps, the bytes of its JSON, and its place among the
-/// results of all canaries.
+/// A result a canary keeps, the bytes of its text that `Canaries::kept`
+/// counts, and its place among the results of all canaries.
 struct Kept {
-    result: Value,
+    result: ShownResult,
     bytes: usize,
     seq: u64,
 }
@@ -696,7 +806,7 @@ struct Kept {
 #[derive(Default)]
 struct Canaries {
     by_flow: HashMap<String, Canary>,
-    /// The bytes of JSON of all the results the canaries keep.
+    /// The bytes of text of all the results the canaries keep.
     kept: usize,
     /// The place of the next result kept.
     seq: u64,
@@ -736,9 +846,9 @@ impl Canaries {
     /// all rings `bytes` of JSON at most between them: when room is needed,
     /// a stopped canary's results go first, oldest first, then a running
     /// one's, oldest first, and each canary counts its results let go.
-    fn keep(&mut self, flow: &str, id: u64, result: Value, rows: usize, bytes: usize) {
+    fn keep(&mut self, flow: &str, id: u64, result: ShownResult, rows: usize, bytes: usize) {
         let Some(canary) = self.by_flow.get_mut(flow).filter(|c| c.id == id) else { return };
-        let size = budget::json_len(&result, usize::MAX).unwrap_or(0);
+        let size = result.len();
         canary.results.push_back(Kept { result, bytes: size, seq: self.seq });
         self.seq += 1;
         self.kept += size;
@@ -751,6 +861,34 @@ impl Canaries {
             self.kept -= canary.results.pop_front().map_or(0, |r| r.bytes);
             canary.dropped += 1;
         }
+    }
+
+    /// The canary on `unit` as its status shows it, its newest hundred
+    /// results written from their texts: a status read copies their bytes
+    /// and nothing more. A result kept before the masks learned of a value
+    /// handed out is masked again first, and counted at its new size.
+    fn read(&mut self, unit: &str, scrub: &record::Shown) -> String {
+        let Some(c) = self.by_flow.get_mut(unit) else {
+            return as_shown_with(json!({"running": false, "flow": unit, "events": 0}), scrub).to_string();
+        };
+        for kept in c.results.iter_mut().rev().take(100) {
+            kept.result.as_masks_stand(scrub);
+            self.kept = self.kept.saturating_sub(kept.bytes) + kept.result.len();
+            kept.bytes = kept.result.len();
+        }
+        let head = json!({
+            "running": c.running.load(Ordering::SeqCst),
+            "flow": unit,
+            "candidate_hash": c.candidate_hash,
+            "started_at": c.started_at,
+            "events": c.total.load(Ordering::SeqCst),
+            "changed": c.changed.load(Ordering::SeqCst),
+            "not_recorded": c.not_recorded.load(Ordering::SeqCst),
+            "dropped": c.dropped,
+            "stop_reason": *c.stop_reason.lock().unwrap(),
+        });
+        let results: Vec<&ShownResult> = c.results.iter().rev().take(100).map(|kept| &kept.result).collect();
+        with_results(head, &results, scrub)
     }
 
     /// The flow whose oldest result goes first when room is needed: a
@@ -897,12 +1035,10 @@ fn shadow_emits(
     let given = envelope_given(prog, envelope, false);
     let ran = vjs::run_with(prog, ev, given, &mut engine);
     call.spend(engine.spent());
+    // the emits are moved out of the run, not copied: they hold what it held
     let mut out = match ran {
-        Ok(ctx) => json!({
-            "emits": ctx.shown_emits(),
-            "error": Value::Null,
-        }),
-        Err(e) => json!({ "emits": [], "error": e }),
+        Ok(ctx) => doc([("emits", Value::Array(ctx.into_shown_emits())), ("error", Value::Null)]),
+        Err(e) => doc([("emits", Value::Array(Vec::new())), ("error", Value::String(e))]),
     };
     if let Some(call) = engine.take_unrecorded() {
         out["not_recorded"] = Value::String(call);
@@ -1070,12 +1206,11 @@ fn canary_start(root: &Path, file: &str, candidate_src: &str) -> Result<Value, S
                     None => _ = not_recorded.fetch_add(1, Ordering::SeqCst),
                     Some(false) => {}
                 }
+                // measured, masked and written before the canaries' lock is
+                // taken: under it, only its place among the results kept
                 let mut left = budget::SHOWN;
-                let result = shown_within(
-                    with_hidden(json!({"seq": seq, "changed": ch == Some(true), "before": b, "after": a}), hidden),
-                    &mut left,
-                    || json!({"seq": seq, "changed": ch == Some(true)}),
-                );
+                let result = run_result(json!({"seq": seq}), b, a, ch == Some(true), hidden);
+                let result = shown_within(result, &mut left, || json!({"seq": seq, "changed": ch == Some(true)}));
                 // the last 500 of its results, and those of all canaries
                 // within the bytes a call shows
                 canaries().lock().unwrap().keep(&flow, id, result, 500, budget::SHOWN);
@@ -1085,27 +1220,13 @@ fn canary_start(root: &Path, file: &str, candidate_src: &str) -> Result<Value, S
     Ok(json!({"ok": true, "flow": unit, "candidate_hash": candidate_hash}))
 }
 
-/// The accumulated diff of a running (or last) canary for a flow.
-fn canary_read(root: &Path, file: &str) -> Result<Value, String> {
+/// The accumulated diff of a running (or last) canary for a flow, as JSON
+/// text (`Canaries::read`).
+fn canary_read(root: &Path, file: &str) -> Result<String, String> {
     let path = guard_path(root, file).ok_or("path not allowed")?;
     let unit = flow_proc_name(&path);
-    let all = canaries().lock().unwrap();
-    let Some(c) = all.by_flow.get(&unit) else {
-        return Ok(json!({"running": false, "flow": unit, "events": 0}));
-    };
-    let results: Vec<Value> = c.results.iter().rev().take(100).map(|r| r.result.clone()).collect();
-    Ok(json!({
-        "running": c.running.load(Ordering::SeqCst),
-        "flow": unit,
-        "candidate_hash": c.candidate_hash,
-        "started_at": c.started_at,
-        "events": c.total.load(Ordering::SeqCst),
-        "changed": c.changed.load(Ordering::SeqCst),
-        "not_recorded": c.not_recorded.load(Ordering::SeqCst),
-        "dropped": c.dropped,
-        "stop_reason": *c.stop_reason.lock().unwrap(),
-        "results": results,
-    }))
+    let scrub = record::shown();
+    Ok(canaries().lock().unwrap().read(&unit, &scrub))
 }
 
 /// Stop a running canary (the shadow consumer thread exits; state is kept for a
@@ -1766,9 +1887,10 @@ fn agent_rate_set() -> Result<usize, String> {
 }
 
 /// The requests the agent's credential may hold in flight when
-/// `VEJAS_AGENT_INFLIGHT` is not set. A call may hold a run's memory and the
-/// results it shows (`budget::MEMORY`, `budget::SHOWN`): two keep the agent's
-/// calls at once under a GiB (the review of ADR-0045 point 7).
+/// `VEJAS_AGENT_INFLIGHT` is not set. A call may hold the memory of the two
+/// runs it makes of an event and the results it shows (`budget::MEMORY`,
+/// `budget::SHOWN`), so each call in flight counts (the review of ADR-0045
+/// point 7).
 const AGENT_INFLIGHT_DEFAULT: usize = 2;
 
 /// `VEJAS_AGENT_INFLIGHT`, as the runtime reads it: a whole number from 1 to
@@ -7977,13 +8099,13 @@ fn mcp_call(root: &Path, registry: &Registry, name: &str, args: &Value, flow_fil
             let lname = args["name"].as_str().ok_or("name required")?;
             let key = args["key"].as_str().unwrap_or("-");
             let n = args["n"].as_u64().unwrap_or(20) as usize;
-            text(as_shown(replay_literal(root, file, lname, key, &args["value"], n)?).to_string())
+            text(replay_literal(root, file, lname, key, &args["value"], n)?)
         }
         "vejas_time_travel" => {
             let file = args["file"].as_str().ok_or("file required")?;
             let candidate = args["candidate"].as_str().ok_or("candidate required")?;
             let n = args["n"].as_u64().unwrap_or(20) as usize;
-            text(as_shown(time_travel(root, file, candidate, n)?).to_string())
+            text(time_travel(root, file, candidate, n)?)
         }
         "vejas_canary_start" => {
             let file = args["file"].as_str().ok_or("file required")?;
@@ -7992,7 +8114,7 @@ fn mcp_call(root: &Path, registry: &Registry, name: &str, args: &Value, flow_fil
         }
         "vejas_canary_status" => {
             let file = args["file"].as_str().ok_or("file required")?;
-            text(as_shown(canary_read(root, file)?).to_string())
+            text(canary_read(root, file)?)
         }
         "vejas_canary_stop" => {
             let file = args["file"].as_str().ok_or("file required")?;
@@ -8862,7 +8984,7 @@ fn handle_request(mut request: tiny_http::Request, registry: Registry, root: Pat
             let key = body["key"].as_str().unwrap_or("-").to_string();
             let n = body["n"].as_u64().unwrap_or(20) as usize;
             match replay_literal(&root, &file, &name, &key, &body["value"], n) {
-                Ok(diff) => respond(request, 200, as_shown(diff).to_string(), "application/json"),
+                Ok(diff) => respond(request, 200, diff, "application/json"),
                 Err(e) => respond(request, 422, e, "text/plain"),
             }
         }
@@ -8874,7 +8996,7 @@ fn handle_request(mut request: tiny_http::Request, registry: Registry, root: Pat
             let candidate = body["candidate"].as_str().unwrap_or("").to_string();
             let n = body["n"].as_u64().unwrap_or(20) as usize;
             match time_travel(&root, &file, &candidate, n) {
-                Ok(diff) => respond(request, 200, as_shown(diff).to_string(), "application/json"),
+                Ok(diff) => respond(request, 200, diff, "application/json"),
                 Err(e) => respond(request, 422, e, "text/plain"),
             }
         }
@@ -8896,7 +9018,7 @@ fn handle_request(mut request: tiny_http::Request, registry: Registry, root: Pat
                 return respond(request, 400, "missing file".into(), "text/plain");
             };
             match canary_read(&root, &file) {
-                Ok(out) => respond(request, 200, as_shown(out).to_string(), "application/json"),
+                Ok(out) => respond(request, 200, out, "application/json"),
                 Err(e) => respond(request, 422, e, "text/plain"),
             }
         }
@@ -9661,9 +9783,10 @@ mod call_budget_tests {
         let result = json!({"seq": 1, "after": {"emits": ["x".repeat(100)]}});
         let size = budget::json_len(&result, usize::MAX).unwrap();
         let mut left = size + 10;
-        assert_eq!(shown_within(result.clone(), &mut left, || json!({"seq": 1})), result);
+        assert_eq!(shown_within(result.clone(), &mut left, || json!({"seq": 1})).text.get(), result.to_string());
         assert_eq!(left, 10, "what it showed is taken from what is left");
         let cut = shown_within(result, &mut left, || json!({"seq": 1, "changed": true}));
+        let cut: Value = serde_json::from_str(cut.text.get()).unwrap();
         assert_eq!((cut["seq"].clone(), cut["changed"].clone()), (json!(1), json!(true)));
         assert!(cut["cut"].as_str().unwrap().contains("at most 64 MiB"), "{cut}");
         assert_eq!(left, 10, "a result cut takes nothing");
@@ -9687,10 +9810,11 @@ mod call_budget_tests {
 
     #[test]
     fn the_canaries_keep_their_last_results_within_their_bounds() {
-        let row = |i: usize| json!({"seq": i, "text": "x".repeat(90)});
-        let size = budget::json_len(&row(1), usize::MAX).unwrap();
+        let row = |i: usize| ShownResult::of(json!({"seq": i, "text": "x".repeat(90)}), &record::shown());
+        let size = row(1).len();
         let seqs = |all: &Canaries, flow: &str| {
-            all.by_flow[flow].results.iter().map(|r| r.result["seq"].as_u64().unwrap()).collect::<Vec<_>>()
+            let seq = |r: &Kept| serde_json::from_str::<Value>(r.result.text.get()).unwrap()["seq"].as_u64().unwrap();
+            all.by_flow[flow].results.iter().map(seq).collect::<Vec<_>>()
         };
         let mut all = Canaries::default();
         all.start("a".into(), a_canary(1, true));
@@ -9719,6 +9843,116 @@ mod call_budget_tests {
         all.keep("c", 3, row(10), 100, usize::MAX);
         assert!(seqs(&all, "c").is_empty());
         assert_eq!(all.kept, 2 * size);
+    }
+
+    /// A list of `n` zeros, which takes 16 times its JSON as values.
+    fn zeros(n: usize) -> Value {
+        Value::Array(vec![json!(0); n])
+    }
+
+    #[test]
+    fn a_shown_run_gives_its_emits_as_the_run_left_them() {
+        // the run reads a list of 2^16 numbers and emits it: what the shown
+        // run gives holds no more than the run held
+        let event = json!({"l": zeros(1 << 16)});
+        let size = budget::measure(&event["l"], usize::MAX).0;
+        let prog = vjs::parse("source \"vx.moved\"\nemit \"vx.out\", {l: event.l}\n").unwrap();
+        let root = std::env::temp_dir();
+        let (ran, _, run) = budget::held_while(|| {
+            vjs::run_with(&prog, &event, serde_json::Map::new(), &mut vjs::Engine::shadow(root.clone(), String::new()))
+        });
+        assert!(ran.is_ok());
+        drop(ran);
+        let (out, _, shown) =
+            budget::held_while(|| shadow_emits(&prog, &event, &root, "", None, &mut budget::Call::default()));
+        assert_eq!(out["emits"][0]["payload"]["l"], event["l"]);
+        assert!(shown < run + size / 2, "the run held {run} bytes at most, and its shown run {shown}: a list is {size}");
+    }
+
+    #[test]
+    fn a_result_takes_the_emits_of_its_runs_as_they_are() {
+        let emits = || json!({"emits": [{"subject": "vx.out", "payload": {"l": zeros(1 << 16)}}], "error": null});
+        let (before, after) = (emits(), emits());
+        let size = budget::measure(&before, usize::MAX).0;
+        let (result, _, most) = budget::held_while(|| run_result(json!({"seq": 1}), before, after, false, vec![]));
+        assert_eq!(result["after"]["emits"][0]["payload"]["l"].as_array().map(Vec::len), Some(1 << 16));
+        assert!(most < size / 4, "{most} bytes more at most, for two runs' emits of {size} bytes each");
+    }
+
+    #[test]
+    fn an_answer_is_masked_as_the_masks_stand_when_it_is_written() {
+        let later = "Ans-handed-later-5582";
+        let result = json!({"seq": 1, "after": {"emits": [{"subject": "vx.out", "payload": {"note": later}}]}});
+        let kept = ShownResult::of(result, &record::shown());
+        assert!(kept.text.get().contains(later), "no store handed it out yet");
+        crate::secrets::hand_out(later);
+        let answer = answer_with(json!({"events": 1}), vec![kept]);
+        assert!(!answer.contains(later), "{answer}");
+    }
+
+    #[test]
+    fn a_result_is_kept_as_its_text_and_its_values_are_held_once_on_the_way() {
+        let result = json!({"seq": 1, "after": {"emits": [{"subject": "vx.out", "payload": {"l": zeros(1 << 16)}}]}});
+        let size = budget::measure(&result, usize::MAX).0;
+        let json = budget::json_len(&result, usize::MAX).unwrap();
+        let scrub = record::shown();
+        let (kept, held, most) = budget::held_while(|| ShownResult::of(result, &scrub));
+        assert_eq!(kept.len(), json);
+        // the values went, and its text stays: 16 times less
+        assert!(held < json as isize - size as isize + 4096, "held {held} more bytes, for {json} of JSON and {size} of values");
+        // masked, then written: the payload is never held twice
+        assert!(most < size / 2, "{most} bytes more at most, for {size} of values");
+    }
+
+    #[test]
+    fn an_answer_written_from_texts_is_the_answer_its_values_gave() {
+        let handed = "Q7#zk-answer-9031";
+        crate::secrets::hand_out(handed);
+        let scrub = record::shown();
+        let results = [
+            json!({"seq": 1, "subject": format!("vx.a.{handed}"), "preview": "{\"k\":1}",
+                   "before": {"emits": [], "error": null},
+                   "after": {"emits": [{"subject": "vx.b", "payload": {"k": handed, "n": [1.5, -2, "x"]}}], "error": null},
+                   "changed": true, "hidden": ["password"]}),
+            json!({"seq": 2, "subject": "vx.a", "changed": false, "cut": "the call shows at most 64 MiB"}),
+        ];
+        let head = json!({"file": "flows/a.vjs", "events": 2, "changed": 1, "not_recorded": 0,
+                          "stopped": "steps", "subject": format!("vx.{handed}")});
+        let texts: Vec<ShownResult> = results.iter().map(|r| ShownResult::of(r.clone(), &scrub)).collect();
+        let mut whole = head.clone();
+        whole["results"] = Value::Array(results.to_vec());
+        let written = with_results(head, &texts.iter().collect::<Vec<_>>(), &scrub);
+        assert_eq!(written, as_shown_with(whole, &scrub).to_string());
+        assert!(!written.contains(handed), "{written}");
+    }
+
+    #[test]
+    fn a_result_kept_before_a_value_was_handed_out_is_masked_when_it_is_shown() {
+        let later = "Lt9-handed-later-4471";
+        let mut all = Canaries::default();
+        all.start("flow:late".into(), a_canary(1, true));
+        let result = json!({"seq": 1, "after": {"emits": [{"subject": "vx.out", "payload": {"note": later}}]}});
+        all.keep("flow:late", 1, ShownResult::of(result, &record::shown()), 10, usize::MAX);
+        let before = all.kept;
+        assert!(all.read("flow:late", &record::shown()).contains(later), "no store handed it out yet");
+        crate::secrets::hand_out(later);
+        let read = all.read("flow:late", &record::shown());
+        assert!(!read.contains(later), "{read}");
+        // kept at its new size, and counted so
+        let now = all.by_flow["flow:late"].results[0].result.len();
+        assert!(now < before, "{now} bytes, from {before}");
+        assert_eq!((all.kept, all.by_flow["flow:late"].results[0].bytes), (now, now));
+    }
+
+    #[test]
+    fn a_result_its_masks_take_past_what_is_left_is_cut() {
+        // five bytes shown as `<secret>`, eight
+        let short = "Zk4#m";
+        crate::secrets::hand_out(short);
+        let result = json!({"seq": 1, "after": {"emits": [{"subject": "vx.out", "payload": {"k": short}}]}});
+        let mut left = budget::json_len(&result, usize::MAX).unwrap();
+        let shown = shown_within(result, &mut left, || json!({"seq": 1}));
+        assert!(shown.text.get().contains("\"cut\":") && !shown.text.get().contains(short), "{}", shown.text.get());
     }
 
     #[test]
@@ -10062,6 +10296,11 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// A call's answer, read as the agent reads it.
+    fn read_back(answer: String) -> Value {
+        serde_json::from_str(&answer).unwrap()
+    }
+
     #[test]
     fn a_source_lists_the_subjects_it_can_publish_as_nats_patterns() {
         let root = std::env::temp_dir().join(format!("vejas-cgraph-{}", std::process::id()));
@@ -10149,7 +10388,7 @@ mod tests {
         .unwrap();
         record_trace("flow:replay_probe", "vx.rp.test", true, None, vec!["vx.out".into()], "{}".into(), Some(json!({"amount": 700})), None, None);
         record_trace("flow:replay_probe", "vx.rp.test", true, None, vec![], "{}".into(), Some(json!({"amount": 300})), None, None);
-        let diff = replay_literal(&root, "flows/replay_probe.vjs", "TH", "-", &json!(200), 20).unwrap();
+        let diff = read_back(replay_literal(&root, "flows/replay_probe.vjs", "TH", "-", &json!(200), 20).unwrap());
         assert_eq!(diff["events"], 2);
         // 700 emitted before and after; 300 emits only after the change
         assert_eq!(diff["changed"], 1);
@@ -10262,7 +10501,7 @@ mod tests {
         .unwrap();
         record_trace("flow:replay_calls", "vx.rc.test", true, None, vec![], "{}".into(), Some(json!({"id": "A"})), None, None);
         record_trace("flow:replay_calls", "vx.rc.test", true, None, vec![], "{}".into(), Some(json!({"id": "B"})), None, None);
-        let diff = replay_literal(&root, "flows/replay_calls.vjs", "LIMIT", "-", &json!(10), 20).unwrap();
+        let diff = read_back(replay_literal(&root, "flows/replay_calls.vjs", "LIMIT", "-", &json!(10), 20).unwrap());
         // two refusals of the same call do not read as "unchanged"
         assert_eq!((&diff["events"], &diff["changed"], &diff["not_recorded"]), (&json!(2), &json!(0), &json!(2)), "{diff}");
         assert_eq!(diff["results"][0]["before"]["not_recorded"], "get_limit(id: \"B\")");
@@ -10273,7 +10512,7 @@ mod tests {
         )
         .unwrap();
         record_trace("flow:replay_args", "vx.ra.test", true, None, vec![], "{}".into(), Some(json!({"id": "A"})), None, None);
-        let diff = replay_literal(&root, "flows/replay_args.vjs", "PREFIX", "-", &json!("X-"), 20).unwrap();
+        let diff = read_back(replay_literal(&root, "flows/replay_args.vjs", "PREFIX", "-", &json!("X-"), 20).unwrap());
         assert_eq!((&diff["events"], &diff["changed"], &diff["not_recorded"]), (&json!(1), &json!(1), &json!(0)), "{diff}");
         // and one that fails before its call, or calls another service
         let call = |c: &str| json!({"emits": [], "error": "e", "not_recorded": c});
@@ -10589,7 +10828,7 @@ mod tests {
         .unwrap();
         let event = json!({"n": 5, "password": "pw-rename-7731", "headers": [{"name": "Authorization", "value": "Bearer rn-55"}]});
         record_trace("flow:rename_probe", "vx.rn.test", true, None, vec![], "{}".into(), Some(event), None, None);
-        let diff = as_shown(replay_literal(&root, "flows/rename_probe.vjs", "TH", "-", &json!(2), 20).unwrap());
+        let diff = read_back(replay_literal(&root, "flows/rename_probe.vjs", "TH", "-", &json!(2), 20).unwrap());
         let shown = diff.to_string();
         // a name no mask reads would carry it out: it never enters the run
         assert!(!shown.contains("pw-rename-7731") && !shown.contains("rn-55"), "{shown}");
@@ -10608,7 +10847,7 @@ mod tests {
             std::fs::write(root.join("flows").join(format!("{name}.vjs")), src).unwrap();
             let event = json!({"id": 4, "amount": 30, "password_expired": true, "auth_level": 30, "auth_type": "sso"});
             record_trace(&format!("flow:{name}"), &format!("vx.{name}.test"), true, None, vec![], "{}".into(), Some(event), None, None);
-            replay_literal(&root, &format!("flows/{name}.vjs"), "TH", "-", &json!(50), 20).unwrap()
+            read_back(replay_literal(&root, &format!("flows/{name}.vjs"), "TH", "-", &json!(50), 20).unwrap())
         };
         // a flag named like a credential and a plain number: read as live, so
         // event 4, sent with TH = 10, would not be with TH = 50
