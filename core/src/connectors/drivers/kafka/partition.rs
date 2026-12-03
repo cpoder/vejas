@@ -285,12 +285,17 @@ pub(super) async fn run(unit: Arc<Unit>, held: Held, mut stop: watch::Receiver<b
             // took while the broker read. The broker answered at once: a
             // fetch again at once would come back the same, in a loop
             Outcome::Done { next: at } if at <= next => {
+                let mut wait = Duration::from_millis(MAX_WAIT_MS as u64);
                 if next < high_watermark {
                     task.say(&format!(
                         "holds at offset {next}, below its high watermark {high_watermark}: the broker answers from a batch before it, one it cannot read and dead-lettered, and sends none from {next} on, even at the largest fetch"
                     ));
+                    // each try brings a fetch at the cap: the pause grows,
+                    // as a hold's does
+                    wait = wait.max(hold);
+                    hold = (hold * 2).min(PAUSE_MOST);
                 }
-                if pause(&mut stop, Duration::from_millis(MAX_WAIT_MS as u64)).await {
+                if pause(&mut stop, wait).await {
                     return Exit::Stopped { next: Some(next), committed: commits.committed };
                 }
             }
