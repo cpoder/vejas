@@ -123,6 +123,10 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   and the flow runs its file. The content stays in `VEJAS_VERSIONS`
   history: promote it again once every instance runs this release, and
   promote nothing while both releases run.
+- **A proposal no longer takes a connector's manifest, in any mode**
+  (ADR-0024): change it in the repository. A manifest decides which drivers
+  run and what they reach. Outside a cluster a proposal used to take one,
+  and approving it rewrote the manifest.
 - **`envelope` is the runtime's name in a bus flow** (ADR-0042): a flow
   that read an event field named `envelope` as a bare variable now reads its
   message's key, headers, time and id there, and reads the field as

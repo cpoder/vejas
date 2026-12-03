@@ -964,7 +964,9 @@ fn promote_version(
 /// a flow's. A flow's file in every mode. Outside a cluster a service's file
 /// too: approving the proposal writes the file the engine reads. In a cluster a
 /// promotion is a version that only a flow reads, so any other file is refused
-/// there (`overlay_refusal`).
+/// there (`overlay_refusal`). A connector's manifest is refused in every mode:
+/// it decides which drivers run and what they reach, and a human changes it in
+/// the repository.
 fn proposal_file(root: &Path, file: &str, clustered: bool) -> Result<(PathBuf, Option<String>), String> {
     if clustered {
         overlay_refusal(root, file)?;
@@ -977,7 +979,8 @@ fn proposal_file(root: &Path, file: &str, clustered: bool) -> Result<(PathBuf, O
         format!(
             "{file} is not a flow or a service: a proposal takes a flow's file, flows/<name>.vjs or \
              packages/<pkg>/flows/<name>.vjs, or outside a cluster a service's file, \
-             services/<name>.vjs or packages/<pkg>/services/<name>.vjs"
+             services/<name>.vjs or packages/<pkg>/services/<name>.vjs. Any other file, a \
+             connector's manifest among them, changes in the repository, not through a proposal"
         )
     })?;
     Ok((path, None))
@@ -10054,10 +10057,10 @@ mod governed_doors_tests {
     #[test]
     fn a_proposal_takes_a_flow_and_outside_a_cluster_a_service() {
         let root = scratch("proposal-file");
-        for dir in ["flows/fixtures", "services", "connectors", "packages/p/flows", "packages/p/services"] {
+        for dir in ["flows/fixtures", "services", "connectors", "packages/p/flows", "packages/p/services", "packages/p/connectors"] {
             fs::create_dir_all(root.join(dir)).unwrap();
         }
-        for file in ["flows/f.vjs", "flows/_helper.vjs", "services/s.vjs", "connectors/c.vjs", "packages/p/flows/g.vjs", "packages/p/services/t.vjs"] {
+        for file in ["flows/f.vjs", "flows/_helper.vjs", "services/s.vjs", "connectors/c.vjs", "packages/p/flows/g.vjs", "packages/p/services/t.vjs", "packages/p/connectors/u.vjs"] {
             fs::write(root.join(file), "const N = 1\n").unwrap();
         }
         fs::write(root.join("flows/fixtures/f.json"), "{}").unwrap();
@@ -10075,11 +10078,19 @@ mod governed_doors_tests {
             let why = proposal_file(&root, file, true).expect_err(file);
             assert!(why.starts_with("clustered: ") && why.contains("is not a flow"), "{file}: {why}");
         }
-        for file in ["connectors/c.vjs", "flows/_helper.vjs", "flows/fixtures/f.json", "services/../connectors/c.vjs", "/etc/passwd"] {
+        for file in ["connectors/c.vjs", "packages/p/connectors/u.vjs", "flows/_helper.vjs", "flows/fixtures/f.json", "services/../connectors/c.vjs", "/etc/passwd"] {
             for clustered in [false, true] {
                 let why = proposal_file(&root, file, clustered).expect_err(file);
                 assert!(why.contains("is not a flow"), "{file}, clustered {clustered}: {why}");
             }
+        }
+        // a connector's manifest in every mode, and the refusal says where it
+        // changes
+        for file in ["connectors/c.vjs", "packages/p/connectors/u.vjs"] {
+            let why = proposal_file(&root, file, false).expect_err(file);
+            assert!(why.contains("a connector's manifest among them, changes in the repository"), "{file}: {why}");
+            let why = proposal_file(&root, file, true).expect_err(file);
+            assert!(why.contains("Change it through git"), "{file}, clustered: {why}");
         }
         let _ = fs::remove_dir_all(&root);
     }

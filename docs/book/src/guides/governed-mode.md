@@ -85,8 +85,10 @@ a credential of its own.
    is recorded. A proposal names a flow's file, `flows/<name>.vjs` or
    `packages/<pkg>/flows/<name>.vjs`, or outside a cluster a service's file,
    `services/<name>.vjs` or `packages/<pkg>/services/<name>.vjs`. Any other
-   is refused, and a change to it goes through git. In a cluster only a
-   flow reads its version, so a change to a service goes through git too.
+   is refused, a connector's manifest among them, and a change to it goes
+   through git: a manifest decides which drivers run and what they reach.
+   In a cluster only a flow reads its version, so a change to a service
+   goes through git too.
 
 ## Two safeguards
 
