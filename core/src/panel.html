@@ -73,6 +73,12 @@
   .rail .item[aria-current="page"] .meta { color: #48605e; }
   .rail .pill { margin-left: auto; font-size: 12.5px; font-weight: 700; background: var(--warn); color: var(--warn-ink);
                 border-radius: 999px; padding: 0 8px; }
+  /* The review count keeps its place, shown or not, whatever its digits: on a
+     narrow screen the rail wraps above the page, and a poll that changed its
+     width would move the cards under the pointer. */
+  .rail #review-count { box-sizing: content-box; width: 3.5ch; padding: 0 6px; text-align: center; white-space: nowrap;
+                        overflow: hidden; }
+  .rail #review-count[hidden] { display: block !important; visibility: hidden; }
   .rail .add { color: var(--rail-ink2); }
   .rail .none { margin: 2px 8px; font-size: 13.5px; color: var(--rail-ink2); }
   .rail .pkg { margin: 8px 8px 2px 33px; font-size: 12.5px; color: var(--rail-ink2); }
@@ -772,7 +778,7 @@ function proposalCard(p) {
     : changeHtml(lines);
   return `<div class="it prop" data-key="p-${esc(p.id)}"><span class="gone-as"></span>
       <div>${what}</div>
-      <div class="muted">Proposed by <code>${esc(p.author || '?')}</code>, ${ago(p.created_at)} ago${lines ? ` · ${plural(count('+'), 'line')} added, ${count('-')} removed` : ''}</div>
+      <div class="muted">Proposal <code>${esc(p.id)}</code> by <code>${esc(p.author || '?')}</code>, ${ago(p.created_at)} ago${lines ? ` · ${plural(count('+'), 'line')} added, ${count('-')} removed` : ''}</div>
       ${change}${evidenceBlock(p)}
       <div class="acts"><button class="btn small primary" type="button" data-act="approve-ask" data-id="${esc(p.id)}" data-sha="${esc(sha)}" data-file="${esc(pl.file || '')}" data-kind="${esc(p.kind)}" data-added="${count('+')}" data-removed="${count('-')}"${intact ? '' : ' disabled'}>Approve…</button><button class="btn small quiet" type="button" data-act="decide" data-id="${esc(p.id)}" data-do="reject">Reject</button></div></div>`;
 }
@@ -977,7 +983,8 @@ function markRail() {
 function renderReviewCount() {
   const n = S.dlq.length + S.proposals.filter(p => p.status === 'pending').length;
   const el = $('#review-count');
-  el.textContent = n; el.hidden = !n;
+  // at most three characters, the width the pill keeps
+  el.textContent = n > 99 ? '99+' : n; el.hidden = !n;
 }
 
 /* ---------- routes ---------- */
@@ -2171,12 +2178,18 @@ async function saveGolden(btn) {
 }
 
 /* ---------- to review: dead letters and proposed changes ---------- */
+// Review page: what the page draws, what a poll changes on it, and when a
+// click acts. e2e/approval-shows-change.sh runs it under node, from here to
+// its end mark, with stand-ins for the page around it.
 let approvalToken = '';
-// The review page as it was drawn: the proposals pending then, by id, and the
-// dead letters, by sequence. A poll never draws it again (ADR-0024): what is
-// new waits behind "N new: show", and what was decided or handled since is
-// greyed where it stands, so that nothing moves under the pointer. Only the
-// person's "show" draws it again.
+// The review page as it was drawn: the proposals and the dead letters it
+// first drew (`cards`, `rows`), whether it drew the proposals' section, what
+// arrived since (`later`), the proposals it shows by id with what became of
+// each, and the sequences of the dead letters still waiting. A poll never
+// draws it again (ADR-0024): what is new waits behind "N new: show", and what
+// was decided or handled since is greyed where it stands, so that nothing
+// moves under the pointer. Only the person's "show" draws it again, every
+// card where it stood and the new ones after them all.
 let REVIEW = null;
 // Whether the dead letters and the proposals were read once: a page drawn
 // before that is drawn again, whole, by the poll that first reads them.
@@ -2189,7 +2202,7 @@ async function pageReview(view, r, hooks) {
   document.title = 'To review · Vejas';
   REVIEW = null; CONFIRM = null;
   view.innerHTML = `<div class="head"><h1>To review</h1></div>
-    <p class="lede">What needs a person: events that could not be handled, and changes an agent proposes.</p>
+    <p class="lede">What needs a person: changes an agent proposes, and events that could not be handled.</p>
     <div id="review-body"></div>
     <div id="review-new" class="review-new" aria-live="polite"></div>
     <div id="confirm" class="confirm" role="dialog" aria-labelledby="confirm-title" hidden></div>`;
@@ -2236,41 +2249,76 @@ function markGone(card, status) {
   const as = $('.gone-as', card);
   if (as) as.textContent = status;
 }
+// A dead letter's row.
+const dlRow = e => `<div class="it dl" data-key="dl-${Number(e.seq)}"><span class="gone-as"></span><div>
+        <div>${unitLink(e.unit)} could not handle an event on <span class="subject">${esc(e.original_subject || '')}</span></div>
+        <div class="dl-err bad">${esc(e.last_error || '')}</div>
+        <details class="more"><summary>The event</summary><pre class="json">${esc(pretty(masked(e.payload || '')))}</pre></details></div>
+      <div class="acts"><button class="btn small" type="button" data-act="dlq" data-path="/dlq/replay" data-seq="${Number(e.seq)}">${icon('replay')}Replay</button><button class="btn small quiet" type="button" data-act="dlq" data-path="/dlq/purge" data-seq="${Number(e.seq)}">${icon('trash')}Discard</button></div></div>`;
+// The review page: the changes proposed, then the dead letters, then what
+// arrived since the page opened, then the changes decided recently. Drawn
+// again once it showed a card, when the person asks to see what is new, it
+// keeps every card where it stood, those decided or handled since greyed, and
+// what is new joins the end of what arrived: nothing new lands above a card
+// the pointer may be on.
 function reviewDraw(body) {
-  REVIEW = {proposals: new Map(S.proposals.filter(p => p.status === 'pending').map(p => [p.id, 'pending'])),
-            dlq: new Set(S.dlq.map(d => Number(d.seq))), read: REVIEW_READ};
+  const was = REVIEW && REVIEW.read && (REVIEW.cards.length || REVIEW.rows.length || REVIEW.later.length) ? REVIEW : null;
+  const status = new Map(S.proposals.map(p => [p.id, p.status]));
+  const seqs = new Set(S.dlq.map(d => Number(d.seq)));
+  const pending = S.proposals.filter(p => p.status === 'pending');
+  const cards = was ? was.cards : pending;
+  const rows = was ? was.rows : S.dlq;
+  const later = was ? [...was.later, ...pending.filter(p => !was.proposals.has(p.id)).map(p => ({p})),
+                       ...S.dlq.filter(d => !was.dlq.has(Number(d.seq))).map(d => ({d}))] : [];
+  const props = was ? was.props : !!S.proposals.length;
+  const laterCards = later.filter(x => x.p).map(x => x.p);
+  REVIEW = {cards, rows, later, props, read: REVIEW_READ,
+            proposals: new Map([...cards, ...laterCards].map(p => [p.id, status.get(p.id) || 'gone'])),
+            dlq: new Set([...rows, ...later.filter(x => x.d).map(x => x.d)].map(d => Number(d.seq)).filter(seq => seqs.has(seq)))};
   DRAWN_AT = Date.now();
   const fresh = $('#review-new');
   if (fresh) fresh.innerHTML = '';
   if (!REVIEW_READ) { body.innerHTML = '<p class="muted">Reading what needs a person…</p>'; return; }
-  if (!S.dlq.length && !S.proposals.length) {
-    body.innerHTML = `<div class="empty">${icon('inbox')}<p><b>Nothing to review.</b> Events that could not be handled, and changes agents propose, land here.</p></div>`;
+  if (!cards.length && !rows.length && !later.length && !S.proposals.length) {
+    body.innerHTML = `<div class="empty">${icon('inbox')}<p><b>Nothing to review.</b> Changes agents propose, and events that could not be handled, land here.</p></div>`;
     return;
   }
-  const pending = S.proposals.filter(p => p.status === 'pending');
-  const decided = S.proposals.filter(p => p.status !== 'pending').slice(0, 8);
-  let html = `<section class="section" style="margin-top:0"><h2>Dead letters <span class="count">${S.dlq.length}</span></h2>
+  // what a person reads before deciding, and the token, where the first card is
+  const intro = `<p>An agent proposes, a person decides. Read the whole change before approving it: approving applies exactly the change shown, at once, and is refused if the file moved since. A proposal never changes a credential: a person changes one in the secret store or in the repository. Approving takes the approval token, which is not the agent's: the agent that proposed cannot approve itself.</p>
+      <div class="token"><label for="approval-token">Approval token</label><input type="password" id="approval-token" autocomplete="off" value="${esc(approvalToken)}"><span class="muted">Kept in this tab only, never stored.</span></div>`;
+  let html = '';
+  if (props) {
+    html += `<section class="section" style="margin-top:0"><h2>Changes proposed by agents <span class="count">${pending.length}</span></h2>
+      ${intro}
+      ${cards.length ? `<div class="list">${cards.map(proposalCard).join('')}</div>`
+        : '<p class="muted">None when the page opened.</p>'}
+    </section>`;
+  }
+  html += `<section class="section"${html ? '' : ' style="margin-top:0"'}><h2>Dead letters <span class="count">${S.dlq.length}</span></h2>
     <p>Events a connector or a flow could not handle, kept instead of lost. ${PUBLIC ? 'On this demo they stay as they are.' : 'Fix the cause first, then replay them. Discarding deletes them for good.'}</p>`;
-  html += S.dlq.length ? `<div class="list">${S.dlq.map(e => `<div class="it dl" data-key="dl-${Number(e.seq)}"><span class="gone-as"></span><div>
-        <div>${unitLink(e.unit)} could not handle an event on <span class="subject">${esc(e.original_subject || '')}</span></div>
-        <div class="dl-err bad">${esc(e.last_error || '')}</div>
-        <details class="more"><summary>The event</summary><pre class="json">${esc(pretty(masked(e.payload || '')))}</pre></details></div>
-      <div class="acts"><button class="btn small" type="button" data-act="dlq" data-path="/dlq/replay" data-seq="${Number(e.seq)}">${icon('replay')}Replay</button><button class="btn small quiet" type="button" data-act="dlq" data-path="/dlq/purge" data-seq="${Number(e.seq)}">${icon('trash')}Discard</button></div></div>`).join('')}</div>
+  html += rows.length ? `<div class="list">${rows.map(dlRow).join('')}</div>
       <div class="bar"><button class="btn" type="button" data-act="dlq" data-path="/dlq/replay">${icon('replay')}Replay all</button><button class="btn quiet" type="button" data-act="dlq" data-path="/dlq/purge">${icon('trash')}Discard all</button></div>`
     : '<p class="muted">None.</p>';
   html += '</section>';
-  if (S.proposals.length) {
-    html += `<section class="section"><h2>Changes proposed by agents <span class="count">${pending.length}</span></h2>
-      <p>An agent proposes, a person decides. Read the whole change before approving it: approving applies exactly the change shown, at once, and is refused if the file moved since. A proposal never changes a credential: a person changes one in the secret store or in the repository. Approving takes the approval token, which is not the agent's: the agent that proposed cannot approve itself.</p>
-      <div class="token"><label for="approval-token">Approval token</label><input type="password" id="approval-token" autocomplete="off" value="${esc(approvalToken)}"><span class="muted">Kept in this tab only, never stored.</span></div>
-      ${pending.length ? `<div class="list">${pending.map(proposalCard).join('')}</div>`
-        : '<p class="muted">No change is waiting for a decision.</p>'}
-      ${decided.length ? `<details class="more" data-key="decided"><summary>Decided recently</summary><ul class="history">${decided.map(p => `<li>${proposalChange(p)}: <b class="${p.status === 'approved' ? '' : p.status === 'expired' ? 'bad' : 'muted'}">${esc(p.status)}</b>${p.decided_by ? ` by <code>${esc(p.decided_by)}</code>` : ''}</li>`).join('')}</ul></details>` : ''}
+  if (later.length) {
+    html += `<section class="section" data-key="later"><h2>New since the page opened <span class="count">${later.length}</span></h2>
+      ${!props && laterCards.length ? intro : ''}
+      <div class="list">${later.map(x => x.p ? proposalCard(x.p) : dlRow(x.d)).join('')}</div>
     </section>`;
+  }
+  const decided = S.proposals.filter(p => p.status !== 'pending' && !REVIEW.proposals.has(p.id)).slice(0, 8);
+  if (decided.length) {
+    html += `<section class="section"><details class="more" data-key="decided"><summary>Changes decided recently</summary><ul class="history">${decided.map(p => `<li>${proposalChange(p)}: <b class="${p.status === 'approved' ? '' : p.status === 'expired' ? 'bad' : 'muted'}">${esc(p.status)}</b>${p.decided_by ? ` by <code>${esc(p.decided_by)}</code>` : ''}</li>`).join('')}</ul></details></section>`;
   }
   const restore = holdPlace(body);
   body.innerHTML = html;
   restore();
+  for (const [id, st] of REVIEW.proposals) {
+    if (st !== 'pending') markGone($$('.prop', body).find(c => c.dataset.key === 'p-' + id), st);
+  }
+  for (const d of [...rows, ...later.filter(x => x.d).map(x => x.d)]) {
+    if (!seqs.has(Number(d.seq))) markGone($$('.dl', body).find(c => c.dataset.key === 'dl-' + Number(d.seq)), 'handled');
+  }
   const tok = $('#approval-token');
   if (tok) tok.addEventListener('input', ev => { approvalToken = ev.target.value.trim(); });
 }
@@ -2290,6 +2338,14 @@ async function humanPost(path, body) {
   }
   if (!res.ok) throw new Error(await res.text());
   return res;
+}
+// A dead letter's Replay or Discard: a deliberate click, as a decision takes
+// (`clickActs`), and a discard asked again.
+function dlqAsk(b, ev) {
+  if (!clickActs(ev.detail, Date.now(), [DRAWN_AT])) return;
+  const seq = b.dataset.seq, purge = b.dataset.path.endsWith('purge');
+  if (purge && !confirm(seq ? 'Discard this event for good?' : 'Discard every dead letter for good?')) return;
+  dlqAction(b.dataset.path, seq ? {seq: Number(seq)} : {});
 }
 async function dlqAction(path, body) {
   try {
@@ -2356,6 +2412,8 @@ async function decideProposal(id, action, sha) {
     await pollReview();
   }
 }
+
+// (end of the review page)
 
 /* ---------- secrets: references and status, values write-only ---------- */
 async function pageSecrets(view) {
@@ -2429,11 +2487,7 @@ const ACTIONS = {
   'show-newer': () => activityRefresh(true),
   'clear-found': () => { const f = $('#found'); f.hidden = true; f.innerHTML = ''; $('#find-q').value = ''; },
   'golden': b => saveGolden(b),
-  'dlq': b => {
-    const seq = b.dataset.seq, purge = b.dataset.path.endsWith('purge');
-    if (purge && !confirm(seq ? 'Discard this event for good?' : 'Discard every dead letter for good?')) return;
-    dlqAction(b.dataset.path, seq ? {seq: Number(seq)} : {});
-  },
+  'dlq': (b, ev) => dlqAsk(b, ev),
   'decide': (b, ev) => { if (!DECIDING && clickActs(ev.detail, Date.now(), [DECIDED_AT, DRAWN_AT])) decideProposal(b.dataset.id, b.dataset.do); },
   'approve-ask': (b, ev) => askApprove(b, ev),
   'approve-confirm': (b, ev) => confirmApprove(ev),

@@ -2,15 +2,15 @@
 //! 2026-12-03): a line diff of what approving writes against what it
 //! replaces, every line of it, a value the panel masks still masked, and the
 //! SHA-256 of that text, which the approval carries back. A change never
-//! changes a value the panel masks: what is masked cannot be read, so it is
-//! not approved. The panel shows the text raw, with the characters that could
+//! changes a value the panel masks, nor which of two definitions of one runs:
+//! what is masked cannot be read, so it is not approved. The panel shows the text raw, with the characters that could
 //! hide or reorder a line shown as escapes ([`ESCAPED`], injected into the
 //! page). ADR-0045's action card takes the same pieces: raw text, the escapes,
 //! an approval bound to a SHA-256.
 
 use crate::vjs::{Spanned, Tok};
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeSet, HashMap};
 
 /// The most lines a change shows. Past it a change is too big to read before
 /// approving it, and the proposal is refused (about ten screens).
@@ -154,21 +154,26 @@ pub fn of(kind: &str, file: &str, before: &str, after: &str) -> Result<Change, S
     if before == after {
         return Err(format!("the proposal changes nothing: {file} stays as it is"));
     }
-    let (a_hidden, b_hidden) = (hidden(before), hidden(after));
-    let changed = changed_values(&a_hidden, &b_hidden);
+    let (a_held, b_held) = (hidden(before), hidden(after));
+    let changed = changed_values(&a_held, &b_held);
     if !changed.is_empty() {
+        // the first few paths, so that a large source gives a short answer
+        let named = match changed.len() {
+            0..=8 => changed.join(", "),
+            n => format!("{}, and {} more", changed[..8].join(", "), n - 8),
+        };
         return Err(format!(
-            "the proposal changes a value the panel masks, a credential ({}): the person approving a \
-             proposal could not read it, so no proposal changes one. A person changes a credential \
-             in the secret store or in the repository (ADR-0017, ADR-0024)",
-            changed.join(", ")
+            "the proposal changes a value the panel masks, a credential, or which of its definitions \
+             runs ({named}): the person approving a proposal could not read it, so no proposal \
+             changes one. A person changes a credential in the secret store or in the repository \
+             (ADR-0017, ADR-0024)"
         ));
     }
     let (a, b) = (lines(before), lines(after));
     let (a_ids, b_ids) = interned(&a, &b);
     let edits = edits(&a_ids, &b_ids, MAX_LINES).ok_or_else(|| too_big(format!("more than {MAX_LINES} lines change")))?;
     let spans = |hidden: &[Masked]| -> Vec<(usize, usize)> { hidden.iter().map(|m| m.span).collect() };
-    let (a_spans, b_spans) = (spans(&a_hidden), spans(&b_hidden));
+    let (a_spans, b_spans) = (spans(&a_held.masked), spans(&b_held.masked));
     // each step as a line: its op, its raw text, its parts
     let steps: Vec<(char, &str, Vec<Option<String>>)> = edits
         .iter()
@@ -280,12 +285,23 @@ fn masked(text: &str, mut cuts: Vec<(usize, usize)>) -> Vec<Option<String>> {
 }
 
 /// A value the panel masks: its path in the source (`NAME`, `NAME.key`,
-/// `NAME[0].key`), what it reads as, and where it stands.
+/// `NAME[0].key`), and where it stands.
 #[derive(Debug)]
 struct Masked {
     path: String,
-    value: String,
     span: (usize, usize),
+}
+
+/// What a source holds that decides a masked value, in the order written:
+/// the values the panel masks, and each definition of a path with what it
+/// reads as when the panel masks it. A definition is a line that gives a
+/// name its value (`NAME = …`, a literal or not) or a key of a table. Of a
+/// path defined twice, the last definition runs, and a definition of a path
+/// above it replaces it whole.
+#[derive(Default)]
+struct Held {
+    masked: Vec<Masked>,
+    defs: Vec<(usize, String, Option<String>)>,
 }
 
 /// The values of a source the panel masks (ADR-0017), each at its own value:
@@ -294,36 +310,49 @@ struct Masked {
 /// is the value of a pair that names one. A flag, a number and null are never
 /// masked, and a table or a list is never masked whole: the rest of it shows.
 /// A source the parser refuses has no literal to mask.
-fn hidden(src: &str) -> Vec<Masked> {
+fn hidden(src: &str) -> Held {
     use crate::record::{key_hides, masks_in};
-    let (Ok(program), Ok(toks)) = (crate::vjs::parse(src), crate::vjs::lex(src)) else { return Vec::new() };
-    let mut out = Vec::new();
+    let (Ok(program), Ok(toks)) = (crate::vjs::parse(src), crate::vjs::lex(src)) else { return Held::default() };
+    let mut held = Held::default();
+    // each line that gives a name its value, a literal or not
+    let mut line_start = true;
+    for (i, t) in toks.iter().enumerate() {
+        if let (true, Tok::Ident(name)) = (line_start, &t.tok) {
+            if crate::vjs::is_upper_name(name) && toks.get(i + 1).map(|n| &n.tok) == Some(&Tok::Eq) {
+                held.defs.push((t.pos, name.clone(), None));
+            }
+        }
+        line_start = t.tok == Tok::Newline;
+    }
     for entry in &program.surface {
         let read = toks.binary_search_by_key(&entry.value_span.0, |t| t.pos).ok().and_then(|at| {
             Reader { src, toks: &toks, i: at }.literal()
         });
         match read {
-            Some(literal) => walk(&literal, key_hides(&entry.name), entry.name.clone(), &mut out),
+            Some(literal) => walk(&literal, key_hides(&entry.name), entry.name.clone(), &mut held),
             // read as the parser reads it, a literal always is; if one is
             // not, a literal that may hold a credential is masked whole
             None if key_hides(&entry.name) || masks_in(&entry.value) => {
                 let (from, to) = entry.value_span;
                 let to = from + src[from..to.min(src.len())].trim_end().len();
-                out.push(Masked { path: entry.name.clone(), value: src[from..to].to_string(), span: (from, to) });
+                held.defs.push((from, entry.name.clone(), Some(src[from..to].to_string())));
+                held.masked.push(Masked { path: entry.name.clone(), span: (from, to) });
             }
             None => {}
         }
     }
-    out
+    held.defs.sort_by_key(|&(at, ..)| at);
+    held
 }
 
 /// A literal as its source writes it: a string, where it stands and what it
-/// reads as; another scalar; a list; a table, its keys in the order written.
+/// reads as; another scalar; a list; a table, its keys in the order written,
+/// each with where it stands.
 enum Literal {
     Str((usize, usize), String),
     Scalar,
     List(Vec<Literal>),
-    Table(Vec<(String, Literal)>),
+    Table(Vec<(usize, String, Literal)>),
 }
 
 /// The tokens of a literal, read as the parser reads one
@@ -385,12 +414,13 @@ impl Reader<'_> {
                 self.skip_newlines();
                 while self.peek()? != &Tok::RBrace {
                     let key = crate::vjs::word_of(self.peek()?)?;
+                    let at = self.toks[self.i].pos;
                     self.i += 1;
                     if self.peek()? != &Tok::Colon {
                         return None;
                     }
                     self.i += 1;
-                    entries.push((key, self.literal()?));
+                    entries.push((at, key, self.literal()?));
                     self.separator();
                 }
                 self.i += 1;
@@ -401,55 +431,78 @@ impl Reader<'_> {
     }
 }
 
-/// The masked values of a literal at `path`, `under` a credential's name.
-fn walk(literal: &Literal, under: bool, path: String, out: &mut Vec<Masked>) {
+/// The masked values of a literal at `path`, `under` a credential's name,
+/// and the keys of its tables, each a definition of its path.
+fn walk(literal: &Literal, under: bool, path: String, held: &mut Held) {
     use crate::record::{pair_named, pair_value, path_hides};
     match literal {
-        Literal::Str(span, value) if under => out.push(Masked { path, value: value.clone(), span: *span }),
+        Literal::Str(span, value) if under => {
+            held.defs.push((span.0, path.clone(), Some(value.clone())));
+            held.masked.push(Masked { path, span: *span });
+        }
         Literal::Str(..) | Literal::Scalar => {}
         Literal::List(items) => {
             for (i, item) in items.iter().enumerate() {
-                walk(item, under, format!("{path}[{i}]"), out);
+                walk(item, under, format!("{path}[{i}]"), held);
             }
         }
         Literal::Table(entries) => {
             // a pair names its credential in a value: {name: "Authorization", value: …}
             let table: Map<String, Value> = entries
                 .iter()
-                .map(|(key, value)| match value {
+                .map(|(_, key, value)| match value {
                     Literal::Str(_, text) => (key.clone(), Value::String(text.clone())),
                     _ => (key.clone(), Value::Null),
                 })
                 .collect();
             let named = pair_named(&table);
-            for (key, value) in entries {
+            for (at, key, value) in entries {
                 let under = under || path_hides(key) || (named && pair_value(key));
                 let plain = !key.is_empty() && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
                 let path = if plain { format!("{path}.{key}") } else { format!("{path}[{}]", json!(key)) };
-                walk(value, under, path, out);
+                held.defs.push((*at, path.clone(), None));
+                walk(value, under, path, held);
             }
         }
     }
 }
 
-/// The paths whose masked values differ from one source to the other: a value
-/// changed, added or removed, or moved to another path.
-fn changed_values(before: &[Masked], after: &[Masked]) -> Vec<String> {
-    fn held(masked: &[Masked]) -> BTreeMap<&str, Vec<&str>> {
-        let mut by_path: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-        for m in masked {
-            by_path.entry(m.path.as_str()).or_default().push(m.value.as_str());
-        }
-        for values in by_path.values_mut() {
-            values.sort_unstable();
-        }
-        by_path
+/// The paths of masked values that the change from one source to the other
+/// changes: what decides each one, the definitions of its path and of the
+/// paths above it in the order written, with the masked values among them.
+/// A value changed, added, removed or moved to another path counts, and so
+/// does a definition moved, added or removed where a path is defined twice:
+/// which one runs can change, and the person approving could not see it.
+fn changed_values(before: &Held, after: &Held) -> Vec<String> {
+    let (was, now) = (by_path(before), by_path(after));
+    let paths: BTreeSet<&str> = before.masked.iter().chain(&after.masked).map(|m| m.path.as_str()).collect();
+    paths.into_iter().filter(|path| deciding(&was, path) != deciding(&now, path)).map(str::to_string).collect()
+}
+
+/// The definitions of a source by path, each with where it stands and what
+/// it reads as.
+type ByPath<'h> = HashMap<&'h str, Vec<(usize, Option<&'h str>)>>;
+
+fn by_path(held: &Held) -> ByPath<'_> {
+    let mut by = ByPath::new();
+    for (at, path, value) in &held.defs {
+        by.entry(path.as_str()).or_default().push((*at, value.as_deref()));
     }
-    let (a, b) = (held(before), held(after));
-    let mut paths: Vec<&str> = a.keys().chain(b.keys()).copied().collect();
-    paths.sort_unstable();
-    paths.dedup();
-    paths.into_iter().filter(|path| a.get(path) != b.get(path)).map(str::to_string).collect()
+    by
+}
+
+/// What decides the value at a path: the definitions of the path and of each
+/// path above it (`NAME` and `NAME.auth` above `NAME.auth.token`), in the
+/// order written, without where they stand, so that a move of another line
+/// changes nothing.
+fn deciding<'h, 'p>(by: &ByPath<'h>, path: &'p str) -> Vec<(&'p str, Option<&'h str>)> {
+    let above = path.char_indices().filter(|&(_, c)| c == '.' || c == '[').map(|(i, _)| &path[..i]);
+    let mut defs: Vec<(usize, &'p str, Option<&'h str>)> = above
+        .chain([path])
+        .flat_map(|at| by.get(at).into_iter().flatten().map(move |&(pos, value)| (pos, at, value)))
+        .collect();
+    defs.sort_by_key(|&(pos, ..)| pos);
+    defs.into_iter().map(|(_, at, value)| (at, value)).collect()
 }
 
 /// One step of a line diff: a line both sides hold, one removed, one added.
@@ -660,7 +713,7 @@ mod tests {
 
     /// A source's lines as a change shows them, a masked value as `<hidden>`.
     fn masked_lines(src: &str) -> Vec<String> {
-        let spans: Vec<(usize, usize)> = hidden(src).iter().map(|m| m.span).collect();
+        let spans: Vec<(usize, usize)> = hidden(src).masked.iter().map(|m| m.span).collect();
         lines(src)
             .into_iter()
             .map(|line| {
@@ -805,6 +858,49 @@ mod tests {
         // the same value written another way is the same value
         let escaped = format!("API_KEY = \"{}u006B\"\nA = 1\n", '\\');
         assert!(of("version", "s.vjs", "API_KEY = \"k\"\nA = 1\n", &escaped).is_ok());
+    }
+
+    #[test]
+    fn a_change_to_which_definition_of_a_credential_runs_is_refused() {
+        let refused = |before: &str, after: &str| of("version", "s.vjs", before, after).err();
+        // a key written twice in a table: the last one runs, so swapping the
+        // two changes the token that runs, and every line reads the same
+        let why = refused(
+            "CREDS = {token: \"first-aaa\", token: \"second-bbb\"}\n",
+            "CREDS = {token: \"second-bbb\", token: \"first-aaa\"}\n",
+        )
+        .expect("the two keys swapped");
+        assert!(why.contains("changes a value the panel masks") && why.contains("(CREDS.token)"), "{why}");
+        // a name given its value twice: by two literals, by a literal and a
+        // number, by a line that is not a literal, or by one added after it
+        for (before, after) in [
+            ("TOKEN = \"one-111\"\nLEVEL = 1\nTOKEN = \"two-222\"\n", "TOKEN = \"two-222\"\nLEVEL = 1\nTOKEN = \"one-111\"\n"),
+            ("TOKEN = \"x\"\nTOKEN = 5\n", "TOKEN = 5\nTOKEN = \"x\"\n"),
+            ("TOKEN = \"x\"\nTOKEN = upper(TOKEN)\n", "TOKEN = upper(TOKEN)\nTOKEN = \"x\"\n"),
+            ("TOKEN = \"x\"\n", "TOKEN = \"x\"\nTOKEN = 5\n"),
+        ] {
+            let why = refused(before, after).unwrap_or_else(|| panic!("{before:?} to {after:?} passed"));
+            assert!(why.contains("(TOKEN)"), "{why}");
+        }
+        // a table above the credential written twice: the last one runs whole
+        let why = refused("CREDS = {token: \"a\"}\nCREDS = {user: \"b\"}\n", "CREDS = {user: \"b\"}\nCREDS = {token: \"a\"}\n")
+            .expect("the two tables swapped");
+        assert!(why.contains("(CREDS.token)"), "{why}");
+        // two keys deep: a key above the credential written twice
+        let why = refused(
+            "X = {conn: {token: \"a\"}, conn: {user: \"b\"}}\n",
+            "X = {conn: {user: \"b\"}, conn: {token: \"a\"}}\n",
+        )
+        .expect("the two keys above the credential swapped");
+        assert!(why.contains("(X.conn.token)"), "{why}");
+        // a source that adds many names at most eight of them
+        let many: String = (0..12).map(|i| format!("K{i}_TOKEN = \"v\"\n")).collect();
+        let why = refused("LEVEL = 1\n", &format!("LEVEL = 1\n{many}")).expect("twelve credentials added");
+        assert!(why.contains(", and 4 more)") && why.matches("_TOKEN").count() == 8, "{why}");
+        // what cannot change which definition runs passes: another name moves
+        // between the two, and a name written twice that holds no credential
+        assert!(of("version", "s.vjs", "TOKEN = \"a\"\nB = 1\nC = 2\nTOKEN = \"b\"\n", "TOKEN = \"a\"\nC = 2\nB = 1\nTOKEN = \"b\"\n").is_ok());
+        assert!(of("version", "s.vjs", "LEVEL = 1\nAPI_KEY = \"k\"\nLEVEL = 2\n", "API_KEY = \"k\"\nLEVEL = 1\nLEVEL = 2\n").is_ok());
     }
 
     #[test]

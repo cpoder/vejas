@@ -14,6 +14,12 @@
 #     ASCII and a word in two scripts, and shows a combining mark and the
 #     object replacement character as escapes; a click on a decision acts
 #     once, a second after the last (node);
+#   - the review page's own code (node): a poll that brings a proposal and a
+#     dead letter leaves the page as it was, behind "2 new: show"; Approve or
+#     a dead letter's Replay within a second of the page being drawn does
+#     nothing; "show" keeps the cards where they stood, the changes before
+#     the dead letters, and adds the new ones after them all, then the
+#     changes decided recently; a card shows its id;
 #   - an approval without the SHA-256 is refused and the proposal stays
 #     pending; one with another SHA-256 is refused, and the proposal expires,
 #     audited, with nothing written;
@@ -24,6 +30,10 @@
 #     at approval, a masked value swapped there too, and the proposal expires;
 #   - two approvals of one file at once: one writes, the other is refused, and
 #     the file is whole; one proposal approved twice at once is approved once;
+#     a proposal that spells the file another way (flows//x.vjs, flows/./x.vjs)
+#     is kept under the file's name and takes its lock; one kept under another
+#     name expires when listed; a flow file that is a link stays a link, and
+#     approving writes the file it leads to; a link out of the root is refused;
 #   - a file moved after the proposal was made: approving it is refused, and
 #     the proposal expires, audited;
 #   - a proposal kept from before proposals carried their change expires,
@@ -86,6 +96,14 @@ source "vx.over.in"
 LEVEL = 1
 emit "vx.over.out", {level: LEVEL}
 VJS
+mkdir -p "$R/lib"
+cat > "$R/lib/real.vjs" <<'VJS'
+# flow: linked
+source "vx.linked.in"
+LEVEL = 1
+emit "vx.linked.out", {level: LEVEL}
+VJS
+ln -s ../lib/real.vjs "$R/flows/linked.vjs"
 cat > "$R/services/label.vjs" <<'VJS'
 # service: label
 PREFIX = "old"
@@ -243,7 +261,7 @@ curl -s "$H/" > "$S/panel.html"
 OUT=$(mcp vejas_propose "$(literal flows/hook.vjs PASSWORD_MIN_LENGTH - 14)")
 fetch "$(id_of "$OUT")" > /dev/null && cp "$S/p.json" "$S/masked.json"
 fetch "$ID" > /dev/null
-python3 - "$S/panel.html" "$S/review.js" <<'PY'
+python3 - "$S/panel.html" "$S/review.js" "$S/page.js" <<'PY'
 import sys
 lines = open(sys.argv[1], encoding="utf-8").read().splitlines()
 at = lambda prefix, after=0: next(i for i, l in enumerate(lines) if i >= after and l.startswith(prefix))
@@ -253,6 +271,26 @@ masks = [lines[at("const SECRET_KEY_PATTERN = ")]] + lines[at("const keyAsRead =
 # the one-line helpers a card uses
 helpers = [lines[at(f"const {name} = ")] for name in ("esc", "icon", "plural", "pretty")]
 open(sys.argv[2], "w", encoding="utf-8").write("\n".join(helpers + masks + lines[start:end]))
+# the review page's own code, with stand-ins for the page around it: elements
+# by selector, no element found by a query, requests recorded
+page_start, page_end = at("// Review page:"), at("// (end of the review page")
+stand_ins = '''const S = {dlq: [], proposals: []};
+const PUBLIC = false;
+const ELS = {};
+const $ = s => ELS[s] || null;
+const $$ = () => [];
+const baseName = f => String(f).split('/').pop();
+const unitLink = u => esc(u || '');
+const enc = encodeURIComponent;
+const SENT = [];
+const send = async url => { SENT.push(url); return {ok: true, status: 200, json: async () => ({}), text: async () => ''}; };
+const toast = () => {};
+const fail = () => {};
+const holdPlace = () => () => {};
+const loadCore = async () => {};
+const pollReview = async () => {};
+const confirm = () => true;'''
+open(sys.argv[3], "w", encoding="utf-8").write("\n".join(helpers + masks + lines[start:end] + [stand_ins] + lines[page_start:page_end]))
 PY
 cat > "$S/run.js" <<'JS'
 const fs = require('fs');
@@ -358,6 +396,89 @@ PY
   done < "$S/node.out"
 else
   ko "node could not run the panel's script: $(head -c 300 "$S/node.err")"
+fi
+
+cat > "$S/page_run.js" <<'JS'
+const fs = require('fs');
+const code = fs.readFileSync(process.argv[2], 'utf8');
+const A = JSON.parse(fs.readFileSync(process.argv[3], 'utf8'));
+const page = new Function(code + `
+return {reviewRefresh, askApprove, dlqAsk, S, ELS, SENT,
+  state: () => ({REVIEW, CONFIRM}), setRead: v => { REVIEW_READ = v; }, setToken: v => { approvalToken = v; }};`)();
+const el = () => ({innerHTML: '', hidden: true, disabled: true, addEventListener() {}, focus() {}});
+for (const sel of ['#review-body', '#review-new', '#confirm', '#approval-token', '[data-act="approve-confirm"]']) page.ELS[sel] = el();
+let now = 1e12;
+Date.now = () => now;
+const B = {...A, id: A.id + '-b'};
+const C = {...A, id: A.id + '-c', status: 'approved', decided_by: 'human'};
+const dl = seq => ({seq, unit: 'flow:route', original_subject: 'vx.asc.in', last_error: 'no route', payload: {}});
+const approveOf = p => ({dataset: {id: p.id, sha: 'f'.repeat(64), file: p.payload.file, kind: p.kind, added: '1', removed: '1'}});
+const replay = {dataset: {path: '/dlq/replay', seq: '7'}};
+page.setRead(true);
+page.setToken('tok');
+page.S.proposals = [A, C]; page.S.dlq = [dl(7)];
+page.reviewRefresh(true);                     // the page opens
+const drawn = page.ELS['#review-body'].innerHTML;
+now += 400;                                   // 0.4 s after the draw
+page.askApprove(approveOf(A), {detail: 1});
+const early = page.state().CONFIRM === null && page.ELS['#confirm'].hidden;
+page.dlqAsk(replay, {detail: 1});
+const dlEarly = page.SENT.length;
+page.S.proposals = [B, A, C]; page.S.dlq = [dl(8), dl(7)];   // a proposal and a dead letter arrive
+now += 5000;
+page.reviewRefresh(false);                    // a poll
+const polled = page.ELS['#review-body'].innerHTML;
+const banner = page.ELS['#review-new'].innerHTML;
+page.askApprove(approveOf(A), {detail: 1});   // 5.4 s after the draw
+const later = page.state().CONFIRM;
+const confirmText = page.ELS['#confirm'].innerHTML, confirmOpen = !page.ELS['#confirm'].hidden;
+page.reviewRefresh(true);                     // the person asks to see what is new
+const shown = page.ELS['#review-body'].innerHTML;
+now += 300;                                   // 0.3 s after that draw
+page.dlqAsk(replay, {detail: 1});
+const dlAfterShow = page.SENT.length;
+now += 1500;
+page.dlqAsk(replay, {detail: 1});
+const dlLater = page.SENT.length;
+const at = key => shown.indexOf(`data-key="${key}"`);
+process.stdout.write(JSON.stringify({
+  card_id: drawn.includes(`data-key="p-${A.id}"`) && drawn.includes(`<code>${A.id}</code>`),
+  early, dl_early: dlEarly,
+  poll_same: polled === drawn, banner,
+  a_id: A.id, later_id: later ? later.id : null, confirm_names: confirmText.includes(A.id), confirm_open: confirmOpen,
+  order: [at(`p-${A.id}`), at('dl-7'), at(`p-${B.id}`), at('dl-8'), at('decided')],
+  dl_after_show: dlAfterShow, dl_later: dlLater,
+}));
+JS
+if node "$S/page_run.js" "$S/page.js" "$S/p.json" > "$S/page.json" 2> "$S/page.err"; then
+  python3 - "$S/page.json" <<'PY' > "$S/page.out"
+import json, sys
+r = json.load(open(sys.argv[1]))
+a, d7, b, d8, decided = r["order"]
+checks = [
+    (r["card_id"], "a card shows its proposal's id", "the card does not show its id"),
+    (r["poll_same"] and "2 new: show" in r["banner"],
+     "a poll that brings a proposal and a dead letter leaves the page as it was, 2 new behind the banner",
+     f"a poll redrew the page ({not r['poll_same']}), the banner reads {r['banner']!r}"),
+    (r["early"] and r["dl_early"] == 0, "Approve or Replay within a second of the page being drawn does nothing",
+     f"within a second of the draw: no confirmation {r['early']}, replays sent {r['dl_early']}"),
+    (r["later_id"] == r["a_id"] and r["confirm_names"] and r["confirm_open"],
+     "a second later, Approve opens the confirmation that names the proposal",
+     f"a second later the confirmation is {r['later_id']}, names it {r['confirm_names']}, open {r['confirm_open']}"),
+    (0 <= a < d7 < b < d8 < decided,
+     "after show the cards stand where they stood, the change before the dead letter, and what is new comes after them all: the new change, the new dead letter, then the changes decided recently",
+     f"after show, where the cards are: {r['order']}"),
+    (r["dl_after_show"] == 0 and r["dl_later"] == 1, "a dead letter's Replay within a second of show does nothing, and acts after it",
+     f"replays sent: {r['dl_after_show']} within a second of show, {r['dl_later']} after"),
+]
+for good, yes, no in checks:
+    print(("ok " + yes) if good else ("ko " + no))
+PY
+  while read -r verdict what; do
+    if [ "$verdict" = ok ]; then ok "the review page: $what"; else ko "the review page: $what"; fi
+  done < "$S/page.out"
+else
+  ko "node could not run the review page's code: $(head -c 300 "$S/page.err")"
 fi
 
 echo "── an approval without the SHA-256 is refused, and the proposal stays pending"
@@ -474,8 +595,8 @@ def get(pid):
 def sha(p):
     text = "\n".join([p["kind"] + " " + p["payload"]["file"]] + [l[0] + "".join("hidden" if x is None else x for x in l[1]) for l in p["change"]["lines"]])
     return hashlib.sha256(text.encode()).hexdigest()
-def propose(name, value):
-    args = {"kind": "set_literal", "payload": {"file": "flows/race.vjs", "name": name, "key": "-", "value": value}}
+def propose(name, value, file="flows/race.vjs"):
+    args = {"kind": "set_literal", "payload": {"file": file, "name": name, "key": "-", "value": value}}
     req = urllib.request.Request(H + "/mcp", method="POST", headers={"Content-Type": "application/json", "Authorization": "Bearer " + AGENT},
         data=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "vejas_propose", "arguments": args}}).encode())
     with urllib.request.urlopen(req, timeout=60) as r:
@@ -507,14 +628,62 @@ for trial in range(2):
     after = open(FILE).read()
     good = codes == [200, 422] and after == level(before, 200 + trial) and get(c)["status"] == "approved"
     print(f"same {good} trial {trial}: answers {codes}, status {get(c)['status']}, the file holds it once: {after == level(before, 200 + trial)}")
+# the same file spelled another way: kept under its name, so one lock
+for k, spelling in enumerate(("flows//race.vjs", "flows/./race.vjs")):
+    for trial in range(3):
+        before = open(FILE).read()
+        n, t = 300 + 10 * k + trial, f"s{k}-{trial}"
+        a, b = propose("LEVEL", n), propose("LABEL", t, spelling)
+        kept = get(b)["payload"]["file"]
+        codes = at_once([(a, sha(get(a))), (b, sha(get(b)))])
+        after = open(FILE).read()
+        whole = after in (level(before, n), label(before, t))
+        statuses = sorted([get(a)["status"], get(b)["status"]])
+        good = codes == [200, 422] and whole and statuses == ["approved", "expired"] and kept == "flows/race.vjs"
+        print(f"spell {spelling} {good} trial {trial}: answers {codes}, statuses {statuses}, kept as {kept}, the file is one of the two: {whole}")
 PY
-grep -q '^two True' "$S/race.out" && ! grep -q '^two False' "$S/race.out" \
+[ "$(grep -c '^two True' "$S/race.out")" = 4 ] \
   && ok "two proposals approved at once, $(grep -c '^two True' "$S/race.out") times: one 200, one 422 and expired, the file whole with one of the two" \
   || ko "two proposals approved at once: $(grep '^two' "$S/race.out" | tr '\n' '|')"
-grep -q '^same True' "$S/race.out" && ! grep -q '^same False' "$S/race.out" \
+[ "$(grep -c '^same True' "$S/race.out")" = 2 ] \
   && ok "one proposal approved twice at once, $(grep -c '^same True' "$S/race.out") times: one 200, one 422" \
   || ko "one proposal approved twice at once: $(grep '^same' "$S/race.out" | tr '\n' '|')"
+for spelling in flows//race.vjs flows/./race.vjs; do
+  if [ "$(grep -cF "spell $spelling True" "$S/race.out")" = 3 ]; then
+    ok "$spelling and flows/race.vjs approved at once, $(grep -cF "spell $spelling True" "$S/race.out") times: kept as flows/race.vjs, one 200, one 422 and expired"
+  else
+    ko "$spelling and flows/race.vjs approved at once: $(grep -F "spell $spelling" "$S/race.out" | tr '\n' '|')"
+  fi
+done
 ls -a "$R/flows" | grep -q '\.tmp$' && ko "a temporary file is left in flows/" || ok "no temporary file is left beside the file"
+
+echo "── a proposal kept under another name than its file's expires when listed"
+OUT=$(mcp vejas_propose "$(literal flows/race.vjs LEVEL - 41)")
+ID=$(id_of "$OUT")
+rewrite "$ID" 'payload["file"] = "flows//race.vjs"' || ko "the stored proposal could not be rewritten"
+[ "$(fetch "$ID")" = expired ] && ok "listing the queue expires it" || ko "the proposal under flows//race.vjs is $(fetch "$ID")"
+expired_audited "$ID" "names flows/race.vjs another way" && ok "its expiry is audited, with why" \
+  || ko "no audit record of the expiry: $(audit | grep "\"$ID\"" | head -c 300)"
+
+echo "── a flow file that is a link: approving writes the file it leads to, and the link stays"
+OUT=$(mcp vejas_propose "$(literal flows/linked.vjs LEVEL - 2)")
+ID=$(id_of "$OUT"); fetch "$ID" > /dev/null
+C=$(approve "$ID" "{\"diff_sha256\":\"$(sha_of "$S/p.json")\"}")
+if [ "$C" = 200 ] && [ -L "$R/flows/linked.vjs" ] && grep -qx 'LEVEL = 2' "$R/lib/real.vjs"; then
+  ok "approved ($C): flows/linked.vjs is still a link, and lib/real.vjs holds the change"
+else
+  ko "approving through a link answered $C: $(head -c 200 "$S/body"); a link: $([ -L "$R/flows/linked.vjs" ] && echo yes || echo no); lib/real.vjs: $(grep '^LEVEL' "$R/lib/real.vjs")"
+fi
+
+echo "── a flow file that is a link out of the root: no proposal takes it"
+printf '# flow: outside\nsource "vx.outside.in"\nLEVEL = 1\nemit "vx.outside.out", {level: LEVEL}\n' > "$S/outside.vjs"
+ln -s "$S/outside.vjs" "$R/flows/out.vjs"
+OUT=$(mcp vejas_propose "$(literal flows/out.vjs LEVEL - 2)")
+case "$OUT" in
+  "ERR "*) ok "refused: ${OUT:4:140}" ;;
+  *) ko "a proposal took flows/out.vjs: ${OUT:0:200}" ;;
+esac
+grep -qx 'LEVEL = 1' "$S/outside.vjs" && ok "the file it leads to is as it was" || ko "the file out of the root changed"
 
 echo "── a file moved after the proposal: approving is refused, the proposal expires, audited"
 OUT=$(mcp vejas_propose "$(literal flows/route.vjs LEVEL - 3)")

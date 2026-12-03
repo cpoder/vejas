@@ -204,8 +204,13 @@ URL beside a token included. A flag, a number and `null` are
 never masked, so `REQUIRE_AUTH = false` and `PASSWORD_MIN_LENGTH = 1` show
 as they are. A proposal that adds, removes or changes a masked value is
 refused when it is submitted, and again when it is approved, on the values
-themselves and not on the text shown. A person changes a credential in the
-secret store or in the repository. The check at approval also refuses a
+themselves and not on the text shown. Of a name or a key written twice
+the last definition runs, so a proposal that adds, removes or moves a
+definition of a masked value's path, or of a path above it, among the
+others is refused the same way: it changes the value that runs, while every
+line can read the same. A number under a credential's name is not masked,
+as said above, so it shows in every change to its file. A person changes a
+credential in the secret store or in the repository. The check at approval also refuses a
 masked value changed in the queue after the change was shown, so the text
 of a change needs no fingerprint of what it masks.
 
@@ -225,14 +230,20 @@ as written by the agent, with the same escapes.
 **Nothing moves under the pointer.** The review page never draws its lists
 again on its own. A proposal or a dead letter that arrives while it is open
 waits behind "N new: show", in a corner of the window, and joins the page
-when the person asks. One decided or handled elsewhere is greyed where it
-stands. Approve takes two steps. The first click opens a confirmation, in a
+when the person asks, in a list at its end, below every card drawn, so that
+no card lands above one drawn before. The changes proposed come first on
+the page, then the dead letters, and the changes decided recently last. A
+card shows its proposal's id. One decided or handled elsewhere is greyed
+where it stands. On a narrow screen, where the menu sits above the page,
+the review count keeps its width whatever its value, so a poll that changes
+it moves no card. Approve takes two steps. The first click opens a confirmation, in a
 fixed place, that names the proposal: its file, its kind, its id and the
 counts of lines added and removed. It is bound to the id and the SHA-256
 taken at that click, its own button approves, and it closes when its
 proposal is decided elsewhere. A click within a second of the page being
 drawn, of a decision or of the confirmation opening does nothing, and
-neither does the second click of a double click.
+neither does the second click of a double click. The same holds for a dead
+letter's Replay and Discard.
 
 **An approval is bound to what was shown.** The text of a change is the kind
 and the file, then each line with its sign, a masked value read as `hidden`.
@@ -248,10 +259,16 @@ the one that was shown, and its audit record carries the hash. A proposal
 queued before proposals carried their change expires the same way, as no
 one was shown what it writes.
 
-**Approvals of one file run one at a time.** The runtime holds a lock per
-file from the baseline check to the write and the proposal's new status,
-and the queue's listing takes it to expire a proposal. It writes a file
-whole: the text to a file beside it, then a rename over it. Of two
+**Approvals of one file run one at a time.** A proposal is kept under the
+name the runtime gives its file, its path from the root: `flows//route.vjs`
+and `flows/./route.vjs` are kept as `flows/route.vjs`, and one kept under
+another name expires. The runtime holds a lock per file from the baseline
+check to the write and the proposal's new status, keyed on the file itself,
+so the names of one file share it, a link's included. The queue's listing
+takes it to expire a proposal. It writes a file whole: the text to a file
+beside it, then a rename over it. A file that is a link stays a link: the
+file it leads to is written, beside itself, and a link that leads out of
+the root is refused. Of two
 approvals of one file at once, one writes and the other is refused, as the
 file moved under it. The lock holds within one runtime; across the
 instances of a cluster, approving writes a version, and two approvals of

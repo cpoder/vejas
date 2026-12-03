@@ -17,7 +17,10 @@ A menu on the left lists the pages:
   `#focus=f:<flow>` opens the map on a flow's path.
 - **Flows**: one page per flow, for the domain expert.
 - **Watch**: Activity and To review, for the operator. The number next to To
-  review counts the dead letters and the changes waiting for a decision.
+  review counts the dead letters and the changes waiting for a decision. Past
+  99 it reads 99+, and its place is kept when there is none, so that on a
+  narrow screen, where the menu sits above the page, a new count moves
+  nothing.
 - **Setup**: connectors, services and secrets.
 
 ## A flow's page
@@ -58,14 +61,17 @@ trace id. A hop that went through can be kept as a golden test
 
 ## To review
 
+- **Changes proposed by agents**: in governed mode, each proposal with its
+  id, the whole change it makes and its evidence, to approve or reject with
+  the approval token. Approve opens a confirmation that names the proposal
+  ([governed mode](../guides/governed-mode.md)).
 - **Dead letters**: events a connector or a flow could not handle, kept
   instead of lost. Fix the cause, then replay them
   ([DLQ & replay](../guides/dlq-replay.md)).
-- **Changes proposed by agents**: in governed mode, each proposal with the
-  whole change it makes and its evidence, to approve or reject with the
-  approval token. Approve opens a confirmation that names the proposal, and
-  what arrives meanwhile waits behind "N new: show"
-  ([governed mode](../guides/governed-mode.md)).
+
+The page does not move on its own. What arrives while it is open waits
+behind "N new: show", and joins the end of the page when you ask, under
+"New since the page opened": a card already drawn keeps its place.
 
 ## Setup
 

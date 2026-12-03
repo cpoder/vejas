@@ -886,7 +886,7 @@ fn windows_from_constants(block: &mut Block, constants: &HashMap<&str, &Value>) 
 }
 
 /// A name in capitals (`MIN_TOTAL_EUR`): how a business literal is named.
-fn is_upper_name(name: &str) -> bool {
+pub(crate) fn is_upper_name(name: &str) -> bool {
     name.chars().all(|c| c.is_ascii_uppercase() || c == '_' || c.is_ascii_digit())
         && name.chars().any(|c| c.is_ascii_uppercase())
 }

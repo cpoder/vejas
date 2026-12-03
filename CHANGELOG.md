@@ -283,21 +283,29 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   rename. A version whose candidate does not parse, and a change past 500
   lines or 64 KiB, are refused then, with the reason. A credential is
   masked at its own value, at any depth of a table or a list, and the rest
-  of its entry shows; a flag, a number and `null` are never masked. A
-  proposal that changes a masked value is refused when submitted and again
-  at approval, on the values themselves: a person changes a credential in
-  the secret store or in the repository. The panel shows the whole change
+  of its entry shows; a flag, a number and `null` are never masked, even
+  under a credential's name. A proposal that changes a masked value is
+  refused when submitted and again at approval, on the values themselves,
+  and so is one that adds, removes or moves a definition of a credential
+  where its name or key is written twice, as the last one runs: a person
+  changes a credential in the secret store or in the repository. The panel shows the whole change
   before Approve: every line, raw and wrapped, the control, format and
   invisible characters and the specials from U+FFF0 as escapes
   (`\u{202E}`), and on a changed line each character outside ASCII
   marked, a combining mark escaped and a word in two scripts flagged; the
   agent's evidence comes below, marked as the agent's. The review page no
   longer draws its lists again on its own: what arrives waits behind
-  "N new: show", what is decided elsewhere is greyed where it stands.
-  Approve takes two steps, a confirmation that names the proposal (file,
-  kind, id, line counts) and is bound to the change shown; a click within
-  a second of a decision, and a double click's second, do nothing.
-  Approvals of one file run one at a time. **Breaking:**
+  "N new: show" and joins the end of the page when asked, below every
+  card drawn, the changes first and the dead letters after them; what is
+  decided elsewhere is greyed where it stands. A card shows its proposal's id, and on a narrow screen the
+  review count keeps its width. Approve takes two steps, a confirmation
+  that names the proposal (file, kind, id, line counts) and is bound to the
+  change shown; a click within a second of a draw or a decision, and a
+  double click's second, do nothing, on a dead letter's buttons too. A
+  proposal is kept under its file's path from the root, as the runtime
+  names it, and approvals of one file run one at a time, whatever name or
+  link reaches it. A flow file that is a link stays a link: approving
+  writes the file it leads to. **Breaking:**
   `POST /proposals/{id}/approve` takes `{"diff_sha256": "<hex>"}`, the
   SHA-256 of the change shown. The runtime recomputes it from the source
   and the proposal: without it the approval is refused and the proposal

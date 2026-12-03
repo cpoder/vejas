@@ -994,13 +994,37 @@ fn promote_version(
 
 // ───────────────────────── proposal queue (ADR-0024) ─────────────────────────
 
+/// The name the runtime gives the file a proposal names (ADR-0024): its path
+/// from the root, `/` between its parts, without `./`, a doubled `/` or the
+/// root in front. A proposal is kept under it, so that one file has one name
+/// in the queue, on its card and in its confirmation.
+fn proposal_name(root: &Path, file: &str) -> Option<String> {
+    unit_rel(root, &guard_path(root, file)?)
+}
+
+/// The file itself, its links followed: the file a write lands in, which two
+/// names of one file share. A path that does not exist yet is the path, its
+/// `.` parts and doubled `/` left out.
+fn real_file(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| path.components().collect())
+}
+
 /// The file a proposal names (ADR-0024), and its path from the root when it is
 /// a flow's. A flow's file in every mode. Outside a cluster a service's file
 /// too: approving the proposal writes the file the engine reads. In a cluster a
 /// promotion is a version that only a flow reads, so any other file is refused
 /// there (`overlay_refusal`). A file that declares a driver is refused in every
-/// mode (`driver_refusal`): a connector's manifest, an answering service.
+/// mode (`driver_refusal`): a connector's manifest, an answering service. A
+/// file named another way than the runtime names it is refused: a proposal is
+/// kept under that name when it is submitted (`proposal_name`), so another
+/// one can only come from the store.
 fn proposal_file(root: &Path, file: &str, clustered: bool) -> Result<(PathBuf, Option<String>), String> {
+    if let Some(name) = proposal_name(root, file).filter(|name| name != file) {
+        return Err(format!(
+            "{file} names {name} another way: a proposal names a file by its path from the root, as \
+             the runtime does (ADR-0024)"
+        ));
+    }
     if clustered {
         overlay_refusal(root, file)?;
     }
@@ -1098,19 +1122,23 @@ fn proposal_target(js: &bus::JetStream, root: &Path, file: &str, clustered: bool
 /// baseline check to the write and the proposal's new status, and the queue's
 /// listing holds it to expire a proposal, so that two approvals of one file
 /// cannot both pass the check, and none lands between a check and a write.
-/// Within this process; the file is the one the path names.
+/// Within this process. It is keyed on the file itself (`real_file`), so that
+/// every name of one file, a link's included, takes the same lock.
 fn decision_lock(root: &Path, file: &str) -> Arc<Mutex<()>> {
     static LOCKS: OnceLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> = OnceLock::new();
-    let key = guard_path(root, file).map_or_else(|| file.to_string(), |path| path.display().to_string());
+    let key = guard_path(root, file).map_or_else(|| file.to_string(), |path| real_file(&path).display().to_string());
     let mut locks = LOCKS.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
     locks.entry(key).or_default().clone()
 }
 
 /// Write a file whole or not at all: the text to a file beside it, then a
 /// rename over it, so that no reader sees it half written. It keeps the
-/// file's permissions.
+/// file's permissions. A link stays a link: the file it leads to is written,
+/// beside itself. The caller has checked the path (`guard_path`), the file a
+/// link leads to included.
 fn write_whole(path: &Path, text: &str) -> Result<(), String> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
+    let path = &real_file(path);
     let name = path.file_name().ok_or("no file name")?.to_string_lossy();
     // not a `.vjs`: nothing reads it as a unit
     let tmp = path.with_file_name(format!(".{name}.{}-{}.tmp", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
@@ -1279,7 +1307,13 @@ fn submit_proposal(
     if kind != "set_literal" && kind != "version" {
         return Err("kind must be set_literal or version".into());
     }
-    let file = payload["file"].as_str().ok_or("payload.file required")?.to_string();
+    let mut payload = payload;
+    let named = payload["file"].as_str().ok_or("payload.file required")?;
+    // kept under the name the runtime gives the file, however it is spelled
+    if let Some(name) = proposal_name(root, named) {
+        payload["file"] = json!(name);
+    }
+    let file = payload["file"].as_str().unwrap_or_default().to_string();
     let clustered = cluster::clustered();
     // the approval would be refused (`decide_proposal`): say so now, before a
     // human reads the proposal
@@ -7079,7 +7113,7 @@ fn builtin_tools(with_agent: bool) -> Vec<Value> {
         json!({"name": "vejas_canary_start", "description": "Start a canary (ADR-0021): shadow-follow a flow's LIVE traffic and diff a candidate version against the current effective version as events arrive, accumulating a diff. Read-only (shadow — no real emit). Refuses if a canary is already running for the flow. Auto-stops if the live version changes under it (reason in status). `file` is a flow's file, flows/<name>.vjs or packages/<pkg>/flows/<name>.vjs: any other is refused.", "inputSchema": obj(json!({"file": {"type": "string"}, "candidate": {"type": "string", "description": "the whole candidate VejasScript source"}}), vec!["file", "candidate"])}),
         json!({"name": "vejas_canary_status", "description": "Read a canary's accumulating diff: {running, events, changed, not_recorded, stop_reason, results:[{seq, before, after, changed, hidden?}]}. `not_recorded` counts the events left out of the comparison because a run called a system whose answer is not recorded. The replayed events are masked as the record masks them, flags and nulls kept: `hidden` names a field the code reads that the run did not see, and a rule on it may go another way live.", "inputSchema": obj(json!({"file": {"type": "string"}}), vec!["file"])}),
         json!({"name": "vejas_canary_stop", "description": "Stop a running canary for a flow (its shadow consumer exits; the last diff stays readable).", "inputSchema": obj(json!({"file": {"type": "string"}}), vec!["file"])}),
-        json!({"name": "vejas_propose", "description": "Submit a governed change PROPOSAL for a human to approve in the panel (ADR-0024) — you can propose but never approve. kind='set_literal' (payload {file, name, key, value}) or kind='version' (payload {file, candidate: whole source}). `file` is a flow's file, flows/<name>.vjs or packages/<pkg>/flows/<name>.vjs, or outside a cluster a service's file, services/<name>.vjs or packages/<pkg>/services/<name>.vjs: any other is refused, and so is a file that declares a driver, or a version whose candidate declares one. A version's candidate must parse. The proposal carries the change a person reads before approving it: a line diff of what approving writes against the source the flow runs (its version when one runs, otherwise its file), every line, a credential masked at its own value; approving writes where that source comes from. A change past 500 lines or 64 KiB is refused, so propose it in smaller parts. A proposal never changes a value the panel masks, a credential: it is refused, and a person changes one in the secret store or in the repository. Attach `evidence` you gathered (vejas_time_travel results, vejas_canary stats) — the panel shows it below the change, marked as yours, and flags 'no evidence' loudly. The proposal is pinned to the current baseline and auto-expires if a deploy/promote moves it. Returns the stored proposal (id, status:pending, change).", "inputSchema": obj(json!({"kind": {"type": "string"}, "payload": {"type": "object"}, "evidence": {"type": "object"}}), vec!["kind", "payload"])}),
+        json!({"name": "vejas_propose", "description": "Submit a governed change PROPOSAL for a human to approve in the panel (ADR-0024) — you can propose but never approve. kind='set_literal' (payload {file, name, key, value}) or kind='version' (payload {file, candidate: whole source}). `file` is a flow's file, flows/<name>.vjs or packages/<pkg>/flows/<name>.vjs, or outside a cluster a service's file, services/<name>.vjs or packages/<pkg>/services/<name>.vjs: any other is refused, and so is a file that declares a driver, or a version whose candidate declares one. The proposal is kept under the file's path from the root, as the runtime names it (flows//x.vjs is kept as flows/x.vjs). A version's candidate must parse. The proposal carries the change a person reads before approving it: a line diff of what approving writes against the source the flow runs (its version when one runs, otherwise its file), every line, a credential masked at its own value; approving writes where that source comes from. A change past 500 lines or 64 KiB is refused, so propose it in smaller parts. A proposal never changes a value the panel masks, a credential, nor which of two definitions of one runs: it is refused, and a person changes one in the secret store or in the repository. Attach `evidence` you gathered (vejas_time_travel results, vejas_canary stats) — the panel shows it below the change, marked as yours, and flags 'no evidence' loudly. The proposal is pinned to the current baseline and auto-expires if a deploy/promote moves it. Returns the stored proposal (id, status:pending, change).", "inputSchema": obj(json!({"kind": {"type": "string"}, "payload": {"type": "object"}, "evidence": {"type": "object"}}), vec!["kind", "payload"])}),
         json!({"name": "vejas_proposals", "description": "List the proposal queue with status (pending/approved/rejected/expired) and evidence. Read-only. Approve/reject are human panel actions, not tools.", "inputSchema": obj(json!({}), vec![])}),
         json!({"name": "vejas_replay_literal", "description": "Shadow-replay a proposed literal change against REAL persisted traffic: hydrate the flow's recent events from JetStream (read-only, the bus untouched — falls back to the in-memory trace ring when the stream is empty or the flow has no bus source), rerun them against the current AND the patched script, and return the before/after emit diff (with `source`: jetstream|trace-ring). `not_recorded` counts the events left out of the comparison because a run called a system whose answer is not recorded. The replayed events are masked as the record masks them, flags and nulls kept: `hidden` names a field the code reads that the run did not see, and a rule on it may go another way live. Nothing is written — promote with vejas_set_literal.", "inputSchema": obj(json!({"file": {"type": "string"}, "name": {"type": "string"}, "key": {"type": "string", "description": "entry key, or '-' for a whole constant"}, "value": {}, "n": {"type": "integer", "description": "how many recent events to replay (default 20)"}}), vec!["file", "name", "value"])}),
         json!({"name": "vejas_preview", "description": "Run a flow on its fixture and return the emitted messages plus the final pipeline.", "inputSchema": obj(json!({"file": {"type": "string"}}), vec!["file"])}),
@@ -8983,6 +9017,16 @@ mod tests {
         assert_eq!(meta.permissions().mode() & 0o777, 0o640, "the file keeps its permissions");
         let left: Vec<_> = fs::read_dir(&root).unwrap().map(|e| e.unwrap().file_name()).collect();
         assert_eq!(left, vec![std::ffi::OsString::from("route.vjs")], "nothing is left beside it");
+        // a link stays a link: the file it leads to is written, beside itself
+        fs::create_dir_all(root.join("flows")).unwrap();
+        fs::create_dir_all(root.join("lib")).unwrap();
+        fs::write(root.join("lib/real.vjs"), "LEVEL = 1\n").unwrap();
+        std::os::unix::fs::symlink("../lib/real.vjs", root.join("flows/linked.vjs")).unwrap();
+        write_whole(&root.join("flows/linked.vjs"), "LEVEL = 2\n").unwrap();
+        assert!(fs::symlink_metadata(root.join("flows/linked.vjs")).unwrap().file_type().is_symlink(), "the link is a link");
+        assert_eq!(fs::read_to_string(root.join("lib/real.vjs")).unwrap(), "LEVEL = 2\n", "the file it leads to holds the text");
+        let beside: Vec<_> = fs::read_dir(root.join("lib")).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(beside, vec![std::ffi::OsString::from("real.vjs")], "nothing is left beside the file");
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -10375,10 +10419,9 @@ mod governed_doors_tests {
         }
         // a flow's file in every mode, with the path its version is kept under
         for clustered in [false, true] {
-            for file in ["flows/f.vjs", "./flows/f.vjs", "packages/p/flows/g.vjs"] {
-                let rel = file.trim_start_matches("./");
+            for file in ["flows/f.vjs", "packages/p/flows/g.vjs"] {
                 let got = proposal_file(&root, file, clustered).expect(file);
-                assert_eq!(got, (root.join(rel), Some(rel.to_string())), "{file}, clustered {clustered}");
+                assert_eq!(got, (root.join(file), Some(file.to_string())), "{file}, clustered {clustered}");
             }
         }
         // a service's file outside a cluster: its baseline is the file
@@ -10402,6 +10445,63 @@ mod governed_doors_tests {
             let says = if file.starts_with("flows/") { "declares the driver" } else { "clustered: " };
             assert!(why.contains(says), "{file}, clustered: {why}");
         }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_proposal_names_its_file_as_the_runtime_does() {
+        let root = scratch("proposal-name");
+        for dir in ["flows", "lib", "services"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        fs::write(root.join("flows/route.vjs"), "LEVEL = 1\n").unwrap();
+        fs::write(root.join("services/s.vjs"), "N = 1\n").unwrap();
+        let abs = root.join("flows/route.vjs").to_str().unwrap().to_string();
+        // every spelling of one file has one name: the path from the root
+        for file in ["flows/route.vjs", "./flows/route.vjs", "flows//route.vjs", "flows/./route.vjs", abs.as_str()] {
+            assert_eq!(proposal_name(&root, file).as_deref(), Some("flows/route.vjs"), "{file}");
+        }
+        assert_eq!(proposal_name(&root, "services//s.vjs").as_deref(), Some("services/s.vjs"));
+        // under another spelling a proposal is refused, with the name to use
+        for clustered in [false, true] {
+            for file in ["./flows/route.vjs", "flows//route.vjs", "flows/./route.vjs", abs.as_str()] {
+                let why = proposal_file(&root, file, clustered).expect_err(file);
+                assert!(why.contains("names flows/route.vjs another way"), "{file}, clustered {clustered}: {why}");
+            }
+        }
+        let why = proposal_file(&root, "services//s.vjs", false).expect_err("a service's other spelling");
+        assert!(why.contains("names services/s.vjs another way"), "{why}");
+        // a link is named by its own path, and one that leads out of the root
+        // is no file a proposal takes
+        let outside = scratch("proposal-name-outside");
+        fs::write(outside.join("x.vjs"), "LEVEL = 1\n").unwrap();
+        std::os::unix::fs::symlink(outside.join("x.vjs"), root.join("flows/out.vjs")).unwrap();
+        std::os::unix::fs::symlink("../lib/real.vjs", root.join("flows/linked.vjs")).unwrap();
+        fs::write(root.join("lib/real.vjs"), "LEVEL = 1\n").unwrap();
+        assert_eq!(proposal_name(&root, "flows/out.vjs"), None);
+        for clustered in [false, true] {
+            let why = proposal_file(&root, "flows/out.vjs", clustered).expect_err("a link out of the root");
+            assert!(why.contains("is not a flow"), "clustered {clustered}: {why}");
+        }
+        assert_eq!(proposal_name(&root, "flows/linked.vjs").as_deref(), Some("flows/linked.vjs"));
+        assert!(proposal_file(&root, "flows/linked.vjs", false).is_ok());
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn every_name_of_one_file_takes_one_lock() {
+        let root = scratch("decision-lock");
+        fs::create_dir_all(root.join("flows")).unwrap();
+        fs::write(root.join("flows/route.vjs"), "LEVEL = 1\n").unwrap();
+        fs::write(root.join("flows/other.vjs"), "LEVEL = 1\n").unwrap();
+        std::os::unix::fs::symlink("route.vjs", root.join("flows/alias.vjs")).unwrap();
+        let lock = decision_lock(&root, "flows/route.vjs");
+        let abs = root.join("flows/route.vjs").to_str().unwrap().to_string();
+        for file in ["flows//route.vjs", "flows/./route.vjs", "./flows/route.vjs", abs.as_str(), "flows/alias.vjs"] {
+            assert!(Arc::ptr_eq(&lock, &decision_lock(&root, file)), "{file} takes another lock");
+        }
+        assert!(!Arc::ptr_eq(&lock, &decision_lock(&root, "flows/other.vjs")), "another file, another lock");
         let _ = fs::remove_dir_all(&root);
     }
 
