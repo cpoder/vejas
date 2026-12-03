@@ -201,6 +201,12 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   without `VEJAS_TOKEN`, which left `/api` and `/mcp` open, and the guide
   said it refused a shared token when it did not. `VEJAS_TOKEN` still opens
   `/api` and `POST /reload`: the governed-mode guide lists what stays open.
+- **`VEJAS_REQUIRE_APPROVAL` and `VEJAS_CLUSTER` take `1`, `true`, `0` or
+  `false`, or no value.** **Breaking:** the runtime refuses to start on any
+  other value and names the variable and the value it read. `yes`, `TRUE`,
+  or `1 ` with a space from an env file used to read as off without a word:
+  a runtime with no governance, or one instance running its files while its
+  peers ran promoted versions.
 - **`vejas_vpl_check` reads a `.vpl` file in `detects/` or a package's
   `detects/`, 1 MiB at most.** It used to read any path the host allowed,
   `/etc/passwd`, or `/dev/zero` until the instance ran out of memory, and

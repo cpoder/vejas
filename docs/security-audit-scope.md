@@ -77,7 +77,9 @@ pressure-test.
 - **Known open doors:** `VEJAS_TOKEN` also opens the business API (`/api`
   flows run live) and `POST /reload`, so an agent that holds it and reaches
   the port over plain HTTP calls both. When `VEJAS_TENANT` is set, the
-  control channel (`docs/CONTROL.md`) runs `probe` and `reload` for whoever
+  control channel (`docs/CONTROL.md`) runs `probe` (a connector's probe, which
+  can act on the system it reaches), `reload`, `restart` (a unit) and
+  `rotate_requested` (a secret flagged for rotation in the panel) for whoever
   publishes on its command subject: the operator's hub, or anything else on
   the local bus. Until 2026-12 the claimed invariant said every
   mutation was refused, while `sap_call`, `sap_send_idoc`,

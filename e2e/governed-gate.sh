@@ -12,7 +12,10 @@
 #     sap_send_idoc, vejas_test_connector) or changes what runs (vejas_reload)
 #     is refused with a reason, and so is a tool the list does not name;
 #   - testing a connector over HTTP is a human act, on the approval token, as
-#     probing a held message is: a probe can act on the system it reaches.
+#     probing a held message is: a probe can act on the system it reaches;
+#   - VEJAS_REQUIRE_APPROVAL and VEJAS_CLUSTER take 1, true, 0 or false. Any
+#     other value stops the start, naming the variable and the value: an env
+#     file's `yes` once started a runtime with no governance, and said nothing.
 #   e2e/governed-gate.sh
 set -uo pipefail
 cd "$(dirname "$0")/.."
@@ -53,6 +56,20 @@ refuses "VEJAS_APPROVAL_TOKEN is not" VEJAS_TOKEN="$AGENT" \
   && ok "no VEJAS_APPROVAL_TOKEN: refuses to start" || ko "starts governed without VEJAS_APPROVAL_TOKEN"
 refuses "are equal" VEJAS_TOKEN="$AGENT" VEJAS_APPROVAL_TOKEN="$AGENT" \
   && ok "one value for both tokens: refuses to start" || ko "starts governed with VEJAS_TOKEN = VEJAS_APPROVAL_TOKEN"
+
+echo "── a yes-or-no setting takes 1, true, 0 or false: any other value stops the start"
+for set in "VEJAS_REQUIRE_APPROVAL=yes" "VEJAS_REQUIRE_APPROVAL=TRUE" "VEJAS_CLUSTER=on" "VEJAS_CLUSTER=1 "; do
+  name=${set%%=*}; value=${set#*=}
+  env -u VEJAS_TOKEN -u VEJAS_APPROVAL_TOKEN -u VEJAS_REQUIRE_APPROVAL -u VEJAS_CLUSTER "$set" \
+    VEJAS_ROOT="$R" VEJAS_HTTP_ADDR="127.0.0.1:$(free_port)" NATS_URL=nats://127.0.0.1:1 \
+    timeout 10 "$BIN" > "$S/start.log" 2>&1
+  code=$?
+  if [ "$code" = 1 ] && grep -qF "$name is \"$value\": " "$S/start.log"; then
+    ok "$name=\"$value\": refuses to start, naming both"
+  else
+    ko "$name=\"$value\": exit $code, $(tail -2 "$S/start.log")"
+  fi
+done
 
 # a server of its own, on a port the system picks and its log names
 nats-server -js -sd "$S/n" -a 127.0.0.1 -p -1 > "$S/nats.out" 2>&1 & NP=$!

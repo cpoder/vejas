@@ -1320,10 +1320,10 @@ fn hold_act(registry: &Registry, flow: Option<&str>, release: bool, actor: &str)
 /// mutation is refused — the caller submits a proposal a human approves instead.
 /// Gates EVERY mutating path (MCP tools AND raw HTTP), not just the MCP door: an
 /// agent with HTTP access would otherwise walk through the other one.
+/// Governed mode (ADR-0024). A value `flag` refuses stops the start, so here
+/// it is only ever 1, true, 0, false or unset.
 fn require_approval() -> bool {
-    env::var("VEJAS_REQUIRE_APPROVAL")
-        .map(|v| v == "1" || v == "true")
-        .unwrap_or(false)
+    vejas_connector::lease::flag("VEJAS_REQUIRE_APPROVAL").unwrap_or(false)
 }
 const APPROVAL_REQUIRED: &str = "approval required: submit a proposal (vejas_propose, or the panel) — \
      a human approves it, see ADR-0024";
@@ -8153,6 +8153,17 @@ fn main() {
     let addr = env::var("VEJAS_HTTP_ADDR").unwrap_or_else(|_| DEFAULT_HTTP_ADDR.into());
     let registry: Registry = Arc::new(Mutex::new(HashMap::new()));
 
+    // A yes-or-no setting takes 1, true, 0 or false. Any other value used to
+    // read as no without a word: `VEJAS_REQUIRE_APPROVAL=yes` started a runtime
+    // with no governance, and `VEJAS_CLUSTER=TRUE` one instance that ran its
+    // files while its peers ran promoted versions.
+    for name in ["VEJAS_REQUIRE_APPROVAL", "VEJAS_CLUSTER"] {
+        if let Err(why) = vejas_connector::lease::flag(name) {
+            eprintln!("[vejas] {why}");
+            std::process::exit(1);
+        }
+    }
+
     // Governed-change mode (ADR-0024): refuse to boot without both credentials, or
     // with one value for both. A governance mode whose approve door shares the
     // agent's VEJAS_TOKEN is a governance mode in name only (the agent that
@@ -9942,11 +9953,12 @@ mod governed_doors_tests {
             fs::write(root.join(file), "const N = 1\n").unwrap();
         }
         fs::write(root.join("flows/fixtures/f.json"), "{}").unwrap();
+        fs::write(root.join("flows/x.json"), "{}").unwrap();
         for file in ["flows/f.vjs", "./flows/f.vjs", "packages/p/flows/g.vjs"] {
             assert!(overlay_refusal(&root, file).is_ok(), "{file}");
         }
         assert!(overlay_refusal(&root, root.join("flows/f.vjs").to_str().unwrap()).is_ok());
-        for file in ["services/s.vjs", "packages/p/services/t.vjs", "connectors/c.vjs", "flows/_helper.vjs", "flows/fixtures/f.json", "flows/../services/s.vjs", "/etc/passwd"] {
+        for file in ["services/s.vjs", "packages/p/services/t.vjs", "connectors/c.vjs", "flows/_helper.vjs", "flows/fixtures/f.json", "flows/x.json", "flows/../services/s.vjs", "/etc/passwd"] {
             let why = overlay_refusal(&root, file).expect_err(file);
             assert!(why.contains("is not a flow"), "{file}: {why}");
         }
