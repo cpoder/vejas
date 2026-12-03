@@ -14,7 +14,7 @@ use crate::{
             FetchRequestTopic, FetchResponse, FetchResponseAbortedTransaction,
             FetchResponsePartition, IsolationLevel, ListOffsetsRequest,
             ListOffsetsRequestPartition, ListOffsetsRequestTopic, ListOffsetsResponse,
-            ListOffsetsResponsePartition, NORMAL_CONSUMER, ProduceRequest,
+            ListOffsetsResponsePartition, MetadataResponse, NORMAL_CONSUMER, ProduceRequest,
             ProduceRequestPartitionData, ProduceRequestTopicData, ProduceResponse,
         },
         primitives::*,
@@ -219,12 +219,13 @@ impl RawFetch {
     }
 
     /// Reads the batches, within
-    /// [`ClientBuilder::max_decoded_bytes`](crate::client::ClientBuilder::max_decoded_bytes),
-    /// as [`PartitionClient::fetch`] reads them, and fails as it fails for
-    /// its records: [`Error::BatchRefused`] for a first batch that cannot be
-    /// read or that goes past the limit alone. It takes the CPU and the
-    /// memory of the fetch, and no runtime: a consumer may run it on a thread
-    /// of its own, and bound how many fetches decode at once.
+    /// [`ClientBuilder::max_decoded_bytes`](crate::client::ClientBuilder::max_decoded_bytes).
+    /// A whole batch that cannot be read, or that goes past the limit alone,
+    /// or whose offsets the log does not have, is handed out as
+    /// [`Fetched::Refused`] at its place, and the reading goes on past it
+    /// ([`read_record_set`]). It takes the CPU and the memory of the fetch,
+    /// and no runtime: a consumer may run it on a thread of its own, and
+    /// bound how many fetches decode at once.
     pub fn decode(self) -> Result<DecodedFetch> {
         decode_fetched(
             &self.topic,
@@ -246,7 +247,13 @@ impl RawFetch {
 /// markers are left out, as [`PartitionClient::fetch`] leaves them out. Its
 /// `Debug` gives counts, not the records.
 pub struct DecodedFetch {
+    topic: String,
+    partition: i32,
     batches: std::vec::IntoIter<RecordBatch>,
+    /// How many of `batches` were taken.
+    taken: usize,
+    /// The batches that cannot be read, each at its place among `batches`.
+    refused: std::iter::Peekable<std::vec::IntoIter<Refused>>,
     open: Option<OpenBatch>,
     request_offset: i64,
     aborted: std::iter::Peekable<std::vec::IntoIter<(i64, i64)>>,
@@ -284,6 +291,101 @@ pub struct FetchedRecord {
     /// so a consumer never got past the record; [`PartitionClient::fetch`]
     /// still fails there.
     pub timestamp_millis: Option<i64>,
+}
+
+/// Vejas patch (ADR-0044): what a [`DecodedFetch`] hands out, in the order of
+/// the record set.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Fetched {
+    /// A batch read whole: its offsets, before its records. A transaction
+    /// marker, and a batch of an aborted transaction, are batches whose
+    /// records are not handed out; a batch before the offset fetched is
+    /// handed out too, without its records.
+    Batch { first_offset: i64, last_offset: i64 },
+    /// A record, from the offset fetched on.
+    Record(FetchedRecord),
+    /// A whole batch that cannot be read, at its place.
+    Refused(RefusedBatch),
+}
+
+/// Vejas patch (ADR-0044): a whole batch of a fetch that cannot be read. It
+/// stays in the partition, and a fetch from an offset inside it meets it
+/// first; a broker that finds a batch by the last offset its header gives
+/// (Kafka 3.x) sends it first for an offset after it too, while that header
+/// claims more than the batch holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefusedBatch {
+    /// Its first offset, from its header, which its CRC does not cover.
+    pub first_offset: i64,
+    /// Its last offset, from its header, when its CRC, which covers it,
+    /// holds and the log has its offsets.
+    pub last_offset: Option<i64>,
+    /// Its last offset as its header gives it, when its CRC fails: a hint,
+    /// that nothing checks, given only when it is above `first_offset`. A
+    /// last offset delta of `i32::MAX` points 2^31 offsets ahead.
+    pub unverified_last_offset: Option<i64>,
+    /// What follows it in the response. A batch whose CRC holds bounds it.
+    pub after: After,
+    /// Its size on the wire, in bytes: its length field and the 12 bytes
+    /// before it. The record set was split by it, CRC or not.
+    pub size: usize,
+    /// Whether its CRC holds.
+    pub crc_holds: bool,
+    pub reason: BatchRefusal,
+}
+
+pub use crate::protocol::record::After;
+
+impl RefusedBatch {
+    fn new(refused: Refused) -> Self {
+        let Refused { batch, after, .. } = refused;
+        let reason = if let Some(e) = DecodeLimitExceeded::find(&batch.error) {
+            BatchRefusal::DecodeLimit { limit: e.limit }
+        } else if let Some(e) = OffsetsOutsideLog::find(&batch.error) {
+            BatchRefusal::OffsetsOutsideLog(e)
+        } else {
+            BatchRefusal::Malformed(batch.error.to_string())
+        };
+        Self {
+            first_offset: batch.base_offset,
+            last_offset: batch.last_offset,
+            unverified_last_offset: batch.unverified_last_offset,
+            after,
+            size: batch.size,
+            crc_holds: batch.crc_holds,
+            reason,
+        }
+    }
+
+    /// Whether it is a batch the log took while the broker read the fetch,
+    /// after the broker read the high watermark it sent: it starts at `at`,
+    /// where the fetch goes on, and `at` is that high watermark. The next
+    /// fetch reads it.
+    pub fn appended_while_read(&self, at: i64, high_watermark: i64) -> bool {
+        matches!(
+            self.reason,
+            BatchRefusal::OffsetsOutsideLog(OffsetsOutsideLog {
+                previous_last_offset: None,
+                ..
+            })
+        ) && self.first_offset == at
+            && at == high_watermark
+    }
+
+    /// The error [`PartitionClient::fetch`] fails with when it meets the
+    /// batch first.
+    fn into_error(self, topic: &str, partition: i32, high_watermark: i64) -> Error {
+        Error::BatchRefused {
+            topic: topic.to_owned(),
+            partition,
+            first_offset: self.first_offset,
+            last_offset: self.last_offset,
+            unverified_last_offset: self.unverified_last_offset,
+            high_watermark,
+            batch_size: self.size,
+            reason: self.reason,
+        }
+    }
 }
 
 impl std::fmt::Debug for RawFetch {
@@ -438,7 +540,9 @@ impl PartitionClient {
     /// once decoded: the fetch stops before the batch that would go past it,
     /// or before a batch that cannot be read, and hands out the records before
     /// it. A first batch that cannot be read, or that goes past the limit
-    /// alone, is an [`Error::BatchRefused`] that gives its offsets.
+    /// alone, or whose offsets the log does not have, is an
+    /// [`Error::BatchRefused`] that gives its offsets. [`RawFetch::decode`]
+    /// reads past such a batch instead, and says what follows it.
     pub async fn fetch(
         &self,
         offset: i64,
@@ -571,6 +675,27 @@ impl PartitionClient {
             .brokers
             .request_metadata(&metadata_mode, Some(vec![self.topic.clone()]))
             .await?;
+
+        // Vejas patch (ADR-0044): the cache holds the topics as the client
+        // saw them when it was built, and only a request for every topic
+        // fills it again. A partition added to the topic since is missing
+        // from it, and the error below came back from the cache on every
+        // try. Such an entry is invalidated, and the topic asked of a broker.
+        let (metadata, r#gen) = match r#gen {
+            Some(cached) if !holds_partition(&metadata, &self.topic, self.partition) => {
+                self.brokers.invalidate_metadata_cache(
+                    "partition client: a partition the cached metadata does not have",
+                    cached,
+                );
+                self.brokers
+                    .request_metadata(
+                        &MetadataLookupMode::ArbitraryBroker,
+                        Some(vec![self.topic.clone()]),
+                    )
+                    .await?
+            }
+            _ => (metadata, r#gen),
+        };
 
         let topic = metadata
             .topics
@@ -1072,26 +1197,11 @@ fn decode_fetched(
 ) -> Result<DecodedFetch> {
     let budget = DecodeBudget::new(max_decoded_bytes);
     let high_watermark = fetched.high_watermark.0;
-    let set = read_record_set(&fetched.records, &budget).map_err(|e| {
+    let set = read_record_set(&fetched.records, &budget, Some(high_watermark)).map_err(|e| {
         Error::InvalidResponse(format!(
             "Fetch at offset {offset} of {topic}/{partition}: {e}"
         ))
     })?;
-    if let (Some(unread), true) = (&set.unread, set.batches.is_empty()) {
-        return Err(Error::BatchRefused {
-            topic: topic.to_owned(),
-            partition,
-            first_offset: unread.base_offset,
-            last_offset: unread.last_offset,
-            unverified_last_offset: unread.unverified_last_offset,
-            high_watermark,
-            batch_size: unread.size,
-            reason: match DecodeLimitExceeded::find(&unread.error) {
-                Some(e) => BatchRefusal::DecodeLimit { limit: e.limit },
-                None => BatchRefusal::Malformed(unread.error.to_string()),
-            },
-        });
-    }
     // the response's bytes go before a record is handed out: the batches
     // hold what was read from them
     let FetchResponsePartition {
@@ -1100,14 +1210,13 @@ fn decode_fetched(
         ..
     } = fetched;
     drop(records);
-    // the batches before one that cannot be read are handed out, and the next
-    // fetch starts at it, and meets it first
-    Ok(DecodedFetch::new(
-        set.batches,
-        offset,
-        &aborted_transactions,
-        high_watermark,
-    ))
+    // a batch whose budget stopped the reading is not handed out: the next
+    // fetch starts at it
+    let mut decoded = DecodedFetch::new(set.batches, offset, &aborted_transactions, high_watermark);
+    decoded.topic = topic.to_owned();
+    decoded.partition = partition;
+    decoded.refused = set.refused.into_iter().peekable();
+    Ok(decoded)
 }
 
 /// Vejas patch (ADR-0044): the records of a fetched partition, read within
@@ -1121,6 +1230,16 @@ fn read_fetched(
     max_decoded_bytes: usize,
 ) -> Result<FetchedRecords> {
     decode_fetched(topic, partition, fetched, offset, max_decoded_bytes)?.into_fetched_records()
+}
+
+/// Vejas patch (ADR-0044): whether a metadata response describes `partition`
+/// of `topic`.
+fn holds_partition(metadata: &MetadataResponse, topic: &str, partition: i32) -> bool {
+    metadata
+        .topics
+        .iter()
+        .filter(|t| t.name.0 == topic)
+        .any(|t| t.partitions.iter().any(|p| p.partition_index.0 == partition))
 }
 
 /// Vejas patch (ADR-0044): the offset after the last batch read, or the offset
@@ -1180,7 +1299,11 @@ impl DecodedFetch {
             .collect();
         aborted.sort_unstable();
         Self {
+            topic: String::new(),
+            partition: 0,
             batches: batches.into_iter(),
+            taken: 0,
+            refused: Vec::new().into_iter().peekable(),
             open: None,
             request_offset,
             aborted: aborted.into_iter().peekable(),
@@ -1191,9 +1314,11 @@ impl DecodedFetch {
         }
     }
 
-    /// Where the next fetch starts: past every batch this one read, the
-    /// records it leaves out included. A fetch that got only transaction
-    /// markers, or aborted records, hands out no record and still moves on.
+    /// Past every batch this one read, the records it leaves out included:
+    /// a fetch that got only transaction markers, or aborted records, hands
+    /// out no record and still moves on. A batch that cannot be read, among
+    /// them or after them, is the consumer's to settle ([`Fetched::Refused`]):
+    /// where the next fetch starts is then the consumer's to say.
     pub fn next_offset(&self) -> i64 {
         self.next_offset
     }
@@ -1255,11 +1380,34 @@ impl DecodedFetch {
     /// Every record in one list, its time a date, as upstream's fetch hands
     /// them out. The list is allocated once, for the most the batches hold:
     /// it does not double as it grows.
-    fn into_fetched_records(self) -> Result<FetchedRecords> {
-        let (next_offset, high_watermark) = (self.next_offset, self.high_watermark);
+    ///
+    /// It stops at a batch that cannot be read, and the next fetch starts
+    /// there; when it is the first, the fetch fails with
+    /// [`Error::BatchRefused`]. A batch at the high watermark that starts
+    /// where the fetch goes on is one the log took while the broker read it,
+    /// after it read the high watermark: it stops there too, with no error,
+    /// for the next fetch to read.
+    fn into_fetched_records(mut self) -> Result<FetchedRecords> {
+        let (mut next_offset, high_watermark) = (self.next_offset, self.high_watermark);
         let mut records = Vec::with_capacity(self.left);
-        for record in self {
-            records.push(record.into_record_and_offset()?);
+        // past the last batch read: where the next fetch starts, when a batch
+        // that cannot be read comes next
+        let mut read_to = None;
+        while let Some(fetched) = self.next() {
+            match fetched {
+                Fetched::Batch { last_offset, .. } => {
+                    read_to = Some(last_offset.saturating_add(1).max(self.request_offset));
+                }
+                Fetched::Record(record) => records.push(record.into_record_and_offset()?),
+                Fetched::Refused(refused) => {
+                    let at = read_to.unwrap_or(self.request_offset);
+                    if read_to.is_none() && !refused.appended_while_read(at, high_watermark) {
+                        return Err(refused.into_error(&self.topic, self.partition, high_watermark));
+                    }
+                    next_offset = at;
+                    break;
+                }
+            }
         }
         Ok(FetchedRecords {
             records,
@@ -1270,29 +1418,38 @@ impl DecodedFetch {
 }
 
 impl Iterator for DecodedFetch {
-    type Item = FetchedRecord;
+    type Item = Fetched;
 
-    fn next(&mut self) -> Option<FetchedRecord> {
-        loop {
-            if let Some(open) = &mut self.open {
-                for record in open.records.by_ref() {
-                    self.left -= 1;
-                    let offset = open
-                        .base_offset
-                        .saturating_add(i64::from(record.offset_delta));
-                    if offset < self.request_offset {
-                        // Kafka does not split record batches on the server side, so we need to do this filtering on
-                        // the client side
-                        continue;
-                    }
-                    return Some(open.hand_out(record, offset));
+    fn next(&mut self) -> Option<Fetched> {
+        if let Some(open) = &mut self.open {
+            for record in open.records.by_ref() {
+                self.left -= 1;
+                let offset = open
+                    .base_offset
+                    .saturating_add(i64::from(record.offset_delta));
+                if offset < self.request_offset {
+                    // Kafka does not split record batches on the server side, so we need to do this filtering on
+                    // the client side
+                    continue;
                 }
-                // the batch's list goes with it
-                self.open = None;
+                return Some(Fetched::Record(open.hand_out(record, offset)));
             }
-            let batch = self.batches.next()?;
-            self.open = self.admit(batch);
+            // the batch's list goes with it
+            self.open = None;
         }
+        let taken = self.taken;
+        if let Some(refused) = self.refused.next_if(|r| r.at == taken) {
+            return Some(Fetched::Refused(RefusedBatch::new(refused)));
+        }
+        let batch = self.batches.next()?;
+        self.taken += 1;
+        let first_offset = batch.base_offset;
+        let last_offset = first_offset.saturating_add(i64::from(batch.last_offset_delta));
+        self.open = self.admit(batch);
+        Some(Fetched::Batch {
+            first_offset,
+            last_offset,
+        })
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
@@ -1508,6 +1665,39 @@ fn process_delete_records_response(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::messages::{MetadataResponsePartition, MetadataResponseTopic};
+
+    // A partition added to a topic after the client cached its metadata is
+    // not in the cached entry: the partition client then asks a broker.
+    #[test]
+    fn a_partition_missing_from_metadata_is_seen_missing() {
+        let topic = |name: &str, parts: i32| MetadataResponseTopic {
+            name: String_(name.to_string()),
+            error: None,
+            is_internal: None,
+            partitions: (0..parts)
+                .map(|p| MetadataResponsePartition {
+                    error: None,
+                    partition_index: Int32(p),
+                    leader_id: Int32(1),
+                    replica_nodes: Array(Some(vec![Int32(1)])),
+                    isr_nodes: Array(Some(vec![Int32(1)])),
+                })
+                .collect(),
+        };
+        let metadata = MetadataResponse {
+            throttle_time_ms: None,
+            brokers: vec![],
+            cluster_id: None,
+            controller_id: None,
+            topics: vec![topic("orders", 1), topic("audit", 4)],
+        };
+        assert!(holds_partition(&metadata, "orders", 0));
+        assert!(!holds_partition(&metadata, "orders", 1));
+        assert!(holds_partition(&metadata, "audit", 3));
+        assert!(!holds_partition(&metadata, "audit", 4));
+        assert!(!holds_partition(&metadata, "billing", 0));
+    }
 
     fn batch(timestamp_type: RecordBatchTimestampType) -> RecordBatch {
         let header = |key: &str, value: &[u8]| RecordHeader {
@@ -1729,9 +1919,10 @@ mod tests {
         let set = read_record_set(
             &partition.records,
             &DecodeBudget::new(DEFAULT_MAX_DECODED_BYTES),
+            None,
         )
         .unwrap();
-        assert!(set.unread.is_none(), "{:?}", set.unread);
+        assert!(set.refused.is_empty() && set.stopped.is_none(), "{set:?}");
         let markers: Vec<(i64, i64, ControlBatchRecord)> = set
             .batches
             .iter()
@@ -1764,6 +1955,7 @@ mod tests {
             let set = read_record_set(
                 &partition.records,
                 &DecodeBudget::new(DEFAULT_MAX_DECODED_BYTES),
+                None,
             )
             .unwrap();
             let next = next_offset(&set.batches, offset);
@@ -1804,6 +1996,7 @@ mod tests {
         let set = read_record_set(
             &partition.records,
             &DecodeBudget::new(DEFAULT_MAX_DECODED_BYTES),
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -1820,6 +2013,7 @@ mod tests {
         let set = read_record_set(
             &partition.records,
             &DecodeBudget::new(DEFAULT_MAX_DECODED_BYTES),
+            None,
         )
         .unwrap();
         // offsets 10 to 12: an aborted batch, then two markers
@@ -2013,7 +2207,7 @@ mod tests {
         let decoded = std::thread::spawn(move || {
             let decoded = fetch.decode().unwrap();
             let (next, high) = (decoded.next_offset(), decoded.high_watermark());
-            (decoded.collect::<Vec<FetchedRecord>>(), next, high)
+            (records_of(decoded).collect::<Vec<FetchedRecord>>(), next, high)
         })
         .join()
         .unwrap();
@@ -2054,7 +2248,7 @@ mod tests {
             .decode()
             .unwrap();
         assert_eq!((given.next_offset(), given.high_watermark()), (14, 14));
-        assert_eq!(given.count(), 10, "the aborted records with the others");
+        assert_eq!(records_of(given).count(), 10, "the aborted records with the others");
     }
 
     /// Vejas patch (ADR-0044): a time the batch's first time and the record's
@@ -2097,8 +2291,7 @@ mod tests {
             records: records.clone(),
         };
         let times: Vec<Option<i64>> =
-            decode_fetched("t", 0, partition(), 0, DEFAULT_MAX_DECODED_BYTES)
-                .unwrap()
+            records_of(decode_fetched("t", 0, partition(), 0, DEFAULT_MAX_DECODED_BYTES).unwrap())
                 .map(|r| r.timestamp_millis)
                 .collect();
         assert_eq!(times, vec![None, Some(i64::MAX - 20)]);
@@ -2162,8 +2355,7 @@ mod tests {
         // handed out one at a time, each dropped: the batches alone
         let given = partition();
         let (count, lazy) = heap::peak(move || {
-            decode_fetched("t", 0, given, 0, DEFAULT_MAX_DECODED_BYTES)
-                .unwrap()
+            records_of(decode_fetched("t", 0, given, 0, DEFAULT_MAX_DECODED_BYTES).unwrap())
                 .fold(0, |count, record| {
                     assert!(record.value.is_none());
                     count + 1
@@ -2298,6 +2490,131 @@ mod tests {
             }
             e => panic!("{e}"),
         }
+    }
+
+    /// The records a decoded fetch hands out, the batches' offsets left out.
+    fn records_of(decoded: DecodedFetch) -> impl Iterator<Item = FetchedRecord> {
+        decoded.filter_map(|fetched| match fetched {
+            Fetched::Record(record) => Some(record),
+            _ => None,
+        })
+    }
+
+    /// A batch of `count` records from `base`, as a broker sends it.
+    fn written(base: i64, count: i32) -> Vec<u8> {
+        use crate::protocol::traits::WriteType;
+        let mut data = vec![];
+        RecordBatch {
+            base_offset: base,
+            partition_leader_epoch: 0,
+            last_offset_delta: count - 1,
+            first_timestamp: 0,
+            max_timestamp: 0,
+            producer_id: -1,
+            producer_epoch: -1,
+            base_sequence: -1,
+            records: ControlBatchOrRecords::Records(
+                (0..count)
+                    .map(|i| ProtocolRecord {
+                        timestamp_delta: 0,
+                        offset_delta: i,
+                        key: None,
+                        value: Some(format!("v{}", base + i64::from(i)).into_bytes()),
+                        headers: vec![],
+                    })
+                    .collect(),
+            ),
+            compression: RecordBatchCompression::NoCompression,
+            is_transactional: false,
+            timestamp_type: RecordBatchTimestampType::CreateTime,
+        }
+        .write(&mut data)
+        .unwrap();
+        data
+    }
+
+    fn broken(mut batch: Vec<u8>) -> Vec<u8> {
+        let at = batch.len() - 1;
+        batch[at] ^= 0x01;
+        batch
+    }
+
+    /// What a decoded fetch hands out, in short: `B` a batch, `R` a record,
+    /// `X` a batch that cannot be read and what follows it.
+    fn items(decoded: DecodedFetch) -> Vec<String> {
+        decoded
+            .map(|fetched| match fetched {
+                Fetched::Batch { first_offset, last_offset } => format!("B{first_offset}-{last_offset}"),
+                Fetched::Record(r) => format!("R{}", r.offset),
+                Fetched::Refused(r) => format!("X{} {:?}", r.first_offset, r.after),
+            })
+            .collect()
+    }
+
+    /// Vejas patch (ADR-0044): a batch that cannot be read is handed out at
+    /// its place, with what follows it, and the batches after it are read.
+    /// Upstream stopped there, and a fetch from that offset met it first
+    /// again: the readable batches after it were never handed out.
+    #[test]
+    fn a_decoded_fetch_reads_on_past_a_batch_it_cannot_read() {
+        let set = [written(0, 2), broken(written(2, 1)), written(3, 2), broken(written(5, 1))].concat();
+        let decoded = RawFetch::from_record_set("t", 0, 1, 6, set.clone(), DEFAULT_MAX_DECODED_BYTES)
+            .decode()
+            .unwrap();
+        assert_eq!(
+            items(decoded),
+            ["B0-1", "R1", "X2 Batch(3)", "B3-4", "R3", "R4", "X5 Nothing"]
+        );
+
+        // the list of upstream's fetch stops at it, and the next fetch starts
+        // there; met first, it is an error, as before
+        let fetched = RawFetch::from_record_set("t", 0, 0, 6, set.clone(), DEFAULT_MAX_DECODED_BYTES)
+            .decode()
+            .unwrap()
+            .into_fetched_records()
+            .unwrap();
+        assert_eq!((fetched.records.len(), fetched.next_offset), (2, 2));
+        let first = [broken(written(2, 1)), written(3, 2)].concat();
+        match RawFetch::from_record_set("t", 0, 2, 6, first, DEFAULT_MAX_DECODED_BYTES)
+            .decode()
+            .unwrap()
+            .into_fetched_records()
+        {
+            Err(Error::BatchRefused { first_offset: 2, last_offset: None, .. }) => {}
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Vejas patch (ADR-0044): a batch whose offsets reach the high watermark
+    /// is not handed out. One that starts at it, where the fetch goes on, is
+    /// one the log took while the broker read, after the broker read its high
+    /// watermark: upstream's fetch stops there for the next fetch to read it,
+    /// with no error. Any other is refused.
+    #[test]
+    fn a_batch_past_the_high_watermark_is_not_handed_out() {
+        let list = |offset: i64, set: Vec<u8>| {
+            RawFetch::from_record_set("t", 0, offset, 5, set, DEFAULT_MAX_DECODED_BYTES)
+                .decode()
+                .unwrap()
+                .into_fetched_records()
+        };
+        // appended while the broker read: at the high watermark, where the
+        // fetch goes on
+        let fetched = list(3, [written(3, 2), written(5, 2)].concat()).unwrap();
+        assert_eq!((fetched.records.len(), fetched.next_offset), (2, 5));
+        let fetched = list(5, written(5, 2)).unwrap();
+        assert_eq!((fetched.records.len(), fetched.next_offset), (0, 5));
+        // made up: past the high watermark, past where the fetch goes on
+        match list(3, written(1_000_000, 2)) {
+            Err(Error::BatchRefused { reason: BatchRefusal::OffsetsOutsideLog(e), .. }) => {
+                assert_eq!((e.first_offset, e.high_watermark), (1_000_000, 5));
+            }
+            other => panic!("{other:?}"),
+        }
+        let decoded = RawFetch::from_record_set("t", 0, 3, 5, written(1_000_000, 2), DEFAULT_MAX_DECODED_BYTES)
+            .decode()
+            .unwrap();
+        assert_eq!(items(decoded), ["X1000000 Nothing"]);
     }
 
     /// Vejas patch (ADR-0044): a partition's request whose connection to the

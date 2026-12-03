@@ -9,10 +9,12 @@ use vejas_connector::clock::iso8601_utc;
 
 use crate::bus;
 use crate::connectors::http_client::{
-    host_of, http_request, join_url, link_url, next_url, path_segment, path_shown, refused, urlencode,
+    host_of, http_request, join_url, link_url, next_url, path_segment, path_shown, refused,
 };
 use crate::connectors::{Config, Ctx, Driver, humanize};
 use crate::metrics::Kind;
+
+use super::client_credentials;
 
 //
 // The generic OAuth2 client-credentials REST poller — the driver that stands
@@ -52,7 +54,7 @@ impl TokenCache {
         if let Some((token, _)) = self.cached.as_ref().filter(|(_, deadline)| Instant::now() < *deadline) {
             return Ok(token.clone());
         }
-        let (token, life) = OAuthPoll::token(&self.holder, &self.token_url, &self.client_id, &self.client_secret, &self.scope)?;
+        let (token, life) = client_credentials::token(&self.holder, &self.token_url, &self.client_id, &self.client_secret, &self.scope)?;
         self.cached = Some((token.clone(), Instant::now() + life));
         self.items_refused.clear();
         Ok(token)
@@ -88,17 +90,6 @@ fn authed_get(tc: &mut TokenCache, url: &str, route: &str, item: bool) -> Result
         tc.refusals(item).insert(route.to_string());
     }
     Ok(answer)
-}
-
-/// How long a token is used: its lifetime less a tenth of it, a minute at
-/// most, so that it is fetched again before it runs out; 5 minutes when the
-/// token endpoint does not say. 5 s at least, so that a lifetime of 0 does
-/// not fetch a token a request, a 401 past it drawing another; a day at most.
-fn token_life(expires_in: Option<u64>) -> Duration {
-    const LEAST: u64 = 5;
-    const MOST: u64 = 86_400;
-    let life = expires_in.unwrap_or(300).min(MOST);
-    Duration::from_secs((life - (life / 10).min(60)).max(LEAST))
 }
 
 /// `{key}` placeholder substitution for EXPAND detail templates.
@@ -144,46 +135,6 @@ fn parse_expands(cfg: &Config) -> Result<Vec<Expand>, String> {
     Ok(out)
 }
 
-impl OAuthPoll {
-    fn token(
-        holder: &str,
-        token_url: &str,
-        client_id: &str,
-        client_secret: &str,
-        scope: &str,
-    ) -> Result<(String, Duration), String> {
-        // scope is optional: CrowdStrike (and other client-credentials APIs)
-        // reject a scope param they don't define — omit it entirely when empty
-        let mut form = format!(
-            "grant_type=client_credentials&client_id={}&client_secret={}",
-            urlencode(client_id),
-            urlencode(client_secret)
-        );
-        if !scope.is_empty() {
-            form.push_str(&format!("&scope={}", urlencode(scope)));
-        }
-        let headers = [(
-            "Content-Type".to_string(),
-            "application/x-www-form-urlencoded".to_string(),
-        )];
-        let (code, body) = http_request("POST", token_url, &headers, Some(form.as_bytes()))?;
-        if !(200..300).contains(&code) {
-            // an endpoint may echo the form, the client secret in it
-            return Err(format!("token endpoint {}", refused(code, token_url, &body, 300, &[client_secret])));
-        }
-        let v: Value =
-            serde_json::from_slice(&body).map_err(|e| format!("token endpoint: bad JSON: {e}"))?;
-        let tok = v["access_token"]
-            .as_str()
-            .ok_or("token endpoint: no access_token in response")?
-            .to_string();
-        // a credential no store handed out: masked wherever theirs are, in an
-        // answer that quotes it as in the record (ADR-0017)
-        crate::secrets::hold(holder, &tok);
-        Ok((tok, token_life(v["expires_in"].as_u64())))
-    }
-}
-
 impl Driver for OAuthPoll {
     fn kind(&self) -> &'static str {
         "source:poll"
@@ -207,7 +158,7 @@ impl Driver for OAuthPoll {
             .ok_or("ENDPOINTS or EXPAND required")?;
         // a holder of its own, so that a test never lets go of the token the
         // running connector still sends
-        let (tok, _) = Self::token(&format!("{}:test", ctx.name), &token_url, &client_id, &client_secret, &scope)
+        let (tok, _) = client_credentials::token(&format!("{}:test", ctx.name), &token_url, &client_id, &client_secret, &scope)
             .map_err(|e| humanize(&e))?;
         let url = join_url(&base, &ep);
         let headers = [("Authorization".to_string(), format!("Bearer {tok}"))];
@@ -567,17 +518,6 @@ mod tests {
         assert_eq!(authed_get(&mut tc, &format!("{base}/det/2"), "/det/{id}", true).unwrap().0, 401);
         assert_eq!(authed_get(&mut tc, &format!("{base}/det/4"), "/det/{id}", true).unwrap().0, 401);
         assert_eq!(fetched.load(Ordering::SeqCst), 4);
-    }
-
-    #[test]
-    fn a_token_is_used_no_longer_than_it_lives() {
-        assert_eq!(token_life(Some(3600)), Duration::from_secs(3540));
-        assert_eq!(token_life(Some(20)), Duration::from_secs(18));
-        assert_eq!(token_life(Some(5)), Duration::from_secs(5));
-        // a lifetime of 0, or past a day
-        assert_eq!(token_life(Some(0)), Duration::from_secs(5));
-        assert_eq!(token_life(Some(u64::MAX)), Duration::from_secs(86_340));
-        assert_eq!(token_life(None), Duration::from_secs(270));
     }
 
     #[test]

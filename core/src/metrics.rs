@@ -71,6 +71,35 @@ struct Unit {
     timer_emits: u64,
     /// When a wall clock that stepped back was last said on the bus.
     clock_said: Option<Instant>,
+    /// A kafka-in unit's counts (ADR-0044, point 6).
+    kafka: Option<Box<Kafka>>,
+}
+
+/// What a kafka-in unit counts (ADR-0044, point 6): records and bytes read,
+/// fetch and login errors, the partitions this instance holds and the lag of
+/// each (the high watermark less the commit), records lost to retention,
+/// refused by the bus, dropped as copies, batches that could not be read,
+/// and records stored out of their order after a refusal that may clear.
+#[derive(Clone, Debug, Default)]
+pub struct Kafka {
+    pub records_in: u64,
+    pub bytes_in: u64,
+    pub fetch_errors: u64,
+    pub auth_errors: u64,
+    pub held: u64,
+    pub lost: u64,
+    pub refused: u64,
+    pub duplicates: u64,
+    pub batches_refused: u64,
+    pub out_of_order: u64,
+    pub outside_log: u64,
+    pub lag: std::collections::BTreeMap<u32, i64>,
+}
+
+/// Change a kafka-in unit's counts.
+pub fn kafka(unit: &str, change: impl FnOnce(&mut Kafka)) {
+    let mut map = units().lock().unwrap();
+    change(map.entry(unit.to_string()).or_default().kafka.get_or_insert_with(Default::default));
 }
 
 static UNITS: OnceLock<Mutex<HashMap<String, Unit>>> = OnceLock::new();
@@ -488,6 +517,8 @@ pub fn render(gauges: &[(String, String, u64)]) -> String {
         out.push_str(&format!("vejas_hold_probes_total{{unit=\"{}\"}} {}\n", esc(unit), u.probes));
     }
 
+    render_kafka(&mut out, &map);
+
     out.push_str("# HELP vejas_spans_exported_total Spans the OTLP exporter delivered to the collector.\n");
     out.push_str("# TYPE vejas_spans_exported_total counter\n");
     out.push_str(&format!(
@@ -539,6 +570,40 @@ pub fn render(gauges: &[(String, String, u64)]) -> String {
         ));
     }
     out
+}
+
+/// The kafka-in units' counts, each family for the units that have them.
+fn render_kafka(out: &mut String, map: &HashMap<String, Unit>) {
+    let units: Vec<(&String, &Kafka)> = map.iter().filter_map(|(unit, u)| Some((unit, u.kafka.as_deref()?))).collect();
+    if units.is_empty() {
+        return;
+    }
+    let families: [(&str, &str, &str, fn(&Kafka) -> u64); 11] = [
+        ("vejas_kafka_records_in_total", "counter", "Records a kafka-in unit read from Kafka.", |k| k.records_in),
+        ("vejas_kafka_bytes_in_total", "counter", "Bytes of key, value and headers a kafka-in unit read from Kafka.", |k| k.bytes_in),
+        ("vejas_kafka_fetch_errors_total", "counter", "Fetches of a kafka-in unit that failed, with the requests a fetch needs: a connection to the leader, an offset.", |k| k.fetch_errors),
+        ("vejas_kafka_auth_errors_total", "counter", "Logins the brokers refused a kafka-in unit.", |k| k.auth_errors),
+        ("vejas_kafka_partitions_held", "gauge", "Partitions of its topic a kafka-in unit holds on this instance.", |k| k.held),
+        ("vejas_kafka_records_lost_total", "counter", "Offsets a kafka-in unit skipped with no letter that gives them exactly: removed by retention before it read them, or past a batch it could not read whose last offset is not known.", |k| k.lost),
+        ("vejas_kafka_records_refused_total", "counter", "Records the bus refused for good, dead-lettered with their offsets.", |k| k.refused),
+        ("vejas_kafka_duplicates_total", "counter", "Records the stream dropped as copies of records it holds, by their id.", |k| k.duplicates),
+        ("vejas_kafka_batches_refused_total", "counter", "Record batches a kafka-in unit could not read, dead-lettered with their offsets and skipped.", |k| k.batches_refused),
+        ("vejas_kafka_out_of_order_total", "counter", "Records stored before one the stream held back, out of their order.", |k| k.out_of_order),
+        ("vejas_kafka_batches_outside_log_total", "counter", "Record batches whose offsets a log cannot have, dead-lettered once: the partition holds before them, and commits nothing past them.", |k| k.outside_log),
+    ];
+    for (name, kind, help, value) in families {
+        out.push_str(&format!("# HELP {name} {help}\n# TYPE {name} {kind}\n"));
+        for (unit, k) in &units {
+            out.push_str(&format!("{name}{{unit=\"{}\"}} {}\n", esc(unit), value(k)));
+        }
+    }
+    out.push_str("# HELP vejas_kafka_lag Records of a partition past a kafka-in unit's commit: the high watermark less the commit, for the partitions this instance holds.\n");
+    out.push_str("# TYPE vejas_kafka_lag gauge\n");
+    for (unit, k) in &units {
+        for (part, lag) in &k.lag {
+            out.push_str(&format!("vejas_kafka_lag{{unit=\"{}\",partition=\"{part}\"}} {lag}\n", esc(unit)));
+        }
+    }
 }
 
 // ───────────────────────── OTLP/HTTP-JSON trace export ─────────────────────────

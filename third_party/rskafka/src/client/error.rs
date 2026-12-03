@@ -94,14 +94,11 @@ pub enum Error {
     #[error("All retries failed: {0}")]
     RetryFailed(#[from] crate::backoff::BackoffError),
 
-    /// Vejas patch (ADR-0044): the first batch a fetch got cannot be read. It
-    /// stays in the partition, and every fetch from an offset inside it meets
-    /// it first. A consumer that sets it aside fetches next from
-    /// `last_offset + 1`. When the batch's CRC fails, `last_offset` is `None`:
-    /// it fetches next from `unverified_last_offset + 1` when the hint is
-    /// below `high_watermark`, or else from `first_offset + 1`. If that fetch
-    /// meets the same batch again, the hint fell inside it: it steps one
-    /// offset further.
+    /// Vejas patch (ADR-0044): the first batch a fetch got cannot be read
+    /// ([`PartitionClient::fetch`](crate::client::partition::PartitionClient::fetch)).
+    /// It stays in the partition, and every fetch from an offset inside it
+    /// meets it first. [`RawFetch::decode`](crate::client::partition::RawFetch::decode)
+    /// reads past it, and says what follows it.
     #[error("Record batch at offset {first_offset} of {topic}/{partition} refused: {reason}")]
     BatchRefused {
         topic: String,
@@ -144,6 +141,13 @@ pub enum BatchRefusal {
     /// It is malformed: its CRC, its codec's frame or its records.
     #[error("{0}")]
     Malformed(String),
+
+    /// Its CRC holds, and its header gives offsets a log cannot have: at or
+    /// past the high watermark, below 0, or not past the batch before it.
+    /// Its first offset is outside its CRC, and its records are not handed
+    /// out under offsets it made up.
+    #[error("{0}")]
+    OffsetsOutsideLog(crate::protocol::record::OffsetsOutsideLog),
 }
 
 impl Error {

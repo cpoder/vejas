@@ -1117,7 +1117,9 @@ fn envelope_headers(
     // the bus twice, in order, and a reader joins its values
     // ([`Envelope::own_headers`])
     for (name, value) in &envelope.headers {
-        let name: HeaderName = name.parse().map_err(|_| format!("{name:?} is not a header name"))?;
+        let name: HeaderName = name
+            .parse()
+            .map_err(|_| format!("{} is not a header name", crate::envelope::quoted(name, crate::envelope::SHOWN_MAX)))?;
         headers.append(name, value.as_str());
     }
     if let Some(key) = &envelope.key {

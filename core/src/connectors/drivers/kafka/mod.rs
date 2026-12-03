@@ -1,0 +1,772 @@
+//! kafka-in: the runtime reads a Kafka topic onto the bus itself (ADR-0044,
+//! step 3), on the patched rskafka in `third_party/rskafka`.
+//!
+//! **Threads.** A unit runs on its supervisor's thread, which drives a
+//! current-thread tokio runtime of its own with `block_on`. Every 200 ms it
+//! takes a step, outside the runtime: it reads the share of the topic's
+//! partitions (`lease::Share`), starts a task for each partition this
+//! instance holds and stops each one it no longer holds, tells the share how
+//! each one's fetches go, and commits and releases what stopped. Between two
+//! steps the runtime runs the tasks: one per partition held, each with its
+//! own connection to its leader, and one that reads the topic's metadata
+//! every 30 s. A task waits on the network only; the decode, the publish,
+//! the dead letters, the hops and the commit run in `spawn_blocking`, since
+//! the bus and the lease module wait on runtimes of their own and are never
+//! called from async code.
+//!
+//! **The start.** Each step of it (the cluster's connection and metadata,
+//! the topic's metadata, a partition's latest offset) has 30 s, its error
+//! naming the brokers, and gives way to a stop within a step. The client
+//! passes over a broker that does not finish its connection, handshake and
+//! login within 10 s, by its address. The metadata's partitions must be 0
+//! to n-1, 10,000 at most.
+//!
+//! **One partition.** A fetch waits 500 ms at most for one record or more
+//! and takes at most FETCH_MAX_BYTES of batches. A permit of the process's
+//! decodes semaphore (VEJAS_KAFKA_DECODES, 2 by default) is held from the
+//! decode to the last confirm. The records are published in chunks of 1,024
+//! records or 4 MiB, each confirmed by the stream. A commit is a fence, a
+//! renewal of the partition's lease that must say it still holds, then the
+//! next offset written to VEJAS_OFFSETS, at most once a second and only when
+//! it moved; and when the partition stops. No commit follows a lost lease.
+//!
+//! **A batch it cannot read** (`publish.rs`, rule 4, amendment B of the
+//! ADR). The client reads past it, its length field framing it, and the
+//! skip goes up to the first batch read after it, whose CRC holds: the
+//! letter gives those offsets exactly. Met again behind the cursor, as a
+//! broker that finds a batch by the last offset its header claims sends it,
+//! it is passed over. With nothing readable after it, the partition fetches
+//! again at the frame cap; then it skips by its header's last offset, when
+//! below the high watermark, the letter saying the last offset is unknown
+//! and every offset past the first counted lost. A batch whose offsets a log
+//! cannot have holds the partition, dead-lettered once; one at the high
+//! watermark that starts at the cursor is one the log took while the broker
+//! read, left for the next fetch. Nothing at or past the high watermark is
+//! stored or committed. A batch met again with nothing readable after it,
+//! even at the frame cap, holds the partition: it says so once a minute,
+//! and the pause between its tries doubles, up to 5 s.
+//!
+//! **Order.** A refusal that may clear (a full stream, no leader) holds the
+//! partition at that record, and it is sent again with what follows it. The
+//! records after it in its chunk may be stored already: they are then on the
+//! bus before it, and dropped as copies when they are sent again. The driver
+//! counts them, `vejas_kafka_out_of_order_total`; a chunk the bus did not
+//! confirm as a whole may have stored some of its records, which no answer
+//! names, and those are not counted.
+//!
+//! **Memory, per instance.** The worst case:
+//!
+//! ```text
+//! M ≤ C + (H + U)·R + N·(B + S + max(P + 4 MiB, 2K + m))
+//! ```
+//!
+//! - `H` partitions held across the instance's kafka-in units, `U` units.
+//! - `R` one fetch response. FETCH_MAX_BYTES (`F`) bounds it, but the
+//!   first batch comes whole (KIP-74), up to the topic's max.message.bytes.
+//!   Whatever the broker sends, the client reads no frame past its cap,
+//!   which the driver sets to `F + B + 1 MiB`: a first batch past it could
+//!   not be decoded within `B` either, and its partition stops on an error
+//!   that names VEJAS_KAFKA_DECODE_BYTES. Each partition holds its response;
+//!   each unit parses one at a time, while it holds the frame and its copy.
+//! - `N` the decodes semaphore's permits, `B` the decode budget
+//!   (VEJAS_KAFKA_DECODE_BYTES, a power of two, 32 MiB by default).
+//! - `S` the batches' own structs, which the budget leaves out: 80 bytes per
+//!   batch, at least 61 bytes of `R` each, so `S ≤ 1.32·R`.
+//! - `P` zstd's history, at most `B` when `B` is a power of two (the client
+//!   writes a frame's window down to the budget left), and 4 MiB of zstd
+//!   tables. LZ4's buffers, 12 MiB with linked blocks of 4 MiB, and
+//!   snappy's, at most what the budget has left, fit under it. The decoders
+//!   are gone before a record is handed out.
+//! - `K` a chunk, 4 MiB, held by the bus client and copied into its buffer
+//!   while it sends; `m` the bus's largest message, past which a record is
+//!   refused before it is held.
+//! - `C` the process.
+//!
+//! With the defaults (`B` = 32 MiB, `N` = 2, `F` = 1 MiB, `m` = 1 MiB) and
+//! each response at `F`: `M ≤ C + (H + U)·1 MiB + 2·(32 + 1.3 + 36) MiB`,
+//! that is `C + (H + U) MiB + 139 MiB`. At the frame cap, 34 MiB a response,
+//! the `(H + U)·R` term is 34 MiB a partition, and `S` 45 MiB a permit.
+
+mod connection;
+mod mapping;
+#[cfg(test)]
+mod memory;
+mod partition;
+mod publish;
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+
+use rskafka::client::partition::{OffsetAt, UnknownTopicHandling};
+use rskafka::client::Client;
+use serde_json::{json, Value};
+use tokio::sync::{watch, Semaphore};
+use vejas_connector::lease::{self, Held, Share};
+use vejas_connector::offsets::OFFSET_BUCKET;
+use vejas_connector::{bus, Host};
+
+use crate::connectors::{Ctx, Driver};
+use crate::metrics;
+
+use connection::Connection;
+use partition::{Exit, Fenced, FirstStart, Health};
+
+/// The decode budget of one fetch, unless VEJAS_KAFKA_DECODE_BYTES says.
+const DECODE_BYTES: usize = 32 << 20;
+/// How many fetches decode at once in the instance, unless
+/// VEJAS_KAFKA_DECODES says.
+const DECODES: usize = 2;
+const FETCH_MAX_BYTES: u64 = 1 << 20;
+/// How often the unit takes its step.
+const STEP: Duration = Duration::from_millis(200);
+/// How often the topic's metadata is read, for new partitions.
+const METADATA_EVERY: Duration = Duration::from_secs(30);
+/// How long a stopping unit waits for its tasks.
+const STOP_WAIT: Duration = Duration::from_secs(5);
+/// The most a step of the start may take: the cluster's connection and its
+/// metadata, the topic's metadata, a partition's latest offset. A broker that
+/// takes the connection and never answers held the start for good, a stop
+/// unheard (the review of #96).
+const START_BOUND: Duration = Duration::from_secs(30);
+/// The most one broker's connection, handshake and login may take before the
+/// next broker is tried.
+const CONNECT_BOUND: Duration = Duration::from_secs(10);
+/// The most partitions a topic kafka-in reads may have: the share walks
+/// each.
+const MAX_PARTS: usize = 10_000;
+
+/// VEJAS_KAFKA_DECODE_BYTES: what the records of one fetch may take once
+/// decoded. A power of two: zstd's window takes the next one, and a budget
+/// just above a power of two takes close to three times itself.
+pub fn decode_bytes() -> Result<usize, String> {
+    let Ok(value) = std::env::var("VEJAS_KAFKA_DECODE_BYTES") else { return Ok(DECODE_BYTES) };
+    let n: usize = value
+        .trim()
+        .parse()
+        .map_err(|_| format!("VEJAS_KAFKA_DECODE_BYTES = {value:?} is no number of bytes"))?;
+    if !n.is_power_of_two() || n < 1 << 20 {
+        return Err(format!(
+            "VEJAS_KAFKA_DECODE_BYTES = {n} is not a power of two of 1 MiB or more: zstd's window takes the next power of two, so a fetch decoded within a budget just above one takes close to three times it (ADR-0044)"
+        ));
+    }
+    Ok(n)
+}
+
+/// VEJAS_KAFKA_DECODES: how many fetches decode at once in the instance,
+/// across its partitions and units.
+fn decode_permits() -> Result<usize, String> {
+    let Ok(value) = std::env::var("VEJAS_KAFKA_DECODES") else { return Ok(DECODES) };
+    match value.trim().parse::<usize>() {
+        Ok(n @ 1..=64) => Ok(n),
+        _ => Err(format!("VEJAS_KAFKA_DECODES = {value:?} is not a count from 1 to 64")),
+    }
+}
+
+/// The instance's kafka-in settings, checked when the runtime starts: it
+/// refuses to start on a wrong one, and says why.
+pub fn check_instance() -> Result<(), String> {
+    decode_bytes()?;
+    decode_permits()?;
+    Ok(())
+}
+
+/// The decodes semaphore, one for the process.
+fn decodes() -> Arc<Semaphore> {
+    static DECODING: OnceLock<Arc<Semaphore>> = OnceLock::new();
+    DECODING.get_or_init(|| Arc::new(Semaphore::new(decode_permits().unwrap_or(DECODES)))).clone()
+}
+
+pub(super) struct KafkaIn;
+
+impl Driver for KafkaIn {
+    fn kind(&self) -> &'static str {
+        // not a singleton: its instances share the topic's partitions
+        "source:kafka"
+    }
+    fn about(&self) -> &'static str {
+        "Reads a Kafka topic onto SUBJECT (ADR-0044), its partitions shared among the instances that run it, each partition under a lease. Offsets are kept in VEJAS_OFFSETS (no consumer group), committed after the stream confirmed each record; each record carries an id the stream drops a copy by. Value as the payload (a tombstone: empty, with the header Kafka-Tombstone: true), a UTF-8 key as the key, headers in order, the record's time (or TIME_FIELD's) as the time, the trace from traceparent, recorded as the runtime samples. A batch it cannot read is dead-lettered with its offsets, and the batches after it are read. Config: BROKERS (host:port, comma-separated), TOPIC, SUBJECT, SECURITY (PLAINTEXT, SSL, SASL_PLAINTEXT, SASL_SSL), SASL_MECHANISM (PLAIN, SCRAM-SHA-256, SCRAM-SHA-512, OAUTHBEARER), USERNAME/PASSWORD (secret()), TOKEN_URL/CLIENT_ID/CLIENT_SECRET (secret())/SCOPE for OAUTHBEARER, CA (a PEM file; public roots otherwise), CLIENT_CERT and CLIENT_KEY (secret()) for mutual TLS, START (earliest or latest, the unit's first start only; earliest by default), TIME_FIELD, FETCH_MAX_BYTES (1048576). Kerberos: kcat and the exec drivers."
+    }
+    fn run(&self, ctx: &Ctx) -> Result<(), String> {
+        run(ctx)
+    }
+}
+
+/// A unit's manifest, checked.
+pub(super) struct Settings {
+    pub topic: String,
+    pub subject: String,
+    pub start_latest: bool,
+    pub time_field: Option<String>,
+    pub fetch_max_bytes: i32,
+    pub connection: Connection,
+}
+
+impl Settings {
+    fn read(ctx: &Ctx) -> Result<Settings, String> {
+        let config = &ctx.config;
+        let topic = config.str("TOPIC").ok_or("TOPIC required")?;
+        if topic.is_empty() || topic.len() > 249 || !topic.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)) {
+            return Err(format!("TOPIC {topic:?} is no Kafka topic name: 1 to 249 letters, digits, '.', '_' or '-'"));
+        }
+        let subject = config.str("SUBJECT").ok_or("SUBJECT required")?;
+        if subject.is_empty() || subject.contains([' ', '\t', '\r', '\n', '*', '>']) || subject.split('.').any(str::is_empty) {
+            return Err(format!("SUBJECT {subject:?} is no subject to publish to"));
+        }
+        let start_latest = match config.str_or("START", "earliest").to_ascii_lowercase().as_str() {
+            "earliest" => false,
+            "latest" => true,
+            other => return Err(format!("START is earliest or latest, not {other:?}")),
+        };
+        let time_field = match config.value("TIME_FIELD") {
+            None => None,
+            Some(Value::String(field)) if !field.is_empty() => Some(field),
+            Some(_) => return Err("TIME_FIELD names a top-level field of the records' JSON values".into()),
+        };
+        let fetch_max_bytes = match config.value("FETCH_MAX_BYTES") {
+            None => FETCH_MAX_BYTES,
+            Some(v) => v.as_u64().filter(|n| (1024..=64 << 20).contains(n)).ok_or("FETCH_MAX_BYTES is a number of bytes from 1024 to 67108864")?,
+        };
+        Ok(Settings {
+            topic,
+            subject: ctx.subject(&subject),
+            start_latest,
+            time_field,
+            fetch_max_bytes: fetch_max_bytes as i32,
+            connection: Connection::read(config)?,
+        })
+    }
+}
+
+/// What a unit's tasks share.
+struct Unit {
+    pub name: String,
+    pub subject: String,
+    pub subj_root: String,
+    pub settings: Settings,
+    pub client: Client,
+    pub bus: bus::Bus,
+    pub js: bus::JetStream,
+    pub offsets: bus::Kv,
+    pub share: Share,
+    pub host: Arc<dyn Host>,
+    pub first: FirstStart,
+    pub decode_bytes: usize,
+    /// `kafka.<unit>.<topic>`, escaped: the unit's keys in VEJAS_OFFSETS.
+    keys: String,
+}
+
+impl Unit {
+    /// The most a fetch asks for: the frame cap less the 1 MiB it keeps for
+    /// the response around the records (rule 4).
+    pub fn cap_bytes(&self) -> i32 {
+        i32::try_from(self.settings.fetch_max_bytes as usize + self.decode_bytes).unwrap_or(i32::MAX)
+    }
+
+    /// Where a partition's next offset is kept.
+    pub fn offset_key(&self, part: u32) -> String {
+        format!("{}.{part}", self.keys)
+    }
+
+    /// Every commit of a partition's offset: the lease renewed first, and
+    /// nothing written when it is lost (rule 2). It waits on the bus, so it
+    /// runs on the unit's thread or in `spawn_blocking` (rule 1).
+    pub fn commit(&self, held: Held, next: i64) -> Fenced {
+        let fenced = partition::fence_then_put(
+            || self.share.renew(held),
+            || self.offsets.put(&self.offset_key(held.part), next.to_string()).map(drop),
+        );
+        if fenced == Fenced::Lost {
+            eprintln!(
+                "[{}] kafka-in {}/{}: the lease is lost, so offset {next} is not committed; the instance that holds the partition now reads on from its own commit",
+                self.name, self.settings.topic, held.part
+            );
+        }
+        fenced
+    }
+}
+
+/// A name as one token of a key: what is not a letter, a digit, `_` or `-`
+/// is written `=XX`, so that two names never share keys.
+fn token(name: &str) -> String {
+    let mut token = String::with_capacity(name.len());
+    for byte in name.bytes() {
+        if byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-' {
+            token.push(byte as char);
+        } else {
+            token.push_str(&format!("={byte:02X}"));
+        }
+    }
+    token
+}
+
+fn run(ctx: &Ctx) -> Result<(), String> {
+    let settings = Settings::read(ctx)?;
+    let decode_bytes = decode_bytes()?;
+    let frame_bytes = settings.fetch_max_bytes as usize + decode_bytes + (1 << 20);
+    let bus = bus::connect(&ctx.nats_url)?;
+    let js = ctx.jetstream()?;
+    // no unleased mode, no offset without its store (decision 7)
+    let offsets = js
+        .try_key_value(&bus::KvConfig { bucket: OFFSET_BUCKET.to_string(), history: 1, ..Default::default() })
+        .map_err(|e| format!("kafka-in keeps its offsets in {OFFSET_BUCKET}, which cannot be opened: {e}"))?;
+    let bucket = lease::Bucket::open(&js, "vejas")
+        .map_err(|e| format!("kafka-in shares the topic's partitions under leases, and their bucket cannot be opened: {e}"))?;
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string())?;
+    let alive = || ctx.alive();
+    let brokers = settings.connection.shown();
+    let made = settings.connection.client(&ctx.name, frame_bytes, decode_bytes);
+    let Some(made) = bounded(&alive, &rt, START_BOUND, made, || {
+        format!("no answer from {brokers} within {}s: the connection, its handshake, its login or the cluster's metadata", START_BOUND.as_secs())
+    })?
+    else {
+        return Ok(());
+    };
+    let client = match made {
+        Ok(client) => client,
+        Err(e) => {
+            if let Some(reason) = partition::refused_login(&e) {
+                metrics::kafka(&ctx.name, |k| k.auth_errors += 1);
+                return Err(format!("{} refused the login: {reason}", settings.connection.shown()));
+            }
+            return Err(format!("no connection to {}: {e}", settings.connection.shown()));
+        }
+    };
+    let Some(parts) = topic_parts(&alive, &rt, &client, &settings.topic, &brokers)? else { return Ok(()) };
+    let keys = format!("kafka.{}.{}", token(&ctx.name), token(&settings.topic));
+    let Some(first) = first_start(&alive, &rt, &client, &offsets, &keys, &settings, parts)? else { return Ok(()) };
+    let share = Share::join(&bucket, &ctx.name, "vejas");
+    share.set_parts(parts);
+    eprintln!(
+        "[{}] kafka-in {} topic {} -> {}: {parts} partitions",
+        ctx.name,
+        settings.connection.shown(),
+        settings.topic,
+        settings.subject
+    );
+    let unit = Arc::new(Unit {
+        name: ctx.name.clone(),
+        subject: settings.subject.clone(),
+        subj_root: ctx.subj_root.clone(),
+        settings,
+        client,
+        bus,
+        js,
+        offsets,
+        share,
+        host: ctx.host.clone(),
+        first,
+        decode_bytes,
+        keys,
+    });
+    let ran = steps(ctx, &rt, &unit, parts);
+    rt.shutdown_timeout(Duration::from_secs(1));
+    metrics::kafka(&ctx.name, |k| {
+        k.held = 0;
+        k.lag.clear();
+    });
+    // the last reference: the share is dropped here, on this thread, which
+    // releases what it still holds
+    drop(unit);
+    ran
+}
+
+/// `step` on the unit's runtime, within `bound`, giving way to a stop: the
+/// unit's `alive` is looked at every STEP. `None` when the unit stopped, an
+/// error, `late`'s, when the bound passed.
+fn bounded<T>(
+    alive: &dyn Fn() -> bool,
+    rt: &tokio::runtime::Runtime,
+    bound: Duration,
+    step: impl std::future::Future<Output = T>,
+    late: impl FnOnce() -> String,
+) -> Result<Option<T>, String> {
+    rt.block_on(async {
+        tokio::pin!(step);
+        let until = tokio::time::Instant::now() + bound;
+        loop {
+            if !alive() {
+                return Ok(None);
+            }
+            let now = tokio::time::Instant::now();
+            if now >= until {
+                return Err(late());
+            }
+            tokio::select! {
+                done = &mut step => return Ok(Some(done)),
+                _ = tokio::time::sleep(STEP.min(until - now)) => {}
+            }
+        }
+    })
+}
+
+/// How many partitions the topic has; an error when it has none or is not
+/// there: kafka-in creates no topic (decision 1). `None` when the unit
+/// stopped.
+fn topic_parts(
+    alive: &dyn Fn() -> bool,
+    rt: &tokio::runtime::Runtime,
+    client: &Client,
+    topic: &str,
+    brokers: &str,
+) -> Result<Option<u32>, String> {
+    let read = bounded(alive, rt, START_BOUND, client.describe_topic(topic), || {
+        format!("the metadata of topic {topic} had no answer from {brokers} within {}s", START_BOUND.as_secs())
+    })?;
+    match read {
+        None => Ok(None),
+        Some(Ok(Some(t))) => parts_of(topic, &t.partitions).map(Some),
+        Some(Ok(None)) => Err(format!("topic {topic} does not exist: kafka-in creates no topic, and starts once it is there")),
+        Some(Err(e)) => Err(format!("the metadata of topic {topic} cannot be read: {e}")),
+    }
+}
+
+/// The partitions' count, from the indices the metadata lists: 0 to n-1,
+/// and at most MAX_PARTS. Any other list is a broker's error, refused: the
+/// share would walk up to the largest index, 2^31 of them at most.
+fn parts_of(topic: &str, partitions: &std::collections::BTreeSet<i32>) -> Result<u32, String> {
+    let n = partitions.len();
+    let (Some(first), Some(last)) = (partitions.first(), partitions.last()) else {
+        return Err(format!("topic {topic} has no partition"));
+    };
+    if n > MAX_PARTS {
+        return Err(format!("topic {topic} has {n} partitions: kafka-in reads a topic of {MAX_PARTS} at most"));
+    }
+    // distinct indices, as many as the count: 0 to n-1 when the first is 0
+    // and the last n-1
+    if *first != 0 || usize::try_from(*last).ok() != Some(n - 1) {
+        return Err(format!(
+            "the metadata of topic {topic} lists {n} partitions from {first} to {last}, where a topic has 0 to {}: the broker's metadata is not one kafka-in can follow",
+            n - 1
+        ));
+    }
+    Ok(n as u32)
+}
+
+/// The unit's first start, kept as `<keys>.start` (decision 4): made with a
+/// create at the very first start, by whichever instance comes first, and
+/// read at every start after. For START=latest it holds the offsets resolved
+/// then, so that a crash between a first lease and its first commit does not
+/// make `latest` a later moment, skipping records in silence.
+fn first_start(
+    alive: &dyn Fn() -> bool,
+    rt: &tokio::runtime::Runtime,
+    client: &Client,
+    offsets: &bus::Kv,
+    keys: &str,
+    settings: &Settings,
+    parts: u32,
+) -> Result<Option<FirstStart>, String> {
+    let key = format!("{keys}.start");
+    let read = |offsets: &bus::Kv| -> Result<Option<FirstStart>, String> {
+        let Some(kept) = offsets.get(&key)? else { return Ok(None) };
+        let kept: Value = serde_json::from_slice(&kept).map_err(|e| format!("{key} in {OFFSET_BUCKET} is unreadable: {e}"))?;
+        let latest = kept["latest"]
+            .as_object()
+            .map(|o| o.iter().filter_map(|(p, at)| Some((p.parse().ok()?, at.as_i64()?))).collect())
+            .unwrap_or_default();
+        Ok(Some(FirstStart { parts: kept["parts"].as_u64().unwrap_or(0) as u32, latest }))
+    };
+    if let Some(first) = read(offsets)? {
+        return Ok(Some(first));
+    }
+    let mut first = FirstStart { parts, latest: BTreeMap::new() };
+    if settings.start_latest {
+        let topic = &settings.topic;
+        for part in 0..parts {
+            let latest = async {
+                let client = client.partition_client(topic.clone(), part as i32, UnknownTopicHandling::Retry).await?;
+                client.get_offset(OffsetAt::Latest).await
+            };
+            let Some(at) = bounded(alive, rt, START_BOUND, latest, || {
+                format!("the latest offset of {topic}/{part} had no answer within {}s: its leader does not answer", START_BOUND.as_secs())
+            })?
+            else {
+                return Ok(None);
+            };
+            let at = at.map_err(|e| format!("the latest offset of {topic}/{part} cannot be read: {e}"))?;
+            first.latest.insert(part, at);
+        }
+    }
+    let latest: serde_json::Map<String, Value> = first.latest.iter().map(|(p, at)| (p.to_string(), json!(at))).collect();
+    let kept = json!({"parts": parts, "start": if settings.start_latest { "latest" } else { "earliest" }, "latest": latest});
+    match offsets.create(&key, kept.to_string()) {
+        Ok(_) => Ok(Some(first)),
+        // another instance came first: its first start is the unit's
+        Err(_) => read(offsets)?.map(Some).ok_or_else(|| format!("{key} in {OFFSET_BUCKET} can be neither made nor read")),
+    }
+}
+
+/// A partition's task, as the step sees it.
+struct Running {
+    held: Held,
+    stop: watch::Sender<bool>,
+    join: tokio::task::JoinHandle<Exit>,
+    health: Arc<Health>,
+}
+
+/// The unit's steps, until it stops or fails.
+fn steps(ctx: &Ctx, rt: &tokio::runtime::Runtime, unit: &Arc<Unit>, mut parts: u32) -> Result<(), String> {
+    let mut tasks: HashMap<u32, Running> = HashMap::new();
+    let seen = Arc::new(AtomicU32::new(parts));
+    let fatal: Arc<Mutex<Option<String>>> = Arc::default();
+    let (metadata_stop, stopped) = watch::channel(false);
+    rt.spawn(watch_topic(unit.clone(), seen.clone(), fatal.clone(), stopped));
+    let ran = loop {
+        if !ctx.alive() {
+            break Ok(());
+        }
+        if let Some(e) = fatal.lock().unwrap().take() {
+            break Err(e);
+        }
+        let now = seen.load(Ordering::Relaxed);
+        if now != parts {
+            eprintln!("[{}] kafka-in topic {}: {now} partitions now, {parts} before", unit.name, unit.settings.topic);
+            parts = now;
+            unit.share.set_parts(parts);
+        }
+        let running = unit.share.running();
+        for task in tasks.values() {
+            if running.contains(&task.held) {
+                match task.health.read() {
+                    Some(true) => unit.share.failed(task.held),
+                    Some(false) => unit.share.worked(task.held),
+                    None => {}
+                }
+            } else {
+                let _ = task.stop.send(true);
+            }
+        }
+        let ended: Vec<u32> = tasks.iter().filter(|(_, t)| t.join.is_finished()).map(|(part, _)| *part).collect();
+        let mut refused = None;
+        for part in ended {
+            let task = tasks.remove(&part).expect("a task that ended");
+            let exit = rt.block_on(task.join).unwrap_or(Exit::Stopped { next: None, committed: None });
+            match exit {
+                Exit::Refused(reason) => refused = Some(reason),
+                exit => settle(unit, task.held, exit),
+            }
+            if !running.contains(&task.held) {
+                unit.share.release(task.held);
+            }
+            metrics::kafka(&unit.name, |k| {
+                k.lag.remove(&part);
+            });
+        }
+        if let Some(reason) = refused {
+            metrics::kafka(&unit.name, |k| k.auth_errors += 1);
+            break Err(format!("{} refused the login: {reason}", unit.settings.connection.shown()));
+        }
+        for held in running {
+            if !tasks.contains_key(&held.part) {
+                let (stop, told) = watch::channel(false);
+                let health = Arc::new(Health::default());
+                let join = rt.spawn(partition::run(unit.clone(), held, told, health.clone()));
+                tasks.insert(held.part, Running { held, stop, join, health });
+            }
+        }
+        metrics::kafka(&unit.name, |k| k.held = tasks.len() as u64);
+        // the sleep is made inside the runtime, whose timer it needs
+        rt.block_on(async { tokio::time::sleep(STEP).await });
+    };
+    // stop: every task, each committed behind its fence
+    let _ = metadata_stop.send(true);
+    for task in tasks.values() {
+        let _ = task.stop.send(true);
+    }
+    // one deadline for all: a task inside a publish stops when it returns
+    let until = tokio::time::Instant::now() + STOP_WAIT;
+    let exits = rt.block_on(async {
+        let mut exits = Vec::new();
+        for (_, task) in tasks.drain() {
+            let exit = tokio::time::timeout_at(until, task.join).await;
+            exits.push((task.held, exit));
+        }
+        exits
+    });
+    for (held, exit) in exits {
+        if let Ok(Ok(exit)) = exit {
+            settle(unit, held, exit);
+        }
+    }
+    ran
+}
+
+/// What a stopped task leaves: its offset, committed behind the fence when
+/// it moved (rule 2).
+fn settle(unit: &Unit, held: Held, exit: Exit) {
+    if let Exit::Stopped { next: Some(next), committed } = exit {
+        if committed != Some(next) {
+            if let Fenced::Failed(e) = unit.commit(held, next) {
+                eprintln!("[{}] kafka-in {}/{}: the commit of offset {next} failed: {e}", unit.name, unit.settings.topic, held.part);
+            }
+        }
+    }
+}
+
+/// The topic's metadata, read every 30 s: a partition added, or the topic
+/// gone, which stops the unit.
+async fn watch_topic(unit: Arc<Unit>, seen: Arc<AtomicU32>, fatal: Arc<Mutex<Option<String>>>, mut stop: watch::Receiver<bool>) {
+    let topic = &unit.settings.topic;
+    loop {
+        tokio::select! {
+            biased;
+            _ = stop.changed() => return,
+            _ = tokio::time::sleep(METADATA_EVERY) => {}
+        }
+        match tokio::time::timeout(partition::FETCH_BOUND, unit.client.describe_topic(topic)).await {
+            Ok(Ok(Some(t))) => match parts_of(topic, &t.partitions) {
+                Ok(parts) => {
+                    seen.fetch_max(parts, Ordering::Relaxed);
+                }
+                // the partitions it reads go on; the next reading may be right
+                Err(e) => eprintln!("[{}] kafka-in: {e}; the partitions stay as they were", unit.name),
+            },
+            Ok(Ok(None)) => {
+                *fatal.lock().unwrap() =
+                    Some(format!("topic {topic} is gone from the cluster: kafka-in creates no topic, and starts again once it is back"));
+                return;
+            }
+            Ok(Err(e)) => match partition::refused_login(&e) {
+                Some(reason) => {
+                    *fatal.lock().unwrap() = Some(format!("the broker refused the login: {reason}"));
+                    return;
+                }
+                None => eprintln!("[{}] kafka-in topic {topic}: its metadata cannot be read: {e}", unit.name),
+            },
+            Err(_) => eprintln!("[{}] kafka-in topic {topic}: its metadata was not read within 30s", unit.name),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::Map;
+
+    use super::*;
+    use crate::connectors::Config;
+
+    fn ctx(pairs: &[(&str, Value)]) -> Ctx {
+        let mut m = Map::new();
+        m.insert("BROKERS".into(), json!("127.0.0.1:9092"));
+        m.insert("TOPIC".into(), json!("orders"));
+        m.insert("SUBJECT".into(), json!("kafka.orders"));
+        for (k, v) in pairs {
+            m.insert(k.to_string(), v.clone());
+        }
+        Ctx {
+            name: "connector:orders_in".into(),
+            nats_url: String::new(),
+            stream: "VEJAS".into(),
+            subj_root: "vx".into(),
+            config: Config(m),
+            running: Default::default(),
+            host: crate::connectors::host(),
+        }
+    }
+
+    #[test]
+    fn the_manifest_is_read_and_checked() {
+        let s = Settings::read(&ctx(&[])).unwrap();
+        assert_eq!((s.topic.as_str(), s.subject.as_str()), ("orders", "vx.kafka.orders"));
+        assert!(!s.start_latest && s.time_field.is_none());
+        assert_eq!(s.fetch_max_bytes, 1 << 20);
+        let s = Settings::read(&ctx(&[("START", json!("LATEST")), ("TIME_FIELD", json!("@timestamp")), ("FETCH_MAX_BYTES", json!(4096))])).unwrap();
+        assert!(s.start_latest);
+        assert_eq!(s.time_field.as_deref(), Some("@timestamp"));
+        assert_eq!(s.fetch_max_bytes, 4096);
+        let refused = |pairs: &[(&str, Value)]| Settings::read(&ctx(pairs)).err().unwrap_or_else(|| panic!("{pairs:?} was taken"));
+        assert!(refused(&[("TOPIC", json!("a topic"))]).contains("no Kafka topic name"));
+        assert!(refused(&[("SUBJECT", json!("vx.>"))]).contains("no subject"));
+        assert!(refused(&[("START", json!("now"))]).starts_with("START is earliest or latest"));
+        assert!(refused(&[("FETCH_MAX_BYTES", json!(10))]).starts_with("FETCH_MAX_BYTES"));
+        assert!(refused(&[("TIME_FIELD", json!(""))]).starts_with("TIME_FIELD"));
+    }
+
+    /// A broker that takes the connection and never answers: its address.
+    fn black_hole() -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = listener.local_addr().unwrap().to_string();
+        std::thread::spawn(move || {
+            let mut held = Vec::new();
+            for conn in listener.incoming().flatten() {
+                held.push(conn);
+            }
+        });
+        at
+    }
+
+    // The review of #96: a broker that took the connection and never
+    // answered held the start for good, and a stop went unheard. The start's
+    // steps have a bound, which names the brokers, and give way to a stop.
+    #[test]
+    fn a_broker_that_never_answers_ends_the_start_and_a_stop_is_heard() {
+        let hole = black_hole();
+        let settings = Settings::read(&ctx(&[("BROKERS", json!(hole.clone()))])).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let brokers = settings.connection.shown();
+        let late = || format!("no answer from {brokers}");
+        let started = std::time::Instant::now();
+        let made = bounded(&|| true, &rt, Duration::from_millis(1500), settings.connection.client("t", 2 << 20, 1 << 20), late);
+        let waited = started.elapsed();
+        assert_eq!(made.err().as_deref(), Some(format!("no answer from {hole} (Plaintext)").as_str()));
+        assert!(waited >= Duration::from_millis(1500) && waited < Duration::from_secs(5), "{waited:?}");
+        // a stop, half a second in: heard within a step
+        let started = std::time::Instant::now();
+        let alive = || started.elapsed() < Duration::from_millis(500);
+        let made = bounded(&alive, &rt, START_BOUND, settings.connection.client("t", 2 << 20, 1 << 20), late);
+        let waited = started.elapsed();
+        assert!(matches!(made, Ok(None)), "the stop ends the start");
+        assert!(waited < Duration::from_millis(500) + 2 * STEP, "{waited:?}");
+    }
+
+    // The review of #96: the share walked every index up to the largest the
+    // metadata named, 2^31 at most.
+    #[test]
+    fn the_metadatas_partitions_are_checked() {
+        let parts = |list: &[i32]| parts_of("t", &list.iter().copied().collect());
+        assert_eq!(parts(&[0, 1, 2]), Ok(3));
+        assert_eq!(parts(&[0]), Ok(1));
+        assert_eq!(parts(&[]).unwrap_err(), "topic t has no partition");
+        for odd in [&[1, 2][..], &[0, 2], &[0, i32::MAX], &[-1, 0], &[i32::MIN, 0, 1]] {
+            let e = parts(odd).unwrap_err();
+            assert!(e.contains("not one kafka-in can follow"), "{odd:?}: {e}");
+        }
+        let many: Vec<i32> = (0..=MAX_PARTS as i32).collect();
+        assert!(parts(&many).unwrap_err().contains("10000 at most"));
+        let most: Vec<i32> = (0..MAX_PARTS as i32).collect();
+        assert_eq!(parts(&most), Ok(MAX_PARTS as u32));
+    }
+
+    #[test]
+    fn keys_carry_the_unit_and_the_topic_escaped() {
+        assert_eq!(token("connector:orders_in"), "connector=3Aorders_in");
+        assert_eq!(token("security.events"), "security=2Eevents");
+        assert_ne!(token("a.b"), token("a_b"));
+    }
+
+    #[test]
+    fn the_decode_budget_is_a_power_of_two() {
+        // the setting is read from the environment: one test sets it at a time
+        static ONE: Mutex<()> = Mutex::new(());
+        let _one = ONE.lock().unwrap();
+        let set = |v: Option<&str>| match v {
+            Some(v) => unsafe { std::env::set_var("VEJAS_KAFKA_DECODE_BYTES", v) },
+            None => unsafe { std::env::remove_var("VEJAS_KAFKA_DECODE_BYTES") },
+        };
+        set(None);
+        assert_eq!(decode_bytes(), Ok(32 << 20));
+        set(Some("67108864"));
+        assert_eq!(decode_bytes(), Ok(64 << 20));
+        set(Some("50000000"));
+        let e = decode_bytes().unwrap_err();
+        assert!(e.contains("not a power of two") && e.contains("50000000"), "{e}");
+        set(Some("1024"));
+        assert!(decode_bytes().is_err());
+        set(Some("lots"));
+        assert!(decode_bytes().unwrap_err().contains("no number"));
+        set(None);
+        assert!(check_instance().is_ok());
+    }
+}

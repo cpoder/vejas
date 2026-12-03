@@ -1,22 +1,34 @@
 #!/usr/bin/env bash
 # A one-node Apache Kafka broker (KRaft) for the tests of the vendored client,
-# third_party/rskafka (ADR-0044). It listens in plaintext, in SASL over
-# plaintext and in SASL over TLS, with PLAIN, SCRAM-SHA-256, SCRAM-SHA-512 and
-# OAUTHBEARER (the broker's validator for unsigned test tokens), and holds the
+# third_party/rskafka, and of kafka-in (ADR-0044). It listens in plaintext, in
+# SASL over plaintext, in SASL over TLS, with PLAIN, SCRAM-SHA-256,
+# SCRAM-SHA-512 and OAUTHBEARER (the broker's validator for unsigned test
+# tokens), and over TLS with a client certificate (mutual TLS). It holds the
 # topics the tests read, some written by the broker's own Java producer, one
 # by its transactional copier.
 #
 #   e2e/kafka/broker.sh start <image tag> <dir>   e.g. start 3.7.2 /tmp/kafka
 #   e2e/kafka/broker.sh java-check <dir>          the Java consumer reads what
 #                                                 the tests wrote, in each codec
+#   e2e/kafka/broker.sh corrupt <dir> <topic> <offset>
+#                                                 flip the last byte of the batch
+#                                                 at <offset> of partition 0, on
+#                                                 disk: its CRC fails
+#   e2e/kafka/broker.sh delta <dir> <topic> <offset> <delta>
+#                                                 write <delta> as the last offset
+#                                                 delta of that batch, on disk:
+#                                                 its CRC fails, and its header
+#                                                 gives a last offset it does
+#                                                 not have
 #   e2e/kafka/broker.sh stop <dir>
 #
 # <dir> gets the certificates, the configuration, the container's name and an
 # env file with what the tests read: KAFKA_PLAINTEXT, KAFKA_SASL_PLAINTEXT,
-# KAFKA_SASL_SSL, KAFKA_CA, and KAFKA_TXN_TOPIC, the topic the broker's
-# transactional copier wrote. The listeners are on 127.0.0.1 from KAFKA_PORT
-# (default 49092): plaintext on it, the controller on +1, SASL over plaintext
-# on +2 and SASL over TLS on +3.
+# KAFKA_SASL_SSL, KAFKA_SSL, KAFKA_CA, KAFKA_CLIENT_CERT and KAFKA_CLIENT_KEY
+# (the files of a client certificate the CA signed), and KAFKA_TXN_TOPIC, the
+# topic the broker's transactional copier wrote. The listeners are on
+# 127.0.0.1 from KAFKA_PORT (default 49092): plaintext on it, the controller
+# on +1, SASL over plaintext on +2, SASL over TLS on +3 and mutual TLS on +4.
 set -euo pipefail
 
 CODECS="none gzip lz4 snappy zstd"
@@ -47,6 +59,13 @@ start() {
       -out broker.crt -days 2 -extfile ext.cnf 2>/dev/null
     # the broker's PEM keystore: its key, then its chain
     cat broker.key broker.crt ca.pem > broker-keystore.pem
+    # a client's, for the listener that asks for one
+    openssl req -newkey rsa:2048 -nodes -keyout client.key -out client.csr \
+      -subj "/CN=vejas-kafka-test-client" 2>/dev/null
+    printf '%s\n' 'basicConstraints=CA:FALSE' 'keyUsage=digitalSignature,keyEncipherment' \
+      'extendedKeyUsage=clientAuth' > client-ext.cnf
+    openssl x509 -req -in client.csr -CA ca.pem -CAkey ca.key -CAcreateserial \
+      -out client.crt -days 2 -extfile client-ext.cnf 2>/dev/null
   )
 
   local jaas_plain="org.apache.kafka.common.security.plain.PlainLoginModule required user_$USER_NAME=\"$USER_PASS\";"
@@ -57,9 +76,13 @@ start() {
     echo "node.id=1"
     echo "controller.quorum.voters=1@localhost:$((p + 1))"
     echo "controller.listener.names=CONTROLLER"
-    echo "listeners=PLAINTEXT://:$p,CONTROLLER://:$((p + 1)),SASL_PLAINTEXT://:$((p + 2)),SASL_SSL://:$((p + 3))"
-    echo "advertised.listeners=PLAINTEXT://localhost:$p,SASL_PLAINTEXT://localhost:$((p + 2)),SASL_SSL://localhost:$((p + 3))"
-    echo "listener.security.protocol.map=PLAINTEXT:PLAINTEXT,CONTROLLER:PLAINTEXT,SASL_PLAINTEXT:SASL_PLAINTEXT,SASL_SSL:SASL_SSL"
+    echo "listeners=PLAINTEXT://:$p,CONTROLLER://:$((p + 1)),SASL_PLAINTEXT://:$((p + 2)),SASL_SSL://:$((p + 3)),SSL://:$((p + 4))"
+    echo "advertised.listeners=PLAINTEXT://localhost:$p,SASL_PLAINTEXT://localhost:$((p + 2)),SASL_SSL://localhost:$((p + 3)),SSL://localhost:$((p + 4))"
+    echo "listener.security.protocol.map=PLAINTEXT:PLAINTEXT,CONTROLLER:PLAINTEXT,SASL_PLAINTEXT:SASL_PLAINTEXT,SASL_SSL:SASL_SSL,SSL:SSL"
+    # mutual TLS: a client shows a certificate the test CA signed
+    echo "listener.name.ssl.ssl.client.auth=required"
+    echo "listener.name.ssl.ssl.truststore.type=PEM"
+    echo "listener.name.ssl.ssl.truststore.location=/kafka/certs/ca.pem"
     echo "inter.broker.listener.name=PLAINTEXT"
     echo "sasl.enabled.mechanisms=PLAIN,SCRAM-SHA-256,SCRAM-SHA-512,OAUTHBEARER"
     for l in sasl_plaintext sasl_ssl; do
@@ -102,6 +125,7 @@ START
 
   docker run -d --name "$name" \
     -p "127.0.0.1:$p:$p" -p "127.0.0.1:$((p + 2)):$((p + 2))" -p "127.0.0.1:$((p + 3)):$((p + 3))" \
+    -p "127.0.0.1:$((p + 4)):$((p + 4))" \
     -v "$dir:/kafka:ro" --entrypoint /bin/bash "apache/kafka:$tag" /kafka/start.sh >/dev/null
   echo "$name" > "$dir/container"
   echo "$tag" > "$dir/tag"
@@ -171,7 +195,10 @@ START
     echo "KAFKA_PLAINTEXT=localhost:$p"
     echo "KAFKA_SASL_PLAINTEXT=localhost:$((p + 2))"
     echo "KAFKA_SASL_SSL=localhost:$((p + 3))"
+    echo "KAFKA_SSL=localhost:$((p + 4))"
     echo "KAFKA_CA=$dir/certs/ca.pem"
+    echo "KAFKA_CLIENT_CERT=$dir/certs/client.crt"
+    echo "KAFKA_CLIENT_KEY=$dir/certs/client.key"
     echo "KAFKA_TXN_TOPIC=$txn_topic"
   } > "$dir/env"
   echo "broker.sh: Apache Kafka $tag up as $name; the tests read $dir/env"
@@ -206,6 +233,46 @@ java_check() {
   return $fail
 }
 
+# The batch that starts at <offset> in partition 0 of <topic>, its last byte
+# flipped in the segment on disk. The broker sends a segment's bytes as they
+# are, so a fetch gets a batch whose CRC fails.
+corrupt() {
+  local dir=$1 topic=$2 offset=$3 name seg line pos size
+  name=$(cat "$dir/container")
+  seg=$(docker exec "$name" sh -c "ls /tmp/kraft-logs/$topic-0/*.log" | head -1)
+  [ -n "$seg" ] || die "no segment for $topic-0"
+  line=$(docker exec "$name" /opt/kafka/bin/kafka-dump-log.sh --files "$seg" 2>/dev/null \
+    | grep -E "^baseOffset: $offset " || true)
+  [ -n "$line" ] || die "no batch starts at offset $offset in $seg"
+  pos=$(echo "$line" | grep -oE 'position: [0-9]+' | grep -oE '[0-9]+$')
+  size=$(echo "$line" | grep -oE ' size: [0-9]+' | grep -oE '[0-9]+$')
+  docker exec -i "$name" sh -s "$seg" "$((pos + size - 1))" <<'SH'
+seg=$1 at=$2
+byte=$(od -An -tu1 -j "$at" -N1 "$seg" | tr -d ' ')
+printf "$(printf '\\%03o' $((byte ^ 255)))" | dd of="$seg" bs=1 seek="$at" count=1 conv=notrunc 2>/dev/null
+SH
+  echo "broker.sh: the batch at $topic-0@$offset ($size bytes at $pos) has its last byte flipped"
+}
+
+# The batch that starts at <offset> in partition 0 of <topic>, its last
+# offset delta (4 bytes at 23, under the CRC) rewritten in the segment on disk.
+delta() {
+  local dir=$1 topic=$2 offset=$3 delta=$4 name seg line pos bytes
+  name=$(cat "$dir/container")
+  seg=$(docker exec "$name" sh -c "ls /tmp/kraft-logs/$topic-0/*.log" | head -1)
+  [ -n "$seg" ] || die "no segment for $topic-0"
+  line=$(docker exec "$name" /opt/kafka/bin/kafka-dump-log.sh --files "$seg" 2>/dev/null \
+    | grep -E "^baseOffset: $offset " || true)
+  [ -n "$line" ] || die "no batch starts at offset $offset in $seg"
+  pos=$(echo "$line" | grep -oE 'position: [0-9]+' | grep -oE '[0-9]+$')
+  bytes=$(python3 -c 'import sys; print("".join("\\%03o" % b for b in int(sys.argv[1]).to_bytes(4, "big", signed=True)))' "$delta")
+  docker exec -i "$name" sh -s "$seg" "$((pos + 23))" "$bytes" <<'SH'
+seg=$1 at=$2 bytes=$3
+printf "$bytes" | dd of="$seg" bs=1 seek="$at" count=4 conv=notrunc 2>/dev/null
+SH
+  echo "broker.sh: the batch at $topic-0@$offset (at $pos) says its last offset delta is $delta"
+}
+
 stop() {
   local dir=$1
   # -v: the image declares anonymous volumes, which would outlive the container
@@ -216,6 +283,8 @@ stop() {
 case "${1:-}" in
   start) [ $# -eq 3 ] || die "usage: start <image tag> <dir>"; start "$2" "$3" ;;
   java-check) [ $# -eq 2 ] || die "usage: java-check <dir>"; java_check "$2" ;;
+  corrupt) [ $# -eq 4 ] || die "usage: corrupt <dir> <topic> <offset>"; corrupt "$2" "$3" "$4" ;;
+  delta) [ $# -eq 5 ] || die "usage: delta <dir> <topic> <offset> <delta>"; delta "$2" "$3" "$4" "$5" ;;
   stop) [ $# -eq 2 ] || die "usage: stop <dir>"; stop "$2" ;;
-  *) die "usage: start <image tag> <dir> | java-check <dir> | stop <dir>" ;;
+  *) die "usage: start <image tag> <dir> | java-check <dir> | corrupt <dir> <topic> <offset> | delta <dir> <topic> <offset> <delta> | stop <dir>" ;;
 esac

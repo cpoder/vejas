@@ -7,6 +7,10 @@ mod http_out;
 /// What an http-out sink sends of the headers a flow set (ADR-0043, point 3).
 pub(crate) use http_out::Taken as HttpOutHeaders;
 mod http_poll;
+mod client_credentials;
+mod kafka;
+/// The instance's kafka-in settings, checked when the runtime starts.
+pub use kafka::check_instance as kafka_check_instance;
 mod mqtt;
 mod oauth_poll;
 mod slack_out;
@@ -17,6 +21,7 @@ use exec::{ExecRpc, ExecSink, ExecSource, ExecStreamSource};
 use http_in::HttpIn;
 use http_out::HttpOut;
 use http_poll::HttpPoll;
+use kafka::KafkaIn;
 use mqtt::{MqttIn, MqttOut};
 use oauth_poll::OAuthPoll;
 use slack_out::SlackOut;
@@ -38,6 +43,7 @@ pub fn driver_for(name: &str) -> Option<Box<dyn Driver>> {
         "exec-rpc" => Some(Box::new(ExecRpc)),
         "mqtt-in" => Some(Box::new(MqttIn)),
         "mqtt-out" => Some(Box::new(MqttOut)),
+        "kafka-in" => Some(Box::new(KafkaIn)),
         _ => None,
     }
 }
@@ -46,7 +52,7 @@ pub fn catalog() -> Vec<(&'static str, &'static str, &'static str)> {
     [
         "http-in", "timer", "http-poll", "oauth-poll", "slack-out", "http-out",
         "exec-source", "exec-sink", "exec-stream-source", "exec-rpc",
-        "mqtt-in", "mqtt-out",
+        "mqtt-in", "mqtt-out", "kafka-in",
     ]
     .iter()
     .filter_map(|n| driver_for(n).map(|d| (*n, d.kind(), d.about())))

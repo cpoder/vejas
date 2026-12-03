@@ -10,6 +10,9 @@
 //   GET  /received   what /evidence has accepted so far (assertions)
 //
 // node e2e/mock-oauth.mjs   (PORT=9099 by default)
+// UNSIGNED_JWT=1: /token issues each bearer as an unsigned JWT (alg "none")
+// whose `sub` is the client and whose `exp` is an hour on: what a Kafka
+// broker's validator for test tokens takes over OAUTHBEARER (e2e/kafka.sh).
 
 import { createServer } from 'node:http';
 
@@ -45,7 +48,12 @@ createServer(async (req, res) => {
       return json(res, 400, { error: 'invalid_client' });
     }
     currentToken = `tok-${++tokenCounter}`;
-    console.log(`token: issued ${currentToken}`);
+    if (process.env.UNSIGNED_JWT === '1') {
+      const part = o => Buffer.from(JSON.stringify(o)).toString('base64url');
+      const now = Math.floor(Date.now() / 1000);
+      currentToken = `${part({ alg: 'none' })}.${part({ sub: p.get('client_id'), iat: now, exp: now + 3600, scope: p.get('scope'), jti: currentToken })}.`;
+    }
+    console.log(`token: issued tok-${tokenCounter}`);
     return json(res, 200, { access_token: currentToken, token_type: 'Bearer', expires_in: 3600 });
   }
 

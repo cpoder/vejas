@@ -29,6 +29,10 @@ The numbers are those of ADR-0044, point 1.
 | | A fetch's records handed out one at a time | not offered yet |
 | | A refused batch gives the high watermark and its size | goes with the bound |
 | | No request asks the broker to create a topic; the partitions of one topic | not offered yet |
+| | A partition added after the client was built is found | not offered yet |
+| | The reading goes on past a batch it cannot read, which keeps no record bytes | not offered yet |
+| | Offsets a log cannot have, set aside | goes with the one above |
+| | A broker that never answers its handshake is passed over | not offered yet |
 | | SCRAM's iterations bounded at 16384, OAUTHBEARER's keys and values checked | goes with 4 |
 | | `rand` 0.10 and `thiserror` 2 | on upstream main: e4127a16 and [#265] |
 | | The manifest, see below | packaging only |
@@ -213,24 +217,19 @@ error for the cut the broker makes at the end of a fetch: a whole batch that
 could not be read ended the fetch in silence, and the consumer fetched it
 again, forever. Only a batch the record set ends inside of is the broker's
 cut now. A fetch stops before the batch that would go past the budget and
-hands out the records before it, and `next_offset` points at that batch. When
-the first batch goes past the budget alone, or cannot be read, the fetch fails
-with `Error::BatchRefused`: the topic, the partition, the batch's first and
-last offsets and the reason, `BatchRefusal::DecodeLimit { limit }` or
-`BatchRefusal::Malformed`. The last offset is `None` when the batch's CRC
-fails, since its header cannot be trusted then; `unverified_last_offset` then
-gives the header's last offset as a hint, when it is above the first, and
-nothing checks it. kafka-in dead-letters those coordinates, as ADR-0044's
-point 3 does for a record the bus refuses, and fetches on from the last offset
-plus one; with no last offset, from the hint plus one when the hint is below
-the partition's high watermark, or else from the first offset plus one. A
-fetch from inside a batch gets the whole batch again: when it meets the same
-batch, the hint fell inside it, and kafka-in steps one offset further. A hint
-past the batch's end would skip the records in between; the CRC that would
-tell is the one that failed. A corrupt last offset delta of `i32::MAX` points
-2^31 offsets ahead (the third review of #90). Since fetch v3 the broker sends
-the first batch whole, even past `max_bytes` (KIP-74), so a record set that
-ends inside its first batch is an `InvalidResponse`.
+hands out the records before it, and `next_offset` points at that batch. A
+batch that cannot be read is set aside, and the reading goes on past it
+(below, "Past a batch it cannot read"). When the first batch goes past the
+budget alone, or cannot be read, `fetch` fails with `Error::BatchRefused`:
+the topic, the partition, the batch's first and last offsets and the reason,
+`BatchRefusal::DecodeLimit { limit }`, `BatchRefusal::Malformed` or
+`BatchRefusal::OffsetsOutsideLog`. The last offset is `None` when the batch's
+CRC fails, since its header cannot be trusted then; `unverified_last_offset`
+then gives the header's last offset as a hint, when it is above the first,
+and nothing checks it. A corrupt last offset delta of `i32::MAX` points 2^31
+offsets ahead (the third review of #90). Since fetch v3 the broker sends the
+first batch whole, even past `max_bytes` (KIP-74), so a record set that ends
+inside its first batch is an `InvalidResponse`.
 
 The budget leaves out what a decoder holds while it decodes. Snappy's buffer
 holds a batch's whole output until its records are read, at most what the
@@ -423,11 +422,68 @@ that skips a batch of 49 bytes, fails it.
 **What a refused batch gives.** `Error::BatchRefused` in
 `src/client/error.rs`, `UnreadBatch` in `src/protocol/record.rs`. It gives the
 partition's high watermark, as the fetch that met the batch saw it, and the
-batch's size on the wire. kafka-in checks a hint against the first before it
-skips by it (above), and dead-letters the batch's coordinates with the second.
+batch's size on the wire. kafka-in follows a hint only below the first, and
+dead-letters the batch's coordinates with the second.
 The batch's length field is outside the CRC, and is what split the record set,
 so the size holds when the CRC fails. Tests: the three refusal tests above
 check both.
+
+**Past a batch it cannot read.** `read_record_set` in
+`src/protocol/record.rs`, `DecodedFetch` and `Fetched` in
+`src/client/partition.rs`. A batch that cannot be read is set aside, its
+length field framing it, and the reading goes on with the batch after it, up
+to 64 set aside a fetch. Each one set aside says what follows it
+(`After::Batch(first offset)` for the next batch read whole, whose CRC holds
+and checks the framing, or `After::Nothing`). `DecodedFetch` hands out
+`Fetched` items now, in order: a batch's first and last offsets, then its
+records, or a refused batch where it lay. Upstream, and the bound above until
+this patch, ended the fetch at that batch: the readable batches after it in
+the same response were never handed out, and a consumer that skipped past it
+by its header's last offset, the one hint it had, skipped them too. The
+review of #96 lost four readable batches so on a real broker. kafka-in now
+skips up to the next batch read, whose first offset the broker's CRC checks,
+and dead-letters those offsets exactly (ADR-0044, amendment B, rule 4).
+
+A batch set aside keeps its error as its text, cut at 1 KiB, but for the two
+kinds a reader tells apart (`DecodeLimitExceeded`, `OffsetsOutsideLog`). A
+header key that is not UTF-8 fails with the key inside its error, as many
+bytes as the budget had left, and the budget takes a batch's bytes back when
+it is set aside: kept, eight such batches of 8 MiB names held 72 MiB against
+a bound of 44.
+
+Tests. `test_the_reading_goes_on_past_a_batch_that_cannot_be_read`,
+`test_a_batch_set_aside_keeps_no_record_bytes_in_its_error`,
+`a_decoded_fetch_reads_on_past_a_batch_it_cannot_read`, and in kafka-in,
+`batches_set_aside_hold_none_of_their_records` (the 72 MiB above, 16 MiB
+now).
+
+**Offsets a log cannot have.** `in_log` in `src/protocol/record.rs`. A batch's
+first offset is outside its CRC, and a record's offset is the batch's first
+plus its delta, so a broker's error or a byte rewritten on its disk could
+hand out records under offsets the log does not have. With the high
+watermark of the fetch, a batch whose CRC holds is set aside as
+`OffsetsOutsideLog` when its offsets go below 0, run backwards, reach the
+high watermark, or do not come after the batch before it. A gap between two
+batches is no reason: a compacted topic has them. `RefusedBatch::
+appended_while_read` tells one case apart, a batch at the high watermark that
+starts where the batch before it ended: Kafka reads the high watermark
+before the log, so a batch the log took meanwhile comes past it. kafka-in
+leaves it for its next fetch, and holds its partition at any other such
+batch. `read_record_set(bytes, budget, None)` checks no offset, for a record
+set no fetch got.
+
+Tests. `test_a_batch_whose_offsets_the_log_cannot_have_is_set_aside`,
+`a_batch_past_the_high_watermark_is_not_handed_out`.
+
+**A broker that never answers.** `src/connection.rs` and
+`ClientBuilder::connect_timeout` in `src/client/mod.rs`. A broker that took
+the connection and never answered its handshake held the client for good:
+the bootstrap brokers are tried one after the other, and the ones after it
+were never tried. `connect_timeout` bounds a broker's connection, handshake
+and login; past it, `Error::NoAnswer` names the broker, and the next one is
+tried. None by default, as upstream. kafka-in sets 10 s.
+
+Tests. `a_broker_that_never_answers_is_passed_over_and_named`.
 
 **No topic made up.** `src/protocol/messages/metadata.rs` and
 `Client::describe_topic` in `src/client/mod.rs`. A metadata request may let
@@ -449,6 +505,21 @@ Against a broker, `a_missing_topic_is_never_created`: broker.sh enables the
 broker's topic creation now, and a description, a partition client, a fetch
 and an offset request for a missing topic leave it missing. With true written
 again, the test fails: the broker creates the topic.
+
+**A partition added later.** `get_leader` in `src/client/partition.rs`. The
+client caches the metadata of every topic when it is built, and only a
+request for every topic fills the cache again. A partition client looks its
+leader up in that cache first, so for a partition the topic gained since, it
+failed with "Could not find metadata for partition", from the cache, on
+every try. kafka-in starts such a partition when the topic's metadata says
+it grew (step 3b, e2e/kafka.sh), and never read it. A cached entry that lacks
+the partition is invalidated now, and the topic asked of a broker.
+
+Tests. `a_partition_missing_from_metadata_is_seen_missing`, the check. Against
+a broker, `a_partition_added_after_the_client_was_built_is_found`: a client
+caches a topic of one partition, the topic is made again with two, and the
+client reads and writes its partition 1. Without the patch, the test fails
+with the error above.
 
 **The SASL bounds.** `src/connection/transport/sasl.rs`. SCRAM derives its key
 with PBKDF2 on the task that connects, and patch 4 allowed up to 1,000,000
@@ -554,8 +625,9 @@ Patches 6 and 7 and the fixes the review of step 1 found are above. Open:
   - the decode budget, transaction markers and aborted transactions, a
     refused login at each place that retries, SCRAM's bound and OAUTHBEARER's
     keys and values, the fetch apart, the records one at a time, what a
-    refused batch gives and the topic never made up: each under its patch
-    above. The tests that bound what a
+    refused batch gives, the topic never made up, a partition added later,
+    the reading past a batch it cannot read, offsets a log cannot have and a
+    broker that never answers: each under its patch above. The tests that bound what a
     decode takes count the heap of their own thread with a test allocator
     (`src/protocol/test_utils.rs`).
 - Against a real broker: `tests/broker.rs`, with `e2e/kafka/broker.sh`. CI runs
@@ -639,6 +711,11 @@ Not filed yet. Each could go as an issue as it stands.
 - **A metadata request lets the broker create the topic.** The field unset is
   written as `allow_auto_topic_creation = true`, so a partition client for a
   missing topic creates it on a broker with its default settings.
+- **A partition added to a topic is never found** by a client built before
+  it: the partition client reads its leader from the cached metadata, which
+  lacks it, and the error never invalidates the cache.
+- **A broker that never answers holds the client.** Connecting has no time
+  bound, and the brokers after the one that hangs are never tried.
 - **A record's time can stop a partition.** A time that overflows, or that no
   `DateTime` holds, fails the whole fetch, and every fetch from there meets
   it again.

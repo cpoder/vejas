@@ -1783,8 +1783,10 @@ version = "0.8.0"
 dependencies = [
  "aho-corasick",
  "base64",
+ "bytes",
  "ctrlc",
  "fnv",
+ "lz4_flex",
  "regex",
  "ring",
  "rskafka",
@@ -1792,6 +1794,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tiny_http",
+ "tokio",
  "ureq",
  "url",
  "varpulis-engine",

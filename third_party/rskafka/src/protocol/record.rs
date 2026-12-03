@@ -1271,14 +1271,48 @@ where
     }
 }
 
-/// Vejas patch (ADR-0044): the batches of a fetched record set, read in order
-/// up to the first that cannot be read.
+/// Vejas patch (ADR-0044): the batches of a fetched record set, read in order.
+/// A whole batch that cannot be read is set aside at its place, and the
+/// reading goes on past it, by its length field.
 #[derive(Debug)]
 pub struct RecordSet {
     pub batches: Vec<RecordBatch>,
-    /// The batch the reading stopped at, when it stopped before the end.
-    pub unread: Option<UnreadBatch>,
+    /// The whole batches that cannot be read, in order, each at its place
+    /// among `batches`.
+    pub refused: Vec<Refused>,
+    /// The batch the reading stopped at, its records past what the budget
+    /// had left after the batches before it. Its CRC holds. The next fetch
+    /// starts at it, and reads it with the whole budget.
+    pub stopped: Option<UnreadBatch>,
 }
+
+/// Vejas patch (ADR-0044): a whole batch of a record set that cannot be read,
+/// where it lies, and what follows it.
+#[derive(Debug)]
+pub struct Refused {
+    /// How many of the set's `batches` come before it.
+    pub at: usize,
+    pub batch: UnreadBatch,
+    pub after: After,
+}
+
+/// Vejas patch (ADR-0044): what follows a batch that cannot be read, in the
+/// record set, past the batches next to it that cannot be read either.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum After {
+    /// A batch whose CRC holds, and whose offsets the log has, starts at
+    /// this offset: read whole, or left for the next fetch by the budget.
+    /// Its CRC checks the length fields that led to it.
+    Batch(i64),
+    /// No such batch: the record set ends first, or inside the next batch,
+    /// or at a length field that frames no batch.
+    Nothing,
+}
+
+/// Vejas patch (ADR-0044): at most this many batches that cannot be read are
+/// set aside in one record set; the reading stops at the next one, which the
+/// next fetch meets first.
+pub const MAX_REFUSED: usize = 64;
 
 /// Vejas patch (ADR-0044): a whole batch that could not be read, and why.
 #[derive(Debug)]
@@ -1292,6 +1326,9 @@ pub struct UnreadBatch {
     pub unverified_last_offset: Option<i64>,
     /// Its size in the record set, in bytes, as its length field gives it.
     pub size: usize,
+    /// Whether its CRC holds: it covers every byte after it, its last offset
+    /// among them, and not its first offset nor its length.
+    pub crc_holds: bool,
     pub error: ReadError,
 }
 
@@ -1321,15 +1358,63 @@ impl UnreadBatch {
             last_offset,
             unverified_last_offset,
             size: batch.len(),
-            error,
+            crc_holds: sealed,
+            error: unheld(error),
         }
     }
 }
 
+/// Vejas patch (ADR-0044): what a batch set aside keeps of the error that
+/// refused it, with none of its records' bytes. A header key that is not
+/// UTF-8 fails with the key inside its error (`FromUtf8Error`), as many bytes
+/// as the budget had left, and the budget takes the batch's bytes back when
+/// it is set aside: kept, the errors of the batches set aside held a budget
+/// each. The error is kept as its text, cut at [`ERROR_TEXT_KEPT`] bytes, but
+/// for the two kinds a reader tells apart, which hold numbers only.
+fn unheld(error: ReadError) -> ReadError {
+    let cut = |mut text: String| {
+        if text.len() > ERROR_TEXT_KEPT {
+            let mut at = ERROR_TEXT_KEPT;
+            while !text.is_char_boundary(at) {
+                at -= 1;
+            }
+            text.truncate(at);
+            text.push_str("\u{2026}");
+        }
+        text
+    };
+    match error {
+        ReadError::Malformed(inner)
+            if inner.is::<OffsetsOutsideLog>() || inner.is::<DecodeLimitExceeded>() =>
+        {
+            ReadError::Malformed(inner)
+        }
+        ReadError::Malformed(inner) => ReadError::Malformed(cut(inner.to_string()).into()),
+        ReadError::IO(e) => ReadError::IO(std::io::Error::new(e.kind(), cut(e.to_string()))),
+        other => other,
+    }
+}
+
+/// How much of an error's text a batch set aside keeps.
+pub const ERROR_TEXT_KEPT: usize = 1024;
+
 /// Vejas patch (ADR-0044): splits the record set of a fetch response into its
 /// batches, by their length fields, and reads each with what is left of
-/// `budget`. Reading stops at the first whole batch that cannot be read, or
-/// whose records would go past the budget.
+/// `budget`. A whole batch that cannot be read, or whose records alone go
+/// past the whole budget, is set aside, and the reading goes on past it: its
+/// length field frames it, and a batch after it whose CRC holds checks that
+/// framing. The reading stops at a batch whose records would go past what the
+/// budget has left after the batches before it, at a length that frames no
+/// batch, and at the [`MAX_REFUSED`]th batch set aside. Upstream stopped at
+/// the first batch it could not read, and a consumer that fetched again from
+/// there met it first again, the readable batches after it never handed out.
+///
+/// With the `high_watermark` of a fetch, a batch whose CRC holds and whose
+/// offsets a log cannot have is set aside as well ([`OffsetsOutsideLog`]):
+/// below 0, at or past the high watermark, or not past the batch before it.
+/// Its first offset is outside its CRC, and its records would be handed out
+/// under offsets the log does not have. `None` checks no offset: a record
+/// set that no fetch got.
 ///
 /// A batch the record set ends inside of is one the broker cut at the fetch's
 /// size limit, and is left out: the next fetch starts at it. Since fetch v3
@@ -1339,16 +1424,25 @@ impl UnreadBatch {
 /// whole batch whose records are malformed too, and then handed out the
 /// batches before it with no error: a consumer fetched that batch again, and
 /// again, and never got past it.
-pub fn read_record_set(bytes: &[u8], budget: &DecodeBudget) -> Result<RecordSet, ReadError> {
+pub fn read_record_set(
+    bytes: &[u8],
+    budget: &DecodeBudget,
+    high_watermark: Option<i64>,
+) -> Result<RecordSet, ReadError> {
     // Vejas patch (ADR-0044): the batches' list is allocated once, at the
     // count their length fields give, where it doubled as it grew. The
     // budget does not charge a batch's own struct: a fetch's size bounds them.
     let mut batches = Vec::with_capacity(batch_count(bytes));
+    let mut refused: Vec<Refused> = Vec::new();
+    // the batches set aside since the last one whose CRC held: what follows
+    // them is not known yet
+    let mut open = 0;
+    // the last offset of the last batch whose CRC held, and whose offsets a
+    // log can have
+    let mut previous = None;
     let mut rest = bytes;
-    let unread = loop {
-        if rest.is_empty() {
-            break None;
-        }
+    let mut stopped = None;
+    while !rest.is_empty() {
         let size = match rest.get(8..12) {
             // baseOffset and batchLength, then batchLength bytes; a negative
             // length is the batch reader's to refuse
@@ -1359,7 +1453,7 @@ pub fn read_record_set(bytes: &[u8], budget: &DecodeBudget) -> Result<RecordSet,
             None => usize::MAX,
         };
         if size > rest.len() {
-            if batches.is_empty() {
+            if batches.is_empty() && refused.is_empty() {
                 return Err(ReadError::Malformed(
                     format!(
                         "the record set ends inside its first batch: {} bytes of it",
@@ -1368,18 +1462,109 @@ pub fn read_record_set(bytes: &[u8], budget: &DecodeBudget) -> Result<RecordSet,
                     .into(),
                 ));
             }
-            break None;
+            break;
         }
         let (batch, after) = rest.split_at(size);
-        match RecordBatch::read_whole(batch, budget) {
+        let used = budget.used();
+        let read = RecordBatch::read_whole(batch, budget).and_then(|read| {
+            let last = read
+                .base_offset
+                .saturating_add(i64::from(read.last_offset_delta));
+            in_log(read.base_offset, last, high_watermark, previous)?;
+            Ok(read)
+        });
+        let unread = match read {
             Ok(read) => {
+                for set_aside in &mut refused[open..] {
+                    set_aside.after = After::Batch(read.base_offset);
+                }
+                open = refused.len();
+                previous = Some(
+                    read.base_offset
+                        .saturating_add(i64::from(read.last_offset_delta)),
+                );
                 batches.push(read);
                 rest = after;
+                continue;
             }
-            Err(error) => break Some(UnreadBatch::new(batch, error)),
+            Err(error) => {
+                // what the batch's records took is freed with them
+                budget.restore(used);
+                UnreadBatch::new(batch, error)
+            }
+        };
+        let past_budget = DecodeLimitExceeded::find(&unread.error).is_some();
+        // a header that holds under its CRC: its offsets are checked as a
+        // batch read whole would be
+        let unread = match unread.last_offset {
+            Some(last) if OffsetsOutsideLog::find(&unread.error).is_none() => {
+                match in_log(unread.base_offset, last, high_watermark, previous) {
+                    Ok(()) => {
+                        previous = Some(last);
+                        unread
+                    }
+                    Err(error) => UnreadBatch { error, ..unread },
+                }
+            }
+            _ => unread,
+        };
+        let outside = OffsetsOutsideLog::find(&unread.error).is_some();
+        if past_budget && !outside && used > 0 {
+            // the budget's, not the batch's: the next fetch starts at it, and
+            // reads it with the whole budget
+            for set_aside in &mut refused[open..] {
+                set_aside.after = After::Batch(unread.base_offset);
+            }
+            stopped = Some(unread);
+            break;
         }
-    };
-    Ok(RecordSet { batches, unread })
+        if refused.len() == MAX_REFUSED {
+            break;
+        }
+        refused.push(Refused {
+            at: batches.len(),
+            batch: UnreadBatch {
+                // its header holds under its CRC, and still says nothing of
+                // where it lies
+                last_offset: if outside { None } else { unread.last_offset },
+                ..unread
+            },
+            after: After::Nothing,
+        });
+        // a length shorter than any batch frames nothing after it
+        if size < 12 + MIN_BATCH_AFTER_LENGTH {
+            break;
+        }
+        rest = after;
+    }
+    Ok(RecordSet {
+        batches,
+        refused,
+        stopped,
+    })
+}
+
+/// Vejas patch (ADR-0044): refuses offsets a log cannot have: below 0, a
+/// last one before the first, at or past its high watermark, or not past the
+/// last offset of the batch before them.
+fn in_log(
+    first_offset: i64,
+    last_offset: i64,
+    high_watermark: Option<i64>,
+    previous: Option<i64>,
+) -> Result<(), ReadError> {
+    let Some(high_watermark) = high_watermark else { return Ok(()) };
+    let back = previous.filter(|previous| first_offset <= *previous);
+    if first_offset < 0 || last_offset < first_offset || last_offset >= high_watermark || back.is_some()
+    {
+        return Err(ReadError::Malformed(Box::new(OffsetsOutsideLog {
+            first_offset,
+            last_offset,
+            high_watermark,
+            previous_last_offset: back,
+        })));
+    }
+    Ok(())
 }
 
 /// Vejas patch (ADR-0044): the least a v2 batch takes after its length
@@ -1452,6 +1637,19 @@ impl DecodeBudget {
         self.exceeded.get()
     }
 
+    /// What the charges took.
+    pub fn used(&self) -> usize {
+        self.used.get()
+    }
+
+    /// Gives back what was charged since the budget had `used` taken: the
+    /// records of a batch that could not be read are freed with it, and the
+    /// batches after it are read within what is left.
+    fn restore(&self, used: usize) {
+        self.used.set(used);
+        self.exceeded.set(false);
+    }
+
     /// Takes `n` bytes, or fails when fewer are left.
     pub fn charge(&self, n: usize) -> Result<(), DecodeLimitExceeded> {
         self.check(n)?;
@@ -1477,6 +1675,50 @@ impl DecodeBudget {
     fn spent(&self) -> DecodeLimitExceeded {
         self.exceeded.set(true);
         DecodeLimitExceeded { limit: self.limit }
+    }
+}
+
+/// Vejas patch (ADR-0044): the error, inside [`ReadError::Malformed`], that
+/// refuses a batch whose CRC holds and whose header gives offsets a log
+/// cannot have: below 0, a last one before the first, at or past the
+/// partition's high watermark, or not past the batch before it in the
+/// record set. Its first offset is outside its CRC, so a CRC that holds says
+/// nothing of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OffsetsOutsideLog {
+    pub first_offset: i64,
+    pub last_offset: i64,
+    pub high_watermark: i64,
+    /// The last offset of the batch before it, when it does not start past
+    /// it.
+    pub previous_last_offset: Option<i64>,
+}
+
+impl std::fmt::Display for OffsetsOutsideLog {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self { first_offset, last_offset, high_watermark, previous_last_offset } = self;
+        match previous_last_offset {
+            Some(previous) => write!(
+                f,
+                "its header gives offsets {first_offset} to {last_offset}, which do not come after the batch before it, whose last offset is {previous}: a log cannot have them"
+            ),
+            None => write!(
+                f,
+                "its header gives offsets {first_offset} to {last_offset}, which the log does not have: its high watermark is {high_watermark}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for OffsetsOutsideLog {}
+
+impl OffsetsOutsideLog {
+    /// The offsets `error` reports, when it is this one.
+    pub fn find(error: &ReadError) -> Option<Self> {
+        match error {
+            ReadError::Malformed(e) => e.downcast_ref::<Self>().copied(),
+            _ => None,
+        }
     }
 }
 
@@ -3104,9 +3346,9 @@ mod tests {
             ),
         ];
         for (what, batch, held) in cases {
-            let (read, peak) = heap::peak(|| read_record_set(&batch, &DecodeBudget::new(32 * MIB)));
+            let (read, peak) = heap::peak(|| read_record_set(&batch, &DecodeBudget::new(32 * MIB), None));
             let read = read.unwrap();
-            assert!(read.unread.is_none(), "{what}");
+            assert!(read.refused.is_empty() && read.stopped.is_none(), "{what}");
             assert!(
                 peak <= held + MIB,
                 "{what}: {:.1} MiB for {:.1} MiB of records",
@@ -3295,8 +3537,8 @@ mod tests {
         ] {
             for budget in [MIB, 8 * MIB, DEFAULT_MAX_DECODED_BYTES] {
                 let (read, peak) =
-                    heap::peak(|| read_record_set(&batch, &DecodeBudget::new(budget)));
-                let unread = read.unwrap().unread.expect("refused");
+                    heap::peak(|| read_record_set(&batch, &DecodeBudget::new(budget), None));
+                let unread = read.unwrap().refused.pop().expect("refused").batch;
                 assert_eq!(
                     DecodeLimitExceeded::find(&unread.error),
                     Some(DecodeLimitExceeded { limit: budget }),
@@ -3319,10 +3561,11 @@ mod tests {
         let half = rle_zstd_batch(32 * MIB - 64, ZstdHeader::Window(17));
         let set = [half, rle_zstd_batch(129 * MIB, ZstdHeader::Window(27))].concat();
         let budget = DEFAULT_MAX_DECODED_BYTES;
-        let (read, peak) = heap::peak(|| read_record_set(&set, &DecodeBudget::new(budget)));
+        let (read, peak) = heap::peak(|| read_record_set(&set, &DecodeBudget::new(budget), None));
         let read = read.unwrap();
         assert_eq!(read.batches.len(), 1);
-        let unread = read.unread.expect("refused");
+        // past what the first batch left: the next fetch reads it first
+        let unread = read.stopped.expect("stopped");
         assert!(
             DecodeLimitExceeded::find(&unread.error).is_some(),
             "{}",
@@ -3505,10 +3748,6 @@ mod tests {
         refused_by_limit(&headers, LIMIT, "40,000 empty headers");
     }
 
-    /// Vejas patch (ADR-0044): the budget is the fetch's. Batches that each
-    /// fit in it but not all together are read up to the one that would go
-    /// past it, and the reading stops there; a batch past it alone stops the
-    /// reading at once.
     /// Vejas patch (ADR-0044): the count that sizes the batches' list stops
     /// at a length no batch has, below the 49 bytes of a header with no
     /// record, so a response of short entries reserves nothing for them.
@@ -3534,25 +3773,39 @@ mod tests {
         // a length of 49 may be a batch, and counts
         assert_eq!(batch_count(&many(entry(49), 1000)), 1000);
         assert_eq!(batch_count(&smallest), 1);
-        // the count ends at the first short one, as the reading does
-        let mut set = many(smallest.clone(), 3);
+        // the count ends at the first short one, as the reading does. The
+        // base offset is outside the CRC: each batch is moved past the one
+        // before it, as in a log
+        let at = |base: i64| {
+            let mut batch = smallest.clone();
+            batch[..8].copy_from_slice(&base.to_be_bytes());
+            batch
+        };
+        let mut set = [at(1), at(2), at(3)].concat();
         set.extend(many(entry(0), 1000));
-        set.extend(smallest.clone());
+        set.extend(at(4));
         assert_eq!(batch_count(&set), 3);
-        let read = read_record_set(&set, &DecodeBudget::new(DEFAULT_MAX_DECODED_BYTES)).unwrap();
+        let read = read_record_set(&set, &DecodeBudget::new(DEFAULT_MAX_DECODED_BYTES), None).unwrap();
         assert_eq!(read.batches.len(), 3);
-        assert!(read.unread.is_some());
+        // a length of 0 frames nothing after it: the reading stops there
+        assert_eq!(read.refused.len(), 1);
+        assert_eq!(read.refused[0].after, After::Nothing);
 
         // 1 MiB of entries of 12 bytes: no list for them
         let flood = many(entry(0), 1024 * 1024 / 12);
         let (read, held) = crate::protocol::test_utils::heap::peak(|| {
-            read_record_set(&flood, &DecodeBudget::new(DEFAULT_MAX_DECODED_BYTES))
+            read_record_set(&flood, &DecodeBudget::new(DEFAULT_MAX_DECODED_BYTES), None)
                 .map(|set| set.batches.len())
         });
         assert!(matches!(read, Err(_) | Ok(0)), "{read:?}");
         assert!(held < 64 * 1024, "{held} bytes held for a set of no batch");
     }
 
+    /// Vejas patch (ADR-0044): the budget is the fetch's. Batches that each
+    /// fit in it but not all together are read up to the one that would go
+    /// past it, and the reading stops there, for the next fetch to read it
+    /// first. A batch past it alone is set aside, what its records took is
+    /// given back, and the reading goes on past it.
     #[test]
     fn test_the_budget_is_shared_by_the_batches_of_a_record_set() {
         const KIB: usize = 1024;
@@ -3562,9 +3815,10 @@ mod tests {
             data[..8].copy_from_slice(&(base_offset as i64).to_be_bytes());
             set.extend(data);
         }
-        let read = read_record_set(&set, &DecodeBudget::new(250 * KIB)).unwrap();
+        let read = read_record_set(&set, &DecodeBudget::new(250 * KIB), None).unwrap();
         assert_eq!(read.batches.len(), 2);
-        let unread = read.unread.expect("the third batch is past the budget");
+        assert!(read.refused.is_empty());
+        let unread = read.stopped.expect("the third batch is past the budget");
         assert_eq!((unread.base_offset, unread.last_offset), (2, Some(2)));
         assert!(
             DecodeLimitExceeded::find(&unread.error).is_some(),
@@ -3572,9 +3826,33 @@ mod tests {
             unread.error
         );
 
-        let read = read_record_set(&set, &DecodeBudget::new(50 * KIB)).unwrap();
-        assert!(read.batches.is_empty());
-        assert_eq!(read.unread.unwrap().base_offset, 0);
+        // each past the budget alone: each set aside, none stops the reading
+        let read = read_record_set(&set, &DecodeBudget::new(50 * KIB), None).unwrap();
+        assert!(read.batches.is_empty() && read.stopped.is_none());
+        let set_aside: Vec<(usize, i64, Option<i64>, After)> = read
+            .refused
+            .iter()
+            .map(|r| (r.at, r.batch.base_offset, r.batch.last_offset, r.after))
+            .collect();
+        assert_eq!(
+            set_aside,
+            vec![
+                (0, 0, Some(0), After::Nothing),
+                (0, 1, Some(1), After::Nothing),
+                (0, 2, Some(2), After::Nothing)
+            ]
+        );
+
+        // one past the budget alone, then one within it: the second is read
+        // with the whole budget, what the first took given back
+        let mut small = one_big_value(RecordBatchCompression::NoCompression, 40 * KIB);
+        small[..8].copy_from_slice(&3i64.to_be_bytes());
+        let set = [&set[..set.len() / 3], small.as_slice()].concat();
+        let read = read_record_set(&set, &DecodeBudget::new(64 * KIB), None).unwrap();
+        assert_eq!(read.batches.len(), 1);
+        assert_eq!(read.batches[0].base_offset, 3);
+        assert_eq!(read.refused.len(), 1);
+        assert_eq!((read.refused[0].at, read.refused[0].after), (0, After::Batch(3)));
     }
 
     /// Vejas patch (ADR-0044): a whole batch whose records end before its
@@ -3592,18 +3870,165 @@ mod tests {
         let second = reseal(second);
         let set = [first.as_slice(), second.as_slice()].concat();
 
-        let read = read_record_set(&set, &DecodeBudget::new(DEFAULT_MAX_DECODED_BYTES)).unwrap();
+        let read = read_record_set(&set, &DecodeBudget::new(DEFAULT_MAX_DECODED_BYTES), None).unwrap();
         assert_eq!(read.batches.len(), 1);
-        let unread = read.unread.expect("the second batch is refused");
+        let refused = &read.refused[0];
+        assert_eq!((refused.at, refused.after), (1, After::Nothing));
+        let unread = &refused.batch;
         assert_eq!((unread.base_offset, unread.last_offset), (1, Some(1)));
 
         // a batch the record set ends inside of is one the broker cut short
         let cut = &set[..set.len() - 1];
-        let read = read_record_set(cut, &DecodeBudget::new(DEFAULT_MAX_DECODED_BYTES)).unwrap();
+        let read = read_record_set(cut, &DecodeBudget::new(DEFAULT_MAX_DECODED_BYTES), None).unwrap();
         assert_eq!(read.batches.len(), 1);
-        assert!(read.unread.is_none());
+        assert!(read.refused.is_empty() && read.stopped.is_none());
         // unless it is the first: since fetch v3 the broker sends it whole
-        read_record_set(&first[..first.len() - 1], &DecodeBudget::new(1024)).unwrap_err();
+        read_record_set(&first[..first.len() - 1], &DecodeBudget::new(1024), None).unwrap_err();
+    }
+
+    /// A batch of one record at `base`, its records `delta + 1` by its
+    /// header, written in place: the base offset is outside the CRC, the
+    /// delta under it.
+    fn batch_at(base: i64, delta: i32) -> Vec<u8> {
+        let mut batch = one_big_value(RecordBatchCompression::NoCompression, 10);
+        batch[..8].copy_from_slice(&base.to_be_bytes());
+        batch[23..27].copy_from_slice(&delta.to_be_bytes());
+        reseal(batch)
+    }
+
+    /// The same, its CRC broken.
+    fn broken_at(base: i64, delta: i32) -> Vec<u8> {
+        let mut batch = batch_at(base, delta);
+        let at = batch.len() - 2;
+        batch[at] ^= 0xff;
+        batch
+    }
+
+    fn shape(read: &RecordSet) -> (Vec<i64>, Vec<(usize, i64, After)>) {
+        (
+            read.batches.iter().map(|b| b.base_offset).collect(),
+            read.refused
+                .iter()
+                .map(|r| (r.at, r.batch.base_offset, r.after))
+                .collect(),
+        )
+    }
+
+    /// Vejas patch (ADR-0044): the reading goes on past a whole batch that
+    /// cannot be read, by its length field. Each batch set aside says the
+    /// first offset of the next batch whose CRC holds, past those next to it
+    /// that cannot be read either. Upstream stopped at it, and the batches
+    /// after it were never handed out: the broker sent it first again.
+    #[test]
+    fn test_the_reading_goes_on_past_a_batch_that_cannot_be_read() {
+        let set = [
+            batch_at(0, 0),
+            broken_at(1, 0),
+            batch_at(2, 0),
+            broken_at(3, 0),
+            // a header that says 40 records, under a CRC that fails
+            broken_at(4, 39),
+            batch_at(5, 0),
+            broken_at(6, 0),
+        ]
+        .concat();
+        let read = read_record_set(&set, &DecodeBudget::new(1024), Some(100)).unwrap();
+        assert_eq!(
+            shape(&read),
+            (
+                vec![0, 2, 5],
+                vec![
+                    (1, 1, After::Batch(2)),
+                    (2, 3, After::Batch(5)),
+                    (2, 4, After::Batch(5)),
+                    (3, 6, After::Nothing)
+                ]
+            )
+        );
+        let hint = &read.refused[2].batch;
+        assert_eq!((hint.last_offset, hint.unverified_last_offset), (None, Some(43)));
+        assert!(read.stopped.is_none());
+
+        // a batch the reading stops at for the budget bounds the one before
+        // it too: its CRC holds
+        let mut big = one_big_value(RecordBatchCompression::NoCompression, 2048);
+        big[..8].copy_from_slice(&9i64.to_be_bytes());
+        let set = [batch_at(7, 0), broken_at(8, 0), big].concat();
+        let read = read_record_set(&set, &DecodeBudget::new(1500), Some(100)).unwrap();
+        assert_eq!(shape(&read), (vec![7], vec![(1, 8, After::Batch(9))]));
+        assert_eq!(read.stopped.map(|s| s.base_offset), Some(9));
+
+        // no more than MAX_REFUSED set aside: the reading stops at the next
+        let many: Vec<u8> = (0..70).flat_map(|n| broken_at(n, 0)).collect();
+        let read = read_record_set(&many, &DecodeBudget::new(1024), Some(100)).unwrap();
+        assert_eq!(read.refused.len(), MAX_REFUSED);
+        assert_eq!(read.refused[MAX_REFUSED - 1].batch.base_offset, 63);
+    }
+
+    /// Vejas patch (ADR-0044): a batch whose CRC holds and whose offsets a
+    /// log cannot have is set aside, with no last offset: below 0, a last
+    /// one at or past the high watermark, or not past the batch before it.
+    /// Its base offset is outside its CRC: its records would be handed out
+    /// under offsets it made up, and the fetch would go on past them.
+    #[test]
+    fn test_a_batch_set_aside_keeps_no_record_bytes_in_its_error() {
+        // a header key that is not UTF-8: its error holds the key
+        let error = ReadError::Malformed(Box::new(String::from_utf8(vec![0xff; 1 << 20]).unwrap_err()));
+        let kept = unheld(error);
+        let ReadError::Malformed(inner) = &kept else {
+            panic!("{kept:?}")
+        };
+        assert!(!inner.is::<std::string::FromUtf8Error>());
+        assert!(kept.to_string().contains("invalid utf-8"), "{kept}");
+        // the kinds a reader tells apart stay what they are
+        let limit = unheld(ReadError::Malformed(Box::new(DecodeLimitExceeded { limit: 5 })));
+        assert_eq!(DecodeLimitExceeded::find(&limit), Some(DecodeLimitExceeded { limit: 5 }));
+        // a long text is cut
+        let long = unheld(ReadError::Malformed("e".repeat(5000).into()));
+        assert!(long.to_string().len() < ERROR_TEXT_KEPT + 64, "{}", long.to_string().len());
+    }
+
+    #[test]
+    fn test_a_batch_whose_offsets_the_log_cannot_have_is_set_aside() {
+        let outside = |read: &RecordSet, n: usize| {
+            let r = &read.refused[n];
+            assert_eq!(r.batch.last_offset, None, "{:?}", r.batch);
+            OffsetsOutsideLog::find(&r.batch.error).unwrap_or_else(|| panic!("{}", r.batch.error))
+        };
+        // at the high watermark, and past it
+        let set = [batch_at(3, 0), batch_at(4, 0), batch_at(1_000_000, 1)].concat();
+        let read = read_record_set(&set, &DecodeBudget::new(1024), Some(4)).unwrap();
+        assert_eq!(
+            shape(&read),
+            (vec![3], vec![(1, 4, After::Nothing), (1, 1_000_000, After::Nothing)])
+        );
+        let e = outside(&read, 0);
+        assert_eq!((e.first_offset, e.last_offset, e.high_watermark, e.previous_last_offset), (4, 4, 4, None));
+        assert!(e.to_string().contains("high watermark is 4"), "{e}");
+        outside(&read, 1);
+        // a last offset that reaches the high watermark
+        let read = read_record_set(&batch_at(3, 1), &DecodeBudget::new(1024), Some(4)).unwrap();
+        assert_eq!(outside(&read, 0).last_offset, 4);
+        // below 0
+        let read = read_record_set(&batch_at(-2, 0), &DecodeBudget::new(1024), Some(4)).unwrap();
+        assert_eq!(outside(&read, 0).first_offset, -2);
+
+        // back: the second does not start past the first. A gap is no
+        // reason (a compacted log has them)
+        let set = [batch_at(5, 2), batch_at(7, 0), batch_at(8, 0), batch_at(20, 0)].concat();
+        let read = read_record_set(&set, &DecodeBudget::new(1024), Some(100)).unwrap();
+        assert_eq!(shape(&read), (vec![5, 8, 20], vec![(1, 7, After::Batch(8))]));
+        let e = outside(&read, 0);
+        assert_eq!(e.previous_last_offset, Some(7));
+        assert!(e.to_string().contains("do not come after the batch before it"), "{e}");
+
+        // set aside, a batch outside the log bounds no batch before it
+        let set = [broken_at(2, 0), batch_at(1_000_000, 0), batch_at(3, 0)].concat();
+        let read = read_record_set(&set, &DecodeBudget::new(1024), Some(100)).unwrap();
+        assert_eq!(
+            shape(&read),
+            (vec![3], vec![(0, 2, After::Batch(3)), (0, 1_000_000, After::Batch(3))])
+        );
     }
 
     /// Vejas patch (ADR-0044): a batch whose CRC does not hold gives no last
@@ -3617,8 +4042,8 @@ mod tests {
         let at = batch.len() - 2;
         batch[at] ^= 0xff;
         let unread = |batch: &[u8]| {
-            let read = read_record_set(batch, &DecodeBudget::new(1024)).unwrap();
-            read.unread.expect("refused")
+            let read = read_record_set(batch, &DecodeBudget::new(1024), None).unwrap();
+            read.refused.into_iter().next().expect("refused").batch
         };
         let refused = unread(&batch);
         assert_eq!(
@@ -3760,9 +4185,9 @@ mod tests {
         let plain = one_big_value(RecordBatchCompression::NoCompression, value);
         for sizes in [&[23 * MIB][..], &[32 * 1024; 24 * 32 + 1][..], &[]] {
             let batch = java_snappy_batch(&plain, sizes);
-            let (read, peak) = heap::peak(|| read_record_set(&batch, &DecodeBudget::new(32 * MIB)));
+            let (read, peak) = heap::peak(|| read_record_set(&batch, &DecodeBudget::new(32 * MIB), None));
             let read = read.unwrap();
-            assert!(read.unread.is_none(), "{} chunks", sizes.len() + 1);
+            assert!(read.refused.is_empty() && read.stopped.is_none(), "{} chunks", sizes.len() + 1);
             let records = &read.batches[0].records;
             assert!(
                 matches!(records, ControlBatchOrRecords::Records(records)
@@ -4199,9 +4624,9 @@ mod tests {
                 true,
             ),
         ] {
-            let (read, peak) = heap::peak(|| read_record_set(&batch, &DecodeBudget::new(limit)));
+            let (read, peak) = heap::peak(|| read_record_set(&batch, &DecodeBudget::new(limit), None));
             let read = read.unwrap();
-            assert_eq!(read.unread.is_none(), reads, "{what}");
+            assert_eq!(read.refused.is_empty() && read.stopped.is_none(), reads, "{what}");
             eprintln!(
                 "{what}: {:.1} MiB, bound {:.1} MiB",
                 peak as f64 / MIB as f64,

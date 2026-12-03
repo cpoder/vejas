@@ -1,7 +1,8 @@
 # 0044 — The runtime speaks Kafka itself, on a pure-Rust client
 
-- Status: Accepted (partial). Steps 1 and 2 are built: the vendored client,
-  and the lease module in the connector crate. Supersedes ADR-0022 when step 5 lands,
+- Status: Accepted (partial). Steps 1 to 3 are built: the vendored client,
+  the lease module in the connector crate, and `kafka-in`, but for its probe,
+  its topology and its recipe (step 3c, Amendment B). Supersedes ADR-0022 when step 5 lands,
   except for Kerberos, which keeps the `kcat` route. Amends ADR-0031 on event
   time (point 4).
 - Date: 2026-11-29
@@ -440,6 +441,155 @@ there from ADR-0043 point 4 and says it in the hop.
 - **Order across instances.** Two instances of a sink share its messages, so
   a key's records may interleave between them.
 - **One topic per manifest** at first.
+
+**Amendment B (2026-12-03), the decisions of step 3, `kafka-in`:**
+
+- **No topic is created.** No request of the client asks the broker to
+  create a topic it names (the client's patch). A missing or deleted topic
+  stops the unit with the reason, and its supervisor starts it again, after
+  1 s, then 2, up to 30.
+- **The id** is `kafka:<unit>:<topic>:<partition>:<offset>:<hash>`, the hash
+  ADR-0043's FNV-1a over the record's key, value, headers and timestamp. A
+  topic recreated, or a log an unclean election truncated, gives offsets
+  again: without the hash, the stream would drop its new records as copies
+  within the window.
+- **Commits.** A fetch waits 500 ms at most for one record or more
+  (`min_bytes` 1), as Java's consumer does. The commit is not tied to the
+  fetch: a partition fences and commits at most once a second, and only when
+  its next offset moved; it fences and commits as well when it is given up,
+  and when the unit stops. This replaces point 2's write per fetch, and
+  bounds the writes under load. After an outage longer than the window, at
+  most about a second of records per partition is stored twice (point 3).
+- **The first start.** A key `kafka.<unit>.<topic>.start` in
+  `VEJAS_OFFSETS`, made with `create` by the first instance to start the
+  unit, holds the topic's partition count `P0` and, for `START = "latest"`,
+  the offsets resolved for those partitions then. A partition below `P0`
+  without a commit starts at the offset `START` gave it; one from `P0` on, at
+  its earliest. A crash between a first lease and its first commit then does
+  not move `latest` to a later moment, which would skip records in silence.
+- **Repeated headers** go to the bus as repeated headers, in order for each
+  name: NATS keeps no order across names.
+- **`Vejas-Time-Source: field`** comes from the envelope's `time_from_field`.
+  A flow cannot set it, in a literal or in a computed emit.
+- **The fence, in the end-to-end test.** Phase 4 watches every offset the
+  store takes while an instance that stalled past its lease comes back, and
+  checks that none moves back. It read a log line only, which a commit made
+  without the fence would not have failed. A stall between the renewal and
+  the write still lets a late write through, a known window the lease module
+  documents.
+- **No unleased mode.** Without `VEJAS_LEASES` or `VEJAS_OFFSETS`, the unit
+  fails with the reason, and its supervisor tries again.
+- **What tells the share a part is failing**: Kafka's errors, a fetch, a
+  connection to the leader or an offset, never the bus's. Every instance
+  shares the bus, so moving the part would not help. A fetch with no answer
+  in 30 s opens a new connection: the client has no timeout of its own.
+- **A batch it cannot read (rule 4, after the review of #96).** Its
+  length field frames it, so the client reads on past it, and the batches
+  after it in the same response are handed out. Then:
+  - the skip never goes past the first batch read after it, whose CRC holds
+    and checks its first offset. The letter gives the offsets skipped
+    exactly, and nothing is counted lost. The header's last offset is a hint
+    only, under a CRC that failed: following it, the review lost four
+    readable batches under one letter saying "last unknown";
+  - a batch already dead-lettered, met again before the offset fetched, is
+    passed over: no second letter, no further skip, and the offset fetched
+    does not move. A broker that finds a batch by the last offset its header
+    claims (Kafka 3.x) sends it first for every later offset its claim
+    covers. This replaces "one offset further", which dropped one readable
+    record a fetch there, with no letter;
+  - with nothing readable after it in the response, the partition fetches
+    again at once with the most a response may bring, the frame cap. With
+    nothing after it even then, it skips by the hint when the hint is below
+    the high watermark, or else by one offset. The letter then says the last
+    offset is unknown, and every offset skipped past the first is counted in
+    `vejas_kafka_records_lost_total`. So is any offset no letter gives
+    exactly;
+  - a known limit: a broker answers from one segment. A batch that claims
+    offsets past its segment, met again with nothing readable after it in
+    that segment, holds the partition: it is passed over, and the fetch
+    comes back the same. The partition says so once a minute. Each try
+    fetches at the frame cap, so the pause between tries doubles, up to 5 s.
+- **Offsets a log cannot have.** A batch's first offset is outside its CRC,
+  so a broker's error or a byte rewritten on its disk could hand out records
+  under offsets the log does not have (the review stored two at 1,000,000 in
+  a partition of five). With the fetch's high watermark, the client sets
+  aside a batch whose CRC holds and whose offsets go below 0, run backwards,
+  reach the high watermark, or do not come after the batch before it.
+  1. Nothing at or past the response's high watermark is stored or committed
+     in that round.
+  2. A batch past the high watermark that starts at the cursor, the offset
+     after the last batch handed out, is one the log took while the broker
+     read: Kafka reads the high watermark before the log. It is left for the
+     next fetch, in silence.
+  3. Any other such batch is dead-lettered once per partition (the last 64
+     are remembered, so a broker that sends it again does not flood the dead
+     letters), and the partition holds at the cursor: no skip, no commit
+     past it. A line says so at most once a minute, and
+     `vejas_kafka_batches_outside_log_total` counts it. The share is not
+     told: another instance would read the same broker.
+  4. A gap between batches below the high watermark is no reason: a
+     compacted topic has them.
+- **What a producer's bytes put on a hop, an event or a log line** is
+  bounded. A header name that stays in Kafka is shown cut at 64 bytes once
+  escaped, the cut giving its length; 16 are listed, then "and N more". An
+  error that quotes a record, or the client's reason for refusing a batch, is
+  cut at 1 KiB, and a batch set aside keeps no record bytes. The review sent
+  one record with a 30 MiB header name: 556 MiB at the peak, against a bound
+  of 41, and 150 MiB kept by the events. Now 30 MiB, and one short line.
+- **The start.** Each of its steps (the cluster's connection and metadata,
+  the topic's metadata, a partition's latest offset) has 30 s, its error
+  naming the brokers, and gives way to a stop within 200 ms. The client
+  passes over a broker that does not finish its connection, handshake and
+  login within 10 s, by its address, and tries the next. A broker that took
+  the connection and never answered held the start for good, a stop
+  unheard.
+- **The metadata's partitions** must be 0 to n-1, 10,000 at most. Any other
+  list is refused at the start, with a message, and ignored after: the
+  share walked every index up to the largest one named.
+- **Order after a refusal that may clear**, a known limit. The partition
+  holds at the refused record and sends it again with the records after it.
+  Those of its chunk may be stored already: they reach the bus before it,
+  and are dropped as copies when sent again. The driver counts them
+  (`vejas_kafka_out_of_order_total`); a chunk the bus did not confirm as a
+  whole may hold stored records that no answer names, and those are not
+  counted.
+- **A wrong password** stops the unit at once with the broker's reason (the
+  client's patch 7). The supervisor's backoff makes about seven tries in the
+  first minute.
+- **A null value** is an empty payload with the header
+  `Kafka-Tombstone: true`, which a flow reads in `envelope.headers` to tell a
+  deleted key from an empty value, and the hop says it was null. The header
+  is the driver's: a producer's header of that name stays in Kafka.
+- **A producer's `traceparent`** continues its trace, with its trace id. Its
+  sampled flag is not followed: the runtime records as its own setting says.
+  Traceability is not the producer's to switch off.
+  **Kafka's timestamp -1** is no time: the message gets no `Vejas-Time`, and
+  the hop says so.
+- **Lag** is the high watermark less the commit, as point 6 says, though a
+  `read_committed` fetch stops at the last stable offset.
+- **A partition added while the unit runs** is read from its earliest
+  offset once the topic's metadata shows it, 30 s at most. The client looked
+  a partition's leader up in metadata it cached when it was built, and
+  failed on a partition added since until the unit restarted. A patch of
+  the client asks a broker when the cache lacks the partition
+  (`third_party/rskafka/PATCHES.md`).
+- **An offset past the end** (`OFFSET_OUT_OF_RANGE` above the high
+  watermark: the topic was recreated, or its log truncated) restarts at the
+  earliest offset, counts no loss, and an event says the offset was past the
+  end. Below the log start, the records in between are counted lost, and an
+  event says how many.
+- **Memory.** A semaphore of the process bounds the fetches that decode at
+  once, `VEJAS_KAFKA_DECODES` (2). `VEJAS_KAFKA_DECODE_BYTES` (32 MiB) is the
+  decode budget of one fetch; the runtime refuses to start when it is not a
+  power of two of 1 MiB or more. The client reads no response past
+  `FETCH_MAX_BYTES` plus the budget plus 1 MiB. The worst case per instance,
+  its terms in the driver's doc, is
+  `C + (H + U)·R + N·(B + S + max(P + 4 MiB, 2K + m))`: with the defaults,
+  `C + (H + U) MiB + 139 MiB` when each response is `FETCH_MAX_BYTES`.
+- **Left for step 3c**: the probe, the topology, the certified
+  `kafka_source` recipe, and the `kcat` source recipe leaving the catalog.
+- **GSSAPI** is refused when the manifest loads, with a reason that points
+  to the `kcat` route.
 
 ## Building it
 

@@ -817,9 +817,9 @@ where
         // Vejas patch (ADR-0044): the batches split by their length fields
         // (`read_record_set`), so that only a batch the record set ends inside
         // of is taken for one the broker cut short. A whole batch that cannot
-        // be read is an error.
-        let set = read_record_set(&buf, &DecodeBudget::new(DEFAULT_MAX_DECODED_BYTES))?;
-        match set.unread {
+        // be read is an error. No fetch got them: no offset is checked.
+        let set = read_record_set(&buf, &DecodeBudget::new(DEFAULT_MAX_DECODED_BYTES), None)?;
+        match set.refused.into_iter().next().map(|r| r.batch).or(set.stopped) {
             Some(unread) => Err(unread.error),
             None => Ok(Self(set.batches)),
         }

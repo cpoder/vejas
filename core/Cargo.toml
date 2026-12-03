@@ -49,12 +49,23 @@ fnv = "1"
 varpulis-engine = { git = "https://github.com/varpulis/varpulis", rev = "edee746179d0749f96a2fed58665d72474c13ace" }
 # The Kafka client of ADR-0044: rskafka 0.6.0, in pure Rust, patched in the
 # repo (third_party/rskafka/PATCHES.md) so LZ4 and zstd need no C, SASL runs on
-# ring, headers keep their order and a record keeps the broker's time. Nothing
-# uses it yet: the kafka-in driver does from ADR-0044's step 3, kafka-out from
-# step 4. `=0.6.0`, exactly the version the patch below replaces: with "0.6",
+# ring, headers keep their order and a record keeps the broker's time. The
+# kafka-in driver reads with it (ADR-0044, step 3); kafka-out will produce
+# with it (step 4). `=0.6.0`, exactly the version the patch below replaces: with "0.6",
 # a later 0.6.x on crates.io would win over the patched copy, and cargo would
 # only warn that the patch went unused.
 rskafka = { version = "=0.6.0", default-features = false, features = ["compression-gzip", "compression-lz4", "compression-snappy", "compression-zstd", "transport-tls"] }
+# kafka-in runs each unit on a current-thread runtime of its own, one task per
+# partition it holds (ADR-0044, point 6). In the tree already, under rskafka
+# and the connector crate, whose bus runtime stays apart (ADR-0035); bytes
+# too, the payload a publish holds without a copy.
+tokio = { version = "1", default-features = false, features = ["rt", "time", "sync", "macros", "net"] }
+bytes = "1"
+
+[dev-dependencies]
+# kafka-in's memory test writes LZ4 frames of 4 MiB linked blocks, as the
+# Java producer can. In the tree already, under rskafka.
+lz4_flex = { version = "0.14", default-features = false, features = ["std", "frame", "safe-encode", "safe-decode", "checked-decode"] }
 
 [[bin]]
 name = "vejas-runtime"
