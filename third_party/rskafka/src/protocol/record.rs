@@ -1008,6 +1008,15 @@ impl RecordBatchBody {
                 let mut decoder = Charged::new(decoder, budget);
                 let read = Self::read_records(&mut decoder, is_control, n_records, budget)
                     .and_then(|records| ensure_frame_end(&mut decoder, "zstd").map(|()| records));
+                if let (Err(_), Some(size)) = (&read, decoder.inner.get_ref().literals_past) {
+                    return Err(ReadError::Malformed(
+                        format!(
+                            "zstd block's literals take {size} bytes, past the {ZSTD_MAX_BLOCK} \
+                             a block may hold"
+                        )
+                        .into(),
+                    ));
+                }
                 let records = match read {
                     // with its window cut to what was left of the budget, the
                     // frame needed more than that
@@ -1508,6 +1517,12 @@ where
 /// A frame that declares a window past [`ZSTD_MAX_WINDOW`] is not cut: it is
 /// refused at every limit, as libzstd refuses it at its defaults. Cut, it
 /// would read under a limit of 128 MiB or less and be refused above.
+///
+/// Past the header, it walks the frame's blocks, and refuses a compressed
+/// block whose literals take more than [`ZSTD_MAX_BLOCK`], as libzstd does.
+/// ruzstd does not check them, and holds a block's whole output past its
+/// window: 1 MiB of literals made it round its buffer up to the next power
+/// of two, twice the window, which no frame needs.
 #[cfg(feature = "compression-zstd")]
 struct FrameStart<R> {
     inner: R,
@@ -1521,7 +1536,35 @@ struct FrameStart<R> {
     cut: Option<(u64, u64)>,
     /// The window the frame declared, when past [`ZSTD_MAX_WINDOW`].
     too_large: Option<u64>,
+    /// Where the walk of the frame's blocks is, past its header.
+    blocks: ZstdBlocks,
+    /// What the literals of a compressed block declared, when past
+    /// [`ZSTD_MAX_BLOCK`].
+    literals_past: Option<u64>,
 }
+
+/// Vejas patch (ADR-0044): where [`FrameStart`] is in a zstd frame's blocks.
+#[cfg(feature = "compression-zstd")]
+#[derive(Debug, Clone, Copy)]
+enum ZstdBlocks {
+    /// In a block header, `seen` bytes of it read.
+    Header { head: [u8; 3], seen: usize },
+    /// In a block's content, `left` bytes of it to pass. A compressed block
+    /// starts with its literals section header, `seen` bytes of it read.
+    Content {
+        left: usize,
+        literals: Option<([u8; 5], usize)>,
+        last: bool,
+    },
+    /// Past the last block: the content checksum, which the decoder reads.
+    End,
+}
+
+/// Vejas patch (ADR-0044): the most a zstd block may hold, 128 KiB
+/// (`Block_Maximum_Size`, RFC 8878 3.1.1.2.4), and the most its literals may
+/// take (3.1.1.3.1).
+#[cfg(feature = "compression-zstd")]
+const ZSTD_MAX_BLOCK: u64 = 128 * 1024;
 
 /// Vejas patch (ADR-0044): the largest window a zstd frame may declare,
 /// 128 MiB: libzstd's default limit (`ZSTD_WINDOWLOG_LIMIT_DEFAULT`, 27), with
@@ -1544,6 +1587,107 @@ impl<R> FrameStart<R> {
             seen: 0,
             cut: None,
             too_large: None,
+            blocks: ZstdBlocks::Header {
+                head: [0; 3],
+                seen: 0,
+            },
+            literals_past: None,
+        }
+    }
+
+    /// Walks `bytes`, the frame's next past its header, through its blocks,
+    /// and stops the decoder at a compressed block whose literals take more
+    /// than [`ZSTD_MAX_BLOCK`].
+    fn walk(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        let mut at = 0;
+        loop {
+            self.blocks = match self.blocks {
+                ZstdBlocks::Content { left: 0, last, .. } => {
+                    if last {
+                        ZstdBlocks::End
+                    } else {
+                        ZstdBlocks::Header {
+                            head: [0; 3],
+                            seen: 0,
+                        }
+                    }
+                }
+                _ if at == bytes.len() => return Ok(()),
+                ZstdBlocks::Header { mut head, seen } => {
+                    head[seen] = bytes[at];
+                    at += 1;
+                    if seen < 2 {
+                        ZstdBlocks::Header {
+                            head,
+                            seen: seen + 1,
+                        }
+                    } else {
+                        let header = u32::from_le_bytes([head[0], head[1], head[2], 0]);
+                        let last = header & 1 == 1;
+                        let size = (header >> 3) as usize;
+                        match (header >> 1) & 3 {
+                            // Raw_Block
+                            0 => ZstdBlocks::Content {
+                                left: size,
+                                literals: None,
+                                last,
+                            },
+                            // RLE_Block: one byte, repeated
+                            1 => ZstdBlocks::Content {
+                                left: 1,
+                                literals: None,
+                                last,
+                            },
+                            // Compressed_Block
+                            2 => ZstdBlocks::Content {
+                                left: size,
+                                literals: Some(([0; 5], 0)),
+                                last,
+                            },
+                            // Reserved, which the decoder refuses
+                            _ => ZstdBlocks::End,
+                        }
+                    }
+                }
+                ZstdBlocks::Content {
+                    left,
+                    literals: Some((mut head, seen)),
+                    last,
+                } => {
+                    head[seen] = bytes[at];
+                    at += 1;
+                    let literals = match zstd_literals_size(&head[..=seen]) {
+                        Some(size) if size > ZSTD_MAX_BLOCK => {
+                            self.literals_past = Some(size);
+                            return Err(std::io::Error::other(format!(
+                                "zstd block's literals take {size} bytes, past the \
+                                 {ZSTD_MAX_BLOCK} a block may hold"
+                            )));
+                        }
+                        Some(_) => None,
+                        None => Some((head, seen + 1)),
+                    };
+                    ZstdBlocks::Content {
+                        left: left - 1,
+                        literals,
+                        last,
+                    }
+                }
+                ZstdBlocks::Content {
+                    left,
+                    literals: None,
+                    last,
+                } => {
+                    let n = left.min(bytes.len() - at);
+                    at += n;
+                    ZstdBlocks::Content {
+                        left: left - n,
+                        literals: None,
+                        last,
+                    }
+                }
+                ZstdBlocks::End => return Ok(()),
+            };
         }
     }
 
@@ -1682,11 +1826,13 @@ where
 {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         let n = self.inner.read(buf)?;
+        let mut at = 0;
         for byte in &mut buf[..n] {
             let end = self.descriptor().map_or(5, Self::header_len);
             if self.seen >= end {
                 break;
             }
+            at += 1;
             self.head[self.seen] = *byte;
             self.seen += 1;
             if self.seen == 6 && self.descriptor().is_some_and(|d| d & 0x20 == 0) {
@@ -1701,8 +1847,38 @@ where
                 }
             }
         }
+        if self
+            .descriptor()
+            .is_some_and(|descriptor| self.seen >= Self::header_len(descriptor))
+        {
+            self.walk(&buf[at..n])?;
+        }
         Ok(n)
     }
+}
+
+/// Vejas patch (ADR-0044): the Regenerated_Size a zstd Literals_Section_Header
+/// declares, once `head` holds the header whole (RFC 8878 3.1.1.3.1.1).
+#[cfg(feature = "compression-zstd")]
+fn zstd_literals_size(head: &[u8]) -> Option<u64> {
+    let first = *head.first()?;
+    let (len, bits) = match (first & 3, (first >> 2) & 3) {
+        // Raw and RLE literals: their size on 5, 12 or 20 bits
+        (0 | 1, 0 | 2) => return Some(u64::from(first >> 3)),
+        (0 | 1, 1) => (2, 12),
+        (0 | 1, _) => (3, 20),
+        // Compressed and Treeless literals: on 10, 14 or 18 bits, then
+        // their compressed size
+        (_, 0 | 1) => (3, 10),
+        (_, 2) => (4, 14),
+        (_, _) => (5, 18),
+    };
+    let header = head
+        .get(..len)?
+        .iter()
+        .rev()
+        .fold(0u64, |header, byte| (header << 8) | u64::from(*byte));
+    Some((header >> 4) & ((1 << bits) - 1))
 }
 
 /// Ensure that given reader is at EOF.
@@ -3889,19 +4065,19 @@ mod tests {
     }
 
     /// Vejas patch (ADR-0044): while a zstd frame decodes, a fetch takes at
-    /// most its limit, plus `P`, plus 512 KiB, where `P` is the window ruzstd
-    /// decodes with, less 128 KiB, rounded up to a power of two: its ring
-    /// buffer ends at `P` and 256 KiB, and holds the one before, half as large,
-    /// while it doubles. That is about twice the limit at a power of two, and
-    /// close to three times just above one (the third review of #90).
+    /// most its limit, plus `P`, plus 512 KiB in these frames, where `P` is
+    /// the window ruzstd decodes with rounded up to a power of two: its ring
+    /// buffer ends at `P` and 256 KiB, and holds the one before, half as
+    /// large, while it doubles. That is about twice the limit at a power of
+    /// two, and close to three times just above one (the third review of
+    /// #90). The frames here hold raw and RLE blocks only: the decoder's
+    /// tables for compressed ones take up to 4 MiB more.
     #[cfg(feature = "compression-zstd")]
     #[test]
     fn test_a_zstd_frame_takes_at_most_its_limit_and_its_ring_buffer() {
         use crate::protocol::test_utils::heap;
         const MIB: usize = 1024 * 1024;
-        let bound = |limit: usize, window: usize| {
-            limit + (window - 128 * 1024).next_power_of_two() + 512 * 1024
-        };
+        let bound = |limit: usize, window: usize| limit + window.next_power_of_two() + 512 * 1024;
         let cut = |limit: usize| zstd_window_size(zstd_window_descriptor(limit as u64)) as usize;
         for (what, batch, limit, window, reads) in [
             (
@@ -3955,5 +4131,102 @@ mod tests {
                 bound(limit, window) as f64 / MIB as f64
             );
         }
+    }
+
+    /// Vejas patch (ADR-0044): one record whose value is `value_len` bytes of
+    /// `A`: RLE blocks, but for a compressed block at `at` of `literals`
+    /// bytes, RLE literals and no sequence, in a frame of `header`.
+    #[cfg(feature = "compression-zstd")]
+    fn zstd_literals_batch(
+        value_len: usize,
+        at: usize,
+        literals: usize,
+        header: ZstdHeader,
+    ) -> Vec<u8> {
+        let plain = rle_zstd_batch(value_len, header);
+        // the frame's header, then the record's head in a raw block
+        let frame = &plain[HEADER..];
+        let head_len = usize::from(frame[6]) | usize::from(frame[7]) << 8;
+        let head_len = (head_len | usize::from(frame[8]) << 16) >> 3;
+        let mut batch = plain[..HEADER + 6 + 3 + head_len].to_vec();
+        let block = |last: bool, kind: u32, size: usize| -> [u8; 3] {
+            let h = u32::from(last) | (kind << 1) | ((size as u32) << 3);
+            [h as u8, (h >> 8) as u8, (h >> 16) as u8]
+        };
+        let rle = |batch: &mut Vec<u8>, mut left: usize| {
+            while left > 0 {
+                let n = left.min(128 * 1024);
+                batch.extend(block(false, 1, n));
+                batch.push(b'A');
+                left -= n;
+            }
+        };
+        rle(&mut batch, at);
+        // RLE literals, their size on 20 bits, then no sequence
+        batch.extend(block(false, 2, 5));
+        batch.extend([
+            0x0d | ((literals & 0xf) as u8) << 4,
+            (literals >> 4) as u8,
+            (literals >> 12) as u8,
+        ]);
+        batch.extend([b'A', 0]);
+        rle(&mut batch, value_len - at - literals);
+        batch.extend(block(true, 0, 1));
+        batch.push(0); // no headers
+        reseal(batch)
+    }
+
+    /// Vejas patch (ADR-0044): a compressed block whose literals take more
+    /// than 128 KiB is refused, as libzstd refuses it. ruzstd took 1 MiB of
+    /// them, and holds a block's whole output past its window: at a window's
+    /// edge, they made it round its buffer up to twice the window. A frame of
+    /// a window of 4 MiB took 13.5 MiB at a limit of 4 MiB, and takes 6.5
+    /// now, refused at that block.
+    #[cfg(feature = "compression-zstd")]
+    #[test]
+    fn test_a_zstd_block_whose_literals_pass_128_kib_is_refused() {
+        use crate::protocol::test_utils::heap;
+        const KIB: usize = 1024;
+        const MIB: usize = 1024 * KIB;
+        let refused = |batch: &[u8], limit: usize, what: &str| {
+            let err = RecordBatch::read_within(&mut Cursor::new(batch), &DecodeBudget::new(limit))
+                .expect_err(what);
+            assert!(DecodeLimitExceeded::find(&err).is_none(), "{what}: {err}");
+            assert!(err.to_string().contains("literals take"), "{what}: {err}");
+        };
+
+        // 128 KiB of literals read, one more is refused
+        let at_most = zstd_literals_batch(128 * KIB, 0, 128 * KIB, ZstdHeader::Window(20));
+        let read =
+            RecordBatch::read_within(&mut Cursor::new(&at_most), &DecodeBudget::new(MIB)).unwrap();
+        let ControlBatchOrRecords::Records(records) = read.records else {
+            panic!("records");
+        };
+        assert_eq!(records[0].value, Some(vec![b'A'; 128 * KIB]));
+        let past = zstd_literals_batch(128 * KIB + 1, 0, 128 * KIB + 1, ZstdHeader::Window(20));
+        refused(&past, MIB, "RLE literals of 128 KiB and one byte");
+
+        // compressed literals, refused from their header
+        let mut huffman = at_most.clone();
+        let at = huffman
+            .windows(5)
+            .position(|w| w == [0x0d, 0x00, 0x20, b'A', 0])
+            .unwrap();
+        let size = 128 * KIB as u64 + 1;
+        let header = 2 | (3 << 2) | (size << 4) | (10 << 22);
+        huffman.splice(at..at + 5, header.to_le_bytes()[..5].iter().copied());
+        refused(
+            &reseal(huffman),
+            MIB,
+            "compressed literals of 128 KiB and one byte",
+        );
+
+        // 1 MiB of literals at the edge of a window of 4 MiB, at a limit of
+        // 4 MiB: refused before the decoder holds them
+        let edge =
+            zstd_literals_batch(5 * MIB, 4 * MIB - 64 * KIB, MIB - 1, ZstdHeader::Window(27));
+        let (_, peak) = heap::peak(|| refused(&edge, 4 * MIB, "1 MiB of literals"));
+        let bound = 4 * MIB + 4 * MIB + 512 * KIB;
+        assert!(peak <= bound, "{:.1} MiB", peak as f64 / MIB as f64);
     }
 }
