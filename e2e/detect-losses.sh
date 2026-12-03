@@ -18,6 +18,7 @@
 #   e2e/detect-losses.sh
 set -uo pipefail
 cd "$(dirname "$0")/.."
+. e2e/lib.sh
 REL="core/target/release/vejas-runtime"; DBG="core/target/debug/vejas-runtime"
 if [ -x "$REL" ] && { [ ! -x "$DBG" ] || [ "$REL" -nt "$DBG" ]; }; then BIN="$REL"; else BIN="$DBG"; fi
 BIN="${VEJAS_BIN:-$BIN}"
@@ -26,6 +27,7 @@ NATS="$(command -v nats || echo "$HOME/.local/bin/nats")"
 [ -x "$BIN" ] || { echo "build first: cargo build --release --manifest-path core/Cargo.toml" >&2; exit 1; }
 [ -x "$NATSD" ] || { echo "need nats-server on PATH or ~/.local/bin" >&2; exit 1; }
 NATS_P=4331; HTTP_P=8731
+ports_free "$NATS_P" "$HTTP_P" || exit 1
 URL="nats://127.0.0.1:$NATS_P"
 API="http://127.0.0.1:$HTTP_P"
 WORK="$(mktemp -d)"

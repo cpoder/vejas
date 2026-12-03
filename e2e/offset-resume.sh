@@ -10,9 +10,11 @@
 #   e2e/offset-resume.sh          (needs the nats CLI)
 set -uo pipefail
 cd "$(dirname "$0")/.."
+. e2e/lib.sh
 
 BIN="core/target/release/vejas-runtime"
 [ -x "$BIN" ] || { echo "build first" >&2; exit 1; }
+ports_free 4261 8731 || exit 1
 S=$(mktemp -d); R=$(mktemp -d)
 trap 'kill $RT $NP $CAP 2>/dev/null || true; rm -rf "$S" "$R"' EXIT
 

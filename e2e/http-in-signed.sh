@@ -8,6 +8,7 @@
 #   e2e/http-in-signed.sh
 set -uo pipefail
 cd "$(dirname "$0")/.."
+. e2e/lib.sh
 BIN="${BIN:-$PWD/core/target/release/vejas-runtime}"
 [ -x "$BIN" ] || { echo "build first" >&2; exit 1; }
 S=$(mktemp -d); R=$(mktemp -d)
@@ -20,6 +21,7 @@ ko(){ echo "  ✗ $1"; fail=1; }
 
 NP_PORT=4285; URL=nats://127.0.0.1:$NP_PORT
 GH=18795; ST=18796; BAD=18797; SL=18798; PL=18799; H="http://127.0.0.1:8757"
+ports_free "$NP_PORT" "$GH" "$ST" "$BAD" "$SL" "$PL" 8757 || exit 1
 GH_SECRET="It's a Secret to Everybody"; ST_SECRET="whsec_e2e_secret"; SL_SECRET="8f742231b10e8888abcd99e2e85a5"
 
 sign(){ # secret, message: the hex HMAC-SHA256, computed by Python, not by the runtime

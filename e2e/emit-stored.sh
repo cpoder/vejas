@@ -12,6 +12,7 @@
 #   e2e/emit-stored.sh                       (needs the nats CLI)
 set -uo pipefail
 cd "$(dirname "$0")/.."
+. e2e/lib.sh
 BIN="${BIN:-$PWD/core/target/release/vejas-runtime}"
 [ -x "$BIN" ] || { echo "build first" >&2; exit 1; }
 S=$(mktemp -d); R=$(mktemp -d)
@@ -22,6 +23,7 @@ ok(){ echo "  ✓ $1"; }
 ko(){ echo "  ✗ $1"; fail=1; }
 
 PORT=4296; URL=nats://127.0.0.1:$PORT; H="http://127.0.0.1:8767"
+ports_free 4296 8767 4294 8766 4297 8768 || exit 1   # the servers of its three parts
 mkdir -p "$R/flows"
 printf '# flow: fan\nsource "vx.s6.in"\nemit f"vx.s6.out.{id}", {id: id}\n' > "$R/flows/fan.vjs"
 printf '# flow: post\napi "POST /post"\nemit f"vx.s6.out.{id}", {id: id}\nrespond 200, {ok: true}\n' > "$R/flows/post.vjs"

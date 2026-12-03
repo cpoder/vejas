@@ -6,6 +6,7 @@
 #   e2e/bus-down.sh                          (needs the nats CLI)
 set -uo pipefail
 cd "$(dirname "$0")/.."
+. e2e/lib.sh
 BIN="$PWD/core/target/release/vejas-runtime"
 [ -x "$BIN" ] || { echo "build first" >&2; exit 1; }
 S=$(mktemp -d); R=$(mktemp -d)
@@ -16,6 +17,7 @@ ok(){ echo "  ✓ $1"; }
 ko(){ echo "  ✗ $1"; fail=1; }
 
 URL=nats://127.0.0.1:4291; H="http://127.0.0.1:8762"; IN=18795
+ports_free 4291 8762 "$IN" || exit 1
 mkdir -p "$R/flows" "$R/connectors"
 printf '# flow: order\napi "POST /orders"\nemit "vx.orders.new", {id: id}\nrespond 201, {id: id}\n' > "$R/flows/order.vjs"
 printf '# flow: price\napi "POST /price"\nrespond 200, {total: total * 2}\n' > "$R/flows/price.vjs"

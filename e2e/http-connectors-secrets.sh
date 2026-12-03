@@ -14,6 +14,7 @@
 #   e2e/http-connectors-secrets.sh            (needs the nats CLI)
 set -uo pipefail
 cd "$(dirname "$0")/.."
+. e2e/lib.sh
 BIN="${BIN:-$PWD/core/target/release/vejas-runtime}"
 [ -x "$BIN" ] || { echo "build first" >&2; exit 1; }
 S=$(mktemp -d); R=$(mktemp -d)
@@ -24,6 +25,7 @@ ok(){ echo "  ✓ $1"; }
 ko(){ echo "  ✗ $1"; fail=1; }
 
 URL=nats://127.0.0.1:4299; H="http://127.0.0.1:8773"; API_PORT=18801; FAR=18802
+ports_free 4299 8773 "$API_PORT" "$FAR" || exit 1
 A="http://127.0.0.1:$API_PORT"
 # the keys, each with a tail no other text has: what must never be written
 LIT=LITERAL-K3Y-0001            # in a query, as it is

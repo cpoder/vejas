@@ -15,6 +15,7 @@
 #   e2e/emit-options.sh                      (needs the nats CLI)
 set -uo pipefail
 cd "$(dirname "$0")/.."
+. e2e/lib.sh
 BIN="${BIN:-$PWD/core/target/release/vejas-runtime}"
 [ -x "$BIN" ] || { echo "build first" >&2; exit 1; }
 S=$(mktemp -d); R=$(mktemp -d)
@@ -24,7 +25,8 @@ fail=0
 ok(){ echo "  ✓ $1"; }
 ko(){ echo "  ✗ $1"; fail=1; }
 
-PORT=4291; URL=nats://127.0.0.1:$PORT; H="http://127.0.0.1:8763"
+PORT=4291; URL=nats://127.0.0.1:$PORT; H="http://127.0.0.1:8763"; API=18803
+ports_free "$PORT" 8763 "$API" || exit 1
 mkdir -p "$R/flows" "$R/connectors"
 cat > "$R/flows/route.vjs" <<'VJS'
 # flow: route
@@ -174,7 +176,6 @@ waitfor vx.e2e.out $((OUT * 2)) && ok "without ids, vx.e2e.out doubles: $(stored
 stop
 
 echo "── a run that takes another branch the second time stores what it emits"
-API=18803
 python3 -c '
 import http.server, sys, json, collections
 calls = collections.Counter()

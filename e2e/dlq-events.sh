@@ -5,6 +5,7 @@
 #   e2e/dlq-events.sh                        (needs the nats CLI)
 set -uo pipefail
 cd "$(dirname "$0")/.."
+. e2e/lib.sh
 BIN="$PWD/core/target/release/vejas-runtime"
 [ -x "$BIN" ] || { echo "build first" >&2; exit 1; }
 S=$(mktemp -d); R=$(mktemp -d)
@@ -15,6 +16,7 @@ ok(){ echo "  ✓ $1"; }
 ko(){ echo "  ✗ $1"; fail=1; }
 
 URL=nats://127.0.0.1:4280; H="http://127.0.0.1:8752"; HOOK_PORT=18791
+ports_free 4280 8752 "$HOOK_PORT" || exit 1
 mkdir -p "$R/flows" "$R/connectors"
 printf '# flow: demo\nsource "vx.demo.in"\nemit "vx.demo.out", {id: id}\n' > "$R/flows/demo.vjs"
 # a reader of the events that fails on every one of them

@@ -9,6 +9,7 @@
 #   e2e/admission/run.sh [recipe-name ...]     (default: all directories)
 set -uo pipefail
 cd "$(dirname "$0")/../.."
+. e2e/lib.sh
 
 BIN="core/target/release/vejas-runtime"
 RECIPES_DIR="docs/examples/connectors"
@@ -58,7 +59,9 @@ PY
     # whole check (dataflow.sh boots the binary itself against the staged
     # broker + nats). Otherwise a stated exception is required.
     if [ -x "$DIR/dataflow.sh" ]; then
-      STORE=$(mktemp -d); BROKER_P=$((9400 + i))
+      BROKER_P=$((9400 + i))
+      ports_free "$NATS_P" "$HTTP_P" "$BROKER_P" || exit 1
+      STORE=$(mktemp -d)
       if [ -f "$DIR/broker.sh" ]; then
         "$DIR/broker.sh" start "$BROKER_P" > "$STORE/broker.log" 2>&1 \
           || { echo "  ✗ broker: failed to start ($(tail -1 "$STORE/broker.log"))"; fail=1; rm -rf "$STORE"; continue; }
@@ -127,8 +130,12 @@ PY
   fi
 
   # ── stage: broker (real) + mock + throwaway root + dummy secrets ──────
-  STORE=$(mktemp -d); ROOT=$(mktemp -d)
   BROKER_P=$((9400 + i))
+  # the ports the stage binds; a webhook recipe's runtime opens its PORT too
+  PORTS=("$NATS_P" "$HTTP_P" "$MOCK_P" "$BROKER_P")
+  grep -q '^driver "http-in"' "$MANIFEST" && PORTS+=($(grep -oP '^PORT\s*=\s*\K[0-9]+' "$MANIFEST"))
+  ports_free "${PORTS[@]}" || exit 1
+  STORE=$(mktemp -d); ROOT=$(mktemp -d)
   if [ -f "$DIR/broker.sh" ]; then
     "$DIR/broker.sh" start "$BROKER_P" > "$STORE/broker.log" 2>&1 \
       || { echo "  ✗ broker: failed to start ($(tail -1 "$STORE/broker.log"))"; fail=1; rm -rf "$STORE" "$ROOT"; continue; }

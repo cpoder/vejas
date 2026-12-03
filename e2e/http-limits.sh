@@ -9,6 +9,7 @@
 #   e2e/http-limits.sh            (BIN=path/to/vejas-runtime to test another build)
 set -uo pipefail
 cd "$(dirname "$0")/.."
+. e2e/lib.sh
 BIN="${BIN:-$PWD/core/target/release/vejas-runtime}"
 [ -x "$BIN" ] || { echo "build first" >&2; exit 1; }
 S=$(mktemp -d); R=$(mktemp -d)
@@ -20,6 +21,7 @@ ok(){ echo "  ✓ $1"; }
 ko(){ echo "  ✗ $1"; fail=1; }
 
 NP_PORT=4305; PORT=8774; H="http://127.0.0.1:$PORT"
+ports_free "$NP_PORT" "$PORT" || exit 1
 MAX=65536; TIMEOUT=3
 
 mkdir -p "$R/flows"

@@ -15,6 +15,7 @@
 #   e2e/flow-owns-failures.sh                    (needs the nats CLI)
 set -uo pipefail
 cd "$(dirname "$0")/.."
+. e2e/lib.sh
 BIN="${BIN:-$PWD/core/target/release/vejas-runtime}"
 [ -x "$BIN" ] || { echo "build first" >&2; exit 1; }
 S=$(mktemp -d); R=$(mktemp -d)
@@ -25,6 +26,7 @@ ok(){ echo "  ✓ $1"; }
 ko(){ echo "  ✗ $1"; fail=1; }
 
 PORT=4304; URL=nats://127.0.0.1:$PORT; H="http://127.0.0.1:8778"; SP=8779
+ports_free "$PORT" 8778 "$SP" || exit 1
 TOK="e2e-owns-$$"
 
 # A system that answers 503 for an id with DOWN in it, 404 for one with GONE,
