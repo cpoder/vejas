@@ -326,3 +326,38 @@ fn a_header_name_of_30_mib_left_in_kafka_stays_within_the_bound() {
     assert!(ring.len() < 2048, "the ring keeps {} bytes: {}", ring.len(), &ring[..ring.len().min(600)]);
     assert!(ring.contains("(31457280 bytes) (not a header the bus takes)"), "{ring}");
 }
+
+// A header name that is not UTF-8 fails with the name inside its error.
+// Kept with each batch set aside after the budget took the batch's bytes
+// back, eight such batches held eight names at once; a batch set aside keeps
+// the error's text.
+#[test]
+fn batches_set_aside_hold_none_of_their_records() {
+    let (n, name_len) = (8, 8 * MIB);
+    let mut set = Vec::new();
+    for i in 0..n {
+        let name = "x".repeat(name_len);
+        let headers: Vec<(&str, &[u8])> = vec![(name.as_str(), &b"v"[..])];
+        let mut body = records_body(&[(None, Some(&b"{}"[..]), headers.as_slice())]);
+        // the name, before its value's length and its value
+        let end = body.len() - 2;
+        body[end - name_len..end].fill(0xff);
+        let mut encoder = lz4_flex::frame::FrameEncoder::new(Vec::new());
+        encoder.write_all(&body).unwrap();
+        set.extend(sealed(i, 3, 1, 1, &encoder.finish().unwrap()));
+    }
+    let r = set.len();
+    let raw = RawFetch::from_record_set("orders", 0, 0, n, set, B);
+    let fetch = Fetch {
+        mapping: Mapping { unit: "connector:orders_in", topic: "orders", partition: 0, time_field: None },
+        subject: "vx.orders.in",
+        host: &Quiet,
+        decode_bytes: B,
+    };
+    let mut out = Sending::default();
+    let mut tally = Tally::default();
+    let (outcome, peak) = peak(|| fetch.run(raw, &mut out, &mut tally, &mut Skips::default()));
+    assert_eq!(outcome, Outcome::Done { next: n });
+    assert_eq!((tally.batches_refused, tally.lost, out.sent), (n as u64, 0, 0));
+    say("8 LZ4 batches set aside, a header name of 8 MiB each, not UTF-8", r, peak, bound(P_LZ4, n as usize));
+}

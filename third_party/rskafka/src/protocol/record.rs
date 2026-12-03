@@ -1359,10 +1359,44 @@ impl UnreadBatch {
             unverified_last_offset,
             size: batch.len(),
             crc_holds: sealed,
-            error,
+            error: unheld(error),
         }
     }
 }
+
+/// Vejas patch (ADR-0044): what a batch set aside keeps of the error that
+/// refused it, with none of its records' bytes. A header key that is not
+/// UTF-8 fails with the key inside its error (`FromUtf8Error`), as many bytes
+/// as the budget had left, and the budget takes the batch's bytes back when
+/// it is set aside: kept, the errors of the batches set aside held a budget
+/// each. The error is kept as its text, cut at [`ERROR_TEXT_KEPT`] bytes, but
+/// for the two kinds a reader tells apart, which hold numbers only.
+fn unheld(error: ReadError) -> ReadError {
+    let cut = |mut text: String| {
+        if text.len() > ERROR_TEXT_KEPT {
+            let mut at = ERROR_TEXT_KEPT;
+            while !text.is_char_boundary(at) {
+                at -= 1;
+            }
+            text.truncate(at);
+            text.push_str("\u{2026}");
+        }
+        text
+    };
+    match error {
+        ReadError::Malformed(inner)
+            if inner.is::<OffsetsOutsideLog>() || inner.is::<DecodeLimitExceeded>() =>
+        {
+            ReadError::Malformed(inner)
+        }
+        ReadError::Malformed(inner) => ReadError::Malformed(cut(inner.to_string()).into()),
+        ReadError::IO(e) => ReadError::IO(std::io::Error::new(e.kind(), cut(e.to_string()))),
+        other => other,
+    }
+}
+
+/// How much of an error's text a batch set aside keeps.
+pub const ERROR_TEXT_KEPT: usize = 1024;
 
 /// Vejas patch (ADR-0044): splits the record set of a fetch response into its
 /// batches, by their length fields, and reads each with what is left of
@@ -3936,6 +3970,24 @@ mod tests {
     /// one at or past the high watermark, or not past the batch before it.
     /// Its base offset is outside its CRC: its records would be handed out
     /// under offsets it made up, and the fetch would go on past them.
+    #[test]
+    fn test_a_batch_set_aside_keeps_no_record_bytes_in_its_error() {
+        // a header key that is not UTF-8: its error holds the key
+        let error = ReadError::Malformed(Box::new(String::from_utf8(vec![0xff; 1 << 20]).unwrap_err()));
+        let kept = unheld(error);
+        let ReadError::Malformed(inner) = &kept else {
+            panic!("{kept:?}")
+        };
+        assert!(!inner.is::<std::string::FromUtf8Error>());
+        assert!(kept.to_string().contains("invalid utf-8"), "{kept}");
+        // the kinds a reader tells apart stay what they are
+        let limit = unheld(ReadError::Malformed(Box::new(DecodeLimitExceeded { limit: 5 })));
+        assert_eq!(DecodeLimitExceeded::find(&limit), Some(DecodeLimitExceeded { limit: 5 }));
+        // a long text is cut
+        let long = unheld(ReadError::Malformed("e".repeat(5000).into()));
+        assert!(long.to_string().len() < ERROR_TEXT_KEPT + 64, "{}", long.to_string().len());
+    }
+
     #[test]
     fn test_a_batch_whose_offsets_the_log_cannot_have_is_set_aside() {
         let outside = |read: &RecordSet, n: usize| {
