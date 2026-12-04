@@ -6,8 +6,9 @@
 //! and stops with an error that names the budget it went past:
 //!
 //! - steps: an expression evaluated or a statement run is a step, and so is
-//!   each KiB the run allocates, so that a run that copies a lot stops as
-//!   soon as one that loops ([`STEPS`]);
+//!   each KiB the run allocates, or walks where it is without a copy, so that
+//!   a run that copies or compares a lot stops as soon as one that loops
+//!   ([`STEPS`]);
 //! - memory: what the run holds at once, as the allocator counts it on the
 //!   run's thread, with the JSON its emits are sent as ([`MEMORY`]);
 //! - one value: a text, a list or a doc an expression builds, and the JSON
@@ -47,7 +48,7 @@ pub const STACK: usize = 512 << 10;
 pub fn steps_error(max: u64) -> String {
     format!(
         "the run went past its budget of {max} steps: each expression and statement is a step, \
-         and so is each KiB the run allocates"
+         and so is each KiB the run allocates or walks"
     )
 }
 
@@ -173,6 +174,10 @@ pub fn held_while<T>(f: impl FnOnce() -> T) -> (T, isize, usize) {
     (out, after.held - before, usize::try_from(after.peak - before).unwrap_or(0))
 }
 
+/// The most this thread held at once since it started, in bytes.
+pub fn peak() -> usize {
+    usize::try_from(counts().peak).unwrap_or(0)
+}
 
 /// One run's budget as it spends it, on the thread that runs it.
 pub struct Meter {
@@ -180,6 +185,9 @@ pub struct Meter {
     taken_at: u64,
     stack_at: usize,
     steps: u64,
+    /// The bytes the run walked where they are, without a copy: a text it
+    /// compared, a list it searched.
+    walked: u64,
     max: u64,
     /// The bytes of JSON the run's emits are sent as.
     emitted: usize,
@@ -191,7 +199,16 @@ impl Meter {
     /// A run that may take `max` steps starts now, on this thread.
     pub fn start(max: u64) -> Meter {
         let now = counts();
-        Meter { held_at: now.held, taken_at: now.taken, stack_at: stack_here(), steps: 0, max, emitted: 0, over: false }
+        Meter {
+            held_at: now.held,
+            taken_at: now.taken,
+            stack_at: stack_here(),
+            steps: 0,
+            walked: 0,
+            max,
+            emitted: 0,
+            over: false,
+        }
     }
 
     /// Whether the run went past its budget. It ends: a `catch` does not
@@ -207,13 +224,15 @@ impl Meter {
         why
     }
 
-    /// The steps the run took: those it made, and the KiB it allocated.
+    /// The steps the run took: those it made, and the KiB it allocated or
+    /// walked.
     pub fn spent(&self) -> u64 {
         self.spent_at(counts())
     }
 
     fn spent_at(&self, now: Counts) -> u64 {
-        self.steps.saturating_add(now.taken.wrapping_sub(self.taken_at) / 1024)
+        let bytes = now.taken.wrapping_sub(self.taken_at).saturating_add(self.walked);
+        self.steps.saturating_add(bytes / 1024)
     }
 
     /// What the run holds, above what its thread held when it started, with
@@ -232,6 +251,17 @@ impl Meter {
         }
         if self.held_at(now) > MEMORY {
             return Err(self.refuse(memory_error()));
+        }
+        Ok(())
+    }
+
+    /// `bytes` the run walks where they are, without copying them: a step
+    /// for each KiB, as an allocation takes, refused past the budget of
+    /// steps. An operation that knows what it walks says so before it walks.
+    pub fn walk(&mut self, bytes: usize) -> Result<(), String> {
+        self.walked = self.walked.saturating_add(bytes as u64);
+        if self.spent_at(counts()) > self.max {
+            return Err(self.refuse(steps_error(self.max)));
         }
         Ok(())
     }
@@ -259,6 +289,12 @@ impl Meter {
     /// value may, or nests deeper.
     pub fn built(&mut self, v: &serde_json::Value) -> Result<(), String> {
         let (bytes, depth) = measure(v, VALUE);
+        self.within(bytes, depth)
+    }
+
+    /// A value built that takes `bytes` and nests `depth` levels, as
+    /// [`measure`] counts them: refused as [`Meter::built`] refuses it.
+    pub fn within(&mut self, bytes: usize, depth: usize) -> Result<(), String> {
         if depth > VALUE_DEPTH {
             return Err(self.refuse(value_depth_error()));
         }
@@ -271,7 +307,13 @@ impl Meter {
     /// `v` put `levels` deep in a value: refused when that nests deeper than
     /// a value may.
     pub fn nests(&mut self, levels: usize, v: &serde_json::Value) -> Result<(), String> {
-        if levels + measure(v, usize::MAX).1 > VALUE_DEPTH {
+        self.nested(levels + measure(v, usize::MAX).1)
+    }
+
+    /// A value that nests `depth` levels from its variable on: refused past
+    /// the depth a value may take.
+    pub fn nested(&mut self, depth: usize) -> Result<(), String> {
+        if depth > VALUE_DEPTH {
             return Err(self.refuse(value_depth_error()));
         }
         Ok(())
@@ -279,12 +321,17 @@ impl Meter {
 
     /// The bytes of `v` as JSON: refused past the budget of one value.
     pub fn json(&mut self, v: &serde_json::Value) -> Result<usize, String> {
-        json_len(v, VALUE).ok_or_else(|| self.refuse(value_error()))
+        let (bytes, pieces) = json_count(v, VALUE).ok_or_else(|| self.refuse(value_error()))?;
+        // the value is written to be counted, which walks it
+        self.walk(written(bytes, pieces))?;
+        Ok(bytes)
     }
 
     /// `v` as JSON, as a text the run builds.
     pub fn json_text(&mut self, v: &serde_json::Value) -> Result<String, String> {
-        let len = self.json(v)?;
+        let (len, pieces) = json_count(v, VALUE).ok_or_else(|| self.refuse(value_error()))?;
+        // written once to be counted, and once more to be made
+        self.walk(written(len, pieces).saturating_mul(2))?;
         self.room(len)?;
         let mut out = Vec::with_capacity(len);
         serde_json::to_writer(&mut out, v).map_err(|e| e.to_string())?;
@@ -345,20 +392,24 @@ pub fn noted() -> bool {
 }
 
 /// The JSON a call shows of its runs, at most: a time travel's or a replay's
-/// results, or what a canary keeps. A result that would take it past is
-/// shown by its sequence and whether it changed.
+/// results. A result that would take it past is shown by its sequence and
+/// whether it changed. The canaries keep as much of their results between
+/// them, a stopped canary's going first when room is needed.
 pub const SHOWN: usize = 64 << 20;
 
 /// Bytes, counted as `serde_json` writes them, refused past a bound: what a
-/// value takes as JSON, known without writing it.
+/// value takes as JSON, known without writing it. It counts the pieces it
+/// is written in as well: a mark, a number, a text.
 struct Count {
     n: usize,
     max: usize,
+    pieces: usize,
 }
 
 impl std::io::Write for Count {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         self.n += buf.len();
+        self.pieces += 1;
         if self.n > self.max {
             return Err(std::io::Error::other("past the bound"));
         }
@@ -371,8 +422,24 @@ impl std::io::Write for Count {
 
 /// The bytes of `v` as JSON, None past `max`. It allocates nothing.
 pub fn json_len(v: &serde_json::Value, max: usize) -> Option<usize> {
-    let mut count = Count { n: 0, max };
-    serde_json::to_writer(&mut count, v).ok().map(|()| count.n)
+    json_count(v, max).map(|(bytes, _)| bytes)
+}
+
+/// The bytes of `v` as JSON and the pieces `serde_json` writes it in, None
+/// past `max` bytes.
+fn json_count(v: &serde_json::Value, max: usize) -> Option<(usize, usize)> {
+    let mut count = Count { n: 0, max, pieces: 0 };
+    serde_json::to_writer(&mut count, v).ok().map(|()| (count.n, count.pieces))
+}
+
+/// What writing a value as JSON walks, as [`Meter::walk`] counts it: each
+/// byte twice, and the place of a value in a list for each piece, since a
+/// number is formatted and each mark is written on its own. Measured in
+/// release: 0.6 ns a byte of a text, 14 to 18 ns a piece in a list of
+/// numbers, where a walk takes about 0.5 ns a byte.
+fn written(bytes: usize, pieces: usize) -> usize {
+    const SLOT: usize = std::mem::size_of::<serde_json::Value>();
+    bytes.saturating_mul(2).saturating_add(pieces.saturating_mul(SLOT))
 }
 
 /// The first `max` bytes at most of `v` as JSON, cut where a character
@@ -403,6 +470,33 @@ pub fn json_head(v: &serde_json::Value, max: usize) -> (String, bool) {
     (String::from_utf8(head.out).unwrap_or_default(), cut)
 }
 
+#[cfg(test)]
+thread_local! {
+    static WALKED: Cell<u64> = const { Cell::new(0) };
+}
+
+/// The values [`measure`] walked on this thread: what a run measured, for
+/// the tests.
+#[cfg(test)]
+pub fn walked() -> u64 {
+    WALKED.with(Cell::get)
+}
+
+/// What two lists take put end to end, as [`measure`] counts the list they
+/// make, with the first one's measure `known`: the second is measured only
+/// as far as the walk of the list they make would go past the first. It
+/// gives what `measure` gives of that list, so that a list that grows by
+/// its end is measured by what it takes on.
+pub fn end_to_end(known: (usize, usize), more: &serde_json::Value, max: usize) -> (usize, usize) {
+    let (bytes, depth) = known;
+    if bytes > max || depth > VALUE_DEPTH {
+        // the walk stops in the first list
+        return known;
+    }
+    let (more_bytes, more_depth) = measure(more, max - bytes);
+    (bytes + more_bytes, depth.max(more_depth))
+}
+
 /// What a value an expression builds takes, as the budget counts it: its
 /// bytes, a text's own and an item's or a key's place, and how deep it nests.
 /// It stops counting past `max` bytes or [`VALUE_DEPTH`] levels, so that it
@@ -411,6 +505,8 @@ pub fn measure(v: &serde_json::Value, max: usize) -> (usize, usize) {
     fn walk(v: &serde_json::Value, max: usize, depth: usize, bytes: &mut usize) -> usize {
         use serde_json::Value;
         const SLOT: usize = std::mem::size_of::<Value>();
+        #[cfg(test)]
+        WALKED.with(|walked| walked.set(walked.get() + 1));
         if depth > VALUE_DEPTH || *bytes > max {
             return depth;
         }
@@ -547,5 +643,29 @@ mod tests {
         let wide = json!(vec!["x".repeat(1000); 1000]);
         assert!(measure(&wide, 10_000).0 > 10_000);
         assert!(measure(&wide, 10_000).0 < 20_000, "it stops counting past the bound");
+    }
+
+    #[test]
+    fn two_lists_end_to_end_measure_as_the_list_they_make() {
+        let mut deep = json!(1);
+        for _ in 0..VALUE_DEPTH + 2 {
+            deep = json!([deep]);
+        }
+        let lists = [
+            json!([]),
+            json!([1, "two", {"a": [3]}]),
+            json!(vec!["x".repeat(100); 50]),
+            json!([{"k": "v".repeat(300)}, [[["n"]]]]),
+            json!([deep, "after"]),
+        ];
+        for a in &lists {
+            for b in &lists {
+                let both: Vec<serde_json::Value> = a.as_array().unwrap().iter().chain(b.as_array().unwrap()).cloned().collect();
+                let both = serde_json::Value::Array(both);
+                for max in [0, 10, 100, 1000, 5000, 10_000, usize::MAX] {
+                    assert_eq!(end_to_end(measure(a, max), b, max), measure(&both, max), "within {max}");
+                }
+            }
+        }
     }
 }

@@ -305,19 +305,29 @@ const DERIVED_FROM_MAX: usize = 256;
 
 /// A value made from `from`, as `base64()` makes one: when `from` is short
 /// and holds a value handed out or held, `value` is masked as that value
-/// is, since no mask reads through the encoding (ADR-0039).
-pub(crate) fn derived(from: &str, value: &str) {
+/// is, since no mask reads through the encoding (ADR-0039). It gives back
+/// what it walked, as a run's budget counts it: the place of each value it
+/// looked at, and each search for one in `from`.
+pub(crate) fn derived(from: &str, value: &str) -> usize {
     if from.len() > DERIVED_FROM_MAX {
-        return;
+        return 0;
     }
-    let holds = |held: &String| !held.is_empty() && held.len() <= from.len() && from.contains(held.as_str());
-    let handed = HANDED_OUT
-        .get()
-        .is_some_and(|handed| handed.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).last_use.keys().any(holds));
+    let mut read = 0usize;
+    let mut holds = |held: &String| {
+        read = read.saturating_add(std::mem::size_of::<serde_json::Value>());
+        if held.is_empty() || held.len() > from.len() {
+            return false;
+        }
+        read = read.saturating_add(crate::vjs::search_walk(from, held));
+        from.contains(held.as_str())
+    };
+    let handed = HANDED_OUT.get().is_some_and(|handed| {
+        handed.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).last_use.keys().any(&mut holds)
+    });
     let held = handed
-        || HELD.get().is_some_and(|held| held.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).values().any(holds));
+        || HELD.get().is_some_and(|held| held.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).values().any(&mut holds));
     if !held {
-        return;
+        return read;
     }
     let mut derived = DERIVED.get_or_init(Default::default).lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     if let Some(at) = derived.iter().position(|known| known == value) {
@@ -325,7 +335,7 @@ pub(crate) fn derived(from: &str, value: &str) {
         if let Some(known) = derived.remove(at) {
             derived.push_back(known);
         }
-        return;
+        return read;
     }
     if derived.len() >= DERIVED_MAX {
         derived.pop_front();
@@ -333,6 +343,7 @@ pub(crate) fn derived(from: &str, value: &str) {
     derived.push_back(value.to_string());
     drop(derived);
     HANDED_OUT_GENERATION.fetch_add(1, Ordering::Relaxed);
+    read
 }
 
 /// Every value handed out and still remembered, and every value held

@@ -64,7 +64,7 @@ is given as its start.
 | Route | Purpose |
 |---|---|
 | `POST /surface/timetravel` | Candidate vs live over a window of persisted real traffic. |
-| `POST /surface/canary/start` · `/stop` · `GET /surface/canary` | Shadow canary on live traffic. |
+| `POST /surface/canary/start` · `/stop` · `GET /surface/canary` | Shadow canary on live traffic. At most `VEJAS_CANARIES` canaries run at once, 2 by default: past that a start is refused (429) with the reason, and nothing waits. |
 | `POST /surface/replay` | Replay literal history (ADR-0018). |
 | `POST /surface/rollback` | Forward-only rollback of a literal. |
 
