@@ -353,7 +353,14 @@ named, fences = [r.get("fence") for r in resolved(pid)], fencing(pid)
 good = (rec.get("status") == want[0] and rec.get("resolved") == want[1] and all(k in kinds for k in want[2])
         and not any(k in kinds for k in want[3]) and applied == (want[0] == "approved") and bool(kinds)
         and (want[4] is None or (fenced == [want[4]] and named == (fences if want[4] else [None]))))
-said = "" if want[4] is None else (", the version fenced, the fence named first" if fenced == [True] and named == fences else ", nothing fenced")
+if want[4] is None:
+    said = ""
+elif fenced == [True] and named == fences:
+    said = ", the version fenced, the fence named first"
+elif fenced == [False] and named == [None] and not fences:
+    said = ", nothing fenced"
+else:
+    said = f", fenced {fenced}, the resolution naming the fence {named}, the audit naming {fences} first"
 print(good, f"{rec.get('status')}, {rec.get('resolved') or 'not resolved'}{said}, the audit names it in {kinds}, the change {'runs' if applied else 'does not run'}")
 PY
   read -r GOOD REST < "$S/$step.out"

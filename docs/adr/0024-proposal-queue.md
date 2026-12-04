@@ -299,19 +299,18 @@ nothing moves when the audit refuses it: the answer is 503 and the proposal
 stays pending. Then it claims the proposal, `approving`, writes the change,
 and records its outcome, `approved`, or `failed` with the reason when the
 write fails. A write whose answer was lost is read back before anything is
-recorded. Of two
-decisions at once, on one instance or two, one is taken and the other is
-refused with what the proposal became; an expiry that loses to a decision
-writes and audits nothing. `created_at` is the time the bus stamped on the
-record.
+recorded. Of two decisions at once, on one instance or two, one is taken
+and the other is refused with what the proposal became; an expiry that
+loses to a decision writes and audits nothing. `created_at` is the time the
+bus stamped on the record.
 
 A claim lives ten minutes, or as long as a proposal waits when that is
 shorter, and an approval writes only within the first half of it. Past it,
 a claim whose approval did not record its outcome (its instance stopped, or
 the bus refused the outcome or did not answer the write) is resolved by the
 queue's sweep, by what became of the change. The claim names where the
-change is written (`writes`) and, for a version, the write of the flow's key
-the approval read (`version_at`). The record becomes `approved`, "found
+change is written (`writes`) and, for a version, the write of the flow's
+key the approval read (`version_at`). The record becomes `approved`, "found
 applied", when the file runs the change, or "found applied, replaced
 since", when the key's history holds it after `version_at`. Otherwise it
 becomes `failed`, "not applied", once no write of the approval can land:
@@ -324,13 +323,12 @@ none when the audit refuses the record. The fence carries the record's
 `write` in its `Vejas-Fence` header, so the sweep's record of the
 resolution names it (`fence`), whether this sweep wrote it or an earlier
 one that stopped before it recorded the outcome. A version write is a
-compare-and-set on the key's last write,
-a delete marker's included, never a create, which would take a key over a
-marker. Either way the sweep's record says what it found
-(`proposal-resolved`). `failed` is final and nothing applies the change
-again, so a late approval loses its compare-and-set and its intent record
-stays in the audit. The same rule will serve the `running` state of
-ADR-0045's actions.
+compare-and-set on the key's last write, a delete marker's included, never
+a create, which would take a key over a marker. Either way the sweep's
+record says what it found (`proposal-resolved`). `failed` is final and
+nothing applies the change again, so a late approval loses its
+compare-and-set and its intent record stays in the audit. The same rule
+will serve the `running` state of ADR-0045's actions.
 
 No move of a record lands without a record in the audit. An approval's
 claim, a rejection, an expiry and the sweep's resolution first write their
