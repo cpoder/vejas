@@ -1,6 +1,7 @@
 #!/bin/bash
 # The reader of the e2e checks (matches, e2e/lib.sh). `cmd | grep -q` exits at
-# the first match, so a writer with more to write dies of SIGPIPE. Under
+# the first match, so a writer with more to write dies of SIGPIPE, or fails on
+# the closed pipe where SIGPIPE is ignored, as on the CI runners. Under
 # pipefail the check then fails though the text matched, and a check that
 # something is absent passes though it is there. matches reads its input to
 # the end. The cases run both readers on an input larger than a pipe holds,
@@ -19,11 +20,11 @@ BIG=$(seq -f 'line %g' 1 40000)
 QUIET=(grep -q)
 
 echo "── on an input larger than a pipe, grep -q fails the pipeline and matches does not"
-printf '%s\n' "$BIG" | "${QUIET[@]}" '^line 1$'; CODE=$?
-[ "$CODE" = 141 ] && ok "grep -q: 141, its writer died of SIGPIPE though line 1 matched" \
-  || ko "grep -q exited $CODE: this case no longer shows the fault"
+printf '%s\n' "$BIG" 2>/dev/null | "${QUIET[@]}" '^line 1$'; CODE=$?
+[ "$CODE" != 0 ] && ok "grep -q: $CODE though line 1 matched, its writer met a closed pipe" \
+  || ko "grep -q exited 0: this case no longer shows the fault"
 printf '%s\n' "$BIG" | matches '^line 1$' && ok "matches: 0, line 1 matched" || ko "matches missed line 1"
-if ! printf '%s\n' "$BIG" | "${QUIET[@]}" '^line 1$'; then
+if ! printf '%s\n' "$BIG" 2>/dev/null | "${QUIET[@]}" '^line 1$'; then
   ok "! grep -q: true though line 1 is there, so an absence check passes wrongly"
 else
   ko "! grep -q: false, this case no longer shows the fault"
