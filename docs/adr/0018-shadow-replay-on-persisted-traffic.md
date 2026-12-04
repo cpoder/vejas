@@ -73,6 +73,16 @@ calls below were arbitrated (Cyril, 2026-08-22) and built accordingly.
    `VEJAS_AUDIT` is unreachable (git is the durable backstop for committed
    changes), but the failure is logged loudly, never swallowed.
 
+   *Amended 2026-12-04 (ADR-0024's amendment of that day, ADR-0045 point 8):*
+   in a cluster this no longer holds. There a promote writes a version every
+   instance runs, and that write can land after its answer was lost, so the
+   promote first writes its intent to `VEJAS_AUDIT` (`promote-intent`, naming
+   the version) and writes nothing when the audit refuses it: the answer is
+   503, and an operator's correction waits for the audit. We take that trade
+   so that no version lands that the audit does not name. On one instance a
+   live promote writes its file first and is never blocked, and the record of
+   a promote that landed stays best effort everywhere.
+
 2. **The actor is the channel.** The record's `actor` names where the promote came
    from — `panel`, `mcp`, `rollback:panel`, `rollback:mcp` — since MCP carries no
    human identity today. When a surface gains real user identity, it rides in the

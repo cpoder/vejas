@@ -134,6 +134,32 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   them on the bus.
 
 ### Changed
+- **A claim the sweep finds not applied stays so** (ADR-0045 point 8). The
+  claim names where its change is written and the write of the flow's
+  version its approval read. Before the sweep records "not applied", it
+  writes the flow's version over that write itself, so that the approval's
+  write, still on its way, is refused when it comes; it said "not applied"
+  and the change could land after. A change written and replaced since is
+  "found applied, replaced since", where it was "not applied". A version
+  write is a compare-and-set on the key's last write, a delete marker's
+  included. An approval's claim, a rejection, an expiry and the sweep's
+  resolution write their intent to the audit before their write
+  (`proposal-approving`, `proposal-rejecting`, `proposal-expiring`,
+  `proposal-resolving`) and nothing when the audit refuses it, and a
+  promote in a cluster too (`promote-intent`), which a rollback reads past.
+  An approval whose intent the audit refuses leaves the proposal pending
+  (503), where it failed it after claiming it. An approval's outcome is
+  audited before it is recorded; when the audit refuses that record, the
+  claim waits for the sweep, where a failure was recorded unaudited. The
+  sweep names its fence in the audit before it writes it
+  (`proposal-fencing`), the fence carries that name, and the resolution
+  names it, also after a sweep that stopped past its fence. In a cluster a
+  promote whose intent the audit refuses answers 503 (ADR-0018, amended).
+  A rejection or a claim whose answer timed out says
+  that it may land still (503), where it said the bus did not take it. A
+  sweep that cannot read what it needs says so in the log. At start the
+  runtime says when its clock is ahead of the bus's by 2 s or more, and when
+  `VEJAS_PROPOSALS_MAX_AGE_SECS` is under 120.
 - **Decisions on a proposal hold across instances** (ADR-0045 point 8).
   Every transition is a compare-and-set on the revision read: a submission
   creates its key and never replaces a record, and approve, reject and

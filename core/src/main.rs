@@ -1496,18 +1496,39 @@ fn promote_version(
     // version made against one read, on any instance, one is written
     // (ADR-0045 point 6)
     let record = versions::version_record(&rel, &unit, &new_src, &parent, actor, now_secs());
+    // what it writes, audited before it writes (ADR-0018, ADR-0045 point 8):
+    // a version that lands after its answer was lost, or never came, is
+    // named. When the audit refuses the record, nothing is written
+    let intent = json!({
+        "ts": now_secs(), "actor": actor, "unit": unit, "kind": PROMOTE_INTENT, "file": file, "name": name,
+        "key": key, "before": before, "after": value, "version": record["hash"], "version_at": at,
+    });
+    if let Err(e) = connectors::to_audit(&js, &unit, &intent) {
+        eprintln!("[vejas] promote of {name} in {file}: the audit refused its record ({e}): nothing was written");
+        return Err(Refused(503, format!("the promote wrote nothing: the audit refused its record ({e})")));
+    }
     match versions::put_version_if(&store, &record, at) {
         Ok(_) => {}
         // the version may land still, later: neither refused nor written
         Err(versions::NotWritten::Unanswered(e)) => {
             eprintln!("[vejas] promote of {name} in {file}: {e}");
-            return Err(Refused(503, format!("the promote was sent, and {e}. Read the flow's version before promoting again")));
+            return Err(Refused(503, format!(
+                "the promote was sent, and {e}. The audit names it ({PROMOTE_INTENT}, version {}): read the \
+                 flow's version before promoting again",
+                record["hash"].as_str().unwrap_or("?")
+            )));
         }
         Err(versions::NotWritten::Refused(e)) => return Err(e.into()),
     }
     record_promote(root, file, name, key, &before, value, actor);
     Ok(json!({"ok": true, "versioned": true, "flow": unit, "parent": parent}))
 }
+
+/// The kind of the audit record a promote writes before its version
+/// (`promote_version`): what it means to write, which may never land. A
+/// rollback restores what a promote that landed replaced, so it reads past
+/// these (`last_promote`).
+const PROMOTE_INTENT: &str = "promote-intent";
 
 // ───────────────────────── proposal queue (ADR-0024) ─────────────────────────
 
@@ -1577,28 +1598,48 @@ fn proposal_refusal(root: &Path, kind: &str, payload: &Value, clustered: bool) -
     Ok(())
 }
 
-/// Expire a pending proposal read as `read` (ADR-0024): a compare-and-set
-/// on the revision read, then an audit record that says why (`why`'s fields)
-/// and an event. The record keeps `reason`, cut. A record decided since is not
-/// written, and nothing is audited: None, and the caller reads what it
-/// became.
+/// Expire a pending proposal read as `read` (ADR-0024). The audit names the
+/// write before it is sent (`proposal-expiring`, with why: `why`'s fields),
+/// so that a write that lands after its answer was lost, or never came, is
+/// named; when the audit refuses that record, nothing is written. Then a
+/// compare-and-set on the revision read, and once the record is known to
+/// have moved, the expiry audited (`proposal-expired`) and announced. The
+/// record keeps `reason`, cut. A record decided since is not written, and
+/// nothing more is audited: the caller reads what it became. A write whose
+/// answer never came, the record read back as it was, may land still
+/// (`Unmoved::Unknown`): the next listing or sweep reads it again.
 fn expire_with(
     store: &bus::Kv,
     js: &bus::JetStream,
     read: &proposals::Stored,
     reason: &str,
     why: Value,
-) -> Option<Value> {
+) -> Result<Value, proposals::Unmoved> {
+    let write = proposals::write_id();
     let mut fields = proposals::decided(None, now_secs());
     fields.insert("reason".into(), proposals::note(reason));
-    let expired = proposals::transition(store, read, "expired", fields).ok()?;
-    let mut record = json!({"ts": now_secs(), "actor": "expiry", "kind": "proposal-expired", "proposal": read.id()});
+    let mut record = json!({
+        "ts": now_secs(), "actor": "expiry", "kind": "proposal-expiring", "proposal": read.id(), "write": write,
+    });
     if let (Some(record), Value::Object(why)) = (record.as_object_mut(), why) {
         record.extend(why);
     }
+    if let Err(e) = connectors::to_audit(js, "proposals", &record) {
+        eprintln!("[vejas] proposal {}: the audit refused the record of its expiry ({e}): it was not expired", read.id());
+        return Err(proposals::Unmoved::Refused(format!(
+            "proposal {} was not expired: the audit refused the record of its expiry ({e})",
+            read.id()
+        )));
+    }
+    let expired = proposals::transition_as(store, read, "expired", fields, &write).inspect_err(|not| {
+        if let proposals::Unmoved::Unknown(e) = not {
+            eprintln!("[vejas] {e}: the audit names the expiry's write ({write}), and the queue is read again");
+        }
+    })?;
+    record["kind"] = json!("proposal-expired");
     audit_proposal(js, &record);
     emit_proposal_event(js, "expired", &expired.record);
-    Some(expired.record)
+    Ok(expired.record)
 }
 
 /// Expire a proposal a decision refuses (`expire_with`), and answer the
@@ -1612,16 +1653,23 @@ fn refused_expired(
     why: Value,
     answer: String,
 ) -> String {
-    if expire_with(store, js, read, reason, why).is_some() {
-        return answer;
-    }
-    match proposals::read(store, read.id()) {
-        Ok(Some(now)) if now.status() != read.status() => {
-            let by = now.record["decided_by"].as_str().map(|by| format!(" by {by}")).unwrap_or_default();
-            format!("proposal {} is {} already{by}, decided elsewhere: nothing was changed", read.id(), now.status())
+    let not = match expire_with(store, js, read, reason, why) {
+        Ok(_) => return answer,
+        Err(not) => not,
+    };
+    if let proposals::Unmoved::Refused(_) = not {
+        if let Ok(Some(now)) = proposals::read(store, read.id()) {
+            if now.status() != read.status() {
+                let by = now.record["decided_by"].as_str().map(|by| format!(" by {by}")).unwrap_or_default();
+                return format!(
+                    "proposal {} is {} already{by}, decided elsewhere: nothing was changed",
+                    read.id(),
+                    now.status()
+                );
+            }
         }
-        _ => answer,
     }
+    format!("{answer}. Its expiry: {not}")
 }
 
 /// Write a decision on a proposal to the audit stream, the proof that
@@ -2286,6 +2334,7 @@ fn reconcile(
     }
     let expire = |read: &proposals::Stored, reason: &str, why: Value| {
         expire_with(store, js, read, reason, why)
+            .ok()
             .or_else(|| proposals::read(store, read.id()).ok().flatten().map(|now| now.record))
             .unwrap_or_else(|| read.record.clone())
     };
@@ -2341,6 +2390,15 @@ fn proposal_queue(root: &Path) {
                     Ok(size) => {
                         bounded = true;
                         say_queue_bounds(&bounds, size);
+                        if let Some(said) = short_age(&bounds) {
+                            eprintln!("{said}");
+                        }
+                        let sent = SystemTime::now();
+                        if let Ok(Some(bus)) = js.stream_clock(&format!("KV_{}", proposals::BUCKET)) {
+                            if let Some(said) = clock_ahead(sent, bus, &bounds) {
+                                eprintln!("{said}");
+                            }
+                        }
                     }
                     Err(e) if said.as_ref() != Some(&e) => {
                         eprintln!("[vejas] the proposal queue's bucket did not take its bounds: {e}; trying again");
@@ -2365,41 +2423,137 @@ fn proposal_queue(root: &Path) {
 
 /// Resolve a claim older than its life (ADR-0045 point 8): the approval that
 /// made it did not record its outcome, as when its instance stopped, or the
-/// bus refused the write. What the file runs says what happened. The record
-/// becomes `approved` when the source the file runs is the one the claim
-/// names, "found applied", and `failed` otherwise, "not applied"; audited
-/// (`proposal-resolved`) and announced. Nothing applies the change again. A
-/// claim whose file this instance cannot read waits for the next sweep.
+/// bus refused the write, or did not answer it. What the change became says
+/// what happened (`claim_outcome`): the record becomes `approved` when the
+/// file runs it, "found applied", or ran it and it was replaced since, "found
+/// applied, replaced since", and `failed` otherwise, "not applied", once no
+/// write of the approval can land any more. Nothing applies the change again.
+/// The fence the sweep writes for that is named in the audit before it is
+/// written (`proposal-fencing`, its `write` the name the fence carries), and
+/// when the audit refuses that record, no fence is written. The audit names
+/// the resolution's write before it is sent (`proposal-resolving`, which
+/// names the fence, this sweep's or an earlier one's, `fence`), and once the
+/// record is known to have moved it is audited (`proposal-resolved`) and
+/// announced. A claim whose record, file or version this instance cannot
+/// read, or whose fence the audit refused, waits for the next sweep, and the
+/// log says why.
 fn resolve_claim(store: &bus::Kv, js: &bus::JetStream, root: &Path, bounds: &proposals::Bounds, stored: &proposals::Stored) {
+    let id = stored.id();
     let lock = decision_lock(root, stored.record["payload"]["file"].as_str().unwrap_or(""));
     let _decision = lock.lock().unwrap_or_else(|e| e.into_inner());
-    let Ok(Some(read)) = proposals::read(store, stored.id()) else { return };
+    let read = match proposals::read(store, id) {
+        Ok(Some(read)) => read,
+        Ok(None) => return,
+        Err(e) => {
+            eprintln!("[vejas] proposal {id}: the sweep could not read it ({e}): its claim waits for the next sweep");
+            return;
+        }
+    };
     let now = now_secs();
     if !read.claim_stale(bounds, now) {
         return;
     }
-    let Some(found) = applied_now(js, root, &read.record) else { return };
-    let (status, said) = if found { ("approved", "found applied") } else { ("failed", "not applied") };
     let by = read.record["decided_by"].as_str().unwrap_or("?").to_string();
     let on = read.record["claimed_on"].as_str().unwrap_or("?").to_string();
+    // the fence this sweep may write, named in the audit first
+    let fence = proposals::write_id();
+    let mut name = |key: &str| {
+        let record = json!({
+            "ts": now_secs(), "actor": "sweep", "kind": "proposal-fencing", "proposal": id, "write": fence,
+            "file": read.record["payload"]["file"], "key": key, "version_at": read.record["version_at"],
+            "claim": read.record["write_id"], "claimed_by": by, "claimed_on": on, "claimed_at": read.record["decided_at"],
+        });
+        connectors::to_audit(js, "proposals", &record)
+            .map_err(|e| format!("the audit refused the record of the fence it would write ({e}), so it wrote none"))
+    };
+    let found = match claim_outcome(js, root, &read.record, &fence, &mut name) {
+        Ok(found) => found,
+        Err(e) => {
+            eprintln!(
+                "[vejas] proposal {id}: the sweep could not tell what became of the change it carries ({e}): its \
+                 claim waits for the next sweep"
+            );
+            return;
+        }
+    };
+    let (status, said, became) = match found {
+        versions::Landed::Runs => ("approved", "found applied", "is what the file runs now"),
+        versions::Landed::Replaced => ("approved", "found applied, replaced since", "was written, and replaced since"),
+        versions::Landed::Not { .. } if read.record["writes"] == "version" => {
+            ("failed", "not applied", "was not written, and its write can no longer land")
+        }
+        versions::Landed::Not { .. } => ("failed", "not applied", "is not what the file runs now"),
+    };
+    // the fence over the write the approval read: this sweep's, or an
+    // earlier one's that stopped before it recorded the outcome
+    let (named, fenced) = match &found {
+        versions::Landed::Not { fence, fenced } => (fence.clone(), *fenced),
+        _ => (None, false),
+    };
     let why = format!(
         "outcome unknown: the approval {by} made on {on} did not record its outcome within {} s. {said}: the \
-         change it carries is {}what the file runs now. Nothing applies it again: the audit and the flow's \
-         versions say the rest",
+         change it carries {became}. Nothing applies it again: the audit and the flow's versions say the rest",
         bounds.claim_secs(),
-        if found { "" } else { "not " },
     );
+    let write = proposals::write_id();
+    let mut record = json!({
+        "ts": now, "actor": "sweep", "kind": "proposal-resolving", "proposal": id, "write": write, "status": status,
+        "resolved": said, "claimed_by": by, "claimed_on": on, "claimed_at": read.record["decided_at"],
+        "applies": read.record["applies"], "fence": named, "fenced": fenced, "reason": why,
+    });
+    if let Err(e) = connectors::to_audit(js, "proposals", &record) {
+        eprintln!("[vejas] proposal {id}: the audit refused the record of its resolution ({e}): its claim waits for the next sweep");
+        return;
+    }
     let mut fields = serde_json::Map::new();
     fields.insert("resolved".into(), json!(said));
     fields.insert("resolved_at".into(), json!(now));
     fields.insert("reason".into(), proposals::note(&why));
-    let Ok(moved) = proposals::transition(store, &read, status, fields) else { return };
-    audit_proposal(js, &json!({
-        "ts": now, "actor": "sweep", "kind": "proposal-resolved", "proposal": read.id(), "status": status,
-        "resolved": said, "claimed_by": by, "claimed_on": on, "claimed_at": read.record["decided_at"],
-        "applies": read.record["applies"], "reason": why,
-    }));
-    emit_proposal_event(js, status, &moved.record);
+    match proposals::transition_as(store, &read, status, fields, &write) {
+        Ok(moved) => {
+            record["kind"] = json!("proposal-resolved");
+            audit_proposal(js, &record);
+            emit_proposal_event(js, status, &moved.record);
+        }
+        // another sweep, or the approval, moved it first
+        Err(proposals::Unmoved::Refused(_)) => {}
+        Err(proposals::Unmoved::Unknown(e)) => eprintln!(
+            "[vejas] {e}: the audit names the resolution's write ({write}), and the next sweep reads the claim again"
+        ),
+    }
+}
+
+/// What became of the change a claim carries (ADR-0045 point 8). Where its
+/// approval writes a version (`writes`), what `versions::landed` reads over
+/// the write the approval read (`version_at`), fencing the write it may land
+/// still with a fence named `fence`, which `name` names in the audit first.
+/// Otherwise, and for a claim of a release before that carries neither,
+/// whether the file runs it. An error when what that takes cannot be read,
+/// or the audit refuses the fence's record.
+fn claim_outcome(
+    js: &bus::JetStream,
+    root: &Path,
+    record: &Value,
+    fence: &str,
+    name: &mut dyn FnMut(&str) -> Result<(), String>,
+) -> Result<versions::Landed, String> {
+    let applies = record["applies"].as_str().ok_or("the claim names no change")?;
+    let file = record["payload"]["file"].as_str().ok_or("the claim names no file")?;
+    let (path, rel) = proposal_file(root, file, cluster::clustered())?;
+    let file_src = fs::read_to_string(&path).map_err(|e| format!("{file}: {e}"))?;
+    let store = || versions::open_store(js).ok_or_else(|| "the version store is unavailable".to_string());
+    if let (Some("version"), Some(rel)) = (record["writes"].as_str(), &rel) {
+        return versions::landed(&store()?, rel, &file_src, applies, record["version_at"].as_u64(), fence, name);
+    }
+    let runs = match rel {
+        Some(rel) => versions::resolve_source_strict(&store()?, &rel, &file_src)?,
+        None => file_src,
+    };
+    Ok(if versions::hash_content(&runs) == applies {
+        versions::Landed::Runs
+    } else {
+        versions::Landed::Not { fence: None, fenced: false }
+    })
 }
 
 /// What the queue's bucket holds when the runtime starts, and what it keeps.
@@ -2431,6 +2585,42 @@ fn say_queue_bounds(bounds: &proposals::Bounds, size: bus::KvSize) {
     }
 }
 
+/// What the runtime says at start when the queue keeps a record less than two
+/// minutes (VEJAS_PROPOSALS_MAX_AGE_SECS): a claim lives less than a minute
+/// then, and an approval comes to its write within half of it, while one
+/// write on a slow bus takes 5 s and more (ADR-0045 point 8).
+fn short_age(bounds: &proposals::Bounds) -> Option<String> {
+    (bounds.max_age_secs < 120).then(|| {
+        format!(
+            "[vejas] VEJAS_PROPOSALS_MAX_AGE_SECS is {} s, under 120: a claim lives {} s, an approval refuses to \
+             write past half of it, and one write on a slow bus takes 5 s and more. Keep it at 120 or more \
+             outside tests",
+            bounds.max_age_secs,
+            bounds.claim_secs()
+        )
+    })
+}
+
+/// How far this host's clock may run ahead of the bus's before the runtime
+/// says so at start (`clock_ahead`).
+const CLOCK_SLACK: Duration = Duration::from_secs(2);
+
+/// What the runtime says at start when this host's clock, read as it asked
+/// the bus for its time (`sent`), is ahead of the bus's (`bus`) by
+/// `CLOCK_SLACK` or more (ADR-0045 point 8): the queue reads the age of a
+/// record, a claim's included, as this clock's now against the time the bus
+/// stamped on it, so that here a record looks older than it is, by as much.
+fn clock_ahead(sent: SystemTime, bus: SystemTime, bounds: &proposals::Bounds) -> Option<String> {
+    let ahead = sent.duration_since(bus).ok().filter(|ahead| *ahead >= CLOCK_SLACK)?;
+    Some(format!(
+        "[vejas] this host's clock is {:.1} s ahead of the bus's: the queue reads a record's age by this clock \
+         against the time the bus stamped on it, so here a pending proposal expires, and a claim is resolved, \
+         that much early. A claim lives {} s. Set the clocks right (NTP)",
+        ahead.as_secs_f64(),
+        bounds.claim_secs()
+    ))
+}
+
 /// The queue's sweep (ADR-0045 point 8): the pending records that waited past
 /// their wait expire, and the claims older than their life are resolved
 /// (`resolve_claim`), each under its file's lock and read again under it.
@@ -2454,7 +2644,7 @@ fn sweep_queue(store: &bus::Kv, js: &bus::JetStream, root: &Path, bounds: &propo
         if let Ok(Some(read)) = proposals::read(store, stored.id()) {
             if read.past_wait(bounds, now) {
                 let why = json!({"waited_secs": now.saturating_sub(read.created_at()), "ttl_secs": bounds.ttl_secs()});
-                expire_with(store, js, &read, &waited(bounds), why);
+                let _ = expire_with(store, js, &read, &waited(bounds), why);
             }
         }
     }
@@ -2549,15 +2739,19 @@ impl From<&str> for Refused {
 /// claims it and the other is refused with what it became. The claim names the
 /// source the file runs once the change is applied (`applies`).
 ///
-/// The approval is audited before anything is written, `proposal-approving`:
-/// when the audit refuses that record, the proposal fails and nothing is
-/// written (ADR-0045 point 8). It writes within half the claim's life, since
-/// past it the sweep may resolve the claim (`resolve_claim`). A write that
-/// fails is read back before the outcome is recorded: one that landed with its
-/// answer lost is found applied. A version write the bus did not answer, whose
-/// change does not run yet, may land still, later: the answer is 503, and the
-/// claim waits for the sweep. Then the outcome is audited and recorded,
-/// `approved`, or `failed` with the reason. `decided_by` is the approval
+/// The approval is audited before anything is written, `proposal-approving`,
+/// and that record names the write that claims the proposal (`write`, the
+/// claim's `write_id`): when the audit refuses it, nothing moves, and the
+/// proposal stays pending (503, ADR-0045 point 8). It writes within half the
+/// claim's life, since past it the sweep may resolve the claim
+/// (`resolve_claim`). A write that fails is read back before the outcome is
+/// recorded: one that landed with its answer lost is found applied. A version
+/// write the bus did not answer, whose change does not run yet, may land
+/// still, later: the answer is 503, and the claim waits for the sweep. Then
+/// the outcome is audited, `proposal-approved` or `proposal-failed`, naming
+/// the write that records it, and recorded, `approved`, or `failed` with the
+/// reason. When the audit refuses that record, the record stays claimed, and
+/// the sweep records what became of the change. `decided_by` is the approval
 /// channel, or the actor the auth proxy names.
 fn decide_proposal(
     registry: &Registry,
@@ -2598,10 +2792,7 @@ fn decide_proposal(
         return Err(refused_expired(&store, &js, &read, &why, audit, why.clone()).into());
     }
     if !approve {
-        let rejected = proposals::transition(&store, &read, "rejected", proposals::decided(Some(decided_by), now))?;
-        audit_proposal(&js, &json!({"ts": now, "actor": decided_by, "kind": "proposal-rejected", "proposal": id}));
-        emit_proposal_event(&js, "rejected", &rejected.record);
-        return Ok(rejected.record);
+        return reject(&store, &js, &read, decided_by, now);
     }
     // the rules as they stand: a proposal queued before one changed expires
     let kind = read.kind().to_string();
@@ -2642,27 +2833,49 @@ fn decide_proposal(
             expired: it has to be proposed again, and read again";
         return Err(refused_expired(&store, &js, &read, refused, why, answer.into()).into());
     }
-    // the claim: one approval moves it, on this instance or another. It names
-    // the source the file runs once the change is applied, for the sweep that
-    // resolves a claim its approval never finished
+    // what it writes, audited before anything is written, and named by the
+    // write that claims the proposal: the audit outlives the queue. When the
+    // audit refuses the record, nothing moves
     let applies = versions::hash_content(&after);
-    let mut claim = proposals::decided(Some(decided_by), now);
-    claim.insert("applies".into(), json!(applies));
-    claim.insert("claimed_on".into(), json!(lease::instance_id()));
-    let claiming = Instant::now();
-    let claimed = proposals::transition(&store, &read, "approving", claim)?;
-    // what it writes, audited before it writes: the audit outlives the queue
     let writes = if clustered || target.runs_version { "version" } else { "file" };
+    let write = proposals::write_id();
     let intent = json!({
-        "ts": now_secs(), "actor": decided_by, "kind": "proposal-approving", "proposal": id, "file": file,
-        "diff_sha256": digest, "baseline": target.baseline, "applies": applies, "writes": writes,
+        "ts": now_secs(), "actor": decided_by, "kind": "proposal-approving", "proposal": id, "write": write,
+        "file": file, "diff_sha256": digest, "baseline": target.baseline, "applies": applies, "writes": writes,
         "version_at": target.version_at, "claimed_on": lease::instance_id(),
     });
     if let Err(e) = connectors::to_audit(&js, "proposals", &intent) {
-        let why = format!("not applied: the audit refused the record of the approval ({e})");
-        fail_claim(&store, &js, &claimed, decided_by, &digest, &why);
-        return Err(Refused(503, format!("approving wrote nothing, {why}. The proposal failed: it has to be proposed again")));
+        eprintln!("[vejas] proposal {id}: the audit refused the record of its approval ({e}): nothing was written");
+        return Err(Refused(503, format!(
+            "nothing was written: the audit refused the record of the approval ({e}). The proposal stays pending"
+        )));
     }
+    // the claim: one approval moves it, on this instance or another. It names
+    // the source the file runs once the change is applied, where the change
+    // is written and over which write of the flow's version, for the sweep
+    // that resolves a claim its approval never finished
+    let mut claim = proposals::decided(Some(decided_by), now);
+    claim.insert("applies".into(), json!(applies));
+    claim.insert("claimed_on".into(), json!(lease::instance_id()));
+    claim.insert("writes".into(), json!(writes));
+    claim.insert("version_at".into(), json!(target.version_at));
+    let claiming = Instant::now();
+    let claimed = match proposals::transition_as(&store, &read, "approving", claim, &write) {
+        Ok(claimed) => claimed,
+        Err(proposals::Unmoved::Refused(e)) => return Err(e.into()),
+        // nothing is written under a claim not known to be made: if it lands,
+        // the sweep finds the change not applied
+        Err(proposals::Unmoved::Unknown(e)) => {
+            eprintln!("[vejas] {e}: nothing is written under the claim");
+            return Err(Refused(503, format!(
+                "{e}. Nothing was written under the claim: if it lands, the sweep records the proposal as not \
+                 applied once the claim is older than {} s. The audit names the claim's write ({write})",
+                bounds.claim_secs()
+            )));
+        }
+    };
+    // what the sweep does with a claim whose outcome is not recorded
+    let waits = format!("the sweep records what became of it once its claim is older than {} s", bounds.claim_secs());
     // within half the claim's life, by this host's clock: past its life, the
     // sweep may resolve the claim, and a write takes its timeouts
     let young = Duration::from_secs(bounds.claim_secs()) / 2;
@@ -2671,8 +2884,10 @@ fn decide_proposal(
             "not applied: the approval came to its write {young:?} or more after its claim, half the life of \
              a claim, past which the sweep may resolve it"
         );
-        fail_claim(&store, &js, &claimed, decided_by, &digest, &why);
-        return Err(Refused(503, format!("approving wrote nothing, {why}. The proposal failed: it has to be proposed again")));
+        return Err(match fail_claim(&store, &js, &claimed, decided_by, &digest, &why) {
+            Ok(()) => Refused(503, format!("approving wrote nothing, {why}. The proposal failed: it has to be proposed again")),
+            Err(not) => Refused(503, format!("approving wrote nothing, {why}. {not}: {waits}")),
+        });
     }
     let applied = match apply_approved(registry, &js, root, &read.record, &target, &after, decided_by) {
         Ok(result) => Ok(result),
@@ -2703,37 +2918,86 @@ fn decide_proposal(
     };
     match applied {
         Ok(result) => {
-            audit_proposal(&js, &json!({
-                "ts": now_secs(), "actor": decided_by, "kind": "proposal-approved",
-                "proposal": id, "diff_sha256": digest, "applied": result,
-            }));
+            // the change applied, audited before it is recorded, and named by
+            // the write that records it: when the audit refuses the record,
+            // the claim waits for the sweep, which finds the change applied
+            let write = proposals::write_id();
+            let outcome = json!({
+                "ts": now_secs(), "actor": decided_by, "kind": "proposal-approved", "proposal": id,
+                "write": write, "diff_sha256": digest, "applied": result,
+            });
+            if let Err(e) = connectors::to_audit(&js, "proposals", &outcome) {
+                eprintln!("[vejas] proposal {id} was applied, and the audit refused the record of its outcome ({e}): its claim waits for the sweep");
+                let outcome = format!("applied, and the audit refused the record of its outcome ({e}): {waits}");
+                return Ok(json!({"ok": true, "proposal": claimed.record, "applied": result, "outcome": outcome}));
+            }
             let applied = [("applied".to_string(), proposals::bounded(result.clone()))].into_iter().collect();
-            match proposals::transition(&store, &claimed, "approved", applied) {
+            match proposals::transition_as(&store, &claimed, "approved", applied, &write) {
                 Ok(approved) => {
                     emit_proposal_event(&js, "approved", &approved.record);
                     Ok(json!({"ok": true, "proposal": approved.record, "applied": result}))
                 }
                 Err(e) => {
                     eprintln!("[vejas] proposal {id} was applied, and its outcome was not recorded: {e}");
-                    let outcome = format!(
-                        "applied, and its outcome was not recorded ({e}): the sweep records it once its claim is \
-                         older than {} s",
-                        bounds.claim_secs()
-                    );
+                    let outcome = format!("applied, and its outcome was not recorded ({e}): {waits}");
                     Ok(json!({"ok": true, "proposal": claimed.record, "applied": result, "outcome": outcome}))
                 }
             }
         }
-        Err(e) => {
-            fail_claim(&store, &js, &claimed, decided_by, &digest, &e);
-            Err(format!("approving wrote nothing: {e}. The proposal failed: it has to be proposed again").into())
+        Err(e) => match fail_claim(&store, &js, &claimed, decided_by, &digest, &e) {
+            Ok(()) => Err(format!("approving wrote nothing: {e}. The proposal failed: it has to be proposed again").into()),
+            Err(not) => Err(Refused(503, format!("approving wrote nothing: {e}. {not}: {waits}"))),
+        },
+    }
+}
+
+/// Reject a pending proposal read as `read` (ADR-0024). The audit names the
+/// rejection's write before it is sent (`proposal-rejecting`), so that one
+/// that lands after its answer was lost, or never came, is named; when the
+/// audit refuses that record, nothing is written (503). Once the record is
+/// known to have moved, the rejection is audited (`proposal-rejected`) and
+/// announced. A write whose answer never came, the record read back as it
+/// was, may land still, later: the answer says so (503), and the listing
+/// shows what the record became.
+fn reject(
+    store: &bus::Kv,
+    js: &bus::JetStream,
+    read: &proposals::Stored,
+    decided_by: &str,
+    now: u64,
+) -> Result<Value, Refused> {
+    let id = read.id();
+    let write = proposals::write_id();
+    let mut record = json!({"ts": now, "actor": decided_by, "kind": "proposal-rejecting", "proposal": id, "write": write});
+    if let Err(e) = connectors::to_audit(js, "proposals", &record) {
+        return Err(Refused(503, format!(
+            "nothing was rejected: the audit refused the record of the rejection ({e}). The proposal stays pending"
+        )));
+    }
+    match proposals::transition_as(store, read, "rejected", proposals::decided(Some(decided_by), now), &write) {
+        Ok(rejected) => {
+            record["kind"] = json!("proposal-rejected");
+            audit_proposal(js, &record);
+            emit_proposal_event(js, "rejected", &rejected.record);
+            Ok(rejected.record)
+        }
+        Err(proposals::Unmoved::Refused(e)) => Err(e.into()),
+        Err(proposals::Unmoved::Unknown(e)) => {
+            eprintln!("[vejas] {e}: the audit names the rejection's write ({write})");
+            Err(Refused(503, format!(
+                "{e}. The audit names the rejection's write ({write}): read the proposal again before deciding it"
+            )))
         }
     }
 }
 
 /// Record a claimed approval that wrote nothing as failed, with `why`:
-/// audited, the record moved from its claim, and announced. A record moved
-/// since, by the sweep, keeps what it became, and the log says so.
+/// audited first (`proposal-failed`), naming the write that moves the record
+/// from its claim, then moved, and announced. When the audit refuses that
+/// record, nothing moves: the claim waits for the sweep, which records what
+/// became of the change, its own record audited first (`resolve_claim`). A
+/// record moved since, by the sweep, keeps what it became. Err says why the
+/// failure was not recorded, and the log says so too.
 fn fail_claim(
     store: &bus::Kv,
     js: &bus::JetStream,
@@ -2741,15 +3005,29 @@ fn fail_claim(
     decided_by: &str,
     digest: &str,
     why: &str,
-) {
-    audit_proposal(js, &json!({
-        "ts": now_secs(), "actor": decided_by, "kind": "proposal-failed",
-        "proposal": claimed.id(), "diff_sha256": digest, "error": why,
-    }));
+) -> Result<(), String> {
+    let write = proposals::write_id();
+    let record = json!({
+        "ts": now_secs(), "actor": decided_by, "kind": "proposal-failed", "proposal": claimed.id(),
+        "write": write, "diff_sha256": digest, "error": why,
+    });
+    if let Err(e) = connectors::to_audit(js, "proposals", &record) {
+        eprintln!(
+            "[vejas] proposal {}: the audit refused the record of its failure ({e}): its claim waits for the sweep",
+            claimed.id()
+        );
+        return Err(format!("The audit refused the record of its failure ({e}), so the proposal stays approving"));
+    }
     let reason = [("reason".to_string(), proposals::note(why))].into_iter().collect();
-    match proposals::transition(store, claimed, "failed", reason) {
-        Ok(failed) => emit_proposal_event(js, "failed", &failed.record),
-        Err(e) => eprintln!("[vejas] proposal {} failed, and its outcome was not recorded: {e}", claimed.id()),
+    match proposals::transition_as(store, claimed, "failed", reason, &write) {
+        Ok(failed) => {
+            emit_proposal_event(js, "failed", &failed.record);
+            Ok(())
+        }
+        Err(e) => {
+            eprintln!("[vejas] proposal {} failed, and its outcome was not recorded: {e}", claimed.id());
+            Err(format!("Its failure was not recorded ({e})"))
+        }
     }
 }
 
@@ -3091,11 +3369,14 @@ fn cluster_write_guard() -> Result<(), String> {
     }
 }
 
-/// Append a promote to the audit trail (ADR-0018). Best-effort for LIVE promotes:
-/// a live promote that cannot reach VEJAS_AUDIT is logged but still applied — git
-/// remains the durable trail for repo-deployed changes, and blocking a correction
-/// because the audit stream is unreachable would be the wrong trade. Records
-/// file, name, key, before → after, actor, ts.
+/// Append a promote that was written to the audit trail (ADR-0018): file,
+/// name, key, before → after, actor, ts. Best effort: a record VEJAS_AUDIT
+/// does not take here is logged, and the promote stands. On one instance a
+/// live promote writes its file first and is never blocked by the audit; git
+/// remains the durable trail for repo-deployed changes. In a cluster the
+/// promote named its version in the audit before writing it
+/// (`promote-intent`, `promote_version`), and wrote nothing when the audit
+/// refused that record (ADR-0018, amended 2026-12-04).
 fn record_promote(
     root: &Path,
     file: &str,
@@ -3143,12 +3424,7 @@ fn rollback_literal(
     let url = env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into());
     let js = bus::connect(&url).map_err(|e| format!("NATS unreachable: {e}"))?.jetstream();
     let records = connectors::audit_recent(&js, &unit, 500)?;
-    // newest first: the most recent promote of exactly this literal
-    let target = records
-        .iter()
-        .rev()
-        .find(|r| r["name"] == name && r["key"] == key)
-        .ok_or("no audit record to roll back for this literal")?;
+    let target = last_promote(&records, name, key).ok_or("no audit record to roll back for this literal")?;
     let restore = target["before"].clone();
     let src = fs::read_to_string(&path).map_err(|e| e.to_string())?;
     let current = vjs::get_literal(&src, name, key).unwrap_or(Value::Null);
@@ -3161,6 +3437,13 @@ fn rollback_literal(
         "restored": restore, "was": current,
         "rolled_back_promote_ts": target["ts"], "actor": actor,
     }))
+}
+
+/// The most recent promote of exactly this literal among a unit's audit
+/// records, newest last. A promote's intent (`PROMOTE_INTENT`) names a write
+/// that may never have landed: it is not one.
+fn last_promote<'a>(records: &'a [Value], name: &str, key: &str) -> Option<&'a Value> {
+    records.iter().rev().find(|r| r["name"] == name && r["key"] == key && r["kind"] != PROMOTE_INTENT)
 }
 
 /// The panel HTML with the credential-mask pattern injected from its single
@@ -13128,5 +13411,44 @@ mod agent_door_tests {
             assert_eq!(got.trim_end_matches('\n').to_string() + "\n", want, "docs/book/src/reference/mcp-tools.md, {name}");
         }
         assert!(sections.next().is_none(), "the book lists a tool the runtime does not serve");
+    }
+}
+
+#[cfg(test)]
+mod queue_tests {
+    use super::*;
+
+    #[test]
+    fn a_rollback_reads_past_a_promote_s_intent() {
+        let promote = |kind: Option<&str>, before: u32, after: u32| {
+            let mut record = json!({"name": "LEVEL", "key": "-", "before": before, "after": after});
+            if let Some(kind) = kind {
+                record["kind"] = json!(kind);
+            }
+            record
+        };
+        // a promote that landed, then one whose intent alone is in the audit
+        let records = [promote(None, 1, 2), promote(Some(PROMOTE_INTENT), 2, 3)];
+        assert_eq!(last_promote(&records, "LEVEL", "-").map(|r| r["before"].clone()), Some(json!(1)));
+        assert!(last_promote(&records[1..], "LEVEL", "-").is_none());
+        assert!(last_promote(&records, "LIMIT", "-").is_none());
+    }
+
+    #[test]
+    fn the_runtime_says_when_a_claim_lives_less_than_a_minute() {
+        let age = |secs| proposals::Bounds { max_age_secs: secs, ..Default::default() };
+        let said = short_age(&age(119)).expect("under 120");
+        assert!(said.contains("VEJAS_PROPOSALS_MAX_AGE_SECS is 119 s") && said.contains("a claim lives 59 s"), "{said}");
+        assert_eq!(short_age(&age(120)), None);
+    }
+
+    #[test]
+    fn the_runtime_says_when_its_clock_is_ahead_of_the_bus() {
+        let bounds = proposals::Bounds::default();
+        let bus = UNIX_EPOCH + Duration::from_secs(1_000_000);
+        let said = clock_ahead(bus + Duration::from_millis(2_500), bus, &bounds).expect("2.5 s ahead");
+        assert!(said.contains("2.5 s ahead of the bus's") && said.contains("that much early"), "{said}");
+        assert_eq!(clock_ahead(bus + Duration::from_millis(1_900), bus, &bounds), None);
+        assert_eq!(clock_ahead(bus - Duration::from_secs(30), bus, &bounds), None, "behind it");
     }
 }

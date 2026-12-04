@@ -241,8 +241,8 @@ proxy in front that lets the agent's network reach `/mcp` alone.
   proposal expires, audited, once it waited half that age, before the queue
   drops it. The durable proof of who approved what is a separate audit
   stream (`VEJAS_AUDIT`), and an approval writes there what it will apply
-  before it writes the change: when the audit refuses that record, the
-  approval writes nothing and the proposal fails (503). A proposal aging
+  before anything moves: when the audit refuses that record, the approval
+  writes nothing and the proposal stays pending (503). A proposal aging
   out of the queue never takes its approval record with it.
 - **No stale approvals.** The baseline is re-checked at approve time: if the
   surface moved since the proposal was made, it **auto-expires** —
@@ -250,15 +250,27 @@ proxy in front that lets the agent's network reach `/mcp` alone.
 - **One decision per proposal, across instances.** Every move of a record is
   a compare-and-set on the revision read: a submission creates its key and
   never replaces a record, and approve, reject and expiry each move it from
-  `pending`. An approval first claims the proposal (`approving`), records
-  in the audit what it will apply (`proposal-approving`), then writes the
-  change and records the outcome, `approved`, or `failed` with the reason.
+  `pending`. An approval first records in the audit what it will apply
+  (`proposal-approving`), then claims the proposal (`approving`), writes the
+  change and records the outcome, `approved`, or `failed` with the reason,
+  audited before it is recorded.
   A write whose answer was lost is read back before anything is recorded. A
   claim lives ten minutes. One whose approval did not record its outcome,
   because its instance stopped or the bus did not take the write, is then
-  resolved by what the file runs: `approved`, "found applied", when the
-  change it carries runs, and `failed`, "not applied", otherwise, audited
-  either way (`proposal-resolved`). Nothing applies it again. A proposal of
+  resolved by what became of the change: `approved`, "found applied", when
+  it runs, or "found applied, replaced since", when the flow's versions hold
+  it, and `failed`, "not applied", otherwise, audited either way
+  (`proposal-resolved`). Before it says "not applied", the sweep writes the
+  flow's version over the one the approval read, so that a write of the
+  approval still on its way is refused, and names that fence in the audit
+  first (`proposal-fencing`). Nothing applies it again. Each claim,
+  rejection, expiry, fence and resolution is named in the audit before it
+  is written (`proposal-approving`, `proposal-rejecting`,
+  `proposal-expiring`, `proposal-fencing`, `proposal-resolving`), and a
+  promote in a cluster too (`promote-intent`): when the audit refuses that
+  record, nothing is written. While the audit refuses records, nothing in
+  the queue moves, and a record the queue drops meanwhile leaves no outcome
+  in the audit. A proposal of
   a kind the runtime does not know, made by a later release, expires,
   audited, when it is listed or decided, or once it waited like any other.
   In a cluster, upgrade every instance before deciding again
