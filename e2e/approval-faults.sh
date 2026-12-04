@@ -413,7 +413,7 @@ PY
     1) what="the read back lost too: what runs is read, approved" ;;
     *) what="that read lost too: 503, the claim waits, and the sweep finds it applied" ;;
   esac
-  LOSTR=1; [ "$reads" = 0 ] || matches "^$name[dm] " "$PX/fired" || LOSTR=0
+  LOSTR=1; [ "$reads" = 0 ] || grep -q "^$name[dm] " "$PX/fired" || LOSTR=0
   [ "$GOOD" = True ] && [ "$LOSTR" = 1 ] && ok "$what: $REST" || ko "$what (a read lost: $LOSTR): $REST"
 done
 rules "[]"
