@@ -52,8 +52,8 @@ if [ -z "${BIN:-}" ]; then
 fi
 [ -x "$BIN" ] || { echo "build first" >&2; exit 1; }
 S=$(mktemp -d); R=$(mktemp -d)
-RA=""; RB=""; RV=""; NP=""; PP=""; SUB=""; EV=""; CURL=""
-trap 'kill $RA $RB $RV $SUB $EV $CURL $PP $NP 2>/dev/null; wait $RA $RB $RV $SUB $EV $CURL $PP $NP 2>/dev/null; rm -rf "$S" "$R"' EXIT
+RA=""; RB=""; RV=""; NP=""; PP=""; SUB=""; EV=""; CURL=""; WATCHERS=""
+trap 'kill $RA $RB $RV $SUB $EV $CURL $WATCHERS $PP $NP 2>/dev/null; wait $RA $RB $RV $SUB $EV $CURL $WATCHERS $PP $NP 2>/dev/null; rm -rf "$S" "$R"' EXIT
 fail=0
 ok(){ echo "  ✓ $1"; }
 ko(){ echo "  ✗ $1"; fail=1; }
@@ -163,6 +163,21 @@ def settled(pid, within=30):
         if time.time() > end:
             return rec
         time.sleep(0.25)
+def seen(pid, out, within=150):
+    """what the record became, written to `out` as soon as it settles"""
+    rec = settled(pid, within=within)
+    json.dump({"record": rec, "kinds": audits(pid)}, open(out + ".tmp", "w"))
+    os.replace(out + ".tmp", out)
+def became(out, within=160):
+    """what `seen` wrote: the record, and the kinds of the audit records that name it"""
+    end = time.time() + within
+    while not os.path.exists(out) and time.time() < end:
+        time.sleep(0.25)
+    try:
+        got = json.load(open(out))
+    except (OSError, ValueError):
+        return {}, []
+    return got["record"], got["kinds"]
 def records(match):
     """the audit records `match` takes, in order"""
     out = []
@@ -243,6 +258,17 @@ start(){
   echo "instance $name never answered: $(tail -5 "$S/$name.log")" >&2; exit 1
 }
 stop(){ kill $RA $RB $RV 2>/dev/null; wait $RA $RB $RV 2>/dev/null; RA=""; RB=""; RV=""; }
+# what a claim became, read as soon as it settles, into FILE: the bucket
+# keeps a record a while after its last change, and a slow run comes to its
+# check later
+watch(){
+  q "$1" "$2" <<'PY' &
+import sys
+from q import seen
+seen(sys.argv[1], sys.argv[2])
+PY
+  WATCHERS="$WATCHERS $!"
+}
 
 echo "── a claim lives 5 s here: VEJAS_PROPOSALS_MAX_AGE_SECS=10"
 start a VEJAS_PROPOSALS_MAX_AGE_SECS=10; RA=$LAST; A=$BASE
@@ -427,6 +453,7 @@ _, rec = propose(A, "flows/sup.vjs", 3)
 print(first, approve(A, rec["id"], sha(get(A, rec["id"])))[0], runs("flows/sup.vjs"))
 PY
 [ "$(cat "$S/sup.second")" = "2 200 3" ] || ko "the flow approved again over the claim's write: $(cat "$S/sup.second")"
+watch "$SUP" "$S/sup.seen"
 
 echo "── a claim the bus stores after its answer timed out: 503, and nothing is written under it"
 rules '[{"name":"lclaim","subject":"$KV.VEJAS_PROPOSALS.*","contains":"\"status\":\"approving\"","action":"defer","secs":8}]'
@@ -446,6 +473,7 @@ good = code == 503 and "Nothing was written under the claim" in text and then ==
 print(pid, good, f"{code}, {then} at the answer, then {now}: {text[:150]}")
 PY
 read -r LCLAIM GOOD REST < "$S/lclaim.p"
+watch "$LCLAIM" "$S/lclaim.seen"
 [ "$GOOD" = True ] && grep -q "^lclaim " "$PX/fired" && ok "503, and the claim lands after: $REST" \
   || ko "a claim answered past its timeout: $GOOD $REST"
 rules "[]"
@@ -515,6 +543,7 @@ PY
   && ok "a create and an update: 503, approving, and the change lands after: $(grep late1 "$S/late.out" | cut -d' ' -f4- | head -c 200)" \
   || ko "a version write answered past its timeout: $(tr '\n' '|' < "$S/late.out" | head -c 700); fired: $(grep -c late "$PX/fired" 2>/dev/null)"
 rules "[]"
+while read -r _ name pid _; do watch "$pid" "$S/$name.seen"; done < "$S/late.out"
 
 echo "── a rejection the bus stores after its answer timed out: 503, and the audit names it"
 rules '[{"name":"lrej","subject":"$KV.VEJAS_PROPOSALS.*","contains":"\"status\":\"rejected\"","action":"defer","secs":8}]'
@@ -634,13 +663,11 @@ PY
   || ko "an expiry with the audit refusing: $C3 $(head -c 300 "$S/body3"), the record is $LATER"
 
 echo "── the claims whose writes landed late, once the sweep came"
-awk '{print $2, $3}' "$S/late.out" > "$S/late.ids"
-q "$S/late.ids" <<'PY' > "$S/late.end"
+q "$S" <<'PY' > "$S/late.end"
 import sys
-from q import settled, audits
-for line in open(sys.argv[1]):
-    name, pid = line.split()
-    rec, kinds = settled(pid, within=40), audits(pid)
+from q import became
+for name in ("late1", "late2"):
+    rec, kinds = became(f"{sys.argv[1]}/{name}.seen")
     good = (rec.get("status") == "approved" and rec.get("resolved") == "found applied" and "proposal-resolving" in kinds
             and [k for k in kinds if k != "proposal-resolving"] == ["proposal-approving", "proposal-resolved"])
     print(good, name, f"{rec.get('status')}, {rec.get('resolved') or 'not resolved'}, audited {kinds}")
@@ -648,22 +675,20 @@ PY
 [ "$(grep -c '^True' "$S/late.end")" = 2 ] \
   && ok "the sweep found both applied: $(grep late2 "$S/late.end" | cut -d' ' -f3- | head -c 160)" \
   || ko "the claims of the late writes: $(tr '\n' '|' < "$S/late.end" | head -c 500)"
-q "$SUP" <<'PY' > "$S/sup.end"
+q "$S" <<'PY' > "$S/sup.end"
 import sys
-from q import settled, audits, runs
-pid = sys.argv[1]
-rec, kinds = settled(pid, within=40), audits(pid)
+from q import became, runs
+rec, kinds = became(f"{sys.argv[1]}/sup.seen")
 good = (rec.get("status") == "approved" and rec.get("resolved") == "found applied, replaced since" and runs("flows/sup.vjs") == 3
         and kinds.count("proposal-resolved") == 1 and "proposal-approved" not in kinds)
 print(good, f"{rec.get('status')}, {rec.get('resolved') or 'not resolved'}, the flow runs LEVEL = {runs('flows/sup.vjs')}, audited {kinds}")
 PY
 grep -q '^True' "$S/sup.end" && ok "a claim whose write was replaced since: $(cut -d' ' -f2- "$S/sup.end" | head -c 200)" \
   || ko "the claim replaced since: $(head -c 400 "$S/sup.end")"
-q "$LCLAIM" <<'PY' > "$S/lclaim.end"
+q "$S" <<'PY' > "$S/lclaim.end"
 import sys
-from q import settled, audits, runs
-pid = sys.argv[1]
-rec, kinds = settled(pid, within=40), audits(pid)
+from q import became, runs
+rec, kinds = became(f"{sys.argv[1]}/lclaim.seen")
 good = (rec.get("status") == "failed" and rec.get("resolved") == "not applied" and rec.get("writes") == "version"
         and "version_at" in rec and runs("flows/lclaim.vjs") is None and "proposal-approving" not in kinds
         and kinds.count("proposal-resolved") == 1)
