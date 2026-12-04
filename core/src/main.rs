@@ -400,88 +400,123 @@ fn run_result(head: Value, before: Value, after: Value, changed: bool, hidden: V
 
 /// A result of a shown run (a replay, time travel, a canary) as it is kept
 /// until it is shown: its JSON text, masked as pages and agents are shown
-/// what went through the bus (`as_shown`), and which values handed out the
-/// masks knew then. A text holds the bytes it shows, where a value can take
-/// 16 times its JSON.
+/// what went through the bus (`as_shown`), which values handed out the
+/// masks knew then, and its brief, what names it and whether it changed,
+/// which stands in for it when it is cut or withheld. A text holds the
+/// bytes it shows, where a value can take 16 times its JSON, and it is
+/// shared: a status read takes it out of the canaries' lock as it is.
 #[derive(Clone)]
 struct ShownResult {
-    text: Box<serde_json::value::RawValue>,
+    text: Arc<str>,
     masks: Option<u64>,
+    brief: Value,
 }
+
+/// Why a result kept is shown by its brief: what the masks learned since
+/// it was kept could not be looked for in it.
+const WITHHELD: &str = "the masks learned of a value handed out since this result was kept, and its text could \
+     not be read again to mask it: what names it and whether it changed are kept";
 
 impl ShownResult {
     /// `result` masked and written: the value goes once it is written.
-    fn of(result: Value, scrub: &record::Shown) -> ShownResult {
+    fn of(result: Value, scrub: &record::Shown, brief: Value) -> ShownResult {
         let shown = as_shown_with(result, scrub);
-        ShownResult {
-            text: serde_json::value::to_raw_value(&shown).expect("a value is written as JSON"),
-            masks: scrub.generation(),
-        }
+        ShownResult { text: shown.to_string().into(), masks: scrub.generation(), brief }
+    }
+
+    /// Its brief in its place, with why, masked as the masks stand.
+    fn briefly(brief: Value, why: (&str, String), scrub: &record::Shown) -> ShownResult {
+        let mut shown = brief.clone();
+        shown[why.0] = json!(why.1);
+        ShownResult::of(shown, scrub, brief)
     }
 
     /// The bytes of its text.
     fn len(&self) -> usize {
-        self.text.get().len()
+        self.text.len()
     }
 
-    /// Masked again when the masks learned of a value handed out since it
-    /// was masked, as everything a page or an agent reads is masked as the
-    /// masks stand. It is read back from its text for that, alone.
-    fn as_masks_stand(&mut self, scrub: &record::Shown) {
+    /// The result as the masks stand, when they learned of a value handed
+    /// out since it was masked: None when it is masked as they stand. A
+    /// text that may hold none of their values (`Shown::may_hold`) stays as
+    /// it is; any other is read back and masked again, alone, for the
+    /// values (`Shown::again`), and one that cannot be read back is
+    /// withheld: its brief stands in for it, and it never keeps the masks
+    /// it had.
+    fn again(&self, scrub: &record::Shown) -> Option<ShownResult> {
         if self.masks == scrub.generation() {
-            return;
+            return None;
         }
-        if let Ok(result) = serde_json::from_str::<Value>(self.text.get()) {
-            *self = ShownResult::of(result, scrub);
+        if !scrub.may_hold(&self.text) {
+            return Some(ShownResult { text: Arc::clone(&self.text), masks: scrub.generation(), brief: self.brief.clone() });
         }
+        #[cfg(test)]
+        MASKING.with(|seen| seen.borrow().as_ref().map(|seen| seen()));
+        Some(match serde_json::from_str::<Value>(&self.text) {
+            Ok(result) => ShownResult::of(result, &scrub.again(), self.brief.clone()),
+            Err(_) => ShownResult::briefly(self.brief.clone(), ("withheld", WITHHELD.into()), scrub),
+        })
     }
 }
 
-impl serde::Serialize for ShownResult {
-    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        self.text.serialize(s)
-    }
+#[cfg(test)]
+thread_local! {
+    /// Called as a result is masked again: the tests see under which lock.
+    static MASKING: std::cell::RefCell<Option<Box<dyn Fn()>>> = const { std::cell::RefCell::new(None) };
 }
 
 /// An answer that lists the results of shown runs, as JSON text: its other
 /// fields masked as `as_shown` masks them, and its results under `results`,
-/// written from their texts, where that key goes among the others.
-fn with_results(head: Value, results: &[&ShownResult], scrub: &record::Shown) -> String {
-    struct Answer<'a>(&'a serde_json::Map<String, Value>, &'a [&'a ShownResult]);
-    impl serde::Serialize for Answer<'_> {
-        fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-            use serde::ser::SerializeMap;
-            let mut map = s.serialize_map(Some(self.0.len() + 1))?;
-            let mut results = Some(self.1);
-            for (key, value) in self.0 {
-                if key.as_str() > "results" {
-                    if let Some(results) = results.take() {
-                        map.serialize_entry("results", results)?;
-                    }
-                }
-                map.serialize_entry(key, value)?;
-            }
-            if let Some(results) = results {
-                map.serialize_entry("results", results)?;
-            }
-            map.end()
-        }
-    }
+/// written from their texts where that key goes among the others, as
+/// serde_json writes a doc. A result that would take them past `bytes` is
+/// shown by its brief, as `shown_within` shows one: a result masked again
+/// may have grown.
+fn answer_of(head: Value, results: &[ShownResult], scrub: &record::Shown, bytes: usize) -> String {
     let head = match as_shown_with(head, scrub) {
         Value::Object(fields) => fields,
         _ => serde_json::Map::new(),
     };
-    serde_json::to_string(&Answer(&head, results)).expect("an answer is written as JSON")
+    fn written<T: serde::Serialize + ?Sized>(v: &T) -> String {
+        serde_json::to_string(v).expect("a key or a value is written as JSON")
+    }
+    let mut left = bytes;
+    let mut list = String::from("[");
+    for (i, result) in results.iter().enumerate() {
+        if i > 0 {
+            list.push(',');
+        }
+        if result.len() <= left {
+            left -= result.len();
+            list.push_str(&result.text);
+        } else {
+            list.push_str(&ShownResult::briefly(result.brief.clone(), cut_note(), scrub).text);
+        }
+    }
+    list.push(']');
+    let mut fields: Vec<(String, String)> = head.iter().map(|(key, value)| (written(key), written(value))).collect();
+    let at = head.keys().position(|key| key.as_str() > "results").unwrap_or(fields.len());
+    fields.insert(at, (written("results"), list));
+    let mut out = String::with_capacity(fields.iter().map(|(k, v)| k.len() + v.len() + 2).sum::<usize>() + 2);
+    out.push('{');
+    for (i, (key, value)) in fields.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(key);
+        out.push(':');
+        out.push_str(value);
+    }
+    out.push('}');
+    out
 }
 
 /// The answer of a call that ran `results`, as the masks stand when it is
-/// written: a result masked before they learned of a value is masked again.
-fn answer_with(head: Value, mut results: Vec<ShownResult>) -> String {
+/// written: a result masked before they learned of a value is masked
+/// again (`ShownResult::again`), and the answer measured again.
+fn answer_with(head: Value, results: Vec<ShownResult>) -> String {
     let scrub = record::shown();
-    for result in &mut results {
-        result.as_masks_stand(&scrub);
-    }
-    with_results(head, &results.iter().collect::<Vec<_>>(), &scrub)
+    let results: Vec<ShownResult> = results.into_iter().map(|r| r.again(&scrub).unwrap_or(r)).collect();
+    answer_of(head, &results, &scrub, budget::SHOWN)
 }
 
 fn events_out(flow: Option<&str>, paths: bool) -> String {
@@ -679,22 +714,28 @@ fn not_run(why: &str, left: usize) -> String {
 /// (`ShownResult::of`): what counts against the bound is its text.
 fn shown_within(result: Value, left: &mut usize, brief: impl FnOnce() -> Value) -> ShownResult {
     let scrub = record::shown();
+    let brief = brief();
     if budget::json_len(&result, *left).is_some() {
-        let shown = ShownResult::of(result, &scrub);
+        let shown = ShownResult::of(result, &scrub, brief);
         if shown.len() <= *left {
             *left -= shown.len();
             return shown;
         }
-    } else {
-        drop(result);
+        return ShownResult::briefly(shown.brief, cut_note(), &scrub);
     }
-    let mut brief = brief();
-    brief["cut"] = json!(format!(
+    drop(result);
+    ShownResult::briefly(brief, cut_note(), &scrub)
+}
+
+/// Why a result is shown by its brief when it would take its call past
+/// what a call shows.
+fn cut_note() -> (&'static str, String) {
+    let why = format!(
         "the call shows at most {} MiB of its results, and this one would go past it: what \
          names it and whether it changed are kept",
         budget::SHOWN >> 20
-    ));
-    ShownResult::of(brief, &scrub)
+    );
+    ("cut", why)
 }
 
 /// Time-travel (ADR-0021): replay a window of REAL persisted traffic through both
@@ -870,24 +911,11 @@ impl Canaries {
         }
     }
 
-    /// The canary on `unit` as its status shows it, its newest hundred
-    /// results written from their texts: a status read copies their bytes
-    /// and nothing more. A result kept before the masks learned of a value
-    /// handed out is masked again first, and counted at its new size: a
-    /// value of a few bytes masked can make it longer, and the results kept
-    /// stay within `bytes` all the same.
-    fn read(&mut self, unit: &str, scrub: &record::Shown, bytes: usize) -> String {
-        if let Some(c) = self.by_flow.get_mut(unit) {
-            for kept in c.results.iter_mut().rev().take(100) {
-                kept.result.as_masks_stand(scrub);
-                self.kept = self.kept.saturating_sub(kept.bytes) + kept.result.len();
-                kept.bytes = kept.result.len();
-            }
-        }
-        self.make_room(bytes);
-        let Some(c) = self.by_flow.get(unit) else {
-            return as_shown_with(json!({"running": false, "flow": unit, "events": 0}), scrub).to_string();
-        };
+    /// The canary on `unit` as its status shows it, and its newest hundred
+    /// results by their places, shared: what a status read takes under the
+    /// lock (`canary_status`). None when no canary ran on it.
+    fn status(&self, unit: &str) -> Option<(Value, Vec<(u64, ShownResult)>)> {
+        let c = self.by_flow.get(unit)?;
         let head = json!({
             "running": c.running.load(Ordering::SeqCst),
             "flow": unit,
@@ -899,8 +927,27 @@ impl Canaries {
             "dropped": c.dropped,
             "stop_reason": *c.stop_reason.lock().unwrap(),
         });
-        let results: Vec<&ShownResult> = c.results.iter().rev().take(100).map(|kept| &kept.result).collect();
-        with_results(head, &results, scrub)
+        Some((head, c.results.iter().rev().take(100).map(|kept| (kept.seq, kept.result.clone())).collect()))
+    }
+
+    /// The results of the canary on `unit` masked again (`ShownResult::
+    /// again`), each put back in the place it had, while it holds the text
+    /// it was masked from, and counted at its new size: a value of a few
+    /// bytes masked can make a result longer, and the results kept stay
+    /// within `bytes` all the same.
+    fn put_back(&mut self, unit: &str, again: Vec<(u64, Arc<str>, ShownResult)>, bytes: usize) {
+        if let Some(c) = self.by_flow.get_mut(unit) {
+            for (seq, from, result) in again {
+                let Some(kept) = c.results.iter_mut().find(|kept| kept.seq == seq) else { continue };
+                if !Arc::ptr_eq(&kept.result.text, &from) {
+                    continue;
+                }
+                self.kept = self.kept - kept.bytes + result.len();
+                kept.bytes = result.len();
+                kept.result = result;
+            }
+        }
+        self.make_room(bytes);
     }
 
     /// The flow whose oldest result goes first when room is needed: a
@@ -1235,12 +1282,40 @@ fn refused_a_reader(running: &AtomicBool, stop_reason: &Mutex<Option<String>>, e
 }
 
 /// The accumulated diff of a running (or last) canary for a flow, as JSON
-/// text (`Canaries::read`).
+/// text (`canary_status`).
 fn canary_read(root: &Path, file: &str) -> Result<String, String> {
     let path = guard_path(root, file).ok_or("path not allowed")?;
     let unit = flow_proc_name(&path);
-    let scrub = record::shown();
-    Ok(canaries().lock().unwrap().read(&unit, &scrub, budget::SHOWN))
+    Ok(canary_status(canaries(), &unit, &record::shown(), budget::SHOWN))
+}
+
+/// The canary on `unit` as its status shows it, its newest hundred results
+/// written from their texts, as the masks stand: one kept before they
+/// learned of a value handed out is masked again, outside the lock, one at
+/// a time, and put back. The lock is held to take the results out, shared,
+/// and to put them back: never while one is masked or the answer written,
+/// so that a canary keeping its next result does not wait on a read.
+fn canary_status(all: &Mutex<Canaries>, unit: &str, scrub: &record::Shown, bytes: usize) -> String {
+    let Some((_, results)) = all.lock().unwrap().status(unit) else {
+        return as_shown_with(json!({"running": false, "flow": unit, "events": 0}), scrub).to_string();
+    };
+    let again: Vec<(u64, Arc<str>, ShownResult)> = results
+        .into_iter()
+        .filter_map(|(seq, result)| result.again(scrub).map(|new| (seq, result.text, new)))
+        .collect();
+    let taken = {
+        let mut all = all.lock().unwrap();
+        if !again.is_empty() {
+            all.put_back(unit, again, bytes);
+        }
+        all.status(unit)
+    };
+    let Some((head, results)) = taken else {
+        return as_shown_with(json!({"running": false, "flow": unit, "events": 0}), scrub).to_string();
+    };
+    // a result kept meanwhile, masked with masks older than these
+    let results: Vec<ShownResult> = results.into_iter().map(|(_, r)| r.again(scrub).unwrap_or(r)).collect();
+    answer_of(head, &results, scrub, bytes)
 }
 
 /// Stop a running canary (the shadow consumer thread exits; state is kept for a
@@ -9797,10 +9872,10 @@ mod call_budget_tests {
         let result = json!({"seq": 1, "after": {"emits": ["x".repeat(100)]}});
         let size = budget::json_len(&result, usize::MAX).unwrap();
         let mut left = size + 10;
-        assert_eq!(shown_within(result.clone(), &mut left, || json!({"seq": 1})).text.get(), result.to_string());
+        assert_eq!(&*shown_within(result.clone(), &mut left, || json!({"seq": 1})).text, result.to_string());
         assert_eq!(left, 10, "what it showed is taken from what is left");
         let cut = shown_within(result, &mut left, || json!({"seq": 1, "changed": true}));
-        let cut: Value = serde_json::from_str(cut.text.get()).unwrap();
+        let cut: Value = serde_json::from_str(&cut.text).unwrap();
         assert_eq!((cut["seq"].clone(), cut["changed"].clone()), (json!(1), json!(true)));
         assert!(cut["cut"].as_str().unwrap().contains("at most 64 MiB"), "{cut}");
         assert_eq!(left, 10, "a result cut takes nothing");
@@ -9824,10 +9899,10 @@ mod call_budget_tests {
 
     #[test]
     fn the_canaries_keep_their_last_results_within_their_bounds() {
-        let row = |i: usize| ShownResult::of(json!({"seq": i, "text": "x".repeat(90)}), &record::shown());
+        let row = |i: usize| ShownResult::of(json!({"seq": i, "text": "x".repeat(90)}), &record::shown(), json!({"seq": i}));
         let size = row(1).len();
         let seqs = |all: &Canaries, flow: &str| {
-            let seq = |r: &Kept| serde_json::from_str::<Value>(r.result.text.get()).unwrap()["seq"].as_u64().unwrap();
+            let seq = |r: &Kept| serde_json::from_str::<Value>(&r.result.text).unwrap()["seq"].as_u64().unwrap();
             all.by_flow[flow].results.iter().map(seq).collect::<Vec<_>>()
         };
         let mut all = Canaries::default();
@@ -9897,8 +9972,8 @@ mod call_budget_tests {
     fn an_answer_is_masked_as_the_masks_stand_when_it_is_written() {
         let later = "Ans-handed-later-5582";
         let result = json!({"seq": 1, "after": {"emits": [{"subject": "vx.out", "payload": {"note": later}}]}});
-        let kept = ShownResult::of(result, &record::shown());
-        assert!(kept.text.get().contains(later), "no store handed it out yet");
+        let kept = ShownResult::of(result, &record::shown(), json!({"seq": 1}));
+        assert!(kept.text.contains(later), "no store handed it out yet");
         crate::secrets::hand_out(later);
         let answer = answer_with(json!({"events": 1}), vec![kept]);
         assert!(!answer.contains(later), "{answer}");
@@ -9910,7 +9985,7 @@ mod call_budget_tests {
         let size = budget::measure(&result, usize::MAX).0;
         let json = budget::json_len(&result, usize::MAX).unwrap();
         let scrub = record::shown();
-        let (kept, held, most) = budget::held_while(|| ShownResult::of(result, &scrub));
+        let (kept, held, most) = budget::held_while(|| ShownResult::of(result, &scrub, json!({"seq": 1})));
         assert_eq!(kept.len(), json);
         // the values went, and its text stays: 16 times less
         assert!(held < json as isize - size as isize + 4096, "held {held} more bytes, for {json} of JSON and {size} of values");
@@ -9932,10 +10007,10 @@ mod call_budget_tests {
         ];
         let head = json!({"file": "flows/a.vjs", "events": 2, "changed": 1, "not_recorded": 0,
                           "stopped": "steps", "subject": format!("vx.{handed}")});
-        let texts: Vec<ShownResult> = results.iter().map(|r| ShownResult::of(r.clone(), &scrub)).collect();
+        let texts: Vec<ShownResult> = results.iter().map(|r| ShownResult::of(r.clone(), &scrub, json!({}))).collect();
         let mut whole = head.clone();
         whole["results"] = Value::Array(results.to_vec());
-        let written = with_results(head, &texts.iter().collect::<Vec<_>>(), &scrub);
+        let written = answer_of(head, &texts, &scrub, usize::MAX);
         assert_eq!(written, as_shown_with(whole, &scrub).to_string());
         assert!(!written.contains(handed), "{written}");
     }
@@ -9946,12 +10021,14 @@ mod call_budget_tests {
         let mut all = Canaries::default();
         all.start("flow:late".into(), a_canary(1, true));
         let result = json!({"seq": 1, "after": {"emits": [{"subject": "vx.out", "payload": {"note": later}}]}});
-        all.keep("flow:late", 1, ShownResult::of(result, &record::shown()), 10, usize::MAX);
+        all.keep("flow:late", 1, ShownResult::of(result, &record::shown(), json!({"seq": 1})), 10, usize::MAX);
         let before = all.kept;
-        assert!(all.read("flow:late", &record::shown(), usize::MAX).contains(later), "no store handed it out yet");
+        let all = Mutex::new(all);
+        assert!(canary_status(&all, "flow:late", &record::shown(), usize::MAX).contains(later), "no store handed it out yet");
         crate::secrets::hand_out(later);
-        let read = all.read("flow:late", &record::shown(), usize::MAX);
+        let read = canary_status(&all, "flow:late", &record::shown(), usize::MAX);
         assert!(!read.contains(later), "{read}");
+        let all = all.into_inner().unwrap();
         // kept at its new size, and counted so
         let now = all.by_flow["flow:late"].results[0].result.len();
         assert!(now < before, "{now} bytes, from {before}");
@@ -9966,17 +10043,166 @@ mod call_budget_tests {
         let result = |seq: u64| json!({"seq": seq, "after": {"emits": [{"subject": "vx.out", "payload": {"k": vec![short; 50]}}]}});
         let mut all = Canaries::default();
         all.start("flow:grows".into(), a_canary(1, true));
-        let size = ShownResult::of(result(1), &record::shown()).len();
+        let size = ShownResult::of(result(1), &record::shown(), json!({"seq": 1})).len();
         for seq in 1..=3 {
-            all.keep("flow:grows", 1, ShownResult::of(result(seq), &record::shown()), 10, 3 * size);
+            all.keep("flow:grows", 1, ShownResult::of(result(seq), &record::shown(), json!({"seq": seq})), 10, 3 * size);
         }
         assert_eq!((all.kept, all.by_flow["flow:grows"].dropped), (3 * size, 0));
         crate::secrets::hand_out(short);
-        let read: Value = serde_json::from_str(&all.read("flow:grows", &record::shown(), 3 * size)).unwrap();
+        let all = Mutex::new(all);
+        let read: Value = serde_json::from_str(&canary_status(&all, "flow:grows", &record::shown(), 3 * size)).unwrap();
+        let all = all.into_inner().unwrap();
         // the oldest went: the two newest, masked, take more than three did
         assert!(all.kept <= 3 * size, "{} bytes kept, past {}", all.kept, 3 * size);
         assert_eq!(read["dropped"], 1, "{read}");
         assert_eq!(read["results"].as_array().map(|r| r.iter().map(|r| r["seq"].clone()).collect::<Vec<_>>()), Some(vec![json!(3), json!(2)]));
+    }
+
+    #[test]
+    fn a_result_that_cannot_be_read_back_to_be_masked_again_is_withheld() {
+        let later = "Wh8-withheld-6620";
+        // a text no reader takes back: 129 lists deep
+        let deep = format!("{}\"{later}\"{}", "[".repeat(129), "]".repeat(129));
+        let kept = ShownResult {
+            text: format!("{{\"seq\":1,\"deep\":{deep}}}").into(),
+            masks: record::shown().generation(),
+            brief: json!({"seq": 1, "changed": true}),
+        };
+        crate::secrets::hand_out(later);
+        let again = kept.again(&record::shown()).expect("the masks moved");
+        assert!(!again.text.contains(later), "{}", again.text);
+        // its brief in its place, for good: the text it had is gone
+        let shown: Value = serde_json::from_str(&again.text).unwrap();
+        assert_eq!((shown["seq"].clone(), shown["changed"].clone(), shown.get("deep")), (json!(1), json!(true), None));
+        assert!(shown["withheld"].as_str().is_some_and(|why| why.contains("could not be read again")), "{shown}");
+    }
+
+    #[test]
+    fn a_value_handed_out_later_that_holds_one_masked_before_goes_whole() {
+        let first = "Ov7aKnownFirst1234";
+        crate::secrets::hand_out(first);
+        let later = format!("PreZebra4471{first}PostZebra9902");
+        let result = json!({"seq": 1, "after": {"emits": [{"subject": "vx.out", "payload": {"conn": later}}]}});
+        let kept = ShownResult::of(result, &record::shown(), json!({"seq": 1}));
+        assert!(kept.text.contains("PreZebra4471<secret>PostZebra9902"), "{}", kept.text);
+        crate::secrets::hand_out(&later);
+        let again = kept.again(&record::shown()).expect("the masks moved");
+        assert!(!again.text.contains("Zebra"), "{}", again.text);
+    }
+
+    #[test]
+    fn a_result_masked_again_reads_as_one_masked_once_with_the_masks_as_they_stand() {
+        let first = "Rp5-first-value-8812";
+        let later = "Rp5-later-value-3307";
+        crate::secrets::hand_out(first);
+        let payload = json!({first: "kept", "note": format!("{first} then {later}"), "q": "user=bob&password=Hunter2x"});
+        let options = json!({"headers": {first: "kept", "authorization": "Bearer x"}});
+        let emit = json!({"subject": "vx.out", "payload": payload, "options": options});
+        let result = json!({"seq": 1, "preview": format!("the key {first} was rotated"), "after": {"emits": [emit]}});
+        let kept = ShownResult::of(result.clone(), &record::shown(), json!({"seq": 1}));
+        crate::secrets::hand_out(later);
+        let scrub = record::shown();
+        let again = kept.again(&scrub).expect("the masks moved");
+        // `<secret>` as the first masks wrote it reads as no name
+        assert_eq!(&*again.text, as_shown_with(result, &scrub).to_string());
+        assert!(!again.text.contains(later), "{}", again.text);
+    }
+
+    #[test]
+    fn a_result_that_may_hold_no_value_handed_out_since_is_not_read_again() {
+        let kept = ShownResult::of(json!({"seq": 1}), &record::shown(), json!({"seq": 1}));
+        crate::secrets::hand_out("Nr8-elsewhere-5561");
+        let read = std::rc::Rc::new(std::cell::Cell::new(false));
+        let seen = std::rc::Rc::clone(&read);
+        MASKING.with(|masking| *masking.borrow_mut() = Some(Box::new(move || seen.set(true))));
+        let again = kept.again(&record::shown());
+        MASKING.with(|masking| *masking.borrow_mut() = None);
+        let again = again.expect("the masks moved");
+        assert!(Arc::ptr_eq(&again.text, &kept.text) && !read.get(), "read again: {}", again.text);
+    }
+
+    #[test]
+    fn a_result_masked_again_goes_back_only_where_its_text_still_is() {
+        let mut all = Canaries::default();
+        all.start("flow:back".into(), a_canary(1, true));
+        let kept = ShownResult::of(json!({"seq": 1, "n": 1}), &record::shown(), json!({"seq": 1}));
+        all.keep("flow:back", 1, kept.clone(), 10, usize::MAX);
+        let (_, taken) = all.status("flow:back").unwrap();
+        let place = taken[0].0;
+        let first = ShownResult::of(json!({"seq": 1, "n": "first"}), &record::shown(), json!({"seq": 1}));
+        let second = ShownResult::of(json!({"seq": 1, "n": "the second, longer"}), &record::shown(), json!({"seq": 1}));
+        all.put_back("flow:back", vec![(place, Arc::clone(&kept.text), first.clone())], usize::MAX);
+        // a read that took the result out before the first put it back
+        all.put_back("flow:back", vec![(place, Arc::clone(&kept.text), second)], usize::MAX);
+        let now = &all.by_flow["flow:back"].results[0];
+        assert!(Arc::ptr_eq(&now.result.text, &first.text), "{}", now.result.text);
+        assert_eq!((all.kept, now.bytes), (first.len(), first.len()));
+    }
+
+    #[test]
+    fn a_result_kept_while_a_read_masks_is_masked_as_the_read_masks() {
+        let later = "Kw4-kept-meanwhile-7120";
+        let all: &'static Mutex<Canaries> = Box::leak(Box::new(Mutex::new(Canaries::default())));
+        let result = |seq: u64| json!({"seq": seq, "after": {"emits": [{"subject": "vx.out", "payload": {"note": later}}]}});
+        let older = record::shown();
+        {
+            let mut all = all.lock().unwrap();
+            all.start("flow:meanwhile".into(), a_canary(1, true));
+            all.keep("flow:meanwhile", 1, ShownResult::of(result(1), &older, json!({"seq": 1})), 10, usize::MAX);
+        }
+        let meanwhile = ShownResult::of(result(2), &older, json!({"seq": 2}));
+        crate::secrets::hand_out(later);
+        // the canary's thread keeps its next result, masked before the value
+        // was handed out, while the read masks the first again
+        MASKING.with(|masking| {
+            *masking.borrow_mut() = Some(Box::new(move || {
+                if let Ok(mut all) = all.try_lock() {
+                    all.keep("flow:meanwhile", 1, meanwhile.clone(), 10, usize::MAX);
+                }
+            }))
+        });
+        let read = canary_status(all, "flow:meanwhile", &record::shown(), usize::MAX);
+        MASKING.with(|masking| *masking.borrow_mut() = None);
+        assert!(read.contains("\"seq\":2") && !read.contains(later), "{read}");
+    }
+
+    #[test]
+    fn a_status_read_masks_again_outside_the_lock_of_the_canaries() {
+        let later = "Lk2-masked-outside-3391";
+        let all: &'static Mutex<Canaries> = Box::leak(Box::new(Mutex::new(Canaries::default())));
+        let result = json!({"seq": 1, "after": {"emits": [{"subject": "vx.out", "payload": {"note": later}}]}});
+        {
+            let mut all = all.lock().unwrap();
+            all.start("flow:lock".into(), a_canary(1, true));
+            all.keep("flow:lock", 1, ShownResult::of(result, &record::shown(), json!({"seq": 1})), 10, usize::MAX);
+        }
+        crate::secrets::hand_out(later);
+        let free = std::rc::Rc::new(std::cell::Cell::new(None));
+        let seen = std::rc::Rc::clone(&free);
+        MASKING.with(|masking| *masking.borrow_mut() = Some(Box::new(move || seen.set(Some(all.try_lock().is_ok())))));
+        let read = canary_status(all, "flow:lock", &record::shown(), usize::MAX);
+        MASKING.with(|masking| *masking.borrow_mut() = None);
+        assert!(!read.contains(later), "{read}");
+        assert_eq!(free.get(), Some(true), "the lock was free while the result was masked again");
+    }
+
+    #[test]
+    fn an_answer_is_measured_again_once_its_results_are_masked_again() {
+        // four bytes shown as `<secret>`, eight
+        let short = "Gw7%";
+        let result = json!({"seq": 1, "after": {"emits": [{"subject": "vx.out", "payload": {"k": vec![short; 50]}}]}});
+        let kept = ShownResult::of(result, &record::shown(), json!({"seq": 1, "changed": true}));
+        let bound = kept.len();
+        let fits: Value = serde_json::from_str(&answer_of(json!({"events": 1}), &[kept.clone()], &record::shown(), bound)).unwrap();
+        assert_eq!(fits["results"][0]["after"]["emits"][0]["payload"]["k"][0], short, "{fits}");
+        crate::secrets::hand_out(short);
+        let scrub = record::shown();
+        let again = kept.again(&scrub).expect("the masks moved");
+        assert!(again.len() > bound, "{} bytes, from {bound}", again.len());
+        let answer: Value = serde_json::from_str(&answer_of(json!({"events": 1}), &[again], &scrub, bound)).unwrap();
+        let shown = &answer["results"][0];
+        assert_eq!((shown["seq"].clone(), shown["changed"].clone()), (json!(1), json!(true)), "{answer}");
+        assert!(shown["cut"].as_str().is_some_and(|why| why.contains("at most 64 MiB")), "{answer}");
     }
 
     #[test]
@@ -9987,7 +10213,7 @@ mod call_budget_tests {
         let result = json!({"seq": 1, "after": {"emits": [{"subject": "vx.out", "payload": {"k": short}}]}});
         let mut left = budget::json_len(&result, usize::MAX).unwrap();
         let shown = shown_within(result, &mut left, || json!({"seq": 1}));
-        assert!(shown.text.get().contains("\"cut\":") && !shown.text.get().contains(short), "{}", shown.text.get());
+        assert!(shown.text.contains("\"cut\":") && !shown.text.contains(short), "{}", shown.text);
     }
 
     #[test]
@@ -10018,9 +10244,9 @@ mod call_budget_tests {
         // stopped, its results go before a running canary's
         let mut all = Canaries::default();
         all.start("a".into(), a_canary(2, true));
-        all.keep("a", 2, ShownResult::of(json!({"seq": 1}), &record::shown()), 10, usize::MAX);
+        all.keep("a", 2, ShownResult::of(json!({"seq": 1}), &record::shown(), json!({"seq": 1})), 10, usize::MAX);
         all.start("b".into(), canary);
-        all.keep("b", 1, ShownResult::of(json!({"seq": 2}), &record::shown()), 10, usize::MAX);
+        all.keep("b", 1, ShownResult::of(json!({"seq": 2}), &record::shown(), json!({"seq": 2})), 10, usize::MAX);
         assert_eq!(all.first_to_go().as_deref(), Some("b"));
     }
 
