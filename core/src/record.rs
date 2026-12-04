@@ -684,6 +684,17 @@ const AROUND: [(&str, &str, &[u8]); 8] = [
     ("https://u:", "/x", b"@"),
 ];
 
+/// Does a form older masks left of a value show `PREFIX_MIN` bytes of it or
+/// more, besides the marks they wrote in it (`Scrub::learn_older_forms`)?
+/// One that shows less, a mark and the byte a rule stopped at, is in texts
+/// that hold no part of the value: found in them, it would take that byte
+/// out. What it leaves shown is no more than the start the masks leave of a
+/// value before a cut.
+fn shows_enough(form: &str) -> bool {
+    let marks = form.matches(MASKED).count() * MASKED.len() + form.matches(TAKEN_OUT).count() * TAKEN_OUT.len();
+    form.len().saturating_sub(marks) >= PREFIX_MIN
+}
+
 #[cfg(test)]
 thread_local! {
     /// The passes over the pairs of a text (`Scrub::pair_cuts`), counted
@@ -1452,7 +1463,8 @@ impl Scrub {
     /// in part (`forms_around`), with the values it holds taken out or not.
     /// A text masked again finds the value so, and takes it out whole:
     /// masked, as a first mask shows a value with a credential's in it, when
-    /// a rule masked it or its credential pairs.
+    /// a rule masked it or its credential pairs. A form that shows less of
+    /// the value than `PREFIX_MIN` bytes is not learned (`shows_enough`).
     fn learn_older_forms(&mut self) {
         let Vault::Values { finder, values, .. } = &*self.vault else { return };
         let (mut forms, mut masked) = (Vec::new(), HashSet::new());
@@ -1497,6 +1509,7 @@ impl Scrub {
                 }
             }
         }
+        forms.retain(|form| shows_enough(form));
         if !forms.is_empty() {
             let all: Vec<String> = values.iter().cloned().chain(forms).collect();
             self.vault = Arc::new(Vault::with_masked(&all, &masked));
@@ -3894,12 +3907,14 @@ mod tests {
     #[test]
     fn a_value_that_holds_two_others_is_found_with_either_taken_out() {
         let (one, two) = ("Tw1-inner-value-0331", "Tw2-inner-value-0447");
-        let outer = format!("X{one}Y{two}Z");
+        // what is left of it once both are taken out shows `PREFIX_MIN`
+        // bytes of it or more (`shows_enough`)
+        let outer = format!("Xx{one}Yy{two}Zz");
         let mut masks = scrub(&[one, two, &outer]);
         masks.learn_older_forms();
         let again = Scrub { names: false, ..masks.clone() };
         // as masks that knew one of the two, or both, left it
-        for before in [format!("X{TAKEN_OUT}Y{two}Z"), format!("X{one}Y{TAKEN_OUT}Z"), format!("X{TAKEN_OUT}Y{TAKEN_OUT}Z")] {
+        for before in [format!("Xx{TAKEN_OUT}Yy{two}Zz"), format!("Xx{one}Yy{TAKEN_OUT}Zz"), format!("Xx{TAKEN_OUT}Yy{TAKEN_OUT}Zz")] {
             let mut out = String::new();
             again.write_text(&mut out, &before, false, usize::MAX);
             assert_eq!(out, format!("\"{TAKEN_OUT}\""), "{before}");
@@ -4093,6 +4108,50 @@ mod tests {
         let before = PAIR_PASSES.with(|n| n.get());
         masks.learn_older_forms();
         assert_eq!(PAIR_PASSES.with(|n| n.get()) - before, 0);
+    }
+
+    #[test]
+    fn a_value_that_ends_where_a_rule_ends_one_leaves_other_texts_whole() {
+        // each byte a rule ends a value at, last in a value, and last in one
+        // that holds a value the masks know: masked in part, each leaves a
+        // mark and that byte
+        let mut ends: Vec<u8> = AROUND.iter().flat_map(|&(_, _, ends)| ends.iter().copied()).collect();
+        ends.sort_unstable();
+        ends.dedup();
+        let inner = "Ki50-inner-late-0050";
+        let mut values = vec![inner.to_string()];
+        for (i, &end) in ends.iter().enumerate() {
+            values.push(format!("Ke{i:02}-ends-late{}", char::from(end)));
+            values.push(format!("{inner}{}", char::from(end)));
+        }
+        let mut masks = scrub(&values.iter().map(String::as_str).collect::<Vec<_>>());
+        masks.learn_older_forms();
+        let shown = Shown(Arc::new(masks));
+        let (again, none) = (shown.again(), Shown(Arc::new(Scrub::new())));
+        // texts that hold none of them, with that byte after a mark
+        let mut texts = vec!["Authorization: <masked>\nHost: x".to_string(), "token=<masked>&page=2".to_string()];
+        for &end in &ends {
+            for mark in [MASKED, TAKEN_OUT] {
+                texts.push(format!("a {mark}{}z", char::from(end)));
+            }
+        }
+        // JSON as the masks write it again, read back: they escape a form
+        // feed in full
+        let read = |shown: String| serde_json::from_str::<Value>(&shown).unwrap();
+        for text in &texts {
+            let json = json!({ "t": text });
+            // masked again, they keep every byte
+            assert_eq!(again.0.scrubbed(text, false), *text);
+            assert_eq!(read(again.text(&json.to_string(), false)), json);
+            // a first mask shows them as masks that know no value do, which
+            // read `<secret>` as an element a rule on names masks the text of
+            assert_eq!(shown.0.scrubbed(text, false), none.0.scrubbed(text, false), "{text:?}");
+            assert_eq!(shown.text(&json.to_string(), false), none.text(&json.to_string(), false), "{text:?}");
+            if !text.contains(TAKEN_OUT) {
+                assert_eq!(shown.0.scrubbed(text, false), *text);
+                assert_eq!(read(shown.text(&json.to_string(), false)), json);
+            }
+        }
     }
 
     /// An exported attribute as JSON, as a record writes it.

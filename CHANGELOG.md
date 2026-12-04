@@ -249,9 +249,12 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   names masks a credential's value up to where such a value ends, an `&`
   after `password=` or an `@` in a URL's user info, and a longer value kept
   the rest shown. A result kept before the value was handed out now finds
-  it in that form when it is masked again, and masks it whole. A value that
-  holds more than three values handed out before it is found too: a text
-  masked again is read again while a pass changes it, four times at most.
+  it in that form when it is masked again, and masks it whole. A form that
+  shows fewer than 4 bytes of the value, a mask and the `&` or line break
+  the value ends with, is not looked for: texts that hold none of the
+  value keep the byte after each mask. A value that holds more than three
+  values handed out before it is found too: a text masked again is read
+  again while a pass changes it, four times at most.
 - **A span leaves the process masked as its record is.** The OTLP exporter
   sends a span's error cut to 1,024 characters, the cut marked with `…`,
   then masked as the trace record masks an error, and its text attributes
