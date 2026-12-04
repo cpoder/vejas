@@ -155,7 +155,12 @@ def settled(pid, within=30):
     end = time.time() + within
     while True:
         rec = record(pid)
-        if rec.get("status") not in ("pending", "approving") or time.time() > end:
+        if rec.get("status") not in ("pending", "approving"):
+            # the move's outcome is audited just after it lands: the
+            # subscriber's file has it a moment later
+            time.sleep(1)
+            return rec
+        if time.time() > end:
             return rec
         time.sleep(0.25)
 def records(match):
@@ -302,11 +307,13 @@ echo "── an approval that comes to its write past half the life of its claim
 start v NATS_URL="$VIA" VEJAS_PROPOSALS_MAX_AGE_SECS=10; RV=$LAST; V=$BASE
 rules '[{"name":"slow","subject":"vxaudit.proposals","contains":"proposal-approving","action":"delay","secs":3.5}]'
 q "$A" "$V" <<'PY' > "$S/slow.out"
-import sys
+import sys, time
 from q import propose, get, sha, approve, record, audits, runs
 A, V = sys.argv[1:3]
 _, rec = propose(A, "flows/slow.vjs", 2)
 code, text = approve(V, rec["id"], sha(get(A, rec["id"])))
+# what the audit took before the answer, in the subscriber's file
+time.sleep(0.5)
 now = record(rec["id"])
 good = (code == 503 and "half the life of a claim" in text and now.get("status") == "failed"
         and runs("flows/slow.vjs") is None and audits(rec["id"]) == ["proposal-approving", "proposal-failed"])
@@ -445,7 +452,7 @@ rules "[]"
 
 echo "── approve and reject at once: one is taken"
 q "$A" "$V" <<'PY' > "$S/rr.out"
-import sys
+import sys, time
 from q import propose, get, sha, approve, decide, at_once, record, audits, runs
 A, V = sys.argv[1:3]
 # on one instance, then across the two
@@ -455,6 +462,8 @@ for n, (yes, no) in enumerate(pairs, 1):
     _, rec = propose(A, flow, 2)
     pid, digest = rec["id"], sha(get(A, rec["id"]))
     (c1, t1), (c2, t2) = at_once([(approve, (yes, pid, digest)), (decide, (no, pid, "reject"))])
+    # what the audit took before the answers, in the subscriber's file
+    time.sleep(0.5)
     status, kinds, applied = record(pid).get("status"), audits(pid), runs(flow) == 2
     if status == "approved":
         # a rejection that read the proposal pending names its write first,
