@@ -164,8 +164,9 @@ t = json.load(open(sys.argv[1]))
 d = {u["name"]: u for u in t["detects"]}
 l = d["detect:capped"]["losses"]
 assert l["runs_dropped"] == int(sys.argv[2]), l
-assert set(l) == {"runs_dropped", "runs_evicted", "filters_without_value", "timer_periods_skipped",
-                  "calls_cut", "times_unreadable", "late_events", "streams_reset"}, l
+# every kind this engine counts; one a later engine adds is shown too
+assert set(l) >= {"runs_dropped", "runs_evicted", "filters_without_value", "timer_periods_skipped",
+                  "calls_cut", "values_left_out", "times_unreadable", "late_events", "streams_reset"}, l
 assert d["detect:filtered"]["losses"]["filters_without_value"] >= 1, d["detect:filtered"]
 PY
 then ok "/topology carries the totals"; else bad "/topology losses wrong: $(cat "$WORK/topo.json")"; fi

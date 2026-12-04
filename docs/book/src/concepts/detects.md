@@ -256,20 +256,27 @@ it would have found is lost. `VEJAS_DETECT_MAX_RUNS` sets the cap for every
 detect unit of the runtime; size it from the formula below, and partition
 before you raise it.
 
-Eight counters say what was lost without an error, per unit, on `/metrics`
+Nine counters say what was lost without an error, per unit, on `/metrics`
 as `vejas_detect_losses_total{unit, kind}` and under `losses` in
-`/topology`, one per kind:
+`/topology`, one per kind the engine counts:
 
 - `runs_dropped`: sequences never opened because the cap was reached.
 - `runs_evicted`: open sequences closed early to make room (only under an
   eviction strategy, not the default).
 - `filters_without_value`: events a `.where()` or a step's condition could
-  not judge, a field missing or of another type, and took as not matching.
+  not judge, a field missing or of another type, and took as not matching,
+  and window results a `.having()` could not judge, which it drops.
 - `timer_periods_skipped`: timer periods that came due while the unit was
   late or down, and did not fire on their own (see [Timers](#timers)).
 - `calls_cut`: evaluations that failed because a function call nested past
   the engine's limit (256 calls): a condition that matched nothing, an
   emit that gave nothing.
+- `values_left_out`: fields an `.emit()` or a `.select()` left out
+  because the expression had no value on the event (a field it does not
+  carry, a division by zero, an integer past 64 bits), and events an
+  aggregate skipped for the same reason. `sum(x)` and the other numeric
+  aggregates pass over an event without `x`, or with `x` null, and do not
+  count it; one where `x` is not a number is counted.
 - `times_unreadable`: events whose time fields hold no time in an accepted
   form, placed at the latest time the unit has read.
 - `late_events`: events dropped for coming late, after the window they
@@ -278,12 +285,14 @@ as `vejas_detect_losses_total{unit, kind}` and under `losses` in
   because the unit dropped a snapshot of another version of its program.
 
 The totals count since the runtime started and do not go back when a unit
-restarts or reloads. Every kind but `filters_without_value` is also said:
-the first, then at most one a minute (a loss held back is said once the
-minute has passed), as a line on the log naming each kind lost with its
-total, and a `losses` event on `<root>.flow.events` with the eight totals.
-`filters_without_value` is counted, not said: on a source that mixes event
-shapes it is the normal course, and the count says how often.
+restarts or reloads. Every kind but `filters_without_value` and
+`values_left_out` is also said: the first, then at most one a minute (a
+loss held back is said once the minute has passed), as a line on the log
+naming each kind lost with its total, and a `losses` event on
+`<root>.flow.events` with every total. Those two are counted, not said: on
+a source that mixes event shapes they are the normal course, and the count
+says how often. A kind a later engine counts is reported and said the same
+way, with no change to Vejas.
 
 The engine refuses at load what it would not run: `import`, `context`,
 `.enrich()` and `.alert(webhook: ...)` are errors (E100, E101, E103, E104),
@@ -292,7 +301,11 @@ duration literal, or whose period is zero (E102). The load runs the
 engine's validator too, so a unit refuses what `vpl-check` refuses: an
 operator after `.emit()` that would act on nothing it outputs (E023), a
 closure that nothing ends (E045), an operator the engine does not run as
-documented (E090), and the others the engine lists.
+documented (E090), a join (E105: a detect unit runs none, write a sequence,
+`A as a -> B where k == a.k as b .within(5m)`), `x == null` or `x != null`
+(E064: write `x is null` or `x is not null`), an operation on literals
+that has no value, `sum(x) / 0` among them (E062), and the others the
+engine lists.
 
 ## What it costs
 
