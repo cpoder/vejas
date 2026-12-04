@@ -13,6 +13,13 @@
 #   L5 reload    runs keep being lost while the unit is reloaded again and
 #                again (old and new programs overlap): the exported total
 #                never goes down
+#   L6 late      a window drops an event that comes after the window it
+#                belongs to gave its result: late_events counts it on
+#                /metrics and /topology, and the log says it
+#   L7 reset     a reload that changes a unit with state drops its snapshot:
+#                streams_reset counts the stream both versions keep state
+#                for, and the log says it; L5's reloads, of the same
+#                program, reset nothing
 #
 # Throwaway nats(-js)+runtime on their own ports; teardown by captured PID.
 #   e2e/detect-losses.sh
@@ -85,6 +92,24 @@ stream Big = Order
     .to(Bus, topic: "vxl.big")
 VPL
 
+cat > "$ROOT/detects/late.vpl" <<'VPL'
+connector Bus = nats (
+    url: "ignored-by-vejas: the bus is NATS_URL"
+)
+
+event Reading:
+    sensor: str
+
+stream Readings = Reading
+    .from(Bus, topic: "vxl.reading")
+
+stream PerMinute = Reading
+    .window(1m)
+    .aggregate(n: count())
+    .emit(n: n)
+    .to(Bus, topic: "vxl.per_minute")
+VPL
+
 start_nats() { "$NATSD" -js -sd "$WORK/js" -a 127.0.0.1 -p "$NATS_P" > /dev/null 2>&1 & NATS_PID=$!; sleep 0.5; }
 start_rt() {
   VEJAS_ROOT="$ROOT" NATS_URL="$URL" VEJAS_STREAM=TLOSS VEJAS_SUBJECT_ROOT=vxl \
@@ -98,6 +123,9 @@ start_rt() {
 loss() { # unit kind -> exported total
   curl -s "$API/metrics" | grep "vejas_detect_losses_total{unit=\"$1\",kind=\"$2\"}" | awk '{print $2}'
 }
+emits() { # unit -> messages it published
+  curl -s "$API/metrics" | grep "vejas_emits_published_total{unit=\"$1\"}" | awk '{print $2}'
+}
 wait_loss() { # unit kind min
   local deadline=$((SECONDS+15)) v
   while [ "$SECONDS" -lt "$deadline" ]; do
@@ -107,7 +135,7 @@ wait_loss() { # unit kind min
 }
 
 start_nats
-( timeout 60 "$NATS" -s "$URL" sub vxl.flow.events --raw > "$WORK/events.txt" 2>/dev/null ) & SUB_PID=$!
+( timeout 120 "$NATS" -s "$URL" sub vxl.flow.events --raw > "$WORK/events.txt" 2>/dev/null ) & SUB_PID=$!
 start_rt
 
 echo "L1 cap"
@@ -136,7 +164,8 @@ t = json.load(open(sys.argv[1]))
 d = {u["name"]: u for u in t["detects"]}
 l = d["detect:capped"]["losses"]
 assert l["runs_dropped"] == int(sys.argv[2]), l
-assert set(l) == {"runs_dropped", "runs_evicted", "filters_without_value", "timer_periods_skipped"}, l
+assert set(l) == {"runs_dropped", "runs_evicted", "filters_without_value", "timer_periods_skipped",
+                  "calls_cut", "times_unreadable", "late_events", "streams_reset"}, l
 assert d["detect:filtered"]["losses"]["filters_without_value"] >= 1, d["detect:filtered"]
 PY
 then ok "/topology carries the totals"; else bad "/topology losses wrong: $(cat "$WORK/topo.json")"; fi
@@ -148,7 +177,7 @@ if grep -q '"transition":"losses"' "$WORK/events.txt" && grep -q '"unit":"detect
 else
   bad "no losses event: $(cat "$WORK/events.txt")"
 fi
-grep -q 'detect:capped: the engine lost runs or timer periods without an error' "$WORK/rt.log" && ok "a line on the log" || bad "no log line"
+grep -q 'detect:capped: the engine lost without an error, since start: runs_dropped=' "$WORK/rt.log" && ok "a line on the log" || bad "no log line"
 grep -q '"unit":"detect:filtered"' "$WORK/events.txt" && bad "a filter loss was said on the bus" || ok "a filter that could not judge is not said"
 n=$(grep -c '"unit":"detect:capped"' "$WORK/events.txt")
 [ "$n" -le 1 ] && ok "said once, not per event ($n)" || bad "said $n times in a minute"
@@ -173,6 +202,45 @@ print(f"{len(v)} samples, {v[0]} -> {v[-1]}")
 PY
 then ok "five reloads under load: the total never went down"; else bad "the total went down across a reload"; fi
 grep -q 'detect:capped' <(curl -s "$API/topology") && ok "the unit runs after the reloads" || bad "unit gone after reloads"
+
+echo "L6 late"
+T0=1790000000000
+pub_reading() { "$NATS" -s "$URL" pub vxl.reading "{\"event_type\":\"Reading\",\"sensor\":\"s1\",\"ts\":$1}" > /dev/null 2>&1; }
+pub_reading "$T0"
+pub_reading "$((T0 + 70000))"
+# The window of T0 gives its result once the clock has passed it. Only then
+# is an event of T0 + 5 s late: in the same batch it would be filed in time.
+deadline=$((SECONDS+15))
+until v=$(emits detect:late); [ "${v:-0}" -ge 1 ] || [ "$SECONDS" -ge "$deadline" ]; do sleep 0.2; done
+[ "${v:-0}" -ge 1 ] && ok "the window of T0 gave its result" || bad "no result from the window of T0"
+pub_reading "$((T0 + 5000))"
+if late=$(wait_loss detect:late late_events 1); then
+  ok "an event after its window's result is dropped and counted: late_events=$late"
+else
+  bad "late_events stayed at $late"
+fi
+curl -s "$API/topology" > "$WORK/topo-late.json"
+if python3 - "$WORK/topo-late.json" <<'PY'
+import json, sys
+d = {u["name"]: u for u in json.load(open(sys.argv[1]))["detects"]}
+assert d["detect:late"]["losses"]["late_events"] == 1, d["detect:late"]
+PY
+then ok "/topology says it"; else bad "/topology late_events: $(cat "$WORK/topo-late.json")"; fi
+grep -q 'detect:late: the engine lost without an error, since start: late_events=1' "$WORK/rt.log" \
+  && ok "and the log" || bad "no log line for the late event"
+
+echo "L7 reset"
+v=$(loss detect:capped streams_reset)
+[ "$v" = "0" ] && ok "five reloads of the same program reset nothing" || bad "detect:capped streams_reset is $v"
+sed -i 's/\.window(1m)/.window(2m)/' "$ROOT/detects/late.vpl"
+curl -s -X POST -o /dev/null "$API/reload"
+if reset=$(wait_loss detect:late streams_reset 1); then
+  ok "a reload that resizes the window drops the snapshot: streams_reset=$reset"
+else
+  bad "streams_reset stayed at $reset"
+fi
+grep -q 'detect:late: its snapshot is of another version of the program .*: ignored, 1 stream(s) start again without what they held' "$WORK/rt.log" \
+  && ok "the log says it, with the number of streams" || bad "no log line for the reset"
 
 [ "$fail" = 0 ] && echo "detect-losses: all passed" || { echo "detect-losses: FAILED"; tail -20 "$WORK/rt.log"; }
 exit "$fail"

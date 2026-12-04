@@ -5042,9 +5042,10 @@ impl ClockWatch {
 /// one without goes to `<subject root>.detect.<unit>.<stream>`.
 ///
 /// Payloads follow the Varpulis connectors' rules: a string `event_type`
-/// names the event type, else the `.from()` binding's; `@timestamp` (RFC
-/// 3339), else `ts` or `timestamp` (epoch milliseconds), is the event's time
-/// — and every `.within()` and window is judged against it, not the clock.
+/// names the event type, else the `.from()` binding's; the first of
+/// `@timestamp`, `ts`, `timestamp`, `UtcTime` and `TimeCreated` that holds a
+/// time in its form is the event's time (the detects page lists the forms),
+/// and every `.within()` and window is judged against it, not the clock.
 ///
 /// State (windows, open sequences) lives in the engine and is lost on a
 /// crash until the snapshot-and-resume of ADR-0031 points 4–5 lands: after
@@ -5170,10 +5171,18 @@ fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
                             timers_clock = timer_clock_of(&snap.state);
                         }
                     }
-                    Some(snap) => eprintln!(
-                        "[vejas] {}: its snapshot is of another version of the program ({} ≠ {}): ignored",
-                        handle.spec.name, snap.version, version
-                    ),
+                    Some(snap) => {
+                        // What that program held is dropped: never in silence.
+                        let streams = reset_streams(&snap.state, &program);
+                        eprintln!(
+                            "[vejas] {}: its snapshot is of another version of the program ({} ≠ {}): ignored, \
+                             {streams} stream(s) start again without what they held",
+                            handle.spec.name, snap.version, version
+                        );
+                        if streams > 0 {
+                            losses.reset(&handle.spec.name, streams, &js, &subj_root);
+                        }
+                    }
                     None => {}
                 }
             }
@@ -5659,12 +5668,14 @@ fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
 
 /// What one program of a detect unit has lost without an error (a run never
 /// opened at the cap, a run evicted, an event a filter could not judge, a
-/// timer period skipped because the unit fired late),
-/// handed to `/metrics` and `/topology` as deltas: two programs of the same
-/// unit may overlap for a moment across a reload, and each adds only what it
-/// lost itself. A loss of runs or of timer periods is also said on the log and as a `losses`
-/// event on `<root>.flow.events`: the first, then at most one a minute, and
-/// the last one held back is said once the minute has passed.
+/// timer period skipped because the unit fired late, an evaluation cut at the
+/// call-depth limit, an event with no usable time, an event dropped for
+/// coming late, a stream a start made begin again), handed to `/metrics` and
+/// `/topology` as deltas: two programs of the same unit may overlap for a
+/// moment across a reload, and each adds only what it lost itself. Every loss
+/// but a filter's is also said on the log and as a `losses` event on
+/// `<root>.flow.events`: the first, then at most one a minute, and the last
+/// one held back is said once the minute has passed.
 struct LossWatch {
     last: metrics::Losses,
     flush_at: Option<Instant>,
@@ -5676,10 +5687,9 @@ impl LossWatch {
         LossWatch { last: [0; metrics::LOSS_KINDS.len()], flush_at: None }
     }
 
-    /// Cheap when nothing moved: four compares, no lock.
+    /// Cheap when nothing moved: eight compares, no lock.
     fn report(&mut self, unit: &str, program: &varpulis_engine::Program, js: &bus::JetStream, subj_root: &str) {
-        let l = program.losses();
-        let cur = [l.runs_dropped, l.runs_evicted, l.filters_without_value, l.timer_periods_skipped];
+        let cur = loss_counts(&program.losses());
         let said = if cur != self.last {
             let delta: metrics::Losses = std::array::from_fn(|i| cur[i].saturating_sub(self.last[i]));
             self.last = cur;
@@ -5689,6 +5699,19 @@ impl LossWatch {
         } else {
             return;
         };
+        self.news(unit, said, js, subj_root);
+    }
+
+    /// `streams` streams start again without what they held: the unit
+    /// dropped a snapshot of another version of its program.
+    fn reset(&mut self, unit: &str, streams: u64, js: &bus::JetStream, subj_root: &str) {
+        let mut delta = [0; metrics::LOSS_KINDS.len()];
+        delta[metrics::STREAMS_RESET] = streams;
+        let said = metrics::add_losses(unit, delta);
+        self.news(unit, said, js, subj_root);
+    }
+
+    fn news(&mut self, unit: &str, said: metrics::LossNews, js: &bus::JetStream, subj_root: &str) {
         self.flush_at = match said {
             metrics::LossNews::Say(total) => {
                 say_losses(unit, total, js, subj_root);
@@ -5701,11 +5724,7 @@ impl LossWatch {
 }
 
 fn say_losses(unit: &str, total: metrics::Losses, js: &bus::JetStream, subj_root: &str) {
-    eprintln!(
-        "[vejas] {unit}: the engine lost runs or timer periods without an error: runs_dropped={} runs_evicted={} \
-         timer_periods_skipped={} (since start; filters_without_value={}; see vejas_detect_losses_total)",
-        total[0], total[1], total[3], total[2]
-    );
+    eprintln!("[vejas] {unit}: {}", losses_line(&total));
     let mut event = json!({ "transition": "losses", "ts": now_secs(), "unit": unit });
     for (kind, n) in metrics::LOSS_KINDS.iter().zip(total) {
         event[*kind] = json!(n);
@@ -5713,6 +5732,64 @@ fn say_losses(unit: &str, total: metrics::Losses, js: &bus::JetStream, subj_root
     let body = serde_json::to_vec(&event).unwrap_or_default();
     if let Err(e) = js.publish(&format!("{subj_root}.flow.events"), body) {
         eprintln!("[vejas] {unit}: losses event not published: {e}");
+    }
+}
+
+/// What a program has lost, in `metrics::LOSS_KINDS` order. A `Program` does
+/// not reload, so its `streams_reset` stays 0: the unit counts its own
+/// (`LossWatch::reset`).
+fn loss_counts(l: &varpulis_engine::LossCounters) -> metrics::Losses {
+    [
+        l.runs_dropped,
+        l.runs_evicted,
+        l.filters_without_value,
+        l.timer_periods_skipped,
+        l.calls_cut,
+        l.times_unreadable,
+        l.late_events,
+        l.streams_reset,
+    ]
+}
+
+/// The log line of a unit's losses: each kind it lost any of, with its total.
+fn losses_line(total: &metrics::Losses) -> String {
+    let kinds: Vec<String> = metrics::LOSS_KINDS
+        .iter()
+        .zip(total)
+        .filter(|(_, n)| **n > 0)
+        .map(|(kind, n)| format!("{kind}={n}"))
+        .collect();
+    format!(
+        "the engine lost without an error, since start: {} (see vejas_detect_losses_total)",
+        kinds.join(" ")
+    )
+}
+
+/// The streams a snapshot holds the state of: each one with a sequence, a
+/// window or a join, listed whether it holds anything or not. `None` when the
+/// snapshot is not JSON.
+fn stateful_streams(state: &[u8]) -> Option<std::collections::BTreeSet<String>> {
+    let v = serde_json::from_slice::<serde_json::Value>(state).ok()?;
+    Some(
+        ["sase_states", "window_states", "join_states"]
+            .iter()
+            .filter_map(|k| v.get(k).and_then(|m| m.as_object()))
+            .flat_map(|m| m.keys().cloned())
+            .collect(),
+    )
+}
+
+/// How many streams start again without what they held when a unit drops
+/// `old`, a snapshot of another version of its program: each stream that
+/// `program`, the new version, keeps state for and `old` held the state of.
+/// A stream the new version no longer declares is not counted, as the engine
+/// counts a reload. A snapshot that is not JSON counts every stream the new
+/// version keeps state for.
+fn reset_streams(old: &[u8], program: &varpulis_engine::Program) -> u64 {
+    let new = program.snapshot().ok().and_then(|s| stateful_streams(&s)).unwrap_or_default();
+    match stateful_streams(old) {
+        Some(old) => new.intersection(&old).count() as u64,
+        None => new.len() as u64,
     }
 }
 
@@ -5748,8 +5825,10 @@ fn compile_detect(src: &str) -> Result<varpulis_engine::Program, String> {
 
 /// The verdict a detect unit would give its VPL at load (`vpl-check`, the MCP
 /// `vejas_vpl_check`): the same options, so a `timer()` validates as it runs.
-fn check_detect(src: &str) -> Result<(), String> {
-    varpulis_engine::Program::check_with(src, &detect_options()).map(|_| ()).map_err(|e| e.to_string())
+/// A program the engine takes comes with its warnings, one text each as the
+/// engine writes it (`line:col: warning[CODE] message`, then its hint).
+fn check_detect(src: &str) -> Result<Vec<String>, String> {
+    varpulis_engine::Program::check_with(src, &detect_options()).map_err(|e| e.to_string())
 }
 
 /// Whether the program has state worth a snapshot: a sequence, a window or a
@@ -5760,14 +5839,7 @@ fn program_is_stateful(program: &varpulis_engine::Program) -> bool {
     let Ok(bytes) = program.snapshot() else {
         return true;
     };
-    let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
-        return true;
-    };
-    ["sase_states", "window_states", "join_states"].iter().any(|k| {
-        v.get(k)
-            .and_then(|m| m.as_object())
-            .is_some_and(|m| !m.is_empty())
-    })
+    stateful_streams(&bytes).map_or(true, |streams| !streams.is_empty())
 }
 
 /// Take the unit's snapshot standing for stream sequence `seq` and store it.
@@ -8474,7 +8546,7 @@ fn builtin_tools(with_agent: bool) -> Vec<Value> {
         json!({"name": "vejas_graph", "description": "The pipeline graph: sources, flows, composed services, destinations, connectors.", "inputSchema": obj(json!({}), vec![])}),
         json!({"name": "vejas_surface", "description": "The business surface of every flow: mappings, transcoding tables, constants.", "inputSchema": obj(json!({}), vec![])}),
         json!({"name": "vejas_language", "description": "The VejasScript reference: grammar, builtins, and the rules for flow files and connector manifests. Read this before writing any .vjs.", "inputSchema": obj(json!({}), vec![])}),
-        json!({"name": "vejas_vpl_check", "description": "Check a detect unit (a VPL program in detects/ or in a package's detects/, run by the embedded Varpulis engine — ADR-0031): the engine's own verdict, the same refusal a running unit would give. Reads a .vpl file of 1 MiB at most in those directories, and no other file. Returns {ok} or {ok:false, error}.", "inputSchema": obj(json!({"file": {"type": "string", "description": "path of the .vpl file, as detects/<name>.vpl or packages/<pkg>/detects/<name>.vpl"}}), vec!["file"])}),
+        json!({"name": "vejas_vpl_check", "description": "Check a detect unit (a VPL program in detects/ or in a package's detects/, run by the embedded Varpulis engine — ADR-0031): the engine's own verdict, the same refusal a running unit would give. Reads a .vpl file of 1 MiB at most in those directories, and no other file. Returns {ok, warnings}, the engine's warnings as it writes them, or {ok:false, error}.", "inputSchema": obj(json!({"file": {"type": "string", "description": "path of the .vpl file, as detects/<name>.vpl or packages/<pkg>/detects/<name>.vpl"}}), vec!["file"])}),
         json!({"name": "vejas_read", "description": "Read a script file (.vjs) or fixture (.json).", "inputSchema": obj(json!({"path": {"type": "string"}}), vec!["path"])}),
         json!({"name": "vejas_write_flow", "description": "Create or overwrite a .vjs script (parse-validated, hot-reloaded, 1 MiB at most) or a .json fixture. path under flows/, connectors/, or packages/<pkg>/flows|services|fixtures.", "inputSchema": obj(json!({"path": {"type": "string"}, "content": {"type": "string"}}), vec!["path", "content"])}),
         json!({"name": "vejas_set_literal", "description": "Rewrite one literal of the business surface in place (constant, or a table/mapping entry via key).", "inputSchema": obj(json!({"file": {"type": "string"}, "name": {"type": "string"}, "key": {"type": "string", "description": "entry key, or '-' for a whole constant"}, "value": {}}), vec!["file", "name", "value"])}),
@@ -8548,7 +8620,7 @@ fn mcp_call(root: &Path, registry: &Registry, name: &str, args: &Value, flow_fil
             let file = args["file"].as_str().ok_or("file required")?;
             let src = read_detect(root, file)?;
             match check_detect(&src) {
-                Ok(()) => text(json!({"ok": true, "file": file}).to_string()),
+                Ok(warnings) => text(json!({"ok": true, "file": file, "warnings": warnings}).to_string()),
                 Err(e) => text(json!({"ok": false, "file": file, "error": e}).to_string()),
             }
         }
@@ -9985,12 +10057,16 @@ fn main() {
     }
     if args.len() >= 3 && args[1] == "vpl-check" {
         // The embedded engine's own verdict (ADR-0031, point 8): the same
-        // refusal a running detect unit would give.
+        // refusal a running detect unit would give, and its warnings on
+        // stderr before the `ok`.
         match fs::read_to_string(&args[2])
             .map_err(|e| e.to_string())
             .and_then(|s| check_detect(&s))
         {
-            Ok(()) => {
+            Ok(warnings) => {
+                for warning in &warnings {
+                    eprintln!("{warning}");
+                }
                 println!("ok");
                 return;
             }
@@ -10943,6 +11019,80 @@ mod tests {
         assert_eq!(late[0].to_json()["at"], json!(at(6000).timestamp_millis()));
         assert_eq!(again.losses().timer_periods_skipped, 3, "3, 4 and 5 s were skipped");
         assert_eq!(again.next_deadline(), Some(at(7000)));
+    }
+
+    #[test]
+    fn a_detect_check_keeps_the_engines_warnings() {
+        // `.partition_by()` after `.window()`: the engine takes it and says so
+        // (W002), and `vpl-check` and `vejas_vpl_check` pass the text on
+        let warned = "event A:\n    k: int\n\nstream S = A\n    .window(1m)\n    .partition_by(k)\n    .aggregate(n: count())\n    .emit(n: n)\n";
+        let warnings = check_detect(warned).unwrap();
+        assert!(warnings.iter().any(|w| w.contains("warning[W002]")), "{warnings:?}");
+        assert_eq!(check_detect(TIMED).unwrap(), Vec::<String>::new(), "no warning, nothing said");
+    }
+
+    #[test]
+    fn a_start_counts_the_streams_a_snapshot_of_another_version_held() {
+        // v1 keeps state for Counts and Seq; v2 changes Counts, drops Seq and
+        // adds Other. Dropping v1's snapshot resets Counts only: Seq is gone,
+        // and Other held nothing before.
+        let v1 = "event A:\n    k: int\n\nstream Counts = A\n    .window(1m)\n    .aggregate(n: count())\n    .emit(n: n)\n\n\
+                  stream Seq = A as a\n    -> A as b\n    .within(1m)\n    .emit(k: b.k)\n";
+        let v2 = "event A:\n    k: int\n\nstream Counts = A\n    .window(2m)\n    .aggregate(n: count())\n    .emit(n: n)\n\n\
+                  stream Other = A\n    .window(1m)\n    .aggregate(m: count())\n    .emit(m: m)\n";
+        let old = compile_detect(v1).unwrap().snapshot().unwrap();
+        let held = stateful_streams(&old).unwrap();
+        assert_eq!(held.into_iter().collect::<Vec<_>>(), ["Counts", "Seq"], "listed with nothing in flight");
+        assert_eq!(reset_streams(&old, &compile_detect(v2).unwrap()), 1);
+        assert_eq!(reset_streams(&old, &compile_detect(v1).unwrap()), 2, "the same streams under another hash");
+        assert_eq!(reset_streams(b"not json", &compile_detect(v2).unwrap()), 2, "every stream v2 keeps state for");
+        assert_eq!(reset_streams(&old, &compile_detect(TIMED).unwrap()), 0, "no stream in common");
+    }
+
+    #[test]
+    fn a_programs_losses_land_on_their_kinds() {
+        // one call cut, five events a filter cannot judge (no `total`), three
+        // events after their window's result, two whose `ts` is no time: each
+        // count under the kind `metrics::LOSS_KINDS` names, none alike, so
+        // two kinds swapped do not pass
+        let src = "event T:\n    n: int\n    total: float\n\n\
+                   fn f(n: int) -> int:\n    return if n <= 0 then 0 else 1 + f(n - 1)\n\n\
+                   stream Deep = T\n    .emit(v: f(n))\n\n\
+                   stream Big = T\n    .where(total > 100.0)\n    .emit(n: n)\n\n\
+                   stream PerMinute = T\n    .window(1m)\n    .aggregate(c: count())\n    .emit(c: c)\n";
+        let mut program = compile_detect(src).unwrap();
+        for json in [
+            r#"{"n": 1000, "ts": 1790000000000}"#,
+            r#"{"n": 1, "ts": 1790000070000}"#,
+            r#"{"n": 1, "ts": 1790000005000}"#,
+            r#"{"n": 1, "ts": 1790000006000}"#,
+            r#"{"n": 1, "ts": 1790000007000}"#,
+            r#"{"n": 1, "ts": "yesterday", "total": 1.0}"#,
+            r#"{"n": 1, "ts": "today", "total": 1.0}"#,
+        ] {
+            program.feed_json("T", json.as_bytes()).unwrap();
+        }
+        let lost: Vec<(&str, u64)> = metrics::LOSS_KINDS
+            .iter()
+            .copied()
+            .zip(loss_counts(&program.losses()))
+            .filter(|(_, n)| *n > 0)
+            .collect();
+        assert_eq!(
+            lost,
+            [("filters_without_value", 5), ("calls_cut", 1), ("times_unreadable", 2), ("late_events", 3)]
+        );
+    }
+
+    #[test]
+    fn the_losses_line_names_what_was_lost() {
+        let mut total = [0; metrics::LOSS_KINDS.len()];
+        total[0] = 3;
+        total[6] = 2;
+        assert_eq!(
+            losses_line(&total),
+            "the engine lost without an error, since start: runs_dropped=3 late_events=2 (see vejas_detect_losses_total)"
+        );
     }
 
     #[test]

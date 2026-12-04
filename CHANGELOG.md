@@ -241,6 +241,52 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   allowlist does not name, so `cargo test` catches a new route as the e2e
   suite does. The public guide says what the proxy must do about slow
   clients.
+- **The Varpulis engine moves from edee746 to 98183c7** (varpulis #311
+  to #331). What changes for a detect unit:
+  - Its load gives the verdict `vpl-check` gives. The load skipped the
+    engine's validator, so a detect that `vpl-check` refused could still
+    load and run otherwise than written, `.distinct()`, `.limit()`,
+    `.first()` and `.order_by()` among them (E090). It now stops at load
+    and says why. Run `vejas-runtime vpl-check` on each detect before
+    upgrading: what it refuses no longer starts.
+  - New refusals, at load and in `vpl-check`:
+    - E023: an operator that computes after `.emit()` (`.where()`,
+      `.window()`, `.aggregate()`, a second `.emit()`), which acted on
+      nothing the stream outputs, and `.partition_by()` after `.emit()` on
+      a stream without a sequence, which counted every key together;
+    - E024: `.allowed_lateness()` on a stream that reads another stream,
+      which was never applied;
+    - E045: a closure that nothing ends, `A -> all B` without `.within()`,
+      whose runs stayed open until the run cap dropped new ones;
+    - E046: `first(b.x)` or `last(b.x)` after the last step, which had no
+      value (write `first(b).x`);
+    - E090: `.trend_aggregate()`, whose count was not the one its tutorial
+      describes.
+  - An alert's `timestamp` is the later of the time its pattern completed
+    and the latest event it holds. It was the time the pattern completed,
+    which could be before its last event.
+  - A time window files an event where its time puts it, and drops one
+    that comes after its window gave its result, counted in `late_events`.
+    A late event went into the window open when it came, or for a session
+    window into the open session or a session of its own.
+  - An event's time is also read from `timestamp` in RFC 3339, `UtcTime`
+    and `TimeCreated`. One whose time fields hold no time in an accepted
+    form goes at the latest time the unit has read, where it went at its
+    arrival, and the alert it raises carries `@time_unreadable: true`.
+  - The engine's CHANGELOG lists the other results that change, in
+    patterns and in windows.
+- **A detect unit reports eight loss kinds**, four more than before, on
+  `/metrics`, under `losses` in `/topology`, and said on the log and as a
+  `losses` event: `calls_cut` (an evaluation cut at the function call
+  depth limit), `times_unreadable` (an event with no usable time),
+  `late_events` (an event dropped for coming late) and `streams_reset` (a
+  stream that started again without what it held, when a start drops a
+  snapshot of another version of the program). The log line names each
+  kind lost, with its total.
+- **`vpl-check` and `vejas_vpl_check` give the engine's warnings**, which
+  they dropped. `vpl-check` writes each on stderr before its `ok`, and
+  `vejas_vpl_check` returns them in `warnings`. The CI check of every
+  `.vpl` in the repo fails on a warning as on a refusal.
 - **The Varpulis engine moves from 9f11a92 to edee746** (varpulis #309,
   #310). A `NOT` between two steps now works: in `A -> NOT B -> C` the C
   that comes next closes the absence, and a B before it ends the sequence
