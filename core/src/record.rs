@@ -106,8 +106,7 @@ impl<'a> Subjects<'a> {
             return;
         }
         let start = out.len();
-        let shown = scrub.public.as_ref().map_or(subject, |d| d.shown(subject));
-        scrub.write_text(out, shown, false, SUBJECT_MAX);
+        write_subject(out, subject, scrub);
         if self.written.len() < 16 {
             self.written.push((subject, start..out.len()));
         }
@@ -840,6 +839,23 @@ const PUBLIC_TEXT_ATTRS: &[&str] = &[
     "vejas.replay_of",
     "vejas.unit",
 ];
+
+/// The attribute that holds a hop's subject.
+const SUBJECT_ATTR: &str = "messaging.destination.name";
+
+/// Does a record keep this attribute? A public one keeps no text an event may
+/// have made: of the text attributes, the subject, shown as the code declares
+/// it, and those the runtime writes from its own state.
+fn keeps(scrub: &Scrub, key: &str, value: &Attr) -> bool {
+    scrub.public.is_none() || !matches!(value, Attr::Str(_)) || key == SUBJECT_ATTR || PUBLIC_TEXT_ATTRS.contains(&key)
+}
+
+/// A subject as a record writes it: as the code declares it on a public
+/// runtime, masked, and cut at `SUBJECT_MAX`.
+fn write_subject(out: &mut String, subject: &str, scrub: &Scrub) {
+    let shown = scrub.public.as_ref().map_or(subject, |d| d.shown(subject));
+    scrub.write_text(out, shown, false, SUBJECT_MAX);
+}
 
 /// The values the secret stores handed out, found in one pass however many,
 /// in a text as it is and as it reads once its escapes are read.
@@ -3130,6 +3146,56 @@ pub(crate) fn rendered_line(span: &Span, extras: &Extras) -> String {
 
 /// One record, written straight to JSON text: the span's ids, unit, kind,
 /// timing and attributes, then what the hop adds.
+/// What a span takes out of the process, to the OTLP exporter (ADR-0034),
+/// masked as its record is: masks of the exporter's own, refreshed as the
+/// record's are before each batch, so that a span exported is never less
+/// masked than its record. Its name, a unit's, goes as the record writes it.
+pub struct Exported(Scrub);
+
+impl Default for Exported {
+    fn default() -> Exported {
+        Exported(Scrub::new())
+    }
+}
+
+impl Exported {
+    /// Learn the values the stores handed out since the last call, and on a
+    /// public runtime the subjects its code declares.
+    pub fn refresh(&mut self) {
+        self.0.refresh();
+    }
+
+    /// A span's error: its first `most` characters, the cut marked, masked
+    /// as the record masks an error; on a public runtime, its kind only, as
+    /// the record keeps it.
+    pub fn error(&self, error: &str, most: usize) -> String {
+        if self.0.public.is_some() {
+            return public_error(error);
+        }
+        match error.char_indices().nth(most) {
+            Some((cut, _)) => shown_error(&self.0, &format!("{}{CUT_MARK}", &error[..cut])),
+            None => shown_error(&self.0, error),
+        }
+    }
+
+    /// An attribute as the record writes it: a text masked, the subject as
+    /// the record shows it. None for a text a public record keeps none of.
+    pub fn attr<'a>(&self, key: &str, value: &'a Attr) -> Option<Cow<'a, Attr>> {
+        if !keeps(&self.0, key, value) {
+            return None;
+        }
+        let Attr::Str(text) = value else { return Some(Cow::Borrowed(value)) };
+        let mut out = String::with_capacity(text.len() + 16);
+        if key == SUBJECT_ATTR {
+            write_subject(&mut out, text, &self.0);
+        } else {
+            self.0.write_attr(&mut out, value);
+        }
+        let shown: String = serde_json::from_str(&out).unwrap_or_else(|_| TAKEN_OUT.to_string());
+        Some(if shown == *text { Cow::Borrowed(value) } else { Cow::Owned(Attr::Str(shown)) })
+    }
+}
+
 fn render(span: &Span, extras: &Extras, scrub: &Scrub) -> String {
     let mut out = String::with_capacity(512 + extras.weight());
     let mut subjects = Subjects::default();
@@ -3162,7 +3228,7 @@ fn render(span: &Span, extras: &Extras, scrub: &Scrub) -> String {
         None => out.push_str("null"),
     }
     out.push_str(r#","subject":"#);
-    match span.attrs.iter().find(|(key, _)| *key == "messaging.destination.name") {
+    match span.attrs.iter().find(|(key, _)| *key == SUBJECT_ATTR) {
         Some((_, value)) => subjects.write_attr(&mut out, value, scrub),
         None => out.push_str("null"),
     }
@@ -3179,12 +3245,7 @@ fn render(span: &Span, extras: &Extras, scrub: &Scrub) -> String {
         None => out.push_str("null"),
     }
     out.push_str(r#","attributes":{"#);
-    let kept = span.attrs.iter().filter(|(key, value)| {
-        scrub.public.is_none()
-            || !matches!(value, Attr::Str(_))
-            || *key == "messaging.destination.name"
-            || PUBLIC_TEXT_ATTRS.contains(key)
-    });
+    let kept = span.attrs.iter().filter(|(key, value)| keeps(scrub, key, value));
     for (i, (key, value)) in kept.enumerate() {
         if i > 0 {
             out.push(',');
@@ -3192,7 +3253,7 @@ fn render(span: &Span, extras: &Extras, scrub: &Scrub) -> String {
         json_string(&mut out, key);
         out.push(':');
         match value {
-            _ if *key == "messaging.destination.name" => subjects.write_attr(&mut out, value, scrub),
+            _ if *key == SUBJECT_ATTR => subjects.write_attr(&mut out, value, scrub),
             _ => scrub.write_attr(&mut out, value),
         }
     }
@@ -4032,6 +4093,97 @@ mod tests {
         let before = PAIR_PASSES.with(|n| n.get());
         masks.learn_older_forms();
         assert_eq!(PAIR_PASSES.with(|n| n.get()) - before, 0);
+    }
+
+    /// An exported attribute as JSON, as a record writes it.
+    fn exported_attr(exported: &Exported, key: &str, value: &Attr) -> Option<Value> {
+        exported.attr(key, value).map(|a| match &*a {
+            Attr::Str(t) => json!(t),
+            Attr::Static(t) => json!(t),
+            Attr::Computed(t) => json!(&**t),
+            Attr::Int(i) => json!(i),
+            Attr::Bool(b) => json!(b),
+        })
+    }
+
+    #[test]
+    fn what_a_span_takes_out_is_masked_as_its_record_is() {
+        let value = "Ko44-late-export-0044";
+        let s = Span {
+            error: Some(format!("cannot read field \"f\" of \"{value}\", password=hunter2-L44")),
+            attrs: vec![
+                (SUBJECT_ATTR, Attr::Str(format!("vx.in.{value}"))),
+                ("vejas.remember.error", Attr::Str(format!("not written: token={value}x"))),
+                ("vejas.emits", Attr::Int(2)),
+                ("messaging.system", Attr::Static("nats")),
+            ],
+            ..span()
+        };
+        let record: Value = serde_json::from_str(&render(&s, &Extras::new(), &scrub(&[value]))).unwrap();
+        assert!(!record.to_string().contains("Ko44") && !record.to_string().contains("hunter2"), "{record}");
+        let exported = Exported(scrub(&[value]));
+        assert_eq!(json!(exported.error(s.error.as_deref().unwrap(), 1024)), record["error"]);
+        for (key, value) in &s.attrs {
+            assert_eq!(exported_attr(&exported, key, value).as_ref(), Some(&record["attributes"][*key]), "{key}");
+        }
+    }
+
+    #[test]
+    fn an_error_cut_to_leave_loses_the_start_of_a_value_it_ends_in() {
+        let value = "Ko45-late-export-0045-abcdefghij";
+        let exported = Exported(scrub(&[value]));
+        // the 1,024th character falls inside the value
+        let shown = exported.error(&format!("{}{value} and more", "A".repeat(1016)), 1024);
+        assert!(shown.ends_with(&format!("A{TAKEN_OUT}…")) && !shown.contains("Ko45"), "{}", &shown[1000..]);
+        // one that fits leaves whole, and says nothing of a cut
+        assert_eq!(exported.error(&"A".repeat(1024), 1024), "A".repeat(1024));
+    }
+
+    #[test]
+    fn a_public_runtime_exports_what_its_record_keeps() {
+        let mut masks = scrub(&[]);
+        masks.public = Some(Declared::of(vec!["vx.orders.in".into()]));
+        let exported = Exported(masks);
+        // an error's kind, a subject as the code declares it, no text of an event
+        assert_eq!(exported.error("HTTP 503: no room for {\"id\": 7731}", 1024), "HTTP 503");
+        let subject = |s: &str| exported_attr(&exported, SUBJECT_ATTR, &Attr::Str(s.into()));
+        assert_eq!((subject("vx.orders.in"), subject("vx.orders.7731")), (Some(json!("vx.orders.in")), Some(json!(COMPUTED))));
+        assert_eq!(exported_attr(&exported, "vejas.remember.error", &Attr::Str("not written: 7731".into())), None);
+        assert_eq!(exported_attr(&exported, "vejas.unit", &Attr::Str("flow:orders".into())), Some(json!("flow:orders")));
+        assert_eq!(exported_attr(&exported, "vejas.emits", &Attr::Int(3)), Some(json!(3)));
+    }
+
+    #[test]
+    fn a_span_goes_to_the_collector_through_the_masks() {
+        let value = "Ko46-late-export-0046";
+        let failed = |attrs: Vec<(&'static str, Attr)>| Span { error: Some(format!("cannot read \"{value}\"")), attrs, ..span() };
+        let spans = [
+            failed(vec![
+                ("vejas.remember.error", Attr::Str(format!("not written: {value}"))),
+                ("vejas.unit", Attr::Str("flow:orders".into())),
+                (SUBJECT_ATTR, Attr::Str(format!("vx.in.{value}"))),
+                ("vejas.emits", Attr::Int(1)),
+            ]),
+            failed(vec![("vejas.remember.error", Attr::Str("not written".into()))]),
+        ];
+        let body = metrics::otlp_payload(&[], &spans, &Exported(scrub(&[value])));
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert!(!body.contains("Ko46"), "{body}");
+        let first = &v["resourceSpans"][0]["scopeSpans"][0]["spans"][0];
+        assert_eq!(first["status"]["message"], format!("cannot read \"{TAKEN_OUT}\""));
+        // a public runtime's: what its record leaves out is not sent, and
+        // the body is JSON all the same
+        let mut masks = scrub(&[value]);
+        masks.public = Some(Declared::of(Vec::new()));
+        let body = metrics::otlp_payload(&[], &spans, &Exported(masks));
+        let v: Value = serde_json::from_str(&body).unwrap_or_else(|e| panic!("{e}: {body}"));
+        let keys = |i: usize| -> Vec<String> {
+            let attrs = v["resourceSpans"][0]["scopeSpans"][0]["spans"][i]["attributes"].as_array().unwrap();
+            attrs.iter().map(|a| a["key"].as_str().unwrap().to_string()).collect()
+        };
+        assert_eq!(keys(0), ["vejas.unit", SUBJECT_ATTR, "vejas.emits", "error.type", "error.message"]);
+        assert_eq!(keys(1), ["error.type", "error.message"]);
+        assert_eq!(v["resourceSpans"][0]["scopeSpans"][0]["spans"][1]["status"]["message"], "failed");
     }
 
     fn rendered(span: &Span, extras: Extras, secrets: &[&str]) -> Value {

@@ -252,6 +252,13 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   it in that form when it is masked again, and masks it whole. A value that
   holds more than three values handed out before it is found too: a text
   masked again is read again while a pass changes it, four times at most.
+- **A span leaves the process masked as its record is.** The OTLP exporter
+  sends a span's error cut to 1,024 characters, the cut marked with `…`,
+  then masked as the trace record masks an error, and its text attributes
+  masked as the record writes them, the subject included. On a public
+  runtime it sends what the public record keeps: an error's kind, the
+  subject as the code declares it, and no other text an event may have
+  made. The exporter used to send both as they were.
 - **Each call of the agent leaves a trace** (the review of ADR-0045 point
   7). Each call and each request on `VEJAS_AGENT_TOKEN`, a refused one
   included, leaves a line in the log, with the tool, the method or the
