@@ -237,6 +237,31 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   them word for word, and a unit test fails when they drift apart.
 
 ### Security
+- **A value cut short is masked whole.** A text cut inside a longer one ends
+  what it kept with `…`: an error that names a value did already, and now an
+  excerpt of an answer in an error and a dry run's answer do too. Wherever
+  such a cut ends in a value handed out, as it is or once its escapes are
+  read, the masks take out the start of it, whenever the value was handed
+  out. A dead letter's payload cut to fit the letter is masked as the start
+  of a longer text, and ends with `…`, as one past 16 KiB did. The call a
+  shown run could not make is masked as an error is.
+- **A value masked in part before it was handed out is found.** A rule on
+  names masks a credential's value up to where such a value ends, an `&`
+  after `password=` or an `@` in a URL's user info, and a longer value kept
+  the rest shown. A result kept before the value was handed out now finds
+  it in that form when it is masked again, and masks it whole. A form that
+  shows fewer than 4 bytes of the value, a mask and the `&` or line break
+  the value ends with, is not looked for: texts that hold none of the
+  value keep the byte after each mask. A value that holds more than three
+  values handed out before it is found too: a text masked again is read
+  again while a pass changes it, four times at most.
+- **A span leaves the process masked as its record is.** The OTLP exporter
+  sends a span's error cut to 1,024 characters, the cut marked with `…`,
+  then masked as the trace record masks an error, and its text attributes
+  masked as the record writes them, the subject included. On a public
+  runtime it sends what the public record keeps: an error's kind, the
+  subject as the code declares it, and no other text an event may have
+  made. The exporter used to send both as they were.
 - **Each call of the agent leaves a trace** (the review of ADR-0045 point
   7). Each call and each request on `VEJAS_AGENT_TOKEN`, a refused one
   included, leaves a line in the log, with the tool, the method or the

@@ -194,7 +194,14 @@ pub(crate) fn excerpt(url: &str, body: &[u8], most: usize, also: &[&str]) -> Str
     // ran past that cut would show its start
     let read = String::from_utf8_lossy(&body[..body.len().min(window)]);
     let text = crate::record::shown().text(&read, body.len() > window);
-    masked_start(&text, &values, most).0.trim().to_string()
+    let (start, cut) = masked_start(&text, &values, most);
+    let mut excerpt = start.trim().to_string();
+    // the cut says so: an error goes on after it, and the masks that read the
+    // error again find the start of a value it stops in (record.rs, `CUT_MARK`)
+    if (cut || body.len() > window) && !excerpt.is_empty() {
+        excerpt.push('…');
+    }
+    excerpt
 }
 
 /// A date, a time or a version, which no credential is: `api-version=2024-02-01`
@@ -817,7 +824,7 @@ mod tests {
         let e = excerpt(&url, body.as_bytes(), 300, &[]);
         assert!(!e.contains("Zq9Zq9"), "{e}");
         // the cut falls inside it: what follows is past the excerpt
-        assert!(e.ends_with("<masked>"), "{e}");
+        assert!(e.ends_with("<masked>…"), "{e}");
     }
 
     #[test]
@@ -827,6 +834,20 @@ mod tests {
         assert_eq!(e, "Resource not found for segment 'A_BusinessPartnerX'");
         let e = excerpt("https://graph.x/v1.0/deviceManagement/managedDevices", b"no deviceManagement here", 300, &[]);
         assert_eq!(e, "no deviceManagement here");
+    }
+
+    #[test]
+    fn an_excerpt_says_where_it_was_cut() {
+        let value = "Kx40-late-excerpt-0040-abcdef";
+        let body = format!("{}{value} and more", "a".repeat(290));
+        let e = excerpt("http://h/x", body.as_bytes(), 300, &[]);
+        assert!(e.ends_with("Kx40-late-…"), "{e}");
+        assert!(!excerpt("http://h/x", b"short and whole", 300, &[]).ends_with('…'));
+        // handed out once the error was made: an error that goes on after
+        // the excerpt loses the start of it all the same
+        crate::secrets::hand_out(value);
+        let shown = crate::record::shown().error(&format!("HTTP 400: {e} (attempt 5)"));
+        assert!(!shown.contains("Kx40"), "{shown}");
     }
 
     #[test]
@@ -854,14 +875,14 @@ mod tests {
         // an echo across the cut is masked whole
         let body = format!("{}LIT-K3Y-SPLIT and more", "x".repeat(295));
         let e = excerpt(url, body.as_bytes(), 300, &[]);
-        assert!(e.ends_with("<masked>") && !e.contains("LIT"), "{e}");
+        assert!(e.ends_with("<masked>…") && !e.contains("LIT"), "{e}");
         // and one after the cut is not shown at all
         let body = format!("key=LIT-K3Y-SPLIT {} LIT-K3Y-SPLIT&units=metric", "y".repeat(300));
         let e = excerpt(url, body.as_bytes(), 300, &[]);
         assert!(!e.contains("LIT") && !e.contains("metri"), "{e}");
         // a cut inside a character backs off to its start
         let e = excerpt(url, "ééé".as_bytes(), 3, &[]);
-        assert_eq!(e, "é");
+        assert_eq!(e, "é…");
     }
 
     #[test]

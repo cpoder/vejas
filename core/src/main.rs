@@ -257,17 +257,20 @@ fn as_shown_with(mut v: Value, scrub: &record::Shown) -> Value {
     fn walk(v: &mut Value, scrub: &record::Shown) {
         match v {
             Value::Object(o) => {
+                // a dead letter whose payload was cut to fit it
+                let cut = o.get("cut") == Some(&Value::Bool(true));
                 for (k, x) in o.iter_mut() {
                     match (k.as_str(), &mut *x) {
                         // the start of a longer text: a hop's payload, a sink's answer
                         ("preview" | "response", Value::String(s)) => *s = scrub.text(s, true),
-                        // what failed, which may quote the start of an answer
-                        ("error" | "last_error" | "detail", Value::String(s)) => *s = scrub.error(s),
+                        // what failed, which may quote the start of an answer;
+                        // the call a shown run could not make, with its arguments
+                        ("error" | "last_error" | "detail" | "not_recorded", Value::String(s)) => *s = scrub.error(s),
                         // where it went: a subject can carry a value of the event
                         ("subject" | "original_subject", Value::String(s)) => *s = scrub.text(s, false),
                         // what went through: a dead letter's payload, as the
                         // record keeps a payload; an emitted event's, whole
-                        ("payload", Value::String(s)) => *s = scrub.payload(s),
+                        ("payload", Value::String(s)) => *s = scrub.payload(s, cut),
                         // given whole, so that it is not held twice
                         ("payload" | "event", x) => {
                             let shown = scrub.json_owned(x.take());
@@ -11092,6 +11095,25 @@ mod tests {
         let payload = letters["dead_letters"][0]["payload"].as_str().unwrap();
         assert!(payload.len() < 17_000 && payload.ends_with('…'), "{}", payload.len());
         assert!(!payload.contains("k-998877") && payload.contains("<masked>"), "{}", &payload[..60]);
+    }
+
+    #[test]
+    fn a_dead_letter_cut_to_fit_loses_the_start_of_a_value_it_ends_in() {
+        let value = "Kd38-late-letter-0038";
+        crate::secrets::hand_out(value);
+        // a text cut to fit the letter, well under what the record keeps of one
+        let cut = json!({"dead_letters": [{"seq": 15, "payload": "seen Kd38-late-le", "cut": true}]});
+        let payload = as_shown(cut)["dead_letters"][0]["payload"].as_str().unwrap().to_string();
+        assert!(!payload.contains("Kd38") && payload.ends_with('…'), "{payload}");
+    }
+
+    #[test]
+    fn the_call_a_shown_run_could_not_make_is_masked() {
+        let value = "Kn39-late-call-0039";
+        crate::secrets::hand_out(value);
+        let result = json!({"before": {"emits": [], "error": null, "not_recorded": "get_limit(id: \"Kn39-late-call-0039\")"}});
+        let shown = as_shown(result).to_string();
+        assert!(!shown.contains("Kn39"), "{shown}");
     }
 
     #[test]

@@ -799,6 +799,7 @@ pub fn otlp_init() {
         eprintln!("[vejas] OTLP traces -> {}", shown(&config.url));
         let spawned = std::thread::Builder::new().name("otlp-export".into()).spawn(move || {
             let agent = export_agent(&config);
+            let mut masks = crate::record::Exported::default();
             let mut batch: Vec<Span> = Vec::with_capacity(config.batch);
             let mut oldest: Option<Instant> = None;
             let mut last_report: Option<Instant> = None;
@@ -825,14 +826,14 @@ pub fn otlp_init() {
                     batch.push(s);
                     oldest.get_or_insert_with(Instant::now);
                     if batch.len() >= config.batch {
-                        ship(&agent, &config, &mut batch, &mut last_report);
+                        ship(&agent, &config, &mut batch, &mut last_report, &mut masks);
                         oldest = None;
                     }
                 }
                 let flushing = flush > FLUSH_DONE.load(Ordering::SeqCst);
                 let due = oldest.is_some_and(|t| t.elapsed() >= config.delay);
                 if !batch.is_empty() && (flushing || due) {
-                    ship(&agent, &config, &mut batch, &mut last_report);
+                    ship(&agent, &config, &mut batch, &mut last_report, &mut masks);
                     oldest = None;
                 }
                 if flushing {
@@ -875,9 +876,17 @@ pub fn otlp_flush(within: Duration) {
 }
 
 /// Export one batch, count the outcome, and say so in the log at most once a
-/// minute: a dead collector must not flood it.
-fn ship(agent: &ureq::Agent, config: &ExportConfig, batch: &mut Vec<Span>, last_report: &mut Option<Instant>) {
-    let body = otlp_payload(&config.resource, batch);
+/// minute: a dead collector must not flood it. The masks learn first the
+/// values handed out before the batch's hops ended, as the record's do.
+fn ship(
+    agent: &ureq::Agent,
+    config: &ExportConfig,
+    batch: &mut Vec<Span>,
+    last_report: &mut Option<Instant>,
+    masks: &mut crate::record::Exported,
+) {
+    masks.refresh();
+    let body = otlp_payload(&config.resource, batch, masks);
     let n = batch.len() as u64;
     batch.clear();
     let failure = match export(agent, config, &body) {
@@ -999,10 +1008,15 @@ pub fn span(s: Span) {
     }
 }
 
+/// The characters of a span's error that leave the process, at most: cut
+/// there, the cut marked, then masked as the record masks an error.
+const ERROR_MOST: usize = 1024;
+
 /// The OTLP/HTTP JSON body for a batch, written straight into one string: the
 /// exporter thread runs this for every span, and a `serde_json::Value` tree per
-/// span cost several times the write.
-fn otlp_payload(resource: &[(String, String)], spans: &[Span]) -> String {
+/// span cost several times the write. What a span carries of the data, its
+/// error and its text attributes, is masked as its record is (`masks`).
+pub(crate) fn otlp_payload(resource: &[(String, String)], spans: &[Span], masks: &crate::record::Exported) -> String {
     use std::fmt::Write as _;
     let mut out = String::with_capacity(256 + spans.len() * 640);
     out.push_str(r#"{"resourceSpans":[{"resource":{"attributes":["#);
@@ -1032,16 +1046,19 @@ fn otlp_payload(resource: &[(String, String)], spans: &[Span]) -> String {
             s.start_nanos,
             s.end_nanos.max(s.start_nanos)
         );
-        for (j, (k, v)) in s.attrs.iter().enumerate() {
-            if j > 0 {
+        let mut written = 0;
+        for (k, v) in &s.attrs {
+            let Some(v) = masks.attr(k, v) else { continue };
+            if written > 0 {
                 out.push(',');
             }
-            attribute(&mut out, k, v);
+            attribute(&mut out, k, &v);
+            written += 1;
         }
         match &s.error {
             Some(e) => {
-                let message: String = e.chars().take(1024).collect();
-                if !s.attrs.is_empty() {
+                let message = masks.error(e, ERROR_MOST);
+                if written > 0 {
                     out.push(',');
                 }
                 attribute(&mut out, "error.type", &Attr::Static("_OTHER"));
@@ -1220,7 +1237,7 @@ mod tests {
         let child = hop.child();
         let ok = Span::hop(&child, Kind::Internal, "invoke p:s", 2);
         let resource = vec![("service.name".to_string(), "vejas".to_string())];
-        let body = otlp_payload(&resource, &[failed, ok]);
+        let body = otlp_payload(&resource, &[failed, ok], &crate::record::Exported::default());
         let v: serde_json::Value = serde_json::from_str(&body).unwrap();
         let spans = &v["resourceSpans"][0]["scopeSpans"][0]["spans"];
         let (first, second) = (&spans[0], &spans[1]);
@@ -1258,7 +1275,7 @@ mod tests {
             .attr("vejas.ok", true)
             .attr("vejas.n", -3i64)
             .failed(nasty);
-        let body = otlp_payload(&[("service.name".into(), nasty.into())], &[span]);
+        let body = otlp_payload(&[("service.name".into(), nasty.into())], &[span], &crate::record::Exported::default());
         let v: serde_json::Value = serde_json::from_str(&body).expect("valid JSON");
         let s = &v["resourceSpans"][0]["scopeSpans"][0]["spans"][0];
         assert_eq!(s["name"], nasty);
@@ -1272,7 +1289,8 @@ mod tests {
         assert_eq!(value("error.type")["stringValue"], "_OTHER");
         assert_eq!(v["resourceSpans"][0]["resource"]["attributes"][0]["value"]["stringValue"], nasty);
         // An empty batch is still a valid request body.
-        let empty: serde_json::Value = serde_json::from_str(&otlp_payload(&[], &[])).unwrap();
+        let empty: serde_json::Value =
+            serde_json::from_str(&otlp_payload(&[], &[], &crate::record::Exported::default())).unwrap();
         assert_eq!(empty["resourceSpans"][0]["scopeSpans"][0]["spans"], serde_json::json!([]));
     }
 
@@ -1318,6 +1336,46 @@ mod tests {
         assert!(error.starts_with("HTTP 302 from 127.0.0.1:"), "{error}");
         assert!(error.contains("a redirect, not followed, since the headers would go along"), "{error}");
         assert!(far.accept().is_err(), "the far host was called");
+    }
+
+    #[test]
+    fn a_batch_leaves_masked_by_the_values_handed_out_before_it() {
+        use std::io::{Read as _, Write as _};
+        let value = "Ko47-late-export-0047";
+        // the exporter's masks are made at its start, before any value
+        let mut masks = crate::record::Exported::default();
+        crate::secrets::hand_out(value);
+        let collector = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = collector.local_addr().unwrap().port();
+        let received = std::thread::spawn(move || {
+            let (mut stream, _) = collector.accept().unwrap();
+            let (mut request, mut buf) = (Vec::new(), [0u8; 4096]);
+            // the head, then the body its length gives
+            loop {
+                let n = stream.read(&mut buf).unwrap();
+                request.extend_from_slice(&buf[..n]);
+                let text = String::from_utf8_lossy(&request).into_owned();
+                let whole = text.find("\r\n\r\n").is_some_and(|end| {
+                    let length = text[..end]
+                        .lines()
+                        .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse().unwrap_or(0)))
+                        .unwrap_or(0);
+                    request.len() >= end + 4 + length
+                });
+                if whole || n == 0 {
+                    break;
+                }
+            }
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
+            String::from_utf8_lossy(&request).into_owned()
+        });
+        let endpoint = format!("http://127.0.0.1:{at}");
+        let config = export_config(|k| (k == "OTEL_EXPORTER_OTLP_ENDPOINT").then(|| endpoint.clone())).unwrap();
+        let hop = crate::trace::Hop::begin(None);
+        let mut batch = vec![Span::hop(&hop, Kind::Consumer, "flow:x", 1).failed(format!("cannot read {value}"))];
+        ship(&export_agent(&config), &config, &mut batch, &mut None, &mut masks);
+        let request = received.join().unwrap();
+        assert!(request.contains("cannot read <secret>") && !request.contains("Ko47"), "{request}");
     }
 
     #[test]
