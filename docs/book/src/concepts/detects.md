@@ -45,12 +45,19 @@ machine it connected to: one alert, on `vx.alerts.lateral`.
   order: a sequence across two subjects is judged in the order the events
   were published, also when a backlog is replayed after a restart. Several
   subjects need NATS 2.10 or newer.
-- **Time is event time.** A payload's `@timestamp` (RFC 3339), else its
-  `ts` or `timestamp` (epoch milliseconds), is the event's time. Every
-  `.within()` and window is judged against it, never against the clock, so
-  a replay of the same events gives the same alerts. A payload without any
-  of them is stamped on arrival. A `timer()` is the one thing that runs on
-  the wall clock (see [Timers](#timers)).
+- **Time is event time.** The first of these fields that holds a time in
+  its form is the event's time: `@timestamp` (RFC 3339), `ts` (epoch
+  milliseconds), `timestamp` (epoch milliseconds or RFC 3339), `UtcTime`
+  (RFC 3339, or a date and time without an offset, read as UTC) and
+  `TimeCreated` (RFC 3339). Every `.within()` and window is judged against
+  it, never against the clock, so a replay of the same events gives the
+  same alerts. A payload without any of them is stamped on arrival. One
+  whose time fields hold no time in these forms goes at the latest time
+  the unit has read, moves no clock, and the alert it raises carries
+  `@time_unreadable: true`. A `timer()` is the one thing that runs on the
+  wall clock (see [Timers](#timers)).
+- **An alert's `timestamp`** is the later of the time its pattern
+  completed and the latest event it holds.
 - **A window closes when the event time of the types feeding it passes its
   end**: on any event of those types, not only one of the window's own. A
   brute force counted per address on Security events is raised by the next
@@ -223,7 +230,9 @@ was to close it, and one that closed inside the replay window emits again —
 at least once, like every unit
 ([ADR-0002](../../../adr/0002-nats-only-infrastructure.md)). A snapshot of
 another version of the program is ignored (the state of one program is not
-the state of another) and the unit starts empty at its ack floor. A
+the state of another) and the unit starts empty at its ack floor: each
+stream that both versions keep state for starts again without what it
+held, counted in `streams_reset` (below). A
 **stateless** detection (a threshold, a filter) keeps no snapshot and
 resumes at its ack floor, as a flow does.
 
@@ -247,31 +256,43 @@ it would have found is lost. `VEJAS_DETECT_MAX_RUNS` sets the cap for every
 detect unit of the runtime; size it from the formula below, and partition
 before you raise it.
 
-Four counters say what was lost without an error, per unit, on `/metrics`
+Eight counters say what was lost without an error, per unit, on `/metrics`
 as `vejas_detect_losses_total{unit, kind}` and under `losses` in
-`/topology`:
+`/topology`, one per kind:
 
-- `runs_dropped`: sequences never opened because the cap was reached;
+- `runs_dropped`: sequences never opened because the cap was reached.
 - `runs_evicted`: open sequences closed early to make room (only under an
-  eviction strategy, not the default);
-- `filters_without_value`: events a `.where()` could not judge, a field
-  missing or of another type, and took as not matching. On a source that
-  mixes event shapes this is the normal course; it says how often;
+  eviction strategy, not the default).
+- `filters_without_value`: events a `.where()` or a step's condition could
+  not judge, a field missing or of another type, and took as not matching.
 - `timer_periods_skipped`: timer periods that came due while the unit was
   late or down, and did not fire on their own (see [Timers](#timers)).
+- `calls_cut`: evaluations that failed because a function call nested past
+  the engine's limit (256 calls): a condition that matched nothing, an
+  emit that gave nothing.
+- `times_unreadable`: events whose time fields hold no time in an accepted
+  form, placed at the latest time the unit has read.
+- `late_events`: events dropped for coming late, after the window they
+  belong to gave its result, or behind a stream's `.allowed_lateness()`.
+- `streams_reset`: streams that started again without what they held,
+  because the unit dropped a snapshot of another version of its program.
 
 The totals count since the runtime started and do not go back when a unit
-restarts or reloads. A loss of runs or of timer periods is also said: the
-first, then at most one a minute (a loss held back is said once the minute
-has passed), as a line on the log and a `losses` event on
-`<root>.flow.events` with the four totals. A skipped period means the unit
-was late, which is worth a warning. `filters_without_value` is counted, not
-said.
+restarts or reloads. Every kind but `filters_without_value` is also said:
+the first, then at most one a minute (a loss held back is said once the
+minute has passed), as a line on the log naming each kind lost with its
+total, and a `losses` event on `<root>.flow.events` with the eight totals.
+`filters_without_value` is counted, not said: on a source that mixes event
+shapes it is the normal course, and the count says how often.
 
 The engine refuses at load what it would not run: `import`, `context`,
 `.enrich()` and `.alert(webhook: ...)` are errors (E100, E101, E103, E104),
 not warnings, and so is a `timer()` whose period or `initial_delay` is not a
-duration literal, or whose period is zero (E102).
+duration literal, or whose period is zero (E102). The load runs the
+engine's validator too, so a unit refuses what `vpl-check` refuses: an
+operator after `.emit()` that would act on nothing it outputs (E023), a
+closure that nothing ends (E045), an operator the engine does not run as
+documented (E090), and the others the engine lists.
 
 ## What it costs
 
@@ -354,8 +375,9 @@ in the trace; it does not yet draw them in the pipeline graph.
 ## Tools
 
 - `vejas-runtime vpl-check <file>` — the engine's verdict, `ok` or the
-  refusal, exit code to match; the same check every `.vpl` in the repo gets
-  in CI.
+  refusal, exit code to match, with the engine's warnings on stderr before
+  the `ok`; the same check every `.vpl` in the repo gets in CI, where a
+  warning fails it as a refusal does.
 - `vejas_vpl_check` over MCP — the same verdict for an agent writing a
-  detect unit.
+  detect unit, with the warnings in `warnings`.
 - The Varpulis LSP and VS Code grammar work on `.vpl` files as they are.
