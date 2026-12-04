@@ -37,12 +37,38 @@ impl Driver for SlackOut {
                 .unwrap_or_else(|| String::from_utf8_lossy(data).into_owned());
             if webhook.is_empty() {
                 eprintln!("[{name}] DRY-RUN would post: {text}");
-                Ok(Some(format!("DRY-RUN: {}", text.chars().take(160).collect::<String>())))
+                Ok(Some(dry_run(&text)))
             } else {
                 let payload = serde_json::json!({ "text": text }).to_string();
                 let headers = [("Content-Type".to_string(), "application/json".to_string())];
                 http_post(&webhook, &headers, payload.as_bytes(), Some(trace)).map(answer_text)
             }
         })
+    }
+}
+
+/// What a sink with no webhook answers: the start of the text it would post.
+/// A text cut says so, for the masks that read the answer as whole to find
+/// a value it stops in (record.rs, `CUT_MARK`).
+fn dry_run(text: &str) -> String {
+    let shown: String = text.chars().take(160).collect();
+    let mark = if shown.len() < text.len() { "…" } else { "" };
+    format!("DRY-RUN: {shown}{mark}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_dry_run_says_where_it_cut_the_text() {
+        let value = "Kr41-late-dry-run-0041-abcdef";
+        let answer = dry_run(&format!("{}{value}", "a".repeat(150)));
+        assert!(answer.ends_with("Kr41-late-…"), "{answer}");
+        assert_eq!(dry_run("short"), "DRY-RUN: short");
+        // handed out once the answer was made, and read as a whole answer is
+        crate::secrets::hand_out(value);
+        let shown = crate::record::shown().text(&answer, false);
+        assert!(!shown.contains("Kr41"), "{shown}");
     }
 }

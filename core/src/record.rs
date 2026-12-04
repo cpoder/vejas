@@ -642,15 +642,57 @@ const DEPTH_MAX: u16 = 100;
 /// in the start of, from this many bytes of it.
 const PREFIX_MIN: usize = 4;
 
+/// What marks where a text was cut inside a longer one: an error's brief of a
+/// value, the call it names, the start of an answer it quotes. What comes
+/// after it is not what came after the cut.
+const CUT_MARK: &str = "…";
+
+/// The most bytes an escape cut short can take before a cut: an `&` and the
+/// start of an entity's name.
+const CUT_ESCAPE_MOST: usize = 1 + ENTITY_MOST;
+
 /// How many values one may hold for its older forms to be each set of them
 /// taken out (`Scrub::learn_older_forms`).
 const OLDER_HELD_MAX: usize = 3;
+
+/// How many times a text masked again (`Shown::again`) is read at most. A
+/// pass that takes out a value may leave a value that holds it as older masks
+/// left it, which the next pass finds: values held in values, three deep.
+const AGAIN_PASSES: usize = 4;
+
+/// Where a value stands after a credential's key, in the places the rules on
+/// names read one (`PAIRS`): what comes before it and after it, and the bytes
+/// it must hold for the rule to end it inside of itself. A value that holds
+/// one, an `&` after `key=`, a `:` or an `@` in a URL's user info, is masked
+/// up to there, and what follows stays as it was (`Scrub::learn_older_forms`).
+const AROUND: [(&str, &str, &[u8]); 8] = [
+    // key=value: a query, a form, a connection string (`eq_end`)
+    ("password=", "", b"&;,\"'<>\r\n \t"),
+    // Key: value: a header, YAML (`colon_value`)
+    ("password: ", "", b"\r\n\"'"),
+    // "key": "value", in JSON that does not parse (`json_end`)
+    ("\"password\": \"", "\"", b"\""),
+    // 'key': value, a Python dict (`loose_end`)
+    ("'password': ", "", b",}])\"' \t\r\n\x0c"),
+    // --key value: a command line, quoted in an error that says how it ended
+    ("--password ", ": exit 2", b"\"' \t\r\n\x0c"),
+    // <key>value, an element left open (`xml_end`)
+    ("<password>", "", b"<"),
+    // a URL's user info, the whole of it, and its password with the host in
+    // it (`userinfo`): a value that runs from the user to the host is found
+    // as both
+    ("https://", "@h/", b":"),
+    ("https://u:", "/x", b"@"),
+];
 
 #[cfg(test)]
 thread_local! {
     /// The passes over the pairs of a text (`Scrub::pair_cuts`), counted
     /// for the tests.
     static PAIR_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The places read for the start of a value a text ends in
+    /// (`Scrub::start_at_end`), counted for the tests.
+    static PLACES_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// What JSON masked before may hold that masks it now, whatever the value
@@ -820,6 +862,9 @@ enum Vault {
         /// index: a value as older masks left it, its credential pairs
         /// masked (`Scrub::learn_older_forms`).
         masked: Vec<bool>,
+        /// Whether one of them holds `CUT_MARK`: the start of one before a
+        /// mark may then run across the marks before it.
+        holds_mark: bool,
     },
     /// They could not be indexed: every string is kept out, whole.
     Unusable,
@@ -857,6 +902,7 @@ impl Vault {
                 longest: values.iter().map(String::len).max().unwrap_or(0),
                 documents: values.iter().map(|v| is_document(v)).collect(),
                 masked: values.iter().map(|v| masked.contains(v)).collect(),
+                holds_mark: values.iter().any(|v| v.contains(CUT_MARK)),
                 values,
                 starts,
                 numbers,
@@ -1361,12 +1407,19 @@ impl Scrub {
         let Vault::Values { values, numbers, .. } = &*self.vault else {
             return matches!(*self.vault, Vault::Unusable);
         };
-        // a value starts as it does, or, in a string, as JSON writes it
+        // a value starts as it does, or, in a string, as JSON writes it; a
+        // form older masks left of one (`learn_older_forms`) is found by what
+        // follows what they wrote first, which any masked text may hold
         let heads = self.heads.get_or_init(|| {
             let heads = values.iter().flat_map(|v| {
+                let mut after = v.as_str();
+                while let Some(rest) = after.strip_prefix(MASKED).or_else(|| after.strip_prefix(TAKEN_OUT)) {
+                    after = rest;
+                }
+                let v = if after.is_empty() { v.as_str() } else { after };
                 let written = serde_json::to_string(v).unwrap_or_default();
                 let written = written.get(1..written.len().saturating_sub(1)).unwrap_or_default();
-                [v.as_str(), written].map(|v| v.as_bytes()[..v.len().min(PREFIX_MIN)].to_vec())
+                [v, written].map(|v| v.as_bytes()[..v.len().min(PREFIX_MIN)].to_vec())
             });
             AhoCorasick::new(heads).ok()
         });
@@ -1378,10 +1431,12 @@ impl Scrub {
     /// Each value as older masks may have left it, in a text masked before
     /// it was handed out, joins the values: with the values it holds taken
     /// out, each set of them, or all of them when it holds more than
-    /// `OLDER_HELD_MAX`, and its credential pairs masked or not. A text
-    /// masked again finds the value so, and takes it out whole: masked, as
-    /// a first mask shows a value with a credential's in it, when its
-    /// credential pairs were.
+    /// `OLDER_HELD_MAX`, and its credential pairs masked or not; and as a
+    /// rule on names leaves it after a credential's key, where it masks it
+    /// in part (`forms_around`), with the values it holds taken out or not.
+    /// A text masked again finds the value so, and takes it out whole:
+    /// masked, as a first mask shows a value with a credential's in it, when
+    /// a rule masked it or its credential pairs.
     fn learn_older_forms(&mut self) {
         let Vault::Values { finder, values, .. } = &*self.vault else { return };
         let (mut forms, mut masked) = (Vec::new(), HashSet::new());
@@ -1391,6 +1446,14 @@ impl Scrub {
                 .filter(|m| m.pattern().as_usize() != i)
                 .map(|m| (m.pattern().as_usize(), Cut { start: m.start(), end: m.end(), with: With::Secret }))
                 .collect();
+            let mut around = self.forms_around(value, &[]);
+            if !inner.is_empty() {
+                around.extend(self.forms_around(value, &inner.iter().map(|&(_, c)| c).collect::<Vec<_>>()));
+            }
+            for form in around {
+                masked.insert(form.clone());
+                forms.push(form);
+            }
             let mut pairs = Vec::new();
             self.pair_cuts(value, false, &mut pairs);
             if inner.is_empty() && pairs.is_empty() {
@@ -1424,6 +1487,33 @@ impl Scrub {
         }
     }
 
+    /// What the rules on names leave of `value` in each place `AROUND` gives
+    /// one, the values it holds at `taken` taken out: each that masks it in
+    /// part, and leaves the rest of it shown. A place where the value holds
+    /// none of the bytes that end one is not read.
+    fn forms_around(&self, value: &str, taken: &[Cut]) -> Vec<String> {
+        let mut forms: Vec<String> = Vec::new();
+        for (before, after, ends) in AROUND {
+            if !value.bytes().any(|b| ends.contains(&b)) {
+                continue;
+            }
+            let text = [before, value, after].concat();
+            let mut cuts = Vec::new();
+            self.pair_cuts(&text, false, &mut cuts);
+            if cuts.is_empty() {
+                continue;
+            }
+            let at = before.len();
+            cuts.extend(taken.iter().map(|c| Cut { start: c.start + at, end: c.end + at, with: c.with }));
+            let shown = apply(&text, cuts);
+            let Some(form) = shown.strip_prefix(before).and_then(|s| s.strip_suffix(after)) else { continue };
+            if form != MASKED && form != value && !forms.iter().any(|f| f == form) {
+                forms.push(form.to_string());
+            }
+        }
+        forms
+    }
+
     /// Does `text` hold a value handed out?
     fn holds_secret(&self, text: &str) -> bool {
         match &*self.vault {
@@ -1442,18 +1532,67 @@ impl Scrub {
         self.vault.cuts(text, views, With::Secret, cuts);
     }
 
+    /// Where `bytes`, from `from` on, end in the start of a value handed out,
+    /// `PREFIX_MIN` bytes of it or more: the first place one starts, so that
+    /// the longest start goes.
+    fn start_at_end(&self, bytes: &[u8], from: usize) -> Option<usize> {
+        let Vault::Values { values, starts, longest, .. } = &*self.vault else { return None };
+        (from.max(bytes.len().saturating_sub(longest.saturating_sub(1)))..bytes.len()).find(|&i| {
+            #[cfg(test)]
+            PLACES_READ.with(|n| n.set(n.get() + 1));
+            let Some(ids) = bytes.get(i..i + PREFIX_MIN).and_then(|head| starts.get(head)) else { return false };
+            let tail = &bytes[i..];
+            ids.iter().any(|&id| values[id].len() > tail.len() && values[id].as_bytes().starts_with(tail))
+        })
+    }
+
+    /// Where a text was cut inside it, at each `CUT_MARK`: the start of a
+    /// value handed out that ends right before one, `PREFIX_MIN` bytes of it
+    /// or more, as it is or once its escapes are read, goes, as it goes at the
+    /// end of a cut text (`vault_start_at_end`). So does an escape the cut
+    /// stopped inside of, and a character it cut in two. What lies between
+    /// two marks is read once, unless a value holds a mark itself.
+    fn mark_cuts(&self, text: &str, views: &[View], cuts: &mut Vec<Cut>) {
+        let Vault::Values { holds_mark, .. } = &*self.vault else { return };
+        static MARKS: OnceLock<AhoCorasick> = OnceLock::new();
+        let marks = MARKS.get_or_init(|| AhoCorasick::new([CUT_MARK]).expect("one mark is a valid pattern"));
+        // a character cut in two, as a lossy reading writes it
+        const CUT_CHAR: [u8; 3] = [0xEF, 0xBF, 0xBD];
+        let read = std::iter::once((text.as_bytes(), None)).chain(views.iter().map(|v| (&v.bytes[..], Some(&v.spans[..]))));
+        for (bytes, spans) in read {
+            let mut after = 0;
+            for found in marks.find_iter(bytes) {
+                let mark = found.start();
+                let from = if *holds_mark { 0 } else { after };
+                after = found.end();
+                let mut end = mark;
+                while end >= from + CUT_CHAR.len() && bytes[end - CUT_CHAR.len()..end] == CUT_CHAR {
+                    end -= CUT_CHAR.len();
+                }
+                let before = &bytes[..end];
+                let escape = (end.saturating_sub(CUT_ESCAPE_MOST).max(from)..end)
+                    .find(|&i| matches!(bytes[i], b'\\' | b'%' | b'&') && matches!(escape_at(before, i), Escape::Cut));
+                let start = [Some(end), escape]
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|end| self.start_at_end(&bytes[..end], from))
+                    .min();
+                if let Some(start) = start {
+                    let place = |i: usize| spans.map_or(i, |s: &[(usize, usize)]| s[i].0);
+                    cuts.push(Cut { start: place(start), end: place(mark), with: With::Secret });
+                }
+            }
+        }
+    }
+
     /// Where a text that ends in the start of a value handed out, `PREFIX_MIN`
     /// bytes of it or more, as it is or once its escapes are read, starts it;
     /// the text's length when it does not.
     fn vault_start_at_end(&self, text: &str) -> usize {
-        let Vault::Values { values, starts, longest, .. } = &*self.vault else { return text.len() };
-        let start_in = |bytes: &[u8]| {
-            (bytes.len().saturating_sub(longest.saturating_sub(1))..bytes.len()).find(|&i| {
-                let Some(ids) = bytes.get(i..i + PREFIX_MIN).and_then(|head| starts.get(head)) else { return false };
-                let tail = &bytes[i..];
-                ids.iter().any(|&id| values[id].len() > tail.len() && values[id].as_bytes().starts_with(tail))
-            })
-        };
+        if !matches!(*self.vault, Vault::Values { .. }) {
+            return text.len();
+        }
+        let start_in = |bytes: &[u8]| self.start_at_end(bytes, 0);
         // a cut inside a character left U+FFFD: what is before it may start a value
         let probe = text.trim_end_matches('\u{FFFD}');
         let mut at = start_in(probe.as_bytes()).unwrap_or(text.len());
@@ -1572,12 +1711,32 @@ impl Scrub {
 
     /// `text` scrubbed: the values handed out taken out, the values of the
     /// credential-named keys it gives masked. A `cut` text is the start of a
-    /// longer one: when it ends in the start of a value handed out, that goes.
+    /// longer one: when it ends in the start of a value handed out, that goes,
+    /// as it goes where a text says it was cut inside (`mark_cuts`). A text
+    /// masked again (`Shown::again`) is read again while a pass changes it,
+    /// `AGAIN_PASSES` times at most: a value a pass takes out may leave a
+    /// value that holds it as older masks left it.
     fn scrubbed<'t>(&self, text: &'t str, cut: bool) -> Cow<'t, str> {
+        let mut shown = self.scrubbed_once(text, cut);
+        if !self.names {
+            for _ in 1..AGAIN_PASSES {
+                let next = match self.scrubbed_once(&shown, false) {
+                    Cow::Owned(next) if next != *shown => next,
+                    _ => break,
+                };
+                shown = Cow::Owned(next);
+            }
+        }
+        shown
+    }
+
+    /// One pass of `scrubbed`.
+    fn scrubbed_once<'t>(&self, text: &'t str, cut: bool) -> Cow<'t, str> {
         let text = if cut { &text[..self.vault_start_at_end(text)] } else { text };
         let views = readings(text.as_bytes());
         let mut cuts = Vec::new();
         self.vault_cuts(text, &views, &mut cuts);
+        self.mark_cuts(text, &views, &mut cuts);
         self.pair_cuts(text, cut, &mut cuts);
         // a key escaped (an entity, %XX, a JSON string) is a key all the same:
         // what a reading masks covers the escapes it was read from
@@ -2863,10 +3022,11 @@ impl Shown {
         shown_json(&self.0, &kept)
     }
 
-    /// A text the bus carried whole, a dead letter's payload: past
-    /// `INPUT_MAX`, only its start, as the record keeps a payload.
-    pub fn payload(&self, text: &str) -> String {
-        if text.len() <= INPUT_MAX {
+    /// A text the bus carried, a dead letter's payload: past `INPUT_MAX`,
+    /// only its start, as the record keeps a payload. One `cut` to fit the
+    /// letter is the start of a longer text, whatever its length.
+    pub fn payload(&self, text: &str, cut: bool) -> String {
+        if text.len() <= INPUT_MAX && !cut {
             return shown_text(&self.0, text, false);
         }
         let mut shown = shown_text(&self.0, &text[..floor_boundary(text, INPUT_MAX)], true);
@@ -3721,6 +3881,151 @@ mod tests {
         }
     }
 
+    /// `text` as masks that know `values`, and the forms older masks left of
+    /// them, show it when they mask it again (`Shown::again`).
+    fn masked_again(values: &[&str], text: &str, cut: bool) -> String {
+        let mut masks = scrub(values);
+        masks.learn_older_forms();
+        Scrub { names: false, ..masks }.scrubbed(text, cut).into_owned()
+    }
+
+    #[test]
+    fn a_value_an_error_cuts_short_is_masked_whole() {
+        let value = "Kb31-brief-value-0031-abcdefghij";
+        // as an error names a value (vjs.rs, `brief`): its JSON, cut at 120 bytes
+        let (head, cut) = crate::budget::json_head(&json!(format!("{}{value}", "A".repeat(100))), 120);
+        assert!(cut && head.ends_with("Kb31-brief-value-00"), "{head}");
+        let brief = format!("{head}…");
+        // at the end of an error, and inside one, the rest of it after
+        for error in [format!("cannot read field \"f\" of {brief}"), format!("svc(q: {brief}, n: 1) answers from a system")] {
+            let shown = shown_error(&scrub(&[value]), &error);
+            assert!(!shown.contains("Kb31") && shown.contains(&format!("{TAKEN_OUT}…")), "{shown}");
+        }
+    }
+
+    #[test]
+    fn a_value_cut_inside_an_escape_goes_from_its_start() {
+        let bs = '\\';
+        // a quote JSON escapes, cut between its backslash and itself
+        let shown = shown_error(&scrub(&["Kq33\"late-escape-0033"]), &format!("got \"AAAA Kq33{bs}…"));
+        assert!(!shown.contains("Kq33"), "{shown}");
+    }
+
+    #[test]
+    fn a_value_cut_short_is_found_as_its_escapes_read() {
+        let bs = '\\';
+        // its first character escaped, as JSON may write it
+        let shown = shown_error(&scrub(&["Ke34-late-escaped-0034"]), &format!("got \"{bs}u004Be34-late-esc…, 1)"));
+        assert!(!shown.contains("e34-late"), "{shown}");
+    }
+
+    #[test]
+    fn a_value_whose_last_character_a_cut_split_goes_from_its_start() {
+        // a character cut in two, as a lossy reading writes what is left of it
+        let error = format!("HTTP 500: Kw35{}… (attempt 2)", char::REPLACEMENT_CHARACTER);
+        let shown = shown_error(&scrub(&["Kw35é-late-wide-0035"]), &error);
+        assert!(!shown.contains("Kw35"), "{shown}");
+    }
+
+    #[test]
+    fn a_value_that_holds_a_cut_mark_is_found_across_it() {
+        // cut after the mark it holds: its start runs across that mark
+        let shown = shown_error(&scrub(&["Km36…held-mark-0036-tail"]), "got \"Km36…held-mark-0036…");
+        assert!(!shown.contains("held-mark"), "{shown}");
+    }
+
+    #[test]
+    fn what_lies_between_two_cut_marks_is_read_once() {
+        // a value as long as a key file, and a text of marks a byte apart
+        let long = format!("Kl37-{}", "x".repeat(4000));
+        let text = "a…".repeat(4000);
+        let before = PLACES_READ.with(|n| n.get());
+        assert_eq!(scrub(&[long.as_str()]).scrubbed(&text, false), text);
+        let read = PLACES_READ.with(|n| n.get()) - before;
+        assert!(read <= text.len(), "{read} places read in a text of {} bytes", text.len());
+    }
+
+    #[test]
+    fn a_value_a_rule_on_names_masked_in_part_is_found_as_it_left_it() {
+        // a value in data before it was handed out, after a credential's key:
+        // each rule masked it up to where it ends one, and left the rest
+        let cases = [
+            ("Kr18&tail-late-0018", "user=bob&password=Kr18&tail-late-0018"),
+            ("Kc19;semi\nline-late-0019", "Authorization: Kc19;semi\nline-late-0019"),
+            ("Kj20&x\"quote-late-0020", "{\"password\": \"Kj20&x\"quote-late-0020\""),
+            ("Ks21)paren-late-0021", "{'password': Ks21)paren-late-0021}"),
+            ("Kf22,comma flag-late-0022", "run --password Kf22,comma flag-late-0022: exit 2"),
+            ("Kx23&y<tag-late-0023", "<password>Kx23&y<tag-late-0023"),
+            ("bob:Ku31-late-0031", "https://bob:Ku31-late-0031@host.example/x"),
+            ("Ku33-late-0033@host.example", "https://bob:Ku33-late-0033@host.example/x"),
+            ("bob:Kh32-late-0032@host.example", "https://bob:Kh32-late-0032@host.example/x"),
+        ];
+        for (value, data) in cases {
+            let kept = Scrub::new().scrubbed(data, false).into_owned();
+            assert!(kept.contains(MASKED) && !kept.contains(value), "{data}: {kept}");
+            let shown = masked_again(&[value], &kept, false);
+            let part = (0..value.len() - 4).map(|i| &value[i..i + 5]).find(|part| shown.contains(part));
+            assert_eq!(part, None, "{data}: {kept} gives {shown}");
+        }
+    }
+
+    #[test]
+    fn a_value_a_rule_masked_in_part_is_found_with_the_values_it_holds_taken_out() {
+        let inner = "Kin1-inner-value-0041";
+        let value = format!("pre&{inner}-post-0041");
+        let kept = scrub(&[inner]).scrubbed(&format!("user=bob&password={value}"), false).into_owned();
+        assert_eq!(kept, format!("user=bob&password={MASKED}&{TAKEN_OUT}-post-0041"));
+        assert_eq!(masked_again(&[inner, &value], &kept, false), format!("user=bob&password={MASKED}"));
+    }
+
+    #[test]
+    fn a_masked_text_is_not_read_again_for_a_form_it_does_not_hold() {
+        let mut masks = scrub(&["Kr18&tail-late-0018"]);
+        masks.learn_older_forms();
+        assert!(masks.may_hold(r#"{"q":"user=bob&password=<masked>&tail-late-0018"}"#));
+        // a credential masked as any other is, which none of the values was
+        assert!(!masks.may_hold(r#"{"q":"user=bob&password=<masked>&n=1"}"#));
+    }
+
+    #[test]
+    fn a_value_that_holds_four_others_is_found_once_they_are_taken_out() {
+        let (a1, a2, a3, a4) = ("Kq1-first-a1-0001", "Kq1-first-a2-0002", "Kq1-first-a3-0003", "Kq1-first-a4-0004");
+        let d = format!("X4{a1}Y4{a2}Z4{a3}W4{a4}V4-end");
+        // kept by masks that knew two of the four
+        let kept = scrub(&[a1, a3]).scrubbed(&d, false).into_owned();
+        assert_eq!(kept, format!("X4{TAKEN_OUT}Y4{a2}Z4{TAKEN_OUT}W4{a4}V4-end"));
+        assert_eq!(masked_again(&[a1, a2, a3, a4, &d], &kept, false), TAKEN_OUT);
+    }
+
+    #[test]
+    fn a_cut_text_masked_again_loses_only_the_start_it_ends_in() {
+        // it holds the first bytes of the value twice, and ends in its start
+        // once: as a first mask shows it
+        let value = "Kz37ab12-late-0037";
+        assert_eq!(scrub(&[value]).scrubbed("seen Kz37Kz37ab", true), "seen Kz37");
+        assert_eq!(masked_again(&[value], "seen Kz37Kz37ab", true), "seen Kz37");
+    }
+
+    #[test]
+    fn a_first_mask_reads_a_text_once() {
+        // the masks that record a hop find what they know in one pass: only
+        // a text masked again is read again
+        let masks = scrub(&["Kp42-one-pass-0042"]);
+        let before = PAIR_PASSES.with(|n| n.get());
+        let shown = masks.scrubbed("seen Kp42-one-pass-0042, password=abc", false);
+        assert_eq!(shown, format!("seen {TAKEN_OUT}, password={MASKED}"));
+        assert_eq!(PAIR_PASSES.with(|n| n.get()) - before, 1);
+    }
+
+    #[test]
+    fn a_value_no_rule_ends_inside_is_not_read_after_a_key() {
+        // its forms are learned only where a rule may end it inside of itself
+        let mut masks = scrub(&["Kn43-plain-value-0043"]);
+        let before = PAIR_PASSES.with(|n| n.get());
+        masks.learn_older_forms();
+        assert_eq!(PAIR_PASSES.with(|n| n.get()) - before, 0);
+    }
+
     fn rendered(span: &Span, extras: Extras, secrets: &[&str]) -> Value {
         let text = render(span, &extras, &scrub(secrets));
         serde_json::from_str(&text).unwrap_or_else(|e| panic!("{e}: {text}"))
@@ -4045,10 +4350,10 @@ mod tests {
         assert_eq!(input_of(&ebcdic, &[]), json!(MASKED));
         assert_eq!(input_of(b"caf\xe9 au lait, password=hunter2-L1", &[]), json!("caf\u{fffd} au lait, password=<masked>"));
         let lossy = String::from_utf8_lossy(&utf16).into_owned();
-        assert_eq!((shown().text(&lossy, true), shown().payload(&lossy)), (MASKED.to_string(), MASKED.to_string()));
+        assert_eq!((shown().text(&lossy, true), shown().payload(&lossy, false)), (MASKED.to_string(), MASKED.to_string()));
         // NULs that pad, as a record's: a text
         let padded = "CUST0001Dupont\0\0\0\0\0\0\0\0Paris\0\0\0\0\0\0\0\0000123";
-        assert_eq!(shown().payload(padded), padded);
+        assert_eq!(shown().payload(padded, false), padded);
     }
 
     #[test]
