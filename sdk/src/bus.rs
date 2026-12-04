@@ -2112,7 +2112,7 @@ impl JetStream {
 
     fn open_key_value(&self, bucket: &str) -> Result<Kv, String> {
         let store = wait(self.shared().js.get_key_value(bucket.to_string())).map_err(|e| e.to_string())?;
-        Ok(Kv { store })
+        Ok(Kv { store, js: self.shared().js.clone() })
     }
 
     /// Open an object bucket, creating it if it is not there. None if JetStream
@@ -2177,6 +2177,9 @@ fn filters_of(config: &Value) -> Vec<String> {
 #[derive(Clone)]
 pub struct Kv {
     store: kv::Store,
+    /// The context the bucket was opened on: a write with headers of its own
+    /// goes out on it ([`Kv::write_with`]).
+    js: jetstream::Context,
 }
 
 impl Kv {
@@ -2286,6 +2289,45 @@ impl Kv {
     /// it was not written ([`KvUnwritten`]).
     pub fn delete_answered(&self, key: &str, expected: u64) -> Result<(), KvUnwritten> {
         wait(self.store.delete_expect_revision(key, Some(expected))).map_err(|e| KvUnwritten::of(&e))
+    }
+
+    /// A write that carries headers of its own, `headers`, which
+    /// [`Kv::header_after`] reads back: `value`, or a delete marker for None,
+    /// written only over the key's write `expected` names, its revision, or
+    /// where the key holds none (0), as [`Kv::update_answered`] and
+    /// [`Kv::delete_answered`] write them. Its revision comes back; when it
+    /// was not written, whether the bus answered ([`KvUnwritten`]).
+    pub fn write_with(&self, key: &str, value: Option<&[u8]>, expected: u64, headers: &[(&str, &str)]) -> Result<u64, KvUnwritten> {
+        // the subject async-nats writes the key on: the runtime's buckets are
+        // under the default API prefix, with no domain
+        let subject = format!("{}{key}", self.store.put_prefix.as_deref().unwrap_or(&self.store.prefix));
+        let mut sent = HeaderMap::new();
+        sent.insert("Nats-Expected-Last-Subject-Sequence", expected.to_string().as_str());
+        if value.is_none() {
+            sent.insert("KV-Operation", "DEL");
+        }
+        for (name, value) in headers {
+            sent.insert(*name, *value);
+        }
+        let payload = value.map(Bytes::copy_from_slice).unwrap_or_default();
+        let written = async { self.js.publish_with_headers(subject, sent, payload).await?.await };
+        wait(written)
+            .map(|ack| ack.sequence)
+            .map_err(|e| KvUnwritten { error: e.to_string(), answered: publish_answered(&e) })
+    }
+
+    /// The key's first write after `revision` (0: its first write): its
+    /// revision, and the value of its header `name` when it carries one
+    /// ([`Kv::write_with`]). None when the bucket keeps no write of the key
+    /// after `revision`.
+    pub fn header_after(&self, key: &str, revision: u64, name: &str) -> Result<Option<(u64, Option<String>)>, String> {
+        let subject = format!("{}{key}", self.store.prefix);
+        let read = self.store.stream.raw_message_builder().sequence(revision + 1).next_by_subject(subject).send();
+        match wait(read) {
+            Ok(write) => Ok(Some((write.sequence, write.headers.get(name).map(|value| value.as_str().to_string())))),
+            Err(e) if e.kind() == jetstream::stream::RawMessageErrorKind::NoMessageFound => Ok(None),
+            Err(e) => Err(e.to_string()),
+        }
     }
 
     /// Send one write, as [`Kv::create`], [`Kv::update`], [`Kv::put`],
@@ -3624,6 +3666,41 @@ pub(crate) mod live {
         let clock = js.stream_clock("KV_H").unwrap().expect("NATS 2.10 says its time");
         let apart = clock.duration_since(std::time::SystemTime::now()).unwrap_or_else(|e| e.duration());
         assert!(apart < Duration::from_secs(2), "{apart:?}");
+    }
+
+    #[test]
+    #[ignore]
+    fn an_entry_gives_the_revision_and_a_header_of_the_write_after_another() {
+        let server = Server::start();
+        let js = connect(&server.url()).unwrap().jetstream();
+        let kv = js.key_value(&KvConfig { bucket: "N".into(), history: 8, ..Default::default() }).unwrap();
+        let named = |name| [("Vejas-Fence", name)];
+        // over no write: a marker that names itself, and the read from the
+        // start gives its name
+        assert_eq!(kv.header_after("k", 0, "Vejas-Fence").unwrap(), None);
+        let marker = kv.write_with("k", None, 0, &named("m1")).unwrap();
+        assert_eq!(kv.last("k").unwrap().unwrap(), KvRevision { value: None, revision: marker });
+        assert_eq!(kv.entry("k").unwrap(), None, "a marker that names itself is a delete marker");
+        assert_eq!(kv.header_after("k", 0, "Vejas-Fence").unwrap(), Some((marker, Some("m1".into()))));
+        // a value over it, on its revision only, and a write that expects
+        // none is refused over a marker
+        let refused = kv.write_with("k", Some(b"a"), 0, &named("v0")).unwrap_err();
+        assert!(refused.answered, "{}", refused.error);
+        let value = kv.write_with("k", Some(b"a"), marker, &named("v1")).unwrap();
+        assert_eq!(kv.get("k").unwrap().as_deref(), Some(&b"a"[..]));
+        // the write after another one, whatever came since: a write that
+        // names nothing gives no name
+        let plain = kv.update_answered("k", "b", value).unwrap();
+        assert_eq!(kv.header_after("k", marker, "Vejas-Fence").unwrap(), Some((value, Some("v1".into()))));
+        assert_eq!(kv.header_after("k", value, "Vejas-Fence").unwrap(), Some((plain, None)));
+        assert_eq!(kv.header_after("k", plain, "Vejas-Fence").unwrap(), None);
+        // another key's writes are not this one's
+        kv.write_with("other", Some(b"x"), 0, &named("o1")).unwrap();
+        assert_eq!(kv.header_after("k", plain, "Vejas-Fence").unwrap(), None);
+        // the marker it writes over a value is refused on a revision that is
+        // not the key's last
+        assert!(kv.write_with("k", None, value, &named("m2")).unwrap_err().answered);
+        assert_eq!(kv.last("k").unwrap().unwrap().revision, plain);
     }
 
     #[test]

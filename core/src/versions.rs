@@ -83,10 +83,19 @@ pub trait Store {
     /// whether the bus answered.
     fn put_if(&self, key: &str, value: &[u8], expected: Option<u64>) -> Result<u64, bus::KvUnwritten>;
     fn delete_if(&self, key: &str, revision: u64) -> Result<(), String>;
-    /// A delete marker, written as `put_if` writes a value: only over the
-    /// key's last write `expected` names.
-    fn mark_if(&self, key: &str, expected: Option<u64>) -> Result<(), bus::KvUnwritten>;
+    /// A fence (`landed`): `value`, or a delete marker for None, written as
+    /// `put_if` writes a value, only over the key's last write `expected`
+    /// names, and carrying its name, `name`.
+    fn fence_if(&self, key: &str, value: Option<&[u8]>, expected: Option<u64>, name: &str) -> Result<(), bus::KvUnwritten>;
+    /// The name of the key's first write after `revision` (None: its first
+    /// write) when that write is a fence (`fence_if`): None when it is not,
+    /// or the bucket keeps no write of the key after `revision`.
+    fn fence_after(&self, key: &str, revision: Option<u64>) -> Result<Option<String>, String>;
 }
+
+/// The header a fence carries its name in (`Store::fence_if`): the `write`
+/// of the audit record that names it before it is written.
+const FENCE_HEADER: &str = "Vejas-Fence";
 
 /// A key's write as the bus gives it, its value copied out.
 fn write_of(write: bus::KvRevision) -> (Option<Vec<u8>>, u64) {
@@ -122,8 +131,12 @@ impl Store for bus::Kv {
         bus::Kv::delete_if(self, key, revision)
     }
 
-    fn mark_if(&self, key: &str, expected: Option<u64>) -> Result<(), bus::KvUnwritten> {
-        bus::Kv::delete_answered(self, key, expected.unwrap_or(0))
+    fn fence_if(&self, key: &str, value: Option<&[u8]>, expected: Option<u64>, name: &str) -> Result<(), bus::KvUnwritten> {
+        bus::Kv::write_with(self, key, value, expected.unwrap_or(0), &[(FENCE_HEADER, name)]).map(|_| ())
+    }
+
+    fn fence_after(&self, key: &str, revision: Option<u64>) -> Result<Option<String>, String> {
+        Ok(bus::Kv::header_after(self, key, revision.unwrap_or(0), FENCE_HEADER)?.and_then(|(_, name)| name))
     }
 }
 
@@ -354,8 +367,10 @@ pub enum Landed {
     Replaced,
     /// It was not written, and it cannot be any more: the key's last write is
     /// not the one the approval read, and a write that expects that one is
-    /// refused. `fenced` when the sweep wrote that last write itself.
-    Not { fenced: bool },
+    /// refused. `fence` names the write that came after the one the approval
+    /// read when a sweep wrote it as a fence, and `fenced` says that this
+    /// sweep did.
+    Not { fence: Option<String>, fenced: bool },
 }
 
 /// Whether the change a claim carries, the source whose hash is `applies`,
@@ -366,17 +381,26 @@ pub enum Landed {
 /// the approval sent may land later, so the sweep fences it: it writes the
 /// key over `version_at` itself, the value as it is or a delete marker where
 /// there is none, and the approval's write, which expects `version_at`, is
-/// refused from then on. A fence refused means that another write came
-/// first, and the key is read again. An error when a read fails or the fence
-/// gets no answer: the claim waits for the next sweep.
+/// refused from then on. The fence carries its name, `fence`, and is named
+/// in the audit before it is written: `name` writes that record, given the
+/// key, and when it fails nothing is written. Where the key moved past
+/// `version_at`, the write after it is read: when a sweep wrote it as a
+/// fence, this one or one that stopped before it recorded the claim's
+/// outcome, its name says so. A fence refused means that another write came
+/// first, and the key is read again. An error when a read fails, the audit
+/// refuses the fence's record or the fence gets no answer: the claim waits
+/// for the next sweep.
 pub fn landed<S: Store + ?Sized>(
     store: &S,
     file: &str,
     baseline: &str,
     applies: &str,
     version_at: Option<u64>,
+    fence: &str,
+    name: &mut dyn FnMut(&str) -> Result<(), String>,
 ) -> Result<Landed, String> {
     let key = key_for(file);
+    let mut named = false;
     for _ in 0..3 {
         let last = store.last(&key).map_err(|e| format!("the version of {file} could not be read: {e}"))?;
         let runs = match &last {
@@ -400,14 +424,22 @@ pub fn landed<S: Store + ?Sized>(
         }
         let at = last.as_ref().map(|(_, revision)| *revision);
         if at != version_at {
-            return Ok(Landed::Not { fenced: false });
+            let found = store
+                .fence_after(&key, version_at)
+                .map_err(|e| format!("the write of {file} after the one the approval read could not be read: {e}"))?;
+            return Ok(Landed::Not { fence: found, fenced: false });
         }
-        let fence = match &last {
-            Some((Some(value), revision)) => store.put_if(&key, value, Some(*revision)).map(|_| ()),
-            _ => store.mark_if(&key, at),
+        // named in the audit before it is written, once
+        if !named {
+            name(&key)?;
+            named = true;
+        }
+        let value = match &last {
+            Some((Some(value), _)) => Some(value.as_slice()),
+            _ => None,
         };
-        match fence {
-            Ok(()) => return Ok(Landed::Not { fenced: true }),
+        match store.fence_if(&key, value, at, fence) {
+            Ok(()) => return Ok(Landed::Not { fence: Some(fence.to_string()), fenced: true }),
             // another write came first: read again
             Err(unwritten) if unwritten.answered => continue,
             Err(unwritten) => {
@@ -533,6 +565,10 @@ mod tests {
         unanswered: Cell<bool>,
         /// The next read fails, as a read the bus does not answer.
         fail_read: Cell<bool>,
+        /// The name each fence carries, by its revision.
+        names: RefCell<std::collections::HashMap<u64, String>>,
+        /// The next read of the write after a revision fails.
+        fail_after: Cell<bool>,
     }
 
     impl Bucket {
@@ -546,8 +582,10 @@ mod tests {
             self.log.borrow().iter().rev().find(|(k, _, _)| k == key).map(|(_, value, revision)| (value.clone(), *revision))
         }
 
-        /// A compare-and-set of a value, or of a marker (None), as the knobs say.
-        fn cas(&self, key: &str, value: Option<&[u8]>, expected: Option<u64>) -> Result<u64, bus::KvUnwritten> {
+        /// A compare-and-set of a value, or of a marker (None), as the knobs
+        /// say, carrying `name` when it is a fence: a name travels with its
+        /// write, whose answer may be lost.
+        fn cas(&self, key: &str, value: Option<&[u8]>, expected: Option<u64>, name: Option<&str>) -> Result<u64, bus::KvUnwritten> {
             let not = |error: &str, answered| bus::KvUnwritten { error: error.into(), answered };
             if let Some((key, value)) = self.lands_first.borrow_mut().take() {
                 self.write(&key, Some(&value));
@@ -562,6 +600,9 @@ mod tests {
                 return Err(not("wrong last sequence", true));
             }
             let written = self.write(key, value);
+            if let Some(name) = name {
+                self.names.borrow_mut().insert(written, name.to_string());
+            }
             if self.lose_answer.replace(false) {
                 return Err(not("timed out", false));
             }
@@ -594,7 +635,7 @@ mod tests {
         }
 
         fn put_if(&self, key: &str, value: &[u8], expected: Option<u64>) -> Result<u64, bus::KvUnwritten> {
-            self.cas(key, Some(value), expected)
+            self.cas(key, Some(value), expected, None)
         }
 
         fn delete_if(&self, key: &str, revision: u64) -> Result<(), String> {
@@ -608,8 +649,17 @@ mod tests {
             }
         }
 
-        fn mark_if(&self, key: &str, expected: Option<u64>) -> Result<(), bus::KvUnwritten> {
-            self.cas(key, None, expected).map(|_| ())
+        fn fence_if(&self, key: &str, value: Option<&[u8]>, expected: Option<u64>, name: &str) -> Result<(), bus::KvUnwritten> {
+            self.cas(key, value, expected, Some(name)).map(|_| ())
+        }
+
+        fn fence_after(&self, key: &str, revision: Option<u64>) -> Result<Option<String>, String> {
+            if self.fail_after.replace(false) {
+                return Err("timed out".into());
+            }
+            let log = self.log.borrow();
+            let next = log.iter().find(|(k, _, written)| k == key && *written > revision.unwrap_or(0));
+            Ok(next.and_then(|(_, _, written)| self.names.borrow().get(written).cloned()))
         }
     }
 
@@ -827,9 +877,19 @@ mod tests {
     }
 
     /// What `landed` makes of a claim whose change sets LEVEL to `n`, read
-    /// against `version_at`.
+    /// against `version_at`, by a sweep whose fence would be named `fence`,
+    /// the audit taking its record.
+    fn landed_named(store: &Bucket, n: u32, version_at: Option<u64>, fence: &str) -> Result<Landed, String> {
+        landed(store, ROUTE, V1, level(n)["hash"].as_str().unwrap(), version_at, fence, &mut |_| Ok(()))
+    }
+
     fn landed_of(store: &Bucket, n: u32, version_at: Option<u64>) -> Result<Landed, String> {
-        landed(store, ROUTE, V1, level(n)["hash"].as_str().unwrap(), version_at)
+        landed_named(store, n, version_at, "f")
+    }
+
+    /// A fence that a sweep wrote, under `name`.
+    fn fenced(name: &str) -> Landed {
+        Landed::Not { fence: Some(name.into()), fenced: true }
     }
 
     #[test]
@@ -861,7 +921,7 @@ mod tests {
         // claim's write, and nothing came after it
         let now = store.last(&key_for(ROUTE)).unwrap().unwrap().1;
         let before = store.log.borrow().len();
-        assert_eq!(landed_of(&store, 2, Some(now)), Ok(Landed::Not { fenced: true }));
+        assert_eq!(landed_of(&store, 2, Some(now)), Ok(fenced("f")));
         assert_eq!(store.log.borrow().len(), before + 1, "one fence");
         assert_eq!(level_of(&resolve_source(Some(&store), ROUTE, V1).0), "4", "the fence changes nothing that runs");
     }
@@ -871,24 +931,98 @@ mod tests {
         // over a version: the same value, written again
         let store = Bucket::default();
         let at = put_version_if(&store, &level(2), None).unwrap();
-        assert_eq!(landed_of(&store, 3, Some(at)), Ok(Landed::Not { fenced: true }));
+        assert_eq!(landed_of(&store, 3, Some(at)), Ok(fenced("f")));
         let late = put_version_if(&store, &level(3), Some(at)).unwrap_err();
         assert!(matches!(late, NotWritten::Refused(_)), "{late}");
         assert_eq!(level_of(&resolve_source(Some(&store), ROUTE, V1).0), "2");
         // over no write: a delete marker that expects none
         let store = Bucket::default();
-        assert_eq!(landed_of(&store, 3, None), Ok(Landed::Not { fenced: true }));
+        assert_eq!(landed_named(&store, 3, None, "f1"), Ok(fenced("f1")));
         assert!(put_version_if(&store, &level(3), None).is_err(), "the late write is refused");
         assert_eq!(resolve_source(Some(&store), ROUTE, V1).0, V1);
         // over a marker: another marker on its revision
         let at = store.last(&key_for(ROUTE)).unwrap().unwrap().1;
-        assert_eq!(landed_of(&store, 3, Some(at)), Ok(Landed::Not { fenced: true }));
+        assert_eq!(landed_named(&store, 3, Some(at), "f2"), Ok(fenced("f2")));
         assert!(put_version_if(&store, &level(3), Some(at)).is_err());
-        // the key moved past the read: no write can land on it, and the
-        // sweep writes nothing
+        // the key moved past the read: no write can land on it, the sweep
+        // writes nothing, and names the fence that came after the read
         let before = store.log.borrow().len();
-        assert_eq!(landed_of(&store, 3, Some(at)), Ok(Landed::Not { fenced: false }));
+        assert_eq!(landed_named(&store, 3, Some(at), "f3"), Ok(Landed::Not { fence: Some("f2".into()), fenced: false }));
         assert_eq!(store.log.borrow().len(), before);
+    }
+
+    #[test]
+    fn the_sweep_names_its_fence_in_the_audit_before_it_writes_it() {
+        let store = Bucket::default();
+        let at = put_version_if(&store, &level(2), None).unwrap();
+        let applies = level(3)["hash"].as_str().unwrap().to_string();
+        // the audit refuses the record: nothing is written, and the claim waits
+        let mut asked = Vec::new();
+        let mut refuse = |key: &str| {
+            asked.push(key.to_string());
+            Err("the audit refused it".to_string())
+        };
+        let waits = landed(&store, ROUTE, V1, &applies, Some(at), "f1", &mut refuse).unwrap_err();
+        assert!(waits.contains("the audit refused it"), "{waits}");
+        assert_eq!(asked, vec![key_for(ROUTE)]);
+        assert_eq!(store.last(&key_for(ROUTE)).unwrap().unwrap().1, at, "no fence");
+        // the audit takes it: named once, before the fence, and the fence
+        // carries the name
+        let writes = store.log.borrow().len();
+        let mut said = Vec::new();
+        let mut take = |key: &str| {
+            said.push((key.to_string(), store.log.borrow().len()));
+            Ok(())
+        };
+        assert_eq!(landed(&store, ROUTE, V1, &applies, Some(at), "f2", &mut take), Ok(fenced("f2")));
+        assert_eq!(said, vec![(key_for(ROUTE), writes)], "named before the fence was written");
+        assert_eq!(store.fence_after(&key_for(ROUTE), Some(at)).unwrap().as_deref(), Some("f2"));
+        // a fence refused, the key read again and fenced: still named once
+        let at = store.last(&key_for(ROUTE)).unwrap().unwrap().1;
+        store.refuse.set(true);
+        let mut times = 0;
+        let mut count = |_: &str| {
+            times += 1;
+            Ok(())
+        };
+        assert_eq!(landed(&store, ROUTE, V1, &applies, Some(at), "f3", &mut count), Ok(fenced("f3")));
+        assert_eq!(times, 1);
+        // nothing to fence: the change runs, or the key moved past the read
+        let mut never = |_: &str| -> Result<(), String> { panic!("named with nothing to fence") };
+        assert_eq!(landed(&store, ROUTE, V1, &level(2)["hash"].as_str().unwrap().to_string(), Some(at), "f4", &mut never), Ok(Landed::Runs));
+        let moved = landed(&store, ROUTE, V1, &applies, Some(at - 1), "f5", &mut never);
+        assert_eq!(moved, Ok(Landed::Not { fence: Some("f2".into()), fenced: false }));
+    }
+
+    #[test]
+    fn a_fence_a_sweep_wrote_is_named_by_the_next_and_another_write_is_not() {
+        let store = Bucket::default();
+        let at = put_version_if(&store, &level(2), None).unwrap();
+        // a sweep fences, and stops before it records the claim's outcome:
+        // the next one names that fence, and writes nothing
+        assert_eq!(landed_named(&store, 3, Some(at), "first"), Ok(fenced("first")));
+        let writes = store.log.borrow().len();
+        assert_eq!(landed_named(&store, 3, Some(at), "next"), Ok(Landed::Not { fence: Some("first".into()), fenced: false }));
+        assert_eq!(store.log.borrow().len(), writes);
+        // whatever came after the fence, the write after the read is the fence
+        let fence = store.last(&key_for(ROUTE)).unwrap().unwrap().1;
+        put_version_if(&store, &level(4), Some(fence)).unwrap();
+        assert_eq!(landed_named(&store, 3, Some(at), "later"), Ok(Landed::Not { fence: Some("first".into()), fenced: false }));
+        // a fence whose answer was lost carries its name all the same
+        let at = store.last(&key_for(ROUTE)).unwrap().unwrap().1;
+        store.lose_answer.set(true);
+        assert!(landed_named(&store, 3, Some(at), "lost").unwrap_err().contains("the bus did not answer"));
+        assert_eq!(landed_named(&store, 3, Some(at), "after"), Ok(Landed::Not { fence: Some("lost".into()), fenced: false }));
+        // a promote that came after the read is no fence, and names none
+        let at = store.last(&key_for(ROUTE)).unwrap().unwrap().1;
+        put_version_if(&store, &level(5), Some(at)).unwrap();
+        assert_eq!(landed_named(&store, 3, Some(at), "f"), Ok(Landed::Not { fence: None, fenced: false }));
+        // a read of the write after it that fails: the claim waits
+        let store = Bucket::default();
+        let at = put_version_if(&store, &level(2), None).unwrap();
+        put_version_if(&store, &level(5), Some(at)).unwrap();
+        store.fail_after.set(true);
+        assert!(landed_of(&store, 3, Some(at)).unwrap_err().contains("after the one the approval read could not be read"));
     }
 
     #[test]
@@ -909,6 +1043,6 @@ mod tests {
         assert!(landed_of(&store, 5, Some(at)).unwrap_err().contains("could not be read"));
         store.fail_history.set(true);
         assert!(landed_of(&store, 5, Some(at)).unwrap_err().contains("could not be read"));
-        assert_eq!(landed_of(&store, 5, Some(at)), Ok(Landed::Not { fenced: true }));
+        assert_eq!(landed_of(&store, 5, Some(at)), Ok(fenced("f")));
     }
 }

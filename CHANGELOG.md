@@ -142,11 +142,20 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   and the change could land after. A change written and replaced since is
   "found applied, replaced since", where it was "not applied". A version
   write is a compare-and-set on the key's last write, a delete marker's
-  included. A rejection, an expiry and the sweep's resolution write their
-  intent to the audit before their write (`proposal-rejecting`,
-  `proposal-expiring`, `proposal-resolving`) and nothing when the audit
-  refuses it, and a promote in a cluster too (`promote-intent`), which a
-  rollback reads past. A rejection or a claim whose answer timed out says
+  included. An approval's claim, a rejection, an expiry and the sweep's
+  resolution write their intent to the audit before their write
+  (`proposal-approving`, `proposal-rejecting`, `proposal-expiring`,
+  `proposal-resolving`) and nothing when the audit refuses it, and a
+  promote in a cluster too (`promote-intent`), which a rollback reads past.
+  An approval whose intent the audit refuses leaves the proposal pending
+  (503), where it failed it after claiming it. An approval's outcome is
+  audited before it is recorded; when the audit refuses that record, the
+  claim waits for the sweep, where a failure was recorded unaudited. The
+  sweep names its fence in the audit before it writes it
+  (`proposal-fencing`), the fence carries that name, and the resolution
+  names it, also after a sweep that stopped past its fence. In a cluster a
+  promote whose intent the audit refuses answers 503 (ADR-0018, amended).
+  A rejection or a claim whose answer timed out says
   that it may land still (503), where it said the bus did not take it. A
   sweep that cannot read what it needs says so in the log. At start the
   runtime says when its clock is ahead of the bus's by 2 s or more, and when

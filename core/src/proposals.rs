@@ -483,6 +483,7 @@ impl From<Unmoved> for String {
 
 /// Move a record from the status it was read in to `to` (ADR-0045 point 6),
 /// adding `fields`: `transition_as`, its write carrying an id of its own.
+#[cfg(test)]
 pub fn transition<Q: Queue + ?Sized>(q: &Q, read: &Stored, to: &str, fields: Map<String, Value>) -> Result<Stored, Unmoved> {
     transition_as(q, read, to, fields, &write_id())
 }
