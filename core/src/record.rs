@@ -646,16 +646,31 @@ const PREFIX_MIN: usize = 4;
 /// taken out (`Scrub::learn_older_forms`).
 const OLDER_HELD_MAX: usize = 3;
 
-/// What a text masked before may hold that masks it now, whatever the value
-/// (`Scrub::may_hold`): an escape a reading reads, `\`, a `%XX` or an
-/// entity, and a key that says its value is in base64 (`names_base64`).
-fn may_hide() -> &'static AhoCorasick {
-    static MAY_HIDE: OnceLock<AhoCorasick> = OnceLock::new();
+#[cfg(test)]
+thread_local! {
+    /// The passes over the pairs of a text (`Scrub::pair_cuts`), counted
+    /// for the tests.
+    static PAIR_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// What JSON masked before may hold that masks it now, whatever the value
+/// (`Scrub::may_hold`): an escape a reading reads (`escape_at`) as JSON
+/// writes it in a string, and a key that says its value is in base64
+/// (`names_base64`). JSON doubles a backslash, so one that starts an escape
+/// is two, then what the escape reads; a quote or a line break is written
+/// with one, and reads as itself. A `%` and two hex digits, or an entity,
+/// are written as they are. A `%` or an `&` that starts none reads as
+/// itself, and one a cut text ends inside of hides nothing behind it.
+fn may_hide() -> &'static regex::Regex {
+    static MAY_HIDE: OnceLock<regex::Regex> = OnceLock::new();
     MAY_HIDE.get_or_init(|| {
-        AhoCorasick::builder()
-            .ascii_case_insensitive(true)
-            .build(["\\", "%", "&", "base64", "contentbytes"])
-            .expect("five fixed patterns are indexed")
+        regex::Regex::new(concat!(
+            r"\\\\[\\/'bfnrtu]",
+            r"|%[0-9A-Fa-f]{2}",
+            r"|&(?:[A-Za-z]{1,17}|#[0-9]{1,7}|#[xX][0-9A-Fa-f]{1,7});",
+            r"|(?i:base64|contentbytes)",
+        ))
+        .expect("the escapes as JSON writes them are a valid pattern")
     })
 }
 
@@ -686,8 +701,9 @@ struct Scrub {
     public: Option<Declared>,
     declared_at: Option<Instant>,
     /// The first `PREFIX_MIN` bytes of each value, or the whole of a
-    /// shorter one, found in one pass: made when a text masked before is
-    /// first asked about (`Scrub::may_hold`).
+    /// shorter one, as it is and as JSON writes it in a string, found in
+    /// one pass: made when a text masked before is first asked about
+    /// (`Scrub::may_hold`).
     heads: OnceLock<Option<AhoCorasick>>,
 }
 
@@ -1335,19 +1351,24 @@ impl Scrub {
             .map_or(true, |mut found| found.any(|m| documents[m.pattern().as_usize()]))
     }
 
-    /// Whether `text`, masked before these masks knew all their values, may
-    /// hold one they mask now: as it is or as older masks left it
-    /// (`learn_older_forms`), the start of one, which a cut text loses,
-    /// behind an escape a reading reads, in base64 under a key that says
-    /// so, or as a float a value reads as. Masked again, a text that may
-    /// not would come out as it is.
+    /// Whether `text`, the JSON these masks wrote before they knew all
+    /// their values, may hold one they mask now: as it is or as older masks
+    /// left it (`learn_older_forms`), the start of one, which a cut text
+    /// loses, behind an escape a reading reads, in base64 under a key that
+    /// says so, or as a float a value reads as. Masked again, a text that
+    /// may not would come out as it is.
     fn may_hold(&self, text: &str) -> bool {
         let Vault::Values { values, numbers, .. } = &*self.vault else {
             return matches!(*self.vault, Vault::Unusable);
         };
-        // a value as it is starts as it does
+        // a value starts as it does, or, in a string, as JSON writes it
         let heads = self.heads.get_or_init(|| {
-            AhoCorasick::new(values.iter().map(|v| &v.as_bytes()[..v.len().min(PREFIX_MIN)])).ok()
+            let heads = values.iter().flat_map(|v| {
+                let written = serde_json::to_string(v).unwrap_or_default();
+                let written = written.get(1..written.len().saturating_sub(1)).unwrap_or_default();
+                [v.as_str(), written].map(|v| v.as_bytes()[..v.len().min(PREFIX_MIN)].to_vec())
+            });
+            AhoCorasick::new(heads).ok()
         });
         heads.as_ref().is_none_or(|heads| heads.is_match(text))
             || may_hide().is_match(text)
@@ -1452,9 +1473,13 @@ impl Scrub {
     /// A `cut` text may stop inside a value.
     fn pair_cuts(&self, text: &str, cut: bool, cuts: &mut Vec<Cut>) {
         let bytes = text.as_bytes();
+        // a text these masks wrote has its pairs masked: the rules on names
+        // do not move, and with the names off only a URL's user info is cut
         if !self.names || !bytes.iter().any(|b| matches!(b, b':' | b'=' | b'<')) {
             return;
         }
+        #[cfg(test)]
+        PAIR_PASSES.with(|n| n.set(n.get() + 1));
         let (mut at, mut found_so_far) = (0, 0);
         while at < bytes.len() {
             let Some(caps) = self.pairs.captures_at(text, at) else { break };
@@ -3625,7 +3650,8 @@ mod tests {
         let cases = [
             ("as it is", "Lit9-value-a7731", r#"{"note":"Lit9-value-a7731"}"#.to_string()),
             ("its start, which a cut text loses", "Hd9-value-e5512", r#"{"preview":"the start Hd9-va"}"#.to_string()),
-            ("behind a JSON escape", "Esc\"9-value-b", r#"{"note":"Esc\"9-value-b"}"#.to_string()),
+            ("as JSON writes it in a string", "Q\"t9-value-h", r#"{"note":"Q\"t9-value-h"}"#.to_string()),
+            ("behind a JSON escape", "Esc/9-value-b", r#"{"note":"Esc\\/9-value-b"}"#.to_string()),
             ("behind a %XX", "Pct/9-value-c", r#"{"url":"https://x/?t=Pct%2F9-value-c"}"#.to_string()),
             ("behind an entity", "Ent/9-value-d", r#"{"html":"Ent&#x2F;9-value-d"}"#.to_string()),
             ("in base64 under a key that says so", "Bsf-9-value-f", format!(r#"{{"data_base64":"{}"}}"#, b64("t Bsf-9-value-f"))),
@@ -3634,8 +3660,11 @@ mod tests {
         ];
         for (how, value, text) in &cases {
             assert!(scrub(&[value]).may_hold(text), "{how}: {text}");
-            // and a text that holds it in none of them stays as it is
-            assert!(!scrub(&[value]).may_hold(r#"{"note":"nothing here","n":[1,2.5]}"#), "{how}");
+            // and a text that holds it in none of them stays as it is: a
+            // quote and a line break as JSON writes them, a `%` and an `&`
+            // that start no escape, a backslash before no escape
+            let none = r#"{"note":"nothing \"here\"\n","url":"https://x/?a=1&b=2 at 50%","path":"C:\\Users","n":[1,2.5]}"#;
+            assert!(!scrub(&[value]).may_hold(none), "{how}");
         }
         assert!(Scrub { vault: Arc::new(Vault::Unusable), ..Scrub::new() }.may_hold("{}"), "values that could not be indexed");
         assert!(!Scrub::new().may_hold(r#"{"note":"x\\y%20&amp;"}"#), "no value");
@@ -3654,6 +3683,21 @@ mod tests {
             again.write_text(&mut out, &before, false, usize::MAX);
             assert_eq!(out, format!("\"{TAKEN_OUT}\""), "{before}");
         }
+    }
+
+    #[test]
+    fn a_text_masked_again_is_not_read_for_its_pairs() {
+        // the rules on names masked it once and do not move: a text these
+        // masks wrote is read again for the values handed out since only
+        let masks = Scrub::new();
+        let again = Scrub { names: false, ..masks.clone() };
+        let text = "password=<masked>&token: <masked> https://u:<masked>@h";
+        let passes = || PAIR_PASSES.with(|n| n.get());
+        let before = passes();
+        assert_eq!(again.scrubbed(text, false), text);
+        assert_eq!(passes(), before, "a text masked again is read for its pairs");
+        masks.scrubbed(text, false);
+        assert!(passes() > before, "a text masked once is read for its pairs");
     }
 
     #[test]

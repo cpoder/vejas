@@ -305,15 +305,16 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   value handed out later that holds one masked before goes whole. A result
   that cannot be read back to be masked again is withheld, its brief in its
   place, and an answer is measured again once its results are masked again:
-  past 64 MiB, the results past it are shown by their briefs. The agent's requests in flight are at
-  most `VEJAS_AGENT_INFLIGHT`, 2 by default, since each may hold a run's
-  memory, and never `VEJAS_HTTP_MAX_INFLIGHT` less one, so that one slot
-  stays for a request that is not the agent's; past that, the agent gets
-  `429` with the reason. A value of `VEJAS_AGENT_INFLIGHT` outside 1 to
-  `VEJAS_HTTP_MAX_INFLIGHT` stops the start. Two slow calls of the agent
-  used to take both slots of a runtime set to two, and a person's approval
-  got `503`. A call runs to its end when its client goes away.
-  `e2e/run-budget.sh` checks each rule under a memory limit.
+  past 64 MiB, the results past it are shown by their briefs. The agent's
+  requests in flight are at most `VEJAS_AGENT_INFLIGHT`, 2 by default, since
+  each may hold a run's memory, and never `VEJAS_HTTP_MAX_INFLIGHT` less
+  one, so that one slot stays for a request that is not the agent's; past
+  that, the agent gets `429` with the reason. A value of
+  `VEJAS_AGENT_INFLIGHT` outside 1 to `VEJAS_HTTP_MAX_INFLIGHT` stops the
+  start. Two slow calls of the agent used to take both slots of a runtime
+  set to two, and a person's approval got `503`. A call runs to its end when
+  its client goes away. `e2e/run-budget.sh` checks each rule under a memory
+  limit.
 - **At most two canaries run at once** (the review of ADR-0045 point 7). A
   canary runs its candidate on each message of its flow, in a thread of its
   own, after the call that started it has ended: the agent's requests in
