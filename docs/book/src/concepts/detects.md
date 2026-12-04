@@ -243,10 +243,10 @@ once, like everything else on this bus; downstream must tolerate a repeat,
 by its own key or by the alert's fields. Lower the cadence to shrink the
 window; the snapshot costs a write to the object store at a batch boundary.
 
-Not in a snapshot: trend aggregates and forecasts, which start empty after
-a restart. `vejas_snapshots_total`, `vejas_snapshot_seq`,
-`vejas_snapshot_bytes`, `vejas_restores_total` and `vejas_restore_seq` on
-`/metrics` say what a unit is doing about it.
+Not in a snapshot: forecasts, which start empty after a restart.
+`vejas_snapshots_total`, `vejas_snapshot_seq`, `vejas_snapshot_bytes`,
+`vejas_restores_total` and `vejas_restore_seq` on `/metrics` say what a
+unit is doing about it.
 
 ## What the engine loses, counted
 
@@ -301,11 +301,15 @@ duration literal, or whose period is zero (E102). The load runs the
 engine's validator too, so a unit refuses what `vpl-check` refuses: an
 operator after `.emit()` that would act on nothing it outputs (E023), a
 closure that nothing ends (E045), an operator the engine does not run as
-documented (E090), a join (E105: a detect unit runs none, write a sequence,
-`A as a -> B where k == a.k as b .within(5m)`), `x == null` or `x != null`
-(E064: write `x is null` or `x is not null`), an operation on literals
-that has no value, `sum(x) / 0` among them (E062), and the others the
-engine lists.
+documented (E090), a join (E105), `x == null` or `x != null` (E064: write
+`x is null` or `x is not null`), an operation on literals that has no
+value, `sum(x) / 0` among them (E062), and the others the engine lists.
+
+A detect unit runs no join. To correlate two event types, write a
+sequence: `A as a -> B where k == a.k as b .within(5m)` matches an `A`
+followed by a `B` with the same `k` within five minutes. It matches nothing
+in the other order: when either may come first, write a second sequence
+with `B` first.
 
 ## What it costs
 

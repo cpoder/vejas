@@ -144,8 +144,10 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   - New refusals, at load and in `vpl-check`:
     - E105: a join. A detect unit runs the engine's `Program`, which runs
       no join: it loaded one, and each event that reached it was an error.
-      Write a sequence, `A as a -> B where k == a.k as b .within(5m)`.
-      E016 also names what the engine would not read in a join's `.on()`.
+      Write a sequence, `A as a -> B where k == a.k as b .within(5m)`. It
+      matches an `A` followed by a `B` only: when either may come first,
+      write a second sequence with `B` first. E016 also names what the
+      engine would not read in a join's `.on()`.
     - E064: `x == null` and `x != null`. For an event without `x` they had
       no value, and a `.where()` dropped the event. Write `x is null` and
       `x is not null`, which hold as written. E063: `is` with anything but
