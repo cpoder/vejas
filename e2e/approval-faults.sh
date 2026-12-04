@@ -15,6 +15,9 @@
 #   - a version write whose answer is lost is read back, and approved; when
 #     that read is lost too, the approval reads what runs; when that is lost
 #     too, the claim waits for the sweep, which finds it applied;
+#   - a version write the bus stores after its answer timed out: the approval
+#     answers 503 and the claim waits, the change lands, and the sweep finds
+#     it applied; a promote answers 503, and its change lands;
 #   - an approval whose intent audit the audit refuses writes nothing: 503,
 #     and the proposal fails;
 #   - on a runtime without VEJAS_TOKEN, X-Vejas-Actor is not who decided;
@@ -41,7 +44,7 @@ free_port() { python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1
 
 AGENT="agent-tok-$$"; HUMAN="human-tok-$$"; OPER="operator-tok-$$"
 mkdir -p "$R/flows"
-for name in k0 k1 k2 k3 k4 slow exp1 exp2 exp3 exp4 exp5 exp6 exp7 rr1 rr2 rr3 rr4 rr5 rr6 rr7 rr8 l1 l2 l3 aud act promo; do
+for name in k0 k1 k2 k3 k4 slow exp1 exp2 exp3 exp4 exp5 exp6 exp7 rr1 rr2 rr3 rr4 rr5 rr6 rr7 rr8 late1 late2 l1 l2 l3 aud act promo promo2; do
   cat > "$R/flows/$name.vjs" <<VJS
 # flow: $name
 source "vx.af.$name.in"
@@ -331,6 +334,43 @@ PY
   && ok "8 times, 4 on one instance and 4 on two: one 200, the other 422, and the change runs only when approved: $(grep -o 'approve [0-9]*, reject [0-9]*, [a-z]*' "$S/rr.out" | sort | uniq -c | tr -s ' ' | tr '\n' ';')" \
   || ko "approve against reject: $(grep -v '^True' "$S/rr.out" | tr '\n' '|' | head -c 700)"
 
+echo "── a version write the bus stores after its answer timed out: 503, and the claim waits"
+# late1 has no version, and its write is a create; late2 is on one, and its
+# write an update. The proxy sends each 8 s after v did, past its 5 s wait,
+# and lets what v sends after it go on: its reads see the entry as it was
+q "$A" "$V" <<'PY' > "$S/late.first"
+import sys
+from q import propose, get, sha, approve
+A, V = sys.argv[1:3]
+_, rec = propose(A, "flows/late2.vjs", 3)
+print(approve(V, rec["id"], sha(get(A, rec["id"])))[0])
+PY
+[ "$(cat "$S/late.first")" = 200 ] || ko "the first version of late2: $(cat "$S/late.first")"
+rules '[{"name":"late1","subject":"$KV.VEJAS_VERSIONS.flows_late1_*","action":"defer","secs":8},{"name":"late2","subject":"$KV.VEJAS_VERSIONS.flows_late2_*","action":"defer","secs":8}]'
+q "$A" "$V" <<'PY' > "$S/late.out"
+import sys, time
+from q import propose, get, sha, approve, at_once, record, audits, runs
+A, V = sys.argv[1:3]
+made = []
+for name in ("late1", "late2"):
+    _, rec = propose(A, f"flows/{name}.vjs", 2)
+    made.append((name, rec["id"], sha(get(A, rec["id"]))))
+answers = at_once([(approve, (V, pid, digest)) for _, pid, digest in made])
+then = [(record(pid).get("status"), audits(pid), runs(f"flows/{name}.vjs")) for name, pid, _ in made]
+end = time.time() + 20
+while time.time() < end and any(runs(f"flows/{name}.vjs") != 2 for name, _, _ in made):
+    time.sleep(0.25)
+for (name, pid, _), (code, text), (status, kinds, ran) in zip(made, answers, then):
+    lands = runs(f"flows/{name}.vjs") == 2
+    good = (code == 503 and "did not answer" in text and "stays approving" in text and status == "approving"
+            and kinds == ["proposal-approving"] and ran != 2 and lands)
+    print(good, name, pid, f"{code}, {status} at the answer, audited {kinds}, the change {'lands after' if lands else 'never lands'}: {text[:150]}")
+PY
+[ "$(grep -c '^True' "$S/late.out")" = 2 ] && grep -q "^late1 " "$PX/fired" && grep -q "^late2 " "$PX/fired" \
+  && ok "a create and an update: 503, approving, and the change lands after: $(grep late1 "$S/late.out" | cut -d' ' -f4- | head -c 200)" \
+  || ko "a version write answered past its timeout: $(tr '\n' '|' < "$S/late.out" | head -c 700); fired: $(grep -c late "$PX/fired" 2>/dev/null)"
+rules "[]"
+
 echo "── a version write whose answer is lost is read back"
 # a version of each flow first, so that the next is written over the entry read
 q "$A" "$V" <<'PY' > "$S/lost.first"
@@ -362,7 +402,7 @@ if reads == 0:
 elif reads == 1:
     good = code == 200 and now.get("status") == "approved" and applied and '"found":"applied"' in text
 else:
-    good = (code == 503 and "could not be read" in text and now.get("status") == "approved"
+    good = (code == 503 and "What the file runs could not be read" in text and now.get("status") == "approved"
             and now.get("resolved") == "found applied" and applied and "proposal-resolved" in kinds)
 print(good, f"{code}, {now.get('status')}, {now.get('resolved') or 'not resolved'}, audited {kinds}, the change {'runs' if applied else 'does not run'}: {text[:140]}")
 PY
@@ -401,6 +441,21 @@ PY
 [ "$C" = 503 ] && grep -q "wrote nothing, not applied: the audit refused" "$S/body" && grep -q '^True' "$S/aud.out" && [ "$AFTER" = "$HELD" ] \
   && ok "503, the proposal failed, nothing written, and the audit holds what it held: $(cut -d' ' -f2- "$S/aud.out" | head -c 130)" \
   || ko "with the audit refusing: $C $(head -c 200 "$S/body"); $(head -c 200 "$S/aud.out"); the audit held $HELD, then $AFTER"
+
+echo "── the claims whose writes landed late, once the sweep came"
+awk '{print $2, $3}' "$S/late.out" > "$S/late.ids"
+q "$S/late.ids" <<'PY' > "$S/late.end"
+import sys
+from q import settled, audits
+for line in open(sys.argv[1]):
+    name, pid = line.split()
+    rec, kinds = settled(pid, within=40), audits(pid)
+    good = rec.get("status") == "approved" and rec.get("resolved") == "found applied" and kinds == ["proposal-approving", "proposal-resolved"]
+    print(good, name, f"{rec.get('status')}, {rec.get('resolved') or 'not resolved'}, audited {kinds}")
+PY
+[ "$(grep -c '^True' "$S/late.end")" = 2 ] \
+  && ok "the sweep found both applied: $(grep late2 "$S/late.end" | cut -d' ' -f3- | head -c 160)" \
+  || ko "the claims of the late writes: $(tr '\n' '|' < "$S/late.end" | head -c 500)"
 stop
 
 echo "── a cluster that is not governed: no VEJAS_TOKEN"
@@ -456,6 +511,27 @@ print(good, f"the promote held: {code} {text[:150]}; the other: {quick[0]}; the 
 PY
 grep -q '^True' "$S/promo.out" && ok "a promote held while another wrote is refused, and the other stays: $(cut -d' ' -f2- "$S/promo.out" | head -c 220)" \
   || ko "two promotes of one flow: $(head -c 500 "$S/promo.out")"
+
+rules '[{"name":"promo2","subject":"$KV.VEJAS_VERSIONS.flows_promo2_*","action":"defer","secs":8}]'
+q "$V" <<'PY' > "$S/promo2.out"
+import json, sys, time, urllib.request
+from q import call, runs
+V = sys.argv[1]
+body = {"file": "flows/promo2.vjs", "name": "LEVEL", "key": "-", "value": 7}
+req = urllib.request.Request(V + "/surface/set", data=json.dumps(body).encode(), method="POST",
+                             headers={"Content-Type": "application/json"})
+code, text = call(req)
+then = runs("flows/promo2.vjs")
+end = time.time() + 20
+while time.time() < end and runs("flows/promo2.vjs") != 7:
+    time.sleep(0.25)
+now = runs("flows/promo2.vjs")
+good = code == 503 and "did not answer" in text and then is None and now == 7
+print(good, f"{code} {text[:150]}; the flow ran LEVEL = {then} at the answer, then {now}")
+PY
+grep -q '^True' "$S/promo2.out" && grep -q "^promo2 " "$PX/fired" \
+  && ok "a promote whose write the bus stores after its answer timed out: $(cut -d' ' -f2- "$S/promo2.out" | head -c 220)" \
+  || ko "a promote answered past its timeout: $(head -c 500 "$S/promo2.out")"
 rules "[]"
 stop
 

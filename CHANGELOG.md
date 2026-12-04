@@ -146,6 +146,10 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   that first record, nothing is written: the proposal fails, and the
   approval answers 503. A write whose answer was lost is read back, and a
   write the bus refused says so, where it said the proposal had changed. A
+  version write the bus did not answer within its timeout can land after:
+  when its change does not run yet, the approval answers 503 and the
+  proposal stays `approving`, where it failed with "nothing was written",
+  and a promote in a cluster answers 503, where it answered 422. A
   claim lives ten minutes (`VEJAS_PROPOSALS_MAX_AGE_SECS` sets less): past
   that, a claim whose approval did not record its outcome, its instance
   stopped or its outcome refused, is resolved by what the file runs,

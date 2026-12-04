@@ -17,7 +17,11 @@ matches, when the message holds `contains`:
     hold        it is never sent on: the client waits for its answer, until
                 something kills it, and nothing it sends later reaches the
                 server
-    delay       it is sent on after `secs` seconds
+    delay       it is sent on after `secs` seconds, and what the client sends
+                later waits behind it
+    defer       it is sent on after `secs` seconds, and what the client sends
+                later goes on meanwhile: a write still on its way to the
+                server when its client stopped waiting for the answer
     drop_reply  it is sent on, and the server's answer to it is dropped
 
 A rule acts `count` times (once by default). With `after`, it acts only once
@@ -86,12 +90,21 @@ async def client_to_server(reader, writer, drops):
                 return
             if rule and rule["action"] == "delay":
                 await asyncio.sleep(rule.get("secs", 1))
+            if rule and rule["action"] == "defer":
+                # one write of the whole message, between two of the others
+                asyncio.get_running_loop().call_later(rule.get("secs", 1), late, writer, line + message)
+                continue
             if rule and rule["action"] == "drop_reply" and reply:
                 drops.add(reply)
             writer.write(line + message)
         else:
             writer.write(line)
         await writer.drain()
+
+
+def late(writer, data):
+    if not writer.is_closing():
+        writer.write(data)
 
 
 async def server_to_client(reader, writer, drops):

@@ -2200,16 +2200,28 @@ impl Kv {
     }
 
     fn create_bytes(&self, key: &str, value: Bytes) -> Result<u64, String> {
-        wait(create(&self.store, key, value)).0
+        wait(create(&self.store, key, value)).0.map_err(|e| e.error)
+    }
+
+    /// [`Kv::create`], saying whether the bus answered when the key was not
+    /// written ([`KvUnwritten`]).
+    pub fn create_answered(&self, key: &str, value: impl AsRef<[u8]>) -> Result<u64, KvUnwritten> {
+        wait(create(&self.store, key, Bytes::copy_from_slice(value.as_ref()))).0
     }
 
     /// Compare-and-set: fails unless `revision` is still the key's latest.
     pub fn update(&self, key: &str, value: impl AsRef<[u8]>, revision: u64) -> Result<u64, String> {
+        self.update_bytes(key, Bytes::copy_from_slice(value.as_ref()), revision).map_err(|e| e.error)
+    }
+
+    /// [`Kv::update`], saying whether the bus answered when the key was not
+    /// written ([`KvUnwritten`]).
+    pub fn update_answered(&self, key: &str, value: impl AsRef<[u8]>, revision: u64) -> Result<u64, KvUnwritten> {
         self.update_bytes(key, Bytes::copy_from_slice(value.as_ref()), revision)
     }
 
-    fn update_bytes(&self, key: &str, value: Bytes, revision: u64) -> Result<u64, String> {
-        wait(self.store.update(key, value, revision)).map_err(|e| e.to_string())
+    fn update_bytes(&self, key: &str, value: Bytes, revision: u64) -> Result<u64, KvUnwritten> {
+        wait(self.store.update(key, value, revision)).map_err(|e| KvUnwritten::of(&e))
     }
 
     pub fn delete(&self, key: &str) -> Result<(), String> {
@@ -2236,7 +2248,10 @@ impl Kv {
         runtime().spawn(async move {
             let sent = Instant::now();
             let (outcome, sent) = match write {
-                KvWrite::Create(key) => create(&store, &key, value).await,
+                KvWrite::Create(key) => {
+                    let (outcome, sent) = create(&store, &key, value).await;
+                    (outcome.map_err(|e| e.error), sent)
+                }
                 KvWrite::Update(key, revision) => (store.update(key, value, revision).await.map_err(|e| e.to_string()), sent),
                 KvWrite::Put(key) => (store.put(key, value).await.map_err(|e| e.to_string()), sent),
                 KvWrite::Delete(key) => (store.delete(key).await.map(|()| 0).map_err(|e| e.to_string()), sent),
@@ -2287,12 +2302,66 @@ fn at_nanos(nanos: i128) -> std::time::SystemTime {
     std::time::UNIX_EPOCH + Duration::from_nanos(nanos.clamp(0, i128::from(u64::MAX)) as u64)
 }
 
+/// A write of a key that did not come back written ([`Kv::create_answered`],
+/// [`Kv::update_answered`]).
+#[derive(Clone, Debug)]
+pub struct KvUnwritten {
+    /// Why, in the words [`Kv::create`] and [`Kv::update`] use.
+    pub error: String,
+    /// The bus answered, and did not store the write: it refused it, or the
+    /// write never left. False when what became of the write is not known:
+    /// no answer came, within the write's timeout or before its connection
+    /// dropped, and the bus may have stored it, or may store it still,
+    /// later, whatever the key holds now.
+    pub answered: bool,
+}
+
+impl KvUnwritten {
+    fn of(error: &kv::UpdateError) -> KvUnwritten {
+        KvUnwritten { error: error.to_string(), answered: kv_answered(error) }
+    }
+}
+
+/// Whether the bus answered a compare-and-set of a key it did not store
+/// ([`KvUnwritten::answered`]).
+fn kv_answered(error: &kv::UpdateError) -> bool {
+    match error.kind() {
+        kv::UpdateErrorKind::InvalidKey | kv::UpdateErrorKind::WrongLastRevision => true,
+        kv::UpdateErrorKind::TimedOut => false,
+        kv::UpdateErrorKind::Other => std::error::Error::source(error)
+            .and_then(|source| source.downcast_ref::<jetstream::context::PublishError>())
+            .is_some_and(publish_answered),
+    }
+}
+
+/// Whether a publish to a stream that failed was answered, or never left:
+/// either way the stream does not store it later. A publish whose answer
+/// did not come, or came unreadable, may be stored still.
+fn publish_answered(error: &jetstream::context::PublishError) -> bool {
+    use jetstream::context::PublishErrorKind;
+    match error.kind() {
+        PublishErrorKind::TimedOut | PublishErrorKind::BrokenPipe => false,
+        PublishErrorKind::StreamNotFound
+        | PublishErrorKind::WrongLastMessageId
+        | PublishErrorKind::WrongLastSequence
+        | PublishErrorKind::MaxAckPending
+        | PublishErrorKind::MaxPayloadExceeded => true,
+        // the stream's own refusal, as it answered it
+        PublishErrorKind::Other => {
+            std::error::Error::source(error).is_some_and(|source| source.is::<jetstream::Error>())
+        }
+    }
+}
+
 /// Create-if-absent in async-nats's three steps, its errors too, and the time
 /// the write that stored the value went out. First an update on revision 0,
 /// which a key that holds nothing takes. Else the key's entry: a delete
 /// marker, and an update on the marker's revision takes the key; a value, and
-/// the key exists.
-async fn create(store: &kv::Store, key: &str, value: Bytes) -> (Result<u64, String>, Instant) {
+/// the key exists. What became of the create is known when the bus answered
+/// each write it made: a first one that was not answered may have been
+/// stored, the value read since or before it, and when the entry cannot be
+/// read, nothing is known of the first.
+async fn create(store: &kv::Store, key: &str, value: Bytes) -> (Result<u64, KvUnwritten>, Instant) {
     let sent = Instant::now();
     let first = match store.update(key, value.clone(), 0).await {
         Ok(revision) => return (Ok(revision), sent),
@@ -2302,13 +2371,23 @@ async fn create(store: &kv::Store, key: &str, value: Bytes) -> (Result<u64, Stri
         Ok(Some(entry)) if matches!(entry.operation, kv::Operation::Delete | kv::Operation::Purge) => {
             let sent = Instant::now();
             let stored = store.update(key, value, entry.revision).await;
-            return (stored.map_err(|e| kv::CreateError::from(e).to_string()), sent);
+            let answered = kv_answered(&first);
+            return (
+                stored.map_err(|e| KvUnwritten {
+                    answered: answered && kv_answered(&e),
+                    error: kv::CreateError::from(e).to_string(),
+                }),
+                sent,
+            );
         }
-        Ok(Some(_)) => Err(kv::CreateError::new(kv::CreateErrorKind::AlreadyExists)),
-        Ok(None) => Err(kv::CreateError::from(first)),
-        Err(e) => Err(kv::CreateError::from(e)),
+        Ok(Some(_)) => Err(KvUnwritten {
+            error: kv::CreateError::new(kv::CreateErrorKind::AlreadyExists).to_string(),
+            answered: kv_answered(&first),
+        }),
+        Ok(None) => Err(KvUnwritten { answered: kv_answered(&first), error: kv::CreateError::from(first).to_string() }),
+        Err(e) => Err(KvUnwritten { error: kv::CreateError::from(e).to_string(), answered: false }),
     };
-    (outcome.map_err(|e| e.to_string()), sent)
+    (outcome, sent)
 }
 
 pub struct KvWatch {
@@ -2442,6 +2521,32 @@ mod tests {
         );
         assert_eq!(parse_ack_subject("_INBOX.abc"), None);
         assert_eq!(parse_ack_subject("$JS.ACK.too.few"), None);
+    }
+
+    #[test]
+    fn a_write_of_a_key_says_whether_the_bus_answered() {
+        use jetstream::context::{PublishError, PublishErrorKind};
+        let said = |answer: Value| serde_json::from_value::<jetstream::Error>(answer).unwrap();
+        let wrong = said(json!({"code": 400, "err_code": 10071, "description": "wrong last sequence: 3"}));
+        let full = said(json!({"code": 503, "err_code": 10077, "description": "maximum bytes exceeded"}));
+        let other = |source: PublishError| kv::UpdateError::with_source(kv::UpdateErrorKind::Other, source);
+        let cases = [
+            // no answer: the write may be stored still
+            (kv::UpdateError::new(kv::UpdateErrorKind::TimedOut), false),
+            (other(PublishError::new(PublishErrorKind::BrokenPipe)), false),
+            (other(PublishError::with_source(PublishErrorKind::Other, "an answer that is not JSON")), false),
+            // answered, or never sent
+            (kv::UpdateError::with_source(
+                kv::UpdateErrorKind::WrongLastRevision,
+                PublishError::with_source(PublishErrorKind::WrongLastSequence, wrong),
+            ), true),
+            (other(PublishError::with_source(PublishErrorKind::Other, full)), true),
+            (other(PublishError::new(PublishErrorKind::StreamNotFound)), true),
+            (other(PublishError::new(PublishErrorKind::MaxPayloadExceeded)), true),
+        ];
+        for (error, answered) in cases {
+            assert_eq!(KvUnwritten::of(&error).answered, answered, "{error}");
+        }
     }
 
     #[test]

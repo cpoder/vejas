@@ -1473,7 +1473,7 @@ fn promote_version(
     key: &str,
     value: &Value,
     actor: &str,
-) -> Result<Value, String> {
+) -> Result<Value, Refused> {
     let path = guard_path(root, file).ok_or("path not allowed")?;
     overlay_refusal(root, file)?;
     let rel = unit_rel(root, &path).ok_or("path not allowed")?;
@@ -1496,7 +1496,15 @@ fn promote_version(
     // version made against one read, on any instance, one is written
     // (ADR-0045 point 6)
     let record = versions::version_record(&rel, &unit, &new_src, &parent, actor, now_secs());
-    versions::put_version_if(&store, &record, at)?;
+    match versions::put_version_if(&store, &record, at) {
+        Ok(_) => {}
+        // the version may land still, later: neither refused nor written
+        Err(versions::NotWritten::Unanswered(e)) => {
+            eprintln!("[vejas] promote of {name} in {file}: {e}");
+            return Err(Refused(503, format!("the promote was sent, and {e}. Read the flow's version before promoting again")));
+        }
+        Err(versions::NotWritten::Refused(e)) => return Err(e.into()),
+    }
     record_promote(root, file, name, key, &before, value, actor);
     Ok(json!({"ok": true, "versioned": true, "flow": unit, "parent": parent}))
 }
@@ -2467,7 +2475,7 @@ fn apply_approved(
     target: &Target,
     after: &str,
     actor: &str,
-) -> Result<Value, String> {
+) -> Result<Value, versions::NotWritten> {
     let kind = proposal["kind"].as_str().unwrap_or("");
     let payload = &proposal["payload"];
     let file = payload["file"].as_str().ok_or("payload.file")?;
@@ -2478,7 +2486,7 @@ fn apply_approved(
             Some((name, key, vjs::get_literal(&target.before, name, key).unwrap_or(Value::Null)))
         }
         "version" => None,
-        other => return Err(format!("unknown proposal kind {other:?}")),
+        other => return Err(format!("unknown proposal kind {other:?}").into()),
     };
     let result = if cluster::clustered() || target.runs_version {
         let rel = target.rel.as_deref().ok_or("clustered: a proposal takes a flow's file")?;
@@ -2507,10 +2515,16 @@ fn apply_approved(
     Ok(result)
 }
 
-/// Why a decision was refused, and the status the route answers it with:
-/// 422 when the proposal or its change refuses it, 503 when the bus did not
-/// take a write that comes first, or did not say what became of one.
+/// Why a decision or a promote was refused, and the status the route answers
+/// it with: 422 when the proposal or its change refuses it, 503 when the bus
+/// did not take a write that comes first, or did not say what became of one.
 struct Refused(u16, String);
+
+impl From<Refused> for String {
+    fn from(refused: Refused) -> String {
+        refused.1
+    }
+}
 
 impl From<String> for Refused {
     fn from(why: String) -> Refused {
@@ -2540,7 +2554,9 @@ impl From<&str> for Refused {
 /// written (ADR-0045 point 8). It writes within half the claim's life, since
 /// past it the sweep may resolve the claim (`resolve_claim`). A write that
 /// fails is read back before the outcome is recorded: one that landed with its
-/// answer lost is found applied. Then the outcome is audited and recorded,
+/// answer lost is found applied. A version write the bus did not answer, whose
+/// change does not run yet, may land still, later: the answer is 503, and the
+/// claim waits for the sweep. Then the outcome is audited and recorded,
 /// `approved`, or `failed` with the reason. `decided_by` is the approval
 /// channel, or the actor the auth proxy names.
 fn decide_proposal(
@@ -2662,13 +2678,23 @@ fn decide_proposal(
         Ok(result) => Ok(result),
         // an error can hide a write that landed, its answer lost: what the
         // file runs says, before anything is recorded
-        Err(e) => match applied_now(&js, root, &claimed.record) {
-            Some(true) => Ok(json!({"ok": true, "found": "applied", "error": e})),
-            Some(false) => Err(e),
-            None => {
-                eprintln!("[vejas] proposal {id}: approving answered {e}, and what the file runs was not read: it stays approving");
+        Err(not) => match (applied_now(&js, root, &claimed.record), not) {
+            (Some(true), not) => Ok(json!({"ok": true, "found": "applied", "error": not.to_string()})),
+            (Some(false), versions::NotWritten::Refused(e)) => Err(e),
+            // no answer came: the version may land still, later, so what the
+            // file runs now does not say, and the claim waits for the sweep
+            (Some(false), versions::NotWritten::Unanswered(e)) => {
+                eprintln!("[vejas] proposal {id}: {e}: it stays approving");
                 return Err(Refused(503, format!(
-                    "approving answered {e}, and what the file runs could not be read: the proposal stays \
+                    "approving sent the change, and {e}. The proposal stays approving, and the sweep records \
+                     what runs once its claim is older than {} s",
+                    bounds.claim_secs()
+                )));
+            }
+            (None, not) => {
+                eprintln!("[vejas] proposal {id}: {not}, and what the file runs was not read: it stays approving");
+                return Err(Refused(503, format!(
+                    "approving met an error: {not}. What the file runs could not be read, so the proposal stays \
                      approving, and the sweep records what runs once its claim is older than {} s",
                     bounds.claim_secs()
                 )));
@@ -9628,7 +9654,7 @@ fn handle_request(mut request: tiny_http::Request, registry: Registry, root: Pat
             if cluster::clustered() {
                 return match promote_version(&root, &file, &name, &key, &value, &actor) {
                     Ok(out) => respond(request, 200, out.to_string(), "application/json"),
-                    Err(e) => respond(request, 422, e, "text/plain"),
+                    Err(Refused(code, e)) => respond(request, code, e, "text/plain"),
                 };
             }
             let Some(p) = guard_path(&root, &file) else {

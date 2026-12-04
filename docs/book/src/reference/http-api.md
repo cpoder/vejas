@@ -45,7 +45,7 @@ is given as its start.
 | Route | Purpose |
 |---|---|
 | `GET /file` · `POST /file/set` | Read / write a flow or connector file (guarded paths). |
-| `POST /surface/set` | Edit one literal through the product write path (targeted restart). |
+| `POST /surface/set` | Edit one literal through the product write path (targeted restart). In a cluster it writes the flow's version over the entry it read: 422 when another write came since, 503 when the bus did not answer the write, which can land later (read the flow's version before promoting again). |
 | `GET /fixture` · `POST /fixture/set` | Per-flow test fixtures. |
 | `GET /preview?file=<path>` | Run a flow against its fixture without publishing. |
 | `POST /flows/new` · `POST /connectors/new` | Create from the panel/agent. |
@@ -73,7 +73,7 @@ is given as its start.
 | Route | Purpose |
 |---|---|
 | `GET /proposals` | The proposal queue. Each proposal carries `change`: the line diff approving writes (`lines`), and the SHA-256 of its text (`sha256`). Its `status` is `pending`, `approving`, `approved`, `failed`, `rejected` or `expired`; a failed or expired one says why in `reason`. In governed mode it takes `VEJAS_TOKEN` or `X-Approval-Token`, and answers 401 without either. |
-| `POST /proposals/{id}/approve` · `/reject` | Human decision — requires `X-Approval-Token` (distinct credential). Approve takes `{"diff_sha256": "<hex>"}`, the SHA-256 of the change shown: without it the approval is refused (422), and with another one, on a source that moved, or on a change to a masked value, the proposal expires (422). Approvals of one file run one at a time. Of two decisions at once, on one instance or two, one is taken and the other is refused (422) with what the proposal became. An approval writes to the audit what it will apply before it writes it: when the audit refuses that record, nothing is written, the proposal fails, and the approval answers 503. It answers 503 too when the bus did not say whether its write landed and what the flow runs could not be read: the proposal stays `approving` until the queue resolves its claim, ten minutes at most, by what the flow runs. |
+| `POST /proposals/{id}/approve` · `/reject` | Human decision — requires `X-Approval-Token` (distinct credential). Approve takes `{"diff_sha256": "<hex>"}`, the SHA-256 of the change shown: without it the approval is refused (422), and with another one, on a source that moved, or on a change to a masked value, the proposal expires (422). Approvals of one file run one at a time. Of two decisions at once, on one instance or two, one is taken and the other is refused (422) with what the proposal became. An approval writes to the audit what it will apply before it writes it: when the audit refuses that record, nothing is written, the proposal fails, and the approval answers 503. It answers 503 too when the bus did not answer its write, which can land later, and the change does not run yet, or when what the flow runs could not be read: the proposal stays `approving` until the queue resolves its claim, ten minutes at most, by what the flow runs. |
 
 ## Curation & provisioning
 
