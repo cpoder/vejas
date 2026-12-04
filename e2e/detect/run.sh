@@ -37,7 +37,8 @@
 #                     was down: it takes the catch-up beat, and alerts once
 #   D13 NOT mid-pattern  `A -> NOT B -> C`: the C that comes next raises the
 #                     orders no B followed, and only those, once each
-#   D3 vpl-check      the engine's verdict on the CLI: ok / refused, with exit codes
+#   D3 vpl-check      the engine's verdict on the CLI: ok / refused, with exit codes,
+#                     and its warnings on stderr
 #   D4 topology       /topology lists the units under "detects", lang vpl, running
 #
 # Redelivery latency is set low (VEJAS_ACK_WAIT_SECS=1) so the suite runs in
@@ -396,6 +397,13 @@ printf 'event A:\n    id: int\nevent B:\n    id: int\n\npattern P = NOT A -> B w
 if "$BIN" vpl-check "$WORK/leadnot.vpl" > /dev/null 2>&1; then bad "a pattern that starts with NOT was accepted"; else ok "a pattern that starts with NOT is refused"; fi
 printf 'event Order:\n    id: int\n\nstream Bad = Order\n    .filter(id == 1)\n    .emit(x: 1)\n' > "$WORK/bad.vpl"
 if "$BIN" vpl-check "$WORK/bad.vpl" > /dev/null 2>&1; then bad "a program the engine refuses was accepted"; else ok "a refused program exits non-zero"; fi
+printf 'event A:\n    k: int\n\nstream S = A\n    .window(1m)\n    .partition_by(k)\n    .aggregate(n: count())\n    .emit(n: n)\n' > "$WORK/warned.vpl"
+out=$("$BIN" vpl-check "$WORK/warned.vpl" 2> "$WORK/warned.err"); code=$?
+if [ "$code" = 0 ] && [ "$out" = "ok" ] && grep -q 'warning\[W002\]' "$WORK/warned.err"; then
+  ok "a program the engine takes with a warning: ok, the warning on stderr"
+else
+  bad "warned.vpl: exit $code, out '$out', stderr: $(head -c 300 "$WORK/warned.err")"
+fi
 
 start_nats; start_rt
 
