@@ -6,12 +6,22 @@
 #     claim, after it, after its intent audit, after its write and after its
 #     outcome audit. Each death leaves an audit record that names the
 #     proposal, and the other instance's sweep resolves the claim by what the
-#     file runs: approved, "found applied", or failed, "not applied";
+#     file runs: approved, "found applied", or failed, "not applied", once it
+#     wrote the flow's version over the write the approval read, so that the
+#     approval's write can no longer land;
+#   - a version write still on its way when the sweep comes is fenced, and
+#     never lands, even when the approval reads the key only after the fence;
 #   - an approval that comes to its write past half the life of its claim
 #     writes nothing, and fails;
 #   - an approval made once the wait has ended is refused, and the proposal
 #     expires; one made as the wait ends applies or expires, never both;
 #   - approve and reject at once, on one instance and on two: one is taken;
+#   - a claim whose write landed, and was replaced since: "found applied,
+#     replaced since";
+#   - a rejection the bus stores after its answer timed out: 503, and the
+#     audit names the write that lands; a claim too, and nothing is written
+#     under it: the sweep finds it not applied;
+#   - with the audit refusing, an expiry writes nothing either;
 #   - a version write whose answer is lost is read back, and approved; when
 #     that read is lost too, the approval reads what runs; when that is lost
 #     too, the claim waits for the sweep, which finds it applied;
@@ -19,10 +29,17 @@
 #     answers 503 and the claim waits, the change lands, and the sweep finds
 #     it applied; a promote answers 503, and its change lands;
 #   - an approval whose intent audit the audit refuses writes nothing: 503,
-#     and the proposal fails;
+#     and the proposal fails; a rejection writes nothing either, and a
+#     promote neither;
 #   - on a runtime without VEJAS_TOKEN, X-Vejas-Actor is not who decided;
 #   - in a cluster that is not governed, a promote over a version another
-#     promote replaced since it read it is refused, and the other stays.
+#     promote replaced since it read it is refused, and the other stays; a
+#     promote whose write lands after its answer timed out is named in the
+#     audit before it is sent;
+#   - two sweeps on two instances resolve one claim at once: one record, one
+#     event; a sweep whose read of the version fails leaves the claim, says
+#     why in its log, and resolves it once the read comes back; and while the
+#     audit refuses the record of a resolution, nothing is resolved.
 #   e2e/approval-faults.sh          (needs nats-server, the nats CLI and python3)
 #   BIN=path/to/vejas-runtime e2e/approval-faults.sh
 set -uo pipefail
@@ -35,8 +52,8 @@ if [ -z "${BIN:-}" ]; then
 fi
 [ -x "$BIN" ] || { echo "build first" >&2; exit 1; }
 S=$(mktemp -d); R=$(mktemp -d)
-RA=""; RV=""; NP=""; PP=""; SUB=""; CURL=""
-trap 'kill $RA $RV $SUB $CURL $PP $NP 2>/dev/null; wait $RA $RV $SUB $CURL $PP $NP 2>/dev/null; rm -rf "$S" "$R"' EXIT
+RA=""; RB=""; RV=""; NP=""; PP=""; SUB=""; EV=""; CURL=""
+trap 'kill $RA $RB $RV $SUB $EV $CURL $PP $NP 2>/dev/null; wait $RA $RB $RV $SUB $EV $CURL $PP $NP 2>/dev/null; rm -rf "$S" "$R"' EXIT
 fail=0
 ok(){ echo "  ✓ $1"; }
 ko(){ echo "  ✗ $1"; fail=1; }
@@ -44,7 +61,8 @@ free_port() { python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1
 
 AGENT="agent-tok-$$"; HUMAN="human-tok-$$"; OPER="operator-tok-$$"
 mkdir -p "$R/flows"
-for name in k0 k1 k2 k3 k4 slow exp1 exp2 exp3 exp4 exp5 exp6 exp7 rr1 rr2 rr3 rr4 rr5 rr6 rr7 rr8 late1 late2 l1 l2 l3 aud act promo promo2; do
+for name in k0 k1 k2 k3 k4 slow race race2 exp1 exp2 exp3 exp4 exp5 exp6 exp7 rr1 rr2 rr3 rr4 rr5 rr6 rr7 rr8 sup \
+    late1 late2 lrej lclaim l1 l2 l3 aud aud2 act promo promo2 promo3 tw1 tw3 sr ra; do
   cat > "$R/flows/$name.vjs" <<VJS
 # flow: $name
 source "vx.af.$name.in"
@@ -74,9 +92,13 @@ VIA="nats://127.0.0.1:$(cat "$PX/port")"
 rules(){ printf '%s' "$1" > "$PX/rules.tmp" && mv "$PX/rules.tmp" "$PX/rules.json"; }
 # wait until the proxy's rule NAME acted, up to 20 s
 acted(){ for _ in $(seq 200); do grep -q "^$1 " "$PX/fired" 2>/dev/null && return 0; sleep 0.1; done; return 1; }
+# how many records the audit holds
+held(){ N stream info VEJAS_AUDIT --json | python3 -c 'import json, sys; print(json.load(sys.stdin)["state"]["messages"])'; }
 
-# every audit record of the queue, as it is published
-N sub "vxaudit.proposals" --raw > "$S/audits" 2> /dev/null & SUB=$!
+# every audit record, the queue's and the promotes', as it is published, and
+# every event of the queue
+N sub "vxaudit.>" --raw > "$S/audits" 2> /dev/null & SUB=$!
+N sub "vx.proposals.events" --raw > "$S/events" 2> /dev/null & EV=$!
 for _ in $(seq 100); do
   N pub vxaudit.proposals '{"probe":true}' > /dev/null 2>&1
   grep -q probe "$S/audits" && break
@@ -136,24 +158,45 @@ def settled(pid, within=30):
         if rec.get("status") not in ("pending", "approving") or time.time() > end:
             return rec
         time.sleep(0.25)
-def audits(pid):
-    """the kinds of the audit records that name the proposal, in order"""
-    kinds = []
+def records(match):
+    """the audit records `match` takes, in order"""
+    out = []
     for line in open(AUDITS):
         try:
             r = json.loads(line)
         except ValueError:
             continue
-        if r.get("proposal") == pid:
-            kinds.append(r.get("kind"))
-    return kinds
-def runs(file, name="LEVEL"):
-    """the value of `name` in the version the flow runs, None without one"""
+        if isinstance(r, dict) and match(r):
+            out.append(r)
+    return out
+def audits(pid):
+    """the kinds of the audit records that name the proposal, in order"""
+    return [r.get("kind") for r in records(lambda r: r.get("proposal") == pid)]
+def resolved(pid):
+    """the sweep's records of the proposal's resolution"""
+    return records(lambda r: r.get("proposal") == pid and r.get("kind") == "proposal-resolved")
+def events(pid):
+    """the moves of the proposal the queue announced, in order"""
+    out = []
+    for line in open(os.path.join(os.path.dirname(AUDITS), "events")):
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        if e.get("id") == pid:
+            out.append(e.get("transition"))
+    return out
+def version(file):
+    """the version of the flow, {} without one"""
     key = re.sub(r"[^A-Za-z0-9_-]", "_", file) + "_" + hashlib.sha256(file.encode()).hexdigest()[:8]
     out = nats("kv", "get", "VEJAS_VERSIONS", key, "--raw")
-    if not out or not out.strip():
-        return None
-    found = re.search(rf"^{name} = (\d+)$", json.loads(out).get("source", ""), re.M)
+    try:
+        return json.loads(out) if out and out.strip() else {}
+    except ValueError:
+        return {}
+def runs(file, name="LEVEL"):
+    """the value of `name` in the version the flow runs, None without one"""
+    found = re.search(rf"^{name} = (\d+)$", version(file).get("source", ""), re.M)
     return int(found.group(1)) if found else None
 def at_once(calls):
     """each call (fn, args) at the same moment: their answers, in order"""
@@ -194,10 +237,14 @@ start(){
   done
   echo "instance $name never answered: $(tail -5 "$S/$name.log")" >&2; exit 1
 }
-stop(){ kill $RA $RV 2>/dev/null; wait $RA $RV 2>/dev/null; RA=""; RV=""; }
+stop(){ kill $RA $RB $RV 2>/dev/null; wait $RA $RB $RV 2>/dev/null; RA=""; RB=""; RV=""; }
 
 echo "── a claim lives 5 s here: VEJAS_PROPOSALS_MAX_AGE_SECS=10"
 start a VEJAS_PROPOSALS_MAX_AGE_SECS=10; RA=$LAST; A=$BASE
+for _ in $(seq 50); do grep -q "VEJAS_PROPOSALS_MAX_AGE_SECS is 10 s, under 120" "$S/a.log" && break; sleep 0.1; done
+grep -q "VEJAS_PROPOSALS_MAX_AGE_SECS is 10 s, under 120: a claim lives 5 s" "$S/a.log" \
+  && ok "the runtime says at start that a claim lives 5 s, under a minute" \
+  || ko "no word at start of a queue that keeps a record 10 s: $(grep 'proposal queue' "$S/a.log" | tail -1)"
 
 echo "── v dies at each step of an approval; the other instance's sweep resolves it"
 # the step, the rule that stops v there, and what the sweep makes of it
@@ -226,22 +273,26 @@ PY
   rules "[]"
   q "$step" "$ID" "flows/$step.vjs" <<'PY' > "$S/$step.out"
 import sys
-from q import settled, audits, runs
+from q import settled, audits, resolved, runs
 step, pid, file = sys.argv[1:4]
 # the status, how the claim was resolved, the audit records it must leave, and those it cannot
+# and whether the sweep wrote the flow's version so that no write of the approval lands
 want = {
-    "k0": ("expired", None, ["proposal-expired"], ["proposal-approving"]),
-    "k1": ("failed", "not applied", ["proposal-resolved"], ["proposal-approving"]),
-    "k2": ("failed", "not applied", ["proposal-approving", "proposal-resolved"], ["proposal-approved"]),
-    "k3": ("approved", "found applied", ["proposal-approving", "proposal-resolved"], ["proposal-approved"]),
-    "k4": ("approved", "found applied", ["proposal-approving", "proposal-approved", "proposal-resolved"], []),
+    "k0": ("expired", None, ["proposal-expiring", "proposal-expired"], ["proposal-approving"], None),
+    "k1": ("failed", "not applied", ["proposal-resolving", "proposal-resolved"], ["proposal-approving"], True),
+    "k2": ("failed", "not applied", ["proposal-approving", "proposal-resolving", "proposal-resolved"], ["proposal-approved"], True),
+    "k3": ("approved", "found applied", ["proposal-approving", "proposal-resolving", "proposal-resolved"], ["proposal-approved"], False),
+    "k4": ("approved", "found applied", ["proposal-approving", "proposal-approved", "proposal-resolving", "proposal-resolved"], [], False),
 }[step]
 rec = settled(pid)
 kinds = audits(pid)
 applied = runs(file) == 2
+fenced = [r.get("fenced") for r in resolved(pid)]
 good = (rec.get("status") == want[0] and rec.get("resolved") == want[1] and all(k in kinds for k in want[2])
-        and not any(k in kinds for k in want[3]) and applied == (want[0] == "approved") and bool(kinds))
-print(good, f"{rec.get('status')}, {rec.get('resolved') or 'not resolved'}, the audit names it in {kinds}, the change {'runs' if applied else 'does not run'}")
+        and not any(k in kinds for k in want[3]) and applied == (want[0] == "approved") and bool(kinds)
+        and (want[4] is None or fenced == [want[4]]))
+said = "" if want[4] is None else (", the version fenced" if fenced == [True] else ", nothing fenced")
+print(good, f"{rec.get('status')}, {rec.get('resolved') or 'not resolved'}{said}, the audit names it in {kinds}, the change {'runs' if applied else 'does not run'}")
 PY
   read -r GOOD REST < "$S/$step.out"
   [ "$GOOD" = True ] && ok "killed $said: $REST" || ko "killed $said: $REST"
@@ -263,6 +314,41 @@ print(good, code, now.get("status"), audits(rec["id"]), text[:160])
 PY
 grep -q '^True' "$S/slow.out" && ok "503, failed, nothing written: $(cut -d' ' -f6- "$S/slow.out" | head -c 150)" \
   || ko "an approval held 3.5 s before its write: $(head -c 400 "$S/slow.out")"
+rules "[]"
+
+echo "── a version write still on its way as the sweep comes: fenced, it never lands"
+# race: the proxy sends v's write 8 s after v did, past its 5 s wait. race2:
+# and v reads the key 5 s late too, after the fence: its write, a
+# compare-and-set on what v read, still expects the key empty
+RACE='{"name":"race","subject":"$KV.VEJAS_VERSIONS.flows_race_*","action":"defer","secs":8}'
+RACE2='{"name":"race2","subject":"$KV.VEJAS_VERSIONS.flows_race2_*","action":"defer","secs":8},{"name":"race2m","subject":"$JS.API.STREAM.MSG.GET.KV_VEJAS_VERSIONS","contains":"flows_race2_","action":"delay","secs":5,"after":"race2","after_secs":4},{"name":"race2d","subject":"$JS.API.DIRECT.GET.KV_VEJAS_VERSIONS.*flows_race2_*","action":"delay","secs":5,"after":"race2","after_secs":4}'
+for case in "race|$RACE" "race2|$RACE2"; do
+  IFS='|' read -r name rule <<< "$case"
+  rules "[$rule]"
+  q "$A" "$V" "$name" "$PX/fired" <<'PY' > "$S/$name.out"
+import sys, time
+from q import propose, get, sha, approve, settled, audits, runs, record
+A, V, name, fired = sys.argv[1:5]
+flow = f"flows/{name}.vjs"
+_, rec = propose(A, flow, 2)
+code, text = approve(V, rec["id"], sha(get(A, rec["id"])))
+now = settled(rec["id"], within=20)
+# the write the proxy held reaches the bus 8 s after v sent it: 3 s more
+sent = next((float(l.split()[3]) for l in open(fired) if l.startswith(name + " ")), time.time())
+time.sleep(max(0, sent + 11 - time.time()))
+kinds, applied, final = audits(rec["id"]), runs(flow) == 2, record(rec["id"])
+good = (code == 503 and now.get("status") == "failed" and now.get("resolved") == "not applied" and not applied
+        and final.get("status") == "failed" and kinds.count("proposal-resolved") == 1 and "proposal-approved" not in kinds)
+print(good, f"{code}, {now.get('status')}, {now.get('resolved') or 'not resolved'}, audited {kinds}, the change {'runs' if applied else 'never runs'}: {text[:120]}")
+PY
+  read -r GOOD REST < "$S/$name.out"
+  READ=1; [ "$name" = race ] || grep -q "^race2[md] " "$PX/fired" || READ=0
+  case $name in
+    race) what="the sweep fences the write still on its way" ;;
+    *) what="and the approval reads the key after the fence" ;;
+  esac
+  [ "$GOOD" = True ] && grep -q "^$name " "$PX/fired" && [ "$READ" = 1 ] && ok "$what: $REST" || ko "$what (a late read: $READ): $REST"
+done
 rules "[]"
 
 echo "── an approval made once the wait has ended is refused; made as it ends, it applies or expires"
@@ -310,6 +396,53 @@ echo "── a claim lives 30 s here: VEJAS_PROPOSALS_MAX_AGE_SECS=60"
 start a VEJAS_PROPOSALS_MAX_AGE_SECS=60; RA=$LAST; A=$BASE
 start v NATS_URL="$VIA" VEJAS_PROPOSALS_MAX_AGE_SECS=60; RV=$LAST; V=$BASE
 
+echo "── an approval killed after its write, and the flow approved again since"
+rules '[{"name":"sup","subject":"vxaudit.proposals","contains":"proposal-approved","action":"hold"}]'
+q "$A" <<'PY' > "$S/sup.p"
+import sys
+from q import propose, get, sha
+_, rec = propose(sys.argv[1], "flows/sup.vjs", 2)
+print(rec["id"], sha(get(sys.argv[1], rec["id"])))
+PY
+read -r SUP DIGEST < "$S/sup.p"
+curl -s -o "$S/sup.answer" -X POST "${J[@]}" -H "X-Approval-Token: $HUMAN" -d "{\"diff_sha256\":\"$DIGEST\"}" \
+  "$V/proposals/$SUP/approve" & CURL=$!
+if acted sup; then kill -9 "$RV"; else ko "sup: v never came to its outcome audit ($(head -c 200 "$S/sup.answer"))"; kill "$RV"; fi
+wait "$RV" 2>/dev/null; wait "$CURL" 2>/dev/null; RV=""; CURL=""
+rules "[]"
+start v NATS_URL="$VIA" VEJAS_PROPOSALS_MAX_AGE_SECS=60; RV=$LAST; V=$BASE
+q "$A" <<'PY' > "$S/sup.second"
+import sys
+from q import propose, get, sha, approve, runs
+A = sys.argv[1]
+first = runs("flows/sup.vjs")
+_, rec = propose(A, "flows/sup.vjs", 3)
+print(first, approve(A, rec["id"], sha(get(A, rec["id"])))[0], runs("flows/sup.vjs"))
+PY
+[ "$(cat "$S/sup.second")" = "2 200 3" ] || ko "the flow approved again over the claim's write: $(cat "$S/sup.second")"
+
+echo "── a claim the bus stores after its answer timed out: 503, and nothing is written under it"
+rules '[{"name":"lclaim","subject":"$KV.VEJAS_PROPOSALS.*","contains":"\"status\":\"approving\"","action":"defer","secs":8}]'
+q "$A" "$V" <<'PY' > "$S/lclaim.p"
+import sys, time
+from q import propose, get, sha, approve, record
+A, V = sys.argv[1:3]
+_, rec = propose(A, "flows/lclaim.vjs", 2)
+pid = rec["id"]
+code, text = approve(V, pid, sha(get(A, pid)))
+then = record(pid).get("status")
+end = time.time() + 15
+while time.time() < end and record(pid).get("status") == "pending":
+    time.sleep(0.25)
+now = record(pid).get("status")
+good = code == 503 and "Nothing was written under the claim" in text and then == "pending" and now == "approving"
+print(pid, good, f"{code}, {then} at the answer, then {now}: {text[:150]}")
+PY
+read -r LCLAIM GOOD REST < "$S/lclaim.p"
+[ "$GOOD" = True ] && grep -q "^lclaim " "$PX/fired" && ok "503, and the claim lands after: $REST" \
+  || ko "a claim answered past its timeout: $GOOD $REST"
+rules "[]"
+
 echo "── approve and reject at once: one is taken"
 q "$A" "$V" <<'PY' > "$S/rr.out"
 import sys
@@ -324,9 +457,12 @@ for n, (yes, no) in enumerate(pairs, 1):
     (c1, t1), (c2, t2) = at_once([(approve, (yes, pid, digest)), (decide, (no, pid, "reject"))])
     status, kinds, applied = record(pid).get("status"), audits(pid), runs(flow) == 2
     if status == "approved":
-        good = c1 == 200 and c2 == 422 and applied and kinds == ["proposal-approving", "proposal-approved"]
+        # a rejection that read the proposal pending names its write first,
+        # and that write is refused
+        good = (c1 == 200 and c2 == 422 and applied
+                and [k for k in kinds if k != "proposal-rejecting"] == ["proposal-approving", "proposal-approved"])
     else:
-        good = status == "rejected" and c2 == 200 and c1 == 422 and not applied and kinds == ["proposal-rejected"]
+        good = status == "rejected" and c2 == 200 and c1 == 422 and not applied and kinds == ["proposal-rejecting", "proposal-rejected"]
     where = "one instance" if yes == no else "two instances"
     print(good, f"on {where}: approve {c1}, reject {c2}, {status}, audited {kinds}, the change {'runs' if applied else 'does not run'}: {(t1 if c1 != 200 else t2)[:100]}")
 PY
@@ -369,6 +505,30 @@ PY
 [ "$(grep -c '^True' "$S/late.out")" = 2 ] && grep -q "^late1 " "$PX/fired" && grep -q "^late2 " "$PX/fired" \
   && ok "a create and an update: 503, approving, and the change lands after: $(grep late1 "$S/late.out" | cut -d' ' -f4- | head -c 200)" \
   || ko "a version write answered past its timeout: $(tr '\n' '|' < "$S/late.out" | head -c 700); fired: $(grep -c late "$PX/fired" 2>/dev/null)"
+rules "[]"
+
+echo "── a rejection the bus stores after its answer timed out: 503, and the audit names it"
+rules '[{"name":"lrej","subject":"$KV.VEJAS_PROPOSALS.*","contains":"\"status\":\"rejected\"","action":"defer","secs":8}]'
+q "$A" "$V" <<'PY' > "$S/lrej.out"
+import sys, time
+from q import propose, decide, record, records
+A, V = sys.argv[1:3]
+_, rec = propose(A, "flows/lrej.vjs", 2)
+pid = rec["id"]
+code, text = decide(V, pid, "reject")
+then = record(pid).get("status")
+end = time.time() + 20
+while time.time() < end and record(pid).get("status") != "rejected":
+    time.sleep(0.25)
+now, said = record(pid), records(lambda r: r.get("proposal") == pid)
+intents = [r.get("write") for r in said if r.get("kind") == "proposal-rejecting"]
+good = (code == 503 and "did not answer its move to rejected" in text and len(intents) == 1 and intents[0] in text
+        and then == "pending" and now.get("status") == "rejected" and now.get("write_id") == intents[0])
+print(good, f"{code}, {then} at the answer, then {now.get('status')} by the write the audit named first, audited {[r.get('kind') for r in said]}: {text[:150]}")
+PY
+grep -q '^True' "$S/lrej.out" && grep -q "^lrej " "$PX/fired" \
+  && ok "503, and the rejection that lands is the one its intent named: $(cut -d' ' -f2- "$S/lrej.out" | head -c 220)" \
+  || ko "a rejection answered past its timeout: $(head -c 500 "$S/lrej.out")"
 rules "[]"
 
 echo "── a version write whose answer is lost is read back"
@@ -422,13 +582,18 @@ q "$A" <<'PY' > "$S/aud.p"
 import sys
 from q import propose, get, sha
 _, rec = propose(sys.argv[1], "flows/aud.vjs", 2)
-print(rec["id"], sha(get(sys.argv[1], rec["id"])))
+_, two = propose(sys.argv[1], "flows/aud2.vjs", 2)
+print(rec["id"], sha(get(sys.argv[1], rec["id"])), two["id"])
 PY
-read -r ID DIGEST < "$S/aud.p"
-held(){ N stream info VEJAS_AUDIT --json | python3 -c 'import json, sys; print(json.load(sys.stdin)["state"]["messages"])'; }
+read -r ID DIGEST ID2 < "$S/aud.p"
+# a record of a later release, which a decision expires
+printf '{"id":"p-later-aud","kind":"action","tool":"isolate_host","input":{"host":"h"},"author":"mcp","created_at":%s,"status":"pending"}' \
+  "$(date +%s)" | N kv put VEJAS_PROPOSALS p-later-aud > /dev/null
 HELD=$(held)
 N stream edit VEJAS_AUDIT --discard new --max-msgs "$HELD" -f > /dev/null
 C=$(curl -s -o "$S/body" -w "%{http_code}" -X POST "${J[@]}" -H "X-Approval-Token: $HUMAN" -d "{\"diff_sha256\":\"$DIGEST\"}" "$A/proposals/$ID/approve")
+C2=$(curl -s -o "$S/body2" -w "%{http_code}" -X POST "${J[@]}" -H "X-Approval-Token: $HUMAN" -d '{}' "$A/proposals/$ID2/reject")
+C3=$(curl -s -o "$S/body3" -w "%{http_code}" -X POST "${J[@]}" -H "X-Approval-Token: $HUMAN" -d '{}' "$A/proposals/p-later-aud/reject")
 AFTER=$(held)
 N stream edit VEJAS_AUDIT --discard old --max-msgs 1000000 -f > /dev/null
 q "$ID" <<'PY' > "$S/aud.out"
@@ -441,6 +606,23 @@ PY
 [ "$C" = 503 ] && grep -q "wrote nothing, not applied: the audit refused" "$S/body" && grep -q '^True' "$S/aud.out" && [ "$AFTER" = "$HELD" ] \
   && ok "503, the proposal failed, nothing written, and the audit holds what it held: $(cut -d' ' -f2- "$S/aud.out" | head -c 130)" \
   || ko "with the audit refusing: $C $(head -c 200 "$S/body"); $(head -c 200 "$S/aud.out"); the audit held $HELD, then $AFTER"
+STILL=$(q "$ID2" <<'PY'
+import sys
+from q import record
+print(record(sys.argv[1]).get("status"))
+PY
+)
+[ "$C2" = 503 ] && grep -q "nothing was rejected: the audit refused the record of the rejection" "$S/body2" && [ "$STILL" = pending ] \
+  && ok "a rejection the audit refuses: 503, and the proposal stays pending" \
+  || ko "a rejection with the audit refusing: $C2 $(head -c 200 "$S/body2"), the proposal is $STILL"
+LATER=$(q <<'PY'
+from q import record
+print(record("p-later-aud").get("status"))
+PY
+)
+[ "$C3" = 422 ] && grep -q "was not expired: the audit refused the record of its expiry" "$S/body3" && [ "$LATER" = pending ] \
+  && ok "an expiry the audit refuses: the record of a later release stays pending" \
+  || ko "an expiry with the audit refusing: $C3 $(head -c 300 "$S/body3"), the record is $LATER"
 
 echo "── the claims whose writes landed late, once the sweep came"
 awk '{print $2, $3}' "$S/late.out" > "$S/late.ids"
@@ -450,12 +632,36 @@ from q import settled, audits
 for line in open(sys.argv[1]):
     name, pid = line.split()
     rec, kinds = settled(pid, within=40), audits(pid)
-    good = rec.get("status") == "approved" and rec.get("resolved") == "found applied" and kinds == ["proposal-approving", "proposal-resolved"]
+    good = (rec.get("status") == "approved" and rec.get("resolved") == "found applied" and "proposal-resolving" in kinds
+            and [k for k in kinds if k != "proposal-resolving"] == ["proposal-approving", "proposal-resolved"])
     print(good, name, f"{rec.get('status')}, {rec.get('resolved') or 'not resolved'}, audited {kinds}")
 PY
 [ "$(grep -c '^True' "$S/late.end")" = 2 ] \
   && ok "the sweep found both applied: $(grep late2 "$S/late.end" | cut -d' ' -f3- | head -c 160)" \
   || ko "the claims of the late writes: $(tr '\n' '|' < "$S/late.end" | head -c 500)"
+q "$SUP" <<'PY' > "$S/sup.end"
+import sys
+from q import settled, audits, runs
+pid = sys.argv[1]
+rec, kinds = settled(pid, within=40), audits(pid)
+good = (rec.get("status") == "approved" and rec.get("resolved") == "found applied, replaced since" and runs("flows/sup.vjs") == 3
+        and kinds.count("proposal-resolved") == 1 and "proposal-approved" not in kinds)
+print(good, f"{rec.get('status')}, {rec.get('resolved') or 'not resolved'}, the flow runs LEVEL = {runs('flows/sup.vjs')}, audited {kinds}")
+PY
+grep -q '^True' "$S/sup.end" && ok "a claim whose write was replaced since: $(cut -d' ' -f2- "$S/sup.end" | head -c 200)" \
+  || ko "the claim replaced since: $(head -c 400 "$S/sup.end")"
+q "$LCLAIM" <<'PY' > "$S/lclaim.end"
+import sys
+from q import settled, audits, runs
+pid = sys.argv[1]
+rec, kinds = settled(pid, within=40), audits(pid)
+good = (rec.get("status") == "failed" and rec.get("resolved") == "not applied" and rec.get("writes") == "version"
+        and "version_at" in rec and runs("flows/lclaim.vjs") is None and "proposal-approving" not in kinds
+        and kinds.count("proposal-resolved") == 1)
+print(good, f"{rec.get('status')}, {rec.get('resolved') or 'not resolved'}, audited {kinds}")
+PY
+grep -q '^True' "$S/lclaim.end" && ok "the claim that landed after its answer: $(cut -d' ' -f2- "$S/lclaim.end" | head -c 200)" \
+  || ko "the claim that landed late: $(head -c 400 "$S/lclaim.end")"
 stop
 
 echo "── a cluster that is not governed: no VEJAS_TOKEN"
@@ -515,7 +721,7 @@ grep -q '^True' "$S/promo.out" && ok "a promote held while another wrote is refu
 rules '[{"name":"promo2","subject":"$KV.VEJAS_VERSIONS.flows_promo2_*","action":"defer","secs":8}]'
 q "$V" <<'PY' > "$S/promo2.out"
 import json, sys, time, urllib.request
-from q import call, runs
+from q import call, runs, version, records
 V = sys.argv[1]
 body = {"file": "flows/promo2.vjs", "name": "LEVEL", "key": "-", "value": 7}
 req = urllib.request.Request(V + "/surface/set", data=json.dumps(body).encode(), method="POST",
@@ -526,13 +732,171 @@ end = time.time() + 20
 while time.time() < end and runs("flows/promo2.vjs") != 7:
     time.sleep(0.25)
 now = runs("flows/promo2.vjs")
-good = code == 503 and "did not answer" in text and then is None and now == 7
-print(good, f"{code} {text[:150]}; the flow ran LEVEL = {then} at the answer, then {now}")
+landed = version("flows/promo2.vjs").get("hash")
+intents = records(lambda r: r.get("kind") == "promote-intent" and r.get("file") == "flows/promo2.vjs")
+named = [r for r in intents if r.get("version") == landed and r.get("after") == 7 and r.get("name") == "LEVEL"]
+good = code == 503 and "did not answer" in text and then is None and now == 7 and len(intents) == 1 and named and landed in text
+print(good, f"{code} {text[:150]}; the flow ran LEVEL = {then} at the answer, then {now}, named by {len(named)} intent")
 PY
 grep -q '^True' "$S/promo2.out" && grep -q "^promo2 " "$PX/fired" \
   && ok "a promote whose write the bus stores after its answer timed out: $(cut -d' ' -f2- "$S/promo2.out" | head -c 220)" \
   || ko "a promote answered past its timeout: $(head -c 500 "$S/promo2.out")"
 rules "[]"
+
+HELD=$(held)
+N stream edit VEJAS_AUDIT --discard new --max-msgs "$HELD" -f > /dev/null
+C=$(curl -s -o "$S/body" -w "%{http_code}" -X POST "${J[@]}" -d '{"file":"flows/promo3.vjs","name":"LEVEL","key":"-","value":7}' "$V/surface/set")
+AFTER=$(held)
+N stream edit VEJAS_AUDIT --discard old --max-msgs 1000000 -f > /dev/null
+WROTE=$(q <<'PY'
+from q import runs
+print(runs("flows/promo3.vjs"))
+PY
+)
+[ "$C" = 503 ] && grep -q "the promote wrote nothing: the audit refused its record" "$S/body" && [ "$WROTE" = None ] && [ "$AFTER" = "$HELD" ] \
+  && ok "a promote whose record the audit refuses: 503, and nothing written" \
+  || ko "a promote with the audit refusing: $C $(head -c 200 "$S/body"); the flow runs LEVEL = $WROTE; the audit held $HELD, then $AFTER"
+stop
+
+echo "── a claim lives 8 s here, and both instances reach the bus through the proxy"
+start d1 NATS_URL="$VIA" VEJAS_PROPOSALS_MAX_AGE_SECS=16; RA=$LAST; A=$BASE
+start d2 NATS_URL="$VIA" VEJAS_PROPOSALS_MAX_AGE_SECS=16; RB=$LAST
+
+echo "── two sweeps resolve one claim at once: it is resolved once"
+# once v is dead, each read of the flow's version waits 2 s at the proxy, so
+# that the sweeps of d1 and d2 read it at once. The bucket drops a record 16 s
+# after its last change: each is read as soon as it is resolved
+SLOW='{"name":"slowm-NAME","subject":"$JS.API.STREAM.MSG.GET.KV_VEJAS_VERSIONS","contains":"flows_NAME_","action":"delay","secs":2,"count":400},{"name":"slowd-NAME","subject":"$JS.API.DIRECT.GET.KV_VEJAS_VERSIONS.*flows_NAME_*","action":"delay","secs":2,"count":400}'
+: > "$S/tw.out"
+for entry in 'tw1|{"name":"tw1","subject":"vxaudit.proposals","contains":"proposal-approving","action":"hold"}' \
+             'tw3|{"name":"tw3","subject":"vxaudit.proposals","contains":"proposal-approved","action":"hold"}'; do
+  IFS='|' read -r step rule <<< "$entry"
+  start dv NATS_URL="$VIA" VEJAS_PROPOSALS_MAX_AGE_SECS=16; RV=$LAST; V=$BASE
+  rules "[$rule]"
+  q "$A" "flows/$step.vjs" <<'PY' > "$S/$step.p"
+import sys
+from q import propose, get, sha
+_, rec = propose(sys.argv[1], sys.argv[2], 5)
+print(rec["id"], sha(get(sys.argv[1], rec["id"])))
+PY
+  read -r ID DIGEST < "$S/$step.p"
+  curl -s -o "$S/$step.answer" -X POST "${J[@]}" -H "X-Approval-Token: $HUMAN" -d "{\"diff_sha256\":\"$DIGEST\"}" \
+    "$V/proposals/$ID/approve" & CURL=$!
+  if acted "$step"; then kill -9 "$RV"; else ko "$step: v never came to the write the rule holds"; kill "$RV"; fi
+  wait "$RV" 2>/dev/null; wait "$CURL" 2>/dev/null; RV=""; CURL=""
+  MARK=$(wc -l < "$PX/fired")
+  rules "[${SLOW//NAME/$step}]"
+  q "$ID" <<'PY'
+import sys, time
+from q import settled
+settled(sys.argv[1], within=30)
+time.sleep(4.5)
+PY
+  rules "[]"
+  tail -n +$((MARK + 1)) "$PX/fired" | grep '^slow' > "$S/$step.slow"
+  q "$S" "$step" "$ID" <<'PY' >> "$S/tw.out"
+import sys
+from q import record, audits, events, runs
+S, step, pid = sys.argv[1:4]
+slow = [l.split() for l in open(f"{S}/{step}.slow") if l.strip()]
+stamps = sorted(float(l[3]) for l in slow)
+both = len({l[2] for l in slow}) >= 2 and any(b - a < 2.0 for a, b in zip(stamps, stamps[1:]))
+rec, kinds = record(pid), audits(pid)
+moves = [m for m in events(pid) if m in ("approved", "failed")]
+want = "approved" if step == "tw3" else "failed"
+good = (kinds.count("proposal-resolved") == 1 and len(moves) == 1 and rec.get("status") == want
+        and (runs(f"flows/{step}.vjs") == 5) == (step == "tw3") and both)
+print(good, step, f"{rec.get('status')}, {rec.get('resolved')}, audited {kinds}, announced {moves}; the sweeps read at once: {both}")
+PY
+done
+[ "$(grep -c '^True' "$S/tw.out")" = 2 ] \
+  && ok "killed before its intent audit, and after its write: one resolution, one event each: $(grep tw3 "$S/tw.out" | cut -d' ' -f3- | head -c 200)" \
+  || ko "two sweeps at once: $(tr '\n' '|' < "$S/tw.out" | head -c 700)"
+
+echo "── a sweep whose read of the version fails: the claim waits, and the log says why"
+# a read the bus never answers takes 10 s: a claim lives 25 s here, and the
+# bucket keeps its record 50 s
+stop
+start s1 NATS_URL="$VIA" VEJAS_PROPOSALS_MAX_AGE_SECS=50; RA=$LAST; A=$BASE
+start s2 NATS_URL="$VIA" VEJAS_PROPOSALS_MAX_AGE_SECS=50; RB=$LAST
+start sv NATS_URL="$VIA" VEJAS_PROPOSALS_MAX_AGE_SECS=50; RV=$LAST; V=$BASE
+rules '[{"name":"sr","subject":"vxaudit.proposals","contains":"proposal-approved","action":"hold"}]'
+q "$A" <<'PY' > "$S/sr.p"
+import sys
+from q import propose, get, sha
+_, rec = propose(sys.argv[1], "flows/sr.vjs", 5)
+print(rec["id"], sha(get(sys.argv[1], rec["id"])))
+PY
+read -r ID DIGEST < "$S/sr.p"
+curl -s -o "$S/sr.answer" -X POST "${J[@]}" -H "X-Approval-Token: $HUMAN" -d "{\"diff_sha256\":\"$DIGEST\"}" \
+  "$V/proposals/$ID/approve" & CURL=$!
+if acted sr; then kill -9 "$RV"; else ko "sr: v never came to its outcome audit"; kill "$RV"; fi
+wait "$RV" 2>/dev/null; wait "$CURL" 2>/dev/null; RV=""; CURL=""
+# from 4 s before the claim ends, the next two reads of the flow's version get
+# no answer: the sweeps', one on each instance
+q "$ID" <<'PY'
+import sys, time
+from q import record
+at = record(sys.argv[1]).get("decided_at") or time.time()
+time.sleep(max(0, at + 21 - time.time()))
+PY
+rules '[{"name":"srm","subject":"$JS.API.STREAM.MSG.GET.KV_VEJAS_VERSIONS","contains":"flows_sr_","action":"drop_reply","count":2},{"name":"srd","subject":"$JS.API.DIRECT.GET.KV_VEJAS_VERSIONS.*flows_sr_*","action":"drop_reply","count":2}]'
+q "$ID" <<'PY' > "$S/sr.out"
+import sys
+from q import settled, audits, runs
+pid = sys.argv[1]
+rec, kinds = settled(pid, within=45), audits(pid)
+good = (rec.get("status") == "approved" and rec.get("resolved") == "found applied" and runs("flows/sr.vjs") == 5
+        and kinds.count("proposal-resolved") == 1)
+print(good, f"{rec.get('status')}, {rec.get('resolved') or 'not resolved'}, audited {kinds}")
+PY
+rules "[]"
+SAID=$(cat "$S/s1.log" "$S/s2.log" | grep "proposal $ID: the sweep could not tell what became of the change it carries" | head -1)
+grep -q '^True' "$S/sr.out" && [ -n "$SAID" ] && grep -q "^sr[md] " "$PX/fired" \
+  && ok "the claim waits while the read fails, then is found applied once: $(cut -d' ' -f2- "$S/sr.out" | head -c 160); the log: ${SAID:0:160}" \
+  || ko "a sweep whose read fails: $(head -c 300 "$S/sr.out"); the log: ${SAID:-nothing}; reads lost: $(grep -c '^sr[md] ' "$PX/fired")"
+
+echo "── a resolution the audit refuses: the claim waits, and is resolved once the audit takes it"
+start sv NATS_URL="$VIA" VEJAS_PROPOSALS_MAX_AGE_SECS=50; RV=$LAST; V=$BASE
+rules '[{"name":"ra","subject":"vxaudit.proposals","contains":"proposal-approving","action":"hold"}]'
+q "$A" <<'PY' > "$S/ra.p"
+import sys
+from q import propose, get, sha
+_, rec = propose(sys.argv[1], "flows/ra.vjs", 5)
+print(rec["id"], sha(get(sys.argv[1], rec["id"])))
+PY
+read -r ID DIGEST < "$S/ra.p"
+curl -s -o "$S/ra.answer" -X POST "${J[@]}" -H "X-Approval-Token: $HUMAN" -d "{\"diff_sha256\":\"$DIGEST\"}" \
+  "$V/proposals/$ID/approve" & CURL=$!
+if acted ra; then kill -9 "$RV"; else ko "ra: v never came to its intent audit"; kill "$RV"; fi
+wait "$RV" 2>/dev/null; wait "$CURL" 2>/dev/null; RV=""; CURL=""
+rules "[]"
+HELD=$(held)
+N stream edit VEJAS_AUDIT --discard new --max-msgs "$HELD" -f > /dev/null
+# 4 s past the claim's end, while the audit refuses
+q "$ID" <<'PY' > "$S/ra.mid"
+import sys, time
+from q import record
+pid = sys.argv[1]
+at = record(pid).get("decided_at") or time.time()
+time.sleep(max(0, at + 29 - time.time()))
+print(record(pid).get("status"))
+PY
+AFTER=$(held)
+N stream edit VEJAS_AUDIT --discard old --max-msgs 1000000 -f > /dev/null
+q "$ID" <<'PY' > "$S/ra.out"
+import sys
+from q import settled, audits, runs
+pid = sys.argv[1]
+rec, kinds = settled(pid, within=15), audits(pid)
+good = (rec.get("status") == "failed" and rec.get("resolved") == "not applied" and runs("flows/ra.vjs") is None
+        and kinds.count("proposal-resolved") == 1)
+print(good, f"{rec.get('status')}, {rec.get('resolved') or 'not resolved'}, audited {kinds}")
+PY
+SAID=$(cat "$S/s1.log" "$S/s2.log" | grep "proposal $ID: the audit refused the record of its resolution" | head -1)
+[ "$(cat "$S/ra.mid")" = approving ] && [ "$AFTER" = "$HELD" ] && [ -n "$SAID" ] && grep -q '^True' "$S/ra.out" \
+  && ok "approving while the audit refused it, then $(cut -d' ' -f2- "$S/ra.out" | head -c 160); the log: ${SAID:0:140}" \
+  || ko "a resolution the audit refuses: $(cat "$S/ra.mid") past the claim, the audit held $HELD then $AFTER; $(head -c 300 "$S/ra.out"); the log: ${SAID:-nothing}"
 stop
 
 [ $fail -eq 0 ] && echo "AN APPROVAL HOLDS UNDER FAULTS" || echo "APPROVAL FAULTS REGRESSION — do not ship"

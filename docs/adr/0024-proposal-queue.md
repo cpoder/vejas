@@ -306,13 +306,40 @@ record.
 A claim lives ten minutes, or as long as a proposal waits when that is
 shorter, and an approval writes only within the first half of it. Past it,
 a claim whose approval did not record its outcome (its instance stopped, or
-the bus refused the outcome) is resolved by the queue's sweep, by what the
-file runs: `approved`, "found applied", when the source it runs is the one
-the claim names, and `failed`, "not applied", otherwise, with an audit
-record (`proposal-resolved`). `failed` is final and nothing applies the
-change again, so a late approval loses its compare-and-set and its intent
-record stays in the audit. The same rule will serve the `running` state of
+the bus refused the outcome or did not answer the write) is resolved by the
+queue's sweep, by what became of the change. The claim names where the
+change is written (`writes`) and, for a version, the write of the flow's key
+the approval read (`version_at`). The record becomes `approved`, "found
+applied", when the file runs the change, or "found applied, replaced
+since", when the key's history holds it after `version_at`. Otherwise it
+becomes `failed`, "not applied", once no write of the approval can land:
+while the key's last write is still `version_at`, the sweep first writes
+the key over it itself, the value as it is or a delete marker where there
+is none, and the approval's write, which expects `version_at`, is refused
+from then on. A version write is a compare-and-set on the key's last write,
+a delete marker's included, never a create, which would take a key over a
+marker. Either way the sweep's record says what it found
+(`proposal-resolved`). `failed` is final and nothing applies the change
+again, so a late approval loses its compare-and-set and its intent record
+stays in the audit. The same rule will serve the `running` state of
 ADR-0045's actions.
+
+No move of a record lands without a record in the audit. A rejection, an
+expiry and the sweep's resolution first write their intent
+(`proposal-rejecting`, `proposal-expiring`, `proposal-resolving`), which
+names the id their write carries (`write`, the record's `write_id`), and
+write nothing when the audit refuses it; the outcome is audited once the
+record is known to have moved. A move whose answer never came, the record
+read back as it was, may land still: a rejection answers 503 and says so,
+and the listing shows what the record became. A claim whose answer never
+came is answered 503 too, and nothing is written under it: if it lands, the
+sweep resolves it, "not applied". In a cluster a promote writes its intent
+to its flow's audit (`promote-intent`) before its version, and nothing when
+the audit refuses it; a rollback reads past it. At start the runtime says
+when its clock runs 2 s or more ahead of the bus's, since the queue reads a
+record's age by this clock against the time the bus stamped on it, and
+when `VEJAS_PROPOSALS_MAX_AGE_SECS` is under 120, which leaves a claim less
+than a minute.
 
 The bucket is bounded (open question 3, above), a proposal takes at most
 512 KiB of JSON, its evidence included, and at most

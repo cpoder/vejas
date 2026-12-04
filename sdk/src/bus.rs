@@ -1498,6 +1498,21 @@ pub struct KvEntry {
     pub stored: std::time::SystemTime,
 }
 
+/// One write of a key: its value, None for a delete or purge marker, and its
+/// revision ([`Kv::last`], [`Kv::history`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KvRevision {
+    pub value: Option<Bytes>,
+    pub revision: u64,
+}
+
+impl KvRevision {
+    fn of(entry: kv::Entry) -> KvRevision {
+        let put = entry.operation == kv::Operation::Put;
+        KvRevision { value: put.then_some(entry.value), revision: entry.revision }
+    }
+}
+
 /// What a bucket holds, in bytes, every revision counted, and the most it
 /// takes: `None` when it has no bound.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1977,6 +1992,14 @@ impl JetStream {
         self.api(format!("CONSUMER.INFO.{stream}.{consumer}"), Bytes::new())
     }
 
+    /// The bus's clock now: the time the server that leads `stream` puts on
+    /// what it says of it, the clock that stamps what the stream stores. None
+    /// from a server that says no time, before NATS 2.10.
+    pub fn stream_clock(&self, stream: &str) -> Result<Option<std::time::SystemTime>, String> {
+        let info = self.api(format!("STREAM.INFO.{stream}"), Bytes::new())?;
+        Ok(info["ts"].as_str().and_then(utc))
+    }
+
     pub fn delete_consumer(&self, stream: &str, consumer: &str) -> Result<(), String> {
         self.api(format!("CONSUMER.DELETE.{stream}.{consumer}"), Bytes::new())
             .map(|_| ())
@@ -2175,6 +2198,29 @@ impl Kv {
         }
     }
 
+    /// A key's last write, a value or a delete marker, with its revision: what
+    /// a compare-and-set of the key expects ([`Kv::update_answered`], 0 when
+    /// there is none). A deleted key holds no entry ([`Kv::entry`]), and its
+    /// last write is its marker. None when nothing was written under the key,
+    /// or the bucket keeps none of its writes.
+    pub fn last(&self, key: &str) -> Result<Option<KvRevision>, String> {
+        Ok(wait(self.store.entry(key)).map_err(|e| e.to_string())?.map(KvRevision::of))
+    }
+
+    /// The writes of a key the bucket keeps, oldest first, its delete markers
+    /// included: as many as the bucket's history keeps.
+    pub fn history(&self, key: &str) -> Result<Vec<KvRevision>, String> {
+        let collect = async {
+            let mut entries = self.store.history(key).await.map_err(|e| e.to_string())?;
+            let mut all = Vec::new();
+            while let Some(entry) = entries.next().await {
+                all.push(KvRevision::of(entry.map_err(|e| e.to_string())?));
+            }
+            Ok(all)
+        };
+        wait_for(BARRIER_WAIT, collect).unwrap_or_else(|| Err(format!("timed out reading the history of {key}")))
+    }
+
     /// What the bucket holds, in bytes, and the most it takes, as its stream
     /// reports them now.
     pub fn size(&self) -> Result<KvSize, String> {
@@ -2232,6 +2278,14 @@ impl Kv {
     /// so that a holder never deletes what another one wrote since.
     pub fn delete_if(&self, key: &str, revision: u64) -> Result<(), String> {
         wait(self.store.delete_expect_revision(key, Some(revision))).map_err(|e| e.to_string())
+    }
+
+    /// A delete marker, written only over the key's write `expected` names,
+    /// its revision, or where the key holds none (0): a compare-and-set, as
+    /// [`Kv::update_answered`] makes one, saying whether the bus answered when
+    /// it was not written ([`KvUnwritten`]).
+    pub fn delete_answered(&self, key: &str, expected: u64) -> Result<(), KvUnwritten> {
+        wait(self.store.delete_expect_revision(key, Some(expected))).map_err(|e| KvUnwritten::of(&e))
     }
 
     /// Send one write, as [`Kv::create`], [`Kv::update`], [`Kv::put`],
@@ -2295,6 +2349,30 @@ impl Kv {
         let watch = wait(self.store.watch_with_history(">")).map_err(|e| e.to_string())?;
         Ok(KvWatch { watch })
     }
+}
+
+/// A time as the server writes it, RFC 3339 in UTC, `2026-12-04T12:11:01.79Z`.
+fn utc(text: &str) -> Option<std::time::SystemTime> {
+    let (date, time) = text.strip_suffix('Z')?.split_once('T')?;
+    let mut ymd = date.splitn(3, '-').map(|n| n.parse::<i64>().ok());
+    let (year, month, day) = (ymd.next()??, ymd.next()??, ymd.next()??);
+    let (hms, fraction) = time.split_once('.').unwrap_or((time, ""));
+    let mut hms = hms.splitn(3, ':').map(|n| n.parse::<u64>().ok());
+    let (hour, minute, second) = (hms.next()??, hms.next()??, hms.next()??);
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+    if !fraction.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    // the days since 1970-01-01 of a date of the Gregorian calendar
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = year.div_euclid(400);
+    let of_era = year - era * 400;
+    let of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+    let days = u64::try_from(era * 146_097 + of_era * 365 + of_era / 4 - of_era / 100 + of_year - 719_468).ok()?;
+    let nanos = format!("{fraction:0<9}")[..9].parse::<u32>().ok()?;
+    Some(std::time::UNIX_EPOCH + Duration::new(days * 86_400 + hour * 3_600 + minute * 60 + second, nanos))
 }
 
 /// A time the server stamped, in nanoseconds since the epoch.
@@ -3497,6 +3575,66 @@ pub(crate) mod live {
         assert_eq!(read("k"), Some((Bytes::from_static(b"b"), second)));
         kv.delete_if("k", second).unwrap();
         assert_eq!(kv.entry("k").unwrap(), None, "a deleted key holds none");
+    }
+
+    #[test]
+    #[ignore]
+    fn an_entry_gives_the_revision_of_a_marker_and_a_history_every_write() {
+        let server = Server::start();
+        let js = connect(&server.url()).unwrap().jetstream();
+        let kv = js.key_value(&KvConfig { bucket: "H".into(), history: 8, ..Default::default() }).unwrap();
+        // a key never written: no last write, no history, and a write that
+        // expects none takes it
+        assert_eq!(kv.last("k").unwrap(), None);
+        assert_eq!(kv.history("k").unwrap(), vec![]);
+        let first = kv.update_answered("k", "a", 0).unwrap();
+        let again = kv.update_answered("k", "b", 0).unwrap_err();
+        assert!(again.answered, "{}", again.error);
+        // a delete marker is the key's last write, and the revision the next
+        // write expects
+        kv.delete_answered("k", first).unwrap();
+        let marker = kv.last("k").unwrap().unwrap();
+        assert_eq!(marker.value, None);
+        assert!(marker.revision > first);
+        assert_eq!(kv.entry("k").unwrap(), None, "a deleted key holds no entry");
+        let over = kv.update_answered("k", "c", 0).unwrap_err();
+        assert!(over.answered, "a write that expects none is refused over a marker: {}", over.error);
+        // a marker over a marker, on its revision only
+        assert!(kv.delete_answered("k", first).unwrap_err().answered);
+        kv.delete_answered("k", marker.revision).unwrap();
+        let second = kv.last("k").unwrap().unwrap().revision;
+        let written = kv.update_answered("k", "c", second).unwrap();
+        // on a key never written, a marker that expects none takes it, and a
+        // late write that expected none is refused
+        kv.delete_answered("never", 0).unwrap();
+        assert!(kv.update_answered("never", "x", 0).unwrap_err().answered);
+        let history: Vec<_> = kv
+            .history("k")
+            .unwrap()
+            .into_iter()
+            .map(|write| (write.value.map(|value| value.to_vec()), write.revision))
+            .collect();
+        assert_eq!(history, vec![
+            (Some(b"a".to_vec()), first),
+            (None, marker.revision),
+            (None, second),
+            (Some(b"c".to_vec()), written),
+        ]);
+        // the bus's clock, as the server that leads the bucket's stream reads it
+        let clock = js.stream_clock("KV_H").unwrap().expect("NATS 2.10 says its time");
+        let apart = clock.duration_since(std::time::SystemTime::now()).unwrap_or_else(|e| e.duration());
+        assert!(apart < Duration::from_secs(2), "{apart:?}");
+    }
+
+    #[test]
+    fn a_time_the_server_writes_is_read() {
+        let at = |secs: u64, nanos: u32| std::time::UNIX_EPOCH + Duration::new(secs, nanos);
+        assert_eq!(utc("1970-01-01T00:00:00Z"), Some(at(0, 0)));
+        assert_eq!(utc("2026-12-04T12:11:01.791722341Z"), Some(at(1_796_386_261, 791_722_341)));
+        assert_eq!(utc("2000-02-29T23:59:59.5Z"), Some(at(951_868_799, 500_000_000)));
+        for bad in ["2026-12-04T12:11:01", "2026-13-04T12:11:01Z", "2026-12-04 12:11:01Z", "2026-12-04T12:11:01.x1Z", ""] {
+            assert_eq!(utc(bad), None, "{bad}");
+        }
     }
 
     #[test]

@@ -26,7 +26,8 @@ matches, when the message holds `contains`:
 
 A rule acts `count` times (once by default). With `after`, it acts only once
 that rule has acted, and with `after_secs`, only that many seconds after.
-Each time a rule acts, DIR/fired gets a line: the rule's name, the subject.
+Each time a rule acts, DIR/fired gets a line: the rule's name, the subject,
+the client's connection (its port) and the time, in seconds since the epoch.
 """
 import asyncio
 import fnmatch
@@ -48,7 +49,7 @@ def rules():
         return []
 
 
-def rule_for(subject, message):
+def rule_for(subject, message, conn):
     for rule in rules():
         name = rule["name"]
         times, _ = acted.get(name, (0, 0.0))
@@ -66,12 +67,12 @@ def rule_for(subject, message):
             continue
         acted[name] = (times + 1, acted.get(name, (0, time.monotonic()))[1])
         with open(os.path.join(DIR, "fired"), "a") as f:
-            f.write(f"{name} {subject}\n")
+            f.write(f"{name} {subject} {conn} {time.time():.3f}\n")
         return rule
     return None
 
 
-async def client_to_server(reader, writer, drops):
+async def client_to_server(reader, writer, drops, conn):
     while True:
         line = await reader.readline()
         if not line:
@@ -82,7 +83,7 @@ async def client_to_server(reader, writer, drops):
             message = await reader.readexactly(int(parts[-1]) + 2)
             subject = parts[1].decode()
             reply = parts[2].decode() if len(parts) == (4 if op == b"PUB" else 5) else None
-            rule = rule_for(subject, message)
+            rule = rule_for(subject, message, conn)
             if rule and rule["action"] == "hold":
                 # nothing more reaches the server, until the client is gone
                 while await reader.read(1 << 16):
@@ -140,8 +141,9 @@ async def carry(client_reader, client_writer):
         client_writer.close()
         return
     drops = set()
+    conn = (client_writer.get_extra_info("peername") or ("", 0))[1]
     pumps = [
-        asyncio.ensure_future(quietly(client_to_server(client_reader, server_writer, drops))),
+        asyncio.ensure_future(quietly(client_to_server(client_reader, server_writer, drops, conn))),
         asyncio.ensure_future(quietly(server_to_client(server_reader, client_writer, drops))),
     ]
     _, running = await asyncio.wait(pumps, return_when=asyncio.FIRST_COMPLETED)

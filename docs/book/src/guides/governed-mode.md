@@ -256,9 +256,16 @@ proxy in front that lets the agent's network reach `/mcp` alone.
   A write whose answer was lost is read back before anything is recorded. A
   claim lives ten minutes. One whose approval did not record its outcome,
   because its instance stopped or the bus did not take the write, is then
-  resolved by what the file runs: `approved`, "found applied", when the
-  change it carries runs, and `failed`, "not applied", otherwise, audited
-  either way (`proposal-resolved`). Nothing applies it again. A proposal of
+  resolved by what became of the change: `approved`, "found applied", when
+  it runs, or "found applied, replaced since", when the flow's versions hold
+  it, and `failed`, "not applied", otherwise, audited either way
+  (`proposal-resolved`). Before it says "not applied", the sweep writes the
+  flow's version over the one the approval read, so that a write of the
+  approval still on its way is refused. Nothing applies it again. Each
+  rejection, expiry and resolution is named in the audit before it is
+  written (`proposal-rejecting`, `proposal-expiring`,
+  `proposal-resolving`), and a promote in a cluster too (`promote-intent`):
+  when the audit refuses that record, nothing is written. A proposal of
   a kind the runtime does not know, made by a later release, expires,
   audited, when it is listed or decided, or once it waited like any other.
   In a cluster, upgrade every instance before deciding again
