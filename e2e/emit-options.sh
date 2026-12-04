@@ -139,7 +139,7 @@ sleep 1
 ran_again && [ "$(stored vx.e2e.out)" = "$OUT" ] && ok "the 5 messages ran again: vx.e2e.out still holds $OUT" || ko "vx.e2e.out: $(stored vx.e2e.out), was $OUT"
 [ "$(stored vx.e2e.seen)" = "$SEEN" ] && ok "downstream sees nothing twice: vx.e2e.seen still holds $SEEN" || ko "vx.e2e.seen: $(stored vx.e2e.seen), was $SEEN"
 [ "$(wc -l < "$S/sink.txt")" = "5" ] && ok "the sink was not called again" || ko "sink calls: $(wc -l < "$S/sink.txt")"
-curl -s "$H/metrics" | grep -q '^vejas_emit_duplicates_total{flow="flow:route"} 5$' \
+curl -s "$H/metrics" | matches '^vejas_emit_duplicates_total{flow="flow:route"} 5$' \
   && ok "the 5 copies the stream dropped are counted" || ko "metrics: $(curl -s "$H/metrics" | grep emit_duplicates)"
 for _ in $(seq 1 50); do
   curl -s "$H/traces/$TID" > "$S/trace.json"

@@ -69,7 +69,7 @@ NATS_URL=$URL VEJAS_ROOT="$R" VEJAS_HTTP_ADDR=127.0.0.1:8763 VEJAS_ACK_WAIT_SECS
   VEJAS_SECRET_ORDERS_KEY=K3Y-e2e-SECRET "$BIN" > "$S/rt.log" 2>&1 & RT=$!
 until curl -sf -o /dev/null "$H/healthz"; do sleep 0.1; done
 send(){ curl -s -m 5 -X POST -H 'Content-Type: application/json' -d "{\"id\":\"$1\"}" "http://127.0.0.1:$IN/ingest/${2:-orders.raw}"; }
-for _ in $(seq 1 100); do send warmup | grep -q published && break; sleep 0.1; done
+for _ in $(seq 1 100); do send warmup | matches published && break; sleep 0.1; done
 nats -s $URL sub vx.orders.ready --raw > "$S/ready" 2>/dev/null & SUB=$!
 sleep 0.5
 # grep -c prints 0 itself when nothing matches; a missing file prints nothing
@@ -86,7 +86,7 @@ echo "── the answer reaches the flow, and the call carries the message's tra
 TRACE=$(send ok-1 | python3 -c 'import json,sys; print(json.load(sys.stdin)["trace_id"])')
 for _ in $(seq 1 50); do [ "$(ready ok-1)" = "1" ] && break; sleep 0.1; done
 grep -q '"id":"ok-1","state":"OK"' "$S/ready" && ok "the flow emitted what the API answered" || ko "no emit: $(cat "$S/ready")"
-grep "^ok-1 " "$S/calls" | grep -q -- "-$TRACE-" && ok "the API was called within the message's trace" \
+grep "^ok-1 " "$S/calls" | matches -- "-$TRACE-" && ok "the API was called within the message's trace" \
   || ko "the call's traceparent: $(grep '^ok-1 ' "$S/calls") (trace $TRACE)"
 
 echo "── no answer twice: tried again after the delay, then answered"
@@ -100,7 +100,7 @@ MS=$(( ($(date +%s%N) - T0) / 1000000 ))
 echo "── never an answer: a dead letter after the service's attempts"
 send down-1 > /dev/null
 L=""; for _ in $(seq 1 100); do L=$(letter down-1); [ -n "$L" ] && break; sleep 0.1; done
-echo "$L" | grep -q "get_order: HTTP 503" && ok "the letter names the service and the cause: $L" || ko "letter: '$L'"
+echo "$L" | matches "get_order: HTTP 503" && ok "the letter names the service and the cause: $L" || ko "letter: '$L'"
 sleep 1
 [ "$(calls down-1)" = "3" ] && ok "three calls, as ATTEMPTS says" || ko "$(calls down-1) calls"
 [ "$(ready down-1)" = "0" ] && ok "nothing emitted" || ko "it emitted"
@@ -108,7 +108,7 @@ sleep 1
 echo "── an answer no later try can change: a dead letter at once"
 send gone-1 > /dev/null
 L=""; for _ in $(seq 1 100); do L=$(letter gone-1); [ -n "$L" ] && break; sleep 0.1; done
-echo "$L" | grep -q "get_order: HTTP 404" && ok "dead letter: $L" || ko "letter: '$L'"
+echo "$L" | matches "get_order: HTTP 404" && ok "dead letter: $L" || ko "letter: '$L'"
 sleep 1
 [ "$(calls gone-1)" = "1" ] && ok "one call" || ko "$(calls gone-1) calls"
 

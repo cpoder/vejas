@@ -30,6 +30,7 @@
 # 127.0.0.1 from KAFKA_PORT (default 49092): plaintext on it, the controller
 # on +1, SASL over plaintext on +2, SASL over TLS on +3 and mutual TLS on +4.
 set -euo pipefail
+. "$(dirname "$0")/../lib.sh"
 
 CODECS="none gzip lz4 snappy zstd"
 USER_NAME=alice
@@ -132,7 +133,7 @@ START
 
   local i
   for i in $(seq 1 90); do
-    docker logs "$name" 2>&1 | grep -q 'Kafka Server started' && break
+    docker logs "$name" 2>&1 | matches 'Kafka Server started' && break
     if [ "$(docker inspect -f '{{.State.Running}}' "$name")" != true ] || [ "$i" = 90 ]; then
       docker logs "$name" 2>&1 | tail -40 >&2
       die "the broker did not start"

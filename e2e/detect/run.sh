@@ -662,14 +662,14 @@ assert all((b - pre[0]) % 1000 == 0 for b in post), ("on the snapshot's schedule
 assert post[0] - pre[-1] >= 2000, ("the missed periods fired once, not one by one", pre[-1], post[0])
 assert abs(post[-1] - time.time() * 1000) < 5000, ("wall clock", post[-1])
 PY
-tail -n +"$((log_at+1))" "$WORK/rt.log" | grep -q 'detect:heartbeat: restored its snapshot' && ok "the heartbeat restored its snapshot" || bad "no 'detect:heartbeat: restored its snapshot' after the restart"
+tail -n +"$((log_at+1))" "$WORK/rt.log" | matches 'detect:heartbeat: restored its snapshot' && ok "the heartbeat restored its snapshot" || bad "no 'detect:heartbeat: restored its snapshot' after the restart"
 topo=$(curl -s "http://127.0.0.1:$HTTP_P/topology")
 python3 - "$topo" <<'PY' && ok "the periods missed while down are counted: /topology losses.timer_periods_skipped" || bad "topology losses: $(printf '%s' "$topo" | head -c 600)"
 import json, sys
 d={x["name"]: x for x in json.loads(sys.argv[1])["detects"]}
 assert d["detect:heartbeat"]["losses"]["timer_periods_skipped"] >= 1, d["detect:heartbeat"]
 PY
-curl -s "http://127.0.0.1:$HTTP_P/metrics" | grep -qE '^vejas_detect_losses_total\{unit="detect:heartbeat",kind="timer_periods_skipped"\} [1-9]' \
+curl -s "http://127.0.0.1:$HTTP_P/metrics" | matches -E '^vejas_detect_losses_total\{unit="detect:heartbeat",kind="timer_periods_skipped"\} [1-9]' \
   && ok "and on /metrics" || bad "no timer_periods_skipped on /metrics"
 deadline=$((SECONDS+3)); while [ "$SECONDS" -lt "$deadline" ]; do grep -q '"detect:heartbeat"' "$WORK/events11.txt" && break; sleep 0.2; done
 kill "$SUB3_PID" 2>/dev/null; pkill -f "[s]ub vxt.flow.events" 2>/dev/null

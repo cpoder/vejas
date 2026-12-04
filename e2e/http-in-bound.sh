@@ -82,7 +82,7 @@ wait_ingest $IN && ok "ingestion is back once the connections are gone" || ko "h
 METRICS=$(curl -s -m 5 "$H/metrics")
 [[ "$METRICS" == *'vejas_http_rejected_total{unit="connector:http_in"}'* ]] \
   && ok "the refusals are on /metrics" || ko "no vejas_http_rejected_total on /metrics"
-topology "$H" | grep -q 'running' && ok "the connector still reports running" || ko "the connector left running"
+topology "$H" | matches 'running' && ok "the connector still reports running" || ko "the connector left running"
 
 kill $RT 2>/dev/null; wait $RT 2>/dev/null; RT=""
 
@@ -109,7 +109,7 @@ else
   W=$(docker exec "$CT" sh -c 'cat /proc/1/task/*/comm' | grep -c version-watch)
   [ "$W" -ge 1 ] && ok "the version watch is alive" || ko "the version watch died"
   UNIT=$(topology "$H2")
-  echo "$UNIT" | grep -q '"restarts": 0' && ok "no restart was needed" || ko "the connector restarted: $UNIT"
+  echo "$UNIT" | matches '"restarts": 0' && ok "no restart was needed" || ko "the connector restarted: $UNIT"
 fi
 
 [ $fail -eq 0 ] && echo "HTTP-IN BOUND HOLDS" || echo "HTTP-IN BOUND REGRESSION — do not ship"

@@ -140,7 +140,7 @@ L=$(blob_letters)
 echo "── a shadow run shows the same error"
 curl -s -m 10 -H 'Content-Type: application/json' -d \
   '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"vejas_run_flow","arguments":{"file":"flows/dyn.vjs","input":{"id":1,"tenant":"a b"}}}}' \
-  "$H/mcp" | grep -q 'not a valid subject' && ok "vejas_run_flow reports it" || ko "the shadow run hides it"
+  "$H/mcp" | matches 'not a valid subject' && ok "vejas_run_flow reports it" || ko "the shadow run hides it"
 
 echo "── http-in refuses such a suffix"
 C=$(python3 -c '

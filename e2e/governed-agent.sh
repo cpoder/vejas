@@ -60,14 +60,14 @@ mcp(){ # tool, arguments as JSON
 # The stream and the durable exist only once the flow runs: an event published
 # before that is lost, and replay and time-travel then have nothing to show.
 for _ in $(seq 1 100); do
-  mcp vejas_topology '{}' | grep -q 'running' && break
+  mcp vejas_topology '{}' | matches 'running' && break
   sleep 0.1
 done
 shadowed(){ # label, output: the placeholder is there, the value is not
-  if echo "$2" | grep -q "$SECRET"; then ko "$1 returned the secret VALUE"
+  if echo "$2" | matches "$SECRET"; then ko "$1 returned the secret VALUE"
   # the run read the value, and only the answer's mask took it out
-  elif echo "$2" | grep -qF "<secret>"; then ko "$1 read the secret VALUE (masked in the answer)"
-  elif echo "$2" | grep -q "$PLACEHOLDER"; then ok "$1 shows the placeholder"
+  elif echo "$2" | matches -F "<secret>"; then ko "$1 read the secret VALUE (masked in the answer)"
+  elif echo "$2" | matches "$PLACEHOLDER"; then ok "$1 shows the placeholder"
   else ko "$1 answered neither value nor placeholder: $(echo "$2" | cut -c1-160)"; fi
 }
 
@@ -91,7 +91,7 @@ CAND='# flow: sdemo\nsource \"vx.sdemo.in\"\nv = secret(\"demo/key\")\nemit \"vx
 UPPER=$(echo "$SECRET" | tr '[:lower:]' '[:upper:]')
 OUT=$(mcp vejas_time_travel "{\"file\":\"flows/sdemo.vjs\",\"candidate\":\"$CAND\",\"n\":5}")
 shadowed "vejas_time_travel" "$OUT"
-echo "$OUT" | grep -q "$UPPER" && ko "a transformed value left through time-travel" \
+echo "$OUT" | matches "$UPPER" && ko "a transformed value left through time-travel" \
   || ok "a candidate cannot transform the value out either"
 
 mcp vejas_canary_start "{\"file\":\"flows/sdemo.vjs\",\"candidate\":\"$CAND\"}" > /dev/null
@@ -100,7 +100,7 @@ nats -s $URL pub vx.sdemo.in '{"id": 8}' > /dev/null 2>&1
 OUT=""
 for _ in $(seq 1 50); do
   OUT=$(mcp vejas_canary_status '{"file":"flows/sdemo.vjs"}')
-  echo "$OUT" | grep -q 'leak' && break
+  echo "$OUT" | matches 'leak' && break
   sleep 0.1
 done
 shadowed "vejas_canary_status" "$OUT"
@@ -108,7 +108,7 @@ mcp vejas_canary_stop '{"file":"flows/sdemo.vjs"}' > /dev/null
 
 echo "── shadow stays fail-closed"
 CAND='# flow: sdemo\nsource \"vx.sdemo.in\"\nv = secret(\"nope/x\")\nemit \"vx.sdemo.out\", {v: v}\n'
-mcp vejas_time_travel "{\"file\":\"flows/sdemo.vjs\",\"candidate\":\"$CAND\",\"n\":1}" | grep -q 'nope/x' \
+mcp vejas_time_travel "{\"file\":\"flows/sdemo.vjs\",\"candidate\":\"$CAND\",\"n\":1}" | matches 'nope/x' \
   && ok "a missing secret aborts a shadow run" || ko "a missing secret did not abort in shadow"
 
 grep -q "$SECRET" "$S/rt.log" && ko "the value reached the runtime log" || ok "the value is not in the log"
@@ -126,10 +126,10 @@ OPERATOR="Authorization: Bearer $OPER"
 JSON='Content-Type: application/json'
 dead_letters > /dev/null   # ensures the stream
 bury 9
-mcp vejas_dlq '{"limit":5}' | grep -q 'flow:sdemo' && ok "the agent reads them" || ko "vejas_dlq shows nothing"
-mcp vejas_dlq_purge '{"unit":"flow:sdemo"}' | grep -q 'human action' \
+mcp vejas_dlq '{"limit":5}' | matches 'flow:sdemo' && ok "the agent reads them" || ko "vejas_dlq shows nothing"
+mcp vejas_dlq_purge '{"unit":"flow:sdemo"}' | matches 'human action' \
   && ok "vejas_dlq_purge refused" || ko "vejas_dlq_purge NOT governed"
-mcp vejas_dlq_replay '{"unit":"flow:sdemo"}' | grep -q 'human action' \
+mcp vejas_dlq_replay '{"unit":"flow:sdemo"}' | matches 'human action' \
   && ok "vejas_dlq_replay refused" || ko "vejas_dlq_replay NOT governed"
 C=$(code -X POST -H "$BEARER" -H "$JSON" -d '{}' "$H/dlq/purge")
 [ "$C" = "403" ] && ok "POST /dlq/purge with the agent's token: $C" || ko "/dlq/purge on the agent's token ($C)"
@@ -143,22 +143,22 @@ C=$(code -X POST -H "X-Approval-Token: wrong" -H "$JSON" -d '{}' "$H/dlq/purge")
 [ "$C" = "401" ] && ok "a wrong approval token: $C" || ko "a wrong approval token got $C"
 C=$(code -X POST -H "$JSON" -d '{}' "$H/dlq/purge")
 [ "$C" = "401" ] && ok "no credential at all: $C" || ko "no credential at all got $C"
-dead_letters | grep -q 'flow:sdemo' && ok "the dead letter is still there" || ko "the refused calls lost the dead letter"
+dead_letters | matches 'flow:sdemo' && ok "the dead letter is still there" || ko "the refused calls lost the dead letter"
 
 # what the panel sends: the approval token, never the agent's
 OUT=$(curl -s -m 10 -X POST -H "X-Approval-Token: $HUMAN" -H "$JSON" -d '{"unit":"flow:sdemo"}' "$H/dlq/replay")
-echo "$OUT" | grep -q '"replayed":1' && ok "the human replays with the approval token alone" \
+echo "$OUT" | matches '"replayed":1' && ok "the human replays with the approval token alone" \
   || ko "human replay: $OUT"
 bury 10
 OUT=$(curl -s -m 10 -X POST -H "X-Approval-Token: $HUMAN" -H "$JSON" -d '{"unit":"flow:sdemo"}' "$H/dlq/purge")
-echo "$OUT" | grep -q '"purged":1' && ok "the human purges with the approval token alone" \
+echo "$OUT" | matches '"purged":1' && ok "the human purges with the approval token alone" \
   || ko "human purge: $OUT"
 AUDIT=$(for seq in 1 2 3 4 5 6; do
   nats -s $URL stream get VEJAS_AUDIT $seq --json 2>/dev/null \
     | python3 -c 'import base64,json,sys; print(base64.b64decode(json.load(sys.stdin)["data"]).decode())' 2>/dev/null
 done)
-echo "$AUDIT" | grep -q '"dlq-replay"' && ok "the replay is audited" || ko "no audit record for the replay"
-echo "$AUDIT" | grep -q '"dlq-purge"' && ok "the purge is audited" || ko "no audit record for the purge"
+echo "$AUDIT" | matches '"dlq-replay"' && ok "the replay is audited" || ko "no audit record for the replay"
+echo "$AUDIT" | matches '"dlq-purge"' && ok "the purge is audited" || ko "no audit record for the purge"
 
 echo "── an exec child gets what its manifest declares, not the runtime's credentials"
 nats -s $URL pub vx.execenv '{}' > /dev/null 2>&1
