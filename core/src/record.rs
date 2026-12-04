@@ -641,20 +641,70 @@ const DEPTH_MAX: u16 = 100;
 /// A text cut before the record saw it loses a value handed out that it ends
 /// in the start of, from this many bytes of it.
 const PREFIX_MIN: usize = 4;
+
+/// How many values one may hold for its older forms to be each set of them
+/// taken out (`Scrub::learn_older_forms`).
+const OLDER_HELD_MAX: usize = 3;
+
+#[cfg(test)]
+thread_local! {
+    /// The passes over the pairs of a text (`Scrub::pair_cuts`), counted
+    /// for the tests.
+    static PAIR_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// What JSON masked before may hold that masks it now, whatever the value
+/// (`Scrub::may_hold`): an escape a reading reads (`escape_at`) as JSON
+/// writes it in a string, and a key that says its value is in base64
+/// (`names_base64`). JSON doubles a backslash, so one that starts an escape
+/// is two, then what the escape reads; a quote or a line break is written
+/// with one, and reads as itself. A `%` and two hex digits, or an entity,
+/// are written as they are. A `%` or an `&` that starts none reads as
+/// itself, and one a cut text ends inside of hides nothing behind it.
+fn may_hide() -> &'static regex::Regex {
+    static MAY_HIDE: OnceLock<regex::Regex> = OnceLock::new();
+    MAY_HIDE.get_or_init(|| {
+        regex::Regex::new(concat!(
+            r"\\\\[\\/'bfnrtu]",
+            r"|%[0-9A-Fa-f]{2}",
+            r"|&(?:[A-Za-z]{1,17}|#[0-9]{1,7}|#[xX][0-9A-Fa-f]{1,7});",
+            r"|(?i:base64|contentbytes)",
+        ))
+        .expect("the escapes as JSON writes them are a valid pattern")
+    })
+}
+
+/// The floats a text writes, as JSON or in a text: a run of digits with a
+/// point or an exponent, read as JSON reads one.
+fn floats_in(text: &str) -> impl Iterator<Item = f64> + '_ {
+    text.as_bytes()
+        .split(|b| !matches!(b, b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-'))
+        .filter(|run| run.iter().any(u8::is_ascii_digit) && run.iter().any(|b| matches!(b, b'.' | b'e' | b'E')))
+        .filter_map(|run| std::str::from_utf8(run).ok()?.parse::<f64>().ok())
+}
 /// Past this many credentials in one text, the rest of it is masked.
 const CREDENTIALS_MAX: usize = 64;
 
 /// What a record must not carry, and how it is taken out.
+#[derive(Clone)]
 struct Scrub {
     /// Credential-named keys: the panel's mask (ADR-0017).
     keys: regex::Regex,
     pairs: regex::Regex,
-    vault: Vault,
+    /// Whether the rules on names are read: off for a text these masks
+    /// wrote (`Shown::again`).
+    names: bool,
+    vault: Arc<Vault>,
     generation: Option<u64>,
     /// On a public runtime (ADR-0041), the subjects its code declares: the
     /// record then keeps no text an event made, only what the code says.
     public: Option<Declared>,
     declared_at: Option<Instant>,
+    /// The first `PREFIX_MIN` bytes of each value, or the whole of a
+    /// shorter one, as it is and as JSON writes it in a string, found in
+    /// one pass: made when a text masked before is first asked about
+    /// (`Scrub::may_hold`).
+    heads: OnceLock<Option<AhoCorasick>>,
 }
 
 /// How often a public record reads again the subjects the code declares.
@@ -672,7 +722,7 @@ pub fn declare_subjects(from: impl Fn() -> Vec<String> + Send + Sync + 'static) 
 }
 
 /// The subjects the code declares, as written: exact ones and wildcards.
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Declared {
     exact: HashSet<String>,
     patterns: Vec<String>,
@@ -766,6 +816,10 @@ enum Vault {
         /// Which of them are JSON documents themselves (an object or an array),
         /// by index: a record must not keep one forwarded as JSON.
         documents: Vec<bool>,
+        /// Which of them are found as a credential's value is, masked, by
+        /// index: a value as older masks left it, its credential pairs
+        /// masked (`Scrub::learn_older_forms`).
+        masked: Vec<bool>,
     },
     /// They could not be indexed: every string is kept out, whole.
     Unusable,
@@ -773,6 +827,11 @@ enum Vault {
 
 impl Vault {
     fn of(values: &[String]) -> Vault {
+        Vault::with_masked(values, &HashSet::new())
+    }
+
+    /// As `of`, those in `masked` found as a credential's value is.
+    fn with_masked(values: &[String], masked: &HashSet<String>) -> Vault {
         if values.is_empty() {
             return Vault::Empty;
         }
@@ -797,6 +856,7 @@ impl Vault {
                 finder,
                 longest: values.iter().map(String::len).max().unwrap_or(0),
                 documents: values.iter().map(|v| is_document(v)).collect(),
+                masked: values.iter().map(|v| masked.contains(v)).collect(),
                 values,
                 starts,
                 numbers,
@@ -815,7 +875,7 @@ impl Vault {
     /// readings: a cut from the first byte each was read from to the last
     /// (see `Scrub::vault_cuts`).
     fn cuts(&self, text: &str, views: &[View], with: With, cuts: &mut Vec<Cut>) {
-        let Vault::Values { finder, .. } = self else { return };
+        let Vault::Values { finder, masked, .. } = self else { return };
         let whole = Cut { start: 0, end: text.len(), with };
         let before = cuts.len();
         let read = std::iter::once((text.as_bytes(), None)).chain(views.iter().map(|v| (&v.bytes[..], Some(&v.spans[..]))));
@@ -836,6 +896,7 @@ impl Vault {
                     None => (m.start(), m.end()),
                     Some(s) => (s[m.start()].0, s[m.end() - 1].1),
                 };
+                let with = if masked[m.pattern().as_usize()] { With::Masked } else { with };
                 cuts.push(Cut { start, end, with });
             }
         }
@@ -1240,10 +1301,12 @@ impl Scrub {
                 .build()
                 .expect("SECRET_KEY_PATTERN is a valid pattern"),
             pairs: regex::Regex::new(PAIRS).expect("PAIRS is a valid pattern"),
-            vault: Vault::Empty,
+            names: true,
+            vault: Arc::new(Vault::Empty),
             generation: None,
             public: None,
             declared_at: None,
+            heads: OnceLock::new(),
         }
     }
 
@@ -1254,7 +1317,7 @@ impl Scrub {
         let generation = crate::secrets::handed_out_generation();
         if self.generation != Some(generation) {
             self.generation = Some(generation);
-            self.vault = Vault::of(&crate::secrets::handed_out());
+            self.vault = Arc::new(Vault::of(&crate::secrets::handed_out()));
         }
         if crate::public::on() && self.declared_at.is_none_or(|at| at.elapsed() >= DECLARED_EVERY) {
             self.declared_at = Some(Instant::now());
@@ -1263,7 +1326,7 @@ impl Scrub {
     }
 
     fn hides(&self, key: &str) -> bool {
-        self.keys.is_match(&crate::secrets::key_as_read(key))
+        self.names && self.keys.is_match(&crate::secrets::key_as_read(key))
     }
 
     /// Does the value of a pair's name, `"Authorization"` in
@@ -1279,7 +1342,7 @@ impl Scrub {
     /// document itself? Read as JSON, the text would give it in pieces, none of
     /// them a value handed out: it is scrubbed as a text instead.
     fn spans_json(&self, json: &[u8]) -> bool {
-        let Vault::Values { finder, documents, .. } = &self.vault else { return false };
+        let Vault::Values { finder, documents, .. } = &*self.vault else { return false };
         if !documents.contains(&true) {
             return false;
         }
@@ -1288,9 +1351,82 @@ impl Scrub {
             .map_or(true, |mut found| found.any(|m| documents[m.pattern().as_usize()]))
     }
 
+    /// Whether `text`, the JSON these masks wrote before they knew all
+    /// their values, may hold one they mask now: as it is or as older masks
+    /// left it (`learn_older_forms`), the start of one, which a cut text
+    /// loses, behind an escape a reading reads, in base64 under a key that
+    /// says so, or as a float a value reads as. Masked again, a text that
+    /// may not would come out as it is.
+    fn may_hold(&self, text: &str) -> bool {
+        let Vault::Values { values, numbers, .. } = &*self.vault else {
+            return matches!(*self.vault, Vault::Unusable);
+        };
+        // a value starts as it does, or, in a string, as JSON writes it
+        let heads = self.heads.get_or_init(|| {
+            let heads = values.iter().flat_map(|v| {
+                let written = serde_json::to_string(v).unwrap_or_default();
+                let written = written.get(1..written.len().saturating_sub(1)).unwrap_or_default();
+                [v.as_str(), written].map(|v| v.as_bytes()[..v.len().min(PREFIX_MIN)].to_vec())
+            });
+            AhoCorasick::new(heads).ok()
+        });
+        heads.as_ref().is_none_or(|heads| heads.is_match(text))
+            || may_hide().is_match(text)
+            || (!numbers.is_empty() && floats_in(text).any(|f| numbers.contains(&f.to_bits())))
+    }
+
+    /// Each value as older masks may have left it, in a text masked before
+    /// it was handed out, joins the values: with the values it holds taken
+    /// out, each set of them, or all of them when it holds more than
+    /// `OLDER_HELD_MAX`, and its credential pairs masked or not. A text
+    /// masked again finds the value so, and takes it out whole: masked, as
+    /// a first mask shows a value with a credential's in it, when its
+    /// credential pairs were.
+    fn learn_older_forms(&mut self) {
+        let Vault::Values { finder, values, .. } = &*self.vault else { return };
+        let (mut forms, mut masked) = (Vec::new(), HashSet::new());
+        for (i, value) in values.iter().enumerate() {
+            let Ok(found) = finder.try_find_overlapping_iter(value.as_bytes()) else { continue };
+            let inner: Vec<(usize, Cut)> = found
+                .filter(|m| m.pattern().as_usize() != i)
+                .map(|m| (m.pattern().as_usize(), Cut { start: m.start(), end: m.end(), with: With::Secret }))
+                .collect();
+            let mut pairs = Vec::new();
+            self.pair_cuts(value, false, &mut pairs);
+            if inner.is_empty() && pairs.is_empty() {
+                continue;
+            }
+            let mut held: Vec<usize> = inner.iter().map(|&(p, _)| p).collect();
+            held.sort_unstable();
+            held.dedup();
+            let sets: Vec<Vec<usize>> = if held.len() <= OLDER_HELD_MAX {
+                (0..1usize << held.len())
+                    .map(|bits| held.iter().enumerate().filter(|&(j, _)| bits >> j & 1 == 1).map(|(_, &p)| p).collect())
+                    .collect()
+            } else {
+                vec![held]
+            };
+            for set in &sets {
+                let taken: Vec<Cut> = inner.iter().filter(|(p, _)| set.contains(p)).map(|&(_, c)| c).collect();
+                if !taken.is_empty() {
+                    forms.push(apply(value, taken.clone()));
+                }
+                if !pairs.is_empty() {
+                    let form = apply(value, [taken, pairs.clone()].concat());
+                    masked.insert(form.clone());
+                    forms.push(form);
+                }
+            }
+        }
+        if !forms.is_empty() {
+            let all: Vec<String> = values.iter().cloned().chain(forms).collect();
+            self.vault = Arc::new(Vault::with_masked(&all, &masked));
+        }
+    }
+
     /// Does `text` hold a value handed out?
     fn holds_secret(&self, text: &str) -> bool {
-        match &self.vault {
+        match &*self.vault {
             Vault::Empty => false,
             Vault::Unusable => true,
             Vault::Values { finder, .. } => finder.is_match(text),
@@ -1310,7 +1446,7 @@ impl Scrub {
     /// bytes of it or more, as it is or once its escapes are read, starts it;
     /// the text's length when it does not.
     fn vault_start_at_end(&self, text: &str) -> usize {
-        let Vault::Values { values, starts, longest, .. } = &self.vault else { return text.len() };
+        let Vault::Values { values, starts, longest, .. } = &*self.vault else { return text.len() };
         let start_in = |bytes: &[u8]| {
             (bytes.len().saturating_sub(longest.saturating_sub(1))..bytes.len()).find(|&i| {
                 let Some(ids) = bytes.get(i..i + PREFIX_MIN).and_then(|head| starts.get(head)) else { return false };
@@ -1337,9 +1473,13 @@ impl Scrub {
     /// A `cut` text may stop inside a value.
     fn pair_cuts(&self, text: &str, cut: bool, cuts: &mut Vec<Cut>) {
         let bytes = text.as_bytes();
-        if !bytes.iter().any(|b| matches!(b, b':' | b'=' | b'<')) {
+        // a text these masks wrote has its pairs masked: the rules on names
+        // do not move, and with the names off only a URL's user info is cut
+        if !self.names || !bytes.iter().any(|b| matches!(b, b':' | b'=' | b'<')) {
             return;
         }
+        #[cfg(test)]
+        PAIR_PASSES.with(|n| n.set(n.get() + 1));
         let (mut at, mut found_so_far) = (0, 0);
         while at < bytes.len() {
             let Some(caps) = self.pairs.captures_at(text, at) else { break };
@@ -1478,7 +1618,7 @@ impl Scrub {
     /// cut short however it reads; one that came cut keeps it, scrubbed as a
     /// text, and so does what the end of its last string holds.
     fn write_text_as(&self, out: &mut String, text: &str, cut: bool, drop: bool, max: usize, nest: u8) {
-        if matches!(self.vault, Vault::Unusable) {
+        if matches!(*self.vault, Vault::Unusable) {
             json_string(out, TAKEN_OUT);
             return;
         }
@@ -1645,7 +1785,7 @@ impl Scrub {
     /// A float, which a number too long for an integer is read as: its digits
     /// change on the way, so it is compared as a number too.
     fn write_float(&self, out: &mut String, v: f64) {
-        if let Vault::Values { numbers, .. } = &self.vault {
+        if let Vault::Values { numbers, .. } = &*self.vault {
             if numbers.contains(&v.to_bits()) {
                 json_string(out, TAKEN_OUT);
                 return;
@@ -2649,6 +2789,7 @@ pub fn shown() -> Shown {
     if scrub.generation != Some(crate::secrets::handed_out_generation()) {
         let mut fresh = Scrub::new();
         fresh.refresh();
+        fresh.learn_older_forms();
         *scrub = Arc::new(fresh);
     }
     Shown(Arc::clone(&scrub))
@@ -2672,6 +2813,38 @@ impl Shown {
         shown_json(&self.0, v)
     }
 
+    /// A JSON value as `json` shows it, given whole: it is let go once it
+    /// is written as text, before what is shown of it is read back, so that
+    /// a large value is not held twice.
+    pub fn json_owned(&self, v: Value) -> Value {
+        let bytes = serde_json::to_vec(&v).unwrap_or_default();
+        drop(v);
+        shown_json_bytes(&self.0, bytes)
+    }
+
+    /// Which values handed out the masks know: a text masked before this
+    /// changed may hold one they know now.
+    pub fn generation(&self) -> Option<u64> {
+        self.0.generation
+    }
+
+    /// Whether a text these masks did not mask may hold a value they mask
+    /// (`Scrub::may_hold`): when it may not, masked again it comes out as
+    /// it is.
+    pub fn may_hold(&self, text: &str) -> bool {
+        self.0.may_hold(text)
+    }
+
+    /// These masks for what older masks wrote: they take out the values
+    /// handed out since, as they are and as the older masks left them, and
+    /// read no rule on names. Those do not move from one generation to the
+    /// next, and on what they wrote they would read more than they read the
+    /// first time: `<secret>` reads as an element named so, whose text they
+    /// would mask.
+    pub fn again(&self) -> Shown {
+        Shown(Arc::new(Scrub { names: false, ..(*self.0).clone() }))
+    }
+
     /// What a dead letter kept of its message beside the payload (its key,
     /// headers, time and id, ADR-0042): masked as the record masks an
     /// envelope (`headers_masked`, then as a payload is). A public page is
@@ -2686,7 +2859,8 @@ impl Shown {
                 fields.remove("implicit");
             }
         }
-        shown_json(&self.0, &headers_masked(kept))
+        let kept = if self.0.names { headers_masked(kept) } else { kept };
+        shown_json(&self.0, &kept)
     }
 
     /// A text the bus carried whole, a dead letter's payload: past
@@ -2770,9 +2944,16 @@ fn shown_error(scrub: &Scrub, error: &str) -> String {
 /// Whole, or nothing of it: when a value handed out is a JSON document that
 /// spans it, or it nests too deep to read, `v` is not shown at all.
 fn shown_json(scrub: &Scrub, v: &Value) -> Value {
-    let bytes = serde_json::to_vec(v).unwrap_or_default();
+    shown_json_bytes(scrub, serde_json::to_vec(v).unwrap_or_default())
+}
+
+/// A value's JSON text as `shown_json` shows the value: the text goes once
+/// it is scrubbed.
+fn shown_json_bytes(scrub: &Scrub, bytes: Vec<u8>) -> Value {
     let mut out = String::with_capacity(bytes.len() + 64);
-    if !scrub.spans_json(&bytes) && scrubbed_json(&bytes, &mut out, scrub, 0) {
+    let scrubbed = !scrub.spans_json(&bytes) && scrubbed_json(&bytes, &mut out, scrub, 0);
+    drop(bytes);
+    if scrubbed {
         if let Ok(shown) = serde_json::from_str(&out) {
             return shown;
         }
@@ -3456,8 +3637,88 @@ mod tests {
 
     fn scrub(secrets: &[&str]) -> Scrub {
         let mut s = Scrub::new();
-        s.vault = Vault::of(&secrets.iter().map(|v| v.to_string()).collect::<Vec<_>>());
+        s.vault = Arc::new(Vault::of(&secrets.iter().map(|v| v.to_string()).collect::<Vec<_>>()));
         s
+    }
+
+    #[test]
+    fn a_text_masked_before_may_hold_a_value_in_each_form_a_rule_reads() {
+        use base64::Engine as _;
+        let b64 = |text: &str| base64::engine::general_purpose::STANDARD.encode(text);
+        // in each, one form alone finds the value: the text does not show
+        // it as it is, but for the first
+        let cases = [
+            ("as it is", "Lit9-value-a7731", r#"{"note":"Lit9-value-a7731"}"#.to_string()),
+            ("its start, which a cut text loses", "Hd9-value-e5512", r#"{"preview":"the start Hd9-va"}"#.to_string()),
+            ("as JSON writes it in a string", "Q\"t9-value-h", r#"{"note":"Q\"t9-value-h"}"#.to_string()),
+            ("behind a JSON escape", "Esc/9-value-b", r#"{"note":"Esc\\/9-value-b"}"#.to_string()),
+            ("behind a %XX", "Pct/9-value-c", r#"{"url":"https://x/?t=Pct%2F9-value-c"}"#.to_string()),
+            ("behind an entity", "Ent/9-value-d", r#"{"html":"Ent&#x2F;9-value-d"}"#.to_string()),
+            ("in base64 under a key that says so", "Bsf-9-value-f", format!(r#"{{"data_base64":"{}"}}"#, b64("t Bsf-9-value-f"))),
+            ("in an attachment's bytes", "Cbg-9-value-g", format!(r#"{{"contentBytes":"{}"}}"#, b64("t Cbg-9-value-g"))),
+            ("as a float JSON reads it as", "1000000000000000000000003", r#"{"n":1e24}"#.to_string()),
+        ];
+        for (how, value, text) in &cases {
+            assert!(scrub(&[value]).may_hold(text), "{how}: {text}");
+            // and a text that holds it in none of them stays as it is: a
+            // quote and a line break as JSON writes them, a `%` and an `&`
+            // that start no escape, a backslash before no escape
+            let none = r#"{"note":"nothing \"here\"\n","url":"https://x/?a=1&b=2 at 50%","path":"C:\\Users","n":[1,2.5]}"#;
+            assert!(!scrub(&[value]).may_hold(none), "{how}");
+        }
+        assert!(Scrub { vault: Arc::new(Vault::Unusable), ..Scrub::new() }.may_hold("{}"), "values that could not be indexed");
+        assert!(!Scrub::new().may_hold(r#"{"note":"x\\y%20&amp;"}"#), "no value");
+    }
+
+    #[test]
+    fn a_value_that_holds_two_others_is_found_with_either_taken_out() {
+        let (one, two) = ("Tw1-inner-value-0331", "Tw2-inner-value-0447");
+        let outer = format!("X{one}Y{two}Z");
+        let mut masks = scrub(&[one, two, &outer]);
+        masks.learn_older_forms();
+        let again = Scrub { names: false, ..masks.clone() };
+        // as masks that knew one of the two, or both, left it
+        for before in [format!("X{TAKEN_OUT}Y{two}Z"), format!("X{one}Y{TAKEN_OUT}Z"), format!("X{TAKEN_OUT}Y{TAKEN_OUT}Z")] {
+            let mut out = String::new();
+            again.write_text(&mut out, &before, false, usize::MAX);
+            assert_eq!(out, format!("\"{TAKEN_OUT}\""), "{before}");
+        }
+    }
+
+    #[test]
+    fn a_text_masked_again_is_not_read_for_its_pairs() {
+        // the rules on names masked it once and do not move: a text these
+        // masks wrote is read again for the values handed out since only
+        let masks = Scrub::new();
+        let again = Scrub { names: false, ..masks.clone() };
+        let text = "password=<masked>&token: <masked> https://u:<masked>@h";
+        let passes = || PAIR_PASSES.with(|n| n.get());
+        let before = passes();
+        assert_eq!(again.scrubbed(text, false), text);
+        assert_eq!(passes(), before, "a text masked again is read for its pairs");
+        masks.scrubbed(text, false);
+        assert!(passes() > before, "a text masked once is read for its pairs");
+    }
+
+    #[test]
+    fn a_value_that_holds_another_is_found_as_older_masks_left_it() {
+        let first = "Hk3-first-value-0071";
+        let later = format!("conn=db;user=u;Pre-{first}-Post");
+        let paired = format!("user=u&password=Pw7-{first}");
+        let mut masks = scrub(&[first, &later, &paired]);
+        masks.learn_older_forms();
+        let again = Scrub { names: false, ..masks.clone() };
+        // as masks that knew the first only left them, and as a first mask
+        // shows them: taken out, or masked with a credential's value in it
+        for (before, shown) in [
+            (format!("conn=db;user=u;Pre-{TAKEN_OUT}-Post"), TAKEN_OUT),
+            (format!("user=u&password={MASKED}"), MASKED),
+        ] {
+            assert!(masks.may_hold(&before), "{before}");
+            let mut out = String::new();
+            again.write_text(&mut out, &before, false, usize::MAX);
+            assert_eq!(out, format!("\"{shown}\""), "{before}");
+        }
     }
 
     fn rendered(span: &Span, extras: Extras, secrets: &[&str]) -> Value {
@@ -3995,7 +4256,7 @@ mod tests {
     #[test]
     fn values_that_cannot_be_indexed_keep_every_string_out() {
         let mut s = scrub(&[]);
-        s.vault = Vault::Unusable;
+        s.vault = Arc::new(Vault::Unusable);
         let mut out = String::new();
         s.write_text(&mut out, "anything at all", false, usize::MAX);
         assert_eq!(out, r#""<secret>""#);

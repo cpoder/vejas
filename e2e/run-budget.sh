@@ -19,6 +19,10 @@
 #     trace says slots, and a stopped canary gives its place back. A value
 #     outside 1 to 64 stops the start. A canary the bus refuses a reader
 #     stops, and its status says why;
+#   - the canaries and a time travel hold their results as JSON text: two
+#     canaries whose results take 16 times their JSON as values hold less
+#     than 1,200 MiB, their statuses read, and a time travel over the same
+#     less than 800 MiB;
 #   - the agent's requests in flight are at most VEJAS_AGENT_INFLIGHT, 2 by
 #     default, and never take the last request slot: one stays for a request
 #     that is not the agent's, and the agent is answered 429 with the reason.
@@ -407,6 +411,45 @@ state 1 | grep -q "^False the bus refused the canary its reader" \
 C=$(begin 1)
 [ "$C" = 200 ] && said | grep -q '^OK' && ok "a start on its flow is not refused as running" \
   || ko "a second start on c1: $C $(said | head -c 200)"
+
+echo "── two canaries and a time travel hold their results as JSON text"
+# the candidate emits 28 copies of a list of 2^18 zeros on each message:
+# 14 MiB of JSON that takes 224 MiB as values, within its run's 256 MiB.
+# Held as values and copied after each run and on each status read, two
+# canaries took 3 GiB here, and a time travel 1.4 GiB
+start VEJAS_TOKEN="$OPER" VEJAS_AGENT_TOKEN="$AGENT"
+FAT='"source \"vx.c@.in\"\na = [0]\nfor k in [" + ",".join(["1"] * 18) + "]:\n  a = a + a\nend\nfor k in [" + ",".join(["1"] * 28) + "]:\n  emit \"vx.c@.out\", {a: a}\nend\n"'
+# the messages canary n ran, from its status
+runs(){ call vejas_canary_status "$(args "{'file': 'flows/c$1.vjs'}")" > /dev/null
+  python3 -c 'import json, sys
+print(json.loads(json.load(open(sys.argv[1]))["result"]["content"][0]["text"]).get("events"))' "$S/rpc.out" 2>/dev/null; }
+# the most the runtime held, in MiB
+held(){ awk '/^VmHWM/ {print int($2 / 1024)}' "/proc/$RT/status" 2>/dev/null; }
+for n in 1 2; do
+  C=$(call vejas_canary_start "$(args "{'file': 'flows/c$n.vjs', 'candidate': ($FAT).replace('@', '$n')}")")
+  [ "$C" = 200 ] && said | grep -q '^OK' || ko "the canary on c$n did not start: $C $(said | head -c 200)"
+done
+sleep 0.5
+for id in 1 2 3; do for n in 1 2; do nats -s "$URL" pub "vx.c$n.in" "{\"id\": $id}" > /dev/null 2>&1; done; done
+# their statuses are read twice a second until each ran its 3 messages
+for _ in $(seq 240); do [ "$(runs 1)" = 3 ] && [ "$(runs 2)" = 3 ] && break; sleep 0.5; done
+HELD=$(held)
+[ "$(runs 1)" = 3 ] && [ "$(runs 2)" = 3 ] && [ "${HELD:-99999}" -lt 1200 ] \
+  && ok "two canaries ran 3 messages each, their statuses read: the runtime held $HELD MiB at most" \
+  || ko "two canaries: c1 ran $(runs 1), c2 $(runs 2), and the runtime held ${HELD:-?} MiB at most"
+for n in 1 2; do call vejas_canary_stop "$(args "{'file': 'flows/c$n.vjs'}")" > /dev/null; done
+# a runtime of its own, so that what it held at most is the time travel's
+start VEJAS_TOKEN="$OPER" VEJAS_AGENT_TOKEN="$AGENT"
+C=$(call vejas_time_travel "$(args "{'file': 'flows/c1.vjs', 'candidate': ($FAT).replace('@', '1'), 'n': 3}")")
+HELD=$(held)
+# the results it shows, from an answer of 42 MiB
+TT=$(python3 -c 'import json, sys
+r = json.load(open(sys.argv[1]))["result"]
+print("ERR" if r.get("isError") else len(json.loads(r["content"][0]["text"]).get("results", [])))' "$S/rpc.out" 2>/dev/null)
+[ "$C" = 200 ] && [ "$TT" = 3 ] && [ "${HELD:-99999}" -lt 800 ] \
+  && ok "a time travel over 3 of them shows its 3 results: the runtime held $HELD MiB at most" \
+  || ko "the time travel: $C, ${TT:-no} results, and the runtime held ${HELD:-?} MiB at most"
+serving "the runtime serves after it"
 
 echo "── the agent's requests in flight leave one slot to a request that is not the agent's"
 start VEJAS_TOKEN="$OPER" VEJAS_AGENT_TOKEN="$AGENT" VEJAS_HTTP_MAX_INFLIGHT=2 VEJAS_AGENT_CMD="$S/slow-cli"

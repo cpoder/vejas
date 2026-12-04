@@ -394,7 +394,8 @@ pub fn noted() -> bool {
 /// The JSON a call shows of its runs, at most: a time travel's or a replay's
 /// results. A result that would take it past is shown by its sequence and
 /// whether it changed. The canaries keep as much of their results between
-/// them, a stopped canary's going first when room is needed.
+/// them, a stopped canary's going first when room is needed. A result is
+/// kept as that text once it is masked, so the bound is what they hold.
 pub const SHOWN: usize = 64 << 20;
 
 /// Bytes, counted as `serde_json` writes them, refused past a bound: what a

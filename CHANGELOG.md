@@ -295,7 +295,17 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   fails. The runs of one call share 10,000,000 steps, and its results show
   64 MiB of JSON at most. The canaries keep 64 MiB of results between them:
   when room is needed, a stopped canary's results go first, oldest first,
-  and a canary's status counts its results let go (`dropped`). The agent's
+  and a canary's status counts its results let go (`dropped`). The results
+  of a call and those of the canaries are kept as their JSON text, masked
+  when they are made, so that 64 MiB bounds what they hold: a shown run's
+  emits go into its result without a copy, and a status is written from the
+  texts kept. A result kept before a store handed out a value it holds is
+  masked again when it is shown, outside the canaries' lock, and the
+  canaries' results stay within their 64 MiB when it comes out longer. A
+  value handed out later that holds one masked before goes whole. A result
+  that cannot be read back to be masked again is withheld, its brief in its
+  place, and an answer is measured again once its results are masked again:
+  past 64 MiB, the results past it are shown by their briefs. The agent's
   requests in flight are at most `VEJAS_AGENT_INFLIGHT`, 2 by default, since
   each may hold a run's memory, and never `VEJAS_HTTP_MAX_INFLIGHT` less
   one, so that one slot stays for a request that is not the agent's; past

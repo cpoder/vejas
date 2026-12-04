@@ -3196,6 +3196,25 @@ impl Ctx {
             })
             .collect()
     }
+
+    /// The emits as `shown_emits` lists them, moved out of the run: its
+    /// payloads are not copied, and what else the run held goes with it.
+    pub fn into_shown_emits(self) -> Vec<Value> {
+        let Ctx { emits, options, .. } = self;
+        emits
+            .into_iter()
+            .enumerate()
+            .map(|(n, (subject, payload))| {
+                let mut emit = Map::new();
+                emit.insert("subject".into(), Value::String(subject));
+                emit.insert("payload".into(), payload);
+                if let Some((_, o)) = options.iter().find(|(i, _)| *i == n) {
+                    emit.insert("options".into(), o.to_kept());
+                }
+                Value::Object(emit)
+            })
+            .collect()
+    }
 }
 
 /// An emit that sets options, as the flow's text tells it (ADR-0043, point 3):
@@ -6102,6 +6121,15 @@ end
         let big = format!("emit \"vx.o\", {{}}, {{key: \"{}\", headers: {{h: \"{}\"}}}}\n", "k".repeat(9000), "v".repeat(9000));
         assert!(parse(&big).err().unwrap_or_default().contains("at most 16384"));
         assert!(parse("emit \"vx.o\", {}, {key: k, headers: h, time: 12}\n").is_ok());
+    }
+
+    #[test]
+    fn the_emits_moved_out_of_a_run_are_those_it_shows() {
+        let ctx = run_options("emit \"vx.a\", {n: 1}\nemit \"vx.b\", {n: 2}, {key: \"k\"}\nemit \"vx.c\", {n: 3}\n", json!({})).unwrap();
+        let shown = ctx.shown_emits();
+        assert_eq!(shown[1]["options"], json!({"key": "k"}));
+        assert!(shown[0].get("options").is_none() && shown[2].get("options").is_none());
+        assert_eq!(ctx.into_shown_emits(), shown);
     }
 
     #[test]
