@@ -1482,8 +1482,9 @@ fn promote_version(
     let url = env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into());
     let js = bus::connect(&url).map_err(|e| format!("NATS unreachable: {e}"))?.jetstream();
     let store = versions::open_store(&js).ok_or("version store unavailable")?;
-    // current effective source: a prior overlay if valid, else the baseline
-    let (current, _) = versions::resolve_source(Some(&store), &rel, &baseline);
+    // current effective source: a prior overlay if valid, else the baseline,
+    // and the entry read, which the write expects
+    let (current, _, at) = versions::resolve_source_at(Some(&store), &rel, &baseline);
     let before = vjs::get_literal(&current, name, key).unwrap_or(Value::Null);
     let new_src = vjs::set_literal(&current, name, key, value)?;
     code_within("the patched flow", &new_src)?;
@@ -1491,7 +1492,11 @@ fn promote_version(
     // baseline evicts the whole overlay chain (the flow's supervisor does). A
     // stale overlay is replaced here, and stays in the bucket's history.
     let parent = versions::hash_content(&baseline);
-    versions::put_version(&store, &rel, &unit, &new_src, &parent, actor, now_secs())?;
+    // over the entry read: of a promote and another write of the flow's
+    // version made against one read, on any instance, one is written
+    // (ADR-0045 point 6)
+    let record = versions::version_record(&rel, &unit, &new_src, &parent, actor, now_secs());
+    versions::put_version_if(&store, &record, at)?;
     record_promote(root, file, name, key, &before, value, actor);
     Ok(json!({"ok": true, "versioned": true, "flow": unit, "parent": parent}))
 }
@@ -2312,9 +2317,10 @@ fn reconcile(
 
 /// The queue's bucket, for as long as the runtime runs (ADR-0045 point 8):
 /// its bounds first, given to a bucket an earlier release made too, then each
-/// `sweep_every` the pending records that waited past their wait expired,
+/// `sweep_every` the sweep (`sweep_queue`): the pending records that waited
+/// past their wait expired, and the claims older than their life resolved,
 /// audited and announced, before the bucket drops them. Every instance
-/// looks: the compare-and-set lets one expire a record, and audit it, once.
+/// looks: the compare-and-set lets one move a record, and audit it, once.
 fn proposal_queue(root: &Path) {
     let bounds = proposals::bounds();
     let url = env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into());
@@ -2337,7 +2343,7 @@ fn proposal_queue(root: &Path) {
             }
             if bounded {
                 if let Some(store) = proposals::open_store(&js) {
-                    expire_waited(&store, &js, root, &bounds);
+                    sweep_queue(&store, &js, root, &bounds);
                 }
             }
         }
@@ -2349,17 +2355,57 @@ fn proposal_queue(root: &Path) {
     }
 }
 
+/// Resolve a claim older than its life (ADR-0045 point 8): the approval that
+/// made it did not record its outcome, as when its instance stopped, or the
+/// bus refused the write. What the file runs says what happened. The record
+/// becomes `approved` when the source the file runs is the one the claim
+/// names, "found applied", and `failed` otherwise, "not applied"; audited
+/// (`proposal-resolved`) and announced. Nothing applies the change again. A
+/// claim whose file this instance cannot read waits for the next sweep.
+fn resolve_claim(store: &bus::Kv, js: &bus::JetStream, root: &Path, bounds: &proposals::Bounds, stored: &proposals::Stored) {
+    let lock = decision_lock(root, stored.record["payload"]["file"].as_str().unwrap_or(""));
+    let _decision = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(Some(read)) = proposals::read(store, stored.id()) else { return };
+    let now = now_secs();
+    if !read.claim_stale(bounds, now) {
+        return;
+    }
+    let Some(found) = applied_now(js, root, &read.record) else { return };
+    let (status, said) = if found { ("approved", "found applied") } else { ("failed", "not applied") };
+    let by = read.record["decided_by"].as_str().unwrap_or("?").to_string();
+    let on = read.record["claimed_on"].as_str().unwrap_or("?").to_string();
+    let why = format!(
+        "outcome unknown: the approval {by} made on {on} did not record its outcome within {} s. {said}: the \
+         change it carries is {}what the file runs now. Nothing applies it again: the audit and the flow's \
+         versions say the rest",
+        bounds.claim_secs(),
+        if found { "" } else { "not " },
+    );
+    let mut fields = serde_json::Map::new();
+    fields.insert("resolved".into(), json!(said));
+    fields.insert("resolved_at".into(), json!(now));
+    fields.insert("reason".into(), proposals::note(&why));
+    let Ok(moved) = proposals::transition(store, &read, status, fields) else { return };
+    audit_proposal(js, &json!({
+        "ts": now, "actor": "sweep", "kind": "proposal-resolved", "proposal": read.id(), "status": status,
+        "resolved": said, "claimed_by": by, "claimed_on": on, "claimed_at": read.record["decided_at"],
+        "applies": read.record["applies"], "reason": why,
+    }));
+    emit_proposal_event(js, status, &moved.record);
+}
+
 /// What the queue's bucket holds when the runtime starts, and what it keeps.
 fn say_queue_bounds(bounds: &proposals::Bounds, size: bus::KvSize) {
     let max = size.max_bytes.unwrap_or(bounds.max_bytes);
     eprintln!(
         "[vejas] proposal queue {}: {} of {max} bytes held, {} kept for decisions; a record kept {} s, \
-         a pending one expires after {} s; at most {} wait at once",
+         a pending one expires after {} s, a claim is resolved after {} s; at most {} wait at once",
         proposals::BUCKET,
         size.bytes,
         bounds.reserve(),
         bounds.max_age_secs,
         bounds.ttl_secs(),
+        bounds.claim_secs(),
         bounds.pending_max,
     );
     if size.bytes > max {
@@ -2377,15 +2423,21 @@ fn say_queue_bounds(bounds: &proposals::Bounds, size: bus::KvSize) {
     }
 }
 
-/// Expire the pending records that waited past their wait, each under its
-/// file's lock and read again under it. Every kind waits as long: a record of
-/// a kind this release does not know expires at once when it is listed or
-/// decided, and one no one lists expires here, audited, before the bucket
-/// drops it (ADR-0045 point 8).
-fn expire_waited(store: &bus::Kv, js: &bus::JetStream, root: &Path, bounds: &proposals::Bounds) {
+/// The queue's sweep (ADR-0045 point 8): the pending records that waited past
+/// their wait expire, and the claims older than their life are resolved
+/// (`resolve_claim`), each under its file's lock and read again under it.
+/// Every kind waits as long: a record of a kind this release does not know
+/// expires at once when it is listed or decided, and one no one lists expires
+/// here, audited, before the bucket drops it.
+fn sweep_queue(store: &bus::Kv, js: &bus::JetStream, root: &Path, bounds: &proposals::Bounds) {
     let Ok(listed) = proposals::list(store) else { return };
     for stored in listed {
-        if !stored.past_wait(bounds, now_secs()) {
+        let now = now_secs();
+        if stored.claim_stale(bounds, now) && proposals::known(stored.kind()) {
+            resolve_claim(store, js, root, bounds, &stored);
+            continue;
+        }
+        if !stored.past_wait(bounds, now) {
             continue;
         }
         let lock = decision_lock(root, stored.record["payload"]["file"].as_str().unwrap_or(""));
@@ -2455,6 +2507,23 @@ fn apply_approved(
     Ok(result)
 }
 
+/// Why a decision was refused, and the status the route answers it with:
+/// 422 when the proposal or its change refuses it, 503 when the bus did not
+/// take a write that comes first, or did not say what became of one.
+struct Refused(u16, String);
+
+impl From<String> for Refused {
+    fn from(why: String) -> Refused {
+        Refused(422, why)
+    }
+}
+
+impl From<&str> for Refused {
+    fn from(why: &str) -> Refused {
+        Refused(422, why.to_string())
+    }
+}
+
 /// Approve or reject a proposal (ADR-0024). An approval names the change the
 /// person read, `shown`, the SHA-256 of its text (`review`). It re-checks at
 /// execution: the rules, the baseline (TOCTOU: a race with a deploy or a
@@ -2463,9 +2532,16 @@ fn apply_approved(
 /// mismatch expires the proposal, audited. Then it claims the proposal, moving
 /// it to `approving` by a compare-and-set on the revision the checks read
 /// (ADR-0045 point 6): of two approvals, on this instance or another, one
-/// claims it and the other is refused with what it became. The claim writes
-/// what was shown, audits with the proposal id, and records the outcome,
-/// `approved`, or `failed` when the write fails. `decided_by` is the approval
+/// claims it and the other is refused with what it became. The claim names the
+/// source the file runs once the change is applied (`applies`).
+///
+/// The approval is audited before anything is written, `proposal-approving`:
+/// when the audit refuses that record, the proposal fails and nothing is
+/// written (ADR-0045 point 8). It writes within half the claim's life, since
+/// past it the sweep may resolve the claim (`resolve_claim`). A write that
+/// fails is read back before the outcome is recorded: one that landed with its
+/// answer lost is found applied. Then the outcome is audited and recorded,
+/// `approved`, or `failed` with the reason. `decided_by` is the approval
 /// channel, or the actor the auth proxy names.
 fn decide_proposal(
     registry: &Registry,
@@ -2474,7 +2550,7 @@ fn decide_proposal(
     approve: bool,
     decided_by: &str,
     shown: Option<&str>,
-) -> Result<Value, String> {
+) -> Result<Value, Refused> {
     let url = env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into());
     let js = bus::connect(&url).map_err(|e| format!("NATS unreachable: {e}"))?.jetstream();
     let store = proposals::open_store(&js).ok_or("proposal store unavailable")?;
@@ -2483,10 +2559,10 @@ fn decide_proposal(
     // expires, as when it is listed (ADR-0045 point 8)
     if !proposals::known(first.kind()) {
         if first.status() != "pending" {
-            return Err(format!("proposal already {}", first.record["status"]));
+            return Err(format!("proposal already {}", first.record["status"]).into());
         }
         let why = unknown_kind(first.kind());
-        return Err(refused_expired(&store, &js, &first, &why, json!({"refused": why}), why.clone()));
+        return Err(refused_expired(&store, &js, &first, &why, json!({"refused": why}), why.clone()).into());
     }
     // the checks, the change, the claim, the write and the outcome under the
     // file's lock, and the proposal read under it: a decision made while this
@@ -2496,14 +2572,14 @@ fn decide_proposal(
     let _decision = lock.lock().unwrap_or_else(|e| e.into_inner());
     let read = proposals::read(&store, id)?.ok_or("proposal not found")?;
     if read.status() != "pending" {
-        return Err(format!("proposal already {}", read.record["status"]));
+        return Err(format!("proposal already {}", read.record["status"]).into());
     }
     let bounds = proposals::bounds();
     let now = now_secs();
     if read.past_wait(&bounds, now) {
         let why = waited(&bounds);
         let audit = json!({"waited_secs": now.saturating_sub(read.created_at()), "ttl_secs": bounds.ttl_secs()});
-        return Err(refused_expired(&store, &js, &read, &why, audit, why.clone()));
+        return Err(refused_expired(&store, &js, &read, &why, audit, why.clone()).into());
     }
     if !approve {
         let rejected = proposals::transition(&store, &read, "rejected", proposals::decided(Some(decided_by), now))?;
@@ -2515,10 +2591,10 @@ fn decide_proposal(
     let kind = read.kind().to_string();
     let clustered = cluster::clustered();
     if let Err(why) = proposal_refusal(root, &kind, &read.record["payload"], clustered) {
-        return Err(refused_expired(&store, &js, &read, &why, json!({"refused": why}), why.clone()));
+        return Err(refused_expired(&store, &js, &read, &why, json!({"refused": why}), why.clone()).into());
     }
     if read.record.get("change").is_none() {
-        return Err(refused_expired(&store, &js, &read, UNSHOWN, json!({"refused": UNSHOWN}), UNSHOWN.into()));
+        return Err(refused_expired(&store, &js, &read, UNSHOWN, json!({"refused": UNSHOWN}), UNSHOWN.into()).into());
     }
     let Some(shown) = shown.filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit())) else {
         return Err("an approval carries diff_sha256, the SHA-256 of the change the person read \
@@ -2531,14 +2607,14 @@ fn decide_proposal(
     if target.baseline != read.record["baseline"].as_str().unwrap_or("") {
         let why = json!({"baseline_was": read.record["baseline"], "baseline_now": target.baseline});
         let answer = "baseline changed since the proposal was made — expired, re-propose".to_string();
-        return Err(refused_expired(&store, &js, &read, BASELINE_MOVED, why, answer));
+        return Err(refused_expired(&store, &js, &read, BASELINE_MOVED, why, answer).into());
     }
     // the change approving makes now, against the one the person read
     let made = proposed_source(&kind, &read.record["payload"], &target.before)
         .and_then(|after| review::of(&kind, file, &target.before, &after).map(|change| (after, change)));
     let (after, change) = match made {
         Ok(made) => made,
-        Err(why) => return Err(refused_expired(&store, &js, &read, &why, json!({"refused": why}), why.clone())),
+        Err(why) => return Err(refused_expired(&store, &js, &read, &why, json!({"refused": why}), why.clone()).into()),
     };
     let digest = change.sha256(&kind, file);
     if !shown.eq_ignore_ascii_case(&digest) {
@@ -2548,40 +2624,123 @@ fn decide_proposal(
         });
         let answer = "the change approved is not the change approving makes now, so the proposal \
             expired: it has to be proposed again, and read again";
-        return Err(refused_expired(&store, &js, &read, refused, why, answer.into()));
+        return Err(refused_expired(&store, &js, &read, refused, why, answer.into()).into());
     }
-    // the claim: one approval moves it, on this instance or another
-    let claimed = proposals::transition(&store, &read, "approving", proposals::decided(Some(decided_by), now))?;
-    match apply_approved(registry, &js, root, &read.record, &target, &after, decided_by) {
+    // the claim: one approval moves it, on this instance or another. It names
+    // the source the file runs once the change is applied, for the sweep that
+    // resolves a claim its approval never finished
+    let applies = versions::hash_content(&after);
+    let mut claim = proposals::decided(Some(decided_by), now);
+    claim.insert("applies".into(), json!(applies));
+    claim.insert("claimed_on".into(), json!(lease::instance_id()));
+    let claiming = Instant::now();
+    let claimed = proposals::transition(&store, &read, "approving", claim)?;
+    // what it writes, audited before it writes: the audit outlives the queue
+    let writes = if clustered || target.runs_version { "version" } else { "file" };
+    let intent = json!({
+        "ts": now_secs(), "actor": decided_by, "kind": "proposal-approving", "proposal": id, "file": file,
+        "diff_sha256": digest, "baseline": target.baseline, "applies": applies, "writes": writes,
+        "version_at": target.version_at, "claimed_on": lease::instance_id(),
+    });
+    if let Err(e) = connectors::to_audit(&js, "proposals", &intent) {
+        let why = format!("not applied: the audit refused the record of the approval ({e})");
+        fail_claim(&store, &js, &claimed, decided_by, &digest, &why);
+        return Err(Refused(503, format!("approving wrote nothing, {why}. The proposal failed: it has to be proposed again")));
+    }
+    // within half the claim's life, by this host's clock: past its life, the
+    // sweep may resolve the claim, and a write takes its timeouts
+    let young = Duration::from_secs(bounds.claim_secs()) / 2;
+    if claiming.elapsed() >= young {
+        let why = format!(
+            "not applied: the approval came to its write {young:?} or more after its claim, half the life of \
+             a claim, past which the sweep may resolve it"
+        );
+        fail_claim(&store, &js, &claimed, decided_by, &digest, &why);
+        return Err(Refused(503, format!("approving wrote nothing, {why}. The proposal failed: it has to be proposed again")));
+    }
+    let applied = match apply_approved(registry, &js, root, &read.record, &target, &after, decided_by) {
+        Ok(result) => Ok(result),
+        // an error can hide a write that landed, its answer lost: what the
+        // file runs says, before anything is recorded
+        Err(e) => match applied_now(&js, root, &claimed.record) {
+            Some(true) => Ok(json!({"ok": true, "found": "applied", "error": e})),
+            Some(false) => Err(e),
+            None => {
+                eprintln!("[vejas] proposal {id}: approving answered {e}, and what the file runs was not read: it stays approving");
+                return Err(Refused(503, format!(
+                    "approving answered {e}, and what the file runs could not be read: the proposal stays \
+                     approving, and the sweep records what runs once its claim is older than {} s",
+                    bounds.claim_secs()
+                )));
+            }
+        },
+    };
+    match applied {
         Ok(result) => {
             audit_proposal(&js, &json!({
                 "ts": now_secs(), "actor": decided_by, "kind": "proposal-approved",
                 "proposal": id, "diff_sha256": digest, "applied": result,
             }));
             let applied = [("applied".to_string(), proposals::bounded(result.clone()))].into_iter().collect();
-            let approved = match proposals::transition(&store, &claimed, "approved", applied) {
-                Ok(approved) => approved.record,
-                Err(e) => {
-                    eprintln!("[vejas] proposal {id} was applied, and its outcome was not written: {e}");
-                    claimed.record
+            match proposals::transition(&store, &claimed, "approved", applied) {
+                Ok(approved) => {
+                    emit_proposal_event(&js, "approved", &approved.record);
+                    Ok(json!({"ok": true, "proposal": approved.record, "applied": result}))
                 }
-            };
-            emit_proposal_event(&js, "approved", &approved);
-            Ok(json!({"ok": true, "proposal": approved, "applied": result}))
+                Err(e) => {
+                    eprintln!("[vejas] proposal {id} was applied, and its outcome was not recorded: {e}");
+                    let outcome = format!(
+                        "applied, and its outcome was not recorded ({e}): the sweep records it once its claim is \
+                         older than {} s",
+                        bounds.claim_secs()
+                    );
+                    Ok(json!({"ok": true, "proposal": claimed.record, "applied": result, "outcome": outcome}))
+                }
+            }
         }
         Err(e) => {
-            audit_proposal(&js, &json!({
-                "ts": now_secs(), "actor": decided_by, "kind": "proposal-failed",
-                "proposal": id, "diff_sha256": digest, "error": e,
-            }));
-            let reason = [("reason".to_string(), proposals::note(&e))].into_iter().collect();
-            match proposals::transition(&store, &claimed, "failed", reason) {
-                Ok(failed) => emit_proposal_event(&js, "failed", &failed.record),
-                Err(why) => eprintln!("[vejas] proposal {id} failed, and its outcome was not written: {why}"),
-            }
-            Err(format!("approving wrote nothing: {e}. The proposal failed: it has to be proposed again"))
+            fail_claim(&store, &js, &claimed, decided_by, &digest, &e);
+            Err(format!("approving wrote nothing: {e}. The proposal failed: it has to be proposed again").into())
         }
     }
+}
+
+/// Record a claimed approval that wrote nothing as failed, with `why`:
+/// audited, the record moved from its claim, and announced. A record moved
+/// since, by the sweep, keeps what it became, and the log says so.
+fn fail_claim(
+    store: &bus::Kv,
+    js: &bus::JetStream,
+    claimed: &proposals::Stored,
+    decided_by: &str,
+    digest: &str,
+    why: &str,
+) {
+    audit_proposal(js, &json!({
+        "ts": now_secs(), "actor": decided_by, "kind": "proposal-failed",
+        "proposal": claimed.id(), "diff_sha256": digest, "error": why,
+    }));
+    let reason = [("reason".to_string(), proposals::note(why))].into_iter().collect();
+    match proposals::transition(store, claimed, "failed", reason) {
+        Ok(failed) => emit_proposal_event(js, "failed", &failed.record),
+        Err(e) => eprintln!("[vejas] proposal {} failed, and its outcome was not recorded: {e}", claimed.id()),
+    }
+}
+
+/// Whether the change a claim carries runs now (ADR-0045 point 8): true when
+/// the source its file runs is the one the claim names (`applies`), false
+/// when it is another, None when it cannot be read. A read of the version
+/// store that fails is None, never the file without its version.
+fn applied_now(js: &bus::JetStream, root: &Path, record: &Value) -> Option<bool> {
+    let applies = record["applies"].as_str()?;
+    let file = record["payload"]["file"].as_str()?;
+    let (path, rel) = proposal_file(root, file, cluster::clustered()).ok()?;
+    let file_src = fs::read_to_string(&path).ok()?;
+    let runs = match rel {
+        Some(rel) => versions::resolve_source_strict(&versions::open_store(js)?, &rel, &file_src).ok()?,
+        None => file_src,
+    };
+    Some(versions::hash_content(&runs) == applies)
 }
 
 const DLQ_HUMAN_ACT: &str = "approval required: replaying or discarding dead letters is a human \
@@ -8988,7 +9147,7 @@ fn handle_request(mut request: tiny_http::Request, registry: Registry, root: Pat
             let shown = if approve { read_body(&mut request)["diff_sha256"].as_str().map(str::to_string) } else { None };
             return match decide_proposal(&registry, &root, id, approve, &actor, shown.as_deref()) {
                 Ok(v) => respond(request, 200, proposal_shown(v, &record::shown()).to_string(), "application/json"),
-                Err(e) => respond(request, 422, e, "text/plain"),
+                Err(Refused(code, e)) => respond(request, code, e, "text/plain"),
             };
         }
     }

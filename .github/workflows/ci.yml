@@ -198,6 +198,8 @@ jobs:
         run: e2e/approval-shows-change.sh
       - name: The proposal queue holds across instances, bounded (ADR-0045 point 8)
         run: e2e/proposal-queue.sh
+      - name: An approval killed at each step, refused or answered late, leaves an audit and a resolved claim (ADR-0045 point 8)
+        run: e2e/approval-faults.sh
       - name: An emit subject cannot carry protocol
         run: e2e/emit-subject.sh
       - name: http-in survives a burst and a thread limit

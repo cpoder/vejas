@@ -62,10 +62,12 @@ pub fn key_for(file: &str) -> String {
 }
 
 /// What the overlay readers and evictions need of the bucket: a read with the
-/// revision it saw, a write, a write over the entry a read saw, and a delete
-/// on a revision. `bus::Kv` in the runtime.
+/// revision it saw, a write over the entry a read saw, and a delete on a
+/// revision. `bus::Kv` in the runtime. A write over whatever the key holds
+/// seeds the tests.
 pub trait Store {
     fn entry(&self, key: &str) -> Result<Option<(Vec<u8>, u64)>, String>;
+    #[cfg(test)]
     fn put(&self, key: &str, value: &str) -> Result<u64, String>;
     /// A write only over the entry `expected` names, its revision, or where
     /// there is none (`None`): refused when another write came since.
@@ -78,6 +80,7 @@ impl Store for bus::Kv {
         bus::Kv::entry(self, key).map(|entry| entry.map(|entry| (entry.value.to_vec(), entry.revision)))
     }
 
+    #[cfg(test)]
     fn put(&self, key: &str, value: &str) -> Result<u64, String> {
         bus::Kv::put(self, key, value)
     }
@@ -125,10 +128,11 @@ pub fn get_version<S: Store + ?Sized>(store: &S, file: &str) -> Option<Value> {
     overlay_of(store, file).map(|(record, _)| record)
 }
 
-/// Publish a new version of a flow: its file, its name, the new source, the
-/// baseline it forked from, its content hash, the actor and a timestamp. `ts`
-/// is passed in (the language and this layer have no clock of their own — the
-/// caller stamps it).
+/// Publish a new version of a flow over whatever its key holds: its file, its
+/// name, the new source, the baseline it forked from, its content hash, the
+/// actor and a timestamp. The runtime writes with `put_version_if`, over the
+/// entry it read; this one seeds the tests.
+#[cfg(test)]
 pub fn put_version<S: Store + ?Sized>(
     store: &S,
     file: &str,
@@ -158,15 +162,37 @@ pub fn version_record(file: &str, flow: &str, source: &str, parent_hash: &str, a
 /// revision under the file's key when the source it replaces was read (None:
 /// there was none). Of two writes made against one read, a promote's or an
 /// approval's, on one instance or two, one is written and the other refused
-/// with why (ADR-0045 point 6).
+/// with why (ADR-0045 point 6). A refused write is read back, and the reason
+/// says what the key holds: the record, when the write landed and its answer
+/// was lost (then it is written); the entry read, when the bus did not take
+/// the write; nothing, when the entry read was evicted; another entry, when
+/// another write came first.
 pub fn put_version_if<S: Store + ?Sized>(store: &S, record: &Value, expected: Option<u64>) -> Result<u64, String> {
     let file = record["file"].as_str().ok_or("a version names its file")?;
-    store.put_if(&key_for(file), &record.to_string(), expected).map_err(|e| {
-        format!(
+    let (key, value) = (key_for(file), record.to_string());
+    let refused = match store.put_if(&key, &value, expected) {
+        Ok(revision) => return Ok(revision),
+        Err(refused) => refused,
+    };
+    match store.entry(&key) {
+        // it landed, and its answer was lost
+        Ok(Some((now, revision))) if now == value.as_bytes() => Ok(revision),
+        Ok(Some((_, revision))) if Some(revision) == expected => Err(format!(
+            "the bus did not take the version of {file}, and its entry is as it was read: nothing \
+             was written ({refused})"
+        )),
+        Ok(Some(_)) => Err(format!(
             "the version of {file} changed since the source it replaces was read, a promote or an \
-             approval on this instance or another: nothing was written ({e})"
-        )
-    })
+             approval on this instance or another: nothing was written ({refused})"
+        )),
+        Ok(None) if expected.is_some() => Err(format!(
+            "the version of {file} the change was read against is gone: the flow's supervisor \
+             evicted it, a version whose file a deploy changed, and the flow runs its file. Nothing \
+             was written ({refused})"
+        )),
+        Ok(None) => Err(format!("the bus did not take the version of {file}: nothing was written ({refused})")),
+        Err(e) => Err(format!("the bus did not say whether the version of {file} was written ({refused}; {e})")),
+    }
 }
 
 /// What `resolve_source` found.
@@ -223,6 +249,21 @@ pub fn resolve_source_at<S: Store + ?Sized>(store: Option<&S>, file: &str, basel
     };
     let (source, outcome) = resolved(record, revision, baseline);
     (source, outcome, at)
+}
+
+/// The source a flow's file runs, as `resolve_source` gives it, with a read
+/// of the bucket that fails as an error: what says whether a change runs
+/// (ADR-0045 point 8), where a read that failed is not a file without a
+/// version.
+pub fn resolve_source_strict<S: Store + ?Sized>(store: &S, file: &str, baseline: &str) -> Result<String, String> {
+    let record = store.entry(&key_for(file))?.and_then(|(value, revision)| {
+        let record = serde_json::from_slice::<Value>(&value).ok()?;
+        (record["file"].as_str() == Some(file)).then_some((record, revision))
+    });
+    Ok(match record {
+        Some((record, revision)) => resolved(record, revision, baseline).0,
+        None => baseline.to_string(),
+    })
 }
 
 /// What an overlay `record`, read at `revision`, makes of a file whose
@@ -306,10 +347,19 @@ mod tests {
         entries: RefCell<HashMap<String, (Vec<u8>, u64)>>,
         last: Cell<u64>,
         deleted: RefCell<Vec<String>>,
+        /// The next compare-and-set lands, and its answer is lost.
+        lose_answer: Cell<bool>,
+        /// The next compare-and-set is refused, as a full bucket refuses it.
+        refuse: Cell<bool>,
+        /// The next read fails, as a read the bus does not answer.
+        fail_read: Cell<bool>,
     }
 
     impl Store for Bucket {
         fn entry(&self, key: &str) -> Result<Option<(Vec<u8>, u64)>, String> {
+            if self.fail_read.replace(false) {
+                return Err("timed out".into());
+            }
             Ok(self.entries.borrow().get(key).cloned())
         }
 
@@ -320,10 +370,17 @@ mod tests {
         }
 
         fn put_if(&self, key: &str, value: &str, expected: Option<u64>) -> Result<u64, String> {
+            if self.refuse.replace(false) {
+                return Err("maximum bytes exceeded".into());
+            }
             if self.entries.borrow().get(key).map(|(_, last)| *last) != expected {
                 return Err("wrong last sequence".into());
             }
-            self.put(key, value)
+            let written = self.put(key, value)?;
+            if self.lose_answer.replace(false) {
+                return Err("timed out".into());
+            }
+            Ok(written)
         }
 
         fn delete_if(&self, key: &str, revision: u64) -> Result<(), String> {
@@ -373,6 +430,44 @@ mod tests {
         assert!(matches!(outcome, Outcome::Stale { .. }));
         assert!(put_version_if(&store, &two, None).is_err());
         put_version_if(&store, &two, stale).unwrap();
+    }
+
+    #[test]
+    fn a_version_write_refused_is_read_back_and_says_why() {
+        let store = Bucket::default();
+        let two = version_record(ROUTE, "flow:route", PROMOTED, &hash_content(V1), "panel", 1);
+        // it landed, and its answer was lost: it is written
+        store.lose_answer.set(true);
+        let at = put_version_if(&store, &two, None).unwrap();
+        assert_eq!(store.entry(&key_for(ROUTE)).unwrap().map(|(_, revision)| revision), Some(at));
+        // the bus refused it: the entry is as it was read
+        let three = version_record(ROUTE, "flow:route", "source \"vx.in\"\nLEVEL = 3\n", &hash_content(V1), "panel", 2);
+        store.refuse.set(true);
+        let refused = put_version_if(&store, &three, Some(at)).unwrap_err();
+        assert!(refused.contains("the bus did not take the version") && refused.contains("maximum bytes"), "{refused}");
+        // a stale version, evicted since it was read: the reason names the eviction
+        let (_, outcome, stale) = resolve_source_at(Some(&store), ROUTE, V5);
+        assert!(matches!(outcome, Outcome::Stale { .. }));
+        assert!(evict(&store, ROUTE, "flow:route", stale.unwrap(), "p", "b", 3));
+        let five = version_record(ROUTE, "flow:route", "source \"vx.in\"\nLEVEL = 6\n", &hash_content(V5), "panel", 3);
+        let gone = put_version_if(&store, &five, stale).unwrap_err();
+        assert!(gone.contains("is gone: the flow's supervisor evicted it"), "{gone}");
+        assert!(store.entry(&key_for(ROUTE)).unwrap().is_none(), "nothing was written");
+    }
+
+    #[test]
+    fn what_runs_is_read_strictly() {
+        let store = Bucket::default();
+        assert_eq!(resolve_source_strict(&store, ROUTE, V1).unwrap(), V1, "no version: the file runs");
+        let two = version_record(ROUTE, "flow:route", PROMOTED, &hash_content(V1), "panel", 1);
+        put_version_if(&store, &two, None).unwrap();
+        assert_eq!(resolve_source_strict(&store, ROUTE, V1).unwrap(), PROMOTED);
+        assert_eq!(resolve_source_strict(&store, ROUTE, V5).unwrap(), V5, "a stale version: the file runs");
+        // a read that failed is not a file without a version
+        store.fail_read.set(true);
+        assert!(resolve_source_strict(&store, ROUTE, V1).is_err());
+        store.fail_read.set(true);
+        assert_eq!(resolve_source(Some(&store), ROUTE, V1).0, V1, "what the lenient reader makes of it");
     }
 
     #[test]

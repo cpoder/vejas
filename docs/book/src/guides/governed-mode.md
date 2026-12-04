@@ -240,21 +240,29 @@ proxy in front that lets the agent's network reach `/mcp` alone.
   room kept for the decisions on every proposal that waits. A pending
   proposal expires, audited, once it waited half that age, before the queue
   drops it. The durable proof of who approved what is a separate audit
-  stream (`VEJAS_AUDIT`): a proposal aging out of the queue never takes its
-  approval record with it.
+  stream (`VEJAS_AUDIT`), and an approval writes there what it will apply
+  before it writes the change: when the audit refuses that record, the
+  approval writes nothing and the proposal fails (503). A proposal aging
+  out of the queue never takes its approval record with it.
 - **No stale approvals.** The baseline is re-checked at approve time: if the
   surface moved since the proposal was made, it **auto-expires** —
   re-propose against the current state.
 - **One decision per proposal, across instances.** Every move of a record is
   a compare-and-set on the revision read: a submission creates its key and
   never replaces a record, and approve, reject and expiry each move it from
-  `pending`. An approval first claims the proposal (`approving`), then
-  writes the change and records the outcome, `approved`, or `failed` with
-  the reason. A proposal left `approving` by an instance that stopped is
-  not approved again on its own: the audit says whether the change was
-  written. A proposal of a kind the runtime does not know, made by a later
-  release, expires, audited, when it is listed or decided, or once it
-  waited like any other.
+  `pending`. An approval first claims the proposal (`approving`), records
+  in the audit what it will apply (`proposal-approving`), then writes the
+  change and records the outcome, `approved`, or `failed` with the reason.
+  A write whose answer was lost is read back before anything is recorded. A
+  claim lives ten minutes. One whose approval did not record its outcome,
+  because its instance stopped or the bus did not take the write, is then
+  resolved by what the file runs: `approved`, "found applied", when the
+  change it carries runs, and `failed`, "not applied", otherwise, audited
+  either way (`proposal-resolved`). Nothing applies it again. A proposal of
+  a kind the runtime does not know, made by a later release, expires,
+  audited, when it is listed or decided, or once it waited like any other.
+  In a cluster, upgrade every instance before deciding again
+  ([rolling a deploy](clustering.md#rolling-a-deploy-with-no-loss)).
 
 ## Where it fits
 

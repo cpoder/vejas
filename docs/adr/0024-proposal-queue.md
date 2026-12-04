@@ -293,12 +293,26 @@ runtime's (`review::escaped_class`, `review::sha256_hex`) serve both.
 Every transition is a compare-and-set on the record's revision. A
 submission creates its key, under an id with 64 random bits, and never
 replaces a record. Approve, reject and expiry each move a record from
-`pending`. An approval first claims the proposal, `approving`, and then
-records its outcome, `approved`, or `failed` with the reason when the write
-fails. Of two decisions at once, on one instance or two, one is taken and
-the other is refused with what the proposal became; an expiry that loses to
-a decision writes and audits nothing. `created_at` is the time the bus
-stamped on the record.
+`pending`. An approval first claims the proposal, `approving`, then writes
+to the audit what it will apply (`proposal-approving`), and writes nothing
+when the audit refuses it. Then it writes the change, and records its
+outcome, `approved`, or `failed` with the reason when the write fails. A
+write whose answer was lost is read back before anything is recorded. Of two
+decisions at once, on one instance or two, one is taken and the other is
+refused with what the proposal became; an expiry that loses to a decision
+writes and audits nothing. `created_at` is the time the bus stamped on the
+record.
+
+A claim lives ten minutes, or as long as a proposal waits when that is
+shorter, and an approval writes only within the first half of it. Past it,
+a claim whose approval did not record its outcome (its instance stopped, or
+the bus refused the outcome) is resolved by the queue's sweep, by what the
+file runs: `approved`, "found applied", when the source it runs is the one
+the claim names, and `failed`, "not applied", otherwise, with an audit
+record (`proposal-resolved`). `failed` is final and nothing applies the
+change again, so a late approval loses its compare-and-set and its intent
+record stays in the audit. The same rule will serve the `running` state of
+ADR-0045's actions.
 
 The bucket is bounded (open question 3, above), a proposal takes at most
 512 KiB of JSON, its evidence included, and at most

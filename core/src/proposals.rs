@@ -18,7 +18,12 @@
 //!   expires, audited, at half that age, before the bucket drops it. A full
 //!   bucket refuses every write, a decision's too, so a submission is admitted
 //!   only while the bucket keeps room for the decisions on the records the
-//!   cap lets wait ([`Bounds::reserve`]).
+//!   cap lets wait ([`Bounds::reserve`]). One instance admits one submission
+//!   at a time, so the cap holds there whatever it answers at once.
+//! - **A claim lives ten minutes** ([`Bounds::claim_secs`]). An approval
+//!   claims its record, then writes. A claim older than that, its approval
+//!   never finished, is resolved by what the file runs: the runtime's sweep
+//!   records it approved when the change it carries runs, failed otherwise.
 //! - **An event says what moved** ([`event`]): the id, the kind, the file or
 //!   the tool, the status and the times. Never the payload, the evidence or
 //!   the change.
@@ -28,7 +33,7 @@
 //! writes, the audit and the events.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use serde_json::{json, Map, Value};
@@ -84,6 +89,9 @@ pub const WRITE_MAX: u64 = (RECORD_MAX + DECISION_MAX) as u64 + OWN_MAX;
 
 const PENDING_MAX: u64 = 20;
 const MAX_AGE_SECS: u64 = 7 * 24 * 3600;
+/// How long a claim lives at most, in seconds: far longer than the writes of
+/// an approval take, each bounded by the bus's timeouts.
+const CLAIM_SECS: u64 = 600;
 const MAX_BYTES: u64 = 128 * 1024 * 1024;
 /// The shortest age the bucket takes: a record expires at half of it, and the
 /// runtime looks for one past its wait once a second at most.
@@ -93,8 +101,10 @@ const MAX_AGE_LEAST: u64 = 10;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Bounds {
     /// At most this many records wait at once, all kinds counted
-    /// (`VEJAS_PROPOSALS_PENDING_MAX`). The bound is soft: instances that
-    /// admit a record at the same moment can each pass it by one.
+    /// (`VEJAS_PROPOSALS_PENDING_MAX`). An instance admits one submission at
+    /// a time, so it holds on one instance. Across instances it is soft:
+    /// instances that admit a record at the same moment can each pass it by
+    /// one.
     pub pending_max: u64,
     /// How long the bucket keeps a revision, in seconds
     /// (`VEJAS_PROPOSALS_MAX_AGE_SECS`).
@@ -147,15 +157,16 @@ impl Bounds {
 
     /// The bytes the bucket keeps for decisions: five writes at their bound
     /// for each record the cap lets wait. A waiting record takes at most two
-    /// more writes, an approval's claim and its outcome. The cap is soft:
-    /// up to `pending_max + 1` instances that admit at the same moment each
-    /// count the bucket without the others' new records, so twice the cap of
-    /// records may wait, and the records admitted together take their room
-    /// first. With `k` admitted together past what the bucket held, each
-    /// having seen room for itself and the reserve, the room left is at least
+    /// more writes, an approval's claim and its outcome, or a claim and its
+    /// resolution. An instance admits one submission at a time (`submit`),
+    /// so the submissions admitted at the same moment are one per instance,
+    /// `k` of them, each counting the bucket without the others' new records.
+    /// Each saw room for itself and the reserve, so the room left is at least
     /// `reserve - (k - 1) * WRITE_MAX`, and the decisions owed at most
-    /// `(pending_max - 1 + k) * 2 * WRITE_MAX`: the first is the larger while
-    /// `k <= pending_max + 1`.
+    /// `(pending_max - 1 + k) * 2 * WRITE_MAX`. The reserve holds them while
+    /// `reserve >= (2 * pending_max + 3 * k - 3) * WRITE_MAX`: with five
+    /// writes a record, for up to `pending_max + 1` instances admitting at
+    /// once, 21 with the default cap.
     pub fn reserve(&self) -> u64 {
         self.pending_max.saturating_mul(5).saturating_mul(WRITE_MAX)
     }
@@ -166,10 +177,19 @@ impl Bounds {
         self.max_age_secs / 2
     }
 
-    /// How often the runtime looks for records past their wait: a sixteenth
-    /// of the wait, from a second to an hour.
+    /// How long a claim lives, in seconds: ten minutes, or the wait when it
+    /// is shorter, so that a claim is resolved, audited, before the bucket
+    /// drops its record. An approval writes only within half of it.
+    pub fn claim_secs(&self) -> u64 {
+        CLAIM_SECS.min(self.ttl_secs())
+    }
+
+    /// How often the runtime looks for records past their wait and claims
+    /// past their life: a sixteenth of the wait, from a second to an hour,
+    /// and at most half the life of a claim.
     pub fn sweep_every(&self) -> Duration {
-        Duration::from_secs((self.ttl_secs() / 16).clamp(1, 3600))
+        let wait = (self.ttl_secs() / 16).clamp(1, 3600);
+        Duration::from_secs(wait.min((self.claim_secs() / 2).max(1)))
     }
 
     fn kv(&self) -> bus::KvConfig {
@@ -255,6 +275,9 @@ impl Queue for bus::Kv {
 pub struct Stored {
     pub record: Value,
     pub revision: u64,
+    /// When the bus stored that revision, in seconds since the epoch, by its
+    /// clock. A revision this process just wrote carries this host's time.
+    pub stamped: u64,
 }
 
 impl Stored {
@@ -279,6 +302,12 @@ impl Stored {
     pub fn past_wait(&self, bounds: &Bounds, now: u64) -> bool {
         self.status() == "pending" && now.saturating_sub(self.created_at()) > bounds.ttl_secs()
     }
+
+    /// A claim older than its life, by this host's clock against the bus's
+    /// stamp on the claim: the approval that made it did not finish.
+    pub fn claim_stale(&self, bounds: &Bounds, now: u64) -> bool {
+        self.status() == "approving" && now.saturating_sub(self.stamped) > bounds.claim_secs()
+    }
 }
 
 /// The record under `id`, named by it. A pending record's `created_at` is the
@@ -295,7 +324,7 @@ pub fn read<Q: Queue + ?Sized>(q: &Q, id: &str) -> Result<Option<Stored>, String
         record.insert("created_at".into(), json!(entry.stored));
     }
     record.insert("id".into(), json!(id));
-    Ok(Some(Stored { record: Value::Object(record), revision: entry.revision }))
+    Ok(Some(Stored { record: Value::Object(record), revision: entry.revision, stamped: entry.stored }))
 }
 
 /// Every record, newest first.
@@ -380,12 +409,19 @@ pub fn submit<Q: Queue + ?Sized>(q: &Q, bounds: &Bounds, fields: Map<String, Val
     submit_as(q, bounds, &new_id(now), fields)
 }
 
+/// One admission at a time in this process: the count of what waits, the
+/// room check and the create run under it, so that the requests an instance
+/// answers at once never pass the cap or the reserve together. Instances
+/// still admit at the same moment, one each, which `Bounds::reserve` covers.
+static ADMISSION: Mutex<()> = Mutex::new(());
+
 fn submit_as<Q: Queue + ?Sized>(q: &Q, bounds: &Bounds, id: &str, fields: Map<String, Value>) -> Result<Value, String> {
     let mut record = pending_record(id, fields);
     let bytes = serde_json::to_vec(&record).map_err(|e| e.to_string())?;
     if bytes.len() > RECORD_MAX {
         return Err(too_big(&record, bytes.len()));
     }
+    let _admission = ADMISSION.lock().unwrap_or_else(|e| e.into_inner());
     let waiting = list(q)?.iter().filter(|stored| WAITING.contains(&stored.status())).count() as u64;
     if let Some(why) = refusal(waiting, q.size()?, bytes.len(), bounds) {
         return Err(why);
@@ -419,7 +455,8 @@ fn too_big(record: &Value, size: usize) -> String {
 /// changes nothing. The record keeps its `created_at`, the bus's stamp. Each
 /// write carries an id of its own, `write_id`, so that a write whose answer
 /// was lost is known as this one when the record is read again. A record
-/// moved since is not written, and the error says what it became.
+/// moved since is not written, and the error says what it became; one that
+/// did not move says that the bus refused the write, and why.
 pub fn transition<Q: Queue + ?Sized>(q: &Q, read: &Stored, to: &str, fields: Map<String, Value>) -> Result<Stored, String> {
     let id = read.id();
     let write = random_hex();
@@ -431,10 +468,15 @@ pub fn transition<Q: Queue + ?Sized>(q: &Q, read: &Stored, to: &str, fields: Map
     }
     let bytes = serde_json::to_vec(&record).map_err(|e| e.to_string())?;
     match q.update(id, &bytes, read.revision) {
-        Ok(revision) => Ok(Stored { record, revision }),
+        Ok(revision) => Ok(Stored { record, revision, stamped: now_secs() }),
         Err(refused) => match self::read(q, id) {
             // it landed, and its answer was lost
             Ok(Some(now)) if now.record["write_id"] == json!(write) => Ok(now),
+            // nothing moved it: the bus did not take the write
+            Ok(Some(now)) if now.revision == read.revision => Err(format!(
+                "proposal {id} was not moved to {to}, and is as it was read: the bus did not take the \
+                 write ({refused})"
+            )),
             Ok(Some(now)) if now.status() == read.status() => Err(format!(
                 "proposal {id} changed since it was read, and was not moved to {to}: read it again"
             )),
@@ -853,7 +895,8 @@ mod tests {
         })
         .unwrap();
         assert_eq!((b.pending_max, b.ttl_secs(), b.sweep_every()), (2, 20, Duration::from_secs(1)));
-        assert_eq!(Bounds::default().sweep_every(), Duration::from_secs(3600));
+        // the wait's sixteenth is past an hour: half the life of a claim
+        assert_eq!(Bounds::default().sweep_every(), Duration::from_secs(300));
         for (name, value) in [
             ("VEJAS_PROPOSALS_PENDING_MAX", "0"),
             ("VEJAS_PROPOSALS_PENDING_MAX", "many"),
@@ -926,5 +969,107 @@ mod tests {
         }
         assert_eq!(bounded(json!({"ok": true})), json!({"ok": true}));
         assert!(bounded(json!({"name": "n".repeat(NOTE_MAX)}))["cut"].is_string());
+    }
+
+    /// A bucket threads share, whose listing takes its time, as one of many
+    /// records does over the network: submissions made at once all list
+    /// before any of them writes, unless something orders them.
+    #[derive(Default)]
+    struct Shared {
+        keys: std::sync::Mutex<BTreeMap<String, Entry>>,
+        seq: AtomicU64,
+    }
+
+    impl Queue for Shared {
+        fn entry(&self, id: &str) -> Result<Option<Entry>, String> {
+            let keys = self.keys.lock().unwrap();
+            Ok(keys.get(id).map(|e| Entry { value: e.value.clone(), revision: e.revision, stored: e.stored }))
+        }
+
+        fn create(&self, id: &str, value: &[u8]) -> Result<u64, String> {
+            let mut keys = self.keys.lock().unwrap();
+            if keys.contains_key(id) {
+                return Err("key exists".into());
+            }
+            let revision = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
+            keys.insert(id.to_string(), Entry { value: value.to_vec(), revision, stored: 0 });
+            Ok(revision)
+        }
+
+        fn update(&self, _: &str, _: &[u8], _: u64) -> Result<u64, String> {
+            Err("a submission never updates".into())
+        }
+
+        fn keys(&self) -> Result<Vec<String>, String> {
+            let keys = self.keys.lock().unwrap().keys().cloned().collect();
+            std::thread::sleep(Duration::from_millis(50));
+            Ok(keys)
+        }
+
+        fn size(&self) -> Result<bus::KvSize, String> {
+            Ok(bus::KvSize { bytes: 0, max_bytes: None })
+        }
+    }
+
+    #[test]
+    fn the_cap_holds_on_one_instance_whatever_it_answers_at_once() {
+        // eight requests answered at once on one instance, a cap of two
+        let (q, bounds) = (Shared::default(), capped(2, MAX_BYTES));
+        let barrier = std::sync::Barrier::new(8);
+        let admitted = std::thread::scope(|scope| {
+            let runs: Vec<_> = (0..8)
+                .map(|n| {
+                    let (q, barrier) = (&q, &barrier);
+                    scope.spawn(move || {
+                        barrier.wait();
+                        submit_as(q, &bounds, &format!("p-0-{n}"), change("x"))
+                    })
+                })
+                .collect();
+            runs.into_iter().map(|run| run.join().unwrap()).collect::<Vec<_>>()
+        });
+        let refused: Vec<&String> = admitted.iter().filter_map(|run| run.as_ref().err()).collect();
+        assert_eq!(admitted.len() - refused.len(), 2, "{refused:?}");
+        assert!(refused.iter().all(|why| why.contains("at most 2 wait at once")), "{refused:?}");
+        assert_eq!(q.keys.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_write_the_bus_refused_says_so() {
+        let record = pending_record("p-0-1", change("x"));
+        let bytes = serde_json::to_vec(&record).unwrap();
+        // room for the record, and not for a decision on it
+        let q = Memory::bounded(bytes.len() as u64 + OWN + 10);
+        q.write("p-0-1", &bytes).unwrap();
+        let read = read(&q, "p-0-1").unwrap().unwrap();
+        let refused = transition(&q, &read, "rejected", decided(Some("panel"), 1)).unwrap_err();
+        assert!(refused.contains("is as it was read: the bus did not take the write"), "{refused}");
+        assert!(refused.contains("maximum bytes exceeded"), "{refused}");
+        assert_eq!(self::read(&q, "p-0-1").unwrap().unwrap().status(), "pending");
+    }
+
+    #[test]
+    fn a_claim_lives_ten_minutes_or_the_wait() {
+        let defaults = Bounds::default();
+        assert_eq!(defaults.claim_secs(), 600);
+        assert!(defaults.sweep_every() <= Duration::from_secs(300), "a sweep within half a claim's life");
+        // a short age: the claim is resolved before the bucket drops its record
+        let short = Bounds { max_age_secs: 10, ..defaults };
+        assert_eq!((short.claim_secs(), short.sweep_every()), (5, Duration::from_secs(1)));
+        let q = Memory::default();
+        q.clock.set(1000);
+        submit_as(&q, &defaults, "p-1000-1", change("x")).unwrap();
+        let pending = read(&q, "p-1000-1").unwrap().unwrap();
+        assert!(!pending.claim_stale(&defaults, 9000), "a pending record holds no claim");
+        q.clock.set(2000);
+        transition(&q, &pending, "approving", decided(Some("panel"), 1990)).unwrap();
+        // its age is the bus's stamp on the claim, not what the record says
+        let claimed = read(&q, "p-1000-1").unwrap().unwrap();
+        assert_eq!(claimed.stamped, 2000);
+        assert!(!claimed.claim_stale(&defaults, 2600));
+        assert!(claimed.claim_stale(&defaults, 2601));
+        assert!(claimed.claim_stale(&short, 2006));
+        let decided = transition(&q, &claimed, "approved", Map::new()).unwrap();
+        assert!(!decided.claim_stale(&defaults, 9000), "a decided record holds no claim");
     }
 }
