@@ -243,6 +243,22 @@ def last_write(file):
 def fencing(pid):
     """the names of the fences the audit named for the proposal before they were written"""
     return [r.get("write") for r in records(lambda r: r.get("proposal") == pid and r.get("kind") == "proposal-fencing")]
+def first_kinds(kinds):
+    """the kinds in the order they first came: two sweeps at once each write their intents, and
+    one resolution lands"""
+    return list(dict.fromkeys(kinds))
+def fence_named(pid, file):
+    """the fence on the flow's key as one sweep, or two at once, leave it: (it holds, the name the
+    key's last write carries, the names the resolution gives, the names the audit gave first). It
+    holds when the audit named that fence before it was written and the resolution names it, and
+    when, one sweep alone having fenced and resolved, the resolution says it fenced"""
+    wrote = ((last_write(file) or {}).get("headers") or {}).get("Vejas-Fence")
+    said = resolved(pid)
+    named, fenced, fences = [r.get("fence") for r in said], [r.get("fenced") for r in said], fencing(pid)
+    alone = len(fences) == 1 and audits(pid).count("proposal-resolving") == 1
+    holds = (wrote is not None and wrote in fences and named == [wrote]
+             and (fenced == [True] or (not alone and fenced == [False])))
+    return holds, wrote, named, fences
 def runs(file, name="LEVEL"):
     """the value of `name` in the version the flow runs, None without one"""
     found = re.search(rf"^{name} = (\d+)$", version(file).get("source", ""), re.M)
@@ -333,7 +349,7 @@ PY
   rules "[]"
   q "$step" "$ID" "flows/$step.vjs" <<'PY' > "$S/$step.out"
 import sys
-from q import settled, audits, resolved, runs, fencing
+from q import settled, audits, resolved, runs, fence_named
 step, pid, file = sys.argv[1:4]
 # the status, how the claim was resolved, the audit records it must leave, and those it cannot
 # and whether the sweep wrote the flow's version so that no write of the approval lands
@@ -348,19 +364,20 @@ rec = settled(pid)
 kinds = audits(pid)
 applied = runs(file) == 2
 fenced = [r.get("fenced") for r in resolved(pid)]
-# the fence the resolution names, and those the audit named before they were written
-named, fences = [r.get("fence") for r in resolved(pid)], fencing(pid)
+# the fence on the key, named in the audit before it was written, and by the resolution
+named_first, wrote, named, fences = fence_named(pid, file)
+unfenced = fenced == [False] and named == [None] and not fences
 good = (rec.get("status") == want[0] and rec.get("resolved") == want[1] and all(k in kinds for k in want[2])
         and not any(k in kinds for k in want[3]) and applied == (want[0] == "approved") and bool(kinds)
-        and (want[4] is None or (fenced == [want[4]] and named == (fences if want[4] else [None]))))
+        and (want[4] is None or (named_first if want[4] else unfenced)))
 if want[4] is None:
     said = ""
-elif fenced == [True] and named == fences:
+elif named_first:
     said = ", the version fenced, the fence named first"
-elif fenced == [False] and named == [None] and not fences:
+elif unfenced:
     said = ", nothing fenced"
 else:
-    said = f", fenced {fenced}, the resolution naming the fence {named}, the audit naming {fences} first"
+    said = f", the fence {wrote}, fenced {fenced}, the resolution naming {named}, the audit naming {fences} first"
 print(good, f"{rec.get('status')}, {rec.get('resolved') or 'not resolved'}{said}, the audit names it in {kinds}, the change {'runs' if applied else 'does not run'}")
 PY
   read -r GOOD REST < "$S/$step.out"
@@ -427,17 +444,18 @@ PY
   rules "[]"
   q "$name" "$ID" <<'PY' > "$S/$name.out"
 import sys
-from q import settled, audits, resolved, runs, fencing
+from q import settled, audits, runs, first_kinds, fence_named
 name, pid = sys.argv[1:3]
 rec, kinds = settled(pid, within=20), audits(pid)
-named = [r.get("fence") for r in resolved(pid)]
+# both instances sweep: each writes its intents, and one resolution lands
+once = kinds.count("proposal-resolved") == 1 and kinds.count("proposal-approving") == 1
 if name == "slowr":
     good = (rec.get("status") == "failed" and rec.get("resolved") == "not applied" and runs("flows/slowr.vjs") is None
-            and kinds == ["proposal-approving", "proposal-fencing", "proposal-resolving", "proposal-resolved"]
-            and named == fencing(pid))
+            and first_kinds(kinds) == ["proposal-approving", "proposal-fencing", "proposal-resolving", "proposal-resolved"]
+            and once and fence_named(pid, "flows/slowr.vjs")[0])
 else:
     good = (rec.get("status") == "approved" and rec.get("resolved") == "found applied" and runs("flows/outr.vjs") == 2
-            and kinds == ["proposal-approving", "proposal-resolving", "proposal-resolved"])
+            and first_kinds(kinds) == ["proposal-approving", "proposal-resolving", "proposal-resolved"] and once)
 print(good, f"{rec.get('status')}, {rec.get('resolved') or 'not resolved'}, audited {kinds}")
 PY
   CODE=$(cat "$S/$name.code")
@@ -1049,18 +1067,21 @@ AFTER=$(held)
 N stream edit VEJAS_AUDIT --discard old --max-msgs 1000000 -f > /dev/null
 q "$RA_ID" "$RB_ID" <<'PY' > "$S/ra.out"
 import sys
-from q import settled, audits, resolved, runs, fencing, last_write
+from q import settled, audits, runs, first_kinds, fence_named
 ra, rb = sys.argv[1:3]
-rec, kinds, said = settled(ra, within=15), audits(ra), resolved(ra)
-wrote = (last_write("flows/ra.vjs") or {}).get("headers", {}).get("Vejas-Fence")
+# both instances sweep once the audit takes records: each writes its intents, and one resolution lands
+rec, kinds = settled(ra, within=15), audits(ra)
+named_first, wrote, named, fences = fence_named(ra, "flows/ra.vjs")
 fenced = (rec.get("status") == "failed" and rec.get("resolved") == "not applied" and runs("flows/ra.vjs") is None
-          and kinds == ["proposal-approving", "proposal-fencing", "proposal-resolving", "proposal-resolved"]
-          and [r.get("fence") for r in said] == fencing(ra) == [wrote] and [r.get("fenced") for r in said] == [True])
+          and first_kinds(kinds) == ["proposal-approving", "proposal-fencing", "proposal-resolving", "proposal-resolved"]
+          and kinds.count("proposal-resolved") == 1 and named_first)
 rec2, kinds2 = settled(rb, within=15), audits(rb)
 applied = (rec2.get("status") == "approved" and rec2.get("resolved") == "found applied" and runs("flows/rb.vjs") == 5
-           and kinds2 == ["proposal-approving", "proposal-resolving", "proposal-resolved"])
-print(fenced and applied, f"ra {rec.get('status')}, {rec.get('resolved') or 'not resolved'}, audited {kinds}, the fence {wrote};"
-      f" rb {rec2.get('status')}, {rec2.get('resolved') or 'not resolved'}, audited {kinds2}")
+           and first_kinds(kinds2) == ["proposal-approving", "proposal-resolving", "proposal-resolved"]
+           and kinds2.count("proposal-resolved") == 1)
+print(fenced and applied, f"ra {rec.get('status')}, {rec.get('resolved') or 'not resolved'}, audited {kinds}, the fence {wrote},"
+      f" named by the resolution as {named}, the audit named {fences} first; rb {rec2.get('status')},"
+      f" {rec2.get('resolved') or 'not resolved'}, audited {kinds2}")
 PY
 FENCE_SAID=$(cat "$S/s1.log" "$S/s2.log" | grep "proposal $RA_ID: .*the audit refused the record of the fence it would write" | head -1)
 RES_SAID=$(cat "$S/s1.log" "$S/s2.log" | grep "proposal $RB_ID: the audit refused the record of its resolution" | head -1)
