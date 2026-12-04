@@ -20,3 +20,12 @@ ports_free() {
   done
   return 1
 }
+
+# cmd | matches [GREP OPTION]... PATTERN: succeeds when its input holds a line
+# that PATTERN matches, as `cmd | grep -q PATTERN` does, and reads that input to
+# its end. grep -q exits at the first match, so a writer with more to write
+# dies of SIGPIPE; under pipefail the pipeline then fails though the text
+# matched, and a check that something is absent, `! cmd | grep -q secret`,
+# passes though the secret is there. A script that sets pipefail pipes into
+# matches, never into grep -q; e2e/reads-all.sh holds every script to it.
+matches() { local rc=0; grep -q "$@" || rc=$?; cat >/dev/null; return "$rc"; }

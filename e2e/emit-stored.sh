@@ -54,9 +54,9 @@ for d in json.load(sys.stdin)["dead_letters"]:
 
 echo "── a batch of two runs: one emit stored, one refused"
 L=""; for _ in $(seq 1 150); do L=$(letter ev-b); [ -n "$L" ] && break; sleep 0.1; done
-echo "$L" | grep -q "publish vx.s6.out.ev-b: maximum messages exceeded" \
+echo "$L" | matches "publish vx.s6.out.ev-b: maximum messages exceeded" \
   && ok "b is a dead letter that names the refusal: $L" || ko "letter of b: '$L'"
-echo "$L" | grep -q "^5 " && ok "after its 5 deliveries" || ko "attempts: '$L'"
+echo "$L" | matches "^5 " && ok "after its 5 deliveries" || ko "attempts: '$L'"
 [ -z "$(letter ev-a)" ] && ok "a is no dead letter" || ko "a was dead-lettered: $(letter ev-a)"
 nats -s $URL stream subjects VEJAS --json 2>/dev/null > "$S/subjects"
 grep -q '"vx.s6.out.ev-a"' "$S/subjects" && ok "a's emit is stored" || ko "subjects: $(cat "$S/subjects")"
@@ -121,11 +121,11 @@ import json, sys
 for d in json.load(sys.stdin)["dead_letters"]:
     print(d.get("seq"), d.get("unit"), d.get("original_subject"), d.get("attempts"), bool(d.get("emit")),
           json.dumps(d.get("payload")), d.get("last_error"))'; }
-L=""; for _ in $(seq 1 150); do L=$(letters); echo "$L" | grep -q "detect:big" && echo "$L" | grep -q "flow:wide" && break; sleep 0.1; done
+L=""; for _ in $(seq 1 150); do L=$(letters); echo "$L" | matches "detect:big" && echo "$L" | matches "flow:wide" && break; sleep 0.1; done
 
 echo "── a detect unit's alert that a stream outside the root refuses"
 A=$(echo "$L" | grep " detect:big ")
-echo "$A" | grep -q " alerts.big 1 True " && echo "$A" | grep -q 'o2' && echo "$A" | grep -q "maximum messages exceeded" \
+echo "$A" | matches " alerts.big 1 True " && echo "$A" | matches 'o2' && echo "$A" | matches "maximum messages exceeded" \
   && ok "o2's alert is a dead letter of its own: $(echo "$A" | cut -c1-150)" || ko "alert letter: '$A'"
 [ "$(echo "$A" | grep -c .)" = "1" ] && ok "o1's alert is stored, so one letter" || ko "letters of detect:big: $(echo "$A" | grep -c .)"
 sleep 3   # three ack waits: a message left un-acked would be back by now
@@ -138,12 +138,12 @@ REPLAY=$(curl -s -m 10 -X POST -H 'Content-Type: application/json' -d "{\"seq\":
 LAST=$(nats -s $URL stream info ALERTS --json 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin)["state"]["last_seq"])')
 GOT=$(nats -s $URL stream get ALERTS "${LAST:-0}" --json 2>/dev/null | python3 -c '
 import json, sys, base64; print(base64.b64decode(json.load(sys.stdin).get("data", "")).decode())' 2>/dev/null)
-echo "$REPLAY" | grep -q '"replayed":1' && echo "$GOT" | grep -q '"o2"' \
+echo "$REPLAY" | matches '"replayed":1' && echo "$GOT" | matches '"o2"' \
   && ok "its replay publishes it where it was going: $GOT" || ko "replay: $REPLAY, stored: '$GOT'"
 
 echo "── an emit no later try could store"
 W=$(echo "$L" | grep " flow:wide ")
-echo "$W" | grep -q " vx.s6.wide 1 False " && echo "$W" | grep -q "exceeds maximum" \
+echo "$W" | matches " vx.s6.wide 1 False " && echo "$W" | matches "exceeds maximum" \
   && ok "the flow's message is a dead letter at its first delivery: $(echo "$W" | cut -c1-120)" || ko "letter of wide: '$W'"
 C=$(curl -s -m 10 -o "$S/wide" -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '{"id":"a1"}' "$H/api/wide")
 [ "$C" = "500" ] && grep -q "which no later try changes: 1 of this request's 2 events went out" "$S/wide" \
@@ -229,7 +229,7 @@ sleep 3
 auth 16:00 10.0.0.9 success 1.0
 B=""; for _ in $(seq 1 50); do
   B=$(nats -s $ADMIN req '$JS.API.STREAM.MSG.GET.VEJAS' '{"last_by_subj":"vx.s6.brute"}' 2>/dev/null)
-  echo "$B" | grep -q '"message"' && break; sleep 0.1; done
+  echo "$B" | matches '"message"' && break; sleep 0.1; done
 sleep 1   # a second brute force, from a copy, would be stored by now
 nats -s $ADMIN stream subjects VEJAS --json 2>/dev/null > "$S/subjects3"
 python3 - "$S/subjects3" "$B" <<'PY' && ok "the control: one brute force, of three failures" || ko "brute force: $B, subjects: $(cat "$S/subjects3")"

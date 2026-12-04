@@ -54,10 +54,10 @@ kill -0 $NP 2>/dev/null || die "nats-server did not start: $(tail -3 "$S/nats.lo
 mkdir -p "$R0/flows"
 printf '# flow: priv\nsource "vx.priv.in"\nemit "vx.privout." + event.email, {pan: event.card.pan}\n' > "$R0/flows/priv.vjs"
 NATS_URL=$URL VEJAS_ROOT="$R0" VEJAS_HTTP_ADDR=127.0.0.1:8793 "$BIN" > "$S/rt0.log" 2>&1 & RT0=$!
-for _ in $(seq 1 100); do curl -s "http://127.0.0.1:8793/topology" 2>/dev/null | grep -q '"flow:priv"' && break; sleep 0.1; done
+for _ in $(seq 1 100); do curl -s "http://127.0.0.1:8793/topology" 2>/dev/null | matches '"flow:priv"' && break; sleep 0.1; done
 kill -0 $RT0 2>/dev/null || die "the private runtime exited: $(tail -3 "$S/rt0.log")"
 nats -s $URL pub vx.priv.in '{"email":"bob-PRIVATEDATA","card":{"pan":"5500000000000004"}}' > /dev/null 2>&1
-for _ in $(seq 1 50); do curl -s "http://127.0.0.1:8793/traces?search=PRIVATEDATA" | grep -q trace_id && break; sleep 0.1; done
+for _ in $(seq 1 50); do curl -s "http://127.0.0.1:8793/traces?search=PRIVATEDATA" | matches trace_id && break; sleep 0.1; done
 pid=$(curl -s "http://127.0.0.1:8793/traces?search=PRIVATEDATA" | python3 -c 'import json,sys; t=json.load(sys.stdin).get("traces") or [{}]; print(t[0].get("trace_id",""))' 2>/dev/null)
 [ -n "$pid" ] || die "the private runtime recorded no hop to hide"
 kill $RT0; wait $RT0 2>/dev/null; RT0=
@@ -148,11 +148,11 @@ c=$(call "$H/shape?file=flows/keyed.vjs"); refused "$c" && ok "its shape: 404" |
 c=$(call "$H/file?path=flows/demo.vjs"); [ "$c" = "200" ] && ok "a flow without one is still served" || ko "demo code answered $c"
 
 echo "── a trace shows no credential from the code that ran"
-for _ in $(seq 1 100); do curl -s "$H/topology" | grep -q '"flow:bearer"' && break; sleep 0.1; done
+for _ in $(seq 1 100); do curl -s "$H/topology" | matches '"flow:bearer"' && break; sleep 0.1; done
 nats -s $URL pub vx.bearer.in '{"id":"ord-88"}' > /dev/null 2>&1
 nats -s $URL pub vx.demo.in '{"id":"ord-99"}' > /dev/null 2>&1
 # the record keeps no payload here: a trace is found by its flow, not by its data
-for _ in $(seq 1 50); do curl -s "$H/traces?search=flow:bearer" | grep -q 'trace_id' && break; sleep 0.1; done
+for _ in $(seq 1 50); do curl -s "$H/traces?search=flow:bearer" | matches 'trace_id' && break; sleep 0.1; done
 c=$(call "$H/traces?search=ord-88"); grep -q 'trace_id' "$S/body" && ko "a search by a value of the payload found a trace" || ok "a search by a value of the payload finds nothing: no payload is kept"
 c=$(call "$H/traces?search=flow:bearer"); cp "$S/body" "$S/search"
 tid=$(python3 -c 'import json,sys; t=json.load(open(sys.argv[1])).get("traces") or [{}]; print(t[0].get("trace_id",""))' "$S/search" 2>/dev/null)
@@ -163,7 +163,7 @@ grep -q 'xyz-tok-55\|pw-s3cr3t-66' "$S/trace" "$S/search" && ko "the trace shows
 grep -q '"code"' "$S/trace" && ko "the trace carries code from a file that holds a credential" || ok "no code line from that file"
 grep -q '"input"\|ord-88' "$S/trace" && ko "the trace carries a payload" || ok "the trace carries no payload, though VEJAS_TRACES_PAYLOADS=on"
 grep -q 'the trace record keeps no payload' "$S/rt.log" && ok "the log says the record keeps no payload" || ko "no log line for the payloads"
-for _ in $(seq 1 50); do curl -s "$H/traces?search=flow:demo" | grep -q 'trace_id' && break; sleep 0.1; done
+for _ in $(seq 1 50); do curl -s "$H/traces?search=flow:demo" | matches 'trace_id' && break; sleep 0.1; done
 did=$(curl -s "$H/traces?search=flow:demo" | python3 -c 'import json,sys; t=json.load(sys.stdin).get("traces") or [{}]; print(t[0].get("trace_id",""))' 2>/dev/null)
 c=$(call "$H/traces/$did"); grep -q 'TIER' "$S/body" && ok "a flow without one still shows its code in its trace" || ko "the demo trace has no code ($c)"
 
@@ -195,9 +195,9 @@ nats -s $URL stream info VEJAS_DLQ > /dev/null 2>&1 && ko "reading /dlq made the
 grep -q 'http-in does not start on a public runtime' "$S/rt.log" && ok "the log says why it did not start" || ko "no log line for http-in"
 
 echo "── a trace keeps no text the event made: not in a subject, not in an error"
-for _ in $(seq 1 100); do curl -s "$H/topology" | grep -q '"flow:leaky"' && break; sleep 0.1; done
+for _ in $(seq 1 100); do curl -s "$H/topology" | matches '"flow:leaky"' && break; sleep 0.1; done
 nats -s $URL pub vx.leaky.in '{"email":"alice-SECRETDATA","card":{"pan":"4111111111111111"}}' > /dev/null 2>&1
-for _ in $(seq 1 50); do curl -s "$H/traces?search=flow:leaky" | grep -q 'trace_id' && break; sleep 0.1; done
+for _ in $(seq 1 50); do curl -s "$H/traces?search=flow:leaky" | matches 'trace_id' && break; sleep 0.1; done
 lid=$(curl -s "$H/traces?search=flow:leaky" | python3 -c 'import json,sys; t=json.load(sys.stdin).get("traces") or [{}]; print(t[0].get("trace_id",""))' 2>/dev/null)
 [ -n "$lid" ] && ok "the failed run is in the record" || ko "no trace for flow:leaky"
 c=$(call "$H/traces/$lid"); cp "$S/body" "$S/leaky"
@@ -219,10 +219,10 @@ c=$(call "$H/"); [ "$c" = "200" ] && grep -q "const PUBLIC = 'true' === 'true'" 
 grep -q 'A live demo, read only' "$S/body" && ok "the page says it is a read-only demo" || ko "no banner text"
 
 echo "── the flows still run, and the console shows them"
-for _ in $(seq 1 100); do curl -s "$H/topology" | grep -q '"flow:demo"' && break; sleep 0.1; done
+for _ in $(seq 1 100); do curl -s "$H/topology" | matches '"flow:demo"' && break; sleep 0.1; done
 nats -s $URL pub vx.demo.in '{"id":"ord-77"}' > /dev/null 2>&1
-for _ in $(seq 1 50); do curl -s "$H/events" | grep -q 'ord-77' && break; sleep 0.1; done
-curl -s "$H/events" | grep -q 'ord-77' && ok "a message ran through the flow and shows in /events" || ko "no event: $(curl -s "$H/events" | head -c 200)"
+for _ in $(seq 1 50); do curl -s "$H/events" | matches 'ord-77' && break; sleep 0.1; done
+curl -s "$H/events" | matches 'ord-77' && ok "a message ran through the flow and shows in /events" || ko "no event: $(curl -s "$H/events" | head -c 200)"
 
 echo "── the stream keeps an hour"
 age=$(nats -s $URL stream info VEJAS --json 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin)["config"].get("max_age", 0))')

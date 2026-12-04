@@ -43,7 +43,7 @@ echo "── path traversal via symlink (F1 regression)"
 CODE=$(curl -s -o /dev/null -w "%{http_code}" "http://127.0.0.1:8746/file?path=flows/passwd.vjs")
 [ "$CODE" = "400" ] && ok "symlink → /etc/passwd refused ($CODE)" || ko "symlink → /etc/passwd NOT refused ($CODE)"
 BODY=$(curl -s "http://127.0.0.1:8746/file?path=flows/exfil.json")
-echo "$BODY" | grep -q "SUPER_SECRET_HOST_CONTENT" && ko "symlink → out-of-root secret LEAKED" || ok "symlink → out-of-root secret refused"
+echo "$BODY" | matches "SUPER_SECRET_HOST_CONTENT" && ko "symlink → out-of-root secret LEAKED" || ok "symlink → out-of-root secret refused"
 
 echo "── classic traversal still refused"
 for p in "../../../etc/passwd" "/etc/passwd" "%2e%2e/x.json" "flows/../../etc/passwd"; do
@@ -52,9 +52,9 @@ for p in "../../../etc/passwd" "/etc/passwd" "%2e%2e/x.json" "flows/../../etc/pa
 done
 
 echo "── legitimate in-root access still works (no over-blocking)"
-curl -sf "http://127.0.0.1:8746/file?path=flows/ok.vjs" | grep -q 'vx.x' \
+curl -sf "http://127.0.0.1:8746/file?path=flows/ok.vjs" | matches 'vx.x' \
   && ok "real file reads" || ko "real file blocked (over-correction)"
-curl -sf "http://127.0.0.1:8746/file?path=flows/link-within.vjs" | grep -q 'vx.within' \
+curl -sf "http://127.0.0.1:8746/file?path=flows/link-within.vjs" | matches 'vx.within' \
   && ok "symlink WITHIN root reads (allowed)" || ko "in-root symlink over-blocked"
 
 echo "── vejas_vpl_check reads a detect unit and nothing else (L1)"

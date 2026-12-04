@@ -184,12 +184,12 @@ TD=4a1b2c3d4e5f60718293a4b5c6d7e801; PD=0a1b2c3d4e5f6a01
 nats -s $URL pub vx.fo.in '{"id":"Q-DOWN-1","key":"k-down"}' -H "traceparent:00-$TD-$PD-01" > /dev/null 2>&1
 until_sent vx.fo.rejected Q-DOWN-1
 A=$(msgs vx.fo.rejected | grep Q-DOWN-1)
-[ "$(calls Q-DOWN-1)" = 3 ] && echo "$A" | grep -q '"code":"API_HTTP_503"' && echo "$A" | grep -q '"attempts":3' \
-  && echo "$A" | grep -q '"service":"get_quote"' && [ "$(count vx.fo.refined Q-DOWN-1)" = 0 ] \
+[ "$(calls Q-DOWN-1)" = 3 ] && echo "$A" | matches '"code":"API_HTTP_503"' && echo "$A" | matches '"attempts":3' \
+  && echo "$A" | matches '"service":"get_quote"' && [ "$(count vx.fo.refined Q-DOWN-1)" = 0 ] \
   && ok "the system down: 3 calls, one per delivery, then the flow's own reject: $A" \
   || ko "down: $(calls Q-DOWN-1) calls, rejected: $A"
 sleep 2.5
-[ "$(count vx.fo.rejected Q-DOWN-1)" = 1 ] && ! letters | grep -q 'flow:refine' \
+[ "$(count vx.fo.rejected Q-DOWN-1)" = 1 ] && ! letters | matches 'flow:refine' \
   && ok "the message is done: no dead letter, no fourth delivery" || ko "after the catch: $(count vx.fo.rejected Q-DOWN-1) rejects, letters: $(letters)"
 traced $TD "$S/down.json" 3
 python3 - "$S/down.json" <<'PY' && ok "the trace: two failed deliveries, then a third whose step says the catch took the call's failure" || ko "trace of the down call: $(cut -c1-600 "$S/down.json")"
@@ -210,7 +210,7 @@ until_sent vx.fo.refined Q-OK-1
 nats -s $URL pub vx.fo.in '{"id":"Q-GONE-1","key":"k-gone"}' > /dev/null 2>&1
 until_sent vx.fo.rejected Q-GONE-1
 A=$(msgs vx.fo.rejected | grep Q-GONE-1)
-[ "$(calls Q-GONE-1)" = 1 ] && echo "$A" | grep -q '"code":"API_HTTP_404"' && echo "$A" | grep -q '"attempts":1' \
+[ "$(calls Q-GONE-1)" = 1 ] && echo "$A" | matches '"code":"API_HTTP_404"' && echo "$A" | matches '"attempts":1' \
   && ok "a status the service does not try again: one call, the reject at once" || ko "gone: $(calls Q-GONE-1) calls, $A"
 
 echo "── seen reads what the flow's runs remembered"
@@ -251,8 +251,8 @@ nats -s $URL pub vx.fo.code '{"n":5}' > /dev/null 2>&1
 until_sent vx.fo.code_caught attempts
 sleep 2.5
 A=$(msgs vx.fo.code_caught)
-[ "$(count vx.fo.code_caught attempts)" = 1 ] && echo "$A" | grep -q '"attempts":1' && echo "$A" | grep -q 'cannot read field' \
-  && [ "$(count vx.fo.code_inside n)" = 0 ] && ! letters | grep -q 'flow:code' \
+[ "$(count vx.fo.code_caught attempts)" = 1 ] && echo "$A" | matches '"attempts":1' && echo "$A" | matches 'cannot read field' \
+  && [ "$(count vx.fo.code_inside n)" = 0 ] && ! letters | matches 'flow:code' \
   && ok "caught on the first delivery, what the try sent dropped, the message done" \
   || ko "code: $A; inside $(count vx.fo.code_inside n); letters $(letters)"
 
@@ -267,7 +267,7 @@ C=$(curl -s -o /dev/null -w "%{http_code}" "$H/api/peek/x")
 D=$(curl -s -o /dev/null -w "%{http_code}" -H "Authorization: Bearer $TOK" "$H/api/peek/x")
 [ "$C" = 401 ] && [ "$D" = 200 ] && ok "a GET that remembers needs the token: $C without, $D with" || ko "gate: $C without, $D with"
 P=$(curl -s -o /dev/null -w "%{http_code}" "$H/api/ping")
-[ "$P" = 200 ] && ! nats -s $URL stream ls -n 2>/dev/null | grep -q "_ping_" \
+[ "$P" = 200 ] && ! nats -s $URL stream ls -n 2>/dev/null | matches "_ping_" \
   && ok "an api flow that remembers nothing opens no memory" || ko "ping: $P, $(nats -s $URL stream ls -n 2>/dev/null | tr '\n' ' ')"
 
 echo "── a replay sends letters back in the order their events came"
@@ -284,7 +284,7 @@ touch "$S/calls.up"
 A=$(curl -s -m 10 -X POST -H "Authorization: Bearer $TOK" -H 'Content-Type: application/json' -d '{"unit":"flow:ordered"}' "$H/dlq/replay")
 until_sent vx.fo.ordered '"id"' 3
 GOT=$(msgs vx.fo.ordered | python3 -c 'import json,sys; print(" ".join(json.loads(l)["id"] for l in sys.stdin))')
-[ "$DIED" = "o1-GONE o3-GONE o2-DOWN" ] && echo "$A" | grep -q '"replayed":3' && [ "$GOT" = "o1-GONE o2-DOWN o3-GONE" ] \
+[ "$DIED" = "o1-GONE o3-GONE o2-DOWN" ] && echo "$A" | matches '"replayed":3' && [ "$GOT" = "o1-GONE o2-DOWN o3-GONE" ] \
   && ok "they died $DIED, and their replay ran $GOT" || ko "replay order: died $DIED, replay $A, ran $GOT"
 
 echo "── the bus is down"
@@ -294,7 +294,7 @@ T0=$(date +%s)
 A=$(post -X POST -H "Authorization: Bearer $TOK" -H 'Content-Type: application/json' -d '{"key":"a2"}' "$H/api/intake")
 T1=$(date +%s)
 P=$(curl -s -m 10 -w ' %{http_code}' "$H/api/ping")
-echo "$A" | grep -q ' 503$' && echo "$A" | grep -q 'seen()' && [ $((T1 - T0)) -le 3 ] && [ "$P" = '{"pong":true} 200' ] \
+echo "$A" | matches ' 503$' && echo "$A" | matches 'seen()' && [ $((T1 - T0)) -le 3 ] && [ "$P" = '{"pong":true} 200' ] \
   && ok "seen answers 503 at once, the caller sends again; a flow without memory still answers" \
   || ko "bus down: intake $A in $((T1 - T0)) s, ping $P"
 

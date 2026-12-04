@@ -22,6 +22,7 @@
 #   BIN=path/to/vejas-runtime e2e/overlay-reads.sh
 set -uo pipefail
 cd "$(dirname "$0")/.."
+. e2e/lib.sh
 
 # the newer of release and debug, as e2e/lease-handoff.sh picks it
 REL="core/target/release/vejas-runtime"; DBG="core/target/debug/vejas-runtime"
@@ -156,7 +157,7 @@ audit(){
 audited(){
   local _
   for _ in $(seq 10); do
-    audit | grep '"overlay-evicted"' | grep -q "$1" && return 0
+    audit | grep '"overlay-evicted"' | matches "$1" && return 0
     sleep 0.5
   done
   return 1
@@ -254,7 +255,7 @@ else
 fi
 audited '"changeover"' && ok "the changeover eviction is audited" \
   || ko "no audit record of the changeover eviction"
-curl -s "$H/evictions" | grep -q 'flow_route' && ok "GET /evictions shows it" || ko "GET /evictions: $(curl -s "$H/evictions" | head -c 200)"
+curl -s "$H/evictions" | matches 'flow_route' && ok "GET /evictions shows it" || ko "GET /evictions: $(curl -s "$H/evictions" | head -c 200)"
 
 echo "── a single instance: a proposal names a flow's file or a service's"
 kill $RT 2>/dev/null; wait $RT 2>/dev/null
@@ -322,7 +323,7 @@ printf '{"id":"p-before","kind":"set_literal","payload":{"file":"connectors/tick
   "$(date +%s)" "$(fnv "$R/connectors/tick.vjs")" | nats -s "$NATS" kv put VEJAS_PROPOSALS p-before > /dev/null 2>&1
 STATUS=$(curl -s "$H/proposals" | python3 -c 'import json, sys
 print(next((p["status"] for p in json.load(sys.stdin)["proposals"] if p["id"] == "p-before"), "none"))' 2>/dev/null)
-if [ "$STATUS" = expired ] && audit | grep '"proposal-expired"' | grep '"p-before"' | grep -q 'declares the driver'; then
+if [ "$STATUS" = expired ] && audit | grep '"proposal-expired"' | grep '"p-before"' | matches 'declares the driver'; then
   ok "a single instance: listing the queue expires it, with an audit record that says why"
 else
   ko "a single instance: p-before is '$STATUS' after GET /proposals, its audit: $(audit | grep '"p-before"' | head -c 200)"

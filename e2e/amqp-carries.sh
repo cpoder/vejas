@@ -35,6 +35,7 @@
 #                           AMQP_BIN names the binary)
 set -uo pipefail
 cd "$(dirname "$0")/.."
+. e2e/lib.sh
 BIN="${AMQP_BIN:-connectors/amqp/target/release/vejas-amqp}"
 [ -x "$BIN" ] || { echo "build first: cargo build --release --manifest-path connectors/amqp/Cargo.toml" >&2; exit 1; }
 RMQ=rmq-carries-$$; AURL="" # the broker, once docker says the port it picked
@@ -139,7 +140,7 @@ for _ in $(seq 1 50); do nats -s $SURL server check connection > /dev/null 2>&1 
 # the broker's own log line is the clean readiness signal: never exec into a
 # booting RabbitMQ (e2e/admission/brokers/rabbitmq.sh)
 up=""
-for _ in $(seq 1 120); do docker logs $RMQ 2>&1 | grep -q "started TCP listener" && { up=1; break; }; sleep 1; done
+for _ in $(seq 1 120); do docker logs $RMQ 2>&1 | matches "started TCP listener" && { up=1; break; }; sleep 1; done
 [ -n "$up" ] || { echo "rabbitmq never came up"; exit 1; }
 sleep 1
 # the queues, a second vhost with a queue of the same name, and an exchange
@@ -239,7 +240,7 @@ for _ in $(seq 1 150); do grep -q "duplicate so far" "$S/dedupe.log" && break; s
 sleep 0.5
 n=$(stored vx.e2e.dup.back)
 if [ "$n" = 1 ] && grep -q "a copy of amqp:connector:vx.e2e.dup.back:e2e.dup:dup-1 is not stored: the stream holds that id already (1 duplicate so far)" "$S/dedupe.log" \
-   && get VEJAS vx.e2e.dup.back | grep -q '"Nats-Msg-Id": "amqp:connector:vx.e2e.dup.back:e2e.dup:dup-1"'; then
+   && get VEJAS vx.e2e.dup.back | matches '"Nats-Msg-Id": "amqp:connector:vx.e2e.dup.back:e2e.dup:dup-1"'; then
   ok "two copies of message_id dup-1 are stored once, and the log counts the copy dropped"
 else
   ko "vx.e2e.dup.back holds $n; dedupe log: $(grep -v '^$' "$S/dedupe.log" | tail -2)"
@@ -395,7 +396,7 @@ case "$pauses" in
 esac
 [ "$(queued e2e.full)" = 1 ] && ok "the message is still in RabbitMQ" || ko "e2e.full holds $(queued e2e.full)"
 nats -s $SURL stream purge FULL -f > /dev/null 2>&1
-if ON=$SURL IN=FULL waitfor vf.e2e.full 1 200 && ON=$SURL get FULL vf.e2e.full | grep -q '"body": "{\\"j\\":1}"'; then
+if ON=$SURL IN=FULL waitfor vf.e2e.full 1 200 && ON=$SURL get FULL vf.e2e.full | matches '"body": "{\\"j\\":1}"'; then
   ok "once the stream had room, the message is stored"
 else
   ko "FULL holds $(ON=$SURL IN=FULL stored vf.e2e.full); full: $(grep -v '^$' "$S/full.log" | tail -2)"

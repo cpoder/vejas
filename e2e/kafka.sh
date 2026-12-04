@@ -42,6 +42,7 @@
 # records of 1 KiB, traces on (their default).
 set -uo pipefail
 cd "$(dirname "$0")/.."
+. e2e/lib.sh
 
 DIR=${1:-}
 [ -n "$DIR" ] && [ -f "$DIR/env" ] || { echo "usage: e2e/kafka.sh <the dir of e2e/kafka/broker.sh start>" >&2; exit 2; }
@@ -401,7 +402,7 @@ assert [r["size"] for r in rows] == [7, 0], rows
 assert dict(rows[1]["headers"])["Vejas-Key"] == "k-gone"
 assert dict(rows[1]["headers"]).get("Kafka-Tombstone") == "true", rows[1]
 assert "Kafka-Tombstone" not in dict(rows[0]["headers"]), rows[0]'
-events A tomb_in | grep -q "$P-tomb/0@1 · null value" && ok "the tombstone's hop says null" \
+events A tomb_in | matches "$P-tomb/0@1 · null value" && ok "the tombstone's hop says null" \
   || ko "no hop says null: $(events A tomb_in | head -c 400)"
 
 check "a CreateTime topic gives the producer's time" ctime '
@@ -425,7 +426,7 @@ assert [(r["Vejas-Time"], r.get("Vejas-Time-Source")) for r in rows[:3]] == [("1
 assert int(rows[3]["Vejas-Time"]) >= int(sys.argv[1]) - 5000 and "Vejas-Time-Source" not in rows[3], rows[3]
 ids = [r["Nats-Msg-Id"] for r in rows]
 assert all(i.startswith("kafka:connector:orders_b:%s-orders:0:" % sys.argv[2]) for i in ids), ids' "$T0" "$P"
-events A orders_b | grep -q 'at holds no time' && ok "the hop says when the field holds no time" \
+events A orders_b | matches 'at holds no time' && ok "the hop says when the field holds no time" \
   || ko "no hop says the field holds no time"
 
 curl -sf "http://127.0.0.1:${PORT[A]}/dlq" > "$S/dlq.json"
@@ -528,7 +529,7 @@ printf '{"partitions":[{"topic":"%s-retained","partition":0,"offset":15}],"versi
 k kafka-delete-records.sh $BS --offset-json-file /tmp/vejas-e2e-delete.json 2>&1 | quiet > /dev/null
 k kafka-topics.sh $BS --delete --topic "$P-recreated" 2>&1 | quiet > /dev/null
 for _ in $(seq 60); do
-  k kafka-topics.sh $BS --create --topic "$P-recreated" --partitions 1 2>&1 | grep -q "Created topic" && break
+  k kafka-topics.sh $BS --create --topic "$P-recreated" --partitions 1 2>&1 | matches "Created topic" && break
   sleep 1
 done
 printf 'src:e2e\tr|{"new":0}\nsrc:e2e\tr|{"new":1}\n' | produce recreated none
@@ -539,9 +540,9 @@ await_count recreated 7 40 && ok "a recreated topic: its 2 records stored" || ko
   || ko "lost: $(metric A vejas_kafka_records_lost_total retained_in)"
 [ "$(metric A vejas_kafka_records_lost_total recreated_in)" = 0 ] && ok "past the end: no loss counted" \
   || ko "lost past the end: $(metric A vejas_kafka_records_lost_total recreated_in)"
-events A retained_in | grep -q 'offset 10 is gone, retention passed it. 5 records lost' && ok "the event says 5 records lost" \
+events A retained_in | matches 'offset 10 is gone, retention passed it. 5 records lost' && ok "the event says 5 records lost" \
   || ko "no event on the loss: $(events A retained_in | head -c 300)"
-events A recreated_in | grep -q 'offset 5 is past the end of the log' && ok "the event says the offset was past the end" \
+events A recreated_in | matches 'offset 5 is past the end of the log' && ok "the event says the offset was past the end" \
   || ko "no event past the end: $(events A recreated_in | head -c 300)"
 check "the recreated topic's records are no copies of the old ones" recreated '
 import json, sys

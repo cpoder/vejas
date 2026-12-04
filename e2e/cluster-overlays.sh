@@ -13,6 +13,7 @@
 #   BIN=path/to/vejas-runtime e2e/cluster-overlays.sh
 set -uo pipefail
 cd "$(dirname "$0")/.."
+. e2e/lib.sh
 
 # the newer of release and debug, as e2e/lease-handoff.sh picks it
 REL="core/target/release/vejas-runtime"; DBG="core/target/debug/vejas-runtime"
@@ -84,7 +85,7 @@ echo "── a flow still promotes, as a version"
 C=$(post -d '{"file":"flows/route.vjs","name":"LEVEL","key":"-","value":2}' "$H/surface/set")
 [ "$C" = "200" ] && grep -q '"versioned":true' "$S/body" \
   && ok "flows/route.vjs promoted ($C)" || ko "a flow's promote: $C $(head -c 200 "$S/body")"
-overlay flow:route | grep -q 'LEVEL = 2' && ok "its overlay holds the new value" || ko "no overlay for flow:route"
+overlay flow:route | matches 'LEVEL = 2' && ok "its overlay holds the new value" || ko "no overlay for flow:route"
 
 echo "── a literal that makes its flow pass 1 MiB is not promoted"
 python3 -c 'import json, sys
@@ -98,7 +99,7 @@ grep -q '"isError":true' "$S/body" && grep -q 'the patched flow holds [0-9]* byt
 C=$(post --data-binary @"$S/big-set.json" "$H/surface/set")
 [ "$C" = "422" ] && grep -q 'the patched flow holds [0-9]* bytes' "$S/body" \
   && ok "POST /surface/set refused ($C), with the cap" || ko "POST /surface/set of 1 MiB and more: $C $(head -c 300 "$S/body")"
-overlay flow:route | grep -q 'LEVEL = 2' && ok "the overlay is still the one before" || ko "the overlay of flow:route changed"
+overlay flow:route | matches 'LEVEL = 2' && ok "the overlay is still the one before" || ko "the overlay of flow:route changed"
 
 echo "── a service's literal is not promoted"
 C=$(post -d '{"file":"services/label.vjs","name":"PREFIX","key":"-","value":"new"}' "$H/surface/set")
