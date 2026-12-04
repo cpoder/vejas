@@ -191,8 +191,11 @@ PROP=$(curl -s -X POST http://127.0.0.1:8742/mcp -H 'content-type: application/j
   | python3 -c 'import json,sys; print(json.load(sys.stdin)["result"]["content"][0]["text"])')
 PID=$(printf '%s' "$PROP" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
 [ -n "$PID" ] && ok "vejas_propose returns a pending proposal" || ko "vejas_propose" "guides/governed-mode.md"
-# the proposal shows the change it makes; the approval names it by its SHA-256
-SHA=$(curl -s http://127.0.0.1:8742/proposals | python3 -c 'import json,sys
+# the queue is read with a credential in governed mode; the proposal shows the
+# change it makes, and the approval names it by its SHA-256
+CODE=$(curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:8742/proposals)
+[ "$CODE" = "401" ] && ok "GET /proposals without a credential → 401" || ko "GET /proposals without a credential → $CODE" "guides/governed-mode.md"
+SHA=$(curl -s -H "X-Approval-Token: humansonly" http://127.0.0.1:8742/proposals | python3 -c 'import json,sys
 p = next(p for p in json.load(sys.stdin)["proposals"] if p["id"] == sys.argv[1])
 print(p["change"]["sha256"] if any(l[0] == "+" and "P0" in "".join(x or "" for x in l[1]) for l in p["change"]["lines"]) else "")' "$PID")
 [ -n "$SHA" ] && ok "GET /proposals shows the change, with its SHA-256" || ko "the proposal's change" "guides/governed-mode.md"

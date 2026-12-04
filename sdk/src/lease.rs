@@ -204,6 +204,7 @@ impl Bucket {
             bucket: BUCKET.to_string(),
             max_age: wanted,
             history: 1,
+            ..Default::default()
         })?;
         // The TTL is the bucket's own: a bucket made by an instance with
         // another VEJAS_LEASE_TTL_SECS keeps its age, and a lease renewed at
@@ -1788,6 +1789,7 @@ mod tests {
             bucket: BUCKET.into(),
             max_age: Duration::from_secs(secs),
             history: 1,
+            ..Default::default()
         });
         assert!(made.is_some(), "the bucket");
         let bucket = Bucket::open(&js, "test").expect("the bucket opens");

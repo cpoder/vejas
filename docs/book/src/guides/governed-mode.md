@@ -162,8 +162,14 @@ them. Its own credential is refused there, as everywhere but `/mcp`.
 | `GET /file`, `GET /fixture`, `GET /preview`, `GET /rules`, `GET /shape` | a file under the root as written, its fixture, and what the runtime reads of it |
 | `GET /events`, `GET /dlq`, `GET /traces`, `GET /traces/{id}` | recent messages, dead letters, the trace record |
 | `GET /secrets` | each secret's status, never its value |
-| `GET /proposals` | the queue |
+| `GET /proposals` | the queue, with a credential (below) |
 | `GET /api/openapi.json`, an `api` flow on `GET` that writes nothing to the bus | the business API's reads |
+
+`GET /proposals` is the exception: it takes `VEJAS_TOKEN`
+(`Authorization: Bearer`) or the approval token (`X-Approval-Token`), and
+answers 401 without one. The panel sends the approval token it holds, and
+its review page asks for it. The agent reads the queue with
+`vejas_proposals`.
 
 `GET /file` shows a credential written in a file: keep credentials in the
 secret store. Where these reads must stay out of the agent's reach, put a
@@ -173,7 +179,10 @@ proxy in front that lets the agent's network reach `/mcp` alone.
 
 1. **Agent proposes** — `vejas_propose` with the change and its *evidence*
    (a shadow-replay diff, a canary result). It cannot approve. `vejas_proposals`
-   lists the queue.
+   lists the queue. A proposal takes at most 512 KiB of JSON, its evidence
+   included, and at most `VEJAS_PROPOSALS_PENDING_MAX` proposals (20 by
+   default) wait at once: past either, or when the queue keeps too little
+   room for the decisions, it is refused with the reason.
 2. **Human decides** — in the panel's **To review** page, or
    `POST /proposals/{id}/approve|reject` with the `X-Approval-Token`
    header, which is enough on its own even when `VEJAS_TOKEN` is set. The page
@@ -194,7 +203,12 @@ proxy in front that lets the agent's network reach `/mcp` alone.
    approval names the change it read: `{"diff_sha256": "<hex>"}`, the
    SHA-256 of the change shown (`change.sha256` in `GET /proposals`).
    Without it the approval is refused; with another one, or on a source that
-   moved since, the proposal expires.
+   moved since, the proposal expires. Of two decisions at once, on one
+   instance or two, one is taken and the other is refused with what the
+   proposal became. The audit records who decided: the channel, `panel`, or
+   the name an auth proxy sends in `X-Vejas-Actor` on a request that also
+   carries `VEJAS_TOKEN`, the proxy's credential. A name sent without it is
+   not recorded.
 3. **On approve** — the change shown executes as a normal promote would
    (hot-reload, or a [cluster-wide version](change-safely.md) in 20 ms) and
    is recorded. It is written where the source the flow runs comes from: a
@@ -217,15 +231,38 @@ proxy in front that lets the agent's network reach `/mcp` alone.
    credentials, and a version cannot add one to a file. In a cluster only a
    flow reads its version, so a change to a service goes through git too.
 
-## Two safeguards
+## Three safeguards
 
-- **Audit outlives the queue.** The live queue is a bounded JetStream KV
-  (`VEJAS_PROPOSALS`); the durable proof of who approved what is a separate
-  audit stream (`VEJAS_AUDIT`) — a proposal aging out of the queue never
-  takes its approval record with it.
+- **Audit outlives the queue.** The live queue is a JetStream KV
+  (`VEJAS_PROPOSALS`), bounded: it keeps a record
+  `VEJAS_PROPOSALS_MAX_AGE_SECS` after its last change (7 days by default)
+  and holds at most `VEJAS_PROPOSALS_MAX_BYTES` (128 MiB by default), with
+  room kept for the decisions on every proposal that waits. A pending
+  proposal expires, audited, once it waited half that age, before the queue
+  drops it. The durable proof of who approved what is a separate audit
+  stream (`VEJAS_AUDIT`), and an approval writes there what it will apply
+  before it writes the change: when the audit refuses that record, the
+  approval writes nothing and the proposal fails (503). A proposal aging
+  out of the queue never takes its approval record with it.
 - **No stale approvals.** The baseline is re-checked at approve time: if the
   surface moved since the proposal was made, it **auto-expires** —
   re-propose against the current state.
+- **One decision per proposal, across instances.** Every move of a record is
+  a compare-and-set on the revision read: a submission creates its key and
+  never replaces a record, and approve, reject and expiry each move it from
+  `pending`. An approval first claims the proposal (`approving`), records
+  in the audit what it will apply (`proposal-approving`), then writes the
+  change and records the outcome, `approved`, or `failed` with the reason.
+  A write whose answer was lost is read back before anything is recorded. A
+  claim lives ten minutes. One whose approval did not record its outcome,
+  because its instance stopped or the bus did not take the write, is then
+  resolved by what the file runs: `approved`, "found applied", when the
+  change it carries runs, and `failed`, "not applied", otherwise, audited
+  either way (`proposal-resolved`). Nothing applies it again. A proposal of
+  a kind the runtime does not know, made by a later release, expires,
+  audited, when it is listed or decided, or once it waited like any other.
+  In a cluster, upgrade every instance before deciding again
+  ([rolling a deploy](clustering.md#rolling-a-deploy-with-no-loss)).
 
 ## Where it fits
 

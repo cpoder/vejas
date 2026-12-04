@@ -84,6 +84,17 @@ survivor.
 `SIGTERM` (a k8s rolling restart): the lease hands off, in-flight work
 drains, the instance exits.
 
+**A deploy that changes the proposal queue.** While a deploy rolls, the
+instances of two releases share one queue, and only the newer one keeps
+what its release adds. When a release changes how the queue is read,
+bounded or decided, as the one that bounds it does (ADR-0045 point 8), let
+the cluster upgrade fully before anyone decides again: pause the agent and
+the decisions until every instance runs it. Until then an older instance
+leaves `GET /proposals` open in governed mode, and admits submissions with
+neither the cap nor the room kept for decisions, so it can fill the
+bucket and leave the newer instances unable to record a decision. It also
+decides without a compare-and-set, and its events carry the whole record.
+
 ## Changing meaning across the cluster
 
 In cluster mode a local file write is **refused** (`409`) — a split where

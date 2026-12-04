@@ -1484,6 +1484,26 @@ pub struct KvConfig {
     pub bucket: String,
     pub history: i64,
     pub max_age: Duration,
+    /// The most bytes the bucket holds, every revision counted: zero for no
+    /// bound. Full, it refuses every write.
+    pub max_bytes: i64,
+}
+
+/// What a key holds: its value, its revision, and when the server stored that
+/// revision, by the server's clock.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KvEntry {
+    pub value: Bytes,
+    pub revision: u64,
+    pub stored: std::time::SystemTime,
+}
+
+/// What a bucket holds, in bytes, every revision counted, and the most it
+/// takes: `None` when it has no bound.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KvSize {
+    pub bytes: u64,
+    pub max_bytes: Option<u64>,
 }
 
 /// A consumer that is not kept: named by the server, deleted with its `Puller`,
@@ -1776,38 +1796,27 @@ impl JetStream {
     /// has, replicas included, is sent back as the server reported it, but for
     /// a duplicate window longer than the new age, which the server refuses.
     pub fn put_stream(&self, config: &StreamConfig) -> Result<(), String> {
-        /// JSStreamNameExistErr: the name is taken, with another config.
-        const NAME_IN_USE: u64 = 10058;
-        match self.create_stream(config) {
-            Err((Some(NAME_IN_USE), _)) => {
-                let info = self.api(format!("STREAM.INFO.{}", config.name), Bytes::new())?;
-                let mut current = info
-                    .get("config")
-                    .cloned()
-                    .ok_or("the server sent no stream config")?;
-                let unlimited = |n: i64| if n == 0 { -1 } else { n };
-                let max_age = config.max_age.as_nanos() as u64;
-                current["max_msgs"] = json!(unlimited(config.max_msgs));
-                current["max_bytes"] = json!(unlimited(config.max_bytes));
-                current["max_age"] = json!(max_age);
-                let window = current["duplicate_window"].as_u64().unwrap_or(0);
-                if max_age > 0 && window > max_age {
-                    current["duplicate_window"] = json!(max_age);
-                }
-                self.api(
-                    format!("STREAM.UPDATE.{}", config.name),
-                    current.to_string().into(),
-                )
-                .map(|_| ())
-            }
-            other => other.map_err(|(_, what)| what),
-        }
+        self.put_stream_with(config, |current| {
+            current["max_msgs"] = json!(unlimited(config.max_msgs));
+            current["max_bytes"] = json!(unlimited(config.max_bytes));
+            current["max_age"] = json!(config.max_age.as_nanos() as u64);
+        })
     }
 
     /// Create a stream, or give the one that exists the age of `config` and
     /// change nothing else: its other limits stay as an operator set them.
     /// A shorter age drops at once what is older, read or not.
     pub fn put_stream_age(&self, config: &StreamConfig) -> Result<(), String> {
+        self.put_stream_with(config, |current| {
+            current["max_age"] = json!(config.max_age.as_nanos() as u64);
+        })
+    }
+
+    /// Create a stream, or change the config of the one that exists as
+    /// `change` says, everything else sent back as the server reported it,
+    /// but for a duplicate window longer than the age, which the server
+    /// refuses.
+    fn put_stream_with(&self, config: &StreamConfig, change: impl FnOnce(&mut Value)) -> Result<(), String> {
         /// JSStreamNameExistErr: the name is taken, with another config.
         const NAME_IN_USE: u64 = 10058;
         match self.create_stream(config) {
@@ -1817,8 +1826,8 @@ impl JetStream {
                     .get("config")
                     .cloned()
                     .ok_or("the server sent no stream config")?;
-                let max_age = config.max_age.as_nanos() as u64;
-                current["max_age"] = json!(max_age);
+                change(&mut current);
+                let max_age = current["max_age"].as_u64().unwrap_or(0);
                 let window = current["duplicate_window"].as_u64().unwrap_or(0);
                 if max_age > 0 && window > max_age {
                     current["duplicate_window"] = json!(max_age);
@@ -2057,19 +2066,29 @@ impl JetStream {
     }
 
     /// [`JetStream::key_value`], saying why the bucket cannot be opened: no
-    /// JetStream, a permission, a server that does not answer.
+    /// JetStream, a permission, a server that does not answer. A bucket that
+    /// exists is opened as it is, its limits included.
     pub fn try_key_value(&self, config: &KvConfig) -> Result<Kv, String> {
-        let _ = self.add_stream(&StreamConfig {
-            name: format!("KV_{}", config.bucket),
-            subjects: vec![format!("$KV.{}.>", config.bucket)],
-            max_msgs_per_subject: config.history.max(1),
-            max_age: config.max_age,
-            discard: Discard::New,
-            allow_rollup: true,
-            deny_delete: true,
-            ..Default::default()
-        });
-        let store = wait(self.shared().js.get_key_value(config.bucket.clone())).map_err(|e| e.to_string())?;
+        let _ = self.add_stream(&kv_stream(config));
+        self.open_key_value(&config.bucket)
+    }
+
+    /// Open a bucket, creating it with the limits of `config`, or bringing
+    /// those of the one that exists to them: its `max_age` and its
+    /// `max_bytes`, and nothing else it has. What the operator sets holds
+    /// from the next start. A shorter age drops at once what is older, and a
+    /// bucket that holds more than its new `max_bytes` takes no write until
+    /// it holds less.
+    pub fn put_key_value(&self, config: &KvConfig) -> Result<Kv, String> {
+        self.put_stream_with(&kv_stream(config), |current| {
+            current["max_age"] = json!(config.max_age.as_nanos() as u64);
+            current["max_bytes"] = json!(unlimited(config.max_bytes));
+        })?;
+        self.open_key_value(&config.bucket)
+    }
+
+    fn open_key_value(&self, bucket: &str) -> Result<Kv, String> {
+        let store = wait(self.shared().js.get_key_value(bucket.to_string())).map_err(|e| e.to_string())?;
         Ok(Kv { store })
     }
 
@@ -2085,6 +2104,30 @@ impl JetStream {
         });
         let store = wait(self.shared().js.get_object_store(bucket)).ok()?;
         Some(Objects { store })
+    }
+}
+
+/// The stream behind a bucket, as the sync client made it.
+fn kv_stream(config: &KvConfig) -> StreamConfig {
+    StreamConfig {
+        name: format!("KV_{}", config.bucket),
+        subjects: vec![format!("$KV.{}.>", config.bucket)],
+        max_msgs_per_subject: config.history.max(1),
+        max_age: config.max_age,
+        max_bytes: config.max_bytes,
+        discard: Discard::New,
+        allow_rollup: true,
+        deny_delete: true,
+        ..Default::default()
+    }
+}
+
+/// A limit as the server reads it: -1 for none.
+fn unlimited(n: i64) -> i64 {
+    if n == 0 {
+        -1
+    } else {
+        n
     }
 }
 
@@ -2119,12 +2162,27 @@ impl Kv {
     }
 
     /// The value a key holds and its revision, for a compare-and-set on what
-    /// was read ([`Kv::update`], [`Kv::delete_if`]). A deleted key holds none.
-    pub fn entry(&self, key: &str) -> Result<Option<(Bytes, u64)>, String> {
+    /// was read ([`Kv::update`], [`Kv::delete_if`]), and when the server
+    /// stored that revision. A deleted key holds none.
+    pub fn entry(&self, key: &str) -> Result<Option<KvEntry>, String> {
         match wait(self.store.entry(key)).map_err(|e| e.to_string())? {
-            Some(entry) if entry.operation == kv::Operation::Put => Ok(Some((entry.value, entry.revision))),
+            Some(entry) if entry.operation == kv::Operation::Put => Ok(Some(KvEntry {
+                stored: at_nanos(entry.created.unix_timestamp_nanos()),
+                value: entry.value,
+                revision: entry.revision,
+            })),
             _ => Ok(None),
         }
+    }
+
+    /// What the bucket holds, in bytes, and the most it takes, as its stream
+    /// reports them now.
+    pub fn size(&self) -> Result<KvSize, String> {
+        let status = wait(self.store.status()).map_err(|e| e.to_string())?;
+        Ok(KvSize {
+            bytes: status.info.state.bytes,
+            max_bytes: u64::try_from(status.info.config.max_bytes).ok().filter(|&n| n > 0),
+        })
     }
 
     pub fn put(&self, key: &str, value: impl AsRef<[u8]>) -> Result<u64, String> {
@@ -2142,16 +2200,28 @@ impl Kv {
     }
 
     fn create_bytes(&self, key: &str, value: Bytes) -> Result<u64, String> {
-        wait(create(&self.store, key, value)).0
+        wait(create(&self.store, key, value)).0.map_err(|e| e.error)
+    }
+
+    /// [`Kv::create`], saying whether the bus answered when the key was not
+    /// written ([`KvUnwritten`]).
+    pub fn create_answered(&self, key: &str, value: impl AsRef<[u8]>) -> Result<u64, KvUnwritten> {
+        wait(create(&self.store, key, Bytes::copy_from_slice(value.as_ref()))).0
     }
 
     /// Compare-and-set: fails unless `revision` is still the key's latest.
     pub fn update(&self, key: &str, value: impl AsRef<[u8]>, revision: u64) -> Result<u64, String> {
+        self.update_bytes(key, Bytes::copy_from_slice(value.as_ref()), revision).map_err(|e| e.error)
+    }
+
+    /// [`Kv::update`], saying whether the bus answered when the key was not
+    /// written ([`KvUnwritten`]).
+    pub fn update_answered(&self, key: &str, value: impl AsRef<[u8]>, revision: u64) -> Result<u64, KvUnwritten> {
         self.update_bytes(key, Bytes::copy_from_slice(value.as_ref()), revision)
     }
 
-    fn update_bytes(&self, key: &str, value: Bytes, revision: u64) -> Result<u64, String> {
-        wait(self.store.update(key, value, revision)).map_err(|e| e.to_string())
+    fn update_bytes(&self, key: &str, value: Bytes, revision: u64) -> Result<u64, KvUnwritten> {
+        wait(self.store.update(key, value, revision)).map_err(|e| KvUnwritten::of(&e))
     }
 
     pub fn delete(&self, key: &str) -> Result<(), String> {
@@ -2178,7 +2248,10 @@ impl Kv {
         runtime().spawn(async move {
             let sent = Instant::now();
             let (outcome, sent) = match write {
-                KvWrite::Create(key) => create(&store, &key, value).await,
+                KvWrite::Create(key) => {
+                    let (outcome, sent) = create(&store, &key, value).await;
+                    (outcome.map_err(|e| e.error), sent)
+                }
                 KvWrite::Update(key, revision) => (store.update(key, value, revision).await.map_err(|e| e.to_string()), sent),
                 KvWrite::Put(key) => (store.put(key, value).await.map_err(|e| e.to_string()), sent),
                 KvWrite::Delete(key) => (store.delete(key).await.map(|()| 0).map_err(|e| e.to_string()), sent),
@@ -2224,12 +2297,71 @@ impl Kv {
     }
 }
 
+/// A time the server stamped, in nanoseconds since the epoch.
+fn at_nanos(nanos: i128) -> std::time::SystemTime {
+    std::time::UNIX_EPOCH + Duration::from_nanos(nanos.clamp(0, i128::from(u64::MAX)) as u64)
+}
+
+/// A write of a key that did not come back written ([`Kv::create_answered`],
+/// [`Kv::update_answered`]).
+#[derive(Clone, Debug)]
+pub struct KvUnwritten {
+    /// Why, in the words [`Kv::create`] and [`Kv::update`] use.
+    pub error: String,
+    /// The bus answered, and did not store the write: it refused it, or the
+    /// write never left. False when what became of the write is not known:
+    /// no answer came, within the write's timeout or before its connection
+    /// dropped, and the bus may have stored it, or may store it still,
+    /// later, whatever the key holds now.
+    pub answered: bool,
+}
+
+impl KvUnwritten {
+    fn of(error: &kv::UpdateError) -> KvUnwritten {
+        KvUnwritten { error: error.to_string(), answered: kv_answered(error) }
+    }
+}
+
+/// Whether the bus answered a compare-and-set of a key it did not store
+/// ([`KvUnwritten::answered`]).
+fn kv_answered(error: &kv::UpdateError) -> bool {
+    match error.kind() {
+        kv::UpdateErrorKind::InvalidKey | kv::UpdateErrorKind::WrongLastRevision => true,
+        kv::UpdateErrorKind::TimedOut => false,
+        kv::UpdateErrorKind::Other => std::error::Error::source(error)
+            .and_then(|source| source.downcast_ref::<jetstream::context::PublishError>())
+            .is_some_and(publish_answered),
+    }
+}
+
+/// Whether a publish to a stream that failed was answered, or never left:
+/// either way the stream does not store it later. A publish whose answer
+/// did not come, or came unreadable, may be stored still.
+fn publish_answered(error: &jetstream::context::PublishError) -> bool {
+    use jetstream::context::PublishErrorKind;
+    match error.kind() {
+        PublishErrorKind::TimedOut | PublishErrorKind::BrokenPipe => false,
+        PublishErrorKind::StreamNotFound
+        | PublishErrorKind::WrongLastMessageId
+        | PublishErrorKind::WrongLastSequence
+        | PublishErrorKind::MaxAckPending
+        | PublishErrorKind::MaxPayloadExceeded => true,
+        // the stream's own refusal, as it answered it
+        PublishErrorKind::Other => {
+            std::error::Error::source(error).is_some_and(|source| source.is::<jetstream::Error>())
+        }
+    }
+}
+
 /// Create-if-absent in async-nats's three steps, its errors too, and the time
 /// the write that stored the value went out. First an update on revision 0,
 /// which a key that holds nothing takes. Else the key's entry: a delete
 /// marker, and an update on the marker's revision takes the key; a value, and
-/// the key exists.
-async fn create(store: &kv::Store, key: &str, value: Bytes) -> (Result<u64, String>, Instant) {
+/// the key exists. What became of the create is known when the bus answered
+/// each write it made: a first one that was not answered may have been
+/// stored, the value read since or before it, and when the entry cannot be
+/// read, nothing is known of the first.
+async fn create(store: &kv::Store, key: &str, value: Bytes) -> (Result<u64, KvUnwritten>, Instant) {
     let sent = Instant::now();
     let first = match store.update(key, value.clone(), 0).await {
         Ok(revision) => return (Ok(revision), sent),
@@ -2239,13 +2371,23 @@ async fn create(store: &kv::Store, key: &str, value: Bytes) -> (Result<u64, Stri
         Ok(Some(entry)) if matches!(entry.operation, kv::Operation::Delete | kv::Operation::Purge) => {
             let sent = Instant::now();
             let stored = store.update(key, value, entry.revision).await;
-            return (stored.map_err(|e| kv::CreateError::from(e).to_string()), sent);
+            let answered = kv_answered(&first);
+            return (
+                stored.map_err(|e| KvUnwritten {
+                    answered: answered && kv_answered(&e),
+                    error: kv::CreateError::from(e).to_string(),
+                }),
+                sent,
+            );
         }
-        Ok(Some(_)) => Err(kv::CreateError::new(kv::CreateErrorKind::AlreadyExists)),
-        Ok(None) => Err(kv::CreateError::from(first)),
-        Err(e) => Err(kv::CreateError::from(e)),
+        Ok(Some(_)) => Err(KvUnwritten {
+            error: kv::CreateError::new(kv::CreateErrorKind::AlreadyExists).to_string(),
+            answered: kv_answered(&first),
+        }),
+        Ok(None) => Err(KvUnwritten { answered: kv_answered(&first), error: kv::CreateError::from(first).to_string() }),
+        Err(e) => Err(KvUnwritten { error: kv::CreateError::from(e).to_string(), answered: false }),
     };
-    (outcome.map_err(|e| e.to_string()), sent)
+    (outcome, sent)
 }
 
 pub struct KvWatch {
@@ -2379,6 +2521,32 @@ mod tests {
         );
         assert_eq!(parse_ack_subject("_INBOX.abc"), None);
         assert_eq!(parse_ack_subject("$JS.ACK.too.few"), None);
+    }
+
+    #[test]
+    fn a_write_of_a_key_says_whether_the_bus_answered() {
+        use jetstream::context::{PublishError, PublishErrorKind};
+        let said = |answer: Value| serde_json::from_value::<jetstream::Error>(answer).unwrap();
+        let wrong = said(json!({"code": 400, "err_code": 10071, "description": "wrong last sequence: 3"}));
+        let full = said(json!({"code": 503, "err_code": 10077, "description": "maximum bytes exceeded"}));
+        let other = |source: PublishError| kv::UpdateError::with_source(kv::UpdateErrorKind::Other, source);
+        let cases = [
+            // no answer: the write may be stored still
+            (kv::UpdateError::new(kv::UpdateErrorKind::TimedOut), false),
+            (other(PublishError::new(PublishErrorKind::BrokenPipe)), false),
+            (other(PublishError::with_source(PublishErrorKind::Other, "an answer that is not JSON")), false),
+            // answered, or never sent
+            (kv::UpdateError::with_source(
+                kv::UpdateErrorKind::WrongLastRevision,
+                PublishError::with_source(PublishErrorKind::WrongLastSequence, wrong),
+            ), true),
+            (other(PublishError::with_source(PublishErrorKind::Other, full)), true),
+            (other(PublishError::new(PublishErrorKind::StreamNotFound)), true),
+            (other(PublishError::new(PublishErrorKind::MaxPayloadExceeded)), true),
+        ];
+        for (error, answered) in cases {
+            assert_eq!(KvUnwritten::of(&error).answered, answered, "{error}");
+        }
     }
 
     #[test]
@@ -3278,6 +3446,7 @@ pub(crate) mod live {
                 bucket: "T".into(),
                 history: 1,
                 max_age: Duration::from_secs(60),
+                ..Default::default()
             })
             .unwrap();
         let rev = kv.create("lease", "a").unwrap();
@@ -3311,13 +3480,64 @@ pub(crate) mod live {
             })
             .unwrap();
         assert_eq!(kv.entry("k").unwrap(), None);
+        let read = |key: &str| kv.entry(key).unwrap().map(|entry| (entry.value, entry.revision));
+        let before = std::time::SystemTime::now();
         let first = kv.put("k", "a").unwrap();
-        assert_eq!(kv.entry("k").unwrap(), Some((Bytes::from_static(b"a"), first)));
+        let after = std::time::SystemTime::now();
+        assert_eq!(read("k"), Some((Bytes::from_static(b"a"), first)));
+        // the time the server stored the revision: this machine's clock,
+        // between the write going out and its answer
+        let stored = kv.entry("k").unwrap().unwrap().stored;
+        let margin = Duration::from_millis(50);
+        assert!(stored + margin >= before && stored <= after + margin, "{stored:?} not within {before:?}..{after:?}");
+        std::thread::sleep(Duration::from_millis(20));
         let second = kv.put("k", "b").unwrap();
+        assert!(kv.entry("k").unwrap().unwrap().stored > stored, "each revision has its own time");
         assert!(kv.delete_if("k", first).is_err(), "a value written since stays");
-        assert_eq!(kv.entry("k").unwrap(), Some((Bytes::from_static(b"b"), second)));
+        assert_eq!(read("k"), Some((Bytes::from_static(b"b"), second)));
         kv.delete_if("k", second).unwrap();
         assert_eq!(kv.entry("k").unwrap(), None, "a deleted key holds none");
+    }
+
+    #[test]
+    #[ignore]
+    fn a_bucket_takes_its_bounds_when_it_exists_already() {
+        let server = Server::start();
+        let js = connect(&server.url()).unwrap().jetstream();
+        // a bucket as an earlier release made it: no age, no size
+        let config = KvConfig { bucket: "Q".into(), history: 8, ..Default::default() };
+        let kv = js.key_value(&config).unwrap();
+        kv.put("kept", "a value from before").unwrap();
+        assert_eq!(kv.size().unwrap().max_bytes, None);
+        let bounded = KvConfig { max_age: Duration::from_secs(3600), max_bytes: 4096, ..config.clone() };
+        // opened as it is, its limits untouched
+        let kv = js.try_key_value(&bounded).unwrap();
+        assert_eq!((kv.size().unwrap().max_bytes, kv.max_age()), (None, Duration::ZERO));
+        // put: the two limits change, and what it holds stays
+        let kv = js.put_key_value(&bounded).unwrap();
+        let size = kv.size().unwrap();
+        assert_eq!((size.max_bytes, kv.max_age()), (Some(4096), Duration::from_secs(3600)));
+        assert!(size.bytes > 0, "{size:?}");
+        assert_eq!(kv.get("kept").unwrap().as_deref(), Some(&b"a value from before"[..]));
+        assert_eq!(kv.entry("kept").unwrap().unwrap().revision, 1, "nothing was written again");
+        // full, it refuses every write, a compare-and-set too
+        let big = vec![b'x'; 1000];
+        let mut refused = None;
+        for n in 0..8 {
+            if let Err(e) = kv.put(&format!("k{n}"), &big) {
+                refused = Some(e);
+                break;
+            }
+        }
+        let refused = refused.expect("a full bucket refuses a write");
+        assert!(refused.contains("maximum bytes"), "{refused}");
+        let rev = kv.entry("kept").unwrap().unwrap().revision;
+        assert!(kv.update("kept", &big, rev).is_err(), "an update of a full bucket");
+        // and once on the server, a second put changes nothing
+        js.put_key_value(&bounded).unwrap();
+        // a bucket that is not there is made with them
+        let fresh = js.put_key_value(&KvConfig { bucket: "R".into(), ..bounded }).unwrap();
+        assert_eq!(fresh.size().unwrap().max_bytes, Some(4096));
     }
 
     #[test]

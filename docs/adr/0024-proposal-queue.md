@@ -154,7 +154,13 @@ exactly one step: the meaning.
 2. Panel approval and multi-user: v1 has one operator identity (the panel).
    Real RBAC/SSO is acte-5 territory — this ADR must not block on it, only
    leave the `approved_by` field ready.
-3. Bounds: KV history depth, expired-proposal retention.
+3. Bounds: KV history depth, expired-proposal retention. *Answered by
+   ADR-0045 point 8:* the bucket keeps a record `VEJAS_PROPOSALS_MAX_AGE_SECS`
+   after its last change (7 days by default) and holds at most
+   `VEJAS_PROPOSALS_MAX_BYTES`, with room kept for the decisions on every
+   proposal the cap lets wait. A pending proposal expires, audited, once it
+   waited half that age, before the bucket drops it. The audit keeps the
+   proof of every decision and every expiry, whatever the bucket keeps.
 
 ## Amendment (2026-12-03): a proposal does not take a file that declares a driver
 
@@ -281,3 +287,46 @@ expires, since what was read is no longer what approving writes.
 from systems raw, with the same escapes, and binds an approval to the SHA-256
 of its preview. The panel's pieces (`rawHtml`, `sha256Hex`) and the
 runtime's (`review::escaped_class`, `review::sha256_hex`) serve both.
+
+## Amendment (2026-12-04): decisions across instances, and bounds (ADR-0045 point 8)
+
+Every transition is a compare-and-set on the record's revision. A
+submission creates its key, under an id with 64 random bits, and never
+replaces a record. Approve, reject and expiry each move a record from
+`pending`. An approval first claims the proposal, `approving`, then writes
+to the audit what it will apply (`proposal-approving`), and writes nothing
+when the audit refuses it. Then it writes the change, and records its
+outcome, `approved`, or `failed` with the reason when the write fails. A
+write whose answer was lost is read back before anything is recorded. Of two
+decisions at once, on one instance or two, one is taken and the other is
+refused with what the proposal became; an expiry that loses to a decision
+writes and audits nothing. `created_at` is the time the bus stamped on the
+record.
+
+A claim lives ten minutes, or as long as a proposal waits when that is
+shorter, and an approval writes only within the first half of it. Past it,
+a claim whose approval did not record its outcome (its instance stopped, or
+the bus refused the outcome) is resolved by the queue's sweep, by what the
+file runs: `approved`, "found applied", when the source it runs is the one
+the claim names, and `failed`, "not applied", otherwise, with an audit
+record (`proposal-resolved`). `failed` is final and nothing applies the
+change again, so a late approval loses its compare-and-set and its intent
+record stays in the audit. The same rule will serve the `running` state of
+ADR-0045's actions.
+
+The bucket is bounded (open question 3, above), a proposal takes at most
+512 KiB of JSON, its evidence included, and at most
+`VEJAS_PROPOSALS_PENDING_MAX` wait at once. `vx.proposals.events` carries
+the id, the kind, the file, the status and the times, never the payload,
+the evidence or the change. In governed mode `GET /proposals` takes
+`VEJAS_TOKEN` or the approval token. The checks of the listing and of a
+decision are per kind: a kind this release does not know expires, audited,
+when it is listed or decided, or once it waited like any other, and is
+shown by the fields every kind has.
+
+This orders the two approvals of one flow on two instances that the
+amendment above left open. Of two approvals of one proposal, the claim lets
+one write. Two proposals of one flow approved at once on two instances each
+claim their own, and each reads the flow's version with the source it
+replaces. Approving writes the new version over the entry it read, a
+compare-and-set too, so one writes and the other fails with the reason.

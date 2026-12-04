@@ -8,6 +8,25 @@ is `0`, minor versions may carry breaking changes — they are called out here.
 ## [Unreleased]
 
 ### Added
+- **The proposal queue has bounds** (ADR-0045 point 8).
+  `VEJAS_PROPOSALS_PENDING_MAX` proposals wait at once (20 by default);
+  the queue's bucket keeps a record `VEJAS_PROPOSALS_MAX_AGE_SECS` after its
+  last change (7 days by default), and holds at most
+  `VEJAS_PROPOSALS_MAX_BYTES` (128 MiB by default). Past the cap, or when
+  the bucket would keep too little room for the decisions on the proposals
+  that wait, a submission is refused with the reason, and a decision never
+  is. An instance admits one submission at a time, so the cap holds on one
+  instance whatever it answers at once; the instances of a cluster admit
+  one each at the same moment, so with `N` of them up to `N - 1` more may
+  wait, and the room kept covers their decisions up to
+  `VEJAS_PROPOSALS_PENDING_MAX + 1` instances. A pending proposal expires,
+  with an audit record, once it waited half the bucket's age, before the
+  bucket drops it: the audit keeps the proof, which answers ADR-0024's open
+  question 3. The runtime refuses to start on a value out of range, or a
+  `max_bytes` too small for the decisions the cap admits.
+  `e2e/proposal-queue.sh` checks the queue across two instances, and
+  `e2e/approval-faults.sh` an approval killed at each step, refused or
+  answered late by the bus, through a proxy (`e2e/nats-proxy.py`).
 - **An emit carries a key, headers and a time** (ADR-0042):
   `emit "vx.out", body, {key: id, headers: {eventType: "x"}, time: at}`. The
   time is milliseconds or an RFC 3339 text with its offset. A literal options
@@ -115,6 +134,78 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   them on the bus.
 
 ### Changed
+- **Decisions on a proposal hold across instances** (ADR-0045 point 8).
+  Every transition is a compare-and-set on the revision read: a submission
+  creates its key and never replaces a record, and approve, reject and
+  expiry each move a record from `pending`. Of two approvals of one
+  proposal on two instances, one applies, once, and the other is refused
+  with what the proposal became. An approval first claims the proposal,
+  `approving`, then writes to the audit what it will apply
+  (`proposal-approving`), then the change, then its outcome: `approved`, or
+  `failed` with the reason when the write fails. When the audit refuses
+  that first record, nothing is written: the proposal fails, and the
+  approval answers 503. A write whose answer was lost is read back, and a
+  write the bus refused says so, where it said the proposal had changed. A
+  version write the bus did not answer within its timeout can land after:
+  when its change does not run yet, the approval answers 503 and the
+  proposal stays `approving`, where it failed with "nothing was written",
+  and a promote in a cluster answers 503, where it answered 422. A
+  claim lives ten minutes (`VEJAS_PROPOSALS_MAX_AGE_SECS` sets less): past
+  that, a claim whose approval did not record its outcome, its instance
+  stopped or its outcome refused, is resolved by what the file runs,
+  `approved`, "found applied", or `failed`, "not applied", with an audit
+  record (`proposal-resolved`), and nothing applies it again. The queue
+  looks for such claims every 5 minutes by default. Approving writes a
+  flow's version over the entry the change was read against, so of two
+  proposals of one flow approved at once on two instances, one is written
+  and the other fails; one read against a version the flow's supervisor
+  evicted since fails with that reason. A promote in a cluster that is not
+  governed writes over the entry it read too.
+  An id carries 64 random bits, so two instances never give one id twice.
+  `created_at` is the time the bus stamped on the record. A proposal of a
+  kind this release does not know, made by a later release, expires with an
+  audit record when it is listed or decided, or once it waited like any
+  other, and the queue shows it by the fields every kind has.
+- **Upgrade: the queue's bucket takes its bounds.** A runtime of this
+  release updates the stream of `VEJAS_PROPOSALS` when it starts, with a
+  `max_age` and a `max_bytes`, and keeps the records it holds; those whose
+  last change is older than `max_age` leave it then. A bucket that holds
+  more than its new `max_bytes` takes no write, a decision's included,
+  until older records leave it: the runtime says so when it starts. Raise
+  `VEJAS_PROPOSALS_MAX_BYTES` if that happens. In a cluster, upgrade every
+  instance before deciding again: pause the agent and the decisions while
+  the deploy rolls. An instance from before this release decides without a
+  compare-and-set, leaves `GET /proposals` open and admits submissions
+  without bounds ([clustering](docs/book/src/guides/clustering.md)).
+- **Breaking: a pending proposal expires** once it waited half
+  `VEJAS_PROPOSALS_MAX_AGE_SECS`, 3.5 days by default, with an audit record.
+  It used to wait until it was decided or its baseline moved.
+- **Breaking: a decided proposal leaves the queue**
+  `VEJAS_PROPOSALS_MAX_AGE_SECS` after its last change, 7 days by default,
+  at the first start of this release too. The audit keeps its decision.
+- **Breaking: two new statuses, `approving` and `failed`**, in the queue,
+  `GET /proposals`, `vejas_proposals` and the events. A client that knows
+  `pending`, `approved`, `rejected` and `expired` only must take them.
+- **Breaking: `vejas_propose` is refused** past
+  `VEJAS_PROPOSALS_PENDING_MAX` proposals waiting, or when the bucket would
+  keep too little room for the decisions, with the reason. It used to
+  store every proposal.
+- **Breaking, governed mode: `GET /proposals` takes a credential**,
+  `VEJAS_TOKEN` (`Authorization: Bearer`) or the approval token
+  (`X-Approval-Token`), and answers 401 without one. The panel sends the
+  approval token it holds, and its review page asks for it; until the page
+  holds it, the review badge shows a key in place of a count. The agent
+  reads the queue with `vejas_proposals`, as before.
+- **Breaking: `vx.proposals.events` no longer carries the proposal's
+  record.** An event is `{transition, ts, id, kind, status, created_at,
+  file, decided_at}`, never the payload, the evidence or the change: a
+  notification flow reads the rest with `GET /proposals`. A failed approval
+  emits `failed`.
+- **Breaking: the audit takes the actor from `X-Vejas-Actor` only on a
+  request that also carries `VEJAS_TOKEN`** (ADR-0045 point 6), the
+  credential an auth proxy holds, on every route that records an actor.
+  Without it, and on a runtime without `VEJAS_TOKEN`, the audit records the
+  channel, `panel`: a name anyone could send is not recorded as who decided.
 - **A version promoted in a cluster before this release stops running at
   the upgrade** (ADR-0021, amended). A version's key came from its flow's
   name and is now the flow's file path, hashed. The version watch evicts
@@ -283,6 +374,14 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   them word for word, and a unit test fails when they drift apart.
 
 ### Security
+- **Breaking: a proposal takes at most 512 KiB of JSON, its evidence included.** One
+  with 900 KiB of evidence was stored, and the queue's bucket had no bound
+  of age or size. Past the bound `vejas_propose` is refused with the size
+  of each part, and nothing is stored. A version's candidate counts in it,
+  so a version of a flow takes a little less than 512 KiB, where a
+  proposal took 1 MiB. A decision keeps the outcome or the
+  reason it records on the proposal within 4 KiB, cut and said so, and the
+  audit keeps it whole.
 - **A value cut short is masked whole.** A text cut inside a longer one ends
   what it kept with `…`: an error that names a value did already, and now an
   excerpt of an answer in an error and a dry run's answer do too. Wherever

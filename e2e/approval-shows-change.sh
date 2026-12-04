@@ -169,9 +169,10 @@ print(json.dumps({"kind": "set_literal", "payload": {"file": sys.argv[1], "name"
 }
 # the id of the proposal vejas_propose answered
 id_of(){ printf '%s' "${1#OK }" | python3 -c 'import json, sys; print(json.load(sys.stdin)["id"])' 2>/dev/null; }
-# a proposal as GET /proposals shows it, into $S/p.json; its status printed
+# a proposal as GET /proposals shows it, into $S/p.json; its status printed.
+# In governed mode the queue is read with the approval token (ADR-0045).
 fetch(){
-  curl -s "$H/proposals" | python3 -c 'import json, sys
+  curl -s -H "X-Approval-Token: $HUMAN" "$H/proposals" | python3 -c 'import json, sys
 p = next((p for p in json.load(sys.stdin)["proposals"] if p["id"] == sys.argv[1]), {})
 json.dump(p, open(sys.argv[2], "w"))
 print(p.get("status", "none"))' "$1" "$S/p.json"
@@ -592,7 +593,8 @@ def post(path, body, headers):
     except urllib.error.HTTPError as e:
         return e.code
 def get(pid):
-    with urllib.request.urlopen(H + "/proposals", timeout=60) as r:
+    req = urllib.request.Request(H + "/proposals", headers={"X-Approval-Token": HUMAN})
+    with urllib.request.urlopen(req, timeout=60) as r:
         return next(p for p in json.load(r)["proposals"] if p["id"] == pid)
 def sha(p):
     text = "\n".join([p["kind"] + " " + p["payload"]["file"]] + [l[0] + "".join("hidden" if x is None else x for x in l[1]) for l in p["change"]["lines"]])

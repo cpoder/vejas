@@ -981,8 +981,19 @@ function markRail() {
   }
 }
 function renderReviewCount() {
-  const n = S.dlq.length + S.proposals.filter(p => p.status === 'pending').length;
   const el = $('#review-count');
+  // In governed mode the queue is read with the approval token (ADR-0045
+  // point 8): until this tab holds it, the pill shows a key, not a count it
+  // cannot know.
+  if (QUEUE_LOCKED) {
+    el.innerHTML = '<svg class="i" aria-hidden="true"><use href="#i-key"/></svg>';
+    el.title = 'The queue is read with the approval token: enter it on this page';
+    el.setAttribute('aria-label', 'the approval token is needed to read the queue');
+    el.hidden = false;
+    return;
+  }
+  el.removeAttribute('title'); el.removeAttribute('aria-label');
+  const n = S.dlq.length + S.proposals.filter(p => p.status === 'pending').length;
   // at most three characters, the width the pill keeps
   el.textContent = n > 99 ? '99+' : n; el.hidden = !n;
 }
@@ -2194,6 +2205,9 @@ let REVIEW = null;
 // Whether the dead letters and the proposals were read once: a page drawn
 // before that is drawn again, whole, by the poll that first reads them.
 let REVIEW_READ = false;
+// Whether the runtime refused the queue to this page: in governed mode it is
+// read with the approval token, or VEJAS_TOKEN (ADR-0045 point 8).
+let QUEUE_LOCKED = false;
 // The approval the confirmation is bound to, taken at Approve's first click:
 // the id, the SHA-256 of the change the card showed, what it names, when it opened.
 let CONFIRM = null;
@@ -2270,7 +2284,7 @@ function reviewDraw(body) {
   const rows = was ? was.rows : S.dlq;
   const later = was ? [...was.later, ...pending.filter(p => !was.proposals.has(p.id)).map(p => ({p})),
                        ...S.dlq.filter(d => !was.dlq.has(Number(d.seq))).map(d => ({d}))] : [];
-  const props = was ? was.props : !!S.proposals.length;
+  const props = was ? was.props : !!S.proposals.length || QUEUE_LOCKED;
   const laterCards = later.filter(x => x.p).map(x => x.p);
   REVIEW = {cards, rows, later, props, read: REVIEW_READ,
             proposals: new Map([...cards, ...laterCards].map(p => [p.id, status.get(p.id) || 'gone'])),
@@ -2279,7 +2293,7 @@ function reviewDraw(body) {
   const fresh = $('#review-new');
   if (fresh) fresh.innerHTML = '';
   if (!REVIEW_READ) { body.innerHTML = '<p class="muted">Reading what needs a person…</p>'; return; }
-  if (!cards.length && !rows.length && !later.length && !S.proposals.length) {
+  if (!cards.length && !rows.length && !later.length && !S.proposals.length && !QUEUE_LOCKED) {
     body.innerHTML = `<div class="empty">${icon('inbox')}<p><b>Nothing to review.</b> Changes agents propose, and events that could not be handled, land here.</p></div>`;
     return;
   }
@@ -2290,8 +2304,9 @@ function reviewDraw(body) {
   if (props) {
     html += `<section class="section" style="margin-top:0"><h2>Changes proposed by agents <span class="count">${pending.length}</span></h2>
       ${intro}
+      ${QUEUE_LOCKED ? '<p class="bad">In governed mode the queue is read with the approval token: enter it above, then press Enter.</p>' : ''}
       ${cards.length ? `<div class="list">${cards.map(proposalCard).join('')}</div>`
-        : '<p class="muted">None when the page opened.</p>'}
+        : QUEUE_LOCKED ? '' : '<p class="muted">None when the page opened.</p>'}
     </section>`;
   }
   html += `<section class="section"${html ? '' : ' style="margin-top:0"'}><h2>Dead letters <span class="count">${S.dlq.length}</span></h2>
@@ -2308,7 +2323,7 @@ function reviewDraw(body) {
   }
   const decided = S.proposals.filter(p => p.status !== 'pending' && !REVIEW.proposals.has(p.id)).slice(0, 8);
   if (decided.length) {
-    html += `<section class="section"><details class="more" data-key="decided"><summary>Changes decided recently</summary><ul class="history">${decided.map(p => `<li>${proposalChange(p)}: <b class="${p.status === 'approved' ? '' : p.status === 'expired' ? 'bad' : 'muted'}">${esc(p.status)}</b>${p.decided_by ? ` by <code>${esc(p.decided_by)}</code>` : ''}</li>`).join('')}</ul></details></section>`;
+    html += `<section class="section"><details class="more" data-key="decided"><summary>Changes decided recently</summary><ul class="history">${decided.map(p => `<li>${proposalChange(p)}: <b class="${p.status === 'approved' ? '' : p.status === 'expired' || p.status === 'failed' ? 'bad' : 'muted'}">${esc(p.status)}</b>${p.decided_by ? ` by <code>${esc(p.decided_by)}</code>` : ''}${p.reason ? ` <span class="muted">${esc(p.reason)}</span>` : ''}</li>`).join('')}</ul></details></section>`;
   }
   const restore = holdPlace(body);
   body.innerHTML = html;
@@ -2321,6 +2336,8 @@ function reviewDraw(body) {
   }
   const tok = $('#approval-token');
   if (tok) tok.addEventListener('input', ev => { approvalToken = ev.target.value.trim(); });
+  // the queue the runtime refused is read again with the token entered
+  if (tok) tok.addEventListener('change', () => { if (QUEUE_LOCKED) pollReview(); });
 }
 // In governed mode a replay, a discard or a connector test is a human act
 // (ADR-0024): the server answers 409 or 401 and the approval token goes with the
@@ -2537,14 +2554,30 @@ async function pollEvents() {
     if (el && f) rewrite(el, flowLede(f));
   }
 }
+// The queue is read with the credentials this page holds: in governed mode
+// the runtime refuses it without one (ADR-0045 point 8), and the review page
+// asks for the approval token. A queue refused keeps what was read of it.
+const queueHeaders = () => ({...(approvalToken ? {'X-Approval-Token': approvalToken} : {}),
+  ...(writeToken ? {Authorization: `Bearer ${writeToken}`} : {})});
 async function pollReview() {
+  let opened = false;
   try {
-    const [d, p] = await Promise.all([getJSON('/dlq'), PUBLIC ? {proposals: []} : getJSON('/proposals')]);
-    S.dlq = d.dead_letters || []; S.proposals = p.proposals || [];
+    const [d, q] = await Promise.all([getJSON('/dlq'), PUBLIC ? null : fetch('/proposals', {headers: queueHeaders()})]);
+    const locked = !!q && q.status === 401;
+    if (q && !locked && !q.ok) return;
+    const p = q && !locked ? await q.json() : null;
+    opened = QUEUE_LOCKED && !locked;
+    S.dlq = d.dead_letters || [];
+    if (!locked) S.proposals = (p && p.proposals) || [];
+    QUEUE_LOCKED = locked;
     REVIEW_READ = true;
   } catch { return; }
   renderReviewCount();
-  if (SHOWN && SHOWN.page === 'review') reviewRefresh();
+  if (SHOWN && SHOWN.page === 'review') {
+    // the queue read at last: the page is drawn again, as when it opens
+    if (opened) REVIEW = null;
+    reviewRefresh(opened);
+  }
 }
 // A live promote superseded by a git deploy (ADR-0021). Not on the review
 // page, where the banner would move the cards under the pointer: it shows when

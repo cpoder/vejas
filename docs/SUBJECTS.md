@@ -84,5 +84,8 @@ anything else. Both carry metadata the runtime wrote itself.
   ts, unit, subject, attempts, version, count}`, at most one per unit per
   `VEJAS_DLQ_EVENT_SECS`, with `count` for the letters it stands for. Never the
   payload or the error text.
-- `vx.proposals.events`: a proposal changed state (ADR-0024). `{transition, ts,
-  proposal}`.
+- `vx.proposals.events`: a proposal changed state (ADR-0024, ADR-0045 point
+  8). `{transition, ts, id, kind, status, created_at, file, decided_at}`,
+  `transition` one of `submitted`, `approved`, `failed`, `rejected` and
+  `expired`; `decided_at` once decided. Never the payload, the evidence or
+  the change: a notification reads them with `GET /proposals`.
