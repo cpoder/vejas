@@ -26,6 +26,9 @@ jobs:
       - name: The KV read a compare-and-delete stands on, against a real server (ADR-0021)
         run: cargo test --manifest-path sdk/Cargo.toml an_entry_gives_the_revision -- --ignored
 
+      - name: The bounds of a bucket that exists, against a real server (ADR-0045 point 8)
+        run: cargo test --manifest-path sdk/Cargo.toml a_bucket_takes_its_bounds -- --ignored
+
       - name: IBM MQ on the crate
         run: cargo test --manifest-path connectors/mq/Cargo.toml
 
@@ -193,6 +196,8 @@ jobs:
         run: e2e/overlay-reads.sh
       - name: A person approves the change they read, all of it (ADR-0024)
         run: e2e/approval-shows-change.sh
+      - name: The proposal queue holds across instances, bounded (ADR-0045 point 8)
+        run: e2e/proposal-queue.sh
       - name: An emit subject cannot carry protocol
         run: e2e/emit-subject.sh
       - name: http-in survives a burst and a thread limit

@@ -261,8 +261,9 @@ equal, and keeps `/mcp` closed without the agent's. Then, validated live:
    The proposal lands `pending`, pinned to the current baseline hash; if a
    deploy or promote moves the baseline first, it **expires loudly** rather
    than landing on a base the evidence never saw.
-3. The queue is one list for everyone — `GET /proposals`, the panel card, or
-   the agent's read-only `vejas_proposals`. Each proposal carries the change
+3. The queue is one list for everyone — `GET /proposals` (with
+   `VEJAS_TOKEN` or `X-Approval-Token`), the panel card, or the agent's
+   read-only `vejas_proposals`. Each proposal carries the change
    approving it writes, computed when it was submitted. The panel shows that
    change whole before Approve, then the evidence, and flags
    **"no evidence"** loudly when absent.
@@ -277,7 +278,9 @@ equal, and keeps `/mcp` closed without the agent's. Then, validated live:
 Every transition emits on `vx.proposals.events` — so "notify on-call when a
 proposal is pending" is just a flow, routed to Slack or PagerDuty with the
 connectors above. No notification subsystem; the platform routes its own
-governance.
+governance. The event names the proposal, its kind, its file, its status and
+the times, never what it changes: the page links to the panel, where the
+change is read.
 
 ## Correcting meaning, in plain words
 

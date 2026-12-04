@@ -62,21 +62,31 @@ pub fn key_for(file: &str) -> String {
 }
 
 /// What the overlay readers and evictions need of the bucket: a read with the
-/// revision it saw, a write, and a delete on a revision. `bus::Kv` in the
-/// runtime.
+/// revision it saw, a write, a write over the entry a read saw, and a delete
+/// on a revision. `bus::Kv` in the runtime.
 pub trait Store {
     fn entry(&self, key: &str) -> Result<Option<(Vec<u8>, u64)>, String>;
     fn put(&self, key: &str, value: &str) -> Result<u64, String>;
+    /// A write only over the entry `expected` names, its revision, or where
+    /// there is none (`None`): refused when another write came since.
+    fn put_if(&self, key: &str, value: &str, expected: Option<u64>) -> Result<u64, String>;
     fn delete_if(&self, key: &str, revision: u64) -> Result<(), String>;
 }
 
 impl Store for bus::Kv {
     fn entry(&self, key: &str) -> Result<Option<(Vec<u8>, u64)>, String> {
-        bus::Kv::entry(self, key).map(|entry| entry.map(|(value, revision)| (value.to_vec(), revision)))
+        bus::Kv::entry(self, key).map(|entry| entry.map(|entry| (entry.value.to_vec(), entry.revision)))
     }
 
     fn put(&self, key: &str, value: &str) -> Result<u64, String> {
         bus::Kv::put(self, key, value)
+    }
+
+    fn put_if(&self, key: &str, value: &str, expected: Option<u64>) -> Result<u64, String> {
+        match expected {
+            Some(revision) => bus::Kv::update(self, key, value, revision),
+            None => bus::Kv::create(self, key, value),
+        }
     }
 
     fn delete_if(&self, key: &str, revision: u64) -> Result<(), String> {
@@ -95,12 +105,19 @@ pub fn open_store(js: &bus::JetStream) -> Option<bus::Kv> {
     })
 }
 
+/// The entry under a flow's file's key, if there is one, with the revision it
+/// was read at, and the overlay it holds: the record that names this file.
+fn entry_of<S: Store + ?Sized>(store: &S, file: &str) -> Option<(Option<Value>, u64)> {
+    let (value, revision) = store.entry(&key_for(file)).ok()??;
+    let record = serde_json::from_slice::<Value>(&value).ok().filter(|record| record["file"].as_str() == Some(file));
+    Some((record, revision))
+}
+
 /// The overlay promoted over a flow's file, if there is one, with the revision
 /// it was read at: the record under the file's key that names this file.
 fn overlay_of<S: Store + ?Sized>(store: &S, file: &str) -> Option<(Value, u64)> {
-    let (value, revision) = store.entry(&key_for(file)).ok()??;
-    let record = serde_json::from_slice::<Value>(&value).ok()?;
-    (record["file"].as_str() == Some(file)).then_some((record, revision))
+    let (record, revision) = entry_of(store, file)?;
+    Some((record?, revision))
 }
 
 /// The current overlay of a flow's file, if any (the parsed snapshot value).
@@ -121,7 +138,12 @@ pub fn put_version<S: Store + ?Sized>(
     actor: &str,
     ts: u64,
 ) -> Result<u64, String> {
-    let record = json!({
+    store.put(&key_for(file), &version_record(file, flow, source, parent_hash, actor, ts).to_string())
+}
+
+/// A version's record, as `put_version` writes it.
+pub fn version_record(file: &str, flow: &str, source: &str, parent_hash: &str, actor: &str, ts: u64) -> Value {
+    json!({
         "file": file,
         "flow": flow,
         "source": source,
@@ -129,8 +151,22 @@ pub fn put_version<S: Store + ?Sized>(
         "hash": hash_content(source),
         "actor": actor,
         "ts": ts,
-    });
-    store.put(&key_for(file), &record.to_string())
+    })
+}
+
+/// Publish a version's `record` only over the entry `expected` names, the
+/// revision under the file's key when the source it replaces was read (None:
+/// there was none). Of two writes made against one read, a promote's or an
+/// approval's, on one instance or two, one is written and the other refused
+/// with why (ADR-0045 point 6).
+pub fn put_version_if<S: Store + ?Sized>(store: &S, record: &Value, expected: Option<u64>) -> Result<u64, String> {
+    let file = record["file"].as_str().ok_or("a version names its file")?;
+    store.put_if(&key_for(file), &record.to_string(), expected).map_err(|e| {
+        format!(
+            "the version of {file} changed since the source it replaces was read, a promote or an \
+             approval on this instance or another: nothing was written ({e})"
+        )
+    })
 }
 
 /// What `resolve_source` found.
@@ -172,9 +208,26 @@ pub fn recent_evictions() -> Vec<Value> {
 /// the flow's supervisor needs to evict it. `file` is the flow's path from the
 /// root, as `key_for` takes it.
 pub fn resolve_source<S: Store + ?Sized>(store: Option<&S>, file: &str, baseline: &str) -> (String, Outcome) {
-    let Some((record, revision)) = store.and_then(|store| overlay_of(store, file)) else {
-        return (baseline.to_string(), Outcome::Baseline);
+    let (source, outcome, _) = resolve_source_at(store, file, baseline);
+    (source, outcome)
+}
+
+/// `resolve_source`, and the revision of the entry under the file's key it
+/// read, which a write that replaces that source expects (`put_version_if`):
+/// None when there was none. One read gives both.
+pub fn resolve_source_at<S: Store + ?Sized>(store: Option<&S>, file: &str, baseline: &str) -> (String, Outcome, Option<u64>) {
+    let read = store.and_then(|store| entry_of(store, file));
+    let at = read.as_ref().map(|(_, revision)| *revision);
+    let Some((record, revision)) = read.and_then(|(record, revision)| Some((record?, revision))) else {
+        return (baseline.to_string(), Outcome::Baseline, at);
     };
+    let (source, outcome) = resolved(record, revision, baseline);
+    (source, outcome, at)
+}
+
+/// What an overlay `record`, read at `revision`, makes of a file whose
+/// source is `baseline` (`resolve_source`).
+fn resolved(record: Value, revision: u64, baseline: &str) -> (String, Outcome) {
     let parent = record["parent"].as_str().unwrap_or("").to_string();
     let base_hash = hash_content(baseline);
     match record["source"].as_str() {
@@ -266,6 +319,13 @@ mod tests {
             Ok(self.last.get())
         }
 
+        fn put_if(&self, key: &str, value: &str, expected: Option<u64>) -> Result<u64, String> {
+            if self.entries.borrow().get(key).map(|(_, last)| *last) != expected {
+                return Err("wrong last sequence".into());
+            }
+            self.put(key, value)
+        }
+
         fn delete_if(&self, key: &str, revision: u64) -> Result<(), String> {
             let mut entries = self.entries.borrow_mut();
             match entries.get(key) {
@@ -287,6 +347,32 @@ mod tests {
 
     fn level_of(source: &str) -> &str {
         source.rsplit("LEVEL = ").next().unwrap().trim()
+    }
+
+    #[test]
+    fn a_version_written_against_a_read_is_refused_once_another_came() {
+        let store = Bucket::default();
+        // no entry: of two writes made against that read, one is written
+        let (_, _, at) = resolve_source_at(Some(&store), ROUTE, V1);
+        assert_eq!(at, None);
+        let two = version_record(ROUTE, "flow:route", PROMOTED, &hash_content(V1), "panel", 1);
+        let three = version_record(ROUTE, "flow:route", "source \"vx.in\"\nLEVEL = 3\n", &hash_content(V1), "panel", 1);
+        put_version_if(&store, &two, at).unwrap();
+        let refused = put_version_if(&store, &three, at).unwrap_err();
+        assert!(refused.contains("changed since the source it replaces was read"), "{refused}");
+        let (source, outcome, at) = resolve_source_at(Some(&store), ROUTE, V1);
+        assert_eq!(level_of(&source), "2");
+        assert!(matches!(outcome, Outcome::Overlay));
+        // over the entry read: written, and a write against the older read is not
+        put_version_if(&store, &three, at).unwrap();
+        assert!(put_version_if(&store, &two, at).is_err());
+        assert_eq!(level_of(&resolve_source(Some(&store), ROUTE, V1).0), "3");
+        // a stale overlay is an entry too: a write expects its revision
+        let (source, outcome, stale) = resolve_source_at(Some(&store), ROUTE, V5);
+        assert_eq!(level_of(&source), "5");
+        assert!(matches!(outcome, Outcome::Stale { .. }));
+        assert!(put_version_if(&store, &two, None).is_err());
+        put_version_if(&store, &two, stale).unwrap();
     }
 
     #[test]

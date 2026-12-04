@@ -1,7 +1,8 @@
 # 0045 — A tool reads at once, and a tool that acts waits for a human
 
-- Status: Accepted. Point 9 is built (#92, #94), and parts of points 7
-  and 8; the rest is not.
+- Status: Accepted. Point 9 is built (#92, #94), point 8 for the kinds
+  `set_literal` and `version` (step 1 of point 10), and part of point 7; the
+  rest is not.
 - Date: 2026-12-03
 - Amends: ADR-0006 (what calling a tool does), ADR-0024 (a new kind in the
   queue, atomic transitions, retention)

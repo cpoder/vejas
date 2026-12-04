@@ -155,7 +155,7 @@ impl Bucket {
         };
         let kv = self
             .js
-            .key_value(&bus::KvConfig { bucket: self.name.clone(), history: 1, max_age })
+            .key_value(&bus::KvConfig { bucket: self.name.clone(), history: 1, max_age, ..Default::default() })
             .ok_or_else(|| format!("the bucket {} could not be opened", self.name))?;
         state.max_age = max_age;
         state.checked = Some(now);

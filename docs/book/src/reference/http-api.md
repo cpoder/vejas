@@ -20,7 +20,7 @@ is given as its start.
 |---|---|---|
 | `Authorization: Bearer <token>` | every mutating route, and `/mcp` | Write protection, when `VEJAS_TOKEN` is set. `/mcp` takes `VEJAS_TOKEN` or `VEJAS_AGENT_TOKEN`, and in governed mode `VEJAS_AGENT_TOKEN` alone. |
 | `X-Approval-Token: <token>` | `/proposals/{id}/approve\|reject`; in governed mode `/dlq/replay\|purge`, `/hold/release\|probe`, `/connectors/test` | The human approval credential, distinct from `VEJAS_TOKEN` (ADR-0024). |
-| `X-Vejas-Actor: <id>` | any mutating route | *Optional.* Records **who** made the change in the audit trail; absent, the actor is `panel`. The enterprise auth proxy sets it after authenticating a user (ADR-0030) — useful open too, for a single operator naming themselves. Trimmed, capped at 128 chars. |
+| `X-Vejas-Actor: <id>` | any mutating route | *Optional.* Records **who** made the change in the audit trail, on a request that also carries `Authorization: Bearer <VEJAS_TOKEN>`, the credential the enterprise auth proxy holds; it sets the header after authenticating a user (ADR-0030, ADR-0045 point 6). Without that credential, or without the header, the actor is `panel`. Trimmed, capped at 128 chars. |
 
 ## Health & introspection
 
@@ -72,8 +72,8 @@ is given as its start.
 
 | Route | Purpose |
 |---|---|
-| `GET /proposals` | The proposal queue. Each proposal carries `change`: the line diff approving writes (`lines`), and the SHA-256 of its text (`sha256`). |
-| `POST /proposals/{id}/approve` · `/reject` | Human decision — requires `X-Approval-Token` (distinct credential). Approve takes `{"diff_sha256": "<hex>"}`, the SHA-256 of the change shown: without it the approval is refused (422), and with another one, on a source that moved, or on a change to a masked value, the proposal expires (422). Approvals of one file run one at a time. |
+| `GET /proposals` | The proposal queue. Each proposal carries `change`: the line diff approving writes (`lines`), and the SHA-256 of its text (`sha256`). Its `status` is `pending`, `approving`, `approved`, `failed`, `rejected` or `expired`; a failed or expired one says why in `reason`. In governed mode it takes `VEJAS_TOKEN` or `X-Approval-Token`, and answers 401 without either. |
+| `POST /proposals/{id}/approve` · `/reject` | Human decision — requires `X-Approval-Token` (distinct credential). Approve takes `{"diff_sha256": "<hex>"}`, the SHA-256 of the change shown: without it the approval is refused (422), and with another one, on a source that moved, or on a change to a masked value, the proposal expires (422). Approvals of one file run one at a time. Of two decisions at once, on one instance or two, one is taken and the other is refused (422) with what the proposal became. |
 
 ## Curation & provisioning
 

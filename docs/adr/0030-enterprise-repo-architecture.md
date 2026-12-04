@@ -85,6 +85,13 @@ it lands **with the authproxy, in increment 1**:
   real once identities exist. Not a hook: a header the audit already writes just
   learns to read.
 
+  *Amended by ADR-0045 (points 6 and 8, 2026-12-04):* the audit records the
+  header only on a request that also carries `VEJAS_TOKEN`, the credential the
+  proxy holds. A name anyone could send is not recorded as who decided, so
+  without that credential, and on a runtime without `VEJAS_TOKEN`, the actor
+  is the channel (`panel`). A solo operator names themselves by sending
+  `VEJAS_TOKEN` with it.
+
 Every *other* seam is added just-in-time, lands in the **public** core, stays
 useful open, and is never a closed appendage. If a future need cannot be met by
 a public-safe seam, that is the signal to re-examine the boundary in an ADR — not
