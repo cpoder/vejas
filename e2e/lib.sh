@@ -21,11 +21,23 @@ ports_free() {
   return 1
 }
 
-# cmd | matches [GREP OPTION]... PATTERN: succeeds when its input holds a line
-# that PATTERN matches, as `cmd | grep -q PATTERN` does, and reads that input to
-# its end. grep -q exits at the first match, so a writer with more to write
+# cmd | matches [-E] [-F] [-i] [-w] [-x] [--] PATTERN: succeeds when its input
+# holds a line that PATTERN matches, as `cmd | grep -q PATTERN` does, and reads
+# that input to its end. It reads its input and nothing else: given a file, or
+# any other option, it says so and fails with 2, as grep does on a bad pattern. grep -q exits at the first match, so a writer with more to write
 # dies of SIGPIPE, or fails on the closed pipe where SIGPIPE is ignored; under
 # pipefail the pipeline then fails though the text matched, and a check that something is absent, `! cmd | grep -q secret`,
 # passes though the secret is there. A script that sets pipefail pipes into
 # matches, never into grep -q; e2e/reads-all.sh holds every script to it.
-matches() { local rc=0; grep -q "$@" || rc=$?; cat >/dev/null; return "$rc"; }
+matches() {
+  local opts=() rc=0
+  while [[ ${1-} =~ ^-[EFiwx]+$ ]]; do opts+=("$1"); shift; done
+  [ "${1-}" = -- ] && shift
+  if [ $# -ne 1 ]; then
+    echo "matches takes -E -F -i -w -x, then one pattern, and reads its input: pipe into it" >&2
+    return 2
+  fi
+  grep -q ${opts[@]+"${opts[@]}"} -e "$1" || rc=$?
+  cat >/dev/null
+  return "$rc"
+}

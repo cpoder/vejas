@@ -10,6 +10,8 @@
 set -uo pipefail
 cd "$(dirname "$0")/.."
 . e2e/lib.sh
+S=$(mktemp -d)
+trap 'rm -rf "$S"' EXIT
 fail=0
 ok(){ echo "  ✓ $1"; }
 ko(){ echo "  ✗ $1"; fail=1; }
@@ -48,10 +50,30 @@ printf -- '-n\n' | matches -- '-n' && ok "-- ends the options" || ko "--"
 matches 'b' <<<"abc" && ok "a here-string is an input too" || ko "here-string"
 printf 'x\n' | matches '[' 2>/dev/null; CODE=$?
 [ "$CODE" = 2 ] && ok "a pattern grep refuses: 2" || ko "a pattern grep refuses: $CODE"
+printf 'x\n' > "$S/file"
+OUT=$(matches 'x' "$S/file" </dev/null 2>&1); CODE=$?
+[ "$CODE" = 2 ] && [[ "$OUT" == *"pipe into it"* ]] && ok "a file is refused, with why: 2" || ko "a file: $CODE, $OUT"
+OUT=$(printf 'x\n' | matches -c 'x' 2>&1); CODE=$?
+[ "$CODE" = 2 ] && [[ "$OUT" == *"takes -E -F -i -w -x"* ]] && ok "another option is refused, with why: 2" || ko "-c: $CODE, $OUT"
+printf -- '-n\n' | matches '-n' && ok "a pattern that starts with - is a pattern" || ko "a pattern that starts with -"
 
 echo "── every script that sets pipefail pipes into matches, never into grep -q (comments aside)"
+# a pipe into grep -q: one |, not the || of a list, which runs grep on its own
+PIPED='(^|[^|])\|&?[[:space:]]*grep[[:space:]]+(-[A-Za-z]*q[A-Za-z]*|--quiet|--silent)([[:space:]]|$)'
+# the samples name grep through G, so that the scan below does not find them here
+G=grep
+SAMPLES="a | $G -q x
+a |& $G -qE x
+  | $G -Fq x
+a | $G --quiet x
+a || $G -q x f
+a | $G -c x
+a | matches x"
+[ "$(grep -cE "$PIPED" <<<"$SAMPLES")" = 4 ] && ! grep -E "$PIPED" <<<"$SAMPLES" | matches -E '\|\||-c|matches' \
+  && ok "the scan finds the four pipes into grep -q, and not || grep -q, grep -c or matches" \
+  || ko "the scan reads the samples as: $(grep -E "$PIPED" <<<"$SAMPLES" | tr '\n' '|')"
 LEFT=$(find e2e -name '*.sh' -exec grep -l 'pipefail' {} + \
-  | xargs -r grep -nE '\|&?[[:space:]]*grep[[:space:]]+(-[A-Za-z]*q[A-Za-z]*|--quiet|--silent)([[:space:]]|$)' \
+  | xargs -r grep -nE "$PIPED" \
   | grep -vE '^[^:]+:[0-9]+:[[:space:]]*#')
 [ -z "$LEFT" ] && ok "none does" || ko "these still do:
 $LEFT"
