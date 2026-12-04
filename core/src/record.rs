@@ -3951,7 +3951,8 @@ mod tests {
         // each rule masked it up to where it ends one, and left the rest
         let cases = [
             ("Kr18&tail-late-0018", "user=bob&password=Kr18&tail-late-0018"),
-            ("Kc19;semi\nline-late-0019", "Authorization: Kc19;semi\nline-late-0019"),
+            // the line, which no other rule ends where it does
+            ("Kc19 x;semi\nline-late-0019", "Authorization: Kc19 x;semi\nline-late-0019"),
             ("Kj20&x\"quote-late-0020", "{\"password\": \"Kj20&x\"quote-late-0020\""),
             ("Ks21)paren-late-0021", "{'password': Ks21)paren-late-0021}"),
             ("Kf22,comma flag-late-0022", "run --password Kf22,comma flag-late-0022: exit 2"),
@@ -3964,7 +3965,8 @@ mod tests {
             let kept = Scrub::new().scrubbed(data, false).into_owned();
             assert!(kept.contains(MASKED) && !kept.contains(value), "{data}: {kept}");
             let shown = masked_again(&[value], &kept, false);
-            let part = (0..value.len() - 4).map(|i| &value[i..i + 5]).find(|part| shown.contains(part));
+            // a user's name in a URL is as short as the start the masks take out
+            let part = (0..=value.len() - PREFIX_MIN).map(|i| &value[i..i + PREFIX_MIN]).find(|part| shown.contains(part));
             assert_eq!(part, None, "{data}: {kept} gives {shown}");
         }
     }
@@ -4004,6 +4006,12 @@ mod tests {
         let value = "Kz37ab12-late-0037";
         assert_eq!(scrub(&[value]).scrubbed("seen Kz37Kz37ab", true), "seen Kz37");
         assert_eq!(masked_again(&[value], "seen Kz37Kz37ab", true), "seen Kz37");
+        // and so when a later pass finds what an earlier one left: `d`, the
+        // four values it holds taken out
+        let (a1, a2, a3, a4) = ("Kq1-first-a1-0001", "Kq1-first-a2-0002", "Kq1-first-a3-0003", "Kq1-first-a4-0004");
+        let d = format!("X4{a1}Y4{a2}Z4{a3}W4{a4}V4-end");
+        let kept = format!("X4{TAKEN_OUT}Y4{a2}Z4{TAKEN_OUT}W4{a4}V4-end, seen Kz37Kz37ab");
+        assert_eq!(masked_again(&[a1, a2, a3, a4, &d, value], &kept, true), format!("{TAKEN_OUT}, seen Kz37"));
     }
 
     #[test]
