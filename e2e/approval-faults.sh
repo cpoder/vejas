@@ -44,6 +44,7 @@
 #   BIN=path/to/vejas-runtime e2e/approval-faults.sh
 set -uo pipefail
 cd "$(dirname "$0")/.."
+. e2e/lib.sh
 
 # the newer of release and debug, as e2e/lease-handoff.sh picks it
 REL="core/target/release/vejas-runtime"; DBG="core/target/debug/vejas-runtime"

@@ -206,9 +206,9 @@ if grep -rqa -e "$VAULT_VALUE" -e hunter2 -e sk_live_canary -e at_canary_77 -e p
 else ok "no password, vault value, API key, camelCase token or pair value in the stream's files"; fi
 
 echo "── found by what it carries, over HTTP and MCP"
-curl -s "$H/traces?search=4711" | grep -q "\"trace_id\":\"$TA\"" && ok "GET /traces?search finds it" \
+curl -s "$H/traces?search=4711" | matches "\"trace_id\":\"$TA\"" && ok "GET /traces?search finds it" \
   || ko "search: $(curl -s "$H/traces?search=4711" | cut -c1-200)"
-mcp '{"search":"4711"}' | grep -q "$TA" && ok "vejas_trace finds it by search" || ko "vejas_trace search: $(mcp '{"search":"4711"}' | cut -c1-200)"
+mcp '{"search":"4711"}' | matches "$TA" && ok "vejas_trace finds it by search" || ko "vejas_trace search: $(mcp '{"search":"4711"}' | cut -c1-200)"
 mcp "{\"trace_id\":\"$TA\"}" > "$S/m.json"
 VERDICT=$(python3 - "$S/m.json" <<'PY'
 import json, sys
@@ -233,9 +233,9 @@ before=$(kept)
 nats -s $URL pub vx.rec.checked '{"order":"B-{{Count}}"}' --count 1200 > /dev/null 2>&1
 for _ in $(seq 1 150); do [ "$(( $(kept) - before ))" -ge 1200 ] && break; sleep 0.1; done
 for _ in $(seq 1 30); do
-  curl -s "$H/traces?search=B-1200&limit=5" | grep -q '"trace_id"' && break; sleep 0.2
+  curl -s "$H/traces?search=B-1200&limit=5" | matches '"trace_id"' && break; sleep 0.2
 done
-curl -s "$H/traces?search=B-1200&limit=5" | grep -q '"trace_id"' && ok "the newest of 1200 more records is found" \
+curl -s "$H/traces?search=B-1200&limit=5" | matches '"trace_id"' && ok "the newest of 1200 more records is found" \
   || ko "search stopped short: $(curl -s "$H/traces?search=B-1200" | cut -c1-160) (kept $(( $(kept) - before )))"
 in_stream=$(nats -s $URL stream info VEJAS_TRACES --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["state"]["messages"])')
 read_hops=$(curl -s "$H/traces?search=nothing-mentions-this" | python3 -c 'import json,sys; print(json.load(sys.stdin)["searched_hops"])')
@@ -253,16 +253,16 @@ for _ in $(seq 1 100); do [ "$(lost)" -ge 1 ] 2>/dev/null && break; sleep 0.1; d
 TC=6bf92f3577b34da6a3ce929d0e0e473a; PC=40f067aa0ba902bb
 for _ in $(seq 1 50); do nats -s $URL stream info VEJAS_TRACES > /dev/null 2>&1 && break; sleep 0.1; done
 nats -s $URL pub vx.rec.checked '{"order":"C-2"}' -H "traceparent:00-$TC-$PC-01" > /dev/null 2>&1
-for _ in $(seq 1 100); do curl -s "$H/traces/$TC" | grep -q 'flow:rec_store' && break; sleep 0.1; done
-curl -s "$H/traces/$TC" | grep -q 'flow:rec_store' \
+for _ in $(seq 1 100); do curl -s "$H/traces/$TC" | matches 'flow:rec_store' && break; sleep 0.1; done
+curl -s "$H/traces/$TC" | matches 'flow:rec_store' \
   && ok "removed by hand, the stream is back for the next records ($(lost) lost meanwhile, counted)" \
   || ko "no record after the stream was removed: $(curl -s "$H/traces/$TC" | cut -c1-160)"
 
 echo "── a caller's sampled-out trace leaves only its failures"
 TD=1bf92f3577b34da6a3ce929d0e0e4737; PD=10f067aa0ba902b8
 curl -s -X POST -H "traceparent: 00-$TD-$PD-00" -d '{"order":"D-4"}' "http://127.0.0.1:$IN/ingest/rec.in" > /dev/null
-for _ in $(seq 1 100); do curl -s "$H/events" | grep -q "$TD" && \
-  curl -s "$H/events?flow=flow:rec_store" | grep -q "$TD" && break; sleep 0.1; done
+for _ in $(seq 1 100); do curl -s "$H/events" | matches "$TD" && \
+  curl -s "$H/events?flow=flow:rec_store" | matches "$TD" && break; sleep 0.1; done
 sleep 0.5
 case "$(curl -s -o /dev/null -w '%{http_code}' "$H/traces/$TD")" in
   404) ok "a successful sampled-out trace is not kept";; *) ko "a sampled-out trace was kept";; esac
@@ -290,7 +290,7 @@ PY
 [ "$VERDICT" = ok ] && ok "each failed attempt is kept, the last one dead-lettered, the line that failed marked" || ko "failures: $VERDICT"
 
 echo "── counted"
-curl -s "$H/metrics" | grep -qE '^vejas_trace_records_total [1-9]' && ok "/metrics counts the records" \
+curl -s "$H/metrics" | matches -E '^vejas_trace_records_total [1-9]' && ok "/metrics counts the records" \
   || ko "metrics: $(curl -s "$H/metrics" | grep trace_records | head -3)"
 
 echo "── VEJAS_TRACES=off records nothing"

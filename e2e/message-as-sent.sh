@@ -99,18 +99,18 @@ TS=7a1b2c3d4e5f60718293a4b5c6d7e8f9; PS=0a1b2c3d4e5f6a7b
 # and one whose camelCase tells in the flow's spelling only
 A=$(post -X POST -H 'Content-Type: application/json' -H 'X-Request-ID: rq-7' -H 'X-Github-Event: push' -H 'X-Tenant: t1' \
   -H "traceparent: 00-$TS-$PS-01" "${HDRS[@]}" -H 'x-mfacode: mfa-e2e-SECRET' -d '{"query":"blue shoes"}' "$H/api/search/products?page=2")
-echo "$A" | grep -q '"query":"blue shoes"' && ok "a body field named query is the body's" || ko "query: $A"
-echo "$A" | grep -q '"page":"2"' && echo "$A" | grep -q '"kind":"products"' \
+echo "$A" | matches '"query":"blue shoes"' && ok "a body field named query is the body's" || ko "query: $A"
+echo "$A" | matches '"page":"2"' && echo "$A" | matches '"kind":"products"' \
   && ok "the query string in request.query, the path parameter a variable" || ko "page, kind: $A"
 D=$(post -X POST -H 'Content-Type: application/json' -d '{}' "$H/api/search/caf%C3%A9%20au%2Flait?page=2026-03-01T10%3A00%3A00.000Z+Z%2B")
-echo "$D" | grep -qF '"kind":"café au/lait"' && echo "$D" | grep -qF '"page":"2026-03-01T10:00:00.000Z Z+"' \
+echo "$D" | matches -F '"kind":"café au/lait"' && echo "$D" | matches -F '"page":"2026-03-01T10:00:00.000Z Z+"' \
   && ok "a path parameter and the query arrive decoded" || ko "decoded: $D"
-echo "$A" | grep -q '"method":"POST"' && echo "$A" | grep -q '"path":"/search/products"' \
+echo "$A" | matches '"method":"POST"' && echo "$A" | matches '"path":"/search/products"' \
   && ok "request has the method and the path" || ko "request: $A"
 GOT=$(python3 -c 'import json, sys; print(" ".join(sorted(json.loads(sys.argv[1].rsplit(" ", 1)[0])["headers"])))' "$A" 2>/dev/null)
 [ "$GOT" = "accept content-type user-agent x-github-event x-request-id" ] \
   && ok "the headers: those that say what the request is, and the one API_HEADERS names" || ko "headers: $GOT ($A)"
-! echo "$A" | grep -q 'e2e-SECRET' && ok "none of the $((${#CREDS[@]} + 1)) that carry a credential, three of them named by API_HEADERS" \
+! echo "$A" | matches 'e2e-SECRET' && ok "none of the $((${#CREDS[@]} + 1)) that carry a credential, three of them named by API_HEADERS" \
   || ko "credentials: $A"
 traced $TS "$S/search.json"
 python3 - "$S/search.json" <<'PY' && ok "the trace record masks the header the flow named, says which it was not given, and holds no credential" \
@@ -132,7 +132,7 @@ A=$(post "$H/api/ping")
 
 echo "── a body that is not JSON"
 A=$(post -X POST -d 'not json' "$H/api/bulk")
-echo "$A" | grep -q "the request's body is not JSON" && echo "$A" | grep -q ' 400$' \
+echo "$A" | matches "the request's body is not JSON" && echo "$A" | matches ' 400$' \
   && ok "400 for a flow that does not read unreadable" || ko "bulk not JSON: $A"
 A=$(post -X POST -d 'a=1&b=2' "$H/api/form")
 [ "$A" = '{"base64":null,"text":"a=1&b=2"} 200' ] && ok "a flow that reads unreadable takes it, as text: $A" || ko "form: $A"
@@ -140,7 +140,7 @@ python3 -c 'import sys; open(sys.argv[1], "wb").write(b"{\"password\":\"hunter2-
 B64=$(base64 -w0 < "$S/latin1")
 TB=8b2c3d4e5f60718293a4b5c6d7e8f9a0; PB=1b2c3d4e5f6a7b8c
 A=$(post -X POST -H "traceparent: 00-$TB-$PB-01" --data-binary @"$S/latin1" "$H/api/form")
-echo "$A" | grep -qF "\"base64\":\"$B64\"" && echo "$A" | grep -q '"text":null' \
+echo "$A" | matches -F "\"base64\":\"$B64\"" && echo "$A" | matches '"text":null' \
   && ok "bytes that are not UTF-8 come in base64, and only so" || ko "not UTF-8: $A"
 traced $TB "$S/form.json"
 [ "$(hops "$S/form.json")" -ge 1 ] && grep -q '<masked>' "$S/form.json" && ! grep -qF "$B64" "$S/form.json" && ! grep -q 'hunter2' "$S/form.json" \
@@ -150,7 +150,7 @@ python3 -c 'import sys; open(sys.argv[1], "wb").write("id=7&note=hello".encode("
 B16=$(base64 -w0 < "$S/utf16")
 TU=9c3d4e5f60718293a4b5c6d7e8f9a0b1; PU=2c3d4e5f6a7b8c9d
 A=$(post -X POST -H "traceparent: 00-$TU-$PU-01" --data-binary @"$S/utf16" "$H/api/form")
-echo "$A" | grep -qF "\"base64\":\"$B16\"" && echo "$A" | grep -q '"text":null' \
+echo "$A" | matches -F "\"base64\":\"$B16\"" && echo "$A" | matches '"text":null' \
   && ok "UTF-16 comes in base64 too, not as a text" || ko "UTF-16: $A"
 traced $TU "$S/utf16.json"
 [ "$(hops "$S/utf16.json")" -ge 1 ] && grep -q '<masked>' "$S/utf16.json" && ! grep -qF "$B16" "$S/utf16.json" \
@@ -158,12 +158,12 @@ traced $TU "$S/utf16.json"
 # a fixed-width record its NULs pad: a text
 python3 -c 'import sys; open(sys.argv[1], "wb").write(b"CUST0001Dupont" + bytes(14) + b"Paris" + bytes(15) + b"000123")' "$S/padded"
 A=$(post -X POST --data-binary @"$S/padded" "$H/api/form")
-echo "$A" | grep -q '"text":"CUST0001Dupont' && echo "$A" | grep -q '"base64":null' \
+echo "$A" | matches '"text":"CUST0001Dupont' && echo "$A" | matches '"base64":null' \
   && ok "a record its NULs pad comes as a text" || ko "padded: $A"
 # FIX, whose fields SOH delimits
 python3 -c 'import sys; open(sys.argv[1], "wb").write(b"8=FIX.4.2" + bytes([1]) + b"35=A" + bytes([1]) + b"49=SENDER" + bytes([1]) + b"98=0" + bytes([1]) + b"108=30" + bytes([1]))' "$S/fix"
 A=$(post -X POST --data-binary @"$S/fix" "$H/api/form")
-echo "$A" | grep -q '"text":"8=FIX.4.2' && echo "$A" | grep -q '"base64":null' \
+echo "$A" | matches '"text":"8=FIX.4.2' && echo "$A" | matches '"base64":null' \
   && ok "a FIX message comes as a text" || ko "fix: $A"
 API=$(curl -s -m 5 "$H/api/openapi.json")
 python3 - "$API" <<'PY' && ok "OpenAPI: any JSON, not required; any bytes for the flow that reads unreadable, a 400 for the others; the headers a flow is given" \
@@ -190,8 +190,8 @@ grep -q '"raw":"id=42;bad"' "$S/bus" && grep -q '"raw_base64":"aWQ9NDI7YmFk"' "$
   && ok "a flow that reads unreadable publishes its own reject, with the message as text and in base64" || ko "bus: $(cat "$S/bus")"
 grep -q '"id":"j1"' "$S/bus" && ok "and runs a JSON message as before" || ko "bus JSON: $(cat "$S/bus")"
 letters(){ curl -s -m 5 "$H/dlq" | python3 -c 'import json,sys; print(" ".join(d.get("last_error","")[:8] + ":" + d.get("unit","?") for d in json.load(sys.stdin)["dead_letters"]))'; }
-L=""; for _ in $(seq 1 50); do L=$(letters); echo "$L" | grep -q strict && break; sleep 0.1; done
-echo "$L" | grep -q "bad json:flow:strict" && ok "a flow that does not read it leaves it to the dead letters" || ko "letters: $L"
+L=""; for _ in $(seq 1 50); do L=$(letters); echo "$L" | matches strict && break; sleep 0.1; done
+echo "$L" | matches "bad json:flow:strict" && ok "a flow that does not read it leaves it to the dead letters" || ko "letters: $L"
 # UTF-16 on the bus: its NULs keep every mask from reading it as a text
 python3 -c 'import sys; open(sys.argv[1], "wb").write("password=hunter2-U16BUS&user=bob".encode("utf-16-le"))' "$S/u16bus"
 nats -s $URL pub vx.mas.strict --force-stdin < "$S/u16bus" > /dev/null 2>&1
@@ -200,7 +200,7 @@ curl -s -m 5 "$H/events?flow=flow%3Astrict" > "$S/strict_events"
 [ "$(grep -o 'bad json' "$S/dlq" | wc -l)" -ge 2 ] && grep -q '<masked>' "$S/strict_events" \
   && ! grep -qE 'h.u0000u.u0000n|hunter2' "$S/dlq" "$S/strict_events" \
   && ok "a dead letter of UTF-16 is masked whole, in /dlq and /events" || ko "UTF-16 letter: $(cut -c1-300 "$S/dlq") $(cut -c1-300 "$S/strict_events")"
-! echo "$L" | grep -q "flow:raw" && ok "the reading flow left no dead letter" || ko "letters: $L"
+! echo "$L" | matches "flow:raw" && ok "the reading flow left no dead letter" || ko "letters: $L"
 
 echo "── time travel runs a message that is not JSON"
 CAND=$(python3 -c 'import json; print(json.dumps({"file": "flows/raw.vjs", "candidate": "# flow: raw\nsource \"vx.mas.raw\"\nemit \"vx.mas.ok\", {id: id}\n", "n": 10}))')

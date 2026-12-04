@@ -276,7 +276,7 @@ curl -s -m 10 -X POST "$H/connectors/test" -H 'Content-Type: application/json' -
 DEAD="out_echo out_moved out_html out_json out_hook out_hook2 out_php out_net out_pyq out_pair out_hdr out_caphost"
 letters(){ curl -s -m 5 "$H/dlq" | python3 -c 'import json,sys; print(" ".join(sorted(d.get("unit","?") for d in json.load(sys.stdin)["dead_letters"])))'; }
 L=""; for _ in $(seq 1 200); do
-  L=$(letters); n=0; for u in $DEAD; do echo "$L" | grep -q "connector:$u\b" && n=$((n+1)); done
+  L=$(letters); n=0; for u in $DEAD; do echo "$L" | matches "connector:$u\b" && n=$((n+1)); done
   [ $n -eq 12 ] && break; sleep 0.1
 done
 # what the dead letter stream keeps at rest, unmasked: one line per letter,
@@ -375,7 +375,7 @@ for _ in $(seq 1 50); do grep -q "OTLP export: HTTP 302" "$S/rt.log" && break; s
 grep -q "OTLP export: HTTP 302 from 127.0.0.1:$API_PORT: a redirect, not followed, since the headers would go along" "$S/rt.log" \
   && ok "nor the OTLP exporter's" || ko "otlp: $(grep 'OTLP' "$S/rt.log" | head -2 | tr '\n' ' ')"
 M=$(curl -s -m 5 "$H/metrics")
-echo "$M" | grep -q '^vejas_spans_exported_total 0$' && echo "$M" | grep -q '^vejas_spans_dropped_total{reason="export_failed"} [1-9]' \
+echo "$M" | matches '^vejas_spans_exported_total 0$' && echo "$M" | matches '^vejas_spans_dropped_total{reason="export_failed"} [1-9]' \
   && ok "its spans are counted as dropped, none as exported" || ko "metrics: $(echo "$M" | grep 'vejas_spans_' | tr '\n' ' ')"
 [ ! -s "$S/far" ] && ok "the far host got no request, so no header and no token" || ko "the far host was reached: $(head -2 "$S/far" | tr '\n' ' ')"
 
@@ -386,7 +386,7 @@ done
 
 echo "── the poll envelope"
 E=$(grep -m1 '^{' "$S/env")
-echo "$E" | grep -q "\"endpoint\":\"$A/ok\"" && ok "its endpoint is the URL without its query" || ko "envelope: $E"
+echo "$E" | matches "\"endpoint\":\"$A/ok\"" && ok "its endpoint is the URL without its query" || ko "envelope: $E"
 
 [ $fail -eq 0 ] && echo "HTTP CONNECTORS KEEP SECRETS" || echo "HTTP CONNECTORS LEAK — do not ship"
 exit $fail

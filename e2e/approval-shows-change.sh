@@ -48,6 +48,7 @@
 #   BIN=path/to/vejas-runtime e2e/approval-shows-change.sh
 set -uo pipefail
 cd "$(dirname "$0")/.."
+. e2e/lib.sh
 
 # the newer of release and debug, as e2e/lease-handoff.sh picks it
 REL="core/target/release/vejas-runtime"; DBG="core/target/debug/vejas-runtime"
@@ -226,7 +227,7 @@ audit(){
 expired_audited(){
   local _
   for _ in $(seq 10); do
-    audit | grep '"proposal-expired"' | grep "\"$1\"" | grep -q "$2" && return 0
+    audit | grep '"proposal-expired"' | grep "\"$1\"" | matches "$2" && return 0
     sleep 0.5
   done
   return 1
@@ -505,7 +506,7 @@ fetch "$ID" > /dev/null
 C=$(approve "$ID" "{\"diff_sha256\":\"$(sha_of "$S/p.json")\"}")
 [ "$C" = 200 ] && ok "approved ($C)" || ko "approving with the right SHA-256 answered $C: $(head -c 200 "$S/body")"
 cmp -s "$R/flows/route.vjs" "$S/route.vjs" && ok "the file holds the candidate, byte for byte" || ko "flows/route.vjs is not the candidate"
-audit | grep '"proposal-approved"' | grep "\"$ID\"" | grep -q '"diff_sha256"' \
+audit | grep '"proposal-approved"' | grep "\"$ID\"" | matches '"diff_sha256"' \
   && ok "the approval's audit record names the SHA-256" || ko "the approval's audit record: $(audit | grep "\"$ID\"" | head -c 300)"
 
 echo "── a proposal that changes a value the panel masks is refused when submitted"
@@ -541,7 +542,7 @@ grep -qx -- '-PASSWORD_MIN_LENGTH = 12' "$S/lines" && grep -qx -- '+PASSWORD_MIN
 OUT=$(mcp vejas_propose "$(literal flows/hook.vjs ENDPOINTS - '[{"url": "https://elsewhere.example.com/in", "token": "tok-stays-1"}]')")
 ID=$(id_of "$OUT"); fetch "$ID" > /dev/null
 shown_lines "$S/p.json" > "$S/lines"
-if grep '^+ENDPOINTS = ' "$S/lines" | grep 'elsewhere\.example\.com/in' | grep -q '"token": *<hidden>' \
+if grep '^+ENDPOINTS = ' "$S/lines" | grep 'elsewhere\.example\.com/in' | matches '"token": *<hidden>' \
    && grep -qx -- '-ENDPOINTS = \[{url: "https://ok.example.com/in", token: <hidden>}\]' "$S/lines" \
    && ! grep -q 'tok-stays' "$S/lines"; then
   ok "a url beside a token: the url shows, the token is masked where it stands"
@@ -549,12 +550,12 @@ else
   ko "the url beside a token shows as: $(tr '\n' '|' < "$S/lines" | head -c 400) ${OUT:0:200}"
 fi
 C=$(approve "$ID" "{\"diff_sha256\":\"$(sha_of "$S/p.json")\"}")
-[ "$C" = 200 ] && grep '^ENDPOINTS = ' "$R/flows/hook.vjs" | grep 'elsewhere\.example\.com/in' | grep -q 'tok-stays-1' \
+[ "$C" = 200 ] && grep '^ENDPOINTS = ' "$R/flows/hook.vjs" | grep 'elsewhere\.example\.com/in' | matches 'tok-stays-1' \
   && ok "approving it writes the url, and the token as it was ($C)" || ko "approving the url answered $C: $(head -c 200 "$S/body")"
 OUT=$(mcp vejas_propose "$(literal services/conn.vjs CONN - '{"user": "u-2", "password": "pw-stays-3"}')")
 ID=$(id_of "$OUT"); fetch "$ID" > /dev/null
 shown_lines "$S/p.json" > "$S/lines"
-grep '^+CONN = ' "$S/lines" | grep '"u-2"' | grep -q '"password": *<hidden>' && ! grep -q 'pw-stays' "$S/lines" \
+grep '^+CONN = ' "$S/lines" | grep '"u-2"' | matches '"password": *<hidden>' && ! grep -q 'pw-stays' "$S/lines" \
   && ok "a user beside a password: the user shows, the password is masked" || ko "CONN shows as: $(tr '\n' '|' < "$S/lines" | head -c 300) ${OUT:0:200}"
 
 echo "── a payload rewritten in the store after the change was shown is refused at approval"
@@ -659,7 +660,7 @@ for spelling in flows//race.vjs flows/./race.vjs; do
     ko "$spelling and flows/race.vjs approved at once: $(grep -F "spell $spelling" "$S/race.out" | tr '\n' '|')"
   fi
 done
-ls -a "$R/flows" | grep -q '\.tmp$' && ko "a temporary file is left in flows/" || ok "no temporary file is left beside the file"
+ls -a "$R/flows" | matches '\.tmp$' && ko "a temporary file is left in flows/" || ok "no temporary file is left beside the file"
 
 echo "── a proposal kept under another name than its file's expires when listed"
 OUT=$(mcp vejas_propose "$(literal flows/race.vjs LEVEL - 41)")
@@ -748,7 +749,7 @@ shown_lines "$S/p.json" > "$S/lines"
 grep -qx -- '-LEVEL = 8' "$S/lines" && grep -qx -- '+LEVEL = 3' "$S/lines" && grep -qx -- ' VIP = true' "$S/lines" \
   && ok "the change reads against the version the flow runs" || ko "the change shown: $(tr '\n' '|' < "$S/lines" | head -c 300) ${OUT:0:200}"
 C=$(approve "$ID" "{\"diff_sha256\":\"$(sha_of "$S/p.json")\"}")
-if [ "$C" = 200 ] && overlay flow:over | grep -qx 'LEVEL = 3' && overlay flow:over | grep -qx 'VIP = true' \
+if [ "$C" = 200 ] && overlay flow:over | matches -x 'LEVEL = 3' && overlay flow:over | matches -x 'VIP = true' \
    && cmp -s "$R/flows/over.vjs" "$S/over.file"; then
   ok "approving writes a version of what was shown, and leaves the file ($C)"
 else
@@ -780,7 +781,7 @@ lines = json.load(open(sys.argv[1]))["change"]["lines"]
 print(",".join("".join(x or "" for x in l[1]) for l in lines if l[0] == "-"))' "$S/p.json")
 [ "$FROM" = "LEVEL = 8" ] && ok "the next change reads against the version the flow runs" || ko "the next change removes '$FROM'"
 C=$(approve "$ID" "{\"diff_sha256\":\"$(sha_of "$S/p.json")\"}")
-[ "$C" = 200 ] && overlay flow:route | grep -qx 'LEVEL = 9' && ok "approving it writes that version ($C)" \
+[ "$C" = 200 ] && overlay flow:route | matches -x 'LEVEL = 9' && ok "approving it writes that version ($C)" \
   || ko "the second approval answered $C: $(head -c 200 "$S/body"); the version holds $(overlay flow:route | grep '^LEVEL')"
 
 [ $fail -eq 0 ] && echo "AN APPROVAL WRITES THE CHANGE SHOWN" || echo "APPROVAL SCREEN REGRESSION — do not ship"

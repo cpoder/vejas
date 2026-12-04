@@ -35,6 +35,7 @@
 #   BIN=path/to/vejas-runtime e2e/proposal-queue.sh
 set -uo pipefail
 cd "$(dirname "$0")/.."
+. e2e/lib.sh
 
 # the newer of release and debug, as e2e/lease-handoff.sh picks it
 REL="core/target/release/vejas-runtime"; DBG="core/target/debug/vejas-runtime"
@@ -242,7 +243,7 @@ C=$(code -H "X-Approval-Token: $HUMAN" "$A/proposals")
 C=$(code -H "Authorization: Bearer $OPER" "$B/proposals")
 [ "$C" = 200 ] && ok "with VEJAS_TOKEN: 200" || ko "with VEJAS_TOKEN: $C $(head -c 200 "$S/body")"
 [ "$(status p-later-1)" = expired ] && [ "$(audits proposal-expired p-later-1)" = 1 ] \
-  && audit | grep '"proposal-expired"' | grep '"proposal":"p-later-1"' | grep -q 'is not one this release knows' \
+  && audit | grep '"proposal-expired"' | grep '"proposal":"p-later-1"' | matches 'is not one this release knows' \
   && ok "listing it expired the other record of a later release, audited with why" \
   || ko "p-later-1 is $(status p-later-1), audited $(audits proposal-expired p-later-1) times"
 python3 -c 'import json, sys

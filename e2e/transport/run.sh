@@ -343,13 +343,13 @@ for case_ in A B C D; do
   [ "$verdict" = "ok" ] && pass "$what" || bad "$what: ${verdict:-no verdict: $VERDICT}"
 done
 M=$(curl -s "http://127.0.0.1:$HTTP_P/metrics")
-if printf '%s' "$M" | grep -q 'vejas_spans_dropped_total{reason="queue_full"} 0' \
-   && printf '%s' "$M" | grep -q 'vejas_spans_dropped_total{reason="export_failed"} 0'; then
+if printf '%s' "$M" | matches 'vejas_spans_dropped_total{reason="queue_full"} 0' \
+   && printf '%s' "$M" | matches 'vejas_spans_dropped_total{reason="export_failed"} 0'; then
   pass "no span dropped"
 else
   bad "spans dropped: $(printf '%s' "$M" | grep vejas_spans_dropped_total | tr '\n' ' ')"
 fi
-if curl -s "http://127.0.0.1:$HTTP_P/events?flow=flow:t6_second" | grep -q "\"trace_id\":\"$TA\""; then
+if curl -s "http://127.0.0.1:$HTTP_P/events?flow=flow:t6_second" | matches "\"trace_id\":\"$TA\""; then
   pass "the event ring shows the trace id"
 else
   bad "the event ring has no trace id for event A"

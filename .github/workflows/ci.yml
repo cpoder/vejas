@@ -158,6 +158,8 @@ jobs:
           unzip -q nc.zip && sudo mv nats-*-linux-amd64/nats /usr/local/bin/
       - name: An e2e script stops on a port something already listens on (e2e/lib.sh)
         run: e2e/ports-free.sh
+      - name: An e2e check reads all of its input before it answers (e2e/lib.sh)
+        run: e2e/reads-all.sh
       - name: Credential-pattern profile (ADR-0017 decision pin)
         run: e2e/admission/pattern-bench.py
       - name: Build the AMQP connector (real-broker certification needs the binary)

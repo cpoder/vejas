@@ -43,7 +43,7 @@ until curl -sf -o /dev/null "$H/healthz"; do sleep 0.1; done
 for _ in $(seq 1 100); do
   curl -s -m 5 -H 'Content-Type: application/json' \
     -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"vejas_topology","arguments":{}}}' "$H/mcp" \
-    | grep -q 'flow:demo.*running\|running.*flow:demo' && break
+    | matches 'flow:demo.*running\|running.*flow:demo' && break
   sleep 0.1
 done
 sleep 1

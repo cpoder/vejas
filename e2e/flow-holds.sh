@@ -220,7 +220,7 @@ hold(){ curl -s -m 5 "$H/topology" | python3 -c 'import json,sys
 f = next(f for f in json.load(sys.stdin)["flows"] if f["name"] == sys.argv[1])
 h = f.get("hold") or {}
 print(f["status"], h.get("service"), h.get("behind"), h.get("subject"), h.get("probes", 0) > 0 or h.get("tries", 0) > 1)' "$1"; }
-held_until(){ for _ in $(seq 1 100); do hold "$1" | grep -q "^held" && return 0; sleep 0.1; done; return 1; }
+held_until(){ for _ in $(seq 1 100); do hold "$1" | matches "^held" && return 0; sleep 0.1; done; return 1; }
 event(){ msgs vx.flow.events | python3 -c 'import json,sys
 n = 0
 for l in sys.stdin:
@@ -301,18 +301,18 @@ sleep 0.3
 echo "── a person releases the held message, or has the flow probe now"
 down
 A=$(act -H "Authorization: Bearer $TOK" -d '{"flow":"flow:pay"}' "$H/hold/release")
-echo "$A" | grep -q ' 409$' && ok "nothing held, nothing to release: 409" || ko "release with nothing held: $A"
+echo "$A" | matches ' 409$' && ok "nothing held, nothing to release: 409" || ko "release with nothing held: $A"
 nats -s $URL pub vx.fh.pay '{"id":"r1"}' > /dev/null 2>&1
 held_until flow:pay
 B=$(calls /pay/r1)
 A=$(act -d '{"flow":"flow:pay"}' "$H/hold/probe")
-echo "$A" | grep -q ' 401$' && ok "without the token: 401" || ko "probe without token: $A"
+echo "$A" | matches ' 401$' && ok "without the token: 401" || ko "probe without token: $A"
 A=$(act -H "Authorization: Bearer $TOK" -d '{"flow":"flow:pay"}' "$H/hold/probe")
 sleep 0.4
-echo "$A" | grep -q ' 200$' && [ "$(calls /pay/r1)" -gt "$B" ] && ok "probe now: one more try at once" || ko "probe now: $A, calls $B then $(calls /pay/r1)"
+echo "$A" | matches ' 200$' && [ "$(calls /pay/r1)" -gt "$B" ] && ok "probe now: one more try at once" || ko "probe now: $A, calls $B then $(calls /pay/r1)"
 A=$(act -H "Authorization: Bearer $TOK" -d '{"flow":"flow:pay"}' "$H/hold/release")
-for _ in $(seq 1 50); do letters | grep -q r1 && break; sleep 0.1; done
-echo "$A" | grep -q ' 200$' && letters | grep -q r1 && [ "$(event released flow:pay)" = 1 ] \
+for _ in $(seq 1 50); do letters | matches r1 && break; sleep 0.1; done
+echo "$A" | matches ' 200$' && letters | matches r1 && [ "$(event released flow:pay)" = 1 ] \
   && [ "$(hold flow:pay | cut -d' ' -f1)" = running ] \
   && ok "released: a dead letter now, announced, and the flow runs again" || ko "release: $A, letters $(letters), $(hold flow:pay)"
 AUD=$(nats -s $URL stream info VEJAS_AUDIT -j 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin)["state"]["messages"])')
@@ -321,12 +321,12 @@ AUD=$(nats -s $URL stream info VEJAS_AUDIT -j 2>/dev/null | python3 -c 'import j
 
 echo "── what the hold does not take"
 nats -s $URL pub vx.fh.pay '{"id":"GONE-1"}' > /dev/null 2>&1
-for _ in $(seq 1 50); do letters | grep -q GONE-1 && break; sleep 0.1; done
+for _ in $(seq 1 50); do letters | matches GONE-1 && break; sleep 0.1; done
 [ "$(calls /pay/GONE-1)" = 1 ] && [ "$(hold flow:pay | cut -d' ' -f1)" = running ] \
   && ok "a 404 no later try changes: one call, a dead letter at once, no hold" || ko "404: $(calls /pay/GONE-1) calls, $(hold flow:pay), letters $(letters)"
 nats -s $URL pub vx.fh.payd '{"id":"d1"}' > /dev/null 2>&1
-for _ in $(seq 1 60); do letters | grep -q d1 && break; sleep 0.1; done
-[ "$(calls /pay/d1)" = 2 ] && [ "$(event held flow:payd)" = 0 ] && letters | grep -q d1 \
+for _ in $(seq 1 60); do letters | matches d1 && break; sleep 0.1; done
+[ "$(calls /pay/d1)" = 2 ] && [ "$(event held flow:payd)" = 0 ] && letters | matches d1 \
   && ok "WHEN_DOWN = \"dead-letter\": today's path, two deliveries then a dead letter" \
   || ko "dead-letter service: $(calls /pay/d1) calls, held $(event held flow:payd), letters $(letters)"
 
@@ -346,7 +346,7 @@ until_sent vx.fh.rel_rejected rel1
 sleep 0.3
 R1=$(msgs vx.fh.rel_rejected | grep rel1)
 [ "$A" = " 200 409" ] && [ "$(count vx.fh.rel_rejected rel1)" = 1 ] && [ "$(calls /pay/rel1)" = "$C" ] && [ "$(count vx.fh.rel_paid rel1)" = 0 ] \
-  && echo "$R1" | grep -q '"status":503' \
+  && echo "$R1" | matches '"status":503' \
   && ok "the system back, a release still sends the message to its catch, with no call: $R1" \
   || ko "release: $A, calls $C then $(calls /pay/rel1), paid $(count vx.fh.rel_paid rel1), rejected $R1"
 [ "$A" = " 200 409" ] && ok "two releases at once: one taken, the other 409" || ko "two releases: $A"
@@ -371,7 +371,7 @@ sleep 0.5
 read FLOOR PEND < <(taken flow_batchy)
 FREE=$(free flow_batchy)
 [ "$(ids vx.fh.batched)" = "b1 b2" ] && [ "$FLOOR" = 2 ] && [ "$(echo $FREE | wc -w)" = $((PEND - 1)) ] \
-  && ! echo "$FREE" | grep -q 'b[123]' \
+  && ! echo "$FREE" | matches 'b[123]' \
   && ok "held on b3: b1 and b2 are out and acked, and what the flow took behind it went back: ${FREE:-nothing taken}" \
   || ko "batch held: out $(ids vx.fh.batched), acked to delivery $FLOOR, $PEND pending, another reader gets ${FREE:-nothing}"
 up
@@ -394,7 +394,7 @@ sleep 0.5
 read FLOOR PEND < <(taken flow_flipy)
 FREE=$(free flow_flipy)
 [ "$(ids vx.fh.flipped)" = "f0 f1" ] && [ "$FLOOR" = 2 ] && [ "$(echo $FREE | wc -w)" = $((PEND - 1)) ] \
-  && ! echo "$FREE" | grep -q 'f[012]' \
+  && ! echo "$FREE" | matches 'f[012]' \
   && ok "held on f2: f0 and f1 are out and acked, and what the flow took behind it went back: ${FREE:-nothing taken}" \
   || ko "round after the first call held: out $(ids vx.fh.flipped), acked to delivery $FLOOR, $PEND pending, another reader gets ${FREE:-nothing}"
 up
@@ -410,7 +410,7 @@ sleep 1.5
 up
 until_sent vx.fh.mix_rejected m1
 A=$(msgs vx.fh.mix_rejected | grep m1)
-[ "$(calls /dl/m1)" = 3 ] && echo "$A" | grep -q '"attempts":3' \
+[ "$(calls /dl/m1)" = 3 ] && echo "$A" | matches '"attempts":3' \
   && ok "held on pay, then dl3 down: its catch on the third delivery, three calls: $A" \
   || ko "mix: $(calls /dl/m1) calls to dl3, $A"
 
@@ -439,7 +439,7 @@ kill -TERM $RT; wait $RT 2>/dev/null; RT=""
 # once (read here and not acked: it comes back after the ack wait).
 NEXT=$(nats -s $URL consumer next VEJAS flow_pay --no-ack --timeout 1s 2>/dev/null | tr '\n' ' ')
 sleep 0.3
-echo "$NEXT" | grep -q '"id":"s1"' && [ "$(event stopped flow:pay)" = $((STOPPED + 1)) ] \
+echo "$NEXT" | matches '"id":"s1"' && [ "$(event stopped flow:pay)" = $((STOPPED + 1)) ] \
   && ok "stopped: the held message went back at once, and the hold says it stopped" || ko "after the stop: $NEXT, stopped events $(event stopped flow:pay)"
 up
 start 8

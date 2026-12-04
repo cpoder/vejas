@@ -77,7 +77,7 @@ BODY=$(curl -sf http://127.0.0.1:8740/api/orders/42)
 echo "$BODY" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["id"]=="42" and d["status"]=="shipped", d' \
   && ok "GET /api/orders/{id} answers the flow's respond" \
   || ko "sync api flow response" "guides/expose-an-api.md"
-curl -sf http://127.0.0.1:8740/api/openapi.json | grep -q '"/orders/{id}"' \
+curl -sf http://127.0.0.1:8740/api/openapi.json | matches '"/orders/{id}"' \
   && ok "route present in openapi.json" \
   || ko "openapi.json misses the documented route" "guides/expose-an-api.md"
 
@@ -144,7 +144,7 @@ curl -sf -o /dev/null -X POST http://127.0.0.1:8740/surface/set -H 'content-type
 
 say "guides/observability — /metrics, /events, /healthz"
 M=$(curl -sf http://127.0.0.1:8740/metrics)
-echo "$M" | grep -q '^vejas_up 1' && echo "$M" | grep -q 'vejas_units' \
+echo "$M" | matches '^vejas_up 1' && echo "$M" | matches 'vejas_units' \
   && ok "/metrics carries the documented gauges" \
   || ko "/metrics lines" "guides/observability.md"
 curl -sf http://127.0.0.1:8740/events | python3 -c 'import json,sys; json.load(sys.stdin)' \
@@ -180,7 +180,7 @@ until curl -sf -o /dev/null http://127.0.0.1:8742/healthz; do sleep 0.1; done
 sleep 1
 R1=$(curl -s -X POST http://127.0.0.1:8742/surface/set -H 'content-type: application/json' -H 'Authorization: Bearer operatoronly' \
   -d '{"file":"flows/helpdesk_ticket_alerts.vjs","name":"SEVERITY_CODES","key":"critique","value":"P0"}')
-echo "$R1" | grep -q "approval required" \
+echo "$R1" | matches "approval required" \
   && ok "direct write refused didactically" \
   || ko "governed refusal wording ($R1)" "guides/governed-mode.md"
 CODE=$(curl -s -o /dev/null -w "%{http_code}" -X POST http://127.0.0.1:8742/surface/set -H 'content-type: application/json' \
