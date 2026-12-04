@@ -442,6 +442,9 @@ PA=$(free_port); PB=$(free_port); A="http://127.0.0.1:$PA"; B="http://127.0.0.1:
 start a "$PA" VEJAS_PROPOSALS_MAX_AGE_SECS=10; RA=$LAST
 start b "$PB" VEJAS_PROPOSALS_MAX_AGE_SECS=10; RB=$LAST
 WHY=$(bounded 10 134217728) && ok "the bucket takes the new bounds: max_age 10 s, max_bytes 128 MiB" || ko "the bucket's bounds: $WHY"
+# a record of a later kind, which no one lists here: it waits as long as any
+printf '{"id":"p-later-3","kind":"action","tool":"isolate_host","input":{"host":"%s"},"author":"mcp","created_at":%s,"status":"pending"}' \
+  "$MARK" "$(date +%s)" | N kv put VEJAS_PROPOSALS p-later-3 > /dev/null
 q "$A" <<'PY' > "$S/wait.out"
 import sys
 from q import propose
@@ -449,17 +452,24 @@ stored, rec = propose(sys.argv[1], "flows/route.vjs", 9)
 print(rec["id"] if stored else "none " + rec[:200])
 PY
 WAITED=$(cat "$S/wait.out")
-for _ in $(seq 80); do [ "$(status "$WAITED")" = expired ] && break; sleep 0.25; done
+for _ in $(seq 80); do [ "$(status "$WAITED")" = expired ] && [ "$(status p-later-3)" = expired ] && break; sleep 0.25; done
 [ "$(status "$WAITED")" = expired ] && ok "expired, while the bucket keeps it" || ko "$WAITED is $(status "$WAITED")"
+[ "$(status p-later-3)" = expired ] && ok "a record of a later kind that no one listed too" || ko "p-later-3, of a later kind, is $(status p-later-3)"
 audit > "$S/audit"
-grep '"proposal-expired"' "$S/audit" | grep "\"proposal\":\"$WAITED\"" > "$S/expired"
-python3 -c 'import json, sys
+for id in "$WAITED" p-later-3; do
+  grep '"proposal-expired"' "$S/audit" | grep "\"proposal\":\"$id\"" > "$S/expired"
+  python3 -c 'import json, sys
 r = [json.loads(l) for l in open(sys.argv[1])]
 sys.exit(not (len(r) == 1 and r[0]["ttl_secs"] == 5 and 5 <= r[0]["waited_secs"] < 10))' "$S/expired" \
-  && ok "audited once, after it waited 5 s and before 10 s: $(head -c 160 "$S/expired")" || ko "the audit of its expiry: $(head -c 400 "$S/expired")"
-for _ in $(seq 100); do [ "$(status "$WAITED")" = gone ] && break; sleep 0.25; done
-[ "$(status "$WAITED")" = gone ] && ok "the bucket dropped it" || ko "$WAITED is still $(status "$WAITED")"
-[ "$(audits proposal-expired "$WAITED")" = 1 ] && ok "and the audit keeps its expiry" || ko "the audit holds $(audits proposal-expired "$WAITED") records of it"
+    && ok "$id audited once, after it waited 5 s and before 10 s: $(head -c 160 "$S/expired")" \
+    || ko "the audit of the expiry of $id: $(head -c 400 "$S/expired")"
+done
+for _ in $(seq 100); do [ "$(status "$WAITED")" = gone ] && [ "$(status p-later-3)" = gone ] && break; sleep 0.25; done
+[ "$(status "$WAITED")" = gone ] && [ "$(status p-later-3)" = gone ] && ok "the bucket dropped them" \
+  || ko "$WAITED is still $(status "$WAITED"), p-later-3 $(status p-later-3)"
+[ "$(audits proposal-expired "$WAITED")" = 1 ] && [ "$(audits proposal-expired p-later-3)" = 1 ] \
+  && ok "and the audit keeps their expiry" \
+  || ko "the audit holds $(audits proposal-expired "$WAITED") and $(audits proposal-expired p-later-3) records of them"
 
 echo "── vx.proposals.events carries no payload"
 kill $SUB 2>/dev/null; wait $SUB 2>/dev/null; SUB=""

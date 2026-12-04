@@ -2377,12 +2377,15 @@ fn say_queue_bounds(bounds: &proposals::Bounds, size: bus::KvSize) {
     }
 }
 
-/// Expire the pending records of the kinds this release knows that waited
-/// past their wait, each under its file's lock and read again under it.
+/// Expire the pending records that waited past their wait, each under its
+/// file's lock and read again under it. Every kind waits as long: a record of
+/// a kind this release does not know expires at once when it is listed or
+/// decided, and one no one lists expires here, audited, before the bucket
+/// drops it (ADR-0045 point 8).
 fn expire_waited(store: &bus::Kv, js: &bus::JetStream, root: &Path, bounds: &proposals::Bounds) {
     let Ok(listed) = proposals::list(store) else { return };
     for stored in listed {
-        if !proposals::known(stored.kind()) || !stored.past_wait(bounds, now_secs()) {
+        if !stored.past_wait(bounds, now_secs()) {
             continue;
         }
         let lock = decision_lock(root, stored.record["payload"]["file"].as_str().unwrap_or(""));

@@ -253,7 +253,8 @@ proxy in front that lets the agent's network reach `/mcp` alone.
   the reason. A proposal left `approving` by an instance that stopped is
   not approved again on its own: the audit says whether the change was
   written. A proposal of a kind the runtime does not know, made by a later
-  release, expires, audited, when it is listed or decided.
+  release, expires, audited, when it is listed or decided, or once it
+  waited like any other.
 
 ## Where it fits
 

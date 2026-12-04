@@ -307,11 +307,12 @@ the id, the kind, the file, the status and the times, never the payload,
 the evidence or the change. In governed mode `GET /proposals` takes
 `VEJAS_TOKEN` or the approval token. The checks of the listing and of a
 decision are per kind: a kind this release does not know expires, audited,
-when it is listed or decided, and is shown by the fields every kind has.
+when it is listed or decided, or once it waited like any other, and is
+shown by the fields every kind has.
 
 This orders the two approvals of one flow on two instances that the
-amendment above left open: the claim lets one write. Two approvals of two
-proposals on one file, on two instances at once, each claim their own
-proposal; the lock holds within one runtime, and across instances the
-second one's baseline check reads the version the first wrote only when the
-first wrote it before the check.
+amendment above left open. Of two approvals of one proposal, the claim lets
+one write. Two proposals of one flow approved at once on two instances each
+claim their own, and each reads the flow's version with the source it
+replaces. Approving writes the new version over the entry it read, a
+compare-and-set too, so one writes and the other fails with the reason.

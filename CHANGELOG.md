@@ -141,8 +141,8 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   An id carries 64 random bits, so two instances never give one id twice.
   `created_at` is the time the bus stamped on the record. A proposal of a
   kind this release does not know, made by a later release, expires with an
-  audit record when it is listed or decided, and the queue shows it by the
-  fields every kind has.
+  audit record when it is listed or decided, or once it waited like any
+  other, and the queue shows it by the fields every kind has.
 - **Upgrade: the queue's bucket takes its bounds.** A runtime of this
   release updates the stream of `VEJAS_PROPOSALS` when it starts, with a
   `max_age` and a `max_bytes`, and keeps the records it holds; those whose
