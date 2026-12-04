@@ -54,7 +54,7 @@ AGENT="agent-tok-$$"; HUMAN="human-tok-$$"; OPER="operator-tok-$$"
 # in every payload, evidence and input this script sends: never in an event
 MARK="evidence-mark-$$"
 mkdir -p "$R/flows"
-for name in route many race pair big s1 s2 s3 s4 s5 s6 s7 s8; do
+for name in route many race pair big s1 s2 s3 s4 s5 s6 s7 s8 s9 s10 s11 s12 s13; do
   cat > "$R/flows/$name.vjs" <<VJS
 # flow: $name
 source "vx.pq.$name.in"
@@ -454,9 +454,9 @@ fresh(){
 cat > "$S/burst.py" <<'PY'
 import sys
 from q import propose, listed, get, sha, decide, at_once
-A, B, first, per_a, per_b = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), int(sys.argv[5])
+A, B, first, per_a, per_b, start = sys.argv[1], sys.argv[2], *map(int, sys.argv[3:7])
 pad = 480 * 1000
-flows = iter(f"flows/s{n}.vjs" for n in range(1, 9))
+flows = iter(f"flows/s{n}.vjs" for n in range(start, start + first + per_a + per_b))
 if first:
     stored, why = propose(A, next(flows), 2, pad)
     print("first", stored, "" if stored else why[:200])
@@ -470,12 +470,14 @@ statuses = sorted(get(A, p["id"])["status"] for p in waiting)
 print("decided", codes, statuses)
 PY
 fresh
-PYTHONPATH="$S" python3 "$S/burst.py" "$A" "$B" 0 8 0 > "$S/burst1.out"
+PYTHONPATH="$S" python3 "$S/burst.py" "$A" "$B" 0 8 0 1 > "$S/burst1.out"
 grep -q '^admitted 2 waiting 2 ' "$S/burst1.out" && grep -q "^decided \[200, 200\] \['approved', 'approved'\]" "$S/burst1.out" \
   && ok "eight at once on one instance answering eight: two admitted, two wait, both approved" \
   || ko "eight at once on one instance: $(tr '\n' '|' < "$S/burst1.out" | head -c 400)"
+# on flows the first never touched: one it approved runs LEVEL = 2, and the
+# same proposal of it would change nothing
 fresh
-PYTHONPATH="$S" python3 "$S/burst.py" "$A" "$B" 1 2 2 > "$S/burst2.out"
+PYTHONPATH="$S" python3 "$S/burst.py" "$A" "$B" 1 2 2 9 > "$S/burst2.out"
 read -r _ ADMITTED _ WAITING _ <<< "$(grep '^admitted' "$S/burst2.out")"
 grep -q '^first True' "$S/burst2.out" && [ "${ADMITTED:-9}" -le 2 ] && [ "${WAITING:-9}" -le 3 ] \
   && python3 -c 'import ast, sys

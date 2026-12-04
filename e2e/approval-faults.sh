@@ -270,7 +270,7 @@ A, V = sys.argv[1:3]
 TTL = 5
 # by when each approval is made: from the end of the wait, the first second
 # the runtime counts past it
-cases = {"exp1": -0.6, "exp2": 0.05, "exp3": 0.05, "exp4": 0.05, "exp5": 0.05, "exp6": 0.05, "exp7": -0.03}
+cases = {"exp1": -1.5, "exp2": 0.05, "exp3": 0.05, "exp4": 0.05, "exp5": 0.05, "exp6": 0.05, "exp7": -0.03}
 made = {}
 for i, (flow, _) in enumerate(cases.items()):
     stored, rec = propose(A, f"flows/{flow}.vjs", 2)
