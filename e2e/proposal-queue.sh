@@ -23,6 +23,10 @@
 #     also carries VEJAS_TOKEN;
 #   - past the cap, and when the bucket keeps too little room for decisions,
 #     a submission is refused with the reason, and the decisions are taken;
+#   - submissions at once at the cap, in the least bucket its reserve allows:
+#     eight on one instance that answers eight at once leave two waiting;
+#     two on each of two instances leave three at most, the cap and one for
+#     the other instance; and every proposal waiting is approved;
 #   - a pending proposal expires, audited once, before the bucket's max_age
 #     drops it, and the audit keeps the proof once the bucket dropped it;
 #   - vx.proposals.events carries the id, the kind, the file, the status and
@@ -50,7 +54,7 @@ AGENT="agent-tok-$$"; HUMAN="human-tok-$$"; OPER="operator-tok-$$"
 # in every payload, evidence and input this script sends: never in an event
 MARK="evidence-mark-$$"
 mkdir -p "$R/flows"
-for name in route many race pair big; do
+for name in route many race pair big s1 s2 s3 s4 s5 s6 s7 s8; do
   cat > "$R/flows/$name.vjs" <<VJS
 # flow: $name
 source "vx.pq.$name.in"
@@ -435,6 +439,52 @@ grep -q '^room True' "$S/full.out" && ok "with room for fewer decisions than it 
 grep -q '^approve True' "$S/full.out" && ok "and an approval is taken, its claim and its outcome written" \
   || ko "approving without room for a submission: $(grep '^approve' "$S/full.out")"
 grep -q '^small True' "$S/full.out" && ok "a small one is refused too, until records leave the bucket" || ko "a small one: $(grep '^small' "$S/full.out")"
+
+echo "── submissions at once at the cap: one instance keeps it, and two keep room for every decision"
+# a cap of 2, and the least bucket its reserve allows: room for two records
+# at their bound past the reserve
+MAXR=$(( 12 * WRITE ))
+fresh(){
+  stop
+  N kv del VEJAS_PROPOSALS -f > /dev/null 2>&1
+  PA=$(free_port); PB=$(free_port); A="http://127.0.0.1:$PA"; B="http://127.0.0.1:$PB"
+  start a "$PA" VEJAS_PROPOSALS_PENDING_MAX=2 VEJAS_PROPOSALS_MAX_BYTES="$MAXR" VEJAS_AGENT_INFLIGHT=8; RA=$LAST
+  start b "$PB" VEJAS_PROPOSALS_PENDING_MAX=2 VEJAS_PROPOSALS_MAX_BYTES="$MAXR" VEJAS_AGENT_INFLIGHT=2; RB=$LAST
+}
+cat > "$S/burst.py" <<'PY'
+import sys
+from q import propose, listed, get, sha, decide, at_once
+A, B, first, per_a, per_b = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), int(sys.argv[5])
+pad = 480 * 1000
+flows = iter(f"flows/s{n}.vjs" for n in range(1, 9))
+if first:
+    stored, why = propose(A, next(flows), 2, pad)
+    print("first", stored, "" if stored else why[:200])
+calls = [(propose, (A, next(flows), 2, pad)) for _ in range(per_a)] + [(propose, (B, next(flows), 2, pad)) for _ in range(per_b)]
+out = at_once(calls)
+waiting = [p for p in listed(A) if p["status"] in ("pending", "approving")]
+refused = [why for stored, why in out if not stored]
+print("admitted", sum(stored for stored, _ in out), "waiting", len(waiting), "refused", sorted(set(why[:60] for why in refused)))
+codes = [decide(A, p["id"], "approve", {"diff_sha256": sha(get(A, p["id"]))})[0] for p in waiting]
+statuses = sorted(get(A, p["id"])["status"] for p in waiting)
+print("decided", codes, statuses)
+PY
+fresh
+PYTHONPATH="$S" python3 "$S/burst.py" "$A" "$B" 0 8 0 > "$S/burst1.out"
+grep -q '^admitted 2 waiting 2 ' "$S/burst1.out" && grep -q "^decided \[200, 200\] \['approved', 'approved'\]" "$S/burst1.out" \
+  && ok "eight at once on one instance answering eight: two admitted, two wait, both approved" \
+  || ko "eight at once on one instance: $(tr '\n' '|' < "$S/burst1.out" | head -c 400)"
+fresh
+PYTHONPATH="$S" python3 "$S/burst.py" "$A" "$B" 1 2 2 > "$S/burst2.out"
+read -r _ ADMITTED _ WAITING _ <<< "$(grep '^admitted' "$S/burst2.out")"
+grep -q '^first True' "$S/burst2.out" && [ "${ADMITTED:-9}" -le 2 ] && [ "${WAITING:-9}" -le 3 ] \
+  && python3 -c 'import ast, sys
+line = open(sys.argv[1]).read().split("decided ", 1)[1]
+codes, statuses = line.split("] ", 1)
+codes = ast.literal_eval(codes + "]")
+sys.exit(not (codes and all(c == 200 for c in codes) and ast.literal_eval(statuses.strip()) == ["approved"] * len(codes)))' "$S/burst2.out" \
+  && ok "one waiting, then two at once on each of two instances: $ADMITTED admitted, $WAITING wait, each approved" \
+  || ko "two at once on each of two instances: $(tr '\n' '|' < "$S/burst2.out" | head -c 400)"
 
 echo "── a pending proposal expires, audited once, before max_age drops it, and the audit keeps the proof"
 stop
