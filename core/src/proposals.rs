@@ -758,6 +758,51 @@ mod tests {
     }
 
     #[test]
+    fn the_reserve_holds_the_decisions_when_the_cap_and_one_admit_at_the_limit() {
+        // the worst case of `Bounds::reserve`: the cap less one waiting, the
+        // bucket filled to the last byte that admits a record at its bound,
+        // and the cap and one more admitted at that moment, each counting
+        // what waits and the bucket without the others' records. Every
+        // decision on them is written: a claim by the longest actor, and an
+        // outcome whose note takes its bound.
+        for cap in [1, 2, 3, 5, 8] {
+            let reserve = capped(cap, 0).reserve();
+            let max = reserve + (cap + 1) * WRITE_MAX;
+            let (q, b) = (Memory::bounded(max), capped(cap, max));
+            let mut waiting = Vec::new();
+            for n in 1..cap {
+                let id = format!("p-0-{n}");
+                submit_as(&q, &b, &id, sized(&id, RECORD_MAX)).unwrap();
+                waiting.push(id);
+            }
+            // a value that is no record fills the bucket up to that byte
+            let limit = max - reserve - RECORD_MAX as u64 - OWN_MAX;
+            let fill = limit - q.size().unwrap().bytes - OWN;
+            q.write("p-0-fill", &vec![b' '; fill as usize]).unwrap();
+            let size = q.size().unwrap();
+            assert_eq!(size.bytes, limit);
+            let ids: Vec<String> = (0..=cap).map(|n| format!("p-1-{n}")).collect();
+            for id in &ids {
+                assert_eq!(refusal(waiting.len() as u64, size, RECORD_MAX, &b), None, "cap {cap}: {id}");
+            }
+            for id in ids {
+                let record = pending_record(&id, sized(&id, RECORD_MAX));
+                q.create(&id, &serde_json::to_vec(&record).unwrap()).expect("an admitted record is written");
+                waiting.push(id);
+            }
+            // a character that JSON escapes in six bytes
+            let long = char::from(1u8).to_string().repeat(10_000);
+            for id in &waiting {
+                let pending = read(&q, id).unwrap().unwrap();
+                let claim = transition(&q, &pending, "approving", decided(Some(&"a".repeat(128)), 1));
+                let claimed = claim.unwrap_or_else(|e| panic!("cap {cap}: the claim of {id}: {e}"));
+                let outcome = [("reason".to_string(), note(&long))].into_iter().collect();
+                transition(&q, &claimed, "failed", outcome).unwrap_or_else(|e| panic!("cap {cap}: the outcome of {id}: {e}"));
+            }
+        }
+    }
+
+    #[test]
     fn the_reserve_holds_while_the_cap_and_one_admit_at_once() {
         // records at their bound, admitted by `cap + 1` instances at the same
         // moment, each counting what waits and the bucket without the
