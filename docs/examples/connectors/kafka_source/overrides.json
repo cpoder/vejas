@@ -1,1 +1,10 @@
-{}
+{
+  "literals": {
+    "BROKERS": "127.0.0.1:{BROKER_PORT}",
+    "SECURITY": "SASL_PLAINTEXT"
+  },
+  "secrets": {
+    "kafka/username": "vejas",
+    "kafka/password": "vejas-admission"
+  }
+}
