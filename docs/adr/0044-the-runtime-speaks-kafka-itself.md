@@ -1,10 +1,12 @@
 # 0044 — The runtime speaks Kafka itself, on a pure-Rust client
 
-- Status: Accepted (partial). Steps 1 to 4 are built: the vendored client,
-  the lease module in the connector crate, `kafka-in` (Amendment B) and
-  `kafka-out` (Amendment C). Supersedes ADR-0022 when step 5 lands,
-  except for Kerberos, which keeps the `kcat` route. Amends ADR-0031 on event
-  time (point 4).
+- Status: Accepted (partial). Steps 1 to 5 are built: the vendored client,
+  the lease module in the connector crate, `kafka-in` (Amendment B),
+  `kafka-out` (Amendment C), and the two recipes certified on them. Step 5
+  also moved the `kcat` sink to the Kerberos route, behind `kcat-sink.sh`.
+  Step 6, detect units taking the time in the order of point 4, is open.
+  Supersedes ADR-0022, except for Kerberos, which keeps the `kcat` route.
+  Amends ADR-0031 on event time (point 4).
 - Date: 2026-11-29
 
 ## Context

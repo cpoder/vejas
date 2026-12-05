@@ -1,6 +1,8 @@
 # 0022 — Kafka connector: an exec-bridge over kcat, not a native client
 
-- Status: Accepted
+- Status: Superseded by 0044, except for Kerberos: a cluster that requires
+  it is still read and written with kcat through the exec drivers
+  (`docs/examples/kafka-kerberos`).
 - Date: 2026-08-23
 
 ## Context
