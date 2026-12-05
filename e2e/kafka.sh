@@ -1540,8 +1540,8 @@ else
   python3 - docs/examples/kafka-kerberos/kafka_orders_out.vjs.example "$KAFKA_PLAINTEXT" "$P-keys" \
     "$PWD/docs/examples/kafka-kerberos/kcat-sink.sh" > "$S/ks.cmd" <<'PY' || ko "the example's command is not the one this phase rewrites: $(cat "$S/ks.cmd")"
 import re, sys
-text, broker, topic, guard = sys.argv[1:]
-cmd = re.search(r'^CMD = .*$', text, re.M).group(0)
+path, broker, topic, guard = sys.argv[1:]
+cmd = re.search(r'^CMD = .*$', open(path).read(), re.M).group(0)
 for old, new in ((" /etc/vejas/kcat-sink.sh ", " %s " % guard),
                  (" -b broker-1.example.com:9093,broker-2.example.com:9093 ", " -b %s -X broker.address.family=v4 " % broker),
                  (" -t orders.enriched ", " -t %s " % topic)):
