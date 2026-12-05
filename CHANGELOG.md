@@ -134,6 +134,73 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   them on the bus.
 
 ### Changed
+- **Breaking: the Varpulis engine moves from 98183c7 to 9d53204**
+  (varpulis #332 to #337). A detect that loaded may now be refused at load,
+  and one that runs may give or count other results. Run
+  `vejas-runtime vpl-check` on each detect before upgrading: what it
+  refuses no longer starts, and each refusal names its code and the form to
+  write instead. Vejas's own detects, those of the book and those of the
+  e2e suites load and run as before.
+  - New refusals, at load and in `vpl-check`:
+    - E105: a join. A detect unit runs the engine's `Program`, which runs
+      no join: it loaded one, and each event that reached it was an error.
+      Write a sequence, `A as a -> B where k == a.k as b .within(5m)`. It
+      matches an `A` followed by a `B` only: when either may come first,
+      write a second sequence with `B` first. E016 also names what the
+      engine would not read in a join's `.on()`.
+    - E064: `x == null` and `x != null`. For an event without `x` they had
+      no value, and a `.where()` dropped the event. Write `x is null` and
+      `x is not null`, which hold as written. E063: `is` with anything but
+      `null` on its right.
+    - E062: an operation on literals that has no value: a division by
+      zero, `sum(x) / 0` in an `.aggregate()` included, an integer past 64
+      bits, a shift by 64 places or more, a bit operator on a float, a
+      duration plus a number.
+    - E047: two aliases of one match, one of which is the other followed
+      by `_` (`a` and `a_b`): the engine read their fields as one.
+    - E020: `all A as b` on a stream with no `->`, which ran as a plain
+      stream.
+    - E024 on more streams: `.allowed_lateness()` on a stream that reads,
+      in a later step or a `.not()`, what another stream emits, where it
+      dropped nothing.
+    - A timestamp literal that is not a time (`@2026-02-31` was 3 March)
+      is a parse error. A `.forecast()` argument the engine cannot read,
+      a `max_depth` above 32 among them, is refused (E061, E081).
+  - Results that change:
+    - `sum(x)` over no number is `null`, as `avg`, `min` and `max` are. It
+      was 0.0, so `.having(s < 1)` let such a window through, and now
+      drops it. The numeric aggregates pass over an event without `x`, or
+      with `x` null, and skip one where `x` is not a number, counted in
+      `values_left_out`.
+    - A `.having()` whose condition has no value drops the window's result
+      and counts it in `filters_without_value`. It dropped it uncounted.
+    - Arithmetic between aggregates has no value on a division by zero, an
+      integer past 64 bits or a side with no value: the field is left out
+      of the result and counted in `values_left_out`. A division by zero
+      gave 0 between integers and `null` between floats, and an integer
+      past 64 bits wrapped. Between two integers `/` truncates, as it did:
+      `count(x) / count()` is 0 or 1.
+    - `first(x)` and `last(x)` over a NaN leave the field out and count
+      it; they wrote `null`. An aggregate's expression calls the program's
+      functions: `max(sq(x))` was `null` on every window.
+    - Expressions take the value their docs describe. `x is null` holds
+      when `x` is null or missing, the bit operators have a value, integer
+      arithmetic past 64 bits has none, `in` and `contains()` compare as
+      `==` does, `to_string()` and `join()` write a string without quotes,
+      `to_string()` of a timestamp has no `@`, `len()` counts characters,
+      and `if c then a else b` has no value when `c` is not `true` or
+      `false`, where it took `else`. On a stream with no `->`, the
+      source's alias names its event: `A as a .where(a.x > 5)` reads `x`.
+  - The engine's CHANGELOG lists the other results that change.
+- **A detect unit reports each kind of loss the engine counts**, nine with
+  this engine. `values_left_out` is new: a field an `.emit()` or a
+  `.select()` left out, or an event an aggregate skipped, because the
+  expression had no value on it. It reaches `/metrics`, `/topology`, the
+  log line and the `losses` event as the others do, and is counted, not
+  said, as `filters_without_value` is: on a source that mixes event shapes
+  both are the normal course. Vejas takes the kinds from the engine
+  (`LossCounters::iter`), so a kind a later engine adds is reported, and
+  said, with no change to Vejas.
 - **A claim the sweep finds not applied stays so** (ADR-0045 point 8). The
   claim names where its change is written and the write of the flow's
   version its approval read. Before the sweep records "not applied", it

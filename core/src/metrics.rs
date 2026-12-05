@@ -60,7 +60,7 @@ struct Unit {
     held_on: Option<String>,
     held: bool,
     probes: u64,
-    /// Detect units: what the engine lost without failing, by `LOSS_KINDS`,
+    /// Detect units: what the engine lost without failing, kind by kind,
     /// summed over every program the unit ran since the process started.
     /// When runs were last said lost, and whether a later loss waits to be.
     detect: bool,
@@ -193,30 +193,26 @@ pub fn observe_restore(unit: &str, seq: u64) {
     u.restore_seq = seq;
 }
 
-/// What a detect unit's engine can lose without an error, in the order of
-/// `vejas_detect_losses_total{kind=...}` and `/topology`: the engine's own
-/// counters (`varpulis_engine::Program::losses`), and `streams_reset`, which
-/// the unit adds when a start drops a snapshot of another version.
-pub const LOSS_KINDS: [&str; 8] = [
-    "runs_dropped",
-    "runs_evicted",
-    "filters_without_value",
-    "timer_periods_skipped",
-    "calls_cut",
-    "times_unreadable",
-    "late_events",
-    "streams_reset",
-];
+/// What a detect unit's engine lost without an error, kind by kind: the
+/// engine's own counters (`varpulis_engine::Program::losses`). A `Program`
+/// does not reload, so the unit counts `streams_reset` itself, when a start
+/// drops a snapshot of another version. Each kind reaches
+/// `vejas_detect_losses_total{kind=...}`, `/topology`, the log line and the
+/// `losses` event through `LossCounters::iter`, in its order, so a kind a
+/// later engine adds is reported without a change here.
+pub type Losses = varpulis_engine::LossCounters;
 
-/// A count per `LOSS_KINDS`.
-pub type Losses = [u64; 8];
+/// The kinds that are counted and not said: an event a filter could not
+/// judge, and a value an emit or an aggregate left out because its
+/// expression had none. On a source that mixes event shapes both are the
+/// normal course. Every other kind is news, said on the log and the bus, a
+/// kind a later engine adds included.
+pub const COUNTED_ONLY: [&str; 2] = ["filters_without_value", "values_left_out"];
 
-/// Where `streams_reset` is in `LOSS_KINDS`.
-pub const STREAMS_RESET: usize = 7;
-
-/// The kinds that are news, said on the log and the bus: every one but a
-/// filter that could not judge an event, which is only counted.
-const SAID_KINDS: [usize; 7] = [0, 1, 3, 4, 5, 6, 7];
+/// Whether a delta holds a loss of a kind that is said.
+fn is_news(delta: &Losses) -> bool {
+    delta.iter().any(|(kind, n)| n > 0 && !COUNTED_ONLY.contains(&kind))
+}
 
 /// How often a unit that keeps losing is reported again.
 const LOSS_WARN_EVERY: Duration = Duration::from_secs(60);
@@ -254,17 +250,15 @@ fn loss_news(u: &mut Unit) -> LossNews {
 
 /// Add what one program lost since its last report. Several programs of a
 /// unit may report at once (a reload overlaps the old and the new): each
-/// adds its own delta, so the total only grows. Every kind is news but a
-/// filter that could not judge an event, which is counted, not said, since
-/// mixed traffic does that in the normal course.
+/// adds its own delta, so the total only grows. Every kind is news but those
+/// of `COUNTED_ONLY`, which are counted, not said, since mixed traffic does
+/// that in the normal course.
 pub fn add_losses(unit: &str, delta: Losses) -> LossNews {
     let mut map = units().lock().unwrap();
     let u = map.entry(unit.to_string()).or_default();
     u.detect = true;
-    for (total, d) in u.loss.iter_mut().zip(delta) {
-        *total += d;
-    }
-    if SAID_KINDS.iter().all(|&i| delta[i] == 0) {
+    u.loss = u.loss.zip_with(delta, u64::saturating_add);
+    if !is_news(&delta) {
         return LossNews::Quiet;
     }
     loss_news(u)
@@ -446,15 +440,11 @@ pub fn render(gauges: &[(String, String, u64)]) -> String {
     for (unit, u) in map.iter() {
         out.push_str(&format!("vejas_restore_seq{{unit=\"{}\"}} {}\n", esc(unit), u.restore_seq));
     }
-    out.push_str("# HELP vejas_detect_losses_total What a detect unit's engine lost without an error: runs never opened at the max_runs cap, runs evicted, events a filter discarded for want of a true/false value, timer periods skipped because the unit fired late, evaluations cut at the call-depth limit, events with no usable time, events dropped for coming late, streams a start made begin again without their state.\n");
+    out.push_str("# HELP vejas_detect_losses_total What a detect unit's engine lost without an error, one series per kind the engine counts: runs never opened at the max_runs cap, runs evicted, events a filter discarded for want of a true/false value, timer periods skipped because the unit fired late, evaluations cut at the call-depth limit, values an emit or an aggregate left out for want of one, events with no usable time, events dropped for coming late, streams a start made begin again without their state.\n");
     out.push_str("# TYPE vejas_detect_losses_total counter\n");
     for (unit, u) in map.iter().filter(|(_, u)| u.detect) {
-        for (i, kind) in LOSS_KINDS.iter().enumerate() {
-            out.push_str(&format!(
-                "vejas_detect_losses_total{{unit=\"{}\",kind=\"{kind}\"}} {}\n",
-                esc(unit),
-                u.loss[i]
-            ));
+        for (kind, n) in u.loss.iter() {
+            out.push_str(&format!("vejas_detect_losses_total{{unit=\"{}\",kind=\"{kind}\"}} {n}\n", esc(unit)));
         }
     }
 
@@ -1161,56 +1151,74 @@ mod tests {
         assert!(!text.contains("vejas_agent_calls_total{outcome=\"door\"} 0"), "{text}");
     }
 
+    /// A count of `n` for `kind` alone, found by its name, whatever the
+    /// engine's order of its kinds.
+    fn only(kind: &str, n: u64) -> Losses {
+        let mut i = 0;
+        let numbered = Losses::default().zip_with(Losses::default(), |_, _| {
+            i += 1;
+            i
+        });
+        let at = numbered.iter().find(|(k, _)| *k == kind).map(|(_, i)| i).expect(kind);
+        numbered.zip_with(Losses::default(), |i, _| if i == at { n } else { 0 })
+    }
+
+    /// The sum of counts given by kind.
+    fn counts(of: &[(&str, u64)]) -> Losses {
+        of.iter().fold(Losses::default(), |total, (kind, n)| total.zip_with(only(kind, *n), u64::saturating_add))
+    }
+
     #[test]
     fn detect_losses_add_up_and_are_said_once_a_minute() {
         let unit = "detect:losses_t";
         assert_eq!(losses(unit), None, "not a detect unit before it says so");
         declare_detect(unit);
-        assert_eq!(losses(unit), Some([0; 8]));
-        assert_eq!(add_losses(unit, [0, 0, 2, 0, 0, 0, 0, 0]), LossNews::Quiet, "a filter that could not judge is not news");
+        assert_eq!(losses(unit), Some(Losses::default()));
+        assert_eq!(add_losses(unit, only("filters_without_value", 2)), LossNews::Quiet, "a filter that could not judge is not news");
+        assert_eq!(add_losses(unit, only("values_left_out", 5)), LossNews::Quiet, "nor is a value left out");
         assert_eq!(
-            add_losses(unit, [3, 0, 0, 0, 0, 0, 0, 0]),
-            LossNews::Say([3, 0, 2, 0, 0, 0, 0, 0]),
+            add_losses(unit, only("runs_dropped", 3)),
+            LossNews::Say(counts(&[("runs_dropped", 3), ("filters_without_value", 2), ("values_left_out", 5)])),
             "the first lost run is said"
         );
-        assert!(matches!(add_losses(unit, [2, 0, 0, 0, 0, 0, 0, 0]), LossNews::Later(_)), "then held back");
+        assert!(matches!(add_losses(unit, only("runs_dropped", 2)), LossNews::Later(_)), "then held back");
         assert!(matches!(flush_losses(unit), LossNews::Later(_)), "still within the minute");
         // two programs of the unit report deltas at once, as across a reload:
         // the total is their sum and never goes back
-        add_losses(unit, [1, 0, 0, 0, 0, 0, 0, 0]);
-        add_losses(unit, [1, 0, 1, 0, 0, 0, 0, 0]);
-        assert_eq!(losses(unit), Some([7, 0, 3, 0, 0, 0, 0, 0]));
+        add_losses(unit, only("runs_dropped", 1));
+        add_losses(unit, counts(&[("runs_dropped", 1), ("filters_without_value", 1)]));
+        let total = counts(&[("runs_dropped", 7), ("filters_without_value", 3), ("values_left_out", 5)]);
+        assert_eq!(losses(unit), Some(total));
         units().lock().unwrap().get_mut(unit).unwrap().loss_said =
             Some(Instant::now() - LOSS_WARN_EVERY);
-        assert_eq!(
-            flush_losses(unit),
-            LossNews::Say([7, 0, 3, 0, 0, 0, 0, 0]),
-            "the held-back loss is said after the minute"
-        );
+        assert_eq!(flush_losses(unit), LossNews::Say(total), "the held-back loss is said after the minute");
         assert_eq!(flush_losses(unit), LossNews::Quiet, "and only once");
         // a timer period skipped is news too, within the same once-a-minute limit
-        assert!(matches!(add_losses(unit, [0, 0, 0, 4, 0, 0, 0, 0]), LossNews::Later(_)), "held back: said a moment ago");
+        assert!(matches!(add_losses(unit, only("timer_periods_skipped", 4)), LossNews::Later(_)), "held back: said a moment ago");
         units().lock().unwrap().get_mut(unit).unwrap().loss_said =
             Some(Instant::now() - LOSS_WARN_EVERY);
-        assert_eq!(flush_losses(unit), LossNews::Say([7, 0, 3, 4, 0, 0, 0, 0]), "a skipped timer period is said");
-        // and so is each kind added after engine edee746: a call cut, an
-        // event with no usable time, a late event, a stream reset
-        for kind in 4..8 {
-            let mut delta = [0; 8];
-            delta[kind] = 1;
+        let total = total.zip_with(only("timer_periods_skipped", 4), u64::saturating_add);
+        assert_eq!(flush_losses(unit), LossNews::Say(total), "a skipped timer period is said");
+        // and so is every other kind the engine counts, one a later engine
+        // adds included: only these two are not news
+        let quiet = ["filters_without_value", "values_left_out"];
+        for (kind, _) in Losses::default().iter() {
             units().lock().unwrap().get_mut(unit).unwrap().loss_said =
                 Some(Instant::now() - LOSS_WARN_EVERY);
-            assert!(matches!(add_losses(unit, delta), LossNews::Say(_)), "{} is said", LOSS_KINDS[kind]);
+            let news = add_losses(unit, only(kind, 1));
+            if quiet.contains(&kind) {
+                assert_eq!(news, LossNews::Quiet, "{kind} is counted, not said");
+            } else {
+                assert!(matches!(news, LossNews::Say(_)), "{kind} is said");
+            }
         }
-        assert_eq!(LOSS_KINDS[STREAMS_RESET], "streams_reset");
         let text = render(&[]);
-        assert!(text.contains("vejas_detect_losses_total{unit=\"detect:losses_t\",kind=\"runs_dropped\"} 7"));
-        assert!(text.contains("vejas_detect_losses_total{unit=\"detect:losses_t\",kind=\"filters_without_value\"} 3"));
-        assert!(text.contains("vejas_detect_losses_total{unit=\"detect:losses_t\",kind=\"timer_periods_skipped\"} 4"));
-        for kind in ["calls_cut", "times_unreadable", "late_events", "streams_reset"] {
-            let line = format!("vejas_detect_losses_total{{unit=\"detect:losses_t\",kind=\"{kind}\"}} 1");
+        for (kind, n) in losses(unit).unwrap().iter() {
+            let line = format!("vejas_detect_losses_total{{unit=\"detect:losses_t\",kind=\"{kind}\"}} {n}");
             assert!(text.contains(&line), "{line}");
         }
+        assert!(text.contains("vejas_detect_losses_total{unit=\"detect:losses_t\",kind=\"runs_dropped\"} 8"));
+        assert!(text.contains("vejas_detect_losses_total{unit=\"detect:losses_t\",kind=\"values_left_out\"} 6"));
         observe_timer_emits(unit, 2);
         observe_tick_emits(unit, 1);
         let text = render(&[]);
