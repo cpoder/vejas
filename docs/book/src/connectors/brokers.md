@@ -90,12 +90,17 @@ Operational notes that matter:
   subject through one durable consumer. It produces with `acks=all`, one
   request at a time per partition, and acks a message once the broker has
   answered for its record, so a crash in between writes the record again
-  when the bus delivers the message again. A key picks the partition as
+  when the bus delivers the message again. A retry can write a record again
+  too: each try of a held request that the broker had appended before it
+  refused or timed out is one more copy, with no fixed count, and a try
+  given up after 45 s can still land after the next request. Each copy
+  carries its message's `Vejas-Emit-Id`. A key picks the partition as
   the Java client's default partitioner does, so a key lands where the
   topic's other producers put it; a message with no key goes to one
   partition per batch, in turn. A key's records keep their order within an
-  instance; two instances that share the subject do not order their
-  records between them. A refusal that may clear, such as a timeout or no
+  instance while it runs: after a crash, what was not written comes back
+  after the ack wait, behind newer records. Two instances that share the
+  subject do not order their records between them. A refusal that may clear, such as a timeout or no
   leader, holds the batch: the partition tries again, with a pause that
   grows to 5 s, before any other message is taken, and the bus is told the
   messages are still in progress. A record the broker refuses for good,
@@ -107,7 +112,9 @@ Operational notes that matter:
   so. The sink creates no topic: a missing one is said at each start, and
   a topic deleted while it runs fails the unit, the messages it held left
   on the bus until the topic is back. Partitions added to the topic are
-  found within 30 s.
+  found within 30 s; a topic made again with fewer partitions fails the
+  unit, which starts again on them. The sink opens one connection, with its
+  own login, for each partition it writes.
   Settings: kafka-in's connection settings, `TOPIC`, `SUBJECT` (wildcards
   allowed), `COMPRESSION` (`none`, `gzip`, `lz4` by default, `snappy` or
   `zstd`) and `BATCH` (500 messages, 1000 at most). The probe connects,
