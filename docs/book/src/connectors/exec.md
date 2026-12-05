@@ -38,7 +38,8 @@ them all from that one offset, which would skip or repeat records in
 silence. `kcat-source.sh` starts kcat, and refuses such a command: without
 `-p`, it counts the topic's partitions with `kcat -L` and the command's own
 `-b`, `-X` and `-F` settings, and starts kcat only on a topic of one
-partition. It says why in the runtime's log, at each start:
+partition. It refuses `-p -1` too, which kcat reads as every partition.
+It says why in the runtime's log, at each start:
 
 ```text
 kcat-source.sh: refused: topic orders has 3 partitions and the command pins none with -p. The exec driver keeps one offset for the command (OFFSET_KV), and one offset for several partitions would skip or repeat records in silence. Write one manifest per partition, each with its -p and its own OFFSET_KV.

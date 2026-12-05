@@ -10,8 +10,9 @@
 # would skip or repeat records in silence. So a command without -p starts
 # only on a topic of one partition: at each start, kcat-source.sh reads the
 # count with kcat -L and the command's own -b, -X and -F settings. A command
-# with -p starts as it is. A refusal goes to stderr, which is the runtime's
-# log, and the exit code is 2.
+# with -p and a partition's number starts as it is; -p -1, which kcat reads
+# as every partition, is refused. A refusal goes to stderr, which is the
+# runtime's log, and the exit code is 2.
 set -u
 say() { echo "kcat-source.sh: $*" >&2; }
 [ $# -ge 2 ] || { say "usage: kcat-source.sh kcat <its arguments>"; exit 2; }
@@ -43,7 +44,15 @@ while [ "$i" -lt "${#args[@]}" ]; do
   i=$((i + 1))
 done
 
-if [ -n "$pinned" ]; then exec "$@"; fi
+if [ -n "$pinned" ]; then
+  case $pinned in
+    *[!0-9]*)
+      say "refused: -p $pinned names no partition, and kcat reads -p -1 as every partition under one offset. Give one partition's number, 0 or more."
+      exit 2
+      ;;
+  esac
+  exec "$@"
+fi
 if [ -z "$topic" ]; then
   say "refused: the command names no topic with -t, so the partitions it would read under one offset cannot be counted"
   exit 2

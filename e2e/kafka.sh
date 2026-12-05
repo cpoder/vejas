@@ -1056,6 +1056,7 @@ V
   kcat_unit kc_all kc3 kcat.all
   kcat_unit kc_p1 kc3 kcat.p1 -p 1
   kcat_unit kc_one kc1 kcat.one
+  kcat_unit kc_neg kc3 kcat.neg -p -1
   start K "$RK" || exit 1
   await_count kcat.p1 4 30 && ok "-p 1: the 4 records of partition 1" || ko "-p 1: $(count kcat.p1) records"
   await_count kcat.one 4 30 && ok "a topic of one partition, no -p: its 4 records" || ko "one partition: $(count kcat.one) records"
@@ -1075,6 +1076,13 @@ V
   [ "$(count kcat.all)" = 0 ] && [ "$ALL" = none ] && [ "$P1" = 4 ] && [ "$ONE" = 4 ] \
     && ok "the refused unit put nothing on the bus and committed nothing; the others committed 4" \
     || ko "on the bus from the refused unit: $(count kcat.all); committed: refused $ALL, -p 1 $P1, one partition $ONE"
+  NEG="kcat-source.sh: refused: -p -1 names no partition"
+  for _ in $(seq 20); do grep -q -F "$NEG" "$S/K.log" && break; sleep 0.5; done
+  if grep -q -F "$NEG" "$S/K.log" && [ "$(count kcat.neg)" = 0 ]; then
+    ok "-p -1, every partition under one offset: refused, nothing on the bus"
+  else
+    ko "-p -1: refusal said $(grep -c -F "$NEG" "$S/K.log") times, $(count kcat.neg) records on the bus"
+  fi
   echo "  the refusal, for information: $(grep -m1 -F "$REFUSAL" "$S/K.log")"
   stop K
   LEFT=$(pgrep -f "kcat .* -t $P-kc" | wc -l)
