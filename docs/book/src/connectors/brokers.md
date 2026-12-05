@@ -6,7 +6,7 @@ spike-then-decide per broker (ADRs 0022, 0023, 0025, 0026, 0027):
 | Broker | Shape | Why |
 |---|---|---|
 | **MQTT** | Hand-rolled 3.1.1 client, in-binary | The protocol is small; QoS 1 maps our at-least-once natively (source holds PUBACK until the bus confirms; sink acks the bus after PUBACK). Measured: 2 285 rt/s through a real mosquitto, QoS 1 both ways. |
-| **Kafka** | Source: `kafka-in`, in-binary. Sink: exec-bridge over `kcat` | The source is the runtime's own client (ADR-0044): no consumer group, the topic's partitions shared among the instances under leases, offsets in `VEJAS_OFFSETS` committed once the bus confirms. Certified against a real Apache Kafka in CI. A cluster that requires Kerberos is read with kcat through the [exec drivers](exec.md). The sink stays an exec bridge over kcat (ADR-0022) until `kafka-out`. |
+| **Kafka** | Source: `kafka-in`, in-binary. Sink: `kafka-out`, in-binary | The source is the runtime's own client (ADR-0044): no consumer group, the topic's partitions shared among the instances under leases, offsets in `VEJAS_OFFSETS` committed once the bus confirms. Certified against a real Apache Kafka in CI. A cluster that requires Kerberos is read with kcat through the [exec drivers](exec.md). `kafka-out` writes with the same client; the `kafka_sink` recipe still runs over kcat (ADR-0022) until it moves to `kafka-out`. |
 | **AMQP / RabbitMQ** | First-class binary, pure Rust | amiquip (sync) + TLS via rustls over its mio loop — no OpenSSL anywhere. Consume→pub-ack→ack; publish→confirm→ack. Certified against a real RabbitMQ in CI. |
 | **IBM MQ** | First-class transactional binary | The no-loss guarantee is an *ordering*: MQGET under syncpoint → bus pub-ack → MQCMIT, in one process. Hand-declared MQI FFI, `dlopen` at runtime — builds with no MQ installed. MQCSP user/password auth. Verified live against a real queue manager: ordered drain, sink, and a bus-outage backout with zero loss. |
 | **Pulsar** | Deferred, documented | The client crate imposes tokio + OpenSSL as hard deps and ~233 crates — the highest cost of the wave for the least established demand. The build path is written down for when a real user asks (ADR-0027). |
@@ -86,4 +86,28 @@ Operational notes that matter:
   partition's lease, and the lag of each partition the instance holds; the
   lag of the others is on the instance that holds them. A public page
   shows the topic alone.
+- **`kafka-out`** (ADR-0044, point 5). The instances of the sink share its
+  subject through one durable consumer. It produces with `acks=all`, one
+  request at a time per partition, and acks a message once the broker has
+  answered for its record, so a crash in between writes the record again
+  when the bus delivers the message again. A key picks the partition as
+  the Java client's default partitioner does, so a key lands where the
+  topic's other producers put it; a message with no key goes to one
+  partition per batch, in turn. A key's records keep their order within an
+  instance; two instances that share the subject do not order their
+  records between them. A refusal that may clear, such as a timeout or no
+  leader, holds the batch: the partition tries again, with a pause that
+  grows to 5 s, before any other message is taken, and the bus is told the
+  messages are still in progress. A record the broker refuses for good,
+  such as one too large, is a dead letter with the broker's reason, and
+  the records around it are written. A message keeps its headers, a name
+  set twice as two headers in the order they came, and gains
+  `Vejas-Emit-Id` and the trace in `traceparent` and `tracestate`. A
+  message with no time takes the time of the produce, and its hop says
+  so. The sink creates no topic: a missing one is said at each start.
+  Settings: kafka-in's connection settings, `TOPIC`, `SUBJECT` (wildcards
+  allowed), `COMPRESSION` (`none`, `gzip`, `lz4` by default, `snappy` or
+  `zstd`) and `BATCH` (500 messages, 1000 at most). The probe connects,
+  logs in and reads the topic's partitions, and writes nothing; the topic
+  is in `/topology`.
 - Recipes: [`mqtt_source`… `mq_sink`](https://github.com/cpoder/vejas/tree/master/docs/examples/connectors) — env families in each `.env.example`.

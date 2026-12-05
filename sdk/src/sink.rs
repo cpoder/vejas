@@ -211,9 +211,11 @@ impl Ctx {
                 }
                 return Ok(());
             }
+            let values: Vec<Vec<(String, String)>> = batch.iter().map(|p| p.msg.header_values(&p.envelope)).collect();
             let taken: Vec<Taken> = batch
                 .iter()
-                .map(|p| Taken { data: &p.msg.data, envelope: &p.envelope, trace: &p.carried })
+                .zip(&values)
+                .map(|(p, headers)| Taken { data: &p.msg.data, envelope: &p.envelope, headers, trace: &p.carried })
                 .collect();
             let t0 = Instant::now();
             let start_nanos = now_nanos();
@@ -403,6 +405,10 @@ pub struct Taken<'a> {
     pub data: &'a [u8],
     /// What the sink sends of what it carried beside its payload.
     pub envelope: &'a Envelope,
+    /// The envelope's headers one value at a time, in the order they came:
+    /// a name set twice is two entries, where `envelope.headers` joins them
+    /// for a flow ([`bus::Message::header_values`]).
+    pub headers: &'a [(String, String)],
     /// The trace context to hand on to the system it goes to (ADR-0034).
     pub trace: &'a trace::Context,
 }

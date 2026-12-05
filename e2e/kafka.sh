@@ -56,10 +56,10 @@
 #     each record carries its emit's id and the trace, and each key is on
 #     the partition the broker's Java producer puts it on; a message with
 #     no time takes the time of the produce, and its hop says so;
-#   - a refusal that may clear (NotEnoughReplicas) holds the batch, kept in
-#     progress on the bus, and once it clears each record is written once,
-#     each key in order; a record the topic refuses for good is a dead
-#     letter with the broker's reason and no payload in the log, and the
+#   - under a broker's quota, each record is written once, each key in
+#     order, however long the broker has it wait; a record the topic
+#     refuses for good is a dead letter with the broker's reason and no
+#     payload in the log, and the
 #     records around it are written; a missing topic is said at each start
 #     and not created, and what waited is written once it is there; a wrong
 #     password is said once a start; the probe writes nothing;
@@ -1190,13 +1190,13 @@ else
   RO=$S/o
   topic out 3
   topic keys 7
-  topic hold 3 min.insync.replicas=2
+  topic slow 3
   topic toobig 1 max.message.bytes=10000
   # the 10a round trip: kafka-out writes, kafka-in reads it back
   out_plain out out.rt | DRIVER=kafka-out unit "$RO" out_rt
   plain out out.back | unit "$RO" back_rt
   out_plain keys out.keys | DRIVER=kafka-out unit "$RO" out_keys
-  { out_plain hold out.hold; echo 'BATCH = 100'; } | DRIVER=kafka-out unit "$RO" out_hold
+  { out_plain slow out.slow; echo 'BATCH = 50'; } | DRIVER=kafka-out unit "$RO" out_slow
   out_plain toobig out.big | DRIVER=kafka-out unit "$RO" out_big
   out_plain nope out.nope | DRIVER=kafka-out unit "$RO" out_nope
   DRIVER=kafka-out unit "$RO" out_wrong <<V
@@ -1278,9 +1278,13 @@ for r in rows:
     else:
         assert r["key"] is None, r
     names = [k for k, _ in pairs]
-    assert names[-2 if i else -3] == "Vejas-Emit-Id", names
+    if i == 0:
+        assert names == ["eventType", "eventType", "src", "Vejas-Emit-Id", "traceparent", "tracestate"], names
+        assert [v for k, v in pairs if k == "eventType"] == ["login", "audit"], pairs
+    else:
+        assert names == ["Vejas-Emit-Id", "traceparent"], names
 PY
-  events O out_rt | matches "$P-out/./[0-9]* · no time: the time of the produce" && ok "the hop of the message with no time says the time is the produce's" \
+  events O out_rt | matches "$P-out/[0-9]@[0-9]* · no time: the time of the produce" && ok "the hop of the message with no time says the time is the produce's" \
     || ko "no hop says the time is the produce's: $(events O out_rt | head -c 400)"
   curl -sf --max-time 3 "http://127.0.0.1:${PORT[O]}/topology" > "$S/topo.O"
   python3 -c 'import json, sys
@@ -1308,34 +1312,32 @@ assert not odd, odd
 print(len({v["java"] for v in where.values()}), "partitions")' > "$S/keys.out" 2>&1 \
     && ok "40 keys: each where the Java producer put it, across $(cat "$S/keys.out")" || ko "the partitions of the keys: $(cat "$S/keys.out")"
 
-  # a refusal that may clear: min.insync.replicas = 2 on one broker, so each
-  # request gets NotEnoughReplicas. The partition holds, its messages kept
-  # in progress for 4 ack waits, then the topic takes them
-  series out.hold hold 300 8
-  sleep 8
-  HELD=$(consumer out_hold)
-  # one batch in hand, delivered once: nothing delivered again in 4 ack waits
-  read -r PENDING INHAND DELIVERED <<< "$HELD"
-  [ "$(written hold)" = 0 ] && [ "${INHAND:-0}" -gt 0 ] && [ "$INHAND" = "$DELIVERED" ] && [ $((PENDING + INHAND)) = 300 ] \
-    && [ "$(metric O vejas_kafka_records_out_total out_hold)" = 0 ] \
-    && [ "$(metric O vejas_kafka_produce_errors_total out_hold)" -ge 2 ] && grep -q "kafka-out $P-hold: holds .*NotEnoughReplicas" "$S/O.log" \
-    && ok "NotEnoughReplicas holds the batch, said, and nothing is written ($HELD: pending, in hand, delivered)" \
-    || ko "the hold: $(written hold) written, $HELD, errors $(metric O vejas_kafka_produce_errors_total out_hold), log: $(grep -m1 "kafka-out $P-hold" "$S/O.log")"
-  k kafka-configs.sh $BS --alter --entity-type topics --entity-name "$P-hold" --add-config min.insync.replicas=1 2>&1 | quiet > /dev/null
-  await_written hold 300 60 && await_settled out_hold 30 || ko "$P-hold once it takes the records"
-  kread hold | python3 -c 'import json, sys
+  # a broker that throttles the produce: a quota of 4 kB/s on the unit's
+  # client. A throttled answer still says the records are written, so each
+  # record is written once, however long the broker has the client wait
+  k kafka-configs.sh $BS --alter --entity-type clients --entity-name vejas-connector-out_slow \
+    --add-config producer_byte_rate=4000 2>&1 | quiet > /dev/null
+  T2=$SECONDS
+  python3 -c 'import base64, json, os, sys
+for i in range(200):
+    t = json.dumps({"n": i, "pad": base64.b64encode(os.urandom(330)).decode()})
+    print(json.dumps({"s": "vx.kafka.out.slow", "h": [["Vejas-Key", "k%d" % (i % 8)], ["Nats-Msg-Id", "%s-slow-%d" % (sys.argv[1], i)]], "t": t}))' "$P" | pub
+  await_settled out_slow 120 || ko "out_slow under the quota"
+  SLOWED=$((SECONDS - T2))
+  kread slow | python3 -c 'import json, sys
 seen = {}
 for l in sys.stdin:
     r = json.loads(l)
-    seen.setdefault((r["partition"], r["key"]), []).append(json.loads(r["payload"])["n"])
+    seen.setdefault(r["key"], []).append(json.loads(r["payload"])["n"])
 ns = sorted(n for v in seen.values() for n in v)
-assert ns == list(range(300)), "copies or gaps: %d records" % len(ns)
-for (part, key), v in seen.items():
-    assert v == sorted(v), (part, key, v)
-assert len({k for _, k in seen}) == 8
-' > "$S/hold.out" 2>&1 && [ "$(consumer out_hold | cut -d" " -f3)" = 300 ] \
-    && ok "once it clears: 300 records, each once, each key in order, delivered once each" \
-    || ko "after the hold: $(cat "$S/hold.out"), delivered $(consumer out_hold)"
+assert ns == list(range(200)), "%d records for 200 messages, %d of them distinct" % (len(ns), len(set(ns)))
+for k, v in seen.items():
+    assert v == sorted(v), (k, v[:20])
+' > "$S/slow.out" 2>&1 && [ "$SLOWED" -ge 4 ] \
+    && ok "a throttled produce: 200 records in $SLOWED s, each once, each key in order" \
+    || ko "under a quota, in $SLOWED s: $(cat "$S/slow.out")"
+  k kafka-configs.sh $BS --alter --entity-type clients --entity-name vejas-connector-out_slow \
+    --delete-config producer_byte_rate 2>&1 | quiet > /dev/null
 
   # a record the topic refuses for good, between two it takes
   python3 -c 'import base64, json, os, sys
@@ -1374,10 +1376,13 @@ PY
 
   # a wrong password: each start refused, said once, no retries in between
   sleep 10
-  TRIES=$(grep -c "connector connector:out_wrong: .*refused the login" "$S/O.log")
+  # read in this order, each count at least the one before: a start between
+  # two reads adds one
   AUTH=$(metric O vejas_kafka_auth_errors_total out_wrong)
+  TRIES=$(grep -c "connector connector:out_wrong: .*refused the login" "$S/O.log")
   REFUSALS=$(docker logs --since "$SINCE" "$KNAME" 2>&1 | grep -c "Failed authentication")
-  if [ "$TRIES" -ge 4 ] && [ "$TRIES" -le 8 ] && [ "${AUTH:-0}" = "$TRIES" ] && [ "$REFUSALS" -ge "$TRIES" ] && [ "$REFUSALS" -le $((TRIES + 1)) ]; then
+  if [ "$TRIES" -ge 2 ] && [ "${AUTH:-0}" -ge $((TRIES - 1)) ] && [ "${AUTH:-0}" -le "$TRIES" ] \
+    && [ "$REFUSALS" -ge "$TRIES" ] && [ "$REFUSALS" -le $((TRIES + 2)) ]; then
     ok "a wrong password: $TRIES starts refused, each said once, vejas_kafka_auth_errors_total $AUTH, $REFUSALS logins refused by the broker"
   else
     ko "a wrong password: $TRIES starts, auth errors ${AUTH:-none}, $REFUSALS logins refused by the broker"

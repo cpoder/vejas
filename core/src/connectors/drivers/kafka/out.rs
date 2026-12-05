@@ -404,7 +404,13 @@ pub(super) fn partition_for_key(key: &[u8], parts: u32) -> i32 {
 /// of the produce when it has none (true then), the emit's id in
 /// `Vejas-Emit-Id`, and the trace in `traceparent` and `tracestate`. An
 /// error when its time is none a record can carry: a dead letter.
-pub(super) fn record_of(data: &[u8], envelope: &Envelope, trace: &trace::Context, now: DateTime<Utc>) -> Result<(Record, bool), String> {
+pub(super) fn record_of(
+    data: &[u8],
+    envelope: &Envelope,
+    own: &[(String, String)],
+    trace: &trace::Context,
+    now: DateTime<Utc>,
+) -> Result<(Record, bool), String> {
     let (timestamp, untimed) = match envelope.time {
         None => (now, true),
         Some(ms) if ms < 0 => {
@@ -414,8 +420,8 @@ pub(super) fn record_of(data: &[u8], envelope: &Envelope, trace: &trace::Context
         }
         Some(ms) => (DateTime::from_timestamp_millis(ms).ok_or_else(|| format!("the message's time {ms} is no time a Kafka record can carry"))?, false),
     };
-    let mut headers: Vec<(String, Vec<u8>)> = Vec::with_capacity(envelope.headers.len() + 3);
-    headers.extend(envelope.headers.iter().map(|(name, value)| (name.clone(), value.as_bytes().to_vec())));
+    let mut headers: Vec<(String, Vec<u8>)> = Vec::with_capacity(own.len() + 3);
+    headers.extend(own.iter().map(|(name, value)| (name.clone(), value.as_bytes().to_vec())));
     if let Some(id) = &envelope.id {
         headers.push((EMIT_ID.to_string(), id.as_bytes().to_vec()));
     }
@@ -634,7 +640,7 @@ impl Batch {
         let keyless_part = (turn % u64::from(parts.max(1))) as i32;
         let mut lanes: BTreeMap<i32, (Lane, usize)> = BTreeMap::new();
         for (i, t) in taken.iter().enumerate() {
-            let (record, untimed) = match record_of(t.data, t.envelope, t.trace, now) {
+            let (record, untimed) = match record_of(t.data, t.envelope, t.headers, t.trace, now) {
                 Ok(made) => made,
                 Err(why) => {
                     batch.done[i] = Some(Err(why));
@@ -818,7 +824,7 @@ mod tests {
             id: Some("emit-7".into()),
             ..Envelope::default()
         };
-        let (record, untimed) = record_of(b"{\"n\":1}", &envelope, &context(), now).unwrap();
+        let (record, untimed) = record_of(b"{\"n\":1}", &envelope, &envelope.headers, &context(), now).unwrap();
         assert!(!untimed);
         assert_eq!(record.value.as_deref(), Some(&b"{\"n\":1}"[..]));
         assert_eq!(record.key.as_deref(), Some(&b"k-1"[..]));
@@ -838,16 +844,16 @@ mod tests {
         // no key, no time, no id, no tracestate: no key, the time of the
         // produce (said), no id header
         let bare = trace::Context::parse("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00", None).unwrap();
-        let (record, untimed) = record_of(b"", &Envelope::default(), &bare, now).unwrap();
+        let (record, untimed) = record_of(b"", &Envelope::default(), &[], &bare, now).unwrap();
         assert!(untimed);
         assert_eq!((record.key, record.value.as_deref(), record.timestamp), (None, Some(&b""[..]), now));
         let names: Vec<&str> = record.headers.iter().map(|(n, _)| n.as_str()).collect();
         assert_eq!(names, ["traceparent"]);
         // a time no record can carry
         let before = Envelope { time: Some(-5), ..Envelope::default() };
-        assert!(record_of(b"x", &before, &bare, now).unwrap_err().contains("before 1970"));
+        assert!(record_of(b"x", &before, &[], &bare, now).unwrap_err().contains("before 1970"));
         let far = Envelope { time: Some(i64::MAX), ..Envelope::default() };
-        assert!(record_of(b"x", &far, &bare, now).unwrap_err().contains("no time a Kafka record can carry"));
+        assert!(record_of(b"x", &far, &[], &bare, now).unwrap_err().contains("no time a Kafka record can carry"));
     }
 
     // What each answer of the broker means for a request.
@@ -962,7 +968,7 @@ mod tests {
     }
 
     fn batch_of(envelopes: &[Envelope], data: &[Vec<u8>], trace: &trace::Context, parts: u32, turn: u64) -> Batch {
-        let taken: Vec<Taken> = envelopes.iter().zip(data).map(|(e, d)| Taken { data: d, envelope: e, trace }).collect();
+        let taken: Vec<Taken> = envelopes.iter().zip(data).map(|(e, d)| Taken { data: d, envelope: e, headers: &e.headers, trace }).collect();
         Batch::of(&taken, DateTime::from_timestamp_millis(5_000).unwrap(), parts, turn)
     }
 

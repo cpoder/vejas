@@ -993,6 +993,36 @@ impl Message {
         envelope_of(self.headers.as_ref())
     }
 
+    /// The envelope's headers one value at a time, as the message carries
+    /// them: a name set twice is two entries, in the order they came, where
+    /// the envelope joins them for a flow (ADR-0042). The names are the
+    /// envelope's, in its order, so a header a sink leaves out stays out. A
+    /// sink that writes headers one by one reads them so (kafka-out,
+    /// ADR-0044 point 5).
+    pub fn header_values(&self, envelope: &Envelope) -> Vec<(String, String)> {
+        let Some(headers) = self.headers.as_ref() else {
+            return envelope.headers.clone();
+        };
+        let mut out = Vec::with_capacity(envelope.headers.len());
+        for (name, joined) in &envelope.headers {
+            let mut values: Vec<&str> = Vec::new();
+            for (n, vs) in headers.iter() {
+                let n: &str = n.as_ref();
+                if n == name {
+                    values.extend(vs.iter().map(|v| v.as_str()));
+                }
+            }
+            // the values the envelope joined, or the joined value when the
+            // envelope kept other than all of them
+            if values.len() > 1 && values.join(", ") == *joined {
+                out.extend(values.into_iter().map(|v| (name.clone(), v.to_string())));
+            } else {
+                out.push((name.clone(), joined.clone()));
+            }
+        }
+        out
+    }
+
     /// The unit this message is the replay of a dead letter for, if it is one
     /// ([`REPLAY_FOR`]).
     pub fn replay_for(&self) -> Option<&str> {
