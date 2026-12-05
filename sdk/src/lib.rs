@@ -35,7 +35,7 @@ use serde_json::{Map, Value};
 
 pub use envelope::{Carries, Envelope, Sends};
 pub use hop::{answer_text, publish, publish_with, summarize, trace_preview, HopEvent, Host};
-pub use sink::Failed;
+pub use sink::{Failed, Settled, Taken};
 
 /// Set while the process runs; cleared when it shuts down. The background
 /// threads of this crate (the dead-letter announcer) stop on it.
