@@ -974,6 +974,8 @@ LEASES=$(nats -s "$URL" kv ls VEJAS_LEASES 2>/dev/null | grep -c "idle" || true)
 MADE=$(k kafka-topics.sh $BS --list 2>/dev/null | grep -c -x "$P-absent" || true)
 [ "$KEYS" = 2 ] && [ "$LEASES" = 0 ] && [ "$MADE" = 0 ] && ok "the probes wrote nothing: no commit, no lease, no topic" \
   || ko "the probes wrote: $KEYS offset keys of the idle units, not 2; $LEASES lease keys; topic made $MADE"
+echo "  the probe's answers, for information:"
+for said in "$HEALTHY" "$AGED" "$SHORT" "$FRESH" "$WRONG" "$ABSENT" "$NOWHERE"; do echo "    $said"; done
 # the topology: each instance names the holder of every partition, and the
 # lag of those it holds
 curl -sf --max-time 3 "http://127.0.0.1:${PORT[P1]}/topology" > "$S/topo.P1"
