@@ -896,7 +896,7 @@ v = json.load(sys.stdin)
 print(("ok " if v.get("ok") else "failed ") + str(v.get("detail")))'
 }
 topic probed 4
-many probed 40 none
+many probed 40 none --repeating-keys 8
 plain probed probed | unit "$RP" probed_in
 # units no instance runs, their package not enabled: the probe still reads them
 I=$RP/packages/idle
