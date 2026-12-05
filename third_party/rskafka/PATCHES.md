@@ -32,6 +32,7 @@ The numbers are those of ADR-0044, point 1.
 | | A partition added after the client was built is found | not offered yet |
 | | The reading goes on past a batch it cannot read, which keeps no record bytes | not offered yet |
 | | Offsets a log cannot have, set aside | goes with the one above |
+| | A first batch whose length field goes past the response, set aside | goes with the one above |
 | | A broker that never answers its handshake is passed over | not offered yet |
 | | SCRAM's iterations bounded at 16384, OAUTHBEARER's keys and values checked | goes with 4 |
 | | `rand` 0.10 and `thiserror` 2 | on upstream main: e4127a16 and [#265] |
@@ -222,14 +223,16 @@ batch that cannot be read is set aside, and the reading goes on past it
 (below, "Past a batch it cannot read"). When the first batch goes past the
 budget alone, or cannot be read, `fetch` fails with `Error::BatchRefused`:
 the topic, the partition, the batch's first and last offsets and the reason,
-`BatchRefusal::DecodeLimit { limit }`, `BatchRefusal::Malformed` or
-`BatchRefusal::OffsetsOutsideLog`. The last offset is `None` when the batch's
+`BatchRefusal::DecodeLimit { limit }`, `BatchRefusal::Malformed`,
+`BatchRefusal::OffsetsOutsideLog` or `BatchRefusal::LengthPastEnd`. The last
+offset is `None` when the batch's
 CRC fails, since its header cannot be trusted then; `unverified_last_offset`
 then gives the header's last offset as a hint, when it is above the first,
 and nothing checks it. A corrupt last offset delta of `i32::MAX` points 2^31
 offsets ahead (the third review of #90). Since fetch v3 the broker sends the
-first batch whole, even past `max_bytes` (KIP-74), so a record set that ends
-inside its first batch is an `InvalidResponse`.
+first batch whole, even past `max_bytes` (KIP-74), so a first batch the
+record set ends inside of has a wrong length field (below, "A length field
+past the response").
 
 The budget leaves out what a decoder holds while it decodes. Snappy's buffer
 holds a batch's whole output until its records are read, at most what the
@@ -474,6 +477,22 @@ set no fetch got.
 
 Tests. `test_a_batch_whose_offsets_the_log_cannot_have_is_set_aside`,
 `a_batch_past_the_high_watermark_is_not_handed_out`.
+
+**A length field past the response.** `read_record_set` in
+`src/protocol/record.rs`. A first batch whose length field goes past the end
+of the record set was an `InvalidResponse`, which no consumer could set
+aside: kafka-in failed every fetch there, and its partition went from one
+instance to the next, each failing the same way (the review of #96, L4). A
+high bit flipped in the field gives that case, and a broker that bounds its
+read by a high watermark or a last stable offset sends the batch's real bytes
+only. The batch is set aside now, as `LengthPastEnd` (`BatchRefusal::
+LengthPastEnd` in a `RefusedBatch`), with what the record set has of it:
+its size is those bytes, its CRC is checked over them, and nothing after it
+is read. A record set that ends inside its first length field is an error
+still. kafka-in holds the partition there, the batch dead-lettered once.
+
+Tests. `a_first_batch_whose_length_field_goes_past_the_end_is_set_aside`,
+`a_first_batch_whose_length_goes_past_the_response_is_refused`.
 
 **A broker that never answers.** `src/connection.rs` and
 `ClientBuilder::connect_timeout` in `src/client/mod.rs`. A broker that took

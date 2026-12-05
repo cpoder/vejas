@@ -36,6 +36,12 @@
 #     twice;
 #   - a full stream holds the partition; once there is room, every record is
 #     stored once;
+#   - an offset stored inside a batch whose CRC fails, which no letter of
+#     the process covers, gets a letter from there, and nothing is counted
+#     lost; a batch that ends its segment and claims offsets past it stops
+#     the partition, which says so with the key to move, and moving it gets
+#     the partition going; a first batch whose length field goes past the
+#     response holds the partition with one letter, and no fetch fails;
 #   - no password, client secret, token or key reaches a log, the events or
 #     the trace record.
 # It prints, for information, the records a second of one partition of LZ4
@@ -63,9 +69,9 @@ fi
 TTL=6
 S=$(mktemp -d)
 declare -A PID PORT
-NP=""; NP2=""; MOCK=""; FEED=""; WATCH=""
+NP=""; NP2=""; MOCK=""; FEED=""; WATCH=""; TXN=""
 # KEEP=<dir>: the runtimes' logs are copied there at the end
-trap '{ kill -9 ${PID[*]} $FEED; kill $NP $NP2 $MOCK $WATCH; wait; } 2>/dev/null; [ -n "${KEEP:-}" ] && mkdir -p "$KEEP" && cp "$S"/*.log "$KEEP"/; rm -rf "$S"' EXIT
+trap '{ kill -9 ${PID[*]} $FEED; kill $NP $NP2 $MOCK $WATCH $TXN; wait; } 2>/dev/null; [ -n "${KEEP:-}" ] && mkdir -p "$KEEP" && cp "$S"/*.log "$KEEP"/; rm -rf "$S"' EXIT
 FAILED=0
 ok() { echo "  ok: $*"; }
 ko() { echo "  FAIL: $*"; FAILED=1; }
@@ -758,6 +764,122 @@ big = [r for r in rows if r["size"] > 500000]
 assert [r["text"][0] for r in big] == [str(n) for n in range(8)], [r["text"][:2] for r in big]
 assert all(dict(r["headers"])["Nats-Msg-Id"].rsplit(":", 3)[1] == "0" for r in big)'
 stop F; stop G
+
+# ----------------------------- phase 7: batches that hold or stop a partition
+echo "== phase 7: an offset inside a batch never met, a batch that ends its segment, a first batch past the response"
+RR=$S/r
+stored() { nats -s "$URL" kv get VEJAS_OFFSETS "kafka.connector=3A$1.$P-$2.0" --raw 2>/dev/null || echo none; } # unit topic
+# an offset stored inside a batch whose CRC fails, which no letter of this
+# process covers: a letter from there, and nothing counted lost (the review
+# of #96, L2)
+topic inside 1
+printf 'src:e2e\tr|r0\nsrc:e2e\tr|r1\n' | produce inside none
+printf 'src:e2e\tr|r2\nsrc:e2e\tr|r3\nsrc:e2e\tr|r4\n' | produce inside none
+printf 'src:e2e\tr|r5\nsrc:e2e\tr|r6\n' | produce inside none
+e2e/kafka/broker.sh corrupt "$DIR" "$P-inside" 2 | sed 's/^/  /'
+nats -s "$URL" kv put VEJAS_OFFSETS "kafka.connector=3Ainside_in.$P-inside.0" 3 > /dev/null || ko "inside: no offset stored"
+plain inside inside | unit "$RR" inside_in
+# a batch that ends its segment, its header claiming offsets past it: the
+# broker answers from it for every offset it claims (L3). A segment rolls
+# after a second, and the producer's calls are further apart: each batch
+# has a segment of its own
+topic seg 1 segment.ms=1000
+printf 'src:e2e\tr|r0\nsrc:e2e\tr|r1\n' | produce seg none
+printf 'src:e2e\tr|r2\nsrc:e2e\tr|r3\nsrc:e2e\tr|r4\n' | produce seg none
+sleep 1.5
+printf 'src:e2e\tr|r5\nsrc:e2e\tr|r6\n' | produce seg none
+printf 'src:e2e\tr|r7\nsrc:e2e\tr|r8\n' | produce seg none
+e2e/kafka/broker.sh delta "$DIR" "$P-seg" 2 2147483647 | sed 's/^/  /'
+plain seg seg | unit "$RR" seg_in
+# a first batch whose length field goes past the response (L4): a
+# transaction left open holds the last stable offset at its first record, so
+# the broker sends the batch before it up to there, its real bytes only
+topic cut 1
+printf 'src:e2e\tr|r0\nsrc:e2e\tr|r1\n' | produce cut none
+printf 'src:e2e\tr|r2\n' | produce cut none
+k kafka-producer-perf-test.sh --topic "$P-cut" --num-records 120 --record-size 20 --throughput 1 \
+  --producer-props bootstrap.servers="$KAFKA_PLAINTEXT" transaction.timeout.ms=180000 \
+  --transactional-id "$P-cut" --transaction-duration-ms 600000 > "$S/txn.out" 2>&1 & TXN=$!
+for _ in $(seq 60); do
+  k kafka-dump-log.sh --files "/tmp/kraft-logs/$P-cut-0/00000000000000000000.log" 2>/dev/null | matches '^baseOffset: 3 ' && break
+  sleep 0.5
+done
+e2e/kafka/broker.sh length "$DIR" "$P-cut" 2 10 | sed 's/^/  /'
+plain cut cut | unit "$RR" cut_in
+start R "$RR" || exit 1
+R_UP=$SECONDS
+
+await_count inside 2 30 || ko "vx.kafka.inside"
+check "inside: the records after the batch stored, from the offset stored on" inside '
+import json, sys
+values = [json.loads(l)["text"] for l in sys.stdin]
+assert values == ["r5", "r6"], values'
+refused=$(metric R vejas_kafka_batches_refused_total inside_in); lost=$(metric R vejas_kafka_records_lost_total inside_in)
+[ "$refused" = 1 ] && [ "$lost" = 0 ] && ok "inside: one batch refused, nothing lost" || ko "inside: refused $refused, lost $lost"
+
+for _ in $(seq 60); do grep -q "kafka-in $P-seg/0: stopped at offset 3" "$S/R.log" && break; sleep 0.5; done
+grep -q "kafka-in $P-seg/0: stopped at offset 3, below its high watermark 9: .* To go on, stop the unit, set kafka.connector=3Aseg_in.$P-seg.0 in VEJAS_OFFSETS to the first offset after that batch" "$S/R.log" \
+  && ok "seg: the partition says it stopped at offset 3, and names the key to move" \
+  || ko "seg: no stop line: $(grep -m1 "kafka-in $P-seg/0" "$S/R.log")"
+check "seg: the records before the batch stored" seg '
+import json, sys
+values = [json.loads(l)["text"] for l in sys.stdin]
+assert values == ["r0", "r1"], values'
+
+for _ in $(seq 60); do grep -q "kafka-in $P-cut/0: holds at offset 2: " "$S/R.log" && break; sleep 0.5; done
+grep -q "kafka-in $P-cut/0: holds at offset 2: the batch at offset 2 cannot be read: its length field gives .* bytes, and the response ends .* bytes into it" "$S/R.log" \
+  && ok "cut: the partition holds at offset 2, and says why" \
+  || ko "cut: no hold: $(grep -m1 "kafka-in $P-cut/0" "$S/R.log")"
+# three TTLs and more: a fetch that failed for so long would give the part up
+while [ $((SECONDS - R_UP)) -lt $((3 * TTL + 4)) ]; do sleep 1; done
+errors=$(metric R vejas_kafka_fetch_errors_total cut_in); held=$(metric R vejas_kafka_partitions_held cut_in)
+if [ "$errors" = 0 ] && [ "$held" = 1 ] && ! grep -q "lease connector=3Acut_in.0: its work has failed" "$S/R.log"; then
+  ok "cut: no fetch failed in $((SECONDS - R_UP)) s, and R holds the partition still"
+else
+  ko "cut: fetch errors $errors, partitions held $held: $(grep -m1 "connector=3Acut_in.0: its work" "$S/R.log")"
+fi
+check "cut: the records before the batch stored" cut '
+import json, sys
+values = [json.loads(l)["text"] for l in sys.stdin]
+assert values == ["r0", "r1"], values'
+[ "$(stored seg_in seg)" = 3 ] && [ "$(stored cut_in cut)" = 2 ] \
+  && ok "seg and cut: nothing committed past the batch, 3 and 2" || ko "committed: seg $(stored seg_in seg), cut $(stored cut_in cut)"
+curl -sf "http://127.0.0.1:${PORT[R]}/dlq" > "$S/dlq-r.json"
+python3 - "$S/dlq-r.json" <<'PY' && ok "one letter each: inside 3 to 4, seg 2 with its last offset unknown, cut 2 held at 2" || ko "the letters of phase 7: $(head -c 600 "$S/dlq-r.json")"
+import json, sys
+dead = json.load(open(sys.argv[1]))["dead_letters"]
+def one(unit):
+    letters = [l for l in dead if l.get("unit") == "connector:" + unit]
+    assert len(letters) == 1, (unit, letters)
+    return letters[0]["from"]
+inside = one("inside_in")
+assert (inside["first_offset"], inside["last_offset"]) == ("3", "4"), inside
+seg = one("seg_in")
+assert (seg["first_offset"], seg["last_offset"]) == ("2", "unknown: its CRC fails"), seg
+cut = one("cut_in")
+assert (cut["first_offset"], cut["last_offset"], cut["held_at"]) == ("2", "2", "2"), cut
+PY
+docker exec "$KNAME" pkill -f "transactional-id $P-cut" 2>/dev/null; wait "$TXN" 2>/dev/null
+stop R
+
+# the way on that the stop line gives: the key moved past the batch while
+# the unit is stopped, then the unit started again
+nats -s "$URL" kv put VEJAS_OFFSETS "kafka.connector=3Aseg_in.$P-seg.0" 5 > /dev/null || ko "seg: the key could not be moved"
+start R "$RR" || exit 1
+await_count seg 6 30 || ko "vx.kafka.seg after the key moved"
+check "seg: once the key moved past the batch, the records after it stored" seg '
+import json, sys
+values = [json.loads(l)["text"] for l in sys.stdin]
+assert values == ["r0", "r1", "r5", "r6", "r7", "r8"], values'
+LAG=""
+for _ in $(seq 20); do
+  LAG=$(curl -sf --max-time 3 "http://127.0.0.1:${PORT[R]}/metrics" \
+    | awk '$1 == "vejas_kafka_lag{unit=\"connector:seg_in\",partition=\"0\"}" { print $2 }')
+  [ "$LAG" = 0 ] && break
+  sleep 0.5
+done
+[ "$LAG" = 0 ] && ok "seg: vejas_kafka_lag 0" || ko "seg: lag ${LAG:-none}"
+stop R
 
 echo
 if [ "$FAILED" = 0 ]; then

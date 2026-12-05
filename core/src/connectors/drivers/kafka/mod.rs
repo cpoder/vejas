@@ -35,16 +35,20 @@
 //! skip goes up to the first batch read after it, whose CRC holds: the
 //! letter gives those offsets exactly. Met again behind the cursor, as a
 //! broker that finds a batch by the last offset its header claims sends it,
-//! it is passed over. With nothing readable after it, the partition fetches
-//! again at the frame cap; then it skips by its header's last offset, when
-//! below the high watermark, the letter saying the last offset is unknown
-//! and every offset past the first counted lost. A batch whose offsets a log
-//! cannot have holds the partition, dead-lettered once; one at the high
-//! watermark that starts at the cursor is one the log took while the broker
-//! read, left for the next fetch. Nothing at or past the high watermark is
-//! stored or committed. A batch met again with nothing readable after it,
-//! even at the frame cap, holds the partition: it says so once a minute,
-//! and the pause between its tries doubles, up to 5 s.
+//! it is passed over. A batch the partition has no letter of gets one from
+//! the cursor, even one that starts before it. With nothing readable after
+//! it, the partition fetches again at the frame cap; then it skips by its
+//! header's last offset, when below the high watermark, the letter saying
+//! the last offset is unknown and every offset past the first counted lost.
+//! A batch whose offsets a log cannot have holds the partition,
+//! dead-lettered once, and so does a first batch whose length field goes
+//! past the response; one at the high watermark that starts at the cursor
+//! is one the log took while the broker read, left for the next fetch.
+//! Nothing at or past the high watermark is stored or committed. A batch
+//! dead-lettered and met again with nothing readable after it, even at the
+//! frame cap, stops the partition: it says so once a minute, with the key to
+//! move in VEJAS_OFFSETS, and the pause between its tries doubles, up to
+//! 5 s.
 //!
 //! **Order.** A refusal that may clear (a full stream, no leader) holds the
 //! partition at that record, and it is sent again with what follows it. The

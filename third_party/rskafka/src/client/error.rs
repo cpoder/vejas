@@ -148,6 +148,13 @@ pub enum BatchRefusal {
     /// out under offsets it made up.
     #[error("{0}")]
     OffsetsOutsideLog(crate::protocol::record::OffsetsOutsideLog),
+
+    /// It is the first batch of the response, and its length field goes past
+    /// the response's end. Since fetch v3 a broker sends the first batch
+    /// whole, so the field, outside the CRC, says more than the batch holds,
+    /// and where the batch ends is not known.
+    #[error("{0}")]
+    LengthPastEnd(crate::protocol::record::LengthPastEnd),
 }
 
 impl Error {

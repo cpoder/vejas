@@ -1324,7 +1324,9 @@ pub struct UnreadBatch {
     /// Its last offset as its header gives it, when its CRC fails: not
     /// checked, a hint, and only when above its first offset.
     pub unverified_last_offset: Option<i64>,
-    /// Its size in the record set, in bytes, as its length field gives it.
+    /// Its size in the record set, in bytes, as its length field gives it;
+    /// for a first batch the record set ends inside of ([`LengthPastEnd`]),
+    /// the bytes the record set has of it.
     pub size: usize,
     /// Whether its CRC holds: it covers every byte after it, its last offset
     /// among them, and not its first offset nor its length.
@@ -1385,7 +1387,9 @@ fn unheld(error: ReadError) -> ReadError {
     };
     match error {
         ReadError::Malformed(inner)
-            if inner.is::<OffsetsOutsideLog>() || inner.is::<DecodeLimitExceeded>() =>
+            if inner.is::<OffsetsOutsideLog>()
+                || inner.is::<DecodeLimitExceeded>()
+                || inner.is::<LengthPastEnd>() =>
         {
             ReadError::Malformed(inner)
         }
@@ -1419,7 +1423,10 @@ pub const ERROR_TEXT_KEPT: usize = 1024;
 /// A batch the record set ends inside of is one the broker cut at the fetch's
 /// size limit, and is left out: the next fetch starts at it. Since fetch v3
 /// the broker sends the first batch whole whatever the limit (KIP-74), so a
-/// record set that ends inside its first batch is an error. Upstream took any
+/// first batch the record set ends inside of has a length field that says
+/// more than the batch holds. It is set aside with what the record set has
+/// of it ([`LengthPastEnd`]), and the reading stops there; a record set that
+/// ends inside the first batch's length field is an error. Upstream took any
 /// end of input met while reading a batch for that cut, an end met inside a
 /// whole batch whose records are malformed too, and then handed out the
 /// batches before it with no error: a consumer fetched that batch again, and
@@ -1454,13 +1461,30 @@ pub fn read_record_set(
         };
         if size > rest.len() {
             if batches.is_empty() && refused.is_empty() {
-                return Err(ReadError::Malformed(
-                    format!(
-                        "the record set ends inside its first batch: {} bytes of it",
-                        rest.len()
-                    )
-                    .into(),
-                ));
+                if rest.len() < 12 {
+                    return Err(ReadError::Malformed(
+                        format!(
+                            "the record set ends inside its first batch: {} bytes of it",
+                            rest.len()
+                        )
+                        .into(),
+                    ));
+                }
+                // its length field is wrong: where the batch ends is not
+                // known, and nothing after it is read
+                let past = LengthPastEnd {
+                    size,
+                    received: rest.len(),
+                };
+                let mut unread = UnreadBatch::new(rest, ReadError::Malformed(Box::new(past)));
+                unread.last_offset = unread.last_offset.filter(|last| {
+                    in_log(unread.base_offset, *last, high_watermark, None).is_ok()
+                });
+                refused.push(Refused {
+                    at: 0,
+                    batch: unread,
+                    after: After::Nothing,
+                });
             }
             break;
         }
@@ -1733,6 +1757,29 @@ pub struct DecodeLimitExceeded {
 
 impl DecodeLimitExceeded {
     /// The limit `error` reports, when it is this one.
+    pub fn find(error: &ReadError) -> Option<Self> {
+        match error {
+            ReadError::Malformed(e) => e.downcast_ref::<Self>().copied(),
+            _ => None,
+        }
+    }
+}
+
+/// Vejas patch (ADR-0044): the error, inside [`ReadError::Malformed`], that
+/// refuses the first batch of a record set whose length field goes past the
+/// record set's end. Since fetch v3 a broker sends the first batch whole
+/// (KIP-74), so the field, outside the CRC, says more than the batch holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("its length field gives {size} bytes, and the response ends {received} bytes into it")]
+pub struct LengthPastEnd {
+    /// Its size by its length field, with the 12 bytes before it.
+    pub size: usize,
+    /// The bytes of it the record set has.
+    pub received: usize,
+}
+
+impl LengthPastEnd {
+    /// The sizes `error` reports, when it is this one.
     pub fn find(error: &ReadError) -> Option<Self> {
         match error {
             ReadError::Malformed(e) => e.downcast_ref::<Self>().copied(),
@@ -3882,8 +3929,52 @@ mod tests {
         let read = read_record_set(cut, &DecodeBudget::new(DEFAULT_MAX_DECODED_BYTES), None).unwrap();
         assert_eq!(read.batches.len(), 1);
         assert!(read.refused.is_empty() && read.stopped.is_none());
-        // unless it is the first: since fetch v3 the broker sends it whole
-        read_record_set(&first[..first.len() - 1], &DecodeBudget::new(1024), None).unwrap_err();
+        // unless it is the first: since fetch v3 the broker sends it whole,
+        // so its length field is wrong. It is set aside, with what the
+        // record set has of it, and nothing after it is read
+        let read = read_record_set(&first[..first.len() - 1], &DecodeBudget::new(1024), None).unwrap();
+        assert!(read.batches.is_empty() && read.stopped.is_none());
+        let refused = &read.refused[0];
+        assert_eq!((read.refused.len(), refused.at, refused.after), (1, 0, After::Nothing));
+        let past = LengthPastEnd::find(&refused.batch.error).unwrap();
+        assert_eq!((past.size, past.received), (first.len(), first.len() - 1));
+        let unread = &refused.batch;
+        assert_eq!((unread.base_offset, unread.size, unread.crc_holds), (0, first.len() - 1, false));
+        // a record set that ends inside its first length field is an error
+        read_record_set(&first[..11], &DecodeBudget::new(1024), None).unwrap_err();
+    }
+
+    /// Vejas patch (ADR-0044): a first batch whose length field alone is
+    /// wrong, the batch whole in the record set and its CRC holding: its
+    /// last offset is given, when the log has it, and nothing after it is
+    /// read.
+    #[test]
+    fn a_first_batch_whose_length_field_goes_past_the_end_is_set_aside() {
+        let mut batch = one_big_value(RecordBatchCompression::NoCompression, 10);
+        let whole = batch.len();
+        let longer = i32::try_from(whole - 12 + 10).unwrap();
+        batch[8..12].copy_from_slice(&longer.to_be_bytes());
+        for (high_watermark, last) in [(Some(5), Some(0)), (Some(0), None), (None, Some(0))] {
+            let read = read_record_set(&batch, &DecodeBudget::new(DEFAULT_MAX_DECODED_BYTES), high_watermark).unwrap();
+            assert!(read.batches.is_empty());
+            let refused = &read.refused[0];
+            assert_eq!((read.refused.len(), refused.after), (1, After::Nothing));
+            let unread = &refused.batch;
+            assert!(unread.crc_holds);
+            assert_eq!((unread.last_offset, unread.size), (last, whole), "{high_watermark:?}");
+            assert_eq!(
+                LengthPastEnd::find(&unread.error),
+                Some(LengthPastEnd { size: whole + 10, received: whole })
+            );
+        }
+        // past i32::MAX, and with a valid batch after it in the record set
+        batch[8..12].copy_from_slice(&i32::MAX.to_be_bytes());
+        let set = [batch.as_slice(), &one_big_value(RecordBatchCompression::NoCompression, 10)].concat();
+        let read = read_record_set(&set, &DecodeBudget::new(DEFAULT_MAX_DECODED_BYTES), Some(5)).unwrap();
+        assert!(read.batches.is_empty());
+        let unread = &read.refused[0].batch;
+        assert!(!unread.crc_holds);
+        assert_eq!((unread.last_offset, unread.size), (None, set.len()));
     }
 
     /// A batch of one record at `base`, its records `delta + 1` by its

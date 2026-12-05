@@ -491,12 +491,22 @@ there from ADR-0043 point 4 and says it in the hop.
     exactly, and nothing is counted lost. The header's last offset is a hint
     only, under a CRC that failed: following it, the review lost four
     readable batches under one letter saying "last unknown";
+  - a known limit: the length field is outside the CRC, so one rewritten on
+    the broker's disk, which a producer cannot do, puts the readable batches
+    its frame covers in one letter that says it is exact when the frame
+    ends where a later batch starts, and hands out as records the bytes a
+    producer shaped as a batch, its CRC holding, when the frame ends on them
+    inside a record's value;
   - a batch already dead-lettered, met again before the offset fetched, is
     passed over: no second letter, no further skip, and the offset fetched
     does not move. A broker that finds a batch by the last offset its header
     claims (Kafka 3.x) sends it first for every later offset its claim
     covers. This replaces "one offset further", which dropped one readable
-    record a fetch there, with no letter;
+    record a fetch there, with no letter. "Already dead-lettered" is what the
+    partition remembers, its last 64 letters: a batch it has no letter of
+    gets one from the offset fetched, even one that starts before it, after
+    a restart or with an offset inside a batch it never met. It counted
+    those offsets lost, with no letter (the review of #96, L2);
   - with nothing readable after it in the response, the partition fetches
     again at once with the most a response may bring, the frame cap. With
     nothing after it even then, it skips by the hint when the hint is below
@@ -506,9 +516,24 @@ there from ADR-0043 point 4 and says it in the hop.
     exactly;
   - a known limit: a broker answers from one segment. A batch that claims
     offsets past its segment, met again with nothing readable after it in
-    that segment, holds the partition: it is passed over, and the fetch
-    comes back the same. The partition says so once a minute. Each try
-    fetches at the frame cap, so the pause between tries doubles, up to 5 s.
+    that segment, stops the partition: it is passed over, and the fetch
+    comes back the same. The partition does not step past it by itself.
+    Once a minute it says it stopped, with its key in `VEJAS_OFFSETS` and
+    the way on: stop the unit on every instance that runs it, set the key
+    to the first offset after the batch, the first offset of the partition's
+    next segment on the broker, and start the unit again. Each try fetches
+    at the frame cap, so the pause between tries doubles, up to 5 s. Since
+    a batch with no letter gets one, a restart without the key moved
+    dead-letters the offset it stopped at and goes one offset on;
+  - the first batch of a response whose length field goes past the
+    response: since fetch v3 a broker sends the first batch whole, so the
+    field is wrong, and where the batch ends is not known. The client sets
+    it aside (`LengthPastEnd`), and the partition holds at the offset
+    fetched, the batch dead-lettered once, as for offsets a log cannot have
+    below. Its fetches failed before, so the share moved the partition from
+    instance to instance, each failing the same way. A broker bounds a
+    read by the last stable offset, so a batch whose field reaches past it
+    comes with its real bytes only.
 - **Offsets a log cannot have.** A batch's first offset is outside its CRC,
   so a broker's error or a byte rewritten on its disk could hand out records
   under offsets the log does not have (the review stored two at 1,000,000 in

@@ -51,4 +51,18 @@ Operational notes that matter:
   declares its queue without arguments, and RabbitMQ refuses a declare
   whose arguments differ (406 PRECONDITION_FAILED). Bind the exchange to
   another queue than the one the source reads.
+- **A `kafka-in` partition that stopped** (ADR-0044, amendment B). The
+  runtime's own Kafka source reads past a batch it cannot read, with a dead
+  letter. One case stops the partition: a batch whose header claims offsets
+  past the end of its segment, with nothing readable after it there. The
+  log then says once a minute `stopped at offset N, below its high
+  watermark H`, and names the partition's key in `VEJAS_OFFSETS`. To go on,
+  stop the unit on every instance that runs it (stop the instances, or
+  rename its file so that its name starts with `_` and call `POST /reload`),
+  set the key to the first offset of the partition's next segment, for
+  example `nats kv put VEJAS_OFFSETS 'kafka.connector=3Aorders_in.orders.0' 5`,
+  and start the unit again. A segment's file in the partition's directory
+  on the broker is named after its first offset. A first batch whose
+  length field goes past the fetch's response holds its partition the
+  same way, and the same steps get it going.
 - Recipes: [`mqtt_source`… `mq_sink`](https://github.com/cpoder/vejas/tree/master/docs/examples/connectors) — env families in each `.env.example`.
