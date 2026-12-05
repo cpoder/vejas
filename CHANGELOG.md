@@ -176,8 +176,9 @@ is `0`, minor versions may carry breaking changes — they are called out here.
       gaps before the clock at which the key's session opened. A chain of
       such events joined a session in silence. Without `.partition_by()`
       nothing changes.
-    - A comment between the words of `not in` or `is not`,
-      `k not/* deny */in ["u", "v"]`, made the test `==`. It is `not in`.
+    - A comment glued between the words of `not in` or `is not`,
+      `k not/* deny */in ["u", "v"]`, made the test `==`. It is the test
+      written.
     - A refused detect's message carries its hint on a second line. The
       engine's diagnostics had theirs already, and a parse error gave its
       message alone. The log writes the hint on the line under the unit's;
