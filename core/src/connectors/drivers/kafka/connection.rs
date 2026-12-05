@@ -173,7 +173,7 @@ fn sasl(config: &Config) -> Result<Sasl, String> {
             });
         }
         "GSSAPI" => {
-            return Err("SASL_MECHANISM = GSSAPI (Kerberos) needs a C library the runtime does not carry. A cluster that requires Kerberos is read through kcat and the exec drivers, one partition per manifest (ADR-0044, point 8)".into());
+            return Err("SASL_MECHANISM = GSSAPI (Kerberos) needs a C library the runtime does not carry. A cluster that requires Kerberos is read and written through kcat and the exec drivers, as docs/examples/kafka-kerberos shows (ADR-0044, point 8)".into());
         }
         other => return Err(format!("SASL_MECHANISM is PLAIN, SCRAM-SHA-256, SCRAM-SHA-512 or OAUTHBEARER, not {other:?}")),
     };
