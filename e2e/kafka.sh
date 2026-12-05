@@ -1029,6 +1029,9 @@ if ! command -v kcat > /dev/null; then
 else
   RK=$S/kc
   mkdir -p "$RK/connectors"
+  # IPv4: the broker listens on 127.0.0.1, a runner resolves localhost to ::1
+  # first, and kcat takes that refusal for all brokers down and stops
+  KB="-b $KAFKA_PLAINTEXT -X broker.address.family=v4"
   # `exec`, as the example writes it: sh then runs kcat as itself, and the
   # process the driver stops is kcat
   kcat_unit() { # name topic subject [kcat flag ...]
@@ -1036,7 +1039,7 @@ else
     cat > "$RK/connectors/$name.vjs" << V
 # connector: $name
 driver "exec-stream-source"
-CMD = "exec $GUARD kcat -C -u -q -J -b $KAFKA_PLAINTEXT -t $P-$t $* -o \$OFFSET"
+CMD = "exec $GUARD kcat -C -u -q -J $KB -t $P-$t $* -o \$OFFSET"
 SUBJECT = "kafka.$subject"
 OFFSET_KV = "$P-$name"
 OFFSET_START = "beginning"
@@ -1047,9 +1050,9 @@ V
   topic kc3 3
   topic kc1 1
   for part in 0 1 2; do
-    seq 1 $((part + 3)) | sed "s/.*/{\"partition\":$part,\"n\":&}/" | kcat -P -b "$KAFKA_PLAINTEXT" -t "$P-kc3" -p "$part"
+    seq 1 $((part + 3)) | sed "s/.*/{\"partition\":$part,\"n\":&}/" | kcat -P $KB -t "$P-kc3" -p "$part"
   done
-  seq 1 4 | sed 's/.*/{"n":&}/' | kcat -P -b "$KAFKA_PLAINTEXT" -t "$P-kc1"
+  seq 1 4 | sed 's/.*/{"n":&}/' | kcat -P $KB -t "$P-kc1"
   kcat_unit kc_all kc3 kcat.all
   kcat_unit kc_p1 kc3 kcat.p1 -p 1
   kcat_unit kc_one kc1 kcat.one
