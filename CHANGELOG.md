@@ -134,6 +134,67 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   them on the bus.
 
 ### Changed
+- **Breaking: the Varpulis engine moves from 9d53204 to ea82701**
+  (varpulis #338 to #341). A detect that loaded may now be refused at load,
+  and one that runs may give other results. Run `vejas-runtime vpl-check`
+  on each detect before upgrading: what it refuses no longer starts. Vejas's
+  own detects, those of the book and those of the e2e suites give the
+  verdict they gave.
+  - New refusals, at load and in `vpl-check`:
+    - E048: an output field named `timestamp`. An output carries the
+      event's time under `timestamp`, so `.emit(timestamp: a.ts)` published
+      the event's time and dropped `a.ts`. Name the field otherwise,
+      `event_time` for example. `.select(timestamp)` reads the event's
+      time: leave it out of the list.
+    - E049: two fields of one output with one name, `.emit(y: x, y: 7)`,
+      which kept the last. The refusal gives the place of both.
+    - E048 and E049 hold in `.emit()`, `.emit as T()`, an `emit`
+      statement, `.select()` and `.aggregate()`. `event_type:` is not
+      refused: it names the type the output is published with (see the
+      fix below).
+    - `if`, `then` and `else` are keywords. In a function body,
+      `if amount > 10000.0 then return true` was read as separate
+      statements, so the function returned true on every call. It is
+      refused, with a hint. A field named `if`, `then` or `else` is read
+      between backticks, and `.emit()` takes such a name between
+      backticks, `` .emit(`else`: x) ``. An event field, an aggregate or a
+      map key without quotes can no longer be named so.
+    - A `.log()` at the end of a step's or a source's `where`, on its
+      line, `-> B where v > a.v.log()`: the step tested `v > a.v` and
+      `.log()` logged the stream. Write `log(a.v)` for the function, or
+      `.log()` on a line of its own for the operator.
+    - A duration literal past 292 years, `106752d`, is a parse error. It
+      had a value.
+  - Results that change:
+    - A window size given by a constant whose name starts with `session`,
+      `.window(session_len)`, made a session window of that gap and
+      dropped a `sliding:` after it. It is the window of that size, with
+      its `sliding:`. A session window is `.window(session: d)`.
+    - A partitioned session window drops, and counts in `late_events`, an
+      event out of order that its key's sessions are past: one within the
+      gap of a session the key already gave, or one stamped more than two
+      gaps before the clock at which the key's session opened. A chain of
+      such events joined a session in silence. Without `.partition_by()`
+      nothing changes.
+    - A comment glued between the words of `not in` or `is not`,
+      `k not/* deny */in ["u", "v"]`, made the test `==`. It is the test
+      written.
+    - A refused detect's message carries its hint on a second line. The
+      engine's diagnostics had theirs already, and a parse error gave its
+      message alone. The log writes the hint on the line under the unit's;
+      `/topology` (`last_error`), `vejas_vpl_check` (`error`) and
+      `vpl-check` (stderr) keep it after a newline.
+  - Fixed: an output's `event_type` is published once, with the field's
+    value. An `.emit()` that names an `event_type` field was published
+    with two `event_type` keys, the stream's name and then the field: a
+    reader that keeps the first key saw the stream's name, and a strict
+    reader refused the alert. The demo's two detects do so,
+    `e2e/detect-demo/detect-demo-root/detects/lateral_movement.vpl`
+    (`KillChainAlert`) and `sigma_psexec.vpl` (`SigmaAlert`). The payload
+    now has one `event_type`, first, with the field's value as written, or
+    the stream's name when the emit names none. `e2e/detect-demo/run.sh`
+    checks the bytes of each alert for it.
+  - The engine's CHANGELOG lists the other changes.
 - **Breaking: the Varpulis engine moves from 98183c7 to 9d53204**
   (varpulis #332 to #337). A detect that loaded may now be refused at load,
   and one that runs may give or count other results. Run

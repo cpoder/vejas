@@ -303,7 +303,9 @@ operator after `.emit()` that would act on nothing it outputs (E023), a
 closure that nothing ends (E045), an operator the engine does not run as
 documented (E090), a join (E105), `x == null` or `x != null` (E064: write
 `x is null` or `x is not null`), an operation on literals that has no
-value, `sum(x) / 0` among them (E062), and the others the engine lists.
+value, `sum(x) / 0` among them (E062), an output field named `timestamp`,
+where an output carries the event's time (E048), two output fields with one
+name (E049), and the others the engine lists.
 
 A detect unit runs no join. To correlate two event types, write a
 sequence: `A as a -> B where k == a.k as b .within(5m)` matches an `A`
