@@ -88,7 +88,8 @@ pub(super) enum Outcome {
     Again { next: i64 },
     /// The record at `next` met a refusal that may clear (a full stream, no
     /// leader), or a dead letter could not be parked, or a batch gives
-    /// offsets the log cannot have: the partition holds there, without a
+    /// offsets the log cannot have, or the response's first batch has a
+    /// length field past the response: the partition holds there, without a
     /// commit past it.
     Held { next: i64, reason: String },
     /// Nothing moved: the response could not be read.
@@ -190,9 +191,6 @@ impl Fetch<'_> {
         let high_watermark = decoded.high_watermark();
         // the cursor: every offset before it is settled once the chunk is
         let mut at = fetched;
-        // whether an item of this response moved the cursor: what follows it
-        // in the response lies past it
-        let mut moved = false;
         let mut chunk: Vec<Entry> = Vec::new();
         let (mut bytes, mut index) = (0usize, 0usize);
         for fetched in decoded {
@@ -200,7 +198,6 @@ impl Fetch<'_> {
                 Fetched::Batch { last_offset, .. } => {
                     if last_offset >= at {
                         at = last_offset.saturating_add(1);
-                        moved = true;
                     }
                     continue;
                 }
@@ -210,13 +207,8 @@ impl Fetch<'_> {
                         return held;
                     }
                     (bytes, index) = (0, 0);
-                    match self.refused(batch, at, moved, high_watermark, at_cap, out, tally, skips) {
-                        Step::On(next) => {
-                            if next > at {
-                                at = next;
-                                moved = true;
-                            }
-                        }
+                    match self.refused(batch, at, high_watermark, at_cap, out, tally, skips) {
+                        Step::On(next) => at = at.max(next),
                         Step::End(outcome) => return outcome,
                     }
                     continue;
@@ -267,10 +259,16 @@ impl Fetch<'_> {
     /// - A batch whose CRC holds and whose last offset is before the cursor,
     ///   or with a batch the fetch read after it at or before the cursor, is
     ///   behind it: passed over.
-    /// - Met again (dead-lettered before, or first in the response with a
-    ///   first offset before the cursor): no second letter. The offsets up to
-    ///   the batch read after it are counted lost, since no letter gave them
-    ///   exactly; with none, the fetch goes on at the cursor.
+    /// - Met again, dead-lettered before (the partition keeps its last 64
+    ///   letters in mind): no second letter. The offsets up to the batch
+    ///   read after it are counted lost, since no letter gave them exactly;
+    ///   with none, the fetch goes on at the cursor. A batch it has no letter
+    ///   of gets one, even one that starts before the cursor: after a
+    ///   restart, or with a cursor inside a batch it never met.
+    /// - The first batch of a response whose length field goes past the
+    ///   response: since fetch v3 a broker sends the first batch whole, so
+    ///   the field is wrong, and where the batch ends is not known. It holds
+    ///   the partition at the cursor, and is dead-lettered once.
     /// - Otherwise it is dead-lettered with the offsets it leaves out: up to
     ///   the batch read after it, or its own last offset when its CRC holds,
     ///   both exact. With neither, the response is fetched again at the frame
@@ -284,7 +282,6 @@ impl Fetch<'_> {
         &self,
         batch: RefusedBatch,
         at: i64,
-        moved: bool,
         high_watermark: i64,
         at_cap: bool,
         out: &mut dyn Out,
@@ -334,6 +331,43 @@ impl Fetch<'_> {
                 ),
             });
         }
+        if let BatchRefusal::LengthPastEnd(past) = &batch.reason {
+            let why = past.to_string();
+            if !skips.lettered(&batch) {
+                let last = batch.last_offset.map_or_else(|| "unknown".to_string(), |last| last.to_string());
+                let (partition, first, held) = (part.to_string(), batch.first_offset.to_string(), at.to_string());
+                let from = [
+                    ("topic", topic),
+                    ("partition", partition.as_str()),
+                    ("first_offset", first.as_str()),
+                    ("last_offset", last.as_str()),
+                    ("held_at", held.as_str()),
+                ];
+                if let Err(e) = out.dead_letter(&why, batch.size, &from) {
+                    return Step::End(Outcome::Held {
+                        next: at,
+                        reason: format!("the batch at offset {at} cannot be read, and its dead letter could not be parked: {}", clip(&e)),
+                    });
+                }
+                skips.letter(&batch);
+                tally.batches_refused += 1;
+                self.host.hop(HopEvent {
+                    unit: self.mapping.unit,
+                    subject: self.subject,
+                    error: Some(format!(
+                        "{topic}/{part}: the batch at offset {at} cannot be read: {why}. Dead-lettered; the partition holds at {at}, and commits nothing past it"
+                    )),
+                    dead_lettered: true,
+                    ..HopEvent::default()
+                });
+            }
+            return Step::End(Outcome::Held {
+                next: at,
+                reason: format!(
+                    "the batch at offset {at} cannot be read: {why}, so where it ends is not known. It is dead-lettered; the partition commits nothing past {at}"
+                ),
+            });
+        }
         let behind = match batch.after {
             After::Batch(next) => next <= at,
             After::Nothing => false,
@@ -341,7 +375,7 @@ impl Fetch<'_> {
         if behind {
             return Step::On(at);
         }
-        if skips.lettered(&batch) || (!moved && batch.first_offset < at) {
+        if skips.lettered(&batch) {
             return match batch.after {
                 After::Batch(next) => {
                     tally.lost += u64::try_from(next - at).unwrap_or(0);
@@ -370,7 +404,8 @@ impl Fetch<'_> {
         let (partition, first) = (part.to_string(), at.to_string());
         let last_said = if exact {
             last.to_string()
-        } else if !batch.crc_holds {
+        } else if !batch.crc_holds && batch.size >= 61 {
+            // a frame shorter than any batch, 61 bytes, has no CRC to check
             "unknown: its CRC fails".to_string()
         } else {
             "unknown".to_string()
@@ -1083,6 +1118,110 @@ pub(super) mod tests {
         assert!(matches!(outcome, Outcome::Held { next: 8, .. }), "{outcome:?}");
         assert_eq!(values(&out), ["v5", "v6", "v7"]);
         assert!(out.letters[0].0.contains("do not come after the batch before it"), "{}", out.letters[0].0);
+    }
+
+    /// The batch with its length field, outside the CRC, set to `len`.
+    fn with_len(mut b: Vec<u8>, len: i32) -> Vec<u8> {
+        b[8..12].copy_from_slice(&len.to_be_bytes());
+        b
+    }
+
+    // Rule 4: a batch the partition has no letter of gets one, from the
+    // cursor, even when it starts before the cursor: after a restart, with a
+    // cursor inside a batch the process never met, or with a first offset
+    // rewritten below the cursor. The review of #96 counted those offsets
+    // lost, with no letter, and the hold message said "dead-lettered".
+    #[test]
+    fn a_batch_never_lettered_gets_a_letter_from_the_cursor() {
+        let hops = Hops::default();
+        // the cursor inside a batch whose CRC fails, a batch after it
+        let mut out = Fake::default();
+        let mut tally = Tally::default();
+        let set = [corrupt(valid(0, 5)), valid(5, 2)].concat();
+        let outcome = fetch(&hops).run(raw(2, 7, set), &mut out, &mut tally, &mut Skips::default());
+        assert_eq!(outcome, Outcome::Done { next: 7 });
+        assert_eq!(values(&out), ["v5", "v6"]);
+        assert_eq!(letter(&out, 0), ("2".into(), "4".into()));
+        assert_eq!((out.letters.len(), tally.batches_refused, tally.lost), (1, 1, 0));
+        // a first offset rewritten below the cursor, outside the CRC
+        for base in [3, -7] {
+            let mut out = Fake::default();
+            let mut tally = Tally::default();
+            let set = [corrupt(valid(base, 1)), valid(15, 1)].concat();
+            let outcome = fetch(&hops).run(raw(10, 16, set), &mut out, &mut tally, &mut Skips::default());
+            assert_eq!(outcome, Outcome::Done { next: 16 }, "base {base}");
+            assert_eq!(letter(&out, 0), ("10".into(), "14".into()), "base {base}");
+            assert_eq!((out.letters.len(), tally.lost), (1, 0), "base {base}");
+        }
+        // with nothing after it: at the cap, a letter for the cursor, which
+        // a restart into the hold of a batch that ends its segment meets
+        let mut out = Fake::default();
+        let mut tally = Tally::default();
+        let outcome = fetch(&hops).run(raw(3, 9, hinting(2, i32::MAX)), &mut out, &mut tally, &mut at_cap());
+        assert_eq!(outcome, Outcome::Done { next: 4 });
+        assert_eq!(letter(&out, 0), ("3".into(), "unknown: its CRC fails".into()));
+        assert_eq!(tally.lost, 0);
+    }
+
+    // The first batch of a response whose length field goes past it: since
+    // fetch v3 a broker sends the first batch whole, so the field is wrong,
+    // and where the batch ends is not known. The partition holds at the
+    // cursor, the batch dead-lettered once, and no fetch fails. The review
+    // of #96 saw every fetch fail, and the partition go from one instance to
+    // the next.
+    #[test]
+    fn a_first_batch_whose_length_goes_past_the_response_holds_the_partition() {
+        let hops = Hops::default();
+        let whole = valid(10, 1);
+        let longer = i32::try_from(whole.len() - 12 + 10).unwrap();
+        // past the batch after it, and its bytes only, its CRC holding
+        let cases = [
+            ([with_len(whole.clone(), 10_000), valid(11, 2)].concat(), "unknown"),
+            ([with_len(whole.clone(), i32::MAX), valid(11, 2)].concat(), "unknown"),
+            (with_len(whole.clone(), longer), "10"),
+        ];
+        for (set, last) in cases {
+            let mut out = Fake::default();
+            let mut tally = Tally::default();
+            let mut skips = Skips::default();
+            for _ in 0..3 {
+                let outcome = fetch(&hops).run(raw(10, 13, set.clone()), &mut out, &mut tally, &mut skips);
+                let Outcome::Held { next, reason } = outcome else { panic!("{outcome:?}") };
+                assert_eq!(next, 10);
+                assert!(reason.contains("its length field gives"), "{reason}");
+            }
+            assert!(out.stored.is_empty());
+            assert_eq!((out.letters.len(), tally.batches_refused, tally.lost), (1, 1, 0));
+            assert_eq!(letter(&out, 0), ("10".into(), last.into()));
+            let (_, _, from) = &out.letters[0];
+            assert!(from.contains(&("held_at".into(), "10".into())), "{from:?}");
+        }
+        // after a readable batch: the batch is the broker's cut, the records
+        // before it stored, and the next fetch meets it first
+        let mut out = Fake::default();
+        let mut tally = Tally::default();
+        let mut skips = Skips::default();
+        let set = [valid(9, 1), with_len(whole.clone(), 10_000), valid(11, 2)].concat();
+        let outcome = fetch(&hops).run(raw(9, 13, set), &mut out, &mut tally, &mut skips);
+        assert_eq!(outcome, Outcome::Done { next: 10 });
+        let set = [with_len(whole, 10_000), valid(11, 2)].concat();
+        let outcome = fetch(&hops).run(raw(10, 13, set), &mut out, &mut tally, &mut skips);
+        assert!(matches!(outcome, Outcome::Held { next: 10, .. }), "{outcome:?}");
+        assert_eq!((values(&out), out.letters.len()), (vec!["v9".to_string()], 1));
+    }
+
+    // A frame shorter than any batch, 61 bytes, has no CRC to check: its
+    // letter says the last offset is unknown, and not that a CRC failed.
+    #[test]
+    fn a_frame_shorter_than_any_batch_names_no_crc() {
+        let hops = Hops::default();
+        for len in [-1, 0, 10, 48] {
+            let mut out = Fake::default();
+            let set = [with_len(valid(10, 1), len), valid(11, 2)].concat();
+            let outcome = fetch(&hops).run(raw(10, 13, set), &mut out, &mut Tally::default(), &mut at_cap());
+            assert_eq!(outcome, Outcome::Done { next: 11 }, "length {len}");
+            assert_eq!(letter(&out, 0), ("10".into(), "unknown".into()), "length {len}");
+        }
     }
 
     // A compacted topic has gaps between its batches: no reason for a letter.

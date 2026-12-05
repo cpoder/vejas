@@ -201,12 +201,11 @@ pub(super) async fn run(unit: Arc<Unit>, held: Held, mut stop: watch::Receiver<b
     };
     let mut next = match start(committed, held.part, &task.unit.first) {
         Start::At(at) => at,
-        Start::Earliest => loop {
-            match task.offset(&client, OffsetAt::Earliest, &mut stop).await {
-                Ok(Some(at)) => break at,
-                Ok(None) => return stopped(None),
-                Err(exit) => return exit,
-            }
+        // `offset` tries again until it reads the offset, or is stopped
+        Start::Earliest => match task.offset(&client, OffsetAt::Earliest, &mut stop).await {
+            Ok(Some(at)) => at,
+            Ok(None) => return stopped(None),
+            Err(exit) => return exit,
         },
     };
     let mut commits = Commits::new(committed);
@@ -287,9 +286,8 @@ pub(super) async fn run(unit: Arc<Unit>, held: Held, mut stop: watch::Receiver<b
             Outcome::Done { next: at } if at <= next => {
                 let mut wait = Duration::from_millis(MAX_WAIT_MS as u64);
                 if next < high_watermark {
-                    task.say(&format!(
-                        "holds at offset {next}, below its high watermark {high_watermark}: the broker answers from a batch before it, one it cannot read and dead-lettered, and sends none from {next} on, even at the largest fetch"
-                    ));
+                    let key = task.unit.offset_key(held.part);
+                    task.say(&stopped_below(next, high_watermark, &key));
                     // each try brings a fetch at the cap: the pause grows,
                     // as a hold's does
                     wait = wait.max(hold);
@@ -326,6 +324,16 @@ pub(super) async fn run(unit: Arc<Unit>, held: Held, mut stop: watch::Receiver<b
             }
         }
     }
+}
+
+/// What a partition says while it cannot move: the broker answers from a
+/// batch before `next` that it cannot read and dead-lettered, with nothing
+/// after it in its segment, even at the frame cap (amendment B, rule 4). It
+/// does not step past the batch by itself, so the line says how to go on.
+fn stopped_below(next: i64, high_watermark: i64, key: &str) -> String {
+    format!(
+        "stopped at offset {next}, below its high watermark {high_watermark}: the broker answers from a batch before it, one it cannot read and dead-lettered, and sends nothing from {next} on, even at the largest fetch. The partition stays there. To go on, stop the unit, set {key} in VEJAS_OFFSETS to the first offset after that batch (the first offset of the partition's next segment on the broker), and start the unit again"
+    )
 }
 
 /// A fetch error, and what to do of it when the response was too large.
@@ -646,5 +654,21 @@ mod tests {
     fn a_fetch_waits_half_a_second() {
         assert_eq!(MAX_WAIT_MS, 500);
         assert!(Duration::from_millis(MAX_WAIT_MS as u64) * 5 < Duration::from_secs(10));
+    }
+
+    // Rule 4's known limit: a batch it cannot read ends its segment and
+    // claims offsets past it, so the broker answers from it for every offset
+    // the claim covers (the review of #96, L3). The partition does not step
+    // past it; its line says it stopped, and names the key to move.
+    #[test]
+    fn a_partition_stopped_below_its_high_watermark_says_how_to_go_on() {
+        let said = stopped_below(3, 9, "kafka.connector=3Aseg_in.orders.0");
+        assert!(said.starts_with("stopped at offset 3, below its high watermark 9: "), "{said}");
+        assert!(said.contains("The partition stays there."), "{said}");
+        assert!(
+            said.contains("stop the unit, set kafka.connector=3Aseg_in.orders.0 in VEJAS_OFFSETS to the first offset after that batch"),
+            "{said}"
+        );
+        assert!(said.ends_with("and start the unit again"), "{said}");
     }
 }

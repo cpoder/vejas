@@ -327,7 +327,9 @@ pub struct RefusedBatch {
     /// What follows it in the response. A batch whose CRC holds bounds it.
     pub after: After,
     /// Its size on the wire, in bytes: its length field and the 12 bytes
-    /// before it. The record set was split by it, CRC or not.
+    /// before it. The record set was split by it, CRC or not. For a first
+    /// batch whose length field goes past the response
+    /// ([`BatchRefusal::LengthPastEnd`]), the bytes the response has of it.
     pub size: usize,
     /// Whether its CRC holds.
     pub crc_holds: bool,
@@ -343,6 +345,8 @@ impl RefusedBatch {
             BatchRefusal::DecodeLimit { limit: e.limit }
         } else if let Some(e) = OffsetsOutsideLog::find(&batch.error) {
             BatchRefusal::OffsetsOutsideLog(e)
+        } else if let Some(e) = LengthPastEnd::find(&batch.error) {
+            BatchRefusal::LengthPastEnd(e)
         } else {
             BatchRefusal::Malformed(batch.error.to_string())
         };
@@ -2487,6 +2491,36 @@ mod tests {
                 // the length field is outside the CRC, and split the set
                 assert_eq!((high_watermark, batch_size), (14, len));
                 assert!(reason.contains("CRC error"), "{reason}");
+            }
+            e => panic!("{e}"),
+        }
+    }
+
+    /// Vejas patch (ADR-0044): a first batch whose length field goes past the
+    /// response is refused with the sizes, where it was an `InvalidResponse`
+    /// that no consumer could set aside; a decoded fetch hands it out first,
+    /// and nothing after it.
+    #[test]
+    fn a_first_batch_whose_length_goes_past_the_response_is_refused() {
+        let mut partition = fetched_partition(TXN_FROM_0);
+        let received = partition.records.len();
+        partition.records[8..12].copy_from_slice(&i32::MAX.to_be_bytes());
+        let size = 12 + i32::MAX as usize;
+        let decoded = RawFetch::from_record_set("txn4", 0, 0, 14, partition.records.clone(), DEFAULT_MAX_DECODED_BYTES)
+            .decode()
+            .unwrap();
+        let handed_out: Vec<Fetched> = decoded.collect();
+        match handed_out.as_slice() {
+            [Fetched::Refused(refused)] => {
+                assert_eq!((refused.first_offset, refused.last_offset, refused.after), (0, None, After::Nothing));
+                assert_eq!((refused.size, refused.crc_holds), (received, false));
+                assert_eq!(refused.reason, BatchRefusal::LengthPastEnd(LengthPastEnd { size, received }));
+            }
+            other => panic!("{other:?}"),
+        }
+        match read_fetched("txn4", 0, partition, 0, DEFAULT_MAX_DECODED_BYTES).unwrap_err() {
+            Error::BatchRefused { first_offset, batch_size, reason: BatchRefusal::LengthPastEnd(past), .. } => {
+                assert_eq!((first_offset, batch_size, past.received), (0, received, received));
             }
             e => panic!("{e}"),
         }

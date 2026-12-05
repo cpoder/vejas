@@ -20,6 +20,10 @@
 #                                                 its CRC fails, and its header
 #                                                 gives a last offset it does
 #                                                 not have
+#   e2e/kafka/broker.sh length <dir> <topic> <offset> <bytes>
+#                                                 make the length field of that
+#                                                 batch, outside its CRC, <bytes>
+#                                                 longer on disk
 #   e2e/kafka/broker.sh stop <dir>
 #
 # <dir> gets the certificates, the configuration, the container's name and an
@@ -234,19 +238,28 @@ java_check() {
   return $fail
 }
 
+# The segment of partition 0 of <topic> that holds the batch starting at
+# <offset>, and the batch's position and size in it: "<segment> <pos> <size>".
+batch_at() {
+  local name=$1 topic=$2 offset=$3 seg line
+  for seg in $(docker exec "$name" sh -c "ls /tmp/kraft-logs/$topic-0/*.log"); do
+    line=$(docker exec "$name" /opt/kafka/bin/kafka-dump-log.sh --files "$seg" 2>/dev/null \
+      | grep -E "^baseOffset: $offset " || true)
+    [ -n "$line" ] || continue
+    echo "$seg $(echo "$line" | grep -oE 'position: [0-9]+' | grep -oE '[0-9]+$') $(echo "$line" | grep -oE ' size: [0-9]+' | grep -oE '[0-9]+$')"
+    return 0
+  done
+  die "no batch starts at offset $offset in a segment of $topic-0"
+}
+
 # The batch that starts at <offset> in partition 0 of <topic>, its last byte
 # flipped in the segment on disk. The broker sends a segment's bytes as they
 # are, so a fetch gets a batch whose CRC fails.
 corrupt() {
-  local dir=$1 topic=$2 offset=$3 name seg line pos size
+  local dir=$1 topic=$2 offset=$3 name found seg pos size
   name=$(cat "$dir/container")
-  seg=$(docker exec "$name" sh -c "ls /tmp/kraft-logs/$topic-0/*.log" | head -1)
-  [ -n "$seg" ] || die "no segment for $topic-0"
-  line=$(docker exec "$name" /opt/kafka/bin/kafka-dump-log.sh --files "$seg" 2>/dev/null \
-    | grep -E "^baseOffset: $offset " || true)
-  [ -n "$line" ] || die "no batch starts at offset $offset in $seg"
-  pos=$(echo "$line" | grep -oE 'position: [0-9]+' | grep -oE '[0-9]+$')
-  size=$(echo "$line" | grep -oE ' size: [0-9]+' | grep -oE '[0-9]+$')
+  found=$(batch_at "$name" "$topic" "$offset") || exit 1
+  read -r seg pos size <<< "$found"
   docker exec -i "$name" sh -s "$seg" "$((pos + size - 1))" <<'SH'
 seg=$1 at=$2
 byte=$(od -An -tu1 -j "$at" -N1 "$seg" | tr -d ' ')
@@ -258,20 +271,32 @@ SH
 # The batch that starts at <offset> in partition 0 of <topic>, its last
 # offset delta (4 bytes at 23, under the CRC) rewritten in the segment on disk.
 delta() {
-  local dir=$1 topic=$2 offset=$3 delta=$4 name seg line pos bytes
+  local dir=$1 topic=$2 offset=$3 delta=$4 name found seg pos size bytes
   name=$(cat "$dir/container")
-  seg=$(docker exec "$name" sh -c "ls /tmp/kraft-logs/$topic-0/*.log" | head -1)
-  [ -n "$seg" ] || die "no segment for $topic-0"
-  line=$(docker exec "$name" /opt/kafka/bin/kafka-dump-log.sh --files "$seg" 2>/dev/null \
-    | grep -E "^baseOffset: $offset " || true)
-  [ -n "$line" ] || die "no batch starts at offset $offset in $seg"
-  pos=$(echo "$line" | grep -oE 'position: [0-9]+' | grep -oE '[0-9]+$')
+  found=$(batch_at "$name" "$topic" "$offset") || exit 1
+  read -r seg pos size <<< "$found"
   bytes=$(python3 -c 'import sys; print("".join("\\%03o" % b for b in int(sys.argv[1]).to_bytes(4, "big", signed=True)))' "$delta")
   docker exec -i "$name" sh -s "$seg" "$((pos + 23))" "$bytes" <<'SH'
 seg=$1 at=$2 bytes=$3
 printf "$bytes" | dd of="$seg" bs=1 seek="$at" count=4 conv=notrunc 2>/dev/null
 SH
   echo "broker.sh: the batch at $topic-0@$offset (at $pos) says its last offset delta is $delta"
+}
+
+# The batch that starts at <offset> in partition 0 of <topic>, its length
+# field (4 bytes at 8, outside the CRC) made <bytes> longer in the segment on
+# disk. The broker frames its batches by that field too.
+length() {
+  local dir=$1 topic=$2 offset=$3 added=$4 name found seg pos size bytes
+  name=$(cat "$dir/container")
+  found=$(batch_at "$name" "$topic" "$offset") || exit 1
+  read -r seg pos size <<< "$found"
+  bytes=$(python3 -c 'import sys; print("".join("\\%03o" % b for b in int(sys.argv[1]).to_bytes(4, "big", signed=True)))' "$((size - 12 + added))")
+  docker exec -i "$name" sh -s "$seg" "$((pos + 8))" "$bytes" <<'SH'
+seg=$1 at=$2 bytes=$3
+printf "$bytes" | dd of="$seg" bs=1 seek="$at" count=4 conv=notrunc 2>/dev/null
+SH
+  echo "broker.sh: the batch at $topic-0@$offset ($size bytes at $pos) says its length is $((size - 12 + added)), $added bytes more"
 }
 
 stop() {
@@ -286,6 +311,7 @@ case "${1:-}" in
   java-check) [ $# -eq 2 ] || die "usage: java-check <dir>"; java_check "$2" ;;
   corrupt) [ $# -eq 4 ] || die "usage: corrupt <dir> <topic> <offset>"; corrupt "$2" "$3" "$4" ;;
   delta) [ $# -eq 5 ] || die "usage: delta <dir> <topic> <offset> <delta>"; delta "$2" "$3" "$4" "$5" ;;
+  length) [ $# -eq 5 ] || die "usage: length <dir> <topic> <offset> <bytes>"; length "$2" "$3" "$4" "$5" ;;
   stop) [ $# -eq 2 ] || die "usage: stop <dir>"; stop "$2" ;;
-  *) die "usage: start <image tag> <dir> | java-check <dir> | corrupt <dir> <topic> <offset> | delta <dir> <topic> <offset> <delta> | stop <dir>" ;;
+  *) die "usage: start <image tag> <dir> | java-check <dir> | corrupt <dir> <topic> <offset> | delta <dir> <topic> <offset> <delta> | length <dir> <topic> <offset> <bytes> | stop <dir>" ;;
 esac

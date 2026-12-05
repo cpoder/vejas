@@ -435,6 +435,19 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   event completes are now emitted in the order their sequences opened.
 
 ### Fixed
+- **`kafka-in` dead-letters the batches it used to count lost, and a
+  stopped partition says how to go on** (ADR-0044, amendment B, after the
+  last review of #96). A batch the partition has no letter of now gets one
+  from the offset fetched, even when it starts before that offset: after a
+  restart, or with an offset inside a batch the process never met, those
+  offsets were counted lost with no letter. The first batch of a response
+  whose length field goes past the response holds the partition at that
+  offset, dead-lettered once (the client sets it aside as `LengthPastEnd`):
+  every fetch failed there, and the partition went from one instance to the
+  next. A partition that cannot move past a batch ending its segment logs
+  once a minute that it stopped, with its key in `VEJAS_OFFSETS` and the
+  steps to go on, which the brokers page gives too. A frame shorter than any
+  batch no longer has a letter saying its CRC failed, since it has none.
 - **The HTTP reference gives `GET /preview?file=<path>`**, the route the
   runtime serves. It said `POST /preview`.
 - **The panel's page no longer waits 30 s on some loads.** The HTTP
