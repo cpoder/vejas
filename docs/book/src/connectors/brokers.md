@@ -64,5 +64,10 @@ Operational notes that matter:
   and start the unit again. A segment's file in the partition's directory
   on the broker is named after its first offset. A first batch whose
   length field goes past the fetch's response holds its partition the
-  same way, and the same steps get it going.
+  same way, with a letter, and the same steps get it going with another
+  offset. That batch can sit in the middle of its segment, with readable
+  batches after it, and the next segment's first offset would pass over
+  them with no letter. Set the key to the offset after the `last_offset`
+  its letter gives, or, when the letter says `unknown`, to the first
+  offset of the batch that follows it in the segment.
 - Recipes: [`mqtt_source`… `mq_sink`](https://github.com/cpoder/vejas/tree/master/docs/examples/connectors) — env families in each `.env.example`.
