@@ -1001,29 +1001,31 @@ mod tests {
     // written before the broker answered for it.
     #[test]
     fn a_partition_holds_its_request_and_sends_it_again_before_the_next() {
-        let (e, d, t) = taken_of(&[Some("21"), Some("21"), Some("21"), Some("a"), Some("a")], &[400_000, 400_000, 400_000, 0, 0]);
+        let keys = [Some("21"), Some("21"), Some("21"), Some("21"), Some("21"), Some("a"), Some("a")];
+        let (e, d, t) = taken_of(&keys, &[400_000, 400_000, 400_000, 400_000, 400_000, 0, 0]);
         let mut batch = batch_of(&e, &d, &t, 3, 0);
-        // partition 0's second request fails once, as a leader that moved
+        // partition 0's second request of three fails once, as a leader that moved
         let fake = Fake::new(|part, _, try_| if part == 0 && try_ == 2 { Err(Refused::Again("NotLeaderOrFollower".into())) } else { Ok(()) });
         let rt = rt();
         rt.block_on(send(&fake, &mut batch.lanes, &batch.records));
         let round = batch.settle_round();
         assert_eq!(round.held, [(0, "NotLeaderOrFollower".to_string())]);
         assert_eq!((round.records, round.errors), (4, 1), "the first request of each partition is written");
-        assert_eq!(batch.unsent(), 1);
+        assert_eq!(batch.unsent(), 3);
         // the hold: nothing after the request held went out
-        assert_eq!(*fake.requests.borrow(), [(0, values(&["0", "1"])), (1, values(&["3", "4"])), (0, values(&["2"]))]);
+        assert_eq!(*fake.requests.borrow(), [(0, values(&["0", "1"])), (1, values(&["5", "6"])), (0, values(&["2", "3"]))]);
         rt.block_on(send(&fake, &mut batch.lanes, &batch.records));
         let round = batch.settle_round();
-        assert!(round.held.is_empty() && round.records == 1, "{round:?}");
+        assert!(round.held.is_empty() && round.records == 3, "{round:?}");
         let requests = fake.requests.borrow().clone();
-        assert_eq!(requests, [(0, values(&["0", "1"])), (1, values(&["3", "4"])), (0, values(&["2"])), (0, values(&["2"]))]);
+        assert_eq!(
+            requests,
+            [(0, values(&["0", "1"])), (1, values(&["5", "6"])), (0, values(&["2", "3"])), (0, values(&["2", "3"])), (0, values(&["4"]))]
+        );
         assert_eq!(fake.most_inflight.get(), 1, "one request at a time in a partition");
         let outcomes = batch.outcomes("orders");
-        assert_eq!(
-            outcomes,
-            ["orders/0@0", "orders/0@1", "orders/0@2", "orders/1@0", "orders/1@1"].map(|a| Settled::Sent(Some(a.to_string())))
-        );
+        let at = ["orders/0@0", "orders/0@1", "orders/0@2", "orders/0@3", "orders/0@4", "orders/1@0", "orders/1@1"];
+        assert_eq!(outcomes, at.map(|a| Settled::Sent(Some(a.to_string()))));
     }
 
     // A request refused for good is split in two, in order, until the
