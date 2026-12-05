@@ -81,6 +81,11 @@ jobs:
           gh release download -R nats-io/natscli -p '*linux-amd64.zip' -O nc.zip
           unzip -q nc.zip && sudo mv nats-*-linux-amd64/nats /usr/local/bin/
 
+      # the kcat route of the exec drivers (docs/examples/kafka-kerberos), with
+      # the kcat its example names: the distribution's package
+      - name: Install kcat
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends kcat
+
       - name: kafka-in reads the broker onto the bus, and loses nothing in silence (ADR-0044 step 3)
         run: e2e/kafka.sh "$RUNNER_TEMP/kafka"
 
