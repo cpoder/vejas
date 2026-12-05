@@ -164,7 +164,10 @@ impl Drop for Group {
 /// A group is out of reach of a terminal's Ctrl-C, which reaches the
 /// runtime alone.
 pub fn stop_commands() {
-    for id in groups().take().unwrap_or_default() {
+    // the lock is held while the kills are sent: a shell leaves the set and
+    // is reaped only after, so no id here can be another process's
+    let mut held = groups();
+    for id in held.take().unwrap_or_default() {
         kill_group(id);
     }
 }
