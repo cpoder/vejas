@@ -4,9 +4,9 @@
 # the RUNTIME mid-stream with ZERO GAP — every offset reaches the bus — and
 # duplicates bounded by the commit cadence (offsets published after the last
 # cadenced commit re-stream on restart; at-least-once tolerates them, loss
-# would not be tolerated). This is the mechanism the Kafka recipes ride
-# (their EXCEPTION.md points here); the child is a fake — the invariant is
-# OURS, not the broker's.
+# would not be tolerated). This is the mechanism the kcat route to a Kafka
+# cluster that requires Kerberos rides (docs/examples/kafka-kerberos); the
+# child is a fake: the invariant is OURS, not the broker's.
 #   e2e/offset-resume.sh          (needs the nats CLI)
 set -uo pipefail
 cd "$(dirname "$0")/.."

@@ -8,6 +8,17 @@ is `0`, minor versions may carry breaking changes — they are called out here.
 ## [Unreleased]
 
 ### Added
+- **The kcat route to a Kafka cluster that requires Kerberos** (ADR-0044,
+  point 8). `docs/examples/kafka-kerberos` reads one partition a manifest
+  with kcat through `exec-stream-source`. Its `kcat-source.sh` starts kcat,
+  and refuses a command that pins no partition with `-p` on a topic of
+  several partitions, which it counts with `kcat -L`: the driver keeps one
+  offset for a command, and one offset for several partitions would skip
+  or repeat records in silence. The refusal is in the log at each start.
+  The book's new page, Exec bridges, describes the route, and says to
+  start a long-running `CMD` with `exec`, so that the driver stops the
+  program and not only `sh`. `e2e/kafka.sh` runs the route against the
+  broker, and the CI job installs the distribution's kcat.
 - **`kafka-in` has a probe and a place in the topology** (ADR-0044, point 6).
   Its test connects, logs in, reads the topic's metadata, and says for each
   partition where its commit stands: within the log and how far behind,
@@ -146,6 +157,13 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   them on the bus.
 
 ### Changed
+- **The `kafka_source` recipe is a manifest on `kafka-in`, certified
+  against a real broker** (ADR-0044, §7). It logs in with SCRAM-SHA-256
+  over TLS. Its `broker.sh` runs one Apache Kafka node, its `dataflow.sh`
+  writes one record and waits for it on the bus, and the admission
+  requires a green probe first. Its stated exception goes, and the kcat
+  source example left the catalog for the Kerberos route. `kafka_sink`
+  stays on kcat until `kafka-out`.
 - **Breaking: the Varpulis engine moves from 9d53204 to ea82701**
   (varpulis #338 to #341). A detect that loaded may now be refused at load,
   and one that runs may give other results. Run `vejas-runtime vpl-check`

@@ -13,7 +13,8 @@ wire a flow.
 | Webhook in | Shopify orders, scoped ingest (`ALLOW`) | Its own ingest: POST the fixture, see it on the bus |
 | MQTT | source + sink | **A real mosquitto on every CI run** (incl. a 50-message QoS-1 burst) |
 | AMQP/RabbitMQ | source + sink | **A real RabbitMQ on every CI run** (through the broker and back) |
-| Kafka | source + sink (kcat bridge) | Stated exception + the offset-resume kill -9 test in CI |
+| Kafka | source (`kafka-in`, the runtime's own client) | **A real Apache Kafka on every CI run** (a SCRAM login, one record through the broker) |
+| Kafka | sink (kcat bridge) | Stated exception + the exec-sink stdio contract in the transport suite |
 | IBM MQ | source + sink (transactional binary) | Stated exception + a real-queue-manager verification transcript (MQCSP auth, live backout) |
 
 Three certification regimes, honestly labeled:

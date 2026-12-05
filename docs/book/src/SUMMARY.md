@@ -35,6 +35,7 @@
 
 - [The certified catalog](connectors/catalog.md)
 - [Brokers: Kafka, MQTT, AMQP, IBM MQ](connectors/brokers.md)
+- [Exec bridges](connectors/exec.md)
 - [SAP](connectors/sap.md)
 
 # Reference

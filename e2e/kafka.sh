@@ -6,7 +6,7 @@
 #   BIN=path/to/vejas-runtime e2e/kafka.sh /tmp/kafka
 #
 # It needs the broker that e2e/kafka/broker.sh starts, nats-server, the nats
-# CLI, node and python3. What it shows:
+# CLI, node, python3 and kcat. What it shows:
 #   - records the broker's Java producer wrote in each codec reach the bus
 #     with their key, their headers in order (a repeated name twice), their
 #     time, their bytes, the trace their traceparent names, and an id; a
@@ -45,8 +45,13 @@
 #   - the probe of a unit says where each partition's commit stands (within
 #     the log, below its start with the records lost, past its end, not
 #     committed yet), says a wrong password once, a missing topic and a
-#     broker that does not answer, and writes nothing; the topology of two
-#     instances names each partition's holder, and the lag of those held;
+#     broker that does not answer, and writes nothing; on a bus where no
+#     unit ever ran, it says not committed yet and makes no VEJAS_OFFSETS;
+#     the topology of two instances names each partition's holder, and the
+#     lag of those held;
+#   - the kcat route of the exec drivers (docs/examples/kafka-kerberos)
+#     reads a pinned partition, or a topic of one partition, and refuses a
+#     command that pins none on a topic of several, saying why at each start;
 #   - no password, client secret, token or key reaches a log, the events or
 #     the trace record.
 # It prints, for information, the records a second of one partition of LZ4
@@ -74,9 +79,9 @@ fi
 TTL=6
 S=$(mktemp -d)
 declare -A PID PORT
-NP=""; NP2=""; MOCK=""; FEED=""; WATCH=""; TXN=""
+NP=""; NP2=""; NP3=""; MOCK=""; FEED=""; WATCH=""; TXN=""
 # KEEP=<dir>: the runtimes' logs are copied there at the end
-trap '{ kill -9 ${PID[*]} $FEED; kill $NP $NP2 $MOCK $WATCH $TXN; wait; } 2>/dev/null; [ -n "${KEEP:-}" ] && mkdir -p "$KEEP" && cp "$S"/*.log "$KEEP"/; rm -rf "$S"' EXIT
+trap '{ kill -9 ${PID[*]} $FEED; kill $NP $NP2 $NP3 $MOCK $WATCH $TXN; pkill -f "kcat .* -t $P-kc"; wait; } 2>/dev/null; [ -n "${KEEP:-}" ] && mkdir -p "$KEEP" && cp "$S"/*.log "$KEEP"/; rm -rf "$S"' EXIT
 FAILED=0
 ok() { echo "  ok: $*"; }
 ko() { echo "  FAIL: $*"; FAILED=1; }
@@ -995,6 +1000,94 @@ assert views["P1"] == views["P2"] and sorted(views["P1"]) == ["P1", "P1", "P2", 
 print(" ".join(f"{part} on {holder}" for part, holder in enumerate(views["P1"])))
 ' "$P-probed" "$S/topo.P1" "$S/topo.P2" 2>&1); then ok "the topology on both instances: the topic, $out, lag 0 where held"; else ko "topology: $out"; fi
 stop P1; stop P2
+
+# a bus no unit ever ran on: VEJAS_OFFSETS is not there yet, and the probe,
+# which only opens it, does not make it
+nats-server -js -sd "$S/nats3" -a 127.0.0.1 -p -1 > "$S/nats3.out" 2>&1 & NP3=$!
+NPORT3=$(port_of "$S/nats3.out" "$NP3") || { ko "the third nats-server never said its port"; exit 1; }
+URL3=nats://127.0.0.1:$NPORT3
+RN=$S/n
+mkdir -p "$RN/packages/idle"
+echo 'ENABLED = false' > "$RN/packages/idle/package.vjs"
+plain probed fresh | unit "$RN/packages/idle" fresh
+BUS_URL=$URL3 start N "$RN" || exit 1
+NEW=$(probe N packages/idle/connectors/fresh.vjs)
+[ "$(grep -o 'not committed yet' <<< "$NEW" | wc -l)" = 4 ] && matches '^ok ' <<< "$NEW" \
+  && ok "a bus with no VEJAS_OFFSETS: 4 partitions not committed yet" || ko "a new bus: $NEW"
+if STREAMS=$(nats -s "$URL3" stream ls --names 2>&1) && ! matches -x KV_VEJAS_OFFSETS <<< "$STREAMS"; then
+  ok "a new bus: the probe made no VEJAS_OFFSETS"
+else
+  ko "a new bus: its streams are $(tr '\n' ' ' <<< "$STREAMS")"
+fi
+stop N
+
+# ------------------------- phase 9: the kcat route, one partition a manifest
+echo "== phase 9: kcat through the exec driver, and a command that would read several partitions under one offset"
+GUARD=$PWD/docs/examples/kafka-kerberos/kcat-source.sh
+if ! command -v kcat > /dev/null; then
+  ko "kcat is not installed: the kcat route of docs/examples/kafka-kerberos is not checked"
+else
+  RK=$S/kc
+  mkdir -p "$RK/connectors"
+  # IPv4: the broker listens on 127.0.0.1, a runner resolves localhost to ::1
+  # first, and kcat takes that refusal for all brokers down and stops
+  KB="-b $KAFKA_PLAINTEXT -X broker.address.family=v4"
+  # `exec`, as the example writes it: sh then runs kcat as itself, and the
+  # process the driver stops is kcat
+  kcat_unit() { # name topic subject [kcat flag ...]
+    local name=$1 t=$2 subject=$3; shift 3
+    cat > "$RK/connectors/$name.vjs" << V
+# connector: $name
+driver "exec-stream-source"
+CMD = "exec $GUARD kcat -C -u -q -J $KB -t $P-$t $* -o \$OFFSET"
+SUBJECT = "kafka.$subject"
+OFFSET_KV = "$P-$name"
+OFFSET_START = "beginning"
+RESTART_SECS = 1
+V
+  }
+  # 3, 4 and 5 records in partitions 0, 1 and 2; 4 in the topic of one
+  topic kc3 3
+  topic kc1 1
+  for part in 0 1 2; do
+    seq 1 $((part + 3)) | sed "s/.*/{\"partition\":$part,\"n\":&}/" | kcat -P $KB -t "$P-kc3" -p "$part"
+  done
+  seq 1 4 | sed 's/.*/{"n":&}/' | kcat -P $KB -t "$P-kc1"
+  kcat_unit kc_all kc3 kcat.all
+  kcat_unit kc_p1 kc3 kcat.p1 -p 1
+  kcat_unit kc_one kc1 kcat.one
+  kcat_unit kc_neg kc3 kcat.neg -p -1
+  start K "$RK" || exit 1
+  await_count kcat.p1 4 30 && ok "-p 1: the 4 records of partition 1" || ko "-p 1: $(count kcat.p1) records"
+  await_count kcat.one 4 30 && ok "a topic of one partition, no -p: its 4 records" || ko "one partition: $(count kcat.one) records"
+  REFUSAL="kcat-source.sh: refused: topic $P-kc3 has 3 partitions and the command pins none with -p."
+  for _ in $(seq 40); do [ "$(grep -c -F "$REFUSAL" "$S/K.log")" -ge 2 ] && break; sleep 0.5; done
+  SAID=$(grep -c -F "$REFUSAL" "$S/K.log")
+  [ "$SAID" -ge 2 ] && ok "no -p on a topic of 3 partitions: refused, and said again at each start ($SAID times)" \
+    || ko "no -p on 3 partitions: the refusal said $SAID times"
+  for _ in $(seq 20); do
+    [ "$(nats -s "$URL" kv get VEJAS_OFFSETS "$P-kc_p1" --raw 2>/dev/null)" = 4 ] \
+      && [ "$(nats -s "$URL" kv get VEJAS_OFFSETS "$P-kc_one" --raw 2>/dev/null)" = 4 ] && break
+    sleep 0.5
+  done
+  P1=$(nats -s "$URL" kv get VEJAS_OFFSETS "$P-kc_p1" --raw 2>/dev/null || echo none)
+  ONE=$(nats -s "$URL" kv get VEJAS_OFFSETS "$P-kc_one" --raw 2>/dev/null || echo none)
+  ALL=$(nats -s "$URL" kv get VEJAS_OFFSETS "$P-kc_all" --raw 2>/dev/null || echo none)
+  [ "$(count kcat.all)" = 0 ] && [ "$ALL" = none ] && [ "$P1" = 4 ] && [ "$ONE" = 4 ] \
+    && ok "the refused unit put nothing on the bus and committed nothing; the others committed 4" \
+    || ko "on the bus from the refused unit: $(count kcat.all); committed: refused $ALL, -p 1 $P1, one partition $ONE"
+  NEG="kcat-source.sh: refused: -p -1 names no partition"
+  for _ in $(seq 20); do grep -q -F "$NEG" "$S/K.log" && break; sleep 0.5; done
+  if grep -q -F "$NEG" "$S/K.log" && [ "$(count kcat.neg)" = 0 ]; then
+    ok "-p -1, every partition under one offset: refused, nothing on the bus"
+  else
+    ko "-p -1: refusal said $(grep -c -F "$NEG" "$S/K.log") times, $(count kcat.neg) records on the bus"
+  fi
+  echo "  the refusal, for information: $(grep -m1 -F "$REFUSAL" "$S/K.log")"
+  stop K
+  LEFT=$(pgrep -f "kcat .* -t $P-kc" | wc -l)
+  [ "$LEFT" = 0 ] && ok "no kcat left once the runtime stopped" || ko "$LEFT kcat processes outlived the runtime"
+fi
 
 echo
 if [ "$FAILED" = 0 ]; then

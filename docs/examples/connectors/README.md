@@ -63,13 +63,15 @@ proven — plus **MQTT source and sink** (the hand-rolled in-binary client,
 ADR-0025) certified against a **real mosquitto** in CI, and **AMQP/RabbitMQ
 source and sink** (the first-class pure-Rust binary, ADR-0026) certified
 against a **real RabbitMQ** in CI (each recipe ships its own `broker.sh`
-and `dataflow.sh`: through the broker and back) — and **Kafka source and
-sink** (exec-bridge over kcat, ADR-0022) and **IBM MQ source and sink**
-(the first-class transactional binary, ADR-0023; an `.env.example` instead
-of a manifest — same credential lint, enforced on env keys),
-both admitted under a **stated exception**: a meaningful broker mock would
-be a broker, so CI enforces the lint (+ the offset-resume kill -9 test for
-Kafka; the crate's fault-injection invariant tests for MQ — plus a
+and `dataflow.sh`: through the broker and back), and the **Kafka source**
+(`kafka-in`, the runtime's own client, ADR-0044) certified against a
+**real Apache Kafka** in CI (a SCRAM login, one record through the broker).
+The **Kafka sink** (exec-bridge over kcat, ADR-0022) and the **IBM MQ
+source and sink** (the first-class transactional binary, ADR-0023; an
+`.env.example` instead of a manifest — same credential lint, enforced on
+env keys) are admitted under a **stated exception**: a meaningful broker mock
+would be a broker, so CI enforces the lint (+ the exec-sink stdio contract
+for the Kafka sink; the crate's fault-injection invariant tests for MQ — plus a
 real-queue-manager verification transcript against the MQ Developer
 container), and the exception file says exactly what to verify against a
 dev broker. The webhook recipes (Shopify, and `webhook_scoped_ingest` which locks the

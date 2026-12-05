@@ -1,0 +1,33 @@
+# connector: kafka_orders_p0
+# Partition 0 of the Kafka topic orders onto the bus, through kcat, for a
+# cluster that requires Kerberos (SASL GSSAPI): kafka-in, the runtime's own
+# Kafka client, does not speak it (ADR-0044, point 8). The exec driver keeps
+# one offset for the command, so a manifest reads one partition: copy this
+# one per partition, each with its file name, its -p and its OFFSET_KV.
+# kcat-source.sh refuses to start a command that pins no partition with -p
+# on a topic of several, and says why in the log.
+#
+# Needs on the host: kcat with GSSAPI (Debian and Ubuntu: the kcat package,
+# libsasl2-modules-gssapi-mit, and krb5-user for kinit), the service's
+# keytab, and kcat-source.sh. Subjects in: (none) · out: vx.kafka.orders.in,
+# kcat's JSON envelope, the record's value in its payload field.
+driver "exec-stream-source"
+
+# exec: sh runs the command as itself, so the process the driver stops is
+# kcat. -C consume, -u unbuffered, -q quiet, -J one JSON object per record
+# (it carries offset), -p the partition, -o $OFFSET the resume point the
+# driver hands over. No -e: it follows the partition. librdkafka gets the
+# ticket with kinit and the keytab, and renews it.
+CMD = "exec /etc/vejas/kcat-source.sh kcat -C -u -q -J -b broker-1.example.com:9093,broker-2.example.com:9093 -t orders -p 0 -o $OFFSET -X security.protocol=SASL_SSL -X sasl.mechanisms=GSSAPI -X sasl.kerberos.service.name=kafka -X sasl.kerberos.principal=vejas@EXAMPLE.COM -X sasl.kerberos.keytab=/etc/vejas/vejas.keytab -X ssl.ca.location=/etc/vejas/kafka-ca.pem"
+
+SUBJECT = "vx.kafka.orders.in"
+
+# the partition's offset, a key of VEJAS_OFFSETS: handed to kcat as $OFFSET
+# at each start, committed once a record is on the bus (at-least-once)
+OFFSET_KV = "kafka_orders_p0"
+OFFSET_FIELD = "offset"
+OFFSET_START = "beginning"
+
+# kcat runs until it is stopped, so a refusal or an error that ends it is
+# said again at each start
+RESTART_SECS = 30
