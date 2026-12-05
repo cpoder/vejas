@@ -502,9 +502,20 @@ impl PartitionClient {
                     .request(&request)
                     .await
                     .map_err(|e| ErrorOrThrottle::Error((e.into(), Some(r#gen))))?;
-                maybe_throttle(response.throttle_time_ms)?;
-                process_produce_response(self.partition, &self.topic, n, response)
-                    .map_err(|e| ErrorOrThrottle::Error((e, Some(r#gen))))
+                // Vejas patch (ADR-0044): a broker throttles a produce once
+                // its records are in the log, so a throttled answer still
+                // says what was written. Upstream sent the request again
+                // after the throttle, which wrote the records a second time,
+                // and again for as long as the broker throttled. The answer
+                // is read, then the client waits out the throttle.
+                let throttle = response.throttle_time_ms.map_or(0, |t| t.0.max(0));
+                let result = process_produce_response(self.partition, &self.topic, n, response)
+                    .map_err(|e| ErrorOrThrottle::Error((e, Some(r#gen))));
+                if throttle > 0 {
+                    info!(throttle_ms = throttle, "produce answered, broker asked us to throttle");
+                    tokio::time::sleep(std::time::Duration::from_millis(throttle as u64)).await;
+                }
+                result
             },
         )
         .await

@@ -1,8 +1,8 @@
 # 0044 — The runtime speaks Kafka itself, on a pure-Rust client
 
-- Status: Accepted (partial). Steps 1 to 3 are built: the vendored client,
-  the lease module in the connector crate, and `kafka-in`, but for its probe,
-  its topology and its recipe (step 3c, Amendment B). Supersedes ADR-0022 when step 5 lands,
+- Status: Accepted (partial). Steps 1 to 4 are built: the vendored client,
+  the lease module in the connector crate, `kafka-in` (Amendment B) and
+  `kafka-out` (Amendment C). Supersedes ADR-0022 when step 5 lands,
   except for Kerberos, which keeps the `kcat` route. Amends ADR-0031 on event
   time (point 4).
 - Date: 2026-11-29
@@ -615,6 +615,75 @@ there from ADR-0043 point 4 and says it in the hop.
   `kafka_source` recipe, and the `kcat` source recipe leaving the catalog.
 - **GSSAPI** is refused when the manifest loads, with a reason that points
   to the `kcat` route.
+
+**Amendment C (2026-12-05), the decisions of step 4, `kafka-out`:**
+
+- **The batch loop is in the sdk.** `Ctx::consume_batches` takes a subject's
+  messages in rounds of the shared durable consumer, up to `BATCH` messages
+  or 16 MiB of payloads, and hands the batch to the driver. A keeper thread
+  sends `+WPI` for each message in hand every third of the ack wait, so a
+  batch held for minutes is not delivered again. Each message is then
+  settled as the driver says: acked once its record is written, a dead
+  letter when the broker refused it for good, or given back with a nak when
+  the unit stops or fails. A pull round that fails once messages are in
+  hand ends the batch: they are delivered and settled, then the unit fails.
+- **Requests.** One request at a time per partition, of 1 MB of records at
+  most, counted by their key, value and header bytes. A record larger than
+  that goes alone. The partitions' requests run at once, on one connection
+  and one login per partition.
+- **A request refused for good** (`MessageTooLarge`, `RecordListTooLarge`,
+  `InvalidRecord`, `InvalidTimestamp`, `CorruptMessage`) is split in half, in
+  order, until the record it is about stands alone. That record is a dead
+  letter with the broker's reason, and the others are written.
+- **A refusal that may clear** holds the partition: the same request goes
+  again after 200 ms, then after a pause that doubles up to 5 s, before any
+  other message is taken. Every error the driver does not name is such a
+  refusal, with no ceiling on tries, and the hold is said once a minute.
+- **A produce with no answer within 45 s** is given up, its connection
+  dropped, and the request goes again on a new one.
+- **Copies.** Each retry of a held request can write it again when the
+  broker had appended it: a timeout, `RequestTimedOut`,
+  `NotEnoughReplicasAfterAppend`, or a leader that changed while the
+  replicas acked. There is no fixed count. A try given up at 45 s can still
+  be appended after the next request, so a log can hold R1, R2 and R1
+  again, and a compacted topic can keep R1's older value. Each copy carries
+  its message's `Vejas-Emit-Id`. The idempotent producer would remove them,
+  and stays deferred (point 3).
+- **Order.** A key's records keep their order within an instance while it
+  runs. After a crash, what was not written comes back after the ack wait,
+  behind newer records. Two instances do not order their records between
+  them.
+- **Partitions.** The metadata is read again before a batch once 30 s have
+  passed, and when the broker does not know a partition. More partitions
+  are written to from the next batch. Fewer means the topic was deleted and
+  made again: the unit stops, gives back what it holds, and starts again on
+  the new count, as it does when the topic is gone.
+- **No tombstones.** An empty payload is written as an empty value. The
+  sink writes no null value.
+- **A record with no time** takes the time of each try, so a hold does not
+  age it.
+- **Repeated headers.** Each value of a name set twice is its own header,
+  in the order it came (`Message::header_values`). A flow reads them
+  joined.
+- **Known limits**, left as they are:
+  - The throttle wait of the client's patch runs inside the 45 s bound and
+    the stop check. A bound or a stop that falls in it treats a written
+    request as unanswered, and a copy follows. A broker bounds a throttle
+    by its quota window, so this needs a long window.
+  - The keeper sends `+WPI` while the bus link is down, under its lock.
+    During an outage each can wait 5 s, and a stop waits for the pass.
+  - The keeper's cadence comes from its own instance's
+    `VEJAS_ACK_WAIT_SECS`. Two instances set differently overwrite the
+    durable's ack wait, and one can let a batch it holds go to the other.
+  - An error the driver does not name holds with no ceiling. A broker whose
+    answer the client cannot read holds the sink for good.
+  - `CorruptMessage` is refused for good, where Java's client tries again.
+  - The 1 MB cap counts no framing. A request of many small records with
+    many headers can pass the broker's limit, and is then split.
+  - A batch checks its 16 MiB after each round of up to 64 messages, so it
+    can reach 16 MiB and 64 of the server's largest payloads: 80 MiB at
+    NATS's default of 1 MiB. Its records are copied once more for each
+    request in flight while it is held.
 
 ## Building it
 

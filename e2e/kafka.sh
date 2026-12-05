@@ -1,6 +1,5 @@
 #!/bin/bash
-# kafka-in against a real broker (ADR-0044, step 3b): the source half of the
-# Kafka end-to-end test, which kafka-out completes (step 4).
+# kafka-in and kafka-out against a real broker (ADR-0044, steps 3 and 4).
 #
 #   e2e/kafka/broker.sh start 4.4.0 /tmp/kafka && e2e/kafka.sh /tmp/kafka
 #   BIN=path/to/vejas-runtime e2e/kafka.sh /tmp/kafka
@@ -52,6 +51,24 @@
 #   - the kcat route of the exec drivers (docs/examples/kafka-kerberos)
 #     reads a pinned partition, or a topic of one partition, and refuses a
 #     command that pins none on a topic of several, saying why at each start;
+#   - kafka-out writes messages that kafka-in reads back with their key, a
+#     header named twice, their time, their bytes and their trace; in Kafka
+#     each record carries its emit's id and the trace, and each key is on
+#     the partition the broker's Java producer puts it on; a message with
+#     no time takes the time of the produce, and its hop says so;
+#   - under a broker's quota, each record is written once, each key in
+#     order, however long the broker has it wait; a record the topic
+#     refuses for good is a dead letter with the broker's reason and no
+#     payload in the log, and the
+#     records around it are written; a missing topic is said at each start
+#     and not created, and what waited is written once it is there; a wrong
+#     password is said once a start; the probe writes nothing;
+#   - a kill -9 of kafka-out mid-stream leaves no gap, and copies of what it
+#     had in hand only, each with its message's id; two instances share a
+#     subject, each message written once; partitions added to the topic are
+#     found and written to; a topic deleted under the sink is said, and the
+#     messages it held are written once the topic is back; a topic made
+#     again with fewer partitions is said, and the unit starts again on them;
 #   - no password, client secret, token or key reaches a log, the events or
 #     the trace record.
 # It prints, for information, the records a second of one partition of LZ4
@@ -182,7 +199,8 @@ def show(msg):
     except UnicodeDecodeError:
         text = None
     print(json.dumps({"seq": msg["seq"], "subject": msg["subject"], "time": msg.get("time"),
-                      "headers": headers, "text": text, "size": len(data)}))
+                      "headers": headers, "text": text, "size": len(data),
+                      "b64": base64.b64encode(data).decode()}))
 
 if ends:
     for body in ({"seq": 1, "next_by_subj": subject}, {"last_by_subj": subject}):
@@ -239,7 +257,7 @@ metric() { # instance name unit: its value
 events() { curl -sf --max-time 3 "http://127.0.0.1:${PORT[$1]}/events?flow=connector:$2"; }
 unit() { # root name, then the manifest's settings on stdin
   mkdir -p "$1/connectors"
-  { echo "# connector: $2"; echo 'driver "kafka-in"'; cat; } > "$1/connectors/$2.vjs"
+  { echo "# connector: $2"; echo "driver \"${DRIVER:-kafka-in}\""; cat; } > "$1/connectors/$2.vjs"
 }
 
 # a check in python over the messages of a subject, on stdin
@@ -893,7 +911,7 @@ stop R
 
 # ------------------------------- phase 8: the probe, and the topology
 echo "== phase 8: the probe of a unit, and the topology of two instances"
-RP=$S/p
+RPR=$S/p
 probe() { # instance file: what POST /connectors/test answers, as `ok <detail>` or `failed <detail>`
   curl -s -m 60 -X POST "http://127.0.0.1:${PORT[$1]}/connectors/test" -H 'Content-Type: application/json' \
     -d "{\"file\":\"$2\"}" | python3 -c 'import json, sys
@@ -902,9 +920,9 @@ print(("ok " if v.get("ok") else "failed ") + str(v.get("detail")))'
 }
 topic probed 4
 many probed 40 none --repeating-keys 8
-plain probed probed | unit "$RP" probed_in
+plain probed probed | unit "$RPR" probed_in
 # units no instance runs, their package not enabled: the probe still reads them
-I=$RP/packages/idle
+I=$RPR/packages/idle
 mkdir -p "$I"
 echo 'ENABLED = false' > "$I/package.vjs"
 topic aged 1
@@ -930,8 +948,8 @@ V
 printf 'BROKERS = "127.0.0.1:%s"\nTOPIC = "%s-probed"\nSUBJECT = "kafka.nowhere"\n' "$(free_port)" "$P" | unit "$I" nowhere
 nats -s "$URL" kv put VEJAS_OFFSETS "kafka.connector=3Aidle=3Aaged.$P-aged.0" 2 > /dev/null || ko "aged: no offset stored"
 nats -s "$URL" kv put VEJAS_OFFSETS "kafka.connector=3Aidle=3Ashort.$P-short.0" 9 > /dev/null || ko "short: no offset stored"
-start P1 "$RP" || exit 1
-start P2 "$RP" || exit 1
+start P1 "$RPR" || exit 1
+start P2 "$RPR" || exit 1
 for _ in $(seq 60); do
   [ "$(metric P1 vejas_kafka_partitions_held probed_in)" = 2 ] && [ "$(metric P2 vejas_kafka_partitions_held probed_in)" = 2 ] && break
   sleep 0.5
@@ -1088,9 +1106,427 @@ V
   [ "$LEFT" = 0 ] && ok "no kcat left once the runtime stopped" || ko "$LEFT kcat processes outlived the runtime"
 fi
 
+# ---------------------------------------------- phase 10: kafka-out writes
+echo "== phase 10: kafka-out, from the bus to Kafka"
+# messages to the bus, as JSON lines on stdin: {"s": subject, "h": [[name,
+# value], ...], "t": text or "b64": bytes}, each stored before it returns
+cat > "$S/pub.py" <<'PY'
+import base64, json, socket, sys
+sock = socket.create_connection(("127.0.0.1", int(sys.argv[1])), timeout=60)
+f = sock.makefile("rb")
+f.readline()
+sock.sendall(b'CONNECT {"verbose":false,"pedantic":false,"headers":true,"no_responders":true}\r\nSUB _e2e_pub.* 1\r\n')
+n, out = 0, []
+for line in sys.stdin:
+    m = json.loads(line)
+    data = base64.b64decode(m["b64"]) if "b64" in m else m.get("t", "").encode()
+    hdrs = b"NATS/1.0\r\n" + b"".join(("%s: %s\r\n" % (k, v)).encode() for k, v in m.get("h", [])) + b"\r\n"
+    out.append(b"HPUB %s _e2e_pub.%d %d %d\r\n%s%s\r\n" % (m["s"].encode(), n, len(hdrs), len(hdrs) + len(data), hdrs, data))
+    n += 1
+    if len(out) >= 256:
+        sock.sendall(b"".join(out))
+        out = []
+sock.sendall(b"".join(out))
+acks = 0
+while acks < n:
+    line = f.readline()
+    if not line:
+        sys.exit("the server closed the connection")
+    if line.startswith(b"PING"):
+        sock.sendall(b"PONG\r\n")
+    elif line.startswith(b"MSG "):
+        answer = json.loads(f.read(int(line.split()[-1]) + 2)[:-2])
+        if "error" in answer or answer.get("duplicate"):
+            sys.exit("not stored: %s" % answer)
+        acks += 1
+    elif line.startswith(b"HMSG "):
+        f.read(int(line.split()[-1]) + 2)
+        sys.exit("no stream takes the subject")
+    elif line.startswith(b"-ERR"):
+        sys.exit(line.decode().strip())
+PY
+pub() { python3 "$S/pub.py" "$NPORT"; }
+# n messages on vx.kafka.<subject>: keys k0 to k<keys-1> in turn (none
+# when keys is 0), the value {"n":i}, the id <run>-<name>-<i>
+series() { # subject name n keys
+  python3 -c 'import json, sys
+s, name, n, keys = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
+for i in range(n):
+    h = [["Nats-Msg-Id", "%s-%d" % (name, i)]]
+    if keys:
+        h.append(["Vejas-Key", "k%d" % (i % keys)])
+    print(json.dumps({"s": "vx.kafka." + s, "h": h, "t": "{\"n\":%d}" % i}))' "$1" "$P-$2" "$3" "$4" | pub
+}
+# the records of $P-topic, one JSON line each, as kcat gives them: the
+# partition, the offset, the key, the headers as a list, the value
+kread() { kcat -C -e -q -J -b "$KAFKA_PLAINTEXT" -X broker.address.family=v4 -t "$P-$1" 2>/dev/null; }
+# the records the topic holds: its partitions' high watermarks, summed
+written() { k kafka-get-offsets.sh $BS --topic "$P-$1" 2>/dev/null | awk -F: '{ s += $3 } END { print s + 0 }'; }
+await_written() { # topic n seconds
+  local deadline=$((SECONDS + $3)) w=0
+  while [ "$SECONDS" -lt "$deadline" ]; do
+    w=$(written "$1"); [ "$w" -ge "$2" ] && return 0
+    sleep 0.5
+  done
+  echo "    $P-$1: $w records, not $2, after $3 s" >&2
+  return 1
+}
+# the durable of a unit, as `nats consumer info` gives it: pending, in hand
+consumer() { nats -s "$URL" consumer info VEJAS "connector_$1" --json 2>/dev/null \
+  | python3 -c 'import json, sys
+try: c = json.load(sys.stdin); print(c["num_pending"], c["num_ack_pending"], c["delivered"]["consumer_seq"])
+except Exception: print("none")'; }
+await_settled() { # unit seconds: nothing pending, nothing in hand
+  local deadline=$((SECONDS + $2))
+  while [ "$SECONDS" -lt "$deadline" ]; do
+    case "$(consumer "$1")" in "0 0 "*) return 0 ;; esac
+    sleep 0.5
+  done
+  echo "    connector_$1: $(consumer "$1") (pending, in hand, delivered)" >&2
+  return 1
+}
+out_plain() { printf 'BROKERS = "%s"\nTOPIC = "%s-%s"\nSUBJECT = "kafka.%s"\n' "$KAFKA_PLAINTEXT" "$P" "$1" "$2"; }
+
+if ! command -v kcat > /dev/null; then
+  ko "kcat is not installed: phase 10 reads the records kafka-out wrote with it"
+else
+  RO=$S/o
+  topic out 3
+  topic keys 7
+  topic slow 3
+  topic toobig 1 max.message.bytes=10000
+  # the 10a round trip: kafka-out writes, kafka-in reads it back
+  out_plain out out.rt | DRIVER=kafka-out unit "$RO" out_rt
+  plain out out.back | unit "$RO" back_rt
+  out_plain keys out.keys | DRIVER=kafka-out unit "$RO" out_keys
+  { out_plain slow out.slow; echo 'BATCH = 50'; } | DRIVER=kafka-out unit "$RO" out_slow
+  out_plain toobig out.big | DRIVER=kafka-out unit "$RO" out_big
+  out_plain nope out.nope | DRIVER=kafka-out unit "$RO" out_nope
+  DRIVER=kafka-out unit "$RO" out_wrong <<V
+BROKERS = "$KAFKA_SASL_PLAINTEXT"
+SECURITY = "SASL_PLAINTEXT"
+SASL_MECHANISM = "SCRAM-SHA-256"
+USERNAME = "alice"
+PASSWORD = secret("kafka/wrong")
+TOPIC = "$P-out"
+SUBJECT = "kafka.out.wrong"
+V
+  SINCE=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+  T1=$(now_ms)
+  VEJAS_ACK_WAIT_SECS=2 start O "$RO" || exit 1
+  TP=(00-4bf92f3577b34da6a3ce929d0e0e0a01-00f067aa0ba902b7-01 00-4bf92f3577b34da6a3ce929d0e0e0a02-00f067aa0ba902b7-01
+      00-4bf92f3577b34da6a3ce929d0e0e0a03-00f067aa0ba902b7-01 00-4bf92f3577b34da6a3ce929d0e0e0a04-00f067aa0ba902b7-01)
+  python3 - "$P" "${TP[@]}" <<'PY' | pub
+import base64, json, sys
+run, tp = sys.argv[1], sys.argv[2:]
+rows = [
+    # a key ("21" goes to partition 0 of 3), a header named twice, a time, UTF-8
+    ("21", [["eventType", "login"], ["eventType", "audit"], ["src", "e2e"], ["Vejas-Time", "1764000000123"]], "{\"n\":1,\"name\":\"Zoë\"}".encode()),
+    # "a" goes to partition 1: every byte value
+    ("a", [["Vejas-Time", "1764000000124"]], bytes(range(256))),
+    # no key, no time
+    (None, [], b"{\"n\":3}"),
+    # "ab" goes to partition 2: an empty payload
+    ("ab", [["Vejas-Time", "1764000000126"]], b""),
+]
+for i, (key, h, data) in enumerate(rows):
+    h = h + [["Nats-Msg-Id", "%s-rt-%d" % (run, i)], ["traceparent", tp[i]]]
+    if i == 0:
+        h.append(["tracestate", "vendor=1"])
+    if key:
+        h.append(["Vejas-Key", key])
+    print(json.dumps({"s": "vx.kafka.out.rt", "h": h, "b64": base64.b64encode(data).decode()}))
+PY
+  await_count out.back 4 60 || ko "vx.kafka.out.back: the round trip"
+  check "the round trip, kafka-out then kafka-in: key, a header named twice, time, bytes, trace" out.back '
+import base64, json, sys
+t1 = int(sys.argv[1])
+rows = sorted((json.loads(l) for l in sys.stdin), key=lambda r: r["seq"])
+byid = {}
+for r in rows:
+    h = r["headers"]
+    one = dict(h)
+    tid = one["traceparent"].split("-")[1]
+    byid[tid[-2:]] = (one, h, base64.b64decode(r["b64"]))
+assert sorted(byid) == ["01", "02", "03", "04"], sorted(byid)
+one, h, data = byid["01"]
+assert one["Vejas-Key"] == "21" and [v for k, v in h if k == "eventType"] == ["login", "audit"] and one["src"] == "e2e", h
+assert one["Vejas-Time"] == "1764000000123" and data.decode() == "{\"n\":1,\"name\":\"Zoë\"}", (one, data)
+one, h, data = byid["02"]
+assert one["Vejas-Key"] == "a" and one["Vejas-Time"] == "1764000000124" and data == bytes(range(256)), (one, len(data))
+one, h, data = byid["03"]
+assert "Vejas-Key" not in one and t1 - 5000 <= int(one["Vejas-Time"]) <= t1 + 600000 and data == b"{\"n\":3}", one
+one, h, data = byid["04"]
+assert one["Vejas-Key"] == "ab" and one["Vejas-Time"] == "1764000000126" and data == b"", (one, data)
+assert not any(k.startswith("Vejas-Emit") for r in byid.values() for k, _ in r[1]), "the emit id came back on the bus"
+' "$T1"
+  kread out > "$S/out.jsonl"
+  python3 - "$S/out.jsonl" "$P" <<'PY' && ok "in Kafka: each key on the Java client's partition, the emit id, the trace, the time" || ko "the records kafka-out wrote: $(head -c 600 "$S/out.jsonl")"
+import json, sys
+run = sys.argv[2]
+rows = [json.loads(l) for l in open(sys.argv[1], encoding="utf-8", errors="replace")]
+assert len(rows) == 4, len(rows)
+for r in rows:
+    h = r["headers"] or []
+    pairs = list(zip(h[0::2], h[1::2]))
+    one = dict(pairs)
+    i = int(one["Vejas-Emit-Id"].rsplit("-", 1)[1])
+    assert one["Vejas-Emit-Id"] == "%s-rt-%d" % (run, i), one
+    assert one["traceparent"].split("-")[1] == "4bf92f3577b34da6a3ce929d0e0e0a%02d" % (i + 1), one
+    assert one["traceparent"].split("-")[2] != "00f067aa0ba902b7", "the sink's own span is the parent"
+    assert ("tracestate" in one) == (i == 0) and one.get("tracestate", "vendor=1") == "vendor=1", one
+    want = {0: ("21", 0, 1764000000123), 1: ("a", 1, 1764000000124), 3: ("ab", 2, 1764000000126)}.get(i)
+    if want:
+        assert (r["key"], r["partition"], r["ts"]) == want, (r["key"], r["partition"], r["ts"], want)
+    else:
+        assert r["key"] is None, r
+    names = [k for k, _ in pairs]
+    if i == 0:
+        assert names == ["eventType", "eventType", "src", "Vejas-Emit-Id", "traceparent", "tracestate"], names
+        assert [v for k, v in pairs if k == "eventType"] == ["login", "audit"], pairs
+    else:
+        assert names == ["Vejas-Emit-Id", "traceparent"], names
+PY
+  events O out_rt | matches "$P-out/[0-9]@[0-9]* · no time: the time of the produce" && ok "the hop of the message with no time says the time is the produce's" \
+    || ko "no hop says the time is the produce's: $(events O out_rt | head -c 400)"
+  curl -sf --max-time 3 "http://127.0.0.1:${PORT[O]}/topology" > "$S/topo.O"
+  python3 -c 'import json, sys
+units = {c["name"]: c for c in json.load(open(sys.argv[1]))["connectors"]}
+assert units["connector:out_rt"]["kafka"] == {"topic": sys.argv[2] + "-out"}, units["connector:out_rt"]' "$S/topo.O" "$P" \
+    && ok "the topology shows the topic" || ko "topology: $(head -c 400 "$S/topo.O")"
+  [ "$(metric O vejas_kafka_records_out_total out_rt)" = 4 ] && ok "vejas_kafka_records_out_total 4" \
+    || ko "records out: $(metric O vejas_kafka_records_out_total out_rt)"
+
+  # the Java client's partitioner: the broker's console producer and
+  # kafka-out write the same 40 keys to a topic of 7 partitions
+  for n in $(seq 0 39); do printf 'src:java\tkey-%s|java\n' "$n"; done | produce keys none
+  python3 -c 'import json, sys
+for n in range(40):
+    print(json.dumps({"s": "vx.kafka.out.keys", "h": [["Vejas-Key", "key-%d" % n], ["Nats-Msg-Id", "%s-keys-%d" % (sys.argv[1], n)]], "t": "vejas"}))' "$P" | pub
+  await_written keys 80 60 || ko "$P-keys: the 80 records"
+  kread keys | python3 -c 'import json, sys
+where = {}
+for l in sys.stdin:
+    r = json.loads(l)
+    where.setdefault(r["key"], {})[r["payload"]] = r["partition"]
+assert len(where) == 40, len(where)
+odd = {k: v for k, v in where.items() if v.get("java") != v.get("vejas")}
+assert not odd, odd
+print(len({v["java"] for v in where.values()}), "partitions")' > "$S/keys.out" 2>&1 \
+    && ok "40 keys: each where the Java producer put it, across $(cat "$S/keys.out")" || ko "the partitions of the keys: $(cat "$S/keys.out")"
+
+  # a broker that throttles the produce: a quota of 4 kB/s on the unit's
+  # client. A throttled answer still says the records are written, so each
+  # record is written once, however long the broker has the client wait
+  k kafka-configs.sh $BS --alter --entity-type clients --entity-name vejas-connector-out_slow \
+    --add-config producer_byte_rate=4000 2>&1 | quiet > /dev/null
+  T2=$SECONDS
+  python3 -c 'import base64, json, os, sys
+for i in range(200):
+    t = json.dumps({"n": i, "pad": base64.b64encode(os.urandom(330)).decode()})
+    print(json.dumps({"s": "vx.kafka.out.slow", "h": [["Vejas-Key", "k%d" % (i % 8)], ["Nats-Msg-Id", "%s-slow-%d" % (sys.argv[1], i)]], "t": t}))' "$P" | pub
+  await_settled out_slow 120 || ko "out_slow under the quota"
+  SLOWED=$((SECONDS - T2))
+  kread slow | python3 -c 'import json, sys
+seen = {}
+for l in sys.stdin:
+    r = json.loads(l)
+    seen.setdefault(r["key"], []).append(json.loads(r["payload"])["n"])
+ns = sorted(n for v in seen.values() for n in v)
+assert ns == list(range(200)), "%d records for 200 messages, %d of them distinct" % (len(ns), len(set(ns)))
+for k, v in seen.items():
+    assert v == sorted(v), (k, v[:20])
+' > "$S/slow.out" 2>&1 && [ "$SLOWED" -ge 4 ] \
+    && ok "a throttled produce: 200 records in $SLOWED s, each once, each key in order" \
+    || ko "under a quota, in $SLOWED s: $(cat "$S/slow.out")"
+  k kafka-configs.sh $BS --alter --entity-type clients --entity-name vejas-connector-out_slow \
+    --delete-config producer_byte_rate 2>&1 | quiet > /dev/null
+
+  # a record the topic refuses for good, between two it takes
+  python3 -c 'import base64, json, os, sys
+s = "vx.kafka.out.big"
+big = base64.b64encode(os.urandom(15000)).decode()
+for i, t in enumerate(["before", big, "after"]):
+    print(json.dumps({"s": s, "h": [["Nats-Msg-Id", "%s-big-%d" % (sys.argv[1], i)]], "t": t}))
+open(sys.argv[2], "w").write(big[:40])' "$P" "$S/big.head" | pub
+  await_written toobig 2 60 && await_settled out_big 30 || ko "$P-toobig: the records around the refused one"
+  [ "$(kread toobig | python3 -c 'import json, sys; print(" ".join(json.loads(l)["payload"] for l in sys.stdin))')" = "before after" ] \
+    && ok "the records around it are written, in order" || ko "$P-toobig holds: $(kread toobig | head -c 300)"
+  curl -sf "http://127.0.0.1:${PORT[O]}/dlq" > "$S/dlq-out.json"
+  python3 - "$S/dlq-out.json" <<'PY' && ok "the record too large is a dead letter with the broker's reason, its message acked" || ko "the letter: $(head -c 600 "$S/dlq-out.json")"
+import json, sys
+letters = [l for l in json.load(open(sys.argv[1]))["dead_letters"] if l.get("unit") == "connector:out_big"]
+assert len(letters) == 1, letters
+text = json.dumps(letters[0])
+assert "refused the record for good" in text and "MessageTooLarge" in text, text[:600]
+PY
+  grep -q -F "$(cat "$S/big.head")" "$S/O.log" && ko "the refused record's payload is in the log" || ok "no payload of it in the log"
+  [ "$(metric O vejas_kafka_records_refused_total out_big)" = 1 ] && ok "vejas_kafka_records_refused_total 1" \
+    || ko "refused: $(metric O vejas_kafka_records_refused_total out_big)"
+
+  # a missing topic: the unit says why at each start and creates none; once
+  # the topic is there, what waited on the bus is written
+  series out.nope nope 3 0
+  NOPE="topic $P-nope does not exist: kafka-out creates no topic, and starts once it is there"
+  for _ in $(seq 40); do [ "$(grep -c -F "$NOPE" "$S/O.log")" -ge 2 ] && break; sleep 0.5; done
+  if [ "$(grep -c -F "$NOPE" "$S/O.log")" -ge 2 ] && ! k kafka-topics.sh $BS --list 2>/dev/null | matches -x "$P-nope"; then
+    ok "a missing topic: said at each start ($(grep -c -F "$NOPE" "$S/O.log") times), and not created"
+  else
+    ko "a missing topic: said $(grep -c -F "$NOPE" "$S/O.log") times, listed: $(k kafka-topics.sh $BS --list 2>/dev/null | grep -c "$P-nope")"
+  fi
+  topic nope 1
+  await_written nope 3 60 && ok "once the topic is there, the 3 messages that waited are written" || ko "$P-nope after it was made"
+
+  # a wrong password: each start refused, said once, no retries in between
+  sleep 10
+  # read in this order, each count at least the one before: a start between
+  # two reads adds one
+  AUTH=$(metric O vejas_kafka_auth_errors_total out_wrong)
+  TRIES=$(grep -c "connector connector:out_wrong: .*refused the login" "$S/O.log")
+  REFUSALS=$(docker logs --since "$SINCE" "$KNAME" 2>&1 | grep -c "Failed authentication")
+  if [ "$TRIES" -ge 2 ] && [ "${AUTH:-0}" -ge $((TRIES - 1)) ] && [ "${AUTH:-0}" -le "$TRIES" ] \
+    && [ "$REFUSALS" -ge "$TRIES" ] && [ "$REFUSALS" -le $((TRIES + 2)) ]; then
+    ok "a wrong password: $TRIES starts refused, each said once, vejas_kafka_auth_errors_total $AUTH, $REFUSALS logins refused by the broker"
+  else
+    ko "a wrong password: $TRIES starts, auth errors ${AUTH:-none}, $REFUSALS logins refused by the broker"
+  fi
+  grep -m1 "connector connector:out_wrong: " "$S/O.log" | sed 's/^/    /'
+  WROTE=$(written out)
+  OUTP=$(probe O connectors/out_rt.vjs)
+  case "$OUTP" in "ok $KAFKA_PLAINTEXT (Plaintext): topic $P-out, 3 partitions."*) ok "the probe: $OUTP" ;; *) ko "the probe: $OUTP" ;; esac
+  WPROBE=$(probe O connectors/out_wrong.vjs)
+  [ "$(printf '%s' "$WPROBE" | grep -o "refused the login" | wc -l)" = 1 ] && case "$WPROBE" in failed*) true ;; *) false ;; esac \
+    && ok "the probe says a wrong password once" || ko "the probe of a wrong password: $WPROBE"
+  [ "$(written out)" = "$WROTE" ] && ok "the probes wrote nothing" || ko "the probes wrote: $WROTE then $(written out)"
+  stop O
+  if grep -E -q "$NEVER" "$S/O.log"; then ko "a secret is in kafka-out's log"; else ok "no secret in kafka-out's log"; fi
+
+  # a kill -9 in the middle of a stream: no gap, and copies of what was in
+  # hand only, each with the id of its message
+  topic kill 3
+  RX=$S/x
+  { out_plain kill out.kill; echo 'BATCH = 200'; } | DRIVER=kafka-out unit "$RX" out_kill
+  series out.kill kill 20000 16
+  VEJAS_ACK_WAIT_SECS=2 start X "$RX" || exit 1
+  for _ in $(seq 240); do
+    [ "$(metric X vejas_kafka_records_out_total out_kill)" -ge 4000 ] 2>/dev/null && break
+    sleep 0.25
+  done
+  kill9 X
+  KILLED=$(written kill)
+  echo "  killed X: $KILLED records written"
+  [ "$KILLED" -ge 4000 ] && [ "$KILLED" -lt 20000 ] || ko "X was not killed in the middle of the stream"
+  VEJAS_ACK_WAIT_SECS=2 start X "$RX" || exit 1
+  await_settled out_kill 120 || ko "out_kill after the restart"
+  kread kill | python3 -c 'import json, sys
+seen = {}
+for l in sys.stdin:
+    r = json.loads(l)
+    h = r["headers"]
+    one = dict(zip(h[0::2], h[1::2]))
+    n = json.loads(r["payload"])["n"]
+    assert one["Vejas-Emit-Id"].endswith("-kill-%d" % n), one
+    seen[n] = seen.get(n, 0) + 1
+assert sorted(seen) == list(range(20000)), "gaps: %d of 20000" % len(seen)
+copies = sum(seen.values()) - 20000
+assert copies <= 200, "%d copies, more than a batch" % copies
+print(copies)' > "$S/kill.out" 2>&1 && ok "20,000 messages, no gap, $(cat "$S/kill.out") copies of what was in hand, each with its message's id" \
+    || ko "after the kill: $(cat "$S/kill.out")"
+  stop X
+
+  # two instances share the subject: each message written once, by one
+  topic shared-out 3
+  RY=$S/y
+  out_plain shared-out out.shared | DRIVER=kafka-out unit "$RY" out_shared
+  start Y1 "$RY" || exit 1
+  start Y2 "$RY" || exit 1
+  series out.shared shared 4000 16
+  await_settled out_shared 120 || ko "out_shared"
+  Y1N=$(metric Y1 vejas_kafka_records_out_total out_shared); Y2N=$(metric Y2 vejas_kafka_records_out_total out_shared)
+  kread shared-out | python3 -c 'import json, sys
+ns = sorted(json.loads(json.loads(l)["payload"])["n"] for l in sys.stdin)
+assert ns == list(range(4000)), "%d records" % len(ns)' > "$S/shared.out" 2>&1 \
+    && [ "${Y1N:-0}" -gt 0 ] && [ "${Y2N:-0}" -gt 0 ] && [ $((Y1N + Y2N)) = 4000 ] \
+    && ok "two instances: 4,000 records, each once, $Y1N written by one and $Y2N by the other" \
+    || ko "two instances: $(cat "$S/shared.out"), $Y1N and $Y2N"
+  stop Y1; stop Y2
+
+  # partitions added to the topic: once the unit reads the metadata again,
+  # 30 s at most, the messages with no key turn over all of them
+  topic grow-out 1
+  RG=$S/g
+  out_plain grow-out out.grow | DRIVER=kafka-out unit "$RG" out_grow
+  start G "$RG" || exit 1
+  G0=$SECONDS
+  series out.grow grow 3 0
+  await_written grow-out 3 30 || ko "$P-grow-out before it grows"
+  k kafka-topics.sh $BS --alter --topic "$P-grow-out" --partitions 3 2>&1 | quiet > /dev/null
+  # the metadata is read again before a batch, once 30 s have passed
+  while [ $((SECONDS - G0)) -lt 32 ]; do sleep 1; done
+  for i in $(seq 0 8); do series out.grow "grown-$i" 1 0; sleep 0.3; done
+  await_written grow-out 12 30 || ko "$P-grow-out once it grew"
+  GROWN=$(k kafka-get-offsets.sh $BS --topic "$P-grow-out" 2>/dev/null | sort | awk -F: '{ printf "%s ", $3 }')
+  if grep -q -F "kafka-out topic $P-grow-out: 3 partitions now, 1 before" "$S/G.log" && [ "$(echo "$GROWN" | awk '$2 > 0 && $3 > 0')" ]; then
+    ok "partitions added are found and written to: $GROWN(records by partition)"
+  else
+    ko "partitions added: $GROWN; $(grep -m1 "partitions now" "$S/G.log")"
+  fi
+  stop G
+
+  # a topic deleted under the sink: it says so and fails, the messages it
+  # held are not acked, and once the topic is back they are written
+  topic gone 1
+  RD=$S/d
+  out_plain gone out.gone | DRIVER=kafka-out unit "$RD" out_gone
+  start D "$RD" || exit 1
+  series out.gone gone 5 0
+  await_written gone 5 30 || ko "$P-gone before it is deleted"
+  k kafka-topics.sh $BS --delete --topic "$P-gone" 2>&1 | quiet > /dev/null
+  for _ in $(seq 60); do k kafka-topics.sh $BS --list 2>/dev/null | matches -x "$P-gone" || break; sleep 0.5; done
+  series out.gone after 50 0
+  GONE="topic $P-gone is gone from the cluster: kafka-out creates no topic, and starts again once it is back"
+  for _ in $(seq 60); do grep -q -F "$GONE" "$S/D.log" && break; sleep 0.5; done
+  sleep 2
+  for _ in $(seq 20); do topic gone 1; k kafka-topics.sh $BS --list 2>/dev/null | matches -x "$P-gone" && break; sleep 1; done
+  await_written gone 50 90 && await_settled out_gone 30 || ko "$P-gone once it is back"
+  kread gone | python3 -c 'import json, sys
+ns = sorted(json.loads(json.loads(l)["payload"])["n"] for l in sys.stdin)
+assert ns == list(range(50)), "%d records: %s" % (len(ns), ns[:60])' > "$S/gone.out" 2>&1 && grep -q -F "$GONE" "$S/D.log" \
+    && ok "a topic deleted under the sink: said, and the 50 messages it held are written once the topic is back" \
+    || ko "a topic deleted under the sink: $(cat "$S/gone.out"); $(grep -m1 "$P-gone" "$S/D.log")"
+  stop D
+
+  # a topic made again with fewer partitions while the unit is idle: the
+  # unit says so and starts again on them, and each message is written once,
+  # each key in order
+  topic fewer 3
+  RF=$S/f
+  out_plain fewer out.fewer | DRIVER=kafka-out unit "$RF" out_fewer
+  start F "$RF" || exit 1
+  series out.fewer few 6 6
+  await_written fewer 6 30 || ko "$P-fewer before it is made again"
+  k kafka-topics.sh $BS --delete --topic "$P-fewer" 2>&1 | quiet > /dev/null
+  for _ in $(seq 60); do k kafka-topics.sh $BS --list 2>/dev/null | matches -x "$P-fewer" || break; sleep 0.5; done
+  for _ in $(seq 20); do topic fewer 1; k kafka-topics.sh $BS --list 2>/dev/null | matches -x "$P-fewer" && break; sleep 1; done
+  series out.fewer fewer 30 6
+  await_written fewer 30 90 && await_settled out_fewer 30 || ko "$P-fewer once it is made again"
+  kread fewer | python3 -c 'import json, sys
+seen = {}
+for l in sys.stdin:
+    r = json.loads(l)
+    seen.setdefault(r["key"], []).append(json.loads(r["payload"])["n"])
+ns = sorted(n for v in seen.values() for n in v)
+assert ns == list(range(30)), "%d records: %s" % (len(ns), ns)
+for k, v in seen.items():
+    assert v == sorted(v), (k, v)' > "$S/fewer.out" 2>&1 && grep -q -F "topic $P-fewer went from 3 partitions to 1" "$S/F.log" \
+    && ok "a topic made again with fewer partitions: said, the unit starts again on them, and the 30 messages are written, each key in order" \
+    || ko "a topic made again with fewer partitions: $(cat "$S/fewer.out"); $(grep -m1 "partitions" "$S/F.log")"
+  stop F
+fi
+
 echo
 if [ "$FAILED" = 0 ]; then
-  echo "PASS: kafka-in reads Kafka onto the bus, and loses nothing in silence"
+  echo "PASS: kafka-in reads Kafka onto the bus, kafka-out writes the bus to Kafka, and neither loses anything in silence"
 else
   echo "--- the logs' last lines"
   for log in "$S"/*.log; do echo "--- $log"; tail -20 "$log"; done

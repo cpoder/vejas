@@ -8,6 +8,23 @@ is `0`, minor versions may carry breaking changes — they are called out here.
 ## [Unreleased]
 
 ### Added
+- **`kafka-out` writes a subject to a Kafka topic** (ADR-0044, point 5).
+  The sink takes its subject's messages in batches through the durable
+  consumer its instances share, and produces them with `acks=all`, one
+  request at a time per partition. A message is acked once the broker has
+  answered for its record. A key goes to the partition the Java client's
+  default partitioner gives it, pinned by vectors that client computed; a
+  message with no key goes to one partition per batch, in turn. Headers
+  keep a name set twice as two headers, in order, and the record carries
+  `Vejas-Emit-Id` and the trace. A message with no time takes the time of
+  the produce, and its hop says so. A refusal that may clear holds the
+  batch, kept in progress on the bus; a record refused for good is a dead
+  letter with the broker's reason. The topic is never created. Settings
+  are kafka-in's, with `COMPRESSION` (lz4) and `BATCH` (500). Metrics
+  `vejas_kafka_records_out_total`, `vejas_kafka_bytes_out_total` and
+  `vejas_kafka_produce_errors_total`, a probe that writes nothing, and the
+  topic in `/topology`. The sdk's `Ctx::consume_batches` is the batch loop
+  it stands on. `e2e/kafka.sh` phase 10 runs it against a real broker.
 - **The kcat route to a Kafka cluster that requires Kerberos** (ADR-0044,
   point 8). `docs/examples/kafka-kerberos` reads one partition a manifest
   with kcat through `exec-stream-source`. Its `kcat-source.sh` starts kcat,

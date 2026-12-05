@@ -34,6 +34,7 @@ The numbers are those of ADR-0044, point 1.
 | | Offsets a log cannot have, set aside | goes with the one above |
 | | A first batch whose length field goes past the response, set aside | goes with the one above |
 | | A broker that never answers its handshake is passed over | not offered yet |
+| | A throttled answer to a produce is read, not sent again | not offered yet |
 | | SCRAM's iterations bounded at 16384, OAUTHBEARER's keys and values checked | goes with 4 |
 | | `rand` 0.10 and `thiserror` 2 | on upstream main: e4127a16 and [#265] |
 | | The manifest, see below | packaging only |
@@ -738,3 +739,11 @@ Not filed yet. Each could go as an issue as it stands.
 - **A record's time can stop a partition.** A time that overflows, or that no
   `DateTime` holds, fails the whole fetch, and every fetch from there meets
   it again.
+- **A throttled produce writes its records again.** `PartitionClient::produce`
+  treats an answer that carries a throttle time like an error, and sends the
+  request again once the time is over. The broker throttles after the
+  records are in the log, so each throttled answer writes them once more,
+  for as long as the broker throttles. Under a quota of 4 kB/s on Apache
+  Kafka 4.4.0, 200 messages sent in requests of 50 became 636 records
+  (`e2e/kafka.sh`, phase 10, before the patch). The answer is read now, and
+  the client waits out the throttle before it returns.

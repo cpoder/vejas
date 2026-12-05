@@ -71,7 +71,7 @@ struct Unit {
     timer_emits: u64,
     /// When a wall clock that stepped back was last said on the bus.
     clock_said: Option<Instant>,
-    /// A kafka-in unit's counts (ADR-0044, point 6).
+    /// A kafka-in or kafka-out unit's counts (ADR-0044, point 6).
     kafka: Option<Box<Kafka>>,
 }
 
@@ -80,8 +80,16 @@ struct Unit {
 /// each (the high watermark less the commit), records lost to retention,
 /// refused by the bus, dropped as copies, batches that could not be read,
 /// and records stored out of their order after a refusal that may clear.
+/// What a kafka-out unit counts: records and bytes written, produce
+/// requests that failed, logins refused, and records the broker refused for
+/// good.
 #[derive(Clone, Debug, Default)]
 pub struct Kafka {
+    /// A kafka-out unit's: it writes the topic.
+    pub out: bool,
+    pub records_out: u64,
+    pub bytes_out: u64,
+    pub produce_errors: u64,
     pub records_in: u64,
     pub bytes_in: u64,
     pub fetch_errors: u64,
@@ -102,13 +110,13 @@ pub struct Kafka {
     pub holders: Option<std::collections::BTreeMap<u32, String>>,
 }
 
-/// Change a kafka-in unit's counts.
+/// Change a kafka-in or kafka-out unit's counts.
 pub fn kafka(unit: &str, change: impl FnOnce(&mut Kafka)) {
     let mut map = units().lock().unwrap();
     change(map.entry(unit.to_string()).or_default().kafka.get_or_insert_with(Default::default));
 }
 
-/// A kafka-in unit's counts as they stand, for the topology.
+/// A kafka-in or kafka-out unit's counts as they stand, for the topology.
 pub fn kafka_of(unit: &str) -> Option<Kafka> {
     units().lock().unwrap().get(unit).and_then(|u| u.kafka.as_deref().cloned())
 }
@@ -608,28 +616,39 @@ pub fn render(gauges: &[(String, String, u64)]) -> String {
     out
 }
 
-/// The kafka-in units' counts, each family for the units that have them.
+/// The kafka-in and kafka-out units' counts, each family for the units that
+/// have it: a family of reads for kafka-in, of writes for kafka-out, and the
+/// logins refused and the records refused for both.
 fn render_kafka(out: &mut String, map: &HashMap<String, Unit>) {
     let units: Vec<(&String, &Kafka)> = map.iter().filter_map(|(unit, u)| Some((unit, u.kafka.as_deref()?))).collect();
     if units.is_empty() {
         return;
     }
-    let families: [(&str, &str, &str, fn(&Kafka) -> u64); 11] = [
-        ("vejas_kafka_records_in_total", "counter", "Records a kafka-in unit read from Kafka.", |k| k.records_in),
-        ("vejas_kafka_bytes_in_total", "counter", "Bytes of key, value and headers a kafka-in unit read from Kafka.", |k| k.bytes_in),
-        ("vejas_kafka_fetch_errors_total", "counter", "Fetches of a kafka-in unit that failed, with the requests a fetch needs: a connection to the leader, an offset.", |k| k.fetch_errors),
-        ("vejas_kafka_auth_errors_total", "counter", "Logins the brokers refused a kafka-in unit.", |k| k.auth_errors),
-        ("vejas_kafka_partitions_held", "gauge", "Partitions of its topic a kafka-in unit holds on this instance.", |k| k.held),
-        ("vejas_kafka_records_lost_total", "counter", "Offsets a kafka-in unit skipped with no letter that gives them exactly: removed by retention before it read them, or past a batch it could not read whose last offset is not known.", |k| k.lost),
-        ("vejas_kafka_records_refused_total", "counter", "Records the bus refused for good, dead-lettered with their offsets.", |k| k.refused),
-        ("vejas_kafka_duplicates_total", "counter", "Records the stream dropped as copies of records it holds, by their id.", |k| k.duplicates),
-        ("vejas_kafka_batches_refused_total", "counter", "Record batches a kafka-in unit could not read, dead-lettered with their offsets and skipped.", |k| k.batches_refused),
-        ("vejas_kafka_out_of_order_total", "counter", "Records stored before one the stream held back, out of their order.", |k| k.out_of_order),
-        ("vejas_kafka_batches_outside_log_total", "counter", "Record batches whose offsets a log cannot have, dead-lettered once: the partition holds before them, and commits nothing past them.", |k| k.outside_log),
+    // (name, kind, help, its value, whose: Some(true) kafka-out's, Some(false) kafka-in's, None both)
+    type Family = (&'static str, &'static str, &'static str, fn(&Kafka) -> u64, Option<bool>);
+    let families: [Family; 14] = [
+        ("vejas_kafka_records_in_total", "counter", "Records a kafka-in unit read from Kafka.", |k| k.records_in, Some(false)),
+        ("vejas_kafka_bytes_in_total", "counter", "Bytes of key, value and headers a kafka-in unit read from Kafka.", |k| k.bytes_in, Some(false)),
+        ("vejas_kafka_fetch_errors_total", "counter", "Fetches of a kafka-in unit that failed, with the requests a fetch needs: a connection to the leader, an offset.", |k| k.fetch_errors, Some(false)),
+        ("vejas_kafka_records_out_total", "counter", "Records a kafka-out unit wrote to Kafka, each acked by the broker with acks=all.", |k| k.records_out, Some(true)),
+        ("vejas_kafka_bytes_out_total", "counter", "Bytes of key, value and headers a kafka-out unit wrote to Kafka.", |k| k.bytes_out, Some(true)),
+        ("vejas_kafka_produce_errors_total", "counter", "Produce requests of a kafka-out unit that failed: refused, held, or with no answer.", |k| k.produce_errors, Some(true)),
+        ("vejas_kafka_auth_errors_total", "counter", "Logins the brokers refused a Kafka unit.", |k| k.auth_errors, None),
+        ("vejas_kafka_partitions_held", "gauge", "Partitions of its topic a kafka-in unit holds on this instance.", |k| k.held, Some(false)),
+        ("vejas_kafka_records_lost_total", "counter", "Offsets a kafka-in unit skipped with no letter that gives them exactly: removed by retention before it read them, or past a batch it could not read whose last offset is not known.", |k| k.lost, Some(false)),
+        ("vejas_kafka_records_refused_total", "counter", "Records refused for good and dead-lettered: by the bus for kafka-in, with their offsets; by the broker for kafka-out, with its reason.", |k| k.refused, None),
+        ("vejas_kafka_duplicates_total", "counter", "Records the stream dropped as copies of records it holds, by their id.", |k| k.duplicates, Some(false)),
+        ("vejas_kafka_batches_refused_total", "counter", "Record batches a kafka-in unit could not read, dead-lettered with their offsets and skipped.", |k| k.batches_refused, Some(false)),
+        ("vejas_kafka_out_of_order_total", "counter", "Records stored before one the stream held back, out of their order.", |k| k.out_of_order, Some(false)),
+        ("vejas_kafka_batches_outside_log_total", "counter", "Record batches whose offsets a log cannot have, dead-lettered once: the partition holds before them, and commits nothing past them.", |k| k.outside_log, Some(false)),
     ];
-    for (name, kind, help, value) in families {
+    for (name, kind, help, value, whose) in families {
+        let theirs: Vec<&(&String, &Kafka)> = units.iter().filter(|(_, k)| whose.is_none_or(|out| out == k.out)).collect();
+        if theirs.is_empty() {
+            continue;
+        }
         out.push_str(&format!("# HELP {name} {help}\n# TYPE {name} {kind}\n"));
-        for (unit, k) in &units {
+        for (unit, k) in theirs {
             out.push_str(&format!("{name}{{unit=\"{}\"}} {}\n", esc(unit), value(k)));
         }
     }

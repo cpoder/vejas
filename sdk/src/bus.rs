@@ -993,6 +993,36 @@ impl Message {
         envelope_of(self.headers.as_ref())
     }
 
+    /// The envelope's headers one value at a time, as the message carries
+    /// them: a name set twice is two entries, in the order they came, where
+    /// the envelope joins them for a flow (ADR-0042). The names are the
+    /// envelope's, in its order, so a header a sink leaves out stays out. A
+    /// sink that writes headers one by one reads them so (kafka-out,
+    /// ADR-0044 point 5).
+    pub fn header_values(&self, envelope: &Envelope) -> Vec<(String, String)> {
+        let Some(headers) = self.headers.as_ref() else {
+            return envelope.headers.clone();
+        };
+        let mut out = Vec::with_capacity(envelope.headers.len());
+        for (name, joined) in &envelope.headers {
+            let mut values: Vec<&str> = Vec::new();
+            for (n, vs) in headers.iter() {
+                let n: &str = n.as_ref();
+                if n == name {
+                    values.extend(vs.iter().map(|v| v.as_str()));
+                }
+            }
+            // the values the envelope joined, or the joined value when the
+            // envelope kept other than all of them
+            if values.len() > 1 && values.join(", ") == *joined {
+                out.extend(values.into_iter().map(|v| (name.clone(), v.to_string())));
+            } else {
+                out.push((name.clone(), joined.clone()));
+            }
+        }
+        out
+    }
+
     /// The unit this message is the replay of a dead letter for, if it is one
     /// ([`REPLAY_FOR`]).
     pub fn replay_for(&self) -> Option<&str> {
@@ -1276,7 +1306,13 @@ const PULL_REQUEST: &[u8] = b"{\"batch\":64,\"expires\":500000000,\"no_wait\":tr
 /// The pull request for `batch` messages, the window and the wait of
 /// [`PULL_REQUEST`].
 fn pull_request(batch: usize) -> String {
-    format!("{{\"batch\":{batch},\"expires\":{},\"no_wait\":true}}", PULL_EXPIRES_MS * 1_000_000)
+    pull_request_within(batch, Duration::from_millis(PULL_EXPIRES_MS))
+}
+
+/// The pull request for `batch` messages that the server holds `expires` at
+/// most while it has none.
+fn pull_request_within(batch: usize, expires: Duration) -> String {
+    format!("{{\"batch\":{batch},\"expires\":{},\"no_wait\":true}}", expires.as_nanos())
 }
 
 /// Client-side backstop, comfortably past the server's `expires`, so that the
@@ -1318,15 +1354,31 @@ impl Puller {
     /// it, and a message whose `ack_wait` ran out comes back into that pull:
     /// the caller knows it by its sequence.
     pub fn round_of(&self, batch: usize) -> Result<Round<'_>, String> {
+        let batch = batch.clamp(1, PULL_BATCH);
+        let body = match batch {
+            PULL_BATCH => Bytes::from_static(PULL_REQUEST),
+            n => Bytes::from(pull_request(n)),
+        };
+        self.round_with(batch, body, PULL_WAIT)
+    }
+
+    /// A round of at most `batch` messages that the server holds `expires`
+    /// at most while the consumer has none, where [`Puller::round`] holds
+    /// half a second: a sink that fills a batch from several rounds asks for
+    /// more this way, so that a batch whose last round came back full does
+    /// not wait the half second for messages that are not there.
+    pub fn round_within(&self, batch: usize, expires: Duration) -> Result<Round<'_>, String> {
+        let batch = batch.clamp(1, PULL_BATCH);
+        let expires = expires.clamp(Duration::from_millis(1), Duration::from_millis(PULL_EXPIRES_MS));
+        let body = Bytes::from(pull_request_within(batch, expires));
+        self.round_with(batch, body, expires + (PULL_WAIT - Duration::from_millis(PULL_EXPIRES_MS)))
+    }
+
+    fn round_with(&self, batch: usize, body: Bytes, wait_most: Duration) -> Result<Round<'_>, String> {
         if let Some(fault) = self.fault.borrow_mut().take() {
             return Err(fault);
         }
-        let batch = batch.clamp(1, PULL_BATCH);
         if self.link.up() {
-            let body = match batch {
-                PULL_BATCH => Bytes::from_static(PULL_REQUEST),
-                n => Bytes::from(pull_request(n)),
-            };
             let request = self.link.client.publish_with_reply(self.next.clone(), self.inbox.clone(), body);
             wait(sent(request))?;
         }
@@ -1334,6 +1386,7 @@ impl Puller {
             puller: self,
             taken: 0,
             batch,
+            wait_most,
         })
     }
 
@@ -1363,13 +1416,15 @@ pub struct Round<'a> {
     puller: &'a Puller,
     taken: usize,
     batch: usize,
+    /// The client's backstop for each message: past the server's own wait.
+    wait_most: Duration,
 }
 
 impl Iterator for Round<'_> {
     type Item = Message;
 
     fn next(&mut self) -> Option<Message> {
-        let deadline = Instant::now() + PULL_WAIT;
+        let deadline = Instant::now() + self.wait_most;
         while self.taken < self.batch {
             let message = self.puller.receive(deadline)?;
             match classify(&message) {

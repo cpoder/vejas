@@ -32,7 +32,7 @@ pub(super) fn probe(ctx: &Ctx) -> Result<String, String> {
         Some(Ok(client)) => client,
         Some(Err(e)) => return Err(unmade(&brokers, &e).0),
     };
-    let Some(parts) = topic_parts(&alive, &rt, &client, topic, &brokers)? else { return Err(STOPPED.into()) };
+    let Some(parts) = topic_parts(&alive, &rt, &client, topic, &brokers, "kafka-in")? else { return Err(STOPPED.into()) };
     let commits = commits(ctx, &keys_of(&ctx.name, topic), parts)?;
     let ranges = bounded(&alive, &rt, START_BOUND, ranges(&client, topic, parts), || {
         format!("the offsets of topic {topic} had no answer from {brokers} within {}s", START_BOUND.as_secs())

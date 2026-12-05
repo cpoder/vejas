@@ -5,7 +5,7 @@ escalating need (ADR-0007/0011):
 
 1. **A manifest on a built-in driver** — most SaaS is this: a `.vjs` file
    with `driver "http-poll"` (or `oauth-poll`, `http-out`, `http-in`,
-   `mqtt-in/out`, `kafka-in`, `timer`, `slack-out`…) and UPPERCASE config.
+   `mqtt-in/out`, `kafka-in/out`, `timer`, `slack-out`…) and UPPERCASE config.
    No code.
    The driver catalog with each config contract: `GET /drivers` or the
    `vejas_drivers` MCP tool.
