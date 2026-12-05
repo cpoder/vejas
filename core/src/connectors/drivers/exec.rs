@@ -9,7 +9,7 @@ use vejas_connector::{answer_text, Carries, Failed};
 use vejas_connector::offsets::{offset_get, offset_put, open_offset_store};
 
 use crate::bus;
-use crate::connectors::process::shell;
+use crate::connectors::process::{shell, Group};
 use crate::connectors::{Ctx, Driver};
 use crate::metrics::Kind;
 
@@ -43,9 +43,14 @@ impl Driver for ExecSource {
             waited += 250;
             if waited >= interval * 1000 {
                 waited = 0;
-                let out = shell(&cmd)
-                    .output()
-                    .map_err(|e| e.to_string())?;
+                let out = Group::spawn(
+                    shell(&cmd)
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::piped())
+                        .stderr(std::process::Stdio::piped()),
+                )
+                .and_then(Group::output)
+                .map_err(|e| e.to_string())?;
                 if !out.status.success() {
                     let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
                     eprintln!("[{}] exec: {err}", ctx.name);
@@ -122,19 +127,21 @@ impl Driver for ExecSink {
                     None => child.env_remove(name),
                 };
             }
-            let mut child = child
-                .stdin(std::process::Stdio::piped())
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped())
-                .spawn()
-                .map_err(|e| e.to_string())?;
-            child
+            let mut group = Group::spawn(
+                child
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped()),
+            )
+            .map_err(|e| e.to_string())?;
+            group
+                .child()
                 .stdin
                 .take()
                 .ok_or("no stdin")?
                 .write_all(data)
                 .map_err(|e| e.to_string())?;
-            let out = child.wait_with_output().map_err(|e| e.to_string())?;
+            let out = group.output().map_err(|e| e.to_string())?;
             if out.status.success() {
                 Ok(answer_text(out.stdout))
             } else {
@@ -193,14 +200,15 @@ impl Driver for ExecStreamSource {
                 eprintln!("[{}] resuming at OFFSET={start}", ctx.name);
                 run_env.push(("OFFSET".to_string(), start));
             }
-            let mut child = shell(&cmd)
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::inherit()) // child status/errors flow to our logs
-                .envs(run_env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
-                .spawn()
-                .map_err(|e| e.to_string())?;
-            let stdout = child.stdout.take().ok_or("no child stdout")?;
+            let mut child = Group::spawn(
+                shell(&cmd)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::inherit()) // child status/errors flow to our logs
+                    .envs(run_env.iter().map(|(k, v)| (k.as_str(), v.as_str()))),
+            )
+            .map_err(|e| e.to_string())?;
+            let stdout = child.child().stdout.take().ok_or("no child stdout")?;
 
             // Bounded channel = back-pressure: when we stop consuming (slow bus),
             // the reader blocks on send, the OS pipe fills, the child blocks on
@@ -226,7 +234,8 @@ impl Driver for ExecStreamSource {
             let mut last_commit = Instant::now();
             loop {
                 if !ctx.alive() {
-                    let _ = child.kill();
+                    // the whole command: a pipeline's sides, and what dash runs
+                    child.stop();
                     break;
                 }
                 // cadence-based offset commit — keeps the KV put out of the per-record path
@@ -327,15 +336,17 @@ impl Driver for ExecRpc {
         let env = ctx.config.env_vars();
         let nc = bus::connect(&ctx.nats_url)?;
 
-        let mut child = shell(&cmd)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
-            .spawn()
-            .map_err(|e| e.to_string())?;
-        let mut stdin = child.stdin.take().ok_or("no child stdin")?;
-        let mut stdout = BufReader::new(child.stdout.take().ok_or("no child stdout")?);
+        // a return, an error's among them, drops the group and kills it
+        let mut child = Group::spawn(
+            shell(&cmd)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::inherit())
+                .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str()))),
+        )
+        .map_err(|e| e.to_string())?;
+        let mut stdin = child.child().stdin.take().ok_or("no child stdin")?;
+        let mut stdout = BufReader::new(child.child().stdout.take().ok_or("no child stdout")?);
         // The process announces readiness with a first stdout line — consume it
         // so it isn't mistaken for a reply.
         let mut ready = String::new();
@@ -348,7 +359,7 @@ impl Driver for ExecRpc {
         let mut sub = nc.queue_subscribe(&subject, "vejas")?;
         loop {
             if !ctx.alive() {
-                let _ = child.kill();
+                child.stop();
                 return Ok(());
             }
             match sub.next_timeout(Duration::from_millis(300)) {
@@ -377,8 +388,8 @@ impl Driver for ExecRpc {
                 }
                 Err(_) => {
                     // Idle timeout: notice if the child died so we restart.
-                    if let Ok(Some(status)) = child.try_wait() {
-                        return Err(format!("child exited: {:?}", status.code()));
+                    if let Some(code) = child.ended() {
+                        return Err(format!("child exited: {code:?}"));
                     }
                 }
             }
@@ -389,15 +400,17 @@ impl Driver for ExecRpc {
         use std::process::Stdio;
         let cmd = ctx.config.str("CMD").ok_or("CMD required")?;
         let env = ctx.config.env_vars();
-        let mut child = shell(&cmd)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
-            .spawn()
-            .map_err(|e| e.to_string())?;
-        let mut stdin = child.stdin.take().ok_or("no child stdin")?;
-        let mut stdout = BufReader::new(child.stdout.take().ok_or("no child stdout")?);
+        // a return, an error's among them, drops the group and kills it
+        let mut child = Group::spawn(
+            shell(&cmd)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::inherit())
+                .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str()))),
+        )
+        .map_err(|e| e.to_string())?;
+        let mut stdin = child.child().stdin.take().ok_or("no child stdin")?;
+        let mut stdout = BufReader::new(child.child().stdout.take().ok_or("no child stdout")?);
         let mut ready = String::new();
         stdout.read_line(&mut ready).map_err(|e| e.to_string())?; // ready line
         stdin
@@ -406,7 +419,7 @@ impl Driver for ExecRpc {
         let _ = stdin.flush();
         let mut line = String::new();
         stdout.read_line(&mut line).map_err(|e| e.to_string())?;
-        let _ = child.kill();
+        child.stop();
         let v: Value = serde_json::from_str(line.trim()).map_err(|e| e.to_string())?;
         if v.get("ok").and_then(|b| b.as_bool()).unwrap_or(false) {
             Ok(format!("ping ok — {}", line.trim()))

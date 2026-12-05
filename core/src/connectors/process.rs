@@ -1,5 +1,16 @@
 //! Child processes: a shell command that inherits none of the runtime's own
-//! credentials.
+//! credentials, in a process group of its own that a stop kills whole.
+
+use std::collections::BTreeSet;
+use std::io::{self, Read};
+use std::os::unix::process::CommandExt;
+use std::process::{Child, Command, ExitStatus, Output};
+use std::sync::Mutex;
+
+use nix::errno::Errno;
+use nix::sys::signal::{killpg, Signal};
+use nix::sys::wait::{waitid, Id, WaitPidFlag, WaitStatus};
+use nix::unistd::Pid;
 
 /// Is this variable a credential of the runtime itself?
 fn is_runtime_credential(name: &str) -> bool {
@@ -21,17 +32,206 @@ pub fn without_runtime_credentials(cmd: &mut std::process::Command) {
     }
 }
 
-/// `sh -c <cmd>` for an exec driver.
-pub(super) fn shell(cmd: &str) -> std::process::Command {
-    let mut child = std::process::Command::new("sh");
-    child.arg("-c").arg(cmd);
+/// `sh -c <cmd>` for an exec driver, in a process group of its own. The group
+/// holds the shell and every process the command starts: both sides of a
+/// pipeline, and the program that dash runs as its child instead of
+/// becoming it. `Group` stops it whole.
+pub(super) fn shell(cmd: &str) -> Command {
+    let mut child = Command::new("sh");
+    child.arg("-c").arg(cmd).process_group(0);
     without_runtime_credentials(&mut child);
     child
+}
+
+/// The groups of the commands that run, by the id of their shell, which
+/// leads its group. A shell leaves the set before it is reaped, so an id in
+/// the set is never another process's. None once the runtime stops.
+static GROUPS: Mutex<Option<BTreeSet<u32>>> = Mutex::new(Some(BTreeSet::new()));
+
+fn groups() -> std::sync::MutexGuard<'static, Option<BTreeSet<u32>>> {
+    GROUPS.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// SIGKILL to every process of the group: what `Child::kill` sent the shell
+/// alone. A group with no process left answers ESRCH, which is no error.
+fn kill_group(id: u32) {
+    let _ = killpg(Pid::from_raw(id as i32), Signal::SIGKILL);
+}
+
+/// A command `shell` started. `stop`, or a drop, kills its whole group and
+/// then reaps the shell, and the runtime's stop kills the groups still
+/// there (`stop_commands`).
+pub(super) struct Group {
+    child: Child,
+    status: Option<ExitStatus>,
+}
+
+impl Group {
+    pub(super) fn spawn(command: &mut Command) -> io::Result<Group> {
+        let mut group = Group { child: command.spawn()?, status: None };
+        let mut held = groups();
+        match held.as_mut() {
+            Some(set) => {
+                set.insert(group.child.id());
+                Ok(group)
+            }
+            None => {
+                drop(held);
+                group.stop();
+                Err(io::Error::other("the runtime is stopping: no command starts"))
+            }
+        }
+    }
+
+    /// The shell, for its pipes.
+    pub(super) fn child(&mut self) -> &mut Child {
+        &mut self.child
+    }
+
+    /// Whether the shell has ended, with its exit code (none when a signal
+    /// ended it), without reaping it.
+    pub(super) fn ended(&self) -> Option<Option<i32>> {
+        if let Some(status) = self.status {
+            return Some(status.code());
+        }
+        let flags = WaitPidFlag::WEXITED | WaitPidFlag::WNOHANG | WaitPidFlag::WNOWAIT;
+        match waitid(Id::Pid(Pid::from_raw(self.child.id() as i32)), flags) {
+            Ok(WaitStatus::Exited(_, code)) => Some(Some(code)),
+            Ok(WaitStatus::Signaled(..)) => Some(None),
+            _ => None,
+        }
+    }
+
+    /// Wait until the shell ends on its own, then reap it. What else its
+    /// group still runs is left to run, as before groups: the command ended.
+    pub(super) fn wait(&mut self) -> io::Result<ExitStatus> {
+        if let Some(status) = self.status {
+            return Ok(status);
+        }
+        // the shell stays unreaped here, so its id is still its group's
+        let flags = WaitPidFlag::WEXITED | WaitPidFlag::WNOWAIT;
+        while waitid(Id::Pid(Pid::from_raw(self.child.id() as i32)), flags) == Err(Errno::EINTR) {}
+        self.reap()
+    }
+
+    /// Kill the whole group, then reap the shell.
+    pub(super) fn stop(&mut self) {
+        if self.status.is_none() {
+            kill_group(self.child.id());
+            let _ = self.reap();
+        }
+    }
+
+    fn reap(&mut self) -> io::Result<ExitStatus> {
+        if let Some(set) = groups().as_mut() {
+            set.remove(&self.child.id());
+        }
+        let status = self.child.wait()?;
+        self.status = Some(status);
+        Ok(status)
+    }
+
+    /// What the command writes on stdout and stderr, read to their end, and
+    /// its status: `Child::wait_with_output`, with the group kept track of.
+    pub(super) fn output(mut self) -> io::Result<Output> {
+        drop(self.child.stdin.take());
+        let stderr = self.child.stderr.take().map(|mut pipe| {
+            std::thread::spawn(move || {
+                let mut read = Vec::new();
+                let _ = pipe.read_to_end(&mut read);
+                read
+            })
+        });
+        let mut stdout = Vec::new();
+        if let Some(mut pipe) = self.child.stdout.take() {
+            pipe.read_to_end(&mut stdout)?;
+        }
+        let stderr = stderr.map(|reader| reader.join().unwrap_or_default()).unwrap_or_default();
+        let status = self.wait()?;
+        Ok(Output { status, stdout, stderr })
+    }
+}
+
+impl Drop for Group {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// The runtime's stop, once its units had their time to stop their own
+/// commands: kill the group of every command that still runs, one an
+/// exec-source or an exec-sink waits on among them, and start no other.
+/// A group is out of reach of a terminal's Ctrl-C, which reaches the
+/// runtime alone.
+pub fn stop_commands() {
+    // the lock is held while the kills are sent: a shell leaves the set and
+    // is reaped only after, so no id here can be another process's
+    let mut held = groups();
+    for id in held.take().unwrap_or_default() {
+        kill_group(id);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    /// The processes of a group, a zombie among them, read from /proc.
+    fn members(group: u32) -> Vec<u32> {
+        let Ok(entries) = std::fs::read_dir("/proc") else { return Vec::new() };
+        entries
+            .filter_map(|entry| {
+                let pid: u32 = entry.ok()?.file_name().to_str()?.parse().ok()?;
+                let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+                // pid (comm) state ppid pgrp: comm may hold spaces and parentheses
+                let pgrp: u32 = stat.rsplit_once(')')?.1.split_whitespace().nth(2)?.parse().ok()?;
+                (pgrp == group).then_some(pid)
+            })
+            .collect()
+    }
+
+    fn within_5s(what: impl Fn() -> bool) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if what() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        what()
+    }
+
+    #[test]
+    fn a_stop_kills_the_whole_pipeline() {
+        for how in ["stop", "drop"] {
+            let mut group = Group::spawn(shell("sleep 30 | cat").stdout(Stdio::null())).unwrap();
+            let id = group.child().id();
+            // the shell, which dash keeps, and both sides of the pipeline
+            assert!(within_5s(|| members(id).len() >= 3), "{how}: {:?}", members(id));
+            match how {
+                "stop" => group.stop(),
+                _ => drop(group),
+            }
+            // the sides the kill orphaned are reaped by init
+            assert!(within_5s(|| members(id).is_empty()), "{how}: left {:?}", members(id));
+        }
+    }
+
+    #[test]
+    fn a_command_that_ends_keeps_its_code_and_its_output() {
+        let mut command = shell("echo out; echo err >&2; exit 3");
+        let out = Group::spawn(command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()))
+            .and_then(Group::output)
+            .unwrap();
+        assert_eq!((out.status.code(), &out.stdout[..], &out.stderr[..]), (Some(3), &b"out\n"[..], &b"err\n"[..]));
+        let mut group = Group::spawn(&mut shell("exit 4")).unwrap();
+        assert!(within_5s(|| group.ended().is_some()));
+        // seen, and not reaped: the group's id is still its own
+        assert_eq!(group.ended(), Some(Some(4)));
+        assert_eq!(group.wait().unwrap().code(), Some(4));
+    }
 
     #[test]
     fn a_child_inherits_no_runtime_credential() {

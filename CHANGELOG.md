@@ -15,10 +15,9 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   several partitions, which it counts with `kcat -L`: the driver keeps one
   offset for a command, and one offset for several partitions would skip
   or repeat records in silence. The refusal is in the log at each start.
-  The book's new page, Exec bridges, describes the route, and says to
-  start a long-running `CMD` with `exec`, so that the driver stops the
-  program and not only `sh`. `e2e/kafka.sh` runs the route against the
-  broker, and the CI job installs the distribution's kcat.
+  The book's new page, Exec bridges, describes the route. `e2e/kafka.sh`
+  runs the route against the broker, and the CI job installs the
+  distribution's kcat.
 - **`kafka-in` has a probe and a place in the topology** (ADR-0044, point 6).
   Its test connects, logs in, reads the topic's metadata, and says for each
   partition where its commit stands: within the log and how far behind,
@@ -526,6 +525,18 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   event completes are now emitted in the order their sequences opened.
 
 ### Fixed
+- **An exec unit's stop reaches its whole command.** `CMD` runs with
+  `sh -c`, and dash, the `sh` of Debian and Ubuntu, runs the command as its
+  child: the stop killed the shell alone, and the program, both sides of a
+  pipeline among them, ran on. The shell now starts in a process group of
+  its own, and every stop kills the group with SIGKILL, then reaps the
+  shell: a reload that stops the unit, a restart after an error,
+  `exec-rpc`'s probe, and the runtime's stop on SIGTERM or SIGINT, which
+  also kills a command that an `exec-source` or an `exec-sink` waits on.
+  The group's id is released only once the stop is done, so a kill never
+  reaches another process. A `kill -9` of the runtime still leaves its
+  commands running. `e2e/exec-stop.sh` checks a pipeline without `exec`
+  after a reload, a SIGTERM and a SIGINT.
 - **`kafka-in` dead-letters the batches it used to count lost, and a
   stopped partition says how to go on** (ADR-0044, amendment B, after the
   last review of #96). A batch the partition has no letter of now gets one

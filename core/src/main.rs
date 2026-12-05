@@ -10656,6 +10656,10 @@ fn main() {
     }
     drop(reg);
     thread::sleep(Duration::from_millis(800));
+    // A command an exec unit still runs goes with the process, one that an
+    // exec-source or exec-sink waits on among them: its process group is its
+    // own, which a terminal's Ctrl-C does not reach.
+    connectors::stop_commands();
     // The units have stopped: what they traced last leaves before the process.
     record::flush(Duration::from_secs(3));
     metrics::otlp_flush(Duration::from_secs(3));
