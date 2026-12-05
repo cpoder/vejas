@@ -8,6 +8,18 @@ is `0`, minor versions may carry breaking changes — they are called out here.
 ## [Unreleased]
 
 ### Added
+- **`kafka-in` has a probe and a place in the topology** (ADR-0044, point 6).
+  Its test connects, logs in, reads the topic's metadata, and says for each
+  partition where its commit stands: within the log and how far behind,
+  below the log start with the records lost to retention, past the high
+  watermark, or not committed yet. A refused login, a missing topic and a
+  broker that does not answer fail with their own message, after one try.
+  It writes nothing. `/topology` shows a `kafka-in` unit's topic, the
+  instance that holds each partition's lease, and the lag of the partitions
+  held there. A probe now runs under its unit's name and with the bus's
+  URL, so that a driver's probe reads what its unit keeps on the bus. The
+  connector crate gains `Share::holders` and `JetStream::open_key_value`,
+  which makes no bucket.
 - **The proposal queue has bounds** (ADR-0045 point 8).
   `VEJAS_PROPOSALS_PENDING_MAX` proposals wait at once (20 by default);
   the queue's bucket keeps a record `VEJAS_PROPOSALS_MAX_AGE_SECS` after its

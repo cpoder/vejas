@@ -96,6 +96,7 @@ mod mapping;
 #[cfg(test)]
 mod memory;
 mod partition;
+mod probe;
 mod publish;
 
 use std::collections::{BTreeMap, HashMap};
@@ -195,6 +196,9 @@ impl Driver for KafkaIn {
     fn run(&self, ctx: &Ctx) -> Result<(), String> {
         run(ctx)
     }
+    fn probe(&self, ctx: &Ctx) -> Result<String, String> {
+        probe::probe(ctx)
+    }
 }
 
 /// A unit's manifest, checked.
@@ -270,7 +274,7 @@ impl Unit {
 
     /// Where a partition's next offset is kept.
     pub fn offset_key(&self, part: u32) -> String {
-        format!("{}.{part}", self.keys)
+        offset_key_of(&self.keys, part)
     }
 
     /// Every commit of a partition's offset: the lease renewed first, and
@@ -305,8 +309,33 @@ fn token(name: &str) -> String {
     token
 }
 
+/// `kafka.<unit>.<topic>`, escaped: a unit's keys in VEJAS_OFFSETS.
+fn keys_of(unit: &str, topic: &str) -> String {
+    format!("kafka.{}.{}", token(unit), token(topic))
+}
+
+/// The key of a partition's next offset, among a unit's `keys`.
+fn offset_key_of(keys: &str, part: u32) -> String {
+    format!("{keys}.{part}")
+}
+
+/// What a start says when the cluster gives no answer within its bound.
+fn unanswered(brokers: &str) -> String {
+    format!("no answer from {brokers} within {}s: the connection, its handshake, its login or the cluster's metadata", START_BOUND.as_secs())
+}
+
+/// Why the cluster's connection was not made, and whether it is because the
+/// broker refused the login.
+fn unmade(brokers: &str, e: &rskafka::client::error::Error) -> (String, bool) {
+    match partition::refused_login(e) {
+        Some(reason) => (format!("{brokers} refused the login: {reason}"), true),
+        None => (format!("no connection to {brokers}: {e}"), false),
+    }
+}
+
 fn run(ctx: &Ctx) -> Result<(), String> {
     let settings = Settings::read(ctx)?;
+    metrics::kafka(&ctx.name, |k| k.topic = settings.topic.clone());
     let decode_bytes = decode_bytes()?;
     let frame_bytes = settings.fetch_max_bytes as usize + decode_bytes + (1 << 20);
     let bus = bus::connect(&ctx.nats_url)?;
@@ -321,24 +350,21 @@ fn run(ctx: &Ctx) -> Result<(), String> {
     let alive = || ctx.alive();
     let brokers = settings.connection.shown();
     let made = settings.connection.client(&ctx.name, frame_bytes, decode_bytes);
-    let Some(made) = bounded(&alive, &rt, START_BOUND, made, || {
-        format!("no answer from {brokers} within {}s: the connection, its handshake, its login or the cluster's metadata", START_BOUND.as_secs())
-    })?
-    else {
+    let Some(made) = bounded(&alive, &rt, START_BOUND, made, || unanswered(&brokers))? else {
         return Ok(());
     };
     let client = match made {
         Ok(client) => client,
         Err(e) => {
-            if let Some(reason) = partition::refused_login(&e) {
+            let (why, refused) = unmade(&brokers, &e);
+            if refused {
                 metrics::kafka(&ctx.name, |k| k.auth_errors += 1);
-                return Err(format!("{} refused the login: {reason}", settings.connection.shown()));
             }
-            return Err(format!("no connection to {}: {e}", settings.connection.shown()));
+            return Err(why);
         }
     };
     let Some(parts) = topic_parts(&alive, &rt, &client, &settings.topic, &brokers)? else { return Ok(()) };
-    let keys = format!("kafka.{}.{}", token(&ctx.name), token(&settings.topic));
+    let keys = keys_of(&ctx.name, &settings.topic);
     let Some(first) = first_start(&alive, &rt, &client, &offsets, &keys, &settings, parts)? else { return Ok(()) };
     let share = Share::join(&bucket, &ctx.name, "vejas");
     share.set_parts(parts);
@@ -369,6 +395,8 @@ fn run(ctx: &Ctx) -> Result<(), String> {
     metrics::kafka(&ctx.name, |k| {
         k.held = 0;
         k.lag.clear();
+        k.parts = 0;
+        k.holders = None;
     });
     // the last reference: the share is dropped here, on this thread, which
     // releases what it still holds
@@ -570,7 +598,12 @@ fn steps(ctx: &Ctx, rt: &tokio::runtime::Runtime, unit: &Arc<Unit>, mut parts: u
                 tasks.insert(held.part, Running { held, stop, join, health });
             }
         }
-        metrics::kafka(&unit.name, |k| k.held = tasks.len() as u64);
+        let holders = unit.share.holders();
+        metrics::kafka(&unit.name, |k| {
+            k.held = tasks.len() as u64;
+            k.parts = parts;
+            k.holders = holders;
+        });
         // the sleep is made inside the runtime, whose timer it needs
         rt.block_on(async { tokio::time::sleep(STEP).await });
     };

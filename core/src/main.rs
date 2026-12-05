@@ -6611,6 +6611,9 @@ fn topology_json(registry: &Registry) -> Value {
         if let Some(total) = matches!(handle.spec.kind, Kind::Detect).then(|| metrics::losses(&handle.spec.name)).flatten() {
             entry["losses"] = losses_json(&total);
         }
+        if let Some(kafka) = matches!(handle.spec.kind, Kind::Connector).then(|| metrics::kafka_of(&handle.spec.name)).flatten() {
+            entry["kafka"] = kafka_topology(&kafka, vejas_connector::lease::instance_id(), public::on());
+        }
         match handle.spec.kind {
             Kind::Flow => flows.push(entry),
             Kind::Connector => connectors.push(entry),
@@ -6618,6 +6621,30 @@ fn topology_json(registry: &Registry) -> Value {
         }
     }
     json!({ "flows": flows, "connectors": connectors, "detects": detects })
+}
+
+/// A kafka-in unit in the topology (ADR-0044, point 6): its topic, and per
+/// partition the instance that holds its lease, as this instance's view of
+/// the leases saw it, and its lag, which the instance that holds the
+/// partition knows. A public page shows the topic alone: the instances and
+/// the lags are the operator's, as the metrics are (ADR-0041).
+fn kafka_topology(k: &metrics::Kafka, me: &str, public: bool) -> Value {
+    if public {
+        return json!({"topic": k.topic});
+    }
+    let partitions: Vec<Value> = (0..k.parts)
+        .map(|part| {
+            let lag = k.lag.get(&part);
+            // a partition it fetches is its own, whatever its view says yet
+            let holder = if lag.is_some() { Some(me) } else { k.holders.as_ref().and_then(|h| h.get(&part)).map(String::as_str) };
+            let mut shown = json!({"partition": part, "holder": holder});
+            if let Some(lag) = lag {
+                shown["lag"] = json!(lag);
+            }
+            shown
+        })
+        .collect();
+    json!({"topic": k.topic, "instance": me, "partitions": partitions})
 }
 
 /// Connector instances (manifests), for the graph: name, driver, kind, in/out.
@@ -7489,9 +7516,13 @@ fn probe_connector(root: &Path, file: &str) -> Value {
             .file_stem()
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_default();
+        // the unit's own name and bus: a probe reads what its unit keeps
+        // there, kafka-in its commits, and writes nothing
+        let pkg = pkg_of_path(&path);
+        let name = if pkg == "default" { format!("connector:{stem}") } else { format!("connector:{pkg}:{stem}") };
         let ctx = connectors::Ctx {
-            name: format!("probe:{stem}"),
-            nats_url: String::new(),
+            name,
+            nats_url: env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into()),
             stream: String::new(),
             subj_root: env::var("VEJAS_SUBJECT_ROOT").unwrap_or_else(|_| "vx".into()),
             config: connectors::Config(config),
@@ -13467,5 +13498,26 @@ mod queue_tests {
         assert!(said.contains("2.5 s ahead of the bus's") && said.contains("that much early"), "{said}");
         assert_eq!(clock_ahead(bus + Duration::from_millis(1_900), bus, &bounds), None);
         assert_eq!(clock_ahead(bus - Duration::from_secs(30), bus, &bounds), None, "behind it");
+    }
+
+    // A kafka-in unit in the topology: its topic, each partition's holder as
+    // the view names it, or this instance for a partition it fetches, and
+    // the lag of those it fetches. A public page shows the topic alone.
+    #[test]
+    fn a_kafka_unit_shows_its_topic_its_holders_and_its_lags() {
+        let mut k = metrics::Kafka { topic: "orders".into(), parts: 3, ..Default::default() };
+        k.lag.insert(0, 5);
+        k.holders = Some([(0, "stale".to_string()), (1, "B".to_string())].into_iter().collect());
+        assert_eq!(
+            kafka_topology(&k, "A", false),
+            json!({"topic": "orders", "instance": "A", "partitions": [
+                {"partition": 0, "holder": "A", "lag": 5},
+                {"partition": 1, "holder": "B"},
+                {"partition": 2, "holder": null},
+            ]})
+        );
+        assert_eq!(kafka_topology(&k, "A", true), json!({"topic": "orders"}));
+        k.holders = None;
+        assert_eq!(kafka_topology(&k, "A", false)["partitions"][1], json!({"partition": 1, "holder": null}));
     }
 }

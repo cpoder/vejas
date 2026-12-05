@@ -485,6 +485,14 @@ impl Share {
             .collect()
     }
 
+    /// Who holds each part, as this instance's view of the bucket saw it at
+    /// the thread's last pass, this instance among them: a part no instance
+    /// holds is not in it. None while the view cannot say, and for a unit of
+    /// one part. It never waits on the bus.
+    pub fn holders(&self) -> Option<BTreeMap<u32, String>> {
+        self.inner.state().holders.clone()
+    }
+
     /// Renew `held` now, before a commit: the fence. False if the lease is
     /// lost; the owner then commits nothing.
     ///
@@ -728,6 +736,9 @@ struct State {
     unsaid: Vec<Lost>,
     /// The member key was written.
     member: bool,
+    /// Who holds each part, as the thread's view of the bucket saw it last.
+    /// None while the view cannot say: its watch down, or not caught up.
+    holders: Option<BTreeMap<u32, String>>,
 }
 
 impl State {
@@ -958,6 +969,11 @@ impl Inner {
                         next_member = now + self.every();
                     }
                     view.refresh(&self.kv, &self.who);
+                    let holders = (0..parts)
+                        .map(|part| view.holder(part).map(|holder| holder.map(|id| (part, id.to_string()))))
+                        .collect::<Option<Vec<_>>>()
+                        .map(|seen| seen.into_iter().flatten().collect());
+                    self.state().holders = holders;
                     members = view.members(&self.token);
                     let ready = view.ready(now, self.ttl);
                     if keep && ready {
@@ -1950,6 +1966,11 @@ mod tests {
             thread::sleep(Duration::from_millis(100));
             assert_eq!((own(&a, &mut runs_a), own(&b, &mut runs_b)), (vec![0, 1], vec![2, 3]));
         }
+        // each view names the holder of every part, its own and the other's
+        let named = |holders: &[&str]| Some(holders.iter().enumerate().map(|(part, id)| (part as u32, id.to_string())).collect());
+        until("both views name the holders", Duration::from_secs(5), || {
+            a.holders() == named(&["A", "A", "B", "B"]) && b.holders() == named(&["A", "A", "B", "B"])
+        });
 
         // B leaves: it stops, commits and releases its parts, then lets the unit go
         for held in std::mem::take(&mut runs_b) {
@@ -1960,6 +1981,7 @@ mod tests {
         let start = Instant::now();
         until("A takes all four again", Duration::from_secs(5), || own(&a, &mut runs_a) == [0, 1, 2, 3]);
         assert!(start.elapsed() < Duration::from_millis(2500), "at once, not after a TTL: {:?}", start.elapsed());
+        until("A's view names it for the four", Duration::from_secs(5), || a.holders() == named(&["A", "A", "A", "A"]));
 
         // the topic grows to six partitions, then shrinks to three
         a.set_parts(6);

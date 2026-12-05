@@ -2110,7 +2110,9 @@ impl JetStream {
         self.open_key_value(&config.bucket)
     }
 
-    fn open_key_value(&self, bucket: &str) -> Result<Kv, String> {
+    /// Open a bucket that exists, as it is: an error when there is none. It
+    /// makes nothing, so a probe reads a bucket without making it.
+    pub fn open_key_value(&self, bucket: &str) -> Result<Kv, String> {
         let store = wait(self.shared().js.get_key_value(bucket.to_string())).map_err(|e| e.to_string())?;
         Ok(Kv { store, js: self.shared().js.clone() })
     }
