@@ -1032,8 +1032,7 @@ else
   # IPv4: the broker listens on 127.0.0.1, a runner resolves localhost to ::1
   # first, and kcat takes that refusal for all brokers down and stops
   KB="-b $KAFKA_PLAINTEXT -X broker.address.family=v4"
-  # `exec`, as the example writes it: sh then runs kcat as itself, and the
-  # process the driver stops is kcat
+  # `exec`, as the example writes it: no shell waits on kcat
   kcat_unit() { # name topic subject [kcat flag ...]
     local name=$1 t=$2 subject=$3; shift 3
     cat > "$RK/connectors/$name.vjs" << V

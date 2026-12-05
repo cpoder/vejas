@@ -181,6 +181,8 @@ jobs:
         run: e2e/detect-demo/run.sh
       - name: Offset-resume invariant (ADR-0022, kill -9 mid-stream)
         run: e2e/offset-resume.sh
+      - name: An exec unit's stop reaches its whole command, on a reload, a SIGTERM and a SIGINT
+        run: e2e/exec-stop.sh
       - name: One of two runtimes runs a singleton, and hands it over on a kill -9 and on a stop (ADR-0020, ADR-0044 point 2)
         run: e2e/lease-handoff.sh
       - name: Documented contracts hold (ADR-0029 R7 — doc examples vs master)

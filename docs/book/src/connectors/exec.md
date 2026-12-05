@@ -15,11 +15,26 @@ driver's settings are in `GET /drivers` and the `vejas_drivers` MCP tool.
 child's environment and never on its command line. The child inherits
 none of the runtime's own credentials.
 
-`CMD` runs with `sh -c`. Start a long-running command with `exec`, as in
-`CMD = "exec kcat …"`: `sh` then becomes the program, and the process the
-driver stops on a restart or a shutdown is the program itself. Without
-`exec`, the driver stops `sh`, and where `sh` is dash, as on Debian and
-Ubuntu, the program goes on running.
+`CMD` runs with `sh -c`, in a process group of its own. The group holds
+the shell and every process the command starts: both sides of a pipeline,
+and the program that dash, the `sh` of Debian and Ubuntu, runs as its
+child instead of becoming it. A stop kills the whole group with SIGKILL:
+a reload that stops the unit, a restart after an error, and the runtime's
+own stop on SIGTERM or SIGINT. That last one also kills a command that an
+`exec-source` or an `exec-sink` waits on. `exec` at the head of a
+long-running command, as in `CMD = "exec kcat …"`, is still a good habit,
+since it spares a shell that only waits, but the stop no longer needs it
+to reach the program.
+
+What a stop does not reach:
+
+- A `kill -9` of the runtime stops no command. They run on, as they did
+  before process groups, until they end or write to a pipe the runtime no
+  longer reads. Stop the runtime with SIGTERM or SIGINT.
+- A process that leaves the group, with `setsid` as a daemon does, is out
+  of reach.
+- A terminal's Ctrl-C reaches the runtime alone, since the group is not the
+  terminal's. The runtime's stop then stops the commands.
 
 ## A Kafka cluster that requires Kerberos
 

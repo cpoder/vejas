@@ -13,8 +13,8 @@
 # kcat's JSON envelope, the record's value in its payload field.
 driver "exec-stream-source"
 
-# exec: sh runs the command as itself, so the process the driver stops is
-# kcat. -C consume, -u unbuffered, -q quiet, -J one JSON object per record
+# exec spares a shell that only waits: the driver's stop reaches kcat with
+# or without it. -C consume, -u unbuffered, -q quiet, -J one JSON object per record
 # (it carries offset), -p the partition, -o $OFFSET the resume point the
 # driver hands over. No -e: it follows the partition. librdkafka gets the
 # ticket with kinit and the keytab, and renews it.
