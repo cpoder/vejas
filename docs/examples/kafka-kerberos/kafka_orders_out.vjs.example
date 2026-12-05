@@ -1,0 +1,35 @@
+# connector: kafka_orders_out
+# The messages of vx.kafka.orders.out to the Kafka topic orders.enriched,
+# through kcat, for a cluster that requires Kerberos (SASL GSSAPI):
+# kafka-out, the runtime's own Kafka client, does not speak it (ADR-0044,
+# point 8). The exec-sink driver runs the command once for each message, the
+# body on its stdin, and acks the message when the command exits 0.
+# kcat-sink.sh refuses a body that kcat would not write as one record, an
+# empty one or one with a line break, and says why in the log.
+#
+# For SCRAM, use kafka-out (the kafka_sink recipe): Ubuntu's kcat 1.7.1,
+# with librdkafka 2.3.0, failed a SCRAM-SHA-256 login over SASL_PLAINTEXT to
+# Apache Kafka 4.4.0 that kafka-in and kafka-out passed with the same user
+# and password. The broker answered that the credentials were invalid.
+#
+# Needs on the host: kcat with GSSAPI (Debian and Ubuntu: the kcat package,
+# libsasl2-modules-gssapi-mit, and krb5-user for kinit), jq, the service's
+# keytab, and kcat-sink.sh. Subjects in: vx.kafka.orders.out · out: (Kafka).
+driver "exec-sink"
+
+# -P produce. The key a flow set on its emit becomes the record's key (-k),
+# each header a record header (-H, its name and value quoted by jq). The
+# headers go on kcat's command line, which `ps` shows on the host: set none
+# there that a host user must not read. partitioner=murmur2_random puts a
+# key on the partition the Java client and kafka-out give it: librdkafka's
+# default partitioner puts most keys on another one. librdkafka gets the
+# ticket with kinit and the keytab, and renews it.
+CMD = "set --; if [ -n \"${VEJAS_HEADERS:-}\" ]; then eval \"set -- $(printf '%s' \"$VEJAS_HEADERS\" | jq -r 'to_entries | map(\"-H \" + ((.key + \"=\" + .value) | @sh)) | join(\" \")')\"; fi; exec /etc/vejas/kcat-sink.sh kcat -P -b broker-1.example.com:9093,broker-2.example.com:9093 -t orders.enriched -X partitioner=murmur2_random -X security.protocol=SASL_SSL -X sasl.mechanisms=GSSAPI -X sasl.kerberos.service.name=kafka -X sasl.kerberos.principal=vejas@EXAMPLE.COM -X sasl.kerberos.keytab=/etc/vejas/vejas.keytab -X ssl.ca.location=/etc/vejas/kafka-ca.pem ${VEJAS_KEY+-k \"$VEJAS_KEY\"} \"$@\""
+
+# What CMD reads beside the body (ADR-0043). kcat has no option for a
+# record's time: a record takes the time it is produced, or the time it is
+# appended, as the topic says, and a flow that sets a time on this subject
+# does not start, as nothing here would send it.
+OPTIONS = "key,headers"
+
+SUBJECT = "vx.kafka.orders.out"

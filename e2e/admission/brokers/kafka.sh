@@ -6,6 +6,8 @@
 #   kafka.sh start <port>                     (blocks until the broker is up, prints READY)
 #   kafka.sh topic <port> <topic> <partitions>
 #   kafka.sh produce <port> <topic>           (one record per line of stdin)
+#   kafka.sh consume <port> <topic> <n>       (its first n records, one a line:
+#                                              headers, key and value, tab-separated)
 #   kafka.sh stop <port>
 # The JVM starts in about 10 s, and each tool in a few seconds.
 set -u
@@ -15,7 +17,7 @@ IMAGE=apache/kafka:4.4.0
 USER_NAME=vejas
 USER_PASS=vejas-admission
 P=${2:-}
-case $P in ''|*[!0-9]*) echo "usage: kafka.sh start|topic|produce|stop <port> ..."; exit 2;; esac
+case $P in ''|*[!0-9]*) echo "usage: kafka.sh start|topic|produce|consume|stop <port> ..."; exit 2;; esac
 NAME=vejas-kafka-$P
 DIR=${TMPDIR:-/tmp}/vejas-kafka-$P
 tool() { local t=$1; shift; docker exec -i "$NAME" "/opt/kafka/bin/$t" --bootstrap-server localhost:19092 "$@"; }
@@ -61,8 +63,14 @@ START
     tool kafka-topics.sh --create --topic "$3" --partitions "$4" --replication-factor 1 > /dev/null;;
   produce)
     tool kafka-console-producer.sh --topic "$3" > /dev/null;;
+  consume)
+    # the headers as name:value, comma-separated (NO_HEADERS when none). The
+    # tool can say a word of its own on stdout first, so only the last n
+    # lines are kept. It gives up after 30 s without a record.
+    tool kafka-console-consumer.sh --topic "$3" --from-beginning --max-messages "$4" --timeout-ms 30000 \
+      --formatter-property print.headers=true --formatter-property print.key=true | tail -n "$4";;
   stop)
     docker rm -f "$NAME" > /dev/null 2>&1; rm -rf "$DIR";;
   *)
-    echo "usage: kafka.sh start|topic|produce|stop <port> ..."; exit 2;;
+    echo "usage: kafka.sh start|topic|produce|consume|stop <port> ..."; exit 2;;
 esac

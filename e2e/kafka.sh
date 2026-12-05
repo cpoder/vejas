@@ -69,6 +69,10 @@
 #     found and written to; a topic deleted under the sink is said, and the
 #     messages it held are written once the topic is back; a topic made
 #     again with fewer partitions is said, and the unit starts again on them;
+#   - the kcat sink of the same route, its command as the example writes it,
+#     puts each key on the partition the Java producer gives it, with its
+#     headers, and its guard refuses an empty body and a body of two lines,
+#     which kcat would write as no record and as two;
 #   - no password, client secret, token or key reaches a log, the events or
 #     the trace record.
 # It prints, for information, the records a second of one partition of LZ4
@@ -1522,6 +1526,67 @@ for k, v in seen.items():
     && ok "a topic made again with fewer partitions: said, the unit starts again on them, and the 30 messages are written, each key in order" \
     || ko "a topic made again with fewer partitions: $(cat "$S/fewer.out"); $(grep -m1 "partitions" "$S/F.log")"
   stop F
+fi
+
+# ------------------------- phase 11: the kcat sink of the Kerberos route
+echo "== phase 11: the kcat sink example through exec-sink, and the bodies its guard refuses"
+if ! command -v kcat > /dev/null || ! command -v jq > /dev/null; then
+  ko "kcat or jq is not installed: the kcat sink of docs/examples/kafka-kerberos is not checked"
+else
+  RS=$S/ks
+  mkdir -p "$RS/connectors"
+  # the example's command as it is written, on the plaintext listener in
+  # place of Kerberos, to the topic of phase 10's 40 keys
+  python3 - docs/examples/kafka-kerberos/kafka_orders_out.vjs.example "$KAFKA_PLAINTEXT" "$P-keys" \
+    "$PWD/docs/examples/kafka-kerberos/kcat-sink.sh" > "$S/ks.cmd" <<'PY' || ko "the example's command is not the one this phase rewrites: $(cat "$S/ks.cmd")"
+import re, sys
+text, broker, topic, guard = sys.argv[1:]
+cmd = re.search(r'^CMD = .*$', text, re.M).group(0)
+for old, new in ((" /etc/vejas/kcat-sink.sh ", " %s " % guard),
+                 (" -b broker-1.example.com:9093,broker-2.example.com:9093 ", " -b %s -X broker.address.family=v4 " % broker),
+                 (" -t orders.enriched ", " -t %s " % topic)):
+    if cmd.count(old) != 1:
+        sys.exit(cmd)
+    cmd = cmd.replace(old, new)
+cmd, n = re.subn(r" -X (security\.protocol|sasl\.[a-z.]+|ssl\.[a-z.]+)=\S+", "", cmd)
+if n != 6 or " -X partitioner=murmur2_random " not in cmd:
+    sys.exit(cmd)
+print(cmd)
+PY
+  { echo "# connector: kcat_keys"; echo 'driver "exec-sink"'; cat "$S/ks.cmd"
+    echo 'OPTIONS = "key,headers"'; echo 'SUBJECT = "kafka.out.keys.kcat"'; } > "$RS/connectors/kcat_keys.vjs"
+  start KS "$RS" || exit 1
+  # the 40 keys with a header, then an empty body and a body of two lines
+  python3 -c 'import json, sys
+s = "vx.kafka.out.keys.kcat"
+for n in range(40):
+    print(json.dumps({"s": s, "h": [["Vejas-Key", "key-%d" % n], ["src", "kcat"], ["Nats-Msg-Id", "%s-kcat-%d" % (sys.argv[1], n)]], "t": "kcat"}))
+print(json.dumps({"s": s, "h": [["Nats-Msg-Id", sys.argv[1] + "-kcat-empty"]], "t": ""}))
+print(json.dumps({"s": s, "h": [["Nats-Msg-Id", sys.argv[1] + "-kcat-lines"]], "t": "one\ntwo"}))' "$P" | pub
+  await_written keys 120 90 || ko "$P-keys: the 40 records of the kcat sink"
+  kread keys | python3 -c 'import json, sys
+where, mine = {}, []
+for l in sys.stdin:
+    r = json.loads(l)
+    where.setdefault(r["key"], {})[r["payload"]] = r["partition"]
+    if r["payload"] == "kcat":
+        mine.append(r)
+assert len(where) == 40 and len(mine) == 40, (len(where), len(mine))
+odd = {k: v for k, v in where.items() if len(v) != 3 or len(set(v.values())) != 1}
+assert not odd, odd
+bad = [r for r in mine if r.get("headers") != ["src", "kcat"]]
+assert not bad, bad[:2]' > "$S/ks.out" 2>&1 \
+    && ok "the example's command: 40 keys, each on the partition the Java producer and kafka-out gave it, with its header" \
+    || ko "the records of the kcat sink: $(head -c 600 "$S/ks.out")"
+  EMPTY="kcat-sink.sh: refused: the body is empty"
+  LINES="kcat-sink.sh: refused: the body holds a line break"
+  for _ in $(seq 40); do grep -q -F "$EMPTY" "$S/KS.log" && grep -q -F "$LINES" "$S/KS.log" && break; sleep 0.5; done
+  if grep -q -F "$EMPTY" "$S/KS.log" && grep -q -F "$LINES" "$S/KS.log" && [ "$(written keys)" = 120 ]; then
+    ok "an empty body and a body of two lines: refused, said in the log, and no record written"
+  else
+    ko "the guard: $(grep -c -F "$EMPTY" "$S/KS.log") empty, $(grep -c -F "$LINES" "$S/KS.log") lines refused, $(written keys) records in $P-keys"
+  fi
+  stop KS
 fi
 
 echo
