@@ -21,7 +21,7 @@ use exec::{ExecRpc, ExecSink, ExecSource, ExecStreamSource};
 use http_in::HttpIn;
 use http_out::HttpOut;
 use http_poll::HttpPoll;
-use kafka::KafkaIn;
+use kafka::{KafkaIn, KafkaOut};
 use mqtt::{MqttIn, MqttOut};
 use oauth_poll::OAuthPoll;
 use slack_out::SlackOut;
@@ -44,6 +44,7 @@ pub fn driver_for(name: &str) -> Option<Box<dyn Driver>> {
         "mqtt-in" => Some(Box::new(MqttIn)),
         "mqtt-out" => Some(Box::new(MqttOut)),
         "kafka-in" => Some(Box::new(KafkaIn)),
+        "kafka-out" => Some(Box::new(KafkaOut)),
         _ => None,
     }
 }
@@ -52,7 +53,7 @@ pub fn catalog() -> Vec<(&'static str, &'static str, &'static str)> {
     [
         "http-in", "timer", "http-poll", "oauth-poll", "slack-out", "http-out",
         "exec-source", "exec-sink", "exec-stream-source", "exec-rpc",
-        "mqtt-in", "mqtt-out", "kafka-in",
+        "mqtt-in", "mqtt-out", "kafka-in", "kafka-out",
     ]
     .iter()
     .filter_map(|n| driver_for(n).map(|d| (*n, d.kind(), d.about())))

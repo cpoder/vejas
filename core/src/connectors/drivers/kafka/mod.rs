@@ -95,6 +95,7 @@ mod connection;
 mod mapping;
 #[cfg(test)]
 mod memory;
+mod out;
 mod partition;
 mod probe;
 mod publish;
@@ -201,6 +202,37 @@ impl Driver for KafkaIn {
     }
 }
 
+pub(super) struct KafkaOut;
+
+impl Driver for KafkaOut {
+    fn kind(&self) -> &'static str {
+        // not a singleton: its instances share the subject's messages
+        "sink:kafka"
+    }
+    fn about(&self) -> &'static str {
+        "Writes the messages of SUBJECT to a Kafka topic (ADR-0044, point 5), through the durable consumer its instances share, in batches of BATCH messages, each acked once the broker answered with acks=all. Payload as the value, the key as the key and murmur2 of it as the partition, as the Java client's default partitioner (the keyless messages of a batch on one partition, the next one in turn for the next batch), headers in order, the time as the timestamp (the time of the produce when there is none, and the hop says so), the emit's id in Vejas-Emit-Id, the trace in traceparent and tracestate. One request at a time per partition; a refusal that may clear holds the partition and is tried again before the sink takes more messages; a record the broker refuses for good is dead-lettered with the reason. No topic is created. Config: BROKERS, SECURITY, SASL_MECHANISM, USERNAME/PASSWORD (secret()), TOKEN_URL/CLIENT_ID/CLIENT_SECRET (secret())/SCOPE, CA, CLIENT_CERT and CLIENT_KEY (secret()) as kafka-in, TOPIC, SUBJECT, COMPRESSION (none, gzip, lz4, snappy or zstd; lz4 by default), BATCH (500, at most 1000). Kerberos: kcat and the exec drivers."
+    }
+    fn run(&self, ctx: &Ctx) -> Result<(), String> {
+        out::run(ctx)
+    }
+    fn probe(&self, ctx: &Ctx) -> Result<String, String> {
+        out::probe(ctx)
+    }
+    fn carries(&self) -> vejas_connector::envelope::Carries {
+        // the four parts of ADR-0043's table: no flow is refused for it
+        vejas_connector::envelope::Carries::ALL
+    }
+}
+
+/// TOPIC, checked: a Kafka topic's name.
+fn topic_of(config: &crate::connectors::Config) -> Result<String, String> {
+    let topic = config.str("TOPIC").ok_or("TOPIC required")?;
+    if topic.is_empty() || topic.len() > 249 || !topic.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)) {
+        return Err(format!("TOPIC {topic:?} is no Kafka topic name: 1 to 249 letters, digits, '.', '_' or '-'"));
+    }
+    Ok(topic)
+}
+
 /// A unit's manifest, checked.
 pub(super) struct Settings {
     pub topic: String,
@@ -214,10 +246,7 @@ pub(super) struct Settings {
 impl Settings {
     fn read(ctx: &Ctx) -> Result<Settings, String> {
         let config = &ctx.config;
-        let topic = config.str("TOPIC").ok_or("TOPIC required")?;
-        if topic.is_empty() || topic.len() > 249 || !topic.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)) {
-            return Err(format!("TOPIC {topic:?} is no Kafka topic name: 1 to 249 letters, digits, '.', '_' or '-'"));
-        }
+        let topic = topic_of(config)?;
         let subject = config.str("SUBJECT").ok_or("SUBJECT required")?;
         if subject.is_empty() || subject.contains([' ', '\t', '\r', '\n', '*', '>']) || subject.split('.').any(str::is_empty) {
             return Err(format!("SUBJECT {subject:?} is no subject to publish to"));
@@ -363,7 +392,7 @@ fn run(ctx: &Ctx) -> Result<(), String> {
             return Err(why);
         }
     };
-    let Some(parts) = topic_parts(&alive, &rt, &client, &settings.topic, &brokers)? else { return Ok(()) };
+    let Some(parts) = topic_parts(&alive, &rt, &client, &settings.topic, &brokers, "kafka-in")? else { return Ok(()) };
     let keys = keys_of(&ctx.name, &settings.topic);
     let Some(first) = first_start(&alive, &rt, &client, &offsets, &keys, &settings, parts)? else { return Ok(()) };
     let share = Share::join(&bucket, &ctx.name, "vejas");
@@ -434,14 +463,15 @@ fn bounded<T>(
 }
 
 /// How many partitions the topic has; an error when it has none or is not
-/// there: kafka-in creates no topic (decision 1). `None` when the unit
-/// stopped.
+/// there: neither `driver` creates a topic (decision 1). `None` when the
+/// unit stopped.
 fn topic_parts(
     alive: &dyn Fn() -> bool,
     rt: &tokio::runtime::Runtime,
     client: &Client,
     topic: &str,
     brokers: &str,
+    driver: &str,
 ) -> Result<Option<u32>, String> {
     let read = bounded(alive, rt, START_BOUND, client.describe_topic(topic), || {
         format!("the metadata of topic {topic} had no answer from {brokers} within {}s", START_BOUND.as_secs())
@@ -449,7 +479,7 @@ fn topic_parts(
     match read {
         None => Ok(None),
         Some(Ok(Some(t))) => parts_of(topic, &t.partitions).map(Some),
-        Some(Ok(None)) => Err(format!("topic {topic} does not exist: kafka-in creates no topic, and starts once it is there")),
+        Some(Ok(None)) => Err(format!("topic {topic} does not exist: {driver} creates no topic, and starts once it is there")),
         Some(Err(e)) => Err(format!("the metadata of topic {topic} cannot be read: {e}")),
     }
 }

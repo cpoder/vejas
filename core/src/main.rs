@@ -6627,9 +6627,11 @@ fn topology_json(registry: &Registry) -> Value {
 /// partition the instance that holds its lease, as this instance's view of
 /// the leases saw it, and its lag, which the instance that holds the
 /// partition knows. A public page shows the topic alone: the instances and
-/// the lags are the operator's, as the metrics are (ADR-0041).
+/// the lags are the operator's, as the metrics are (ADR-0041). A kafka-out
+/// unit shows its topic.
 fn kafka_topology(k: &metrics::Kafka, me: &str, public: bool) -> Value {
-    if public {
+    // a kafka-out unit writes every partition from every instance: its topic
+    if public || k.out {
         return json!({"topic": k.topic});
     }
     let partitions: Vec<Value> = (0..k.parts)
@@ -13521,6 +13523,8 @@ mod queue_tests {
             ]})
         );
         assert_eq!(kafka_topology(&k, "A", true), json!({"topic": "orders"}));
+        let out = metrics::Kafka { topic: "orders.out".into(), parts: 3, out: true, ..Default::default() };
+        assert_eq!(kafka_topology(&out, "A", false), json!({"topic": "orders.out"}));
         k.holders = None;
         assert_eq!(kafka_topology(&k, "A", false)["partitions"][1], json!({"partition": 1, "holder": null}));
     }
