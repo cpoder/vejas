@@ -11,6 +11,9 @@ Four beats on one bus, each asserted, so this is a test as much as a film:
 | 3 | The same attack, binary renamed `svcupdate.exe` | The signature goes quiet; the sequence still fires (T1021.002) |
 | 4 | `kill -9` between the two halves of a sequence | The alert still arrives, out of the unit's snapshot |
 
+Then it reads every alert as the bus carried it: one `event_type`, first,
+with the value the emit names (`KillChainAlert`, `SigmaAlert`).
+
 Beat 3 is the argument for correlation: a file name is a property of the
 attacker's choosing, an SMB connection followed by a process under
 `services.exe` is a property of the mechanism. Beat 4 is the one nothing

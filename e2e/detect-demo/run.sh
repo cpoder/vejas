@@ -10,6 +10,7 @@
 #      behavioural sequence still fires (MITRE T1021.002)
 #   4  the runtime is killed with -9 between the two halves of a sequence;
 #      after the restart the alert still arrives, out of the unit's snapshot
+# Then every alert, as the bus carried it, names its event_type once.
 #
 # Runs anywhere nats-server and the runtime binary are on hand; no credentials,
 # no shared state, teardown by captured PID.
@@ -88,6 +89,19 @@ settle() { # wait until both units have processed everything published so far
   sleep 0.8
 }
 alerts() { grep -c '^{' "$1" 2>/dev/null || echo 0; }
+# once <file> <type>: each alert in <file>, as the bus carried it, names
+# "event_type" once, first, with the value its emit gives. Up to engine
+# 9d53204 it came twice: the stream's name, then the emit's value.
+once() {
+  local line n=0
+  while IFS= read -r line; do
+    [[ $line == "{"* ]] || continue
+    n=$((n + 1))
+    [ "$(grep -o '"event_type"' <<<"$line" | wc -l)" -eq 1 ] || return 1
+    matches -F "{\"event_type\":\"$2\"," <<<"$line" || return 1
+  done < "$1"
+  [ "$n" -gt 0 ]
+}
 # at <file> <hour> [host suffix] -> a copy of the scenario moved to that hour.
 # The engine judges in EVENT time, so each beat has to happen after the last;
 # a scenario replayed with earlier timestamps is simply late, and late events
@@ -178,6 +192,11 @@ deadline=$((SECONDS+15)); while [ "$SECONDS" -lt "$deadline" ]; do [ "$(alerts "
 lat=$(alerts "$WORK/lateral.txt")
 [ "$lat" -gt "$lat_before" ] && ok "${GREEN}the alert still arrives${OFF} — the half-finished sequence survived the kill" || bad "the sequence opened before the crash was lost"
 kill "$SUB_L" "$SUB_S" 2>/dev/null
+if once "$WORK/lateral.txt" KillChainAlert && once "$WORK/sigma.txt" SigmaAlert; then
+  ok "each alert names its event_type once, the one its emit gives"
+else
+  bad "an alert names its event_type otherwise than once, as its emit gives it: $(grep -h -m1 '^{' "$WORK/lateral.txt" "$WORK/sigma.txt")"
+fi
 
 echo
 if [ "$fail" -eq 0 ]; then echo "${GREEN}${BOLD}detect demo: every beat holds ✓${OFF}"; else echo "${RED}${BOLD}detect demo: FAILED${OFF}"; tail -30 "$WORK/rt.log"; fi
