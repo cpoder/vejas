@@ -65,7 +65,9 @@
 #     password is said once a start; the probe writes nothing;
 #   - a kill -9 of kafka-out mid-stream leaves no gap, and copies of what it
 #     had in hand only, each with its message's id; two instances share a
-#     subject, each message written once;
+#     subject, each message written once; partitions added to the topic are
+#     found and written to; a topic deleted under the sink is said, and the
+#     messages it held are written once the topic is back;
 #   - no password, client secret, token or key reaches a log, the events or
 #     the trace record.
 # It prints, for information, the records a second of one partition of LZ4
@@ -1366,7 +1368,7 @@ PY
   series out.nope nope 3 0
   NOPE="topic $P-nope does not exist: kafka-out creates no topic, and starts once it is there"
   for _ in $(seq 40); do [ "$(grep -c -F "$NOPE" "$S/O.log")" -ge 2 ] && break; sleep 0.5; done
-  if [ "$(grep -c -F "$NOPE" "$S/O.log")" -ge 2 ] && ! k kafka-topics.sh $BS --list 2>/dev/null | grep -qx "$P-nope"; then
+  if [ "$(grep -c -F "$NOPE" "$S/O.log")" -ge 2 ] && ! k kafka-topics.sh $BS --list 2>/dev/null | matches -x "$P-nope"; then
     ok "a missing topic: said at each start ($(grep -c -F "$NOPE" "$S/O.log") times), and not created"
   else
     ko "a missing topic: said $(grep -c -F "$NOPE" "$S/O.log") times, listed: $(k kafka-topics.sh $BS --list 2>/dev/null | grep -c "$P-nope")"
@@ -1447,6 +1449,51 @@ assert ns == list(range(4000)), "%d records" % len(ns)' > "$S/shared.out" 2>&1 \
     && ok "two instances: 4,000 records, each once, $Y1N written by one and $Y2N by the other" \
     || ko "two instances: $(cat "$S/shared.out"), $Y1N and $Y2N"
   stop Y1; stop Y2
+
+  # partitions added to the topic: once the unit reads the metadata again,
+  # 30 s at most, the messages with no key turn over all of them
+  topic grow-out 1
+  RG=$S/g
+  out_plain grow-out out.grow | DRIVER=kafka-out unit "$RG" out_grow
+  start G "$RG" || exit 1
+  G0=$SECONDS
+  series out.grow grow 3 0
+  await_written grow-out 3 30 || ko "$P-grow-out before it grows"
+  k kafka-topics.sh $BS --alter --topic "$P-grow-out" --partitions 3 2>&1 | quiet > /dev/null
+  # the metadata is read again before a batch, once 30 s have passed
+  while [ $((SECONDS - G0)) -lt 32 ]; do sleep 1; done
+  for i in $(seq 0 8); do series out.grow "grown-$i" 1 0; sleep 0.3; done
+  await_written grow-out 12 30 || ko "$P-grow-out once it grew"
+  GROWN=$(k kafka-get-offsets.sh $BS --topic "$P-grow-out" 2>/dev/null | sort | awk -F: '{ printf "%s ", $3 }')
+  if grep -q -F "kafka-out topic $P-grow-out: 3 partitions now, 1 before" "$S/G.log" && [ "$(echo "$GROWN" | awk '$2 > 0 && $3 > 0')" ]; then
+    ok "partitions added are found and written to: $GROWN(records by partition)"
+  else
+    ko "partitions added: $GROWN; $(grep -m1 "partitions now" "$S/G.log")"
+  fi
+  stop G
+
+  # a topic deleted under the sink: it says so and fails, the messages it
+  # held are not acked, and once the topic is back they are written
+  topic gone 1
+  RD=$S/d
+  out_plain gone out.gone | DRIVER=kafka-out unit "$RD" out_gone
+  start D "$RD" || exit 1
+  series out.gone gone 5 0
+  await_written gone 5 30 || ko "$P-gone before it is deleted"
+  k kafka-topics.sh $BS --delete --topic "$P-gone" 2>&1 | quiet > /dev/null
+  for _ in $(seq 60); do k kafka-topics.sh $BS --list 2>/dev/null | matches -x "$P-gone" || break; sleep 0.5; done
+  series out.gone after 50 0
+  GONE="topic $P-gone is gone from the cluster: kafka-out creates no topic, and starts again once it is back"
+  for _ in $(seq 60); do grep -q -F "$GONE" "$S/D.log" && break; sleep 0.5; done
+  sleep 2
+  for _ in $(seq 20); do topic gone 1; k kafka-topics.sh $BS --list 2>/dev/null | matches -x "$P-gone" && break; sleep 1; done
+  await_written gone 50 90 && await_settled out_gone 30 || ko "$P-gone once it is back"
+  kread gone | python3 -c 'import json, sys
+ns = sorted(json.loads(json.loads(l)["payload"])["n"] for l in sys.stdin)
+assert ns == list(range(50)), "%d records: %s" % (len(ns), ns[:60])' > "$S/gone.out" 2>&1 && grep -q -F "$GONE" "$S/D.log" \
+    && ok "a topic deleted under the sink: said, and the 50 messages it held are written once the topic is back" \
+    || ko "a topic deleted under the sink: $(cat "$S/gone.out"); $(grep -m1 "$P-gone" "$S/D.log")"
+  stop D
 fi
 
 echo

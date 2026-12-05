@@ -104,7 +104,10 @@ Operational notes that matter:
   set twice as two headers in the order they came, and gains
   `Vejas-Emit-Id` and the trace in `traceparent` and `tracestate`. A
   message with no time takes the time of the produce, and its hop says
-  so. The sink creates no topic: a missing one is said at each start.
+  so. The sink creates no topic: a missing one is said at each start, and
+  a topic deleted while it runs fails the unit, the messages it held left
+  on the bus until the topic is back. Partitions added to the topic are
+  found within 30 s.
   Settings: kafka-in's connection settings, `TOPIC`, `SUBJECT` (wildcards
   allowed), `COMPRESSION` (`none`, `gzip`, `lz4` by default, `snappy` or
   `zstd`) and `BATCH` (500 messages, 1000 at most). The probe connects,
