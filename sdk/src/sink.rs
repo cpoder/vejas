@@ -166,12 +166,35 @@ impl Ctx {
         sends: Sends,
         most: usize,
         most_bytes: usize,
+        deliver: impl FnMut(&[Taken]) -> (Vec<Settled>, Result<(), String>),
+    ) -> Result<(), String> {
+        let (js, durable, sub) = self.pull(subject)?;
+        // the first round waits for a message, as every sink's does; the
+        // rounds after it take what the bus has at hand
+        let rounds = |first: bool, want: usize| if first { sub.round_of(want) } else { sub.round_within(want, MORE_WITHIN) };
+        self.batches(subject, sends, most, most_bytes, &js, &durable, rounds, deliver)
+    }
+
+    /// The loop of [`Ctx::consume_batches`], on the rounds `rounds` gives:
+    /// the pull's, or a test's. A round that fails once messages are in hand
+    /// ends the batch: they are delivered and settled, then the unit fails.
+    /// Left unsettled, they would come back after their ack wait, behind
+    /// newer messages; a nak would go out on the connection that failed.
+    #[allow(clippy::too_many_arguments)]
+    fn batches<R: IntoIterator<Item = bus::Message>>(
+        &self,
+        subject: &str,
+        sends: Sends,
+        most: usize,
+        most_bytes: usize,
+        js: &bus::JetStream,
+        durable: &str,
+        mut rounds: impl FnMut(bool, usize) -> Result<R, String>,
         mut deliver: impl FnMut(&[Taken]) -> (Vec<Settled>, Result<(), String>),
     ) -> Result<(), String> {
         let ctx = self;
         let most = most.max(1);
         let mut said = Said::default();
-        let (js, durable, sub) = ctx.pull(subject)?;
         let in_hand = InHand::start();
         loop {
             if !ctx.alive() {
@@ -180,11 +203,17 @@ impl Ctx {
             let mut batch: Vec<Pending> = Vec::new();
             let mut bytes = 0usize;
             let mut first = true;
+            let mut round_failed = None;
             loop {
                 let want = (most - batch.len()).min(bus::PULL_BATCH);
-                // the first round waits for a message, as every sink's does;
-                // the rounds after it take what the bus has at hand
-                let round = if first { sub.round_of(want)? } else { sub.round_within(want, MORE_WITHIN)? };
+                let round = match rounds(first, want) {
+                    Ok(round) => round,
+                    Err(e) if batch.is_empty() => return Err(e),
+                    Err(e) => {
+                        round_failed = Some(e);
+                        break;
+                    }
+                };
                 first = false;
                 let mut got = 0;
                 for msg in round {
@@ -227,14 +256,17 @@ impl Ctx {
             let mut settled = settled.into_iter();
             for pending in batch {
                 match settled.next() {
-                    Some(Settled::Sent(answer)) => ctx.settle(&js, &durable, subject, pending, Ok(answer), latency, start_nanos),
-                    Some(Settled::Failed(failed)) => ctx.settle(&js, &durable, subject, pending, Err(failed), latency, start_nanos),
+                    Some(Settled::Sent(answer)) => ctx.settle(js, durable, subject, pending, Ok(answer), latency, start_nanos),
+                    Some(Settled::Failed(failed)) => ctx.settle(js, durable, subject, pending, Err(failed), latency, start_nanos),
                     Some(Settled::Left) | None => {
                         let _ = pending.msg.nak();
                     }
                 }
             }
             then?;
+            if let Some(e) = round_failed {
+                return Err(e);
+            }
         }
     }
 
@@ -547,6 +579,66 @@ mod live {
     #[derive(Default)]
     struct Hops(Mutex<Vec<(String, Option<String>)>>);
 
+    /// The live tests, one at a time: one sets the environment the others read.
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+
+    // A round that fails once messages are in hand ends the batch: they are
+    // delivered and settled, then the unit fails. Left unsettled, they would
+    // come back after their ack wait, behind newer messages.
+    #[test]
+    #[ignore]
+    fn a_round_that_fails_mid_batch_settles_what_is_in_hand() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let server = Server::start();
+        let hops = Arc::new(Hops::default());
+        let ctx = Ctx {
+            name: "connector:round_t".into(),
+            nats_url: server.url(),
+            stream: "VEJAS".into(),
+            subj_root: "vx".into(),
+            config: Config::default(),
+            running: Arc::new(AtomicBool::new(true)),
+            host: hops.clone(),
+        };
+        let js = ctx.jetstream().unwrap();
+        for n in 0..70 {
+            js.publish("vx.r.in", n.to_string()).unwrap();
+        }
+        let (bus_js, durable, sub) = ctx.pull("vx.r.in").unwrap();
+        let mut calls = 0;
+        let mut delivered = Vec::new();
+        let why = "timed out: the bus connection is not taking writes".to_string();
+        let ended = ctx.batches(
+            "vx.r.in",
+            Sends::Parts(Carries::ALL),
+            100,
+            1 << 20,
+            &bus_js,
+            &durable,
+            |first, want| {
+                calls += 1;
+                if calls == 2 {
+                    return Err(why.clone());
+                }
+                if first {
+                    sub.round_of(want)
+                } else {
+                    sub.round_within(want, super::MORE_WITHIN)
+                }
+            },
+            |taken| {
+                delivered.push(taken.len());
+                (taken.iter().map(|_| Settled::Sent(None)).collect(), Ok(()))
+            },
+        );
+        assert_eq!(ended, Err(why.clone()));
+        let full = crate::bus::PULL_BATCH;
+        assert_eq!(delivered, [full], "the first round, in hand, is delivered");
+        assert_eq!(hops.0.lock().unwrap().len(), full, "and settled");
+        let info = js.consumer_info("VEJAS", "connector_round_t").unwrap();
+        assert_eq!((info["num_ack_pending"].as_u64(), info["num_pending"].as_u64()), (Some(0), Some(70 - full as u64)), "{info}");
+    }
+
     impl Host for Hops {
         fn observing(&self) -> bool {
             false
@@ -565,7 +657,8 @@ mod live {
     #[test]
     #[ignore]
     fn a_batch_settles_as_its_delivery_says_and_is_kept_while_held() {
-        // SAFETY: the only test of this binary's run that reads it
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: the live tests run one at a time, and only they read it
         unsafe { std::env::set_var("VEJAS_ACK_WAIT_SECS", "1") };
         let server = Server::start();
         let hops = Arc::new(Hops::default());

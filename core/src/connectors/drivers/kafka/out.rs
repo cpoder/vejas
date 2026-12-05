@@ -7,9 +7,12 @@
 //! answered for its record. Every request asks for the acks of all in-sync
 //! replicas (acks=all). A crash between the answer and the ack produces the
 //! records again on redelivery, each with its emit's id in `Vejas-Emit-Id`,
-//! for a consumer to drop the copy. There is no idempotent producer: a
-//! request the client sends again after a broken connection may be written
-//! twice too.
+//! for a consumer to drop the copy. There is no idempotent producer, so a
+//! retry can write a request again too: each try of a held request that the
+//! broker had appended before it refused or timed out (`RequestTimedOut`,
+//! `NotEnoughReplicasAfterAppend`, a leader that changed, no answer within
+//! 45 s) is one more copy, with no fixed count. A try given up after 45 s
+//! can still be appended after the next request (Amendment C).
 //!
 //! **Threads.** A unit runs on its supervisor's thread, which drives a
 //! current-thread tokio runtime of its own with `block_on`, between the bus
@@ -22,9 +25,10 @@
 //! the partition: its request is tried again, with a pause that doubles from
 //! 200 ms up to 5 s, before the requests after it, and the sink takes no more
 //! messages meanwhile; the sink loop keeps the batch's messages in progress
-//! on the bus. A key's records keep their order within an instance. Two
-//! instances share the subject's messages, so a key's records may
-//! interleave between them.
+//! on the bus. A key's records keep their order within an instance while
+//! it runs: after a crash, what was not written comes back after the ack
+//! wait, behind newer records. Two instances share the subject's messages,
+//! so a key's records may interleave between them.
 //!
 //! **Partitions** (point 5). A keyed message goes where the Java client's
 //! default partitioner puts its key: murmur2 of the key's bytes, made
@@ -255,13 +259,14 @@ impl Writer {
         match read {
             Ok(None) => {}
             Err(late) => self.say(&late),
-            Ok(Some(Ok(Some(t)))) => match parts_of(&self.topic, &t.partitions) {
-                Ok(parts) if parts > self.parts => {
+            Ok(Some(Ok(Some(t)))) => match parts_of(&self.topic, &t.partitions, "kafka-out").map(|now| parts_now(&self.topic, self.parts, now)) {
+                Ok(Ok(Some(parts))) => {
                     eprintln!("[{}] kafka-out topic {}: {parts} partitions now, {} before", self.name, self.topic, self.parts);
                     self.parts = parts;
                     metrics::kafka(&self.name, |k| k.parts = parts);
                 }
-                Ok(_) => {}
+                Ok(Ok(None)) => {}
+                Ok(Err(fewer)) => return Err(fewer),
                 Err(e) => self.say(&format!("{e}; the partitions stay as they were")),
             },
             Ok(Some(Ok(None))) => {
@@ -297,7 +302,7 @@ impl Writer {
         let mut pause = PAUSE_FIRST;
         let ended = loop {
             let producer = Partitions { client: &self.client, topic: &self.topic, compression: self.compression, clients: &self.clients };
-            let stopped = rt.block_on(until_stopped(alive, send(&producer, &mut batch.lanes, &batch.records)));
+            let stopped = rt.block_on(until_stopped(alive, send(&producer, &mut batch.lanes, &batch.records, &batch.untimed)));
             let round = batch.settle_round();
             metrics::kafka(&self.name, |k| {
                 k.records_out += round.records;
@@ -451,6 +456,21 @@ pub(super) enum Refused {
     Login(String),
 }
 
+/// The partitions' count the metadata gives now, against the one the unit
+/// writes with: more is the topic grown, written to from the next batch.
+/// Fewer is the topic deleted and made again, since a topic's partitions
+/// never become fewer: the unit stops, gives back what it holds, and starts
+/// again on the new count.
+pub(super) fn parts_now(topic: &str, before: u32, now: u32) -> Result<Option<u32>, String> {
+    match now.cmp(&before) {
+        std::cmp::Ordering::Greater => Ok(Some(now)),
+        std::cmp::Ordering::Equal => Ok(None),
+        std::cmp::Ordering::Less => Err(format!(
+            "topic {topic} went from {before} partitions to {now}: a topic's partitions never become fewer, so it was deleted and made again; kafka-out starts again on its {now}"
+        )),
+    }
+}
+
 /// What a refusal of the broker means for a request.
 pub(super) fn refusal(e: &KafkaError) -> Refused {
     if let Some(reason) = refused_login(e) {
@@ -466,6 +486,9 @@ pub(super) fn refusal(e: &KafkaError) -> Refused {
             ProtocolError::UnknownTopicOrPartition => Refused::Unknown(e.to_string()),
             _ => Refused::Again(e.to_string()),
         },
+        // a partition the metadata no longer lists: the topic changed under
+        // the unit, and the metadata is read again
+        KafkaError::InvalidResponse(why) if why.starts_with("Could not find metadata for partition") => Refused::Unknown(e.to_string()),
         _ => Refused::Again(e.to_string()),
     }
 }
@@ -544,19 +567,31 @@ pub(super) struct Lane {
 
 /// Each lane's requests, the lanes at once, one request at a time in each.
 /// A lane stops at a refusal that may clear, or at a refused login.
-pub(super) async fn send<P: Produce>(producer: &P, lanes: &mut [Lane], records: &[Record]) {
+pub(super) async fn send<P: Produce>(producer: &P, lanes: &mut [Lane], records: &[Record], untimed: &[bool]) {
     let running: Vec<Pin<Box<dyn Future<Output = ()> + '_>>> = lanes
         .iter_mut()
         .filter(|lane| !lane.queue.is_empty())
-        .map(|lane| Box::pin(run_lane(producer, lane, records)) as Pin<Box<dyn Future<Output = ()> + '_>>)
+        .map(|lane| Box::pin(run_lane(producer, lane, records, untimed)) as Pin<Box<dyn Future<Output = ()> + '_>>)
         .collect();
     all(running).await
 }
 
-async fn run_lane<P: Produce>(producer: &P, lane: &mut Lane, records: &[Record]) {
+async fn run_lane<P: Produce>(producer: &P, lane: &mut Lane, records: &[Record], untimed: &[bool]) {
     lane.held = None;
     while let Some(request) = lane.queue.front() {
-        let chosen: Vec<Record> = request.iter().map(|&i| records[i].clone()).collect();
+        // a record with no time takes the time of this try (point 5), so a
+        // hold does not age it
+        let now = Utc::now();
+        let chosen: Vec<Record> = request
+            .iter()
+            .map(|&i| {
+                let mut record = records[i].clone();
+                if untimed[i] {
+                    record.timestamp = now;
+                }
+                record
+            })
+            .collect();
         let answer = producer.produce(lane.part, chosen).await;
         match answer {
             Ok(offsets) => {
@@ -1007,14 +1042,14 @@ mod tests {
         // partition 0's second request of three fails once, as a leader that moved
         let fake = Fake::new(|part, _, try_| if part == 0 && try_ == 2 { Err(Refused::Again("NotLeaderOrFollower".into())) } else { Ok(()) });
         let rt = rt();
-        rt.block_on(send(&fake, &mut batch.lanes, &batch.records));
+        rt.block_on(send(&fake, &mut batch.lanes, &batch.records, &batch.untimed));
         let round = batch.settle_round();
         assert_eq!(round.held, [(0, "NotLeaderOrFollower".to_string())]);
         assert_eq!((round.records, round.errors), (4, 1), "the first request of each partition is written");
         assert_eq!(batch.unsent(), 3);
         // the hold: nothing after the request held went out
         assert_eq!(*fake.requests.borrow(), [(0, values(&["0", "1"])), (1, values(&["5", "6"])), (0, values(&["2", "3"]))]);
-        rt.block_on(send(&fake, &mut batch.lanes, &batch.records));
+        rt.block_on(send(&fake, &mut batch.lanes, &batch.records, &batch.untimed));
         let round = batch.settle_round();
         assert!(round.held.is_empty() && round.records == 3, "{round:?}");
         let requests = fake.requests.borrow().clone();
@@ -1043,7 +1078,7 @@ mod tests {
                 Ok(())
             }
         });
-        rt().block_on(send(&fake, &mut batch.lanes, &batch.records));
+        rt().block_on(send(&fake, &mut batch.lanes, &batch.records, &batch.untimed));
         let round = batch.settle_round();
         assert_eq!((round.records, round.refused, round.held.len()), (5, 1, 0));
         let written: Vec<Vec<String>> =
@@ -1073,7 +1108,7 @@ mod tests {
                 Err(Refused::Unknown("UnknownTopicOrPartition".into()))
             }
         });
-        rt().block_on(send(&fake, &mut batch.lanes, &batch.records));
+        rt().block_on(send(&fake, &mut batch.lanes, &batch.records, &batch.untimed));
         let round = batch.settle_round();
         assert_eq!(round.login.as_deref(), Some("Sasl handshake failed"));
         assert!(round.unknown && round.held == [(1, "UnknownTopicOrPartition".to_string())], "{round:?}");
@@ -1093,12 +1128,56 @@ mod tests {
         let trace = context();
         let mut batch = batch_of(&envelopes, &data, &trace, 1, 0);
         let fake = Fake::new(|_, _, _| Ok(()));
-        rt().block_on(send(&fake, &mut batch.lanes, &batch.records));
+        rt().block_on(send(&fake, &mut batch.lanes, &batch.records, &batch.untimed));
         batch.settle_round();
         let outcomes = batch.outcomes("t");
         assert_eq!(outcomes[0], Settled::Sent(Some("t/0@0 · no time: the time of the produce".into())));
         assert!(matches!(&outcomes[1], Settled::Failed(Failed::Lasting(why)) if why.contains("before 1970")), "{:?}", outcomes[1]);
         assert_eq!(outcomes[2], Settled::Sent(Some("t/0@1".into())));
         assert_eq!(*fake.requests.borrow(), [(0, values(&["a", "c"]))]);
+    }
+
+    // A record with no time takes the time of each try (point 5): a hold
+    // does not age it. One with a time keeps it.
+    #[test]
+    fn a_record_with_no_time_takes_the_time_of_each_try() {
+        let envelopes = vec![Envelope::default(), Envelope { time: Some(7), ..Envelope::default() }];
+        let data = vec![b"a".to_vec(), b"c".to_vec()];
+        let trace = context();
+        let mut batch = batch_of(&envelopes, &data, &trace, 1, 0);
+        let times = RefCell::new(Vec::new());
+        let fake = Fake::new(|_, records: &[Record], try_| {
+            times.borrow_mut().push((records[0].timestamp.timestamp_millis(), records[1].timestamp.timestamp_millis()));
+            if try_ == 1 {
+                Err(Refused::Again("RequestTimedOut".into()))
+            } else {
+                Ok(())
+            }
+        });
+        let rt = rt();
+        let before = Utc::now().timestamp_millis();
+        rt.block_on(send(&fake, &mut batch.lanes, &batch.records, &batch.untimed));
+        batch.settle_round();
+        std::thread::sleep(Duration::from_millis(5));
+        rt.block_on(send(&fake, &mut batch.lanes, &batch.records, &batch.untimed));
+        batch.settle_round();
+        let times = times.borrow().clone();
+        assert_eq!(times.len(), 2, "{times:?}");
+        assert!(times[0].0 >= before && times[1].0 >= times[0].0 + 5, "each try its own time: {times:?}");
+        assert_eq!((times[0].1, times[1].1), (7, 7), "a message's own time stays");
+    }
+
+    // A topic made again with fewer partitions stops the unit; one that grew
+    // is written to from the next batch. A partition the metadata no longer
+    // lists reads the metadata again.
+    #[test]
+    fn fewer_partitions_stop_the_unit_and_more_are_taken() {
+        assert_eq!(parts_now("t", 3, 6), Ok(Some(6)));
+        assert_eq!(parts_now("t", 3, 3), Ok(None));
+        let fewer = parts_now("t", 6, 3).unwrap_err();
+        assert!(fewer.contains("went from 6 partitions to 3") && fewer.contains("deleted and made again"), "{fewer}");
+        let missing = KafkaError::InvalidResponse("Could not find metadata for partition 4 in topic \"t\"".into());
+        assert!(matches!(refusal(&missing), Refused::Unknown(_)));
+        assert!(matches!(refusal(&KafkaError::InvalidResponse("Expected a single topic in response, got 2".into())), Refused::Again(_)));
     }
 }

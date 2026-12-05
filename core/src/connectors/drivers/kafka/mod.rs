@@ -478,7 +478,7 @@ fn topic_parts(
     })?;
     match read {
         None => Ok(None),
-        Some(Ok(Some(t))) => parts_of(topic, &t.partitions).map(Some),
+        Some(Ok(Some(t))) => parts_of(topic, &t.partitions, driver).map(Some),
         Some(Ok(None)) => Err(format!("topic {topic} does not exist: {driver} creates no topic, and starts once it is there")),
         Some(Err(e)) => Err(format!("the metadata of topic {topic} cannot be read: {e}")),
     }
@@ -487,19 +487,19 @@ fn topic_parts(
 /// The partitions' count, from the indices the metadata lists: 0 to n-1,
 /// and at most MAX_PARTS. Any other list is a broker's error, refused: the
 /// share would walk up to the largest index, 2^31 of them at most.
-fn parts_of(topic: &str, partitions: &std::collections::BTreeSet<i32>) -> Result<u32, String> {
+fn parts_of(topic: &str, partitions: &std::collections::BTreeSet<i32>, driver: &str) -> Result<u32, String> {
     let n = partitions.len();
     let (Some(first), Some(last)) = (partitions.first(), partitions.last()) else {
         return Err(format!("topic {topic} has no partition"));
     };
     if n > MAX_PARTS {
-        return Err(format!("topic {topic} has {n} partitions: kafka-in reads a topic of {MAX_PARTS} at most"));
+        return Err(format!("topic {topic} has {n} partitions: {driver} takes a topic of {MAX_PARTS} at most"));
     }
     // distinct indices, as many as the count: 0 to n-1 when the first is 0
     // and the last n-1
     if *first != 0 || usize::try_from(*last).ok() != Some(n - 1) {
         return Err(format!(
-            "the metadata of topic {topic} lists {n} partitions from {first} to {last}, where a topic has 0 to {}: the broker's metadata is not one kafka-in can follow",
+            "the metadata of topic {topic} lists {n} partitions from {first} to {last}, where a topic has 0 to {}: the broker's metadata is not one {driver} can follow",
             n - 1
         ));
     }
@@ -683,7 +683,7 @@ async fn watch_topic(unit: Arc<Unit>, seen: Arc<AtomicU32>, fatal: Arc<Mutex<Opt
             _ = tokio::time::sleep(METADATA_EVERY) => {}
         }
         match tokio::time::timeout(partition::FETCH_BOUND, unit.client.describe_topic(topic)).await {
-            Ok(Ok(Some(t))) => match parts_of(topic, &t.partitions) {
+            Ok(Ok(Some(t))) => match parts_of(topic, &t.partitions, "kafka-in") {
                 Ok(parts) => {
                     seen.fetch_max(parts, Ordering::Relaxed);
                 }
@@ -792,7 +792,7 @@ mod tests {
     // metadata named, 2^31 at most.
     #[test]
     fn the_metadatas_partitions_are_checked() {
-        let parts = |list: &[i32]| parts_of("t", &list.iter().copied().collect());
+        let parts = |list: &[i32]| parts_of("t", &list.iter().copied().collect(), "kafka-in");
         assert_eq!(parts(&[0, 1, 2]), Ok(3));
         assert_eq!(parts(&[0]), Ok(1));
         assert_eq!(parts(&[]).unwrap_err(), "topic t has no partition");

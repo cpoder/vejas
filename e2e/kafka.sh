@@ -67,7 +67,8 @@
 #     had in hand only, each with its message's id; two instances share a
 #     subject, each message written once; partitions added to the topic are
 #     found and written to; a topic deleted under the sink is said, and the
-#     messages it held are written once the topic is back;
+#     messages it held are written once the topic is back; a topic made
+#     again with fewer partitions is said, and the unit starts again on them;
 #   - no password, client secret, token or key reaches a log, the events or
 #     the trace record.
 # It prints, for information, the records a second of one partition of LZ4
@@ -1494,6 +1495,33 @@ assert ns == list(range(50)), "%d records: %s" % (len(ns), ns[:60])' > "$S/gone.
     && ok "a topic deleted under the sink: said, and the 50 messages it held are written once the topic is back" \
     || ko "a topic deleted under the sink: $(cat "$S/gone.out"); $(grep -m1 "$P-gone" "$S/D.log")"
   stop D
+
+  # a topic made again with fewer partitions while the unit is idle: the
+  # unit says so and starts again on them, and each message is written once,
+  # each key in order
+  topic fewer 3
+  RF=$S/f
+  out_plain fewer out.fewer | DRIVER=kafka-out unit "$RF" out_fewer
+  start F "$RF" || exit 1
+  series out.fewer few 6 6
+  await_written fewer 6 30 || ko "$P-fewer before it is made again"
+  k kafka-topics.sh $BS --delete --topic "$P-fewer" 2>&1 | quiet > /dev/null
+  for _ in $(seq 60); do k kafka-topics.sh $BS --list 2>/dev/null | matches -x "$P-fewer" || break; sleep 0.5; done
+  for _ in $(seq 20); do topic fewer 1; k kafka-topics.sh $BS --list 2>/dev/null | matches -x "$P-fewer" && break; sleep 1; done
+  series out.fewer fewer 30 6
+  await_written fewer 30 90 && await_settled out_fewer 30 || ko "$P-fewer once it is made again"
+  kread fewer | python3 -c 'import json, sys
+seen = {}
+for l in sys.stdin:
+    r = json.loads(l)
+    seen.setdefault(r["key"], []).append(json.loads(r["payload"])["n"])
+ns = sorted(n for v in seen.values() for n in v)
+assert ns == list(range(30)), "%d records: %s" % (len(ns), ns)
+for k, v in seen.items():
+    assert v == sorted(v), (k, v)' > "$S/fewer.out" 2>&1 && grep -q -F "topic $P-fewer went from 3 partitions to 1" "$S/F.log" \
+    && ok "a topic made again with fewer partitions: said, the unit starts again on them, and the 30 messages are written, each key in order" \
+    || ko "a topic made again with fewer partitions: $(cat "$S/fewer.out"); $(grep -m1 "partitions" "$S/F.log")"
+  stop F
 fi
 
 echo
