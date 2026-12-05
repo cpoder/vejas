@@ -70,4 +70,18 @@ Operational notes that matter:
   them with no letter. Set the key to the offset after the `last_offset`
   its letter gives, or, when the letter says `unknown`, to the first
   offset of the batch that follows it in the segment.
+- **The probe and the topology of a `kafka-in` unit** (ADR-0044, point 6).
+  The connector's test, from the panel, `POST /connectors/test`, the CLI or
+  the MCP tool, connects, logs in and reads the topic's metadata, then says
+  for each partition where its commit in `VEJAS_OFFSETS` stands: within the
+  log with how far behind, below the log start with the records lost to
+  retention, past the high watermark, or not committed yet. A wrong
+  password, a missing topic and a broker that does not answer each fail
+  with their own message, after one try. The probe commits nothing, joins
+  no consumer group, takes no lease and makes no topic or bucket, so it
+  can test a unit that runs, or one in a package that is not enabled. In
+  `/topology`, the unit shows its topic, the instance that holds each
+  partition's lease, and the lag of each partition the instance holds; the
+  lag of the others is on the instance that holds them. A public page
+  shows the topic alone.
 - Recipes: [`mqtt_source`… `mq_sink`](https://github.com/cpoder/vejas/tree/master/docs/examples/connectors) — env families in each `.env.example`.

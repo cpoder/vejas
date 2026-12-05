@@ -42,6 +42,11 @@
 #     the partition, which says so with the key to move, and moving it gets
 #     the partition going; a first batch whose length field goes past the
 #     response holds the partition with one letter, and no fetch fails;
+#   - the probe of a unit says where each partition's commit stands (within
+#     the log, below its start with the records lost, past its end, not
+#     committed yet), says a wrong password once, a missing topic and a
+#     broker that does not answer, and writes nothing; the topology of two
+#     instances names each partition's holder, and the lag of those held;
 #   - no password, client secret, token or key reaches a log, the events or
 #     the trace record.
 # It prints, for information, the records a second of one partition of LZ4
@@ -880,6 +885,116 @@ for _ in $(seq 20); do
 done
 [ "$LAG" = 0 ] && ok "seg: vejas_kafka_lag 0" || ko "seg: lag ${LAG:-none}"
 stop R
+
+# ------------------------------- phase 8: the probe, and the topology
+echo "== phase 8: the probe of a unit, and the topology of two instances"
+RP=$S/p
+probe() { # instance file: what POST /connectors/test answers, as `ok <detail>` or `failed <detail>`
+  curl -s -m 60 -X POST "http://127.0.0.1:${PORT[$1]}/connectors/test" -H 'Content-Type: application/json' \
+    -d "{\"file\":\"$2\"}" | python3 -c 'import json, sys
+v = json.load(sys.stdin)
+print(("ok " if v.get("ok") else "failed ") + str(v.get("detail")))'
+}
+topic probed 4
+many probed 40 none --repeating-keys 8
+plain probed probed | unit "$RP" probed_in
+# units no instance runs, their package not enabled: the probe still reads them
+I=$RP/packages/idle
+mkdir -p "$I"
+echo 'ENABLED = false' > "$I/package.vjs"
+topic aged 1
+many aged 10 none
+printf '{"partitions":[{"topic":"%s-aged","partition":0,"offset":6}],"version":1}' "$P" \
+  | docker exec -i "$KNAME" sh -c 'cat > /tmp/vejas-e2e-delete.json'
+k kafka-delete-records.sh $BS --offset-json-file /tmp/vejas-e2e-delete.json 2>&1 | quiet > /dev/null
+topic short 1
+many short 3 none
+plain aged aged | unit "$I" aged
+plain short short | unit "$I" short
+plain probed fresh | unit "$I" fresh
+plain absent absent | unit "$I" absent
+unit "$I" wrong <<V
+BROKERS = "$KAFKA_SASL_PLAINTEXT"
+SECURITY = "SASL_PLAINTEXT"
+SASL_MECHANISM = "SCRAM-SHA-256"
+USERNAME = "alice"
+PASSWORD = secret("kafka/wrong")
+TOPIC = "$P-probed"
+SUBJECT = "kafka.wrong"
+V
+printf 'BROKERS = "127.0.0.1:%s"\nTOPIC = "%s-probed"\nSUBJECT = "kafka.nowhere"\n' "$(free_port)" "$P" | unit "$I" nowhere
+nats -s "$URL" kv put VEJAS_OFFSETS "kafka.connector=3Aidle=3Aaged.$P-aged.0" 2 > /dev/null || ko "aged: no offset stored"
+nats -s "$URL" kv put VEJAS_OFFSETS "kafka.connector=3Aidle=3Ashort.$P-short.0" 9 > /dev/null || ko "short: no offset stored"
+start P1 "$RP" || exit 1
+start P2 "$RP" || exit 1
+for _ in $(seq 60); do
+  [ "$(metric P1 vejas_kafka_partitions_held probed_in)" = 2 ] && [ "$(metric P2 vejas_kafka_partitions_held probed_in)" = 2 ] && break
+  sleep 0.5
+done
+await_count probed 40 40 || ko "vx.kafka.probed"
+# a unit that runs, once its commits caught up
+for _ in $(seq 30); do
+  HEALTHY=$(probe P1 connectors/probed_in.vjs)
+  [ "$(grep -o ' 0 behind' <<< "$HEALTHY" | wc -l)" = 4 ] && break
+  sleep 0.5
+done
+if out=$(python3 -c '
+import re, sys
+said, topic = sys.argv[1], sys.argv[2]
+assert said.startswith("ok ") and f"topic {topic}, 4 partitions. " in said, said
+parts = re.findall(r"Partition (\d): offset (\d+) committed, within the log \(start 0, high watermark (\d+)\), 0 behind", said)
+assert [p for p, _, _ in parts] == ["0", "1", "2", "3"], said
+assert all(at == hw for _, at, hw in parts) and sum(int(at) for _, at, _ in parts) == 40, said
+' "$HEALTHY" "$P-probed" 2>&1); then ok "a running unit: its 4 partitions within the log, 40 records, none behind"; else ko "probed_in: $out"; fi
+AGED=$(probe P1 packages/idle/connectors/aged.vjs)
+matches -E "^ok .*Partition 0: offset 2 committed, below the log start 6: 4 records lost to retention$" <<< "$AGED" \
+  && ok "retention: offset 2 below the log start 6, 4 records lost" || ko "aged: $AGED"
+SHORT=$(probe P1 packages/idle/connectors/short.vjs)
+matches -E "^ok .*Partition 0: offset 9 committed, past the high watermark 3: .* again at 0$" <<< "$SHORT" \
+  && ok "past the end: offset 9 past the high watermark 3" || ko "short: $SHORT"
+FRESH=$(probe P1 packages/idle/connectors/fresh.vjs)
+[ "$(grep -o 'not committed yet' <<< "$FRESH" | wc -l)" = 4 ] && matches '^ok ' <<< "$FRESH" \
+  && ok "a unit that never ran: 4 partitions not committed yet" || ko "fresh: $FRESH"
+SINCE=$(date -u +%Y-%m-%dT%H:%M:%SZ); T=$SECONDS
+WRONG=$(probe P1 packages/idle/connectors/wrong.vjs)
+TOOK=$((SECONDS - T)); sleep 1
+REFUSED=$(docker logs --since "$SINCE" "$KNAME" 2>&1 | grep -c "Failed authentication" || true)
+if matches '^failed .* refused the login: ' <<< "$WRONG" && [ "$(grep -o 'refused the login' <<< "$WRONG" | wc -l)" = 1 ] \
+  && [ "$REFUSED" = 1 ] && [ "$TOOK" -lt 10 ]; then
+  ok "a wrong password: said once, one login the broker refused, in $TOOK s"
+else
+  ko "wrong: $WRONG; the broker refused $REFUSED logins; $TOOK s"
+fi
+ABSENT=$(probe P1 packages/idle/connectors/absent.vjs)
+matches "^failed topic $P-absent does not exist" <<< "$ABSENT" && ok "a missing topic: said" || ko "absent: $ABSENT"
+NOWHERE=$(probe P1 packages/idle/connectors/nowhere.vjs)
+matches -E '^failed no connection to 127\.0\.0\.1:[0-9]+' <<< "$NOWHERE" && ok "a broker that does not answer: said" || ko "nowhere: $NOWHERE"
+KEYS=$(nats -s "$URL" kv ls VEJAS_OFFSETS 2>/dev/null | grep -c "idle" || true)
+LEASES=$(nats -s "$URL" kv ls VEJAS_LEASES 2>/dev/null | grep -c "idle" || true)
+MADE=$(k kafka-topics.sh $BS --list 2>/dev/null | grep -c -x "$P-absent" || true)
+[ "$KEYS" = 2 ] && [ "$LEASES" = 0 ] && [ "$MADE" = 0 ] && ok "the probes wrote nothing: no commit, no lease, no topic" \
+  || ko "the probes wrote: $KEYS offset keys of the idle units, not 2; $LEASES lease keys; topic made $MADE"
+echo "  the probe's answers, for information:"
+for said in "$HEALTHY" "$AGED" "$SHORT" "$FRESH" "$WRONG" "$ABSENT" "$NOWHERE"; do echo "    $said"; done
+# the topology: each instance names the holder of every partition, and the
+# lag of those it holds
+curl -sf --max-time 3 "http://127.0.0.1:${PORT[P1]}/topology" > "$S/topo.P1"
+curl -sf --max-time 3 "http://127.0.0.1:${PORT[P2]}/topology" > "$S/topo.P2"
+if out=$(python3 -c '
+import json, sys
+views = {}
+for name, path in (("P1", sys.argv[2]), ("P2", sys.argv[3])):
+    unit = next(u for u in json.load(open(path))["connectors"] if u["name"] == "connector:probed_in")
+    k = unit["kafka"]
+    assert k["topic"] == sys.argv[1] and k["instance"] == name, k
+    assert [p["partition"] for p in k["partitions"]] == [0, 1, 2, 3], k
+    for p in k["partitions"]:
+        assert ("lag" in p) == (p["holder"] == name) and p.get("lag", 0) == 0, (name, p)
+    views[name] = [p["holder"] for p in k["partitions"]]
+assert views["P1"] == views["P2"] and sorted(views["P1"]) == ["P1", "P1", "P2", "P2"], views
+print(" ".join(f"{part} on {holder}" for part, holder in enumerate(views["P1"])))
+' "$P-probed" "$S/topo.P1" "$S/topo.P2" 2>&1); then ok "the topology on both instances: the topic, $out, lag 0 where held"; else ko "topology: $out"; fi
+stop P1; stop P2
 
 echo
 if [ "$FAILED" = 0 ]; then

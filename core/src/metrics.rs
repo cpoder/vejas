@@ -94,12 +94,23 @@ pub struct Kafka {
     pub out_of_order: u64,
     pub outside_log: u64,
     pub lag: std::collections::BTreeMap<u32, i64>,
+    /// The unit's place in the topology: its topic, its partitions, and who
+    /// holds each one's lease as this instance's view of the leases saw it
+    /// (None while the view cannot say).
+    pub topic: String,
+    pub parts: u32,
+    pub holders: Option<std::collections::BTreeMap<u32, String>>,
 }
 
 /// Change a kafka-in unit's counts.
 pub fn kafka(unit: &str, change: impl FnOnce(&mut Kafka)) {
     let mut map = units().lock().unwrap();
     change(map.entry(unit.to_string()).or_default().kafka.get_or_insert_with(Default::default));
+}
+
+/// A kafka-in unit's counts as they stand, for the topology.
+pub fn kafka_of(unit: &str) -> Option<Kafka> {
+    units().lock().unwrap().get(unit).and_then(|u| u.kafka.as_deref().cloned())
 }
 
 static UNITS: OnceLock<Mutex<HashMap<String, Unit>>> = OnceLock::new();
