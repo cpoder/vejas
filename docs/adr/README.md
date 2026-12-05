@@ -32,7 +32,7 @@ the old one.
 | [0019](0019-rules-view-read-only-projection.md) | Rules-view: read-only rule projection (N1/N2/N3 doctrine) | Accepted |
 | [0020](0020-clustering-zero-downtime.md) | Clustering & zero-downtime: competing durables + KV singleton leases | Accepted |
 | [0021](0021-versioning-canary-timetravel.md) | Versioning, canary & time-travel (cluster-wide promotion) | Accepted |
-| [0022](0022-kafka-connector-exec-bridge.md) | Kafka connector: exec-bridge over kcat (offsets in our KV) | Accepted |
+| [0022](0022-kafka-connector-exec-bridge.md) | Kafka connector: exec-bridge over kcat (offsets in our KV) | Superseded by 0044, except for Kerberos |
 | [0023](0023-ibm-mq-transactional-connector.md) | IBM MQ: first-class transactional connector (destructive get, syncpoint) | Accepted |
 | [0024](0024-proposal-queue.md) | The proposal queue: governed change, from agents and the fleet | Accepted, amended by 0045 |
 | [0025](0025-mqtt-hand-rolled-sync-client.md) | MQTT: hand-rolled sync client (3.1.1, QoS 0/1, in-binary) | Accepted |
@@ -53,7 +53,7 @@ the old one.
 | [0041](0041-the-playground.md) | The playground: the language in the browser, and a live runtime shown read-only | Accepted (partial) |
 | [0042](0042-an-emit-carries-a-key-headers-and-a-time.md) | An emit carries a key, headers and a time, and a flow reads those of its message | Accepted (partial), amended by 0043: built but for IBM MQ message properties |
 | [0043](0043-an-emit-has-an-id-and-its-options-are-never-dropped-in-silence.md) | An emit has an id that drops its duplicates, and its options are never dropped in silence | Accepted (partial): built but for IBM MQ message properties |
-| [0044](0044-the-runtime-speaks-kafka-itself.md) | The runtime speaks Kafka itself, on a pure-Rust client | Accepted, not built yet |
+| [0044](0044-the-runtime-speaks-kafka-itself.md) | The runtime speaks Kafka itself, on a pure-Rust client | Accepted (partial): steps 1 to 5 built |
 | [0045](0045-a-tool-that-acts-waits-for-a-human.md) | A tool reads at once, and a tool that acts waits for a human | Accepted, partly built |
 
 ## Template

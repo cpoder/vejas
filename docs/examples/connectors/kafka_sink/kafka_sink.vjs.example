@@ -1,28 +1,34 @@
-# connector: kafka_sink — produce bus messages to a Kafka topic (ADR-0022).
-# An exec-bridge over `kcat -P`: each message on SUBJECT is piped to the child's
-# stdin and produced. The full auth matrix rides librdkafka in the child. A sink
-# is a durable pull consumer, so it is competing-safe — N instances share the
-# load for free (ADR-0020), no lease needed. Subjects in: vx.kafka.orders.out ·
-# out: (Kafka) · secrets: kafka/username, kafka/password.
+# connector: kafka_sink
+# Writes the messages of vx.kafka.orders.out to a Kafka topic with kafka-out,
+# the runtime's own Kafka client (ADR-0044): no C library. The instances that
+# run it share the subject's messages, and a message is acked once the broker
+# has the record, with the acks of all in-sync replicas. A key goes to the
+# partition the Java client gives it. The record carries the message's
+# headers in order, its id in Vejas-Emit-Id for a consumer to drop a copy,
+# and its time, or the time of the produce. A record the broker refuses for
+# good is a dead letter with the broker's reason. The connector's test (the
+# panel, POST /connectors/test) logs in and reads the topic's partitions,
+# and writes nothing. Subjects in: vx.kafka.orders.out · out: (Kafka) ·
+# secrets: kafka/username, kafka/password.
 #
-# Needs `kcat` and `jq` on the host. Exotic feature? Change CMD; the core is
-# untouched. High produce volume wants a batching wrapper (kcat reads many
-# stdin lines per invocation) — see ADR-0022.
-driver "exec-sink"
+# kafka-out makes no topic: it starts once the topic is there. A cluster that
+# requires Kerberos is written through kcat and the exec drivers (the book,
+# Connectors, "Exec bridges").
+driver "kafka-out"
 
-# `-P` produce; the message body arrives on stdin, one record produced to the
-# topic. `-X …` carries the same auth as the source. The key a flow set on its
-# emit becomes the record's key (`-k`), each header a record header (`-H`,
-# its name and value quoted by jq). The headers go on kcat's command line,
-# which `ps` shows on the host: set none there that a host user must not
-# read. kcat has no option for a record's time: a record takes the time it
-# is produced, or the time it is appended, as the topic says.
-CMD = "set --; if [ -n \"${VEJAS_HEADERS:-}\" ]; then eval \"set -- $(printf '%s' \"$VEJAS_HEADERS\" | jq -r 'to_entries | map(\"-H \" + ((.key + \"=\" + .value) | @sh)) | join(\" \")')\"; fi; exec kcat -P -b broker-1.example.com:9093,broker-2.example.com:9093 -t orders.enriched -X security.protocol=SASL_SSL -X sasl.mechanisms=SCRAM-SHA-256 -X sasl.username=$KAFKA_USER -X sasl.password=$KAFKA_PASS ${VEJAS_KEY+-k \"$VEJAS_KEY\"} \"$@\""
+BROKERS = "broker-1.example.com:9093,broker-2.example.com:9093"
+TOPIC = "orders.enriched"
+SUBJECT = "vx.kafka.orders.out"
 
-# What CMD reads beside the body (ADR-0043): a flow that sets a time on this
-# subject does not start, as nothing here would send it.
-OPTIONS = "key,headers"
+# SASL over TLS. A cluster whose certificate a private CA signed names that
+# CA's PEM file, for example CA = "/etc/vejas/kafka-ca.pem"; without CA the
+# public roots are trusted. SASL_MECHANISM can also be PLAIN, SCRAM-SHA-512,
+# or OAUTHBEARER with TOKEN_URL, CLIENT_ID and CLIENT_SECRET.
+SECURITY = "SASL_SSL"
+SASL_MECHANISM = "SCRAM-SHA-256"
+USERNAME = secret("kafka/username")
+PASSWORD = secret("kafka/password")
 
-SUBJECT = "kafka.orders.out"
-
-ENV = {"KAFKA_USER": secret("kafka/username"), "KAFKA_PASS": secret("kafka/password")}
+# COMPRESSION is lz4 by default, or none, gzip, snappy or zstd. BATCH is the
+# most messages one round takes from the bus: 500 by default, 1000 at most.
+COMPRESSION = "lz4"

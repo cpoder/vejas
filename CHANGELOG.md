@@ -178,8 +178,22 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   over TLS. Its `broker.sh` runs one Apache Kafka node, its `dataflow.sh`
   writes one record and waits for it on the bus, and the admission
   requires a green probe first. Its stated exception goes, and the kcat
-  source example left the catalog for the Kerberos route. `kafka_sink`
-  stays on kcat until `kafka-out`.
+  source example left the catalog for the Kerberos route.
+- **The `kafka_sink` recipe is a manifest on `kafka-out`, certified against
+  a real broker** (ADR-0044, step 5). It logs in with SCRAM-SHA-256 over
+  TLS. Its `broker.sh` makes the topic on one Apache Kafka node, and its
+  `dataflow.sh` sends one bus message and reads the record back from the
+  topic: the key, the value and `Vejas-Emit-Id`. Its stated exception goes,
+  and no kcat recipe is left in the catalog. The kcat sink joins the
+  Kerberos route in `docs/examples/kafka-kerberos`, behind `kcat-sink.sh`,
+  which refuses an empty body and a body with a line break: kcat would
+  write no record for the first and one record a line for the second, and
+  exit 0 for both. Its command sets `partitioner=murmur2_random`, which puts
+  a key where the Java client and `kafka-out` put it, and `e2e/kafka.sh`
+  phase 11 runs it. Ubuntu's kcat 1.7.1, with librdkafka 2.3.0, failed a
+  SCRAM-SHA-256 login to Apache Kafka 4.4.0 that `kafka-in` and `kafka-out`
+  passed, so SCRAM goes through `kafka-out`. ADR-0022 is superseded by
+  ADR-0044, except for Kerberos.
 - **Breaking: the Varpulis engine moves from 9d53204 to ea82701**
   (varpulis #338 to #341). A detect that loaded may now be refused at load,
   and one that runs may give other results. Run `vejas-runtime vpl-check`

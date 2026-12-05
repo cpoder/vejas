@@ -6,7 +6,7 @@ spike-then-decide per broker (ADRs 0022, 0023, 0025, 0026, 0027):
 | Broker | Shape | Why |
 |---|---|---|
 | **MQTT** | Hand-rolled 3.1.1 client, in-binary | The protocol is small; QoS 1 maps our at-least-once natively (source holds PUBACK until the bus confirms; sink acks the bus after PUBACK). Measured: 2 285 rt/s through a real mosquitto, QoS 1 both ways. |
-| **Kafka** | Source: `kafka-in`, in-binary. Sink: `kafka-out`, in-binary | The source is the runtime's own client (ADR-0044): no consumer group, the topic's partitions shared among the instances under leases, offsets in `VEJAS_OFFSETS` committed once the bus confirms. Certified against a real Apache Kafka in CI. A cluster that requires Kerberos is read with kcat through the [exec drivers](exec.md). `kafka-out` writes with the same client; the `kafka_sink` recipe still runs over kcat (ADR-0022) until it moves to `kafka-out`. |
+| **Kafka** | Source: `kafka-in`, in-binary. Sink: `kafka-out`, in-binary | The source is the runtime's own client (ADR-0044): no consumer group, the topic's partitions shared among the instances under leases, offsets in `VEJAS_OFFSETS` committed once the bus confirms. Certified against a real Apache Kafka in CI. `kafka-out` writes with the same client, and the `kafka_sink` recipe stands on it, certified the same way. A cluster that requires Kerberos is read and written with kcat through the [exec drivers](exec.md). |
 | **AMQP / RabbitMQ** | First-class binary, pure Rust | amiquip (sync) + TLS via rustls over its mio loop — no OpenSSL anywhere. Consume→pub-ack→ack; publish→confirm→ack. Certified against a real RabbitMQ in CI. |
 | **IBM MQ** | First-class transactional binary | The no-loss guarantee is an *ordering*: MQGET under syncpoint → bus pub-ack → MQCMIT, in one process. Hand-declared MQI FFI, `dlopen` at runtime — builds with no MQ installed. MQCSP user/password auth. Verified live against a real queue manager: ordered drain, sink, and a bus-outage backout with zero loss. |
 | **Pulsar** | Deferred, documented | The client crate imposes tokio + OpenSSL as hard deps and ~233 crates — the highest cost of the wave for the least established demand. The build path is written down for when a real user asks (ADR-0027). |
@@ -30,11 +30,8 @@ Operational notes that matter:
   and a sink sends on the headers it let in only when a flow sets them. A
   value past AMQP's 255 bytes never closes the connection, and both ends open
   theirs again after a loss. The IBM MQ bridge puts the body alone for now and says once which parts it did
-  not put. MQTT 3.1.1 has no headers. The `kafka_sink` recipe says
-  `OPTIONS = "key,headers"` and passes the key as `kcat -k` and each header
-  as `-H name=value`, quoted by `jq`. The headers are on kcat's command
-  line, which `ps` shows on the host. `kcat` has no option for a record's
-  time: a flow that sets one on the recipe's subject does not start.
+  not put. MQTT 3.1.1 has no headers. `kafka-out` writes the key, each header in
+  order and the time, and the emit's id as `Vejas-Emit-Id`.
 - **AMQP refusals**: a sink publishes every message mandatory, so one that
   no queue takes comes back with 312 NO_ROUTE, goes again a second later,
   and is a dead letter after 5 deliveries. A broker `basic.nack` comes again

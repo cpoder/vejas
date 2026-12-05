@@ -11,7 +11,7 @@ escalating need (ADR-0007/0011):
    `vejas_drivers` MCP tool.
 2. **An exec bridge** — `exec-source` / `exec-sink` / `exec-stream-source`
    / `rpc:exec` run a child program in any language over stdio. A Kafka
-   cluster that requires Kerberos is read this way, with kcat
+   cluster that requires Kerberos is read and written this way, with kcat
    ([Exec bridges](../connectors/exec.md)); the generic offset-resume
    (`OFFSET_KV`) gives publish-before-commit resume in our KV,
    kill -9-proof (CI-tested).

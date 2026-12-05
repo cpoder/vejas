@@ -38,12 +38,14 @@ What a stop does not reach:
 
 ## A Kafka cluster that requires Kerberos
 
-`kafka-in`, the runtime's own Kafka client (ADR-0044), logs in with PLAIN,
-SCRAM, OAUTHBEARER or a client certificate. Kerberos (SASL GSSAPI) needs a
-C library the runtime does not carry, so a cluster that requires it is read
-with `kcat` through `exec-stream-source`. The example is in
+`kafka-in` and `kafka-out`, the runtime's own Kafka client (ADR-0044), log
+in with PLAIN, SCRAM, OAUTHBEARER or a client certificate. Kerberos (SASL
+GSSAPI) needs a C library the runtime does not carry, so a cluster that
+requires it is read with `kcat` through `exec-stream-source`, and written
+with `kcat` through `exec-sink`. The examples are in
 [`docs/examples/kafka-kerberos`](https://github.com/cpoder/vejas/tree/master/docs/examples/kafka-kerberos):
-the manifest `kafka_orders_p0.vjs.example` and the script `kcat-source.sh`.
+the manifests `kafka_orders_p0.vjs.example` and `kafka_orders_out.vjs.example`,
+and the scripts `kcat-source.sh` and `kcat-sink.sh`.
 
 The driver keeps one offset for a command, so a manifest reads one
 partition, which kcat's `-p` names. A topic of six partitions takes six
@@ -67,9 +69,39 @@ with `kinit` and the keytab, and renews it. The bus gets kcat's JSON
 envelope: the record's value is its `payload` field, a string, beside its
 `topic`, `partition`, `offset`, `key` and `ts`.
 
-CI runs the example's command through the driver against a real broker,
-without Kerberos (`e2e/kafka.sh`, phase 9). A pinned partition and a topic
-of one partition reach the bus with their commits. The command without
-`-p` on a topic of three partitions is refused at each start and puts
-nothing on the bus. The Kerberos login itself is not tested in CI: check
-it against your cluster before production.
+`exec-sink` runs the command once for each message, the body on its
+standard input, and acks the message when the command exits 0. `kcat -P`
+writes one record for each line of its input, and on an empty input it
+writes nothing and exits 0: a body with a line break would be several
+records, and an empty body would be acked with no record. `kcat-sink.sh`
+starts kcat, and refuses both, with the reason in the runtime's log. A
+refused message is delivered again, then becomes a dead letter with the
+reason:
+
+```text
+kcat-sink.sh: refused: the body holds a line break, and kcat -P writes one record for each line, so the message would be several records.
+```
+
+The sink's command passes the key a flow set on its emit as `-k`, and each
+header as `-H name=value`, quoted by `jq`: they are on kcat's command
+line, which `ps` shows on the host. kcat has no option for a record's
+time, so a flow that sets one on the subject does not start.
+`-X partitioner=murmur2_random` puts a key on the partition the Java client
+and `kafka-out` give it. Without it, in a check by hand, librdkafka's
+default partitioner put 12 keys out of 13 on another partition of a topic
+of 7.
+
+For SCRAM, use `kafka-out`. Ubuntu's kcat 1.7.1, with librdkafka 2.3.0,
+failed a SCRAM-SHA-256 login over SASL_PLAINTEXT to Apache Kafka 4.4.0 that
+`kafka-in` and `kafka-out` passed with the same user and password. The
+broker answered that the credentials were invalid.
+
+CI runs the examples' commands through their drivers against a real
+broker, without Kerberos (`e2e/kafka.sh`, phases 9 and 11). A pinned
+partition and a topic of one partition reach the bus with their commits.
+The command without `-p` on a topic of three partitions is refused at each
+start and puts nothing on the bus. The sink's command puts 40 keys each on
+the partition the Java producer and `kafka-out` gave it, with its header,
+and its guard refuses an empty body and a body of two lines, with no
+record written. The Kerberos login itself is not tested in CI: check it
+against your cluster before production.
