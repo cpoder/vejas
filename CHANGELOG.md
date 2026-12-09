@@ -172,6 +172,45 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   unless its step ends with its alias). `e2e/detect/run.sh` D10 checks
   them on the bus.
 
+### Changed — detects, from the Varpulis engine (varpulis #343, #345)
+
+The Varpulis engine moves from 534fc96 to c7d2344. A detect that loaded
+still loads. Some judge their events otherwise, as below. The detects of
+the demo, of the book and of the e2e suites give the results they gave.
+
+- **A sequence no longer takes a step stamped before its run's latest
+  event.** In `Login as l -> Payment where user == l.user as p`, a
+  `Payment` stamped before its run's `Login` does not follow it, whatever
+  the order they arrive in; it was taken, and passed the `.within()`. Two
+  events at the same time are in order, by arrival. Such an event can still
+  start a run, and a run whose latest event is not later than it can still
+  take it. The operands of an `and` come in either order, both at or after
+  the step before the `and`, and a `NOT` is not cancelled by an event
+  stamped before the step it follows. A snapshot taken by the earlier
+  engine restores, and its runs go by the times of the events they hold.
+- **A time outside the years 1677 to 2262 is read as unreadable**, in every
+  accepted form: `ts` or `timestamp` in epoch milliseconds, `@timestamp`,
+  `timestamp`, `UtcTime` or `TimeCreated` in RFC 3339. The field gives no
+  time, as a field in no accepted form does, and the next one is read. An
+  event left with none takes its message's record time
+  (`times_unreadable_replaced`), or else goes at the latest time the unit
+  has read, marked `@time_unreadable` (`times_unreadable`), and moves no
+  clock. Such a time was taken before: an `@timestamp` in the year 3000
+  moved the unit's clocks to the year 3000. A `Vejas-Time` outside these
+  years already counted as none.
+- **A deadline past the range never expires.** A `.within()` or an absence
+  whose deadline would fall after 2262 waits at the last instant of the
+  range, which no event's time passes, and a snapshot keeps it there.
+- **A `timer()` whose next fire would fall after 2262 does not fire**, and
+  the unit does not wait on it.
+- **A new loss kind, `sequence_steps_out_of_order`**: the events a
+  sequence's runs did not take because they were stamped before the run's
+  latest event, when a run could have taken them in a step. It is on
+  `/metrics`, in `/topology`, on the log and in the `losses` event, as the
+  other kinds are, and it is said, not only counted. A detect that merges
+  a source with no time field and a stamped source that lags sees it grow:
+  the detects page says how to stamp every source.
+
 ### Changed
 - **A detect unit takes an event's time from its message's record time**
   (ADR-0044, step 6). The order is now: the message's `Vejas-Time` when
