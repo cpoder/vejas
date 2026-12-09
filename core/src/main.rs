@@ -5341,26 +5341,80 @@ impl ClockWatch {
     }
 }
 
+/// The time a message's headers give a detect unit's engine (ADR-0044, point
+/// 4), from the values of `Vejas-Time` and `Vejas-Time-Source`, read as the
+/// connector crate reads every envelope's (`envelope::time_of`):
+///
+/// - `Vejas-Time` with `Vejas-Time-Source: field` overrides the payload: the
+///   operator named that field at the source (kafka-in's `TIME_FIELD`), and
+///   the choice wins over the time fields the payload happens to carry;
+/// - `Vejas-Time` alone, the record's time, is a fallback: it comes after the
+///   payload's time fields and before the arrival time;
+/// - no header, or a value that is not an integer, gives no time: the
+///   payload's fields, then the arrival time, as before. A header never
+///   fails a message or makes a dead letter of it;
+/// - a record's time below 0 gives none, as kafka-in reads a record's (Kafka
+///   writes -1 for no time). A time read from a field counts whatever its
+///   sign: it was a time in the payload;
+/// - a time outside the engine's clocks, years 1677 to 2262, gives none.
+///
+/// Who can set them: a flow cannot set `Vejas-Time-Source`, a name of the
+/// runtime's that an emit's options refuse at load (`vjs.rs`,
+/// `a_literal_options_doc_is_checked_before_the_run`). It can set
+/// `Vejas-Time`, an emit's `time`, which is a fallback. Anything that
+/// publishes on the bus directly can set both: that is the bus's trust
+/// boundary, the one that already lets it publish any event a detect reads.
+fn time_hint(time: Option<&str>, source: Option<&str>) -> varpulis_engine::TimeHint {
+    use varpulis_engine::{DateTime, TimeHint};
+    let hint = match vejas_connector::envelope::time_of(time, source) {
+        (Some(ms), true) => DateTime::from_timestamp_millis(ms).map(TimeHint::Override),
+        (Some(ms), false) if ms >= 0 => DateTime::from_timestamp_millis(ms).map(TimeHint::Fallback),
+        _ => None,
+    };
+    hint.unwrap_or_default().in_range()
+}
+
 /// A detect unit (ADR-0031): a VPL program run by the embedded Varpulis engine.
 ///
-/// One durable pull consumer per `.from()` subject, each on a thread of its
-/// own that feeds one channel; the engine runs on this thread, in event time,
-/// over the merged arrival order. Emits are published before the messages
+/// One durable pull consumer per unit, over every `.from()` subject, read by
+/// one thread into one channel; the engine runs on this thread, in event
+/// time, over the stream's order. Emits are published before the messages
 /// that caused them are acked (ADR-0002), exactly as a flow's are. An emit
 /// whose stream has a `.to(<connector>, topic: "...")` goes to that subject;
 /// one without goes to `<subject root>.detect.<unit>.<stream>`.
 ///
 /// Payloads follow the Varpulis connectors' rules: a string `event_type`
-/// names the event type, else the `.from()` binding's; the first of
-/// `@timestamp`, `ts`, `timestamp`, `UtcTime` and `TimeCreated` that holds a
-/// time in its form is the event's time (the detects page lists the forms),
-/// and every `.within()` and window is judged against it, not the clock.
+/// names the event type, else the `.from()` binding's. An event's time is
+/// taken in this order (ADR-0044, point 4), and every `.within()` and window
+/// is judged against it, not the clock:
 ///
-/// State (windows, open sequences) lives in the engine and is lost on a
-/// crash until the snapshot-and-resume of ADR-0031 points 4–5 lands: after
-/// a `kill -9`, redelivered messages replay into an empty engine. A
-/// stateless detection (a threshold, a filter) loses nothing today; a
-/// sequence can miss the matches that straddle the crash.
+/// 1. the message's `Vejas-Time` when its `Vejas-Time-Source` is `field`:
+///    the operator named that field at the source (kafka-in's `TIME_FIELD`),
+///    and the choice wins over the names a payload happens to use;
+/// 2. the first of the payload's `@timestamp`, `ts`, `timestamp`, `UtcTime`
+///    and `TimeCreated` that holds a time in its form (the detects page lists
+///    the forms);
+/// 3. the message's `Vejas-Time`, the record's time, so that a backlog read
+///    after an outage keeps its order and spacing;
+/// 4. the arrival time.
+///
+/// A payload whose time fields hold no time in their forms takes the
+/// record's time when the message has one, counted in
+/// `times_unreadable_replaced`; without one it goes at the latest time the
+/// unit has read, marked `@time_unreadable` and counted in
+/// `times_unreadable`. [`time_hint`] reads the two headers, and says who can
+/// set them. They are stored in the stream with the message, so a replay
+/// reads the same times and gives the same alerts.
+///
+/// The unit's own emits carry no `Vejas-Time` (`hold_alerts` publishes the
+/// payload and the trace): a detect that reads another's alerts takes each
+/// one's time from its `timestamp`, the time its pattern completed, and an
+/// alert marked `@time_unreadable` stays marked.
+///
+/// State (windows, open sequences) lives in the engine. A unit with state
+/// snapshots it and, after a crash, restores the snapshot and replays what
+/// was acked since (ADR-0031, points 4 and 5); a stateless one (a
+/// threshold, a filter) resumes at its ack floor, as a flow does.
 fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
     let url = env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into());
     let stream = env::var("VEJAS_STREAM").unwrap_or_else(|_| "VEJAS".into());
@@ -5740,8 +5794,14 @@ fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
                             let start_nanos = metrics::now_nanos();
                             // The program decodes the payload itself: its decoder
                             // interns field names and event types once per program,
-                            // not once per message (21.6 → 5.4 µs an event).
-                            let fed = program.feed_json(event_type, &msg.data);
+                            // not once per message (21.6 → 5.4 µs an event). The
+                            // time the message's headers give is weighed with the
+                            // payload's own in the same pass (ADR-0044, point 4).
+                            let hint = time_hint(
+                                msg.header(vejas_connector::envelope::TIME),
+                                msg.header(vejas_connector::envelope::TIME_SOURCE),
+                            );
+                            let fed = program.feed_json_with_time(event_type, &msg.data, hint);
                             losses.report(&handle.spec.name, &program, &js, &subj_root);
                             match fed {
                                 Err(varpulis_engine::Error::Event(e)) => {
@@ -11518,6 +11578,73 @@ mod tests {
         let beat = "stream Beat = timer(1s)\n    .emit(kind: \"beat\")\n";
         let program = compile_detect(beat).unwrap();
         assert!(program.has_timers() && program.sources().is_empty());
+    }
+
+    #[test]
+    fn a_messages_headers_give_its_time_in_the_order_of_adr_0044() {
+        use varpulis_engine::{DateTime, TimeHint};
+        let t = "1790000000000";
+        // no header: the payload's fields, then the arrival time
+        assert_eq!(time_hint(None, None), TimeHint::None);
+        // the record's time comes after the payload's fields
+        assert_eq!(time_hint(Some(t), None), TimeHint::Fallback(at(0)));
+        assert_eq!(time_hint(Some(" 1790000000000 "), Some("payload")), TimeHint::Fallback(at(0)));
+        // a time the operator named a field for comes before them
+        assert_eq!(time_hint(Some(t), Some("field")), TimeHint::Override(at(0)));
+        assert_eq!(time_hint(Some(t), Some(" FIELD ")), TimeHint::Override(at(0)));
+        // garbage is no time, and never an error; the source alone is none
+        for bad in ["", "yesterday", "1.5e12", "1790000000000ms", "2026-09-21T14:13:20Z", "99999999999999999999"] {
+            assert_eq!(time_hint(Some(bad), None), TimeHint::None, "{bad}");
+            assert_eq!(time_hint(Some(bad), Some("field")), TimeHint::None, "{bad}");
+        }
+        assert_eq!(time_hint(None, Some("field")), TimeHint::None);
+        // a record's time below 0 is none, as kafka-in reads Kafka's -1; a
+        // field's is a time all the same
+        assert_eq!(time_hint(Some("-1"), None), TimeHint::None);
+        let day_before = DateTime::from_timestamp_millis(-86_400_000).unwrap();
+        assert_eq!(time_hint(Some("-86400000"), Some("field")), TimeHint::Override(day_before));
+        // past the engine's clocks, years 1677 to 2262, though chrono reads it:
+        // the year 3000, the year 1600, and what chrono cannot read
+        assert!(DateTime::from_timestamp_millis(32_503_680_000_000).is_some());
+        assert_eq!(time_hint(Some("32503680000000"), None), TimeHint::None);
+        assert_eq!(time_hint(Some("32503680000000"), Some("field")), TimeHint::None);
+        assert_eq!(time_hint(Some("-11676096000000"), Some("field")), TimeHint::None);
+        assert_eq!(time_hint(Some(&i64::MAX.to_string()), Some("field")), TimeHint::None);
+    }
+
+    #[test]
+    fn a_sequence_is_judged_on_the_times_a_messages_headers_give() {
+        const BURST: &str = "event Login:\n    user: str\n\nevent Fail:\n    user: str\n\n\
+            stream Burst = Login as l\n    -> Fail where user == l.user as f\n    .within(1m)\n    .emit(user: f.user)\n";
+        // a login then a fail of one user, with these headers: did they match?
+        let pair = |login: &str, fail: &str, times: [Option<&str>; 2], source: Option<&str>| {
+            let mut program = varpulis_engine::Program::compile(BURST).unwrap();
+            let mut emits = Vec::new();
+            for ((event_type, payload), time) in [("Login", login), ("Fail", fail)].into_iter().zip(times) {
+                emits = program.feed_json_with_time(event_type, payload.as_bytes(), time_hint(time, source)).unwrap();
+            }
+            (!emits.is_empty(), program.losses())
+        };
+        let (t0, t30s, t2m, t5m) = (Some("1790000000000"), Some("1790000030000"), Some("1790000120000"), Some("1790000300000"));
+        let bare = r#"{"user": "ana"}"#;
+        // without headers, a payload with no time field is stamped on arrival
+        assert!(pair(bare, bare, [None, None], None).0);
+        // record times two minutes apart do not match, thirty seconds apart do
+        assert!(!pair(bare, bare, [t0, t2m], None).0);
+        assert!(pair(bare, bare, [t0, t30s], None).0);
+        // the payload's @timestamp, ten seconds apart, comes before the record's
+        // time, and after a time read from a field the operator named
+        let stamped = |ms: i64| format!(r#"{{"user": "ana", "@timestamp": "{}"}}"#, at(ms).to_rfc3339());
+        let (first, ten_s_later) = (stamped(0), stamped(10_000));
+        assert!(pair(&first, &ten_s_later, [t0, t5m], None).0);
+        assert!(!pair(&first, &ten_s_later, [t0, t5m], Some("field")).0);
+        // a time field in no accepted form takes the record's time, unmarked,
+        // and is counted apart
+        let unreadable = r#"{"user": "ana", "timestamp": "yesterday"}"#;
+        let (matched, losses) = pair(unreadable, unreadable, [t0, t30s], None);
+        assert!(matched);
+        assert_eq!((losses.times_unreadable_replaced, losses.times_unreadable), (2, 0));
+        assert!(!pair(unreadable, unreadable, [t0, t2m], None).0);
     }
 
     use super::*;

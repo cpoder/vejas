@@ -24,6 +24,19 @@ pub const TIME_SOURCE: &str = "Vejas-Time-Source";
 /// The value of [`TIME_SOURCE`] for a time read from the payload.
 pub const TIME_FROM_FIELD: &str = "field";
 
+/// A message's time as its headers give it: the value of [`TIME`] read as
+/// milliseconds since 1970-01-01 UTC, and whether [`TIME_SOURCE`] says a
+/// field of the payload gave it. A value that is not an integer in decimal
+/// is no time, and without a time the source means nothing. Both values
+/// are trimmed, and the source's case does not matter. A message's
+/// [`Envelope::time`] and [`Envelope::time_from_field`] are read so, and a
+/// detect unit reads them so for its engine (ADR-0044, point 4).
+pub fn time_of(time: Option<&str>, source: Option<&str>) -> (Option<i64>, bool) {
+    let time = time.and_then(|t| t.trim().parse().ok());
+    let from_field = time.is_some() && source.is_some_and(|s| s.trim().eq_ignore_ascii_case(TIME_FROM_FIELD));
+    (time, from_field)
+}
+
 /// At most this many headers on one emit (ADR-0043, point 2).
 pub const MAX_HEADERS: usize = 64;
 /// A header name is at most this many bytes.
@@ -494,6 +507,20 @@ mod tests {
         for bad in ["2026-11-27T10:15:00", "2026-11-27", "2026-13-01T00:00:00Z", "2025-02-29T00:00:00Z",
                     "2026-11-27T10:15:00.Z", "2026-11-27T10:15:00+0100", "2026-11-27T10:15:00Zjunk", "x"] {
             assert_eq!(rfc3339_millis(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_time_is_read_from_its_two_headers() {
+        assert_eq!(time_of(None, None), (None, false));
+        assert_eq!(time_of(Some("1795774500123"), None), (Some(1_795_774_500_123), false));
+        assert_eq!(time_of(Some(" 1795774500123 "), Some(" Field ")), (Some(1_795_774_500_123), true));
+        assert_eq!(time_of(Some("-1"), None), (Some(-1), false));
+        assert_eq!(time_of(Some("1795774500123"), Some("payload")), (Some(1_795_774_500_123), false));
+        // the source alone is no time
+        assert_eq!(time_of(None, Some("field")), (None, false));
+        for bad in ["", "yesterday", "1.5e12", "1795774500123ms", "2026-11-27T10:15:00Z", "99999999999999999999"] {
+            assert_eq!(time_of(Some(bad), Some("field")), (None, false), "{bad}");
         }
     }
 

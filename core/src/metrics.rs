@@ -459,7 +459,7 @@ pub fn render(gauges: &[(String, String, u64)]) -> String {
     for (unit, u) in map.iter() {
         out.push_str(&format!("vejas_restore_seq{{unit=\"{}\"}} {}\n", esc(unit), u.restore_seq));
     }
-    out.push_str("# HELP vejas_detect_losses_total What a detect unit's engine lost without an error, one series per kind the engine counts: runs never opened at the max_runs cap, runs evicted, events a filter discarded for want of a true/false value, timer periods skipped because the unit fired late, evaluations cut at the call-depth limit, values an emit or an aggregate left out for want of one, events with no usable time, events dropped for coming late, streams a start made begin again without their state.\n");
+    out.push_str("# HELP vejas_detect_losses_total What a detect unit's engine lost without an error, one series per kind the engine counts: runs never opened at the max_runs cap, runs evicted, events a filter discarded for want of a true/false value, timer periods skipped because the unit fired late, evaluations cut at the call-depth limit, values an emit or an aggregate left out for want of one, events with no usable time, events whose unreadable time took their message's record time, events dropped for coming late, streams a start made begin again without their state.\n");
     out.push_str("# TYPE vejas_detect_losses_total counter\n");
     for (unit, u) in map.iter().filter(|(_, u)| u.detect) {
         for (kind, n) in u.loss.iter() {
