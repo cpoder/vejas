@@ -195,9 +195,8 @@ the demo, of the book and of the e2e suites give the results they gave.
   event left with none takes its message's record time
   (`times_unreadable_replaced`), or else goes at the latest time the unit
   has read, marked `@time_unreadable` (`times_unreadable`), and moves no
-  clock. Such a time was taken before: an `@timestamp` in the year 3000
-  moved the unit's clocks to the year 3000. A `Vejas-Time` outside these
-  years already counted as none.
+  clock. Such a time was read as given before. A `Vejas-Time` outside
+  these years already counted as none.
 - **A deadline past the range never expires.** A `.within()` or an absence
   whose deadline would fall after 2262 waits at the last instant of the
   range, which no event's time passes, and a snapshot keeps it there.
@@ -618,6 +617,30 @@ the demo, of the book and of the e2e suites give the results they gave.
   event completes are now emitted in the order their sequences opened.
 
 ### Fixed
+- **A message a detect unit's engine fails on twice is a dead letter, and
+  the unit goes on** (ADR-0015, amendment D). When the engine failed on a
+  message without returning an error, the unit started again on that same
+  message, again and again, and the messages behind it waited. The unit now
+  feeds it once more, alone, after the messages before it: their alerts
+  are sent once, they are acked, and a unit with state takes a snapshot
+  that stands for them. A second failure on it, in the same version of the
+  program, makes it a dead letter in `VEJAS_DLQ`, with `attempts: 2` and
+  its stream sequence; a unit with state takes a snapshot that stands for
+  it, and the unit goes on with the next message. A snapshot the engine
+  fails on twice as the unit restores it is dropped, as one of another
+  version is, and counted in `streams_reset`. `vejas_detect_panics_total`
+  counts these failures. Each dead letter a detect unit writes for a
+  message now carries a fixed `Nats-Msg-Id`, made of the unit, the
+  version, and the message's stream and sequence, and a unit with state
+  takes a snapshot right after the batch that wrote one: a restart after a
+  dead letter no longer feeds its message again and writes a second
+  letter. JetStream drops a second letter with the same id only inside the
+  duplicate window of `VEJAS_DLQ`, 2 minutes by default, so the id covers
+  a runtime that stops between the letter and that snapshot and starts
+  again within the window, and nothing more. `e2e/detect-poison.sh` runs a
+  sequence, a filter and a restore through these cases, on a build with
+  test faults (the `test-faults` feature) that CI makes for it alone; CI
+  checks that the release build and the image hold none of them.
 - **An exec unit's stop reaches its whole command.** `CMD` runs with
   `sh -c`, and dash, the `sh` of Debian and Ubuntu, runs the command as its
   child: the stop killed the shell alone, and the program, both sides of a

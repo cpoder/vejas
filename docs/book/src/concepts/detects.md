@@ -131,9 +131,11 @@ machine it connected to: one alert, on `vx.alerts.lateral`.
   or not at all: one the server refuses, over its limit, fails the event, and
   the others go back out with it.
 - **Poison.** A payload that is not JSON, or an event the engine refuses
-  after `MAX_DELIVERIES` attempts, is parked in the DLQ
-  ([ADR-0015](../../../adr/0015-dead-letter-queue.md)) like a flow's would be.
-  So is an event whose emit the server refuses.
+  with an error, is parked in the DLQ at once
+  ([ADR-0015](../../../adr/0015-dead-letter-queue.md)). So is an event whose
+  emit the server refuses. A message the engine fails on without an error
+  gets one more try, and is parked after a second failure: see
+  [A message the engine fails on](#a-message-the-engine-fails-on).
 - **What the engine keeps of an event.** Its decoder keeps the first 256 KiB
   of a string, the first 10 000 elements of an array and the first 1 024
   fields. It cuts the rest, and the runtime is not told: the trace shows the
@@ -286,6 +288,49 @@ Not in a snapshot: forecasts, which start empty after a restart.
 `vejas_restores_total` and `vejas_restore_seq` on `/metrics` say what a
 unit is doing about it.
 
+## A message the engine fails on
+
+When the engine fails on a message without returning an error, the unit
+stops and starts again, as after any failure: `restarting` in `/topology`,
+the failure in `last_error`, a backoff of 1 s that doubles up to 30 s. It
+rebuilds the engine from its snapshot and the bus, then feeds that message
+once more, alone. The messages before it go first: their alerts are sent,
+they are acked, and a unit with state takes a snapshot that stands for
+them, so that a later restart does not feed them again.
+
+If the engine fails on the same message a second time, in the same version
+of the program, the unit does not feed it again. The message becomes a dead
+letter on `vxdlq.<unit>` in `VEJAS_DLQ`, with the failure in `last_error`,
+`attempts: 2` and its stream sequence in `original_seq`. A unit with state
+takes a snapshot that stands for it, the message is acked, and the unit goes
+on with the next one. The panel lists the letter with the other dead
+letters, `vejas_dlq` lists it over MCP, and `vejas_dlq_replay` sends it back
+to the unit once the cause is fixed. A new version of the program gets two
+tries of its own.
+
+The message is the only one left out of the unit's state. On the first
+restart, the alerts of the messages acked since the last snapshot can be
+raised again, as after any restart.
+
+Each dead letter a detect unit writes for a message, for this cause or
+another, carries a fixed `Nats-Msg-Id`, made of the unit, the version, and
+the message's stream and sequence. A unit with state takes a snapshot right
+after the batch that wrote one. That snapshot is what keeps a restart from
+feeding the message again and writing a second letter. JetStream drops a
+second letter with the same id only inside the duplicate window of
+`VEJAS_DLQ`, 2 minutes by default: the id covers a runtime that stops
+between the letter and that snapshot and starts again within the window,
+and nothing more.
+
+A snapshot the engine fails on twice as the unit restores it is dropped, as
+one of another version is: the unit starts at its ack floor, and each stream
+it held the state of is counted in `streams_reset` (below). A failure with
+no message and no snapshot in hand, in a timer for one, starts the unit
+again after the same backoff, and is said on the log.
+`vejas_detect_panics_total` on `/metrics` counts these failures, each one a
+restart. `e2e/detect-poison.sh` takes a sequence, a filter and a restore
+through these cases, on a build with test faults that no release build has.
+
 ## What the engine loses, counted
 
 A pattern keeps at most 10 000 sequences open at once (per partition for a
@@ -324,7 +369,8 @@ as `vejas_detect_losses_total{unit, kind}` and under `losses` in
 - `late_events`: events dropped for coming late, after the window they
   belong to gave its result, or behind a stream's `.allowed_lateness()`.
 - `streams_reset`: streams that started again without what they held,
-  because the unit dropped a snapshot of another version of its program.
+  because the unit dropped a snapshot of another version of its program,
+  or one the engine failed on twice as the unit restored it.
 - `sequence_steps_out_of_order`: events a sequence's open run did not take
   because they were stamped before the latest event the run had taken,
   when the run could have taken them in a step: a `Payment` stamped before

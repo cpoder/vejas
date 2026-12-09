@@ -110,6 +110,13 @@ jobs:
       - name: Build the runtime
         run: cargo build --release --manifest-path core/Cargo.toml
 
+      # The faults of the test-faults feature are built for the detect-poison
+      # job alone: the release build holds none of their names.
+      - name: The release build has no test fault
+        run: |
+          n=$(grep -c -a VEJAS_TEST_PANIC core/target/release/vejas-runtime || true)
+          [ "$n" = 0 ] || { echo "the release build holds a test fault"; exit 1; }
+
       - name: Golden end-to-end cases
         run: core/target/release/vejas-runtime vjs-test tests/vjs
 
@@ -146,6 +153,32 @@ jobs:
       - uses: actions/checkout@v4
       - name: Docker image builds
         run: docker build -t vejas:ci .
+      - name: The image's runtime has no test fault
+        run: |
+          n=$(docker run --rm --entrypoint grep vejas:ci -c -a VEJAS_TEST_PANIC /usr/local/bin/vejas-runtime || true)
+          [ "$n" = 0 ] || { echo "the image's runtime holds a test fault: '$n'"; exit 1; }
+
+  # A detect unit's engine panics where the test says, on a build with the
+  # test-faults feature, which no release build and no image has: a debug
+  # build of its own, for this one script.
+  detect-poison:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the runtime with its test faults
+        run: cargo build --manifest-path core/Cargo.toml --features test-faults
+      # the server as the connector-crate job installs it; the CLI as the
+      # admission job does
+      - name: Install NATS (server + CLI)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          scripts/nats-server.sh
+          gh release download -R nats-io/natscli -p '*linux-amd64.zip' -O nc.zip
+          unzip -q nc.zip && sudo mv nats-*-linux-amd64/nats /usr/local/bin/
+      - name: A message a detect unit's engine fails on twice is a dead letter, and the unit goes on (ADR-0015, Amendment D)
+        run: VEJAS_BIN=core/target/debug/vejas-runtime e2e/detect-poison.sh
 
   admission:
     runs-on: ubuntu-latest

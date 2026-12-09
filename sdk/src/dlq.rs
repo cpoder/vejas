@@ -64,6 +64,48 @@ pub fn to_dlq(
     carried: &Envelope,
 ) -> Result<(), String> {
     ensure_dlq_stream(js);
+    let letter = message_letter(unit, subject, attempts, last_error, payload, version, message, consumer, carried);
+    park(js, letter, unit, subject, attempts, version, trace, None).map(|_| ())
+}
+
+/// [`to_dlq`] under a fixed id, the letter's `Nats-Msg-Id` (ADR-0015,
+/// Amendment D): the stream drops a second letter with the same id, and
+/// keeps the first, only while its duplicate window lasts, 2 minutes on
+/// `VEJAS_DLQ`. Ok(false) when it dropped this one so: the letter is stored
+/// already, and it is not announced again.
+#[allow(clippy::too_many_arguments)]
+pub fn to_dlq_once(
+    js: &bus::JetStream,
+    unit: &str,
+    subject: &str,
+    attempts: i64,
+    last_error: &str,
+    payload: &[u8],
+    version: &str,
+    trace: Option<&trace::Context>,
+    message: Option<u64>,
+    consumer: &str,
+    carried: &Envelope,
+    id: &str,
+) -> Result<bool, String> {
+    ensure_dlq_stream(js);
+    let letter = message_letter(unit, subject, attempts, last_error, payload, version, message, consumer, carried);
+    park(js, letter, unit, subject, attempts, version, trace, Some(id))
+}
+
+/// The letter of a message that died, as [`to_dlq`] parks it.
+#[allow(clippy::too_many_arguments)]
+fn message_letter(
+    unit: &str,
+    subject: &str,
+    attempts: i64,
+    last_error: &str,
+    payload: &[u8],
+    version: &str,
+    message: Option<u64>,
+    consumer: &str,
+    carried: &Envelope,
+) -> Value {
     let now = epoch_secs();
     let mut envelope = serde_json::json!({
         "original_subject": subject,
@@ -89,7 +131,7 @@ pub fn to_dlq(
     if !carried.is_empty() {
         envelope["carried"] = carried.to_kept();
     }
-    park(js, envelope, unit, subject, attempts, version, trace)
+    envelope
 }
 
 /// Park an emit that a stream refused, when no redelivery of the message
@@ -123,7 +165,7 @@ pub fn emit_to_dlq(
     if !carried.is_empty() {
         envelope["carried"] = carried.to_kept();
     }
-    park(js, envelope, unit, subject, 1, version, trace)
+    park(js, envelope, unit, subject, 1, version, trace, None).map(|_| ())
 }
 
 /// Park what is known of a message whose body is not kept: one a source could
@@ -142,7 +184,7 @@ pub fn unkept_to_dlq(
 ) -> Result<(), String> {
     ensure_dlq_stream(js);
     let letter = unkept_letter(unit, subject, last_error, size, from, epoch_secs());
-    park(js, letter, unit, subject, 1, "", None)
+    park(js, letter, unit, subject, 1, "", None, None).map(|_| ())
 }
 
 /// The letter [`unkept_to_dlq`] parks, written at `now`.
@@ -179,6 +221,10 @@ fn unkept_letter(
 /// envelope past the server's limit, the letter goes without it. Nor does a
 /// payload near that limit cost the letter: it is cut until the letter fits,
 /// and the letter says so, since what it holds can be read but not replayed.
+/// `id`, when given, is the letter's `Nats-Msg-Id`, and the limit leaves it
+/// room. Ok(false) when the stream dropped the letter for a duplicate of one
+/// with that id: nothing is announced then.
+#[allow(clippy::too_many_arguments)]
 fn park(
     js: &bus::JetStream,
     mut envelope: Value,
@@ -187,8 +233,10 @@ fn park(
     attempts: i64,
     version: &str,
     trace: Option<&trace::Context>,
-) -> Result<(), String> {
-    let limit = js.max_payload();
+    id: Option<&str>,
+) -> Result<bool, String> {
+    let headers = Envelope { id: id.map(str::to_string), ..Envelope::default() };
+    let limit = js.room(&headers);
     let mut body = serde_json::to_vec(&envelope).map_err(|e| e.to_string())?;
     while body.len() > limit {
         let text = envelope["payload"].as_str().unwrap_or_default();
@@ -213,9 +261,13 @@ fn park(
         }
     }
     let dlq_subject = format!("{DLQ_ROOT}.{}", dlq_unit_token(unit));
-    js.publish(&dlq_subject, body).map_err(|e| e.to_string())?;
+    if headers.is_empty() {
+        js.publish(&dlq_subject, body).map_err(|e| e.to_string())?;
+    } else if js.publish_carrying(&dlq_subject, body, &headers).map_err(|r| r.error)?.duplicate {
+        return Ok(false);
+    }
     announce_dead_letter(js, unit, subject, attempts, version, trace);
-    Ok(())
+    Ok(true)
 }
 
 //

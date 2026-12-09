@@ -1733,6 +1733,17 @@ impl JetStream {
         self.store_answered(subject, headers, bytes).map_err(Refusal::of)
     }
 
+    /// The bytes a payload can take within the server's limit, with what
+    /// `envelope` adds on the wire.
+    pub fn room(&self, envelope: &Envelope) -> usize {
+        let limit = self.max_payload();
+        if envelope.is_empty() {
+            limit
+        } else {
+            limit.saturating_sub(12 + envelope_len(envelope))
+        }
+    }
+
     /// Whether a payload of `payload_len` bytes fits the server's limit with
     /// what `envelope` adds on the wire. The trace gives way on its own.
     pub fn fits(&self, payload_len: usize, envelope: &Envelope) -> bool {

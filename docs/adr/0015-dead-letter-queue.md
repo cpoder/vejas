@@ -121,6 +121,34 @@ longer declared, or its consumer no longer takes the letter's subject (a fix
 that moved the unit), or the replay cannot carry its unit within the server's
 limit.
 
+**Amendment D (2026-12-09, normative):** a message a detect unit's engine
+fails on twice is a dead letter. When the engine failed on a message without
+returning an error, the unit started again and was fed the same message
+again, with no end, and the messages behind it waited: a detect unit has no
+delivery cap, and a unit with state makes its consumer again at each start,
+so the count of deliveries starts again too. The unit's supervisor now keeps,
+across the unit's restarts, the stream sequence of the message the engine
+was taking in. After a first failure, the unit feeds that message once more,
+alone, once the messages before it are acked and, for a unit with state, a
+snapshot stands for them. After a second failure on it, in the same version
+of the program, the message is not fed again: it is a dead letter, with
+`attempts: 2`, then a unit with state takes a snapshot that stands for it,
+then it is acked. A new version gets two tries of its own. A snapshot the
+engine fails on twice as the unit restores it is dropped, as a snapshot of
+another version is, and the streams it held count in `streams_reset`. A
+failure with neither a message nor a snapshot in hand keeps the unit's
+backoff. `vejas_detect_panics_total` counts them all.
+
+Each dead letter a detect unit writes for a message carries a fixed
+`Nats-Msg-Id`: the unit, the version, and the message's stream and stream
+sequence. A unit with state takes a snapshot right after the batch that
+wrote one, so that a restart resumes after the message: a restart from an
+earlier snapshot fed it again and wrote a second letter. JetStream drops a
+second letter with the same id only inside the duplicate window of
+`VEJAS_DLQ`, 2 minutes by default. The snapshot is what keeps a letter from
+being written twice; the id covers only a runtime that stops between the
+letter and that snapshot and starts again inside the window.
+
 ## Alternatives considered
 
 - **Keep dropping after the cap** — rejected: the failed work is lost and

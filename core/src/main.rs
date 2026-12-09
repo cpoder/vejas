@@ -5297,6 +5297,201 @@ fn snapshot_base(start: Option<u64>, first_floor: Option<u64>, consumes: bool) -
     (base.unwrap_or(0), base.is_some() || !consumes)
 }
 
+/// What a detect unit's supervisor keeps, across the unit's attempts, of
+/// where it panicked (ADR-0015, Amendment D). A panic unwinds the attempt and
+/// the engine with it, whose state may hold half an update: the next attempt
+/// rebuilds it from the snapshot and the replay, as after any restart, and
+/// reads here which message, or which snapshot, the engine was taking in.
+///
+/// A message is the same message when it has the same stream sequence in the
+/// same version of the program. After one panic the engine is fed it once
+/// more, alone in its batch, once the messages before it are settled. After
+/// two it is not fed again: it is a dead letter. A snapshot whose restore
+/// panicked twice is dropped, as one of another version is. A new version
+/// forgets the message: it gets two tries of its own.
+#[derive(Default)]
+struct PanicGuard {
+    /// The version the attempt runs.
+    version: String,
+    /// The stream sequence of the message the engine takes in now: set just
+    /// before it is fed, cleared when the feed returns.
+    feeding: Option<u64>,
+    /// The snapshot the engine restores now, the same way.
+    restoring: Option<SnapshotMark>,
+    /// The message the engine panicked on, how many times, and the last text.
+    suspect: Option<Suspect>,
+    /// The snapshot whose restore panicked, and how many times.
+    bad_snapshot: Option<(SnapshotMark, u32)>,
+}
+
+/// A snapshot as the guard tells one from another: the version it was taken
+/// of, the stream sequence it stands for, when it was taken.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SnapshotMark {
+    version: String,
+    seq: u64,
+    taken_at: u64,
+}
+
+impl SnapshotMark {
+    fn of(snap: &connectors::Snapshot) -> Self {
+        SnapshotMark { version: snap.version.to_string(), seq: snap.seq, taken_at: snap.taken_at }
+    }
+}
+
+#[derive(Debug)]
+struct Suspect {
+    version: String,
+    seq: u64,
+    panics: u32,
+    text: String,
+}
+
+/// What a panic is put down to.
+#[derive(Debug, PartialEq)]
+enum Blame {
+    /// The message at this stream sequence, for the `panics`-th time.
+    Message { seq: u64, panics: u32 },
+    /// The restore of the snapshot standing for this sequence, for the
+    /// `panics`-th time.
+    Restore { seq: u64, panics: u32 },
+    /// Neither: a timer, a tick, a snapshot taken.
+    Elsewhere,
+}
+
+impl PanicGuard {
+    /// The panics on one message after which it is a dead letter, and on the
+    /// restore of one snapshot after which it is dropped.
+    const LIMIT: u32 = 2;
+
+    /// An attempt starts on `version`. A message of another version is
+    /// forgotten: the unit reloaded, or its file changed.
+    fn begin(&mut self, version: &str) {
+        self.feeding = None;
+        self.restoring = None;
+        if self.suspect.as_ref().is_some_and(|s| s.version != version) {
+            self.suspect = None;
+        }
+        self.version = version.to_string();
+    }
+
+    /// How many times the engine panicked on the message at stream sequence
+    /// `seq` of `version`.
+    fn panics_on(&self, version: &str, seq: u64) -> u32 {
+        self.suspect
+            .as_ref()
+            .filter(|s| s.seq == seq && s.version == version)
+            .map_or(0, |s| s.panics)
+    }
+
+    /// The text of the last panic on the message at `seq`.
+    fn text_of(&self, seq: u64) -> &str {
+        self.suspect.as_ref().filter(|s| s.seq == seq).map_or("", |s| s.text.as_str())
+    }
+
+    /// The engine took the message at `seq` in again, and returned: it was
+    /// not that message.
+    fn passed(&mut self, seq: u64) {
+        if self.suspect.as_ref().is_some_and(|s| s.seq == seq) {
+            self.suspect = None;
+        }
+    }
+
+    /// The attempt ended in a panic: put it down to what the engine was
+    /// taking in.
+    fn panicked(&mut self, text: &str) -> Blame {
+        if let Some(seq) = self.feeding.take() {
+            let panics = match &mut self.suspect {
+                Some(s) if s.seq == seq && s.version == self.version => {
+                    s.panics += 1;
+                    s.text = text.to_string();
+                    s.panics
+                }
+                _ => {
+                    self.suspect = Some(Suspect { version: self.version.clone(), seq, panics: 1, text: text.to_string() });
+                    1
+                }
+            };
+            return Blame::Message { seq, panics };
+        }
+        if let Some(mark) = self.restoring.take() {
+            let seq = mark.seq;
+            let panics = match &mut self.bad_snapshot {
+                Some((m, n)) if *m == mark => {
+                    *n += 1;
+                    *n
+                }
+                _ => {
+                    self.bad_snapshot = Some((mark, 1));
+                    1
+                }
+            };
+            return Blame::Restore { seq, panics };
+        }
+        Blame::Elsewhere
+    }
+
+    /// Whether `mark` is a snapshot whose restore panicked twice: the unit
+    /// drops it.
+    fn drops(&self, mark: &SnapshotMark) -> bool {
+        self.bad_snapshot.as_ref().is_some_and(|(m, n)| m == mark && *n >= Self::LIMIT)
+    }
+}
+
+impl Blame {
+    /// The log line of a panic put down to this, `text` being the panic's.
+    fn said(&self, text: &str) -> String {
+        match *self {
+            Blame::Message { seq, panics } if panics < PanicGuard::LIMIT => {
+                format!("panic on the message at stream seq {seq}: {text}; it is fed once more after the restart")
+            }
+            Blame::Message { seq, .. } => {
+                format!("panic on the message at stream seq {seq}, again: {text}; it is a dead letter after the restart")
+            }
+            Blame::Restore { seq, panics } if panics < PanicGuard::LIMIT => format!(
+                "panic restoring its snapshot (stream seq {seq}): {text}; it is restored once more after the restart"
+            ),
+            Blame::Restore { seq, .. } => {
+                format!("panic restoring its snapshot (stream seq {seq}), again: {text}; it is dropped at the restart")
+            }
+            Blame::Elsewhere => format!("panic with no message and no snapshot in hand: {text}; it starts again"),
+        }
+    }
+}
+
+/// The id of a detect unit's dead letter, its `Nats-Msg-Id` (ADR-0015,
+/// Amendment D): the unit, the version that wrote the letter, and the
+/// message, by its stream and its sequence there.
+fn letter_id(unit: &str, version: &str, stream: &str, seq: u64) -> String {
+    format!("{}:{version}:{stream}:{seq}", connectors::dlq_unit_token(unit))
+}
+
+/// Faults a test makes, with the `test-faults` feature, which no release
+/// build and no image enables: `e2e/detect-poison.sh` runs on a build of its
+/// own, in a CI job of its own. Each one panics where the engine could, so
+/// that the test sees what a detect unit does then.
+#[cfg(feature = "test-faults")]
+mod faults {
+    /// `VEJAS_TEST_PANIC_FEED`: a message whose payload holds this text
+    /// panics as the engine takes it in.
+    pub fn feed(payload: &[u8]) {
+        let Ok(mark) = std::env::var("VEJAS_TEST_PANIC_FEED") else {
+            return;
+        };
+        if !mark.is_empty() && payload.windows(mark.len()).any(|w| w == mark.as_bytes()) {
+            panic!("test fault: the payload holds {mark}");
+        }
+    }
+
+    /// `VEJAS_TEST_PANIC_RESTORE`: the unit of this name panics as it
+    /// restores its snapshot.
+    pub fn restore(unit: &str) {
+        if std::env::var("VEJAS_TEST_PANIC_RESTORE").is_ok_and(|u| u == unit) {
+            panic!("test fault: {unit} restores its snapshot");
+        }
+    }
+}
+
 /// The timers' clock in an engine snapshot, if their schedules had started.
 fn timer_clock_of(snapshot: &[u8]) -> Option<varpulis_engine::DateTime<varpulis_engine::Utc>> {
     let v: Value = serde_json::from_slice(snapshot).ok()?;
@@ -5415,6 +5610,10 @@ fn time_hint(time: Option<&str>, source: Option<&str>) -> varpulis_engine::TimeH
 /// snapshots it and, after a crash, restores the snapshot and replays what
 /// was acked since (ADR-0031, points 4 and 5); a stateless one (a
 /// threshold, a filter) resumes at its ack floor, as a flow does.
+///
+/// A panic restarts the unit. One on a message gets that message fed once
+/// more, and a second one on it makes it a dead letter; two on the restore
+/// of a snapshot drop it ([`PanicGuard`], ADR-0015 Amendment D).
 fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
     let url = env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into());
     let stream = env::var("VEJAS_STREAM").unwrap_or_else(|_| "VEJAS".into());
@@ -5436,12 +5635,15 @@ fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
         secs => Some(Duration::from_secs(secs)),
     };
     let mut delay = Duration::from_secs(1);
+    // Where the unit panicked, kept across its attempts: a panic unwinds
+    // everything an attempt holds.
+    let mut guard = PanicGuard::default();
     'outer: loop {
         if !RUNNING.load(Ordering::SeqCst) || handle.stop.load(Ordering::SeqCst) {
             break;
         }
         let began = Instant::now();
-        let attempt = contained(|| -> Result<(), String> {
+        let attempt = caught(|| -> Result<(), String> {
             let src = fs::read_to_string(&handle.spec.path).map_err(|e| e.to_string())?;
             let mut program = compile_detect(&src)?;
             if let Some(max) = detect_max_runs() {
@@ -5449,6 +5651,7 @@ fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
             }
             let mut losses = LossWatch::new(&handle.spec.name);
             let version: Arc<str> = versions::hash_content(&src).into();
+            guard.begin(&version);
             let code_file: Arc<str> = relative_to(&root, &handle.spec.path).into();
             let mut sources: Vec<(String, String)> = Vec::new();
             for b in program.sources() {
@@ -5517,10 +5720,13 @@ fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
             let mut timers_clock: Option<varpulis_engine::DateTime<varpulis_engine::Utc>> = None;
             if let Some(store) = &store {
                 match connectors::snapshot_get(store, &handle.spec.name)? {
-                    Some(snap) if *snap.version == *version => {
-                        program
-                            .restore(&snap.state)
-                            .map_err(|e| format!("restore snapshot: {e}"))?;
+                    Some(snap) if *snap.version == *version && !guard.drops(&SnapshotMark::of(&snap)) => {
+                        guard.restoring = Some(SnapshotMark::of(&snap));
+                        #[cfg(feature = "test-faults")]
+                        faults::restore(&handle.spec.name);
+                        let back = program.restore(&snap.state);
+                        guard.restoring = None;
+                        back.map_err(|e| format!("restore snapshot: {e}"))?;
                         eprintln!(
                             "[vejas] {}: restored its snapshot ({} bytes, stream seq {}, taken {}s ago)",
                             handle.spec.name,
@@ -5537,11 +5743,19 @@ fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
                     Some(snap) => {
                         // What that program held is dropped: never in silence.
                         let streams = reset_streams(&snap.state, &program);
-                        eprintln!(
-                            "[vejas] {}: its snapshot is of another version of the program ({} ≠ {}): ignored, \
-                             {streams} stream(s) start again without what they held",
-                            handle.spec.name, snap.version, version
-                        );
+                        if *snap.version == *version {
+                            eprintln!(
+                                "[vejas] {}: its snapshot (stream seq {}) panicked twice as it was restored: dropped, \
+                                 {streams} stream(s) start again without what they held",
+                                handle.spec.name, snap.seq
+                            );
+                        } else {
+                            eprintln!(
+                                "[vejas] {}: its snapshot is of another version of the program ({} ≠ {}): ignored, \
+                                 {streams} stream(s) start again without what they held",
+                                handle.spec.name, snap.version, version
+                            );
+                        }
                         if streams > 0 {
                             losses.reset(&handle.spec.name, streams, &js, &subj_root);
                         }
@@ -5690,6 +5904,10 @@ fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
             // it would count twice: a batch the bus does not confirm starts
             // the unit again (see `confirm_alerts`), and a copy is acked.
             let mut outbox = nc.batch_stored(&subj_root);
+            // Messages read and not fed yet: a batch that holds a message the
+            // engine panicked on ends before it, and the rest waits here, ahead
+            // of the channel.
+            let mut carry: std::collections::VecDeque<bus::Message> = std::collections::VecDeque::new();
             let result = (|| -> Result<(), String> {
                 loop {
                     if !RUNNING.load(Ordering::SeqCst) || handle.stop.load(Ordering::SeqCst) {
@@ -5717,7 +5935,7 @@ fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
                     }
                     // A batch is whatever has arrived: wait for one message, take
                     // the rest without waiting, bounded.
-                    let got = match rx.recv_timeout(wait) {
+                    let got = match carry.pop_front().map(Ok).unwrap_or_else(|| rx.recv_timeout(wait)) {
                         Ok(m) => Some(m),
                         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                             // nothing more to read: the start's backlog is replayed
@@ -5747,11 +5965,27 @@ fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
                         let round_t0 = Instant::now();
                         let mut batch = vec![first];
                         while batch.len() < 256 {
-                            match rx.try_recv() {
+                            match carry.pop_front().map(Ok).unwrap_or_else(|| rx.try_recv()) {
                                 Ok(m) => batch.push(m),
                                 Err(_) => break,
                             }
                         }
+                        // A message the engine panicked on goes alone. What came
+                        // before it is settled first: its alerts confirmed, its
+                        // acks sent and, for a unit with state, a snapshot taken
+                        // that stands for it (below). A restart then starts at
+                        // that message, and feeds nothing before it again.
+                        let mut before_suspect = false;
+                        if let Some(at) = batch.iter().position(|m| guard.panics_on(&version, stream_seq(m)) > 0) {
+                            before_suspect = at > 0;
+                            for m in batch.split_off(at.max(1)).into_iter().rev() {
+                                carry.push_front(m);
+                            }
+                        }
+                        // A dead letter was written: a unit with state takes a
+                        // snapshot that stands for it at the end of the batch,
+                        // so that a restart does not write it again.
+                        let mut lettered = false;
                         replaying = replaying.saturating_sub(batch.len() as u64);
                         let mut to_ack: Vec<(bus::Message, u64)> = Vec::new();
                         // The runs that alerted, recorded once their alerts are confirmed.
@@ -5801,7 +6035,54 @@ fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
                                 msg.header(vejas_connector::envelope::TIME),
                                 msg.header(vejas_connector::envelope::TIME_SOURCE),
                             );
+                            // The engine panicked on this message twice, each time
+                            // on the state the snapshot and the replay rebuilt: it
+                            // is not fed a third time. A dead letter, then a
+                            // snapshot that stands for it, then its ack: a restart
+                            // starts after it (ADR-0015, Amendment D). It is alone
+                            // in its batch, and what came before it is settled.
+                            let panics = guard.panics_on(&version, seq);
+                            if panics >= PanicGuard::LIMIT {
+                                let err = format!("the engine panicked on it {panics} times: {}", guard.text_of(seq));
+                                eprintln!("[vejas] {}: stream seq {seq}: {err}: a dead letter", handle.spec.name);
+                                metrics::observe(&handle.spec.name, false, 0, 0.0);
+                                let stored = connectors::to_dlq_once(&js, &handle.spec.name, &msg.subject, i64::from(panics), &err, &msg.data, &version, Some(&carried), msg.delivery().map(|d| d.message()), &durable, &msg.envelope(), &letter_id(&handle.spec.name, &version, &stream, seq))
+                                    .map_err(|de| format!("{err}, and its dead letter failed: {de}"))?;
+                                if stored {
+                                    metrics::inc_dead_letter(&handle.spec.name);
+                                }
+                                if observing {
+                                    let span = hop_span(&hop, &handle.spec.name, &code_file, &msg, &version, None, start_nanos);
+                                    record::end(span.attr("vejas.dlq", true).failed(err.clone()), record::Extras::new().input(&msg.data));
+                                }
+                                record_trace(&handle.spec.name, &msg.subject, false, Some(format!("{err} — dead-lettered")),
+                                    vec![], connectors::trace_preview(&msg.data), None, Some(&hop), msg.delivery());
+                                set_state(&handle, |st| st.last_error = Some(err));
+                                acked_max = acked_max.max(seq);
+                                position_known = true;
+                                if let (Some(store), true) = (&store, retrying.is_empty()) {
+                                    match snapshot_unit(store, &handle.spec.name, &version, &program, acked_max) {
+                                        Ok(()) => {
+                                            acks_since_snapshot = 0;
+                                            timers_moved = false;
+                                            last_snapshot = Instant::now();
+                                        }
+                                        Err(e) => eprintln!("[vejas] {}: snapshot after a dead letter: {e}", handle.spec.name),
+                                    }
+                                }
+                                let _ = msg.ack();
+                                continue;
+                            }
+                            // Which message the engine takes in, for the supervisor
+                            // to read if it panics (`PanicGuard`).
+                            guard.feeding = Some(seq);
+                            #[cfg(feature = "test-faults")]
+                            faults::feed(&msg.data);
                             let fed = program.feed_json_with_time(event_type, &msg.data, hint);
+                            guard.feeding = None;
+                            if panics > 0 {
+                                guard.passed(seq);
+                            }
                             losses.report(&handle.spec.name, &program, &js, &subj_root);
                             match fed {
                                 Err(varpulis_engine::Error::Event(e)) => {
@@ -5813,12 +6094,19 @@ fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
                                     let delivered =
                                         msg.delivery().map(|i| i.delivered).unwrap_or(1);
                                     metrics::observe(&handle.spec.name, false, 0, 0.0);
-                                    let dead = connectors::to_dlq(&js, &handle.spec.name, &msg.subject, delivered, &err, &msg.data, &version, Some(&carried), msg.delivery().map(|d| d.message()), &durable, &msg.envelope());
+                                    let dead = connectors::to_dlq_once(&js, &handle.spec.name, &msg.subject, delivered, &err, &msg.data, &version, Some(&carried), msg.delivery().map(|d| d.message()), &durable, &msg.envelope(), &letter_id(&handle.spec.name, &version, &stream, seq));
                                     match &dead {
-                                        Ok(()) => {
-                                            metrics::inc_dead_letter(&handle.spec.name);
+                                        Ok(stored) => {
+                                            if *stored {
+                                                metrics::inc_dead_letter(&handle.spec.name);
+                                            }
                                             let _ = msg.ack();
                                             retrying.remove(&seq);
+                                            // acked: a snapshot can stand for it
+                                            acked_max = acked_max.max(seq);
+                                            position_known = true;
+                                            acks_since_snapshot += 1;
+                                            lettered = true;
                                         }
                                         Err(_) => {
                                             let _ = msg.nak();
@@ -5842,9 +6130,12 @@ fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
                                     eprintln!("[vejas] {}: {err}", handle.spec.name);
                                     metrics::observe(&handle.spec.name, false, 0, t0.elapsed().as_secs_f64());
                                     let delivered = msg.delivery().map(|i| i.delivered).unwrap_or(1);
-                                    connectors::to_dlq(&js, &handle.spec.name, &msg.subject, delivered, &err, &msg.data, &version, Some(&carried), msg.delivery().map(|d| d.message()), &durable, &msg.envelope())
+                                    let stored = connectors::to_dlq_once(&js, &handle.spec.name, &msg.subject, delivered, &err, &msg.data, &version, Some(&carried), msg.delivery().map(|d| d.message()), &durable, &msg.envelope(), &letter_id(&handle.spec.name, &version, &stream, seq))
                                         .map_err(|de| format!("{err}, and its dead letter failed: {de}"))?;
-                                    metrics::inc_dead_letter(&handle.spec.name);
+                                    if stored {
+                                        metrics::inc_dead_letter(&handle.spec.name);
+                                    }
+                                    lettered = true;
                                     if observing {
                                         let span = hop_span(&hop, &handle.spec.name, &code_file, &msg, &version, None, start_nanos);
                                         record::end(span.attr("vejas.dlq", true).failed(err.clone()), record::Extras::new().input(&msg.data));
@@ -5934,13 +6225,16 @@ fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
                             processed_at.elapsed().as_secs_f64(),
                         );
                         if let Some(store) = &store {
+                            // Before a message the engine panicked on, and after a
+                            // dead letter, the snapshot does not wait for the cadence.
+                            let every = if before_suspect || lettered { Duration::ZERO } else { snapshot_every };
                             if snapshot_due(
                                 acks_since_snapshot > 0 || (timers_moved && position_known),
                                 acks_since_snapshot,
                                 !retrying.is_empty(),
                                 last_snapshot.elapsed(),
                                 snapshot_every_acks,
-                                snapshot_every,
+                                every,
                             ) {
                                 match snapshot_unit(store, &handle.spec.name, &version, &program, acked_max) {
                                     Ok(()) => {
@@ -6011,24 +6305,33 @@ fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
             })();
             result
         });
-        match attempt {
-            Ok(()) => break 'outer,
-            Err(e) => {
+        let failure = match attempt {
+            Ok(Ok(())) => break 'outer,
+            Ok(Err(e)) => {
                 eprintln!("[vejas] {}: {e}", handle.spec.name);
-                set_state(&handle, |st| {
-                    st.status = "restarting".into();
-                    st.restarts += 1;
-                    st.last_error = Some(e);
-                });
-                // a batch the bus did not confirm starts the unit again: one
-                // that ran a while since its last start starts again soon
-                if began.elapsed() >= Duration::from_secs(60) {
-                    delay = Duration::from_secs(1);
-                }
-                thread::sleep(delay);
-                delay = (delay * 2).min(Duration::from_secs(30));
+                e
             }
+            Err(text) => {
+                // The guard reads what the engine was taking in: the next
+                // attempt feeds that message once more, or dead-letters it,
+                // or drops the snapshot.
+                metrics::inc_detect_panic(&handle.spec.name);
+                eprintln!("[vejas] {}: {}", handle.spec.name, guard.panicked(&text).said(&text));
+                format!("panic: {text}")
+            }
+        };
+        set_state(&handle, |st| {
+            st.status = "restarting".into();
+            st.restarts += 1;
+            st.last_error = Some(failure);
+        });
+        // a batch the bus did not confirm starts the unit again: one
+        // that ran a while since its last start starts again soon
+        if began.elapsed() >= Duration::from_secs(60) {
+            delay = Duration::from_secs(1);
         }
+        thread::sleep(delay);
+        delay = (delay * 2).min(Duration::from_secs(30));
     }
     set_state(&handle, |st| {
         st.status = "stopped".into();
@@ -6079,7 +6382,8 @@ impl LossWatch {
     }
 
     /// `streams` streams start again without what they held: the unit
-    /// dropped a snapshot of another version of its program.
+    /// dropped a snapshot of another version of its program, or one whose
+    /// restore panicked twice (`PanicGuard`).
     fn reset(&mut self, unit: &str, streams: u64, js: &bus::JetStream, subj_root: &str) {
         let mut delta = metrics::Losses::default();
         delta.streams_reset = streams;
@@ -6267,14 +6571,23 @@ fn pkg_of_path(path: &Path) -> String {
 /// `last_error` null. Caught here, a panic takes the path of any other failure:
 /// `restarting`, the error on record, backoff, another attempt.
 fn contained(attempt: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(attempt)).unwrap_or_else(|p| {
-        let text = p
-            .downcast_ref::<&str>()
+    caught(attempt).unwrap_or_else(|text| Err(format!("panic: {text}")))
+}
+
+/// [`contained`], telling a panic from an error: the attempt's own result, or
+/// the text of the panic it ended in.
+fn caught(attempt: impl FnOnce() -> Result<(), String>) -> Result<Result<(), String>, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(attempt)).map_err(|p| {
+        p.downcast_ref::<&str>()
             .map(|s| s.to_string())
             .or_else(|| p.downcast_ref::<String>().cloned())
-            .unwrap_or_else(|| "unknown panic".into());
-        Err(format!("panic: {text}"))
+            .unwrap_or_else(|| "unknown panic".into())
     })
+}
+
+/// The stream sequence of a message the bus delivered, 0 for one it did not.
+fn stream_seq(msg: &bus::Message) -> u64 {
+    msg.delivery().map(|i| i.stream_seq).unwrap_or(0)
 }
 
 /// Start a background loop of the runtime itself, which no supervisor watches.
@@ -10740,6 +11053,83 @@ mod supervision_tests {
         assert_eq!(contained(|| Err("plain".into())), Err("plain".to_string()));
         let err = contained(|| panic!("boom {}", 7)).unwrap_err();
         assert_eq!(err, "panic: boom 7");
+        // `caught` tells the two apart, which a detect unit's guard needs
+        assert_eq!(caught(|| Err("plain".into())), Ok(Err("plain".to_string())));
+        assert_eq!(caught(|| panic!("boom {}", 8)), Err("boom 8".to_string()));
+    }
+
+    /// The suspect rule of a detect unit (ADR-0015, Amendment D): a message is
+    /// the one the engine panicked on when it has the same stream sequence in
+    /// the same version of the program, and a reload forgets it.
+    #[test]
+    fn a_suspect_is_the_same_sequence_in_the_same_version() {
+        let mut guard = PanicGuard::default();
+        guard.begin("v1");
+        guard.feeding = Some(7);
+        assert_eq!(guard.panicked("boom"), Blame::Message { seq: 7, panics: 1 });
+        assert_eq!(guard.feeding, None, "the slot is read once");
+        assert_eq!(guard.panics_on("v1", 7), 1, "same sequence, same version");
+        assert_eq!(guard.panics_on("v1", 8), 0, "another sequence");
+        assert_eq!(guard.panics_on("v2", 7), 0, "the same sequence in another version");
+
+        // the next attempt, on the same version: the same message panics again
+        guard.begin("v1");
+        assert_eq!(guard.panics_on("v1", 7), 1, "an attempt of the same version keeps it");
+        guard.feeding = Some(7);
+        assert_eq!(guard.panicked("boom again"), Blame::Message { seq: 7, panics: 2 });
+        assert_eq!(guard.panics_on("v1", 7), PanicGuard::LIMIT);
+        assert_eq!(guard.text_of(7), "boom again");
+
+        // a reload: the new version gets its own two tries
+        guard.begin("v2");
+        assert_eq!(guard.panics_on("v1", 7), 0);
+        assert_eq!(guard.panics_on("v2", 7), 0);
+        guard.feeding = Some(7);
+        assert_eq!(guard.panicked("boom"), Blame::Message { seq: 7, panics: 1 }, "counted from one");
+    }
+
+    #[test]
+    fn a_suspect_fed_without_a_panic_is_forgotten_and_another_message_replaces_it() {
+        let mut guard = PanicGuard::default();
+        guard.begin("v1");
+        guard.feeding = Some(7);
+        guard.panicked("boom");
+        guard.passed(7);
+        assert_eq!(guard.panics_on("v1", 7), 0, "it went through on its second feed");
+
+        guard.feeding = Some(7);
+        guard.panicked("boom");
+        guard.feeding = Some(9);
+        assert_eq!(guard.panicked("boom"), Blame::Message { seq: 9, panics: 1 });
+        assert_eq!(guard.panics_on("v1", 7), 0, "one suspect at a time");
+
+        // a panic with nothing in hand blames nothing, and keeps the suspect
+        assert_eq!(guard.panicked("tick"), Blame::Elsewhere);
+        assert_eq!(guard.panics_on("v1", 9), 1);
+    }
+
+    #[test]
+    fn a_snapshot_whose_restore_panics_twice_is_dropped() {
+        let mark = SnapshotMark { version: "v1".into(), seq: 40, taken_at: 1_000 };
+        let mut guard = PanicGuard::default();
+        guard.begin("v1");
+        guard.restoring = Some(mark.clone());
+        assert_eq!(guard.panicked("boom"), Blame::Restore { seq: 40, panics: 1 });
+        assert!(!guard.drops(&mark), "restored once more");
+        guard.begin("v1");
+        guard.restoring = Some(mark.clone());
+        assert_eq!(guard.panicked("boom"), Blame::Restore { seq: 40, panics: 2 });
+        assert!(guard.drops(&mark));
+        let later = SnapshotMark { taken_at: 1_005, ..mark.clone() };
+        assert!(!guard.drops(&later), "a snapshot taken since is another one");
+        assert_eq!(guard.panics_on("v1", 40), 0, "a restore is not a message");
+    }
+
+    #[test]
+    fn a_dead_letter_id_names_the_unit_the_version_and_the_message() {
+        assert_eq!(letter_id("detect:seq", "abc123", "VEJAS", 42), "detect_seq:abc123:VEJAS:42");
+        assert_ne!(letter_id("detect:seq", "abc123", "VEJAS", 42), letter_id("detect:seq", "abc124", "VEJAS", 42));
+        assert_ne!(letter_id("detect:seq", "abc123", "VEJAS", 42), letter_id("detect:seq", "abc123", "OTHER", 42));
     }
 
     #[test]

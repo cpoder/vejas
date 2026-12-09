@@ -69,6 +69,8 @@ struct Unit {
     loss_pending: bool,
     /// Emits of a detect unit's timers, also counted in `emits`.
     timer_emits: u64,
+    /// Panics a detect unit caught, each one followed by a restart.
+    panics: u64,
     /// When a wall clock that stepped back was last said on the bus.
     clock_said: Option<Instant>,
     /// A kafka-in or kafka-out unit's counts (ADR-0044, point 6).
@@ -215,10 +217,10 @@ pub fn observe_restore(unit: &str, seq: u64) {
 /// What a detect unit's engine lost without an error, kind by kind: the
 /// engine's own counters (`varpulis_engine::Program::losses`). A `Program`
 /// does not reload, so the unit counts `streams_reset` itself, when a start
-/// drops a snapshot of another version. Each kind reaches
-/// `vejas_detect_losses_total{kind=...}`, `/topology`, the log line and the
-/// `losses` event through `LossCounters::iter`, in its order, so a kind a
-/// later engine adds is reported without a change here.
+/// drops a snapshot of another version, or one whose restore panicked twice.
+/// Each kind reaches `vejas_detect_losses_total{kind=...}`, `/topology`, the
+/// log line and the `losses` event through `LossCounters::iter`, in its
+/// order, so a kind a later engine adds is reported without a change here.
 pub type Losses = varpulis_engine::LossCounters;
 
 /// The kinds that are counted and not said: an event a filter could not
@@ -297,6 +299,14 @@ pub fn losses(unit: &str) -> Option<Losses> {
     let map = units().lock().unwrap();
     let u = map.get(unit).filter(|u| u.detect)?;
     Some(u.loss)
+}
+
+/// A detect unit caught a panic, and starts again (ADR-0015, Amendment D).
+pub fn inc_detect_panic(unit: &str) {
+    let mut map = units().lock().unwrap();
+    let u = map.entry(unit.to_string()).or_default();
+    u.detect = true;
+    u.panics += 1;
 }
 
 /// A message that was dead-lettered (ADR-0015). Kept separate from `observe`
@@ -498,6 +508,11 @@ pub fn render(gauges: &[(String, String, u64)]) -> String {
     out.push_str("# TYPE vejas_detect_timer_emits_total counter\n");
     for (unit, u) in map.iter().filter(|(_, u)| u.detect) {
         out.push_str(&format!("vejas_detect_timer_emits_total{{unit=\"{}\"}} {}\n", esc(unit), u.timer_emits));
+    }
+    out.push_str("# HELP vejas_detect_panics_total Panics a detect unit caught, each one followed by a restart: on a message, which a second one on it makes a dead letter; on the restore of a snapshot, which a second one drops; or elsewhere.\n");
+    out.push_str("# TYPE vejas_detect_panics_total counter\n");
+    for (unit, u) in map.iter().filter(|(_, u)| u.detect) {
+        out.push_str(&format!("vejas_detect_panics_total{{unit=\"{}\"}} {}\n", esc(unit), u.panics));
     }
 
     out.push_str("# HELP vejas_http_rejected_total Connections or requests refused past a bound, or for want of a thread.\n");
@@ -1254,9 +1269,14 @@ mod tests {
         let text = render(&[]);
         assert!(text.contains("vejas_detect_timer_emits_total{unit=\"detect:losses_t\"} 2"), "a tick's emits are not a timer's");
         assert!(text.contains("vejas_emits_published_total{unit=\"detect:losses_t\"} 3"));
+        assert!(text.contains("vejas_detect_panics_total{unit=\"detect:losses_t\"} 0"), "a detect unit shows its panics, none");
+        inc_detect_panic(unit);
+        inc_detect_panic(unit);
+        assert!(render(&[]).contains("vejas_detect_panics_total{unit=\"detect:losses_t\"} 2"));
         assert!(clock_step_news(unit), "the first step back is said");
         assert!(!clock_step_news(unit), "then at most once a minute");
         assert!(!text.contains("vejas_detect_losses_total{unit=\"flow:"), "only detect units carry it");
+        assert!(!text.contains("vejas_detect_panics_total{unit=\"flow:"), "only detect units carry it");
     }
 
     #[test]
