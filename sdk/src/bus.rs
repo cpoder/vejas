@@ -1223,11 +1223,11 @@ fn envelope_of(headers: Option<&HeaderMap>) -> Envelope {
             );
         }
     }
-    let time: Option<i64> = header(headers, envelope::TIME).and_then(|t| t.trim().parse().ok());
+    let (time, time_from_field) =
+        envelope::time_of(header(headers, envelope::TIME), header(headers, envelope::TIME_SOURCE));
     Envelope {
         key,
-        time_from_field: time.is_some()
-            && header(headers, envelope::TIME_SOURCE).is_some_and(|v| v.trim().eq_ignore_ascii_case(envelope::TIME_FROM_FIELD)),
+        time_from_field,
         time,
         id: header(headers, envelope::MSG_ID).map(str::to_string),
         implicit: !own.is_empty() && header(headers, envelope::IMPLICIT).is_some_and(|v| v.eq_ignore_ascii_case(IMPLICIT_HEADERS)),

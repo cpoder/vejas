@@ -173,6 +173,29 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   them on the bus.
 
 ### Changed
+- **A detect unit takes an event's time from its message's record time**
+  (ADR-0044, step 6). The order is now: the message's `Vejas-Time` when
+  `Vejas-Time-Source: field` says kafka-in read it from the field its
+  `TIME_FIELD` names; the payload's time fields; the message's `Vejas-Time`,
+  its record's time; the arrival time. A backlog of events with no time
+  field, read after an outage or from `earliest`, keeps its order and
+  spacing, which its arrival times would squeeze into a few seconds. A time
+  read from a field now wins over a payload's `@timestamp`. A payload whose
+  time fields hold no time in an accepted form takes the record's time,
+  unmarked, and the new loss kind `times_unreadable_replaced` counts it on
+  `/metrics`, in `/topology`, on the log and in the `losses` event. A
+  `Vejas-Time` that is not an integer, a record's time below 0 and a time
+  outside the years 1677 to 2262 count as none, and never fail a message.
+  The headers are stored with the message, so a replay gives the same
+  alerts. A flow cannot set `Vejas-Time-Source`; whatever publishes on the
+  bus directly can. A detect's own alerts carry no `Vejas-Time`. The
+  connector crate's `envelope::time_of` reads the two headers for the
+  envelope and the detect alike. `e2e/detect-record-time.sh` runs it on the
+  bus.
+- **The Varpulis engine moves from ea82701 to 534fc96** (varpulis #342):
+  `Program::feed_json_with_time` and the loss kind
+  `times_unreadable_replaced`. A program it loaded before still loads, and
+  without a time from the host it judges as before.
 - **The `kafka_source` recipe is a manifest on `kafka-in`, certified
   against a real broker** (ADR-0044, §7). It logs in with SCRAM-SHA-256
   over TLS. Its `broker.sh` runs one Apache Kafka node, its `dataflow.sh`
@@ -613,6 +636,12 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   them word for word, and a unit test fails when they drift apart.
 
 ### Security
+- **serde_json 1.0.151 → 1.0.157** in the runtime, the connector crate and
+  the amqp, mq, salesforce and sap-rfc connectors, for RUSTSEC-2026-0650
+  (parsing a `Value` from untrusted input can overflow the stack), -0649
+  (a `RawValue` deserialized from a map skips JSON validation) and -0659
+  (a `bool` map key can produce an error message that is not UTF-8). Each
+  lockfile moves serde_json alone.
 - **Breaking: a proposal takes at most 512 KiB of JSON, its evidence included.** One
   with 900 KiB of evidence was stored, and the queue's bucket had no bound
   of age or size. Past the bound `vejas_propose` is refused with the size

@@ -2,7 +2,8 @@
 
 - Status: Accepted (partial) — the unit is built and gated (points 1–5,
   6 by construction, 8 in part); the panel graph and the business surface
-  of a VPL program (point 7) are not
+  of a VPL program (point 7) are not. Amended by ADR-0044 on event time
+  (point 2).
 - Date: 2026-09-21 (unit built 2026-09-22, snapshot and resume the same day)
 
 ## Context
@@ -66,6 +67,11 @@ The contract, in eight points:
    synchronously (`Engine::new_sync`, `process_batch_sync_collect`) in
    **event time**: an event's `timestamp` field is its time, arrival order is
    not. No tokio enters the binary.
+   *Amended by ADR-0044 (point 4, built 2026-12-09):* an event's time is
+   the message's `Vejas-Time` when its `Vejas-Time-Source` is `field`, then
+   the payload's time fields, then the message's `Vejas-Time` (its record's
+   time), then the arrival time. The headers are stored with the message,
+   so a replay still reads the same times.
 3. **Emission.** The program's `.emit()` and `.to()` publish on the bus
    **before** the acknowledgement, the same contract as `emit` in a flow
    (ADR-0002): a crash re-delivers, it never loses an alert.

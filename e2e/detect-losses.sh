@@ -166,7 +166,8 @@ l = d["detect:capped"]["losses"]
 assert l["runs_dropped"] == int(sys.argv[2]), l
 # every kind this engine counts; one a later engine adds is shown too
 assert set(l) >= {"runs_dropped", "runs_evicted", "filters_without_value", "timer_periods_skipped",
-                  "calls_cut", "values_left_out", "times_unreadable", "late_events", "streams_reset"}, l
+                  "calls_cut", "values_left_out", "times_unreadable", "times_unreadable_replaced",
+                  "late_events", "streams_reset"}, l
 assert d["detect:filtered"]["losses"]["filters_without_value"] >= 1, d["detect:filtered"]
 PY
 then ok "/topology carries the totals"; else bad "/topology losses wrong: $(cat "$WORK/topo.json")"; fi
