@@ -6040,8 +6040,11 @@ fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
 /// evicted, an event a filter could not judge, a timer period skipped because
 /// the unit fired late, an evaluation cut at the call-depth limit, a value an
 /// emit or an aggregate left out, an event with no usable time, an event
-/// dropped for coming late, a stream a start made begin again), handed to
-/// `/metrics` and `/topology` as deltas: two programs of the same unit may
+/// whose unreadable time took its message's record time, an event dropped
+/// for coming late, a stream a start made begin again, a step a sequence's
+/// run did not take because it was stamped before the run's latest event),
+/// handed to `/metrics` and `/topology` as deltas, kind by kind through
+/// `LossCounters::iter`: two programs of the same unit may
 /// overlap for a moment across a reload, and each adds only what it lost
 /// itself. Every loss but those of `metrics::COUNTED_ONLY` is also said on
 /// the log and as a `losses` event on `<root>.flow.events`: the first, then

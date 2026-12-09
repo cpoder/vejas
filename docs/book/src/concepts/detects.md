@@ -52,10 +52,12 @@ machine it connected to: one alert, on `vx.alerts.lateral`.
      a time kafka-in read from the field its `TIME_FIELD` names. The
      operator chose that field, and the choice wins over the names a
      payload happens to use;
-  2. the first of these payload fields that holds a time in its form:
-     `@timestamp` (RFC 3339), `ts` (epoch milliseconds), `timestamp` (epoch
-     milliseconds or RFC 3339), `UtcTime` (RFC 3339, or a date and time
-     without an offset, read as UTC) and `TimeCreated` (RFC 3339);
+  2. the first of these payload fields that holds a time in its form, and
+     within the years 1677 to 2262: `@timestamp` (RFC 3339), `ts` (epoch
+     milliseconds), `timestamp` (epoch milliseconds or RFC 3339), `UtcTime`
+     (RFC 3339, or a date and time without an offset, read as UTC) and
+     `TimeCreated` (RFC 3339). A time outside those years is no time, as a
+     field in no accepted form is (engine c7d2344);
   3. the message's `Vejas-Time`, its record's time: kafka-in sets it from a
      Kafka record's timestamp, the AMQP bridge from a message's
      `timestamp`, and a flow from an emit's `time`;
@@ -83,6 +85,15 @@ machine it connected to: one alert, on `vx.alerts.lateral`.
   root is the bus's trust boundary. A detect's own alerts carry no
   `Vejas-Time`, so a detect that reads them takes each alert's time from
   its `timestamp`.
+- **Stamp every source a sequence reads.** A sequence takes a step only
+  from an event stamped at or after its run's latest event (engine
+  c7d2344): a `B` stamped before its run's `A` does not follow it, whatever
+  the order they arrive in. An event with no time field and no record time
+  takes its arrival time. When a detect merges such a source with a
+  stamped source that lags, a backlog or a producer some minutes behind,
+  the lagging events are older than the runs' latest events: the runs
+  ignore them, and `sequence_steps_out_of_order` counts each one. Stamp
+  every source, or give its records a time with `Vejas-Time` (3 above).
 - **An alert's `timestamp`** is the later of the time its pattern
   completed and the latest event it holds.
 - **A window closes when the event time of the types feeding it passes its
@@ -283,7 +294,7 @@ it would have found is lost. `VEJAS_DETECT_MAX_RUNS` sets the cap for every
 detect unit of the runtime; size it from the formula below, and partition
 before you raise it.
 
-Ten counters say what was lost without an error, per unit, on `/metrics`
+Eleven counters say what was lost without an error, per unit, on `/metrics`
 as `vejas_detect_losses_total{unit, kind}` and under `losses` in
 `/topology`, one per kind the engine counts:
 
@@ -314,6 +325,15 @@ as `vejas_detect_losses_total{unit, kind}` and under `losses` in
   belong to gave its result, or behind a stream's `.allowed_lateness()`.
 - `streams_reset`: streams that started again without what they held,
   because the unit dropped a snapshot of another version of its program.
+- `sequence_steps_out_of_order`: events a sequence's open run did not take
+  because they were stamped before the latest event the run had taken,
+  when the run could have taken them in a step: a `Payment` stamped before
+  its run's `Login` does not follow it. Such an event can still start a
+  run. An event a run ignores only as an absence it is stamped before, or
+  that would have broken its `.strict()` contiguity, is not counted: the
+  run is right to ignore it. A source with no time field merged with a
+  stamped source that lags makes it grow (see "Stamp every source a
+  sequence reads" above).
 
 The totals count since the runtime started and do not go back when a unit
 restarts or reloads. Every kind but `filters_without_value` and
@@ -341,8 +361,9 @@ name (E049), and the others the engine lists.
 A detect unit runs no join. To correlate two event types, write a
 sequence: `A as a -> B where k == a.k as b .within(5m)` matches an `A`
 followed by a `B` with the same `k` within five minutes. It matches nothing
-in the other order: when either may come first, write a second sequence
-with `B` first.
+in the other order, of arrival or of time: a `B` stamped before its `A`
+does not follow it, even when it arrives after. When either may come
+first, write a second sequence with `B` first.
 
 ## What it costs
 

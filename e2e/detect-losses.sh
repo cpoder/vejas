@@ -20,6 +20,10 @@
 #                streams_reset counts the stream both versions keep state
 #                for, and the log says it; L5's reloads, of the same
 #                program, reset nothing
+#   L8 order     a step stamped before its run's latest event is not taken:
+#                sequence_steps_out_of_order counts it on /metrics and
+#                /topology, the log and a `losses` event say it, and the
+#                same step stamped after the run's event matches
 #
 # Throwaway nats(-js)+runtime on their own ports; teardown by captured PID.
 #   e2e/detect-losses.sh
@@ -110,6 +114,29 @@ stream PerMinute = Reading
     .to(Bus, topic: "vxl.per_minute")
 VPL
 
+cat > "$ROOT/detects/ordered.vpl" <<'VPL'
+connector Bus = nats (
+    url: "ignored-by-vejas: the bus is NATS_URL"
+)
+
+event Opened:
+    id: str
+event Closed:
+    id: str
+
+stream Opens = Opened
+    .from(Bus, topic: "vxl.opened")
+
+stream Closes = Closed
+    .from(Bus, topic: "vxl.closed")
+
+stream OpenThenClose = Opened as o
+    -> Closed where id == o.id as c
+    .within(10m)
+    .emit(rule: "open_then_close", id: c.id)
+    .to(Bus, topic: "vxl.open_then_close")
+VPL
+
 start_nats() { "$NATSD" -js -sd "$WORK/js" -a 127.0.0.1 -p "$NATS_P" > /dev/null 2>&1 & NATS_PID=$!; sleep 0.5; }
 start_rt() {
   VEJAS_ROOT="$ROOT" NATS_URL="$URL" VEJAS_STREAM=TLOSS VEJAS_SUBJECT_ROOT=vxl \
@@ -135,7 +162,7 @@ wait_loss() { # unit kind min
 }
 
 start_nats
-( timeout 120 "$NATS" -s "$URL" sub vxl.flow.events --raw > "$WORK/events.txt" 2>/dev/null ) & SUB_PID=$!
+( timeout 180 "$NATS" -s "$URL" sub vxl.flow.events --raw > "$WORK/events.txt" 2>/dev/null ) & SUB_PID=$!
 start_rt
 
 echo "L1 cap"
@@ -167,7 +194,7 @@ assert l["runs_dropped"] == int(sys.argv[2]), l
 # every kind this engine counts; one a later engine adds is shown too
 assert set(l) >= {"runs_dropped", "runs_evicted", "filters_without_value", "timer_periods_skipped",
                   "calls_cut", "values_left_out", "times_unreadable", "times_unreadable_replaced",
-                  "late_events", "streams_reset"}, l
+                  "late_events", "streams_reset", "sequence_steps_out_of_order"}, l
 assert d["detect:filtered"]["losses"]["filters_without_value"] >= 1, d["detect:filtered"]
 PY
 then ok "/topology carries the totals"; else bad "/topology losses wrong: $(cat "$WORK/topo.json")"; fi
@@ -243,6 +270,45 @@ else
 fi
 grep -q 'detect:late: its snapshot is of another version of the program .*: ignored, 1 stream(s) start again without what they held' "$WORK/rt.log" \
   && ok "the log says it, with the number of streams" || bad "no log line for the reset"
+
+echo "L8 order"
+T1=1790000600000
+pub_step() { "$NATS" -s "$URL" pub "vxl.$1" "{\"event_type\":\"$2\",\"id\":\"o1\",\"ts\":$3}" > /dev/null 2>&1; }
+pub_step opened Opened "$T1"
+pub_step closed Closed "$((T1 - 5000))"
+if early=$(wait_loss detect:ordered sequence_steps_out_of_order 1); then
+  ok "a close stamped before its open is not taken, and counted: sequence_steps_out_of_order=$early"
+else
+  bad "sequence_steps_out_of_order stayed at $early"
+fi
+v=$(emits detect:ordered)
+[ "${v:-0}" = "0" ] && ok "and it raised nothing" || bad "the close stamped before its open matched: $v emit(s)"
+pub_step closed Closed "$((T1 + 1000))"
+deadline=$((SECONDS+15))
+until v=$(emits detect:ordered); [ "${v:-0}" -ge 1 ] || [ "$SECONDS" -ge "$deadline" ]; do sleep 0.2; done
+[ "${v:-0}" = "1" ] && ok "the close stamped after its open matches" || bad "the close stamped after its open gave ${v:-0} emit(s)"
+curl -s "$API/topology" > "$WORK/topo-order.json"
+if python3 - "$WORK/topo-order.json" <<'PY'
+import json, sys
+d = {u["name"]: u for u in json.load(open(sys.argv[1]))["detects"]}
+assert d["detect:ordered"]["losses"]["sequence_steps_out_of_order"] == 1, d["detect:ordered"]
+PY
+then ok "/topology says it"; else bad "/topology sequence_steps_out_of_order: $(cat "$WORK/topo-order.json")"; fi
+grep -q 'detect:ordered: the engine lost without an error, since start: sequence_steps_out_of_order=1' "$WORK/rt.log" \
+  && ok "and the log" || bad "no log line for the step out of order"
+if python3 - "$WORK/events.txt" <<'PY'
+import json, sys
+said = []
+for line in open(sys.argv[1]):
+    try:
+        e = json.loads(line)
+    except ValueError:
+        continue
+    if e.get("transition") == "losses" and e.get("unit") == "detect:ordered":
+        said.append(e)
+assert said and said[-1]["sequence_steps_out_of_order"] == 1, said
+PY
+then ok "and a losses event on vxl.flow.events"; else bad "no losses event for the step out of order: $(cat "$WORK/events.txt")"; fi
 
 [ "$fail" = 0 ] && echo "detect-losses: all passed" || { echo "detect-losses: FAILED"; tail -20 "$WORK/rt.log"; }
 exit "$fail"
