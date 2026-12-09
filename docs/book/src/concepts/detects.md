@@ -45,17 +45,44 @@ machine it connected to: one alert, on `vx.alerts.lateral`.
   order: a sequence across two subjects is judged in the order the events
   were published, also when a backlog is replayed after a restart. Several
   subjects need NATS 2.10 or newer.
-- **Time is event time.** The first of these fields that holds a time in
-  its form is the event's time: `@timestamp` (RFC 3339), `ts` (epoch
-  milliseconds), `timestamp` (epoch milliseconds or RFC 3339), `UtcTime`
-  (RFC 3339, or a date and time without an offset, read as UTC) and
-  `TimeCreated` (RFC 3339). Every `.within()` and window is judged against
-  it, never against the clock, so a replay of the same events gives the
-  same alerts. A payload without any of them is stamped on arrival. One
-  whose time fields hold no time in these forms goes at the latest time
-  the unit has read, moves no clock, and the alert it raises carries
-  `@time_unreadable: true`. A `timer()` is the one thing that runs on the
-  wall clock (see [Timers](#timers)).
+- **Time is event time.** An event's time is taken in this order
+  ([ADR-0044](../../../adr/0044-the-runtime-speaks-kafka-itself.md), point 4):
+
+  1. the message's `Vejas-Time` when its `Vejas-Time-Source` is `field`:
+     a time kafka-in read from the field its `TIME_FIELD` names. The
+     operator chose that field, and the choice wins over the names a
+     payload happens to use;
+  2. the first of these payload fields that holds a time in its form:
+     `@timestamp` (RFC 3339), `ts` (epoch milliseconds), `timestamp` (epoch
+     milliseconds or RFC 3339), `UtcTime` (RFC 3339, or a date and time
+     without an offset, read as UTC) and `TimeCreated` (RFC 3339);
+  3. the message's `Vejas-Time`, its record's time: kafka-in sets it from a
+     Kafka record's timestamp, the AMQP bridge from a message's
+     `timestamp`, and a flow from an emit's `time`;
+  4. the arrival time.
+
+  Every `.within()` and window is judged against it, never against the
+  clock. The headers are kept in the stream with the message, so a replay of
+  the same events gives the same alerts, and a backlog read after an outage,
+  or from `earliest`, keeps its order and spacing: its arrival times would
+  put a day of events within a few seconds. A payload whose time fields hold
+  no time in these forms takes its record's time when the message has one,
+  counted in `times_unreadable_replaced`. Without one it goes at the latest
+  time the unit has read, moves no clock, and the alert it raises carries
+  `@time_unreadable: true`; an event that comes in so marked, another
+  detect's alert, stays marked unless a time read from a field (1) gives it
+  one. A `Vejas-Time` that is not an integer, a record's time below 0 (Kafka
+  writes -1 for none) and a time outside the years 1677 to 2262 count as no
+  time, and a message is never refused for its headers. A `timer()` is the
+  one thing that runs on the wall clock (see [Timers](#timers)).
+- **Who sets the time.** A flow cannot set `Vejas-Time-Source`, a name of
+  the runtime's that an emit's options refuse at load. It can set
+  `Vejas-Time` with an emit's `time`, which comes after the payload's
+  fields. Anything that publishes on the bus directly can set both, as it
+  can publish any event a detect reads: who may publish under the subject
+  root is the bus's trust boundary. A detect's own alerts carry no
+  `Vejas-Time`, so a detect that reads them takes each alert's time from
+  its `timestamp`.
 - **An alert's `timestamp`** is the later of the time its pattern
   completed and the latest event it holds.
 - **A window closes when the event time of the types feeding it passes its
@@ -256,7 +283,7 @@ it would have found is lost. `VEJAS_DETECT_MAX_RUNS` sets the cap for every
 detect unit of the runtime; size it from the formula below, and partition
 before you raise it.
 
-Nine counters say what was lost without an error, per unit, on `/metrics`
+Ten counters say what was lost without an error, per unit, on `/metrics`
 as `vejas_detect_losses_total{unit, kind}` and under `losses` in
 `/topology`, one per kind the engine counts:
 
@@ -279,6 +306,10 @@ as `vejas_detect_losses_total{unit, kind}` and under `losses` in
   count it; one where `x` is not a number is counted.
 - `times_unreadable`: events whose time fields hold no time in an accepted
   form, placed at the latest time the unit has read.
+- `times_unreadable_replaced`: events whose time fields hold no time in an
+  accepted form, and that took their message's record time instead (see
+  the order above). They have a usable time; the count says that a
+  producer writes a time field the unit cannot read.
 - `late_events`: events dropped for coming late, after the window they
   belong to gave its result, or behind a stream's `.allowed_lateness()`.
 - `streams_reset`: streams that started again without what they held,

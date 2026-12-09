@@ -1,10 +1,10 @@
 # 0044 — The runtime speaks Kafka itself, on a pure-Rust client
 
-- Status: Accepted (partial). Steps 1 to 5 are built: the vendored client,
-  the lease module in the connector crate, `kafka-in` (Amendment B),
-  `kafka-out` (Amendment C), and the two recipes certified on them. Step 5
-  also moved the `kcat` sink to the Kerberos route, behind `kcat-sink.sh`.
-  Step 6, detect units taking the time in the order of point 4, is open.
+- Status: Accepted. Steps 1 to 6 are built: the vendored client, the lease
+  module in the connector crate, `kafka-in` (Amendment B), `kafka-out`
+  (Amendment C), the two recipes certified on them, and detect units taking
+  the time in the order of point 4 (step 6, 2026-12-09). Step 5 also moved
+  the `kcat` sink to the Kerberos route, behind `kcat-sink.sh`.
   Supersedes ADR-0022, except for Kerberos, which keeps the `kcat` route.
   Amends ADR-0031 on event time (point 4).
 - Date: 2026-11-29
@@ -701,7 +701,17 @@ Each step is its own pull request and leaves `master` green.
 5. The two recipes certified; the `kcat` recipes leave the catalog, and the
    source example refuses a topic of several partitions; ADR-0022 marked
    superseded, except for Kerberos.
-6. Detect units take the time in the order of point 4.
+6. Detect units take the time in the order of point 4. Built 2026-12-09 on
+   the engine's `Program::feed_json_with_time` (varpulis #342), which
+   weighs a time the host gives with the payload's own fields in the same
+   pass. A detect gives the message's `Vejas-Time` as an override when
+   `Vejas-Time-Source` is `field`, and as a fallback otherwise
+   (`time_hint` in `core/src/main.rs`). A value that is not an integer, a
+   record's time below 0 and a time outside the years 1677 to 2262 give
+   none, and never fail a message. A payload whose time fields hold no time
+   in an accepted form takes the record's time, counted in the loss kind
+   `times_unreadable_replaced`. A detect's own emits carry no `Vejas-Time`.
+   `e2e/detect-record-time.sh` runs it on the bus.
 
 ## Consequences
 

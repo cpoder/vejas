@@ -41,7 +41,7 @@ the old one.
 | [0028](0028-open-core-boundary.md) | The open-core boundary | Accepted |
 | [0029](0029-failure-mode-guardrails.md) | The failure-mode guardrails | Accepted |
 | [0030](0030-enterprise-repo-architecture.md) | How the enterprise tier attaches: seams, not plugins | Proposed |
-| [0031](0031-pattern-detection-unit-varpulis-engine.md) | Pattern detection as a unit type: the Varpulis engine embedded | Accepted (partial): the unit built; the panel graph and the business surface of a VPL program not |
+| [0031](0031-pattern-detection-unit-varpulis-engine.md) | Pattern detection as a unit type: the Varpulis engine embedded | Accepted (partial): the unit built; the panel graph and the business surface of a VPL program not; amended by 0044 on event time |
 | [0032](0032-invoke-calls-any-service.md) | `invoke` calls any service: code, or a connector that answers | Accepted (partial): http-rpc built; recorded answers not |
 | [0034](0034-observability-as-the-trust-surface.md) | Observability as the trust surface: one trace per event, an end-to-end view with provenance | Accepted (partial): one trace per event and the trace record built; statement snapshots and provenance not |
 | [0035](0035-async-nats-bus-island.md) | The NATS client moves to async-nats, behind one synchronous module | Accepted |
@@ -53,7 +53,7 @@ the old one.
 | [0041](0041-the-playground.md) | The playground: the language in the browser, and a live runtime shown read-only | Accepted (partial) |
 | [0042](0042-an-emit-carries-a-key-headers-and-a-time.md) | An emit carries a key, headers and a time, and a flow reads those of its message | Accepted (partial), amended by 0043: built but for IBM MQ message properties |
 | [0043](0043-an-emit-has-an-id-and-its-options-are-never-dropped-in-silence.md) | An emit has an id that drops its duplicates, and its options are never dropped in silence | Accepted (partial): built but for IBM MQ message properties |
-| [0044](0044-the-runtime-speaks-kafka-itself.md) | The runtime speaks Kafka itself, on a pure-Rust client | Accepted (partial): steps 1 to 5 built |
+| [0044](0044-the-runtime-speaks-kafka-itself.md) | The runtime speaks Kafka itself, on a pure-Rust client | Accepted: steps 1 to 6 built |
 | [0045](0045-a-tool-that-acts-waits-for-a-human.md) | A tool reads at once, and a tool that acts waits for a human | Accepted, partly built |
 
 ## Template
