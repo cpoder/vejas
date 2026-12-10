@@ -171,6 +171,11 @@ if eventually 30 panics_are flow:relay 2; then
   else
     bad "at the second panic: order 1 out $n1 times, order 2 $n2 times, $nl letters"
   fi
+  # the ack floor stops below the poison until its letter, two seconds of
+  # restart away at least
+  floor_below() { read -r floor _ < <(consumer flow_relay); [ "${floor:-0}" = $((POISON_SEQ - 1)) ]; }
+  eventually 1 floor_below && ok "and acked: the ack floor is $((POISON_SEQ - 1)), just below the poison" \
+    || bad "at the second panic, the ack floor is ${floor:-?}, not $((POISON_SEQ - 1))"
 else
   bad "vejas_flow_panics_total of flow:relay never read 2: '$(panics_of flow:relay)'"; diag flow:relay
 fi
