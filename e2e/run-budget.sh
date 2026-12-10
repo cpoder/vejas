@@ -18,7 +18,8 @@
 #     starts them: past that a start is refused with the reason, the agent's
 #     trace says slots, and a stopped canary gives its place back. A value
 #     outside 1 to 64 stops the start. A canary the bus refuses a reader
-#     stops, and its status says why;
+#     stops, and its status says why. So does one whose reader's consumer is
+#     deleted, and the runtime takes no more CPU after it than before;
 #   - the canaries and a time travel hold their results as JSON text: two
 #     canaries whose results take 16 times their JSON as values hold less
 #     than 1,200 MiB, their statuses read, and a time travel over the same
@@ -412,6 +413,39 @@ state 1 | matches "^False the bus refused the canary its reader" \
 C=$(begin 1)
 [ "$C" = 200 ] && said | matches '^OK' && ok "a start on its flow is not refused as running" \
   || ko "a second start on c1: $C $(said | head -c 200)"
+
+echo "── a canary whose reader's consumer is deleted stops, its status says why, and the runtime stays idle"
+start VEJAS_TOKEN="$OPER" VEJAS_AGENT_TOKEN="$AGENT"
+C=$(begin 1)
+[ "$C" = 200 ] && said | matches '^OK' || ko "the canary on c1 did not start: $C $(said | head -c 200)"
+# its reader: the consumer of the stream with no durable name, on c1's subject
+reader(){ nats -s "$URL" req '$JS.API.CONSUMER.LIST.VEJAS' '{}' --raw 2>/dev/null | python3 -c 'import json, sys
+for c in json.load(sys.stdin).get("consumers") or []:
+    if not c["config"].get("durable_name") and c["config"].get("filter_subject") == "vx.c1.in":
+        print(c["name"])' 2>/dev/null; }
+READER=""
+for _ in $(seq 100); do READER=$(reader); [ -n "$READER" ] && break; sleep 0.1; done
+# the share of a core the runtime took over 3 s, in percent
+busy(){ local t0 t1; t0=$(awk '{print $14 + $15}' "/proc/$RT/stat"); sleep 3
+  t1=$(awk '{print $14 + $15}' "/proc/$RT/stat"); echo $(( (t1 - t0) * 100 / (3 * $(getconf CLK_TCK)) )); }
+BEFORE=$(busy)
+if [ -n "$READER" ] && nats -s "$URL" consumer rm VEJAS "$READER" -f > /dev/null 2>&1; then
+  sleep 2
+  AFTER=$(busy)
+  [ $((AFTER - BEFORE)) -lt 15 ] \
+    && ok "the runtime took ${AFTER}% of a core in the 3 s after its reader was deleted, ${BEFORE}% before" \
+    || ko "the runtime took ${AFTER}% of a core in the 3 s after its reader was deleted, ${BEFORE}% before: the canary spins"
+  state 1 | matches "^False the canary lost its reader: consumer gone" \
+    && ok "its status: not running, and why ($(state 1 | cut -c 7-90))" || ko "the canary's status: $(state 1)"
+  C=$(begin 1)
+  AGAIN=""
+  for _ in $(seq 100); do AGAIN=$(reader); [ -n "$AGAIN" ] && break; sleep 0.1; done
+  [ "$C" = 200 ] && said | matches '^OK' && [ -n "$AGAIN" ] && [ "$AGAIN" != "$READER" ] \
+    && ok "started again on its flow, it has a reader of its own again" \
+    || ko "a start on c1 after: $C $(said | head -c 200), its reader '$AGAIN'"
+else
+  ko "the canary's reader on the stream was not found, or not deleted: '$READER'"
+fi
 
 echo "── two canaries and a time travel hold their results as JSON text"
 # the candidate emits 28 copies of a list of 2^18 zeros on each message:

@@ -1242,7 +1242,20 @@ fn canary_start(root: &Path, file: &str, candidate_src: &str) -> Result<Value, S
                     break;
                 }
             }
-            let batch = connectors::fetch_round(&sub).unwrap_or_default();
+            let batch = match connectors::fetch_round(&sub) {
+                Ok(batch) => batch,
+                // its consumer gone stays gone, and each round after fails
+                // at once
+                Err(e) if sub.gone().is_some() => {
+                    lost_its_reader(&running, &stop_reason, &e);
+                    break;
+                }
+                // another error: the next round after a pause, not at once
+                Err(_) => {
+                    thread::sleep(Duration::from_millis(500));
+                    continue;
+                }
+            };
             let scrub = record::shown();
             for m in &batch {
                 // a stop is heard at each message, not at each batch
@@ -1286,6 +1299,14 @@ fn canary_start(root: &Path, file: &str, candidate_src: &str) -> Result<Value, S
 /// start on its flow is not refused as running, and its status says why.
 fn refused_a_reader(running: &AtomicBool, stop_reason: &Mutex<Option<String>>, e: &str) {
     *stop_reason.lock().unwrap() = Some(format!("the bus refused the canary its reader: {e}"));
+    running.store(false, Ordering::SeqCst);
+}
+
+/// A canary whose reader's consumer is gone, deleted alone or with its
+/// stream: it stops, and its status says why. Started again, it has a
+/// reader of its own again.
+fn lost_its_reader(running: &AtomicBool, stop_reason: &Mutex<Option<String>>, e: &str) {
+    *stop_reason.lock().unwrap() = Some(format!("the canary lost its reader: {e}"));
     running.store(false, Ordering::SeqCst);
 }
 
@@ -12060,6 +12081,15 @@ mod call_budget_tests {
         all.start("b".into(), canary);
         all.keep("b", 1, ShownResult::of(json!({"seq": 2}), &record::shown(), json!({"seq": 2})), 10, usize::MAX);
         assert_eq!(all.first_to_go().as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn a_canary_that_lost_its_reader_stops_and_says_why() {
+        let canary = a_canary(1, true);
+        lost_its_reader(&canary.running, &canary.stop_reason, "consumer gone: consumer not found");
+        assert!(!canary.running.load(Ordering::SeqCst), "it stops");
+        let why = canary.stop_reason.lock().unwrap().clone();
+        assert_eq!(why.as_deref(), Some("the canary lost its reader: consumer gone: consumer not found"));
     }
 
     #[test]

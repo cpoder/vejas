@@ -537,7 +537,11 @@ partition, and the sequences the index cannot file stay within their own
 key.
 
 One process saturates near 44 000 events/s whatever the unit count; beyond
-it, add instances. The measurements and the method are in
+it, add instances for the stateless units. A unit with state must run on
+one runtime until detect units take a lease. Two runtimes that run the
+same unit with state share its consumer, so each sees part of its events,
+and most of its matches are lost without an error. A stateless unit can
+run on several runtimes. The measurements and the method are in
 [`bench/README.md`](https://github.com/cpoder/vejas/blob/master/bench/README.md).
 
 ## See it
@@ -554,6 +558,9 @@ seconds, brings up its own bus, and `PAUSE=manual` walks it beat by beat.
 
 The panel lists detect units in `/topology` under `detects` and their events
 in the trace; it does not yet draw them in the pipeline graph.
+
+A detect unit takes no lease: run a unit with state on one runtime (see
+[What it costs](#what-it-costs)).
 
 ## Tools
 

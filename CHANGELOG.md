@@ -211,6 +211,11 @@ the demo, of the book and of the e2e suites give the results they gave.
   the detects page says how to stamp every source.
 
 ### Changed
+- **A detect unit with state runs on one runtime.** Detect units take no
+  lease yet. Two runtimes that run the same unit with state share its
+  consumer, each sees part of its events, and most of its matches are lost
+  without an error. A stateless unit can run on several. The book said to
+  add instances past one process's throughput; it now says this.
 - **A detect unit takes an event's time from its message's record time**
   (ADR-0044, step 6). The order is now: the message's `Vejas-Time` when
   `Vejas-Time-Source: field` says kafka-in read it from the field its
@@ -660,9 +665,9 @@ the demo, of the book and of the e2e suites give the results they gave.
   on its version, makes the unit ask whether the consumer is still there.
   A flow learns it the same way. A 503 alone no longer makes a consumer
   gone: only the server's word that it has no such consumer, or no such
-  stream, does. A stateless unit and a flow make their
-  consumer again from the stream's first message, so what the stream still
-  holds is read again.
+  stream, does. A stateless unit, a flow and a sink make their consumer
+  again from the stream's first message, so what the stream still holds is
+  read again, and a sink sends again what it sent.
 - **A detect unit takes its last snapshot as it stops.** A clean stop was
   to take a snapshot at what the unit acked, so that the next start would
   replay none of it. The unit's reader usually ended first, and the unit
