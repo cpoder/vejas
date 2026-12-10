@@ -164,9 +164,9 @@ jobs:
           n=$(docker run --rm --entrypoint grep vejas:ci -c -a VEJAS_TEST_ /usr/local/bin/vejas-runtime || true)
           [ "$n" = 0 ] || { echo "the image's runtime holds a test fault: '$n'"; exit 1; }
 
-  # A detect unit's engine panics where the test says, on a build with the
-  # test-faults feature, which no release build and no image has: a debug
-  # build of its own, for this one script.
+  # A detect unit's engine, or a flow's run, panics where the test says, on
+  # a build with the test-faults feature, which no release build and no
+  # image has: a debug build of its own, for these two scripts.
   detect-poison:
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -185,6 +185,8 @@ jobs:
           unzip -q nc.zip && sudo mv nats-*-linux-amd64/nats /usr/local/bin/
       - name: A message a detect unit's engine fails on twice is a dead letter, and the unit goes on (ADR-0015, Amendment D)
         run: VEJAS_BIN=core/target/debug/vejas-runtime e2e/detect-poison.sh
+      - name: A message a flow fails on twice is a dead letter, and the flow goes on (ADR-0015, Amendment E)
+        run: VEJAS_BIN=core/target/debug/vejas-runtime e2e/flow-poison.sh
 
   admission:
     runs-on: ubuntu-latest

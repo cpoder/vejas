@@ -20,6 +20,29 @@ messages, a full disk, no leader in a cluster) fails its run the same way. A
 refusal no delivery changes, a message over the stream's own size limit, is a
 dead letter at the first delivery.
 
+A run that fails without returning an error starts the flow again (ADR-0015,
+Amendment E). The flow then runs that message once more, alone: the runs
+before it in its round are settled first, their emits stored and their
+messages acked, and its own run is settled as soon as it ends. A second
+failure on it makes it a dead letter at its next delivery, with
+`attempts: 2` and `the flow panicked on it 2 times` in its error, and the
+flow goes on with the next message. The letter carries a fixed
+`Nats-Msg-Id`, made of the flow, the version and the message's stream and
+sequence, so that a runtime stopped between the letter and its ack writes
+no second one within the queue's duplicate window (2 minutes). The flow
+keeps the message in memory: a new version, a reload of the flow, or a
+restart of the runtime gives it two tries of its own. `last_error` says
+when a message became a letter, and `vejas_flow_panics_total` on
+`/metrics` counts these failures, each one a restart.
+
+A message run again this way is redelivered like any other, and so are the
+runs of its round that were not settled: what a run did before the failure
+may be done again, its calls (`invoke`) and what they wrote. Its emits
+leave only once its run is settled, so a run that fails sends none of them.
+A run that fails as it is settled, after they were stored, sends them
+again; an emit sent again as it was carries the same id, and the stream
+drops it within its duplicate window (ADR-0043).
+
 A detect unit's engine has taken a message in once it ran: delivered again,
 it would count twice. So its message is acked, and an alert a stream refuses
 is a dead letter of its own, marked `"emit": true`, whose subject is where the

@@ -309,6 +309,12 @@ pub fn inc_detect_panic(unit: &str) {
     u.panics += 1;
 }
 
+/// A flow caught a panic, and starts again (ADR-0015, Amendment E).
+pub fn inc_flow_panic(unit: &str) {
+    let mut map = units().lock().unwrap();
+    map.entry(unit.to_string()).or_default().panics += 1;
+}
+
 /// A message that was dead-lettered (ADR-0015). Kept separate from `observe`
 /// because a poison event is already counted there as an error — this names the
 /// subset that exhausted its deliveries and left the bus.
@@ -513,6 +519,11 @@ pub fn render(gauges: &[(String, String, u64)]) -> String {
     out.push_str("# TYPE vejas_detect_panics_total counter\n");
     for (unit, u) in map.iter().filter(|(_, u)| u.detect) {
         out.push_str(&format!("vejas_detect_panics_total{{unit=\"{}\"}} {}\n", esc(unit), u.panics));
+    }
+    out.push_str("# HELP vejas_flow_panics_total Panics a flow caught, each one followed by a restart: on a message, which a second one on it makes a dead letter, or elsewhere.\n");
+    out.push_str("# TYPE vejas_flow_panics_total counter\n");
+    for (unit, u) in map.iter().filter(|(unit, _)| unit.starts_with("flow:")) {
+        out.push_str(&format!("vejas_flow_panics_total{{unit=\"{}\"}} {}\n", esc(unit), u.panics));
     }
 
     out.push_str("# HELP vejas_http_rejected_total Connections or requests refused past a bound, or for want of a thread.\n");
@@ -1277,6 +1288,7 @@ mod tests {
         assert!(!clock_step_news(unit), "then at most once a minute");
         assert!(!text.contains("vejas_detect_losses_total{unit=\"flow:"), "only detect units carry it");
         assert!(!text.contains("vejas_detect_panics_total{unit=\"flow:"), "only detect units carry it");
+        assert!(!text.contains("vejas_flow_panics_total{unit=\"detect:"), "only flows carry theirs");
     }
 
     #[test]
@@ -1288,6 +1300,10 @@ mod tests {
         inc_emit_duplicates("flow:t", 2);
         let text = render(&[("flow:t".into(), "flow".into(), 1)]);
         assert!(text.contains("vejas_emit_duplicates_total{flow=\"flow:t\"} 2"), "{text}");
+        assert!(text.contains("vejas_flow_panics_total{unit=\"flow:t\"} 0"), "a flow shows its panics, none");
+        inc_flow_panic("flow:panics_t");
+        inc_flow_panic("flow:panics_t");
+        assert!(render(&[]).contains("vejas_flow_panics_total{unit=\"flow:panics_t\"} 2"));
         assert!(text.contains("vejas_up 1"));
         assert!(text.contains("vejas_events_processed_total{unit=\"flow:t\",result=\"ok\"} 1"));
         assert!(text.contains("vejas_events_processed_total{unit=\"flow:t\",result=\"error\"} 1"));

@@ -178,6 +178,48 @@ and was written again. A runtime that stops before that
 snapshot and starts again after the window can still write a letter a
 second time, which adds noise to the queue and loses nothing.
 
+**Amendment E (2026-12-10, normative):** a message a flow fails on twice is
+a dead letter. When a flow's run failed on a message without returning an
+error, the flow started again and the message came back after its ack wait,
+with no end. The runs of its round went with it each time, their emits
+unsent and their messages unacked, and the messages behind it waited. A
+flow's delivery cap (`MAX_DELIVERIES`) counts the errors a run returns, and
+this failure returned none. The flow's supervisor now keeps, across the
+flow's restarts, the stream sequence of the message in hand, from when the
+flow takes it until its run is settled. After a first failure on a message,
+the flow runs it once more, alone: the runs before it in its round are
+settled first, their emits stored and their messages acked, and its own run
+is settled as soon as it ends, before the next message is taken. A flow has
+no snapshot: the ack of the messages before it stands for them, and comes
+only once their emits are stored, as for any run (ADR-0002). After a
+second failure on it, in the same version of the flow, the message is not
+run again: it is a dead letter, with `attempts: 2`, then it is acked, and
+the flow goes on with the next message. A new version gets two tries of
+its own, and so does a flow a reload starts again: the supervisor keeps the
+message in memory only. Each instance of a cluster keeps its own, so a
+message can fail twice on each before one of them writes its letter. A
+failure with no message in hand (the pull of a round, the confirmation of
+a round's emits, its acks) keeps the flow's backoff.
+`vejas_flow_panics_total` counts them all. A flow that ran a minute or
+more since its last start starts again after a second, as a detect unit
+does.
+
+Each such letter carries a fixed `Nats-Msg-Id`, as a detect unit's does
+(Amendment D): the flow, the version, and the message's stream and stream
+sequence. The ack after the letter keeps a restart from running the message
+again or writing a second letter; the id covers a runtime that stops
+between the letter and the ack, or an ack lost on its way, inside the
+duplicate window of `VEJAS_DLQ`. A letter the queue refuses leaves the
+message unacked: it comes back a second later, and its letter is tried
+again.
+
+A message run again after such a failure is a redelivery like any other,
+and so are the runs of its round that were not settled. What a run did
+before the failure may be done again: its calls (`invoke`) and what they
+wrote, and its emits when the failure came after they were stored, as its
+run was settled. An emit sent again as it was carries the same id
+(ADR-0043). The delivery stays at least once (ADR-0002).
+
 ## Alternatives considered
 
 - **Keep dropping after the cap** — rejected: the failed work is lost and
