@@ -1420,14 +1420,15 @@ impl Puller {
         self.fault.borrow().clone()
     }
 
-    /// A pull the server did not answer at all, not even with a status. A
-    /// consumer that is there answers each pull within its wait; the server
-    /// drops a pull for one that is not, without a word. A consumer deleted
-    /// while a pull waits on it is said to that pull (a 409), but one deleted
-    /// between two pulls, or while the connection was down, is said to none:
-    /// the server is asked, at most every [`GONE_CHECK_EVERY`], and for no
-    /// longer than a pull waits. Only its word that it has no such consumer,
-    /// or no such stream, makes the consumer gone.
+    /// A pull that no consumer answered. A consumer that is there answers
+    /// each pull within its wait; a pull for one that is not is dropped
+    /// without a word (nats-server 2.10.24) or told that no one took it (a
+    /// 503, 2.10.29), which does not say why. A consumer deleted while a pull
+    /// waits on it is said to that pull (a 409), but one deleted between two
+    /// pulls, or while the connection was down, is said to none: the server
+    /// is asked, at most every [`GONE_CHECK_EVERY`], and for no longer than a
+    /// pull waits. Only its word that it has no such consumer, or no such
+    /// stream, makes the consumer gone.
     fn unanswered(&self) {
         let now = Instant::now();
         if self.checked.get().is_some_and(|at| now.duration_since(at) < GONE_CHECK_EVERY) {
@@ -1465,6 +1466,7 @@ impl Drop for Puller {
 /// The messages of one pull request: it ends with the batch, on the server's own
 /// status, or at the backstop. With a request in flight behind it, a status may
 /// be that request's rather than this one's: both mean "nothing more for now".
+/// A 503, no one took the pull, waits for the backstop as no answer does.
 pub struct Round<'a> {
     puller: &'a Puller,
     taken: usize,
@@ -1473,7 +1475,8 @@ pub struct Round<'a> {
     wait_most: Duration,
     /// The pull went out: the connection was up to take it.
     sent: bool,
-    /// The server said something in this round, a message or a status.
+    /// The server said something in this round, a message or a status other
+    /// than a 503.
     heard: bool,
 }
 
@@ -1489,13 +1492,14 @@ impl Iterator for Round<'_> {
                 }
                 return None;
             };
-            self.heard = true;
-            match classify(&message) {
+            let pulled = classify(&message);
+            self.heard |= !matches!(pulled, Pulled::NoOne);
+            match pulled {
                 Pulled::Message => {
                     self.taken += 1;
                     return Some(Message::new(message, self.puller.link.clone()));
                 }
-                Pulled::Nothing => {}
+                Pulled::Nothing | Pulled::NoOne => {}
                 Pulled::Over => return None,
                 Pulled::Gone(why) => {
                     *self.puller.fault.borrow_mut() = Some(why);
@@ -1513,6 +1517,9 @@ enum Pulled {
     Nothing,
     /// 408, or a 409 that leaves the consumer standing: this round is over.
     Over,
+    /// 503: no one took the pull. The consumer may be gone, or not there yet:
+    /// the round waits as for no answer, and then the server is asked.
+    NoOne,
     /// The consumer or JetStream is not there any more.
     Gone(String),
 }
@@ -1537,6 +1544,7 @@ fn classify(message: &async_nats::Message) -> Pulled {
         Some(StatusCode::NOT_FOUND) => Pulled::Nothing,
         Some(StatusCode::TIMEOUT) => Pulled::Over,
         Some(StatusCode::REQUEST_TERMINATED) if !description.contains("Deleted") => Pulled::Over,
+        Some(StatusCode::NO_RESPONDERS) => Pulled::NoOne,
         Some(status) => Pulled::Gone(format!("consumer gone: {status} {description}")),
     }
 }
@@ -3051,6 +3059,7 @@ mod tests {
             Pulled::Message => "message",
             Pulled::Nothing => "nothing",
             Pulled::Over => "over",
+            Pulled::NoOne => "no one",
             Pulled::Gone(_) => "gone",
         };
         assert_eq!(
@@ -3072,7 +3081,7 @@ mod tests {
             verdict(status(StatusCode::REQUEST_TERMINATED, "Consumer Deleted")),
             "gone"
         );
-        assert_eq!(verdict(status(StatusCode::NO_RESPONDERS, "")), "gone");
+        assert_eq!(verdict(status(StatusCode::NO_RESPONDERS, "")), "no one");
     }
 
     /// `wait` inside a task of the island would deadlock a worker; tokio refuses.
@@ -3715,9 +3724,10 @@ pub(crate) mod live {
     }
 
     /// A consumer deleted while no pull waits on it is said to no one, and the
-    /// server drops each pull that follows without a word: the puller asks
-    /// whether it is still there. The same for a stream deleted, and for a
-    /// stream made again in its place, which has no such consumer.
+    /// server drops each pull that follows without a word (nats-server
+    /// 2.10.24), or answers it with a 503 (2.10.29): the puller asks whether
+    /// it is still there. The same for a stream deleted, and for a stream made
+    /// again in its place, which has no such consumer.
     #[test]
     #[ignore]
     fn a_consumer_deleted_between_two_pulls_fails_a_round_all_the_same() {

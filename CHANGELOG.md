@@ -650,16 +650,17 @@ the demo, of the book and of the e2e suites give the results they gave.
   the next snapshot names it.
 - **A detect unit whose consumer is deleted while it runs starts again.**
   When its consumer was deleted, alone or with the bus stream, the unit
-  stayed `running` with no error and read nothing more: the server drops a
-  pull for a consumer it does not have, without a word. The unit now ends
+  stayed `running` with no error and read nothing more. The unit now ends
   its attempt and goes to `restarting`, `last_error` saying the consumer is
   gone. A unit with state first takes a snapshot at what it acked, so the
   next start makes its consumer again after it, or reads a stream made
   again from its first message, without losing the state it held. A
-  consumer deleted while no pull waited on it is learned too: a pull the
-  server does not answer makes the unit ask whether the consumer is still
-  there. A flow learns it the same way; it already started again when a
-  pull waited on its consumer. A stateless unit and a flow make their
+  consumer deleted while no pull waited on it is learned too: a pull that no
+  consumer answers, which the server drops or answers with a 503 depending
+  on its version, makes the unit ask whether the consumer is still there.
+  A flow learns it the same way. A 503 alone no longer makes a consumer
+  gone: only the server's word that it has no such consumer, or no such
+  stream, does. A stateless unit and a flow make their
   consumer again from the stream's first message, so what the stream still
   holds is read again.
 - **A detect unit takes its last snapshot as it stops.** A clean stop was

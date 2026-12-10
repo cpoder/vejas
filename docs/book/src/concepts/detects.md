@@ -301,16 +301,16 @@ it on the stream untouched.
 
 A consumer deleted while the unit runs, alone or with its stream, delivers
 nothing again. The unit learns it from the server: a pull that waits on the
-consumer is told, and a pull the server does not answer at all, as it does
-for a consumer it does not have, makes the unit ask whether the consumer is
-still there. The unit then takes a snapshot at what it acked, goes to
-`restarting` with `last_error` saying the consumer is gone, and starts
-again on its backoff: it makes its consumer again after that snapshot, or
-reads a stream made again from its first message, as above. A stateless
-unit makes a new consumer from the stream's first message: what the stream
-still holds is read, and alerts, again. `e2e/detect-lifecycle.sh` deletes
-the stream and then the consumer alone under a running unit, and stops a
-unit while events arrive.
+consumer is told, and a pull that no consumer answers, which the server
+drops or answers with a 503 depending on its version, makes the unit ask
+whether the consumer is still there. The unit then takes a snapshot at
+what it acked, goes to `restarting` with `last_error` saying the consumer
+is gone, and starts again on its backoff: it makes its consumer again after
+that snapshot, or reads a stream made again from its first message, as
+above. A stateless unit makes a new consumer from the stream's first
+message: what the stream still holds is read, and alerts, again.
+`e2e/detect-lifecycle.sh` deletes the stream and then the consumer alone
+under a running unit, and stops a unit while events arrive.
 
 What this costs, said plainly: after a crash a unit replays everything
 acked since its last snapshot — up to `VEJAS_SNAPSHOT_SECS` of traffic — so
