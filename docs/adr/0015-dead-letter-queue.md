@@ -131,10 +131,15 @@ keeps, across the unit's restarts, the stream sequence of the message the
 engine was taking in. After a first failure, the unit feeds that message
 once more, alone, once the messages before it are acked and, for a unit with
 state, a snapshot stands for them. A unit with state never feeds the message
-a second time without that snapshot: when it cannot be taken (the store
-refuses it, or an earlier message waits for redelivery), the attempt ends,
-and the unit's backoff tries again. The unit does not go past the message
-while the store refuses the snapshot, or the queue a letter before it. After
+a second time without that snapshot. When it cannot be taken (the store
+refuses it, or the queue refuses the letter of an earlier message), the
+unit waits at the message, with its engine as the messages before it left
+it: status `waiting`, the reason in `last_error`. On its backoff it tries
+again the letters, from the payloads it holds, then the snapshot. It reads,
+replays and feeds nothing while it waits, so no alert is raised again, and
+its timers wait too. Ending the attempt instead, as the first version of
+this amendment did, restored the older snapshot and replayed every round,
+and each round raised the replayed alerts again. After
 a second failure on it, in the same version of the program, the message is
 not fed again: it is a dead letter, with `attempts: 2`, then a unit with
 state takes a snapshot that stands for it, then it is acked. A new version
@@ -157,9 +162,21 @@ third delivery after the start, so the restart and three ack waits must fit
 in the window. A letter for a payload that is not an event, or for an
 engine error, takes no snapshot of its own and waits for the cadence, as
 before this amendment: a snapshot after each such letter made a source with
-1 % of them several times slower, each snapshot holding every open run. A
-restart after the window can write such a letter a second time, which adds
-noise to the queue and loses nothing.
+1 % of them several times slower, each snapshot holding every open run.
+
+Until a snapshot stands for a letter, the supervisor of a unit with state
+also keeps its stream sequence in memory, for the version that wrote it. A
+restart of the unit from an earlier snapshot, after another message failed,
+then acks a message the engine never took in (one it failed on twice, or a
+payload that is not an event) without feeding it, feeds again one the
+engine took in before an error, so that the state is rebuilt as it was,
+and writes none of the letters again. A letter's ack counts among the acks
+the next snapshot stands for. Without that memory, when the snapshot after
+a letter was refused and a second message then failed, the restart restored
+a snapshot from before the letter, and the lettered message was fed, failed
+and was written again. A runtime that stops before that
+snapshot and starts again after the window can still write a letter a
+second time, which adds noise to the queue and loses nothing.
 
 ## Alternatives considered
 

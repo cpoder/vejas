@@ -1595,17 +1595,28 @@ pub struct StreamState {
 }
 
 /// A consumer's ack floor, as CONSUMER.INFO answers it: the stream sequence
-/// up to which it acked everything, and never below the sequence it was made
-/// to start at. The server answers 0 for a consumer made at a start sequence
-/// until that consumer's first ack, while nothing below its start ever comes
-/// to it.
+/// up to which it acked everything. The server answers 0 until the
+/// consumer's first ack lifts it, and the floor of a consumer made at a start
+/// sequence is then the sequence below that start: nothing below it ever
+/// comes to the consumer. A start past the stream's end starts the consumer
+/// at the end, while the config keeps the start asked for; until the first
+/// delivery, `delivered` says where it starts. A consumer made past the end
+/// that delivered without an ack has a floor nothing here tells: the detect
+/// supervisor, the one reader of this floor, makes its consumers at the end
+/// instead.
 fn floor_of(info: &Value) -> u64 {
     let acked = info["ack_floor"]["stream_seq"].as_u64().unwrap_or(0);
-    let below_start = match info["config"]["deliver_policy"].as_str() {
-        Some("by_start_sequence") => info["config"]["opt_start_seq"].as_u64().map_or(0, |seq| seq.saturating_sub(1)),
-        _ => 0,
-    };
-    acked.max(below_start)
+    if acked > 0 {
+        return acked;
+    }
+    if info["config"]["deliver_policy"].as_str() != Some("by_start_sequence") {
+        return 0;
+    }
+    let below_start = info["config"]["opt_start_seq"].as_u64().map_or(0, |seq| seq.saturating_sub(1));
+    match (info["delivered"]["consumer_seq"].as_u64(), info["delivered"]["stream_seq"].as_u64()) {
+        (Some(0), Some(below)) => below_start.min(below),
+        _ => below_start,
+    }
 }
 
 /// A stream's state, as STREAM.INFO answers it.
@@ -2726,6 +2737,26 @@ mod tests {
         assert_eq!(floor_of(&all), 0);
         let all_acked = json!({"config": {"deliver_policy": "all"}, "ack_floor": {"consumer_seq": 5, "stream_seq": 12}});
         assert_eq!(floor_of(&all_acked), 12);
+    }
+
+    #[test]
+    fn a_consumer_made_past_the_stream_end_has_its_floor_at_that_end() {
+        // What nats-server 2.10.24 and 2.10.29 answer for a consumer made at
+        // stream seq 50 on a stream that ends at 10: it starts at 11, its
+        // config says 50.
+        let fresh = json!({
+            "config": {"deliver_policy": "by_start_sequence", "opt_start_seq": 50},
+            "delivered": {"consumer_seq": 0, "stream_seq": 10},
+            "ack_floor": {"consumer_seq": 0, "stream_seq": 0}
+        });
+        assert_eq!(floor_of(&fresh), 10);
+        // 11 delivered and acked
+        let acked = json!({
+            "config": {"deliver_policy": "by_start_sequence", "opt_start_seq": 50},
+            "delivered": {"consumer_seq": 1, "stream_seq": 11},
+            "ack_floor": {"consumer_seq": 1, "stream_seq": 11}
+        });
+        assert_eq!(floor_of(&acked), 11);
     }
 
     #[test]

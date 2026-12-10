@@ -626,8 +626,14 @@ the demo, of the book and of the e2e suites give the results they gave.
   floor of a consumer made at a start sequence until its first ack. A
   runtime that stopped before the unit's next snapshot then replayed the
   unit's subjects from the oldest message the stream keeps. The floor of
-  such a consumer is now read as the sequence below its start, and the
-  snapshot never stands below the consumer's start.
+  such a consumer is now read as the sequence below where it starts, and
+  the snapshot never stands below the consumer's start. After the bus
+  stream is made again, a unit that restores its snapshot of the stream
+  that was now makes its consumer at the new stream's end, where the server
+  started it anyway, and takes a snapshot there at once: its snapshots
+  stand for the new stream's sequences. They stood for the old snapshot's
+  sequence until the new stream passed it, and a runtime stopped meanwhile
+  skipped, at its next start, the messages published while it was down.
 - **A message a detect unit's engine fails on twice is a dead letter, and
   the unit goes on** (ADR-0015, amendment D). When the engine failed on a
   message without returning an error, the unit started again on that same
@@ -635,7 +641,10 @@ the demo, of the book and of the e2e suites give the results they gave.
   feeds it once more, alone, after the messages before it: their alerts are
   sent and they are acked, and a unit with state feeds the message again
   only once a snapshot stands for them. When that snapshot cannot be taken,
-  the unit says why and tries again after its backoff. A second failure on
+  because the store refuses it or the queue refuses the letter of an
+  earlier message, the unit waits at the message, with status `waiting`
+  and the reason in `last_error`, and tries again on its backoff, without
+  a replay, so no alert is raised again meanwhile. A second failure on
   the message, in the same version of the program, makes it a dead letter
   in `VEJAS_DLQ`, with `attempts: 2` and its stream sequence; a unit with
   state takes a snapshot that stands for it, and the unit goes on with the
@@ -653,12 +662,17 @@ the demo, of the book and of the e2e suites give the results they gave.
   it again; the id covers a runtime that stops between the two and starts
   again within the window (for a unit without state, the restart and three
   ack waits must fit in it). A letter for a payload that is not an event,
-  or for an engine error, waits for the snapshot cadence, as before: a
-  restart after the window can write it a second time, which adds noise and
-  loses nothing. `e2e/detect-poison.sh` runs a sequence, a filter, a
-  restore and a store that refuses snapshots through these cases, on a
-  build with test faults (the `test-faults` feature) that CI makes for it
-  alone. A build without debug assertions refuses the feature, and CI
+  or for an engine error, waits for the snapshot cadence, as before. Until
+  a snapshot stands for a letter, a unit with state keeps it in memory: a
+  restart of the unit after another message failed writes no letter again,
+  and feeds again only a message the engine took in. A runtime that stops
+  before that snapshot and starts again after the window can write a letter
+  a second time, which adds noise and loses nothing. `e2e/detect-poison.sh`
+  runs a sequence, a filter, a restore, a store that refuses snapshots, a
+  queue that refuses letters, two failing messages in a row and a bus
+  stream made again through these cases, on a build with test faults (the
+  `test-faults` feature) that CI makes for it alone. A build without debug
+  assertions refuses the feature, and CI
   checks that the release build and the image hold none of its faults.
 - **An exec unit's stop reaches its whole command.** `CMD` runs with
   `sh -c`, and dash, the `sh` of Debian and Ubuntu, runs the command as its

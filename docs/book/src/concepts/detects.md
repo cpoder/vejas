@@ -263,10 +263,13 @@ resume from. A unit with a timer also takes one after its timers fire, on the
 same cadence, so that a quiet unit keeps its schedule current.
 
 On restart the unit restores its snapshot and re-creates its consumer at
-the sequence after it. Everything acked since the snapshot replays from
-the bus into the restored state: the engine is deterministic in event
-time, so a sequence that was open at the snapshot closes on the event that
-was to close it, and one that closed inside the replay window emits again —
+the sequence after it. When the bus stream was made again since and ends
+before that sequence, the consumer starts at the stream's end, and the
+unit takes a snapshot there at once. Everything acked since the snapshot
+replays from the bus into the restored state: the engine is deterministic
+in event time, so a sequence that was open at the snapshot closes on the
+event that was to close it, and one that closed inside the replay window
+emits again —
 at least once, like every unit
 ([ADR-0002](../../../adr/0002-nats-only-infrastructure.md)). A snapshot of
 another version of the program is ignored (the state of one program is not
@@ -298,9 +301,13 @@ once more, alone. The messages before it go first: their alerts are sent
 and they are acked. A unit with state then takes a snapshot that stands for
 all of them before it feeds the message again, so that a second failure
 does not feed them again. When it cannot take that snapshot, because the
-store refuses it or an earlier message waits for redelivery, it does not
-feed the message: it stops, says why in `last_error`, and tries again
-after the backoff. It does not go past the message while that lasts.
+store refuses it or the dead letter queue refuses the letter of an earlier
+message, it waits at the message: `waiting` in `/topology`, the reason in
+`last_error`. It tries again on the same backoff, the letters first, from
+the payloads it holds, then the snapshot. While it waits it reads, replays
+and feeds nothing, so no alert comes again, and its timers wait with it.
+Once the snapshot is taken, it feeds the message, and its status and
+`last_error` are back to what they were.
 
 If the engine fails on the same message a second time, in the same version
 of the program, the unit does not feed it again. The message becomes a dead
@@ -314,9 +321,8 @@ tries of its own.
 
 The message is the only one left out of the unit's state. The restart after
 the first failure can raise again the alerts of the messages acked since the
-last snapshot, as any restart can, and so can each restart while the
-snapshot before the second try cannot be taken. The restart after the
-second failure feeds none of them again.
+last snapshot, as any restart can. The wait raises none, and the restart
+after the second failure feeds none of them again.
 
 Each dead letter a detect unit writes for a message carries a fixed
 `Nats-Msg-Id`, made of the unit, the version, and the message's stream and
@@ -324,8 +330,9 @@ sequence. JetStream drops a second letter with the same id only inside the
 duplicate window of `VEJAS_DLQ`, 2 minutes by default.
 
 - After a second failure, a unit with state takes a snapshot right after
-  the letter. That snapshot is what keeps a restart from feeding the message
-  again and writing a second letter: the id covers a runtime that stops
+  the letter. Until a snapshot stands for the letter, the unit also keeps
+  it in memory: a restart of the unit, after another message failed, acks
+  the message without feeding it. The id covers a runtime that stops
   between the letter and that snapshot and starts again within the window,
   and nothing more.
 - A unit without state moves past the message with its ack. When a
@@ -335,9 +342,13 @@ duplicate window of `VEJAS_DLQ`, 2 minutes by default.
   default): the id drops it if the restart and three ack waits fit in the
   window.
 - A letter for a payload that is not an event, or for an engine error,
-  waits for the snapshot cadence, as before. A restart after the window
-  can write it a second time. A second letter of a message adds noise to
-  the queue and loses nothing.
+  waits for the snapshot cadence. The unit keeps it in memory until then:
+  a restart of the unit acks a payload that is not an event without
+  feeding it, feeds again a message the engine took in before its error,
+  so that the state is rebuilt as it was, and writes neither letter again.
+  A runtime that stops before that snapshot and starts again after the
+  window can write one a second time. A second letter of a message adds
+  noise to the queue and loses nothing.
 
 A snapshot the engine fails on twice as the unit restores it is dropped, as
 one of another version is: the unit starts at its ack floor, and each stream
@@ -345,8 +356,9 @@ it held the state of is counted in `streams_reset` (below). A failure with
 no message and no snapshot in hand, in a timer for one, starts the unit
 again after the same backoff, and is said on the log.
 `vejas_detect_panics_total` on `/metrics` counts these failures, each one a
-restart. `e2e/detect-poison.sh` takes a sequence, a filter, a restore and a
-store that refuses snapshots through these cases, on a build with test
+restart. `e2e/detect-poison.sh` takes a sequence, a filter, a restore, a
+store that refuses snapshots, a dead letter queue that refuses letters and
+two failing messages in a row through these cases, on a build with test
 faults that no release build has.
 
 ## What the engine loses, counted
