@@ -254,22 +254,20 @@ The engine's state — open sequences, window contents, join buffers — lives
 in memory, and a unit that has any (a `->`, a window, a join) keeps a
 snapshot of it in the JetStream object store `VEJAS_DETECT_STATE`, one
 object per unit: the state as the engine serialises it, under a header
-naming the program it belongs to and the **stream sequence it stands
-for**. It is taken at a batch boundary every `VEJAS_SNAPSHOT_SECS` (5) or
-`VEJAS_SNAPSHOT_ACKS` (10 000), whichever comes first, never while a
-message is waiting for redelivery, once more on a clean stop, and once at
-start, so that a crash before the first cadence still has a sequence to
-resume from. A unit with a timer also takes one after its timers fire, on the
-same cadence, so that a quiet unit keeps its schedule current.
+naming the program it belongs to, the **stream sequence it stands for**
+and the bus stream that sequence is of. It is taken at a batch boundary
+every `VEJAS_SNAPSHOT_SECS` (5) or `VEJAS_SNAPSHOT_ACKS` (10 000),
+whichever comes first, never while a message is waiting for redelivery,
+once more on a clean stop, and once at start, so that a crash before the
+first cadence still has a sequence to resume from. A unit with a timer also
+takes one after its timers fire, on the same cadence, so that a quiet unit
+keeps its schedule current.
 
 On restart the unit restores its snapshot and re-creates its consumer at
-the sequence after it. When the bus stream was made again since and ends
-before that sequence, the consumer starts at the stream's end, and the
-unit takes a snapshot there at once. Everything acked since the snapshot
-replays from the bus into the restored state: the engine is deterministic
-in event time, so a sequence that was open at the snapshot closes on the
-event that was to close it, and one that closed inside the replay window
-emits again —
+the sequence after it. Everything acked since the snapshot replays from
+the bus into the restored state: the engine is deterministic in event
+time, so a sequence that was open at the snapshot closes on the event that
+was to close it, and one that closed inside the replay window emits again —
 at least once, like every unit
 ([ADR-0002](../../../adr/0002-nats-only-infrastructure.md)). A snapshot of
 another version of the program is ignored (the state of one program is not
@@ -278,6 +276,20 @@ stream that both versions keep state for starts again without what it
 held, counted in `streams_reset` (below). A
 **stateless** detection (a threshold, a filter) keeps no snapshot and
 resumes at its ack floor, as a flow does.
+
+A bus stream deleted and made again under the same name is another stream,
+which the server tells by the time it made it, and a snapshot's sequence
+says nothing of it. A unit that finds at its start that the stream was
+made again since its snapshot keeps its state, reads the new stream from
+its first message, takes a snapshot of the new stream at once, says so on
+its log, and counts it in `streams_reset` (below). What the old stream
+held after the snapshot, if anything, was never read. A snapshot taken by
+0.8.0 or earlier does not name its stream and cannot tell: when the stream
+ends before the snapshot's sequence, the consumer starts at the stream's
+end and the unit takes a snapshot there at once; otherwise the consumer
+resumes after the sequence. The next snapshot names the stream.
+`e2e/detect-remade.sh` makes the stream again under a unit and restarts
+it on the stream untouched.
 
 What this costs, said plainly: after a crash a unit replays everything
 acked since its last snapshot — up to `VEJAS_SNAPSHOT_SECS` of traffic — so
@@ -400,7 +412,10 @@ as `vejas_detect_losses_total{unit, kind}` and under `losses` in
   belong to gave its result, or behind a stream's `.allowed_lateness()`.
 - `streams_reset`: streams that started again without what they held,
   because the unit dropped a snapshot of another version of its program,
-  or one the engine failed on twice as the unit restored it.
+  or one the engine failed on twice as the unit restored it. Also 1 each
+  time a unit finds, at its start, that the bus stream was made again
+  since its snapshot: its streams keep what they held, and what the old
+  bus stream held after the snapshot, if anything, was never read.
 - `sequence_steps_out_of_order`: events a sequence's open run did not take
   because they were stamped before the latest event the run had taken,
   when the run could have taken them in a step: a `Payment` stamped before

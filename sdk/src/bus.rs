@@ -1592,6 +1592,12 @@ pub struct StreamState {
     pub messages: u64,
     /// The longest the stream keeps a message: zero for no limit.
     pub max_age: Duration,
+    /// When the server made the stream, in nanoseconds since 1970: a stream
+    /// deleted and made again under the same name has another. An update of
+    /// its config, a purge, a server restart, a change of leader and a backup
+    /// restored keep it (checked on nats-server 2.10.24 and 2.10.29). None
+    /// when the server does not say.
+    pub created: Option<i64>,
 }
 
 /// A consumer's ack floor, as CONSUMER.INFO answers it: the stream sequence
@@ -1601,9 +1607,10 @@ pub struct StreamState {
 /// comes to the consumer. A start past the stream's end starts the consumer
 /// at the end, while the config keeps the start asked for; until the first
 /// delivery, `delivered` says where it starts. A consumer made past the end
-/// that delivered without an ack has a floor nothing here tells: the detect
-/// supervisor, the one reader of this floor, makes its consumers at the end
-/// instead.
+/// that delivered and never acked has a floor nothing here tells, and reads
+/// as the sequence below the start asked for, too high. That is a known
+/// limit, for a consumer an earlier runtime made: the detect supervisor, the
+/// one reader of this floor, now makes its consumers at the end instead.
 fn floor_of(info: &Value) -> u64 {
     let acked = info["ack_floor"]["stream_seq"].as_u64().unwrap_or(0);
     if acked > 0 {
@@ -1627,6 +1634,7 @@ fn state_of(info: &Value) -> StreamState {
         last_seq: seq("last_seq"),
         messages: seq("messages"),
         max_age: Duration::from_nanos(info["config"]["max_age"].as_u64().unwrap_or(0)),
+        created: info["created"].as_str().and_then(crate::envelope::rfc3339_nanos),
     }
 }
 
@@ -2757,6 +2765,26 @@ mod tests {
             "ack_floor": {"consumer_seq": 1, "stream_seq": 11}
         });
         assert_eq!(floor_of(&acked), 11);
+    }
+
+    #[test]
+    fn a_stream_says_when_it_was_made() {
+        // What nats-server 2.10.29 answers for a stream made again, then
+        // given 4 messages.
+        let info = json!({
+            "config": {"name": "VEJAS", "max_age": 0},
+            "created": "2026-12-10T02:51:48.037928507Z",
+            "state": {"messages": 4, "first_seq": 1, "first_ts": "2026-12-10T02:51:49.1Z", "last_seq": 4},
+            "ts": "2026-12-10T02:51:50.2Z"
+        });
+        let st = state_of(&info);
+        assert_eq!((st.first_seq, st.last_seq, st.messages), (1, 4, 4));
+        assert_eq!(st.created, Some(1_796_871_108_037_928_507));
+        // made again a millisecond later, still empty: another stream
+        let again = state_of(&json!({"created": "2026-12-10T02:51:48.038928507Z", "state": {"first_seq": 0, "last_seq": 0}}));
+        assert_ne!(again.created, st.created);
+        assert_eq!((again.first_seq, again.last_seq), (0, 0));
+        assert_eq!(state_of(&json!({"state": {}})).created, None, "a server that does not say");
     }
 
     #[test]
