@@ -174,11 +174,28 @@ pub fn furthest_seq(heads: &[Head], stream_created: Option<i64>) -> Option<u64> 
 }
 
 /// Delete the unit's snapshots that stand behind `written`, the one this
-/// holder just stored under `object` ([`prunable`]). Says how many it
-/// deleted.
-pub fn snapshot_prune(store: &bus::Objects, unit: &str, object: &str, written: Position, leased: bool) -> Result<usize, String> {
+/// holder just stored under `object` ([`prunable`]), once `fence`, a renewal
+/// of its lease, says it still holds it. What it deletes it listed before
+/// that renewal, when no holding after its own had stored one: a holder
+/// that stalls past its lease between the renewal and the deletes deletes
+/// none of a later holder's, of any version. Says how many it deleted. An
+/// unleased unit (`fence` none) deletes none: those of a holding may be a
+/// holder's that runs now, beside it.
+pub fn snapshot_prune(
+    store: &bus::Objects,
+    unit: &str,
+    object: &str,
+    written: Position,
+    fence: Option<&dyn Fn() -> bool>,
+) -> Result<usize, String> {
+    let Some(fence) = fence else {
+        return Ok(0);
+    };
     let heads = snapshot_heads(store, unit)?;
-    let gone = prunable(&heads, object, written, leased);
+    let gone = prunable(&heads, object, written, true);
+    if gone.is_empty() || !fence() {
+        return Ok(0);
+    }
     for name in &gone {
         store.delete(name).map_err(|e| format!("snapshot delete {name}: {e}"))?;
     }

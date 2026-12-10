@@ -147,12 +147,12 @@ name comes last. Each snapshot is the whole state up to where it stands,
 so the furthest replays the least. A snapshot carries its header in its
 object's metadata too, so the choice reads one listing and the bytes of
 one snapshot; one stored before this amendment carries none, and its
-header is read from its bytes. Once a holder stored its first snapshot,
-which stands where it started, it deletes those of the unit that stand
-behind it, of any version and any holding, and none at or past it. It
-prunes once: a later holder of its version starts at or past that point,
-so a holder that stalled and stores its first snapshot late deletes
-nothing such a holder needs.
+header is read from its bytes. Once a holder stored its first snapshot, it
+deletes those of the unit that stand behind it, of any version and any
+holding, and none at or past it, once a renewal of the key says it still
+holds it (`Lease::fence`). What it deletes it listed before that renewal,
+so a holder that stalls past its lease deletes none of a later holder's,
+of any version. It prunes once an attempt.
 
 As it takes the key, the holder lists every consumer of the unit (those
 their metadata names, and its durable) and notes where each acked. It

@@ -355,7 +355,8 @@ messages. Each holding keeps its snapshot under its own object too, and a
 start restores the snapshot of its version that stands furthest on the
 stream, whichever holding stored it: a late snapshot from such a runtime
 can make a start replay events, never skip one. Once a holder stored its
-first snapshot, it deletes those that stand behind it.
+first snapshot, and a renewal says it still holds its key, it deletes
+those that stand behind it.
 
 With no snapshot of its version to restore, a holder starts after the
 furthest point the unit reached on the stream as it is now: the furthest a

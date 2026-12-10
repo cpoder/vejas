@@ -5892,7 +5892,7 @@ fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
                 connectors::open_state_store(&js).map(|objects| SnapshotStore {
                     objects,
                     object: connectors::snapshot_object(&handle.spec.name, holding.as_deref()),
-                    leased: holding.is_some(),
+                    lease: lease.as_ref(),
                     pruned: std::cell::Cell::new(false),
                 })
             } else {
@@ -7117,10 +7117,12 @@ enum Ended {
 /// Where an attempt of a detect unit keeps its snapshots: the store, and the
 /// object of its holding of the lease, or of its name alone when it runs
 /// unleased (`connectors::snapshot_object`).
-struct SnapshotStore {
+struct SnapshotStore<'a> {
     objects: bus::Objects,
     object: String,
-    leased: bool,
+    /// The attempt's lease; none when it runs unleased, and then it deletes
+    /// no snapshot.
+    lease: Option<&'a lease::Lease>,
     /// The unit's snapshots behind the first this attempt stored are
     /// deleted (`connectors::snapshot_prune`).
     pruned: std::cell::Cell<bool>,
@@ -7129,9 +7131,9 @@ struct SnapshotStore {
 /// Take the unit's snapshot standing for stream sequence `seq` of the bus
 /// stream `stream_created` names, and store it under the object of the
 /// attempt's holding. Once the first is stored, those that stand behind it
-/// go, of any holding and version, which no start restores again: once an
-/// attempt, as what stands behind one a holder stored stays behind those
-/// that follow.
+/// go, of any holding and version, which no start restores again, once a
+/// renewal says the attempt still holds its lease: once an attempt, as what
+/// stands behind one a holder stored stays behind those that follow.
 fn snapshot_unit(
     store: &SnapshotStore,
     unit: &str,
@@ -7156,7 +7158,9 @@ fn snapshot_unit(
     metrics::observe_snapshot(unit, seq, bytes, t0.elapsed().as_secs_f64());
     if !store.pruned.get() {
         let at = connectors::Position { stream_created, seq };
-        match connectors::snapshot_prune(&store.objects, unit, &store.object, at, store.leased) {
+        let fence = || store.lease.is_some_and(|held| held.fence());
+        let fence: Option<&dyn Fn() -> bool> = store.lease.map(|_| &fence as &dyn Fn() -> bool);
+        match connectors::snapshot_prune(&store.objects, unit, &store.object, at, fence) {
             Ok(_) => store.pruned.set(true),
             Err(e) => eprintln!("[vejas] {unit}: {e} (its next snapshot tries again)"),
         }
