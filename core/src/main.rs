@@ -5416,9 +5416,10 @@ impl PanicGuard {
     }
 
     /// The stream was made again: the sequences kept are of the stream that
-    /// was.
-    fn forget_letters(&mut self) {
+    /// was, the dead letters' and the suspect's.
+    fn stream_made_again(&mut self) {
         self.lettered.clear();
+        self.suspect = None;
     }
 
     /// How many times the engine panicked on the message at stream sequence
@@ -5830,6 +5831,9 @@ fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
             }
             let mut resume_seq: Option<u64> = None;
             let mut restored = false;
+            // The bus stream the restored snapshot's sequence is of, when the
+            // snapshot says.
+            let mut snapshot_stream: Option<i64> = None;
             // The timers' clock: never earlier than this, or they stall (see
             // `ClockWatch`). Read off the snapshot restored, else the start.
             let mut timers_clock: Option<varpulis_engine::DateTime<varpulis_engine::Utc>> = None;
@@ -5851,6 +5855,7 @@ fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
                         );
                         resume_seq = Some(snap.seq + 1);
                         restored = true;
+                        snapshot_stream = snap.stream_created;
                         guard.snapshot_at(snap.seq);
                         if timed {
                             timers_clock = timer_clock_of(&snap.state);
@@ -5895,6 +5900,23 @@ fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
             if !consumes {
                 resume_seq = None;
             }
+            // The bus stream as it is now, for a unit that keeps a position on
+            // it: where it starts and ends, and which stream it is. Read before
+            // the consumer is made: should the stream be made again in between,
+            // the snapshots of this attempt name the stream before, and the
+            // next start reads the new one from its first message, a repeat
+            // and not a gap.
+            let bus_now = if consumes && stateful { js.stream_state(&stream).ok() } else { None };
+            // A snapshot names the stream its sequence is of. When another
+            // stream of the same name was made since, that sequence says
+            // nothing of this one: the unit keeps its state and reads this
+            // stream from its first message. A snapshot taken before
+            // snapshots named their stream cannot tell, nor can a start that
+            // cannot read the stream: either resumes after its sequence.
+            let remade = match (resume_seq, snapshot_stream, bus_now.and_then(|st| st.created)) {
+                (Some(_), Some(was), Some(now)) => was != now,
+                _ => false,
+            };
             // A program with state has its consumer made again at each start,
             // after what its engine holds: the snapshot's sequence, else the
             // ack floor. A message the consumer delivers a second time is then
@@ -5902,21 +5924,38 @@ fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
             // below). A stateless program keeps its consumer, which other
             // instances may share: a message delivered again alerts again.
             let start = match resume_seq {
+                Some(_) if remade => Some(bus_now.map_or(1, |st| st.first_seq.max(1))),
                 Some(seq) => Some(seq),
                 None if stateful && consumes => js.ack_floor(&stream, &durable).ok().map(|floor| floor + 1),
                 None => None,
             };
-            // A snapshot of a stream made again since stands past the stream's
-            // end. The consumer starts at that end, where the server would
-            // start it anyway: its config then holds where it starts, which
-            // its ack floor is read from (`JetStream::ack_floor`), and the
-            // snapshots that follow stand for this stream's sequences.
+            // A snapshot of a stream made again since that does not name its
+            // stream can still stand past the stream's end. The consumer
+            // starts at that end, where the server would start it anyway: its
+            // config then holds where it starts, which its ack floor is read
+            // from (`JetStream::ack_floor`), and the snapshots that follow
+            // stand for this stream's sequences. What the stream holds below
+            // that end is not read.
             let asked = start;
-            let start = start.map(|seq| js.stream_state(&stream).map_or(seq, |st| seq.min(st.last_seq.saturating_add(1))));
-            let made_again = start < asked;
-            if made_again {
-                guard.forget_letters();
+            let start = start.map(|seq| bus_now.map_or(seq, |st| seq.min(st.last_seq.saturating_add(1))));
+            let made_again = remade || start < asked;
+            if remade {
+                let at = resume_seq.map_or(0, |seq| seq.saturating_sub(1));
+                eprintln!(
+                    "[vejas] {}: the bus stream {stream} was made again since its snapshot at stream seq {at}: \
+                     the unit keeps its state and reads the new stream from seq {}; what the old stream \
+                     held after seq {at}, if anything, was not read",
+                    handle.spec.name,
+                    start.unwrap_or(1),
+                );
+                losses.reset(&handle.spec.name, 1, &js, &subj_root);
             }
+            if made_again {
+                guard.stream_made_again();
+            }
+            // The stream the snapshots of this attempt stand for: the one read
+            // above, else the one the snapshot named.
+            let stream_created = bus_now.and_then(|st| st.created).or(snapshot_stream);
             match start {
                 _ if !consumes => {
                     // A unit that dropped its `.from()`s leaves no consumer
@@ -5941,13 +5980,14 @@ fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
             // events the state never saw. That position is never below the
             // consumer's start: the snapshot stands for no message the
             // consumer will not deliver. A snapshot restored of a stream made
-            // again stands past this one's end: the restored state gets one
-            // too, at this stream's position.
+            // again since names the stream that was, or stands past this
+            // one's end: the restored state gets one too, at this stream's
+            // position, naming this stream.
             let mut first_floor: Option<u64> = None;
             if let (Some(store), true) = (&store, !restored || made_again) {
                 let floor = if consumes { js.ack_floor(&stream, &durable).ok() } else { Some(0) };
                 let at = snapshot_base(start, floor, consumes).0;
-                match snapshot_unit(store, &handle.spec.name, &version, &program, at) {
+                match snapshot_unit(store, &handle.spec.name, &version, stream_created, &program, at) {
                     Ok(()) => {
                         first_floor = floor;
                         guard.snapshot_at(at);
@@ -6064,7 +6104,7 @@ fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
                         // restart replays nothing.
                         if let Some(store) = &store {
                             if (acks_since_snapshot > 0 || (timers_moved && position_known)) && retrying.is_empty() {
-                                match snapshot_unit(store, &handle.spec.name, &version, &program, acked_max) {
+                                match snapshot_unit(store, &handle.spec.name, &version, stream_created, &program, acked_max) {
                                     Ok(()) => guard.snapshot_at(acked_max),
                                     Err(e) => eprintln!("[vejas] {}: snapshot on stop: {e}", handle.spec.name),
                                 }
@@ -6216,7 +6256,7 @@ fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
                                     guard.lettered(seq, false);
                                 }
                                 if let (Some(store), true) = (&store, retrying.is_empty()) {
-                                    match snapshot_unit(store, &handle.spec.name, &version, &program, acked_max) {
+                                    match snapshot_unit(store, &handle.spec.name, &version, stream_created, &program, acked_max) {
                                         Ok(()) => {
                                             acks_since_snapshot = 0;
                                             timers_moved = false;
@@ -6275,7 +6315,7 @@ fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
                                                 retrying.len()
                                             ))
                                         } else if acks_since_snapshot > 0 || (timers_moved && position_known) {
-                                            match snapshot_unit(store, &handle.spec.name, &version, &program, acked_max) {
+                                            match snapshot_unit(store, &handle.spec.name, &version, stream_created, &program, acked_max) {
                                                 Ok(()) => {
                                                     acks_since_snapshot = 0;
                                                     timers_moved = false;
@@ -6511,7 +6551,7 @@ fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
                                 snapshot_every_acks,
                                 snapshot_every,
                             ) {
-                                match snapshot_unit(store, &handle.spec.name, &version, &program, acked_max) {
+                                match snapshot_unit(store, &handle.spec.name, &version, stream_created, &program, acked_max) {
                                     Ok(()) => {
                                         acks_since_snapshot = 0;
                                         timers_moved = false;
@@ -6565,7 +6605,7 @@ fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
                                     snapshot_every_acks,
                                     snapshot_every,
                                 ) {
-                                    match snapshot_unit(store, &handle.spec.name, &version, &program, acked_max) {
+                                    match snapshot_unit(store, &handle.spec.name, &version, stream_created, &program, acked_max) {
                                         Ok(()) => {
                                             acks_since_snapshot = 0;
                                             timers_moved = false;
@@ -6660,7 +6700,10 @@ impl LossWatch {
 
     /// `streams` streams start again without what they held: the unit
     /// dropped a snapshot of another version of its program, or one whose
-    /// restore panicked twice (`PanicGuard`).
+    /// restore panicked twice (`PanicGuard`). Or the unit found the bus
+    /// stream made again since its snapshot, counted once: it keeps its
+    /// state and reads the new stream from its first message, past what the
+    /// old one held after the snapshot.
     fn reset(&mut self, unit: &str, streams: u64, js: &bus::JetStream, subj_root: &str) {
         let mut delta = metrics::Losses::default();
         delta.streams_reset = streams;
@@ -6790,11 +6833,13 @@ fn program_is_stateful(program: &varpulis_engine::Program) -> bool {
     stateful_streams(&bytes).map_or(true, |streams| !streams.is_empty())
 }
 
-/// Take the unit's snapshot standing for stream sequence `seq` and store it.
+/// Take the unit's snapshot standing for stream sequence `seq` of the bus
+/// stream `stream_created` names, and store it.
 fn snapshot_unit(
     store: &bus::Objects,
     unit: &str,
     version: &str,
+    stream_created: Option<i64>,
     program: &varpulis_engine::Program,
     seq: u64,
 ) -> Result<(), String> {
@@ -6807,6 +6852,7 @@ fn snapshot_unit(
         version: version.to_string(),
         seq,
         taken_at: now_secs(),
+        stream_created,
         state,
     };
     connectors::snapshot_put(store, unit, &snap)?;
@@ -11408,8 +11454,11 @@ mod supervision_tests {
         guard.begin("v2");
         assert!(!guard.was_lettered(12) && !guard.was_lettered(8), "a new version forgets them");
         guard.lettered(3, false);
-        guard.forget_letters();
+        guard.feeding = Some(4);
+        assert_eq!(guard.panicked("boom"), Blame::Message { seq: 4, panics: 1 });
+        guard.stream_made_again();
         assert!(!guard.was_lettered(3), "and so does a stream made again");
+        assert_eq!(guard.panics_on("v2", 4), 0, "whose message 4 is another message");
     }
 
     #[test]

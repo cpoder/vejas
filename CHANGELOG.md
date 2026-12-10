@@ -628,12 +628,26 @@ the demo, of the book and of the e2e suites give the results they gave.
   unit's subjects from the oldest message the stream keeps. The floor of
   such a consumer is now read as the sequence below where it starts, and
   the snapshot never stands below the consumer's start. After the bus
-  stream is made again, a unit that restores its snapshot of the stream
-  that was now makes its consumer at the new stream's end, where the server
-  started it anyway, and takes a snapshot there at once: its snapshots
-  stand for the new stream's sequences. They stood for the old snapshot's
-  sequence until the new stream passed it, and a runtime stopped meanwhile
-  skipped, at its next start, the messages published while it was down.
+  stream is made again, a unit that restores a snapshot of the stream that
+  was, which does not name its stream (see the next entry), now makes its
+  consumer at the new stream's end, where the server started it anyway,
+  and takes a snapshot there at once: its snapshots stand for the new
+  stream's sequences. They stood for the old snapshot's sequence until the
+  new stream passed it, and a runtime stopped meanwhile skipped, at its
+  next start, the messages published while it was down.
+- **A detect unit reads a bus stream made again from its first message.**
+  A unit's snapshot now names the bus stream its sequence is of, by the
+  time the server made the stream, which a stream deleted and made again
+  under the same name does not share. When the stream was made again while
+  the runtime was down, the unit keeps its state, reads the new stream from
+  its first message, takes a snapshot of it at once, says so on its log and
+  counts it in `streams_reset`. It resumed after the snapshot's sequence
+  instead, or at the stream's end when the stream ended before it: the
+  messages the new stream took while the runtime was down were skipped up
+  to that sequence, and the log said only that the snapshot was restored.
+  What the old stream held after the snapshot, if anything, is not read. A
+  snapshot taken by 0.8.0 or earlier names no stream and resumes as before;
+  the next snapshot names it.
 - **A message a detect unit's engine fails on twice is a dead letter, and
   the unit goes on** (ADR-0015, amendment D). When the engine failed on a
   message without returning an error, the unit started again on that same

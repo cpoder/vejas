@@ -402,6 +402,21 @@ fn token_byte(b: u8) -> bool {
 /// `2026-11-27T10:15:00.123Z`, `2026-11-27T11:15:00+01:00`. A fraction past
 /// the millisecond is cut.
 pub fn rfc3339_millis(text: &str) -> Option<i64> {
+    let (secs, nanos) = rfc3339_parts(text)?;
+    Some(secs * 1000 + i64::from(nanos / 1_000_000))
+}
+
+/// The same in nanoseconds: a fraction past the nanosecond is cut, and a
+/// time an i64 cannot hold in nanoseconds, before 1677 or after 2262, is
+/// None.
+pub fn rfc3339_nanos(text: &str) -> Option<i64> {
+    let (secs, nanos) = rfc3339_parts(text)?;
+    secs.checked_mul(1_000_000_000)?.checked_add(i64::from(nanos))
+}
+
+/// The seconds since 1970-01-01 UTC of an RFC 3339 time, and the
+/// nanoseconds of its fraction.
+fn rfc3339_parts(text: &str) -> Option<(i64, u32)> {
     let b = text.as_bytes();
     let num = |from: usize, len: usize| -> Option<i64> {
         let digits = b.get(from..from + len)?;
@@ -416,13 +431,13 @@ pub fn rfc3339_millis(text: &str) -> Option<i64> {
         return None;
     }
     let mut at = 19;
-    let mut millis = 0i64;
+    let mut nanos = 0u32;
     if b[at] == b'.' {
         at += 1;
         let start = at;
         while at < b.len() && b[at].is_ascii_digit() {
-            if at - start < 3 {
-                millis = millis * 10 + i64::from(b[at] - b'0');
+            if at - start < 9 {
+                nanos = nanos * 10 + u32::from(b[at] - b'0');
             }
             at += 1;
         }
@@ -430,8 +445,8 @@ pub fn rfc3339_millis(text: &str) -> Option<i64> {
         if digits == 0 {
             return None;
         }
-        for _ in digits..3 {
-            millis *= 10;
+        for _ in digits..9 {
+            nanos *= 10;
         }
     }
     let offset_min = match b.get(at)? {
@@ -452,7 +467,7 @@ pub fn rfc3339_millis(text: &str) -> Option<i64> {
     };
     let days = days_from_civil(year, month, day);
     let secs = days * 86_400 + hour * 3600 + minute * 60 + second.min(59) - offset_min * 60;
-    Some(secs * 1000 + millis)
+    Some((secs, nanos))
 }
 
 fn days_in(year: i64, month: i64) -> i64 {
@@ -504,10 +519,24 @@ mod tests {
         assert_eq!(rfc3339_millis("2026-11-27T10:15:00.123456789Z"), Some(1_795_774_500_123));
         assert_eq!(rfc3339_millis("2024-02-29T00:00:00Z"), Some(1_709_164_800_000));
         assert_eq!(rfc3339_millis("1969-12-31T23:59:59Z"), Some(-1000));
+        assert_eq!(rfc3339_millis("1969-12-31T23:59:59.0005Z"), Some(-1000));
+        assert_eq!(rfc3339_millis("9999-12-31T23:59:59Z"), Some(253_402_300_799_000));
         for bad in ["2026-11-27T10:15:00", "2026-11-27", "2026-13-01T00:00:00Z", "2025-02-29T00:00:00Z",
                     "2026-11-27T10:15:00.Z", "2026-11-27T10:15:00+0100", "2026-11-27T10:15:00Zjunk", "x"] {
             assert_eq!(rfc3339_millis(bad), None, "{bad}");
+            assert_eq!(rfc3339_nanos(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn an_rfc3339_time_reads_as_nanoseconds() {
+        // as nats-server writes a stream's `created`
+        assert_eq!(rfc3339_nanos("2026-12-10T02:51:48.037928507Z"), Some(1_796_871_108_037_928_507));
+        assert_eq!(rfc3339_nanos("2026-12-10T03:51:48.037928507+01:00"), Some(1_796_871_108_037_928_507));
+        assert_eq!(rfc3339_nanos("2026-12-10T02:51:48.0379285079Z"), Some(1_796_871_108_037_928_507));
+        assert_eq!(rfc3339_nanos("2026-12-10T02:51:48.5Z"), Some(1_796_871_108_500_000_000));
+        assert_eq!(rfc3339_nanos("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(rfc3339_nanos("9999-12-31T23:59:59Z"), None, "past what an i64 holds");
     }
 
     #[test]
