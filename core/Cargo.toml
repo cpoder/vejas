@@ -69,6 +69,15 @@ libc = "0.2"
 # block of our own. In the tree already, under ctrlc, with this one feature.
 nix = { version = "0.31", default-features = false, features = ["signal"] }
 
+[features]
+# Faults a test puts in a detect unit, where the environment says (`faults` in
+# src/main.rs): its engine panics, its store refuses a snapshot. Off by
+# default, and a build without debug assertions refuses it: no release build
+# and no image has it. CI builds it for e2e/detect-poison.sh alone, in a job of
+# its own, and checks that the release binary and the image's hold none of
+# its names.
+test-faults = []
+
 [dev-dependencies]
 # kafka-in's memory test writes LZ4 frames of 4 MiB linked blocks, as the
 # Java producer can. In the tree already, under rskafka.

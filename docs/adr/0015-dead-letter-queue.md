@@ -121,6 +121,63 @@ longer declared, or its consumer no longer takes the letter's subject (a fix
 that moved the unit), or the replay cannot carry its unit within the server's
 limit.
 
+**Amendment D (2026-12-09, normative):** a message a detect unit's engine
+fails on twice is a dead letter. When the engine failed on a message without
+returning an error, the unit started again and was fed the same message
+again, with no end, and the messages behind it waited: a detect unit has no
+delivery cap, and a unit with state makes its consumer again at each start,
+so the count of deliveries starts again too. The unit's supervisor now
+keeps, across the unit's restarts, the stream sequence of the message the
+engine was taking in. After a first failure, the unit feeds that message
+once more, alone, once the messages before it are acked and, for a unit with
+state, a snapshot stands for them. A unit with state never feeds the message
+a second time without that snapshot. When it cannot be taken (the store
+refuses it, or the queue refuses the letter of an earlier message), the
+unit waits at the message, with its engine as the messages before it left
+it: status `waiting`, the reason in `last_error`. On its backoff it tries
+again the letters, from the payloads it holds, then the snapshot. It reads,
+replays and feeds nothing while it waits, so no alert is raised again, and
+its timers wait too. Ending the attempt instead, as the first version of
+this amendment did, restored the older snapshot and replayed every round,
+and each round raised the replayed alerts again. After
+a second failure on it, in the same version of the program, the message is
+not fed again: it is a dead letter, with `attempts: 2`, then a unit with
+state takes a snapshot that stands for it, then it is acked. A new version
+gets two tries of its own. A snapshot the engine fails on twice as the unit
+restores it is dropped, as a snapshot of another version is, and the streams
+it held count in `streams_reset`. A failure with neither a message nor a
+snapshot in hand keeps the unit's backoff. `vejas_detect_panics_total`
+counts them all.
+
+Each dead letter a detect unit writes for a message carries a fixed
+`Nats-Msg-Id`: the unit, the version, and the message's stream and stream
+sequence. JetStream drops a second letter with the same id only inside the
+duplicate window of `VEJAS_DLQ`, 2 minutes by default. After a second
+failure, what keeps a restart from feeding the message again and writing a
+second letter is the snapshot taken right after the letter, for a unit with
+state, or the ack, for a unit without; the id covers only a runtime that
+stops between the letter and that snapshot or ack and starts again inside
+the window. A unit without state writes the letter again at the message's
+third delivery after the start, so the restart and three ack waits must fit
+in the window. A letter for a payload that is not an event, or for an
+engine error, takes no snapshot of its own and waits for the cadence, as
+before this amendment: a snapshot after each such letter made a source with
+1 % of them several times slower, each snapshot holding every open run.
+
+Until a snapshot stands for a letter, the supervisor of a unit with state
+also keeps its stream sequence in memory, for the version that wrote it. A
+restart of the unit from an earlier snapshot, after another message failed,
+then acks a message the engine never took in (one it failed on twice, or a
+payload that is not an event) without feeding it, feeds again one the
+engine took in before an error, so that the state is rebuilt as it was,
+and writes none of the letters again. A letter's ack counts among the acks
+the next snapshot stands for. Without that memory, when the snapshot after
+a letter was refused and a second message then failed, the restart restored
+a snapshot from before the letter, and the lettered message was fed, failed
+and was written again. A runtime that stops before that
+snapshot and starts again after the window can still write a letter a
+second time, which adds noise to the queue and loses nothing.
+
 ## Alternatives considered
 
 - **Keep dropping after the cap** — rejected: the failed work is lost and

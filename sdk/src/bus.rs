@@ -1594,6 +1594,31 @@ pub struct StreamState {
     pub max_age: Duration,
 }
 
+/// A consumer's ack floor, as CONSUMER.INFO answers it: the stream sequence
+/// up to which it acked everything. The server answers 0 until the
+/// consumer's first ack lifts it, and the floor of a consumer made at a start
+/// sequence is then the sequence below that start: nothing below it ever
+/// comes to the consumer. A start past the stream's end starts the consumer
+/// at the end, while the config keeps the start asked for; until the first
+/// delivery, `delivered` says where it starts. A consumer made past the end
+/// that delivered without an ack has a floor nothing here tells: the detect
+/// supervisor, the one reader of this floor, makes its consumers at the end
+/// instead.
+fn floor_of(info: &Value) -> u64 {
+    let acked = info["ack_floor"]["stream_seq"].as_u64().unwrap_or(0);
+    if acked > 0 {
+        return acked;
+    }
+    if info["config"]["deliver_policy"].as_str() != Some("by_start_sequence") {
+        return 0;
+    }
+    let below_start = info["config"]["opt_start_seq"].as_u64().map_or(0, |seq| seq.saturating_sub(1));
+    match (info["delivered"]["consumer_seq"].as_u64(), info["delivered"]["stream_seq"].as_u64()) {
+        (Some(0), Some(below)) => below_start.min(below),
+        _ => below_start,
+    }
+}
+
 /// A stream's state, as STREAM.INFO answers it.
 fn state_of(info: &Value) -> StreamState {
     let seq = |field: &str| info["state"][field].as_u64().unwrap_or(0);
@@ -1731,6 +1756,17 @@ impl JetStream {
         let headers = envelope_headers(envelope, None, bytes.len(), self.max_payload())
             .map_err(|error| Refusal { error, lasting: true })?;
         self.store_answered(subject, headers, bytes).map_err(Refusal::of)
+    }
+
+    /// The bytes a payload can take within the server's limit, with what
+    /// `envelope` adds on the wire.
+    pub fn room(&self, envelope: &Envelope) -> usize {
+        let limit = self.max_payload();
+        if envelope.is_empty() {
+            limit
+        } else {
+            limit.saturating_sub(12 + envelope_len(envelope))
+        }
     }
 
     /// Whether a payload of `payload_len` bytes fits the server's limit with
@@ -2066,10 +2102,11 @@ impl JetStream {
         Ok(filters_of(&info["config"]))
     }
 
-    /// The stream sequence below which a consumer has acked everything.
+    /// The stream sequence up to which a consumer has acked everything
+    /// ([`floor_of`]).
     pub fn ack_floor(&self, stream: &str, consumer: &str) -> Result<u64, String> {
         let info = self.api(format!("CONSUMER.INFO.{stream}.{consumer}"), Bytes::new())?;
-        Ok(info["ack_floor"]["stream_seq"].as_u64().unwrap_or(0))
+        Ok(floor_of(&info))
     }
 
     /// Bind to a durable consumer that must exist. With `filter`, it must also
@@ -2675,6 +2712,52 @@ impl Objects {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_consumer_made_at_a_start_has_its_floor_below_that_start() {
+        // What nats-server 2.10 answers for a consumer made at stream seq 4,
+        // before its first ack.
+        let fresh = json!({
+            "config": {"deliver_policy": "by_start_sequence", "opt_start_seq": 4},
+            "delivered": {"consumer_seq": 0, "stream_seq": 3},
+            "ack_floor": {"consumer_seq": 0, "stream_seq": 0}
+        });
+        assert_eq!(floor_of(&fresh), 3);
+        let acked = json!({
+            "config": {"deliver_policy": "by_start_sequence", "opt_start_seq": 4},
+            "ack_floor": {"consumer_seq": 2, "stream_seq": 9}
+        });
+        assert_eq!(floor_of(&acked), 9);
+        let at_one = json!({
+            "config": {"deliver_policy": "by_start_sequence", "opt_start_seq": 1},
+            "ack_floor": {"consumer_seq": 0, "stream_seq": 0}
+        });
+        assert_eq!(floor_of(&at_one), 0);
+        let all = json!({"config": {"deliver_policy": "all"}, "ack_floor": {"consumer_seq": 0, "stream_seq": 0}});
+        assert_eq!(floor_of(&all), 0);
+        let all_acked = json!({"config": {"deliver_policy": "all"}, "ack_floor": {"consumer_seq": 5, "stream_seq": 12}});
+        assert_eq!(floor_of(&all_acked), 12);
+    }
+
+    #[test]
+    fn a_consumer_made_past_the_stream_end_has_its_floor_at_that_end() {
+        // What nats-server 2.10.24 and 2.10.29 answer for a consumer made at
+        // stream seq 50 on a stream that ends at 10: it starts at 11, its
+        // config says 50.
+        let fresh = json!({
+            "config": {"deliver_policy": "by_start_sequence", "opt_start_seq": 50},
+            "delivered": {"consumer_seq": 0, "stream_seq": 10},
+            "ack_floor": {"consumer_seq": 0, "stream_seq": 0}
+        });
+        assert_eq!(floor_of(&fresh), 10);
+        // 11 delivered and acked
+        let acked = json!({
+            "config": {"deliver_policy": "by_start_sequence", "opt_start_seq": 50},
+            "delivered": {"consumer_seq": 1, "stream_seq": 11},
+            "ack_floor": {"consumer_seq": 1, "stream_seq": 11}
+        });
+        assert_eq!(floor_of(&acked), 11);
+    }
 
     #[test]
     fn an_ack_subject_gives_its_delivery() {
