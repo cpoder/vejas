@@ -171,7 +171,7 @@ for l in json.load(sys.stdin)['dead_letters']:
 }
 lettered() { [ "$(letters "$1" | wc -l)" -ge 1 ]; }
 # consumer_of UNIT: the consumer it reads now, as /topology says (a unit with
-# state names it after its lease's term)
+# state names it after its holding of its lease)
 consumer_of() {
   curl -s "$API/topology" | python3 -c "
 import json, sys

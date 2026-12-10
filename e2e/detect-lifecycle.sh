@@ -11,7 +11,7 @@
 #                   The pairs published on the new stream alert once each, the
 #                   run left open before the delete closes on the new stream,
 #                   and the filter alerts on the new stream's orders
-#   L2 the durable  the sequence's consumer alone (the one of its lease term)
+#   L2 the durable  the sequence's consumer alone (the one of its holding)
 #                   is deleted while the runtime runs, by hand: it still holds
 #                   its lease, and starts again from its snapshot, and the pairs
 #                   published meanwhile alert once each, the run left open

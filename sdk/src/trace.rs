@@ -187,7 +187,7 @@ fn next() -> u64 {
     z ^ (z >> 31)
 }
 
-fn seed() -> u64 {
+pub(crate) fn seed() -> u64 {
     let mut bytes = [0u8; 8];
     if getrandom::getrandom(&mut bytes).is_ok() {
         return u64::from_le_bytes(bytes);

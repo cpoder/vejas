@@ -1695,6 +1695,19 @@ pub struct StreamState {
 /// as the sequence below the start asked for, too high. That is a known
 /// limit, for a consumer an earlier runtime made: the detect supervisor, the
 /// one reader of this floor, now makes its consumers at the end instead.
+/// The stream sequence up to which the consumer `info` describes, as the
+/// server answers [`JetStream::consumer_info`] or lists it
+/// ([`JetStream::consumers`]), has acked everything ([`floor_of`]).
+pub fn consumer_floor(info: &Value) -> u64 {
+    floor_of(info)
+}
+
+/// When the server made the consumer `info` describes. None from a server
+/// that does not say.
+pub fn consumer_created(info: &Value) -> Option<std::time::SystemTime> {
+    info["created"].as_str().and_then(utc)
+}
+
 fn floor_of(info: &Value) -> u64 {
     let acked = info["ack_floor"]["stream_seq"].as_u64().unwrap_or(0);
     if acked > 0 {
@@ -2794,6 +2807,13 @@ pub enum KvWrite {
 
 // ───────────────────────── objects ─────────────────────────
 
+/// An object of a bucket, as [`Objects::list`] describes it.
+#[derive(Clone, Debug, Default)]
+pub struct ObjectEntry {
+    pub name: String,
+    pub metadata: HashMap<String, String>,
+}
+
 /// A JetStream object bucket.
 #[derive(Clone)]
 pub struct Objects {
@@ -2801,21 +2821,35 @@ pub struct Objects {
 }
 
 impl Objects {
-    pub fn put(&self, name: &str, mut bytes: &[u8]) -> Result<(), String> {
-        wait(self.store.put(name, &mut bytes))
+    pub fn put(&self, name: &str, bytes: &[u8]) -> Result<(), String> {
+        self.put_with(name, bytes, &[])
+    }
+
+    /// Store an object with `metadata`, which [`Objects::list`] reads back
+    /// with its name, without its bytes.
+    pub fn put_with(&self, name: &str, mut bytes: &[u8], metadata: &[(&str, &str)]) -> Result<(), String> {
+        let meta = object_store::ObjectMetadata {
+            name: name.to_string(),
+            metadata: metadata.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+            ..Default::default()
+        };
+        wait(self.store.put(meta, &mut bytes))
             .map(|_| ())
             .map_err(|e| e.to_string())
     }
 
-    /// The names of the objects the bucket holds.
-    pub fn names(&self) -> Result<Vec<String>, String> {
+    /// The objects the bucket holds, each with the metadata it was stored
+    /// with ([`Objects::put_with`]): one read of their descriptions, none of
+    /// their bytes.
+    pub fn list(&self) -> Result<Vec<ObjectEntry>, String> {
         wait(async {
             let mut list = self.store.list().await.map_err(|e| e.to_string())?;
-            let mut names = Vec::new();
+            let mut all = Vec::new();
             while let Some(info) = list.next().await {
-                names.push(info.map_err(|e| e.to_string())?.name);
+                let info = info.map_err(|e| e.to_string())?;
+                all.push(ObjectEntry { name: info.name, metadata: info.metadata });
             }
-            Ok(names)
+            Ok(all)
         })
     }
 
@@ -3897,36 +3931,49 @@ pub(crate) mod live {
         for n in 0..300 {
             js.create_pull_consumer("T", &format!("c{n}"), &filter, Duration::from_secs(30), None).unwrap();
         }
-        js.create_pull_consumer_as("T", "detect-seq-41", &filter, Duration::from_secs(30), Some(1), None, &[("vejas_unit", "detect:seq"), ("vejas_term", "41")])
+        js.create_pull_consumer_as("T", "detect-seq-41-00ff", &filter, Duration::from_secs(30), Some(1), None, &[("vejas_unit", "detect:seq"), ("vejas_term", "41-00ff")])
             .unwrap();
         let all = js.consumers("T").unwrap();
         assert_eq!(all.len(), 301, "past the server's page of 256");
         let tagged: Vec<&Value> = all.iter().filter(|c| c["config"]["metadata"]["vejas_unit"] == "detect:seq").collect();
         assert_eq!(tagged.len(), 1);
-        assert_eq!(tagged[0]["name"], "detect-seq-41");
-        assert_eq!(tagged[0]["config"]["metadata"]["vejas_term"], "41");
+        assert_eq!(tagged[0]["name"], "detect-seq-41-00ff");
+        assert_eq!(tagged[0]["config"]["metadata"]["vejas_term"], "41-00ff");
+        // listed with what the floor and the age are read from
+        assert_eq!(consumer_floor(tagged[0]), 0);
+        assert!(consumer_created(tagged[0]).is_some(), "{}", tagged[0]["created"]);
     }
 
-    /// The names of an object store's objects, and one of them deleted.
+    /// An object store's objects, listed with the metadata each was stored
+    /// with, and one of them deleted.
     #[test]
     #[ignore]
-    fn objects_are_listed_and_deleted() {
+    fn objects_are_listed_with_their_metadata_and_deleted() {
         let server = Server::start();
         let js = connect(&server.url()).unwrap().jetstream();
         let store = js.object_store("S").unwrap();
-        assert!(store.names().unwrap().is_empty(), "an empty store lists nothing");
+        assert!(store.list().unwrap().is_empty(), "an empty store lists nothing");
         store.put("detect:seq", b"plain").unwrap();
-        store.put("detect:seq/41", b"term 41").unwrap();
+        store.put_with("detect:seq/41-00ff", b"held", &[("vejas_seq", "12")]).unwrap();
         store.put("detect:other", b"another unit").unwrap();
-        let mut names = store.names().unwrap();
-        names.sort();
-        assert_eq!(names, ["detect:other", "detect:seq", "detect:seq/41"]);
+        let names = |store: &Objects| {
+            let mut names: Vec<String> = store.list().unwrap().into_iter().map(|o| o.name).collect();
+            names.sort();
+            names
+        };
+        assert_eq!(names(&store), ["detect:other", "detect:seq", "detect:seq/41-00ff"]);
+        let seq_of = |store: &Objects, name: &str| {
+            store.list().unwrap().into_iter().find(|o| o.name == name).and_then(|o| o.metadata.get("vejas_seq").cloned())
+        };
+        assert_eq!(seq_of(&store, "detect:seq/41-00ff").as_deref(), Some("12"));
+        assert_eq!(seq_of(&store, "detect:seq"), None, "stored without");
+        // stored again: the metadata is the new one's
+        store.put_with("detect:seq/41-00ff", b"later", &[("vejas_seq", "40")]).unwrap();
+        assert_eq!(seq_of(&store, "detect:seq/41-00ff").as_deref(), Some("40"));
         store.delete("detect:seq").unwrap();
-        let mut names = store.names().unwrap();
-        names.sort();
-        assert_eq!(names, ["detect:other", "detect:seq/41"], "a deleted object is not listed");
+        assert_eq!(names(&store), ["detect:other", "detect:seq/41-00ff"], "a deleted object is not listed");
         assert_eq!(store.get("detect:seq").unwrap(), None);
-        assert_eq!(store.get("detect:seq/41").unwrap().as_deref(), Some(b"term 41".as_slice()));
+        assert_eq!(store.get("detect:seq/41-00ff").unwrap().as_deref(), Some(b"later".as_slice()));
     }
 
     #[test]

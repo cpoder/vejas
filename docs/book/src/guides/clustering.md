@@ -59,9 +59,9 @@ bounded duplicates of ADR-0020: at-least-once stays the contract.
 
 A detect unit with state takes a lease of its own in the same bucket, under
 its full name (`detect=3Aseq` for `detect:seq`), and stands by as a
-singleton does. Its holder reads a consumer named after its lease term,
-which the next holder deletes, so an instance that stalled past its lease
-takes none of the next holder's messages: see
+singleton does. Its holder reads a consumer named after its holding of
+the key, which the next holder deletes, so an instance that stalled past
+its lease takes none of the next holder's messages: see
 [Detects, several runtimes](../concepts/detects.md#several-runtimes).
 
 In a cluster, a singleton never runs without its lease. When the bucket
@@ -71,7 +71,10 @@ instance stands by, tries again every second, and says so once:
 never runs without its lease`. Without `VEJAS_CLUSTER`, a single instance
 runs the unit without a lease, as it always has, and the log says `running
 unleased`. The IBM MQ and AMQP connectors follow the same rule, and after a
-lost lease they stand by again rather than exit.
+lost lease they stand by again rather than exit. When the bucket is deleted
+while no instance holds a unit's key, the instance that stands by says
+`the bucket VEJAS_LEASES is gone, so no instance can take the lease: it is
+made again`, makes it again, and takes the key.
 
 ## Rolling a deploy with no loss
 

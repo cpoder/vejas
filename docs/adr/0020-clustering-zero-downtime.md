@@ -126,23 +126,68 @@ detect unit keeps sharing its durable, with no lease.
 The CAS fences the key, and a detect unit must fence its consumer too: a
 holder that stalls past its TTL and wakes would pull its next batch from
 the new holder's consumer, of the same name, and both would lose matches.
-The holder therefore reads a consumer named after its term, the revision
-its key was taken at (`detect-seq-41`, a name no durable has), and the new
-holder deletes the consumers of the terms before its own: a stale pull or
-ack reaches a consumer that is gone. A check of the lease before each pull
-and each ack would leave a window between the check and the pull, and a
-holder stopped there (SIGSTOP, a long pause) would pull from the new
-holder's consumer when it resumed.
+Each holding of the key therefore has a name of its own,
+`Lease::holding`: the revision its key was taken at, then 64 random bits
+(`41-9f3a2c1b0e7d6a54`). The revision alone does not do: the bucket made
+again numbers its writes from 1 again, and a holding before and one after
+could have the same. The holder reads a consumer named after its holding
+(`detect-seq-41-9f3a2c1b0e7d6a54`, a name no durable has) and keeps its
+snapshot under an object of its holding (`detect:seq/41-9f3a2c1b0e7d6a54`):
+no two holdings share a consumer or an object, whatever becomes of the
+bucket. A check of the lease before each pull and each ack would leave a
+window between the check and the pull, and a holder stopped there
+(SIGSTOP, a long pause) would pull from the new holder's consumer when it
+resumed.
 
-On a lost lease the unit feeds nothing more, settles what it fed, takes its
-last snapshot, deletes its term's consumer and stands by again. On a clean
+Nothing is ordered by holding. A start restores the snapshot of its
+program's version that stands furthest on the stream: the stream it names
+first, by when the server made it, then its sequence; one that names no
+stream stands lowest, and of two at the same place, the one whose object's
+name comes last. Each snapshot is the whole state up to where it stands,
+so the furthest replays the least. A snapshot carries its header in its
+object's metadata too, so the choice reads one listing and the bytes of
+one snapshot; one stored before this amendment carries none, and its
+header is read from its bytes. Once a holder stored its first snapshot,
+which stands where it started, it deletes those of the unit that stand
+behind it, of any version and any holding, and none at or past it. It
+prunes once: a later holder of its version starts at or past that point,
+so a holder that stalled and stores its first snapshot late deletes
+nothing such a holder needs.
+
+As it takes the key, the holder lists every consumer of the unit (those
+their metadata names, and its durable) and notes where each acked. It
+makes its own, renews the key once more (`Lease::fence`), then deletes the
+others. What it deletes it listed before that renewal, when no holding
+after its own had made a consumer: a holder that stalls past its lease
+between the renewal and the deletes deletes none of the next holder's. A
+consumer a holder reads that goes all the same (by hand, say) only starts
+its attempt again from its snapshot (#125): duplicates, never a loss. With
+no snapshot of its version to restore, the holder starts after the
+furthest point the unit reached on the stream as it is now: the furthest
+sequence a snapshot of that stream stands for, of any version, and the
+furthest a consumer of the unit acked. A unit edited to keep no state
+starts its durable there too.
+
+On a lost lease the unit feeds nothing more, settles what it fed, takes
+its last snapshot and stands by again. Its consumer stays, for the next
+holder to read where it got to, and that holder deletes it. On a clean
 stop it releases the key after that snapshot, so the next holder starts at
-once from it. Each term keeps its snapshot under an object of its own
-(`detect:seq/41`), a start restores the latest term's, and a holder deletes
-those of the terms before its own once it stored one: a stale holder's late
-snapshot never overwrites or deletes a later holder's, and can only make a
-start replay. Terms are revisions of the bucket: deleting `VEJAS_LEASES`
-while a holder is frozen starts them again, which this does not cover.
+once from it. A renewal that goes out past the holder's deadline counts
+the lease lost, whatever its answer: past it, another instance may hold
+the key, in a bucket made again where the revision the holder renews names
+another's write. A unit that runs unleased deletes no consumer and no
+snapshot of a holding: it may be a holder's that runs beside it.
+
+A stand-by whose take fails while the bucket is gone, deleted while no
+instance held the key, says so and opens the bucket again, which makes
+it, then takes the key. A singleton source stands by through the same
+code and does the same.
+
+An instance of a release before this amendment runs a unit with state on
+its durable, with no lease. Beside an upgraded instance, which deletes
+that durable as it takes the key, it reads the stream again from its
+start. Stop every instance of an earlier release before the first upgraded
+one starts.
 
 ### Zero-downtime rolling restart
 

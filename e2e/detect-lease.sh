@@ -5,7 +5,7 @@
 # RATE pairs a second throughout, and an order every tenth pair.
 #
 #   K1 both run      SECS seconds (120) at RATE (100): one runtime holds the
-#                    sequence's lease and reads a consumer of its term, the
+#                    sequence's lease and reads a consumer of its holding, the
 #                    other stands by. Every pair alerts, once. The filter runs
 #                    on both, on its one durable: every order alerts, once
 #   K2 clean stop    the holder is stopped under load: the other takes the
@@ -19,8 +19,11 @@
 #   K5 edited        the sequence's file is made a stateless unit, then given
 #                    its state back: the stateless one runs on both, on the
 #                    durable, from where the sequence stood, and alerts on no
-#                    event of before; the sequence then runs on one, from its
-#                    snapshot, and alerts no pair of before again
+#                    event of before; it deletes no consumer of a holding,
+#                    which a runtime that still runs the version with state
+#                    may read. The sequence then runs on one, from its
+#                    snapshot, deletes the others, and alerts no pair of
+#                    before again
 #
 # A handoff may alert some pairs twice, those the new holder replays from the
 # last snapshot: each phase counts them, and K1 has none.
@@ -251,7 +254,7 @@ else
   bad "both run the sequence: A=$(status A), B=$(status B)"
 fi
 C1=$(consumer "$H")
-[[ "$C1" =~ ^detect-seq-[0-9]+$ ]] && ok "$H reads the consumer of its term: $C1" || bad "$H reads $C1, not a consumer of its term"
+[[ "$C1" =~ ^detect-seq-[0-9]+-[0-9a-f]{16}$ ]] && ok "$H reads the consumer of its holding: $C1" || bad "$H reads $C1, not a consumer of its holding"
 if [ "$LEASED" = 1 ]; then
   [ "$(unit "$S" detect:seq consumer)" = None ] && ok "$S reads none" || bad "$S reads $(unit "$S" detect:seq consumer)"
 fi
@@ -366,7 +369,7 @@ LEFT=$("$NATS" -s "$URL" consumer ls "$STREAM" --names 2>/dev/null | grep -cE '^
 [ "$LEFT" = 1 ] && ok "one consumer of the sequence is left on the stream" || bad "$LEFT consumers of the sequence are on the stream: $("$NATS" -s "$URL" consumer ls "$STREAM" --names 2>/dev/null | tr '\n' ' ')"
 
 echo "K5 the sequence made stateless, then given its state back"
-seq_consumers() { "$NATS" -s "$URL" consumer ls "$STREAM" --names 2>/dev/null | grep -E '^detect[-_]seq' | tr '\n' ' '; }
+seq_consumers() { "$NATS" -s "$URL" consumer ls "$STREAM" --names 2>/dev/null | grep -E '^detect[-_]seq' | sort | tr '\n' ' '; }
 # alerted PREFIXES...: the alerts of the sequence, of pairs of these phases
 alerted() { python3 -c "
 import json, sys
@@ -408,7 +411,8 @@ else
 fi
 sleep 3
 LEFT=$(seq_consumers)
-[ "$LEFT" = "detect_seq " ] && ok "no consumer of a term is left" || bad "the consumers of the sequence: $LEFT"
+[[ "$LEFT" =~ ^detect-seq-[0-9]+-[0-9a-f]{16}\ detect_seq\ $ ]] \
+  && ok "the durable is made, and the consumer of the holding before is left: $LEFT" || bad "the consumers of the sequence: $LEFT"
 OLDN=$(grep -c '"k[1-4]-' "$WORK/opens.txt")
 [ "$OLDN" = 0 ] && ok "no event of before alerted: it started where the sequence stood" \
   || bad "$OLDN events of before alerted: it did not start where the sequence stood"
@@ -421,7 +425,7 @@ read -r omiss odups ofirst < <(python3 "$WORK/alerts.py" "$WORK/opens.txt" k5- "
   || bad "the stateless one: $omiss of $N5 events never alerted (first: $ofirst), $odups twice"
 cp "$WORK/seq.vpl" "$ROOT/detects/seq.vpl"
 reload
-leased_again() { local h; h=$(holder) && is "$(other "$h")" standby && [[ "$(consumer "$h")" =~ ^detect-seq-[0-9]+$ ]] \
+leased_again() { local h; h=$(holder) && is "$(other "$h")" standby && [[ "$(consumer "$h")" =~ ^detect-seq-[0-9]+-[0-9a-f]{16}$ ]] \
   && [ "$(consumer "$h")" != "$NEW" ]; }
 if await 30 leased_again; then
   H=$(holder) || H=A; S=$(other "$H")
@@ -432,7 +436,7 @@ fi
 one_left() { [ "$(seq_consumers | wc -w)" = 1 ]; }
 await 15 one_left
 LEFT=$(seq_consumers)
-[[ "$LEFT" =~ ^detect-seq-[0-9]+\ $ ]] && ok "the durable is gone: $LEFT" || bad "the consumers of the sequence: $LEFT"
+[[ "$LEFT" =~ ^detect-seq-[0-9]+-[0-9a-f]{16}\ $ ]] && ok "the durable and the consumer of the holding before are gone: $LEFT" || bad "the consumers of the sequence: $LEFT"
 publish k6- 5
 published k6-; N6=$N
 settle k6- "$N6"

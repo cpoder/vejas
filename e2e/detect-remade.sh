@@ -129,7 +129,7 @@ last_seq() {
     | python3 -c "import json, sys; print(json.load(sys.stdin)['state']['last_seq'])"
 }
 # consumer: the consumer the sequence reads now, as /topology says (the one of
-# its lease's term)
+# its holding of its lease)
 consumer() {
   curl -s "$API/topology" | python3 -c "
 import json, sys

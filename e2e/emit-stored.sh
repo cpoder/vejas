@@ -209,7 +209,7 @@ auth 00:00 10.0.0.1 failure 1.0
 auth 00:10 10.0.0.1 failure 1.0
 auth 00:20 10.0.0.2 success 500.0
 sleep 4   # four ack waits: each message is delivered again
-# the consumer of the unit's lease term, as /topology names it
+# the consumer of the unit's holding of its lease, as /topology names it
 GUARD=$(curl -s "$H/topology" | python3 -c 'import json,sys; print(next(d["consumer"] for d in json.load(sys.stdin)["detects"] if d["name"] == "detect:guard"))' 2>/dev/null)
 D=$(nats -s $ADMIN consumer info VEJAS "$GUARD" --json 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin)["delivered"]["consumer_seq"])')
 echo "── a detect unit whose messages come back"

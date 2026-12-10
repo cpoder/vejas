@@ -253,7 +253,8 @@ replay of an event ahead of the catch-up beat (D12).
 The engine's state — open sequences, window contents, join buffers — lives
 in memory, and a unit that has any (a `->`, a window, a join) keeps a
 snapshot of it in the JetStream object store `VEJAS_DETECT_STATE`, the
-latest only, under the unit's name and its lease term (`detect:seq/41`, see
+latest of each holding of its lease, under the unit's name and that
+holding (`detect:seq/41-9f3a2c1b0e7d6a54`, see
 [Several runtimes](#several-runtimes)): the state as the engine serialises
 it, under a header
 naming the program it belongs to, the **stream sequence it stands for**
@@ -342,16 +343,26 @@ amendment of 2026-12-10), and the others stand by: `/topology` says `standby` fo
 unit there. Two runtimes that both fed it would each see part of its
 events, and lose most of its matches.
 
-The holder reads a consumer of its own, named after the unit and the
-lease term it holds, `detect-seq-41`; `/topology` names it under
-`consumer`. A new holder deletes the consumers of the terms before its
-own. A runtime that stalled past its lease (a pause, a frozen process)
-wakes to a consumer that is gone: it can pull or ack none of the new
-holder's messages. Each term keeps its snapshot under its own object too,
-and a start restores the latest term's, so a late snapshot from such a
-runtime can make a start replay events, never skip one. A unit edited to
-keep no more state reads its durable from where the consumer of its last
-term stood, and the consumers of its terms go.
+The holder reads a consumer of its own, named after the unit and its
+holding of the key, `detect-seq-41-9f3a2c1b0e7d6a54`: the revision the key
+was taken at and a random number, so that no two holdings share a name,
+even when the lease bucket is made again and its revisions start again
+from one. `/topology` names it under `consumer`. A new holder notes where
+each consumer of the unit acked, then deletes all but its own. A runtime
+that stalled past its lease (a pause, a frozen process) wakes to a
+consumer that is gone: it can pull or ack none of the new holder's
+messages. Each holding keeps its snapshot under its own object too, and a
+start restores the snapshot of its version that stands furthest on the
+stream, whichever holding stored it: a late snapshot from such a runtime
+can make a start replay events, never skip one. Once a holder stored its
+first snapshot, it deletes those that stand behind it.
+
+With no snapshot of its version to restore, a holder starts after the
+furthest point the unit reached on the stream as it is now: the furthest a
+snapshot of any version stands for, and the furthest a consumer of the
+unit acked. A unit edited to keep no more state starts its durable there
+too. A runtime that runs a unit unleased deletes no consumer and no
+snapshot of a holding.
 
 When the holder stops cleanly, it takes its last snapshot, then releases
 the key: another runtime takes the unit within about two seconds, from
@@ -366,13 +377,30 @@ another instance.
 
 When the holder loses its lease while it runs, it feeds nothing more,
 settles what it fed (its alerts and acks), takes its last snapshot, and
-stands by.
+stands by. Its consumer stays, so that the next holder reads where it got
+to; that holder deletes it.
+
+When the lease bucket is deleted while no runtime holds the unit's key, the
+runtime that stands by says so on its log and makes the bucket again, then
+takes the key.
+
+To upgrade runtimes from a release before units with state took a lease,
+stop every runtime of the earlier release before the first upgraded one
+starts. An earlier release runs the unit on its durable, with no lease; an
+upgraded runtime deletes that durable as it takes the key, and the earlier
+one then reads the stream again from its start.
 
 With `VEJAS_CLUSTER=1`, a unit with state never runs without its key: while
 the bucket cannot be opened, it stands by. Without it, a runtime that
 cannot open the bucket runs the unit unleased, as a single runtime always
 did, and says so on its log. `e2e/detect-lease.sh` runs two runtimes under
-load through a stop, a `kill -9` and a frozen holder.
+load through a stop, a `kill -9` and a frozen holder, and
+`e2e/detect-lease-bucket.sh` through a lease bucket made again, a key lost
+while the holder runs, and a holder of another version.
+
+Two units whose names give the same durable (`detect:pkg:x` and
+`detect:pkg_x` both give `detect_pkg_x`) are not loaded: `/topology` lists
+each as `failed`, with why. Rename one of the two files.
 
 ## A message the engine fails on
 

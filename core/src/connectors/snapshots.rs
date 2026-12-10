@@ -22,103 +22,184 @@ pub struct Snapshot {
     pub state: Vec<u8>,
 }
 
-/// The object store the detect units keep their snapshots in: the latest of
-/// each unit, under the object of the lease term that took it
+/// The object store the detect units keep their snapshots in: each unit's
+/// under the object of the holding of its lease that took it
 /// ([`snapshot_object`]). Create-or-open, like every bucket in this repo.
 pub fn open_state_store(js: &bus::JetStream) -> Option<bus::Objects> {
     js.object_store(DETECT_STATE_BUCKET)
 }
 
 /// The object a unit keeps its snapshots under while it holds the lease
-/// `term`: its name, `/` and the term (`detect:seq/41`); its name alone when
-/// it runs unleased, as every snapshot before leases was kept. A unit's name
-/// is made of a package's directory and a file's stem, and holds no `/`.
+/// `holding` (`vejas_connector::lease::Lease::holding`): its name, `/` and
+/// the holding (`detect:seq/41-9f3a2c1b0e7d6a54`); its name alone when it
+/// runs unleased, as every snapshot before leases was kept. A unit's name is
+/// made of a package's directory and a file's stem, and holds no `/`.
 ///
-/// A holder that stalled past its lease can still store a snapshot once it
-/// wakes: under its own term's object, never under the next holder's. The
-/// next start restores the snapshot of the highest term ([`snapshot_latest`]),
-/// so such a late one is restored only when no later holder stored one yet.
-/// It then stands for what that holder fed and acked, which is all in it,
-/// and the start replays what came after: a late snapshot can make a start
-/// replay what a later holder had already fed, never skip a message.
-pub fn snapshot_object(unit: &str, term: Option<u64>) -> String {
-    match term {
-        Some(term) => format!("{unit}/{term}"),
+/// No two holdings share an object: a holder that stalled past its lease,
+/// and stores a snapshot as it wakes, never overwrites another's. Which one
+/// a start restores is said by where each stands ([`restore_choice`]), never
+/// by its holding.
+pub fn snapshot_object(unit: &str, holding: Option<&str>) -> String {
+    match holding {
+        Some(holding) => format!("{unit}/{holding}"),
         None => unit.to_string(),
     }
 }
 
-/// The term of `object` when it is one of `unit`'s snapshots: 0 for the
-/// object of its name alone, kept unleased.
-fn term_of(unit: &str, object: &str) -> Option<u64> {
-    if object == unit {
-        return Some(0);
+/// `object` is one of `unit`'s snapshots: its name alone, kept unleased, or
+/// its name, `/` and a holding of its lease.
+fn of_unit(unit: &str, object: &str) -> bool {
+    object == unit
+        || object
+            .strip_prefix(unit)
+            .and_then(|rest| rest.strip_prefix('/'))
+            .is_some_and(|holding| !holding.is_empty() && !holding.contains('/'))
+}
+
+/// Where a snapshot stands: the bus stream it is of, which the server tells
+/// from another of the same name by when it made it, and the sequence of
+/// that stream it stands for. A stream made later stands past any sequence
+/// of one made before, and a snapshot that does not name its stream, taken
+/// before snapshots said it, stands before every one that does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Position {
+    pub stream_created: Option<i64>,
+    pub seq: u64,
+}
+
+/// One of a unit's snapshots as listed: its object and what its header says,
+/// read off the object's metadata, or off its first line for one stored
+/// before snapshots carried it there.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Head {
+    pub object: String,
+    pub version: String,
+    pub at: Position,
+    pub taken_at: u64,
+}
+
+impl Snapshot {
+    /// Where it stands.
+    pub fn at(&self) -> Position {
+        Position { stream_created: self.stream_created, seq: self.seq }
     }
-    let term = object.strip_prefix(unit)?.strip_prefix('/')?;
-    if term.is_empty() || !term.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
+}
+
+/// The metadata a snapshot is stored with: its header, which a listing of
+/// the store reads without the bytes ([`snapshot_heads`]).
+fn metadata_of(snap: &Snapshot) -> Vec<(&'static str, String)> {
+    let mut metadata = vec![
+        ("vejas_version", snap.version.clone()),
+        ("vejas_seq", snap.seq.to_string()),
+        ("vejas_taken_at", snap.taken_at.to_string()),
+    ];
+    if let Some(created) = snap.stream_created {
+        metadata.push(("vejas_stream_created", created.to_string()));
     }
-    term.parse().ok()
+    metadata
+}
+
+/// The head an object's metadata says, if it says one.
+fn head_in(object: &str, metadata: &std::collections::HashMap<String, String>) -> Option<Head> {
+    Some(Head {
+        object: object.to_string(),
+        version: metadata.get("vejas_version")?.clone(),
+        at: Position {
+            stream_created: metadata.get("vejas_stream_created").and_then(|c| c.parse().ok()),
+            seq: metadata.get("vejas_seq")?.parse().ok()?,
+        },
+        taken_at: metadata.get("vejas_taken_at").and_then(|t| t.parse().ok()).unwrap_or(0),
+    })
 }
 
 /// Store a snapshot under `object`: one JSON header line, then the engine's
-/// bytes as they are.
+/// bytes as they are, and the header again as the object's metadata.
 pub fn snapshot_put(
     store: &bus::Objects,
     object: &str,
     snap: &Snapshot,
 ) -> Result<(), String> {
-    store.put(object, &encode(snap)).map_err(|e| format!("snapshot put: {e}"))
+    let metadata = metadata_of(snap);
+    let metadata: Vec<(&str, &str)> = metadata.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    store.put_with(object, &encode(snap), &metadata).map_err(|e| format!("snapshot put: {e}"))
 }
 
-/// The unit's snapshot to restore, if it has one: the one of the highest
-/// term.
-pub fn snapshot_latest(store: &bus::Objects, unit: &str) -> Result<Option<Snapshot>, String> {
-    let names = store.names().map_err(|e| format!("snapshot list: {e}"))?;
-    let Some(object) = latest(unit, &names) else {
-        return Ok(None);
-    };
-    let Some(bytes) = store.get(&object).map_err(|e| format!("snapshot get: {e}"))? else {
-        return Ok(None);
-    };
-    decode(&bytes).map(Some)
+/// The snapshot stored under `object`, if there is one.
+pub fn snapshot_get(store: &bus::Objects, object: &str) -> Result<Option<Snapshot>, String> {
+    match store.get(object).map_err(|e| format!("snapshot get: {e}"))? {
+        Some(bytes) => decode(&bytes).map(Some),
+        None => Ok(None),
+    }
 }
 
-/// Of the objects `names`, the unit's snapshot of the highest term.
-fn latest(unit: &str, names: &[String]) -> Option<String> {
-    names
-        .iter()
-        .filter_map(|name| term_of(unit, name).map(|term| (term, name)))
-        .max_by_key(|(term, _)| *term)
-        .map(|(_, name)| name.clone())
+/// Every snapshot of the unit's, each where it stands: one listing of the
+/// store, and the bytes of none but those stored before snapshots carried
+/// their header as metadata.
+pub fn snapshot_heads(store: &bus::Objects, unit: &str) -> Result<Vec<Head>, String> {
+    let listed = store.list().map_err(|e| format!("snapshot list: {e}"))?;
+    let mut heads = Vec::new();
+    for entry in listed.iter().filter(|entry| of_unit(unit, &entry.name)) {
+        if let Some(head) = head_in(&entry.name, &entry.metadata) {
+            heads.push(head);
+            continue;
+        }
+        // deleted since it was listed: nothing to place
+        let Some(snap) = snapshot_get(store, &entry.name)? else { continue };
+        heads.push(Head { object: entry.name.clone(), at: snap.at(), version: snap.version, taken_at: snap.taken_at });
+    }
+    Ok(heads)
 }
 
-/// Delete the unit's snapshots that no start restores again once this
-/// holder stored its own ([`prunable`]). Says how many it deleted.
-pub fn snapshot_prune(store: &bus::Objects, unit: &str, term: Option<u64>) -> Result<usize, String> {
-    let names = store.names().map_err(|e| format!("snapshot list: {e}"))?;
-    let gone = prunable(unit, &names, term);
+/// Of a unit's snapshots, the one a start of the program `version` restores:
+/// the one of that version that stands furthest. Each is the whole state up
+/// to where it stands, so the furthest is as good as any and replays the
+/// least. Two that stand at the same place: the one whose object's name
+/// comes last, so that every start picks the same.
+pub fn restore_choice<'a>(heads: &'a [Head], version: &str) -> Option<&'a Head> {
+    heads.iter().filter(|head| head.version == version).max_by(|a, b| (a.at, &a.object).cmp(&(b.at, &b.object)))
+}
+
+/// Of a unit's snapshots, the one of another version than `version` that
+/// stands furthest: what a start that restores none says it drops.
+pub fn furthest_other<'a>(heads: &'a [Head], version: &str) -> Option<&'a Head> {
+    heads.iter().filter(|head| head.version != version).max_by(|a, b| (a.at, &a.object).cmp(&(b.at, &b.object)))
+}
+
+/// The furthest sequence of the stream `stream_created` names that one of
+/// the unit's snapshots stands for, of any version. None when the stream
+/// cannot be told.
+pub fn furthest_seq(heads: &[Head], stream_created: Option<i64>) -> Option<u64> {
+    let now = stream_created?;
+    heads.iter().filter(|head| head.at.stream_created == Some(now)).map(|head| head.at.seq).max()
+}
+
+/// Delete the unit's snapshots that stand behind `written`, the one this
+/// holder just stored under `object` ([`prunable`]). Says how many it
+/// deleted.
+pub fn snapshot_prune(store: &bus::Objects, unit: &str, object: &str, written: Position, leased: bool) -> Result<usize, String> {
+    let heads = snapshot_heads(store, unit)?;
+    let gone = prunable(&heads, object, written, leased);
     for name in &gone {
         store.delete(name).map_err(|e| format!("snapshot delete {name}: {e}"))?;
     }
     Ok(gone.len())
 }
 
-/// Of the objects `names`, the unit's snapshots that a holder of the lease
-/// `term` deletes once it stored its own: those of the terms before it, the
-/// one of its name alone among them. Never one of a later term: a holder
-/// that stalled past its lease, and stores its first snapshot as it wakes,
-/// leaves the next holder's alone. Unleased, the unit runs alone, and
-/// deletes those of every term, which only an earlier run under a lease left.
-fn prunable(unit: &str, names: &[String], term: Option<u64>) -> Vec<String> {
-    names
+/// Of a unit's snapshots, those a holder deletes once it stored its own
+/// under `object`, standing at `written`: every one that stands behind it,
+/// of any version and any holding, which no start restores again, as the
+/// one written stands further. Never one at or past it: a holder that
+/// stalled past its lease, and stores a snapshot as it wakes, leaves alone
+/// those of a holder that read further. An unleased unit deletes none:
+/// those of a holding may be a holder's that runs now, beside it.
+fn prunable(heads: &[Head], object: &str, written: Position, leased: bool) -> Vec<String> {
+    if !leased {
+        return Vec::new();
+    }
+    heads
         .iter()
-        .filter(|name| match (term_of(unit, name), term) {
-            (Some(of), Some(own)) => of < own,
-            (Some(of), None) => of > 0,
-            (None, _) => false,
-        })
-        .cloned()
+        .filter(|head| head.object != object && head.at < written)
+        .map(|head| head.object.clone())
         .collect()
 }
 
@@ -178,38 +259,106 @@ mod tests {
         assert_eq!(decode(&encode(&none)).unwrap().stream_created, None);
     }
 
+    fn head(object: &str, version: &str, stream_created: Option<i64>, seq: u64) -> Head {
+        Head { object: object.into(), version: version.into(), at: Position { stream_created, seq }, taken_at: 0 }
+    }
+
     #[test]
-    fn a_units_snapshot_of_the_highest_term_is_the_one_restored() {
+    fn a_units_snapshots_are_its_name_alone_and_its_holdings() {
         assert_eq!(snapshot_object("detect:seq", None), "detect:seq");
-        assert_eq!(snapshot_object("detect:seq", Some(41)), "detect:seq/41");
-        let names: Vec<String> = ["detect:seq", "detect:seq/7", "detect:seq/41", "detect:seq/9", "detect:seq2/99", "detect:seq/x", "detect:seq/", "detect:pkg:seq/80"]
-            .iter()
-            .map(|n| n.to_string())
-            .collect();
-        assert_eq!(latest("detect:seq", &names).as_deref(), Some("detect:seq/41"));
-        assert_eq!(latest("detect:seq", &names[..1]).as_deref(), Some("detect:seq"), "unleased, its name alone");
-        assert_eq!(latest("detect:seq2", &names).as_deref(), Some("detect:seq2/99"));
-        assert_eq!(latest("detect:pkg:seq", &names).as_deref(), Some("detect:pkg:seq/80"));
-        assert_eq!(latest("detect:other", &names), None);
-        for (object, term) in [("detect:seq", Some(0)), ("detect:seq/41", Some(41)), ("detect:seq2/99", None), ("detect:seq/x", None), ("detect:seq/", None), ("detect:seq/+4", None)] {
-            assert_eq!(term_of("detect:seq", object), term, "{object}");
+        assert_eq!(snapshot_object("detect:seq", Some("41-00ff")), "detect:seq/41-00ff");
+        for (object, ours) in [
+            ("detect:seq", true),
+            ("detect:seq/41-00ff", true),
+            ("detect:seq/41", true),
+            ("detect:seq2/41-00ff", false),
+            ("detect:seq/", false),
+            ("detect:seq/a/b", false),
+            ("detect:pkg:seq/80", false),
+            ("detect:se", false),
+        ] {
+            assert_eq!(of_unit("detect:seq", object), ours, "{object}");
         }
     }
 
     #[test]
-    fn a_holder_deletes_the_snapshots_of_the_terms_before_its_own_and_never_a_later_one() {
-        let names: Vec<String> = ["detect:seq", "detect:seq/7", "detect:seq/41", "detect:seq/57", "detect:seq2/3", "detect:other"]
-            .iter()
-            .map(|n| n.to_string())
-            .collect();
-        assert_eq!(prunable("detect:seq", &names, Some(41)), ["detect:seq", "detect:seq/7"]);
-        // a holder of term 41 that stalled, while term 57 holds: 57 stays
-        assert!(!prunable("detect:seq", &names, Some(41)).contains(&"detect:seq/57".to_string()));
-        assert_eq!(prunable("detect:seq", &names, Some(57)), ["detect:seq", "detect:seq/7", "detect:seq/41"]);
-        assert_eq!(prunable("detect:seq", &names, None), ["detect:seq/7", "detect:seq/41", "detect:seq/57"], "unleased");
-        // another unit's: its own alone, never `detect:seq2`'s
-        assert_eq!(prunable("detect:other", &names, Some(1)), ["detect:other"]);
-        assert!(prunable("detect:none", &names, Some(1)).is_empty());
+    fn a_snapshots_header_is_stored_as_its_metadata_too() {
+        let snap = Snapshot { version: "v1".into(), seq: 31, taken_at: 1_796_871_108, stream_created: Some(7), state: b"{}".to_vec() };
+        let metadata: std::collections::HashMap<String, String> =
+            metadata_of(&snap).into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+        assert_eq!(head_in("detect:seq/1-ab", &metadata), Some(Head { taken_at: 1_796_871_108, ..head("detect:seq/1-ab", "v1", Some(7), 31) }));
+        let unnamed = Snapshot { stream_created: None, ..snap };
+        let metadata: std::collections::HashMap<String, String> =
+            metadata_of(&unnamed).into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+        assert_eq!(head_in("o", &metadata).map(|h| h.at), Some(Position { stream_created: None, seq: 31 }));
+        assert_eq!(head_in("o", &Default::default()), None, "stored before snapshots carried it: read off the bytes");
+    }
+
+    /// The furthest of the program's version is restored, whatever holding
+    /// took it: a bucket of leases made again numbers its holdings from 1
+    /// again, and a holding says nothing of where its snapshot stands.
+    #[test]
+    fn the_snapshot_restored_is_the_furthest_of_its_version() {
+        let heads = [
+            head("detect:seq/400-aa", "v1", Some(100), 282),
+            head("detect:seq/1-bb", "v1", Some(100), 900),
+            head("detect:seq/2-cc", "v2", Some(100), 950),
+            head("detect:seq", "v1", None, 5000),
+        ];
+        assert_eq!(restore_choice(&heads, "v1").map(|h| h.object.as_str()), Some("detect:seq/1-bb"));
+        assert_eq!(restore_choice(&heads, "v2").map(|h| h.object.as_str()), Some("detect:seq/2-cc"));
+        assert_eq!(restore_choice(&heads, "v3"), None);
+        assert_eq!(furthest_other(&heads, "v1").map(|h| h.object.as_str()), Some("detect:seq/2-cc"));
+        // a stream made again stands past any sequence of the one before
+        let remade = [head("detect:seq/9-aa", "v1", Some(100), 9000), head("detect:seq/1-bb", "v1", Some(200), 3)];
+        assert_eq!(restore_choice(&remade, "v1").map(|h| h.object.as_str()), Some("detect:seq/1-bb"));
+        // one that does not name its stream stands lowest
+        let unnamed = [head("detect:seq", "v1", None, 9000), head("detect:seq/1-bb", "v1", Some(1), 1)];
+        assert_eq!(restore_choice(&unnamed, "v1").map(|h| h.object.as_str()), Some("detect:seq/1-bb"));
+        assert_eq!(restore_choice(&unnamed[..1], "v1").map(|h| h.object.as_str()), Some("detect:seq"));
+        // the same place: the name that comes last, at every start
+        let tied = [head("detect:seq/7-bb", "v1", Some(1), 40), head("detect:seq/7-aa", "v1", Some(1), 40)];
+        assert_eq!(restore_choice(&tied, "v1").map(|h| h.object.as_str()), Some("detect:seq/7-bb"));
+        let tied = [tied[1].clone(), tied[0].clone()];
+        assert_eq!(restore_choice(&tied, "v1").map(|h| h.object.as_str()), Some("detect:seq/7-bb"));
+    }
+
+    #[test]
+    fn the_furthest_sequence_is_of_the_stream_now_and_of_any_version() {
+        let heads = [
+            head("detect:seq/1-aa", "v1", Some(100), 282),
+            head("detect:seq/2-bb", "v2", Some(100), 585),
+            head("detect:seq/3-cc", "v1", Some(50), 9000),
+            head("detect:seq", "v1", None, 7000),
+        ];
+        assert_eq!(furthest_seq(&heads, Some(100)), Some(585));
+        assert_eq!(furthest_seq(&heads, Some(50)), Some(9000));
+        assert_eq!(furthest_seq(&heads, Some(300)), None, "none of this stream");
+        assert_eq!(furthest_seq(&heads, None), None, "a stream that cannot be told");
+    }
+
+    /// A holder deletes, once it stored its own, every snapshot behind it,
+    /// of any version and holding, and none at or past it.
+    #[test]
+    fn a_holder_deletes_the_snapshots_behind_its_own_and_none_at_or_past_it() {
+        let heads = [
+            head("detect:seq/5-aa", "v1", Some(100), 600),
+            head("detect:seq/400-bb", "v1", Some(100), 282),
+            head("detect:seq/3-cc", "v2", Some(100), 100),
+            head("detect:seq/6-dd", "v2", Some(100), 500),
+            head("detect:seq/7-ee", "v1", Some(100), 500),
+            head("detect:seq/8-ff", "v1", Some(50), 9000),
+            head("detect:seq", "v1", None, 9000),
+            head("detect:seq/9-gg", "v1", Some(200), 1),
+        ];
+        let written = Position { stream_created: Some(100), seq: 500 };
+        let mut gone = prunable(&heads, "detect:seq/5-aa", written, true);
+        gone.sort();
+        assert_eq!(gone, ["detect:seq", "detect:seq/3-cc", "detect:seq/400-bb", "detect:seq/8-ff"]);
+        // its own object, whatever it held before, is not deleted
+        assert!(prunable(&heads, "detect:seq/400-bb", written, true).iter().all(|o| o != "detect:seq/400-bb"));
+        // an unleased unit deletes none: they may be a holder's that runs now
+        assert!(prunable(&heads, "detect:seq", written, false).is_empty());
     }
 
     #[test]

@@ -81,9 +81,10 @@ struct ProcState {
     /// While the flow holds its message because a system is down (ADR-0040):
     /// the service, since when, the last error, the probes, the next one.
     hold: Option<Value>,
-    /// The consumer a detect unit reads now: under a lease, the one of its
-    /// term (`detect-seq-41`), which a new holder makes again under another
-    /// name. None while it stands by, and for a unit that reads none.
+    /// The consumer a detect unit reads now: under a lease, its holding's
+    /// (`detect-seq-41-9f3a2c1b0e7d6a54`), which a new holder makes again
+    /// under another name. None while it stands by, and for a unit that
+    /// reads none.
     consumer: Option<String>,
 }
 
@@ -5880,16 +5881,18 @@ fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
             // Once the lease is lost, the unit feeds nothing more: another
             // instance may hold it, and feed the same messages.
             let lease_lost = || lease.as_ref().is_some_and(|held| held.lost());
-            // taken and lost at once: it has no term to read or keep under
+            // taken and lost at once: it has no holding to read or keep under
             if lease_lost() {
                 return Ok(Ended::LeaseLost);
             }
+            // What names this holding of the lease, its own and no other's:
+            // its consumer and its snapshot's object are named after it.
+            let holding = lease.as_ref().map(|held| held.holding().to_string());
             let store = if stateful {
-                let term = lease.as_ref().map(|held| held.term());
                 connectors::open_state_store(&js).map(|objects| SnapshotStore {
                     objects,
-                    term,
-                    object: connectors::snapshot_object(&handle.spec.name, term),
+                    object: connectors::snapshot_object(&handle.spec.name, holding.as_deref()),
+                    leased: holding.is_some(),
                     pruned: std::cell::Cell::new(false),
                 })
             } else {
@@ -5909,8 +5912,24 @@ fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
             // The timers' clock: never earlier than this, or they stall (see
             // `ClockWatch`). Read off the snapshot restored, else the start.
             let mut timers_clock: Option<varpulis_engine::DateTime<varpulis_engine::Utc>> = None;
+            // The unit's snapshots, each where it stands, of every holding
+            // and version: read once, without their bytes.
+            let heads = match &store {
+                Some(store) => connectors::snapshot_heads(&store.objects, &handle.spec.name)?,
+                None => Vec::new(),
+            };
             if let Some(store) = &store {
-                match connectors::snapshot_latest(&store.objects, &handle.spec.name)? {
+                // The furthest of this version's is restored, whichever
+                // holding stored it (`connectors::restore_choice`). Else the
+                // furthest of another version's says what is dropped.
+                let chosen = connectors::restore_choice(&heads, &version).or_else(|| connectors::furthest_other(&heads, &version));
+                let snap = match chosen {
+                    Some(head) => Some(connectors::snapshot_get(&store.objects, &head.object)?.ok_or_else(|| {
+                        format!("its snapshot {} is gone since it was listed: the start tries again", head.object)
+                    })?),
+                    None => None,
+                };
+                match snap {
                     Some(snap) if *snap.version == *version && !guard.drops(&SnapshotMark::of(&snap)) => {
                         guard.restoring = Some(SnapshotMark::of(&snap));
                         #[cfg(feature = "test-faults")]
@@ -5990,38 +6009,47 @@ fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
                 _ => false,
             };
             // A program with state has its consumer made again at each start,
-            // after what its engine holds: the snapshot's sequence, else the
-            // ack floor. A message the consumer delivers a second time is then
-            // one this engine took in, and it is not fed again (see the batch
-            // below). A stateless program keeps its consumer, which other
-            // instances may share: a message delivered again alerts again.
+            // after what its engine holds: the snapshot's sequence, else where
+            // the unit's readers got to (below). A message the consumer
+            // delivers a second time is then one this engine took in, and it
+            // is not fed again (see the batch below). A stateless program
+            // keeps its consumer, which other instances may share: a message
+            // delivered again alerts again.
             //
-            // Under a lease, the consumer is one of its term's own
-            // (`term_consumer`), and the unit deletes those of the terms
-            // before it, once it holds its key. A holder that stalled past
-            // its lease, and wakes, pulls and acks on a consumer that is
-            // gone: never on this one, whose messages it would take from
+            // Under a lease, the consumer is its holding's own
+            // (`holding_consumer`), and the unit deletes every other one it
+            // read, once it is sure it holds its key. A holder that stalled
+            // past its lease, and wakes, pulls and acks on a consumer that
+            // is gone: never on this one, whose messages it would take from
             // this holder. Without a lease it is the durable, as before
             // leases.
-            let consumer = match &lease {
-                Some(held) => term_consumer(&durable, held.term()),
+            let consumer = match &holding {
+                Some(holding) => holding_consumer(&durable, holding),
                 None => durable.clone(),
             };
-            // The consumers the unit read before, the latest term's first:
-            // under a lease, those of the terms before this one. A holder
-            // that stalled past its lease as it started never deletes a
-            // later holder's. A stateless unit has its durable among them,
-            // and those of the terms of a version with state, which go.
-            let own_term = lease.as_ref().map(|held| held.term());
-            let before: Vec<String> = unit_consumers(&js, &stream, &handle.spec.name, &durable)
+            // Every consumer the unit read, with where each acked: those its
+            // metadata names, of any holding and version, and its durable.
+            // Read before any of them goes. A listing that fails fails the
+            // attempt, which starts again: the unit never starts where it
+            // cannot tell what its readers acked.
+            let theirs = js
+                .consumers(&stream)
+                .map(|all| unit_consumers(&all, &handle.spec.name, &durable))
+                .map_err(|e| format!("the consumers of {stream} cannot be listed: {e}"))?;
+            // Where the unit's readers got to on the stream as it is now: the
+            // furthest sequence of it a snapshot stands for, of any version,
+            // and the furthest a consumer of the unit acked, of any holding.
+            // A start that restores nothing begins after it: a holder that
+            // lost its lease leaves its consumer to tell it, and what was
+            // read before it is not read again.
+            let known: Option<u64> = connectors::furthest_seq(&heads, bus_now.and_then(|st| st.created))
                 .into_iter()
-                .filter(|(term, _)| own_term.is_none_or(|own| *term < own))
-                .map(|(_, name)| name)
-                .collect();
+                .chain(theirs.iter().map(|c| c.floor))
+                .max();
             let start = match resume_seq {
                 Some(_) if remade => Some(bus_now.map_or(1, |st| st.first_seq.max(1))),
                 Some(seq) => Some(seq),
-                None if stateful && consumes => before.first().and_then(|name| js.ack_floor(&stream, name).ok()).map(|floor| floor + 1),
+                None if stateful && consumes => known.map(|seq| seq + 1),
                 None => None,
             };
             // A snapshot of a stream made again since that does not name its
@@ -6051,17 +6079,16 @@ fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
             // The stream the snapshots of this attempt stand for: the one read
             // above, else the one the snapshot named.
             let stream_created = bus_now.and_then(|st| st.created).or(snapshot_stream);
-            // A unit with state names its consumer in its metadata, and its
-            // term under a lease: the next holder finds the consumers it
-            // deletes by them, and a replay of a dead letter the consumer
-            // that reads now.
-            let term = own_term.map(|own| own.to_string());
+            // A unit with state names itself in its consumer's metadata, and
+            // its holding under a lease: the next holder finds by them the
+            // consumers it reads the floors of and deletes, and a replay of a
+            // dead letter the consumer that reads now.
             let mut metadata: Vec<(&str, &str)> = Vec::new();
             if stateful {
                 metadata.push(("vejas_unit", &handle.spec.name));
             }
-            if let Some(term) = &term {
-                metadata.push(("vejas_term", term));
+            if let Some(holding) = &holding {
+                metadata.push(("vejas_term", holding));
             }
             let create = |start: Option<u64>| {
                 js.create_pull_consumer_as(&stream, &consumer, &filters, connectors::ack_wait(), start, None, &metadata)
@@ -6069,28 +6096,37 @@ fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
             // A stateless unit's durable is made again with the start it has,
             // which the server cannot change: it keeps its place, and takes
             // the unit's subjects as they are now. Where there is none yet,
-            // and a version with state read a consumer of a term, it starts
-            // after what that one acked, not from the stream's first message:
+            // and a version with state read the stream, it starts after where
+            // the unit's readers got to, not from the stream's first message:
             // the unit alerts on what came since, as the version before would
             // have. Another runtime that still runs that version stands by,
             // or has its consumer made again.
             let kept_from = if stateful || !consumes {
                 None
-            } else if before.contains(&durable) {
+            } else if theirs.iter().any(|c| c.name == durable) {
                 js.consumer_info(&stream, &durable)
                     .ok()
                     .filter(|info| info["config"]["deliver_policy"] == "by_start_sequence")
                     .and_then(|info| info["config"]["opt_start_seq"].as_u64())
             } else {
-                before.first().and_then(|name| js.ack_floor(&stream, name).ok()).map(|floor| floor + 1)
+                // the snapshots a version with state left of the stream as
+                // it is now, which a stateless unit reads none of otherwise
+                let now = js.stream_state(&stream).ok().and_then(|st| st.created);
+                let kept = js.stream_state_if_any(&format!("OBJ_{}", connectors::DETECT_STATE_BUCKET)).ok().flatten().is_some();
+                let heads = match kept.then(|| connectors::open_state_store(&js)).flatten() {
+                    Some(objects) => connectors::snapshot_heads(&objects, &handle.spec.name)?,
+                    None => Vec::new(),
+                };
+                connectors::furthest_seq(&heads, now).into_iter().chain(known).max().map(|seq| seq + 1)
             };
-            // The consumers before this attempt's go: those of the terms
-            // before, and one of the same name made again where it starts.
-            for name in &before {
-                if *name != consumer || start.is_some() || !consumes {
-                    let _ = js.delete_consumer(&stream, name);
-                }
-            }
+            // The unit's other consumers, which go once this attempt's is
+            // made (below). Unleased, none that a holding made: it may be
+            // the consumer of a holder that runs now, beside this one.
+            let others: Vec<&str> = theirs
+                .iter()
+                .filter(|c| c.name != consumer && (holding.is_some() || c.holding.is_none()))
+                .map(|c| c.name.as_str())
+                .collect();
             match start {
                 _ if !consumes => {
                     // A unit that dropped its `.from()`s leaves no consumer
@@ -6109,6 +6145,24 @@ fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
                     }
                 }
                 None => create(kept_from)?,
+            }
+            // The unit's other consumers go, now that this attempt's holds
+            // where it starts: under a lease, once a renewal says this holder
+            // still holds its key (`Lease::fence`). What it deletes it listed
+            // before that renewal, when no holding after its own had made a
+            // consumer: a holder that stalls past its lease between the
+            // renewal and the deletes deletes none of the next holder's. A
+            // consumer a holder reads that goes all the same (by hand, say)
+            // only starts its attempt again: its reader finds it gone, and
+            // the attempt restores its snapshot (#125). What it fed since is
+            // fed again, a duplicate and never a loss.
+            if !others.is_empty() {
+                if lease.as_ref().is_some_and(|held| !held.fence()) {
+                    return Ok(Ended::LeaseLost);
+                }
+                for name in &others {
+                    let _ = js.delete_consumer(&stream, name);
+                }
             }
             // A first snapshot at the consumer's position, so a crash before the
             // first cadence still replays from here rather than resuming past
@@ -6262,11 +6316,11 @@ fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
                     }
                     // The lease is lost: what was fed is settled (the batch
                     // before), and nothing more is fed. The last snapshot
-                    // stands for what this holder acked, under its own term's
-                    // object: a later holder's is never overwritten, and a
-                    // start restores the latest term's
-                    // (`connectors::snapshot_object`). The unit then stands
-                    // by again.
+                    // stands for what this holder acked, under its own
+                    // holding's object: no other holder's is overwritten, and
+                    // a start restores the furthest of its version
+                    // (`connectors::restore_choice`). The unit then stands by
+                    // again.
                     if lease_lost() {
                         eprintln!("[vejas] {}: its lease is lost: it feeds nothing more, and stands by", handle.spec.name);
                         if let Some(store) = &store {
@@ -6276,13 +6330,10 @@ fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
                                 guard.snapshot_at(acked_max);
                             }
                         }
-                        // Its term's consumer, which no later holder reads,
-                        // goes with it: one that stalled as it started could
-                        // have made it after the next holder deleted those of
-                        // the terms before.
-                        if consumes {
-                            let _ = js.delete_consumer(&stream, &consumer);
-                        }
+                        // Its consumer stays: what it acked is where the next
+                        // holder starts when no snapshot of its version
+                        // stands there, and that holder deletes it once it
+                        // read it.
                         return Ok(Ended::LeaseLost);
                     }
                     // Wait for a message or the next deadline, whichever comes
@@ -6329,12 +6380,12 @@ fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
                             let Some(why) = gone.lock().unwrap().take() else {
                                 return Err("the consumer reader stopped".into());
                             };
-                            // Under a lease, the next holder deletes the
-                            // consumers of the terms before its own: a holder
-                            // that stalled past its lease finds its consumer
-                            // gone as it wakes, before its lease's thread may
-                            // say the lease is lost. A renewal now says it:
-                            // when it fails, the lease is lost.
+                            // Under a lease, the next holder deletes every
+                            // consumer of the unit but its own: a holder that
+                            // stalled past its lease finds its consumer gone
+                            // as it wakes, before its lease's thread may say
+                            // the lease is lost. A renewal now says it: when
+                            // it fails, the lease is lost.
                             if lease.as_ref().is_some_and(|held| !held.fence()) {
                                 continue;
                             }
@@ -7063,22 +7114,24 @@ enum Ended {
     LeaseLost,
 }
 
-/// Where an attempt of a detect unit keeps its snapshots: the store, its
-/// lease term, none when it runs unleased, and the object of that term
-/// (`connectors::snapshot_object`).
+/// Where an attempt of a detect unit keeps its snapshots: the store, and the
+/// object of its holding of the lease, or of its name alone when it runs
+/// unleased (`connectors::snapshot_object`).
 struct SnapshotStore {
     objects: bus::Objects,
-    term: Option<u64>,
     object: String,
-    /// The unit's snapshots of the terms before are deleted, once this
-    /// attempt stored its own (`connectors::snapshot_prune`).
+    leased: bool,
+    /// The unit's snapshots behind the first this attempt stored are
+    /// deleted (`connectors::snapshot_prune`).
     pruned: std::cell::Cell<bool>,
 }
 
 /// Take the unit's snapshot standing for stream sequence `seq` of the bus
 /// stream `stream_created` names, and store it under the object of the
-/// attempt's term. Once one is stored, those of the terms before go, which
-/// no start restores again.
+/// attempt's holding. Once the first is stored, those that stand behind it
+/// go, of any holding and version, which no start restores again: once an
+/// attempt, as what stands behind one a holder stored stays behind those
+/// that follow.
 fn snapshot_unit(
     store: &SnapshotStore,
     unit: &str,
@@ -7102,7 +7155,8 @@ fn snapshot_unit(
     connectors::snapshot_put(&store.objects, &store.object, &snap)?;
     metrics::observe_snapshot(unit, seq, bytes, t0.elapsed().as_secs_f64());
     if !store.pruned.get() {
-        match connectors::snapshot_prune(&store.objects, unit, store.term) {
+        let at = connectors::Position { stream_created, seq };
+        match connectors::snapshot_prune(&store.objects, unit, &store.object, at, store.leased) {
             Ok(_) => store.pruned.set(true),
             Err(e) => eprintln!("[vejas] {unit}: {e} (its next snapshot tries again)"),
         }
@@ -7110,47 +7164,50 @@ fn snapshot_unit(
     Ok(())
 }
 
-/// The consumer a detect unit reads in the lease term `term`, from its
-/// `durable`: `detect_seq` reads `detect-seq-41` in term 41. No durable
-/// begins `detect-`, as every detect unit's name begins `detect:`, and the
-/// term follows the last `-`: it is never another unit's, under a lease or
-/// not (`detect:seq-41` reads `detect_seq-41`).
-fn term_consumer(durable: &str, term: u64) -> String {
-    format!("detect-{}-{term}", durable.strip_prefix("detect_").unwrap_or(durable))
+/// The consumer a detect unit reads under the holding `holding` of its lease
+/// (`lease::Lease::holding`), from its `durable`: `detect_seq` reads
+/// `detect-seq-41-9f3a2c1b0e7d6a54`. No durable begins `detect-`, as every
+/// detect unit's name begins `detect:`, and no two holdings have the same
+/// name: it is never another holding's, nor another unit's, under a lease or
+/// not.
+fn holding_consumer(durable: &str, holding: &str) -> String {
+    format!("detect-{}-{holding}", durable.strip_prefix("detect_").unwrap_or(durable))
 }
 
-/// The consumers of `stream` a detect unit with state read, each with its
-/// lease term: the one of each term it ran under, which their metadata name,
-/// and its `durable`, which it reads without a lease, as term 0; the latest
-/// term first. Its durable alone when the server does not list them.
-fn unit_consumers(js: &bus::JetStream, stream: &str, unit: &str, durable: &str) -> Vec<(u64, String)> {
-    match js.consumers(stream) {
-        Ok(all) => owned_consumers(&all, unit, durable),
-        Err(e) => {
-            eprintln!("[vejas] {unit}: the consumers of {stream} cannot be listed ({e}): it reads where its durable stands");
-            vec![(0, durable.to_string())]
-        }
-    }
+/// One of the consumers of the bus stream a detect unit read.
+struct UnitConsumer {
+    name: String,
+    /// The holding of the lease it was read under (`vejas_term`); none for
+    /// the unit's durable, read unleased.
+    holding: Option<String>,
+    /// The stream sequence it acked everything up to (`bus::consumer_floor`).
+    floor: u64,
+    /// When the server made it.
+    created: Option<std::time::SystemTime>,
 }
 
-/// Of the consumers `all` describes (`JetStream::consumers`), `unit`'s, each
-/// with its term: those whose metadata name it, and `durable` unless its
-/// metadata names another unit, as term 0; the latest term first.
-fn owned_consumers(all: &[Value], unit: &str, durable: &str) -> Vec<(u64, String)> {
-    let mut owned: Vec<(u64, String)> = all
+/// Of the consumers `all` describes (`JetStream::consumers`), `unit`'s: those
+/// whose metadata name it, of any holding, and `durable` unless its metadata
+/// names another unit. The one made last first.
+fn unit_consumers(all: &[Value], unit: &str, durable: &str) -> Vec<UnitConsumer> {
+    let mut owned: Vec<UnitConsumer> = all
         .iter()
         .filter_map(|c| {
             let name = c["name"].as_str()?;
             let metadata = &c["config"]["metadata"];
-            let term = || metadata["vejas_term"].as_str().and_then(|t| t.parse().ok()).unwrap_or(0);
-            match metadata["vejas_unit"].as_str() {
-                Some(of) if of == unit => Some((term(), name.to_string())),
-                None if name == durable => Some((0, name.to_string())),
-                _ => None,
-            }
+            let ours = match metadata["vejas_unit"].as_str() {
+                Some(of) => of == unit,
+                None => name == durable,
+            };
+            ours.then(|| UnitConsumer {
+                name: name.to_string(),
+                holding: metadata["vejas_term"].as_str().map(str::to_string),
+                floor: bus::consumer_floor(c),
+                created: bus::consumer_created(c),
+            })
         })
         .collect();
-    owned.sort_by(|a, b| b.cmp(a));
+    owned.sort_by(|a, b| (b.created, &b.name).cmp(&(a.created, &a.name)));
     owned
 }
 
@@ -7381,6 +7438,26 @@ fn start_proc(registry: &Registry, spec: Spec, root: &Path) {
     }
 }
 
+/// A unit refused at load: listed with why, and never run.
+fn refuse_proc(registry: &Registry, spec: Spec, why: String) {
+    let handle = Arc::new(Handle {
+        spec: spec.clone(),
+        state: Mutex::new(ProcState {
+            status: "failed".into(),
+            restarts: 0,
+            started_at: None,
+            last_error: Some(why),
+            hold: None,
+            consumer: None,
+        }),
+        stop: AtomicBool::new(true),
+        release: Ask::default(),
+        probe_now: Ask::default(),
+        holds: AtomicU64::new(0),
+    });
+    registry.lock().unwrap().insert(spec.name, handle);
+}
+
 /// Native connector instance: a manifest (`driver "..."` + literal config) run
 /// by a compiled-in driver, restarted with backoff on error / file change.
 fn supervise_connector(handle: Arc<Handle>, root: PathBuf) {
@@ -7573,7 +7650,12 @@ fn version_watch(registry: Registry, root: PathBuf) {
 
 /// Stop one unit and start it again from a fresh scan (secret rotation, etc.).
 fn restart_unit(registry: &Registry, root: &Path, name: &str) -> bool {
-    let Some(spec) = scan_all(root).into_iter().find(|s| s.name == name) else {
+    let all = scan_all(root);
+    // refused at load: it stays so (`durable_clashes`)
+    if durable_clashes(&all).contains_key(name) {
+        return false;
+    }
+    let Some(spec) = all.into_iter().find(|s| s.name == name) else {
         return false;
     };
     if let Some(handle) = registry.lock().unwrap().get(name) {
@@ -7640,9 +7722,33 @@ fn set_secret(registry: &Registry, root: &Path, reference: &str, value: &str) ->
     Ok(restarted)
 }
 
+/// Of the units `specs`, those that read the same durable consumer as
+/// another (`detect:pkg:x` and `detect:pkg_x` both read `detect_pkg_x`),
+/// each with the name of one it shares it with. Neither is loaded: two units
+/// on one durable would each take part of the other's messages, and a detect
+/// unit with state deletes, at each start, the consumers that its durable
+/// names and it does not read.
+fn durable_clashes(specs: &[Spec]) -> HashMap<String, String> {
+    let mut by_durable: HashMap<String, Vec<&str>> = HashMap::new();
+    for spec in specs.iter().filter(|spec| matches!(spec.kind, Kind::Flow | Kind::Detect)) {
+        by_durable.entry(spec.name.replace([':', '.'], "_")).or_default().push(&spec.name);
+    }
+    let mut clashes = HashMap::new();
+    for names in by_durable.values().filter(|names| names.len() > 1) {
+        for name in names {
+            if let Some(other) = names.iter().find(|other| *other != name) {
+                clashes.insert(name.to_string(), other.to_string());
+            }
+        }
+    }
+    clashes
+}
+
 fn reload(registry: &Registry, root: &Path) -> (usize, usize, usize) {
+    let all = scan_all(root);
+    let clashes = durable_clashes(&all);
     let mut wanted: HashMap<String, Spec> = HashMap::new();
-    for spec in scan_all(root) {
+    for spec in all {
         wanted.insert(spec.name.clone(), spec);
     }
     // a tool name refused serves none of the files that give it, and says so
@@ -7666,6 +7772,29 @@ fn reload(registry: &Registry, root: &Path) -> (usize, usize, usize) {
             .collect()
     };
     for (name, spec) in &wanted {
+        if let Some(other) = clashes.get(name) {
+            let why = format!(
+                "not loaded: it reads the durable consumer {} as {other} does; rename one of the two files",
+                name.replace([':', '.'], "_")
+            );
+            let said = {
+                let reg = registry.lock().unwrap();
+                match reg.get(name) {
+                    Some(handle) => {
+                        if !handle.stop.swap(true, Ordering::SeqCst) {
+                            stopped += 1;
+                        }
+                        handle.state.lock().unwrap().last_error.as_deref() == Some(why.as_str())
+                    }
+                    None => false,
+                }
+            };
+            if !said {
+                eprintln!("[vejas] {name}: {why}");
+                refuse_proc(registry, spec.clone(), why);
+            }
+            continue;
+        }
         let restart = match current.get(name) {
             None => true,
             Some((true, _)) => true,
@@ -7710,7 +7839,7 @@ fn topology_json(registry: &Registry) -> Value {
         if let Some(total) = matches!(handle.spec.kind, Kind::Detect).then(|| metrics::losses(&handle.spec.name)).flatten() {
             entry["losses"] = losses_json(&total);
         }
-        // the consumer a detect unit reads now, which a lease names after its term
+        // the consumer a detect unit reads now, which a lease names after its holding
         if matches!(handle.spec.kind, Kind::Detect) {
             entry["consumer"] = json!(st.consumer);
         }
@@ -9036,7 +9165,7 @@ fn in_bus_order(mut letters: Vec<Value>) -> Vec<Value> {
 /// replay goes to the unit whose letter it is, and to no
 /// other consumer of the subject (ADR-0015 Amendment C): a letter whose unit
 /// is no longer declared stays, as nothing would take its replay.
-fn dlq_replay(root: &Path, seq: Option<u64>, unit: Option<&str>, actor: &str) -> Result<Value, String> {
+fn dlq_replay(root: &Path, registry: &Registry, seq: Option<u64>, unit: Option<&str>, actor: &str) -> Result<Value, String> {
     let js = dlq_js()?;
     struct Letter {
         seq: u64,
@@ -9088,6 +9217,8 @@ fn dlq_replay(root: &Path, seq: Option<u64>, unit: Option<&str>, actor: &str) ->
     // the units declared now: a removed one stays in the registry, stopped
     let units: HashSet<String> = scan_all(root).into_iter().map(|spec| spec.name).collect();
     let stream = env::var("VEJAS_STREAM").unwrap_or_else(|_| "VEJAS".into());
+    // the filters of the consumer each unit's server made last, read once
+    let mut last_made: HashMap<String, Result<Vec<String>, String>> = HashMap::new();
     for letter in targets {
         let Letter { seq: s, subject: subj, payload, died_in, original, unit: of_unit, consumer, emit, cut, mut carried } = letter;
         if subj.is_empty() || s == 0 {
@@ -9125,15 +9256,31 @@ fn dlq_replay(root: &Path, seq: Option<u64>, unit: Option<&str>, actor: &str) ->
         // A fix that moved the unit to another subject would leave the replay to
         // no one: the other consumers of this one ack it unread.
         if let Some(consumer) = consumer.filter(|_| !emit) {
-            // A detect unit under a lease reads a consumer of its term's: a
-            // letter of a term before names one that a later holder deleted.
-            // The unit's consumer of the latest term takes the replay.
-            let filters = js.consumer_filters(&stream, &consumer).or_else(|e| {
-                match js.consumers(&stream).map(|all| owned_consumers(&all, &of_unit, &consumer)) {
-                    Ok(now) if now.first().is_some_and(|(_, now)| *now != consumer) => js.consumer_filters(&stream, &now[0].1),
-                    _ => Err(e),
-                }
-            });
+            // A detect unit under a lease reads its holding's consumer: a
+            // letter of a holding before names one that a later holder
+            // deleted, or one that a holder that lost its lease left for the
+            // next to read. The consumer that reads now takes the replay:
+            // this runtime's own when it runs the unit, under its lease or
+            // unleased, else the unit's durable, else the unit's consumer
+            // the server made last.
+            let durable = of_unit.replace([':', '.'], "_");
+            let reading = registry.lock().unwrap().get(&of_unit).and_then(|unit| unit.state.lock().unwrap().consumer.clone());
+            let filters = match reading {
+                Some(reading) => js.consumer_filters(&stream, &reading),
+                None => match (consumer == durable).then(|| js.consumer_filters(&stream, &durable)) {
+                    Some(Ok(filters)) => Ok(filters),
+                    _ => last_made
+                        .entry(of_unit.clone())
+                        .or_insert_with(|| {
+                            let now = js.consumers(&stream).map(|all| unit_consumers(&all, &of_unit, &durable))?;
+                            match now.first() {
+                                Some(last) => js.consumer_filters(&stream, &last.name),
+                                None => js.consumer_filters(&stream, &consumer),
+                            }
+                        })
+                        .clone(),
+                },
+            };
             match filters {
                 Ok(f) if f.is_empty() || f.iter().any(|p| connectors::subject_matches(p, &subj)) => {}
                 Ok(_) => {
@@ -9991,7 +10138,7 @@ fn builtin_tools(with_agent: bool) -> Vec<Value> {
         json!({"type": "object", "properties": props, "required": req})
     };
     let mut tools = vec![
-        json!({"name": "vejas_topology", "description": "List running flows, connectors and detect units with their status. A flow that holds its message while a system is down has its `hold`: the service, since when, the last error, the probes, the next one, the messages behind (ADR-0040). A detect unit has the consumer it reads, which a unit with state names after its lease term; its status says `standby` while another instance holds that lease (ADR-0020).", "inputSchema": obj(json!({}), vec![])}),
+        json!({"name": "vejas_topology", "description": "List running flows, connectors and detect units with their status. A flow that holds its message while a system is down has its `hold`: the service, since when, the last error, the probes, the next one, the messages behind (ADR-0040). A detect unit has the consumer it reads, which a unit with state names after its holding of its lease; its status says `standby` while another instance holds that lease (ADR-0020).", "inputSchema": obj(json!({}), vec![])}),
         json!({"name": "vejas_graph", "description": "The pipeline graph: sources, flows, composed services, destinations, connectors.", "inputSchema": obj(json!({}), vec![])}),
         json!({"name": "vejas_surface", "description": "The business surface of every flow: mappings, transcoding tables, constants.", "inputSchema": obj(json!({}), vec![])}),
         json!({"name": "vejas_language", "description": "The VejasScript reference: grammar, builtins, and the rules for flow files and connector manifests. Read this before writing any .vjs.", "inputSchema": obj(json!({}), vec![])}),
@@ -10269,7 +10416,7 @@ fn mcp_call(root: &Path, registry: &Registry, name: &str, args: &Value, flow_fil
             dlq_agent_gate()?;
             let seq = args.get("seq").and_then(|v| v.as_u64());
             let unit = args.get("unit").and_then(|v| v.as_str());
-            text(dlq_replay(root, seq, unit, "mcp")?.to_string())
+            text(dlq_replay(root, registry, seq, unit, "mcp")?.to_string())
         }
         "vejas_dlq_purge" => {
             dlq_agent_gate()?;
@@ -10794,7 +10941,7 @@ fn handle_request(mut request: tiny_http::Request, registry: Registry, root: Pat
                 return respond(request, code, e, "text/plain");
             }
             let body = read_body(&mut request);
-            let r = dlq_replay(&root, body.get("seq").and_then(|v| v.as_u64()), body.get("unit").and_then(|v| v.as_str()), &actor);
+            let r = dlq_replay(&root, &registry, body.get("seq").and_then(|v| v.as_u64()), body.get("unit").and_then(|v| v.as_str()), &actor);
             match r {
                 Ok(v) => respond(request, 200, v.to_string(), "application/json"),
                 Err(e) => respond(request, 422, e, "text/plain"),
@@ -11795,42 +11942,72 @@ fn main() {
 mod supervision_tests {
     use super::*;
 
-    /// A term's consumer is never a durable, nor another unit's or term's.
+    /// A holding's consumer is never a durable, nor another unit's or
+    /// holding's.
     #[test]
-    fn a_terms_consumer_is_no_other_units() {
-        assert_eq!(term_consumer("detect_seq", 41), "detect-seq-41");
-        assert_eq!(term_consumer("detect_pkg_x", 3), "detect-pkg_x-3");
-        // `login-2.vpl`, which reads its durable, and `login.vpl` in term 2
+    fn a_holdings_consumer_is_no_other_units() {
+        assert_eq!(holding_consumer("detect_seq", "41-00000000000000ff"), "detect-seq-41-00000000000000ff");
+        assert_eq!(holding_consumer("detect_pkg_x", "3-0a"), "detect-pkg_x-3-0a");
+        // `login-2.vpl`, which reads its durable, and `login.vpl` under a holding
         let durable = "detect:login-2".replace([':', '.'], "_");
-        assert_ne!(term_consumer("detect_login", 2), durable);
-        assert_ne!(term_consumer("detect_login", 22), term_consumer("detect_login-2", 2));
+        assert_ne!(holding_consumer("detect_login", "2-0a"), durable);
+        // a bucket made again takes revision 1 again: two holdings, two names
+        assert_ne!(holding_consumer("detect_seq", "1-0a"), holding_consumer("detect_seq", "1-0b"));
     }
 
-    /// A unit's consumers are those its metadata names, the latest term
-    /// first, and its durable unless another unit's metadata is on it: a
-    /// durable that only looks like one of its terms is another unit's.
+    /// A unit's consumers are those its metadata names, of any holding, and
+    /// its durable unless another unit's metadata is on it: a durable that
+    /// only looks like one of its holdings' is another unit's. The one the
+    /// server made last comes first, each with what it acked.
     #[test]
     fn a_unit_owns_the_consumers_its_metadata_names_and_its_durable() {
+        let held = |name: &str, unit: &str, holding: &str, created: &str, floor: u64| {
+            json!({"name": name, "created": created, "ack_floor": {"stream_seq": floor},
+                   "config": {"metadata": {"vejas_unit": unit, "vejas_term": holding}}})
+        };
         let all = vec![
-            json!({"name": "detect-seq-41", "config": {"metadata": {"vejas_unit": "detect:seq", "vejas_term": "41"}}}),
-            json!({"name": "detect-seq-57", "config": {"metadata": {"vejas_unit": "detect:seq", "vejas_term": "57"}}}),
-            json!({"name": "detect_seq", "config": {}}),
+            held("detect-seq-400-aa", "detect:seq", "400-aa", "2026-12-10T10:00:00Z", 282),
+            held("detect-seq-1-bb", "detect:seq", "1-bb", "2026-12-10T10:05:00Z", 585),
+            json!({"name": "detect_seq", "created": "2026-12-10T09:00:00Z", "config": {}, "ack_floor": {"stream_seq": 12}}),
             json!({"name": "detect_seq-9", "config": {}}),
-            json!({"name": "detect-pkg_x-3", "config": {"metadata": {"vejas_unit": "detect:pkg:x", "vejas_term": "3"}}}),
+            held("detect-pkg_x-3-cc", "detect:pkg:x", "3-cc", "2026-12-10T10:00:00Z", 0),
             json!({"name": "detect_pkg_x", "config": {"metadata": {"vejas_unit": "detect:pkg_x"}}}),
             json!({"name": "flow_orders", "config": {}}),
         ];
         let names = |unit: &str, durable: &str| -> Vec<String> {
-            owned_consumers(&all, unit, durable).into_iter().map(|(_, name)| name).collect()
+            unit_consumers(&all, unit, durable).into_iter().map(|c| c.name).collect()
         };
+        let seq = unit_consumers(&all, "detect:seq", "detect_seq");
         assert_eq!(
-            owned_consumers(&all, "detect:seq", "detect_seq"),
-            [(57, "detect-seq-57".to_string()), (41, "detect-seq-41".to_string()), (0, "detect_seq".to_string())]
+            seq.iter().map(|c| (c.name.as_str(), c.holding.as_deref(), c.floor)).collect::<Vec<_>>(),
+            [("detect-seq-1-bb", Some("1-bb"), 585), ("detect-seq-400-aa", Some("400-aa"), 282), ("detect_seq", None, 12)],
+            "the one made last first, whatever its revision"
         );
         assert_eq!(names("detect:seq-9", "detect_seq-9"), ["detect_seq-9"]);
-        assert_eq!(names("detect:pkg:x", "detect_pkg_x"), ["detect-pkg_x-3"]);
+        assert_eq!(names("detect:pkg:x", "detect_pkg_x"), ["detect-pkg_x-3-cc"]);
         assert_eq!(names("detect:pkg_x", "detect_pkg_x"), ["detect_pkg_x"]);
         assert!(names("detect:other", "detect_other").is_empty());
+    }
+
+    /// Two units whose names give the same durable are both refused at load.
+    #[test]
+    fn units_that_read_the_same_durable_are_not_loaded() {
+        let spec = |name: &str, kind: Kind| Spec { name: name.into(), mtime: 0, path: PathBuf::from(name), pkg: "default".into(), kind };
+        let all = [
+            spec("detect:pkg:x", Kind::Detect),
+            spec("detect:pkg_x", Kind::Detect),
+            spec("detect:a.b", Kind::Detect),
+            spec("detect:a_b", Kind::Detect),
+            spec("detect:seq", Kind::Detect),
+            spec("flow:seq", Kind::Flow),
+            spec("connector:pkg_x", Kind::Connector),
+            spec("connector:pkg:x", Kind::Connector),
+        ];
+        let clashes = durable_clashes(&all);
+        assert_eq!(clashes.get("detect:pkg:x").map(String::as_str), Some("detect:pkg_x"));
+        assert_eq!(clashes.get("detect:pkg_x").map(String::as_str), Some("detect:pkg:x"));
+        assert_eq!(clashes.get("detect:a.b").map(String::as_str), Some("detect:a_b"));
+        assert_eq!(clashes.len(), 4, "{clashes:?}");
     }
 
     #[test]

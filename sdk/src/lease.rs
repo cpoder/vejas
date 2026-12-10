@@ -79,7 +79,7 @@
 //!     before another instance can take it.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -199,6 +199,8 @@ pub fn unit_key(unit: &str) -> String {
 pub struct Bucket {
     kv: bus::Kv,
     ttl: Duration,
+    /// What it was opened on, to tell whether it is gone ([`Bucket::gone`]).
+    js: bus::JetStream,
 }
 
 impl Bucket {
@@ -230,7 +232,7 @@ impl Bucket {
                     wanted.as_secs()
                 )
             });
-            return Ok(Bucket { kv, ttl: wanted });
+            return Ok(Bucket { kv, ttl: wanted, js: js.clone() });
         }
         if age != wanted {
             SAID.get_or_init(|| {
@@ -241,7 +243,15 @@ impl Bucket {
                 )
             });
         }
-        Ok(Bucket { kv, ttl: age })
+        Ok(Bucket { kv, ttl: age, js: js.clone() })
+    }
+
+    /// The bucket is gone: the server has no stream of it, deleted since it
+    /// was opened. A write to it then reaches no stream, and a key no
+    /// instance holds is taken by none until the bucket is made again. False
+    /// when the server cannot say.
+    fn gone(&self) -> bool {
+        matches!(self.js.stream_state_if_any(&format!("KV_{BUCKET}")), Ok(None))
     }
 }
 
@@ -290,6 +300,25 @@ fn stand_by_as(
     clustered: bool,
     alive: impl Fn() -> bool,
 ) -> Option<Singleton> {
+    loop {
+        let bucket = open_for(js, key, who, clustered, &alive)?;
+        let bucket = match bucket {
+            Some(bucket) => bucket,
+            None => return Some(Singleton::Unleased),
+        };
+        match take_as(&bucket, key, who, id, &alive) {
+            Acquired::Held(lease) => return Some(Singleton::Leased(lease)),
+            Acquired::Stopped => return None,
+            // made again as it opens
+            Acquired::Gone => continue,
+        }
+    }
+}
+
+/// Open the bucket for the singleton `key`: Some(None) when there is none
+/// and no cluster is declared, so that the singleton runs unleased; None if
+/// `alive` goes false first.
+fn open_for(js: &bus::JetStream, key: &str, who: &str, clustered: bool, alive: impl Fn() -> bool) -> Option<Option<Bucket>> {
     // from the first try: on a frozen server that one alone takes 20 s
     let first_try = Instant::now();
     let mut failing = false;
@@ -318,7 +347,7 @@ fn stand_by_as(
                 eprintln!(
                     "[{who}] no JetStream KV for the lease {key} ({e}): running unleased (single instance; VEJAS_CLUSTER is not set)"
                 );
-                return Some(Singleton::Unleased);
+                return Some(None);
             }
         }
     };
@@ -328,24 +357,56 @@ fn stand_by_as(
             first_try.elapsed().as_secs_f64()
         );
     }
-    acquire_as(&bucket, key, who, id, alive).map(Singleton::Leased)
+    Some(Some(bucket))
+}
+
+/// How a wait for the lease of a unit of one part ended.
+enum Acquired {
+    Held(Lease),
+    /// `alive` went false first.
+    Stopped,
+    /// The bucket is gone ([`Bucket::gone`]): the caller opens it again,
+    /// which makes it again.
+    Gone,
 }
 
 /// Block until this instance holds `key`, the lease of a unit of one part.
-/// None if `alive` goes false first.
-fn acquire_as(bucket: &Bucket, key: &str, who: &str, id: &str, alive: impl Fn() -> bool) -> Option<Lease> {
+/// A take that fails for another reason than a holder, while the bucket is
+/// gone, ends the wait ([`Acquired::Gone`]): deleted while no instance held
+/// the key, it is made again by none of them otherwise.
+fn take_as(bucket: &Bucket, key: &str, who: &str, id: &str, alive: impl Fn() -> bool) -> Acquired {
     let share = Share::start(bucket, Keys::One(key.to_string()), who, id);
+    let mut looked = Instant::now().checked_sub(RETRY).unwrap_or_else(Instant::now);
     loop {
         if !alive() {
-            return None; // dropped: what its thread took meanwhile is released
+            return Acquired::Stopped; // dropped: what its thread took meanwhile is released
         }
         // taken, or taken and already lost, which the caller learns from it
         let lost = share.inner.lost.load(Ordering::SeqCst);
-        let term = share.inner.state().held.values().next().map(|part| part.taken);
-        if lost || term.is_some() {
-            return Some(Lease { share, term: term.unwrap_or(0) });
+        let took = share.inner.state().held.values().next().map(|part| part.took);
+        if lost || took.is_some() {
+            let holding = format!("{}-{:016x}", took.unwrap_or(0), crate::trace::seed());
+            return Acquired::Held(Lease { share, holding });
+        }
+        if looked.elapsed() >= RETRY && share.inner.refused.swap(false, Ordering::SeqCst) {
+            looked = Instant::now();
+            if bucket.gone() {
+                eprintln!(
+                    "[{who}] lease {key}: the bucket {BUCKET} is gone, so no instance can take the lease: it is made again"
+                );
+                return Acquired::Gone;
+            }
         }
         thread::sleep(TICK);
+    }
+}
+
+/// [`take_as`], for the tests: the lease, or None.
+#[cfg(test)]
+fn acquire_as(bucket: &Bucket, key: &str, who: &str, id: &str, alive: impl Fn() -> bool) -> Option<Lease> {
+    match take_as(bucket, key, who, id, alive) {
+        Acquired::Held(lease) => Some(lease),
+        Acquired::Stopped | Acquired::Gone => None,
     }
 }
 
@@ -353,20 +414,23 @@ fn acquire_as(bucket: &Bucket, key: &str, who: &str, id: &str, alive: impl Fn() 
 /// it; dropping it releases it, so that a stand-by takes it at once.
 pub struct Lease {
     share: Share,
-    /// The revision its key was taken at ([`Lease::term`]).
-    term: u64,
+    /// What names this holding ([`Lease::holding`]).
+    holding: String,
 }
 
 impl Lease {
-    /// The revision the key was taken at, which names this holding: the
-    /// bucket numbers each write once, so a later holding of the key, by
-    /// any instance, has a higher one, as long as the bucket is not made
-    /// again. 0 for a lease lost before it was taken, which [`Lease::lost`]
-    /// says. A unit fences with it what a holder that stalled past its TTL
-    /// could still reach: a detect unit names its consumer and its snapshot
-    /// after it.
-    pub fn term(&self) -> u64 {
-        self.term
+    /// What names this holding of the key, its own and no other's: the
+    /// revision the take stored, then 64 random bits, `41-9f3a2c1b0e7d6a54`.
+    /// The revision alone would not do: a bucket made again numbers its
+    /// writes from 1 again, and two holdings, one before and one after,
+    /// could have the same one. It names a holding and orders none: a later
+    /// holding can have a lower revision. A unit names with it what a holder
+    /// that stalled past its TTL could still reach, so that two holdings
+    /// never share it: a detect unit names its consumer and its snapshot
+    /// after it. Its revision is 0 for a lease lost before it was taken,
+    /// which [`Lease::lost`] says.
+    pub fn holding(&self) -> &str {
+        &self.holding
     }
 
     /// True once the lease is lost: another instance holds it, or it aged
@@ -399,7 +463,8 @@ impl Lease {
 
 /// A part this instance holds, from the time it took it. A part lost and
 /// taken again is another `Held`, so that its owner starts it again from its
-/// last commit.
+/// last commit: each take in the process has a number of its own ([`TAKES`]),
+/// in the same bucket or in one made again.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Held {
     pub part: u32,
@@ -464,6 +529,7 @@ impl Share {
             idle: Condvar::new(),
             stop: AtomicBool::new(false),
             lost: AtomicBool::new(false),
+            refused: AtomicBool::new(false),
             #[cfg(test)]
             paused: AtomicBool::new(false),
             #[cfg(test)]
@@ -539,6 +605,12 @@ impl Share {
     /// commit must stay harmless (an offset that moves back, a duplicate).
     pub fn renew(&self, held: Held) -> bool {
         let inner = &self.inner;
+        // Past its deadline, after a stall, a part is lost before any write:
+        // another instance may hold its key now (`Inner::renewed`).
+        let overdue = inner.overdue(Instant::now());
+        if !overdue.is_empty() {
+            inner.state().unsaid.extend(overdue);
+        }
         let (state, revision) = inner.claim(inner.state(), held);
         drop(state);
         let Some(revision) = revision else { return false };
@@ -550,10 +622,10 @@ impl Share {
             let mut state = inner.state();
             match inner.renewed(&mut state, held, sent, result) {
                 Renewed::Held => (true, None),
-                Renewed::Lost(lost) => {
+                Renewed::Lost(lost, revision) => {
                     // said by the thread, which names the holder from its view
                     state.unsaid.push(lost);
-                    (false, None)
+                    (false, revision)
                 }
                 Renewed::NotHeld(revision) => (false, revision),
             }
@@ -739,8 +811,11 @@ enum GiveUp {
 }
 
 struct Part {
-    /// The revision it was taken at, which names this holding.
+    /// The number of the take in this process ([`TAKES`]), which names this
+    /// holding here.
     taken: u64,
+    /// The revision the take stored ([`Lease::holding`]).
+    took: u64,
     revision: u64,
     /// When the write that last stored its key for this holder went out: the
     /// last step of the take, or the last renewal that came back. The key
@@ -757,6 +832,9 @@ struct Part {
     /// to a live member without a mark on it that has room (amendment A).
     above: bool,
 }
+
+/// The number the next take of a key in this process gets ([`Part::taken`]).
+static TAKES: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Default)]
 struct State {
@@ -803,6 +881,9 @@ struct Inner {
     stop: AtomicBool,
     /// A unit of one part lost its lease, and does not take it again.
     lost: AtomicBool,
+    /// A take failed for another reason than another holder's: the bucket
+    /// may be gone ([`take_as`]).
+    refused: AtomicBool,
     #[cfg(test)]
     paused: AtomicBool,
     /// Tests: the lines that said a lease was lost.
@@ -865,8 +946,10 @@ struct Lost {
 enum Renewed {
     /// Still held, and renewed.
     Held,
-    /// The write failed: the part is lost, and its owner must stop it.
-    Lost(Lost),
+    /// The write failed, or went out past the part's deadline: the part is
+    /// lost, and its owner must stop it. Some revision when the write renewed
+    /// its key all the same: its sender deletes it.
+    Lost(Lost, Option<u64>),
     /// The part is not held any more. Some revision when the write renewed
     /// its key all the same: its sender deletes it, so that no key is left
     /// for a TTL.
@@ -1142,7 +1225,12 @@ impl Inner {
                 match (sent.write, result) {
                     (Write::Renew(held), result) => match self.renewed(&mut state, held, sent.sent, result) {
                         Renewed::Held | Renewed::NotHeld(None) => {}
-                        Renewed::Lost(part) => lost.push(part),
+                        Renewed::Lost(part, revision) => {
+                            lost.push(part);
+                            if let Some(revision) = revision {
+                                late.push((sent.key, revision));
+                            }
+                        }
                         Renewed::NotHeld(Some(revision)) => late.push((sent.key, revision)),
                     },
                     (Write::Member | Write::Mark, Ok(revision)) if stopped => late.push((sent.key, revision)),
@@ -1162,7 +1250,8 @@ impl Inner {
                         state.held.insert(
                             index,
                             Part {
-                                taken: revision,
+                                taken: TAKES.fetch_add(1, Ordering::SeqCst),
+                                took: revision,
                                 revision,
                                 renewed: stored,
                                 give_up: None,
@@ -1173,7 +1262,12 @@ impl Inner {
                         );
                         acquired.push((sent.key, above));
                     }
-                    (Write::Take(..), Err(_)) => {} // taken by another meanwhile
+                    // taken by another meanwhile, or the bucket is gone
+                    (Write::Take(..), Err(e)) => {
+                        if !e.contains("already exists") {
+                            self.refused.store(true, Ordering::SeqCst);
+                        }
+                    }
                 }
             }
         }
@@ -1279,6 +1373,20 @@ impl Inner {
         part.busy = false;
         let last = part.renewed;
         match result {
+            // Gone out past the deadline, the part held all along: the owner
+            // stalled between its look and its write. The key may have aged
+            // out meanwhile and been taken by another instance, in a bucket
+            // made again where the revision this one held names another's
+            // write, which the compare-and-set then took for its own. Lost,
+            // and the write undone.
+            Ok(revision) if sent.saturating_duration_since(last) >= self.deadline() => {
+                state.held.remove(&index);
+                if self.share().is_none() {
+                    self.lost.store(true, Ordering::SeqCst);
+                }
+                let error = format!("renewed {:.1} s after the write before it, past its deadline", sent.saturating_duration_since(last).as_secs_f64());
+                Renewed::Lost(Lost { index, after: last.elapsed(), error: Some(error) }, Some(revision))
+            }
             Ok(revision) => {
                 part.revision = revision;
                 part.renewed = sent;
@@ -1301,7 +1409,7 @@ impl Inner {
                 if self.share().is_none() {
                     self.lost.store(true, Ordering::SeqCst);
                 }
-                Renewed::Lost(Lost { index, after: last.elapsed(), error: Some(error) })
+                Renewed::Lost(Lost { index, after: last.elapsed(), error: Some(error) }, None)
             }
         }
     }
@@ -1898,27 +2006,77 @@ mod tests {
     // Against a real server, like every test that needs one: excluded from the
     // default run. Run: cargo test lease::tests -- --ignored
 
-    /// A lease names its holding by the revision its key was taken at, which
-    /// its renewals leave as it is: a later holding, by another instance or
-    /// by the same one, has a higher one.
+    /// A lease names its holding with the revision its key was taken at and
+    /// a random number, which its renewals leave as they are. No other
+    /// holding of the key has the same name, by the same instance or another,
+    /// in the same bucket or in one made again, whose revisions start again
+    /// at 1: there two holdings can have the same revision.
     #[test]
     #[ignore]
-    fn a_later_holding_of_a_key_has_a_higher_term() {
+    fn each_holding_of_a_key_has_a_name_of_its_own() {
         let server = Server::start();
         let bucket = bucket(&server, 2);
         let a = acquire_as(&bucket, "unit_t", "test", "A", || true).expect("A holds it");
-        let first = a.term();
-        assert!(first > 0, "a term is a revision of the bucket");
+        let first = a.holding().to_string();
         thread::sleep(Duration::from_millis(1500));
         assert!(!a.lost(), "renewed");
-        assert_eq!(a.term(), first, "a renewal keeps the term");
+        assert_eq!(a.holding(), first, "a renewal keeps the name");
         drop(a);
         let b = acquire_as(&bucket, "unit_t", "test", "B", || true).expect("B holds it after the release");
-        assert!(b.term() > first, "{first} then {}", b.term());
-        let second = b.term();
+        assert_ne!(b.holding(), first);
         drop(b);
-        let again = acquire_as(&bucket, "unit_t", "test", "A", || true).expect("A holds it again");
-        assert!(again.term() > second, "{second} then {}", again.term());
+        let js = bus::connect(&server.url()).unwrap().jetstream();
+        js.delete_stream(&format!("KV_{BUCKET}")).expect("the bucket deleted");
+        let again = bucket_at(&server.url(), 2);
+        let c = acquire_as(&again, "unit_t", "test", "A", || true).expect("A holds it in the bucket made again");
+        let revision = |name: &str| name.split('-').next().unwrap().to_string();
+        assert_eq!(revision(c.holding()), revision(&first), "the bucket made again numbers its writes from 1 again");
+        assert_ne!(c.holding(), first);
+    }
+
+    /// A holder whose thread stalled past its deadline finds its lease lost
+    /// at its next fence, though its key is still there to renew: past the
+    /// deadline another instance may hold the key, in a bucket made again
+    /// where the revision this one holds names another's write.
+    #[test]
+    #[ignore]
+    fn a_fence_past_the_deadline_finds_the_lease_lost() {
+        let server = Server::start();
+        let bucket = bucket(&server, 2);
+        let a = acquire_as(&bucket, "unit_d", "test", "A", || true).expect("A holds it");
+        assert!(a.fence(), "within its deadline");
+        a.share.pause(true);
+        // past the deadline (1.6 s), within the TTL (2 s)
+        thread::sleep(Duration::from_millis(1800));
+        assert!(!a.fence(), "past its deadline: lost");
+        assert!(a.lost());
+        a.share.pause(false);
+    }
+
+    /// A bucket deleted while no instance holds the key: the instance that
+    /// stands by for it says so, makes it again, and takes the key. Before,
+    /// it tried to take the key in a bucket that was no more, for good.
+    #[test]
+    #[ignore]
+    fn a_bucket_deleted_while_no_one_holds_the_key_is_made_again() {
+        let server = Server::start();
+        let bucket = bucket(&server, 2);
+        let js = bus::connect(&server.url()).unwrap().jetstream();
+        // another instance holds it, and stops without a word
+        bucket.kv.create("unit_g", b"other").expect("another holds it");
+        let (tx, rx) = mpsc::channel();
+        let waiting = bucket.clone();
+        thread::spawn(move || {
+            let _ = tx.send(matches!(take_as(&waiting, "unit_g", "test", "B", || true), Acquired::Gone));
+        });
+        thread::sleep(Duration::from_millis(500));
+        js.delete_stream(&format!("KV_{BUCKET}")).expect("the bucket deleted");
+        assert!(rx.recv_timeout(Duration::from_secs(10)).expect("the wait ends"), "it ends on the bucket gone");
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let _ = tx.send(matches!(stand_by_as(&js, "unit_g", "test", "B", true, || true), Some(Singleton::Leased(_))));
+        });
+        assert!(rx.recv_timeout(Duration::from_secs(10)).expect("a stand-by ends"), "the lease is taken in the bucket made again");
     }
 
     #[test]
