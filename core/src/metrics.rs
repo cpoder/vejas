@@ -71,6 +71,9 @@ struct Unit {
     timer_emits: u64,
     /// Panics a detect unit caught, each one followed by a restart.
     panics: u64,
+    /// Times a flow or detect unit stopped at a message it failed on twice,
+    /// the three before it in a row being dead letters (ADR-0015, Amendment E).
+    breaker_trips: u64,
     /// When a wall clock that stepped back was last said on the bus.
     clock_said: Option<Instant>,
     /// A kafka-in or kafka-out unit's counts (ADR-0044, point 6).
@@ -114,26 +117,29 @@ pub struct Kafka {
 
 /// Change a kafka-in or kafka-out unit's counts.
 pub fn kafka(unit: &str, change: impl FnOnce(&mut Kafka)) {
-    let mut map = units().lock().unwrap();
+    let mut map = units();
     change(map.entry(unit.to_string()).or_default().kafka.get_or_insert_with(Default::default));
 }
 
 /// A kafka-in or kafka-out unit's counts as they stand, for the topology.
 pub fn kafka_of(unit: &str) -> Option<Kafka> {
-    units().lock().unwrap().get(unit).and_then(|u| u.kafka.as_deref().cloned())
+    units().get(unit).and_then(|u| u.kafka.as_deref().cloned())
 }
 
 static UNITS: OnceLock<Mutex<HashMap<String, Unit>>> = OnceLock::new();
 
-fn units() -> &'static Mutex<HashMap<String, Unit>> {
-    UNITS.get_or_init(|| Mutex::new(HashMap::new()))
+/// The units' counts, locked. A thread that panicked while it held them
+/// leaves them as they were, and the next takes them as they are: a flow
+/// counts its panic and writes its dead letter after one.
+fn units() -> std::sync::MutexGuard<'static, HashMap<String, Unit>> {
+    UNITS.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// One processed event: bump the result counter, the emit counter, and the
 /// latency histogram. `secs` is the in-process processing time (interpret + emit
 /// buffering), not the batch flush wait — the "pure" per-event latency.
 pub fn observe(unit: &str, ok: bool, emits: u64, secs: f64) {
-    let mut map = units().lock().unwrap();
+    let mut map = units();
     let u = map.entry(unit.to_string()).or_default();
     if ok {
         u.ok += 1;
@@ -153,14 +159,14 @@ pub fn observe(unit: &str, ok: bool, emits: u64, secs: f64) {
 /// Emits published by a detect unit's tick: windows that time closed while
 /// nothing arrived. They count as emits, not as processed events.
 pub fn observe_tick_emits(unit: &str, emits: u64) {
-    let mut map = units().lock().unwrap();
+    let mut map = units();
     map.entry(unit.to_string()).or_default().emits += emits;
 }
 
 /// Emits published by a detect unit's timers. They count as emits, and
 /// apart as `vejas_detect_timer_emits_total`.
 pub fn observe_timer_emits(unit: &str, emits: u64) {
-    let mut map = units().lock().unwrap();
+    let mut map = units();
     let u = map.entry(unit.to_string()).or_default();
     u.emits += emits;
     u.timer_emits += emits;
@@ -169,7 +175,7 @@ pub fn observe_timer_emits(unit: &str, emits: u64) {
 /// Whether a wall clock that stepped back behind a unit's timers is said on
 /// the bus now: at most once a minute, like a loss.
 pub fn clock_step_news(unit: &str) -> bool {
-    let mut map = units().lock().unwrap();
+    let mut map = units();
     let u = map.entry(unit.to_string()).or_default();
     if u.clock_said.is_some_and(|t| t.elapsed() < LOSS_WARN_EVERY) {
         return false;
@@ -181,7 +187,7 @@ pub fn clock_step_news(unit: &str) -> bool {
 /// One pull round of the consumer loop and how many messages it returned.
 /// Empty rounds count too: they are the idle long-poll cadence.
 pub fn observe_fetch(unit: &str, messages: usize) {
-    let mut map = units().lock().unwrap();
+    let mut map = units();
     let u = map.entry(unit.to_string()).or_default();
     u.fetch_rounds += 1;
     u.fetch_messages += messages as u64;
@@ -189,7 +195,7 @@ pub fn observe_fetch(unit: &str, messages: usize) {
 
 /// The wall-time breakdown of one round: pull wait, batch processing, barrier.
 pub fn observe_round(unit: &str, fetch_secs: f64, process_secs: f64, barrier_secs: f64) {
-    let mut map = units().lock().unwrap();
+    let mut map = units();
     let u = map.entry(unit.to_string()).or_default();
     u.round_fetch_secs += fetch_secs;
     u.round_process_secs += process_secs;
@@ -198,7 +204,7 @@ pub fn observe_round(unit: &str, fetch_secs: f64, process_secs: f64, barrier_sec
 
 /// A detect unit took a snapshot standing for stream sequence `seq`.
 pub fn observe_snapshot(unit: &str, seq: u64, bytes: usize, secs: f64) {
-    let mut map = units().lock().unwrap();
+    let mut map = units();
     let u = map.entry(unit.to_string()).or_default();
     u.snapshots += 1;
     u.snapshot_seq = seq;
@@ -208,7 +214,7 @@ pub fn observe_snapshot(unit: &str, seq: u64, bytes: usize, secs: f64) {
 
 /// A detect unit restored a snapshot and resumed its consumer at `seq`.
 pub fn observe_restore(unit: &str, seq: u64) {
-    let mut map = units().lock().unwrap();
+    let mut map = units();
     let u = map.entry(unit.to_string()).or_default();
     u.restores += 1;
     u.restore_seq = seq;
@@ -240,7 +246,7 @@ const LOSS_WARN_EVERY: Duration = Duration::from_secs(60);
 
 /// The unit is a detect unit: it shows its losses, zero or not.
 pub fn declare_detect(unit: &str) {
-    units().lock().unwrap().entry(unit.to_string()).or_default().detect = true;
+    units().entry(unit.to_string()).or_default().detect = true;
 }
 
 /// What a report of losses asks of the caller.
@@ -275,7 +281,7 @@ fn loss_news(u: &mut Unit) -> LossNews {
 /// of `COUNTED_ONLY`, which are counted, not said, since mixed traffic does
 /// that in the normal course.
 pub fn add_losses(unit: &str, delta: Losses) -> LossNews {
-    let mut map = units().lock().unwrap();
+    let mut map = units();
     let u = map.entry(unit.to_string()).or_default();
     u.detect = true;
     u.loss = u.loss.zip_with(delta, u64::saturating_add);
@@ -287,7 +293,7 @@ pub fn add_losses(unit: &str, delta: Losses) -> LossNews {
 
 /// A loss held back by the rate limit, said once the minute has passed.
 pub fn flush_losses(unit: &str) -> LossNews {
-    let mut map = units().lock().unwrap();
+    let mut map = units();
     let Some(u) = map.get_mut(unit).filter(|u| u.loss_pending) else {
         return LossNews::Quiet;
     };
@@ -296,37 +302,53 @@ pub fn flush_losses(unit: &str) -> LossNews {
 
 /// A detect unit's loss totals since the process started, if it is one.
 pub fn losses(unit: &str) -> Option<Losses> {
-    let map = units().lock().unwrap();
+    let map = units();
     let u = map.get(unit).filter(|u| u.detect)?;
     Some(u.loss)
 }
 
 /// A detect unit caught a panic, and starts again (ADR-0015, Amendment D).
 pub fn inc_detect_panic(unit: &str) {
-    let mut map = units().lock().unwrap();
+    let mut map = units();
     let u = map.entry(unit.to_string()).or_default();
     u.detect = true;
     u.panics += 1;
+}
+
+/// A flow caught a panic, and starts again (ADR-0015, Amendment E).
+pub fn inc_flow_panic(unit: &str) {
+    let mut map = units();
+    map.entry(unit.to_string()).or_default().panics += 1;
+}
+
+/// A flow or detect unit stopped at a message it failed on twice, the three
+/// before it in a row being dead letters with no run passing since the first
+/// (ADR-0015, Amendment E): it holds that message.
+pub fn inc_breaker_trip(unit: &str) {
+    let mut map = units();
+    map.entry(unit.to_string()).or_default().breaker_trips += 1;
 }
 
 /// A message that was dead-lettered (ADR-0015). Kept separate from `observe`
 /// because a poison event is already counted there as an error — this names the
 /// subset that exhausted its deliveries and left the bus.
 pub fn inc_dead_letter(unit: &str) {
-    let mut map = units().lock().unwrap();
+    let mut map = units();
     map.entry(unit.to_string()).or_default().dead += 1;
 }
 
 /// Emits of a flow's run that the stream dropped for a duplicate of one it
 /// holds, by their id (ADR-0043): a redelivery ran again what was stored.
 pub fn inc_emit_duplicates(unit: &str, n: u64) {
-    let mut map = units().lock().unwrap();
+    let mut map = units();
     map.entry(unit.to_string()).or_default().duplicates += n;
 }
 
-/// A flow holds its message while `service` is down, or no longer (ADR-0040).
+/// A unit holds its message, or no longer: a flow while the system of
+/// `service` is down (ADR-0040), a flow or a detect unit after dead letters in
+/// a row, with `service` empty (ADR-0015, Amendment E).
 pub fn set_held(unit: &str, service: &str, held: bool) {
-    let mut map = units().lock().unwrap();
+    let mut map = units();
     let u = map.entry(unit.to_string()).or_default();
     u.held_on = Some(service.to_string());
     u.held = held;
@@ -334,14 +356,14 @@ pub fn set_held(unit: &str, service: &str, held: bool) {
 
 /// A held flow asked whether its system is back (ADR-0040).
 pub fn inc_probe(unit: &str) {
-    let mut map = units().lock().unwrap();
+    let mut map = units();
     map.entry(unit.to_string()).or_default().probes += 1;
 }
 
 /// A connection or request refused because a bound was reached, or because the
 /// OS would not give a thread: the visible side of keeping the listener alive.
 pub fn inc_rejected(unit: &str) {
-    let mut map = units().lock().unwrap();
+    let mut map = units();
     map.entry(unit.to_string()).or_default().rejected += 1;
 }
 
@@ -351,7 +373,7 @@ pub fn inc_signature_failure(unit: &str, reason: &str) {
     let Some(at) = crate::signature::REASONS.iter().position(|r| *r == reason) else {
         return;
     };
-    let mut map = units().lock().unwrap();
+    let mut map = units();
     map.entry(unit.to_string()).or_default().signature_failures[at] += 1;
 }
 
@@ -378,7 +400,7 @@ fn esc(s: &str) -> String {
 /// Render the full Prometheus text exposition. `gauges` are process-supervision
 /// facts pulled live from the registry: (unit, kind, restarts).
 pub fn render(gauges: &[(String, String, u64)]) -> String {
-    let map = units().lock().unwrap();
+    let map = units();
     let mut out = String::with_capacity(4096);
 
     out.push_str("# HELP vejas_up 1 while the runtime is serving.\n");
@@ -514,6 +536,16 @@ pub fn render(gauges: &[(String, String, u64)]) -> String {
     for (unit, u) in map.iter().filter(|(_, u)| u.detect) {
         out.push_str(&format!("vejas_detect_panics_total{{unit=\"{}\"}} {}\n", esc(unit), u.panics));
     }
+    out.push_str("# HELP vejas_flow_panics_total Panics a flow caught, each one followed by a restart: on a message, which a second one on it makes a dead letter, or elsewhere.\n");
+    out.push_str("# TYPE vejas_flow_panics_total counter\n");
+    for (unit, u) in map.iter().filter(|(unit, _)| unit.starts_with("flow:")) {
+        out.push_str(&format!("vejas_flow_panics_total{{unit=\"{}\"}} {}\n", esc(unit), u.panics));
+    }
+    out.push_str("# HELP vejas_breaker_trips_total Times a flow or detect unit stopped at a message it failed on twice, the three before it in a row being dead letters for the same cause with no run passing since: it holds the message until a reload, or a release for a flow.\n");
+    out.push_str("# TYPE vejas_breaker_trips_total counter\n");
+    for (unit, u) in map.iter().filter(|(unit, u)| unit.starts_with("flow:") || u.detect) {
+        out.push_str(&format!("vejas_breaker_trips_total{{unit=\"{}\"}} {}\n", esc(unit), u.breaker_trips));
+    }
 
     out.push_str("# HELP vejas_http_rejected_total Connections or requests refused past a bound, or for want of a thread.\n");
     out.push_str("# TYPE vejas_http_rejected_total counter\n");
@@ -552,7 +584,7 @@ pub fn render(gauges: &[(String, String, u64)]) -> String {
         out.push_str(&format!("vejas_emit_duplicates_total{{flow=\"{}\"}} {}\n", esc(unit), u.duplicates));
     }
 
-    out.push_str("# HELP vejas_flow_held Whether a flow holds its message while the system of a service is down (ADR-0040).\n");
+    out.push_str("# HELP vejas_flow_held Whether a unit holds its message: a flow while the system of a service is down (ADR-0040), a flow or a detect unit after three dead letters in a row, with no service (ADR-0015, Amendment E).\n");
     out.push_str("# TYPE vejas_flow_held gauge\n");
     for (unit, u) in map.iter() {
         if let Some(service) = &u.held_on {
@@ -1234,13 +1266,13 @@ mod tests {
         add_losses(unit, counts(&[("runs_dropped", 1), ("filters_without_value", 1)]));
         let total = counts(&[("runs_dropped", 7), ("filters_without_value", 3), ("values_left_out", 5)]);
         assert_eq!(losses(unit), Some(total));
-        units().lock().unwrap().get_mut(unit).unwrap().loss_said =
+        units().get_mut(unit).unwrap().loss_said =
             Some(Instant::now() - LOSS_WARN_EVERY);
         assert_eq!(flush_losses(unit), LossNews::Say(total), "the held-back loss is said after the minute");
         assert_eq!(flush_losses(unit), LossNews::Quiet, "and only once");
         // a timer period skipped is news too, within the same once-a-minute limit
         assert!(matches!(add_losses(unit, only("timer_periods_skipped", 4)), LossNews::Later(_)), "held back: said a moment ago");
-        units().lock().unwrap().get_mut(unit).unwrap().loss_said =
+        units().get_mut(unit).unwrap().loss_said =
             Some(Instant::now() - LOSS_WARN_EVERY);
         let total = total.zip_with(only("timer_periods_skipped", 4), u64::saturating_add);
         assert_eq!(flush_losses(unit), LossNews::Say(total), "a skipped timer period is said");
@@ -1248,7 +1280,7 @@ mod tests {
         // adds included: only these two are not news
         let quiet = ["filters_without_value", "values_left_out"];
         for (kind, _) in Losses::default().iter() {
-            units().lock().unwrap().get_mut(unit).unwrap().loss_said =
+            units().get_mut(unit).unwrap().loss_said =
                 Some(Instant::now() - LOSS_WARN_EVERY);
             let news = add_losses(unit, only(kind, 1));
             if quiet.contains(&kind) {
@@ -1273,10 +1305,27 @@ mod tests {
         inc_detect_panic(unit);
         inc_detect_panic(unit);
         assert!(render(&[]).contains("vejas_detect_panics_total{unit=\"detect:losses_t\"} 2"));
+        assert!(text.contains("vejas_breaker_trips_total{unit=\"detect:losses_t\"} 0"), "a detect unit shows its trips, none");
         assert!(clock_step_news(unit), "the first step back is said");
         assert!(!clock_step_news(unit), "then at most once a minute");
         assert!(!text.contains("vejas_detect_losses_total{unit=\"flow:"), "only detect units carry it");
         assert!(!text.contains("vejas_detect_panics_total{unit=\"flow:"), "only detect units carry it");
+        assert!(!text.contains("vejas_flow_panics_total{unit=\"detect:"), "only flows carry theirs");
+    }
+
+    /// A thread that panics while it holds the counts leaves them to the
+    /// next: a flow that panicked there still counts its panic, and letters
+    /// its message (ADR-0015, Amendment E).
+    #[test]
+    fn a_panic_under_the_counts_leaves_them_to_the_next() {
+        let held = std::thread::spawn(|| {
+            let _map = units();
+            panic!("a panic while the counts are held");
+        })
+        .join();
+        assert!(held.is_err());
+        inc_flow_panic("flow:poisoned_t");
+        assert!(render(&[]).contains("vejas_flow_panics_total{unit=\"flow:poisoned_t\"} 1"));
     }
 
     #[test]
@@ -1288,6 +1337,18 @@ mod tests {
         inc_emit_duplicates("flow:t", 2);
         let text = render(&[("flow:t".into(), "flow".into(), 1)]);
         assert!(text.contains("vejas_emit_duplicates_total{flow=\"flow:t\"} 2"), "{text}");
+        assert!(text.contains("vejas_flow_panics_total{unit=\"flow:t\"} 0"), "a flow shows its panics, none");
+        inc_flow_panic("flow:panics_t");
+        inc_flow_panic("flow:panics_t");
+        assert!(render(&[]).contains("vejas_flow_panics_total{unit=\"flow:panics_t\"} 2"));
+        assert!(text.contains("vejas_breaker_trips_total{unit=\"flow:t\"} 0"), "a flow shows its trips, none");
+        inc_breaker_trip("flow:trips_t");
+        assert!(render(&[]).contains("vejas_breaker_trips_total{unit=\"flow:trips_t\"} 1"));
+        // a unit stopped after letters in a row holds with no service
+        set_held("detect:held_t", "", true);
+        assert!(render(&[]).contains("vejas_flow_held{unit=\"detect:held_t\",service=\"\"} 1"));
+        set_held("detect:held_t", "", false);
+        assert!(render(&[]).contains("vejas_flow_held{unit=\"detect:held_t\",service=\"\"} 0"));
         assert!(text.contains("vejas_up 1"));
         assert!(text.contains("vejas_events_processed_total{unit=\"flow:t\",result=\"ok\"} 1"));
         assert!(text.contains("vejas_events_processed_total{unit=\"flow:t\",result=\"error\"} 1"));

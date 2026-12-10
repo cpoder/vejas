@@ -420,20 +420,22 @@ name gives the same.
 ## A message the engine fails on
 
 When the engine fails on a message without returning an error, the unit
-stops and starts again, as after any failure: `restarting` in `/topology`,
-the failure in `last_error`, a backoff of 1 s that doubles up to 30 s. It
-rebuilds the engine from its snapshot and the bus, then feeds that message
-once more, alone. The messages before it go first: their alerts are sent
-and they are acked. A unit with state then takes a snapshot that stands for
-all of them before it feeds the message again, so that a second failure
-does not feed them again. When it cannot take that snapshot, because the
-store refuses it or the dead letter queue refuses the letter of an earlier
-message, it waits at the message: `waiting` in `/topology`, the reason in
-`last_error`. It tries again on the same backoff, the letters first, from
-the payloads it holds, then the snapshot. While it waits it reads, replays
-and feeds nothing, so no alert comes again, and its timers wait with it.
-Once the snapshot is taken, it feeds the message, and its status and
-`last_error` are back to what they were.
+stops and starts again a second later, where other failures wait a backoff
+of 1 s that doubles up to 30 s: `restarting` in `/topology`, the failure in
+`last_error`. The message goes back to the bus as the unit starts again, and
+comes back at once. The unit rebuilds the engine from its snapshot and the
+bus, then feeds that message once more, alone. The messages before it go
+first: their alerts are sent and they are acked. A unit with state then
+takes a snapshot that stands for all of them before it feeds the message
+again, so that a second failure does not feed them again. When it cannot
+take that snapshot, because the store refuses it or the dead letter queue
+refuses the letter of an earlier message, it waits at the message: `waiting`
+in `/topology`, the reason in `last_error`. It tries again after 1 s, then
+twice as late each time up to 30 s, the letters first, from the payloads it
+holds, then the snapshot. While it waits it reads, replays and feeds
+nothing, so no alert comes again, and its timers wait with it. Once the
+snapshot is taken, it feeds the message, and its status and `last_error` are
+back to what they were.
 
 If the engine fails on the same message a second time, in the same version
 of the program, the unit does not feed it again. The message becomes a dead
@@ -443,7 +445,21 @@ takes a snapshot that stands for it, the message is acked, and the unit goes
 on with the next one. The panel lists the letter with the other dead
 letters, `vejas_dlq` lists it over MCP, and `vejas_dlq_replay` sends it back
 to the unit once the cause is fixed. A new version of the program gets two
-tries of its own.
+tries of its own. The unit knows a message by its stream sequence and the
+time the stream stored it, and keeps up to 16 failing messages at a time,
+each counted on its own.
+
+Three messages written as dead letters in a row this way, with no message
+fed since the first of them, stop the unit before a fourth (ADR-0015,
+Amendment E): the fault is then more likely the unit's than the messages'.
+The unit waits at the fourth message, unacked, status `waiting`, its
+`last_error` saying that the last three failed in a row, and reads nothing
+more until a reload, which gives the message two tries of its own.
+`held` is published on `<root>.flow.events` as it starts waiting and
+`stopped` as the wait ends, with `service` null and `in_a_row`, and
+`vejas_flow_held{unit,service=""}` is 1 while it waits.
+`vejas_breaker_trips_total` counts these stops. The count starts again at
+each message fed without failure, and at a new version or a reload.
 
 The message is the only one left out of the unit's state. The restart after
 the first failure can raise again the alerts of the messages acked since the
@@ -451,9 +467,9 @@ last snapshot, as any restart can. The wait raises none, and the restart
 after the second failure feeds none of them again.
 
 Each dead letter a detect unit writes for a message carries a fixed
-`Nats-Msg-Id`, made of the unit, the version, and the message's stream and
-sequence. JetStream drops a second letter with the same id only inside the
-duplicate window of `VEJAS_DLQ`, 2 minutes by default.
+`Nats-Msg-Id`, made of the unit, the version, and the message's stream,
+sequence and stored time. JetStream drops a second letter with the same id
+only inside the duplicate window of `VEJAS_DLQ`, 2 minutes by default.
 
 - After a second failure, a unit with state takes a snapshot right after
   the letter. Until a snapshot stands for the letter, the unit also keeps
@@ -483,9 +499,9 @@ no message and no snapshot in hand, in a timer for one, starts the unit
 again after the same backoff, and is said on the log.
 `vejas_detect_panics_total` on `/metrics` counts these failures, each one a
 restart. `e2e/detect-poison.sh` takes a sequence, a filter, a restore, a
-store that refuses snapshots, a dead letter queue that refuses letters and
-two failing messages in a row through these cases, on a build with test
-faults that no release build has.
+store that refuses snapshots, a dead letter queue that refuses letters,
+two failing messages in a row and four through these cases, on a build with
+test faults that no release build has.
 
 ## What the engine loses, counted
 

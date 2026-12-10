@@ -754,9 +754,9 @@ the demo, of the book and of the e2e suites give the results they gave.
   one of another version is, and counted in `streams_reset`.
   `vejas_detect_panics_total` counts these failures. Each dead letter a
   detect unit writes for a message now carries a fixed `Nats-Msg-Id`, made
-  of the unit, the version, and the message's stream and sequence, and
-  JetStream drops a second letter with that id inside the duplicate window
-  of `VEJAS_DLQ`, 2 minutes by default. After a second failure, the
+  of the unit, the version, and the message's stream, sequence and stored
+  time; JetStream drops a second letter with that id inside the duplicate
+  window of `VEJAS_DLQ`, 2 minutes by default. After a second failure, the
   snapshot or the ack that follows the letter keeps a restart from writing
   it again; the id covers a runtime that stops between the two and starts
   again within the window (for a unit without state, the restart and three
@@ -773,6 +773,61 @@ the demo, of the book and of the e2e suites give the results they gave.
   `test-faults` feature) that CI makes for it alone. A build without debug
   assertions refuses the feature, and CI
   checks that the release build and the image hold none of its faults.
+- **A message a flow fails on twice is a dead letter, and the flow goes
+  on** (ADR-0015, amendment E). When a flow's run failed on a message
+  without returning an error, the flow started again on that same message,
+  again and again: the runs of its round were lost with it each time,
+  their emits unsent and their messages unacked, and the messages behind it
+  waited. The flow now starts again a second later and gives the message
+  back, behind the runs of its round it had not settled, so that they come
+  back at once, in order. It runs the message once more, alone, after the
+  runs before it in its round are settled, their emits stored and their
+  messages acked. A second failure on it, in the same version of the flow,
+  makes it a dead letter in `VEJAS_DLQ`, with `attempts: 2` and its stream
+  sequence, then an ack, and the flow goes on with the next message. A
+  message is known by its stream sequence and the time the stream stored
+  it, so a stream made again inherits no failure, and up to 16 failing
+  messages are counted at a time, each on its own. The letter carries a
+  fixed `Nats-Msg-Id`, as a detect unit's does, which names that time too.
+  A letter the queue refuses is tried again after 1 s, then twice as late
+  each time up to 30 s, and its run counts as failed once. Three such
+  letters in a row, with no run passing since the first, stop the flow
+  before a fourth: it holds that message, status `held`, until a reload, or
+  a release (`POST /hold/release`) that makes it a dead letter. A detect
+  unit waits at it until a reload. `vejas_breaker_trips_total` counts these
+  stops. Each is announced as a hold for a system is: `held`, then
+  `released` or `stopped`, on `<root>.flow.events`, with `service` null and
+  `in_a_row`, and `vejas_flow_held{unit,service=""}` is 1 while it lasts.
+  Each instance counts its own letters, so up to three per instance are
+  written, and the messages behind a held one can run on another instance;
+  when the instance that holds one stops, the next gives the message two
+  tries of its own and makes it a dead letter if both fail.
+  The flow keeps the messages in memory: a new version, a reload or
+  a restart gives each two tries of its own. A message run again this way
+  may repeat what its run did before the failure, its calls and what they
+  wrote, as any redelivery may. `vejas_flow_panics_total` counts these
+  failures. Other failures keep the backoff, which starts again at a second
+  for a flow that ran a minute or more, and what the attempt took goes back
+  to the bus a second after the failure. The detect units and the flows
+  share the guard that keeps the messages, and a detect unit starts again
+  after a second too. `e2e/flow-poison.sh` runs one failing message among
+  five, a flow that fails on each of its messages, a reload between two
+  failures, two failing messages at once, four in a row, a queue that
+  refuses letters and a stream made again, on the build with test faults,
+  in the same CI job as `e2e/detect-poison.sh`.
+- **A flow runs the messages of a bus stream made again during one of its
+  runs.** A flow acks without running a copy of a message it settled, one
+  delivered again after its ack wait, and it knew those messages by stream
+  sequence alone. When the stream and the flow's durable were deleted and
+  made again while a run went on with no pull of the flow waiting, as
+  another instance's start can make them, the flow read the new stream in
+  the same attempt and acked unrun, with no log line, each new message at a
+  sequence it had settled. It now knows them by stream sequence and the
+  time the stream stored them, as it knows a failing message, and a detect
+  unit keeps the messages it wrote as dead letters the same way.
+  `e2e/flow-poison.sh` stands the runtime still for 2 s while the stream
+  and the durable are made again: seven new messages, five of them at the
+  sequences of messages settled before, run once each.
 - **An exec unit's stop reaches its whole command.** `CMD` runs with
   `sh -c`, and dash, the `sh` of Debian and Ubuntu, runs the command as its
   child: the stop killed the shell alone, and the program, both sides of a
