@@ -53,8 +53,9 @@
 #                 published while the runtime was down alert
 #   P9 in a row   four poison orders: the filter writes three dead letters,
 #                 then waits at the fourth (status waiting, its last_error,
-#                 vejas_breaker_trips_total). Two orders published then wait
-#                 behind it. A reload resumes it: the fourth poison is a
+#                 vejas_breaker_trips_total, vejas_flow_held, and `held` on
+#                 vxq.flow.events). Two orders published then wait behind
+#                 it. A reload resumes it (`stopped`): the fourth poison is a
 #                 dead letter, the two orders alert once each, and every
 #                 message is acked
 #
@@ -79,13 +80,14 @@ URL="nats://127.0.0.1:$NATS_P"
 API="http://127.0.0.1:$HTTP_P"
 WORK="$(mktemp -d)"
 ROOT="$WORK/root"; mkdir -p "$ROOT/detects"
-NATS_PID=""; RT_PID=""; SEQ_PID=""; BIG_PID=""
+NATS_PID=""; RT_PID=""; SEQ_PID=""; BIG_PID=""; EV_PID=""
 fail=0
 ok()   { echo "  ✓ $1"; }
 bad()  { echo "  ✗ $1"; fail=1; }
 cleanup() {
   [ -n "$SEQ_PID" ] && { kill "$SEQ_PID" 2>/dev/null; wait "$SEQ_PID" 2>/dev/null; }
   [ -n "$BIG_PID" ] && { kill "$BIG_PID" 2>/dev/null; wait "$BIG_PID" 2>/dev/null; }
+  [ -n "$EV_PID" ] && { kill "$EV_PID" 2>/dev/null; wait "$EV_PID" 2>/dev/null; }
   [ -n "$RT_PID" ] && { kill "$RT_PID" 2>/dev/null; wait "$RT_PID" 2>/dev/null; }
   [ -n "$NATS_PID" ] && { kill "$NATS_PID" 2>/dev/null; wait "$NATS_PID" 2>/dev/null; }
   rm -rf "$WORK"
@@ -708,7 +710,27 @@ n=$(alerts "$WORK/seq.txt" '"id": *"s[456]"')
 
 echo "P9 four poisons in a row"
 stop_rt
+( timeout 600 "$NATS" -s "$URL" sub vxq.flow.events --raw > "$WORK/flowev.txt" 2>/dev/null ) & EV_PID=$!
+sleep 0.3
 for id in 91 92 93 94; do pub vxq.orders "{\"event_type\":\"Order\",\"id\":$id,\"total\":500.0,\"note\":\"POISON\"}"; done
+P94_SEQ=$(last_seq vxq.orders)
+# transitions UNIT: the unit's hold transitions on vxq.flow.events, in order
+transitions() {
+  python3 -c "
+import json, sys
+out = []
+for line in open(sys.argv[1]):
+    try:
+        e = json.loads(line)
+    except ValueError:
+        continue
+    if isinstance(e, dict) and e.get('unit') == sys.argv[2] and e.get('transition') in ('held', 'resumed', 'failed', 'released', 'stopped'):
+        out.append(e['transition'])
+print(' '.join(out))" "$WORK/flowev.txt" "$1" 2>/dev/null
+}
+# held_gauge UNIT: vejas_flow_held of a unit held with no service
+held_gauge() { metric vejas_flow_held "unit=\"$1\",service=\"\""; }
+gauge_is() { [ "$(held_gauge "$1")" = "$2" ]; }
 # big_letters: the ids above 90 of the filter's dead letters, sorted
 big_letters() {
   letters detect:big | python3 -c "
@@ -734,6 +756,24 @@ if eventually 90 waits; then
     || bad "its last_error: $e"
   t=$(metric vejas_breaker_trips_total 'unit="detect:big"')
   [ "$t" = 1 ] && ok "vejas_breaker_trips_total=1" || bad "vejas_breaker_trips_total=$t"
+  said_held() { [ "$(transitions detect:big)" = held ]; }
+  if eventually 5 said_held; then
+    python3 -c "
+import json, sys
+for line in open(sys.argv[1]):
+    try:
+        e = json.loads(line)
+    except ValueError:
+        continue
+    if isinstance(e, dict) and e.get('unit') == 'detect:big' and e.get('transition') == 'held':
+        assert e['service'] is None and e['in_a_row'] == 3 and e['stream_seq'] == int(sys.argv[2]), e
+        break" "$WORK/flowev.txt" "$P94_SEQ" \
+      && ok "on vxq.flow.events: held, at stream seq $P94_SEQ, after 3 in a row, no service" \
+      || bad "the held event: $(grep -F detect:big "$WORK/flowev.txt" | head -2)"
+  else
+    bad "vxq.flow.events for detect:big: '$(transitions detect:big)'"
+  fi
+  eventually 5 gauge_is detect:big 1 && ok "vejas_flow_held=1" || bad "vejas_flow_held='$(held_gauge detect:big)'"
   pub vxq.orders '{"event_type":"Order","id":95,"total":500.0}'
   pub vxq.orders '{"event_type":"Order","id":96,"total":500.0}'
   sleep 3
@@ -750,6 +790,10 @@ fi
 touch "$ROOT/detects/big.vpl"
 r=$(curl -s --max-time 5 -X POST "$API/reload")
 echo "$r" | matches -F '"started":1' && ok "reloaded: $r" || bad "the reload: $r"
+said_stopped() { [ "$(transitions detect:big)" = "held stopped" ]; }
+eventually 10 said_stopped && ok "the wait's end on vxq.flow.events: stopped" \
+  || bad "vxq.flow.events for detect:big: '$(transitions detect:big)'"
+eventually 5 gauge_is detect:big 0 && ok "vejas_flow_held=0" || bad "vejas_flow_held='$(held_gauge detect:big)'"
 four() { [ "$(big_letters)" = "91 92 93 94" ]; }
 eventually 30 four && ok "the unit started again gave the fourth two tries of its own: a dead letter" \
   || bad "letters after the reload: '$(big_letters)'"

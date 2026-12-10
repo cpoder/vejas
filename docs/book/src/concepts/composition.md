@@ -161,7 +161,10 @@ PROBE_MAX_MS = 60000
   ordinary subject, as dead letters are on `vx.dlq.events`. `/metrics` has
   `vejas_flow_held{unit,service}` and `vejas_hold_probes_total{unit}`. The
   trace record of the run that ends the hold carries `vejas.hold.ms`, its
-  runs and its probes.
+  runs and its probes. A flow or a detect unit stopped after three dead
+  letters in a row (ADR-0015, Amendment E) is seen the same way: `held`,
+  then `released` or `stopped`, with `service` null and `in_a_row`, and
+  `vejas_flow_held` with `service=""`.
 - A person can `POST /hold/release` with `{"flow": "flow:pay"}`: the held
   message runs once more, the held service answers it with the failure it
   gave and is not called, so its catch runs now, or it is a dead letter.

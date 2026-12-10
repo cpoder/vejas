@@ -44,14 +44,24 @@ these failures, each one a restart.
 Three dead letters of this kind in a row, with no run passing since the
 first, point at the flow or at a service it calls more than at the
 messages. The flow then writes no fourth letter. It holds the fourth
-message, unacked, and the messages behind it wait in order: its status is
-`held`, and `last_error` says that the last three messages failed in a row.
-Fix the cause, then reload the flow, which gives the message two tries of
-its own. Or release the hold (`POST /hold/release` with
-`{"flow": "flow:name"}`): the message becomes a dead letter and the flow
-goes on. A detect unit in the same case waits at the message, status
-`waiting`, until a reload. `vejas_breaker_trips_total` counts these stops,
-and the count starts again at each run that passes.
+message, unacked, and takes no message behind it: its status is `held`,
+and `last_error` says that the last three messages failed in a row. `held`
+is published on `<root>.flow.events` with `service` null and `in_a_row`,
+and `vejas_flow_held{unit,service=""}` is 1 until the hold ends, as for a
+hold on a system that is down. Fix the cause, then reload the flow, which
+gives the message two tries of its own (`stopped` is published). Or release
+the hold (`POST /hold/release` with `{"flow": "flow:name"}`): the message
+becomes a dead letter and the flow goes on (`released`). A detect unit in
+the same case waits at the message, status `waiting`, until a reload, and
+says so the same way. `vejas_breaker_trips_total` counts these stops, and
+the count starts again at each run that passes.
+
+With several instances, each counts its own letters: up to three per
+instance are written, and the messages behind a held one go back to the
+bus, where another instance can run them. When the instance that holds a
+message stops, another one gets it, at once after a clean stop, after its
+ack wait otherwise, gives it two tries of its own and makes it a dead
+letter if both fail, with no release.
 
 A message run again this way is redelivered like any other, and so are the
 runs of its round that were not settled: what a run did before the failure

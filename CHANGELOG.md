@@ -754,9 +754,9 @@ the demo, of the book and of the e2e suites give the results they gave.
   one of another version is, and counted in `streams_reset`.
   `vejas_detect_panics_total` counts these failures. Each dead letter a
   detect unit writes for a message now carries a fixed `Nats-Msg-Id`, made
-  of the unit, the version, and the message's stream and sequence, and
-  JetStream drops a second letter with that id inside the duplicate window
-  of `VEJAS_DLQ`, 2 minutes by default. After a second failure, the
+  of the unit, the version, and the message's stream, sequence and stored
+  time; JetStream drops a second letter with that id inside the duplicate
+  window of `VEJAS_DLQ`, 2 minutes by default. After a second failure, the
   snapshot or the ack that follows the letter keeps a restart from writing
   it again; the id covers a runtime that stops between the two and starts
   again within the window (for a unit without state, the restart and three
@@ -795,18 +795,39 @@ the demo, of the book and of the e2e suites give the results they gave.
   before a fourth: it holds that message, status `held`, until a reload, or
   a release (`POST /hold/release`) that makes it a dead letter. A detect
   unit waits at it until a reload. `vejas_breaker_trips_total` counts these
-  stops. The flow keeps the messages in memory: a new version, a reload or
+  stops. Each is announced as a hold for a system is: `held`, then
+  `released` or `stopped`, on `<root>.flow.events`, with `service` null and
+  `in_a_row`, and `vejas_flow_held{unit,service=""}` is 1 while it lasts.
+  Each instance counts its own letters, so up to three per instance are
+  written, and the messages behind a held one can run on another instance;
+  when the instance that holds one stops, the next gives the message two
+  tries of its own and makes it a dead letter if both fail.
+  The flow keeps the messages in memory: a new version, a reload or
   a restart gives each two tries of its own. A message run again this way
   may repeat what its run did before the failure, its calls and what they
   wrote, as any redelivery may. `vejas_flow_panics_total` counts these
   failures. Other failures keep the backoff, which starts again at a second
-  for a flow that ran a minute or more. The detect units and the flows
+  for a flow that ran a minute or more, and what the attempt took goes back
+  to the bus a second after the failure. The detect units and the flows
   share the guard that keeps the messages, and a detect unit starts again
   after a second too. `e2e/flow-poison.sh` runs one failing message among
   five, a flow that fails on each of its messages, a reload between two
   failures, two failing messages at once, four in a row, a queue that
   refuses letters and a stream made again, on the build with test faults,
   in the same CI job as `e2e/detect-poison.sh`.
+- **A flow runs the messages of a bus stream made again during one of its
+  runs.** A flow acks without running a copy of a message it settled, one
+  delivered again after its ack wait, and it knew those messages by stream
+  sequence alone. When the stream and the flow's durable were deleted and
+  made again while a run went on with no pull of the flow waiting, as
+  another instance's start can make them, the flow read the new stream in
+  the same attempt and acked unrun, with no log line, each new message at a
+  sequence it had settled. It now knows them by stream sequence and the
+  time the stream stored them, as it knows a failing message, and a detect
+  unit keeps the messages it wrote as dead letters the same way.
+  `e2e/flow-poison.sh` stands the runtime still for 2 s while the stream
+  and the durable are made again: seven new messages, five of them at the
+  sequences of messages settled before, run once each.
 - **An exec unit's stop reaches its whole command.** `CMD` runs with
   `sh -c`, and dash, the `sh` of Debian and Ubuntu, runs the command as its
   child: the stop killed the shell alone, and the program, both sides of a

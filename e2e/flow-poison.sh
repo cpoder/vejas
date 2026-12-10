@@ -3,8 +3,10 @@
 # (ADR-0015, Amendment E). The panics are test faults: a runtime built with
 # `--features test-faults`, which no release build and no image has, panics
 # as a flow runs a payload that holds VEJAS_TEST_PANIC_RUN, once the run
-# held its emits. The backlog of each case is published while the runtime is
-# down, so that the flow reads it in one round, the poison among the others.
+# held its emits, or as the bus confirms the emits of a round that ran one
+# that holds VEJAS_TEST_PANIC_CONFIRM. The backlog of each case is published
+# while the runtime is down, so that the flow reads it in one round, the
+# poison among the others.
 #
 #   F1 one poison   orders 1 to 5, order 3 the poison: the flow panics on it
 #                   twice, then it is one dead letter, with attempts 2, its
@@ -30,14 +32,15 @@
 #                   once
 #   F5 in a row     four poisons: three dead letters, then the flow holds
 #                   the fourth (status held, its last_error,
-#                   vejas_breaker_trips_total). Two orders published then
-#                   wait behind it. A reload resumes it: the fourth poison is
+#                   vejas_breaker_trips_total, vejas_flow_held, and `held` on
+#                   vxg.flow.events). Two orders published then wait behind
+#                   it. A reload resumes it (`stopped`): the fourth poison is
 #                   a dead letter and the orders are out once each. Four more
 #                   poisons, held again, and an order: a release makes the
-#                   fourth a dead letter, and the order is out. (An order
-#                   published with the poisons can come back before one of
-#                   them, its run passing between two letters, and the count
-#                   starts again: no hold then.)
+#                   fourth a dead letter (`released`), and the order is out.
+#                   (An order published with the poisons can come back
+#                   before one of them, its run passing between two letters,
+#                   and the count starts again: no hold then.)
 #   F6 refused      the dead letter queue refuses letters: the poison's
 #                   letter is tried again after 1, 2, 4, 8 s and so on, and
 #                   its failed run is counted and recorded once; the order
@@ -47,6 +50,19 @@
 #                   made again: the message that takes the poison's stream
 #                   sequence in the new stream runs, as do the others, and
 #                   no letter is written for it
+#   F8 unseen       the runtime stands still for 2 s, as a flow that calls a
+#                   system does through a long run, with no pull of its
+#                   waiting; meanwhile the stream and the flow's durable are
+#                   deleted and made again. The same attempt reads the new
+#                   stream: orders 11 to 17, at the stream sequences of
+#                   orders 1 to 5, which it settled before, and two more, run
+#                   and are out once each
+#   F9 no message   a round panics as its emits are confirmed, with no
+#                   message in hand (VEJAS_TEST_PANIC_CONFIRM): no dead
+#                   letter, and the flow starts again on its backoff, 1, 2,
+#                   then 4 s. After the third panic, the message is back on
+#                   the bus within a second, for another reader, before the
+#                   4 s are over
 #
 # Throwaway nats(-js)+runtime on their own ports; teardown by captured PID.
 #   VEJAS_BIN=core/target/debug/vejas-runtime e2e/flow-poison.sh
@@ -77,7 +93,8 @@ bad()  { echo "  ✗ $1"; fail=1; }
 cleanup() {
   local pid
   for pid in ${SUB_PIDS[@]+"${SUB_PIDS[@]}"}; do kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; done
-  [ -n "$RT_PID" ] && { kill "$RT_PID" 2>/dev/null; wait "$RT_PID" 2>/dev/null; }
+  # a runtime F8 stopped (SIGSTOP) takes no SIGTERM before it goes on
+  [ -n "$RT_PID" ] && { kill -CONT "$RT_PID" 2>/dev/null; kill "$RT_PID" 2>/dev/null; wait "$RT_PID" 2>/dev/null; }
   [ -n "$NATS_PID" ] && { kill "$NATS_PID" 2>/dev/null; wait "$NATS_PID" 2>/dev/null; }
   rm -rf "$WORK"
 }
@@ -106,7 +123,7 @@ start_rt() {
     sleep 0.05
   done
 }
-stop_rt() { kill "$RT_PID" 2>/dev/null; wait "$RT_PID" 2>/dev/null; RT_PID=""; }
+stop_rt() { kill -CONT "$RT_PID" 2>/dev/null; kill "$RT_PID" 2>/dev/null; wait "$RT_PID" 2>/dev/null; RT_PID=""; }
 pub() { "$NATS" -s "$URL" pub "$1" "$2" > /dev/null 2>&1; }
 # listen SUBJECT FILE: what the flows send on SUBJECT, one message a line
 listen() {
@@ -331,6 +348,37 @@ trips_of() { metric vejas_breaker_trips_total "unit=\"$1\""; }
 held() { [ "$(field "$1" status)" = held ]; }
 # reload UNIT_FILE: touch the file and reload, the answer
 reload() { touch "$ROOT/flows/$1"; curl -s --max-time 5 -X POST "$API/reload"; }
+# transitions UNIT: the unit's hold transitions on vxg.flow.events, in order
+transitions() {
+  python3 -c "
+import json, sys
+out = []
+for line in open(sys.argv[1]):
+    try:
+        e = json.loads(line)
+    except ValueError:
+        continue
+    if isinstance(e, dict) and e.get('unit') == sys.argv[2] and e.get('transition') in ('held', 'resumed', 'failed', 'released', 'stopped'):
+        out.append(e['transition'])
+print(' '.join(out))" "$WORK/flowev.txt" "$1" 2>/dev/null
+}
+# event_of UNIT TRANSITION: the unit's last such event, as JSON
+event_of() {
+  python3 -c "
+import json, sys
+last = '{}'
+for line in open(sys.argv[1]):
+    try:
+        e = json.loads(line)
+    except ValueError:
+        continue
+    if isinstance(e, dict) and e.get('unit') == sys.argv[2] and e.get('transition') == sys.argv[3]:
+        last = json.dumps(e)
+print(last)" "$WORK/flowev.txt" "$1" "$2" 2>/dev/null
+}
+# held_gauge UNIT: vejas_flow_held of a unit held with no service
+held_gauge() { metric vejas_flow_held "unit=\"$1\",service=\"\""; }
+gauge_is() { [ "$(held_gauge "$1")" = "$2" ]; }
 
 echo "F4 two poisons, acks waiting 10 s"
 stop_rt
@@ -362,6 +410,7 @@ echo "F5 four poisons in a row: the flow holds the fourth"
 stop_rt
 flow burst burst
 listen vxg.burst_out "$WORK/burst.txt"
+listen vxg.flow.events "$WORK/flowev.txt"
 for id in 1 2 3 4; do pub vxg.burst "{\"id\":$id,\"note\":\"POISON\"}"; done
 B4_SEQ=$(last_seq vxg.burst)
 start_rt VEJAS_TEST_PANIC_RUN=POISON
@@ -378,6 +427,18 @@ print((f['flow:burst'].get('hold') or {}).get('stream_seq'))")
   [ "$hold_seq" = "$B4_SEQ" ] && ok "it holds the fourth poison, stream seq $B4_SEQ" || bad "it holds stream seq $hold_seq, not $B4_SEQ"
   t=$(trips_of flow:burst)
   [ "$t" = 1 ] && ok "vejas_breaker_trips_total=1" || bad "vejas_breaker_trips_total=$t"
+  said_held() { [ "$(transitions flow:burst)" = held ]; }
+  if eventually 5 said_held; then
+    event_of flow:burst held | python3 -c "
+import json, sys
+e = json.load(sys.stdin)
+assert e['service'] is None and e['in_a_row'] == 3 and e['stream_seq'] == int(sys.argv[1]), e" "$B4_SEQ" \
+      && ok "on vxg.flow.events: held, at stream seq $B4_SEQ, after 3 in a row, no service" \
+      || bad "the held event: $(event_of flow:burst held)"
+  else
+    bad "vxg.flow.events for flow:burst: '$(transitions flow:burst)'"
+  fi
+  eventually 5 gauge_is flow:burst 1 && ok "vejas_flow_held=1" || bad "vejas_flow_held='$(held_gauge flow:burst)'"
   pub vxg.burst '{"id":5}'
   pub vxg.burst '{"id":6}'
   sleep 3
@@ -391,6 +452,10 @@ else
 fi
 r=$(reload burst.vjs)
 echo "$r" | matches -F '"started":1' && ok "reloaded: $r" || bad "the reload: $r"
+said_stopped() { [ "$(transitions flow:burst)" = "held stopped" ]; }
+eventually 10 said_stopped && ok "the hold's end on vxg.flow.events: stopped" \
+  || bad "vxg.flow.events for flow:burst: '$(transitions flow:burst)'"
+eventually 5 gauge_is flow:burst 0 && ok "vejas_flow_held=0" || bad "vejas_flow_held='$(held_gauge flow:burst)'"
 four() { [ "$(letter_ids flow:burst)" = "1 2 3 4" ]; }
 if eventually 30 four; then
   ok "the supervisor started again gave the fourth two tries of its own: a dead letter"
@@ -420,6 +485,10 @@ if eventually 60 held flow:burst; then
   eventually 10 running flow:burst && ok "the flow runs" || bad "flow:burst is $(field flow:burst status)"
   t=$(trips_of flow:burst)
   [ "$t" = 2 ] && ok "vejas_breaker_trips_total=2" || bad "vejas_breaker_trips_total=$t"
+  said_released() { [ "$(transitions flow:burst)" = "held stopped held released" ]; }
+  eventually 10 said_released && ok "on vxg.flow.events: held, then released" \
+    || bad "vxg.flow.events for flow:burst: '$(transitions flow:burst)'"
+  eventually 5 gauge_is flow:burst 0 && ok "vejas_flow_held=0" || bad "vejas_flow_held='$(held_gauge flow:burst)'"
 else
   bad "flow:burst did not hold again: status $(field flow:burst status), letters '$(letter_ids flow:burst)'"; diag flow:burst
 fi
@@ -495,6 +564,87 @@ if eventually 30 has_letters flow:remade 1; then
   fi
 else
   bad "no dead letter for flow:remade"; diag flow:remade
+fi
+
+echo "F8 a run outlasting the bus stream made again"
+stop_rt
+# This flow alone, on a stream made anew: the n-th message published after
+# the stream starts is at stream seq n.
+mkdir -p "$WORK/parked"
+mv "$ROOT"/flows/*.vjs "$WORK/parked/"
+"$NATS" -s "$URL" stream rm TFLOWP -f > /dev/null 2>&1
+printf 'source "vxg.unseen"\nemit "zz.unseen_out", {id: event.id}\n' > "$ROOT/flows/unseen.vjs"
+listen zz.unseen_out "$WORK/unseen.txt"
+start_rt
+eventually 20 running flow:unseen || bad "flow:unseen is $(field flow:unseen status)"
+for id in 1 2 3 4 5; do pub vxg.unseen "{\"id\":$id}"; done
+out_once() { local id; for id in "$@"; do [ "$(sent "$WORK/unseen.txt" "$id")" = 1 ] || return 1; done; }
+unseen_out() { grep -oE '"id": *[0-9]+' "$WORK/unseen.txt" | grep -oE '[0-9]+' | tr '\n' ' '; }
+if eventually 20 out_once 1 2 3 4 5; then
+  old=$(last_seq vxg.unseen)
+  ok "orders 1 to 5 are out once, the last at stream seq $old"
+  # what makes them again, as another instance that starts does
+  "$NATS" -s "$URL" stream info TFLOWP --json 2>/dev/null \
+    | python3 -c 'import json, sys; print(json.dumps(json.load(sys.stdin)["config"]))' > "$WORK/stream.json"
+  "$NATS" -s "$URL" consumer info TFLOWP flow_unseen --json 2>/dev/null \
+    | python3 -c 'import json, sys; print(json.dumps(json.load(sys.stdin)["config"]))' > "$WORK/durable.json"
+  before=$(field flow:unseen restarts)
+  # The runtime stands still, past the expiry of its last pull: the server
+  # has no pull of it to answer as the consumer goes.
+  kill -STOP "$RT_PID"
+  sleep 2
+  if "$NATS" -s "$URL" stream rm TFLOWP -f > /dev/null 2>&1 \
+    && "$NATS" -s "$URL" stream add TFLOWP --config "$WORK/stream.json" > /dev/null 2>&1 \
+    && "$NATS" -s "$URL" consumer add TFLOWP --config "$WORK/durable.json" > /dev/null 2>&1; then
+    ok "the stream and the flow's durable were deleted and made again while the runtime stood still"
+  else
+    bad "the stream or the durable was not made again"
+  fi
+  kill -CONT "$RT_PID"
+  sleep 3
+  for id in 11 12 13 14 15 16 17; do pub vxg.unseen "{\"id\":$id}"; done
+  at=$(last_seq vxg.unseen)
+  [ "$at" = 7 ] && [ "$old" -le 7 ] && ok "orders 11 to 17 took stream seq 1 to 7, those of orders 1 to 5 among them" \
+    || bad "the last order is at stream seq $at, order 5 was at $old"
+  if eventually 20 out_once 11 12 13 14 15 16 17; then
+    ok "orders 11 to 17 are out once each: none was taken for a message the flow had settled"
+  else
+    bad "out: [$(unseen_out)]"; diag flow:unseen
+  fi
+  after=$(field flow:unseen restarts)
+  [ "$after" = "$before" ] && ok "with no restart: the attempt read the stream made again" \
+    || bad "the flow started again ($before, then $after): the case shows nothing"
+  eventually 10 settled flow_unseen && ok "every message is acked" || bad "the consumer of flow:unseen: $(consumer flow_unseen)"
+else
+  bad "orders 1 to 5 are not out: [$(unseen_out)]"; diag flow:unseen
+fi
+
+echo "F9 a panic with no message in hand"
+stop_rt
+mv "$ROOT"/flows/*.vjs "$WORK/parked/"
+printf 'source "vxg.stall"\nemit "zz.stall_out", {id: event.id}\n' > "$ROOT/flows/stall.vjs"
+pub vxg.stall '{"id":1,"note":"STALL"}'
+# Acks wait 30 s: the message comes back before that only when the flow
+# gives it back.
+start_rt VEJAS_TEST_PANIC_CONFIRM=STALL VEJAS_ACK_WAIT_SECS=30
+unheld() { said flow:stall "panic with no message in hand"; }
+three() { [ "$(unheld)" -ge 3 ]; }
+if eventually 30 three; then
+  t0=$(date +%s%N)
+  # another reader of the durable, as another instance is
+  got=$("$NATS" -s "$URL" req '$JS.API.CONSUMER.MSG.NEXT.TFLOWP.flow_stall' '{"batch":1,"expires":8000000000}' --timeout 9s --raw 2>/dev/null)
+  ms=$(( ($(date +%s%N) - t0) / 1000000 ))
+  if echo "$got" | matches -F STALL && [ "$ms" -lt 2500 ]; then
+    ok "after the third panic, its backoff 4 s, the message is back on the bus within a second: another reader had it ${ms} ms later"
+  else
+    bad "after the third panic, another reader had '${got:0:80}' ${ms} ms later"
+  fi
+  n=$(letter_count flow:stall)
+  [ "$n" = 0 ] && ok "no dead letter: a panic as a round is confirmed is put on no message" || bad "$n dead letters"
+  p=$(panics_of flow:stall)
+  [ "${p:-0}" -ge 3 ] && ok "vejas_flow_panics_total=$p" || bad "vejas_flow_panics_total=$p"
+else
+  bad "flow:stall did not panic three times with no message in hand: $(unheld)"; diag flow:stall
 fi
 
 echo

@@ -455,6 +455,9 @@ Amendment E): the fault is then more likely the unit's than the messages'.
 The unit waits at the fourth message, unacked, status `waiting`, its
 `last_error` saying that the last three failed in a row, and reads nothing
 more until a reload, which gives the message two tries of its own.
+`held` is published on `<root>.flow.events` as it starts waiting and
+`stopped` as the wait ends, with `service` null and `in_a_row`, and
+`vejas_flow_held{unit,service=""}` is 1 while it waits.
 `vejas_breaker_trips_total` counts these stops. The count starts again at
 each message fed without failure, and at a new version or a reload.
 
