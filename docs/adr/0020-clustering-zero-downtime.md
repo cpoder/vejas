@@ -116,6 +116,34 @@ long). A renewal goes out once the one before it is back, so on a bus whose
 answers come more than about 0.4 TTL late, a holder loses its lease though
 its writes land: such a bus needs a longer TTL.
 
+**Amendment (2026-12-10): detect units with state.** A detect unit that
+keeps state (a sequence, a window, a join, a timer) is a singleton too. It
+holds a key of its own, its full name escaped (`detect=3Aseq`), through
+`stand_by` and `Lease::watcher`, with the holder's deadline above, and
+stands by until it holds it: `/topology` says `standby`. A stateless
+detect unit keeps sharing its durable, with no lease.
+
+The CAS fences the key, and a detect unit must fence its consumer too: a
+holder that stalls past its TTL and wakes would pull its next batch from
+the new holder's consumer, of the same name, and both would lose matches.
+The holder therefore reads a consumer named after its term, the revision
+its key was taken at (`detect-seq-41`, a name no durable has), and the new
+holder deletes the consumers of the terms before its own: a stale pull or
+ack reaches a consumer that is gone. A check of the lease before each pull
+and each ack would leave a window between the check and the pull, and a
+holder stopped there (SIGSTOP, a long pause) would pull from the new
+holder's consumer when it resumed.
+
+On a lost lease the unit feeds nothing more, settles what it fed, takes its
+last snapshot, deletes its term's consumer and stands by again. On a clean
+stop it releases the key after that snapshot, so the next holder starts at
+once from it. Each term keeps its snapshot under an object of its own
+(`detect:seq/41`), a start restores the latest term's, and a holder deletes
+those of the terms before its own once it stored one: a stale holder's late
+snapshot never overwrites or deletes a later holder's, and can only make a
+start replay. Terms are revisions of the bucket: deleting `VEJAS_LEASES`
+while a holder is frozen starts them again, which this does not cover.
+
 ### Zero-downtime rolling restart
 
 Draining one instance at a time: its flows/sinks stop pulling (survivors already

@@ -239,6 +239,7 @@ mod tests {
                 started_at: None,
                 last_error: Some("POST https://hooks.example/ctl-s3cr3t-HANDED-9931 failed: 500".into()),
                 hold: None,
+                consumer: None,
             }),
             stop: std::sync::atomic::AtomicBool::new(false),
             release: crate::Ask::default(),

@@ -53,9 +53,14 @@ cleanup() {
 trap cleanup EXIT
 
 start_nats() { "$NATSD" -js -sd "$WORK/js" -a 127.0.0.1 -p "$NATS_P" > /dev/null 2>&1 & NATS_PID=$!; sleep 0.5; }
+# The behavioural sequence keeps state, so it runs under a lease (ADR-0020):
+# the runtime started again after the kill -9 takes it once the key of the
+# one killed aged out, a TTL after its last renewal: 2 s here, 10 s by
+# default.
 start_rt() {
   VEJAS_ROOT="$ROOT" NATS_URL="$URL" VEJAS_STREAM=SYSMON VEJAS_SUBJECT_ROOT=vx \
     VEJAS_HTTP_ADDR="127.0.0.1:$HTTP_P" VEJAS_ACK_WAIT_SECS=1 VEJAS_SNAPSHOT_SECS="${SNAP_SECS:-1}" \
+    VEJAS_LEASE_TTL_SECS=2 \
     "$BIN" >> "$WORK/rt.log" 2>&1 &
   RT_PID=$!
   until curl -sf -o /dev/null "http://127.0.0.1:$HTTP_P/healthz"; do sleep 0.05; done

@@ -252,8 +252,10 @@ replay of an event ahead of the catch-up beat (D12).
 
 The engine's state — open sequences, window contents, join buffers — lives
 in memory, and a unit that has any (a `->`, a window, a join) keeps a
-snapshot of it in the JetStream object store `VEJAS_DETECT_STATE`, one
-object per unit: the state as the engine serialises it, under a header
+snapshot of it in the JetStream object store `VEJAS_DETECT_STATE`, the
+latest only, under the unit's name and its lease term (`detect:seq/41`, see
+[Several runtimes](#several-runtimes)): the state as the engine serialises
+it, under a header
 naming the program it belongs to, the **stream sequence it stands for**
 and the bus stream that sequence is of. It is taken at a batch boundary
 every `VEJAS_SNAPSHOT_SECS` (5) or `VEJAS_SNAPSHOT_ACKS` (10 000),
@@ -323,6 +325,54 @@ Not in a snapshot: forecasts, which start empty after a restart.
 `vejas_snapshots_total`, `vejas_snapshot_seq`, `vejas_snapshot_bytes`,
 `vejas_restores_total` and `vejas_restore_seq` on `/metrics` say what a
 unit is doing about it.
+
+## Several runtimes
+
+Runtimes on one bus can run the same detect units.
+
+A stateless unit (a filter, a threshold) shares its durable consumer,
+`detect_<name>`, among them, as a flow does: each runtime takes part of
+its events, and the others take the share of one that stops.
+
+A unit with state (a `->`, a window, a join, a timer) runs on one runtime
+at a time. That runtime holds the unit's key in the lease bucket
+`VEJAS_LEASES`, as a singleton source does
+([ADR-0020](https://github.com/cpoder/vejas/blob/master/docs/adr/0020-clustering-zero-downtime.md),
+amendment of 2026-12-10), and the others stand by: `/topology` says `standby` for the
+unit there. Two runtimes that both fed it would each see part of its
+events, and lose most of its matches.
+
+The holder reads a consumer of its own, named after the unit and the
+lease term it holds, `detect-seq-41`; `/topology` names it under
+`consumer`. A new holder deletes the consumers of the terms before its
+own. A runtime that stalled past its lease (a pause, a frozen process)
+wakes to a consumer that is gone: it can pull or ack none of the new
+holder's messages. Each term keeps its snapshot under its own object too,
+and a start restores the latest term's, so a late snapshot from such a
+runtime can make a start replay events, never skip one. A unit edited to
+keep no more state reads its durable from where the consumer of its last
+term stood, and the consumers of its terms go.
+
+When the holder stops cleanly, it takes its last snapshot, then releases
+the key: another runtime takes the unit within about two seconds, from
+that snapshot. A reload hands the unit over the same way inside one
+runtime: the new version starts from the snapshot the old one took as it
+stopped. When the holder's process ends with no stop (a `kill -9`, a
+lost machine), its key ages out a TTL after its last renewal
+(`VEJAS_LEASE_TTL_SECS`, 10 s): another runtime takes the unit and replays
+what came after the last snapshot, so alerts of that stretch may go out
+twice. A lone runtime started again waits as long: to the lease, it is
+another instance.
+
+When the holder loses its lease while it runs, it feeds nothing more,
+settles what it fed (its alerts and acks), takes its last snapshot, and
+stands by.
+
+With `VEJAS_CLUSTER=1`, a unit with state never runs without its key: while
+the bucket cannot be opened, it stands by. Without it, a runtime that
+cannot open the bucket runs the unit unleased, as a single runtime always
+did, and says so on its log. `e2e/detect-lease.sh` runs two runtimes under
+load through a stop, a `kill -9` and a frozen holder.
 
 ## A message the engine fails on
 
@@ -537,11 +587,10 @@ partition, and the sequences the index cannot file stay within their own
 key.
 
 One process saturates near 44 000 events/s whatever the unit count; beyond
-it, add instances for the stateless units. A unit with state must run on
-one runtime until detect units take a lease. Two runtimes that run the
-same unit with state share its consumer, so each sees part of its events,
-and most of its matches are lost without an error. A stateless unit can
-run on several runtimes. The measurements and the method are in
+it, add instances for the stateless units, which share their consumer. A
+unit with state runs on one runtime at a time, under its lease (see
+[Several runtimes](#several-runtimes)): another runtime gives it a
+stand-by, and no more throughput. The measurements and the method are in
 [`bench/README.md`](https://github.com/cpoder/vejas/blob/master/bench/README.md).
 
 ## See it
@@ -559,8 +608,8 @@ seconds, brings up its own bus, and `PAUSE=manual` walks it beat by beat.
 The panel lists detect units in `/topology` under `detects` and their events
 in the trace; it does not yet draw them in the pipeline graph.
 
-A detect unit takes no lease: run a unit with state on one runtime (see
-[What it costs](#what-it-costs)).
+A unit with state runs on one runtime at a time: it cannot spread its
+events over several, by key or otherwise.
 
 ## Tools
 

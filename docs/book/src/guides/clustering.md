@@ -15,6 +15,8 @@ VEJAS_CLUSTER=1
 | Flows, sinks | **All N run** — a shared JetStream durable load-balances | Competing consumers: each message goes to exactly one instance |
 | `http-in` | **All N run** behind your load balancer | Each has its own listener; ingestion is stateless |
 | Singleton sources (`interval`, `poll`, `exec`, `stream`, `mqtt`) | **Exactly one runs** | N timers/getters would produce N× the events |
+| Detect units without state (a filter, a threshold) | **All N run** on a shared durable | Competing consumers, as for flows |
+| Detect units with state (`->`, windows, joins, timers) | **Exactly one runs**, under a lease | N instances would each see part of the events and lose matches |
 
 A singleton source takes a **lease** in a JetStream KV bucket
 (`VEJAS_LEASES`) before it runs:
@@ -54,6 +56,13 @@ poll, published if the bus takes it, or two readers on a queue for one get,
 which can change the order of its messages and duplicates none, since a
 source publishes a message before it takes it off the queue. These are the
 bounded duplicates of ADR-0020: at-least-once stays the contract.
+
+A detect unit with state takes a lease of its own in the same bucket, under
+its full name (`detect=3Aseq` for `detect:seq`), and stands by as a
+singleton does. Its holder reads a consumer named after its lease term,
+which the next holder deletes, so an instance that stalled past its lease
+takes none of the next holder's messages: see
+[Detects, several runtimes](../concepts/detects.md#several-runtimes).
 
 In a cluster, a singleton never runs without its lease. When the bucket
 cannot be opened (the bus is connected but does not answer, say), the

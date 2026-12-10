@@ -170,14 +170,21 @@ for l in json.load(sys.stdin)['dead_letters']:
         print(json.dumps(l))"
 }
 lettered() { [ "$(letters "$1" | wc -l)" -ge 1 ]; }
-# consumer DURABLE: ack floor, messages delivered and not acked, messages not delivered
+# consumer_of UNIT: the consumer it reads now, as /topology says (a unit with
+# state names it after its lease's term)
+consumer_of() {
+  curl -s "$API/topology" | python3 -c "
+import json, sys
+print(next((d.get('consumer') or '' for d in json.load(sys.stdin)['detects'] if d['name'] == sys.argv[1]), ''))" "$1" 2>/dev/null
+}
+# consumer UNIT: its consumer's ack floor, messages delivered and not acked, messages not delivered
 consumer() {
-  "$NATS" -s "$URL" consumer info TPOISON "$1" --json 2>/dev/null | python3 -c "
+  "$NATS" -s "$URL" consumer info TPOISON "$(consumer_of "$1")" --json 2>/dev/null | python3 -c "
 import json, sys
 c = json.load(sys.stdin)
 print(c['ack_floor']['stream_seq'], c['num_ack_pending'], c['num_pending'])"
 }
-settled() { # durable: every message delivered is acked, and none waits
+settled() { # unit: every message its consumer delivered is acked, and none waits
   local floor waiting pending
   read -r floor waiting pending < <(consumer "$1")
   [ "${waiting:-1}" = 0 ] && [ "${pending:-1}" = 0 ]
@@ -290,15 +297,15 @@ else
   bad "no dead letter for detect:seq"; diag
   POISON_SEQ=0
 fi
-eventually 10 settled detect_seq || true
+eventually 10 settled detect:seq || true
 a1=$(alerts "$WORK/seq.txt" '"id": *"a1"'); a2=$(alerts "$WORK/seq.txt" '"id": *"a2"')
 [ "$a1" = 1 ] && ok "a1 alerted once" || bad "a1 alerted $a1 times"
 [ "$a2" = 0 ] && ok "a2, whose Opened is the letter, never alerted" || bad "a2 alerted $a2 times"
-read -r floor waiting pending < <(consumer detect_seq)
+read -r floor waiting pending < <(consumer detect:seq)
 if [ "$POISON_SEQ" -gt 0 ] && [ "${floor:-0}" -gt "$POISON_SEQ" ] && [ "$waiting" = 0 ] && [ "$pending" = 0 ]; then
   ok "the ack floor ($floor) passed the poison ($POISON_SEQ), and nothing waits"
 else
-  bad "consumer detect_seq: ack floor ${floor:-?}, waiting ${waiting:-?}, pending ${pending:-?} (poison $POISON_SEQ)"
+  bad "the consumer of detect:seq: ack floor ${floor:-?}, waiting ${waiting:-?}, pending ${pending:-?} (poison $POISON_SEQ)"
 fi
 p=$(metric vejas_detect_panics_total 'unit="detect:seq"')
 [ "$p" = 2 ] && ok "vejas_detect_panics_total=2" || bad "vejas_detect_panics_total=$p"
@@ -323,18 +330,18 @@ else
   bad "no dead letter for detect:big"; diag
   BIG_POISON=0
 fi
-eventually 10 settled detect_big || true
+eventually 10 settled detect:big || true
 for id in 1 3; do
   n=$(alerts "$WORK/big.txt" "\"id\": *$id\b")
   [ "$n" = 1 ] && ok "order $id alerted once" || bad "order $id alerted $n times"
 done
 n=$(alerts "$WORK/big.txt" '"id": *2\b')
 [ "$n" = 0 ] && ok "order 2 never alerted" || bad "order 2 alerted $n times"
-read -r floor waiting pending < <(consumer detect_big)
+read -r floor waiting pending < <(consumer detect:big)
 if [ "$BIG_POISON" -gt 0 ] && [ "${floor:-0}" -gt "$BIG_POISON" ] && [ "$waiting" = 0 ] && [ "$pending" = 0 ]; then
   ok "the ack floor ($floor) passed the poison ($BIG_POISON), and nothing waits"
 else
-  bad "consumer detect_big: ack floor ${floor:-?}, waiting ${waiting:-?}, pending ${pending:-?} (poison $BIG_POISON)"
+  bad "the consumer of detect:big: ack floor ${floor:-?}, waiting ${waiting:-?}, pending ${pending:-?} (poison $BIG_POISON)"
 fi
 p=$(metric vejas_detect_panics_total 'unit="detect:big"')
 [ "$p" = 2 ] && ok "vejas_detect_panics_total=2" || bad "vejas_detect_panics_total=$p"
@@ -374,7 +381,7 @@ o1=$(alerts "$WORK/big.txt" '"id": *1\b'); o3=$(alerts "$WORK/big.txt" '"id": *3
 echo "P4 restore"
 # a run the sequence holds, in the snapshot of a clean stop
 pub vxq.opened '{"event_type":"Opened","id":"a5"}'
-eventually 10 settled detect_seq || bad "a5's Opened was not acked"
+eventually 10 settled detect:seq || bad "a5's Opened was not acked"
 A5_SEQ=$(last_seq vxq.opened)
 stop_rt
 LOG_AT=$(wc -l < "$WORK/rt.log")
@@ -434,7 +441,7 @@ eventually 20 running detect:seq || bad "detect:seq is not running"
 "$NATS" -s "$URL" pub vxq.closed '{"event_type":"Closed","id":"q{{Count}}"}' --count 32 > /dev/null 2>&1
 q_all() { [ "$(ids q)" = 32 ]; }
 eventually 20 q_all || bad "the 32 pairs did not all alert: $(ids q)"
-eventually 10 settled detect_seq || bad "the 64 messages were not all acked"
+eventually 10 settled detect:seq || bad "the 64 messages were not all acked"
 LAST_Q=$(last_seq vxq.closed)
 pub vxq.opened '{"event_type":"Opened","id":"p5","note":"POISON"}'
 pub vxq.opened '{"event_type":"Opened","id":"z5"}'
@@ -453,7 +460,7 @@ assert l['attempts'] == 2, l"; then
 else
   bad "no dead letter for the poison"; diag
 fi
-eventually 10 settled detect_seq || true
+eventually 10 settled detect:seq || true
 z5() { [ "$(alerts "$WORK/seq.txt" '"id": *"z5"')" -ge 1 ]; }
 eventually 10 z5 || true
 t=$(counts_of q)
@@ -482,7 +489,7 @@ for i in 1 2 3 4; do
 done
 r_all() { [ "$(ids r)" = 4 ]; }
 eventually 20 r_all || bad "the 4 pairs did not all alert: $(ids r)"
-eventually 10 settled detect_seq || bad "the 8 messages were not all acked"
+eventually 10 settled detect:seq || bad "the 8 messages were not all acked"
 LAST_R=$(last_seq vxq.closed)
 touch "$WORK/refused"
 pub vxq.opened '{"event_type":"Opened","id":"p6","note":"POISON"}'
@@ -525,7 +532,7 @@ restores=$(restored_since "$LOG_AT")
 last=$(echo "$restores" | awk '{print $NF}')
 [ -n "$LAST_R" ] && [ "${last:-0}" -ge "$LAST_R" ] && ok "the restart after the second panic restored stream seq $last, past the 8 (last at $LAST_R)" \
   || bad "the restores were at stream seq ${restores:-none}; the 8 end at ${LAST_R:-?}"
-eventually 10 settled detect_seq || true
+eventually 10 settled detect:seq || true
 z6() { [ "$(alerts "$WORK/seq.txt" '"id": *"z6"')" -ge 1 ]; }
 eventually 10 z6 || true
 z=$(alerts "$WORK/seq.txt" '"id": *"z6"')
@@ -544,7 +551,7 @@ for i in 1 2 3; do
 done
 u_all() { [ "$(ids u)" = 3 ]; }
 eventually 20 u_all || bad "the 3 pairs did not all alert: $(ids u)"
-eventually 10 settled detect_seq || bad "the 6 messages were not all acked"
+eventually 10 settled detect:seq || bad "the 6 messages were not all acked"
 touch "$WORK/dlq_refused"
 pub vxq.opened 'not an event: u-bad'
 pub vxq.opened '{"event_type":"Opened","id":"p6b","note":"POISON"}'
@@ -656,7 +663,7 @@ for i in 1 2 3; do
 done
 s_live() { [ "$(ids s)" = 3 ]; }
 eventually 20 s_live && ok "the 3 pairs on the stream made again alerted" || bad "the 3 pairs alerted: $(ids s) of them"
-eventually 10 settled detect_seq || bad "the 6 messages were not all acked"
+eventually 10 settled detect:seq || bad "the 6 messages were not all acked"
 # Killed before any snapshot of its own: the next start restores what the
 # start on the stream made again left.
 crash_rt
@@ -671,7 +678,7 @@ if eventually 20 s4; then
 else
   bad "s4, published while the runtime was down, never alerted: the restore was at stream seq $(restored_since "$LOG_AT")"
 fi
-eventually 10 settled detect_seq || bad "the messages were not all acked"
+eventually 10 settled detect:seq || bad "the messages were not all acked"
 stop_rt
 pub vxq.opened '{"event_type":"Opened","id":"s5"}'
 pub vxq.closed '{"event_type":"Closed","id":"s5"}'
@@ -688,7 +695,7 @@ s_down() { [ "$(ids s)" = 6 ]; }
 if eventually 20 s_down; then
   ok "s5 and s6, published while the runtime was down, alerted: the new version started at the ack floor"
 else
-  bad "s5 and s6, published while the runtime was down, never alerted: $(consumer detect_seq)"
+  bad "s5 and s6, published while the runtime was down, never alerted: $(consumer detect:seq)"
 fi
 n=$(alerts "$WORK/seq.txt" '"id": *"s[456]"')
 [ "$n" = 3 ] && ok "s4, s5 and s6 alerted once each" || bad "s4, s5 and s6 alerted $n times in all"

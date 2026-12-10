@@ -211,11 +211,25 @@ the demo, of the book and of the e2e suites give the results they gave.
   the detects page says how to stamp every source.
 
 ### Changed
-- **A detect unit with state runs on one runtime.** Detect units take no
-  lease yet. Two runtimes that run the same unit with state share its
-  consumer, each sees part of its events, and most of its matches are lost
-  without an error. A stateless unit can run on several. The book said to
-  add instances past one process's throughput; it now says this.
+- **A detect unit with state runs under a lease** (ADR-0020, amendment of
+  2026-12-10). Runtimes on one bus can run the same detect units: one runs
+  each unit with state, and the others stand by (`standby` in `/topology`).
+  Two runtimes used to share such a unit's consumer, each saw part of its
+  events, and most of its matches were lost without an error. The holder
+  reads a consumer named after its lease term, `detect-<name>-<term>` where
+  it read `detect_<name>`, which `/topology` names under `consumer`; a new
+  holder deletes the earlier ones, so a runtime that stalled past its lease
+  takes none of the new holder's messages. A clean stop hands the unit over
+  at once, from its last snapshot; a process that ends with no stop, after
+  the TTL, and a lone runtime started again after a `kill -9` waits as long.
+  A reload starts the new version from the snapshot the old one took as it
+  stopped: the two no longer run at once. A unit's snapshots are kept
+  under `<unit>/<term>`, and a start restores the latest term's. A dead letter of
+  an earlier term replays to the unit's current consumer. A stateless unit
+  shares its consumer, `detect_<name>`, as before; a unit edited to keep no
+  more state reads it from where the consumer of its last term stood, and
+  keeps its start when it is made again. A script that names a unit's
+  consumer reads it from `/topology`.
 - **A detect unit takes an event's time from its message's record time**
   (ADR-0044, step 6). The order is now: the message's `Vejas-Time` when
   `Vejas-Time-Source: field` says kafka-in read it from the field its

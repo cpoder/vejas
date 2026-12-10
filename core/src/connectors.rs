@@ -43,7 +43,7 @@ pub use http_client::http_request;
 pub(crate) use http_client::host_of;
 pub use process::{stop_commands, without_runtime_credentials};
 pub use slot::Slot;
-pub use snapshots::{open_state_store, snapshot_get, snapshot_put, Snapshot};
+pub use snapshots::{open_state_store, snapshot_latest, snapshot_object, snapshot_prune, snapshot_put, Snapshot};
 pub use vejas_connector::clock::iso8601_utc;
 pub use vejas_connector::dlq::{dlq_unit_token, emit_to_dlq, ensure_dlq_stream, to_dlq, to_dlq_once, DLQ_STREAM};
 pub use vejas_connector::pull::{ack_wait, fetch_round, hydrate_recent_with, subject_matches};

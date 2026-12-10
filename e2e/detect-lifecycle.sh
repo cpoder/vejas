@@ -11,8 +11,9 @@
 #                   The pairs published on the new stream alert once each, the
 #                   run left open before the delete closes on the new stream,
 #                   and the filter alerts on the new stream's orders
-#   L2 the durable  the sequence's durable alone is deleted while the runtime
-#                   runs: it starts again from its snapshot, and the pairs
+#   L2 the durable  the sequence's consumer alone (the one of its lease term)
+#                   is deleted while the runtime runs, by hand: it still holds
+#                   its lease, and starts again from its snapshot, and the pairs
 #                   published meanwhile alert once each, the run left open
 #                   closes, and the pairs before do not alert again. The
 #                   filter's durable deleted: its orders published meanwhile
@@ -168,8 +169,8 @@ print(u.get('status'), '|', u.get('last_error'))" 2>/dev/null
 }
 watch() { watch_status "$1" "$2" & WATCH_PID=$!; }
 unwatch() { kill "$WATCH_PID" 2>/dev/null; wait "$WATCH_PID" 2>/dev/null; WATCH_PID=""; }
-settled() { # DURABLE: the consumer acked every message it delivered, and none waits
-  "$NATS" -s "$URL" consumer info "$STREAM" "$1" --json 2>/dev/null | python3 -c "
+settled() { # UNIT: the consumer it reads now acked every message it delivered, and none waits
+  "$NATS" -s "$URL" consumer info "$STREAM" "$(unit "$1" consumer)" --json 2>/dev/null | python3 -c "
 import json, sys
 c = json.load(sys.stdin)
 sys.exit(0 if c['num_ack_pending'] == 0 and c['num_pending'] == 0 else 1)"
@@ -203,14 +204,14 @@ echo "L1 the stream deleted and made again while the runtime runs"
 bus l1
 start_rt
 pair p1; pair p2; pair p3; opened keep; order o1
-l1_before() { once l1.txt p1 p2 p3 && once l1-big.txt o1 && settled detect_seq && settled detect_big; }
+l1_before() { once l1.txt p1 p2 p3 && once l1-big.txt o1 && settled detect:seq && settled detect:big; }
 eventually 20 l1_before || bad "before the delete: $(counts l1.txt p1 p2 p3) $(counts l1-big.txt o1)"
 LOG_AT=$(wc -l < "$WORK/rt.log")
 watch detect:seq "$WORK/l1-status"
 remade
 pair q1; pair q2; pair q3; closed keep; order o2
 l1_after() { [ "$(seen l1.txt q3)" -ge 1 ] && [ "$(seen l1.txt keep)" -ge 1 ] && [ "$(seen l1-big.txt o2)" -ge 1 ] \
-  && settled detect_seq && settled detect_big; }
+  && settled detect:seq && settled detect:big; }
 eventually 30 l1_after
 sleep 1
 unwatch
@@ -232,14 +233,14 @@ echo "L2 the durable deleted while the runtime runs"
 bus l2
 start_rt
 pair r1; pair r2; pair r3; opened hold; order o3
-l2_before() { once l2.txt r1 r2 r3 && once l2-big.txt o3 && settled detect_seq && settled detect_big; }
+l2_before() { once l2.txt r1 r2 r3 && once l2-big.txt o3 && settled detect:seq && settled detect:big; }
 eventually 20 l2_before || bad "before the delete: $(counts l2.txt r1 r2 r3) $(counts l2-big.txt o3)"
 watch detect:seq "$WORK/l2-status"
-"$NATS" -s "$URL" consumer rm "$STREAM" detect_seq -f > /dev/null 2>&1 || bad "the sequence's durable was not deleted"
-"$NATS" -s "$URL" consumer rm "$STREAM" detect_big -f > /dev/null 2>&1 || bad "the filter's durable was not deleted"
+"$NATS" -s "$URL" consumer rm "$STREAM" "$(unit detect:seq consumer)" -f > /dev/null 2>&1 || bad "the sequence's consumer was not deleted"
+"$NATS" -s "$URL" consumer rm "$STREAM" "$(unit detect:big consumer)" -f > /dev/null 2>&1 || bad "the filter's durable was not deleted"
 pair s1; pair s2; pair s3; closed hold; order o4
 l2_after() { [ "$(seen l2.txt s3)" -ge 1 ] && [ "$(seen l2.txt hold)" -ge 1 ] && [ "$(seen l2-big.txt o4)" -ge 1 ] \
-  && settled detect_seq && settled detect_big; }
+  && settled detect:seq && settled detect:big; }
 eventually 30 l2_after
 sleep 1
 unwatch
@@ -260,7 +261,7 @@ bus l3
 start_rt
 opened late
 for i in 1 2 3 4 5; do pair "t$i"; done
-l3_before() { once l3.txt t1 t2 t3 t4 t5 && settled detect_seq; }
+l3_before() { once l3.txt t1 t2 t3 t4 t5 && settled detect:seq; }
 eventually 20 l3_before || bad "before the stop: $(counts l3.txt t1 t2 t3 t4 t5)"
 # the last message the sequence acked: the stream ends with t5's alert
 LAST=$("$NATS" -s "$URL" req "\$JS.API.STREAM.MSG.GET.$STREAM" '{"last_by_subj":"vxl.closed"}' --raw 2>/dev/null \
@@ -275,7 +276,7 @@ start_rt
 at=$(restored_since "$LOG_AT")
 [ "$at" = "$LAST" ] && ok "the restore stands for the last message acked, stream seq $LAST" \
   || bad "the restore stands for stream seq '$at', not $LAST, the last message acked"
-eventually 20 settled detect_seq
+eventually 20 settled detect:seq
 l3_late() { [ "$(seen l3.txt late)" -ge 1 ]; }
 eventually 10 l3_late
 sleep 1
@@ -289,7 +290,7 @@ echo "L4 a clean stop while pairs are published, then a start"
 bus l4
 start_rt
 for i in 1 2 3; do pair "v$i"; done
-l4_before() { once l4.txt v1 v2 v3 && settled detect_seq; }
+l4_before() { once l4.txt v1 v2 v3 && settled detect:seq; }
 eventually 20 l4_before || bad "before the stop: $(counts l4.txt v1 v2 v3)"
 LOG_AT=$(wc -l < "$WORK/rt.log")
 # 30 pairs, one after the other, over a second or two: the stop comes
@@ -302,7 +303,7 @@ log_since "$LOG_AT" | matches -F 'detect:seq: it stops: its last snapshot stands
   && ok "the sequence took its last snapshot as it stopped, events arriving" \
   || bad "the sequence took no last snapshot as it stopped: $(log_since "$LOG_AT" | grep -m1 -E 'detect:seq: ' | cut -c1-120)"
 start_rt
-l4_after() { [ "$(seen l4.txt f30)" -ge 1 ] && settled detect_seq; }
+l4_after() { [ "$(seen l4.txt f30)" -ge 1 ] && settled detect:seq; }
 eventually 30 l4_after
 sleep 1
 F=""; for i in $(seq 1 30); do F="$F f$i"; done

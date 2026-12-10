@@ -212,8 +212,10 @@ n=$(grep -c '"unit":"detect:capped"' "$WORK/events.txt")
 [ "$n" -le 1 ] && ok "said once, not per event ($n)" || bad "said $n times in a minute"
 
 echo "L5 reload"
+# the flag first: a feeder started before it stops at its first look
+touch "$WORK/feeding"
 ( i=0; while [ -f "$WORK/feeding" ]; do i=$((i+1)); "$NATS" -s "$URL" pub vxl.login "{\"event_type\":\"Login\",\"user\":\"r$i\"}" > /dev/null 2>&1; done ) &
-FEED_PID=$!; touch "$WORK/feeding"
+FEED_PID=$!
 ( while [ -f "$WORK/feeding" ]; do loss detect:capped runs_dropped; sleep 0.1; done ) > "$WORK/samples.txt" &
 SAMPLE_PID=$!
 for r in 1 2 3 4 5; do

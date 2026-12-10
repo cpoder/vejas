@@ -185,6 +185,15 @@ pub fn queue_key(connector: &str, queue: &str) -> String {
     format!("{connector}_source_{queue}")
 }
 
+/// The key of a unit's lease that names the unit in full: `detect:seq`
+/// gives `detect=3Aseq` ([`token`]). Two unit names never give one key,
+/// where the runtime's unit token gives `detect_a_b` for `detect:a-b` and
+/// `detect:a_b` alike. Its `=` keeps it apart from those tokens, and it has
+/// no dot, as a singleton's key has none.
+pub fn unit_key(unit: &str) -> String {
+    token(unit)
+}
+
 /// The lease bucket, opened.
 #[derive(Clone)]
 pub struct Bucket {
@@ -331,8 +340,10 @@ fn acquire_as(bucket: &Bucket, key: &str, who: &str, id: &str, alive: impl Fn() 
             return None; // dropped: what its thread took meanwhile is released
         }
         // taken, or taken and already lost, which the caller learns from it
-        if share.inner.lost.load(Ordering::SeqCst) || !share.inner.state().held.is_empty() {
-            return Some(Lease { share });
+        let lost = share.inner.lost.load(Ordering::SeqCst);
+        let term = share.inner.state().held.values().next().map(|part| part.taken);
+        if lost || term.is_some() {
+            return Some(Lease { share, term: term.unwrap_or(0) });
         }
         thread::sleep(TICK);
     }
@@ -342,14 +353,39 @@ fn acquire_as(bucket: &Bucket, key: &str, who: &str, id: &str, alive: impl Fn() 
 /// it; dropping it releases it, so that a stand-by takes it at once.
 pub struct Lease {
     share: Share,
+    /// The revision its key was taken at ([`Lease::term`]).
+    term: u64,
 }
 
 impl Lease {
+    /// The revision the key was taken at, which names this holding: the
+    /// bucket numbers each write once, so a later holding of the key, by
+    /// any instance, has a higher one, as long as the bucket is not made
+    /// again. 0 for a lease lost before it was taken, which [`Lease::lost`]
+    /// says. A unit fences with it what a holder that stalled past its TTL
+    /// could still reach: a detect unit names its consumer and its snapshot
+    /// after it.
+    pub fn term(&self) -> u64 {
+        self.term
+    }
+
     /// True once the lease is lost: another instance holds it, or it aged
     /// out while this one stalled. The unit stops, and stands by again with
     /// [`stand_by`].
     pub fn lost(&self) -> bool {
         self.share.inner.lost.load(Ordering::SeqCst)
+    }
+
+    /// Renew the lease now, and say whether it holds: false once it is lost,
+    /// which [`Lease::lost`] then says too. One write of its key, which waits
+    /// for a renewal already on the bus ([`Share::renew`]): for a holder that
+    /// must know at once, such as one whose next holder may have deleted what
+    /// it reads.
+    pub fn fence(&self) -> bool {
+        let Some(held) = self.share.running().into_iter().next() else {
+            return false;
+        };
+        self.share.renew(held)
     }
 
     /// [`Lease::lost`], for another thread to ask. Once the lease is dropped
@@ -1846,8 +1882,44 @@ mod tests {
         bucket.kv.get(key).unwrap().map(|value| String::from_utf8_lossy(&value).into_owned())
     }
 
+    /// A unit's key names it in full: units whose runtime token is one have
+    /// keys of their own, apart from every token and from a share's keys.
+    #[test]
+    fn a_units_key_names_it_in_full() {
+        assert_eq!(unit_key("detect:seq"), "detect=3Aseq");
+        let names = ["detect:a-b", "detect:a_b", "detect:a.b", "detect:pkg:x", "detect:pkg_x"];
+        let keys: BTreeSet<String> = names.iter().map(|name| unit_key(name)).collect();
+        assert_eq!(keys.len(), names.len(), "{keys:?}");
+        for key in &keys {
+            assert!(!key.contains('.') && key.contains('='), "{key}");
+        }
+    }
+
     // Against a real server, like every test that needs one: excluded from the
     // default run. Run: cargo test lease::tests -- --ignored
+
+    /// A lease names its holding by the revision its key was taken at, which
+    /// its renewals leave as it is: a later holding, by another instance or
+    /// by the same one, has a higher one.
+    #[test]
+    #[ignore]
+    fn a_later_holding_of_a_key_has_a_higher_term() {
+        let server = Server::start();
+        let bucket = bucket(&server, 2);
+        let a = acquire_as(&bucket, "unit_t", "test", "A", || true).expect("A holds it");
+        let first = a.term();
+        assert!(first > 0, "a term is a revision of the bucket");
+        thread::sleep(Duration::from_millis(1500));
+        assert!(!a.lost(), "renewed");
+        assert_eq!(a.term(), first, "a renewal keeps the term");
+        drop(a);
+        let b = acquire_as(&bucket, "unit_t", "test", "B", || true).expect("B holds it after the release");
+        assert!(b.term() > first, "{first} then {}", b.term());
+        let second = b.term();
+        drop(b);
+        let again = acquire_as(&bucket, "unit_t", "test", "A", || true).expect("A holds it again");
+        assert!(again.term() > second, "{second} then {}", again.term());
+    }
 
     #[test]
     #[ignore]
