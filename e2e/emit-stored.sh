@@ -162,7 +162,7 @@ accounts: {
   A: {
     jetstream: enabled
     users: [
-      {user: rt, password: rt, permissions: { publish: { allow: [">"], deny: ["\$JS.ACK.VEJAS.detect_guard.>"] }, subscribe: { allow: [">"] } }},
+      {user: rt, password: rt, permissions: { publish: { allow: [">"], deny: ["\$JS.ACK.VEJAS.*.>"] }, subscribe: { allow: [">"] } }},
       {user: admin, password: admin}
     ]
   }
@@ -209,7 +209,9 @@ auth 00:00 10.0.0.1 failure 1.0
 auth 00:10 10.0.0.1 failure 1.0
 auth 00:20 10.0.0.2 success 500.0
 sleep 4   # four ack waits: each message is delivered again
-D=$(nats -s $ADMIN consumer info VEJAS detect_guard --json 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin)["delivered"]["consumer_seq"])')
+# the consumer of the unit's holding of its lease, as /topology names it
+GUARD=$(curl -s "$H/topology" | python3 -c 'import json,sys; print(next(d["consumer"] for d in json.load(sys.stdin)["detects"] if d["name"] == "detect:guard"))' 2>/dev/null)
+D=$(nats -s $ADMIN consumer info VEJAS "$GUARD" --json 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin)["delivered"]["consumer_seq"])')
 echo "── a detect unit whose messages come back"
 [ "${D:-0}" -gt 6 ] && ok "the server delivered the three messages $D times, its acks denied" || ko "deliveries: '${D:-none}', the acks were not denied"
 auth 06:00 10.0.0.9 success 1.0   # closes 10.0.0.1's window, in event time

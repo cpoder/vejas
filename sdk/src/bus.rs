@@ -1695,6 +1695,19 @@ pub struct StreamState {
 /// as the sequence below the start asked for, too high. That is a known
 /// limit, for a consumer an earlier runtime made: the detect supervisor, the
 /// one reader of this floor, now makes its consumers at the end instead.
+/// The stream sequence up to which the consumer `info` describes, as the
+/// server answers [`JetStream::consumer_info`] or lists it
+/// ([`JetStream::consumers`]), has acked everything ([`floor_of`]).
+pub fn consumer_floor(info: &Value) -> u64 {
+    floor_of(info)
+}
+
+/// When the server made the consumer `info` describes. None from a server
+/// that does not say.
+pub fn consumer_created(info: &Value) -> Option<std::time::SystemTime> {
+    info["created"].as_str().and_then(utc)
+}
+
 fn floor_of(info: &Value) -> u64 {
     let acked = info["ack_floor"]["stream_seq"].as_u64().unwrap_or(0);
     if acked > 0 {
@@ -2115,6 +2128,23 @@ impl JetStream {
         start_seq: Option<u64>,
         max_ack_pending: Option<i64>,
     ) -> Result<(), String> {
+        self.create_pull_consumer_as(stream, durable, filters, ack_wait, start_seq, max_ack_pending, &[])
+    }
+
+    /// The same, with `metadata` in its config, which the server keeps and
+    /// [`JetStream::consumers`] gives back (NATS 2.10 or newer): what a
+    /// consumer is for, where its name cannot say it alone.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_pull_consumer_as(
+        &self,
+        stream: &str,
+        durable: &str,
+        filters: &[String],
+        ack_wait: Duration,
+        start_seq: Option<u64>,
+        max_ack_pending: Option<i64>,
+        metadata: &[(&str, &str)],
+    ) -> Result<(), String> {
         let mut config = json!({
             "durable_name": durable,
             "ack_policy": "explicit",
@@ -2131,6 +2161,9 @@ impl JetStream {
         }
         if let Some(max) = max_ack_pending {
             config["max_ack_pending"] = Value::from(max);
+        }
+        if !metadata.is_empty() {
+            config["metadata"] = metadata.iter().map(|(k, v)| (k.to_string(), Value::from(*v))).collect();
         }
         match filters {
             [one] => config["filter_subject"] = Value::String(one.clone()),
@@ -2168,6 +2201,22 @@ impl JetStream {
     pub fn stream_clock(&self, stream: &str) -> Result<Option<std::time::SystemTime>, String> {
         let info = self.api(format!("STREAM.INFO.{stream}"), Bytes::new())?;
         Ok(info["ts"].as_str().and_then(utc))
+    }
+
+    /// The consumers of `stream`, as the server describes each one (its
+    /// `name`, its `config`, its state), every page of them.
+    pub fn consumers(&self, stream: &str) -> Result<Vec<Value>, String> {
+        let mut all: Vec<Value> = Vec::new();
+        loop {
+            let body = json!({ "offset": all.len() }).to_string();
+            let page = self.api(format!("CONSUMER.LIST.{stream}"), body.into())?;
+            let got = page["consumers"].as_array().cloned().unwrap_or_default();
+            let more = !got.is_empty();
+            all.extend(got);
+            if !more || all.len() as u64 >= page["total"].as_u64().unwrap_or(0) {
+                return Ok(all);
+            }
+        }
     }
 
     pub fn delete_consumer(&self, stream: &str, consumer: &str) -> Result<(), String> {
@@ -2758,6 +2807,13 @@ pub enum KvWrite {
 
 // ───────────────────────── objects ─────────────────────────
 
+/// An object of a bucket, as [`Objects::list`] describes it.
+#[derive(Clone, Debug, Default)]
+pub struct ObjectEntry {
+    pub name: String,
+    pub metadata: HashMap<String, String>,
+}
+
 /// A JetStream object bucket.
 #[derive(Clone)]
 pub struct Objects {
@@ -2765,10 +2821,41 @@ pub struct Objects {
 }
 
 impl Objects {
-    pub fn put(&self, name: &str, mut bytes: &[u8]) -> Result<(), String> {
-        wait(self.store.put(name, &mut bytes))
+    pub fn put(&self, name: &str, bytes: &[u8]) -> Result<(), String> {
+        self.put_with(name, bytes, &[])
+    }
+
+    /// Store an object with `metadata`, which [`Objects::list`] reads back
+    /// with its name, without its bytes.
+    pub fn put_with(&self, name: &str, mut bytes: &[u8], metadata: &[(&str, &str)]) -> Result<(), String> {
+        let meta = object_store::ObjectMetadata {
+            name: name.to_string(),
+            metadata: metadata.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+            ..Default::default()
+        };
+        wait(self.store.put(meta, &mut bytes))
             .map(|_| ())
             .map_err(|e| e.to_string())
+    }
+
+    /// The objects the bucket holds, each with the metadata it was stored
+    /// with ([`Objects::put_with`]): one read of their descriptions, none of
+    /// their bytes.
+    pub fn list(&self) -> Result<Vec<ObjectEntry>, String> {
+        wait(async {
+            let mut list = self.store.list().await.map_err(|e| e.to_string())?;
+            let mut all = Vec::new();
+            while let Some(info) = list.next().await {
+                let info = info.map_err(|e| e.to_string())?;
+                all.push(ObjectEntry { name: info.name, metadata: info.metadata });
+            }
+            Ok(all)
+        })
+    }
+
+    /// Delete the object `name`.
+    pub fn delete(&self, name: &str) -> Result<(), String> {
+        wait(self.store.delete(name)).map_err(|e| e.to_string())
     }
 
     /// The object's bytes, or `None` if there is no such object.
@@ -3824,6 +3911,69 @@ pub(crate) mod live {
         let info = js.api("CONSUMER.INFO.T.d".into(), Bytes::new()).unwrap();
         assert_eq!(info["num_ack_pending"], 1);
         message.ack().unwrap();
+    }
+
+    /// Every consumer of a stream is listed, past a page of the server's,
+    /// with the metadata it was made with.
+    #[test]
+    #[ignore]
+    fn a_consumer_of_a_stream_is_listed_with_its_metadata() {
+        let server = Server::start();
+        let js = connect(&server.url()).unwrap().jetstream();
+        js.add_stream(&StreamConfig {
+            name: "T".into(),
+            subjects: vec!["t.>".into()],
+            ..Default::default()
+        })
+        .unwrap();
+        let filter = ["t.in".to_string()];
+        assert!(js.consumers("T").unwrap().is_empty(), "none yet");
+        for n in 0..300 {
+            js.create_pull_consumer("T", &format!("c{n}"), &filter, Duration::from_secs(30), None).unwrap();
+        }
+        js.create_pull_consumer_as("T", "detect-seq-41-00ff", &filter, Duration::from_secs(30), Some(1), None, &[("vejas_unit", "detect:seq"), ("vejas_term", "41-00ff")])
+            .unwrap();
+        let all = js.consumers("T").unwrap();
+        assert_eq!(all.len(), 301, "past the server's page of 256");
+        let tagged: Vec<&Value> = all.iter().filter(|c| c["config"]["metadata"]["vejas_unit"] == "detect:seq").collect();
+        assert_eq!(tagged.len(), 1);
+        assert_eq!(tagged[0]["name"], "detect-seq-41-00ff");
+        assert_eq!(tagged[0]["config"]["metadata"]["vejas_term"], "41-00ff");
+        // listed with what the floor and the age are read from
+        assert_eq!(consumer_floor(tagged[0]), 0);
+        assert!(consumer_created(tagged[0]).is_some(), "{}", tagged[0]["created"]);
+    }
+
+    /// An object store's objects, listed with the metadata each was stored
+    /// with, and one of them deleted.
+    #[test]
+    #[ignore]
+    fn objects_are_listed_with_their_metadata_and_deleted() {
+        let server = Server::start();
+        let js = connect(&server.url()).unwrap().jetstream();
+        let store = js.object_store("S").unwrap();
+        assert!(store.list().unwrap().is_empty(), "an empty store lists nothing");
+        store.put("detect:seq", b"plain").unwrap();
+        store.put_with("detect:seq/41-00ff", b"held", &[("vejas_seq", "12")]).unwrap();
+        store.put("detect:other", b"another unit").unwrap();
+        let names = |store: &Objects| {
+            let mut names: Vec<String> = store.list().unwrap().into_iter().map(|o| o.name).collect();
+            names.sort();
+            names
+        };
+        assert_eq!(names(&store), ["detect:other", "detect:seq", "detect:seq/41-00ff"]);
+        let seq_of = |store: &Objects, name: &str| {
+            store.list().unwrap().into_iter().find(|o| o.name == name).and_then(|o| o.metadata.get("vejas_seq").cloned())
+        };
+        assert_eq!(seq_of(&store, "detect:seq/41-00ff").as_deref(), Some("12"));
+        assert_eq!(seq_of(&store, "detect:seq"), None, "stored without");
+        // stored again: the metadata is the new one's
+        store.put_with("detect:seq/41-00ff", b"later", &[("vejas_seq", "40")]).unwrap();
+        assert_eq!(seq_of(&store, "detect:seq/41-00ff").as_deref(), Some("40"));
+        store.delete("detect:seq").unwrap();
+        assert_eq!(names(&store), ["detect:other", "detect:seq/41-00ff"], "a deleted object is not listed");
+        assert_eq!(store.get("detect:seq").unwrap(), None);
+        assert_eq!(store.get("detect:seq/41-00ff").unwrap().as_deref(), Some(b"later".as_slice()));
     }
 
     #[test]

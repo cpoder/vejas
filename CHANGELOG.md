@@ -211,11 +211,48 @@ the demo, of the book and of the e2e suites give the results they gave.
   the detects page says how to stamp every source.
 
 ### Changed
-- **A detect unit with state runs on one runtime.** Detect units take no
-  lease yet. Two runtimes that run the same unit with state share its
-  consumer, each sees part of its events, and most of its matches are lost
-  without an error. A stateless unit can run on several. The book said to
-  add instances past one process's throughput; it now says this.
+- **A detect unit with state runs under a lease** (ADR-0020, amendment of
+  2026-12-10). Runtimes on one bus can run the same detect units: one runs
+  each unit with state, and the others stand by (`standby` in
+  `/topology`). Two runtimes used to share such a unit's consumer, each
+  saw part of its events, and most of its matches were lost without an
+  error. The holder reads a consumer named after its holding of the key,
+  `detect-<name>-<revision>-<random>` where it read `detect_<name>`, which
+  `/topology` names under `consumer`; no two holdings share a name, even
+  when the lease bucket is made again. A new holder notes where each of
+  the unit's consumers acked, then deletes all but its own, so a runtime
+  that stalled past its lease takes none of the new holder's messages. A
+  clean stop hands the unit over at once, from its last snapshot; a
+  process that ends with no stop, after the TTL, and a lone runtime
+  started again after a `kill -9` waits as long. A reload starts the new
+  version from the snapshot the old one took as it stopped: the two no
+  longer run at once. A unit's snapshots are kept under
+  `<unit>/<holding>`, with where each stands in the object's metadata; a
+  start restores the one of its version that stands furthest on the
+  stream, and of those at one place the one taken last, and a holder that
+  still holds its key deletes those behind the first it stores and those
+  at its place taken before it, so a unit that stands still, a timer's
+  alone or one whose stream is quiet, keeps one or two. An object of a
+  unit's name that holds no snapshot is left aside, and the log says so.
+  With none of its version, a holder starts after the
+  furthest point the unit reached on the stream: the furthest snapshot of
+  any version, and the furthest ack of its consumers. A holder that loses
+  its lease while it runs leaves its consumer for the next one to read. A
+  dead letter replays to the consumer that reads the unit now. A stateless
+  unit shares its consumer, `detect_<name>`, as before; a unit edited to
+  keep no more state starts it after the furthest point the unit reached,
+  and keeps its start when it is made again. A runtime that runs a unit
+  unleased deletes no consumer and no snapshot of a holding. A script that
+  names a unit's consumer reads it from `/topology`. To upgrade, stop
+  every runtime of an earlier release before the first upgraded one
+  starts: an earlier release runs the unit on its durable, which an
+  upgraded runtime deletes as it takes the key, and then reads the stream
+  again from its start. A NATS user with a publish allow-list needs
+  `$JS.API.CONSUMER.LIST.<stream>` on it (`$JS.API.CONSUMER.LIST.VEJAS`
+  by default): a unit with state lists the stream's consumers at each
+  start, and without it does not start, with why in `/topology`; a
+  stateless unit then reads its durable alone, as before, and the log
+  says so.
 - **A detect unit takes an event's time from its message's record time**
   (ADR-0044, step 6). The order is now: the message's `Vejas-Time` when
   `Vejas-Time-Source: field` says kafka-in read it from the field its
@@ -622,6 +659,23 @@ the demo, of the book and of the e2e suites give the results they gave.
   event completes are now emitted in the order their sequences opened.
 
 ### Fixed
+- **A singleton runs again once its lease bucket is deleted** (ADR-0020).
+  When `VEJAS_LEASES` was deleted while no instance held a singleton's
+  key, every instance kept trying to take the key in the bucket that was
+  gone, with nothing on its log, until it was started again. The instance
+  that stands by now says the bucket is gone, makes it again, and takes
+  the key: the singleton sources (interval, poll, exec, stream, MQTT), the
+  IBM MQ and AMQP bridges, and detect units with state alike. A renewal
+  that goes out past the holder's deadline now counts the lease lost
+  whatever its answer.
+- **Two units whose names give the same durable are not loaded.**
+  `detect:pkg:x` and `detect:pkg_x` both read `detect_pkg_x`, as do two
+  flows named so: each took part of the other's messages. Neither is
+  loaded now when both read the bus, a flow with a `source` or a detect
+  unit with a `.from()`; `/topology` lists each as `failed`, with why, and
+  the log says it once. A flow not loaded serves no api route and no
+  tool. A flow that only answers its api, or a detect unit of timers
+  alone, reads no durable, and runs as before.
 - **A detect unit that starts without a snapshot to restore keeps its
   place in the stream.** A unit with state that has no snapshot of its
   version to restore (on its first start with a new version, or when its

@@ -128,9 +128,16 @@ last_seq() {
   "$NATS" -s "$URL" stream info "$STREAM" --json 2>/dev/null \
     | python3 -c "import json, sys; print(json.load(sys.stdin)['state']['last_seq'])"
 }
+# consumer: the consumer the sequence reads now, as /topology says (the one of
+# its holding of its lease)
+consumer() {
+  curl -s "$API/topology" | python3 -c "
+import json, sys
+print(next((d.get('consumer') or '' for d in json.load(sys.stdin)['detects'] if d['name'] == 'detect:seq'), ''))" 2>/dev/null
+}
 # settled: the sequence's consumer acked every message it delivered, and none waits
 settled() {
-  "$NATS" -s "$URL" consumer info "$STREAM" detect_seq --json 2>/dev/null | python3 -c "
+  "$NATS" -s "$URL" consumer info "$STREAM" "$(consumer)" --json 2>/dev/null | python3 -c "
 import json, sys
 c = json.load(sys.stdin)
 sys.exit(0 if c['num_ack_pending'] == 0 and c['num_pending'] == 0 else 1)"

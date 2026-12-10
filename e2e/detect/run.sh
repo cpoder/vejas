@@ -358,10 +358,14 @@ stream Stale = Unshipped
 VPL
 
 start_nats() { "$NATSD" -js -sd "$WORK/js" -a 127.0.0.1 -p "$NATS_P" > /dev/null 2>&1 & NATS_PID=$!; sleep 0.5; }
+# A unit with state runs under its lease (ADR-0020): after a kill -9, the
+# runtime started again takes it once the key of the one killed aged out, the
+# TTL after its last renewal, 2 s here. D11 and D12 wait 2.5 s before they
+# start it again, and their units start at once, as with no lease.
 start_rt() {
   VEJAS_ROOT="$ROOT" NATS_URL="$URL" VEJAS_STREAM=TTEST VEJAS_SUBJECT_ROOT=vxt \
     VEJAS_HTTP_ADDR="127.0.0.1:$HTTP_P" VEJAS_ACK_WAIT_SECS=1 VEJAS_SNAPSHOT_SECS="${SNAP_SECS:-1}" \
-    VEJAS_IDLE_CLOSE_SECS=1 \
+    VEJAS_IDLE_CLOSE_SECS=1 VEJAS_LEASE_TTL_SECS=2 \
     "$BIN" >> "$WORK/rt.log" 2>&1 &
   RT_PID=$!
   until curl -sf -o /dev/null "http://127.0.0.1:$HTTP_P/healthz"; do sleep 0.05; done
@@ -472,7 +476,9 @@ lateral_round() {
 diag_lateral() {
   echo "    received $(grep -c '^{' "$WORK/lateral.txt") alert lines; first 3:"; head -3 "$WORK/lateral.txt" | sed 's/^/      /'
   echo "    unit metrics:"; curl -s "http://127.0.0.1:$HTTP_P/metrics" | grep -E '^vejas_(events_processed|emits_published|fetch_rounds|dead_letter)[a-z_]*\{unit="detect:lateral"' | sed 's/^/      /'
-  "$NATS" -s "$URL" consumer info TTEST detect_lateral 2>/dev/null | grep -E 'Filter|Unprocessed|Ack Pending|Redelivered' | sed 's/^/      /'
+  local consumer
+  consumer=$(curl -s "http://127.0.0.1:$HTTP_P/topology" | python3 -c 'import json,sys; print(next((d.get("consumer") or "" for d in json.load(sys.stdin)["detects"] if d["name"] == "detect:lateral"), ""))' 2>/dev/null)
+  "$NATS" -s "$URL" consumer info TTEST "$consumer" 2>/dev/null | grep -E 'Filter|Unprocessed|Ack Pending|Redelivered' | sed 's/^/      /'
 }
 lateral_round live 0 10
 [ "$got" -eq "$M" ] && ok "$M pairs within 2m matched once each; 5 pairs 3m apart did not (consumed as published)" || { bad "live: expected $M lateral alerts, got $got"; diag_lateral; }

@@ -15,6 +15,8 @@ VEJAS_CLUSTER=1
 | Flows, sinks | **All N run** — a shared JetStream durable load-balances | Competing consumers: each message goes to exactly one instance |
 | `http-in` | **All N run** behind your load balancer | Each has its own listener; ingestion is stateless |
 | Singleton sources (`interval`, `poll`, `exec`, `stream`, `mqtt`) | **Exactly one runs** | N timers/getters would produce N× the events |
+| Detect units without state (a filter, a threshold) | **All N run** on a shared durable | Competing consumers, as for flows |
+| Detect units with state (`->`, windows, joins, timers) | **Exactly one runs**, under a lease | N instances would each see part of the events and lose matches |
 
 A singleton source takes a **lease** in a JetStream KV bucket
 (`VEJAS_LEASES`) before it runs:
@@ -55,6 +57,13 @@ which can change the order of its messages and duplicates none, since a
 source publishes a message before it takes it off the queue. These are the
 bounded duplicates of ADR-0020: at-least-once stays the contract.
 
+A detect unit with state takes a lease of its own in the same bucket, under
+its full name (`detect=3Aseq` for `detect:seq`), and stands by as a
+singleton does. Its holder reads a consumer named after its holding of
+the key, which the next holder deletes, so an instance that stalled past
+its lease takes none of the next holder's messages: see
+[Detects, several runtimes](../concepts/detects.md#several-runtimes).
+
 In a cluster, a singleton never runs without its lease. When the bucket
 cannot be opened (the bus is connected but does not answer, say), the
 instance stands by, tries again every second, and says so once:
@@ -62,7 +71,10 @@ instance stands by, tries again every second, and says so once:
 never runs without its lease`. Without `VEJAS_CLUSTER`, a single instance
 runs the unit without a lease, as it always has, and the log says `running
 unleased`. The IBM MQ and AMQP connectors follow the same rule, and after a
-lost lease they stand by again rather than exit.
+lost lease they stand by again rather than exit. When the bucket is deleted
+while no instance holds a unit's key, the instance that stands by says
+`the bucket VEJAS_LEASES is gone, so no instance can take the lease: it is
+made again`, makes it again, and takes the key.
 
 ## Rolling a deploy with no loss
 
@@ -83,6 +95,12 @@ survivor.
 ([benchmarks](../reference/benchmarks.md).) Graceful shutdown rides
 `SIGTERM` (a k8s rolling restart): the lease hands off, in-flight work
 drains, the instance exits.
+
+**An upgrade to detect units under a lease.** For this upgrade, stop
+every earlier runtime first, then start the upgraded ones: in a rolling
+restart, an earlier runtime would read a unit's durable, which an
+upgraded runtime deletes as it takes the unit's key. See
+[Detects, several runtimes](../concepts/detects.md#several-runtimes).
 
 **A deploy that changes the proposal queue.** While a deploy rolls, the
 instances of two releases share one queue, and only the newer one keeps

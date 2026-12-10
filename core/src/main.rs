@@ -81,6 +81,11 @@ struct ProcState {
     /// While the flow holds its message because a system is down (ADR-0040):
     /// the service, since when, the last error, the probes, the next one.
     hold: Option<Value>,
+    /// The consumer a detect unit reads now: under a lease, its holding's
+    /// (`detect-seq-41-9f3a2c1b0e7d6a54`), which a new holder makes again
+    /// under another name. None while it stands by, and for a unit that
+    /// reads none.
+    consumer: Option<String>,
 }
 
 struct Handle {
@@ -5777,7 +5782,8 @@ fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
             break;
         }
         let began = Instant::now();
-        let attempt = caught(|| -> Result<(), String> {
+        let attempt = caught(|| -> Result<Ended, String> {
+            after_the_attempt_stopping(&handle.spec.name);
             let src = fs::read_to_string(&handle.spec.path).map_err(|e| e.to_string())?;
             let mut program = compile_detect(&src)?;
             if let Some(max) = detect_max_runs() {
@@ -5845,9 +5851,53 @@ fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
             // A timer's schedule is state too: a restart resumes it where it
             // was rather than from the restart.
             let stateful = timed || program_is_stateful(&program);
-            let store = if stateful { connectors::open_state_store(&js) } else { None };
-            // A clean stop waits for the last snapshot of this attempt.
-            let _owing = store.as_ref().map(|_| Owing::new(&handle.spec.name));
+            // A clean stop waits for the last snapshot of this attempt, then
+            // for the release of its lease: `lease`, made after this, is
+            // dropped before it.
+            let _owing = stateful.then(|| Owing::new(&handle.spec.name));
+            // A unit with state runs on one instance at a time (ADR-0020,
+            // amendment of 2026-12-10): it stands by until it holds its key
+            // in VEJAS_LEASES, as a singleton source does. Two instances that
+            // both fed it would each see part of its events, and most of its
+            // matches would be lost. In a cluster it never runs without its
+            // key; alone, with no bucket, it runs unleased and the lease
+            // module says so. A stateless unit shares its consumer with the
+            // other instances that run it, with no lease.
+            let lease = if stateful {
+                set_state(&handle, |st| {
+                    st.status = "standby".into();
+                    st.consumer = None;
+                });
+                let unit = handle.clone();
+                let alive = move || RUNNING.load(Ordering::SeqCst) && !unit.stop.load(Ordering::SeqCst);
+                match lease::stand_by(&js, &lease::unit_key(&handle.spec.name), "vejas", alive) {
+                    Some(lease::Singleton::Leased(held)) => Some(held),
+                    Some(lease::Singleton::Unleased) => None,
+                    None => return Ok(Ended::Stopped),
+                }
+            } else {
+                None
+            };
+            // Once the lease is lost, the unit feeds nothing more: another
+            // instance may hold it, and feed the same messages.
+            let lease_lost = || lease.as_ref().is_some_and(|held| held.lost());
+            // taken and lost at once: it has no holding to read or keep under
+            if lease_lost() {
+                return Ok(Ended::LeaseLost);
+            }
+            // What names this holding of the lease, its own and no other's:
+            // its consumer and its snapshot's object are named after it.
+            let holding = lease.as_ref().map(|held| held.holding().to_string());
+            let store = if stateful {
+                connectors::open_state_store(&js).map(|objects| SnapshotStore {
+                    objects,
+                    object: connectors::snapshot_object(&handle.spec.name, holding.as_deref()),
+                    lease: lease.as_ref(),
+                    pruned: std::cell::Cell::new(false),
+                })
+            } else {
+                None
+            };
             if stateful && store.is_none() {
                 eprintln!(
                     "[vejas] {}: no snapshot store: open sequences are lost on a crash",
@@ -5862,8 +5912,24 @@ fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
             // The timers' clock: never earlier than this, or they stall (see
             // `ClockWatch`). Read off the snapshot restored, else the start.
             let mut timers_clock: Option<varpulis_engine::DateTime<varpulis_engine::Utc>> = None;
+            // The unit's snapshots, each where it stands, of every holding
+            // and version: read once, without their bytes.
+            let heads = match &store {
+                Some(store) => connectors::snapshot_heads(&store.objects, &handle.spec.name)?,
+                None => Vec::new(),
+            };
             if let Some(store) = &store {
-                match connectors::snapshot_get(store, &handle.spec.name)? {
+                // The furthest of this version's is restored, whichever
+                // holding stored it (`connectors::restore_choice`). Else the
+                // furthest of another version's says what is dropped.
+                let chosen = connectors::restore_choice(&heads, &version).or_else(|| connectors::furthest_other(&heads, &version));
+                let snap = match chosen {
+                    Some(head) => Some(connectors::snapshot_get(&store.objects, &head.object)?.ok_or_else(|| {
+                        format!("its snapshot {} is gone since it was listed: the start tries again", head.object)
+                    })?),
+                    None => None,
+                };
+                match snap {
                     Some(snap) if *snap.version == *version && !guard.drops(&SnapshotMark::of(&snap)) => {
                         guard.restoring = Some(SnapshotMark::of(&snap));
                         #[cfg(feature = "test-faults")]
@@ -5943,15 +6009,66 @@ fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
                 _ => false,
             };
             // A program with state has its consumer made again at each start,
-            // after what its engine holds: the snapshot's sequence, else the
-            // ack floor. A message the consumer delivers a second time is then
-            // one this engine took in, and it is not fed again (see the batch
-            // below). A stateless program keeps its consumer, which other
-            // instances may share: a message delivered again alerts again.
+            // after what its engine holds: the snapshot's sequence, else where
+            // the unit's readers got to (below). A message the consumer
+            // delivers a second time is then one this engine took in, and it
+            // is not fed again (see the batch below). A stateless program
+            // keeps its consumer, which other instances may share: a message
+            // delivered again alerts again.
+            //
+            // Under a lease, the consumer is its holding's own
+            // (`holding_consumer`), and the unit deletes every other one it
+            // read, once it is sure it holds its key. A holder that stalled
+            // past its lease, and wakes, pulls and acks on a consumer that
+            // is gone: never on this one, whose messages it would take from
+            // this holder. Without a lease it is the durable, as before
+            // leases.
+            let consumer = match &holding {
+                Some(holding) => holding_consumer(&durable, holding),
+                None => durable.clone(),
+            };
+            // Every consumer the unit read, with where each acked: those its
+            // metadata names, of any holding and version, and its durable.
+            // Read before any of them goes. For a unit with state, a listing
+            // that fails fails the attempt, which starts again: the unit never
+            // starts where it cannot tell what its readers acked. A stateless
+            // unit reads its durable alone, as it did before units with state
+            // took a lease, and says so: it then deletes no consumer a version
+            // with state left, and where it has no durable yet, it starts
+            // after the furthest snapshot alone.
+            let theirs = match js.consumers(&stream) {
+                Ok(all) => unit_consumers(&all, &handle.spec.name, &durable),
+                Err(e) if stateful => {
+                    return Err(format!(
+                        "the consumers of {stream} cannot be listed ({e}): a unit with state lists them at each \
+                         start, which takes the permission to publish to $JS.API.CONSUMER.LIST.{stream}"
+                    ))
+                }
+                Err(e) => {
+                    eprintln!(
+                        "[vejas] {}: the consumers of {stream} cannot be listed ({e}): it reads its durable {durable} \
+                         alone, as before units with state took a lease (to list them takes the permission to \
+                         publish to $JS.API.CONSUMER.LIST.{stream})",
+                        handle.spec.name
+                    );
+                    let info: Vec<Value> = js.consumer_info(&stream, &durable).ok().into_iter().collect();
+                    unit_consumers(&info, &handle.spec.name, &durable)
+                }
+            };
+            // Where the unit's readers got to on the stream as it is now: the
+            // furthest sequence of it a snapshot stands for, of any version,
+            // and the furthest a consumer of the unit acked, of any holding.
+            // A start that restores nothing begins after it: a holder that
+            // lost its lease leaves its consumer to tell it, and what was
+            // read before it is not read again.
+            let known: Option<u64> = connectors::furthest_seq(&heads, bus_now.and_then(|st| st.created))
+                .into_iter()
+                .chain(theirs.iter().map(|c| c.floor))
+                .max();
             let start = match resume_seq {
                 Some(_) if remade => Some(bus_now.map_or(1, |st| st.first_seq.max(1))),
                 Some(seq) => Some(seq),
-                None if stateful && consumes => js.ack_floor(&stream, &durable).ok().map(|floor| floor + 1),
+                None if stateful && consumes => known.map(|seq| seq + 1),
                 None => None,
             };
             // A snapshot of a stream made again since that does not name its
@@ -5981,6 +6098,54 @@ fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
             // The stream the snapshots of this attempt stand for: the one read
             // above, else the one the snapshot named.
             let stream_created = bus_now.and_then(|st| st.created).or(snapshot_stream);
+            // A unit with state names itself in its consumer's metadata, and
+            // its holding under a lease: the next holder finds by them the
+            // consumers it reads the floors of and deletes, and a replay of a
+            // dead letter the consumer that reads now.
+            let mut metadata: Vec<(&str, &str)> = Vec::new();
+            if stateful {
+                metadata.push(("vejas_unit", &handle.spec.name));
+            }
+            if let Some(holding) = &holding {
+                metadata.push(("vejas_term", holding));
+            }
+            let create = |start: Option<u64>| {
+                js.create_pull_consumer_as(&stream, &consumer, &filters, connectors::ack_wait(), start, None, &metadata)
+            };
+            // A stateless unit's durable is made again with the start it has,
+            // which the server cannot change: it keeps its place, and takes
+            // the unit's subjects as they are now. Where there is none yet,
+            // and a version with state read the stream, it starts after where
+            // the unit's readers got to, not from the stream's first message:
+            // the unit alerts on what came since, as the version before would
+            // have. Another runtime that still runs that version stands by,
+            // or has its consumer made again.
+            let kept_from = if stateful || !consumes {
+                None
+            } else if theirs.iter().any(|c| c.name == durable) {
+                js.consumer_info(&stream, &durable)
+                    .ok()
+                    .filter(|info| info["config"]["deliver_policy"] == "by_start_sequence")
+                    .and_then(|info| info["config"]["opt_start_seq"].as_u64())
+            } else {
+                // the snapshots a version with state left of the stream as
+                // it is now, which a stateless unit reads none of otherwise
+                let now = js.stream_state(&stream).ok().and_then(|st| st.created);
+                let kept = js.stream_state_if_any(&format!("OBJ_{}", connectors::DETECT_STATE_BUCKET)).ok().flatten().is_some();
+                let heads = match kept.then(|| connectors::open_state_store(&js)).flatten() {
+                    Some(objects) => connectors::snapshot_heads(&objects, &handle.spec.name)?,
+                    None => Vec::new(),
+                };
+                connectors::furthest_seq(&heads, now).into_iter().chain(known).max().map(|seq| seq + 1)
+            };
+            // The unit's other consumers, which go once this attempt's is
+            // made (below). Unleased, none that a holding made: it may be
+            // the consumer of a holder that runs now, beside this one.
+            let others: Vec<&str> = theirs
+                .iter()
+                .filter(|c| c.name != consumer && (holding.is_some() || c.holding.is_none()))
+                .map(|c| c.name.as_str())
+                .collect();
             match start {
                 _ if !consumes => {
                     // A unit that dropped its `.from()`s leaves no consumer
@@ -5992,13 +6157,31 @@ fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
                 }
                 Some(seq) => {
                     // The server cannot move an existing consumer: re-create it.
-                    let _ = js.delete_consumer(&stream, &durable);
-                    js.create_pull_consumer(&stream, &durable, &filters, connectors::ack_wait(), Some(seq))?;
+                    let _ = js.delete_consumer(&stream, &consumer);
+                    create(Some(seq))?;
                     if resume_seq.is_some() {
                         metrics::observe_restore(&handle.spec.name, seq);
                     }
                 }
-                None => js.create_pull_consumer(&stream, &durable, &filters, connectors::ack_wait(), None)?,
+                None => create(kept_from)?,
+            }
+            // The unit's other consumers go, now that this attempt's holds
+            // where it starts: under a lease, once a renewal says this holder
+            // still holds its key (`Lease::fence`). What it deletes it listed
+            // before that renewal, when no holding after its own had made a
+            // consumer: a holder that stalls past its lease between the
+            // renewal and the deletes deletes none of the next holder's. A
+            // consumer a holder reads that goes all the same (by hand, say)
+            // only starts its attempt again: its reader finds it gone, and
+            // the attempt restores its snapshot (#125). What it fed since is
+            // fed again, a duplicate and never a loss.
+            if !others.is_empty() {
+                if lease.as_ref().is_some_and(|held| !held.fence()) {
+                    return Ok(Ended::LeaseLost);
+                }
+                for name in &others {
+                    let _ = js.delete_consumer(&stream, name);
+                }
             }
             // A first snapshot at the consumer's position, so a crash before the
             // first cadence still replays from here rather than resuming past
@@ -6010,7 +6193,7 @@ fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
             // position, naming this stream.
             let mut first_floor: Option<u64> = None;
             if let (Some(store), true) = (&store, !restored || made_again) {
-                let floor = if consumes { js.ack_floor(&stream, &durable).ok() } else { Some(0) };
+                let floor = if consumes { js.ack_floor(&stream, &consumer).ok() } else { Some(0) };
                 let at = snapshot_base(start, floor, consumes).0;
                 match snapshot_unit(store, &handle.spec.name, &version, stream_created, &program, at) {
                     Ok(()) => {
@@ -6024,7 +6207,7 @@ fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
             // it is replayed, so a replayed event comes before the beats that
             // came due while the unit was down (see the loop).
             let mut replaying: u64 = if timed && consumes {
-                js.consumer_info(&stream, &durable).ok().and_then(|i| i["num_pending"].as_u64()).unwrap_or(0)
+                js.consumer_info(&stream, &consumer).ok().and_then(|i| i["num_pending"].as_u64()).unwrap_or(0)
             } else {
                 0
             };
@@ -6035,17 +6218,20 @@ fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
                 _no_reader = Some(tx);
             } else {
                 let sub = js
-                    .pull_durable(&stream, &durable, None)
-                    .map_err(|e| format!("{durable}: {e}"))?;
+                    .pull_durable(&stream, &consumer, None)
+                    .map_err(|e| format!("{consumer}: {e}"))?;
                 let stop = attempt_stop.clone();
                 let waits = reader_waits.clone();
                 let unit = handle.clone();
                 let name = handle.spec.name.clone();
                 let gone = gone.clone();
+                // a lost lease ends the reader: it pulls nothing more
+                let lost = lease.as_ref().map(|held| held.watcher());
                 thread::spawn(move || {
                     while RUNNING.load(Ordering::SeqCst)
                         && !unit.stop.load(Ordering::SeqCst)
                         && !stop.load(Ordering::SeqCst)
+                        && !lost.as_ref().is_some_and(|lost| lost())
                     {
                         if waits.load(Ordering::SeqCst) {
                             thread::sleep(Duration::from_millis(100));
@@ -6087,6 +6273,7 @@ fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
                 st.status = "running".into();
                 st.started_at = Some(now_secs());
                 st.last_error = None;
+                st.consumer = consumes.then(|| consumer.clone());
             });
             if consumes {
                 eprintln!(
@@ -6130,11 +6317,13 @@ fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
             let batch_max = 256;
             #[cfg(feature = "test-faults")]
             let batch_max = faults::batch_max(256);
-            let result = (|| -> Result<(), String> {
+            let result = (|| -> Result<Ended, String> {
                 loop {
                     if !RUNNING.load(Ordering::SeqCst) || handle.stop.load(Ordering::SeqCst) {
                         // A clean stop: what is acked is in the snapshot, so a
-                        // restart replays nothing.
+                        // restart replays nothing. The lease is released once
+                        // this attempt ends, after that snapshot: the next
+                        // holder starts at once, from it.
                         if let Some(store) = &store {
                             if (acks_since_snapshot > 0 || (timers_moved && position_known))
                                 && snapshot_as_it_ends(&nc, store, &handle.spec.name, &version, stream_created, &program, acked_max, retrying.len(), "it stops")
@@ -6142,7 +6331,29 @@ fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
                                 guard.snapshot_at(acked_max);
                             }
                         }
-                        return Ok(());
+                        return Ok(Ended::Stopped);
+                    }
+                    // The lease is lost: what was fed is settled (the batch
+                    // before), and nothing more is fed. The last snapshot
+                    // stands for what this holder acked, under its own
+                    // holding's object: no other holder's is overwritten, and
+                    // a start restores the furthest of its version
+                    // (`connectors::restore_choice`). The unit then stands by
+                    // again.
+                    if lease_lost() {
+                        eprintln!("[vejas] {}: its lease is lost: it feeds nothing more, and stands by", handle.spec.name);
+                        if let Some(store) = &store {
+                            if (acks_since_snapshot > 0 || (timers_moved && position_known))
+                                && snapshot_as_it_ends(&nc, store, &handle.spec.name, &version, stream_created, &program, acked_max, retrying.len(), "its lease is lost")
+                            {
+                                guard.snapshot_at(acked_max);
+                            }
+                        }
+                        // Its consumer stays: what it acked is where the next
+                        // holder starts when no snapshot of its version
+                        // stands there, and that holder deletes it once it
+                        // read it.
+                        return Ok(Ended::LeaseLost);
                     }
                     // Wait for a message or the next deadline, whichever comes
                     // first: a deadline never passes unseen, and the loop never
@@ -6168,7 +6379,7 @@ fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
                             // quiet sources. Those emits stand for no message,
                             // so there is nothing to ack; a crash before the
                             // next snapshot replays and closes them again.
-                            if idle_grace.is_some() {
+                            if idle_grace.is_some() && !lease_lost() {
                                 match program.tick() {
                                     Ok(emits) if !emits.is_empty() => {
                                         publish_unprompted(&mut outbox, &js, &handle.spec.name, &emits, &subj_root, &stem, &version, false)?;
@@ -6180,14 +6391,23 @@ fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
                             None
                         }
                         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                            // A stop ends the reader too: the top of the loop
-                            // takes the last snapshot.
-                            if !RUNNING.load(Ordering::SeqCst) || handle.stop.load(Ordering::SeqCst) {
+                            // A stop ends the reader too, and a lost lease:
+                            // the top of the loop takes the last snapshot.
+                            if !RUNNING.load(Ordering::SeqCst) || handle.stop.load(Ordering::SeqCst) || lease_lost() {
                                 continue;
                             }
                             let Some(why) = gone.lock().unwrap().take() else {
                                 return Err("the consumer reader stopped".into());
                             };
+                            // Under a lease, the next holder deletes every
+                            // consumer of the unit but its own: a holder that
+                            // stalled past its lease finds its consumer gone
+                            // as it wakes, before its lease's thread may say
+                            // the lease is lost. A renewal now says it: when
+                            // it fails, the lease is lost.
+                            if lease.as_ref().is_some_and(|held| !held.fence()) {
+                                continue;
+                            }
                             // The consumer is gone, alone or with its stream: a
                             // snapshot of what the unit acked keeps its state,
                             // and the next start makes the consumer again after
@@ -6226,11 +6446,12 @@ fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
                         // The runs that alerted, recorded once their alerts are confirmed.
                         let mut alerted: Vec<Alerted> = Vec::new();
                         for msg in batch {
-                            // On a stop, what was fed is settled below and the
-                            // rest is not fed: un-acked, it is delivered again
-                            // to whoever holds the durable next, and the last
-                            // snapshot stands for what was fed.
-                            if !RUNNING.load(Ordering::SeqCst) || handle.stop.load(Ordering::SeqCst) {
+                            // On a stop, or once the lease is lost, what was
+                            // fed is settled below and the rest is not fed:
+                            // un-acked, it is delivered again to whoever reads
+                            // the consumer next, and the last snapshot stands
+                            // for what was fed.
+                            if !RUNNING.load(Ordering::SeqCst) || handle.stop.load(Ordering::SeqCst) || lease_lost() {
                                 break;
                             }
                             let seq = msg.delivery().map(|i| i.stream_seq).unwrap_or(0);
@@ -6260,7 +6481,7 @@ fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
                                 .map(|(_, event_type)| event_type.as_str())
                             else {
                                 return Err(format!(
-                                    "received {} which no `.from()` subject matches: consumer `{durable}` \
+                                    "received {} which no `.from()` subject matches: consumer `{consumer}` \
                                      is not the one this unit created",
                                     msg.subject
                                 ));
@@ -6292,7 +6513,7 @@ fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
                                 let err = format!("the engine panicked on it {panics} times: {}", guard.text_of(seq));
                                 eprintln!("[vejas] {}: stream seq {seq}: {err}: a dead letter", handle.spec.name);
                                 metrics::observe(&handle.spec.name, false, 0, 0.0);
-                                let stored = detect_letter(&js, &handle.spec.name, &msg.subject, i64::from(panics), &err, &msg.data, &version, Some(&carried), msg.delivery().map(|d| d.message()), &durable, &msg.envelope(), &letter_id(&handle.spec.name, &version, &stream, seq))
+                                let stored = detect_letter(&js, &handle.spec.name, &msg.subject, i64::from(panics), &err, &msg.data, &version, Some(&carried), msg.delivery().map(|d| d.message()), &consumer, &msg.envelope(), &letter_id(&handle.spec.name, &version, &stream, seq))
                                     .map_err(|de| format!("{err}, and its dead letter failed: {de}"))?;
                                 if stored {
                                     metrics::inc_dead_letter(&handle.spec.name);
@@ -6347,7 +6568,7 @@ fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
                                     loop {
                                         for (s, h) in std::mem::take(&mut held) {
                                             let id = letter_id(&handle.spec.name, &version, &stream, s);
-                                            match detect_letter(&js, &handle.spec.name, &h.subject, h.attempts, &h.err, &h.payload, &version, Some(&h.carried), h.message, &durable, &h.envelope, &id) {
+                                            match detect_letter(&js, &handle.spec.name, &h.subject, h.attempts, &h.err, &h.payload, &version, Some(&h.carried), h.message, &consumer, &h.envelope, &id) {
                                                 Ok(stored) => {
                                                     if stored {
                                                         metrics::inc_dead_letter(&handle.spec.name);
@@ -6402,7 +6623,13 @@ fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
                                         while Instant::now() < until {
                                             if !RUNNING.load(Ordering::SeqCst) || handle.stop.load(Ordering::SeqCst) {
                                                 // not acked: the next start has it again
-                                                return Ok(());
+                                                return Ok(Ended::Stopped);
+                                            }
+                                            // the same once the lease is lost: no snapshot
+                                            // stands here, and the next holder has it again
+                                            // from the last one
+                                            if lease_lost() {
+                                                return Ok(Ended::LeaseLost);
                                             }
                                             thread::sleep(Duration::from_millis(100));
                                         }
@@ -6444,7 +6671,7 @@ fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
                                     let delivered =
                                         msg.delivery().map(|i| i.delivered).unwrap_or(1);
                                     metrics::observe(&handle.spec.name, false, 0, 0.0);
-                                    let dead = detect_letter(&js, &handle.spec.name, &msg.subject, delivered, &err, &msg.data, &version, Some(&carried), msg.delivery().map(|d| d.message()), &durable, &msg.envelope(), &letter_id(&handle.spec.name, &version, &stream, seq));
+                                    let dead = detect_letter(&js, &handle.spec.name, &msg.subject, delivered, &err, &msg.data, &version, Some(&carried), msg.delivery().map(|d| d.message()), &consumer, &msg.envelope(), &letter_id(&handle.spec.name, &version, &stream, seq));
                                     match &dead {
                                         Ok(stored) => {
                                             if *stored {
@@ -6500,7 +6727,7 @@ fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
                                     let stored = if guard.was_lettered(seq) {
                                         false
                                     } else {
-                                        detect_letter(&js, &handle.spec.name, &msg.subject, delivered, &err, &msg.data, &version, Some(&carried), msg.delivery().map(|d| d.message()), &durable, &msg.envelope(), &letter_id(&handle.spec.name, &version, &stream, seq))
+                                        detect_letter(&js, &handle.spec.name, &msg.subject, delivered, &err, &msg.data, &version, Some(&carried), msg.delivery().map(|d| d.message()), &consumer, &msg.envelope(), &letter_id(&handle.spec.name, &version, &stream, seq))
                                             .map_err(|de| format!("{err}, and its dead letter failed: {de}"))?
                                     };
                                     if stored {
@@ -6625,7 +6852,7 @@ fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
                     // The timers that came due fire after what has arrived is
                     // processed, and their alerts go out as a tick's do. Late, a
                     // timer fires once and the periods it skipped are a loss.
-                    if timed && replaying == 0 {
+                    if timed && replaying == 0 && !lease_lost() {
                         let now = varpulis_engine::Utc::now();
                         clock_watch.check(&handle.spec.name, timers_clock, now, &js, &subj_root);
                         if program.next_deadline().is_some_and(|due| due <= now) {
@@ -6679,7 +6906,16 @@ fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
             result
         });
         let failure = match attempt {
-            Ok(Ok(())) => break 'outer,
+            Ok(Ok(Ended::Stopped)) => break 'outer,
+            // no restart and no pause: the next attempt stands by
+            Ok(Ok(Ended::LeaseLost)) => {
+                set_state(&handle, |st| {
+                    st.status = "standby".into();
+                    st.consumer = None;
+                });
+                delay = Duration::from_secs(1);
+                continue 'outer;
+            }
             Ok(Err(e)) => {
                 eprintln!("[vejas] {}: {e}", handle.spec.name);
                 e
@@ -6889,10 +7125,36 @@ fn program_is_stateful(program: &varpulis_engine::Program) -> bool {
     stateful_streams(&bytes).map_or(true, |streams| !streams.is_empty())
 }
 
+/// How an attempt of a detect unit ended, when it ended without an error.
+enum Ended {
+    /// Asked to stop: the unit was removed or changed, or the process stops.
+    Stopped,
+    /// Its lease was lost: it stands by again, with no restart counted.
+    LeaseLost,
+}
+
+/// Where an attempt of a detect unit keeps its snapshots: the store, and the
+/// object of its holding of the lease, or of its name alone when it runs
+/// unleased (`connectors::snapshot_object`).
+struct SnapshotStore<'a> {
+    objects: bus::Objects,
+    object: String,
+    /// The attempt's lease; none when it runs unleased, and then it deletes
+    /// no snapshot.
+    lease: Option<&'a lease::Lease>,
+    /// The unit's snapshots behind the first this attempt stored are
+    /// deleted (`connectors::snapshot_prune`).
+    pruned: std::cell::Cell<bool>,
+}
+
 /// Take the unit's snapshot standing for stream sequence `seq` of the bus
-/// stream `stream_created` names, and store it.
+/// stream `stream_created` names, and store it under the object of the
+/// attempt's holding. Once the first is stored, those that stand behind it
+/// go, of any holding and version, which no start restores again, once a
+/// renewal says the attempt still holds its lease: once an attempt, as what
+/// stands behind one a holder stored stays behind those that follow.
 fn snapshot_unit(
-    store: &bus::Objects,
+    store: &SnapshotStore,
     unit: &str,
     version: &str,
     stream_created: Option<i64>,
@@ -6911,9 +7173,64 @@ fn snapshot_unit(
         stream_created,
         state,
     };
-    connectors::snapshot_put(store, unit, &snap)?;
+    connectors::snapshot_put(&store.objects, &store.object, &snap)?;
     metrics::observe_snapshot(unit, seq, bytes, t0.elapsed().as_secs_f64());
+    if !store.pruned.get() {
+        let fence = || store.lease.is_some_and(|held| held.fence());
+        let fence: Option<&dyn Fn() -> bool> = store.lease.map(|_| &fence as &dyn Fn() -> bool);
+        match connectors::snapshot_prune(&store.objects, unit, &store.object, &snap, fence) {
+            Ok(_) => store.pruned.set(true),
+            Err(e) => eprintln!("[vejas] {unit}: {e} (its next snapshot tries again)"),
+        }
+    }
     Ok(())
+}
+
+/// The consumer a detect unit reads under the holding `holding` of its lease
+/// (`lease::Lease::holding`), from its `durable`: `detect_seq` reads
+/// `detect-seq-41-9f3a2c1b0e7d6a54`. No durable begins `detect-`, as every
+/// detect unit's name begins `detect:`, and no two holdings have the same
+/// name: it is never another holding's, nor another unit's, under a lease or
+/// not.
+fn holding_consumer(durable: &str, holding: &str) -> String {
+    format!("detect-{}-{holding}", durable.strip_prefix("detect_").unwrap_or(durable))
+}
+
+/// One of the consumers of the bus stream a detect unit read.
+struct UnitConsumer {
+    name: String,
+    /// The holding of the lease it was read under (`vejas_term`); none for
+    /// the unit's durable, read unleased.
+    holding: Option<String>,
+    /// The stream sequence it acked everything up to (`bus::consumer_floor`).
+    floor: u64,
+    /// When the server made it.
+    created: Option<std::time::SystemTime>,
+}
+
+/// Of the consumers `all` describes (`JetStream::consumers`), `unit`'s: those
+/// whose metadata name it, of any holding, and `durable` unless its metadata
+/// names another unit. The one made last first.
+fn unit_consumers(all: &[Value], unit: &str, durable: &str) -> Vec<UnitConsumer> {
+    let mut owned: Vec<UnitConsumer> = all
+        .iter()
+        .filter_map(|c| {
+            let name = c["name"].as_str()?;
+            let metadata = &c["config"]["metadata"];
+            let ours = match metadata["vejas_unit"].as_str() {
+                Some(of) => of == unit,
+                None => name == durable,
+            };
+            ours.then(|| UnitConsumer {
+                name: name.to_string(),
+                holding: metadata["vejas_term"].as_str().map(str::to_string),
+                floor: bus::consumer_floor(c),
+                created: bus::consumer_created(c),
+            })
+        })
+        .collect();
+    owned.sort_by(|a, b| (b.created, &b.name).cmp(&(a.created, &a.name)));
+    owned
 }
 
 /// The snapshot an attempt takes as it ends, on a stop or with its consumer
@@ -6926,7 +7243,7 @@ fn snapshot_unit(
 #[allow(clippy::too_many_arguments)]
 fn snapshot_as_it_ends(
     nc: &bus::Bus,
-    store: &bus::Objects,
+    store: &SnapshotStore,
     unit: &str,
     version: &str,
     stream_created: Option<i64>,
@@ -6998,7 +7315,7 @@ fn contained(attempt: impl FnOnce() -> Result<(), String>) -> Result<(), String>
 
 /// [`contained`], telling a panic from an error: the attempt's own result, or
 /// the text of the panic it ended in.
-fn caught(attempt: impl FnOnce() -> Result<(), String>) -> Result<Result<(), String>, String> {
+fn caught<T>(attempt: impl FnOnce() -> Result<T, String>) -> Result<Result<T, String>, String> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(attempt)).map_err(|p| {
         p.downcast_ref::<&str>()
             .map(|s| s.to_string())
@@ -7095,6 +7412,21 @@ fn snapshots_owed_by(until: Instant) -> Vec<String> {
     }
 }
 
+/// Wait until no attempt of `unit` owes its last snapshot, for
+/// `LAST_SNAPSHOT_WAIT` at most. On a reload, the attempt of the unit as it
+/// was stops while this one starts: it takes its last snapshot, then releases
+/// its lease. This one then restores that snapshot, reads its consumer where
+/// it stands, and takes the key at once, where it would try again a second
+/// later.
+fn after_the_attempt_stopping(unit: &str) {
+    let until = Instant::now() + LAST_SNAPSHOT_WAIT;
+    while Instant::now() < until
+        && SNAPSHOTS_OWED.lock().unwrap_or_else(|p| p.into_inner()).iter().any(|(_, owed)| owed == unit)
+    {
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
 fn start_proc(registry: &Registry, spec: Spec, root: &Path) {
     let handle = Arc::new(Handle {
         spec: spec.clone(),
@@ -7104,6 +7436,7 @@ fn start_proc(registry: &Registry, spec: Spec, root: &Path) {
             started_at: None,
             last_error: None,
             hold: None,
+            consumer: None,
         }),
         stop: AtomicBool::new(false),
         release: Ask::default(),
@@ -7125,6 +7458,26 @@ fn start_proc(registry: &Registry, spec: Spec, root: &Path) {
             st.last_error = Some(format!("cannot start its thread: {e}"));
         });
     }
+}
+
+/// A unit refused at load: listed with why, and never run.
+fn refuse_proc(registry: &Registry, spec: Spec, why: String) {
+    let handle = Arc::new(Handle {
+        spec: spec.clone(),
+        state: Mutex::new(ProcState {
+            status: "failed".into(),
+            restarts: 0,
+            started_at: None,
+            last_error: Some(why),
+            hold: None,
+            consumer: None,
+        }),
+        stop: AtomicBool::new(true),
+        release: Ask::default(),
+        probe_now: Ask::default(),
+        holds: AtomicU64::new(0),
+    });
+    registry.lock().unwrap().insert(spec.name, handle);
 }
 
 /// Native connector instance: a manifest (`driver "..."` + literal config) run
@@ -7319,7 +7672,12 @@ fn version_watch(registry: Registry, root: PathBuf) {
 
 /// Stop one unit and start it again from a fresh scan (secret rotation, etc.).
 fn restart_unit(registry: &Registry, root: &Path, name: &str) -> bool {
-    let Some(spec) = scan_all(root).into_iter().find(|s| s.name == name) else {
+    let all = scan_all(root);
+    // refused at load: it stays so (`durable_clashes`)
+    if durable_clashes(&all).contains_key(name) {
+        return false;
+    }
+    let Some(spec) = all.into_iter().find(|s| s.name == name) else {
         return false;
     };
     if let Some(handle) = registry.lock().unwrap().get(name) {
@@ -7386,9 +7744,62 @@ fn set_secret(registry: &Registry, root: &Path, reference: &str, value: &str) ->
     Ok(restarted)
 }
 
+/// Of the units `specs`, those that read the same durable consumer as
+/// another (`detect:pkg:x` and `detect:pkg_x` both read `detect_pkg_x`),
+/// each with the name of one it shares it with. Neither is loaded: two units
+/// on one durable would each take part of the other's messages, and a detect
+/// unit with state deletes, at each start, the consumers that its durable
+/// names and it does not read. Only units that read the bus count
+/// ([`makes_consumer`]): a flow that only answers its api, or a detect unit
+/// of timers alone, reads no durable, and runs beside one whose name gives
+/// the same. Their files are read only when two names give one durable.
+fn durable_clashes(specs: &[Spec]) -> HashMap<String, String> {
+    let mut by_durable: HashMap<String, Vec<&Spec>> = HashMap::new();
+    for spec in specs.iter().filter(|spec| matches!(spec.kind, Kind::Flow | Kind::Detect)) {
+        by_durable.entry(spec.name.replace([':', '.'], "_")).or_default().push(spec);
+    }
+    let mut clashes = HashMap::new();
+    for given in by_durable.values().filter(|given| given.len() > 1) {
+        let names: Vec<&str> = given.iter().filter(|spec| makes_consumer(spec)).map(|spec| spec.name.as_str()).collect();
+        for name in &names {
+            if let Some(other) = names.iter().find(|other| *other != name) {
+                clashes.insert(name.to_string(), other.to_string());
+            }
+        }
+    }
+    clashes
+}
+
+/// Whether the unit makes its durable consumer when it runs: a flow with a
+/// `source`, a detect unit with a `.from()`. Read off its file as it is now;
+/// a file that cannot be read, parsed or compiled makes none, as its unit
+/// fails before it would.
+fn makes_consumer(spec: &Spec) -> bool {
+    let Ok(src) = fs::read_to_string(&spec.path) else {
+        return false;
+    };
+    match spec.kind {
+        Kind::Flow => vjs::parse(&src).is_ok_and(|prog| prog.source.is_some()),
+        // compiled where a panic of the engine stops nothing but this answer
+        Kind::Detect => matches!(caught(|| compile_detect(&src)), Ok(Ok(program)) if !program.sources().is_empty()),
+        Kind::Connector => false,
+    }
+}
+
+/// The files of the units not loaded because they read the durable consumer
+/// of another (`durable_clashes`): they serve nothing, no api route and no
+/// tool, as their unit runs nothing.
+fn not_loaded(root: &Path) -> HashSet<PathBuf> {
+    let all = scan_all(root);
+    let clashes = durable_clashes(&all);
+    all.into_iter().filter(|spec| clashes.contains_key(&spec.name)).map(|spec| spec.path).collect()
+}
+
 fn reload(registry: &Registry, root: &Path) -> (usize, usize, usize) {
+    let all = scan_all(root);
+    let clashes = durable_clashes(&all);
     let mut wanted: HashMap<String, Spec> = HashMap::new();
-    for spec in scan_all(root) {
+    for spec in all {
         wanted.insert(spec.name.clone(), spec);
     }
     // a tool name refused serves none of the files that give it, and says so
@@ -7412,6 +7823,29 @@ fn reload(registry: &Registry, root: &Path) -> (usize, usize, usize) {
             .collect()
     };
     for (name, spec) in &wanted {
+        if let Some(other) = clashes.get(name) {
+            let why = format!(
+                "not loaded: it reads the durable consumer {} as {other} does; rename one of the two files",
+                name.replace([':', '.'], "_")
+            );
+            let said = {
+                let reg = registry.lock().unwrap();
+                match reg.get(name) {
+                    Some(handle) => {
+                        if !handle.stop.swap(true, Ordering::SeqCst) {
+                            stopped += 1;
+                        }
+                        handle.state.lock().unwrap().last_error.as_deref() == Some(why.as_str())
+                    }
+                    None => false,
+                }
+            };
+            if !said {
+                eprintln!("[vejas] {name}: {why}");
+                refuse_proc(registry, spec.clone(), why);
+            }
+            continue;
+        }
         let restart = match current.get(name) {
             None => true,
             Some((true, _)) => true,
@@ -7455,6 +7889,10 @@ fn topology_json(registry: &Registry) -> Value {
         // what the engine lost without an error, since the process started
         if let Some(total) = matches!(handle.spec.kind, Kind::Detect).then(|| metrics::losses(&handle.spec.name)).flatten() {
             entry["losses"] = losses_json(&total);
+        }
+        // the consumer a detect unit reads now, which a lease names after its holding
+        if matches!(handle.spec.kind, Kind::Detect) {
+            entry["consumer"] = json!(st.consumer);
         }
         if let Some(kafka) = matches!(handle.spec.kind, Kind::Connector).then(|| metrics::kafka_of(&handle.spec.name)).flatten() {
             entry["kafka"] = kafka_topology(&kafka, vejas_connector::lease::instance_id(), public::on());
@@ -8778,7 +9216,7 @@ fn in_bus_order(mut letters: Vec<Value>) -> Vec<Value> {
 /// replay goes to the unit whose letter it is, and to no
 /// other consumer of the subject (ADR-0015 Amendment C): a letter whose unit
 /// is no longer declared stays, as nothing would take its replay.
-fn dlq_replay(root: &Path, seq: Option<u64>, unit: Option<&str>, actor: &str) -> Result<Value, String> {
+fn dlq_replay(root: &Path, registry: &Registry, seq: Option<u64>, unit: Option<&str>, actor: &str) -> Result<Value, String> {
     let js = dlq_js()?;
     struct Letter {
         seq: u64,
@@ -8830,6 +9268,8 @@ fn dlq_replay(root: &Path, seq: Option<u64>, unit: Option<&str>, actor: &str) ->
     // the units declared now: a removed one stays in the registry, stopped
     let units: HashSet<String> = scan_all(root).into_iter().map(|spec| spec.name).collect();
     let stream = env::var("VEJAS_STREAM").unwrap_or_else(|_| "VEJAS".into());
+    // the filters of the consumer each unit's server made last, read once
+    let mut last_made: HashMap<String, Result<Vec<String>, String>> = HashMap::new();
     for letter in targets {
         let Letter { seq: s, subject: subj, payload, died_in, original, unit: of_unit, consumer, emit, cut, mut carried } = letter;
         if subj.is_empty() || s == 0 {
@@ -8867,7 +9307,32 @@ fn dlq_replay(root: &Path, seq: Option<u64>, unit: Option<&str>, actor: &str) ->
         // A fix that moved the unit to another subject would leave the replay to
         // no one: the other consumers of this one ack it unread.
         if let Some(consumer) = consumer.filter(|_| !emit) {
-            match js.consumer_filters(&stream, &consumer) {
+            // A detect unit under a lease reads its holding's consumer: a
+            // letter of a holding before names one that a later holder
+            // deleted, or one that a holder that lost its lease left for the
+            // next to read. The consumer that reads now takes the replay:
+            // this runtime's own when it runs the unit, under its lease or
+            // unleased, else the unit's durable, else the unit's consumer
+            // the server made last.
+            let durable = of_unit.replace([':', '.'], "_");
+            let reading = registry.lock().unwrap().get(&of_unit).and_then(|unit| unit.state.lock().unwrap().consumer.clone());
+            let filters = match reading {
+                Some(reading) => js.consumer_filters(&stream, &reading),
+                None => match (consumer == durable).then(|| js.consumer_filters(&stream, &durable)) {
+                    Some(Ok(filters)) => Ok(filters),
+                    _ => last_made
+                        .entry(of_unit.clone())
+                        .or_insert_with(|| {
+                            let now = js.consumers(&stream).map(|all| unit_consumers(&all, &of_unit, &durable))?;
+                            match now.first() {
+                                Some(last) => js.consumer_filters(&stream, &last.name),
+                                None => js.consumer_filters(&stream, &consumer),
+                            }
+                        })
+                        .clone(),
+                },
+            };
+            match filters {
                 Ok(f) if f.is_empty() || f.iter().any(|p| connectors::subject_matches(p, &subj)) => {}
                 Ok(_) => {
                     errs.push(format!("seq {s}: {of_unit} no longer reads {subj}. Discard the letter, or publish its payload where it reads now."));
@@ -9064,10 +9529,16 @@ fn parse_api_spec(spec: &str) -> Option<(String, Vec<Seg>)> {
     Some((method, segs))
 }
 
-/// Every flow that declares `api "..."`, as routes.
+/// Every flow that declares `api "..."`, as routes. A flow not loaded, as
+/// it reads the durable consumer of another (`durable_clashes`), serves
+/// none.
 fn api_routes(root: &Path) -> Vec<ApiRoute> {
     let mut out = Vec::new();
+    let refused = not_loaded(root);
     for (path, _pkg) in vjs_files(root) {
+        if refused.contains(&path) {
+            continue;
+        }
         let Ok(src) = fs::read_to_string(&path) else { continue };
         let Ok(prog) = vjs::parse(&src) else { continue };
         let Some(spec) = prog.api.clone() else { continue };
@@ -9587,7 +10058,8 @@ fn openapi_json(root: &Path) -> Value {
 /// The tools that flows and services declare (`tool "..."`), as (name, file,
 /// description), and the names refused, with why (ADR-0045 point 7). A tool
 /// lives in a file the runtime runs: under flows/ or services/, of the root
-/// or of an enabled package, with a name that does not start with `_`. Its
+/// or of an enabled package, with a name that does not start with `_`, of a
+/// flow that is loaded (`not_loaded`). Its
 /// name comes from its file, `flow_<file>` or `flow_<package>_<file>`. It is
 /// what clients take, `[A-Za-z0-9_-]` and 64 characters at most, and unique
 /// even to a client that ignores case: a name two files give is no tool.
@@ -9596,8 +10068,10 @@ fn flow_tools(root: &Path) -> (Vec<(String, String, String)>, BTreeMap<String, S
     let mut refused = BTreeMap::new();
     // by the name as a client that ignores case reads it
     let mut by_name: BTreeMap<String, Vec<(String, String, String)>> = BTreeMap::new();
+    // a flow not loaded, as it reads the durable consumer of another, serves no tool
+    let not_run = not_loaded(root);
     for (path, pkg) in vjs_files(root) {
-        if path.file_name().is_some_and(|f| f.to_string_lossy().starts_with('_')) {
+        if path.file_name().is_some_and(|f| f.to_string_lossy().starts_with('_')) || not_run.contains(&path) {
             continue;
         }
         // flows/ or services/, of the root or of packages/<pkg>/
@@ -9724,7 +10198,7 @@ fn builtin_tools(with_agent: bool) -> Vec<Value> {
         json!({"type": "object", "properties": props, "required": req})
     };
     let mut tools = vec![
-        json!({"name": "vejas_topology", "description": "List running flows and connectors with their status, and for a flow that holds its message while a system is down its `hold`: the service, since when, the last error, the probes, the next one, the messages behind (ADR-0040).", "inputSchema": obj(json!({}), vec![])}),
+        json!({"name": "vejas_topology", "description": "List running flows, connectors and detect units with their status. A flow that holds its message while a system is down has its `hold`: the service, since when, the last error, the probes, the next one, the messages behind (ADR-0040). A detect unit has the consumer it reads, which a unit with state names after its holding of its lease; its status says `standby` while another instance holds that lease (ADR-0020).", "inputSchema": obj(json!({}), vec![])}),
         json!({"name": "vejas_graph", "description": "The pipeline graph: sources, flows, composed services, destinations, connectors.", "inputSchema": obj(json!({}), vec![])}),
         json!({"name": "vejas_surface", "description": "The business surface of every flow: mappings, transcoding tables, constants.", "inputSchema": obj(json!({}), vec![])}),
         json!({"name": "vejas_language", "description": "The VejasScript reference: grammar, builtins, and the rules for flow files and connector manifests. Read this before writing any .vjs.", "inputSchema": obj(json!({}), vec![])}),
@@ -10002,7 +10476,7 @@ fn mcp_call(root: &Path, registry: &Registry, name: &str, args: &Value, flow_fil
             dlq_agent_gate()?;
             let seq = args.get("seq").and_then(|v| v.as_u64());
             let unit = args.get("unit").and_then(|v| v.as_str());
-            text(dlq_replay(root, seq, unit, "mcp")?.to_string())
+            text(dlq_replay(root, registry, seq, unit, "mcp")?.to_string())
         }
         "vejas_dlq_purge" => {
             dlq_agent_gate()?;
@@ -10527,7 +11001,7 @@ fn handle_request(mut request: tiny_http::Request, registry: Registry, root: Pat
                 return respond(request, code, e, "text/plain");
             }
             let body = read_body(&mut request);
-            let r = dlq_replay(&root, body.get("seq").and_then(|v| v.as_u64()), body.get("unit").and_then(|v| v.as_str()), &actor);
+            let r = dlq_replay(&root, &registry, body.get("seq").and_then(|v| v.as_u64()), body.get("unit").and_then(|v| v.as_str()), &actor);
             match r {
                 Ok(v) => respond(request, 200, v.to_string(), "application/json"),
                 Err(e) => respond(request, 422, e, "text/plain"),
@@ -11528,6 +12002,116 @@ fn main() {
 mod supervision_tests {
     use super::*;
 
+    /// A holding's consumer is never a durable, nor another unit's or
+    /// holding's.
+    #[test]
+    fn a_holdings_consumer_is_no_other_units() {
+        assert_eq!(holding_consumer("detect_seq", "41-00000000000000ff"), "detect-seq-41-00000000000000ff");
+        assert_eq!(holding_consumer("detect_pkg_x", "3-0a"), "detect-pkg_x-3-0a");
+        // `login-2.vpl`, which reads its durable, and `login.vpl` under a holding
+        let durable = "detect:login-2".replace([':', '.'], "_");
+        assert_ne!(holding_consumer("detect_login", "2-0a"), durable);
+        // a bucket made again takes revision 1 again: two holdings, two names
+        assert_ne!(holding_consumer("detect_seq", "1-0a"), holding_consumer("detect_seq", "1-0b"));
+    }
+
+    /// A unit's consumers are those its metadata names, of any holding, and
+    /// its durable unless another unit's metadata is on it: a durable that
+    /// only looks like one of its holdings' is another unit's. The one the
+    /// server made last comes first, each with what it acked.
+    #[test]
+    fn a_unit_owns_the_consumers_its_metadata_names_and_its_durable() {
+        let held = |name: &str, unit: &str, holding: &str, created: &str, floor: u64| {
+            json!({"name": name, "created": created, "ack_floor": {"stream_seq": floor},
+                   "config": {"metadata": {"vejas_unit": unit, "vejas_term": holding}}})
+        };
+        let all = vec![
+            held("detect-seq-400-aa", "detect:seq", "400-aa", "2026-12-10T10:00:00Z", 282),
+            held("detect-seq-1-bb", "detect:seq", "1-bb", "2026-12-10T10:05:00Z", 585),
+            json!({"name": "detect_seq", "created": "2026-12-10T09:00:00Z", "config": {}, "ack_floor": {"stream_seq": 12}}),
+            json!({"name": "detect_seq-9", "config": {}}),
+            held("detect-pkg_x-3-cc", "detect:pkg:x", "3-cc", "2026-12-10T10:00:00Z", 0),
+            json!({"name": "detect_pkg_x", "config": {"metadata": {"vejas_unit": "detect:pkg_x"}}}),
+            json!({"name": "flow_orders", "config": {}}),
+        ];
+        let names = |unit: &str, durable: &str| -> Vec<String> {
+            unit_consumers(&all, unit, durable).into_iter().map(|c| c.name).collect()
+        };
+        let seq = unit_consumers(&all, "detect:seq", "detect_seq");
+        assert_eq!(
+            seq.iter().map(|c| (c.name.as_str(), c.holding.as_deref(), c.floor)).collect::<Vec<_>>(),
+            [("detect-seq-1-bb", Some("1-bb"), 585), ("detect-seq-400-aa", Some("400-aa"), 282), ("detect_seq", None, 12)],
+            "the one made last first, whatever its revision"
+        );
+        assert_eq!(names("detect:seq-9", "detect_seq-9"), ["detect_seq-9"]);
+        assert_eq!(names("detect:pkg:x", "detect_pkg_x"), ["detect-pkg_x-3-cc"]);
+        assert_eq!(names("detect:pkg_x", "detect_pkg_x"), ["detect_pkg_x"]);
+        assert!(names("detect:other", "detect_other").is_empty());
+    }
+
+    /// Two units whose names give the same durable are both refused at load
+    /// when both read the bus: a flow with a `source`, a detect unit with a
+    /// `.from()`. One that reads none runs beside the other. A flow refused
+    /// serves no api route and no tool.
+    #[test]
+    fn units_that_read_the_same_durable_are_not_loaded() {
+        let root = std::env::temp_dir().join(format!("vejas-clashes-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let write = |file: &str, src: &str| {
+            let path = root.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, src).unwrap();
+        };
+        let reads = |topic: &str| {
+            format!(
+                "connector Bus = nats (\n    url: \"the bus is NATS_URL\"\n)\n\nevent Opened:\n    id: str\n\n\
+                 stream Opens = Opened\n    .from(Bus, topic: \"{topic}\")\n\n\
+                 stream Seen = Opened\n    .emit(id: id)\n    .to(Bus, topic: \"vx.seen\")\n"
+            )
+        };
+        let beats = "connector Bus = nats (\n    url: \"the bus is NATS_URL\"\n)\n\n\
+                     stream Beat = timer(1s)\n    .emit(kind: \"beat\")\n    .to(Bus, topic: \"vx.beat\")\n";
+        // detect units: two that read the bus; one that does beside one of
+        // timers alone; a dot and an underscore
+        write("detects/pkg_x.vpl", &reads("vx.a"));
+        write("packages/pkg/detects/x.vpl", &reads("vx.b"));
+        write("detects/pkg_y.vpl", beats);
+        write("packages/pkg/detects/y.vpl", &reads("vx.c"));
+        write("detects/a.b.vpl", &reads("vx.d"));
+        write("detects/a_b.vpl", &reads("vx.e"));
+        write("detects/seq.vpl", &reads("vx.f"));
+        // flows: two that only answer their api; two that read the bus, one
+        // of them with an api and a tool too
+        write("flows/pkg_a.vjs", "api \"GET /a/{id}\"\nrespond 200, {id: id}\n");
+        write("packages/pkg/flows/a.vjs", "api \"GET /b/{id}\"\nrespond 200, {id: id}\n");
+        write("flows/pkg_s.vjs", "source \"vx.s\"\napi \"GET /s/{id}\"\ntool \"answers s\"\nrespond 200, {id: id}\n");
+        write("packages/pkg/flows/s.vjs", "source \"vx.t\"\nemit \"vx.u\", {}\n");
+        write("flows/seq.vjs", "source \"vx.g\"\nemit \"vx.h\", {}\n");
+        let clashes = durable_clashes(&scan_all(&root));
+        let mut refused: Vec<(&str, &str)> = clashes.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+        refused.sort_unstable();
+        assert_eq!(
+            refused,
+            [
+                ("detect:a.b", "detect:a_b"),
+                ("detect:a_b", "detect:a.b"),
+                ("detect:pkg:x", "detect:pkg_x"),
+                ("detect:pkg_x", "detect:pkg:x"),
+                ("flow:pkg:s", "flow:pkg_s"),
+                ("flow:pkg_s", "flow:pkg:s"),
+            ]
+        );
+        // a flow not loaded serves no api route and no tool, as /topology
+        // says it runs nothing; the flows loaded serve theirs
+        assert!(match_api_route(&root, "GET", "s/1").is_none(), "the api of a flow not loaded is served");
+        assert!(match_api_route(&root, "GET", "a/1").is_some() && match_api_route(&root, "GET", "b/1").is_some());
+        assert_eq!(flow_tool_file(&root, "flow_pkg_s"), Ok(None), "the tool of a flow not loaded is served");
+        fs::remove_file(root.join("packages/pkg/flows/s.vjs")).unwrap();
+        assert!(match_api_route(&root, "GET", "s/1").is_some(), "loaded once the other is gone");
+        assert!(flow_tool_file(&root, "flow_pkg_s").is_ok_and(|file| file.is_some()));
+        let _ = fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn a_stop_waits_for_the_last_snapshots_owed_and_no_longer_than_its_bound() {
         let slow = Owing::new("detect:slow");
@@ -11552,8 +12136,8 @@ mod supervision_tests {
         let err = contained(|| panic!("boom {}", 7)).unwrap_err();
         assert_eq!(err, "panic: boom 7");
         // `caught` tells the two apart, which a detect unit's guard needs
-        assert_eq!(caught(|| Err("plain".into())), Ok(Err("plain".to_string())));
-        assert_eq!(caught(|| panic!("boom {}", 8)), Err("boom 8".to_string()));
+        assert_eq!(caught(|| -> Result<(), String> { Err("plain".into()) }), Ok(Err("plain".to_string())));
+        assert_eq!(caught(|| -> Result<(), String> { panic!("boom {}", 8) }), Err("boom 8".to_string()));
     }
 
     /// The suspect rule of a detect unit (ADR-0015, Amendment D): a message is
