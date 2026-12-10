@@ -20,20 +20,38 @@ messages, a full disk, no leader in a cluster) fails its run the same way. A
 refusal no delivery changes, a message over the stream's own size limit, is a
 dead letter at the first delivery.
 
-A run that fails without returning an error starts the flow again (ADR-0015,
-Amendment E). The flow then runs that message once more, alone: the runs
-before it in its round are settled first, their emits stored and their
-messages acked, and its own run is settled as soon as it ends. A second
-failure on it makes it a dead letter at its next delivery, with
-`attempts: 2` and `the flow panicked on it 2 times` in its error, and the
-flow goes on with the next message. The letter carries a fixed
-`Nats-Msg-Id`, made of the flow, the version and the message's stream and
-sequence, so that a runtime stopped between the letter and its ack writes
-no second one within the queue's duplicate window (2 minutes). The flow
-keeps the message in memory: a new version, a reload of the flow, or a
-restart of the runtime gives it two tries of its own. `last_error` says
-when a message became a letter, and `vejas_flow_panics_total` on
-`/metrics` counts these failures, each one a restart.
+A run that fails without returning an error starts the flow again a second
+later (ADR-0015, Amendment E), and the message comes back at once, behind
+the runs of its round that were not settled. The flow then runs that
+message once more, alone: the runs before it in its round are settled
+first, their emits stored and their messages acked, and its own run is
+settled as soon as it ends. A second failure on it makes it a dead letter at
+its next delivery, with `attempts: 2` and `the flow panicked on it 2 times`
+in its error, and the flow goes on with the next message. The flow knows a
+message by its stream sequence and the time the stream stored it, so a
+stream made again inherits no failure, and it counts up to 16 failing
+messages at a time, each on its own. The letter carries a fixed
+`Nats-Msg-Id`, made of the flow, the version and the message's stream,
+sequence and stored time, so that a runtime stopped between the letter and
+its ack writes no second one within the queue's duplicate window
+(2 minutes). A letter the queue refuses is tried again 1 s later, then 2,
+4 and so on up to 30 s, and its run counts as failed once. The flow keeps
+the messages in memory: a new version, a reload of the flow, or a restart
+of the runtime gives each two tries of its own. `last_error` says when a
+message became a letter, and `vejas_flow_panics_total` on `/metrics` counts
+these failures, each one a restart.
+
+Three dead letters of this kind in a row, with no run passing since the
+first, point at the flow or at a service it calls more than at the
+messages. The flow then writes no fourth letter. It holds the fourth
+message, unacked, and the messages behind it wait in order: its status is
+`held`, and `last_error` says that the last three messages failed in a row.
+Fix the cause, then reload the flow, which gives the message two tries of
+its own. Or release the hold (`POST /hold/release` with
+`{"flow": "flow:name"}`): the message becomes a dead letter and the flow
+goes on. A detect unit in the same case waits at the message, status
+`waiting`, until a reload. `vejas_breaker_trips_total` counts these stops,
+and the count starts again at each run that passes.
 
 A message run again this way is redelivered like any other, and so are the
 runs of its round that were not settled: what a run did before the failure

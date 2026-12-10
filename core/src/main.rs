@@ -3708,6 +3708,9 @@ fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
             break;
         }
         let began = Instant::now();
+        // A panic put on a message, and what gives that message back.
+        let mut on_message = false;
+        let mut give_back: Vec<bus::Keeper> = Vec::new();
         let attempt = caught(|| -> Result<(), String> {
             let baseline = fs::read_to_string(&handle.spec.path).map_err(|e| e.to_string())?;
             // Cluster-wide overlay (ADR-0021): a promoted version overrides the
@@ -3805,6 +3808,12 @@ fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                 one_at_a_time.then_some(1),
             );
             let sub = js.pull_durable(&stream, &durable, Some(&source))?;
+            // Where the consumer acked everything, as the attempt starts: the
+            // messages the guard keeps up to there never come back, and it
+            // forgets them (ADR-0015, Amendment E).
+            if let Ok(floor) = js.ack_floor(&stream, &durable) {
+                guard.acked_to(floor);
+            }
             set_state(&handle, |st| {
                 st.status = "running".into();
                 st.started_at = Some(now_secs());
@@ -3894,26 +3903,73 @@ fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                         return Ok(());
                     }
                     // Which message the flow has in hand, for its supervisor to
-                    // read if it panics (`MessageGuard`): from here until its
-                    // run is settled.
-                    let seq = stream_seq(&msg);
-                    guard.take(seq);
+                    // read if it panics (`MessageGuard`), and what gives it
+                    // back then: from here until its run is settled.
+                    let mark = MessageMark::of(&msg);
+                    let seq = mark.seq;
+                    guard.take(mark, Some(msg.keeper()));
                     // the replay of another unit's dead letter (ADR-0015 Amendment C)
                     if msg.replay_elsewhere(&handle.spec.name) {
                         let _ = msg.ack();
                         continue;
                     }
                     // a message this loop settled, delivered again (`Settled`)
-                    if msg.delivery().is_some_and(|d| settled.holds(d.stream_seq)) {
+                    if settled.holds(seq) {
                         let _ = msg.ack();
                         continue;
                     }
                     // The flow panicked on this message twice, each time in an
                     // attempt of its own: it is not run a third time. A dead
                     // letter, then its ack (ADR-0015, Amendment E).
-                    let panics = guard.panics_on(&flow_version, seq);
+                    let panics = guard.panics_on(mark);
+                    if panics >= MessageGuard::LIMIT && guard.trips() && !ran.is_empty() {
+                        // What ran before it in its round is settled first: a
+                        // run that passes there starts the count again, and
+                        // the message is a dead letter as any other.
+                        guard.put_down();
+                        settle_ran(&nc, &mut batch, std::mem::take(&mut ran), &mut settled, &unit, &mut guard);
+                        guard.take(mark, Some(msg.keeper()));
+                    }
+                    if panics >= MessageGuard::LIMIT && guard.trips() {
+                        // The last messages it wrote as dead letters for their
+                        // panics came in a row, with no run passing since: the
+                        // fault may be the flow's, or a service's, and this one
+                        // is not written too. The flow holds it in progress, as
+                        // it holds a message while a system is down (ADR-0040):
+                        // the messages after it go back, and the other
+                        // instances wait. A reload starts the flow again with a
+                        // guard of its own; a person's release makes the
+                        // message a dead letter, and the flow goes on.
+                        guard.put_down();
+                        in_hand = Some(InHand::keep(&msg));
+                        let give_back_after = one_at_a_time_now(&js, &stream, &durable, std::slice::from_ref(&source), &mut one_at_a_time, &handle.spec.name);
+                        let give_back = |rest: bus::Message| {
+                            let _ = match give_back_after {
+                                Some(delay) => rest.nak_after(delay),
+                                None => rest.nak(),
+                            };
+                        };
+                        one_by_one = true;
+                        if let Some(ahead) = next.take() {
+                            for rest in ahead {
+                                give_back(rest);
+                            }
+                        }
+                        for rest in fetch.by_ref() {
+                            give_back(rest);
+                        }
+                        let released = hold_in_a_row(&handle, &msg, seq, &js, &stream, &durable);
+                        drop(in_hand.take());
+                        if !released {
+                            // first in line for the next start
+                            let _ = msg.nak();
+                            return Ok(());
+                        }
+                        guard.ran();
+                        guard.take(mark, Some(msg.keeper()));
+                    }
                     if panics >= MessageGuard::LIMIT {
-                        letter_after_panics(&unit, &stream, &msg, seq, panics, guard.text_of(seq), &mut settled);
+                        letter_after_panics(&unit, &stream, &msg, mark, panics, &mut guard, &mut settled);
                         continue;
                     }
                     // The flow panicked on it once: it runs once more, alone.
@@ -3924,7 +3980,7 @@ fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                     if alone {
                         guard.put_down();
                         settle_ran(&nc, &mut batch, std::mem::take(&mut ran), &mut settled, &unit, &mut guard);
-                        guard.take(seq);
+                        guard.take(mark, Some(msg.keeper()));
                     }
                     // The hop continues the trace the message carries, or starts
                     // one; its emits and its dead letter carry it on (ADR-0034).
@@ -3972,7 +4028,7 @@ fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                                 );
                             }
                             if alone {
-                                guard.passed(seq);
+                                guard.passed(mark);
                             }
                             continue;
                         }
@@ -4015,23 +4071,7 @@ fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                         // One at a time from now on, across instances. Should the
                         // update fail, the messages given back below come back
                         // after an ack wait, not at once into a pull.
-                        let mut give_back_after = None;
-                        if !one_at_a_time {
-                            match js.create_pull_consumer_with(
-                                &stream,
-                                &durable,
-                                std::slice::from_ref(&source),
-                                connectors::ack_wait(),
-                                None,
-                                Some(1),
-                            ) {
-                                Ok(_) => one_at_a_time = true,
-                                Err(e) => {
-                                    eprintln!("[vejas] {}: one message at a time not set on {durable}: {e}", handle.spec.name);
-                                    give_back_after = Some(connectors::ack_wait().max(Duration::from_secs(1)));
-                                }
-                            }
-                        }
+                        let give_back_after = one_at_a_time_now(&js, &stream, &durable, std::slice::from_ref(&source), &mut one_at_a_time, &handle.spec.name);
                         let give_back = |rest: bus::Message| {
                             let _ = match give_back_after {
                                 Some(delay) => rest.nak_after(delay),
@@ -4060,7 +4100,6 @@ fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                         // the round's runs, not this message's
                         guard.put_down();
                         settle_ran(&nc, &mut batch, std::mem::take(&mut ran), &mut settled, &unit, &mut guard);
-                        guard.take(seq);
                         held = batch.held();
                         let (first, error) = (first.clone(), error.clone());
                         let mut holding = Holding {
@@ -4078,8 +4117,13 @@ fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                             emitting: &emitting,
                             traced,
                             generation: 0,
+                            guard: &mut guard,
+                            mark,
                         };
-                        match hold(&mut holding, first, error) {
+                        let ended = hold(&mut holding, first, error);
+                        // the message's own again, as it is settled
+                        guard.take(mark, Some(msg.keeper()));
+                        match ended {
                             Held::Ran { outcome: o, steps: s, failure: f, ended, note } => {
                                 outcome = o;
                                 steps = s;
@@ -4096,25 +4140,31 @@ fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                         }
                     }
                     match outcome {
-                        Ok(mut ctx) => ran.push(Ran {
-                            emits: held..batch.held(),
-                            subjects: ctx.emits.iter().map(|(s, _)| s.clone()).collect(),
-                            options: emitting.options(&mut ctx),
-                            envelope: emitting.envelope.clone(),
-                            marks: {
-                                // a copy of the message in this round reads them
-                                memory.hold(&ctx.marks);
-                                ctx.marks
-                            },
-                            event,
-                            hop,
-                            steps,
-                            start_nanos,
-                            secs: t0.elapsed().as_secs_f64(),
-                            observing,
-                            held: held_note,
-                            msg,
-                        }),
+                        Ok(mut ctx) => {
+                            ran.push(Ran {
+                                emits: held..batch.held(),
+                                subjects: ctx.emits.iter().map(|(s, _)| s.clone()).collect(),
+                                options: emitting.options(&mut ctx),
+                                envelope: emitting.envelope.clone(),
+                                marks: {
+                                    // a copy of the message in this round reads them
+                                    memory.hold(&ctx.marks);
+                                    ctx.marks
+                                },
+                                event,
+                                hop,
+                                steps,
+                                start_nanos,
+                                secs: t0.elapsed().as_secs_f64(),
+                                observing,
+                                held: held_note,
+                                mark,
+                                msg,
+                            });
+                            // settled with its round: until then, what
+                            // answers for its message waits with the others
+                            guard.done();
+                        }
                         Err(e) => {
                             // settled here: no longer kept in progress
                             drop(in_hand.take());
@@ -4174,11 +4224,14 @@ fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                         }
                     }
                     // Run alone: its emits confirmed and its message acked now,
-                    // under its slot, before the next message is taken.
+                    // before the next message is taken. The confirmation and
+                    // the acks are the round's, with no message in hand; the
+                    // run is settled under its own slot (`settle`).
                     if alone {
                         drop(in_hand.take());
+                        guard.put_down();
                         settle_ran(&nc, &mut batch, std::mem::take(&mut ran), &mut settled, &unit, &mut guard);
-                        guard.passed(seq);
+                        guard.passed(mark);
                     }
                 }
                 // Publish-before-ack for the batch: the stream's answers confirm
@@ -4186,6 +4239,8 @@ fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                 // are settled and their messages acked. A batch the bus does not
                 // confirm acks none and redelivers; an emit the stream refused
                 // fails its own run (nothing is lost; at-least-once, ADR-0002).
+                // the round's confirmation and acks: no message in hand
+                guard.put_down();
                 metrics::observe_fetch(&handle.spec.name, fetched);
                 let processed_at = Instant::now();
                 let confirmed = batch.confirm_answered();
@@ -4228,7 +4283,17 @@ fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                 // The guard reads which message the flow had in hand: the
                 // next attempt runs it once more, alone, or dead-letters it.
                 metrics::inc_flow_panic(&handle.spec.name);
-                let said = match guard.panicked(&text) {
+                let blamed = guard.panicked(&text);
+                // a second soon, for the two tries a message gets; past
+                // them (its letter's write) the backoff paces the restarts
+                on_message = matches!(blamed, Some((_, panics)) if (1..=MessageGuard::LIMIT).contains(&panics));
+                give_back = guard.give_back();
+                let said = match blamed {
+                    Some((seq, 0)) => format!(
+                        "panic on the message at stream seq {seq}: {text}; not counted, the flow keeping {} such \
+                         messages already: it starts again",
+                        MessageGuard::KEPT
+                    ),
                     Some((seq, panics)) if panics < MessageGuard::LIMIT => {
                         format!("panic on the message at stream seq {seq}: {text}; it runs once more, alone, after the restart")
                     }
@@ -4250,8 +4315,23 @@ fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
         if began.elapsed() >= Duration::from_secs(60) {
             delay = Duration::from_secs(1);
         }
-        thread::sleep(delay);
-        delay = (delay * 2).min(Duration::from_secs(30));
+        // A panic put on a message starts the flow again after a second,
+        // with no backoff: the guard bounds its restarts, two for each
+        // message. The message goes back to the bus then, after the runs
+        // before it in its round that were not settled, and they come back
+        // at once, in that order, rather than after their ack wait; the
+        // messages after it in its round come back after theirs. The second
+        // lets the pull asked ahead expire first, which would take them in
+        // for no one.
+        if on_message {
+            thread::sleep(Duration::from_secs(1));
+        } else {
+            thread::sleep(delay);
+            delay = (delay * 2).min(Duration::from_secs(30));
+        }
+        for keeper in give_back {
+            let _ = keeper.nak();
+        }
     }
     set_state(&handle, |st| {
         st.status = "stopped".into();
@@ -4538,6 +4618,8 @@ impl Settled {
 /// A run of a flow that succeeded, held until its batch is confirmed.
 struct Ran {
     msg: bus::Message,
+    /// Its message, as the flow's guard tells it (`MessageGuard`).
+    mark: MessageMark,
     /// Where its emits are in the batch.
     emits: std::ops::Range<usize>,
     subjects: Vec<String>,
@@ -4707,6 +4789,10 @@ struct Holding<'a> {
     traced: bool,
     /// The hold's generation once the flow is held, 0 while it tries in hand.
     generation: u64,
+    /// The flow's guard, and the held message as it tells it: the message is
+    /// in hand while it runs again, and only then (ADR-0015, Amendment E).
+    guard: &'a mut MessageGuard,
+    mark: MessageMark,
 }
 
 /// What became of a message a flow held (ADR-0040).
@@ -4825,6 +4911,7 @@ fn hold_wait(h: &Holding, pause: Duration) -> Woken {
 fn run_again(
     h: &mut Holding,
 ) -> (Result<vjs::Ctx, String>, Option<vjs::Steps>, Option<connectors::answer::Failure>) {
+    h.guard.take(h.mark, Some(h.msg.keeper()));
     h.engine.record_steps(record::on());
     h.engine.delivered(Some(h.msg.delivery().map(|d| d.delivered).unwrap_or(1)));
     let outcome = run_into(h.prog, h.event, h.engine, h.batch, h.carried, h.emitting);
@@ -4835,6 +4922,7 @@ fn run_again(
     }
     let steps = h.engine.take_steps();
     let failure = if outcome.is_err() { h.engine.take_failure() } else { None };
+    h.guard.put_down();
     (outcome, steps, failure)
 }
 
@@ -4898,6 +4986,9 @@ fn hold(h: &mut Holding, first: connectors::answer::Failure, error: String) -> H
         // only a holding service's failure comes here
         return Held::Ran { outcome: Err(error), steps: None, failure: Some(first), ended: false, note: HoldNote { service: String::new(), millis: 0, tries: 1, probes: 0 } };
     };
+    // The hold's waits, its probes and what it says are not the message's:
+    // a panic there is put down to none. Its runs are (`run_again`).
+    h.guard.put_down();
     let mut service = first.service.clone();
     let delay = first.delay.max(Duration::from_millis(1));
     let attempts = first.attempts.max(1);
@@ -5011,6 +5102,85 @@ fn hold(h: &mut Holding, first: connectors::answer::Failure, error: String) -> H
             }
         }
     }
+}
+
+/// One message at a time on the flow's durable from now on, across
+/// instances (ADR-0040, point 3), while it holds one: the other instances
+/// wait. Should the update fail, the delay after which the messages the flow
+/// gives back come back: an ack wait, not at once into a pull.
+fn one_at_a_time_now(
+    js: &bus::JetStream,
+    stream: &str,
+    durable: &str,
+    source: &[String],
+    one_at_a_time: &mut bool,
+    name: &str,
+) -> Option<Duration> {
+    if *one_at_a_time {
+        return None;
+    }
+    match js.create_pull_consumer_with(stream, durable, source, connectors::ack_wait(), None, Some(1)) {
+        Ok(_) => {
+            *one_at_a_time = true;
+            None
+        }
+        Err(e) => {
+            eprintln!("[vejas] {name}: one message at a time not set on {durable}: {e}");
+            Some(connectors::ack_wait().max(Duration::from_secs(1)))
+        }
+    }
+}
+
+/// Hold the message at `seq`, which the flow failed on twice after writing
+/// the [`MessageGuard::IN_A_ROW`] before it as dead letters (ADR-0015,
+/// Amendment E). The caller keeps it in progress. The flow says it holds,
+/// in its status and its `hold`, and waits for a stop (a reload, or the
+/// runtime's) or a person's release (ADR-0040, point 5): true for a release.
+/// A probe asked for is taken, and probes nothing.
+fn hold_in_a_row(handle: &Handle, msg: &bus::Message, seq: u64, js: &bus::JetStream, stream: &str, durable: &str) -> bool {
+    let name = &handle.spec.name;
+    let generation = (handle.holds.fetch_add(1, Ordering::SeqCst) + 1) & 0xffff_ffff;
+    let said = format!(
+        "stream seq {seq}: the last {} messages the flow took in failed in a row, twice each, and are dead letters, \
+         with no run passing since: the fault may be the flow's, or a service's it calls, not the messages'. The \
+         flow holds this one, which failed twice too, and the messages after it, until a reload, or a release that \
+         makes it a dead letter too",
+        MessageGuard::IN_A_ROW
+    );
+    eprintln!("[vejas] {name}: {said}");
+    metrics::inc_breaker_trip(name);
+    let behind = js.consumer_info(stream, durable).ok().and_then(|info| info["num_pending"].as_u64());
+    let hold = json!({
+        "since": now_secs(), "last_error": said, "subject": msg.subject, "stream_seq": seq,
+        "in_a_row": MessageGuard::IN_A_ROW, "behind": behind, "generation": generation, "service": Value::Null,
+    });
+    set_state(handle, |st| {
+        st.status = "held".into();
+        st.last_error = Some(said.clone());
+        st.hold = Some(hold);
+    });
+    let released = loop {
+        if !RUNNING.load(Ordering::SeqCst) || handle.stop.load(Ordering::SeqCst) {
+            break false;
+        }
+        if handle.release.take(generation) {
+            break true;
+        }
+        if handle.probe_now.take(generation) {
+            eprintln!("[vejas] {name}: stream seq {seq}: a probe asked for: the hold waits on no system, nothing to probe");
+        }
+        thread::sleep(Duration::from_millis(100));
+    };
+    set_state(handle, |st| {
+        st.hold = None;
+        if released {
+            st.status = "running".into();
+        }
+    });
+    if released {
+        eprintln!("[vejas] {name}: stream seq {seq}: released: it is a dead letter, and the flow goes on");
+    }
+    released
 }
 
 /// What settling a run needs of the flow it ran in.
@@ -5132,10 +5302,10 @@ fn settle(ran: Vec<Ran>, confirmed: &Result<bus::Answered, String>, unit: &Unit,
     let name = &unit.handle.spec.name;
     let mut acked = Vec::with_capacity(ran.len());
     // each run's message is in hand as it is settled, for the supervisor to
-    // read if it panics (`MessageGuard`); then the one in hand before
-    let before = guard.in_hand;
+    // read if it panics (`MessageGuard`), what answers for it being with the
+    // round's (`MessageGuard::done`); none once they are
     for mut run in ran {
-        guard.take(stream_seq(&run.msg));
+        guard.take(run.mark, None);
         let failed = match confirmed {
             Err(e) => Some((format!("flush before ack failed: {e} (redelivers)"), false)),
             Ok(answered) => answered
@@ -5146,6 +5316,8 @@ fn settle(ran: Vec<Ran>, confirmed: &Result<bus::Answered, String>, unit: &Unit,
         };
         let msg = &run.msg;
         let Some((error, lasting)) = failed else {
+            // a run passed: no dead letter in a row stands
+            guard.ran();
             let emits = run.subjects.len() as u64;
             metrics::observe(name, true, emits, run.secs);
             // The emits the stream dropped for a copy it holds (ADR-0043):
@@ -5245,7 +5417,7 @@ fn settle(ran: Vec<Ran>, confirmed: &Result<bus::Answered, String>, unit: &Unit,
             acked.push(run.msg);
         }
     }
-    guard.in_hand = before;
+    guard.round_settled();
     acked
 }
 
@@ -5276,16 +5448,30 @@ fn settle_ran(
 
 /// A message a flow panicked on twice, each time in an attempt of its own
 /// (ADR-0015, Amendment E): it is not run a third time. Its dead letter, with
-/// a fixed id (`letter_once`), then its ack. A letter the queue refuses
-/// leaves it un-acked: it comes back a second later, and its letter is
-/// tried again.
-fn letter_after_panics(unit: &Unit, stream: &str, msg: &bus::Message, seq: u64, panics: u32, text: &str, settled: &mut Settled) {
+/// a fixed id (`letter_once`), then its ack. A letter the queue drops for a
+/// copy it holds is this message's own, as its id names the message by its
+/// sequence and the time the stream stored it, and the message is acked too.
+/// A letter the queue refuses leaves the message unacked: it comes back a
+/// second later, then twice as late each time, up to 30 s, and its letter is
+/// tried again. Its run is counted failed once, at the first refusal or at
+/// the letter, and recorded at its first refusal and at its letter.
+#[allow(clippy::too_many_arguments)]
+fn letter_after_panics(
+    unit: &Unit,
+    stream: &str,
+    msg: &bus::Message,
+    mark: MessageMark,
+    panics: u32,
+    guard: &mut MessageGuard,
+    settled: &mut Settled,
+) {
     let name = &unit.handle.spec.name;
-    let err = format!("the flow panicked on it {panics} times: {text}");
+    let seq = mark.seq;
+    let err = format!("the flow panicked on it {panics} times: {}", guard.text_of(seq));
     let hop = trace::Hop::begin(trace::of(msg));
     let start_nanos = metrics::now_nanos();
-    metrics::observe(name, false, 0, 0.0);
-    let id = letter_id(name, unit.version, stream, seq);
+    let id = letter_id(name, unit.version, stream, mark);
+    let refused_before = guard.refusals(seq);
     let written = letter_once(
         unit.js,
         name,
@@ -5300,25 +5486,38 @@ fn letter_after_panics(unit: &Unit, stream: &str, msg: &bus::Message, seq: u64, 
         &msg.envelope(),
         &id,
     );
-    let said = match &written {
+    let (said, recorded) = match &written {
         Ok(stored) => {
             if *stored {
                 metrics::inc_dead_letter(name);
+            }
+            if refused_before == 0 {
+                metrics::observe(name, false, 0, 0.0);
             }
             eprintln!("[vejas] {name}: stream seq {seq}: {err}: a dead letter");
             set_state(unit.handle, |st| st.last_error = Some(err.clone()));
             let _ = msg.ack();
             settled.add(msg);
-            format!("{err} — dead-lettered")
+            // forgotten, and counted in the row (`MessageGuard::trips`)
+            guard.wrote_letter(mark);
+            (format!("{err} — dead-lettered"), true)
         }
         Err(de) => {
-            let said = format!("{err}, and its dead letter failed: {de}");
+            let tries = guard.refused(seq);
+            let pause = Duration::from_secs(1u64 << (tries - 1).min(5)).min(Duration::from_secs(30));
+            let said = format!("{err}, and its dead letter failed: {de}; it is tried again in {} s", pause.as_secs());
             eprintln!("[vejas] {name}: stream seq {seq}: {said}");
             set_state(unit.handle, |st| st.last_error = Some(said.clone()));
-            let _ = msg.nak_after(Duration::from_secs(1));
-            said
+            let _ = msg.nak_after(pause);
+            if tries == 1 {
+                metrics::observe(name, false, 0, 0.0);
+            }
+            (said, tries == 1)
         }
     };
+    if !recorded {
+        return;
+    }
     if metrics::observing() {
         let span = hop_span(&hop, name, unit.file, msg, unit.version, unit.overlay_of, start_nanos);
         let span = if written.is_ok() { span.attr("vejas.dlq", true) } else { span };
@@ -5458,104 +5657,228 @@ fn snapshot_base(start: Option<u64>, first_floor: Option<u64>, consumes: bool) -
     (base.unwrap_or(0), base.is_some() || !consumes)
 }
 
-/// Which message a unit takes in now, and the one it panicked on (ADR-0015,
+/// A message as a unit's guard tells one from another: its stream sequence,
+/// and when the stream stored it, as its delivery says. A stream deleted and
+/// made again under the same name gives its sequences to other messages,
+/// stored at other times (ADR-0015, Amendment E).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct MessageMark {
+    seq: u64,
+    stored: Option<i64>,
+}
+
+impl MessageMark {
+    fn of(msg: &bus::Message) -> Self {
+        msg.delivery()
+            .map_or_else(MessageMark::default, |d| MessageMark { seq: d.stream_seq, stored: d.stored })
+    }
+}
+
+/// Which message a unit takes in now, and the ones it panicked on (ADR-0015,
 /// Amendments D and E), kept by the unit's supervisor across the unit's
 /// attempts: a panic unwinds everything an attempt holds, and the next
 /// attempt reads here which message was in hand. A detect unit keeps one in
 /// its [`PanicGuard`]; a flow keeps its own (`supervise_vjs`).
 ///
-/// A message is the same message when it has the same stream sequence in the
-/// same version of the unit. After one panic on it, the unit takes it in
-/// once more, alone, once the messages before it are settled. After two, it
-/// is a dead letter, and is not taken in again. A new version forgets it: it
-/// gets two tries of its own. One message at a time: a panic on another one
-/// takes its place.
+/// A message is the same message when it has the same stream sequence and
+/// was stored at the same time, in the same version of the unit. After one
+/// panic on it, the unit takes it in once more, alone, once the messages
+/// before it are settled. After two, it is a dead letter, and is not taken
+/// in again. A new version forgets them: each gets two tries of its own.
+///
+/// The guard keeps [`MessageGuard::KEPT`] such messages at most, and an
+/// attempt starts by forgetting those the consumer acked since. When it
+/// holds that many, it keeps the first in the stream: a panic on a message
+/// before the last of them takes that one's place, and a panic on a message
+/// after them all is not counted, the unit's backoff pacing its restarts
+/// until one of them is settled.
+///
+/// It also counts the messages the unit wrote as dead letters for their
+/// panics, in a row: see [`MessageGuard::trips`].
 #[derive(Default)]
 struct MessageGuard {
     /// The version the attempt runs.
     version: String,
-    /// The stream sequence of the message in hand: set as the unit takes it
-    /// in, cleared once that returns.
-    in_hand: Option<u64>,
-    /// The message the unit panicked on, how many times, and the last text.
-    suspect: Option<Suspect>,
+    /// The message in hand: set as the unit takes it in, cleared once that
+    /// returns. Its keeper answers for it after a panic.
+    in_hand: Option<MessageMark>,
+    keeper: Option<bus::Keeper>,
+    /// What answers for the messages of the runs done in the round and not
+    /// settled yet, in the order they were taken (a flow's).
+    unsettled: Vec<bus::Keeper>,
+    /// The messages the unit panicked on, by stream sequence.
+    suspects: BTreeMap<u64, Suspect>,
+    /// The messages written as dead letters for their panics since a run
+    /// last passed.
+    in_a_row: u32,
 }
 
 #[derive(Debug)]
 struct Suspect {
-    version: String,
-    seq: u64,
+    stored: Option<i64>,
     panics: u32,
+    /// The last panic's text.
     text: String,
+    /// The tries of its dead letter the queue refused.
+    refused: u32,
 }
 
 impl MessageGuard {
     /// The panics on one message after which it is a dead letter.
     const LIMIT: u32 = 2;
+    /// The messages the guard keeps at most.
+    const KEPT: usize = 16;
+    /// The dead letters in a row after which the unit holds.
+    const IN_A_ROW: u32 = 3;
 
-    /// An attempt starts on `version`. A message of another version is
-    /// forgotten: the unit reloaded, or its file changed.
+    /// An attempt starts on `version`. The messages of another version are
+    /// forgotten, and so are the letters in a row: the unit's file changed,
+    /// or a version was promoted. A reload starts a supervisor of its own,
+    /// with a guard of its own.
     fn begin(&mut self, version: &str) {
-        self.in_hand = None;
-        if self.suspect.as_ref().is_some_and(|s| s.version != version) {
-            self.suspect = None;
+        self.put_down();
+        self.unsettled.clear();
+        if self.version != version {
+            self.suspects.clear();
+            self.in_a_row = 0;
         }
         self.version = version.to_string();
     }
 
-    /// The message at stream sequence `seq` is in hand now.
-    fn take(&mut self, seq: u64) {
-        self.in_hand = Some(seq);
+    /// The consumer acked every message up to `floor`: none of them comes
+    /// back, and the guard forgets them.
+    fn acked_to(&mut self, floor: u64) {
+        self.suspects.retain(|&seq, _| seq > floor);
+    }
+
+    /// The message `mark` is in hand now, and `keeper` answers for it.
+    fn take(&mut self, mark: MessageMark, keeper: Option<bus::Keeper>) {
+        self.in_hand = Some(mark);
+        self.keeper = keeper;
     }
 
     /// No message is in hand: a panic now is put down to none.
     fn put_down(&mut self) {
         self.in_hand = None;
+        self.keeper = None;
     }
 
-    /// How many times the unit panicked on the message at stream sequence
-    /// `seq` of `version`.
-    fn panics_on(&self, version: &str, seq: u64) -> u32 {
-        self.suspect
-            .as_ref()
-            .filter(|s| s.seq == seq && s.version == version)
+    /// The run of the message in hand is done, and is settled with its
+    /// round: what answers for its message waits with the others until then.
+    fn done(&mut self) {
+        self.in_hand = None;
+        self.unsettled.extend(self.keeper.take());
+    }
+
+    /// The runs done so far are settled, and no message is in hand.
+    fn round_settled(&mut self) {
+        self.put_down();
+        self.unsettled.clear();
+    }
+
+    /// Whether the unit panicked on any message the guard keeps.
+    fn any(&self) -> bool {
+        !self.suspects.is_empty()
+    }
+
+    /// How many times the unit panicked on the message `mark`.
+    fn panics_on(&self, mark: MessageMark) -> u32 {
+        self.suspects
+            .get(&mark.seq)
+            .filter(|s| s.stored == mark.stored)
             .map_or(0, |s| s.panics)
     }
 
     /// The text of the last panic on the message at `seq`.
     fn text_of(&self, seq: u64) -> &str {
-        self.suspect.as_ref().filter(|s| s.seq == seq).map_or("", |s| s.text.as_str())
+        self.suspects.get(&seq).map_or("", |s| s.text.as_str())
     }
 
-    /// The unit took the message at `seq` in again, and returned: it was
-    /// not that message.
-    fn passed(&mut self, seq: u64) {
-        if self.suspect.as_ref().is_some_and(|s| s.seq == seq) {
-            self.suspect = None;
+    /// The unit took the message `mark` in again, and returned: it was not
+    /// that message.
+    fn passed(&mut self, mark: MessageMark) {
+        if self.panics_on(mark) > 0 {
+            self.suspects.remove(&mark.seq);
         }
     }
 
-    /// The sequences are of a stream that was: the message is forgotten.
+    /// The stream was made again: the messages kept are of the stream that
+    /// was.
     fn forget(&mut self) {
-        self.suspect = None;
+        self.suspects.clear();
+    }
+
+    /// A run passed: no dead letter in a row stands.
+    fn ran(&mut self) {
+        self.in_a_row = 0;
+    }
+
+    /// The message `mark` is a dead letter for its panics: the guard forgets
+    /// it, and counts it in the row.
+    fn wrote_letter(&mut self, mark: MessageMark) {
+        self.passed(mark);
+        self.in_a_row = self.in_a_row.saturating_add(1);
+    }
+
+    /// Whether the unit holds the message it would write as a dead letter
+    /// now, instead of writing it: the last [`MessageGuard::IN_A_ROW`]
+    /// messages it wrote so were written with no run passing since the first
+    /// of them. A fault outside the messages (a service edited, a system's
+    /// answer, a secret) would otherwise send the stream into the dead
+    /// letters, message after message, to be replayed out of their order. A
+    /// held unit keeps them, in order, until someone acts.
+    fn trips(&self) -> bool {
+        self.in_a_row >= Self::IN_A_ROW
+    }
+
+    /// How many times the queue refused the dead letter of the message at
+    /// `seq`.
+    fn refusals(&self, seq: u64) -> u32 {
+        self.suspects.get(&seq).map_or(0, |s| s.refused)
+    }
+
+    /// The queue refused the dead letter of the message at `seq` once more:
+    /// how many times so far.
+    fn refused(&mut self, seq: u64) -> u32 {
+        self.suspects.get_mut(&seq).map_or(1, |s| {
+            s.refused = s.refused.saturating_add(1);
+            s.refused
+        })
     }
 
     /// The attempt ended in a panic: put it down to the message in hand, if
-    /// there was one. Its stream sequence, and the panics on it so far.
+    /// there was one. Its stream sequence, and the panics on it so far: none
+    /// when the guard, full, does not count it.
     fn panicked(&mut self, text: &str) -> Option<(u64, u32)> {
-        let seq = self.in_hand.take()?;
-        let panics = match &mut self.suspect {
-            Some(s) if s.seq == seq && s.version == self.version => {
-                s.panics += 1;
-                s.text = text.to_string();
-                s.panics
+        let mark = self.in_hand.take()?;
+        if let Some(s) = self.suspects.get_mut(&mark.seq).filter(|s| s.stored == mark.stored) {
+            s.panics += 1;
+            s.text = text.to_string();
+            return Some((mark.seq, s.panics));
+        }
+        // a message the guard does not keep, or another one at that
+        // sequence, which takes its place
+        if !self.suspects.contains_key(&mark.seq) && self.suspects.len() >= Self::KEPT {
+            let last = self.suspects.keys().next_back().copied().unwrap_or(0);
+            if mark.seq > last {
+                return Some((mark.seq, 0));
             }
-            _ => {
-                self.suspect = Some(Suspect { version: self.version.clone(), seq, panics: 1, text: text.to_string() });
-                1
-            }
-        };
-        Some((seq, panics))
+            self.suspects.remove(&last);
+        }
+        let suspect = Suspect { stored: mark.stored, panics: 1, text: text.to_string(), refused: 0 };
+        self.suspects.insert(mark.seq, suspect);
+        Some((mark.seq, 1))
+    }
+
+    /// What answers for the messages taken and not settled when the attempt
+    /// ended, in the order they were taken, the one in hand last: the
+    /// restart gives them back, so that they come back at once, in that
+    /// order, instead of after their ack wait. The server ignores what it
+    /// is told of a message acked since, which is not pending any more.
+    fn give_back(&mut self) -> Vec<bus::Keeper> {
+        let mut back = std::mem::take(&mut self.unsettled);
+        back.extend(self.keeper.take());
+        back
     }
 }
 
@@ -5668,10 +5991,9 @@ impl PanicGuard {
         self.message.forget();
     }
 
-    /// How many times the engine panicked on the message at stream sequence
-    /// `seq` of `version`.
-    fn panics_on(&self, version: &str, seq: u64) -> u32 {
-        self.message.panics_on(version, seq)
+    /// How many times the engine panicked on the message `mark`.
+    fn panics_on(&self, mark: MessageMark) -> u32 {
+        self.message.panics_on(mark)
     }
 
     /// The text of the last panic on the message at `seq`.
@@ -5679,10 +6001,10 @@ impl PanicGuard {
         self.message.text_of(seq)
     }
 
-    /// The engine took the message at `seq` in again, and returned: it was
-    /// not that message.
-    fn passed(&mut self, seq: u64) {
-        self.message.passed(seq);
+    /// The engine took the message `mark` in again, and returned: it was not
+    /// that message.
+    fn passed(&mut self, mark: MessageMark) {
+        self.message.passed(mark);
     }
 
     /// The attempt ended in a panic: put it down to what the engine was
@@ -5719,6 +6041,11 @@ impl Blame {
     /// The log line of a panic put down to this, `text` being the panic's.
     fn said(&self, text: &str) -> String {
         match *self {
+            Blame::Message { seq, panics: 0 } => format!(
+                "panic on the message at stream seq {seq}: {text}; not counted, the unit keeping {} such messages \
+                 already: it starts again",
+                MessageGuard::KEPT
+            ),
             Blame::Message { seq, panics } if panics < PanicGuard::LIMIT => {
                 format!("panic on the message at stream seq {seq}: {text}; it is fed once more after the restart")
             }
@@ -5738,9 +6065,16 @@ impl Blame {
 
 /// The id of a unit's dead letter for a message, its `Nats-Msg-Id`
 /// (ADR-0015, Amendments D and E): the unit, the version that wrote the
-/// letter, and the message, by its stream and its sequence there.
-fn letter_id(unit: &str, version: &str, stream: &str, seq: u64) -> String {
-    format!("{}:{version}:{stream}:{seq}", connectors::dlq_unit_token(unit))
+/// letter, and the message: its stream, its sequence there, and when the
+/// stream stored it. A letter the queue drops for a copy it holds is then
+/// the letter of this very message, never of another one a stream made
+/// again gave the same sequence.
+fn letter_id(unit: &str, version: &str, stream: &str, mark: MessageMark) -> String {
+    let token = connectors::dlq_unit_token(unit);
+    match mark.stored {
+        Some(at) => format!("{token}:{version}:{stream}:{}:{at}", mark.seq),
+        None => format!("{token}:{version}:{stream}:{}", mark.seq),
+    }
 }
 
 /// A dead letter whose id is [`letter_id`], written once
@@ -5774,6 +6108,8 @@ struct HeldLetter {
     payload: Vec<u8>,
     envelope: vejas_connector::envelope::Envelope,
     message: Option<u64>,
+    /// When the stream stored the message, for the letter's id.
+    stored: Option<i64>,
     attempts: i64,
     err: String,
     carried: trace::Context,
@@ -5999,6 +6335,9 @@ fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
             break;
         }
         let began = Instant::now();
+        // A panic put on a message, and what gives that message back.
+        let mut on_message = false;
+        let mut give_back: Vec<bus::Keeper> = Vec::new();
         let attempt = caught(|| -> Result<Ended, String> {
             after_the_attempt_stopping(&handle.spec.name);
             let src = fs::read_to_string(&handle.spec.path).map_err(|e| e.to_string())?;
@@ -6400,6 +6739,13 @@ fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
                     let _ = js.delete_consumer(&stream, name);
                 }
             }
+            // Where the consumer acked everything, as it starts. The messages
+            // the guard keeps up to there never come back: it forgets them
+            // (ADR-0015, Amendment E).
+            let floor_now = if consumes { js.ack_floor(&stream, &consumer).ok() } else { None };
+            if let Some(floor) = floor_now {
+                guard.message.acked_to(floor);
+            }
             // A first snapshot at the consumer's position, so a crash before the
             // first cadence still replays from here rather than resuming past
             // events the state never saw. That position is never below the
@@ -6410,7 +6756,7 @@ fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
             // position, naming this stream.
             let mut first_floor: Option<u64> = None;
             if let (Some(store), true) = (&store, !restored || made_again) {
-                let floor = if consumes { js.ack_floor(&stream, &consumer).ok() } else { Some(0) };
+                let floor = if consumes { floor_now } else { Some(0) };
                 let at = snapshot_base(start, floor, consumes).0;
                 match snapshot_unit(store, &handle.spec.name, &version, stream_created, &program, at) {
                     Ok(()) => {
@@ -6653,7 +6999,12 @@ fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
                         // of its own: what came before it is settled first, its
                         // alerts confirmed and its acks sent, and the message
                         // waits for a snapshot that stands for all of it (below).
-                        if let Some(at) = batch.iter().position(|m| guard.panics_on(&version, stream_seq(m)) > 0) {
+                        let suspect_at = if guard.message.any() {
+                            batch.iter().position(|m| guard.panics_on(MessageMark::of(m)) > 0)
+                        } else {
+                            None
+                        };
+                        if let Some(at) = suspect_at {
                             for m in batch.split_off(at.max(1)).into_iter().rev() {
                                 carry.push_front(m);
                             }
@@ -6671,7 +7022,8 @@ fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
                             if !RUNNING.load(Ordering::SeqCst) || handle.stop.load(Ordering::SeqCst) || lease_lost() {
                                 break;
                             }
-                            let seq = msg.delivery().map(|i| i.stream_seq).unwrap_or(0);
+                            let mark = MessageMark::of(&msg);
+                            let seq = mark.seq;
                             // A dead letter no snapshot stands for yet, replayed
                             // after a restart: acked, and not fed again, however
                             // many messages panicked since (ADR-0015, Amendment D).
@@ -6725,16 +7077,57 @@ fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
                             // snapshot that stands for it, then its ack: a restart
                             // starts after it (ADR-0015, Amendment D). It is alone
                             // in its batch, and what came before it is settled.
-                            let panics = guard.panics_on(&version, seq);
+                            let panics = guard.panics_on(mark);
+                            if panics >= PanicGuard::LIMIT && guard.message.trips() {
+                                // The last messages it wrote as dead letters for
+                                // their panics came in a row, with no run passing
+                                // since: the fault may be the unit's, and this
+                                // message is not written too. The unit waits at it,
+                                // unacked, its reader fetching nothing, until a
+                                // reload starts it again with a guard of its own, or
+                                // it stops (ADR-0015, Amendment E).
+                                let said = format!(
+                                    "stream seq {seq}: the last {} messages the engine took in failed in a row, twice \
+                                     each, and are dead letters, with no run passing since: the fault may be the \
+                                     unit's, not the messages'. The unit waits at this one, which failed twice too, \
+                                     and writes no dead letter more, until a reload",
+                                    MessageGuard::IN_A_ROW
+                                );
+                                eprintln!("[vejas] {}: {said}", handle.spec.name);
+                                metrics::inc_breaker_trip(&handle.spec.name);
+                                set_state(&handle, |st| {
+                                    st.status = "waiting".into();
+                                    st.last_error = Some(said.clone());
+                                });
+                                reader_waits.store(true, Ordering::SeqCst);
+                                while RUNNING.load(Ordering::SeqCst) && !handle.stop.load(Ordering::SeqCst) && !lease_lost() {
+                                    thread::sleep(Duration::from_millis(100));
+                                }
+                                // the top of the loop stops, or stands by: the
+                                // message is not acked, and the next start has it
+                                break;
+                            }
                             if panics >= PanicGuard::LIMIT {
                                 let err = format!("the engine panicked on it {panics} times: {}", guard.text_of(seq));
+                                // Its run is counted failed once, as its letter is
+                                // first tried: a letter the queue refuses ends the
+                                // attempt, and the next one tries it again.
+                                if guard.message.refusals(seq) == 0 {
+                                    metrics::observe(&handle.spec.name, false, 0, 0.0);
+                                }
+                                let stored = match letter_once(&js, &handle.spec.name, &msg.subject, i64::from(panics), &err, &msg.data, &version, Some(&carried), msg.delivery().map(|d| d.message()), &consumer, &msg.envelope(), &letter_id(&handle.spec.name, &version, &stream, mark)) {
+                                    Ok(stored) => stored,
+                                    Err(de) => {
+                                        guard.message.refused(seq);
+                                        return Err(format!("{err}, and its dead letter failed: {de}"));
+                                    }
+                                };
                                 eprintln!("[vejas] {}: stream seq {seq}: {err}: a dead letter", handle.spec.name);
-                                metrics::observe(&handle.spec.name, false, 0, 0.0);
-                                let stored = letter_once(&js, &handle.spec.name, &msg.subject, i64::from(panics), &err, &msg.data, &version, Some(&carried), msg.delivery().map(|d| d.message()), &consumer, &msg.envelope(), &letter_id(&handle.spec.name, &version, &stream, seq))
-                                    .map_err(|de| format!("{err}, and its dead letter failed: {de}"))?;
                                 if stored {
                                     metrics::inc_dead_letter(&handle.spec.name);
                                 }
+                                // forgotten, and counted in the row (`MessageGuard::trips`)
+                                guard.message.wrote_letter(mark);
                                 if observing {
                                     let span = hop_span(&hop, &handle.spec.name, &code_file, &msg, &version, None, start_nanos);
                                     record::end(span.attr("vejas.dlq", true).failed(err.clone()), record::Extras::new().input(&msg.data));
@@ -6784,7 +7177,7 @@ fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
                                     let before = handle.state.lock().unwrap().last_error.clone();
                                     loop {
                                         for (s, h) in std::mem::take(&mut held) {
-                                            let id = letter_id(&handle.spec.name, &version, &stream, s);
+                                            let id = letter_id(&handle.spec.name, &version, &stream, MessageMark { seq: s, stored: h.stored });
                                             match letter_once(&js, &handle.spec.name, &h.subject, h.attempts, &h.err, &h.payload, &version, Some(&h.carried), h.message, &consumer, &h.envelope, &id) {
                                                 Ok(stored) => {
                                                     if stored {
@@ -6868,14 +7261,15 @@ fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
                                 }
                             }
                             // Which message the engine takes in, for the supervisor
-                            // to read if it panics (`PanicGuard`).
-                            guard.message.take(seq);
+                            // to read if it panics (`PanicGuard`), and what gives
+                            // it back then.
+                            guard.message.take(mark, Some(msg.keeper()));
                             #[cfg(feature = "test-faults")]
                             faults::feed(&msg.data);
                             let fed = program.feed_json_with_time(event_type, &msg.data, hint);
                             guard.message.put_down();
                             if panics > 0 {
-                                guard.passed(seq);
+                                guard.passed(mark);
                             }
                             losses.report(&handle.spec.name, &program, &js, &subj_root);
                             match fed {
@@ -6888,7 +7282,7 @@ fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
                                     let delivered =
                                         msg.delivery().map(|i| i.delivered).unwrap_or(1);
                                     metrics::observe(&handle.spec.name, false, 0, 0.0);
-                                    let dead = letter_once(&js, &handle.spec.name, &msg.subject, delivered, &err, &msg.data, &version, Some(&carried), msg.delivery().map(|d| d.message()), &consumer, &msg.envelope(), &letter_id(&handle.spec.name, &version, &stream, seq));
+                                    let dead = letter_once(&js, &handle.spec.name, &msg.subject, delivered, &err, &msg.data, &version, Some(&carried), msg.delivery().map(|d| d.message()), &consumer, &msg.envelope(), &letter_id(&handle.spec.name, &version, &stream, mark));
                                     match &dead {
                                         Ok(stored) => {
                                             if *stored {
@@ -6914,6 +7308,7 @@ fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
                                                     payload: msg.data.to_vec(),
                                                     envelope: msg.envelope(),
                                                     message: msg.delivery().map(|d| d.message()),
+                                                    stored: mark.stored,
                                                     attempts: delivered,
                                                     err: err.clone(),
                                                     carried: carried.clone(),
@@ -6944,7 +7339,7 @@ fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
                                     let stored = if guard.was_lettered(seq) {
                                         false
                                     } else {
-                                        letter_once(&js, &handle.spec.name, &msg.subject, delivered, &err, &msg.data, &version, Some(&carried), msg.delivery().map(|d| d.message()), &consumer, &msg.envelope(), &letter_id(&handle.spec.name, &version, &stream, seq))
+                                        letter_once(&js, &handle.spec.name, &msg.subject, delivered, &err, &msg.data, &version, Some(&carried), msg.delivery().map(|d| d.message()), &consumer, &msg.envelope(), &letter_id(&handle.spec.name, &version, &stream, mark))
                                             .map_err(|de| format!("{err}, and its dead letter failed: {de}"))?
                                     };
                                     if stored {
@@ -6963,6 +7358,8 @@ fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
                                     to_ack.push((msg, seq));
                                 }
                                 Ok(emits) => {
+                                    // a run passed: no dead letter in a row stands
+                                    guard.message.ran();
                                     let first = outbox.held();
                                     let (subjects, parked) = match hold_alerts(&mut outbox, &emits, &subj_root, &stem, &carried) {
                                         Ok(subjects) => (subjects, Vec::new()),
@@ -7142,7 +7539,10 @@ fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
                 // attempt feeds that message once more, or dead-letters it,
                 // or drops the snapshot.
                 metrics::inc_detect_panic(&handle.spec.name);
-                eprintln!("[vejas] {}: {}", handle.spec.name, guard.panicked(&text).said(&text));
+                let blame = guard.panicked(&text);
+                on_message = matches!(blame, Blame::Message { panics, .. } if (1..=MessageGuard::LIMIT).contains(&panics));
+                give_back = guard.message.give_back();
+                eprintln!("[vejas] {}: {}", handle.spec.name, blame.said(&text));
                 format!("panic: {text}")
             }
         };
@@ -7156,8 +7556,19 @@ fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
         if began.elapsed() >= Duration::from_secs(60) {
             delay = Duration::from_secs(1);
         }
-        thread::sleep(delay);
-        delay = (delay * 2).min(Duration::from_secs(30));
+        // A panic put on a message starts the unit again after a second,
+        // with no backoff: the guard bounds its restarts, two for each
+        // message. The message goes back to the bus then, and comes back at
+        // once rather than after its ack wait.
+        if on_message {
+            thread::sleep(Duration::from_secs(1));
+        } else {
+            thread::sleep(delay);
+            delay = (delay * 2).min(Duration::from_secs(30));
+        }
+        for keeper in give_back {
+            let _ = keeper.nak();
+        }
     }
     set_state(&handle, |st| {
         st.status = "stopped".into();
@@ -7539,11 +7950,6 @@ fn caught<T>(attempt: impl FnOnce() -> Result<T, String>) -> Result<Result<T, St
             .or_else(|| p.downcast_ref::<String>().cloned())
             .unwrap_or_else(|| "unknown panic".into())
     })
-}
-
-/// The stream sequence of a message the bus delivered, 0 for one it did not.
-fn stream_seq(msg: &bus::Message) -> u64 {
-    msg.delivery().map(|i| i.stream_seq).unwrap_or(0)
 }
 
 /// Start a background loop of the runtime itself, which no supervisor watches.
@@ -12357,54 +12763,196 @@ mod supervision_tests {
         assert_eq!(caught(|| -> Result<(), String> { panic!("boom {}", 8) }), Err("boom 8".to_string()));
     }
 
+    /// A message as the guards tell it in these tests: its sequence, stored
+    /// at a time of its own.
+    fn m(seq: u64) -> MessageMark {
+        MessageMark { seq, stored: Some(1_000 + seq as i64) }
+    }
+
     /// The suspect rule of a detect unit (ADR-0015, Amendment D): a message is
-    /// the one the engine panicked on when it has the same stream sequence in
-    /// the same version of the program, and a reload forgets it.
+    /// the one the engine panicked on when it has the same stream sequence and
+    /// time in the same version of the program, and a reload forgets it.
     #[test]
-    fn a_suspect_is_the_same_sequence_in_the_same_version() {
+    fn a_suspect_is_the_same_message_in_the_same_version() {
         let mut guard = PanicGuard::default();
         guard.begin("v1");
-        guard.message.take(7);
+        guard.message.take(m(7), None);
         assert_eq!(guard.panicked("boom"), Blame::Message { seq: 7, panics: 1 });
         assert_eq!(guard.message.in_hand, None, "the slot is read once");
-        assert_eq!(guard.panics_on("v1", 7), 1, "same sequence, same version");
-        assert_eq!(guard.panics_on("v1", 8), 0, "another sequence");
-        assert_eq!(guard.panics_on("v2", 7), 0, "the same sequence in another version");
+        assert_eq!(guard.panics_on(m(7)), 1, "same message, same version");
+        assert_eq!(guard.panics_on(m(8)), 0, "another sequence");
 
         // the next attempt, on the same version: the same message panics again
         guard.begin("v1");
-        assert_eq!(guard.panics_on("v1", 7), 1, "an attempt of the same version keeps it");
-        guard.message.take(7);
+        assert_eq!(guard.panics_on(m(7)), 1, "an attempt of the same version keeps it");
+        guard.message.take(m(7), None);
         assert_eq!(guard.panicked("boom again"), Blame::Message { seq: 7, panics: 2 });
-        assert_eq!(guard.panics_on("v1", 7), PanicGuard::LIMIT);
+        assert_eq!(guard.panics_on(m(7)), PanicGuard::LIMIT);
         assert_eq!(guard.text_of(7), "boom again");
 
-        // a reload: the new version gets its own two tries
+        // another version: it gets its own two tries
         guard.begin("v2");
-        assert_eq!(guard.panics_on("v1", 7), 0);
-        assert_eq!(guard.panics_on("v2", 7), 0);
-        guard.message.take(7);
+        assert_eq!(guard.panics_on(m(7)), 0, "the same message in another version");
+        guard.message.take(m(7), None);
         assert_eq!(guard.panicked("boom"), Blame::Message { seq: 7, panics: 1 }, "counted from one");
     }
 
     #[test]
-    fn a_suspect_fed_without_a_panic_is_forgotten_and_another_message_replaces_it() {
+    fn a_suspect_fed_without_a_panic_is_forgotten_and_another_one_is_kept_beside_it() {
         let mut guard = PanicGuard::default();
         guard.begin("v1");
-        guard.message.take(7);
+        guard.message.take(m(7), None);
         guard.panicked("boom");
-        guard.passed(7);
-        assert_eq!(guard.panics_on("v1", 7), 0, "it went through on its second feed");
+        guard.passed(m(7));
+        assert_eq!(guard.panics_on(m(7)), 0, "it went through on its second feed");
 
-        guard.message.take(7);
+        guard.message.take(m(7), None);
         guard.panicked("boom");
-        guard.message.take(9);
+        guard.message.take(m(9), None);
         assert_eq!(guard.panicked("boom"), Blame::Message { seq: 9, panics: 1 });
-        assert_eq!(guard.panics_on("v1", 7), 0, "one suspect at a time");
+        assert_eq!(guard.panics_on(m(7)), 1, "two at once, each its own count");
+        assert_eq!(guard.panics_on(m(9)), 1);
 
-        // a panic with nothing in hand blames nothing, and keeps the suspect
+        // a panic with nothing in hand blames nothing, and keeps them
         assert_eq!(guard.panicked("tick"), Blame::Elsewhere);
-        assert_eq!(guard.panics_on("v1", 9), 1);
+        assert_eq!(guard.panics_on(m(9)), 1);
+    }
+
+    /// Two messages a unit panics on in turn (ADR-0015, Amendment E): each is
+    /// counted, and neither takes the other's place. With one suspect at a
+    /// time, they took each other's, and neither was ever a dead letter.
+    #[test]
+    fn two_messages_that_panic_in_turn_are_each_counted() {
+        let mut guard = MessageGuard::default();
+        guard.begin("v1");
+        guard.take(m(1), None);
+        assert_eq!(guard.panicked("boom"), Some((1, 1)));
+        guard.begin("v1");
+        guard.take(m(2), None);
+        assert_eq!(guard.panicked("boom"), Some((2, 1)));
+        guard.begin("v1");
+        guard.take(m(1), None);
+        assert_eq!(guard.panicked("boom"), Some((1, 2)), "the second on seq 1");
+        assert_eq!(guard.panics_on(m(1)), MessageGuard::LIMIT);
+        assert_eq!(guard.panics_on(m(2)), 1);
+        // the same for a detect unit, whose guard holds this one
+        let mut detect = PanicGuard::default();
+        detect.begin("v1");
+        for seq in [1, 2, 1] {
+            detect.message.take(m(seq), None);
+            detect.panicked("boom");
+            detect.begin("v1");
+        }
+        assert_eq!(detect.panics_on(m(1)), PanicGuard::LIMIT);
+        assert_eq!(detect.panics_on(m(2)), 1);
+    }
+
+    /// A stream deleted and made again gives its sequences to other messages
+    /// (ADR-0015, Amendment E): the message the unit panicked on twice at
+    /// seq 3 of the stream that was is not the one at seq 3 now, which runs.
+    #[test]
+    fn a_message_stored_at_another_time_is_another_message() {
+        let mut guard = MessageGuard::default();
+        guard.begin("v1");
+        for _ in 0..2 {
+            guard.take(m(3), None);
+            guard.panicked("boom");
+            guard.begin("v1");
+        }
+        assert_eq!(guard.panics_on(m(3)), MessageGuard::LIMIT);
+        let again = MessageMark { seq: 3, stored: Some(9_999) };
+        assert_eq!(guard.panics_on(again), 0, "the same sequence, stored at another time");
+        // a panic on it is its own first, and takes the other's place
+        guard.take(again, None);
+        assert_eq!(guard.panicked("boom"), Some((3, 1)));
+        assert_eq!(guard.panics_on(m(3)), 0);
+        assert_eq!(guard.panics_on(again), 1);
+        // so are their dead letters' ids
+        assert_ne!(letter_id("flow:relay", "v1", "VEJAS", m(3)), letter_id("flow:relay", "v1", "VEJAS", again));
+    }
+
+    /// The guard forgets the messages its consumer acked (ADR-0015,
+    /// Amendment E): none of them comes back.
+    #[test]
+    fn the_guard_forgets_what_the_consumer_acked() {
+        let mut guard = MessageGuard::default();
+        guard.begin("v1");
+        for seq in [4, 6, 9] {
+            guard.take(m(seq), None);
+            guard.panicked("boom");
+        }
+        guard.acked_to(6);
+        assert_eq!((guard.panics_on(m(4)), guard.panics_on(m(6)), guard.panics_on(m(9))), (0, 0, 1));
+        assert!(guard.any());
+        guard.acked_to(9);
+        assert!(!guard.any());
+    }
+
+    /// The guard keeps sixteen messages at most, the first in the stream
+    /// (ADR-0015, Amendment E): a panic on one after them all is not counted,
+    /// and one before the last takes its place.
+    #[test]
+    fn the_guard_keeps_the_first_messages_in_the_stream() {
+        let mut guard = MessageGuard::default();
+        guard.begin("v1");
+        for seq in 1..=MessageGuard::KEPT as u64 {
+            guard.take(m(seq * 10), None);
+            assert_eq!(guard.panicked("boom"), Some((seq * 10, 1)));
+        }
+        let last = MessageGuard::KEPT as u64 * 10;
+        guard.take(m(last + 1), None);
+        assert_eq!(guard.panicked("boom"), Some((last + 1, 0)), "after them all: not counted");
+        assert_eq!(guard.panics_on(m(last + 1)), 0);
+        assert_eq!(guard.panics_on(m(last)), 1, "the last kept stays");
+        guard.take(m(5), None);
+        assert_eq!(guard.panicked("boom"), Some((5, 1)), "before them: counted");
+        assert_eq!(guard.panics_on(m(last)), 0, "in the place of the last");
+        assert_eq!(guard.suspects.len(), MessageGuard::KEPT);
+        // one kept panics again: counted, the guard full or not
+        guard.take(m(10), None);
+        assert_eq!(guard.panicked("boom"), Some((10, 2)));
+    }
+
+    /// The breaker (ADR-0015, Amendment E): three dead letters for their
+    /// panics, with no run passing since the first, and the unit holds the
+    /// next one. A run that passes, or another version, starts the row again.
+    #[test]
+    fn three_letters_in_a_row_hold_the_next_and_a_run_that_passes_starts_again() {
+        let mut guard = MessageGuard::default();
+        guard.begin("v1");
+        for seq in 1..=3 {
+            assert!(!guard.trips());
+            guard.take(m(seq), None);
+            guard.panicked("boom");
+            guard.take(m(seq), None);
+            guard.panicked("boom");
+            guard.wrote_letter(m(seq));
+            assert_eq!(guard.panics_on(m(seq)), 0, "a letter written is forgotten");
+        }
+        assert!(guard.trips(), "a fourth is held");
+        guard.begin("v1");
+        assert!(guard.trips(), "an attempt of the same version keeps the row");
+        guard.ran();
+        assert!(!guard.trips(), "a run that passes ends it");
+        for seq in 4..=6 {
+            guard.wrote_letter(m(seq));
+        }
+        assert!(guard.trips());
+        guard.begin("v2");
+        assert!(!guard.trips(), "and so does another version");
+        assert!(!MessageGuard::default().trips(), "a reload starts a guard of its own");
+    }
+
+    #[test]
+    fn a_refused_letter_is_counted_for_its_message() {
+        let mut guard = MessageGuard::default();
+        guard.begin("v1");
+        guard.take(m(5), None);
+        guard.panicked("boom");
+        assert_eq!(guard.refusals(5), 0);
+        assert_eq!((guard.refused(5), guard.refused(5)), (1, 2));
+        assert_eq!(guard.refusals(5), 2);
+        assert_eq!(guard.refused(6), 1, "a message the guard does not keep: a first");
     }
 
     #[test]
@@ -12414,12 +12962,12 @@ mod supervision_tests {
         guard.lettered(7, false);
         guard.lettered(8, true);
         // another message panics, and the unit starts again
-        guard.message.take(9);
+        guard.message.take(m(9), None);
         assert_eq!(guard.panicked("boom"), Blame::Message { seq: 9, panics: 1 });
         guard.begin("v1");
         assert!(guard.skips(7), "the replay acks it unfed, however many messages panicked since");
         assert!(!guard.skips(8) && guard.was_lettered(8), "the engine took it in: fed again, not written again");
-        assert_eq!(guard.panics_on("v1", 9), 1, "the suspect is another message");
+        assert_eq!(guard.panics_on(m(9)), 1, "the suspect is another message");
         guard.snapshot_at(6);
         assert!(guard.skips(7), "a snapshot below it does not stand for it");
         guard.snapshot_at(7);
@@ -12428,11 +12976,11 @@ mod supervision_tests {
         guard.begin("v2");
         assert!(!guard.was_lettered(12) && !guard.was_lettered(8), "a new version forgets them");
         guard.lettered(3, false);
-        guard.message.take(4);
+        guard.message.take(m(4), None);
         assert_eq!(guard.panicked("boom"), Blame::Message { seq: 4, panics: 1 });
         guard.stream_made_again();
         assert!(!guard.was_lettered(3), "and so does a stream made again");
-        assert_eq!(guard.panics_on("v2", 4), 0, "whose message 4 is another message");
+        assert_eq!(guard.panics_on(m(4)), 0, "whose message 4 is another message");
     }
 
     #[test]
@@ -12449,67 +12997,66 @@ mod supervision_tests {
         assert!(guard.drops(&mark));
         let later = SnapshotMark { taken_at: 1_005, ..mark.clone() };
         assert!(!guard.drops(&later), "a snapshot taken since is another one");
-        assert_eq!(guard.panics_on("v1", 40), 0, "a restore is not a message");
+        assert_eq!(guard.panics_on(m(40)), 0, "a restore is not a message");
     }
 
     #[test]
     fn a_dead_letter_id_names_the_unit_the_version_and_the_message() {
-        assert_eq!(letter_id("detect:seq", "abc123", "VEJAS", 42), "detect_seq:abc123:VEJAS:42");
-        assert_ne!(letter_id("detect:seq", "abc123", "VEJAS", 42), letter_id("detect:seq", "abc124", "VEJAS", 42));
-        assert_ne!(letter_id("detect:seq", "abc123", "VEJAS", 42), letter_id("detect:seq", "abc123", "OTHER", 42));
+        let at = MessageMark { seq: 42, stored: Some(1_793_984_542_000_000_000) };
+        assert_eq!(letter_id("detect:seq", "abc123", "VEJAS", at), "detect_seq:abc123:VEJAS:42:1793984542000000000");
+        assert_ne!(letter_id("detect:seq", "abc123", "VEJAS", at), letter_id("detect:seq", "abc124", "VEJAS", at));
+        assert_ne!(letter_id("detect:seq", "abc123", "VEJAS", at), letter_id("detect:seq", "abc123", "OTHER", at));
+        let later = MessageMark { stored: Some(1_793_984_542_000_000_001), ..at };
+        assert_ne!(letter_id("detect:seq", "abc123", "VEJAS", at), letter_id("detect:seq", "abc123", "VEJAS", later));
+        // a message whose delivery says no time
+        assert_eq!(letter_id("detect:seq", "abc123", "VEJAS", MessageMark { seq: 42, stored: None }), "detect_seq:abc123:VEJAS:42");
         // a flow's, the same way (ADR-0015, Amendment E)
-        assert_eq!(letter_id("flow:relay", "abc123", "VEJAS", 42), "flow_relay:abc123:VEJAS:42");
-        assert_ne!(letter_id("flow:relay", "abc123", "VEJAS", 42), letter_id("detect:relay", "abc123", "VEJAS", 42));
+        assert_eq!(letter_id("flow:relay", "abc123", "VEJAS", at), "flow_relay:abc123:VEJAS:42:1793984542000000000");
+        assert_ne!(letter_id("flow:relay", "abc123", "VEJAS", at), letter_id("detect:relay", "abc123", "VEJAS", at));
     }
 
     /// The guard a flow keeps across its attempts (ADR-0015, Amendment E):
-    /// a panic is put down to the message in hand, a second one on it makes
-    /// it a dead letter, and the message stays one until another panics.
+    /// a panic is put down to the message in hand, and a second one on it
+    /// makes it a dead letter.
     #[test]
     fn a_flow_guard_puts_a_panic_down_to_the_message_in_hand() {
         let mut guard = MessageGuard::default();
         guard.begin("v1");
         assert_eq!(guard.panicked("boom"), None, "nothing in hand");
-        guard.take(3);
+        guard.take(m(3), None);
         guard.put_down();
         assert_eq!(guard.panicked("boom"), None, "put down before the panic");
-        assert_eq!(guard.panics_on("v1", 3), 0);
+        assert_eq!(guard.panics_on(m(3)), 0);
 
-        guard.take(3);
+        guard.take(m(3), None);
         assert_eq!(guard.panicked("boom"), Some((3, 1)));
         assert_eq!(guard.in_hand, None, "the slot is read once");
         // the restart: the same version keeps it, and it runs alone again
         guard.begin("v1");
-        assert_eq!(guard.panics_on("v1", 3), 1);
-        guard.take(3);
+        assert_eq!(guard.panics_on(m(3)), 1);
+        guard.take(m(3), None);
         assert_eq!(guard.panicked("boom again"), Some((3, 2)));
         guard.begin("v1");
-        assert_eq!(guard.panics_on("v1", 3), MessageGuard::LIMIT, "a dead letter at its next delivery");
+        assert_eq!(guard.panics_on(m(3)), MessageGuard::LIMIT, "a dead letter at its next delivery");
         assert_eq!(guard.text_of(3), "boom again");
-        // its letter is written and acked: a copy of it delivered again is
-        // written again under the same id, not run
-        guard.take(4);
-        guard.put_down();
-        assert_eq!(guard.panics_on("v1", 3), MessageGuard::LIMIT);
 
         // a message that panicked once and then ran alone with no panic
-        guard.take(5);
+        guard.take(m(5), None);
         guard.panicked("boom");
         guard.begin("v1");
-        guard.take(5);
-        guard.passed(5);
-        assert_eq!(guard.panics_on("v1", 5), 0, "it was not that message");
-        assert_eq!(guard.panics_on("v1", 3), 0, "one message at a time");
+        guard.take(m(5), None);
+        guard.passed(m(5));
+        assert_eq!(guard.panics_on(m(5)), 0, "it was not that message");
+        assert_eq!(guard.panics_on(m(3)), MessageGuard::LIMIT, "the other one is kept");
 
         // a reload, or a promote: the new version gets two tries of its own
-        guard.take(6);
+        guard.take(m(6), None);
         guard.panicked("boom");
         guard.begin("v2");
         assert_eq!(guard.in_hand, None);
-        assert_eq!(guard.panics_on("v1", 6), 0);
-        assert_eq!(guard.panics_on("v2", 6), 0);
+        assert_eq!(guard.panics_on(m(6)), 0);
         // a supervisor started again starts with none
-        assert_eq!(MessageGuard::default().panics_on("v2", 6), 0);
+        assert_eq!(MessageGuard::default().panics_on(m(6)), 0);
     }
 
     #[test]
@@ -13867,7 +14414,7 @@ mod tests {
             Some(json!({"id": 7, "password": "hunter2"})),
             Some(r#"{"echo":"hooks-s3cr3t-T0K3N-7f1"}"#.into()),
             None,
-            Some(bus::Delivery { delivered: 2, stream_seq: 41, replay_of: None }),
+            Some(bus::Delivery { delivered: 2, stream_seq: 41, replay_of: None, stored: None }),
         );
         let out = events_json(Some("connector:mask_probe"));
         for leak in ["hunter2", "Bearer abc", "hooks-s3cr3t-T0K3N-7f1"] {
@@ -14129,7 +14676,7 @@ mod tests {
     #[test]
     fn a_retry_and_another_message_of_one_trace_read_apart() {
         let hop = trace::Hop::begin(None);
-        let delivery = |delivered, stream_seq| Some(bus::Delivery { delivered, stream_seq, replay_of: None });
+        let delivery = |delivered, stream_seq| Some(bus::Delivery { delivered, stream_seq, replay_of: None, stored: None });
         record_trace("flow:retry_probe", "vx.rt.in", false, Some("refused".into()), vec![], "{}".into(), None, Some(&hop), delivery(1, 41));
         record_trace("flow:retry_probe", "vx.rt.in", true, None, vec![], "{}".into(), None, Some(&hop), delivery(2, 41));
         record_trace("flow:retry_probe", "vx.rt.in", true, None, vec![], "{}".into(), None, Some(&hop), delivery(1, 42));
@@ -14142,7 +14689,7 @@ mod tests {
             .collect();
         assert_eq!(read, [(42, 1), (41, 2), (41, 1)], "the retry shares its message; the other message has its own");
         // the replay of a dead letter is a new message that names the one that died
-        let replay = Some(bus::Delivery { delivered: 1, stream_seq: 97, replay_of: Some(41) });
+        let replay = Some(bus::Delivery { delivered: 1, stream_seq: 97, replay_of: Some(41), stored: None });
         record_trace("flow:retry_probe", "vx.rt.in", true, None, vec![], "{}".into(), None, Some(&hop), replay);
         let out: Value = serde_json::from_str(&events_json(Some("flow:retry_probe"))).unwrap();
         assert_eq!((out["events"][0]["stream_seq"].as_u64(), out["events"][0]["replay_of"].as_u64()), (Some(97), Some(41)));

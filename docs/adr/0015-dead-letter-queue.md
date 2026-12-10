@@ -185,33 +185,84 @@ with no end. The runs of its round went with it each time, their emits
 unsent and their messages unacked, and the messages behind it waited. A
 flow's delivery cap (`MAX_DELIVERIES`) counts the errors a run returns, and
 this failure returned none. The flow's supervisor now keeps, across the
-flow's restarts, the stream sequence of the message in hand, from when the
-flow takes it until its run is settled. After a first failure on a message,
-the flow runs it once more, alone: the runs before it in its round are
-settled first, their emits stored and their messages acked, and its own run
-is settled as soon as it ends, before the next message is taken. A flow has
-no snapshot: the ack of the messages before it stands for them, and comes
-only once their emits are stored, as for any run (ADR-0002). After a
-second failure on it, in the same version of the flow, the message is not
-run again: it is a dead letter, with `attempts: 2`, then it is acked, and
-the flow goes on with the next message. A new version gets two tries of
-its own, and so does a flow a reload starts again: the supervisor keeps the
-message in memory only. Each instance of a cluster keeps its own, so a
-message can fail twice on each before one of them writes its letter. A
-failure with no message in hand (the pull of a round, the confirmation of
-a round's emits, its acks) keeps the flow's backoff.
-`vejas_flow_panics_total` counts them all. A flow that ran a minute or
-more since its last start starts again after a second, as a detect unit
-does.
+flow's restarts, the message in hand, from when the flow takes it until its
+run is settled. After a first failure on a message, the flow runs it once
+more, alone: the runs before it in its round are settled first, their emits
+stored and their messages acked, and its own run is settled as soon as it
+ends, before the next message is taken. A flow has no snapshot: the ack of
+the messages before it stands for them, and comes only once their emits are
+stored, as for any run (ADR-0002). After a second failure on it, in the
+same version of the flow, the message is not run again: it is a dead
+letter, with `attempts: 2`, then it is acked, and the flow goes on with the
+next message. A new version gets two tries of its own, and so does a flow a
+reload starts again: the supervisor keeps the message in memory only. Each
+instance of a cluster keeps its own, so a message can fail twice on each
+before one of them writes its letter. A failure with no message in hand
+keeps the flow's backoff: the pull of a round, the confirmation of a
+round's emits and its acks, and the waits and probes of a hold (ADR-0040)
+have none in hand. `vejas_flow_panics_total` counts them all. A flow that
+ran a minute or more since its last start starts again after a second, as
+a detect unit does.
+
+The supervisor knows a message by its stream sequence and the time the
+stream stored it, which each delivery carries. A stream made again gives
+its sequences to other messages, stored at other times, and a failure on a
+message of the stream that was is never put on one of the new stream. It
+keeps up to 16 messages that failed, each counted on its own, so that two
+messages that fail in turn each become a dead letter at their second
+failure. When it keeps 16, a failure on a message later in the stream than
+all of them is not counted, and the flow starts again after its backoff; a
+failure on an earlier one takes the place of the latest kept. At each
+start, once its consumer is bound, the flow forgets the messages at or
+below the consumer's ack floor, which never come back. A detect unit's
+guard does the same (Amendment D), and the rest of this amendment holds for
+both unless it names flows.
+
+After a failure on a message, the flow starts again a second later, with no
+backoff: the supervisor already bounds these restarts to two a message. It
+gives the message back to the bus then, behind the runs of its round it had
+not settled, and they come back at once, in that order. The messages after
+it in its round come back after their ack wait, as before. The second lets
+the pull asked ahead expire first, which would take them in for no one.
+Before, each failure cost the backoff, which doubled up to 30 s, and the
+message's ack wait, and a source with one failing message a minute fell
+behind for good. A detect unit starts again the same way, and gives back
+the message in hand. A message whose ack wait ran out during its run may
+have gone to another instance already; given back, it may run twice, which
+the delivery allows (ADR-0002). The server ignores what it is told of a
+message acked since.
 
 Each such letter carries a fixed `Nats-Msg-Id`, as a detect unit's does
-(Amendment D): the flow, the version, and the message's stream and stream
-sequence. The ack after the letter keeps a restart from running the message
-again or writing a second letter; the id covers a runtime that stops
-between the letter and the ack, or an ack lost on its way, inside the
-duplicate window of `VEJAS_DLQ`. A letter the queue refuses leaves the
-message unacked: it comes back a second later, and its letter is tried
-again.
+(Amendment D): the flow, the version, and the message's stream, stream
+sequence and stored time. The ack after the letter keeps a restart from
+running the message again or writing a second letter; the id covers a
+runtime that stops between the letter and the ack, or an ack lost on its
+way, inside the duplicate window of `VEJAS_DLQ`. A letter the queue drops as
+a duplicate is then this message's own, and the message is acked. A letter
+the queue refuses leaves the message unacked: it comes back a second later,
+then twice as late each time up to 30 s, and its letter is tried again. Its
+run counts as failed once, and its record holds the first refusal and the
+letter. A detect unit whose letter is refused ends its attempt and starts
+again after its backoff, and counts the run once too.
+
+Three messages written as dead letters in a row for such failures, with no
+run passing since the first of them, stop the unit before a fourth. A fault
+outside the messages, such as a service edited while the flow runs, a
+system's answer or a secret, would otherwise move the stream into the queue
+message after message, to be replayed out of order. The fourth message is
+not written as a dead letter and is not acked. A flow holds it, as it holds
+a message while a system is down (ADR-0040): its status is `held`, and its
+`hold` and `last_error` say that the last three messages failed in a row
+and that the fault may be the flow's or a service's. The messages after it
+go back to the bus, and the other instances wait. A reload starts the flow
+again with a supervisor of its own, which gives the message two tries. A
+release (`POST /hold/release`) makes it a dead letter, and the flow goes on;
+a probe asked for has nothing to probe. A detect unit waits at it, status
+`waiting` with the same `last_error`, its reader fetching nothing, until a
+reload. The count starts again at each run that passes, at a new version
+and at a reload. A flow settles the runs before the fourth message in its
+round before it judges it, so that a run that passed there counts.
+`vejas_breaker_trips_total` counts the units stopped so.
 
 A message run again after such a failure is a redelivery like any other,
 and so are the runs of its round that were not settled. What a run did

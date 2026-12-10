@@ -943,6 +943,18 @@ impl Keeper {
         };
         wait(sent(self.link.client.publish(reply.clone(), Bytes::from_static(IN_PROGRESS))))
     }
+
+    /// Give the message back for redelivery now, as [`Message::nak`]. The
+    /// keeper holds the message's connection, so it can answer after the
+    /// loop that took the message has gone, a panic included. The server
+    /// takes the answer only while the message waits for its ack: one acked
+    /// since, or given back already, is left as it is.
+    pub fn nak(&self) -> Result<(), String> {
+        let Some(reply) = &self.reply else {
+            return Ok(());
+        };
+        wait(sent(self.link.client.publish(reply.clone(), Bytes::from_static(b"-NAK"))))
+    }
 }
 
 /// What the bus says about a delivery: JetStream's count and sequence, read
@@ -955,6 +967,11 @@ pub struct Delivery {
     /// A dead letter's replay names the message that died (its stream
     /// sequence, [`REPLAY_OF`]): a new message, the same event.
     pub replay_of: Option<u64>,
+    /// When the stream stored the message, in nanoseconds since 1970, as its
+    /// reply subject says. A stream deleted and made again under the same
+    /// name gives its sequences to other messages, stored at other times:
+    /// the sequence and this time tell one message from another.
+    pub stored: Option<i64>,
 }
 
 impl Delivery {
@@ -1280,6 +1297,8 @@ fn parse_ack_subject(reply: &str) -> Option<Delivery> {
         delivered: tokens[at].parse().ok()?,
         stream_seq: tokens[at + 1].parse().ok()?,
         replay_of: None,
+        // after the consumer's own sequence
+        stored: tokens[at + 3].parse().ok(),
     })
 }
 
@@ -2956,18 +2975,23 @@ mod tests {
             Some(Delivery {
                 delivered: 3,
                 stream_seq: 17,
-                replay_of: None
+                replay_of: None,
+                stored: Some(1_793_984_542_000_000_000),
             })
         );
-        let long = "$JS.ACK.dom.ACC.VEJAS.flow_x.2.41.9.1793984542000000000.5.token";
+        let long = "$JS.ACK.dom.ACC.VEJAS.flow_x.2.41.9.1793984542000000001.5.token";
         assert_eq!(
             parse_ack_subject(long),
             Some(Delivery {
                 delivered: 2,
                 stream_seq: 41,
-                replay_of: None
+                replay_of: None,
+                stored: Some(1_793_984_542_000_000_001),
             })
         );
+        // a time that is not a number says none, and the delivery stands
+        let odd = "$JS.ACK.VEJAS.flow_x.3.17.9.soon.0";
+        assert_eq!(parse_ack_subject(odd).map(|d| (d.stream_seq, d.stored)), Some((17, None)));
         assert_eq!(parse_ack_subject("_INBOX.abc"), None);
         assert_eq!(parse_ack_subject("$JS.ACK.too.few"), None);
     }
@@ -3728,6 +3752,50 @@ pub(crate) mod live {
         assert!(js.publish_replay("t.in", &tight, &Carried(tp, None), "flow:r", Some(died)).is_err());
     }
 
+    /// A flow that starts again after a panic gives back the messages it took
+    /// and did not settle, some of them acked since (`Keeper::nak`): the server
+    /// takes the nak of a message still pending, and ignores that of a message
+    /// acked, which does not come back.
+    #[test]
+    #[ignore]
+    fn a_consumer_takes_no_nak_after_the_ack() {
+        let server = Server::start();
+        let js = connect(&server.url()).unwrap().jetstream();
+        js.add_stream(&StreamConfig {
+            name: "T".into(),
+            subjects: vec!["t.>".into()],
+            ..Default::default()
+        })
+        .unwrap();
+        js.create_pull_consumer("T", "k", &["t.in".to_string()], Duration::from_secs(30), None)
+            .unwrap();
+        let puller = js.pull_durable("T", "k", Some("t.in")).unwrap();
+        js.publish("t.in", "one").unwrap();
+        js.publish("t.in", "two").unwrap();
+        let mut first: Vec<Message> = Vec::new();
+        let start = Instant::now();
+        while first.len() < 2 && start.elapsed() < Duration::from_secs(5) {
+            first.extend(puller.round().unwrap());
+        }
+        assert_eq!(first.len(), 2);
+        let keepers: Vec<Keeper> = first.iter().map(Message::keeper).collect();
+        first[0].ack().unwrap();
+        wait(connect(&server.url()).unwrap().0.link.barrier()).unwrap();
+        for keeper in &keepers {
+            keeper.nak().unwrap();
+        }
+        // within 3 s, far inside the ack wait: the second comes back, once
+        let mut again = Vec::new();
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(3) {
+            for m in puller.round().unwrap() {
+                again.push(m.delivery().unwrap().stream_seq);
+                m.ack().unwrap();
+            }
+        }
+        assert_eq!(again, [2], "the nak of the message acked is not taken");
+    }
+
     #[test]
     #[ignore]
     fn a_durable_survives_a_restart_and_keeps_its_place() {
@@ -3750,14 +3818,12 @@ pub(crate) mod live {
         js.publish("t.in", "one").unwrap();
         let first: Vec<Message> = puller.round().unwrap().collect();
         assert_eq!(first.len(), 1);
-        assert_eq!(
-            first[0].delivery().unwrap(),
-            Delivery {
-                delivered: 1,
-                stream_seq: 1,
-                replay_of: None
-            }
-        );
+        let delivery = first[0].delivery().unwrap();
+        assert_eq!((delivery.delivered, delivery.stream_seq, delivery.replay_of), (1, 1, None));
+        // the time the stream stored it, which a server gives as it delivers
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() as i64;
+        let stored = delivery.stored.expect("the time the stream stored it");
+        assert!((now - stored).abs() < 60_000_000_000, "stored {stored}, now {now}");
         first[0].ack().unwrap();
         // Let the server take the ack before it goes down.
         wait(connect(&server.url()).unwrap().0.link.barrier()).unwrap();

@@ -51,6 +51,12 @@
 #                 published while it was down alerts; then a new version of
 #                 the program starts at the ack floor, and the pairs
 #                 published while the runtime was down alert
+#   P9 in a row   four poison orders: the filter writes three dead letters,
+#                 then waits at the fourth (status waiting, its last_error,
+#                 vejas_breaker_trips_total). Two orders published then wait
+#                 behind it. A reload resumes it: the fourth poison is a
+#                 dead letter, the two orders alert once each, and every
+#                 message is acked
 #
 # Throwaway nats(-js)+runtime on their own ports; teardown by captured PID.
 #   VEJAS_BIN=core/target/debug/vejas-runtime e2e/detect-poison.sh
@@ -290,7 +296,7 @@ assert l['original_subject'] == 'vxq.opened', l"; then
   LETTER_SEQ=$(head -1 "$WORK/seq_letters.txt" | python3 -c "import json,sys; print(json.load(sys.stdin)['seq'])")
   id=$(msg_id "$LETTER_SEQ")
   case "$id" in
-    detect_seq:*:TPOISON:"$POISON_SEQ") ok "its Nats-Msg-Id names the unit, the version and the message: $id" ;;
+    detect_seq:*:TPOISON:"$POISON_SEQ":*) ok "its Nats-Msg-Id names the unit, the version and the message: $id" ;;
     *) bad "its Nats-Msg-Id: '$id'" ;;
   esac
 else
@@ -699,6 +705,59 @@ else
 fi
 n=$(alerts "$WORK/seq.txt" '"id": *"s[456]"')
 [ "$n" = 3 ] && ok "s4, s5 and s6 alerted once each" || bad "s4, s5 and s6 alerted $n times in all"
+
+echo "P9 four poisons in a row"
+stop_rt
+for id in 91 92 93 94; do pub vxq.orders "{\"event_type\":\"Order\",\"id\":$id,\"total\":500.0,\"note\":\"POISON\"}"; done
+# big_letters: the ids above 90 of the filter's dead letters, sorted
+big_letters() {
+  letters detect:big | python3 -c "
+import json, sys
+ids = []
+for line in sys.stdin:
+    try:
+        i = json.loads(json.loads(line)['payload']).get('id')
+    except ValueError:
+        continue
+    if isinstance(i, int) and i > 90:
+        ids.append(i)
+print(' '.join(str(i) for i in sorted(ids)))"
+}
+alerted() { alerts "$WORK/big.txt" "\"id\": *$1\b"; }
+waits() { [ "$(status_of detect:big)" = waiting ]; }
+start_rt VEJAS_TEST_PANIC_FEED=POISON
+if eventually 90 waits; then
+  ids=$(big_letters)
+  [ "$ids" = "91 92 93" ] && ok "three dead letters, then the unit waits" || bad "the letters as it waits: '$ids'"
+  e=$(error_of detect:big)
+  echo "$e" | matches -F 'the last 3 messages the engine took in failed in a row' && ok "its last_error says why: ${e:0:150}..." \
+    || bad "its last_error: $e"
+  t=$(metric vejas_breaker_trips_total 'unit="detect:big"')
+  [ "$t" = 1 ] && ok "vejas_breaker_trips_total=1" || bad "vejas_breaker_trips_total=$t"
+  pub vxq.orders '{"event_type":"Order","id":95,"total":500.0}'
+  pub vxq.orders '{"event_type":"Order","id":96,"total":500.0}'
+  sleep 3
+  if [ "$(alerted 95)$(alerted 96)" = 00 ] && [ "$(big_letters)" = "91 92 93" ] && waits; then
+    ok "3 s later, it still waits: orders 95 and 96 wait, and no letter more"
+  else
+    bad "3 s later: order 95 alerted $(alerted 95) times, 96 $(alerted 96), letters '$(big_letters)', status $(status_of detect:big)"
+  fi
+  read -r _ waiting _ < <(consumer detect:big)
+  [ "${waiting:-0}" -ge 1 ] && ok "the message it waits at is not acked" || bad "the consumer of detect:big: $(consumer detect:big)"
+else
+  bad "detect:big never waited: status $(status_of detect:big), letters '$(big_letters)'"; diag
+fi
+touch "$ROOT/detects/big.vpl"
+r=$(curl -s --max-time 5 -X POST "$API/reload")
+echo "$r" | matches -F '"started":1' && ok "reloaded: $r" || bad "the reload: $r"
+four() { [ "$(big_letters)" = "91 92 93 94" ]; }
+eventually 30 four && ok "the unit started again gave the fourth two tries of its own: a dead letter" \
+  || bad "letters after the reload: '$(big_letters)'"
+both() { [ "$(alerted 95)$(alerted 96)" = 11 ]; }
+eventually 20 both && ok "orders 95 and 96 alerted once each: nothing lost" \
+  || bad "order 95 alerted $(alerted 95) times, 96 $(alerted 96)"
+eventually 10 running detect:big && ok "the unit runs" || bad "detect:big is $(status_of detect:big)"
+eventually 10 settled detect:big && ok "every message is acked" || bad "the consumer of detect:big: $(consumer detect:big)"
 
 echo
 [ "$fail" -eq 0 ] && echo "detect-poison: all passed" || { echo "detect-poison: FAILED"; tail -30 "$WORK/rt.log"; }
