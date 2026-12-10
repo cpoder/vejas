@@ -22,7 +22,7 @@
 // standalone connectors (IBM MQ, AMQP) depend on, and it names no other module
 // of it: no `crate::` import.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -342,6 +342,12 @@ fn open(url: &str) -> Result<Bus, String> {
 impl Bus {
     pub fn jetstream(&self) -> JetStream {
         JetStream(self.clone())
+    }
+
+    /// The connection is up now. A write while it is down waits for it, as
+    /// long as its own bound lets it, before it fails.
+    pub fn connected(&self) -> bool {
+        self.0.link.up()
     }
 
     /// Publish one message now, with no promise: for what stands for nothing to
@@ -1319,6 +1325,14 @@ fn pull_request_within(batch: usize, expires: Duration) -> String {
 /// server's own status ends a round and not this timeout.
 const PULL_WAIT: Duration = Duration::from_millis(PULL_EXPIRES_MS + 250);
 
+/// A pull the server did not answer at all asks it whether the consumer is
+/// still there, at most this often: one that is there always answers.
+const GONE_CHECK_EVERY: Duration = Duration::from_secs(5);
+
+/// The server's codes for a consumer, and for a stream, it does not have.
+const CONSUMER_NOT_FOUND: u64 = 10014;
+const STREAM_NOT_FOUND: u64 = 10059;
+
 /// A pull consumer, bound to one inbox of its own on the shared connection. The
 /// messages of every outstanding request land in that inbox, in order, so a
 /// caller can keep the next request in flight while it works through a round.
@@ -1326,9 +1340,15 @@ pub struct Puller {
     next: Subject,
     inbox: Subject,
     sub: RefCell<Subscriber>,
-    /// Set when a round learned that the consumer is gone: the next round
-    /// fails, and the supervisor's attempt starts over from the top.
+    /// The stream and the consumer this pulls from.
+    stream: String,
+    consumer: String,
+    /// Set when a round learned that the consumer is gone: every round after
+    /// it fails, and the supervisor's attempt starts over from the top.
     fault: RefCell<Option<String>>,
+    /// When a pull the server did not answer last had it asked whether the
+    /// consumer is still there (`Puller::unanswered`).
+    checked: Cell<Option<Instant>>,
     link: Arc<Link>,
     /// The stream and name of an ephemeral consumer, deleted with this handle.
     owned: Option<(String, String)>,
@@ -1375,10 +1395,11 @@ impl Puller {
     }
 
     fn round_with(&self, batch: usize, body: Bytes, wait_most: Duration) -> Result<Round<'_>, String> {
-        if let Some(fault) = self.fault.borrow_mut().take() {
+        if let Some(fault) = self.gone() {
             return Err(fault);
         }
-        if self.link.up() {
+        let up = self.link.up();
+        if up {
             let request = self.link.client.publish_with_reply(self.next.clone(), self.inbox.clone(), body);
             wait(sent(request))?;
         }
@@ -1387,7 +1408,39 @@ impl Puller {
             taken: 0,
             batch,
             wait_most,
+            sent: up,
+            heard: false,
         })
+    }
+
+    /// Why the consumer is not there any more, once a round learned it: a
+    /// consumer deleted, alone or with its stream, is not there again, and
+    /// every round from then on fails with this.
+    pub fn gone(&self) -> Option<String> {
+        self.fault.borrow().clone()
+    }
+
+    /// A pull the server did not answer at all, not even with a status. A
+    /// consumer that is there answers each pull within its wait; the server
+    /// drops a pull for one that is not, without a word. A consumer deleted
+    /// while a pull waits on it is said to that pull (a 409), but one deleted
+    /// between two pulls, or while the connection was down, is said to none:
+    /// the server is asked, at most every [`GONE_CHECK_EVERY`], and for no
+    /// longer than a pull waits. Only its word that it has no such consumer,
+    /// or no such stream, makes the consumer gone.
+    fn unanswered(&self) {
+        let now = Instant::now();
+        if self.checked.get().is_some_and(|at| now.duration_since(at) < GONE_CHECK_EVERY) {
+            return;
+        }
+        self.checked.set(Some(now));
+        let ask = format!("$JS.API.CONSUMER.INFO.{}.{}", self.stream, self.consumer);
+        let Some(Ok(reply)) = wait_for(PULL_WAIT, self.link.client.request(ask, Bytes::new())) else {
+            return;
+        };
+        if let Err((Some(CONSUMER_NOT_FOUND | STREAM_NOT_FOUND), what)) = answer_of(&reply.payload) {
+            *self.fault.borrow_mut() = Some(format!("consumer gone: {what}"));
+        }
     }
 
     fn receive(&self, deadline: Instant) -> Option<async_nats::Message> {
@@ -1418,6 +1471,10 @@ pub struct Round<'a> {
     batch: usize,
     /// The client's backstop for each message: past the server's own wait.
     wait_most: Duration,
+    /// The pull went out: the connection was up to take it.
+    sent: bool,
+    /// The server said something in this round, a message or a status.
+    heard: bool,
 }
 
 impl Iterator for Round<'_> {
@@ -1426,7 +1483,13 @@ impl Iterator for Round<'_> {
     fn next(&mut self) -> Option<Message> {
         let deadline = Instant::now() + self.wait_most;
         while self.taken < self.batch {
-            let message = self.puller.receive(deadline)?;
+            let Some(message) = self.puller.receive(deadline) else {
+                if self.sent && !self.heard {
+                    self.puller.unanswered();
+                }
+                return None;
+            };
+            self.heard = true;
             match classify(&message) {
                 Pulled::Message => {
                     self.taken += 1;
@@ -1452,6 +1515,19 @@ enum Pulled {
     Over,
     /// The consumer or JetStream is not there any more.
     Gone(String),
+}
+
+/// A JetStream API reply: the answer, or the server's error with its code
+/// when it gave one (`err_code`).
+fn answer_of(payload: &[u8]) -> Result<Value, (Option<u64>, String)> {
+    let answer: Value = serde_json::from_slice(payload).map_err(|e| (None, format!("unreadable reply: {e}")))?;
+    match answer.get("error") {
+        None => Ok(answer),
+        Some(error) => {
+            let what = error.get("description").and_then(Value::as_str).unwrap_or("error");
+            Err((error.get("err_code").and_then(Value::as_u64), what.to_string()))
+        }
+    }
 }
 
 fn classify(message: &async_nats::Message) -> Pulled {
@@ -1705,18 +1781,7 @@ impl JetStream {
         let client = &self.shared().link.client;
         let reply = wait(client.request(format!("$JS.API.{verb}"), body))
             .map_err(|e| (None, e.to_string()))?;
-        let answer: Value = serde_json::from_slice(&reply.payload)
-            .map_err(|e| (None, format!("unreadable reply: {e}")))?;
-        match answer.get("error") {
-            None => Ok(answer),
-            Some(error) => {
-                let what = error
-                    .get("description")
-                    .and_then(Value::as_str)
-                    .unwrap_or("error");
-                Err((error.get("err_code").and_then(Value::as_u64), what.to_string()))
-            }
-        }
+        answer_of(&reply.payload)
     }
 
     /// Publish and wait for the stream to say it stored the message. Ok means
@@ -1972,11 +2037,9 @@ impl JetStream {
     /// The same, or None when the server has no stream of that name: any
     /// other error is the bus's, and is one.
     pub fn stream_state_if_any(&self, stream: &str) -> Result<Option<StreamState>, String> {
-        /// JSStreamNotFoundErr
-        const NOT_FOUND: u64 = 10059;
         match self.api_coded(format!("STREAM.INFO.{stream}"), Bytes::new()) {
             Ok(info) => Ok(Some(state_of(&info))),
-            Err((Some(NOT_FOUND), _)) => Ok(None),
+            Err((Some(STREAM_NOT_FOUND), _)) => Ok(None),
             Err((_, what)) => Err(what),
         }
     }
@@ -2175,7 +2238,10 @@ impl JetStream {
             next: format!("$JS.API.CONSUMER.MSG.NEXT.{stream}.{consumer}").into(),
             inbox,
             sub: RefCell::new(sub),
+            stream: stream.to_string(),
+            consumer: consumer.to_string(),
             fault: RefCell::new(None),
+            checked: Cell::new(None),
             link: shared.link.clone(),
             owned,
             js: self.clone(),
@@ -3633,6 +3699,9 @@ pub(crate) mod live {
             idle >= Duration::from_millis(400) && idle < Duration::from_millis(700),
             "{idle:?}"
         );
+        // An idle round ends on the server's word: nothing asks it whether
+        // the consumer is there.
+        assert!(puller.checked.get().is_none());
         // A deleted consumer is told to the request waiting on it, as a 409.
         let waiting = puller.round().unwrap();
         std::thread::sleep(Duration::from_millis(50));
@@ -3640,6 +3709,75 @@ pub(crate) mod live {
         assert_eq!(waiting.count(), 0);
         let error = puller.round().err().expect("the consumer is gone");
         assert!(error.contains("consumer gone"), "{error}");
+        // and it stays gone, for every round after
+        assert_eq!(puller.gone().as_deref(), Some(error.as_str()));
+        assert_eq!(puller.round().err().as_deref(), Some(error.as_str()));
+    }
+
+    /// A consumer deleted while no pull waits on it is said to no one, and the
+    /// server drops each pull that follows without a word: the puller asks
+    /// whether it is still there. The same for a stream deleted, and for a
+    /// stream made again in its place, which has no such consumer.
+    #[test]
+    #[ignore]
+    fn a_consumer_deleted_between_two_pulls_fails_a_round_all_the_same() {
+        let server = Server::start();
+        let js = connect(&server.url()).unwrap().jetstream();
+        let config = StreamConfig {
+            name: "T".into(),
+            subjects: vec!["t.>".into()],
+            ..Default::default()
+        };
+        js.add_stream(&config).unwrap();
+        let filter = ["t.in".to_string()];
+        js.create_pull_consumer("T", "d", &filter, Duration::ZERO, None).unwrap();
+        let puller = js.pull_durable("T", "d", None).unwrap();
+        js.delete_consumer("T", "d").unwrap();
+        let t0 = Instant::now();
+        assert_eq!(puller.round().unwrap().count(), 0);
+        let error = puller.round().err().expect("the consumer is gone");
+        assert!(t0.elapsed() < Duration::from_secs(2), "{:?}", t0.elapsed());
+        assert_eq!(error, "consumer gone: consumer not found");
+
+        js.create_pull_consumer("T", "e", &filter, Duration::ZERO, None).unwrap();
+        let puller = js.pull_durable("T", "e", None).unwrap();
+        js.delete_stream("T").unwrap();
+        js.add_stream(&config).unwrap();
+        assert_eq!(puller.round().unwrap().count(), 0);
+        let error = puller.round().err().expect("the consumer is gone");
+        assert_eq!(error, "consumer gone: consumer not found");
+
+        js.create_pull_consumer("T", "f", &filter, Duration::ZERO, None).unwrap();
+        let puller = js.pull_durable("T", "f", None).unwrap();
+        js.delete_stream("T").unwrap();
+        assert_eq!(puller.round().unwrap().count(), 0);
+        let error = puller.round().err().expect("the consumer is gone");
+        assert_eq!(error, "consumer gone: stream not found");
+    }
+
+    /// A server that answers nothing for a while does not make a consumer
+    /// gone: only its word that it has none does.
+    #[test]
+    #[ignore]
+    fn a_server_that_answers_nothing_does_not_make_a_consumer_gone() {
+        let server = Server::start();
+        let js = connect(&server.url()).unwrap().jetstream();
+        js.add_stream(&StreamConfig {
+            name: "T".into(),
+            subjects: vec!["t.>".into()],
+            ..Default::default()
+        })
+        .unwrap();
+        let filter = ["t.in".to_string()];
+        js.create_pull_consumer("T", "d", &filter, Duration::ZERO, None).unwrap();
+        let puller = js.pull_durable("T", "d", None).unwrap();
+        server.freeze(true);
+        assert_eq!(puller.round().unwrap().count(), 0);
+        assert!(puller.checked.get().is_some(), "an unanswered pull asks");
+        server.freeze(false);
+        assert!(puller.gone().is_none());
+        js.publish("t.in", "one").unwrap();
+        until("the message", || puller.round().unwrap().next().is_some_and(|m| &m.data[..] == b"one"));
     }
 
     #[test]
