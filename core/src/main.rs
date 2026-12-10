@@ -1242,7 +1242,20 @@ fn canary_start(root: &Path, file: &str, candidate_src: &str) -> Result<Value, S
                     break;
                 }
             }
-            let batch = connectors::fetch_round(&sub).unwrap_or_default();
+            let batch = match connectors::fetch_round(&sub) {
+                Ok(batch) => batch,
+                // its consumer gone stays gone, and each round after fails
+                // at once
+                Err(e) if sub.gone().is_some() => {
+                    lost_its_reader(&running, &stop_reason, &e);
+                    break;
+                }
+                // another error: the next round after a pause, not at once
+                Err(_) => {
+                    thread::sleep(Duration::from_millis(500));
+                    continue;
+                }
+            };
             let scrub = record::shown();
             for m in &batch {
                 // a stop is heard at each message, not at each batch
@@ -1286,6 +1299,14 @@ fn canary_start(root: &Path, file: &str, candidate_src: &str) -> Result<Value, S
 /// start on its flow is not refused as running, and its status says why.
 fn refused_a_reader(running: &AtomicBool, stop_reason: &Mutex<Option<String>>, e: &str) {
     *stop_reason.lock().unwrap() = Some(format!("the bus refused the canary its reader: {e}"));
+    running.store(false, Ordering::SeqCst);
+}
+
+/// A canary whose reader's consumer is gone, deleted alone or with its
+/// stream: it stops, and its status says why. Started again, it has a
+/// reader of its own again.
+fn lost_its_reader(running: &AtomicBool, stop_reason: &Mutex<Option<String>>, e: &str) {
+    *stop_reason.lock().unwrap() = Some(format!("the canary lost its reader: {e}"));
     running.store(false, Ordering::SeqCst);
 }
 
@@ -5809,6 +5830,8 @@ fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
             // fetches nothing meanwhile.
             let reader_waits = Arc::new(AtomicBool::new(false));
             let (tx, rx) = std::sync::mpsc::channel::<bus::Message>();
+            // Why the reader ended, when it was its consumer gone.
+            let gone: Arc<Mutex<Option<String>>> = Arc::default();
             let durable = handle.spec.name.replace([':', '.'], "_");
             let filters: Vec<String> = sources.iter().map(|(s, _)| s.clone()).collect();
             // Snapshot and resume (ADR-0031 points 4-5), for a program with state
@@ -5823,6 +5846,8 @@ fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
             // was rather than from the restart.
             let stateful = timed || program_is_stateful(&program);
             let store = if stateful { connectors::open_state_store(&js) } else { None };
+            // A clean stop waits for the last snapshot of this attempt.
+            let _owing = store.as_ref().map(|_| Owing::new(&handle.spec.name));
             if stateful && store.is_none() {
                 eprintln!(
                     "[vejas] {}: no snapshot store: open sequences are lost on a crash",
@@ -6016,6 +6041,7 @@ fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
                 let waits = reader_waits.clone();
                 let unit = handle.clone();
                 let name = handle.spec.name.clone();
+                let gone = gone.clone();
                 thread::spawn(move || {
                     while RUNNING.load(Ordering::SeqCst)
                         && !unit.stop.load(Ordering::SeqCst)
@@ -6043,6 +6069,13 @@ fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
                                 metrics::observe_fetch(&name, n);
                             }
                             Err(e) => {
+                                // A consumer deleted, alone or with its stream,
+                                // delivers nothing again: the reader ends, and
+                                // the attempt with it (below).
+                                if sub.gone().is_some() {
+                                    *gone.lock().unwrap() = Some(e);
+                                    return;
+                                }
                                 eprintln!("[vejas] {name}: pull: {e}");
                                 thread::sleep(Duration::from_secs(1));
                             }
@@ -6103,11 +6136,10 @@ fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
                         // A clean stop: what is acked is in the snapshot, so a
                         // restart replays nothing.
                         if let Some(store) = &store {
-                            if (acks_since_snapshot > 0 || (timers_moved && position_known)) && retrying.is_empty() {
-                                match snapshot_unit(store, &handle.spec.name, &version, stream_created, &program, acked_max) {
-                                    Ok(()) => guard.snapshot_at(acked_max),
-                                    Err(e) => eprintln!("[vejas] {}: snapshot on stop: {e}", handle.spec.name),
-                                }
+                            if (acks_since_snapshot > 0 || (timers_moved && position_known))
+                                && snapshot_as_it_ends(&nc, store, &handle.spec.name, &version, stream_created, &program, acked_max, retrying.len(), "it stops")
+                            {
+                                guard.snapshot_at(acked_max);
                             }
                         }
                         return Ok(());
@@ -6148,7 +6180,27 @@ fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
                             None
                         }
                         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                            return Err("the consumer reader stopped".into())
+                            // A stop ends the reader too: the top of the loop
+                            // takes the last snapshot.
+                            if !RUNNING.load(Ordering::SeqCst) || handle.stop.load(Ordering::SeqCst) {
+                                continue;
+                            }
+                            let Some(why) = gone.lock().unwrap().take() else {
+                                return Err("the consumer reader stopped".into());
+                            };
+                            // The consumer is gone, alone or with its stream: a
+                            // snapshot of what the unit acked keeps its state,
+                            // and the next start makes the consumer again after
+                            // it, or reads a stream made again from its first
+                            // message, as that snapshot names the stream it read.
+                            if let Some(store) = &store {
+                                if (acks_since_snapshot > 0 || (timers_moved && position_known))
+                                    && snapshot_as_it_ends(&nc, store, &handle.spec.name, &version, stream_created, &program, acked_max, retrying.len(), "its consumer is gone")
+                                {
+                                    guard.snapshot_at(acked_max);
+                                }
+                            }
+                            return Err(why);
                         }
                     };
                     if let Some(first) = got {
@@ -6174,8 +6226,12 @@ fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
                         // The runs that alerted, recorded once their alerts are confirmed.
                         let mut alerted: Vec<Alerted> = Vec::new();
                         for msg in batch {
+                            // On a stop, what was fed is settled below and the
+                            // rest is not fed: un-acked, it is delivered again
+                            // to whoever holds the durable next, and the last
+                            // snapshot stands for what was fed.
                             if !RUNNING.load(Ordering::SeqCst) || handle.stop.load(Ordering::SeqCst) {
-                                return Ok(()); // un-acked: redelivers to whoever holds the durable next
+                                break;
                             }
                             let seq = msg.delivery().map(|i| i.stream_seq).unwrap_or(0);
                             // A dead letter no snapshot stands for yet, replayed
@@ -6860,6 +6916,47 @@ fn snapshot_unit(
     Ok(())
 }
 
+/// The snapshot an attempt takes as it ends, on a stop or with its consumer
+/// gone, for a unit that acked or fired a timer since its last one: at what
+/// it acked, so that the next start replays none of it. It says on the log
+/// what it did, and why it took none: a message waits for its dead letter,
+/// which a snapshot past it would skip; the connection to the bus is down,
+/// which the write would wait for; or the store refused it. The next start
+/// then replays what was acked since the snapshot before.
+#[allow(clippy::too_many_arguments)]
+fn snapshot_as_it_ends(
+    nc: &bus::Bus,
+    store: &bus::Objects,
+    unit: &str,
+    version: &str,
+    stream_created: Option<i64>,
+    program: &varpulis_engine::Program,
+    acked_max: u64,
+    waiting: usize,
+    why: &str,
+) -> bool {
+    let none = |what: String| {
+        eprintln!(
+            "[vejas] {unit}: {why}: no last snapshot, {what}: the next start replays what it acked since \
+             the snapshot before"
+        );
+        false
+    };
+    if waiting > 0 {
+        return none(format!("{waiting} message(s) wait for their dead letter"));
+    }
+    if !nc.connected() {
+        return none("the connection to the bus is down".into());
+    }
+    match snapshot_unit(store, unit, version, stream_created, program, acked_max) {
+        Ok(()) => {
+            eprintln!("[vejas] {unit}: {why}: its last snapshot stands for stream seq {acked_max}");
+            true
+        }
+        Err(e) => none(e),
+    }
+}
+
 /// The project a script is in: the folder that holds its `flows/` or
 /// `services/`, or the `packages/` its package is in; else VEJAS_ROOT, else
 /// the current folder.
@@ -6948,6 +7045,53 @@ struct StopOnDrop(Arc<AtomicBool>);
 impl Drop for StopOnDrop {
     fn drop(&mut self) {
         self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+/// How long a clean stop waits for the last snapshots of the detect units
+/// that keep one (`snapshots_owed_by`). A snapshot of 34 MB is taken and
+/// stored in about 0.7 s: 5 s leaves room for a few of them at once, or for a
+/// slower store, and with the trace flush after it (3 s at most) the process
+/// still ends inside the 10 s that `docker stop` gives it before it kills it.
+const LAST_SNAPSHOT_WAIT: Duration = Duration::from_secs(5);
+
+/// The attempts under way of the detect units that keep a snapshot: each may
+/// owe a last one as it stops.
+static SNAPSHOTS_OWED: Mutex<Vec<(u64, String)>> = Mutex::new(Vec::new());
+
+/// An attempt that may owe a last snapshot, for as long as it runs. On every
+/// way out of it, a panic included, it owes none.
+struct Owing(u64);
+
+impl Owing {
+    fn new(unit: &str) -> Owing {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT.fetch_add(1, Ordering::SeqCst);
+        SNAPSHOTS_OWED.lock().unwrap_or_else(|p| p.into_inner()).push((id, unit.to_string()));
+        Owing(id)
+    }
+}
+
+impl Drop for Owing {
+    fn drop(&mut self) {
+        SNAPSHOTS_OWED.lock().unwrap_or_else(|p| p.into_inner()).retain(|(id, _)| *id != self.0);
+    }
+}
+
+/// Wait until no attempt owes a last snapshot, or until `until`: the units
+/// of those that still do then.
+fn snapshots_owed_by(until: Instant) -> Vec<String> {
+    loop {
+        let owed: Vec<String> = SNAPSHOTS_OWED
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .map(|(_, unit)| unit.clone())
+            .collect();
+        if owed.is_empty() || Instant::now() >= until {
+            return owed;
+        }
+        thread::sleep(Duration::from_millis(20));
     }
 }
 
@@ -11358,7 +11502,19 @@ fn main() {
         handle.stop.store(true, Ordering::SeqCst);
     }
     drop(reg);
+    // The units end what they do. A detect unit that keeps a snapshot takes
+    // its last one as it stops, at what it acked, so that the next start
+    // replays none of it: the stop waits for those, at most
+    // LAST_SNAPSHOT_WAIT, and says each one it did not wait for.
+    let stopping = Instant::now();
     thread::sleep(Duration::from_millis(800));
+    for unit in snapshots_owed_by(stopping + LAST_SNAPSHOT_WAIT) {
+        eprintln!(
+            "[vejas] {unit}: not ended {} s after the stop: no last snapshot, the next start replays what it \
+             acked since the snapshot before",
+            LAST_SNAPSHOT_WAIT.as_secs()
+        );
+    }
     // A command an exec unit still runs goes with the process, one that an
     // exec-source or exec-sink waits on among them: its process group is its
     // own, which a terminal's Ctrl-C does not reach.
@@ -11371,6 +11527,23 @@ fn main() {
 #[cfg(test)]
 mod supervision_tests {
     use super::*;
+
+    #[test]
+    fn a_stop_waits_for_the_last_snapshots_owed_and_no_longer_than_its_bound() {
+        let slow = Owing::new("detect:slow");
+        let quick = Owing::new("detect:quick");
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(100));
+            drop(quick);
+        });
+        let t0 = Instant::now();
+        assert_eq!(snapshots_owed_by(t0 + Duration::from_millis(400)), vec!["detect:slow".to_string()]);
+        assert!(t0.elapsed() >= Duration::from_millis(400));
+        drop(slow);
+        let t0 = Instant::now();
+        assert!(snapshots_owed_by(t0 + Duration::from_secs(5)).is_empty());
+        assert!(t0.elapsed() < Duration::from_millis(100));
+    }
 
     #[test]
     fn a_panic_in_an_attempt_comes_back_as_an_error() {
@@ -11908,6 +12081,15 @@ mod call_budget_tests {
         all.start("b".into(), canary);
         all.keep("b", 1, ShownResult::of(json!({"seq": 2}), &record::shown(), json!({"seq": 2})), 10, usize::MAX);
         assert_eq!(all.first_to_go().as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn a_canary_that_lost_its_reader_stops_and_says_why() {
+        let canary = a_canary(1, true);
+        lost_its_reader(&canary.running, &canary.stop_reason, "consumer gone: consumer not found");
+        assert!(!canary.running.load(Ordering::SeqCst), "it stops");
+        let why = canary.stop_reason.lock().unwrap().clone();
+        assert_eq!(why.as_deref(), Some("the canary lost its reader: consumer gone: consumer not found"));
     }
 
     #[test]

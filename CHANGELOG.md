@@ -211,6 +211,11 @@ the demo, of the book and of the e2e suites give the results they gave.
   the detects page says how to stamp every source.
 
 ### Changed
+- **A detect unit with state runs on one runtime.** Detect units take no
+  lease yet. Two runtimes that run the same unit with state share its
+  consumer, each sees part of its events, and most of its matches are lost
+  without an error. A stateless unit can run on several. The book said to
+  add instances past one process's throughput; it now says this.
 - **A detect unit takes an event's time from its message's record time**
   (ADR-0044, step 6). The order is now: the message's `Vejas-Time` when
   `Vejas-Time-Source: field` says kafka-in read it from the field its
@@ -648,6 +653,32 @@ the demo, of the book and of the e2e suites give the results they gave.
   What the old stream held after the snapshot, if anything, is not read. A
   snapshot taken by 0.8.0 or earlier names no stream and resumes as before;
   the next snapshot names it.
+- **A detect unit whose consumer is deleted while it runs starts again.**
+  When its consumer was deleted, alone or with the bus stream, the unit
+  stayed `running` with no error and read nothing more. The unit now ends
+  its attempt and goes to `restarting`, `last_error` saying the consumer is
+  gone. A unit with state first takes a snapshot at what it acked, so the
+  next start makes its consumer again after it, or reads a stream made
+  again from its first message, without losing the state it held. A
+  consumer deleted while no pull waited on it is learned too: a pull that no
+  consumer answers, which the server drops or answers with a 503 depending
+  on its version, makes the unit ask whether the consumer is still there.
+  A flow learns it the same way. A 503 alone no longer makes a consumer
+  gone: only the server's word that it has no such consumer, or no such
+  stream, does. A stateless unit, a flow and a sink make their consumer
+  again from the stream's first message, so what the stream still holds is
+  read again, and a sink sends again what it sent.
+- **A detect unit takes its last snapshot as it stops.** A clean stop was
+  to take a snapshot at what the unit acked, so that the next start would
+  replay none of it. The unit's reader usually ended first, and the unit
+  ended on "the consumer reader stopped" without it; a stop in the middle of
+  a batch ended without it too. The next start replayed everything acked
+  since the last snapshot on the cadence, and the alerts raised meanwhile
+  were raised again. The unit now settles what it fed of the batch, takes
+  the snapshot, and says it on its log, or why it took none. The runtime
+  waits for these snapshots, 5 s at most, and names each unit it did not
+  wait for. While the connection to the bus is down, a unit takes none, and
+  the stop stays prompt.
 - **A message a detect unit's engine fails on twice is a dead letter, and
   the unit goes on** (ADR-0015, amendment D). When the engine failed on a
   message without returning an error, the unit started again on that same

@@ -258,10 +258,18 @@ naming the program it belongs to, the **stream sequence it stands for**
 and the bus stream that sequence is of. It is taken at a batch boundary
 every `VEJAS_SNAPSHOT_SECS` (5) or `VEJAS_SNAPSHOT_ACKS` (10 000),
 whichever comes first, never while a message is waiting for redelivery,
-once more on a clean stop, and once at start, so that a crash before the
+once more as the unit stops, and once at start, so that a crash before the
 first cadence still has a sequence to resume from. A unit with a timer also
 takes one after its timers fire, on the same cadence, so that a quiet unit
 keeps its schedule current.
+
+On a clean stop each unit settles the messages it has fed, sends their
+alerts and acks them, then takes its last snapshot at what it acked and
+says so on its log: the next start replays none of it. The runtime waits
+for these snapshots 5 s at most, and names on its log each unit it did not
+wait for. A unit takes none while the connection to the bus is down, nor
+while a message waits for its dead letter, and says why: its next start
+replays what it acked since the snapshot before.
 
 On restart the unit restores its snapshot and re-creates its consumer at
 the sequence after it. Everything acked since the snapshot replays from
@@ -290,6 +298,19 @@ end and the unit takes a snapshot there at once; otherwise the consumer
 resumes after the sequence. The next snapshot names the stream.
 `e2e/detect-remade.sh` makes the stream again under a unit and restarts
 it on the stream untouched.
+
+A consumer deleted while the unit runs, alone or with its stream, delivers
+nothing again. The unit learns it from the server: a pull that waits on the
+consumer is told, and a pull that no consumer answers, which the server
+drops or answers with a 503 depending on its version, makes the unit ask
+whether the consumer is still there. The unit then takes a snapshot at
+what it acked, goes to `restarting` with `last_error` saying the consumer
+is gone, and starts again on its backoff: it makes its consumer again after
+that snapshot, or reads a stream made again from its first message, as
+above. A stateless unit makes a new consumer from the stream's first
+message: what the stream still holds is read, and alerts, again.
+`e2e/detect-lifecycle.sh` deletes the stream and then the consumer alone
+under a running unit, and stops a unit while events arrive.
 
 What this costs, said plainly: after a crash a unit replays everything
 acked since its last snapshot — up to `VEJAS_SNAPSHOT_SECS` of traffic — so
@@ -516,7 +537,11 @@ partition, and the sequences the index cannot file stay within their own
 key.
 
 One process saturates near 44 000 events/s whatever the unit count; beyond
-it, add instances. The measurements and the method are in
+it, add instances for the stateless units. A unit with state must run on
+one runtime until detect units take a lease. Two runtimes that run the
+same unit with state share its consumer, so each sees part of its events,
+and most of its matches are lost without an error. A stateless unit can
+run on several runtimes. The measurements and the method are in
 [`bench/README.md`](https://github.com/cpoder/vejas/blob/master/bench/README.md).
 
 ## See it
@@ -533,6 +558,9 @@ seconds, brings up its own bus, and `PAUSE=manual` walks it beat by beat.
 
 The panel lists detect units in `/topology` under `detects` and their events
 in the trace; it does not yet draw them in the pipeline graph.
+
+A detect unit takes no lease: run a unit with state on one runtime (see
+[What it costs](#what-it-costs)).
 
 ## Tools
 
