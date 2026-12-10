@@ -680,7 +680,7 @@ held_by() { # instance count seconds
 }
 
 # rule 2: C stalls past its TTL while records come in. D takes its
-# partitions; C, back, finds its leases lost at its fence and commits nothing
+# partitions; C, back, finds its leases lost and commits nothing
 many shared 4000 none --value-prefix 1 --repeating-keys 16 --throughput 400 & FEED=$!
 sleep 3
 kill -STOP "${PID[C]}"
@@ -689,10 +689,15 @@ held_by D 4 30 && ok "C stalled: D took its partitions after the TTL" || ko "D n
 # past its fence would move a partition back from where D took it
 nats -s "$URL" kv watch VEJAS_OFFSETS "kafka.connector=3Ashared_in.$P-shared.*" > "$S/commits" 2>&1 & WATCH=$!
 sleep 1
+SEEN=$(wc -l < "$S/C.log")
 kill -CONT "${PID[C]}"
-LOST="kafka-in $P-shared/[0-3]: the lease is lost, so offset [0-9]* is not committed"
-for _ in $(seq 40); do grep -q "$LOST" "$S/C.log" && break; sleep 0.5; done
-grep -q "$LOST" "$S/C.log" && ok "C, back, said its leases were lost: $(grep -c "$LOST" "$S/C.log") partitions" \
+# C, back, finds its leases lost at the fence of a commit, or first in its
+# lease thread, which stops the part before it commits again: either line
+# says so. Only what C wrote after the stall is read.
+LOST="kafka-in $P-shared/[0-3]: the lease is lost, so offset [0-9]* is not committed|lease lost: [^,]*shared_in[^,]*, .*; the part stops on this instance"
+since_stall() { tail -n +"$((SEEN + 1))" "$S/C.log"; }
+for _ in $(seq 40); do since_stall | matches -E "$LOST" && break; sleep 0.5; done
+since_stall | matches -E "$LOST" && ok "C, back, said its leases were lost: $(since_stall | grep -cE "$LOST") lines" \
   || ko "C never said a lease was lost"
 sleep 3
 kill "$WATCH"; wait "$WATCH" 2>/dev/null; WATCH=""
