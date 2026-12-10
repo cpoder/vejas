@@ -289,7 +289,7 @@ jobs:
         run: e2e/detect-lifecycle.sh
       - name: Two runtimes run one detect unit with state under its lease, through a stop, a kill -9 and a frozen holder, and lose no match (ADR-0020)
         run: e2e/detect-lease.sh
-      - name: A detect unit with state keeps every match when its lease bucket is made again, and starts where its readers got to (ADR-0020)
+      - name: A detect unit with state keeps every match when its lease bucket is made again, starts where its readers got to, keeps one snapshot or two when it stands still, and a stateless one runs where consumers cannot be listed (ADR-0020)
         run: e2e/detect-lease-bucket.sh
       - name: An emit carries a key, headers, a time and an id that drops a replay's duplicate (ADR-0042, ADR-0043)
         run: e2e/emit-options.sh

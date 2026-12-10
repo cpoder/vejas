@@ -229,8 +229,12 @@ the demo, of the book and of the e2e suites give the results they gave.
   longer run at once. A unit's snapshots are kept under
   `<unit>/<holding>`, with where each stands in the object's metadata; a
   start restores the one of its version that stands furthest on the
-  stream, and a holder that still holds its key deletes those behind the
-  first it stores. With none of its version, a holder starts after the
+  stream, and of those at one place the one taken last, and a holder that
+  still holds its key deletes those behind the first it stores and those
+  at its place taken before it, so a unit that stands still, a timer's
+  alone or one whose stream is quiet, keeps one or two. An object of a
+  unit's name that holds no snapshot is left aside, and the log says so.
+  With none of its version, a holder starts after the
   furthest point the unit reached on the stream: the furthest snapshot of
   any version, and the furthest ack of its consumers. A holder that loses
   its lease while it runs leaves its consumer for the next one to read. A
@@ -243,7 +247,12 @@ the demo, of the book and of the e2e suites give the results they gave.
   every runtime of an earlier release before the first upgraded one
   starts: an earlier release runs the unit on its durable, which an
   upgraded runtime deletes as it takes the key, and then reads the stream
-  again from its start.
+  again from its start. A NATS user with a publish allow-list needs
+  `$JS.API.CONSUMER.LIST.<stream>` on it (`$JS.API.CONSUMER.LIST.VEJAS`
+  by default): a unit with state lists the stream's consumers at each
+  start, and without it does not start, with why in `/topology`; a
+  stateless unit then reads its durable alone, as before, and the log
+  says so.
 - **A detect unit takes an event's time from its message's record time**
   (ADR-0044, step 6). The order is now: the message's `Vejas-Time` when
   `Vejas-Time-Source: field` says kafka-in read it from the field its
@@ -662,8 +671,11 @@ the demo, of the book and of the e2e suites give the results they gave.
 - **Two units whose names give the same durable are not loaded.**
   `detect:pkg:x` and `detect:pkg_x` both read `detect_pkg_x`, as do two
   flows named so: each took part of the other's messages. Neither is
-  loaded now; `/topology` lists each as `failed`, with why, and the log
-  says it once.
+  loaded now when both read the bus, a flow with a `source` or a detect
+  unit with a `.from()`; `/topology` lists each as `failed`, with why, and
+  the log says it once. A flow not loaded serves no api route and no
+  tool. A flow that only answers its api, or a detect unit of timers
+  alone, reads no durable, and runs as before.
 - **A detect unit that starts without a snapshot to restore keeps its
   place in the stream.** A unit with state that has no snapshot of its
   version to restore (on its first start with a new version, or when its

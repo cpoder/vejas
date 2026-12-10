@@ -142,17 +142,24 @@ resumed.
 Nothing is ordered by holding. A start restores the snapshot of its
 program's version that stands furthest on the stream: the stream it names
 first, by when the server made it, then its sequence; one that names no
-stream stands lowest, and of two at the same place, the one whose object's
-name comes last. Each snapshot is the whole state up to where it stands,
-so the furthest replays the least. A snapshot carries its header in its
+stream stands lowest. Of two at the same place, the one taken last
+(`vejas_taken_at`), then the one whose object's name comes last. Each
+snapshot is the whole state up to where it stands, so the furthest
+replays the least, and of two at one place, the one taken last holds its
+timers' schedule as it was last. A snapshot carries its header in its
 object's metadata too, so the choice reads one listing and the bytes of
 one snapshot; one stored before this amendment carries none, and its
-header is read from its bytes. Once a holder stored its first snapshot, it
-deletes those of the unit that stand behind it, of any version and any
-holding, and none at or past it, once a renewal of the key says it still
-holds it (`Lease::fence`). What it deletes it listed before that renewal,
-so a holder that stalls past its lease deletes none of a later holder's,
-of any version. It prunes once an attempt.
+header is read from its bytes, as it is for metadata with a field that
+does not read. An object of the unit's name that holds no snapshot is left
+aside, and the log says so. Once a holder stored its first snapshot, it
+deletes those of the unit that stand behind it, and those at its place
+taken before it, of any version and any holding, and none past it nor at
+its place taken after it, once a renewal of the key says it still holds
+it (`Lease::fence`). A unit that stands still, a timer's alone or one
+whose stream is quiet, then keeps one snapshot or two, not one a start.
+What it deletes it listed before that renewal, so a holder that stalls
+past its lease deletes none of a later holder's, of any version. It
+prunes once an attempt.
 
 As it takes the key, the holder lists every consumer of the unit (those
 their metadata names, and its durable) and notes where each acked. It
@@ -166,7 +173,10 @@ no snapshot of its version to restore, the holder starts after the
 furthest point the unit reached on the stream as it is now: the furthest
 sequence a snapshot of that stream stands for, of any version, and the
 furthest a consumer of the unit acked. A unit edited to keep no state
-starts its durable there too.
+starts its durable there too. A unit with state that cannot list the
+stream's consumers (a NATS user without `$JS.API.CONSUMER.LIST.<stream>`)
+fails its attempt, with why, and tries again. A stateless unit reads its
+durable alone then, as before this amendment, and says so.
 
 On a lost lease the unit feeds nothing more, settles what it fed, takes
 its last snapshot and stands by again. Its consumer stays, for the next
@@ -187,7 +197,13 @@ An instance of a release before this amendment runs a unit with state on
 its durable, with no lease. Beside an upgraded instance, which deletes
 that durable as it takes the key, it reads the stream again from its
 start. Stop every instance of an earlier release before the first upgraded
-one starts.
+one starts. A NATS user with a publish allow-list needs
+`$JS.API.CONSUMER.LIST.<stream>` on it.
+
+Two units whose names give one durable (`detect:pkg:x` and `detect:pkg_x`)
+are not loaded when both make it, a flow with a `source` or a detect unit
+with a `.from()`: a holder deletes the consumers its durable names. A
+unit not loaded serves no api route and no tool.
 
 ### Zero-downtime rolling restart
 

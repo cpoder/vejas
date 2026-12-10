@@ -353,10 +353,14 @@ that stalled past its lease (a pause, a frozen process) wakes to a
 consumer that is gone: it can pull or ack none of the new holder's
 messages. Each holding keeps its snapshot under its own object too, and a
 start restores the snapshot of its version that stands furthest on the
-stream, whichever holding stored it: a late snapshot from such a runtime
-can make a start replay events, never skip one. Once a holder stored its
-first snapshot, and a renewal says it still holds its key, it deletes
-those that stand behind it.
+stream, whichever holding stored it, and of those at one place, the one
+taken last: a late snapshot from such a runtime can make a start replay
+events, never skip one. Once a holder stored its first snapshot, and a
+renewal says it still holds its key, it deletes those that stand behind
+it, and those at its place taken before it: a unit that stands still, a
+timer's alone or one whose stream is quiet, keeps one or two. An object
+of the unit's name that holds no snapshot is left aside, and the log says
+so.
 
 With no snapshot of its version to restore, a holder starts after the
 furthest point the unit reached on the stream as it is now: the furthest a
@@ -391,17 +395,27 @@ starts. An earlier release runs the unit on its durable, with no lease; an
 upgraded runtime deletes that durable as it takes the key, and the earlier
 one then reads the stream again from its start.
 
+A unit with state lists the consumers of the bus stream at each start. A
+NATS user with a publish allow-list needs `$JS.API.CONSUMER.LIST.<stream>`
+on it (`$JS.API.CONSUMER.LIST.VEJAS` by default). Without it, the unit
+does not start, and `/topology` says why; a stateless unit reads its
+durable alone, as before, and says so on its log.
+
 With `VEJAS_CLUSTER=1`, a unit with state never runs without its key: while
 the bucket cannot be opened, it stands by. Without it, a runtime that
 cannot open the bucket runs the unit unleased, as a single runtime always
 did, and says so on its log. `e2e/detect-lease.sh` runs two runtimes under
 load through a stop, a `kill -9` and a frozen holder, and
 `e2e/detect-lease-bucket.sh` through a lease bucket made again, a key lost
-while the holder runs, and a holder of another version.
+while the holder runs, a holder of another version, snapshots that all
+stand at one place, a NATS user that may not list consumers, and an
+object that holds no snapshot.
 
 Two units whose names give the same durable (`detect:pkg:x` and
-`detect:pkg_x` both give `detect_pkg_x`) are not loaded: `/topology` lists
-each as `failed`, with why. Rename one of the two files.
+`detect:pkg_x` both give `detect_pkg_x`) are not loaded when both read the
+bus: `/topology` lists each as `failed`, with why. Rename one of the two
+files. A unit of timers alone reads no durable, and runs beside one whose
+name gives the same.
 
 ## A message the engine fails on
 

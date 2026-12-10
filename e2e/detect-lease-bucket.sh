@@ -2,8 +2,10 @@
 # A detect unit with state under its lease (ADR-0020, amendment of
 # 2026-12-10), when the lease bucket is made again and when a holder loses
 # its key while it runs: it keeps every match, and starts where its readers
-# got to. A lease's TTL of 2 s throughout, and a nats-server of its own for
-# each phase.
+# got to. Then what stands beside it: snapshots that all stand at one place,
+# a NATS user that may not list a stream's consumers, an object of the
+# unit's name that holds no snapshot. A lease's TTL of 2 s throughout, and a
+# nats-server of its own for each phase.
 #
 #   B1 made again, then a start   the bucket's revisions are raised past 400,
 #                                 then the bucket is deleted under the holder,
@@ -28,6 +30,19 @@
 #                                 another version of the unit, with no
 #                                 snapshot of its own: it starts after where
 #                                 the first acked, and no pair alerts again
+#   B5 one place, many starts     a unit of timers alone, whose snapshots all
+#                                 stand at one place, is started four times,
+#                                 under holdings whose names do not sort as
+#                                 they came: each start restores the snapshot
+#                                 taken last, and the store keeps one or two
+#   B6 no consumer listing        a NATS user that may not list a stream's
+#                                 consumers: the stateless unit reads its
+#                                 durable alone and passes every event on;
+#                                 the unit with state does not start, and
+#                                 /topology says the permission it needs
+#   B7 an object, no snapshot     an object of the unit's name that holds no
+#                                 snapshot: the unit leaves it aside, says so,
+#                                 restores its own and keeps every match
 #
 #   e2e/detect-lease-bucket.sh        (after cargo build --release --manifest-path core/Cargo.toml)
 #   VEJAS_BIN=path e2e/detect-lease-bucket.sh     another build of the runtime
@@ -50,6 +65,8 @@ STREAM=TBKT
 WORK="$(mktemp -d)"
 declare -A PID PORT
 NP=""; SUB_PID=""; PUB_PID=""; PH=""; SEEN=""
+# the unit the helpers below read in /topology; AUTH, user:password on the bus
+UNIT="detect:seq"; AUTH=""
 fail=0
 ok()  { echo "  ✓ $1"; }
 bad() { echo "  ✗ $1"; fail=1; }
@@ -88,6 +105,37 @@ stream OpenThenClose = Opened as o
     .to(Bus, topic: "vxb.seq_alerts")
 VPL
 sed 's/within(10m)/within(9m)/' "$WORK/root/detects/seq.vpl" > "$WORK/root-v2/detects/seq.vpl"
+# root-beat: a unit of timers alone, whose every snapshot stands at one
+# place, sequence 0 of no stream
+mkdir -p "$WORK/root-beat/detects"
+cat > "$WORK/root-beat/detects/beat.vpl" <<'VPL'
+connector Bus = nats (
+    url: "ignored-by-vejas: the bus is NATS_URL"
+)
+
+stream Beat = timer(1s)
+    .emit(kind: "beat", at: timestamp)
+    .to(Bus, topic: "vxb.beat")
+VPL
+# root-perms: the sequence, and a stateless unit that passes each Opened on
+mkdir -p "$WORK/root-perms/detects"
+cp "$WORK/root/detects/seq.vpl" "$WORK/root-perms/detects/seq.vpl"
+cat > "$WORK/root-perms/detects/seen.vpl" <<'VPL'
+connector Bus = nats (
+    url: "ignored-by-vejas: the bus is NATS_URL"
+)
+
+event Opened:
+    id: str
+
+stream Opens = Opened
+    .from(Bus, topic: "vxb.opened")
+
+stream Seen = Opened
+    .where(id != "")
+    .emit(id: id)
+    .to(Bus, topic: "vxb.opens")
+VPL
 
 # pub.py PORT KIND PREFIX N [RATE]: ids PREFIX0... each stored before the
 # next (KIND pair: an Opened then its Closed; opened; closed), RATE ids a
@@ -99,7 +147,11 @@ rate = float(sys.argv[5]) if len(sys.argv) > 5 else 0.0
 s = socket.create_connection(("127.0.0.1", port), timeout=10)
 f = s.makefile("rb")
 f.readline()
-s.sendall(b'CONNECT {"verbose":false,"pedantic":false,"headers":true,"no_responders":true}\r\nSUB _INBOX.bkt.* 1\r\nPING\r\n')
+import json, os
+connect = {"verbose": False, "pedantic": False, "headers": True, "no_responders": True}
+if os.environ.get("AUTH"):
+    connect["user"], connect["pass"] = os.environ["AUTH"].split(":", 1)
+s.sendall(b'CONNECT ' + json.dumps(connect).encode() + b'\r\nSUB _INBOX.bkt.* 1\r\nPING\r\n')
 while not f.readline().startswith(b"PONG"):
     pass
 seq = 0
@@ -155,10 +207,14 @@ missing = [i for i in ids if seen[i] == 0]
 print(len(missing), sum(seen[i] - 1 for i in ids if seen[i] > 1), " ".join(missing[:5]))
 PY
 
-fresh() { # PHASE: a nats-server of the phase's own, its alerts in $WORK/PHASE.txt
+fresh() { # PHASE [CONFIG]: a nats-server of the phase's own, its alerts in $WORK/PHASE.txt
   stop_all
   PH=$1
-  "$NATSD" -js -sd "$WORK/js-$PH" -a 127.0.0.1 -p -1 > "$WORK/$PH-nats.log" 2>&1 & NP=$!
+  if [ -n "${2:-}" ]; then
+    "$NATSD" -c "$2" > "$WORK/$PH-nats.log" 2>&1 & NP=$!
+  else
+    "$NATSD" -js -sd "$WORK/js-$PH" -a 127.0.0.1 -p -1 > "$WORK/$PH-nats.log" 2>&1 & NP=$!
+  fi
   NATS_PORT=""
   for _ in $(seq 100); do
     NATS_PORT=$(grep -o 'Listening for client connections on 127.0.0.1:[0-9]*' "$WORK/$PH-nats.log" | grep -o '[0-9]*$')
@@ -166,7 +222,7 @@ fresh() { # PHASE: a nats-server of the phase's own, its alerts in $WORK/PHASE.t
     sleep 0.1
   done
   [ -n "$NATS_PORT" ] || { echo "nats-server never said its port: $(tail -3 "$WORK/$PH-nats.log")"; exit 1; }
-  URL="nats://127.0.0.1:$NATS_PORT"
+  URL="nats://${AUTH:+$AUTH@}127.0.0.1:$NATS_PORT"
   until "$NATS" -s "$URL" rtt > /dev/null 2>&1; do sleep 0.1; done
   timeout 600 "$NATS" -s "$URL" sub vxb.seq_alerts --raw > "$WORK/$PH.txt" 2>/dev/null & SUB_PID=$!
   sleep 0.3
@@ -186,20 +242,20 @@ start() { # INSTANCE [ENV=VALUE...]: a runtime, its log in $WORK/PHASE-INSTANCE.
   done
 }
 stop() { kill -TERM "${PID[$1]}" 2>/dev/null; wait "${PID[$1]}" 2>/dev/null; PID[$1]=""; }
-field() { # INSTANCE FIELD: that field of the sequence in the instance's /topology
+field() { # INSTANCE FIELD: that field of UNIT in the instance's /topology
   curl -sf --max-time 2 "http://127.0.0.1:${PORT[$1]}/topology" 2>/dev/null | python3 -c "
 import json, sys
 d = {u['name']: u for u in json.load(sys.stdin)['detects']}
-print(d.get('detect:seq', {}).get(sys.argv[1]))" "$2" 2>/dev/null
+print(d.get(sys.argv[2], {}).get(sys.argv[1]))" "$2" "$UNIT" 2>/dev/null
 }
 status() { field "$1" status; }
 consumer() { field "$1" consumer; }
 is() { [ "$(status "$1")" = "$2" ]; }
-reading() { # INSTANCE: the consumer it reads the sequence on while it runs it, else None, from one read
+reading() { # INSTANCE: the consumer it reads UNIT on while it runs it, else None, from one read
   curl -sf --max-time 2 "http://127.0.0.1:${PORT[$1]}/topology" 2>/dev/null | python3 -c "
 import json, sys
-u = {u['name']: u for u in json.load(sys.stdin)['detects']}.get('detect:seq', {})
-print(u.get('consumer') if u.get('status') == 'running' else None)" 2>/dev/null
+u = {u['name']: u for u in json.load(sys.stdin)['detects']}.get(sys.argv[1], {})
+print(u.get('consumer') if u.get('status') == 'running' else None)" "$UNIT" 2>/dev/null
 }
 # SEEN: the consumer the last of these saw
 runs() { SEEN=$(reading "$1"); [ -n "$SEEN" ] && [ "$SEEN" != None ]; }
@@ -208,7 +264,7 @@ await() { # SECONDS COMMAND...: true once the command is, false after the second
   local deadline=$((SECONDS + $1)); shift
   until "$@"; do [ "$SECONDS" -ge "$deadline" ] && return 1; sleep 0.2; done
 }
-pub() { python3 "$WORK/pub.py" "$NATS_PORT" "$@"; }
+pub() { AUTH="$AUTH" python3 "$WORK/pub.py" "$NATS_PORT" "$@"; }
 tally() { python3 "$WORK/alerts.py" "$WORK/$PH.txt" "$1" "$2"; }
 all_alerted() { [ "$(tally "$1" "$2" | cut -d' ' -f1)" = 0 ]; }
 # alerted PREFIX N WHAT: every pair of the prefix alerted, or what is missing
@@ -344,8 +400,108 @@ pub pair n 20 > /dev/null
 await 20 all_alerted n 20
 alerted n 20 "the pairs after"
 
+echo "B5 a unit of timers alone, started four times: its snapshots all stand at one place"
+fresh b5
+UNIT="detect:beat"
+raise_to() { # REVISION: the bucket's next write takes a revision past it
+  local last
+  last=$("$NATS" -s "$URL" stream info KV_VEJAS_LEASES --json 2>/dev/null | python3 -c "import json, sys; print(json.load(sys.stdin)['state']['last_seq'])")
+  [ "${last:-0}" -lt "$1" ] && "$NATS" -s "$URL" pub '$KV.VEJAS_LEASES.raise' x --count $(($1 - ${last:-0})) > /dev/null 2>&1
+}
+beats() { "$NATS" -s "$URL" object ls VEJAS_DETECT_STATE 2>/dev/null | grep -o 'detect:beat/[0-9a-f-]*' | sort -u | tr '\n' ' '; }
+beat() { # SECONDS: a start of A on the unit of timers alone, run that long
+  start A VEJAS_ROOT="$WORK/root-beat"
+  await 30 is A running || bad "A never ran the beat: $(status A) $(field A last_error)"
+  sleep "$1"
+}
+beat 3; stop A
+# the next holding takes the key past revision 90, the one after it past
+# 100, whose name, 10x-..., comes before 9x-... as text
+raise_to 90; beat 3; stop A
+raise_to 100; beat 10; stop A
+echo "    · kept before the fourth start: $(beats)"
+beat 3
+AGO=$(grep -o 'detect:beat: restored its snapshot ([^)]*)' "$WORK/b5-A.log" | tail -1 | grep -o 'taken [0-9]*s' | grep -o '[0-9]*')
+# the third holding stored its last snapshot as it stopped, a second or two
+# ago; the second, more than 10 s ago
+if [ -n "$AGO" ] && [ "$AGO" -le 6 ]; then
+  ok "the fourth start restores the snapshot taken last, $AGO s ago"
+else
+  bad "the fourth start restores a snapshot taken ${AGO:-?} s ago, not the last one"
+fi
+KEPT=$(beats)
+if [ -n "$KEPT" ] && [ "$(echo "$KEPT" | wc -w)" -le 2 ]; then
+  ok "the store keeps $(echo "$KEPT" | wc -w) of the unit's snapshots: $KEPT"
+else
+  bad "the store keeps $(echo "$KEPT" | wc -w) of the unit's snapshots: $KEPT"
+fi
+UNIT="detect:seq"
+
+echo "B6 a NATS user that may not list the stream's consumers"
+cat > "$WORK/b6.conf" <<EOF
+listen: "127.0.0.1:-1"
+jetstream { store_dir: "$WORK/js-b6" }
+accounts {
+  APP {
+    jetstream: enabled
+    users [
+      { user: "app", password: "app", permissions: {
+          publish: { allow: [">"], deny: ["\$JS.API.CONSUMER.LIST.>", "\$JS.API.CONSUMER.NAMES.>"] },
+          subscribe: { allow: [">"] } } }
+    ]
+  }
+}
+EOF
+AUTH="app:app"
+fresh b6 "$WORK/b6.conf"
+# what the stateless unit passes on; stop_all stops it with the phase, as it does a publisher
+timeout 600 "$NATS" -s "$URL" sub vxb.opens --raw > "$WORK/b6-opens.txt" 2>/dev/null & PUB_PID=$!
+start A VEJAS_ROOT="$WORK/root-perms"
+await 30 stream_state > /dev/null || bad "the stream was never made: $(tail -3 "$WORK/b6-A.log")"
+pub pair p 20 > /dev/null
+opened() { [ "$(grep -c '"id"' "$WORK/b6-opens.txt")" -ge "$1" ]; }
+if await 40 opened 20; then
+  ok "the stateless unit passes every event on, on its durable alone"
+else
+  bad "the stateless unit passed $(grep -c '"id"' "$WORK/b6-opens.txt") of 20 events on: $(UNIT=detect:seen field A last_error)"
+fi
+grep -q 'detect:seen: the consumers of TBKT cannot be listed .*it reads its durable detect_seen alone' "$WORK/b6-A.log" \
+  && ok "its log says it reads its durable alone" || bad "its log says nothing of it"
+names_it() { field A last_error | matches -F '$JS.API.CONSUMER.LIST.TBKT'; }
+if await 30 names_it && ! is A running; then
+  ok "the unit with state does not start, and /topology names the permission it needs"
+else
+  bad "the unit with state is $(status A): $(field A last_error)"
+fi
+AUTH=""
+
+echo "B7 an object of the unit's name that holds no snapshot"
+fresh b7
+start A
+await 30 runs A || bad "A never ran the sequence: $(status A)"
+pub pair p 20 > /dev/null
+await 20 all_alerted p 20
+stop A
+printf 'not a snapshot' > "$WORK/junk.bin"
+"$NATS" -s "$URL" object put VEJAS_DETECT_STATE "$WORK/junk.bin" --name 'detect:seq/junk' -f > /dev/null 2>&1 \
+  || bad "the object could not be put"
+start A
+if await 30 runs A; then
+  ok "A runs the sequence beside it"
+else
+  bad "A never ran the sequence beside it: $(status A), $(field A last_error)"
+fi
+grep -q 'the object detect:seq/junk of VEJAS_DETECT_STATE holds no snapshot' "$WORK/b7-A.log" \
+  && ok "the log says it is left aside" || bad "the log says nothing of it"
+grep -q 'detect:seq: restored its snapshot' "$WORK/b7-A.log" && ok "A restored its own snapshot" || bad "A restored no snapshot"
+pub pair q 20 > /dev/null
+await 20 all_alerted q 20
+alerted q 20 "the pairs after"
+"$NATS" -s "$URL" object info VEJAS_DETECT_STATE 'detect:seq/junk' > /dev/null 2>&1 \
+  && ok "the object is left where it is" || bad "the object is gone"
+
 if [ "$fail" != 0 ]; then
-  for f in "$WORK"/b?-?.log; do echo "--- $(basename "$f")"; grep -E 'detect:seq|lease' "$f" | grep -v 'renewed late' | tail -10; done
+  for f in "$WORK"/b?-?.log; do echo "--- $(basename "$f")"; grep -E 'detect:|lease' "$f" | grep -v 'renewed late' | tail -10; done
   echo "FAIL"
   exit 1
 fi

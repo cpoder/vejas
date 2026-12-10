@@ -6029,13 +6029,32 @@ fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
             };
             // Every consumer the unit read, with where each acked: those its
             // metadata names, of any holding and version, and its durable.
-            // Read before any of them goes. A listing that fails fails the
-            // attempt, which starts again: the unit never starts where it
-            // cannot tell what its readers acked.
-            let theirs = js
-                .consumers(&stream)
-                .map(|all| unit_consumers(&all, &handle.spec.name, &durable))
-                .map_err(|e| format!("the consumers of {stream} cannot be listed: {e}"))?;
+            // Read before any of them goes. For a unit with state, a listing
+            // that fails fails the attempt, which starts again: the unit never
+            // starts where it cannot tell what its readers acked. A stateless
+            // unit reads its durable alone, as it did before units with state
+            // took a lease, and says so: it then deletes no consumer a version
+            // with state left, and where it has no durable yet, it starts
+            // after the furthest snapshot alone.
+            let theirs = match js.consumers(&stream) {
+                Ok(all) => unit_consumers(&all, &handle.spec.name, &durable),
+                Err(e) if stateful => {
+                    return Err(format!(
+                        "the consumers of {stream} cannot be listed ({e}): a unit with state lists them at each \
+                         start, which takes the permission to publish to $JS.API.CONSUMER.LIST.{stream}"
+                    ))
+                }
+                Err(e) => {
+                    eprintln!(
+                        "[vejas] {}: the consumers of {stream} cannot be listed ({e}): it reads its durable {durable} \
+                         alone, as before units with state took a lease (to list them takes the permission to \
+                         publish to $JS.API.CONSUMER.LIST.{stream})",
+                        handle.spec.name
+                    );
+                    let info: Vec<Value> = js.consumer_info(&stream, &durable).ok().into_iter().collect();
+                    unit_consumers(&info, &handle.spec.name, &durable)
+                }
+            };
             // Where the unit's readers got to on the stream as it is now: the
             // furthest sequence of it a snapshot stands for, of any version,
             // and the furthest a consumer of the unit acked, of any holding.
@@ -7157,10 +7176,9 @@ fn snapshot_unit(
     connectors::snapshot_put(&store.objects, &store.object, &snap)?;
     metrics::observe_snapshot(unit, seq, bytes, t0.elapsed().as_secs_f64());
     if !store.pruned.get() {
-        let at = connectors::Position { stream_created, seq };
         let fence = || store.lease.is_some_and(|held| held.fence());
         let fence: Option<&dyn Fn() -> bool> = store.lease.map(|_| &fence as &dyn Fn() -> bool);
-        match connectors::snapshot_prune(&store.objects, unit, &store.object, at, fence) {
+        match connectors::snapshot_prune(&store.objects, unit, &store.object, &snap, fence) {
             Ok(_) => store.pruned.set(true),
             Err(e) => eprintln!("[vejas] {unit}: {e} (its next snapshot tries again)"),
         }
@@ -7731,21 +7749,50 @@ fn set_secret(registry: &Registry, root: &Path, reference: &str, value: &str) ->
 /// each with the name of one it shares it with. Neither is loaded: two units
 /// on one durable would each take part of the other's messages, and a detect
 /// unit with state deletes, at each start, the consumers that its durable
-/// names and it does not read.
+/// names and it does not read. Only units that read the bus count
+/// ([`makes_consumer`]): a flow that only answers its api, or a detect unit
+/// of timers alone, reads no durable, and runs beside one whose name gives
+/// the same. Their files are read only when two names give one durable.
 fn durable_clashes(specs: &[Spec]) -> HashMap<String, String> {
-    let mut by_durable: HashMap<String, Vec<&str>> = HashMap::new();
+    let mut by_durable: HashMap<String, Vec<&Spec>> = HashMap::new();
     for spec in specs.iter().filter(|spec| matches!(spec.kind, Kind::Flow | Kind::Detect)) {
-        by_durable.entry(spec.name.replace([':', '.'], "_")).or_default().push(&spec.name);
+        by_durable.entry(spec.name.replace([':', '.'], "_")).or_default().push(spec);
     }
     let mut clashes = HashMap::new();
-    for names in by_durable.values().filter(|names| names.len() > 1) {
-        for name in names {
+    for given in by_durable.values().filter(|given| given.len() > 1) {
+        let names: Vec<&str> = given.iter().filter(|spec| makes_consumer(spec)).map(|spec| spec.name.as_str()).collect();
+        for name in &names {
             if let Some(other) = names.iter().find(|other| *other != name) {
                 clashes.insert(name.to_string(), other.to_string());
             }
         }
     }
     clashes
+}
+
+/// Whether the unit makes its durable consumer when it runs: a flow with a
+/// `source`, a detect unit with a `.from()`. Read off its file as it is now;
+/// a file that cannot be read, parsed or compiled makes none, as its unit
+/// fails before it would.
+fn makes_consumer(spec: &Spec) -> bool {
+    let Ok(src) = fs::read_to_string(&spec.path) else {
+        return false;
+    };
+    match spec.kind {
+        Kind::Flow => vjs::parse(&src).is_ok_and(|prog| prog.source.is_some()),
+        // compiled where a panic of the engine stops nothing but this answer
+        Kind::Detect => matches!(caught(|| compile_detect(&src)), Ok(Ok(program)) if !program.sources().is_empty()),
+        Kind::Connector => false,
+    }
+}
+
+/// The files of the units not loaded because they read the durable consumer
+/// of another (`durable_clashes`): they serve nothing, no api route and no
+/// tool, as their unit runs nothing.
+fn not_loaded(root: &Path) -> HashSet<PathBuf> {
+    let all = scan_all(root);
+    let clashes = durable_clashes(&all);
+    all.into_iter().filter(|spec| clashes.contains_key(&spec.name)).map(|spec| spec.path).collect()
 }
 
 fn reload(registry: &Registry, root: &Path) -> (usize, usize, usize) {
@@ -9482,10 +9529,16 @@ fn parse_api_spec(spec: &str) -> Option<(String, Vec<Seg>)> {
     Some((method, segs))
 }
 
-/// Every flow that declares `api "..."`, as routes.
+/// Every flow that declares `api "..."`, as routes. A flow not loaded, as
+/// it reads the durable consumer of another (`durable_clashes`), serves
+/// none.
 fn api_routes(root: &Path) -> Vec<ApiRoute> {
     let mut out = Vec::new();
+    let refused = not_loaded(root);
     for (path, _pkg) in vjs_files(root) {
+        if refused.contains(&path) {
+            continue;
+        }
         let Ok(src) = fs::read_to_string(&path) else { continue };
         let Ok(prog) = vjs::parse(&src) else { continue };
         let Some(spec) = prog.api.clone() else { continue };
@@ -10005,7 +10058,8 @@ fn openapi_json(root: &Path) -> Value {
 /// The tools that flows and services declare (`tool "..."`), as (name, file,
 /// description), and the names refused, with why (ADR-0045 point 7). A tool
 /// lives in a file the runtime runs: under flows/ or services/, of the root
-/// or of an enabled package, with a name that does not start with `_`. Its
+/// or of an enabled package, with a name that does not start with `_`, of a
+/// flow that is loaded (`not_loaded`). Its
 /// name comes from its file, `flow_<file>` or `flow_<package>_<file>`. It is
 /// what clients take, `[A-Za-z0-9_-]` and 64 characters at most, and unique
 /// even to a client that ignores case: a name two files give is no tool.
@@ -10014,8 +10068,10 @@ fn flow_tools(root: &Path) -> (Vec<(String, String, String)>, BTreeMap<String, S
     let mut refused = BTreeMap::new();
     // by the name as a client that ignores case reads it
     let mut by_name: BTreeMap<String, Vec<(String, String, String)>> = BTreeMap::new();
+    // a flow not loaded, as it reads the durable consumer of another, serves no tool
+    let not_run = not_loaded(root);
     for (path, pkg) in vjs_files(root) {
-        if path.file_name().is_some_and(|f| f.to_string_lossy().starts_with('_')) {
+        if path.file_name().is_some_and(|f| f.to_string_lossy().starts_with('_')) || not_run.contains(&path) {
             continue;
         }
         // flows/ or services/, of the root or of packages/<pkg>/
@@ -11993,25 +12049,67 @@ mod supervision_tests {
         assert!(names("detect:other", "detect_other").is_empty());
     }
 
-    /// Two units whose names give the same durable are both refused at load.
+    /// Two units whose names give the same durable are both refused at load
+    /// when both read the bus: a flow with a `source`, a detect unit with a
+    /// `.from()`. One that reads none runs beside the other. A flow refused
+    /// serves no api route and no tool.
     #[test]
     fn units_that_read_the_same_durable_are_not_loaded() {
-        let spec = |name: &str, kind: Kind| Spec { name: name.into(), mtime: 0, path: PathBuf::from(name), pkg: "default".into(), kind };
-        let all = [
-            spec("detect:pkg:x", Kind::Detect),
-            spec("detect:pkg_x", Kind::Detect),
-            spec("detect:a.b", Kind::Detect),
-            spec("detect:a_b", Kind::Detect),
-            spec("detect:seq", Kind::Detect),
-            spec("flow:seq", Kind::Flow),
-            spec("connector:pkg_x", Kind::Connector),
-            spec("connector:pkg:x", Kind::Connector),
-        ];
-        let clashes = durable_clashes(&all);
-        assert_eq!(clashes.get("detect:pkg:x").map(String::as_str), Some("detect:pkg_x"));
-        assert_eq!(clashes.get("detect:pkg_x").map(String::as_str), Some("detect:pkg:x"));
-        assert_eq!(clashes.get("detect:a.b").map(String::as_str), Some("detect:a_b"));
-        assert_eq!(clashes.len(), 4, "{clashes:?}");
+        let root = std::env::temp_dir().join(format!("vejas-clashes-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let write = |file: &str, src: &str| {
+            let path = root.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, src).unwrap();
+        };
+        let reads = |topic: &str| {
+            format!(
+                "connector Bus = nats (\n    url: \"the bus is NATS_URL\"\n)\n\nevent Opened:\n    id: str\n\n\
+                 stream Opens = Opened\n    .from(Bus, topic: \"{topic}\")\n\n\
+                 stream Seen = Opened\n    .emit(id: id)\n    .to(Bus, topic: \"vx.seen\")\n"
+            )
+        };
+        let beats = "connector Bus = nats (\n    url: \"the bus is NATS_URL\"\n)\n\n\
+                     stream Beat = timer(1s)\n    .emit(kind: \"beat\")\n    .to(Bus, topic: \"vx.beat\")\n";
+        // detect units: two that read the bus; one that does beside one of
+        // timers alone; a dot and an underscore
+        write("detects/pkg_x.vpl", &reads("vx.a"));
+        write("packages/pkg/detects/x.vpl", &reads("vx.b"));
+        write("detects/pkg_y.vpl", beats);
+        write("packages/pkg/detects/y.vpl", &reads("vx.c"));
+        write("detects/a.b.vpl", &reads("vx.d"));
+        write("detects/a_b.vpl", &reads("vx.e"));
+        write("detects/seq.vpl", &reads("vx.f"));
+        // flows: two that only answer their api; two that read the bus, one
+        // of them with an api and a tool too
+        write("flows/pkg_a.vjs", "api \"GET /a/{id}\"\nrespond 200, {id: id}\n");
+        write("packages/pkg/flows/a.vjs", "api \"GET /b/{id}\"\nrespond 200, {id: id}\n");
+        write("flows/pkg_s.vjs", "source \"vx.s\"\napi \"GET /s/{id}\"\ntool \"answers s\"\nrespond 200, {id: id}\n");
+        write("packages/pkg/flows/s.vjs", "source \"vx.t\"\nemit \"vx.u\", {}\n");
+        write("flows/seq.vjs", "source \"vx.g\"\nemit \"vx.h\", {}\n");
+        let clashes = durable_clashes(&scan_all(&root));
+        let mut refused: Vec<(&str, &str)> = clashes.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+        refused.sort_unstable();
+        assert_eq!(
+            refused,
+            [
+                ("detect:a.b", "detect:a_b"),
+                ("detect:a_b", "detect:a.b"),
+                ("detect:pkg:x", "detect:pkg_x"),
+                ("detect:pkg_x", "detect:pkg:x"),
+                ("flow:pkg:s", "flow:pkg_s"),
+                ("flow:pkg_s", "flow:pkg:s"),
+            ]
+        );
+        // a flow not loaded serves no api route and no tool, as /topology
+        // says it runs nothing; the flows loaded serve theirs
+        assert!(match_api_route(&root, "GET", "s/1").is_none(), "the api of a flow not loaded is served");
+        assert!(match_api_route(&root, "GET", "a/1").is_some() && match_api_route(&root, "GET", "b/1").is_some());
+        assert_eq!(flow_tool_file(&root, "flow_pkg_s"), Ok(None), "the tool of a flow not loaded is served");
+        fs::remove_file(root.join("packages/pkg/flows/s.vjs")).unwrap();
+        assert!(match_api_route(&root, "GET", "s/1").is_some(), "loaded once the other is gone");
+        assert!(flow_tool_file(&root, "flow_pkg_s").is_ok_and(|file| file.is_some()));
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

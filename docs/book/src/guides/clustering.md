@@ -96,6 +96,12 @@ survivor.
 `SIGTERM` (a k8s rolling restart): the lease hands off, in-flight work
 drains, the instance exits.
 
+**An upgrade to detect units under a lease.** For this upgrade, stop
+every earlier runtime first, then start the upgraded ones: in a rolling
+restart, an earlier runtime would read a unit's durable, which an
+upgraded runtime deletes as it takes the unit's key. See
+[Detects, several runtimes](../concepts/detects.md#several-runtimes).
+
 **A deploy that changes the proposal queue.** While a deploy rolls, the
 instances of two releases share one queue, and only the newer one keeps
 what its release adds. When a release changes how the queue is read,

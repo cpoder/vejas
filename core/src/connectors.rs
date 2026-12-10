@@ -45,7 +45,7 @@ pub use process::{stop_commands, without_runtime_credentials};
 pub use slot::Slot;
 pub use snapshots::{
     furthest_other, furthest_seq, open_state_store, restore_choice, snapshot_get, snapshot_heads, snapshot_object, snapshot_prune,
-    snapshot_put, Position, Snapshot, DETECT_STATE_BUCKET,
+    snapshot_put, Snapshot, DETECT_STATE_BUCKET,
 };
 pub use vejas_connector::clock::iso8601_utc;
 pub use vejas_connector::dlq::{dlq_unit_token, emit_to_dlq, ensure_dlq_stream, to_dlq, to_dlq_once, DLQ_STREAM};
