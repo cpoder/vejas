@@ -126,28 +126,40 @@ fails on twice is a dead letter. When the engine failed on a message without
 returning an error, the unit started again and was fed the same message
 again, with no end, and the messages behind it waited: a detect unit has no
 delivery cap, and a unit with state makes its consumer again at each start,
-so the count of deliveries starts again too. The unit's supervisor now keeps,
-across the unit's restarts, the stream sequence of the message the engine
-was taking in. After a first failure, the unit feeds that message once more,
-alone, once the messages before it are acked and, for a unit with state, a
-snapshot stands for them. After a second failure on it, in the same version
-of the program, the message is not fed again: it is a dead letter, with
-`attempts: 2`, then a unit with state takes a snapshot that stands for it,
-then it is acked. A new version gets two tries of its own. A snapshot the
-engine fails on twice as the unit restores it is dropped, as a snapshot of
-another version is, and the streams it held count in `streams_reset`. A
-failure with neither a message nor a snapshot in hand keeps the unit's
-backoff. `vejas_detect_panics_total` counts them all.
+so the count of deliveries starts again too. The unit's supervisor now
+keeps, across the unit's restarts, the stream sequence of the message the
+engine was taking in. After a first failure, the unit feeds that message
+once more, alone, once the messages before it are acked and, for a unit with
+state, a snapshot stands for them. A unit with state never feeds the message
+a second time without that snapshot: when it cannot be taken (the store
+refuses it, or an earlier message waits for redelivery), the attempt ends,
+and the unit's backoff tries again. The unit does not go past the message
+while the store refuses the snapshot, or the queue a letter before it. After
+a second failure on it, in the same version of the program, the message is
+not fed again: it is a dead letter, with `attempts: 2`, then a unit with
+state takes a snapshot that stands for it, then it is acked. A new version
+gets two tries of its own. A snapshot the engine fails on twice as the unit
+restores it is dropped, as a snapshot of another version is, and the streams
+it held count in `streams_reset`. A failure with neither a message nor a
+snapshot in hand keeps the unit's backoff. `vejas_detect_panics_total`
+counts them all.
 
 Each dead letter a detect unit writes for a message carries a fixed
 `Nats-Msg-Id`: the unit, the version, and the message's stream and stream
-sequence. A unit with state takes a snapshot right after the batch that
-wrote one, so that a restart resumes after the message: a restart from an
-earlier snapshot fed it again and wrote a second letter. JetStream drops a
-second letter with the same id only inside the duplicate window of
-`VEJAS_DLQ`, 2 minutes by default. The snapshot is what keeps a letter from
-being written twice; the id covers only a runtime that stops between the
-letter and that snapshot and starts again inside the window.
+sequence. JetStream drops a second letter with the same id only inside the
+duplicate window of `VEJAS_DLQ`, 2 minutes by default. After a second
+failure, what keeps a restart from feeding the message again and writing a
+second letter is the snapshot taken right after the letter, for a unit with
+state, or the ack, for a unit without; the id covers only a runtime that
+stops between the letter and that snapshot or ack and starts again inside
+the window. A unit without state writes the letter again at the message's
+third delivery after the start, so the restart and three ack waits must fit
+in the window. A letter for a payload that is not an event, or for an
+engine error, takes no snapshot of its own and waits for the cadence, as
+before this amendment: a snapshot after each such letter made a source with
+1 % of them several times slower, each snapshot holding every open run. A
+restart after the window can write such a letter a second time, which adds
+noise to the queue and loses nothing.
 
 ## Alternatives considered
 

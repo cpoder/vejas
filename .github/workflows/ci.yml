@@ -114,7 +114,7 @@ jobs:
       # job alone: the release build holds none of their names.
       - name: The release build has no test fault
         run: |
-          n=$(grep -c -a VEJAS_TEST_PANIC core/target/release/vejas-runtime || true)
+          n=$(grep -c -a VEJAS_TEST_ core/target/release/vejas-runtime || true)
           [ "$n" = 0 ] || { echo "the release build holds a test fault"; exit 1; }
 
       - name: Golden end-to-end cases
@@ -155,7 +155,7 @@ jobs:
         run: docker build -t vejas:ci .
       - name: The image's runtime has no test fault
         run: |
-          n=$(docker run --rm --entrypoint grep vejas:ci -c -a VEJAS_TEST_PANIC /usr/local/bin/vejas-runtime || true)
+          n=$(docker run --rm --entrypoint grep vejas:ci -c -a VEJAS_TEST_ /usr/local/bin/vejas-runtime || true)
           [ "$n" = 0 ] || { echo "the image's runtime holds a test fault: '$n'"; exit 1; }
 
   # A detect unit's engine panics where the test says, on a build with the

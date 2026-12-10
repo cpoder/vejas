@@ -617,30 +617,49 @@ the demo, of the book and of the e2e suites give the results they gave.
   event completes are now emitted in the order their sequences opened.
 
 ### Fixed
+- **A detect unit that starts without a snapshot to restore keeps its
+  place in the stream.** A unit with state that has no snapshot of its
+  version to restore (on its first start with a new version, or when its
+  snapshot is dropped) starts empty at its ack floor, and takes a snapshot
+  there. Since 0.8.0 that snapshot recorded stream sequence 0: the unit
+  makes its consumer again at each start, and the server reads 0 as the ack
+  floor of a consumer made at a start sequence until its first ack. A
+  runtime that stopped before the unit's next snapshot then replayed the
+  unit's subjects from the oldest message the stream keeps. The floor of
+  such a consumer is now read as the sequence below its start, and the
+  snapshot never stands below the consumer's start.
 - **A message a detect unit's engine fails on twice is a dead letter, and
   the unit goes on** (ADR-0015, amendment D). When the engine failed on a
   message without returning an error, the unit started again on that same
   message, again and again, and the messages behind it waited. The unit now
-  feeds it once more, alone, after the messages before it: their alerts
-  are sent once, they are acked, and a unit with state takes a snapshot
-  that stands for them. A second failure on it, in the same version of the
-  program, makes it a dead letter in `VEJAS_DLQ`, with `attempts: 2` and
-  its stream sequence; a unit with state takes a snapshot that stands for
-  it, and the unit goes on with the next message. A snapshot the engine
-  fails on twice as the unit restores it is dropped, as one of another
-  version is, and counted in `streams_reset`. `vejas_detect_panics_total`
-  counts these failures. Each dead letter a detect unit writes for a
-  message now carries a fixed `Nats-Msg-Id`, made of the unit, the
-  version, and the message's stream and sequence, and a unit with state
-  takes a snapshot right after the batch that wrote one: a restart after a
-  dead letter no longer feeds its message again and writes a second
-  letter. JetStream drops a second letter with the same id only inside the
-  duplicate window of `VEJAS_DLQ`, 2 minutes by default, so the id covers
-  a runtime that stops between the letter and that snapshot and starts
-  again within the window, and nothing more. `e2e/detect-poison.sh` runs a
-  sequence, a filter and a restore through these cases, on a build with
-  test faults (the `test-faults` feature) that CI makes for it alone; CI
-  checks that the release build and the image hold none of them.
+  feeds it once more, alone, after the messages before it: their alerts are
+  sent and they are acked, and a unit with state feeds the message again
+  only once a snapshot stands for them. When that snapshot cannot be taken,
+  the unit says why and tries again after its backoff. A second failure on
+  the message, in the same version of the program, makes it a dead letter
+  in `VEJAS_DLQ`, with `attempts: 2` and its stream sequence; a unit with
+  state takes a snapshot that stands for it, and the unit goes on with the
+  next message. The restart after the first failure can raise again the
+  alerts of the messages acked since the last snapshot, as any restart can;
+  the restart after the second failure feeds none of them again. A
+  snapshot the engine fails on twice as the unit restores it is dropped, as
+  one of another version is, and counted in `streams_reset`.
+  `vejas_detect_panics_total` counts these failures. Each dead letter a
+  detect unit writes for a message now carries a fixed `Nats-Msg-Id`, made
+  of the unit, the version, and the message's stream and sequence, and
+  JetStream drops a second letter with that id inside the duplicate window
+  of `VEJAS_DLQ`, 2 minutes by default. After a second failure, the
+  snapshot or the ack that follows the letter keeps a restart from writing
+  it again; the id covers a runtime that stops between the two and starts
+  again within the window (for a unit without state, the restart and three
+  ack waits must fit in it). A letter for a payload that is not an event,
+  or for an engine error, waits for the snapshot cadence, as before: a
+  restart after the window can write it a second time, which adds noise and
+  loses nothing. `e2e/detect-poison.sh` runs a sequence, a filter, a
+  restore and a store that refuses snapshots through these cases, on a
+  build with test faults (the `test-faults` feature) that CI makes for it
+  alone. A build without debug assertions refuses the feature, and CI
+  checks that the release build and the image hold none of its faults.
 - **An exec unit's stop reaches its whole command.** `CMD` runs with
   `sh -c`, and dash, the `sh` of Debian and Ubuntu, runs the command as its
   child: the stop killed the shell alone, and the program, both sides of a

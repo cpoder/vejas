@@ -294,9 +294,13 @@ When the engine fails on a message without returning an error, the unit
 stops and starts again, as after any failure: `restarting` in `/topology`,
 the failure in `last_error`, a backoff of 1 s that doubles up to 30 s. It
 rebuilds the engine from its snapshot and the bus, then feeds that message
-once more, alone. The messages before it go first: their alerts are sent,
-they are acked, and a unit with state takes a snapshot that stands for
-them, so that a later restart does not feed them again.
+once more, alone. The messages before it go first: their alerts are sent
+and they are acked. A unit with state then takes a snapshot that stands for
+all of them before it feeds the message again, so that a second failure
+does not feed them again. When it cannot take that snapshot, because the
+store refuses it or an earlier message waits for redelivery, it does not
+feed the message: it stops, says why in `last_error`, and tries again
+after the backoff. It does not go past the message while that lasts.
 
 If the engine fails on the same message a second time, in the same version
 of the program, the unit does not feed it again. The message becomes a dead
@@ -308,19 +312,32 @@ letters, `vejas_dlq` lists it over MCP, and `vejas_dlq_replay` sends it back
 to the unit once the cause is fixed. A new version of the program gets two
 tries of its own.
 
-The message is the only one left out of the unit's state. On the first
-restart, the alerts of the messages acked since the last snapshot can be
-raised again, as after any restart.
+The message is the only one left out of the unit's state. The restart after
+the first failure can raise again the alerts of the messages acked since the
+last snapshot, as any restart can, and so can each restart while the
+snapshot before the second try cannot be taken. The restart after the
+second failure feeds none of them again.
 
-Each dead letter a detect unit writes for a message, for this cause or
-another, carries a fixed `Nats-Msg-Id`, made of the unit, the version, and
-the message's stream and sequence. A unit with state takes a snapshot right
-after the batch that wrote one. That snapshot is what keeps a restart from
-feeding the message again and writing a second letter. JetStream drops a
-second letter with the same id only inside the duplicate window of
-`VEJAS_DLQ`, 2 minutes by default: the id covers a runtime that stops
-between the letter and that snapshot and starts again within the window,
-and nothing more.
+Each dead letter a detect unit writes for a message carries a fixed
+`Nats-Msg-Id`, made of the unit, the version, and the message's stream and
+sequence. JetStream drops a second letter with the same id only inside the
+duplicate window of `VEJAS_DLQ`, 2 minutes by default.
+
+- After a second failure, a unit with state takes a snapshot right after
+  the letter. That snapshot is what keeps a restart from feeding the message
+  again and writing a second letter: the id covers a runtime that stops
+  between the letter and that snapshot and starts again within the window,
+  and nothing more.
+- A unit without state moves past the message with its ack. When a
+  runtime stops between the letter and the ack, the unit is fed the message
+  again after the start, and writes the second letter at its third delivery
+  after the start, each an ack wait apart (`VEJAS_ACK_WAIT_SECS`, 30 s by
+  default): the id drops it if the restart and three ack waits fit in the
+  window.
+- A letter for a payload that is not an event, or for an engine error,
+  waits for the snapshot cadence, as before. A restart after the window
+  can write it a second time. A second letter of a message adds noise to
+  the queue and loses nothing.
 
 A snapshot the engine fails on twice as the unit restores it is dropped, as
 one of another version is: the unit starts at its ack floor, and each stream
@@ -328,8 +345,9 @@ it held the state of is counted in `streams_reset` (below). A failure with
 no message and no snapshot in hand, in a timer for one, starts the unit
 again after the same backoff, and is said on the log.
 `vejas_detect_panics_total` on `/metrics` counts these failures, each one a
-restart. `e2e/detect-poison.sh` takes a sequence, a filter and a restore
-through these cases, on a build with test faults that no release build has.
+restart. `e2e/detect-poison.sh` takes a sequence, a filter, a restore and a
+store that refuses snapshots through these cases, on a build with test
+faults that no release build has.
 
 ## What the engine loses, counted
 

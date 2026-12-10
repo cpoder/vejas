@@ -19,7 +19,20 @@
 #                 after it, alert once
 #   P4 restore    a restore that panics twice drops the snapshot: the unit
 #                 runs on from its ack floor, counts the stream that starts
-#                 again in streams_reset, and the run its snapshot held is gone
+#                 again in streams_reset, and the run its snapshot held is gone;
+#                 the snapshot it takes then stands for that floor, so a
+#                 kill -9 before its next one replays nothing below it
+#   P5 first      64 messages acked since the last snapshot, then the poison,
+#                 with batches of one message (VEJAS_TEST_BATCH_MAX=1): the
+#                 poison is first in its batch, as it is when it opens a pull
+#                 round. A snapshot stands for the 64 before the poison is
+#                 fed again: they alert twice, as they came and in the replay
+#                 after the first panic, and the restart after the second
+#                 panic replays none of them
+#   P6 refused    the store refuses snapshots, as VEJAS_TEST_SNAPSHOT_REFUSED
+#                 says: the unit does not feed the poison a second time, says
+#                 why, and tries again after its backoff; once the store takes
+#                 the snapshot, the poison fails again and is a dead letter
 #
 # Throwaway nats(-js)+runtime on their own ports; teardown by captured PID.
 #   VEJAS_BIN=core/target/debug/vejas-runtime e2e/detect-poison.sh
@@ -163,6 +176,33 @@ for line in base64.b64decode(m.get('hdrs', '')).decode().split('\r\n'):
 diag() {
   echo "    log:"; grep -E 'detect:(seq|big)' "$WORK/rt.log" | tail -12 | sed 's/^/      /'
 }
+# last_seq SUBJECT: the stream sequence of the last message on SUBJECT
+last_seq() {
+  "$NATS" -s "$URL" req "\$JS.API.STREAM.MSG.GET.TPOISON" "{\"last_by_subj\":\"$1\"}" --raw 2>/dev/null \
+    | python3 -c "import json, sys; print(json.load(sys.stdin)['message']['seq'])"
+}
+# letter_for UNIT ID: the unit's dead letter whose payload has that id
+letter_for() {
+  letters "$1" | python3 -c "
+import json, sys
+for line in sys.stdin:
+    try:
+        if json.loads(json.loads(line)['payload']).get('id') == '$2':
+            print(line.strip())
+    except ValueError:
+        pass"
+}
+has_letter() { [ -n "$(letter_for "$1" "$2")" ]; }
+# counts_of PREFIX: how many times each alert of an id PREFIX<n> came, as the
+# distinct counts, smallest first
+counts_of() { grep -oE "\"id\": *\"$1[0-9]+\"" "$WORK/seq.txt" | sort | uniq -c | awk '{print $1}' | sort -n | uniq | tr '\n' ' '; }
+ids() { grep -oE "\"id\": *\"$1[0-9]+\"" "$WORK/seq.txt" | sort -u | wc -l; }
+# restored_since LINE: the stream sequences of the sequence's restores, in
+# the log after LINE
+restored_since() {
+  tail -n +"$(($1 + 1))" "$WORK/rt.log" | grep -oE 'detect:seq: restored its snapshot \([0-9]+ bytes, stream seq [0-9]+' \
+    | grep -oE '[0-9]+$' | tr '\n' ' '
+}
 
 start_nats
 ( timeout 400 "$NATS" -s "$URL" sub vxq.seq_alerts --raw > "$WORK/seq.txt" 2>/dev/null ) & SEQ_PID=$!
@@ -295,6 +335,7 @@ echo "P4 restore"
 # a run the sequence holds, in the snapshot of a clean stop
 pub vxq.opened '{"event_type":"Opened","id":"a5"}'
 eventually 10 settled detect_seq || bad "a5's Opened was not acked"
+A5_SEQ=$(last_seq vxq.opened)
 stop_rt
 LOG_AT=$(wc -l < "$WORK/rt.log")
 start_rt VEJAS_TEST_PANIC_RESTORE=detect:seq
@@ -313,6 +354,23 @@ r=$(metric vejas_detect_losses_total 'unit="detect:seq",kind="streams_reset"')
 [ "${r:-0}" -ge 1 ] && ok "streams_reset=$r" || bad "streams_reset=${r:-?}"
 r=$(metric vejas_restores_total 'unit="detect:seq"')
 [ "${r:-0}" = 0 ] && ok "no restore counted" || bad "vejas_restores_total=$r"
+# The unit made its consumer again at its ack floor, and took a snapshot
+# there. Killed before any other, it restores that one at the next start.
+consumes() {
+  tail -n +"$((LOG_AT + 1))" "$WORK/rt.log" | sed -n '/detect:seq: its snapshot (stream seq/,$p' \
+    | matches -F 'detect:seq (vpl, embedded engine) consuming'
+}
+eventually 10 consumes || bad "detect:seq does not consume after the drop"
+crash_rt
+LOG_AT=$(wc -l < "$WORK/rt.log")
+start_rt
+eventually 20 running detect:seq || bad "detect:seq is not running after the kill -9"
+r=$(restored_since "$LOG_AT" | awk '{print $1}')
+if [ -n "$r" ] && [ "$r" -ge "$A5_SEQ" ]; then
+  ok "after a kill -9, the start restored stream seq $r: the snapshot taken after the drop stands for the ack floor ($A5_SEQ)"
+else
+  bad "after a kill -9, the start restored stream seq ${r:-none}, below the ack floor $A5_SEQ: the stream replays from there"
+fi
 pub vxq.closed '{"event_type":"Closed","id":"a5"}'
 pub vxq.opened '{"event_type":"Opened","id":"a6"}'
 pub vxq.closed '{"event_type":"Closed","id":"a6"}'
@@ -324,6 +382,100 @@ if eventually 15 a6; then
 else
   bad "a6 never alerted"; diag
 fi
+
+echo "P5 first in its batch"
+stop_rt
+LOG_AT=$(wc -l < "$WORK/rt.log")
+start_rt VEJAS_TEST_PANIC_FEED=POISON VEJAS_TEST_BATCH_MAX=1
+eventually 20 running detect:seq || bad "detect:seq is not running"
+# 32 pairs, 64 messages. The cadence is an hour, so no snapshot stands for
+# them when the poison comes.
+"$NATS" -s "$URL" pub vxq.opened '{"event_type":"Opened","id":"q{{Count}}"}' --count 32 > /dev/null 2>&1
+"$NATS" -s "$URL" pub vxq.closed '{"event_type":"Closed","id":"q{{Count}}"}' --count 32 > /dev/null 2>&1
+q_all() { [ "$(ids q)" = 32 ]; }
+eventually 20 q_all || bad "the 32 pairs did not all alert: $(ids q)"
+eventually 10 settled detect_seq || bad "the 64 messages were not all acked"
+LAST_Q=$(last_seq vxq.closed)
+pub vxq.opened '{"event_type":"Opened","id":"p5","note":"POISON"}'
+pub vxq.opened '{"event_type":"Opened","id":"z5"}'
+pub vxq.closed '{"event_type":"Closed","id":"z5"}'
+if eventually 40 has_letter detect:seq p5; then
+  n=$(letter_for detect:seq p5 | wc -l)
+  [ "$n" = 1 ] && ok "one dead letter for the poison" || bad "$n dead letters for the poison"
+  if letter_for detect:seq p5 | head -1 | python3 -c "
+import json, sys
+l = json.load(sys.stdin)
+assert l['attempts'] == 2, l"; then
+    ok "the poison is a dead letter, attempts 2"
+  else
+    bad "the letter: $(letter_for detect:seq p5)"
+  fi
+else
+  bad "no dead letter for the poison"; diag
+fi
+eventually 10 settled detect_seq || true
+z5() { [ "$(alerts "$WORK/seq.txt" '"id": *"z5"')" -ge 1 ]; }
+eventually 10 z5 || true
+t=$(counts_of q)
+[ "$t" = "2 " ] && ok "each of the 32 pairs alerted twice: as it came, and in the replay after the first panic" \
+  || bad "the 32 pairs alerted ${t}times each"
+restores=$(restored_since "$LOG_AT")
+last=$(echo "$restores" | awk '{print $NF}')
+if [ -n "$LAST_Q" ] && [ "${last:-0}" -ge "$LAST_Q" ]; then
+  ok "the restart after the second panic restored stream seq $last: the snapshot taken before the second feed (the 64 end at $LAST_Q)"
+else
+  bad "the restores were at stream seq ${restores:-none}; the 64 end at ${LAST_Q:-?}"
+fi
+z=$(alerts "$WORK/seq.txt" '"id": *"z5"')
+[ "$z" = 1 ] && ok "z5, after the poison, alerted once" || bad "z5 alerted $z times"
+p=$(metric vejas_detect_panics_total 'unit="detect:seq"')
+[ "$p" = 2 ] && ok "vejas_detect_panics_total=2" || bad "vejas_detect_panics_total=$p"
+
+echo "P6 a snapshot refused"
+stop_rt
+LOG_AT=$(wc -l < "$WORK/rt.log")
+start_rt VEJAS_TEST_PANIC_FEED=POISON VEJAS_TEST_SNAPSHOT_REFUSED="$WORK/refused"
+eventually 20 running detect:seq || bad "detect:seq is not running"
+for i in 1 2 3 4; do
+  pub vxq.opened "{\"event_type\":\"Opened\",\"id\":\"r$i\"}"
+  pub vxq.closed "{\"event_type\":\"Closed\",\"id\":\"r$i\"}"
+done
+r_all() { [ "$(ids r)" = 4 ]; }
+eventually 20 r_all || bad "the 4 pairs did not all alert: $(ids r)"
+eventually 10 settled detect_seq || bad "the 8 messages were not all acked"
+LAST_R=$(last_seq vxq.closed)
+touch "$WORK/refused"
+pub vxq.opened '{"event_type":"Opened","id":"p6","note":"POISON"}'
+pub vxq.opened '{"event_type":"Opened","id":"z6"}'
+pub vxq.closed '{"event_type":"Closed","id":"z6"}'
+WAITS='once a snapshot stands for the messages before it'
+waits() { tail -n +"$((LOG_AT + 1))" "$WORK/rt.log" | matches -F "$WAITS"; }
+if eventually 30 waits; then
+  ok "the unit stops and says why: $(tail -n +"$((LOG_AT + 1))" "$WORK/rt.log" | grep -F "$WAITS" | head -1 | sed 's/^\[vejas\] //')"
+else
+  bad "the unit never said it waits for the snapshot"; diag
+fi
+p=$(metric vejas_detect_panics_total 'unit="detect:seq"')
+[ "$p" = 1 ] && ok "vejas_detect_panics_total=1: no second feed while the store refuses" || bad "vejas_detect_panics_total=$p while the store refuses"
+has_letter detect:seq p6 && bad "a dead letter while the store refuses" || ok "no dead letter yet"
+rm -f "$WORK/refused"
+if eventually 40 has_letter detect:seq p6; then
+  ok "once the store takes the snapshot, the poison is fed, fails again, and is a dead letter"
+else
+  bad "no dead letter once the store takes snapshots again"; diag
+fi
+p=$(metric vejas_detect_panics_total 'unit="detect:seq"')
+[ "$p" = 2 ] && ok "vejas_detect_panics_total=2" || bad "vejas_detect_panics_total=$p"
+restores=$(restored_since "$LOG_AT")
+last=$(echo "$restores" | awk '{print $NF}')
+[ -n "$LAST_R" ] && [ "${last:-0}" -ge "$LAST_R" ] && ok "the restart after the second panic restored stream seq $last, past the 8 (last at $LAST_R)" \
+  || bad "the restores were at stream seq ${restores:-none}; the 8 end at ${LAST_R:-?}"
+eventually 10 settled detect_seq || true
+z6() { [ "$(alerts "$WORK/seq.txt" '"id": *"z6"')" -ge 1 ]; }
+eventually 10 z6 || true
+z=$(alerts "$WORK/seq.txt" '"id": *"z6"')
+[ "$z" = 1 ] && ok "z6, after the poison, alerted once" || bad "z6 alerted $z times"
+echo "  · each of the 4 pairs alerted $(counts_of r)times: as it came, and in each replay before the snapshot went through"
 
 echo
 [ "$fail" -eq 0 ] && echo "detect-poison: all passed" || { echo "detect-poison: FAILED"; tail -30 "$WORK/rt.log"; }

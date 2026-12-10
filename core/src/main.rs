@@ -5305,9 +5305,10 @@ fn snapshot_base(start: Option<u64>, first_floor: Option<u64>, consumes: bool) -
 ///
 /// A message is the same message when it has the same stream sequence in the
 /// same version of the program. After one panic the engine is fed it once
-/// more, alone in its batch, once the messages before it are settled. After
-/// two it is not fed again: it is a dead letter. A snapshot whose restore
-/// panicked twice is dropped, as one of another version is. A new version
+/// more, alone in its batch, once the messages before it are settled and,
+/// for a unit with state, a snapshot stands for them. After two it is not
+/// fed again: it is a dead letter. A snapshot whose restore panicked twice
+/// is dropped, as one of another version is. A new version
 /// forgets the message: it gets two tries of its own.
 #[derive(Default)]
 struct PanicGuard {
@@ -5466,10 +5467,16 @@ fn letter_id(unit: &str, version: &str, stream: &str, seq: u64) -> String {
     format!("{}:{version}:{stream}:{seq}", connectors::dlq_unit_token(unit))
 }
 
+// The faults are for debug builds: a build without debug assertions that
+// asks for them stops here, whatever builds it.
+#[cfg(all(feature = "test-faults", not(debug_assertions)))]
+compile_error!("the test-faults feature is for debug builds: no release build may hold its faults");
+
 /// Faults a test makes, with the `test-faults` feature, which no release
 /// build and no image enables: `e2e/detect-poison.sh` runs on a build of its
-/// own, in a CI job of its own. Each one panics where the engine could, so
-/// that the test sees what a detect unit does then.
+/// own, in a CI job of its own. Each one does, where the test says, what a
+/// detect unit can meet: its engine panics, its store refuses a snapshot, a
+/// batch ends early.
 #[cfg(feature = "test-faults")]
 mod faults {
     /// `VEJAS_TEST_PANIC_FEED`: a message whose payload holds this text
@@ -5488,6 +5495,22 @@ mod faults {
     pub fn restore(unit: &str) {
         if std::env::var("VEJAS_TEST_PANIC_RESTORE").is_ok_and(|u| u == unit) {
             panic!("test fault: {unit} restores its snapshot");
+        }
+    }
+
+    /// `VEJAS_TEST_BATCH_MAX`: at most this many messages in a batch, else
+    /// `default`. With 1, a message the engine panicked on is always first
+    /// in its batch, as it is when it opens a pull round.
+    pub fn batch_max(default: usize) -> usize {
+        std::env::var("VEJAS_TEST_BATCH_MAX").ok().and_then(|v| v.parse().ok()).filter(|&n| n >= 1).unwrap_or(default)
+    }
+
+    /// `VEJAS_TEST_SNAPSHOT_REFUSED`: while the file it names exists, the
+    /// store refuses every snapshot.
+    pub fn snapshot() -> Result<(), String> {
+        match std::env::var("VEJAS_TEST_SNAPSHOT_REFUSED") {
+            Ok(path) if std::path::Path::new(&path).exists() => Err("test fault: the store refuses the snapshot".into()),
+            _ => Ok(()),
         }
     }
 }
@@ -5612,8 +5635,9 @@ fn time_hint(time: Option<&str>, source: Option<&str>) -> varpulis_engine::TimeH
 /// threshold, a filter) resumes at its ack floor, as a flow does.
 ///
 /// A panic restarts the unit. One on a message gets that message fed once
-/// more, and a second one on it makes it a dead letter; two on the restore
-/// of a snapshot drop it ([`PanicGuard`], ADR-0015 Amendment D).
+/// more, once a snapshot stands for the messages before it, and a second one
+/// on it makes it a dead letter; two on the restore of a snapshot drop it
+/// ([`PanicGuard`], ADR-0015 Amendment D).
 fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
     let url = env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into());
     let stream = env::var("VEJAS_STREAM").unwrap_or_else(|_| "VEJAS".into());
@@ -5811,11 +5835,14 @@ fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
             }
             // A first snapshot at the consumer's position, so a crash before the
             // first cadence still replays from here rather than resuming past
-            // events the state never saw.
+            // events the state never saw. That position is never below the
+            // consumer's start: the snapshot stands for no message the
+            // consumer will not deliver.
             let mut first_floor: Option<u64> = None;
             if let (Some(store), false) = (&store, restored) {
                 let floor = if consumes { js.ack_floor(&stream, &durable).ok() } else { Some(0) };
-                match snapshot_unit(store, &handle.spec.name, &version, &program, floor.unwrap_or(0)) {
+                let at = snapshot_base(start, floor, consumes).0;
+                match snapshot_unit(store, &handle.spec.name, &version, &program, at) {
                     Ok(()) => first_floor = floor,
                     Err(e) => eprintln!("[vejas] {}: first snapshot: {e}", handle.spec.name),
                 }
@@ -5908,6 +5935,12 @@ fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
             // engine panicked on ends before it, and the rest waits here, ahead
             // of the channel.
             let mut carry: std::collections::VecDeque<bus::Message> = std::collections::VecDeque::new();
+            // At most this many messages a batch. A test can make it fewer,
+            // to know where a batch ends (`faults`).
+            #[cfg(not(feature = "test-faults"))]
+            let batch_max = 256;
+            #[cfg(feature = "test-faults")]
+            let batch_max = faults::batch_max(256);
             let result = (|| -> Result<(), String> {
                 loop {
                     if !RUNNING.load(Ordering::SeqCst) || handle.stop.load(Ordering::SeqCst) {
@@ -5964,28 +5997,21 @@ fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
                     if let Some(first) = got {
                         let round_t0 = Instant::now();
                         let mut batch = vec![first];
-                        while batch.len() < 256 {
+                        while batch.len() < batch_max {
                             match carry.pop_front().map(Ok).unwrap_or_else(|| rx.try_recv()) {
                                 Ok(m) => batch.push(m),
                                 Err(_) => break,
                             }
                         }
-                        // A message the engine panicked on goes alone. What came
-                        // before it is settled first: its alerts confirmed, its
-                        // acks sent and, for a unit with state, a snapshot taken
-                        // that stands for it (below). A restart then starts at
-                        // that message, and feeds nothing before it again.
-                        let mut before_suspect = false;
+                        // A message the engine panicked on goes alone, in a batch
+                        // of its own: what came before it is settled first, its
+                        // alerts confirmed and its acks sent, and the message
+                        // waits for a snapshot that stands for all of it (below).
                         if let Some(at) = batch.iter().position(|m| guard.panics_on(&version, stream_seq(m)) > 0) {
-                            before_suspect = at > 0;
                             for m in batch.split_off(at.max(1)).into_iter().rev() {
                                 carry.push_front(m);
                             }
                         }
-                        // A dead letter was written: a unit with state takes a
-                        // snapshot that stands for it at the end of the batch,
-                        // so that a restart does not write it again.
-                        let mut lettered = false;
                         replaying = replaying.saturating_sub(batch.len() as u64);
                         let mut to_ack: Vec<(bus::Message, u64)> = Vec::new();
                         // The runs that alerted, recorded once their alerts are confirmed.
@@ -6073,6 +6099,35 @@ fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
                                 let _ = msg.ack();
                                 continue;
                             }
+                            // The engine panicked on this message once. A unit with
+                            // state feeds it again only once a snapshot stands for
+                            // every message before it: a second panic then restarts
+                            // the unit from that snapshot, and none of them is fed,
+                            // or alerts, again (ADR-0015, Amendment D). It is alone
+                            // in its batch, and what came before it is settled. A
+                            // snapshot that cannot be taken now ends the attempt,
+                            // and the backoff tries again: the message is never
+                            // fed a second time without it.
+                            if panics > 0 {
+                                if let Some(store) = &store {
+                                    if acks_since_snapshot > 0 || (timers_moved && position_known) {
+                                        let waits = |why: String| {
+                                            format!(
+                                                "stream seq {seq}: the engine panicked on it once, and it is fed again once \
+                                                 a snapshot stands for the messages before it: {why}"
+                                            )
+                                        };
+                                        if !retrying.is_empty() {
+                                            return Err(waits(format!("{} of them wait for redelivery", retrying.len())));
+                                        }
+                                        snapshot_unit(store, &handle.spec.name, &version, &program, acked_max)
+                                            .map_err(|e| waits(format!("the snapshot failed: {e}")))?;
+                                        acks_since_snapshot = 0;
+                                        timers_moved = false;
+                                        last_snapshot = Instant::now();
+                                    }
+                                }
+                            }
                             // Which message the engine takes in, for the supervisor
                             // to read if it panics (`PanicGuard`).
                             guard.feeding = Some(seq);
@@ -6106,7 +6161,6 @@ fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
                                             acked_max = acked_max.max(seq);
                                             position_known = true;
                                             acks_since_snapshot += 1;
-                                            lettered = true;
                                         }
                                         Err(_) => {
                                             let _ = msg.nak();
@@ -6135,7 +6189,6 @@ fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
                                     if stored {
                                         metrics::inc_dead_letter(&handle.spec.name);
                                     }
-                                    lettered = true;
                                     if observing {
                                         let span = hop_span(&hop, &handle.spec.name, &code_file, &msg, &version, None, start_nanos);
                                         record::end(span.attr("vejas.dlq", true).failed(err.clone()), record::Extras::new().input(&msg.data));
@@ -6225,16 +6278,13 @@ fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
                             processed_at.elapsed().as_secs_f64(),
                         );
                         if let Some(store) = &store {
-                            // Before a message the engine panicked on, and after a
-                            // dead letter, the snapshot does not wait for the cadence.
-                            let every = if before_suspect || lettered { Duration::ZERO } else { snapshot_every };
                             if snapshot_due(
                                 acks_since_snapshot > 0 || (timers_moved && position_known),
                                 acks_since_snapshot,
                                 !retrying.is_empty(),
                                 last_snapshot.elapsed(),
                                 snapshot_every_acks,
-                                every,
+                                snapshot_every,
                             ) {
                                 match snapshot_unit(store, &handle.spec.name, &version, &program, acked_max) {
                                     Ok(()) => {
@@ -6521,6 +6571,8 @@ fn snapshot_unit(
     program: &varpulis_engine::Program,
     seq: u64,
 ) -> Result<(), String> {
+    #[cfg(feature = "test-faults")]
+    faults::snapshot()?;
     let t0 = Instant::now();
     let state = program.snapshot().map_err(|e| e.to_string())?;
     let bytes = state.len();

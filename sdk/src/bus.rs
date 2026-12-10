@@ -1594,6 +1594,20 @@ pub struct StreamState {
     pub max_age: Duration,
 }
 
+/// A consumer's ack floor, as CONSUMER.INFO answers it: the stream sequence
+/// up to which it acked everything, and never below the sequence it was made
+/// to start at. The server answers 0 for a consumer made at a start sequence
+/// until that consumer's first ack, while nothing below its start ever comes
+/// to it.
+fn floor_of(info: &Value) -> u64 {
+    let acked = info["ack_floor"]["stream_seq"].as_u64().unwrap_or(0);
+    let below_start = match info["config"]["deliver_policy"].as_str() {
+        Some("by_start_sequence") => info["config"]["opt_start_seq"].as_u64().map_or(0, |seq| seq.saturating_sub(1)),
+        _ => 0,
+    };
+    acked.max(below_start)
+}
+
 /// A stream's state, as STREAM.INFO answers it.
 fn state_of(info: &Value) -> StreamState {
     let seq = |field: &str| info["state"][field].as_u64().unwrap_or(0);
@@ -2077,10 +2091,11 @@ impl JetStream {
         Ok(filters_of(&info["config"]))
     }
 
-    /// The stream sequence below which a consumer has acked everything.
+    /// The stream sequence up to which a consumer has acked everything
+    /// ([`floor_of`]).
     pub fn ack_floor(&self, stream: &str, consumer: &str) -> Result<u64, String> {
         let info = self.api(format!("CONSUMER.INFO.{stream}.{consumer}"), Bytes::new())?;
-        Ok(info["ack_floor"]["stream_seq"].as_u64().unwrap_or(0))
+        Ok(floor_of(&info))
     }
 
     /// Bind to a durable consumer that must exist. With `filter`, it must also
@@ -2686,6 +2701,32 @@ impl Objects {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_consumer_made_at_a_start_has_its_floor_below_that_start() {
+        // What nats-server 2.10 answers for a consumer made at stream seq 4,
+        // before its first ack.
+        let fresh = json!({
+            "config": {"deliver_policy": "by_start_sequence", "opt_start_seq": 4},
+            "delivered": {"consumer_seq": 0, "stream_seq": 3},
+            "ack_floor": {"consumer_seq": 0, "stream_seq": 0}
+        });
+        assert_eq!(floor_of(&fresh), 3);
+        let acked = json!({
+            "config": {"deliver_policy": "by_start_sequence", "opt_start_seq": 4},
+            "ack_floor": {"consumer_seq": 2, "stream_seq": 9}
+        });
+        assert_eq!(floor_of(&acked), 9);
+        let at_one = json!({
+            "config": {"deliver_policy": "by_start_sequence", "opt_start_seq": 1},
+            "ack_floor": {"consumer_seq": 0, "stream_seq": 0}
+        });
+        assert_eq!(floor_of(&at_one), 0);
+        let all = json!({"config": {"deliver_policy": "all"}, "ack_floor": {"consumer_seq": 0, "stream_seq": 0}});
+        assert_eq!(floor_of(&all), 0);
+        let all_acked = json!({"config": {"deliver_policy": "all"}, "ack_floor": {"consumer_seq": 5, "stream_seq": 12}});
+        assert_eq!(floor_of(&all_acked), 12);
+    }
 
     #[test]
     fn an_ack_subject_gives_its_delivery() {
