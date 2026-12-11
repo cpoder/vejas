@@ -120,10 +120,12 @@ impl ClientConnection {
         }
     }
 
-    /// Vejas patch: reads from now on are due by `by` (none: no deadline).
-    fn read_until(&self, by: Option<Instant>) {
+    /// Vejas patch: reads from now on are due by `by` (none: no deadline),
+    /// each waiting at most `pause` for its first byte (none: no bound of its
+    /// own).
+    fn read_until(&self, by: Option<Instant>, pause: Option<Duration>) {
         if let Some(clock) = &self.clock {
-            clock.read_until(by);
+            clock.read_until(by, pause);
         }
     }
 
@@ -355,12 +357,13 @@ impl ClientConnection {
         }
 
         // Vejas patch: the body is due within the timeout from the request's
-        // first byte, the head's time included.
+        // first byte, the head's time included, and a read of it that gets no
+        // byte within the body's pause bound fails with `TimedOut`.
         let deadline = match (started, self.limits.timeout) {
             (Some(started), Some(timeout)) => started.checked_add(timeout),
             _ => None,
         };
-        self.read_until(deadline);
+        self.read_until(deadline, self.limits.body_pause());
 
         // building the writer for the request; told when it is written
         let (writer, written) = self.sink.next_watched();

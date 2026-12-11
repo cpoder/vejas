@@ -6,7 +6,9 @@
 # waits a little before it accepts again: once descriptors are free, it
 # serves. At start, the runtime raises its soft limit on open files to the
 # hard one and says both, and a command it starts gets the soft limit it
-# started with.
+# started with. With few descriptors, it serves no more connections than they
+# hold, two each, once a reserve is kept for the rest of its work: a command
+# it starts meanwhile has its descriptors.
 #   e2e/http-accept.sh            (BIN=path/to/vejas-runtime for another build; needs prlimit)
 set -uo pipefail
 cd "$(dirname "$0")/.."
@@ -53,7 +55,7 @@ INTERVAL_SECS = 3600
 V
 start_runtime 512:4096
 matches -F '[vejas] open files: soft limit 512 raised to the hard limit 4096' < "$S/rt.log" \
-  && ok "said: $(grep -F 'open files' "$S/rt.log")" || ko "not said: $(grep -F 'open files' "$S/rt.log")"
+  && ok "said: $(grep -F '[vejas] open files:' "$S/rt.log")" || ko "not said: $(grep -F '[vejas] open files:' "$S/rt.log")"
 [ "$(limits_of $RT)" = "4096 4096" ] && ok "the runtime's limits: 4096 4096" || ko "the runtime's limits: $(limits_of $RT)"
 for _ in $(seq 1 50); do [ -s "$S/child" ] && break; sleep 0.1; done
 read -r _ _ _ CSOFT CHARD _ < "$S/child" 2>/dev/null
@@ -64,11 +66,15 @@ rm -rf "$R/connectors"
 
 echo "── out of descriptors, the server goes on accepting once some are free"
 # no share per address: one client takes every descriptor; the connections
-# held stay open past this test
+# held stay open past this test. The server holds as many connections as the
+# 1024 descriptors it started with allow; its limit lowered to 200 as it
+# runs, they are more than its descriptors serve.
 T0=$(date +%s)
-start_runtime 200:200 VEJAS_HTTP_MAX_CONNECTIONS_PER_ADDRESS=0 VEJAS_HTTP_TIMEOUT_SECS=30 VEJAS_HTTP_IDLE_TIMEOUT_SECS=30
-matches -F '[vejas] open files: soft limit 200, hard limit 200' < "$S/rt.log" \
-  && ok "said: $(grep -F 'open files' "$S/rt.log")" || ko "not said: $(grep -F 'open files' "$S/rt.log")"
+start_runtime 1024:1024 VEJAS_HTTP_MAX_CONNECTIONS_PER_ADDRESS=0 VEJAS_HTTP_TIMEOUT_SECS=30 VEJAS_HTTP_IDLE_TIMEOUT_SECS=30
+matches -F '[vejas] open files: soft limit 1024, hard limit 1024' < "$S/rt.log" \
+  && ok "said: $(grep -F '[vejas] open files:' "$S/rt.log")" || ko "not said: $(grep -F '[vejas] open files:' "$S/rt.log")"
+prlimit --pid "$RT" --nofile=200:200
+[ "$(limits_of $RT)" = "200 200" ] && ok "its limit lowered as it runs: 200 200" || ko "its limit, lowered: $(limits_of $RT)"
 ANSWERED=$(python3 - "$PORT" <<'PY2'
 import socket, sys, time
 port = int(sys.argv[1])
@@ -110,6 +116,64 @@ MOST_LINES=$(( 1 + ($(date +%s) - T0) / 10 ))
 CODES=""
 for _ in 1 2 3; do CODES="$CODES $(curl -s -m 2 -o /dev/null -w '%{http_code}' "$H/healthz")"; done
 [ "${CODES# }" = "200 200 200" ] && ok "and keeps answering: ${CODES# }" || ko "then: ${CODES# }"
+stop_runtime
+
+echo "── with few descriptors, the connections leave the rest of the runtime its own"
+mkdir -p "$R/connectors"
+cat > "$R/connectors/to_exec.vjs" <<V
+# connector: to_exec
+driver "exec-sink"
+SUBJECT = "vx.ha.sink"
+CMD = "cat >> $S/sink.txt; echo >> $S/sink.txt"
+V
+start_runtime 1024:1024 VEJAS_HTTP_TIMEOUT_SECS=30 VEJAS_HTTP_IDLE_TIMEOUT_SECS=30
+matches -F '[vejas] http server: 384 connections at most, of the 512 asked: the limit on open files is 1024' < "$S/rt.log" \
+  && ok "said: $(grep -F 'connections at most' "$S/rt.log" | cut -c1-160)" || ko "not said: $(grep -F 'http server' "$S/rt.log" | head -3)"
+for _ in $(seq 1 50); do matches -F '[connector:to_exec] consuming vx.ha.sink' < "$S/rt.log" && break; sleep 0.1; done
+# two addresses open 256 connections each, more than the server holds, and
+# keep them; three messages reach the exec sink meanwhile
+SUNK=$(python3 - "$PORT" "$NP_PORT" "$S/sink.txt" <<'PY2'
+import socket, sys, time
+port, nport, sink = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3]
+held = []
+for source in ("127.0.0.1", "127.0.0.2"):
+    for _ in range(256):
+        try:
+            held.append(socket.create_connection(("127.0.0.1", port), timeout=5, source_address=(source, 0)))
+        except OSError:
+            break
+time.sleep(2)
+s = socket.create_connection(("127.0.0.1", nport), timeout=5)
+f = s.makefile("rb")
+f.readline()
+s.sendall(b'CONNECT {"verbose":false,"pedantic":false}\r\n')
+for i in range(3):
+    m = b'{"n":%d}' % i
+    s.sendall(b"PUB vx.ha.sink %d\r\n%s\r\n" % (len(m), m))
+s.sendall(b"PING\r\n")
+while not f.readline().startswith(b"PONG"):
+    pass
+lines, t0 = 0, time.time()
+while time.time() - t0 < 10:
+    try:
+        lines = sum(1 for line in open(sink) if line.strip())
+    except OSError:
+        lines = 0
+    if lines >= 3:
+        break
+    time.sleep(0.2)
+print(lines, f"{time.time() - t0:.1f}")
+for c in held:
+    c.close()
+PY2
+)
+read -r N SECS <<< "$SUNK"
+[ "$N" = 3 ] && ok "with the connections held, the exec sink took the 3 messages in ${SECS}s" \
+  || ko "with the connections held, the exec sink took ${N:-0} of 3: $(grep -a 'to_exec' "$S/rt.log" | tail -2)"
+C=000
+for _ in $(seq 1 30); do C=$(curl -s -m 2 -o /dev/null -w '%{http_code}' "$H/healthz"); [ "$C" = 200 ] && break; sleep 0.5; done
+[ "$C" = 200 ] && ok "/healthz answers $C once they are let go" || ko "/healthz once they are let go: $C"
+alive && ok "the runtime is still running" || ko "the runtime is gone"
 stop_runtime
 
 [ $fail -eq 0 ] && echo "THE SERVER KEEPS ACCEPTING" || echo "HTTP ACCEPT REGRESSION — do not ship"

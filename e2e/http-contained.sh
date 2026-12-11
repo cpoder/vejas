@@ -9,7 +9,8 @@
 # made to fail where the test says is answered 500, counted in
 # vejas_http_requests_failed_total and given one line in the log, and the
 # marks an api flow's run held are given back: the next request with the same
-# key runs.
+# key runs. A run made to fail once its emits are stored keeps its marks: the
+# next request with the same key reads as seen, and nothing is emitted twice.
 #   e2e/http-contained.sh            (BIN or VEJAS_BIN=path/to/vejas-runtime for another build)
 set -uo pipefail
 cd "$(dirname "$0")/.."
@@ -27,7 +28,7 @@ ko(){ echo "  ✗ $1"; fail=1; }
 NP_PORT=4308; PORT=8775; H="http://127.0.0.1:$PORT"
 ports_free "$NP_PORT" "$PORT" || exit 1
 
-# 26 weights, four of them NaN: enough for the sort to meet them
+# a TE header of 26 weights, four of them not numbers
 TE='x0;q=1.0, x1;q=0.5, x2;q=0.9, x3;q=0.9, x4;q=0.1, x5;q=0.1, x6;q=0.9, x7;q=0.5, x8;q=0.5, x9;q=NaN, x10;q=0.5, x11;q=1.0, x12;q=0.1, x13;q=0.1, x14;q=0.9, x15;q=1.0, x16;q=1.0, x17;q=NaN, x18;q=1.0, x19;q=1.0, x20;q=NaN, x21;q=0.1, x22;q=0.9, x23;q=NaN, x24;q=0.5, x25;q=0.9'
 
 mkdir -p "$R/flows"
@@ -62,6 +63,26 @@ stop_runtime(){ kill $RT 2>/dev/null; wait $RT 2>/dev/null; RT=""; }
 alive(){ kill -0 $RT 2>/dev/null; }
 code(){ curl -s -m 30 -o "$S/body" -w '%{http_code}' "$@"; }
 counter(){ curl -s -m 5 "$H/metrics" | awk -v n="$1" '$1 == n {print $2}'; }
+# stored SUBJECT: how many messages the stream VEJAS holds on SUBJECT
+stored(){ python3 - "$NP_PORT" "$1" <<'PY'
+import json, socket, sys
+port, subject = int(sys.argv[1]), sys.argv[2]
+s = socket.create_connection(("127.0.0.1", port), timeout=10)
+f = s.makefile("rb")
+f.readline()
+ask = json.dumps({"subjects_filter": subject}).encode()
+s.sendall(b'CONNECT {"verbose":false,"pedantic":false}\r\nSUB _INBOX.stored 1\r\n'
+          + b"PUB $JS.API.STREAM.INFO.VEJAS _INBOX.stored %d\r\n" % len(ask) + ask + b"\r\n")
+while True:
+    line = f.readline()
+    if line.startswith(b"MSG"):
+        info = json.loads(f.read(int(line.split()[-1])))
+        print(info.get("state", {}).get("subjects", {}).get(subject, 0))
+        break
+    if line.startswith(b"PING"):
+        s.sendall(b"PONG\r\n")
+PY
+}
 # pub SUBJECT FILE: one message, its body read from FILE, over the plain protocol
 pub(){ python3 - "$NP_PORT" "$1" "$2" <<'PY'
 import socket, sys
@@ -119,7 +140,8 @@ stop_runtime
 if [ "$(grep -c -a VEJAS_TEST_FAIL_REQUEST "$BIN")" = 0 ]; then
   echo "── (this build has no test faults: the requests made to fail run on e2e/detect-poison.sh's build)"
 else
-  start_runtime VEJAS_TEST_FAIL_REQUEST=fail-here VEJAS_TEST_FAIL_API_FLOW=fail-here VEJAS_HTTP_MAX_INFLIGHT=2
+  start_runtime VEJAS_TEST_FAIL_REQUEST=fail-here VEJAS_TEST_FAIL_API_FLOW=fail-here \
+    VEJAS_TEST_FAIL_API_FLOW_EMITTED=after-emits VEJAS_HTTP_MAX_INFLIGHT=2
 
   echo "── a request that fails is answered 500, counted, and said once"
   C=$(code "$H/fail-here?token=s3cr3t-value")
@@ -150,6 +172,15 @@ else
   D=$(post '{"key":"k1"}')
   [[ "$A" == *' 500' ]] && [ "$B" = '{"duplicate":false} 202' ] && [ "$D" = '{"duplicate":true} 200' ] \
     && ok "the failed run's key is not seen: $A, then $B, then $D" || ko "api: $A, then $B, then $D"
+
+  echo "── an api flow's run that fails once its emits are stored keeps its marks"
+  BEFORE=$(stored vx.hc.taken)
+  A=$(post '{"key":"k2","x":"after-emits"}')
+  B=$(post '{"key":"k2"}')
+  EMITTED=$(( $(stored vx.hc.taken) - BEFORE ))
+  [[ "$A" == *' 500' ]] && [ "$B" = '{"duplicate":true} 200' ] && [ "$EMITTED" = 1 ] \
+    && ok "the request sent again reads as seen: $A, then $B, and one emit" \
+    || ko "after its emits: $A, then $B, and $EMITTED emits"
   stop_runtime
 fi
 

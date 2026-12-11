@@ -1,4 +1,5 @@
-pub(crate) use self::accepting::{quiet_more, Backoff, ByAddress, Quiet};
+pub use self::accepting::{AddressSlot, ByAddress};
+pub(crate) use self::accepting::{quiet_more, Backoff, Quiet};
 pub use self::body_guard::BodyTooLarge;
 pub(crate) use self::body_guard::{Abandon, BodyGuard, DRAIN_GRACE};
 pub use self::custom_stream::CustomStream;

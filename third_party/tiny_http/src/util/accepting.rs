@@ -13,28 +13,29 @@ use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-/// The connections served at once from each client address, held to `max`
-/// (0: no bound).
-pub(crate) struct ByAddress {
+/// What is held at once from each client address, held to `max` (0: no
+/// bound): the server counts its connections with it, and the runtime its
+/// requests in flight.
+pub struct ByAddress {
     max: usize,
     open: Arc<Mutex<HashMap<IpAddr, usize>>>,
 }
 
-/// One connection counted for its address, until it drops.
-pub(crate) struct AddressSlot(Option<(Arc<Mutex<HashMap<IpAddr, usize>>>, IpAddr)>);
+/// One connection, or one request, counted for its address until it drops.
+pub struct AddressSlot(Option<(Arc<Mutex<HashMap<IpAddr, usize>>>, IpAddr)>);
 
 impl ByAddress {
-    pub(crate) fn new(max: usize) -> Self {
+    pub fn new(max: usize) -> Self {
         ByAddress {
             max,
             open: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
-    /// A slot for a connection from `addr`, or `None` when its address holds
-    /// `max` connections already. A connection with no address (a Unix
-    /// socket) is not counted, and with no bound none is.
-    pub(crate) fn take(&self, addr: Option<SocketAddr>) -> Option<AddressSlot> {
+    /// A slot for what comes from `addr`, or `None` when its address holds
+    /// `max` already. What has no address (a Unix socket) is not counted,
+    /// and with no bound nothing is.
+    pub fn take(&self, addr: Option<SocketAddr>) -> Option<AddressSlot> {
         let addr = match addr {
             Some(addr) if self.max > 0 => addr,
             _ => return Some(AddressSlot(None)),
@@ -47,6 +48,11 @@ impl ByAddress {
         }
         *n += 1;
         Some(AddressSlot(Some((self.open.clone(), client))))
+    }
+
+    /// The bound, 0 for none.
+    pub fn max(&self) -> usize {
+        self.max
     }
 
     #[cfg(test)]

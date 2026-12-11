@@ -120,6 +120,7 @@ pub use request::{ReadWrite, Request};
 pub use response::{Response, ResponseBox};
 pub use test::TestRequest;
 pub use util::BodyTooLarge;
+pub use util::{AddressSlot, ByAddress};
 
 mod client;
 mod common;
@@ -222,6 +223,10 @@ pub struct Limits {
     /// counting for its /64. Past it a new connection from that address is
     /// closed as soon as it is accepted. 0: no bound of its own.
     pub max_connections_per_address: usize,
+    /// The longest a request body may pause: a read of the body that gets no
+    /// byte for that long fails with `TimedOut`. At most the timeout;
+    /// `None`: the timeout.
+    pub body_pause_timeout: Option<Duration>,
 }
 
 impl Default for Limits {
@@ -233,6 +238,7 @@ impl Default for Limits {
             head_timeout: Some(Duration::from_secs(10)),
             idle_timeout: Some(Duration::from_secs(15)),
             max_connections_per_address: 0,
+            body_pause_timeout: Some(Duration::from_secs(10)),
         }
     }
 }
@@ -246,6 +252,11 @@ impl Limits {
     /// How long a request's head may take, from its first byte.
     pub(crate) fn head(&self) -> Option<Duration> {
         within(self.head_timeout, self.timeout)
+    }
+
+    /// How long a read of a request's body may wait for its next byte.
+    pub(crate) fn body_pause(&self) -> Option<Duration> {
+        within(self.body_pause_timeout, self.timeout)
     }
 }
 
@@ -814,6 +825,70 @@ mod tests {
         assert!(closed);
         assert!(out.is_empty() || out.starts_with("HTTP/1.1 408"), "{}", out);
         assert!(start.elapsed() < Duration::from_millis(2500), "{:?}", start.elapsed());
+    }
+
+    fn pausing(pause_ms: u64) -> Limits {
+        Limits {
+            timeout: Some(Duration::from_secs(5)),
+            body_pause_timeout: Some(Duration::from_millis(pause_ms)),
+            ..Limits::default()
+        }
+    }
+
+    /// A body that stops coming fails its read with `TimedOut` once it has
+    /// paused for the body's pause bound, well before the timeout.
+    #[test]
+    fn a_body_that_pauses_past_its_bound_ends_in_a_timeout() {
+        let (server, addr) = server(pausing(300));
+        let mut client = TcpStream::connect(addr).unwrap();
+        client
+            .write_all(b"POST /body HTTP/1.1\r\nHost: x\r\nContent-Length: 4000\r\n\r\n0123456789")
+            .unwrap();
+        let mut rq = server.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+        let start = Instant::now();
+        let mut body = Vec::new();
+        let e = rq.as_reader().read_to_end(&mut body).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::TimedOut, "{:?}", e);
+        assert!(start.elapsed() < Duration::from_secs(2), "{:?}", start.elapsed());
+        assert_eq!(body, b"0123456789");
+    }
+
+    /// A small body, read before the request is handed over, is held to the
+    /// same bound: 408, well before the timeout.
+    #[test]
+    fn a_small_body_that_pauses_past_its_bound_is_408() {
+        let addr = serve(pausing(300));
+        let mut client = TcpStream::connect(addr).unwrap();
+        let start = Instant::now();
+        client
+            .write_all(b"POST /small HTTP/1.1\r\nHost: x\r\nContent-Length: 500\r\n\r\n0123456789")
+            .unwrap();
+        let (out, closed) = read_until_closed(&mut client, Duration::from_secs(4));
+        assert!(closed && out.starts_with("HTTP/1.1 408"), "{:?} {:?}", closed, out);
+        assert!(start.elapsed() < Duration::from_secs(2), "{:?}", start.elapsed());
+    }
+
+    /// A body that keeps coming, each part well within the pause bound, is
+    /// read whole, however long it takes within the timeout.
+    #[test]
+    fn a_body_that_keeps_coming_is_read_whole() {
+        let (server, addr) = server(pausing(500));
+        let mut client = TcpStream::connect(addr).unwrap();
+        client
+            .write_all(b"POST /slow HTTP/1.1\r\nHost: x\r\nContent-Length: 2000\r\n\r\n")
+            .unwrap();
+        let mut rq = server.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+        let sender = thread::spawn(move || {
+            for _ in 0..8 {
+                client.write_all(&[b'a'; 250]).unwrap();
+                thread::sleep(Duration::from_millis(200));
+            }
+            client
+        });
+        let mut body = Vec::new();
+        rq.as_reader().read_to_end(&mut body).unwrap();
+        assert_eq!(body.len(), 2000);
+        drop(sender.join().unwrap());
     }
 
     /// One address holds at most its share of the connections: the next one

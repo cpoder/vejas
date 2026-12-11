@@ -6260,6 +6260,13 @@ mod faults {
         panic_on("VEJAS_TEST_FAIL_API_FLOW", body);
     }
 
+    /// `VEJAS_TEST_FAIL_API_FLOW_EMITTED`: a request to an `api` flow whose
+    /// body holds this text stops on an error once its emits are stored,
+    /// before its marks are written.
+    pub fn api_flow_emitted(body: &[u8]) {
+        panic_on("VEJAS_TEST_FAIL_API_FLOW_EMITTED", body);
+    }
+
     /// `VEJAS_TEST_PANIC_RESTORE`: the unit of this name panics as it
     /// restores its snapshot.
     pub fn restore(unit: &str) {
@@ -10523,21 +10530,44 @@ fn api_event(body: &[u8], takes_unreadable: bool) -> Result<Value, String> {
 }
 
 /// The marks of an `api` flow's run, held while its emits wait for the
-/// stream's answer (ADR-0039, point 4), and released when this drops.
+/// stream's answer (ADR-0039, point 4), and released when this drops. Once
+/// the emits are stored (`emitted`), the marks are the run's to keep: a run
+/// that stops before it wrote them, whatever stops it, has them written as
+/// this drops, or held for their window when they cannot be, so that the
+/// request sent again reads as seen and emits nothing twice.
 struct HeldMarks<'a> {
     memory: &'a memory::Bucket,
     marks: &'a [(String, Duration)],
+    emitted: bool,
 }
 
 impl<'a> HeldMarks<'a> {
     fn hold(memory: &'a memory::Bucket, marks: &'a [(String, Duration)]) -> Self {
         memory.hold(marks);
-        HeldMarks { memory, marks }
+        HeldMarks { memory, marks, emitted: false }
+    }
+
+    /// The run's emits are stored.
+    fn emitted(&mut self) {
+        self.emitted = true;
+    }
+
+    /// The run wrote its marks, or could not and answers so: they are held
+    /// no longer.
+    fn release(mut self) {
+        self.emitted = false;
     }
 }
 
 impl Drop for HeldMarks<'_> {
     fn drop(&mut self) {
+        if self.emitted {
+            let (memory, marks) = (self.memory, self.marks);
+            let written = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| memory.write(marks)));
+            if !matches!(written, Ok(Ok(()))) {
+                return;
+            }
+        }
         self.memory.release(self.marks);
     }
 }
@@ -10618,19 +10648,26 @@ fn run_api_flow(
     // held until the guard drops, at the end of the answer below or as
     // whatever stops this request unwinds it: a mark held for good would read
     // as seen by every request after it, for its whole window
-    let held = match &memory {
+    let mut held = match &memory {
         Some(Ok(memory)) => Some(HeldMarks::hold(memory, marks)),
         _ => None,
     };
     #[cfg(feature = "test-faults")]
     faults::api_flow(&call.body);
     let unsent = result.as_ref().ok().and_then(|ctx| publish_emits(ctx, &hop.context()).err());
+    if result.is_ok() && unsent.is_none() {
+        if let Some(held) = held.as_mut() {
+            held.emitted();
+        }
+    }
+    #[cfg(feature = "test-faults")]
+    faults::api_flow_emitted(&call.body);
     // A mark that is not written leaves the request answered as the run
     // says: its emits are stored, and a request sent again would emit twice.
     let remembered = match (&memory, held) {
         (Some(Ok(memory)), Some(held)) => {
             let written = if unsent.is_none() { memory.write(marks).err() } else { None };
-            drop(held);
+            held.release();
             written
         }
         (Some(Err(e)), _) if unsent.is_none() => Some(e.clone()),
@@ -11357,13 +11394,17 @@ fn body_error(e: &std::io::Error) -> (u16, String) {
 /// (VEJAS_HTTP_MAX_BODY_BYTES, 8 MiB), how long a read, a write, a request head
 /// and a body may take (VEJAS_HTTP_TIMEOUT_SECS, 30), and the connections served
 /// at once (VEJAS_HTTP_MAX_CONNECTIONS, 512). Within that timeout, a request's
-/// head arrives in VEJAS_HTTP_HEAD_TIMEOUT_SECS (10) from its first byte, and a
+/// head arrives in VEJAS_HTTP_HEAD_TIMEOUT_SECS (10) from its first byte, a
 /// connection waits VEJAS_HTTP_IDLE_TIMEOUT_SECS (15) at most for a request,
-/// once accepted and after each answer. A value that is not a number, or is 0,
-/// keeps the default; one past the cap (1 GiB, a day, 65536) is the cap. The
+/// once accepted and after each answer, and a body pauses
+/// VEJAS_HTTP_BODY_PAUSE_SECS (10) at most. A value that is not a number, or is
+/// 0, keeps the default; one past the cap (1 GiB, a day, 65536) is the cap. The
 /// connections of one client address are bounded apart
-/// (VEJAS_HTTP_MAX_CONNECTIONS_PER_ADDRESS, half the connections; 0: none).
-fn http_limits(get: impl Fn(&str) -> Option<String>) -> tiny_http::Limits {
+/// (VEJAS_HTTP_MAX_CONNECTIONS_PER_ADDRESS, half the connections; 0: none),
+/// and so are its requests in flight (`request_share`).
+/// With the runtime's limit on open files, `open_files`, the connections are
+/// no more than its descriptors hold (`connections_within`).
+fn http_limits(get: impl Fn(&str) -> Option<String>, open_files: Option<u64>) -> tiny_http::Limits {
     let num = |k: &str, cap: u64| {
         get(k).and_then(|v| v.trim().parse::<u64>().ok()).filter(|n| *n > 0).map(|n| n.min(cap))
     };
@@ -11383,9 +11424,15 @@ fn http_limits(get: impl Fn(&str) -> Option<String>) -> tiny_http::Limits {
     if let Some(n) = num("VEJAS_HTTP_IDLE_TIMEOUT_SECS", 86_400) {
         limits.idle_timeout = Some(Duration::from_secs(n));
     }
+    if let Some(n) = num("VEJAS_HTTP_BODY_PAUSE_SECS", 86_400) {
+        limits.body_pause_timeout = Some(Duration::from_secs(n));
+    }
+    if let Some(files) = open_files {
+        limits.max_connections = limits.max_connections.min(connections_within(files));
+    }
     // One client address holds half the connections at most, so that it never
     // holds them all; 0 sets no share. Behind a proxy every client comes from
-    // the proxy's address: the proxy then holds the share.
+    // the proxy's address: there, 0, and the proxy bounds its clients.
     limits.max_connections_per_address = match get("VEJAS_HTTP_MAX_CONNECTIONS_PER_ADDRESS")
         .and_then(|v| v.trim().parse::<u64>().ok())
     {
@@ -11393,6 +11440,45 @@ fn http_limits(get: impl Fn(&str) -> Option<String>) -> tiny_http::Limits {
         None => (limits.max_connections / 2).max(1),
     };
     limits
+}
+
+/// The descriptors the runtime keeps for its own work out of `open_files`,
+/// its limit on open files: the bus, its units, the commands they start, the
+/// files they write and the connections its connectors open. A quarter of the
+/// limit, and at least 256 (half of it at most). A runtime of 38 units, 30
+/// flows and 8 connectors, held 9 at rest and 17 while four exec commands
+/// ran: the bus is one connection (ADR-0035), and a running command holds
+/// two pipes. The rest is for commands that come in bursts and for the
+/// connections of `http-in` connectors, which their own `MAX_CONNECTIONS`
+/// bounds apart.
+fn descriptor_reserve(open_files: u64) -> u64 {
+    (open_files / 4).max(256.min(open_files / 2))
+}
+
+/// The connections the HTTP server may hold at once with `open_files`
+/// descriptors: two each (the socket and a second handle on it), out of what
+/// `descriptor_reserve` leaves; one at least.
+fn connections_within(open_files: u64) -> usize {
+    let left = open_files.saturating_sub(descriptor_reserve(open_files));
+    usize::try_from(left / 2).unwrap_or(usize::MAX).max(1)
+}
+
+/// The runtime's soft limit on open files, as it stands once raised at start
+/// (`raise_open_files`); none where it cannot be read.
+fn open_files_limit() -> Option<u64> {
+    nix::sys::resource::getrlimit(nix::sys::resource::Resource::RLIMIT_NOFILE).ok().map(|(soft, _)| soft)
+}
+
+/// The requests one client address may have in flight at once, out of
+/// `slots` (`VEJAS_HTTP_MAX_INFLIGHT`): a quarter of them, one at least, and
+/// no more than the connections the address may hold, `per_address`. With no
+/// share of connections (`VEJAS_HTTP_MAX_CONNECTIONS_PER_ADDRESS` 0), no
+/// share of requests either: 0.
+fn request_share(slots: usize, per_address: usize) -> usize {
+    match per_address {
+        0 => 0,
+        n => (slots / 4).max(1).min(n),
+    }
 }
 
 /// The headers an `api` flow is given unasked (ADR-0039): what the request
@@ -12365,7 +12451,18 @@ fn agent_inflight_refusal(agent_max: usize, slots: usize) -> String {
 }
 
 fn serve_http(registry: Registry, root: PathBuf, addr: String) {
-    let limits = http_limits(|k| env::var(k).ok());
+    let open_files = open_files_limit();
+    let limits = http_limits(|k| env::var(k).ok(), open_files);
+    let asked = http_limits(|k| env::var(k).ok(), None).max_connections;
+    if let Some(files) = open_files.filter(|_| limits.max_connections < asked) {
+        eprintln!(
+            "[vejas] http server: {} connections at most, of the {asked} asked: the limit on open files is {files}, \
+             two descriptors a connection, {} kept for the rest of the runtime",
+            limits.max_connections,
+            descriptor_reserve(files)
+        );
+    }
+    let per_address = limits.max_connections_per_address;
     let server = match tiny_http::ConfigListenAddr::from_socket_addrs(addr.as_str())
         .map_err(Into::into)
         .and_then(|listen| tiny_http::Server::new(tiny_http::ServerConfig { addr: listen, ssl: None, limits }))
@@ -12392,6 +12489,13 @@ fn serve_http(registry: Registry, root: PathBuf, addr: String) {
     // never the last slot (ADR-0045 point 7). The start refused any other value.
     let agent_max = agent_share(max_inflight, agent_inflight_set(max_inflight).unwrap_or(AGENT_INFLIGHT_DEFAULT));
     let agent_inflight = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    // One client address holds its share of the requests in flight, as it
+    // holds its share of the connections: a request that waits on its body
+    // holds its slot meanwhile. A request on a credential of the runtime is
+    // not counted: the operator's and the person's are theirs to spend, and
+    // the agent's have a share of their own, which leaves a slot to the
+    // others (ADR-0045 point 7) whatever address they come from.
+    let by_address = tiny_http::ByAddress::new(request_share(max_inflight, per_address));
     for request in server.incoming_requests() {
         // This thread dispatches: it never writes to a client, which a client
         // that does not read could make it wait on. Each request, a 503
@@ -12402,6 +12506,10 @@ fn serve_http(registry: Registry, root: PathBuf, addr: String) {
         // at most VEJAS_HTTP_MAX_CONNECTIONS, each held at most the timeout.
         let agent = agent_token().is_some_and(|token| bearer_authorized(&request, &token));
         let named = agent.then(|| format!("{} {}", request.method(), request.url().split('?').next().unwrap_or("")));
+        let from = request.remote_addr().copied();
+        let credentialed = agent
+            || approval_authorized(&request)
+            || write_token().is_some_and(|token| bearer_authorized(&request, &token));
         let request = Unanswered(Some(request));
         let agent_slot = if agent {
             let Some(slot) = connectors::Slot::try_take(&agent_inflight, agent_max) else {
@@ -12412,6 +12520,15 @@ fn serve_http(registry: Registry, root: PathBuf, addr: String) {
         } else {
             None
         };
+        let Some(address_slot) = (if credentialed { Some(None) } else { by_address.take(from).map(Some) }) else {
+            metrics::inc_rejected("panel");
+            let why = format!(
+                "this client's address has {} requests in flight, as many as one address may",
+                by_address.max()
+            );
+            refuse_request(request, 429, why, named);
+            continue;
+        };
         let Some(slot) = connectors::Slot::try_take(&inflight, max_inflight) else {
             metrics::inc_rejected("panel");
             refuse_request(request, 503, "too many requests in flight".into(), named);
@@ -12420,7 +12537,7 @@ fn serve_http(registry: Registry, root: PathBuf, addr: String) {
         let registry = registry.clone();
         let root = root.clone();
         let spawned = thread::Builder::new().name("http-request".into()).spawn(move || {
-            let _slots = (slot, agent_slot);
+            let _slots = (slot, agent_slot, address_slot);
             let mut request = request;
             if let Some(request) = request.0.take() {
                 handle_contained(request, registry, root)
@@ -15250,14 +15367,14 @@ mod http_limits_tests {
             ("VEJAS_HTTP_MAX_CONNECTIONS", "nope"),
         ]
         .into();
-        let l = http_limits(|k| env.get(k).map(|v| v.to_string()));
+        let l = http_limits(|k| env.get(k).map(|v| v.to_string()), None);
         assert_eq!(l.max_body_bytes, 1024);
         assert_eq!(l.timeout, Some(Duration::from_secs(3)));
         assert_eq!(l.max_connections, tiny_http::Limits::default().max_connections);
-        let d = http_limits(|_| None);
+        let d = http_limits(|_| None, None);
         assert_eq!(d.max_body_bytes, 8 * 1024 * 1024);
         assert_eq!(d.timeout, Some(Duration::from_secs(30)));
-        assert_eq!(http_limits(|_| Some("0".into())).max_body_bytes, d.max_body_bytes);
+        assert_eq!(http_limits(|_| Some("0".into()), None).max_body_bytes, d.max_body_bytes);
         // a head in 10 s, an idle connection for 15 s, half the connections
         // for one address
         assert_eq!(d.head_timeout, Some(Duration::from_secs(10)));
@@ -15269,14 +15386,85 @@ mod http_limits_tests {
             ("VEJAS_HTTP_MAX_CONNECTIONS", "40"),
         ]
         .into();
-        let l = http_limits(|k| env.get(k).map(|v| v.to_string()));
+        let l = http_limits(|k| env.get(k).map(|v| v.to_string()), None);
         assert_eq!(l.head_timeout, Some(Duration::from_secs(4)));
         assert_eq!(l.idle_timeout, Some(Duration::from_secs(6)));
         assert_eq!(l.max_connections_per_address, 20, "half of the connections");
-        let per = |v: &str| http_limits(|k| (k == "VEJAS_HTTP_MAX_CONNECTIONS_PER_ADDRESS").then(|| v.to_string()));
+        let per = |v: &str| http_limits(|k| (k == "VEJAS_HTTP_MAX_CONNECTIONS_PER_ADDRESS").then(|| v.to_string()), None);
         assert_eq!(per("8").max_connections_per_address, 8);
         assert_eq!(per("0").max_connections_per_address, 0, "0 sets no share");
         assert_eq!(per("nope").max_connections_per_address, 256);
+        // a body pauses 10 s at most
+        assert_eq!(d.body_pause_timeout, Some(Duration::from_secs(10)));
+        let pause = http_limits(|k| (k == "VEJAS_HTTP_BODY_PAUSE_SECS").then(|| "3".to_string()), None);
+        assert_eq!(pause.body_pause_timeout, Some(Duration::from_secs(3)));
+    }
+
+    #[test]
+    fn the_connections_fit_the_limit_on_open_files() {
+        // two descriptors a connection, a reserve of a quarter, 256 at least
+        assert_eq!(descriptor_reserve(1024), 256);
+        assert_eq!(connections_within(1024), 384);
+        assert_eq!(descriptor_reserve(512), 256);
+        assert_eq!(connections_within(512), 128);
+        assert_eq!(descriptor_reserve(200), 100);
+        assert_eq!(connections_within(200), 50);
+        assert_eq!(connections_within(4096), 1536);
+        assert_eq!(connections_within(1), 1);
+        let fit = |files: u64| http_limits(|_| None, Some(files));
+        // the default of 512 holds from 1365 descriptors on
+        assert_eq!(fit(1365).max_connections, 512);
+        assert_eq!(fit(1364).max_connections, 511);
+        assert_eq!(fit(524_288).max_connections, 512);
+        // below, fewer connections, and the share of one address follows
+        let l = fit(1024);
+        assert_eq!((l.max_connections, l.max_connections_per_address), (384, 192));
+        // a share set stays as set
+        let set = http_limits(|k| (k == "VEJAS_HTTP_MAX_CONNECTIONS_PER_ADDRESS").then(|| "100".to_string()), Some(1024));
+        assert_eq!((set.max_connections, set.max_connections_per_address), (384, 100));
+    }
+
+    #[test]
+    fn one_address_holds_a_quarter_of_the_request_slots() {
+        assert_eq!(request_share(256, 256), 64);
+        assert_eq!(request_share(256, 8), 8, "no more than its connections");
+        assert_eq!(request_share(2, 256), 1, "one at least");
+        assert_eq!(request_share(256, 0), 0, "no share of connections, none of requests");
+        let slots = tiny_http::ByAddress::new(request_share(8, 4));
+        let one: SocketAddr = "127.0.0.1:5000".parse().unwrap();
+        let other: SocketAddr = "127.0.0.2:5000".parse().unwrap();
+        let first = slots.take(Some(one)).unwrap();
+        let _second = slots.take(Some(one)).unwrap();
+        assert!(slots.take(Some(one)).is_none(), "a third from the same address");
+        assert!(slots.take(Some(other)).is_some(), "another address has its own");
+        drop(first);
+        assert!(slots.take(Some(one)).is_some(), "a slot given back is taken again");
+    }
+
+    #[test]
+    fn a_body_that_stops_coming_is_408_at_its_pause_bound() {
+        let mut l = limits(8192, 10_000);
+        l.body_pause_timeout = Some(Duration::from_millis(400));
+        let addr = serve(l, echo_len);
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(8))).unwrap();
+        let start = Instant::now();
+        s.write_all(b"POST /x HTTP/1.1\r\nHost: x\r\nContent-Length: 4000\r\n\r\n0123456789").unwrap();
+        let mut out = String::new();
+        let _ = s.read_to_string(&mut out);
+        assert!(out.starts_with("HTTP/1.1 408"), "{out}");
+        assert!(start.elapsed() < Duration::from_secs(3), "{:?}", start.elapsed());
+        // a body that keeps coming, a byte well within each pause, is read whole
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(8))).unwrap();
+        s.write_all(b"POST /x HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: 2000\r\n\r\n").unwrap();
+        for _ in 0..8 {
+            s.write_all(&[b'a'; 250]).unwrap();
+            thread::sleep(Duration::from_millis(150));
+        }
+        let mut out = String::new();
+        let _ = s.read_to_string(&mut out);
+        assert!(out.starts_with("HTTP/1.1 200") && out.ends_with("2000"), "{out}");
     }
 
     #[test]
@@ -15558,7 +15746,7 @@ mod http_limits_tests {
 
     #[test]
     fn the_limits_are_capped() {
-        let l = http_limits(|_| Some(u64::MAX.to_string()));
+        let l = http_limits(|_| Some(u64::MAX.to_string()), None);
         assert_eq!(l.timeout, Some(Duration::from_secs(86_400)));
         assert_eq!(l.max_body_bytes, 1 << 30);
         assert_eq!(l.max_connections, 65_536);
