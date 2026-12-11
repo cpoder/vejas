@@ -86,6 +86,9 @@ struct ProcState {
     /// under another name. None while it stands by, and for a unit that
     /// reads none.
     consumer: Option<String>,
+    /// Since when the unit waits for the run it replaces to end, before it
+    /// takes anything ([`after_the_runs_it_replaces`]).
+    waiting: Option<u64>,
 }
 
 struct Handle {
@@ -98,6 +101,85 @@ struct Handle {
     probe_now: Ask,
     /// The holds this flow went into: each has its number, its generation.
     holds: AtomicU64,
+    /// Whether its supervisor has exited: a unit that starts on the durable
+    /// consumer this one reads waits on it once it is stopped
+    /// ([`after_the_runs_it_replaces`]).
+    exited: Exited,
+}
+
+/// Whether a unit's supervisor has exited. A unit refused at load has none,
+/// and counts as exited from the start.
+#[derive(Default)]
+struct Exited {
+    yes: Mutex<bool>,
+    told: std::sync::Condvar,
+}
+
+impl Exited {
+    /// A unit with no supervisor.
+    fn already() -> Exited {
+        Exited { yes: Mutex::new(true), told: std::sync::Condvar::new() }
+    }
+
+    fn now(&self) {
+        *self.yes.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+        self.told.notify_all();
+    }
+
+    /// Wait until the supervisor has exited, `most` at most: whether it has.
+    fn within(&self, most: Duration) -> bool {
+        let deadline = Instant::now() + most;
+        let mut yes = self.yes.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        while !*yes {
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            yes = self.told.wait_timeout(yes, deadline - now).unwrap_or_else(std::sync::PoisonError::into_inner).0;
+        }
+        true
+    }
+}
+
+/// The supervisors that have not exited, by the durable consumer their unit
+/// reads ([`reads`]). A unit that starts takes nothing until those of them
+/// that were stopped before it have exited: one supervisor reads a durable
+/// consumer at a time.
+static SUPERVISORS: Mutex<BTreeMap<String, Vec<Arc<Handle>>>> = Mutex::new(BTreeMap::new());
+
+fn supervisors() -> std::sync::MutexGuard<'static, BTreeMap<String, Vec<Arc<Handle>>>> {
+    SUPERVISORS.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The durable consumer a unit reads, which its name gives: a flow's and a
+/// detect unit's as [`supervise_vjs`] and [`supervise_detect`] name it, a
+/// connector's as a sink names it (`vejas_connector::sink`). A unit that
+/// reads none is known by it all the same: its supervisors run one at a
+/// time, as a reader's do.
+fn reads(spec: &Spec) -> String {
+    match spec.kind {
+        Kind::Flow | Kind::Detect => spec.name.replace([':', '.'], "_"),
+        Kind::Connector => spec.name.replace([':', '.', '-'], "_"),
+    }
+}
+
+/// Marks a supervisor exited as it drops, on every way out of the
+/// supervisor's thread, and takes it out of [`SUPERVISORS`].
+struct Exits(Arc<Handle>);
+
+impl Drop for Exits {
+    fn drop(&mut self) {
+        let mut all = supervisors();
+        let durable = reads(&self.0.spec);
+        if let Some(on) = all.get_mut(&durable) {
+            on.retain(|other| !Arc::ptr_eq(other, &self.0));
+            if on.is_empty() {
+                all.remove(&durable);
+            }
+        }
+        drop(all);
+        self.0.exited.now();
+    }
 }
 
 /// A person's act on a held message (ADR-0040, point 5). What is asked is one
@@ -3725,16 +3807,28 @@ fn pause_plan(on_message: bool, delay: Duration) -> (Duration, Duration) {
 
 /// Wait as [`pause_plan`] says, giving back in between what the attempt took
 /// and did not settle, in the order it took them; a backoff doubles, up to
-/// 30 s.
-fn pause_after(on_message: bool, delay: &mut Duration, give_back: Vec<bus::Keeper>) {
+/// 30 s. A stop of the unit ends the wait after the give-back.
+fn pause_after(handle: &Handle, on_message: bool, delay: &mut Duration, give_back: Vec<bus::Keeper>) {
     let (first, rest) = pause_plan(on_message, *delay);
     thread::sleep(first);
     for keeper in give_back {
         let _ = keeper.nak();
     }
-    thread::sleep(rest);
+    sleep_unless_stopped(handle, rest);
     if !on_message {
         *delay = (*delay * 2).min(Duration::from_secs(30));
+    }
+}
+
+/// Sleep `pause`, or until the unit or the process stops.
+fn sleep_unless_stopped(handle: &Handle, pause: Duration) {
+    let until = Instant::now() + pause;
+    while RUNNING.load(Ordering::SeqCst) && !handle.stop.load(Ordering::SeqCst) {
+        let now = Instant::now();
+        if now >= until {
+            return;
+        }
+        thread::sleep((until - now).min(Duration::from_millis(100)));
     }
 }
 
@@ -3835,7 +3929,7 @@ fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
             nc.read_streams();
             let js = nc.jetstream();
             let _ = js.add_stream(&bus::StreamConfig::bus(&stream, &subj_root));
-            let durable = handle.spec.name.replace([':', '.'], "_");
+            let durable = reads(&handle.spec);
             let mut engine = vjs::Engine::live(root.clone(), handle.spec.pkg.clone());
             // A flow that calls a service that holds its source takes one
             // message at a time across instances: while one instance holds a
@@ -4369,7 +4463,7 @@ fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
         // that were not settled, and they come back at once, in that order,
         // rather than after their ack wait; the messages after it in its
         // round come back after theirs (`pause_after`).
-        pause_after(on_message, &mut delay, give_back);
+        pause_after(&handle, on_message, &mut delay, give_back);
     }
     set_state(&handle, |st| {
         st.status = "stopped".into();
@@ -6512,7 +6606,7 @@ fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
             let (tx, rx) = std::sync::mpsc::channel::<bus::Message>();
             // Why the reader ended, when it was its consumer gone.
             let gone: Arc<Mutex<Option<String>>> = Arc::default();
-            let durable = handle.spec.name.replace([':', '.'], "_");
+            let durable = reads(&handle.spec);
             let filters: Vec<String> = sources.iter().map(|(s, _)| s.clone()).collect();
             // Snapshot and resume (ADR-0031 points 4-5), for a program with state
             // to keep — sequences, windows, joins. Its latest snapshot, if it is
@@ -6895,6 +6989,10 @@ fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
             // Without a consumer, the channel stays open and empty: the loop
             // only waits for its timers.
             let mut _no_reader = None;
+            // The reader is part of the attempt: it stops pulling, and is
+            // waited for, before the attempt ends, so that no reader of the
+            // unit pulls once its supervisor has exited.
+            let mut _reader: Option<Joined> = None;
             if !consumes {
                 _no_reader = Some(tx);
             } else {
@@ -6908,7 +7006,7 @@ fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
                 let gone = gone.clone();
                 // a lost lease ends the reader: it pulls nothing more
                 let lost = lease.as_ref().map(|held| held.watcher());
-                thread::spawn(move || {
+                let reader = thread::spawn(move || {
                     while RUNNING.load(Ordering::SeqCst)
                         && !unit.stop.load(Ordering::SeqCst)
                         && !stop.load(Ordering::SeqCst)
@@ -6949,6 +7047,7 @@ fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
                         }
                     }
                 });
+                _reader = Some(Joined(attempt_stop.clone(), Some(reader)));
             }
             set_state(&handle, |st| {
                 st.status = "running".into();
@@ -7689,7 +7788,7 @@ fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
         // message. The message in hand goes back to the bus a second after
         // the failure, whatever the pause, and comes back at once rather
         // than after its ack wait (`pause_after`).
-        pause_after(on_message, &mut delay, give_back);
+        pause_after(&handle, on_message, &mut delay, give_back);
     }
     set_state(&handle, |st| {
         st.status = "stopped".into();
@@ -8109,6 +8208,19 @@ impl Drop for StopOnDrop {
     }
 }
 
+/// A helper thread of an attempt, which raises its flag and waits for it to
+/// end when dropped: on every way out of the attempt, an unwinding one too.
+struct Joined(Arc<AtomicBool>, Option<thread::JoinHandle<()>>);
+
+impl Drop for Joined {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+        if let Some(thread) = self.1.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
 /// How long a clean stop waits for the last snapshots of the detect units
 /// that keep one (`snapshots_owed_by`). A snapshot of 34 MB is taken and
 /// stored in about 0.7 s: 5 s leaves room for a few of them at once, or for a
@@ -8171,6 +8283,27 @@ fn after_the_attempt_stopping(unit: &str) {
     }
 }
 
+/// How often the log says again that a unit still waits for the run it
+/// replaces to end.
+const STILL_WAITING_EVERY: Duration = Duration::from_secs(300);
+
+/// Put `handle` in the registry in place of the unit's handle before it,
+/// which is stopped. The registry holds the unit's last handle, which a
+/// stop, a reload and the removal of its file reach. The starts and stops
+/// of units run one at a time ([`RELOADS`]).
+fn replace(registry: &Registry, handle: &Arc<Handle>) {
+    let before = registry
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(handle.spec.name.clone(), handle.clone());
+    if let Some(before) = before {
+        before.stop.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Start a unit. It returns at once: the unit's supervisor first waits, in
+/// its own thread, for the runs it replaces to end
+/// ([`after_the_runs_it_replaces`]).
 fn start_proc(registry: &Registry, spec: Spec, root: &Path) {
     let handle = Arc::new(Handle {
         spec: spec.clone(),
@@ -8181,19 +8314,36 @@ fn start_proc(registry: &Registry, spec: Spec, root: &Path) {
             last_error: None,
             hold: None,
             consumer: None,
+            waiting: None,
         }),
         stop: AtomicBool::new(false),
         release: Ask::default(),
         probe_now: Ask::default(),
         holds: AtomicU64::new(0),
+        exited: Exited::default(),
     });
-    registry.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(spec.name.clone(), handle.clone());
+    replace(registry, &handle);
+    // The supervisors stopped so far that read the unit's durable consumer:
+    // the run this one replaces, and that of a unit whose file was renamed
+    // to this one's. Those stopped later are not: they wait on this one.
+    let before: Vec<Arc<Handle>> = {
+        let mut all = supervisors();
+        let on = all.entry(reads(&spec)).or_default();
+        let before = on.iter().filter(|other| other.stop.load(Ordering::SeqCst)).cloned().collect();
+        on.push(handle.clone());
+        before
+    };
     let root = root.to_path_buf();
     let supervised = handle.clone();
-    let spawned = thread::Builder::new().name(spec.name.clone()).spawn(move || match spec.kind {
-        Kind::Flow => supervise_vjs(handle, root),
-        Kind::Connector => supervise_connector(handle, root),
-        Kind::Detect => supervise_detect(handle, root),
+    let exits = Exits(handle.clone());
+    let spawned = thread::Builder::new().name(spec.name.clone()).spawn(move || {
+        let _exits = exits;
+        after_the_runs_it_replaces(&handle, &before);
+        match spec.kind {
+            Kind::Flow => supervise_vjs(handle, root),
+            Kind::Connector => supervise_connector(handle, root),
+            Kind::Detect => supervise_detect(handle, root),
+        }
     });
     if let Err(e) = spawned {
         eprintln!("[vejas] {}: cannot start its thread: {e}", supervised.spec.name);
@@ -8204,10 +8354,61 @@ fn start_proc(registry: &Registry, spec: Spec, root: &Path) {
     }
 }
 
-/// A unit refused at load: listed with why, and never run.
+/// Wait until every supervisor in `before` has exited: the runs that read
+/// the unit's durable consumer and were stopped before it started. The
+/// unit takes nothing meanwhile, its status says `waiting`, and the log
+/// says so after a second, then every [`STILL_WAITING_EVERY`]. A stop of
+/// the unit does not end the wait: a unit started after it waits for it,
+/// and so for the runs before it too. The end of the process does.
+fn after_the_runs_it_replaces(handle: &Handle, before: &[Arc<Handle>]) {
+    let name = &handle.spec.name;
+    let mut waits: Vec<&Arc<Handle>> = before.iter().collect();
+    waits.retain(|before| !before.exited.within(Duration::ZERO));
+    if waits.is_empty() {
+        return;
+    }
+    set_state(handle, |st| {
+        st.status = "waiting".into();
+        st.waiting = Some(now_secs());
+    });
+    let began = Instant::now();
+    let mut said: Option<Instant> = None;
+    while let Some(first) = waits.first() {
+        if first.exited.within(Duration::from_millis(200)) {
+            waits.remove(0);
+            continue;
+        }
+        if !RUNNING.load(Ordering::SeqCst) {
+            return;
+        }
+        let runs = || waits.iter().map(|before| before.spec.name.as_str()).collect::<Vec<_>>().join(", ");
+        match said {
+            None if began.elapsed() >= Duration::from_secs(1) => {
+                eprintln!("[vejas] {name}: waiting: the run it replaces has not ended ({}); it starts once that run ends", runs());
+                said = Some(Instant::now());
+            }
+            Some(at) if at.elapsed() >= STILL_WAITING_EVERY => {
+                eprintln!(
+                    "[vejas] {name}: waiting for {} s: the run it replaces has not ended ({})",
+                    began.elapsed().as_secs(),
+                    runs()
+                );
+                said = Some(Instant::now());
+            }
+            _ => {}
+        }
+    }
+    set_state(handle, |st| {
+        st.status = "starting".into();
+        st.waiting = None;
+    });
+}
+
+/// A unit refused at load: listed with why, and never run. The run it
+/// replaces is stopped ([`replace`]).
 fn refuse_proc(registry: &Registry, spec: Spec, why: String) {
     let handle = Arc::new(Handle {
-        spec: spec.clone(),
+        spec,
         state: Mutex::new(ProcState {
             status: "failed".into(),
             restarts: 0,
@@ -8215,13 +8416,15 @@ fn refuse_proc(registry: &Registry, spec: Spec, why: String) {
             last_error: Some(why),
             hold: None,
             consumer: None,
+            waiting: None,
         }),
         stop: AtomicBool::new(true),
         release: Ask::default(),
         probe_now: Ask::default(),
         holds: AtomicU64::new(0),
+        exited: Exited::already(),
     });
-    registry.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(spec.name, handle);
+    replace(registry, &handle);
 }
 
 /// Native connector instance: a manifest (`driver "..."` + literal config) run
@@ -8347,7 +8550,7 @@ fn supervise_connector(handle: Arc<Handle>, root: PathBuf) {
                 if !RUNNING.load(Ordering::SeqCst) || handle.stop.load(Ordering::SeqCst) {
                     break;
                 }
-                thread::sleep(delay);
+                sleep_unless_stopped(&handle, delay);
                 delay = (delay * 2).min(Duration::from_secs(30));
             }
         }
@@ -8414,21 +8617,23 @@ fn version_watch(registry: Registry, root: PathBuf) {
     }
 }
 
-/// Stop one unit and start it again from a fresh scan (secret rotation, etc.).
+/// Stop one unit and start it again from a fresh scan (secret rotation, a
+/// promoted version), when no reload and no other restart runs
+/// ([`RELOADS`]). It returns at once: the unit starts once the run it
+/// replaces has ended ([`start_proc`]).
 fn restart_unit(registry: &Registry, root: &Path, name: &str) -> bool {
-    let all = scan_all(root);
-    // refused at load: it stays so (`durable_clashes`)
-    if durable_clashes(&all).contains_key(name) {
-        return false;
-    }
-    let Some(spec) = all.into_iter().find(|s| s.name == name) else {
-        return false;
-    };
-    if let Some(handle) = registry.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(name) {
-        handle.stop.store(true, Ordering::SeqCst);
-    }
-    start_proc(registry, spec, root);
-    true
+    RELOADS.alone(|| {
+        let all = scan_all(root);
+        // refused at load: it stays so (`durable_clashes`)
+        if durable_clashes(&all).contains_key(name) {
+            return false;
+        }
+        let Some(spec) = all.into_iter().find(|s| s.name == name) else {
+            return false;
+        };
+        start_proc(registry, spec, root);
+        true
+    })
 }
 
 /// Every secret reference declared anywhere, aggregated: ref -> using files.
@@ -8500,7 +8705,7 @@ fn set_secret(registry: &Registry, root: &Path, reference: &str, value: &str) ->
 fn durable_clashes(specs: &[Spec]) -> HashMap<String, String> {
     let mut by_durable: HashMap<String, Vec<&Spec>> = HashMap::new();
     for spec in specs.iter().filter(|spec| matches!(spec.kind, Kind::Flow | Kind::Detect)) {
-        by_durable.entry(spec.name.replace([':', '.'], "_")).or_default().push(spec);
+        by_durable.entry(reads(spec)).or_default().push(spec);
     }
     let mut clashes = HashMap::new();
     for given in by_durable.values().filter(|given| given.len() > 1) {
@@ -8539,7 +8744,125 @@ fn not_loaded(root: &Path) -> HashSet<PathBuf> {
     all.into_iter().filter(|spec| clashes.contains_key(&spec.name)).map(|spec| spec.path).collect()
 }
 
-fn reload(registry: &Registry, root: &Path) -> (usize, usize, usize) {
+/// What a reload answers: the units it found, those it started and those it
+/// stopped.
+type Counts = (usize, usize, usize);
+
+/// The reloads of the units, and the restarts of one unit, run one at a time
+/// in the process, whoever asks: the API, an MCP call, the control channel,
+/// a promoted version or a secret set again. A reload asked while another
+/// runs waits for it, and the reloads asked meanwhile then run as one: each
+/// caller gets the answer of a reload that started after it asked.
+struct Reloads {
+    turns: Mutex<Turns>,
+    /// Told when a turn ends.
+    next: std::sync::Condvar,
+}
+
+struct Turns {
+    /// A reload, or a restart of one unit, runs.
+    busy: bool,
+    /// The reloads started, and those ended.
+    started: u64,
+    ended: u64,
+    /// What the last reload ended answered, or, when it failed, the message
+    /// it failed with.
+    answer: Result<Counts, String>,
+    /// The callers waiting for their turn.
+    waiting: usize,
+}
+
+static RELOADS: Reloads = Reloads::new();
+
+impl Reloads {
+    const fn new() -> Reloads {
+        Reloads {
+            turns: Mutex::new(Turns { busy: false, started: 0, ended: 0, answer: Ok((0, 0, 0)), waiting: 0 }),
+            next: std::sync::Condvar::new(),
+        }
+    }
+
+    fn turns(&self) -> std::sync::MutexGuard<'_, Turns> {
+        self.turns.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Wait until a turn ends.
+    fn wait<'a>(&self, mut turns: std::sync::MutexGuard<'a, Turns>) -> std::sync::MutexGuard<'a, Turns> {
+        turns.waiting += 1;
+        turns = self.next.wait(turns).unwrap_or_else(std::sync::PoisonError::into_inner);
+        turns.waiting -= 1;
+        turns
+    }
+
+    /// The turn ends: a caller waiting takes the next one.
+    fn end_turn(&self, mut turns: std::sync::MutexGuard<'_, Turns>) {
+        turns.busy = false;
+        if turns.waiting > 0 {
+            self.next.notify_all();
+        }
+    }
+
+    /// Run `reload`, or wait for the reload that runs next: the answer of a
+    /// reload that started after this call. A reload that fails fails each
+    /// of its callers, with its message.
+    fn reload(&self, reload: impl FnOnce() -> Counts) -> Counts {
+        let mut turns = self.turns();
+        // the first reload to start from now on
+        let mine = turns.started + 1;
+        while turns.ended < mine && turns.busy {
+            turns = self.wait(turns);
+        }
+        if turns.ended >= mine {
+            // it ran meanwhile: its answer, or that of a later one
+            let answer = turns.answer.clone();
+            drop(turns);
+            return answer.unwrap_or_else(|text| {
+                std::panic::resume_unwind(Box::new(format!("the reload this call waited for failed: {text}")))
+            });
+        }
+        // nothing runs, and no reload started since this call: this one does
+        turns.busy = true;
+        turns.started += 1;
+        drop(turns);
+        let ran = caught(|| Ok(reload())).and_then(|counts| counts);
+        let mut turns = self.turns();
+        turns.ended = turns.started;
+        turns.answer = ran.clone();
+        self.end_turn(turns);
+        ran.unwrap_or_else(|text| std::panic::resume_unwind(Box::new(text)))
+    }
+
+    /// Run `restart` alone: once no reload and no other restart runs.
+    fn alone<T>(&self, restart: impl FnOnce() -> T) -> T {
+        let mut turns = self.turns();
+        while turns.busy {
+            turns = self.wait(turns);
+        }
+        turns.busy = true;
+        drop(turns);
+        // the turn ends on every way out of `restart`, an unwinding one too
+        struct Ends<'a>(&'a Reloads);
+        impl Drop for Ends<'_> {
+            fn drop(&mut self) {
+                self.0.end_turn(self.0.turns());
+            }
+        }
+        let _ends = Ends(self);
+        restart()
+    }
+}
+
+/// Rescan the files and run the units they give ([`reload_now`]), one reload
+/// at a time ([`Reloads`]).
+fn reload(registry: &Registry, root: &Path) -> Counts {
+    RELOADS.reload(|| reload_now(registry, root))
+}
+
+/// Run the units the files give: a new unit, or one whose file changed,
+/// starts, and a unit whose file is gone stops. It waits on no run: a unit
+/// started takes nothing until the runs it replaces have ended
+/// ([`after_the_runs_it_replaces`]).
+fn reload_now(registry: &Registry, root: &Path) -> Counts {
     let all = scan_all(root);
     let clashes = durable_clashes(&all);
     let mut wanted: HashMap<String, Spec> = HashMap::new();
@@ -8566,11 +8889,17 @@ fn reload(registry: &Registry, root: &Path) -> (usize, usize, usize) {
             .map(|(n, h)| (n.clone(), (h.stop.load(Ordering::SeqCst), h.spec.mtime)))
             .collect()
     };
+    // Every run this reload replaces is told to stop before any unit starts:
+    // a unit that starts waits for each run stopped before it that reads its
+    // durable consumer, its own and that of a unit whose file was renamed
+    // to its name.
+    let mut refusals: Vec<(Spec, String)> = Vec::new();
+    let mut starts: Vec<Spec> = Vec::new();
     for (name, spec) in &wanted {
         if let Some(other) = clashes.get(name) {
             let why = format!(
                 "not loaded: it reads the durable consumer {} as {other} does; rename one of the two files",
-                name.replace([':', '.'], "_")
+                reads(spec)
             );
             let said = {
                 let reg = registry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -8586,7 +8915,7 @@ fn reload(registry: &Registry, root: &Path) -> (usize, usize, usize) {
             };
             if !said {
                 eprintln!("[vejas] {name}: {why}");
-                refuse_proc(registry, spec.clone(), why);
+                refusals.push((spec.clone(), why));
             }
             continue;
         }
@@ -8603,9 +8932,15 @@ fn reload(registry: &Registry, root: &Path) -> (usize, usize, usize) {
             _ => false,
         };
         if restart {
-            start_proc(registry, spec.clone(), root);
-            started += 1;
+            starts.push(spec.clone());
         }
+    }
+    for (spec, why) in refusals {
+        refuse_proc(registry, spec, why);
+    }
+    for spec in starts {
+        start_proc(registry, spec, root);
+        started += 1;
     }
     (wanted.len(), started, stopped)
 }
@@ -8629,6 +8964,8 @@ fn topology_json(registry: &Registry) -> Value {
             "started_at": st.started_at,
             "last_error": st.last_error,
             "hold": st.hold,
+            // a unit started takes nothing until the run it replaces has ended
+            "waiting": st.waiting.map(|since| json!({"reason": "the run it replaces has not ended", "since": since})),
         });
         // what the engine lost without an error, since the process started
         if let Some(total) = matches!(handle.spec.kind, Kind::Detect).then(|| metrics::losses(&handle.spec.name)).flatten() {
@@ -10999,7 +11336,7 @@ fn builtin_tools(with_agent: bool) -> Vec<Value> {
         json!({"type": "object", "properties": props, "required": req})
     };
     let mut tools = vec![
-        json!({"name": "vejas_topology", "description": "List running flows, connectors and detect units with their status. A flow that holds its message while a system is down has its `hold`: the service, since when, the last error, the probes, the next one, the messages behind (ADR-0040). A detect unit has the consumer it reads, which a unit with state names after its holding of its lease; its status says `standby` while another instance holds that lease (ADR-0020).", "inputSchema": obj(json!({}), vec![])}),
+        json!({"name": "vejas_topology", "description": "List running flows, connectors and detect units with their status. A flow that holds its message while a system is down has its `hold`: the service, since when, the last error, the probes, the next one, the messages behind (ADR-0040). A detect unit has the consumer it reads, which a unit with state names after its holding of its lease; its status says `standby` while another instance holds that lease (ADR-0020). A unit that a reload or a restart starts says `waiting`, with since when, until the run it replaces has ended: it takes nothing meanwhile.", "inputSchema": obj(json!({}), vec![])}),
         json!({"name": "vejas_graph", "description": "The pipeline graph: sources, flows, composed services, destinations, connectors.", "inputSchema": obj(json!({}), vec![])}),
         json!({"name": "vejas_surface", "description": "The business surface of every flow: mappings, transcoding tables, constants.", "inputSchema": obj(json!({}), vec![])}),
         json!({"name": "vejas_language", "description": "The VejasScript reference: grammar, builtins, and the rules for flow files and connector manifests. Read this before writing any .vjs.", "inputSchema": obj(json!({}), vec![])}),
@@ -11018,7 +11355,7 @@ fn builtin_tools(with_agent: bool) -> Vec<Value> {
         json!({"name": "vejas_preview", "description": "Run a flow on its fixture and return the emitted messages plus the final pipeline.", "inputSchema": obj(json!({"file": {"type": "string"}}), vec!["file"])}),
         json!({"name": "vejas_run_flow", "description": "Run any flow on a supplied input event and return its emits with their options (does not touch the bus). A flow that reads `envelope` is given the optional envelope ({key, headers, time, id, subject}), else an empty one.", "inputSchema": obj(json!({"file": {"type": "string"}, "input": {"type": "object"}, "envelope": {"type": "object"}}), vec!["file", "input"])}),
         json!({"name": "vejas_events", "description": "The most recent events processed by the flows — subject, ok/error, emitted subjects, payload preview — newest first. Optional filter: flow (e.g. \"flow:stripe_alerts\").", "inputSchema": obj(json!({"flow": {"type": "string"}}), vec![])}),
-        json!({"name": "vejas_reload", "description": "Rescan flows and packages; start new, stop removed, restart changed. Refused in governed mode, where a human decides when code starts: a change an approval applies reloads on its own.", "inputSchema": obj(json!({}), vec![])}),
+        json!({"name": "vejas_reload", "description": "Rescan flows and packages; start new, stop removed, restart changed. It waits on no run: a unit restarted starts once the run it replaces has ended, and says `waiting` until then. Refused in governed mode, where a human decides when code starts: a change an approval applies reloads on its own.", "inputSchema": obj(json!({}), vec![])}),
         json!({"name": "vejas_drivers", "description": "List the available connector drivers (name, kind, description) for writing connector manifests.", "inputSchema": obj(json!({}), vec![])}),
         json!({"name": "vejas_secrets", "description": "The secret references declared by flows and connectors, who uses each, and whether it RESOLVES against the store — references and statuses only, never values.", "inputSchema": obj(json!({}), vec![])}),
         json!({"name": "vejas_set_secret", "description": "Write one secret value into the store (rotation included) and restart the units that reference it. WRITE-ONLY: no surface ever returns the value.", "inputSchema": obj(json!({"ref": {"type": "string", "description": "the secret(\"path/key\") reference"}, "value": {"type": "string"}}), vec!["ref", "value"])}),
@@ -13547,6 +13884,405 @@ mod supervision_tests {
         })
         .join();
         assert!(connectors::Slot::try_take(&open, 1).is_some(), "the slot came back");
+    }
+}
+
+#[cfg(test)]
+mod reload_tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    /// Wait until `done` holds, 10 s at most.
+    fn until(what: &str, done: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done() {
+            assert!(Instant::now() < deadline, "{what}: not within 10 s");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// One reload at a time: what a reload runs counts itself in `running`,
+    /// which must be 0 as it starts, and numbers itself from `runs`.
+    fn counted(running: &AtomicUsize, runs: &AtomicUsize, hold: impl Fn()) -> Counts {
+        assert_eq!(running.fetch_add(1, Ordering::SeqCst), 0, "another reload runs");
+        let n = runs.fetch_add(1, Ordering::SeqCst) + 1;
+        hold();
+        running.fetch_sub(1, Ordering::SeqCst);
+        (n, 0, 0)
+    }
+
+    /// The reloads asked while one runs wait for it, then run as one reload,
+    /// whose answer each of them gets.
+    #[test]
+    fn the_reloads_asked_while_one_runs_run_once_after_it() {
+        let reloads = Reloads::new();
+        let (running, runs, let_go) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicBool::new(false));
+        thread::scope(|s| {
+            let first = s.spawn(|| {
+                reloads.reload(|| {
+                    counted(&running, &runs, || {
+                        while !let_go.load(Ordering::SeqCst) {
+                            thread::sleep(Duration::from_millis(1));
+                        }
+                    })
+                })
+            });
+            until("the first reload runs", || runs.load(Ordering::SeqCst) == 1);
+            let asks: Vec<_> = (0..8)
+                .map(|_| s.spawn(|| reloads.reload(|| counted(&running, &runs, || thread::sleep(Duration::from_millis(20))))))
+                .collect();
+            until("eight reloads wait", || reloads.turns().waiting == 8);
+            let_go.store(true, Ordering::SeqCst);
+            assert_eq!(first.join().unwrap(), (1, 0, 0));
+            for ask in asks {
+                assert_eq!(ask.join().unwrap(), (2, 0, 0), "the answer of the reload that started after the ask");
+            }
+        });
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
+        // asked once nothing runs: it runs at once, a reload of its own
+        assert_eq!(reloads.reload(|| counted(&running, &runs, || ())), (3, 0, 0));
+    }
+
+    /// A reload that fails fails each caller that waited for it, with its
+    /// message, and the next reload runs.
+    #[test]
+    fn a_reload_that_fails_fails_its_callers_and_the_next_runs() {
+        let reloads = Reloads::new();
+        let (running, runs, let_go) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicBool::new(false));
+        thread::scope(|s| {
+            let first = s.spawn(|| {
+                reloads.reload(|| {
+                    counted(&running, &runs, || {
+                        while !let_go.load(Ordering::SeqCst) {
+                            thread::sleep(Duration::from_millis(1));
+                        }
+                    })
+                })
+            });
+            until("the first reload runs", || runs.load(Ordering::SeqCst) == 1);
+            // the reload these two wait for is the second, which fails
+            let asks: Vec<_> = (0..2)
+                .map(|_| {
+                    s.spawn(|| {
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            reloads.reload(|| {
+                                runs.fetch_add(1, Ordering::SeqCst);
+                                panic!("a test reload fails")
+                            })
+                        }))
+                        .map_err(|unwound| unwound.downcast_ref::<String>().cloned().unwrap_or_default())
+                    })
+                })
+                .collect();
+            until("two reloads wait", || reloads.turns().waiting == 2);
+            let_go.store(true, Ordering::SeqCst);
+            assert_eq!(first.join().unwrap(), (1, 0, 0));
+            for ask in asks {
+                let text = ask.join().unwrap().expect_err("the reload it waited for failed");
+                assert!(text.contains("a test reload fails"), "{text}");
+            }
+        });
+        assert_eq!(runs.load(Ordering::SeqCst), 2, "one reload ran for the two");
+        assert_eq!(reloads.reload(|| (7, 0, 0)), (7, 0, 0), "the turn ended with the failure");
+    }
+
+    /// A restart of one unit runs alone: while a reload runs it waits, a
+    /// reload asked while it runs waits for it, and its turn ends when it
+    /// fails.
+    #[test]
+    fn a_restart_runs_alone() {
+        let reloads = Reloads::new();
+        let (running, runs, let_go) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicBool::new(false));
+        thread::scope(|s| {
+            let restart = s.spawn(|| {
+                reloads.alone(|| {
+                    counted(&running, &runs, || {
+                        while !let_go.load(Ordering::SeqCst) {
+                            thread::sleep(Duration::from_millis(1));
+                        }
+                    })
+                })
+            });
+            until("the restart runs", || runs.load(Ordering::SeqCst) == 1);
+            let reload = s.spawn(|| reloads.reload(|| counted(&running, &runs, || ())));
+            let other = s.spawn(|| reloads.alone(|| counted(&running, &runs, || ())));
+            until("a reload and a restart wait", || reloads.turns().waiting == 2);
+            let_go.store(true, Ordering::SeqCst);
+            assert_eq!(restart.join().unwrap(), (1, 0, 0));
+            reload.join().unwrap();
+            other.join().unwrap();
+        });
+        assert_eq!(runs.load(Ordering::SeqCst), 3);
+        let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| reloads.alone(|| panic!("a test restart fails"))));
+        assert!(failed.is_err());
+        assert_eq!(reloads.alone(|| 5), 5, "the turn ended with the failure");
+    }
+
+    /// The threads of this process named `name`.
+    fn threads_named(name: &str) -> usize {
+        fs::read_dir("/proc/self/task")
+            .unwrap()
+            .flatten()
+            .filter(|task| fs::read_to_string(task.path().join("comm")).is_ok_and(|comm| comm.trim_end() == name))
+            .count()
+    }
+
+    fn state(status: &str) -> ProcState {
+        ProcState {
+            status: status.into(),
+            restarts: 0,
+            started_at: None,
+            last_error: None,
+            hold: None,
+            consumer: None,
+            waiting: None,
+        }
+    }
+
+    /// The spec of a unit whose file is not there, under `root`: its
+    /// attempts fail before any connection, and its supervisor waits on its
+    /// backoff between them, `restarting`.
+    fn missing(root: &Path, name: &str, kind: Kind) -> Spec {
+        let file = name.rsplit(':').next().unwrap();
+        let dir = if matches!(kind, Kind::Flow) { "flows" } else { "connectors" };
+        Spec { name: name.into(), path: root.join(dir).join(format!("{file}.vjs")), pkg: "default".into(), kind, mtime: 0 }
+    }
+
+    /// A unit's run in the hands of a supervisor, listed in the registry and
+    /// among the supervisors: it ends when the guard it comes with drops.
+    fn running(registry: &Registry, spec: Spec) -> (Arc<Handle>, Exits) {
+        let handle = Arc::new(Handle {
+            spec,
+            state: Mutex::new(state("running")),
+            stop: AtomicBool::new(false),
+            release: Ask::default(),
+            probe_now: Ask::default(),
+            holds: AtomicU64::new(0),
+            exited: Exited::default(),
+        });
+        registry.lock().unwrap().insert(handle.spec.name.clone(), handle.clone());
+        supervisors().entry(reads(&handle.spec)).or_default().push(handle.clone());
+        (handle.clone(), Exits(handle))
+    }
+
+    fn status_of(handle: &Handle) -> String {
+        handle.state.lock().unwrap().status.clone()
+    }
+
+    fn temp_root(what: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("vejas-{what}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("connectors")).unwrap();
+        fs::create_dir_all(root.join("flows")).unwrap();
+        root
+    }
+
+    /// A start returns at once and stops the run it replaces. Its unit takes
+    /// nothing until that run has ended, however long it lasts, and says it
+    /// waits, in the topology too.
+    #[test]
+    fn a_start_returns_at_once_and_its_unit_waits_for_the_run_it_replaces() {
+        let root = temp_root("replace");
+        let spec = missing(&root, "connector:rsup1", Kind::Connector);
+        let registry: Registry = Arc::new(Mutex::new(HashMap::new()));
+        let (first, first_ends) = running(&registry, spec.clone());
+
+        let asked = Instant::now();
+        start_proc(&registry, spec.clone(), &root);
+        assert!(asked.elapsed() < Duration::from_millis(500), "the start returns at once: {:?}", asked.elapsed());
+        assert!(first.stop.load(Ordering::SeqCst), "the run replaced is stopped");
+        let second = registry.lock().unwrap().get(&spec.name).cloned().unwrap();
+        assert!(!Arc::ptr_eq(&first, &second), "the registry holds the new run");
+        until("the new run waits", || status_of(&second) == "waiting");
+        let shown = topology_json(&registry);
+        let entry = &shown["connectors"][0];
+        assert_eq!(entry["status"], "waiting", "{shown}");
+        assert_eq!(entry["waiting"]["reason"], "the run it replaces has not ended", "{shown}");
+        assert!(entry["waiting"]["since"].as_u64().is_some_and(|since| since + 5 >= now_secs()), "{shown}");
+        // past the log's first second, and still waiting
+        thread::sleep(Duration::from_millis(1500));
+        assert_eq!(status_of(&second), "waiting");
+        assert_eq!(second.state.lock().unwrap().restarts, 0, "it has taken nothing");
+
+        drop(first_ends);
+        until("the new run starts once the run before has ended", || status_of(&second) == "restarting");
+        assert_eq!(second.state.lock().unwrap().waiting, None);
+        assert_eq!(topology_json(&registry)["connectors"][0]["waiting"], Value::Null);
+        second.stop.store(true, Ordering::SeqCst);
+        assert!(second.exited.within(Duration::from_secs(5)));
+        until("no thread runs the unit", || threads_named(&spec.name) == 0);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A unit whose file was renamed onto the durable consumer of another,
+    /// stopped as its file went, waits for that unit's run to end.
+    #[test]
+    fn a_unit_on_the_durable_of_a_stopped_run_waits_for_it() {
+        let root = temp_root("rename");
+        let registry: Registry = Arc::new(Mutex::new(HashMap::new()));
+        let (before, before_ends) = running(&registry, missing(&root, "flow:rsup4.a", Kind::Flow));
+        // the file went: the reload stops its unit
+        before.stop.store(true, Ordering::SeqCst);
+        let renamed = missing(&root, "flow:rsup4_a", Kind::Flow);
+        assert_eq!(reads(&renamed), reads(&before.spec));
+        start_proc(&registry, renamed.clone(), &root);
+        let after = registry.lock().unwrap().get(&renamed.name).cloned().unwrap();
+        until("the renamed unit waits", || status_of(&after) == "waiting");
+        thread::sleep(Duration::from_millis(300));
+        assert_eq!(status_of(&after), "waiting");
+        drop(before_ends);
+        until("the renamed unit starts", || status_of(&after) == "restarting");
+        after.stop.store(true, Ordering::SeqCst);
+        assert!(after.exited.within(Duration::from_secs(5)));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A unit whose file came back after its removal waits for the run the
+    /// removal stopped: the reload that removed it did not wait for it.
+    #[test]
+    fn a_unit_whose_file_came_back_waits_for_the_run_its_removal_stopped() {
+        let root = temp_root("readd");
+        let registry: Registry = Arc::new(Mutex::new(HashMap::new()));
+        let spec = missing(&root, "flow:rsup7", Kind::Flow);
+        let (removed, removed_ends) = running(&registry, spec.clone());
+        // the file went: the reload stops its unit
+        removed.stop.store(true, Ordering::SeqCst);
+        // the file came back: the next reload starts the unit again
+        start_proc(&registry, spec.clone(), &root);
+        let back = registry.lock().unwrap().get(&spec.name).cloned().unwrap();
+        assert!(!Arc::ptr_eq(&removed, &back), "the registry holds the new run");
+        until("the unit waits", || status_of(&back) == "waiting");
+        thread::sleep(Duration::from_millis(300));
+        assert_eq!(status_of(&back), "waiting");
+        drop(removed_ends);
+        until("the unit starts once the run removed has ended", || status_of(&back) == "restarting");
+        back.stop.store(true, Ordering::SeqCst);
+        assert!(back.exited.within(Duration::from_secs(5)));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A unit stopped while it waits ends once the run before it has ended:
+    /// the unit started after it waits for both.
+    #[test]
+    fn a_unit_stopped_while_it_waits_ends_after_the_run_before_it() {
+        let root = temp_root("chain");
+        let spec = missing(&root, "connector:rsup5", Kind::Connector);
+        let registry: Registry = Arc::new(Mutex::new(HashMap::new()));
+        let (_first, first_ends) = running(&registry, spec.clone());
+        start_proc(&registry, spec.clone(), &root);
+        let second = registry.lock().unwrap().get(&spec.name).cloned().unwrap();
+        until("the second run waits", || status_of(&second) == "waiting");
+        start_proc(&registry, spec.clone(), &root);
+        let third = registry.lock().unwrap().get(&spec.name).cloned().unwrap();
+        assert!(second.stop.load(Ordering::SeqCst), "the second run is stopped");
+        until("the third run waits", || status_of(&third) == "waiting");
+        thread::sleep(Duration::from_millis(300));
+        assert!(!second.exited.within(Duration::ZERO), "the second waits for the first, stopped as it is");
+        assert_eq!(status_of(&third), "waiting");
+
+        drop(first_ends);
+        assert!(second.exited.within(Duration::from_secs(5)), "the second ends once the first has");
+        assert_eq!(status_of(&second), "stopped", "it took nothing");
+        until("the third starts", || status_of(&third) == "restarting");
+        third.stop.store(true, Ordering::SeqCst);
+        assert!(third.exited.within(Duration::from_secs(5)));
+        until("no thread runs the unit", || threads_named(&spec.name) == 0);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Starts of a unit one after the other: each stops the run before it,
+    /// and one supervisor is left, the one the registry holds.
+    #[test]
+    fn starts_one_after_the_other_leave_one_supervisor() {
+        let root = temp_root("starts");
+        let spec = missing(&root, "connector:rsup6", Kind::Connector);
+        let registry: Registry = Arc::new(Mutex::new(HashMap::new()));
+        let held = || registry.lock().unwrap().get(&spec.name).cloned().unwrap();
+        start_proc(&registry, spec.clone(), &root);
+        let first = held();
+        until("the first run fails and waits", || status_of(&first) == "restarting");
+        start_proc(&registry, spec.clone(), &root);
+        start_proc(&registry, spec.clone(), &root);
+        let third = held();
+        assert!(first.stop.load(Ordering::SeqCst));
+        assert!(first.exited.within(Duration::from_secs(5)), "its backoff ends on the stop");
+        until("the last run starts", || status_of(&third) == "restarting");
+        until("one thread runs the unit", || threads_named(&spec.name) == 1);
+        assert_eq!(supervisors().get(&reads(&spec)).map(Vec::len), Some(1), "one supervisor reads its durable");
+        third.stop.store(true, Ordering::SeqCst);
+        assert!(third.exited.within(Duration::from_secs(5)));
+        until("no thread runs the unit", || threads_named(&spec.name) == 0);
+        assert!(!supervisors().contains_key(&reads(&spec)));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A unit refused at load takes the place of the run before it, which
+    /// is stopped.
+    #[test]
+    fn a_refusal_stops_the_run_it_replaces() {
+        let root = temp_root("refuse");
+        let spec = missing(&root, "connector:rsup2", Kind::Connector);
+        let registry: Registry = Arc::new(Mutex::new(HashMap::new()));
+        start_proc(&registry, spec.clone(), &root);
+        let first = registry.lock().unwrap().get(&spec.name).cloned().unwrap();
+        until("the first run fails and waits", || status_of(&first) == "restarting");
+        refuse_proc(&registry, spec.clone(), "a test refusal".into());
+        assert!(first.stop.load(Ordering::SeqCst), "the run before is stopped");
+        let refused = registry.lock().unwrap().get(&spec.name).cloned().unwrap();
+        assert_eq!(status_of(&refused), "failed");
+        assert!(first.exited.within(Duration::from_secs(5)), "the run before ends");
+        until("no thread runs the unit", || threads_named(&spec.name) == 0);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A supervisor's wait on its backoff ends on a stop of its unit.
+    #[test]
+    fn a_backoff_ends_on_a_stop() {
+        let handle = Handle {
+            spec: Spec {
+                name: "connector:rsup3".into(),
+                path: PathBuf::from("connectors/rsup3.vjs"),
+                pkg: "default".into(),
+                kind: Kind::Connector,
+                mtime: 0,
+            },
+            state: Mutex::new(state("restarting")),
+            stop: AtomicBool::new(false),
+            release: Ask::default(),
+            probe_now: Ask::default(),
+            holds: AtomicU64::new(0),
+            exited: Exited::default(),
+        };
+        let began = Instant::now();
+        thread::scope(|s| {
+            s.spawn(|| {
+                thread::sleep(Duration::from_millis(100));
+                handle.stop.store(true, Ordering::SeqCst);
+            });
+            sleep_unless_stopped(&handle, Duration::from_secs(30));
+        });
+        assert!(began.elapsed() < Duration::from_secs(2), "{:?}", began.elapsed());
+    }
+
+    /// A helper thread of an attempt, a detect unit's reader, is told to
+    /// stop and has ended once the attempt lets it go: it pulls nothing
+    /// once the attempt is over.
+    #[test]
+    fn a_helper_thread_has_ended_once_its_attempt_lets_it_go() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let pulls = Arc::new(AtomicU64::new(0));
+        let (asked, counted) = (stop.clone(), pulls.clone());
+        let reader = thread::spawn(move || {
+            while !asked.load(Ordering::SeqCst) {
+                thread::sleep(Duration::from_millis(5));
+            }
+            // its last round, which ends after the stop
+            thread::sleep(Duration::from_millis(300));
+            counted.fetch_add(1, Ordering::SeqCst);
+        });
+        drop(Joined(stop.clone(), Some(reader)));
+        assert!(stop.load(Ordering::SeqCst), "told to stop");
+        assert_eq!(pulls.load(Ordering::SeqCst), 1, "its last round has ended");
     }
 }
 
