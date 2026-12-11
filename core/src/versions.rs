@@ -317,7 +317,7 @@ pub enum Outcome {
 static EVICTIONS: OnceLock<Mutex<Vec<Value>>> = OnceLock::new();
 
 fn note_eviction(note: Value) {
-    let mut v = EVICTIONS.get_or_init(|| Mutex::new(Vec::new())).lock().unwrap();
+    let mut v = EVICTIONS.get_or_init(|| Mutex::new(Vec::new())).lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     v.push(note);
     while v.len() > 50 {
         v.remove(0);
@@ -329,7 +329,7 @@ pub fn recent_evictions() -> Vec<Value> {
     EVICTIONS
         .get_or_init(|| Mutex::new(Vec::new()))
         .lock()
-        .unwrap()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone()
 }
 

@@ -122,14 +122,30 @@ the public.
 
 ### Slow clients
 
-The runtime's HTTP server holds 512 connections and waits 30 s for a request.
-A client that opens a few hundred connections and sends its headers a byte at
-a time fills it, and `/healthz` stops answering. The runtime cannot tell such
-a client apart. The proxy in front must:
+The runtime's HTTP server holds 512 connections. A connection waits 15 s at
+most for a request (`VEJAS_HTTP_IDLE_TIMEOUT_SECS`), a request's headers take
+10 s at most from their first byte (`VEJAS_HTTP_HEAD_TIMEOUT_SECS`), a body
+goes 10 s at most without a byte (`VEJAS_HTTP_BODY_PAUSE_SECS`), and a
+request takes 30 s in all, head and body (`VEJAS_HTTP_TIMEOUT_SECS`). One
+client address holds half the connections and a quarter of the requests in
+flight at most (`VEJAS_HTTP_MAX_CONNECTIONS_PER_ADDRESS`; `0` turns both
+shares off).
+
+Behind a reverse proxy every request comes from the proxy's address, and the
+runtime cannot tell its clients apart. Set
+`VEJAS_HTTP_MAX_CONNECTIONS_PER_ADDRESS=0` there, so that the proxy is held
+to the server's own bounds alone, and let the proxy bound its clients. It
+must:
 
 - read the headers within a few seconds, and close the connection otherwise;
 - cap the connections each client holds at once;
-- keep its own connections to the runtime few and reused.
+- keep its own connections to the runtime few and reused, and close one it
+  keeps idle before `VEJAS_HTTP_IDLE_TIMEOUT_SECS`, when the runtime closes it.
+
+`VEJAS_HTTP_IDLE_TIMEOUT_SECS` is at most `VEJAS_HTTP_TIMEOUT_SECS`: to keep
+idle connections longer than 30 s, raise both. A request then has as long for
+its head and body together, and a body that comes slowly holds its request
+slot that much longer.
 
 With Caddy, the timeouts are global options:
 

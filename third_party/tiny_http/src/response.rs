@@ -1,6 +1,5 @@
 use crate::common::{HTTPVersion, Header, StatusCode};
 use httpdate::HttpDate;
-use std::cmp::Ordering;
 use std::sync::mpsc::Receiver;
 
 use std::io::Result as IoResult;
@@ -70,10 +69,26 @@ impl FromStr for TransferEncoding {
     }
 }
 
+/// Vejas patch: the first second an HTTP date cannot write, 10000-01-01T00:00:00Z,
+/// in seconds after the Unix epoch. `HttpDate::from` writes the years 1970 to
+/// 9999 only.
+const FIRST_SECOND_PAST_HTTP_DATES: u64 = 253_402_300_800;
+
 /// Builds a Date: header with the current date.
-fn build_date_header() -> Header {
-    let d = HttpDate::from(SystemTime::now());
-    Header::from_bytes(&b"Date"[..], &d.to_string().into_bytes()[..]).unwrap()
+///
+/// Vejas patch: none when the clock reads a time an HTTP date cannot write,
+/// before 1970 or from the year 10000 on. The response then goes without one.
+fn build_date_header() -> Option<Header> {
+    date_header(SystemTime::now())
+}
+
+fn date_header(now: SystemTime) -> Option<Header> {
+    let since_epoch = now.duration_since(SystemTime::UNIX_EPOCH).ok()?;
+    if since_epoch.as_secs() >= FIRST_SECOND_PAST_HTTP_DATES {
+        return None;
+    }
+    let d = HttpDate::from(now);
+    Header::from_bytes(&b"Date"[..], d.to_string().into_bytes()).ok()
 }
 
 fn write_message_header<W>(
@@ -144,7 +159,9 @@ fn choose_transfer_encoding(
             let mut parse = util::parse_header_value(value.as_str()); // TODO: remove conversion
 
             // sorting elements by most priority
-            parse.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(Ordering::Equal));
+            // Vejas patch: by a total order, `total_cmp`, whatever the
+            // weights are; `parse_header_value` keeps them finite.
+            parse.sort_by(|a, b| b.1.total_cmp(&a.1));
 
             // trying to parse each requested encoding
             for value in parse.iter() {
@@ -350,7 +367,10 @@ where
 
         // add `Date` if not in the headers
         if !self.headers.iter().any(|h| h.field.equiv("Date")) {
-            self.headers.insert(0, build_date_header());
+            // Vejas patch: when the clock allows one (`build_date_header`)
+            if let Some(date) = build_date_header() {
+                self.headers.insert(0, date);
+            }
         }
 
         // add `Server` if not in the headers
@@ -570,5 +590,74 @@ impl Clone for Response<io::Empty> {
             data_length: self.data_length,
             chunked_threshold: self.chunked_threshold,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn te(value: &str) -> Vec<Header> {
+        vec![Header::from_bytes(&b"TE"[..], value.as_bytes()).unwrap()]
+    }
+
+    fn chosen(request_headers: &[Header], length: usize) -> TransferEncoding {
+        choose_transfer_encoding(
+            StatusCode(200),
+            request_headers,
+            &HTTPVersion(1, 1),
+            &Some(length),
+            false,
+            32768,
+        )
+    }
+
+    /// A TE header whose weights are not numbers chooses an encoding as one
+    /// without weights does, however long its list.
+    #[test]
+    fn a_te_weight_that_is_not_a_number_is_ignored() {
+        let list = "x0;q=1.0, x1;q=0.5, x2;q=0.9, x3;q=0.9, x4;q=0.1, x5;q=0.1, x6;q=0.9, \
+                    x7;q=0.5, x8;q=0.5, x9;q=NaN, x10;q=0.5, x11;q=1.0, x12;q=0.1, x13;q=0.1, \
+                    x14;q=0.9, x15;q=1.0, x16;q=1.0, x17;q=NaN, x18;q=1.0, x19;q=1.0, \
+                    x20;q=NaN, x21;q=0.1, x22;q=0.9, x23;q=NaN, x24;q=0.5, x25;q=0.9";
+        // no encoding it names is one the server writes: its own choice
+        assert!(matches!(chosen(&te(list), 10), TransferEncoding::Identity));
+        assert!(matches!(chosen(&te(list), 100_000), TransferEncoding::Chunked));
+        // `chunked` with a weight that is not a number weighs 1, the most
+        let with_chunked = format!("{}, chunked;q=NaN", list);
+        assert!(matches!(chosen(&te(&with_chunked), 10), TransferEncoding::Chunked));
+        // and one whose weight is 0 is never chosen
+        let refused = format!("{}, identity;q=0, chunked;q=0", list);
+        assert!(matches!(chosen(&te(&refused), 100_000), TransferEncoding::Chunked));
+    }
+
+    /// The response is written whole for such a header.
+    #[test]
+    fn a_response_to_such_a_request_is_written() {
+        let list: Vec<String> = (0..40)
+            .map(|i| format!("x{};q={}", i, ["NaN", "0.5", "1", "0.1", "nan", "inf"][i % 6]))
+            .collect();
+        let mut out = Vec::new();
+        Response::from_string("ok")
+            .raw_print(&mut out, HTTPVersion(1, 1), &te(&list.join(", ")), false, None)
+            .unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.starts_with("HTTP/1.1 200 OK\r\n") && out.ends_with("\r\n\r\nok"), "{}", out);
+    }
+
+    /// A clock outside what an HTTP date can say (before 1970, from the year
+    /// 10000 on) gives no Date header; the dates at both ends are written.
+    #[test]
+    fn a_date_outside_what_http_can_write_is_left_out() {
+        let epoch = SystemTime::UNIX_EPOCH;
+        assert!(date_header(epoch - Duration::from_secs(1)).is_none());
+        assert!(date_header(epoch + Duration::from_secs(FIRST_SECOND_PAST_HTTP_DATES)).is_none());
+        assert!(date_header(epoch + Duration::from_secs(FIRST_SECOND_PAST_HTTP_DATES * 2)).is_none());
+        let first = date_header(epoch).unwrap();
+        assert_eq!(first.value.as_str(), "Thu, 01 Jan 1970 00:00:00 GMT");
+        let last = date_header(epoch + Duration::from_secs(FIRST_SECOND_PAST_HTTP_DATES - 1)).unwrap();
+        assert_eq!(last.value.as_str(), "Fri, 31 Dec 9999 23:59:59 GMT");
+        assert!(build_date_header().is_some(), "the clock of this machine is within them");
     }
 }

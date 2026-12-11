@@ -208,7 +208,7 @@ pub fn record_trace_full(
         None => (None, None),
     };
     let seq = TRACE_SEQ.fetch_add(1, Ordering::SeqCst);
-    let mut map = TRACES.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap();
+    let mut map = TRACES.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let ring = map.entry(unit.to_string()).or_default();
     ring.push_back(json!({
         "seq": seq, "ts": now_secs(), "flow": unit, "subject": subject,
@@ -539,7 +539,7 @@ fn events_out(flow: Option<&str>, paths: bool) -> String {
     // Every message's hop waits on this lock: under it, only the choice, a copy
     // of what goes out and its preview (bounded); the serialising after.
     let events: Vec<Value> = {
-        let map = TRACES.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap();
+        let map = TRACES.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut picked: Vec<&Value> = match flow {
             Some(f) => {
                 // the unit's own ring (50) whole; the other hops capped, so a
@@ -664,7 +664,7 @@ fn replay_literal(
                 "jetstream",
             ),
             _ => {
-                let map = TRACES.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap();
+                let map = TRACES.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 let ring = map
                     .get(&proc)
                     .map(|ring| ring.iter().rev().take(n.clamp(1, 50)).cloned().collect())
@@ -938,7 +938,7 @@ impl Canaries {
             "changed": c.changed.load(Ordering::SeqCst),
             "not_recorded": c.not_recorded.load(Ordering::SeqCst),
             "dropped": c.dropped,
-            "stop_reason": *c.stop_reason.lock().unwrap(),
+            "stop_reason": *c.stop_reason.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
         });
         Some((head, c.results.iter().rev().take(100).map(|kept| (kept.seq, kept.result.clone())).collect()))
     }
@@ -1185,7 +1185,7 @@ fn canary_start(root: &Path, file: &str, candidate_src: &str) -> Result<Value, S
     let not_recorded = Arc::new(AtomicU64::new(0));
     let stop_reason = Arc::new(Mutex::new(None::<String>));
     let id = {
-        let mut all = canaries().lock().unwrap();
+        let mut all = canaries().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         // Refuse a double start: a running canary vanishing without trace would
         // surprise the operator watching it. Stop it first.
         if let Some(prev) = all.by_flow.get(&unit) {
@@ -1220,9 +1220,8 @@ fn canary_start(root: &Path, file: &str, candidate_src: &str) -> Result<Value, S
     };
     let place = CanaryPlace(unit.clone());
     let (root, pkg, path, rel_t, store_t, flow) = (root.to_path_buf(), pkg, path.clone(), rel, store, unit.clone());
-    thread::spawn(move || {
-        // its place comes back when the thread ends
-        let _place = place;
+    let (ended, why) = (running.clone(), stop_reason.clone());
+    let follow = move || {
         let stream = env::var("VEJAS_STREAM").unwrap_or_else(|_| "VEJAS".into());
         // Only the live tail, and never acked: read-only.
         let cfg = bus::EphemeralConfig {
@@ -1241,7 +1240,7 @@ fn canary_start(root: &Path, file: &str, candidate_src: &str) -> Result<Value, S
             if let Ok(baseline) = fs::read_to_string(&path) {
                 let (eff, _) = versions::resolve_source(store_t.as_ref(), &rel_t, &baseline);
                 if versions::hash_content(&eff) != current_hash {
-                    *stop_reason.lock().unwrap() =
+                    *stop_reason.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
                         Some("baseline changed (live version promoted or overlay evicted)".into());
                     running.store(false, Ordering::SeqCst);
                     break;
@@ -1293,8 +1292,23 @@ fn canary_start(root: &Path, file: &str, candidate_src: &str) -> Result<Value, S
                 let result = shown_within(result, &mut left, || json!({"seq": seq, "changed": ch == Some(true)}));
                 // the last 500 of its results, and those of all canaries
                 // within the bytes a call shows
-                canaries().lock().unwrap().keep(&flow, id, result, 500, budget::SHOWN);
+                canaries().lock().unwrap_or_else(std::sync::PoisonError::into_inner).keep(&flow, id, result, 500, budget::SHOWN);
             }
+        }
+    };
+    let named = unit.clone();
+    thread::spawn(move || {
+        // its place comes back when the thread ends
+        let _place = place;
+        // Whatever stops its runs ends the canary, as a reader the bus
+        // refuses does: its status says why, and its flow may start another.
+        if let Err(e) = caught(|| {
+            follow();
+            Ok(())
+        }) {
+            *why.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(format!("the canary stopped on an error: {e}"));
+            ended.store(false, Ordering::SeqCst);
+            eprintln!("[vejas] the canary of {named} stopped on an error: {e}");
         }
     });
     Ok(json!({"ok": true, "flow": unit, "candidate_hash": candidate_hash}))
@@ -1303,7 +1317,7 @@ fn canary_start(root: &Path, file: &str, candidate_src: &str) -> Result<Value, S
 /// A canary the bus refuses a reader: it stops before it runs, so that a
 /// start on its flow is not refused as running, and its status says why.
 fn refused_a_reader(running: &AtomicBool, stop_reason: &Mutex<Option<String>>, e: &str) {
-    *stop_reason.lock().unwrap() = Some(format!("the bus refused the canary its reader: {e}"));
+    *stop_reason.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(format!("the bus refused the canary its reader: {e}"));
     running.store(false, Ordering::SeqCst);
 }
 
@@ -1311,7 +1325,7 @@ fn refused_a_reader(running: &AtomicBool, stop_reason: &Mutex<Option<String>>, e
 /// stream: it stops, and its status says why. Started again, it has a
 /// reader of its own again.
 fn lost_its_reader(running: &AtomicBool, stop_reason: &Mutex<Option<String>>, e: &str) {
-    *stop_reason.lock().unwrap() = Some(format!("the canary lost its reader: {e}"));
+    *stop_reason.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(format!("the canary lost its reader: {e}"));
     running.store(false, Ordering::SeqCst);
 }
 
@@ -1330,7 +1344,7 @@ fn canary_read(root: &Path, file: &str) -> Result<String, String> {
 /// and to put them back: never while one is masked or the answer written,
 /// so that a canary keeping its next result does not wait on a read.
 fn canary_status(all: &Mutex<Canaries>, unit: &str, scrub: &record::Shown, bytes: usize) -> String {
-    let Some((_, results)) = all.lock().unwrap().status(unit) else {
+    let Some((_, results)) = all.lock().unwrap_or_else(std::sync::PoisonError::into_inner).status(unit) else {
         return as_shown_with(json!({"running": false, "flow": unit, "events": 0}), scrub).to_string();
     };
     let again: Vec<(u64, Arc<str>, ShownResult)> = results
@@ -1338,7 +1352,7 @@ fn canary_status(all: &Mutex<Canaries>, unit: &str, scrub: &record::Shown, bytes
         .filter_map(|(seq, result)| result.again(scrub).map(|new| (seq, result.text, new)))
         .collect();
     let taken = {
-        let mut all = all.lock().unwrap();
+        let mut all = all.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if !again.is_empty() {
             all.put_back(unit, again, bytes);
         }
@@ -1357,7 +1371,7 @@ fn canary_status(all: &Mutex<Canaries>, unit: &str, scrub: &record::Shown, bytes
 fn canary_stop(root: &Path, file: &str) -> Result<Value, String> {
     let path = guard_path(root, file).ok_or("path not allowed")?;
     let unit = flow_proc_name(&path);
-    let all = canaries().lock().unwrap();
+    let all = canaries().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     match all.by_flow.get(&unit) {
         Some(c) => {
             c.running.store(false, Ordering::SeqCst);
@@ -3140,10 +3154,10 @@ fn human_http_gate(request: &tiny_http::Request, why: &str) -> Result<(), (u16, 
 /// recorded. An act the audit could not record is answered 500, as taken.
 fn hold_act(registry: &Registry, flow: Option<&str>, release: bool, actor: &str) -> Result<Value, (u16, String)> {
     let flow = flow.ok_or((400, "give the flow: {\"flow\": \"name\"}".to_string()))?;
-    let handle = registry.lock().unwrap().get(flow).cloned().ok_or((404, format!("no flow {flow}")))?;
+    let handle = registry.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(flow).cloned().ok_or((404, format!("no flow {flow}")))?;
     let holds_nothing = || (409, format!("{flow} holds no message on this instance"));
-    let generation_now = || handle.state.lock().unwrap().hold.as_ref().and_then(|h| h["generation"].as_u64());
-    let Some(hold) = handle.state.lock().unwrap().hold.clone() else {
+    let generation_now = || handle.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).hold.as_ref().and_then(|h| h["generation"].as_u64());
+    let Some(hold) = handle.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).hold.clone() else {
         return Err(holds_nothing());
     };
     let generation = hold["generation"].as_u64().unwrap_or(0);
@@ -3685,7 +3699,7 @@ fn fixture_path_for(flow_path: &Path) -> PathBuf {
 // ───────────────────────── supervision ─────────────────────────
 
 fn set_state(handle: &Handle, f: impl FnOnce(&mut ProcState)) {
-    let mut st = handle.state.lock().unwrap();
+    let mut st = handle.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     f(&mut st);
 }
 
@@ -6233,6 +6247,26 @@ mod faults {
         }
     }
 
+    /// `VEJAS_TEST_FAIL_REQUEST`: a request of the panel and API server whose
+    /// path holds this text stops on an error as its handling starts.
+    pub fn request(path: &str) {
+        panic_on("VEJAS_TEST_FAIL_REQUEST", path.as_bytes());
+    }
+
+    /// `VEJAS_TEST_FAIL_API_FLOW`: a request to an `api` flow whose body
+    /// holds this text stops on an error once its run's marks are held,
+    /// before its emits leave.
+    pub fn api_flow(body: &[u8]) {
+        panic_on("VEJAS_TEST_FAIL_API_FLOW", body);
+    }
+
+    /// `VEJAS_TEST_FAIL_API_FLOW_EMITTED`: a request to an `api` flow whose
+    /// body holds this text stops on an error once its emits are stored,
+    /// before its marks are written.
+    pub fn api_flow_emitted(body: &[u8]) {
+        panic_on("VEJAS_TEST_FAIL_API_FLOW_EMITTED", body);
+    }
+
     /// `VEJAS_TEST_PANIC_RESTORE`: the unit of this name panics as it
     /// restores its snapshot.
     pub fn restore(unit: &str) {
@@ -6906,7 +6940,7 @@ fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
                                 // delivers nothing again: the reader ends, and
                                 // the attempt with it (below).
                                 if sub.gone().is_some() {
-                                    *gone.lock().unwrap() = Some(e);
+                                    *gone.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(e);
                                     return;
                                 }
                                 eprintln!("[vejas] {name}: pull: {e}");
@@ -7047,7 +7081,7 @@ fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
                             if !RUNNING.load(Ordering::SeqCst) || handle.stop.load(Ordering::SeqCst) || lease_lost() {
                                 continue;
                             }
-                            let Some(why) = gone.lock().unwrap().take() else {
+                            let Some(why) = gone.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() else {
                                 return Err("the consumer reader stopped".into());
                             };
                             // Under a lease, the next holder deletes every
@@ -7268,7 +7302,7 @@ fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
                                     let mut tries: u32 = 0;
                                     let mut pause = Duration::from_secs(1);
                                     let waited = Instant::now();
-                                    let before = handle.state.lock().unwrap().last_error.clone();
+                                    let before = handle.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).last_error.clone();
                                     loop {
                                         for (s, h) in std::mem::take(&mut held) {
                                             let id = letter_id(&handle.spec.name, &version, &stream, s);
@@ -8153,7 +8187,7 @@ fn start_proc(registry: &Registry, spec: Spec, root: &Path) {
         probe_now: Ask::default(),
         holds: AtomicU64::new(0),
     });
-    registry.lock().unwrap().insert(spec.name.clone(), handle.clone());
+    registry.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(spec.name.clone(), handle.clone());
     let root = root.to_path_buf();
     let supervised = handle.clone();
     let spawned = thread::Builder::new().name(spec.name.clone()).spawn(move || match spec.kind {
@@ -8187,7 +8221,7 @@ fn refuse_proc(registry: &Registry, spec: Spec, why: String) {
         probe_now: Ask::default(),
         holds: AtomicU64::new(0),
     });
-    registry.lock().unwrap().insert(spec.name, handle);
+    registry.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(spec.name, handle);
 }
 
 /// Native connector instance: a manifest (`driver "..."` + literal config) run
@@ -8363,7 +8397,7 @@ fn version_watch(registry: Registry, root: PathBuf) {
             // (it then re-resolves the overlay: apply on a promote, baseline on
             // an eviction/delete).
             let target = {
-                let reg = registry.lock().unwrap();
+                let reg = registry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 reg.values()
                     .find(|handle| {
                         matches!(handle.spec.kind, Kind::Flow)
@@ -8390,7 +8424,7 @@ fn restart_unit(registry: &Registry, root: &Path, name: &str) -> bool {
     let Some(spec) = all.into_iter().find(|s| s.name == name) else {
         return false;
     };
-    if let Some(handle) = registry.lock().unwrap().get(name) {
+    if let Some(handle) = registry.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(name) {
         handle.stop.store(true, Ordering::SeqCst);
     }
     start_proc(registry, spec, root);
@@ -8521,7 +8555,7 @@ fn reload(registry: &Registry, root: &Path) -> (usize, usize, usize) {
     let mut started = 0;
     let mut stopped = 0;
     let current: HashMap<String, (bool, u64)> = {
-        let reg = registry.lock().unwrap();
+        let reg = registry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         for (name, handle) in reg.iter() {
             if !wanted.contains_key(name) && !handle.stop.load(Ordering::SeqCst) {
                 handle.stop.store(true, Ordering::SeqCst);
@@ -8539,13 +8573,13 @@ fn reload(registry: &Registry, root: &Path) -> (usize, usize, usize) {
                 name.replace([':', '.'], "_")
             );
             let said = {
-                let reg = registry.lock().unwrap();
+                let reg = registry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 match reg.get(name) {
                     Some(handle) => {
                         if !handle.stop.swap(true, Ordering::SeqCst) {
                             stopped += 1;
                         }
-                        handle.state.lock().unwrap().last_error.as_deref() == Some(why.as_str())
+                        handle.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).last_error.as_deref() == Some(why.as_str())
                     }
                     None => false,
                 }
@@ -8560,7 +8594,7 @@ fn reload(registry: &Registry, root: &Path) -> (usize, usize, usize) {
             None => true,
             Some((true, _)) => true,
             Some((false, old_mtime)) if *old_mtime != spec.mtime => {
-                if let Some(handle) = registry.lock().unwrap().get(name) {
+                if let Some(handle) = registry.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(name) {
                     handle.stop.store(true, Ordering::SeqCst);
                 }
                 stopped += 1;
@@ -8579,12 +8613,12 @@ fn reload(registry: &Registry, root: &Path) -> (usize, usize, usize) {
 // ───────────────────────── introspection ─────────────────────────
 
 fn topology_json(registry: &Registry) -> Value {
-    let reg = registry.lock().unwrap();
+    let reg = registry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut flows = Vec::new();
     let mut connectors = Vec::new();
     let mut detects = Vec::new();
     for handle in reg.values() {
-        let st = handle.state.lock().unwrap();
+        let st = handle.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut entry = json!({
             "name": handle.spec.name,
             "file": handle.spec.path.display().to_string(),
@@ -9189,6 +9223,7 @@ fn ask_agent(prompt: String) -> Result<String, String> {
     let agent = env::var("VEJAS_AGENT_CMD").unwrap_or_else(|_| "claude".into());
     let mut command = Command::new(agent);
     connectors::without_runtime_credentials(&mut command);
+    connectors::with_started_limits(&mut command);
     let out = command
         .arg("-p")
         .arg(prompt)
@@ -10025,7 +10060,7 @@ fn dlq_replay(root: &Path, registry: &Registry, seq: Option<u64>, unit: Option<&
             // unleased, else the unit's durable, else the unit's consumer
             // the server made last.
             let durable = of_unit.replace([':', '.'], "_");
-            let reading = registry.lock().unwrap().get(&of_unit).and_then(|unit| unit.state.lock().unwrap().consumer.clone());
+            let reading = registry.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&of_unit).and_then(|unit| unit.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).consumer.clone());
             let filters = match reading {
                 Some(reading) => js.consumer_filters(&stream, &reading),
                 None => match (consumer == durable).then(|| js.consumer_filters(&stream, &durable)) {
@@ -10138,7 +10173,7 @@ fn golden_from_event(root: &Path, flow_unit: &str, seq: u64) -> Result<Value, St
     // the stored input for this flow+seq (the ring keeps the full event as replay
     // fuel; /events strips it, but we read TRACES directly here)
     let event = {
-        let map = TRACES.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap();
+        let map = TRACES.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         map.get(flow_unit)
             .and_then(|ring| ring.iter().find(|e| e["seq"].as_u64() == Some(seq)))
             .and_then(|e| e.get("event").cloned())
@@ -10494,6 +10529,49 @@ fn api_event(body: &[u8], takes_unreadable: bool) -> Result<Value, String> {
     }
 }
 
+/// The marks of an `api` flow's run, held while its emits wait for the
+/// stream's answer (ADR-0039, point 4), and released when this drops. Once
+/// the emits are stored (`emitted`), the marks are the run's to keep: a run
+/// that stops before it wrote them, whatever stops it, has them written as
+/// this drops, or held for their window when they cannot be, so that the
+/// request sent again reads as seen and emits nothing twice.
+struct HeldMarks<'a> {
+    memory: &'a memory::Bucket,
+    marks: &'a [(String, Duration)],
+    emitted: bool,
+}
+
+impl<'a> HeldMarks<'a> {
+    fn hold(memory: &'a memory::Bucket, marks: &'a [(String, Duration)]) -> Self {
+        memory.hold(marks);
+        HeldMarks { memory, marks, emitted: false }
+    }
+
+    /// The run's emits are stored.
+    fn emitted(&mut self) {
+        self.emitted = true;
+    }
+
+    /// The run wrote its marks, or could not and answers so: they are held
+    /// no longer.
+    fn release(mut self) {
+        self.emitted = false;
+    }
+}
+
+impl Drop for HeldMarks<'_> {
+    fn drop(&mut self) {
+        if self.emitted {
+            let (memory, marks) = (self.memory, self.marks);
+            let written = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| memory.write(marks)));
+            if !matches!(written, Ok(Ok(()))) {
+                return;
+            }
+        }
+        self.memory.release(self.marks);
+    }
+}
+
 fn run_api_flow(
     root: &Path,
     file: &str,
@@ -10567,19 +10645,32 @@ fn run_api_flow(
     // memory.
     let marks: &[(String, Duration)] = result.as_ref().map(|ctx| ctx.marks.as_slice()).unwrap_or_default();
     let memory = (!marks.is_empty()).then(|| memory::of_api(&unit));
-    if let Some(Ok(memory)) = &memory {
-        memory.hold(marks);
-    }
+    // held until the guard drops, at the end of the answer below or as
+    // whatever stops this request unwinds it: a mark held for good would read
+    // as seen by every request after it, for its whole window
+    let mut held = match &memory {
+        Some(Ok(memory)) => Some(HeldMarks::hold(memory, marks)),
+        _ => None,
+    };
+    #[cfg(feature = "test-faults")]
+    faults::api_flow(&call.body);
     let unsent = result.as_ref().ok().and_then(|ctx| publish_emits(ctx, &hop.context()).err());
+    if result.is_ok() && unsent.is_none() {
+        if let Some(held) = held.as_mut() {
+            held.emitted();
+        }
+    }
+    #[cfg(feature = "test-faults")]
+    faults::api_flow_emitted(&call.body);
     // A mark that is not written leaves the request answered as the run
     // says: its emits are stored, and a request sent again would emit twice.
-    let remembered = match &memory {
-        Some(Ok(memory)) => {
+    let remembered = match (&memory, held) {
+        (Some(Ok(memory)), Some(held)) => {
             let written = if unsent.is_none() { memory.write(marks).err() } else { None };
-            memory.release(marks);
+            held.release();
             written
         }
-        Some(Err(e)) if unsent.is_none() => Some(e.clone()),
+        (Some(Err(e)), _) if unsent.is_none() => Some(e.clone()),
         _ => None,
     };
     if let Some(e) = &remembered {
@@ -11302,9 +11393,18 @@ fn body_error(e: &std::io::Error) -> (u16, String) {
 /// What one HTTP client may cost the panel and `api` server: the largest body
 /// (VEJAS_HTTP_MAX_BODY_BYTES, 8 MiB), how long a read, a write, a request head
 /// and a body may take (VEJAS_HTTP_TIMEOUT_SECS, 30), and the connections served
-/// at once (VEJAS_HTTP_MAX_CONNECTIONS, 512). A value that is not a number, or
-/// is 0, keeps the default; one past the cap (1 GiB, a day, 65536) is the cap.
-fn http_limits(get: impl Fn(&str) -> Option<String>) -> tiny_http::Limits {
+/// at once (VEJAS_HTTP_MAX_CONNECTIONS, 512). Within that timeout, a request's
+/// head arrives in VEJAS_HTTP_HEAD_TIMEOUT_SECS (10) from its first byte, a
+/// connection waits VEJAS_HTTP_IDLE_TIMEOUT_SECS (15) at most for a request,
+/// once accepted and after each answer, and a body pauses
+/// VEJAS_HTTP_BODY_PAUSE_SECS (10) at most. A value that is not a number, or is
+/// 0, keeps the default; one past the cap (1 GiB, a day, 65536) is the cap. The
+/// connections of one client address are bounded apart
+/// (VEJAS_HTTP_MAX_CONNECTIONS_PER_ADDRESS, half the connections; 0: none),
+/// and so are its requests in flight (`request_share`).
+/// With the runtime's limit on open files, `open_files`, the connections are
+/// no more than its descriptors hold (`connections_within`).
+fn http_limits(get: impl Fn(&str) -> Option<String>, open_files: Option<u64>) -> tiny_http::Limits {
     let num = |k: &str, cap: u64| {
         get(k).and_then(|v| v.trim().parse::<u64>().ok()).filter(|n| *n > 0).map(|n| n.min(cap))
     };
@@ -11318,7 +11418,67 @@ fn http_limits(get: impl Fn(&str) -> Option<String>) -> tiny_http::Limits {
     if let Some(n) = num("VEJAS_HTTP_MAX_CONNECTIONS", 65_536) {
         limits.max_connections = usize::try_from(n).unwrap_or(usize::MAX);
     }
+    if let Some(n) = num("VEJAS_HTTP_HEAD_TIMEOUT_SECS", 86_400) {
+        limits.head_timeout = Some(Duration::from_secs(n));
+    }
+    if let Some(n) = num("VEJAS_HTTP_IDLE_TIMEOUT_SECS", 86_400) {
+        limits.idle_timeout = Some(Duration::from_secs(n));
+    }
+    if let Some(n) = num("VEJAS_HTTP_BODY_PAUSE_SECS", 86_400) {
+        limits.body_pause_timeout = Some(Duration::from_secs(n));
+    }
+    if let Some(files) = open_files {
+        limits.max_connections = limits.max_connections.min(connections_within(files));
+    }
+    // One client address holds half the connections at most, so that it never
+    // holds them all; 0 sets no share. Behind a proxy every client comes from
+    // the proxy's address: there, 0, and the proxy bounds its clients.
+    limits.max_connections_per_address = match get("VEJAS_HTTP_MAX_CONNECTIONS_PER_ADDRESS")
+        .and_then(|v| v.trim().parse::<u64>().ok())
+    {
+        Some(n) => usize::try_from(n.min(65_536)).unwrap_or(usize::MAX),
+        None => (limits.max_connections / 2).max(1),
+    };
     limits
+}
+
+/// The descriptors the runtime keeps for its own work out of `open_files`,
+/// its limit on open files: the bus, its units, the commands they start, the
+/// files they write and the connections its connectors open. A quarter of the
+/// limit, and at least 256 (half of it at most). A runtime of 38 units, 30
+/// flows and 8 connectors, held 9 at rest and 17 while four exec commands
+/// ran: the bus is one connection (ADR-0035), and a running command holds
+/// two pipes. The rest is for commands that come in bursts and for the
+/// connections of `http-in` connectors, which their own `MAX_CONNECTIONS`
+/// bounds apart.
+fn descriptor_reserve(open_files: u64) -> u64 {
+    (open_files / 4).max(256.min(open_files / 2))
+}
+
+/// The connections the HTTP server may hold at once with `open_files`
+/// descriptors: two each (the socket and a second handle on it), out of what
+/// `descriptor_reserve` leaves; one at least.
+fn connections_within(open_files: u64) -> usize {
+    let left = open_files.saturating_sub(descriptor_reserve(open_files));
+    usize::try_from(left / 2).unwrap_or(usize::MAX).max(1)
+}
+
+/// The runtime's soft limit on open files, as it stands once raised at start
+/// (`raise_open_files`); none where it cannot be read.
+fn open_files_limit() -> Option<u64> {
+    nix::sys::resource::getrlimit(nix::sys::resource::Resource::RLIMIT_NOFILE).ok().map(|(soft, _)| soft)
+}
+
+/// The requests one client address may have in flight at once, out of
+/// `slots` (`VEJAS_HTTP_MAX_INFLIGHT`): a quarter of them, one at least, and
+/// no more than the connections the address may hold, `per_address`. With no
+/// share of connections (`VEJAS_HTTP_MAX_CONNECTIONS_PER_ADDRESS` 0), no
+/// share of requests either: 0.
+fn request_share(slots: usize, per_address: usize) -> usize {
+    match per_address {
+        0 => 0,
+        n => (slots / 4).max(1).min(n),
+    }
 }
 
 /// The headers an `api` flow is given unasked (ADR-0039): what the request
@@ -11422,6 +11582,8 @@ fn qparam<'a>(url: &'a str, key: &str) -> Option<String> {
 }
 
 fn handle_request(mut request: tiny_http::Request, registry: Registry, root: PathBuf) {
+    #[cfg(feature = "test-faults")]
+    faults::request(request.url());
     let method = request.method().clone();
     let url = request.url().to_string();
     let path_only = url.split('?').next().unwrap_or("").to_string();
@@ -11633,7 +11795,7 @@ fn handle_request(mut request: tiny_http::Request, registry: Registry, root: Pat
             // the supervision registry; counters & histograms from the metrics
             // module accumulated on the flow hot path.
             let gauges: Vec<(String, String, u64)> = {
-                let reg = registry.lock().unwrap();
+                let reg = registry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 reg.values()
                     .map(|h| {
                         let kind = match h.spec.kind {
@@ -11641,7 +11803,7 @@ fn handle_request(mut request: tiny_http::Request, registry: Registry, root: Pat
                             Kind::Flow => "flow",
                             Kind::Detect => "detect",
                         };
-                        let restarts = h.state.lock().unwrap().restarts;
+                        let restarts = h.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).restarts;
                         (h.spec.name.clone(), kind.to_string(), restarts)
                     })
                     .collect()
@@ -12289,7 +12451,18 @@ fn agent_inflight_refusal(agent_max: usize, slots: usize) -> String {
 }
 
 fn serve_http(registry: Registry, root: PathBuf, addr: String) {
-    let limits = http_limits(|k| env::var(k).ok());
+    let open_files = open_files_limit();
+    let limits = http_limits(|k| env::var(k).ok(), open_files);
+    let asked = http_limits(|k| env::var(k).ok(), None).max_connections;
+    if let Some(files) = open_files.filter(|_| limits.max_connections < asked) {
+        eprintln!(
+            "[vejas] http server: {} connections at most, of the {asked} asked: the limit on open files is {files}, \
+             two descriptors a connection, {} kept for the rest of the runtime",
+            limits.max_connections,
+            descriptor_reserve(files)
+        );
+    }
+    let per_address = limits.max_connections_per_address;
     let server = match tiny_http::ConfigListenAddr::from_socket_addrs(addr.as_str())
         .map_err(Into::into)
         .and_then(|listen| tiny_http::Server::new(tiny_http::ServerConfig { addr: listen, ssl: None, limits }))
@@ -12316,6 +12489,13 @@ fn serve_http(registry: Registry, root: PathBuf, addr: String) {
     // never the last slot (ADR-0045 point 7). The start refused any other value.
     let agent_max = agent_share(max_inflight, agent_inflight_set(max_inflight).unwrap_or(AGENT_INFLIGHT_DEFAULT));
     let agent_inflight = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    // One client address holds its share of the requests in flight, as it
+    // holds its share of the connections: a request that waits on its body
+    // holds its slot meanwhile. A request on a credential of the runtime is
+    // not counted: the operator's and the person's are theirs to spend, and
+    // the agent's have a share of their own, which leaves a slot to the
+    // others (ADR-0045 point 7) whatever address they come from.
+    let by_address = tiny_http::ByAddress::new(request_share(max_inflight, per_address));
     for request in server.incoming_requests() {
         // This thread dispatches: it never writes to a client, which a client
         // that does not read could make it wait on. Each request, a 503
@@ -12326,6 +12506,10 @@ fn serve_http(registry: Registry, root: PathBuf, addr: String) {
         // at most VEJAS_HTTP_MAX_CONNECTIONS, each held at most the timeout.
         let agent = agent_token().is_some_and(|token| bearer_authorized(&request, &token));
         let named = agent.then(|| format!("{} {}", request.method(), request.url().split('?').next().unwrap_or("")));
+        let from = request.remote_addr().copied();
+        let credentialed = agent
+            || approval_authorized(&request)
+            || write_token().is_some_and(|token| bearer_authorized(&request, &token));
         let request = Unanswered(Some(request));
         let agent_slot = if agent {
             let Some(slot) = connectors::Slot::try_take(&agent_inflight, agent_max) else {
@@ -12336,6 +12520,15 @@ fn serve_http(registry: Registry, root: PathBuf, addr: String) {
         } else {
             None
         };
+        let Some(address_slot) = (if credentialed { Some(None) } else { by_address.take(from).map(Some) }) else {
+            metrics::inc_rejected("panel");
+            let why = format!(
+                "this client's address has {} requests in flight, as many as one address may",
+                by_address.max()
+            );
+            refuse_request(request, 429, why, named);
+            continue;
+        };
         let Some(slot) = connectors::Slot::try_take(&inflight, max_inflight) else {
             metrics::inc_rejected("panel");
             refuse_request(request, 503, "too many requests in flight".into(), named);
@@ -12344,10 +12537,10 @@ fn serve_http(registry: Registry, root: PathBuf, addr: String) {
         let registry = registry.clone();
         let root = root.clone();
         let spawned = thread::Builder::new().name("http-request".into()).spawn(move || {
-            let _slots = (slot, agent_slot);
+            let _slots = (slot, agent_slot, address_slot);
             let mut request = request;
             if let Some(request) = request.0.take() {
-                handle_request(request, registry, root)
+                handle_contained(request, registry, root)
             }
         });
         if let Err(e) = spawned {
@@ -12357,6 +12550,150 @@ fn serve_http(registry: Registry, root: PathBuf, addr: String) {
         if !RUNNING.load(Ordering::SeqCst) {
             break;
         }
+    }
+}
+
+/// One request, handled so that whatever stops its handling ends that request
+/// alone, the MCP calls, the `api` flows and the shown runs (time travel,
+/// replay, preview) included: it is answered 500 when it was not answered yet
+/// (a request dropped unanswered answers so), counted in
+/// `vejas_http_requests_failed_total`, and the log has one line for it, with
+/// where its handling stopped (`one_line_per_request`). What it held is given
+/// back as it unwinds: its slots, the marks of its run (`HeldMarks`), and the
+/// locks it held, which every reader takes as they are.
+fn handle_contained(request: tiny_http::Request, registry: Registry, root: PathBuf) {
+    let named = request_named(request.method().as_str(), request.url());
+    IN_REQUEST.with(|r| *r.borrow_mut() = Some(InRequest::default()));
+    let handled = caught(|| {
+        handle_request(request, registry, root);
+        Ok(())
+    });
+    let stopped = IN_REQUEST.with(|r| r.borrow_mut().take()).and_then(|r| r.stopped);
+    match (handled, stopped) {
+        (Err(why), at) => {
+            metrics::inc_http_failed();
+            match at {
+                Some(at) => eprintln!("[vejas] {named}: the request failed at {at}"),
+                None => eprintln!("[vejas] {named}: the request failed: {}", one_line(&why)),
+            }
+        }
+        // an error its handling caught itself, and answered
+        (Ok(_), Some(at)) => eprintln!("[vejas] {named}: its handling caught an error at {at}"),
+        (Ok(_), None) => {}
+    }
+}
+
+/// A request being handled, on its thread (`handle_contained`): where its
+/// handling last stopped on an error, and why.
+#[derive(Default)]
+struct InRequest {
+    stopped: Option<String>,
+}
+
+thread_local! {
+    static IN_REQUEST: std::cell::RefCell<Option<InRequest>> = const { std::cell::RefCell::new(None) };
+}
+
+/// What stops the handling of a request is said once, on the line
+/// `handle_contained` writes for that request; on the runtime's other threads,
+/// as the standard library says it.
+fn one_line_per_request() {
+    let report = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let kept = IN_REQUEST
+            .try_with(|r| match r.try_borrow_mut() {
+                Ok(mut r) => match r.as_mut() {
+                    Some(r) => {
+                        let at = info.location().map_or_else(|| "an unknown place".to_string(), ToString::to_string);
+                        r.stopped = Some(format!("{at}: {}", one_line(info.payload_as_str().unwrap_or("an error"))));
+                        true
+                    }
+                    None => false,
+                },
+                Err(_) => false,
+            })
+            .unwrap_or(false);
+        if !kept {
+            report(info);
+        }
+    }));
+}
+
+/// A text for one line of the log: control characters escaped, 500
+/// characters at most.
+fn one_line(text: &str) -> String {
+    let mut line: String = text.chars().flat_map(char::escape_debug).take(501).collect();
+    if line.chars().count() > 500 {
+        line = line.chars().take(500).collect();
+        line.push('…');
+    }
+    line
+}
+
+/// A request as the log names it: its method and its path, without the query,
+/// which may carry a credential, control characters escaped, 200 characters
+/// at most.
+fn request_named(method: &str, url: &str) -> String {
+    let path = url.split('?').next().unwrap_or("");
+    let mut named: String = format!("{method} {path}").chars().flat_map(char::escape_debug).take(201).collect();
+    if named.chars().count() > 200 {
+        named = named.chars().take(200).collect();
+        named.push('…');
+    }
+    named
+}
+
+/// What the HTTP server (the vendored tiny_http) reports as a warning or an
+/// error goes to the runtime's log: a failure of its accept loop, a
+/// connection it closes at a bound, a connection the system gives no thread.
+/// The accept loop logs each kind a line at most every 10 s, with how many
+/// were not logged since. What other crates log through `log` stays out.
+struct HttpServerLog;
+
+impl log::Log for HttpServerLog {
+    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+        metadata.level() <= log::Level::Warn && metadata.target().starts_with("tiny_http")
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        if self.enabled(record.metadata()) {
+            eprintln!("[vejas] http server: {}", record.args());
+        }
+    }
+
+    fn flush(&self) {}
+}
+
+static HTTP_SERVER_LOG: HttpServerLog = HttpServerLog;
+
+fn http_server_log() {
+    if log::set_logger(&HTTP_SERVER_LOG).is_ok() {
+        log::set_max_level(log::LevelFilter::Warn);
+    }
+}
+
+/// Raise the soft limit on open files to the hard one, and say both. Each
+/// connection the panel and API server serves takes two descriptors, so its
+/// 512 connections alone reach 1024, the soft limit a service or a container
+/// often gets. The commands the runtime starts get the limit it started with
+/// (`connectors::with_started_limits`).
+#[cfg(target_os = "linux")]
+fn raise_open_files() {
+    use nix::sys::resource::{getrlimit, setrlimit, Resource};
+    match getrlimit(Resource::RLIMIT_NOFILE) {
+        Err(e) => eprintln!("[vejas] open files: the limits could not be read: {e}"),
+        Ok((soft, hard)) if soft >= hard => {
+            eprintln!("[vejas] open files: soft limit {soft}, hard limit {hard}")
+        }
+        Ok((soft, hard)) => match setrlimit(Resource::RLIMIT_NOFILE, hard, hard) {
+            Ok(()) => {
+                connectors::started_with_open_files(soft, hard);
+                eprintln!("[vejas] open files: soft limit {soft} raised to the hard limit {hard}")
+            }
+            Err(e) => eprintln!(
+                "[vejas] open files: soft limit {soft}, hard limit {hard}: the soft limit could not be raised: {e}"
+            ),
+        },
     }
 }
 
@@ -12610,6 +12947,13 @@ fn main() {
         }
     }
 
+    // what the HTTP server reports goes to this log, a request that fails
+    // has one line in it; the open files it may hold, with both limits said
+    http_server_log();
+    one_line_per_request();
+    #[cfg(target_os = "linux")]
+    raise_open_files();
+
     // Traces to an OTLP collector iff OTEL_EXPORTER_OTLP_ENDPOINT is set; metrics
     // are always scrapeable at GET /metrics. No-op (no thread) when unset.
     metrics::otlp_init();
@@ -12681,7 +13025,7 @@ fn main() {
     while RUNNING.load(Ordering::SeqCst) {
         thread::sleep(Duration::from_millis(300));
     }
-    let reg = registry.lock().unwrap();
+    let reg = registry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     for handle in reg.values() {
         handle.stop.store(true, Ordering::SeqCst);
     }
@@ -14950,6 +15294,7 @@ mod http_limits_tests {
             max_body_bytes: max_body,
             timeout: Some(Duration::from_millis(timeout_ms)),
             max_connections: 64,
+            ..tiny_http::Limits::default()
         }
     }
 
@@ -15004,6 +15349,17 @@ mod http_limits_tests {
     }
 
     #[test]
+    fn a_failed_request_is_named_by_its_method_and_path_alone() {
+        assert_eq!(request_named("GET", "/dlq?token=s3cr3t"), "GET /dlq");
+        assert_eq!(request_named("POST", "/api/a\nb"), "POST /api/a\\nb");
+        let long = request_named("GET", &format!("/{}", "x".repeat(400)));
+        assert_eq!(long.chars().count(), 201);
+        assert!(long.ends_with('…'), "{long}");
+        assert_eq!(one_line("a\nb\u{7}"), "a\\nb\\u{7}");
+        assert_eq!(one_line(&"y".repeat(600)).chars().count(), 501);
+    }
+
+    #[test]
     fn the_limits_come_from_the_environment() {
         let env: HashMap<&str, &str> = [
             ("VEJAS_HTTP_MAX_BODY_BYTES", "1024"),
@@ -15011,14 +15367,104 @@ mod http_limits_tests {
             ("VEJAS_HTTP_MAX_CONNECTIONS", "nope"),
         ]
         .into();
-        let l = http_limits(|k| env.get(k).map(|v| v.to_string()));
+        let l = http_limits(|k| env.get(k).map(|v| v.to_string()), None);
         assert_eq!(l.max_body_bytes, 1024);
         assert_eq!(l.timeout, Some(Duration::from_secs(3)));
         assert_eq!(l.max_connections, tiny_http::Limits::default().max_connections);
-        let d = http_limits(|_| None);
+        let d = http_limits(|_| None, None);
         assert_eq!(d.max_body_bytes, 8 * 1024 * 1024);
         assert_eq!(d.timeout, Some(Duration::from_secs(30)));
-        assert_eq!(http_limits(|_| Some("0".into())).max_body_bytes, d.max_body_bytes);
+        assert_eq!(http_limits(|_| Some("0".into()), None).max_body_bytes, d.max_body_bytes);
+        // a head in 10 s, an idle connection for 15 s, half the connections
+        // for one address
+        assert_eq!(d.head_timeout, Some(Duration::from_secs(10)));
+        assert_eq!(d.idle_timeout, Some(Duration::from_secs(15)));
+        assert_eq!(d.max_connections_per_address, 256);
+        let env: HashMap<&str, &str> = [
+            ("VEJAS_HTTP_HEAD_TIMEOUT_SECS", "4"),
+            ("VEJAS_HTTP_IDLE_TIMEOUT_SECS", "6"),
+            ("VEJAS_HTTP_MAX_CONNECTIONS", "40"),
+        ]
+        .into();
+        let l = http_limits(|k| env.get(k).map(|v| v.to_string()), None);
+        assert_eq!(l.head_timeout, Some(Duration::from_secs(4)));
+        assert_eq!(l.idle_timeout, Some(Duration::from_secs(6)));
+        assert_eq!(l.max_connections_per_address, 20, "half of the connections");
+        let per = |v: &str| http_limits(|k| (k == "VEJAS_HTTP_MAX_CONNECTIONS_PER_ADDRESS").then(|| v.to_string()), None);
+        assert_eq!(per("8").max_connections_per_address, 8);
+        assert_eq!(per("0").max_connections_per_address, 0, "0 sets no share");
+        assert_eq!(per("nope").max_connections_per_address, 256);
+        // a body pauses 10 s at most
+        assert_eq!(d.body_pause_timeout, Some(Duration::from_secs(10)));
+        let pause = http_limits(|k| (k == "VEJAS_HTTP_BODY_PAUSE_SECS").then(|| "3".to_string()), None);
+        assert_eq!(pause.body_pause_timeout, Some(Duration::from_secs(3)));
+    }
+
+    #[test]
+    fn the_connections_fit_the_limit_on_open_files() {
+        // two descriptors a connection, a reserve of a quarter, 256 at least
+        assert_eq!(descriptor_reserve(1024), 256);
+        assert_eq!(connections_within(1024), 384);
+        assert_eq!(descriptor_reserve(512), 256);
+        assert_eq!(connections_within(512), 128);
+        assert_eq!(descriptor_reserve(200), 100);
+        assert_eq!(connections_within(200), 50);
+        assert_eq!(connections_within(4096), 1536);
+        assert_eq!(connections_within(1), 1);
+        let fit = |files: u64| http_limits(|_| None, Some(files));
+        // the default of 512 holds from 1365 descriptors on
+        assert_eq!(fit(1365).max_connections, 512);
+        assert_eq!(fit(1364).max_connections, 511);
+        assert_eq!(fit(524_288).max_connections, 512);
+        // below, fewer connections, and the share of one address follows
+        let l = fit(1024);
+        assert_eq!((l.max_connections, l.max_connections_per_address), (384, 192));
+        // a share set stays as set
+        let set = http_limits(|k| (k == "VEJAS_HTTP_MAX_CONNECTIONS_PER_ADDRESS").then(|| "100".to_string()), Some(1024));
+        assert_eq!((set.max_connections, set.max_connections_per_address), (384, 100));
+    }
+
+    #[test]
+    fn one_address_holds_a_quarter_of_the_request_slots() {
+        assert_eq!(request_share(256, 256), 64);
+        assert_eq!(request_share(256, 8), 8, "no more than its connections");
+        assert_eq!(request_share(2, 256), 1, "one at least");
+        assert_eq!(request_share(256, 0), 0, "no share of connections, none of requests");
+        let slots = tiny_http::ByAddress::new(request_share(8, 4));
+        let one: SocketAddr = "127.0.0.1:5000".parse().unwrap();
+        let other: SocketAddr = "127.0.0.2:5000".parse().unwrap();
+        let first = slots.take(Some(one)).unwrap();
+        let _second = slots.take(Some(one)).unwrap();
+        assert!(slots.take(Some(one)).is_none(), "a third from the same address");
+        assert!(slots.take(Some(other)).is_some(), "another address has its own");
+        drop(first);
+        assert!(slots.take(Some(one)).is_some(), "a slot given back is taken again");
+    }
+
+    #[test]
+    fn a_body_that_stops_coming_is_408_at_its_pause_bound() {
+        let mut l = limits(8192, 10_000);
+        l.body_pause_timeout = Some(Duration::from_millis(400));
+        let addr = serve(l, echo_len);
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(8))).unwrap();
+        let start = Instant::now();
+        s.write_all(b"POST /x HTTP/1.1\r\nHost: x\r\nContent-Length: 4000\r\n\r\n0123456789").unwrap();
+        let mut out = String::new();
+        let _ = s.read_to_string(&mut out);
+        assert!(out.starts_with("HTTP/1.1 408"), "{out}");
+        assert!(start.elapsed() < Duration::from_secs(3), "{:?}", start.elapsed());
+        // a body that keeps coming, a byte well within each pause, is read whole
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(8))).unwrap();
+        s.write_all(b"POST /x HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: 2000\r\n\r\n").unwrap();
+        for _ in 0..8 {
+            s.write_all(&[b'a'; 250]).unwrap();
+            thread::sleep(Duration::from_millis(150));
+        }
+        let mut out = String::new();
+        let _ = s.read_to_string(&mut out);
+        assert!(out.starts_with("HTTP/1.1 200") && out.ends_with("2000"), "{out}");
     }
 
     #[test]
@@ -15300,7 +15746,7 @@ mod http_limits_tests {
 
     #[test]
     fn the_limits_are_capped() {
-        let l = http_limits(|_| Some(u64::MAX.to_string()));
+        let l = http_limits(|_| Some(u64::MAX.to_string()), None);
         assert_eq!(l.timeout, Some(Duration::from_secs(86_400)));
         assert_eq!(l.max_body_bytes, 1 << 30);
         assert_eq!(l.max_connections, 65_536);

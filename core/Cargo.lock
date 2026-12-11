@@ -1830,6 +1830,7 @@ dependencies = [
  "ctrlc",
  "fnv",
  "libc",
+ "log",
  "lz4_flex",
  "nix",
  "regex",

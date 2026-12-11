@@ -1727,7 +1727,11 @@ impl Scrub {
                 // so many would cost the square of the text
                 found_so_far += 1;
                 if found_so_far > CREDENTIALS_MAX {
-                    cuts.push(Cut { start: c.start, end: bytes.len(), with: With::Masked });
+                    // the rest of the text, when there is any: a value that
+                    // starts where the text ends has nothing to mask
+                    if c.start < bytes.len() {
+                        cuts.push(Cut { start: c.start, end: bytes.len(), with: With::Masked });
+                    }
                     return;
                 }
                 if c.end > c.start {
@@ -1774,8 +1778,14 @@ impl Scrub {
             let mut found = Vec::new();
             self.pair_cuts(&read, cut, &mut found);
             for c in found {
-                let end = if c.end >= view.spans.len() { text.len() } else { view.spans[c.end - 1].1 };
-                cuts.push(Cut { start: view.spans[c.start].0, end, with: With::Masked });
+                // a cut of the reading covers the bytes it was read from; one
+                // that starts where the reading ends covers none
+                let Some(&(start, _)) = view.spans.get(c.start) else { continue };
+                let end = match c.end.checked_sub(1).and_then(|last| view.spans.get(last)) {
+                    Some(&(_, end)) if c.end < view.spans.len() => end,
+                    _ => text.len(),
+                };
+                cuts.push(Cut { start, end, with: With::Masked });
             }
         }
         if cuts.is_empty() {
@@ -5670,5 +5680,33 @@ mod tests {
             serde_json::from_str::<Value>(&out).unwrap_or_else(|e| panic!("round {round}, not JSON ({e}): {out}"));
             assert!(!out.contains("s3cr3t-value"), "round {round}: {out}");
         }
+    }
+
+    /// A text with an escape, so that it is read once more with the escape
+    /// read, and past `CREDENTIALS_MAX` credential pairs, the last of which
+    /// has an empty value where the text ends.
+    fn past_the_credential_bound() -> String {
+        format!("%41{} password=", " password=1".repeat(CREDENTIALS_MAX))
+    }
+
+    #[test]
+    fn past_the_credential_bound_an_empty_last_value_masks_the_rest() {
+        let text = past_the_credential_bound();
+        let shown = Scrub::new().scrubbed(&text, false).into_owned();
+        assert!(shown.contains(MASKED), "{shown}");
+        assert!(!shown.contains("password=1 password=1"), "{shown}");
+    }
+
+    #[test]
+    fn a_payload_past_the_credential_bound_is_recorded() {
+        let payload = json!({ "a": past_the_credential_bound() }).to_string();
+        let hop = rendered(&span(), with_input(payload.as_bytes()), &[]);
+        assert!(hop["input"]["a"].is_string(), "{hop}");
+    }
+
+    #[test]
+    fn a_text_past_the_credential_bound_is_shown() {
+        let shown = Shown(Arc::new(Scrub::new())).text(&past_the_credential_bound(), false);
+        assert!(shown.contains(MASKED), "{shown}");
     }
 }

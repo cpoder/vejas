@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use std::io::{self, Read};
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, ExitStatus, Output};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 use nix::errno::Errno;
 use nix::sys::signal::{killpg, Signal};
@@ -32,15 +32,71 @@ pub fn without_runtime_credentials(cmd: &mut std::process::Command) {
     }
 }
 
+/// The limits on open files the runtime started with, soft and hard, once it
+/// raised its soft limit for its own connections (`raise_open_files` in
+/// main.rs).
+static STARTED_OPEN_FILES: OnceLock<(u64, u64)> = OnceLock::new();
+
+/// Note the limits on open files the runtime started with, before it raises
+/// its own: the commands it starts get the soft one back (`shell`,
+/// `with_started_limits`).
+pub fn started_with_open_files(soft: u64, hard: u64) {
+    let _ = STARTED_OPEN_FILES.set((soft, hard));
+}
+
+/// A program the runtime starts itself, the agent CLI, gets the soft limit
+/// on open files the runtime started with, not the one it raised for its own
+/// connections: a program that uses select() or closes every descriptor up to
+/// its limit counts on that one. The limit is set between fork and exec,
+/// which makes the standard library fork the runtime, at a cost that grows
+/// with its memory: fit for a program started now and then. The commands of
+/// the exec drivers, started for every message, get it from their shell
+/// (`shell`).
+pub fn with_started_limits(cmd: &mut Command) {
+    #[cfg(target_os = "linux")]
+    if let Some(&(soft, hard)) = STARTED_OPEN_FILES.get() {
+        // SAFETY: the closure runs in the child between fork and exec, where
+        // only async-signal-safe calls may be made: setrlimit is one, and the
+        // closure allocates nothing and takes no lock. Lowering a soft limit
+        // to one at most the hard limit does not fail; were it to, the
+        // command would still start, with the runtime's limit.
+        unsafe {
+            cmd.pre_exec(move || {
+                let _ = nix::sys::resource::setrlimit(nix::sys::resource::Resource::RLIMIT_NOFILE, soft, hard);
+                Ok(())
+            });
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = cmd;
+}
+
 /// `sh -c <cmd>` for an exec driver, in a process group of its own. The group
 /// holds the shell and every process the command starts: both sides of a
 /// pipeline, and the program that dash runs as its child instead of
-/// becoming it. `Group` stops it whole.
+/// becoming it. `Group` stops it whole. The shell sets the soft limit on open
+/// files back to the one the runtime started with before it runs the command
+/// (`with_started_soft_limit`), so the command is spawned with no closure
+/// between fork and exec: the standard library uses `posix_spawn`, whose cost
+/// does not grow with the runtime's memory.
 pub(super) fn shell(cmd: &str) -> Command {
+    let soft = STARTED_OPEN_FILES.get().map(|&(soft, _)| soft);
     let mut child = Command::new("sh");
-    child.arg("-c").arg(cmd).process_group(0);
+    child.arg("-c").arg(with_started_soft_limit(cmd, soft)).process_group(0);
     without_runtime_credentials(&mut child);
     child
+}
+
+/// The script `shell` runs: `cmd`, after the shell set its soft limit on open
+/// files to `soft`, the one the runtime started with, when it raised its
+/// own. A shell that cannot set it runs the command all the same, with the
+/// runtime's, and says nothing. The command stays on the script's first line,
+/// so what the shell says of it names the same line.
+fn with_started_soft_limit(cmd: &str, soft: Option<u64>) -> String {
+    match soft {
+        Some(soft) if soft < u64::MAX => format!("ulimit -S -n {soft} 2>/dev/null; {cmd}"),
+        _ => cmd.to_string(),
+    }
 }
 
 /// The groups of the commands that run, by the id of their shell, which
@@ -231,6 +287,80 @@ mod tests {
         // seen, and not reaped: the group's id is still its own
         assert_eq!(group.ended(), Some(Some(4)));
         assert_eq!(group.wait().unwrap().code(), Some(4));
+    }
+
+    /// How many times the test's own thread forked: a fork runs the handlers
+    /// `pthread_atfork` registers, in the thread that forks; `posix_spawn`
+    /// runs none.
+    #[cfg(target_os = "linux")]
+    mod forks {
+        use std::cell::Cell;
+        use std::sync::Once;
+
+        thread_local! {
+            static FORKS: Cell<u64> = const { Cell::new(0) };
+        }
+
+        extern "C" fn counted() {
+            let _ = FORKS.try_with(|n| n.set(n.get() + 1));
+        }
+
+        pub(super) fn of_this_thread() -> u64 {
+            static REGISTERED: Once = Once::new();
+            REGISTERED.call_once(|| {
+                // SAFETY: the handler touches a counter of the thread that
+                // forks, initialised without allocation, and nothing else.
+                let registered = unsafe { libc::pthread_atfork(Some(counted), None, None) };
+                assert_eq!(registered, 0, "pthread_atfork");
+            });
+            FORKS.with(Cell::get)
+        }
+    }
+
+    /// The limits on open files the tests give as the runtime's at start:
+    /// the soft one half the test's own, so that a command that reads it
+    /// reads what its shell set, not what it inherited.
+    #[cfg(target_os = "linux")]
+    fn started_limits() -> (u64, u64) {
+        static STARTED: OnceLock<(u64, u64)> = OnceLock::new();
+        *STARTED.get_or_init(|| {
+            use nix::sys::resource::{getrlimit, Resource};
+            let (soft, hard) = getrlimit(Resource::RLIMIT_NOFILE).unwrap();
+            let started = (soft.min(1 << 20) / 2).max(64).min(hard);
+            started_with_open_files(started, hard);
+            (started, hard)
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_exec_command_is_spawned_with_no_fork_of_the_runtime() {
+        let _ = started_limits();
+        let before = forks::of_this_thread();
+        let mut group = Group::spawn(shell("exit 0").stdin(Stdio::null())).unwrap();
+        assert!(group.wait().unwrap().success());
+        assert_eq!(forks::of_this_thread(), before, "the command was started by a fork of the runtime");
+        // the count sees a fork: a closure between fork and exec makes one
+        let mut forked = Command::new("true");
+        // SAFETY: the closure calls nothing.
+        unsafe {
+            forked.pre_exec(|| Ok(()));
+        }
+        assert!(forked.status().unwrap().success());
+        assert_eq!(forks::of_this_thread(), before + 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_exec_command_has_the_soft_limit_the_runtime_started_with() {
+        let (soft, hard) = started_limits();
+        let out = shell("grep 'Max open files' /proc/self/limits").output().unwrap();
+        let line = String::from_utf8_lossy(&out.stdout);
+        let limits: Vec<&str> = line.split_whitespace().skip(3).take(2).collect();
+        assert_eq!(limits, [soft.to_string(), hard.to_string()], "{line}");
+        // the script keeps the command on its first line
+        assert_eq!(with_started_soft_limit("echo $0", Some(512)), "ulimit -S -n 512 2>/dev/null; echo $0");
+        assert_eq!(with_started_soft_limit("echo $0", None), "echo $0");
     }
 
     #[test]

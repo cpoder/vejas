@@ -16,12 +16,15 @@ pub(crate) enum Stream {
     Https(SslStream),
 }
 
-impl Clone for Stream {
-    fn clone(&self) -> Self {
+impl Stream {
+    /// Vejas patch: a second handle on the same socket, or the error that
+    /// kept the system from making one (no descriptor left, `EMFILE`). The
+    /// accept loop then closes that connection and goes on accepting.
+    fn try_clone(&self) -> IoResult<Stream> {
         match self {
-            Stream::Http(tcp_stream) => Stream::Http(tcp_stream.try_clone().unwrap()),
+            Stream::Http(tcp_stream) => tcp_stream.try_clone().map(Stream::Http),
             #[cfg(any(feature = "ssl-openssl", feature = "ssl-rustls"))]
-            Stream::Https(ssl_stream) => Stream::Https(ssl_stream.clone()),
+            Stream::Https(ssl_stream) => Ok(Stream::Https(ssl_stream.clone())),
         }
     }
 }
@@ -129,20 +132,24 @@ const MIN_WRITE_RATE: u64 = 16 * 1024;
 ///
 /// A read waits at most until the read deadline the connection set (for the
 /// request head and body together), never past it: the socket's timeout is
-/// set to what is left before each read. A write (a response, up to its
-/// flush) may take the timeout plus one second per `MIN_WRITE_RATE` bytes
-/// that have left the socket since it began, in all, however it is spread.
-/// What has left is what was written, less what the socket still holds
-/// (`Connection::unsent`), so a client that takes nothing in gets the
-/// timeout, however much the server's kernel took. Where the socket does not
-/// say what it holds (over TLS, or off Linux), what was written counts. Each
-/// read and write also waits at most the timeout. Over TLS, only the
-/// socket's own timeouts apply.
+/// set to what is left before each read. While a body is read, each read
+/// also waits at most the body's pause bound for its first byte. A write (a
+/// response, up to its flush) may take the timeout plus one second per
+/// `MIN_WRITE_RATE` bytes that have left the socket since it began, in all,
+/// however it is spread. What has left is what was written, less what the
+/// socket still holds (`Connection::unsent`), so a client that takes nothing
+/// in gets the timeout, however much the server's kernel took. Where the
+/// socket does not say what it holds (over TLS, or off Linux), what was
+/// written counts. Each read and write also waits at most the timeout. Over
+/// TLS, only the socket's own timeouts apply.
 pub(crate) struct Clock {
     base: Instant,
     timeout: Option<Duration>,
     /// nanoseconds after `base`, plus one; 0: none
     read_by: AtomicU64,
+    /// the longest one read waits, in nanoseconds plus one; 0: no bound of
+    /// its own
+    read_pause: AtomicU64,
     /// when the write in progress began (as above); 0: none
     write_from: AtomicU64,
     written: AtomicU64,
@@ -168,6 +175,7 @@ impl Clock {
             base: Instant::now(),
             timeout,
             read_by: AtomicU64::new(0),
+            read_pause: AtomicU64::new(0),
             write_from: AtomicU64::new(0),
             written: AtomicU64::new(0),
             held_from: AtomicU64::new(0),
@@ -192,8 +200,19 @@ impl Clock {
         let by = d
             .or(self.timeout)
             .and_then(|d| Instant::now().checked_add(d));
-        self.read_by.store(by.map_or(0, |b| self.stamp(b)), Ordering::SeqCst);
+        self.read_until(by, None);
         by
+    }
+
+    /// Reads from now on must be done by `by` (none: no deadline of their
+    /// own), and each waits at most `pause` for its first byte (none: no
+    /// bound of its own).
+    pub(crate) fn read_until(&self, by: Option<Instant>, pause: Option<Duration>) {
+        self.read_by.store(by.map_or(0, |b| self.stamp(b)), Ordering::SeqCst);
+        let pause = pause.map_or(0, |p| {
+            u64::try_from(p.as_nanos()).unwrap_or(u64::MAX - 1).saturating_add(1)
+        });
+        self.read_pause.store(pause, Ordering::SeqCst);
     }
 
     /// What a read may still wait; past the deadline, `TimedOut`.
@@ -205,7 +224,11 @@ impl Clock {
             },
             None => None,
         };
-        Ok(min_some(left, self.timeout))
+        let pause = match self.read_pause.load(Ordering::SeqCst) {
+            0 => None,
+            n => Some(Duration::from_nanos(n - 1)),
+        };
+        Ok(min_some(min_some(left, self.timeout), pause))
     }
 
     /// What a write may still wait; past the allowance, `TimedOut`. `unsent`
@@ -260,16 +283,20 @@ fn timed_out(e: IoError) -> IoError {
 }
 
 impl RefinedTcpStream {
+    /// The read half and the write half of a connection.
+    ///
+    /// Vejas patch: an error when the socket cannot be duplicated (see
+    /// `Stream::try_clone`).
     pub(crate) fn new<S>(
         stream: S,
         clock: Option<Arc<Clock>>,
-    ) -> (RefinedTcpStream, RefinedTcpStream)
+    ) -> IoResult<(RefinedTcpStream, RefinedTcpStream)>
     where
         S: Into<Stream>,
     {
         let stream: Stream = stream.into();
 
-        let (read, write) = (stream.clone(), stream);
+        let (read, write) = (stream.try_clone()?, stream);
 
         let read = RefinedTcpStream {
             stream: read,
@@ -285,7 +312,7 @@ impl RefinedTcpStream {
             clock,
         };
 
-        (read, write)
+        Ok((read, write))
     }
 
     /// Returns true if this struct wraps around a secure connection.
@@ -458,7 +485,7 @@ mod tests {
         let (server, _) = listener.accept().unwrap();
         let timeout = Duration::from_secs(1);
         let (_read, mut write) =
-            RefinedTcpStream::new(Connection::from(server), Some(Clock::new(Some(timeout))));
+            RefinedTcpStream::new(Connection::from(server), Some(Clock::new(Some(timeout)))).unwrap();
         let chunk = vec![b'x'; 64 * 1024];
         let (start, mut written) = (Instant::now(), 0u64);
         // A response's writers write again after a write fails (a flush on

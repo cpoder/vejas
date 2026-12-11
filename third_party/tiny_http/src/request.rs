@@ -3,6 +3,7 @@ use std::io::{self, Cursor, ErrorKind, Read, Write};
 
 use std::fmt;
 use std::net::SocketAddr;
+use std::panic::{self, AssertUnwindSafe};
 use std::str::FromStr;
 
 use std::sync::mpsc::Sender;
@@ -77,13 +78,21 @@ pub struct Request {
 
     // Vejas patch: set to close the connection instead of draining the body
     abandon: Abandon,
+
+    // Vejas patch: where what is left of the body goes when the request drops
+    leftover: Option<Sender<Leftover>>,
 }
+
+/// Vejas patch: what a request leaves of its body when it drops, sent to its
+/// connection's thread, which drains it there (`BodyGuard` drains on drop).
+pub(crate) type Leftover = Option<Box<dyn Read + Send + 'static>>;
 
 /// Vejas patch: the bounds on one request's body (see util/body_guard.rs).
 pub(crate) struct BodyLimits {
     pub(crate) max: usize,
     pub(crate) deadline: Option<Instant>,
     pub(crate) abandon: Abandon,
+    pub(crate) leftover: Option<Sender<Leftover>>,
 }
 
 impl BodyLimits {
@@ -93,6 +102,7 @@ impl BodyLimits {
             max: usize::MAX,
             deadline: None,
             abandon: Abandon::default(),
+            leftover: None,
         }
     }
 }
@@ -117,7 +127,8 @@ impl<R: Write> Write for NotifyOnDrop<R> {
 }
 impl<R> Drop for NotifyOnDrop<R> {
     fn drop(&mut self) {
-        self.sender.send(()).unwrap();
+        // Vejas patch: the connection may be gone already
+        self.sender.send(()).ok();
     }
 }
 
@@ -215,6 +226,7 @@ where
         max,
         deadline,
         abandon,
+        leftover,
     } = limits;
     let guard = |r: Box<dyn Read + Send + 'static>, drain: bool| {
         Box::new(BodyGuard::new(r, max, deadline, drain, abandon.clone()))
@@ -285,6 +297,7 @@ where
         must_send_continue: expects_continue,
         notify_when_responded: None,
         abandon,
+        leftover,
     })
 }
 
@@ -482,7 +495,8 @@ impl Request {
     {
         let res = self.respond_impl(response);
         if let Some(sender) = self.notify_when_responded.take() {
-            sender.send(()).unwrap();
+            // Vejas patch: the connection may be gone already
+            sender.send(()).ok();
         }
         res
     }
@@ -526,14 +540,32 @@ impl Request {
 
         let do_not_send_body = self.method == Method::Head;
 
-        let printed = response.raw_print(
-            writer.by_ref(),
-            self.http_version.clone(),
-            &self.headers,
-            do_not_send_body,
-            None,
-        );
-        let flushed = printed.as_ref().ok().map(|_| writer.flush());
+        // Vejas patch: whatever stops the writing of a response (the body's
+        // reader, the writer) ends that response with an error, here, and not
+        // the caller's thread. During the 500 a dropped request sends, it
+        // ends that answer only.
+        let (http_version, headers) = (&self.http_version, &self.headers);
+        let written = panic::catch_unwind(AssertUnwindSafe(|| {
+            let printed = response.raw_print(
+                writer.by_ref(),
+                http_version.clone(),
+                headers,
+                do_not_send_body,
+                None,
+            );
+            let flushed = printed.as_ref().ok().map(|_| writer.flush());
+            (printed, flushed)
+        }));
+        let (printed, flushed) = match written {
+            Ok(written) => written,
+            Err(_) => {
+                self.abandon.set();
+                return Err(IoError::new(
+                    ErrorKind::Other,
+                    "the response could not be written",
+                ));
+            }
+        };
         // Vejas patch: a response that could not be written whole (a client
         // that does not read, past the write deadline) ends the connection:
         // no next request is read from it.
@@ -577,7 +609,17 @@ impl Drop for Request {
             let response = Response::empty(500);
             let _ = self.respond_impl(response); // ignoring any potential error
             if let Some(sender) = self.notify_when_responded.take() {
-                sender.send(()).unwrap();
+                // Vejas patch: the connection may be gone already
+                sender.send(()).ok();
+            }
+        }
+        // Vejas patch: what is left of the body goes to the connection's
+        // thread, which drains it before it reads the next request: the
+        // thread that answered is free at once. With no connection to take
+        // it, it is drained here, as it drops.
+        if let Some(leftover) = self.leftover.take() {
+            if let Err(back) = leftover.send(self.data_reader.take()) {
+                drop(back);
             }
         }
     }

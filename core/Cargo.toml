@@ -65,9 +65,13 @@ bytes = "1"
 # of the runtime's user reads its credentials from /proc. In the tree already,
 # under tiny_http, tokio and ring, so no new binary weight.
 libc = "0.2"
-# killpg and waitid for the exec drivers' process groups, without an unsafe
-# block of our own. In the tree already, under ctrlc, with this one feature.
-nix = { version = "0.31", default-features = false, features = ["signal"] }
+# killpg and waitid for the exec drivers' process groups, and the limit on
+# open files the runtime raises at start, without an unsafe block of our own.
+# In the tree already, under ctrlc, with these features.
+nix = { version = "0.31", default-features = false, features = ["signal", "resource"] }
+# What the HTTP server (the vendored tiny_http) reports goes to the runtime's
+# log through it. In the tree already.
+log = "0.4"
 
 [features]
 # Faults a test puts in a detect unit, where the environment says (`faults` in

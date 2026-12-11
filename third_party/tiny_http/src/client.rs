@@ -1,17 +1,16 @@
 use ascii::AsciiString;
 
 use std::io::Error as IoError;
-use std::io::Result as IoResult;
 use std::io::{BufReader, BufWriter, ErrorKind, Read};
 
 use std::net::SocketAddr;
 use std::str::FromStr;
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::common::{HTTPVersion, Method};
-use crate::request::BodyLimits;
+use crate::request::{BodyLimits, Leftover};
 use crate::util::{Abandon, Clock, RefinedTcpStream};
 use crate::util::{SequentialReader, SequentialReaderBuilder, SequentialWriterBuilder};
 use crate::{Limits, Request};
@@ -20,6 +19,9 @@ use crate::{Limits, Request};
 const MAX_LINE: usize = 8 * 1024;
 /// Vejas patch: the most headers one request may carry.
 const MAX_HEADERS: usize = 100;
+/// Vejas patch: the longest head as a whole, the request line and every
+/// header line with their CRLFs.
+const MAX_HEAD: usize = 64 * 1024;
 /// Vejas patch: after an early refusal (413, 400...), what is read and thrown
 /// away before the connection closes, so the answer is not lost to a reset
 /// while the client is still sending: this many bytes, for this long at most.
@@ -31,7 +33,9 @@ const LINGER_PAUSE: Duration = Duration::from_millis(250);
 /// and return Request objects.
 pub struct ClientConnection {
     // address of the client
-    remote_addr: IoResult<Option<SocketAddr>>,
+    // Vejas patch: none when the system could not say it (a connection
+    // reset before it was accepted); its requests are served all the same.
+    remote_addr: Option<SocketAddr>,
 
     // sequence of Readers to the stream, so that the data is not read in
     //  the wrong order
@@ -58,6 +62,10 @@ pub struct ClientConnection {
     // that the last response was written (no head is read before it is).
     clock: Option<Arc<Clock>>,
     prev_response: Option<Receiver<()>>,
+    // Vejas patch: what each request leaves of its body comes back here when
+    // the request drops, to be drained on this thread, not on the one that
+    // answered it.
+    leftover: (Sender<Leftover>, Receiver<Leftover>),
 }
 
 /// Error that can happen when reading a request.
@@ -68,8 +76,11 @@ enum ReadError {
     /// the client sent an unrecognized `Expect` header
     ExpectationFailed(HTTPVersion),
     ReadIoError(IoError),
-    /// Vejas patch: a line or a header count past the bound (431)
+    /// Vejas patch: a line, a header count or a head past the bound (431)
     HeadersTooLarge,
+    /// Vejas patch: no byte of a request within the idle timeout: the
+    /// connection closes with no answer
+    Idle,
     /// Vejas patch: a declared body past the bound (413)
     BodyTooLarge(HTTPVersion),
     /// Vejas patch: a Content-Length that is not one number, a Content-Length
@@ -86,7 +97,7 @@ impl ClientConnection {
         mut read_socket: RefinedTcpStream,
         limits: Limits,
     ) -> ClientConnection {
-        let remote_addr = read_socket.peer_addr();
+        let remote_addr = read_socket.peer_addr().ok().flatten();
         let secure = read_socket.secure();
         let clock = read_socket.clock();
 
@@ -105,6 +116,28 @@ impl ClientConnection {
             abandon: Abandon::new(),
             clock,
             prev_response: None,
+            leftover: channel(),
+        }
+    }
+
+    /// Vejas patch: reads from now on are due by `by` (none: no deadline),
+    /// each waiting at most `pause` for its first byte (none: no bound of its
+    /// own).
+    fn read_until(&self, by: Option<Instant>, pause: Option<Duration>) {
+        if let Some(clock) = &self.clock {
+            clock.read_until(by, pause);
+        }
+    }
+
+    /// Vejas patch: waits for the previous response on this connection to be
+    /// written, then drains what its request left of its body, here.
+    fn finish_previous(&mut self) {
+        if let Some(written) = self.prev_response.take() {
+            written.recv().ok();
+            // the request has dropped, or drops soon after its response
+            if let Ok(body) = self.leftover.1.recv() {
+                drop(body);
+            }
         }
     }
 
@@ -162,10 +195,13 @@ impl ClientConnection {
     fn read_next_line(
         &mut self,
         deadline: &mut Option<Instant>,
-        first: bool,
+        started: Option<&mut Option<Instant>>,
     ) -> Result<AsciiString, ReadError> {
         let mut buf = Vec::new();
         let mut prev_byte_was_cr = false;
+        // Vejas patch: the request line, until its first byte
+        let mut waiting = started.is_some();
+        let mut started = started;
 
         loop {
             // Vejas patch: a line has a length and a time it must come in.
@@ -173,13 +209,22 @@ impl ClientConnection {
                 return Err(ReadError::HeadersTooLarge);
             }
             if deadline.map_or(false, |d| Instant::now() >= d) {
+                if waiting {
+                    return Err(ReadError::Idle);
+                }
                 let late = IoError::new(ErrorKind::TimedOut, "request head too slow");
                 return Err(ReadError::ReadIoError(late));
             }
             let byte = self.next_header_source.by_ref().bytes().next();
 
             let byte = match byte {
-                Some(b) => b.map_err(ReadError::ReadIoError)?,
+                Some(Ok(b)) => b,
+                // Vejas patch: no byte of a request in time is an idle
+                // connection, not a late head
+                Some(Err(e)) if waiting && e.kind() == ErrorKind::TimedOut => {
+                    return Err(ReadError::Idle)
+                }
+                Some(Err(e)) => return Err(ReadError::ReadIoError(e)),
                 None => {
                     let eof = IoError::new(ErrorKind::ConnectionAborted, "Unexpected EOF");
                     return Err(ReadError::ReadIoError(eof));
@@ -187,9 +232,14 @@ impl ClientConnection {
             };
 
             // Vejas patch: the first byte of a request starts its clock: the
-            // head and the body are due within the timeout from here.
-            if first && buf.is_empty() {
-                *deadline = self.read_within(None);
+            // head is due within the head timeout from here, and the head and
+            // the body together within the timeout.
+            if waiting {
+                waiting = false;
+                if let Some(started) = started.take() {
+                    *started = Some(Instant::now());
+                }
+                *deadline = self.read_within(self.limits.head());
             }
 
             // Vejas patch: only CRLF ends a line.
@@ -218,9 +268,7 @@ impl ClientConnection {
         // connection is written. Without it, a client that pipelines and never
         // reads had requests parsed ahead with no bound, each holding a
         // handler that waited on the one before to write.
-        if let Some(written) = self.prev_response.take() {
-            written.recv().ok();
-        }
+        self.finish_previous();
         // Vejas patch: a request before this one that left its body unread
         // left the stream mid-body. What comes next is not a request.
         self.next_header_source.wait_turn();
@@ -228,12 +276,17 @@ impl ClientConnection {
             let e = IoError::new(ErrorKind::ConnectionAborted, "previous body left unread");
             return Err(ReadError::ReadIoError(e));
         }
-        // idle until the first byte, then the head and the body: each the timeout
-        let mut deadline = self.read_within(None);
+        // Vejas patch: idle until the first byte, for the idle timeout; from
+        // it, the head is due within the head timeout, and the head and the
+        // body within the timeout.
+        let mut deadline = self.read_within(self.limits.idle());
+        let mut started = None;
+        let mut head_bytes = 0usize;
         let (method, path, version, headers) = {
             // reading the request line
             let (method, path, version) = {
-                let line = self.read_next_line(&mut deadline, true)?;
+                let line = self.read_next_line(&mut deadline, Some(&mut started))?;
+                head_bytes += line.len() + 2;
 
                 parse_request_line(
                     line.as_str().trim(), // TODO: remove this conversion
@@ -244,12 +297,13 @@ impl ClientConnection {
             let headers = {
                 let mut headers: Vec<crate::Header> = Vec::new();
                 loop {
-                    let line = self.read_next_line(&mut deadline, false)?;
+                    let line = self.read_next_line(&mut deadline, None)?;
 
                     if line.is_empty() {
                         break;
                     };
-                    if headers.len() >= MAX_HEADERS {
+                    head_bytes += line.len() + 2;
+                    if headers.len() >= MAX_HEADERS || head_bytes > MAX_HEAD {
                         return Err(ReadError::HeadersTooLarge);
                     }
                     headers.push(match FromStr::from_str(line.as_str().trim()) {
@@ -302,6 +356,15 @@ impl ClientConnection {
             }
         }
 
+        // Vejas patch: the body is due within the timeout from the request's
+        // first byte, the head's time included, and a read of it that gets no
+        // byte within the body's pause bound fails with `TimedOut`.
+        let deadline = match (started, self.limits.timeout) {
+            (Some(started), Some(timeout)) => started.checked_add(timeout),
+            _ => None,
+        };
+        self.read_until(deadline, self.limits.body_pause());
+
         // building the writer for the request; told when it is written
         let (writer, written) = self.sink.next_watched();
         self.prev_response = Some(written);
@@ -317,14 +380,14 @@ impl ClientConnection {
             path,
             version.clone(),
             headers,
-            *self.remote_addr.as_ref().unwrap(),
+            self.remote_addr,
             data_source,
             writer,
             BodyLimits {
                 max: self.limits.max_body_bytes,
-                // the same deadline as the head: one request, one timeout
                 deadline,
                 abandon: self.abandon.clone(),
+                leftover: Some(self.leftover.0.clone()),
             },
         )
         .map_err(|e| {
@@ -353,6 +416,10 @@ impl Iterator for ClientConnection {
         // the client sent a "connection: close" header in this previous request
         //  or is using HTTP 1.0, meaning that no new request will come
         if self.no_more_requests {
+            // Vejas patch: what the last request left of its body is drained
+            // here before the connection closes, so its answer is not lost
+            // to a reset.
+            self.finish_previous();
             return None;
         }
 
@@ -394,6 +461,9 @@ impl Iterator for ClientConnection {
                 }
 
                 Err(ReadError::ReadIoError(_)) => return None,
+
+                // Vejas patch: an idle connection closes with no answer.
+                Err(ReadError::Idle) => return None,
 
                 // Vejas patch: answered, then closed. The body (or the rest of
                 // the head) is not read as a request, so where a next request

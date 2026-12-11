@@ -367,6 +367,15 @@ pub fn inc_rejected(unit: &str) {
     map.entry(unit.to_string()).or_default().rejected += 1;
 }
 
+static HTTP_REQUESTS_FAILED: AtomicU64 = AtomicU64::new(0);
+
+/// A request of the panel and API server whose handling stopped on an error
+/// of the runtime's own: it is answered 500 when it was not answered yet, and
+/// the log has a line for it.
+pub fn inc_http_failed() {
+    HTTP_REQUESTS_FAILED.fetch_add(1, Ordering::Relaxed);
+}
+
 /// A request an http-in connector refused for its signature (ADR-0037), by its
 /// reason, one of `signature::REASONS`.
 pub fn inc_signature_failure(unit: &str, reason: &str) {
@@ -556,6 +565,9 @@ pub fn render(gauges: &[(String, String, u64)]) -> String {
             u.rejected
         ));
     }
+    out.push_str("# HELP vejas_http_requests_failed_total Requests of the panel and API server whose handling stopped on an error of the runtime's own: each is answered 500 when it was not answered yet, and has a line in the log.\n");
+    out.push_str("# TYPE vejas_http_requests_failed_total counter\n");
+    out.push_str(&format!("vejas_http_requests_failed_total {}\n", HTTP_REQUESTS_FAILED.load(Ordering::Relaxed)));
     out.push_str("# HELP vejas_signature_failures_total Requests an http-in connector refused for their signature, by reason.\n");
     out.push_str("# TYPE vejas_signature_failures_total counter\n");
     for (unit, u) in map.iter() {
@@ -1355,6 +1367,14 @@ mod tests {
         assert!(text.contains("vejas_emits_published_total{unit=\"flow:t\"} 2"));
         assert!(text.contains("vejas_dead_letters_total{unit=\"flow:t\"} 1"));
         assert!(text.contains("vejas_http_rejected_total{unit=\"flow:t\"} 1"));
+        assert!(text.contains("# TYPE vejas_http_requests_failed_total counter"), "{text}");
+        let failed = |text: &str| -> u64 {
+            let line = text.lines().find(|l| l.starts_with("vejas_http_requests_failed_total ")).unwrap();
+            line.rsplit(' ').next().unwrap().parse().unwrap()
+        };
+        let before = failed(&render(&[]));
+        inc_http_failed();
+        assert_eq!(failed(&render(&[])), before + 1);
         assert!(text.contains("vejas_event_duration_seconds_count{unit=\"flow:t\"} 2"));
         assert!(text.contains("le=\"+Inf\"} 2"));
         assert!(text.contains("vejas_flow_restarts{unit=\"flow:t\"} 1"));

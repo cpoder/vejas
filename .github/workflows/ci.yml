@@ -166,7 +166,8 @@ jobs:
 
   # A detect unit's engine, or a flow's run, panics where the test says, on
   # a build with the test-faults feature, which no release build and no
-  # image has: a debug build of its own, for these two scripts.
+  # image has: a debug build of its own, for these scripts. A request of the
+  # panel and API server fails there too.
   detect-poison:
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -187,6 +188,8 @@ jobs:
         run: VEJAS_BIN=core/target/debug/vejas-runtime e2e/detect-poison.sh
       - name: A message a flow fails on twice is a dead letter, and the flow goes on (ADR-0015, Amendment E)
         run: VEJAS_BIN=core/target/debug/vejas-runtime e2e/flow-poison.sh
+      - name: A request that fails is answered 500, counted and said once, and gives back what it held
+        run: VEJAS_BIN=core/target/debug/vejas-runtime e2e/http-contained.sh
 
   admission:
     runs-on: ubuntu-latest
@@ -259,6 +262,10 @@ jobs:
         run: e2e/http-in-bound.sh
       - name: The panel and api server bounds every client (body, time, connections)
         run: e2e/http-limits.sh
+      - name: A request that fails ends that request alone (a dead letter past the masks' bound, a TE header whose weights are not numbers)
+        run: e2e/http-contained.sh
+      - name: The server keeps accepting connections when it runs out of file descriptors
+        run: e2e/http-accept.sh
       - name: Signed webhooks on http-in refuse what their sender did not sign (ADR-0037)
         run: e2e/http-in-signed.sh
       - name: Dead letters announce themselves, without feeding themselves
