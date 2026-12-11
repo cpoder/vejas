@@ -132,6 +132,29 @@ fn status_payload(registry: &Registry, tenant: &str) -> Value {
 /// envelope and a one-line audit summary. Pure with respect to the wire:
 /// testable without NATS.
 pub fn dispatch(registry: &Registry, root: &std::path::Path, req: &Value) -> (Value, String) {
+    answer(registry, root, req, crate::reload)
+}
+
+/// [`dispatch`], with the reload it runs. A command that fails, a reload
+/// included, is answered `ok: false` with why: every request gets its
+/// reply.
+fn answer(registry: &Registry, root: &std::path::Path, req: &Value, reload: Reload) -> (Value, String) {
+    match crate::caught(|| Ok(run(registry, root, req, reload))).and_then(|reply| reply) {
+        Ok(reply) => reply,
+        Err(why) => {
+            let id = req["id"].as_str().unwrap_or("");
+            let cmd = req["cmd"].as_str().unwrap_or("");
+            let error = format!("{cmd} failed: {why}");
+            let summary = error.chars().take(120).collect::<String>();
+            (json!({"id": id, "ok": false, "error": error}), summary)
+        }
+    }
+}
+
+/// What reloads the units, and answers what a reload does.
+type Reload = fn(&Registry, &std::path::Path) -> crate::Counts;
+
+fn run(registry: &Registry, root: &std::path::Path, req: &Value, reload: Reload) -> (Value, String) {
     let id = req["id"].as_str().unwrap_or("");
     let cmd = req["cmd"].as_str().unwrap_or("");
     let args = &req["args"];
@@ -186,7 +209,7 @@ pub fn dispatch(registry: &Registry, root: &std::path::Path, req: &Value) -> (Va
             None => fail("probe: file required".into()),
         },
         "reload" => {
-            let (total, started, stopped) = crate::reload(registry, root);
+            let (total, started, stopped) = reload(registry, root);
             done(
                 json!({"total": total, "started": started, "stopped": stopped}),
                 format!("{total} units, {started} started, {stopped} stopped"),
@@ -240,6 +263,7 @@ mod tests {
                 last_error: Some("POST https://hooks.example/ctl-s3cr3t-HANDED-9931 failed: 500".into()),
                 hold: None,
                 consumer: None,
+                waiting: None,
             }),
             stop: std::sync::atomic::AtomicBool::new(false),
             release: crate::Ask::default(),
@@ -286,5 +310,19 @@ mod tests {
         let (r, _) = dispatch(&reg, &root, &json!({"id": "6", "cmd": "events", "args": {"n": 3}}));
         assert_eq!(r["ok"], true);
         assert!(r["result"]["events"].as_array().unwrap().len() <= 3);
+    }
+
+    /// A reload that fails is answered, `ok: false` with why, and the
+    /// channel answers the next request.
+    #[test]
+    fn a_reload_that_fails_is_answered() {
+        let reg = empty_registry();
+        let root = std::env::temp_dir();
+        let fails: Reload = |_, _| std::panic::resume_unwind(Box::new("the scan of the files stopped".to_string()));
+        let (r, s) = answer(&reg, &root, &json!({"id": "7", "cmd": "reload"}), fails);
+        assert_eq!(r, json!({"id": "7", "ok": false, "error": "reload failed: the scan of the files stopped"}));
+        assert_eq!(s, "reload failed: the scan of the files stopped");
+        let (r, _) = answer(&reg, &root, &json!({"id": "8", "cmd": "reload"}), |_, _| (3, 1, 0));
+        assert_eq!(r, json!({"id": "8", "ok": true, "result": {"total": 3, "started": 1, "stopped": 0}}));
     }
 }

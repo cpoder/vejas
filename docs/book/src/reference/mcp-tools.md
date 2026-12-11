@@ -54,7 +54,7 @@ fails when they drift apart (`the_book_lists_the_tools_agents_see`).
 
 ## `vejas_topology`
 
-List running flows, connectors and detect units with their status. A flow that holds its message while a system is down has its `hold`: the service, since when, the last error, the probes, the next one, the messages behind (ADR-0040). A detect unit has the consumer it reads, which a unit with state names after its holding of its lease; its status says `standby` while another instance holds that lease (ADR-0020).
+List running flows, connectors and detect units with their status. A flow that holds its message while a system is down has its `hold`: the service, since when, the last error, the probes, the next one, the messages behind (ADR-0040). A detect unit has the consumer it reads, which a unit with state names after its holding of its lease; its status says `standby` while another instance holds that lease (ADR-0020). A unit that a reload or a restart starts says `waiting`, with since when, until the run it replaces has ended: it takes nothing meanwhile.
 
 ## `vejas_graph`
 
@@ -130,7 +130,7 @@ The most recent events processed by the flows — subject, ok/error, emitted sub
 
 ## `vejas_reload`
 
-Rescan flows and packages; start new, stop removed, restart changed. Refused in governed mode, where a human decides when code starts: a change an approval applies reloads on its own.
+Rescan flows and packages; start new, stop removed, restart changed. It answers at once: a unit restarted starts once the run it replaces has ended. Refused in governed mode, where a human decides when code starts: a change an approval applies reloads on its own.
 
 ## `vejas_drivers`
 
