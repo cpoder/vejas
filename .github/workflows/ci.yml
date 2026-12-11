@@ -230,7 +230,7 @@ jobs:
         run: e2e/offset-resume.sh
       - name: An exec unit's stop reaches its whole command, on a reload, a SIGTERM and a SIGINT
         run: e2e/exec-stop.sh
-      - name: One reload runs at a time, and one supervisor runs a unit
+      - name: One reload runs at a time, and one supervisor reads a durable consumer at a time
         run: e2e/reload-serial.sh
       - name: One of two runtimes runs a singleton, and hands it over on a kill -9 and on a stop (ADR-0020, ADR-0044 point 2)
         run: e2e/lease-handoff.sh

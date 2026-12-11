@@ -11355,7 +11355,7 @@ fn builtin_tools(with_agent: bool) -> Vec<Value> {
         json!({"name": "vejas_preview", "description": "Run a flow on its fixture and return the emitted messages plus the final pipeline.", "inputSchema": obj(json!({"file": {"type": "string"}}), vec!["file"])}),
         json!({"name": "vejas_run_flow", "description": "Run any flow on a supplied input event and return its emits with their options (does not touch the bus). A flow that reads `envelope` is given the optional envelope ({key, headers, time, id, subject}), else an empty one.", "inputSchema": obj(json!({"file": {"type": "string"}, "input": {"type": "object"}, "envelope": {"type": "object"}}), vec!["file", "input"])}),
         json!({"name": "vejas_events", "description": "The most recent events processed by the flows — subject, ok/error, emitted subjects, payload preview — newest first. Optional filter: flow (e.g. \"flow:stripe_alerts\").", "inputSchema": obj(json!({"flow": {"type": "string"}}), vec![])}),
-        json!({"name": "vejas_reload", "description": "Rescan flows and packages; start new, stop removed, restart changed. It answers at once: a unit restarted starts once the run it replaces has ended. Refused in governed mode, where a human decides when code starts: a change an approval applies reloads on its own.", "inputSchema": obj(json!({}), vec![])}),
+        json!({"name": "vejas_reload", "description": "Rescan flows and packages; start new, stop removed, restart changed. It waits on no run: a unit restarted starts once the run it replaces has ended, and says `waiting` until then. Refused in governed mode, where a human decides when code starts: a change an approval applies reloads on its own.", "inputSchema": obj(json!({}), vec![])}),
         json!({"name": "vejas_drivers", "description": "List the available connector drivers (name, kind, description) for writing connector manifests.", "inputSchema": obj(json!({}), vec![])}),
         json!({"name": "vejas_secrets", "description": "The secret references declared by flows and connectors, who uses each, and whether it RESOLVES against the store — references and statuses only, never values.", "inputSchema": obj(json!({}), vec![])}),
         json!({"name": "vejas_set_secret", "description": "Write one secret value into the store (rotation included) and restart the units that reference it. WRITE-ONLY: no surface ever returns the value.", "inputSchema": obj(json!({"ref": {"type": "string", "description": "the secret(\"path/key\") reference"}, "value": {"type": "string"}}), vec!["ref", "value"])}),
@@ -14134,6 +14134,30 @@ mod reload_tests {
         until("the renamed unit starts", || status_of(&after) == "restarting");
         after.stop.store(true, Ordering::SeqCst);
         assert!(after.exited.within(Duration::from_secs(5)));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A unit whose file came back after its removal waits for the run the
+    /// removal stopped: the reload that removed it did not wait for it.
+    #[test]
+    fn a_unit_whose_file_came_back_waits_for_the_run_its_removal_stopped() {
+        let root = temp_root("readd");
+        let registry: Registry = Arc::new(Mutex::new(HashMap::new()));
+        let spec = missing(&root, "flow:rsup7", Kind::Flow);
+        let (removed, removed_ends) = running(&registry, spec.clone());
+        // the file went: the reload stops its unit
+        removed.stop.store(true, Ordering::SeqCst);
+        // the file came back: the next reload starts the unit again
+        start_proc(&registry, spec.clone(), &root);
+        let back = registry.lock().unwrap().get(&spec.name).cloned().unwrap();
+        assert!(!Arc::ptr_eq(&removed, &back), "the registry holds the new run");
+        until("the unit waits", || status_of(&back) == "waiting");
+        thread::sleep(Duration::from_millis(300));
+        assert_eq!(status_of(&back), "waiting");
+        drop(removed_ends);
+        until("the unit starts once the run removed has ended", || status_of(&back) == "restarting");
+        back.stop.store(true, Ordering::SeqCst);
+        assert!(back.exited.within(Duration::from_secs(5)));
         let _ = fs::remove_dir_all(&root);
     }
 

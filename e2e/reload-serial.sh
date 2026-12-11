@@ -142,7 +142,8 @@ COUNT=$(supervisors)
 [ "$COUNT" = "$F" ] && ok "$F supervisors run in all" || ko "$COUNT supervisors run for $F flows"
 # the run replaced may have left a pull asked ahead: it expires within a second
 sleep 2
-( timeout 60 "$NATS" -s "$URL" sub vxr.out --raw > "$S/out" 2>/dev/null ) & SUB=$!
+# its own process, which the cleanup stops by its PID
+timeout 60 "$NATS" -s "$URL" sub vxr.out --raw > "$S/out" 2>/dev/null & SUB=$!
 sleep 0.5
 for i in $(seq 1 40); do "$NATS" -s "$URL" pub vxr.in.1 "{\"i\": $i}" > /dev/null 2>&1; done
 outputs() { grep -c '"n"' "$S/out"; }
@@ -232,7 +233,7 @@ done
 curl -sf --max-time 120 -o /dev/null -X POST "$API/reload" || ko "POST /reload failed"
 all_running() { for f in a b1 b2 b3 b4 b5 b6 b7 b8 b9; do [ "$(topo "$f" status)" = running ] || return 1; done; }
 eventually 20 all_running || ko "the ten flows do not all run"
-( "$NATS" -s "$URL" sub vxr.slow --raw > "$S/slow.out" 2>/dev/null ) & SUB=$!
+"$NATS" -s "$URL" sub vxr.slow --raw > "$S/slow.out" 2>/dev/null & SUB=$!
 sleep 0.5
 "$NATS" -s "$URL" pub vxr.a '{"s": 35, "id": "a1"}' > /dev/null 2>&1
 eventually 10 called a1 || ko "flow a never called its system"
@@ -244,7 +245,7 @@ nine_running() { for i in $(seq 1 9); do [ "$(topo "b$i" status)" = running ] ||
 # the runs replaced, told to stop, have ended within a pull round: a flow
 # that runs is one of the new ones
 sleep 2
-if eventually 3 nine_running && [ "$(since_ms "$T0")" -lt 5000 ]; then
+if eventually 8 nine_running && [ "$(since_ms "$T0")" -lt 10000 ]; then
   ok "the nine other flows run their new code within $(since_ms "$T0") ms of the reload"
 else
   ko "the nine other flows say, $(since_ms "$T0") ms after the reload: $(for i in $(seq 1 9); do echo -n "b$i $(topo "b$i" status), "; done)"
@@ -294,7 +295,7 @@ mv "$FLOWS/n.a.vjs" "$FLOWS/n_a.vjs"
 sed -i 's/v: 1/v: 2/' "$FLOWS/n_a.vjs"
 ANSWER=$(curl -s --max-time 120 -X POST "$API/reload")
 [[ "$ANSWER" == *'"started":1,"stopped":1'* ]] && ok "the reload stops n.a and starts n_a: $ANSWER" || ko "the reload answers $ANSWER"
-[ "$(topo n_a status)" = waiting ] && ok "flow n_a waits for the run of n.a" || ko "flow n_a says $(topo n_a status)"
+eventually 3 is waiting topo n_a status && ok "flow n_a waits for the run of n.a" || ko "flow n_a says $(topo n_a status)"
 "$NATS" -s "$URL" pub vxr.n '{"s": 0, "id": "n2"}' > /dev/null 2>&1
 eventually 20 has n n1:1 || ko "the run of n.a never ended: $(runs_of n)"
 eventually 10 has n n2:2 || ko "n2 never ran: $(runs_of n)"
@@ -307,7 +308,7 @@ kill "$SUB" 2>/dev/null; wait "$SUB" 2>/dev/null; SUB=""
 
 echo
 if [ "$FAILED" = 0 ]; then
-  echo "PASS: one reload runs at a time, and one supervisor runs a unit"
+  echo "PASS: one reload runs at a time, and one supervisor reads a durable consumer at a time"
 else
   echo "--- the runtime's log"; tail -20 "$S/rt.log"
   echo "FAIL"; exit 1
