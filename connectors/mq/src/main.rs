@@ -19,10 +19,11 @@
 
 // The bus, from the connector crate (ADR-0038): one sync API over `async-nats`
 // on one small tokio runtime, and no NATS type anywhere else (ADR-0035).
-use vejas_connector::{bus, lease};
+use vejas_connector::{bus, lease, Envelope};
 mod mqi;
 
-use mqi::{Broker, MqMessage, MqiQueue};
+use mqi::{Broker, Got, MqMessage, MqiQueue};
+use serde_json::{json, Value};
 use std::os::raw::c_int;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -31,17 +32,29 @@ static STOP: AtomicBool = AtomicBool::new(false);
 extern "C" fn on_signal(_: c_int) {
     STOP.store(true, Ordering::SeqCst); // atomic store is async-signal-safe
 }
+/// A reload asked (SIGHUP): a source that holds takes messages again.
+static RELOAD: AtomicBool = AtomicBool::new(false);
+extern "C" fn on_reload(_: c_int) {
+    RELOAD.store(true, Ordering::SeqCst);
+}
 extern "C" {
     fn signal(signum: c_int, handler: extern "C" fn(c_int)) -> usize;
 }
-fn install_signals() {
+fn install_signals(source: bool) {
     unsafe {
         signal(2, on_signal); // SIGINT
         signal(15, on_signal); // SIGTERM
+        if source {
+            signal(1, on_reload); // SIGHUP
+        }
     }
 }
 fn alive() -> bool {
     !STOP.load(Ordering::SeqCst)
+}
+/// Whether a reload was asked since the last look.
+fn reloaded() -> bool {
+    RELOAD.swap(false, Ordering::SeqCst)
 }
 
 fn env(key: &str) -> Option<String> {
@@ -88,30 +101,129 @@ fn load_config() -> Result<Config, String> {
 }
 
 // ───────────────────────── source: MQ → bus ─────────────────────────
+/// The buffer a source reads a message into at first, within the largest
+/// message the bus takes. A longer message is read again with a buffer of its
+/// length.
+const FIRST_ROOM: usize = 4 * 1024 * 1024;
+
+/// How often a source that holds looks for a reload or a stop.
+const HOLD_LOOK: Duration = Duration::from_millis(200);
+
+/// What a source is set to do.
+struct Source {
+    queue: String,
+    subject: String,
+    /// Its name in the events it publishes: `connector:` and its subject, as
+    /// an AMQP source is named.
+    unit: String,
+    /// Where it says that it holds: `<root>.flow.events`.
+    events: String,
+    /// MQGET wait per poll round.
+    wait: Duration,
+    /// The buffer of its first read ([`FIRST_ROOM`]).
+    room: usize,
+}
+
+/// What a source needs of the bus.
+trait SourceBus {
+    /// The largest body the bus takes, as the server said it when the
+    /// connection was made.
+    fn max_payload(&self) -> usize;
+    /// Store `body` on `subject`: Ok once the stream stored it. A refusal says
+    /// whether a later try may store it.
+    fn store(&self, subject: &str, body: &[u8]) -> Result<(), bus::Refusal>;
+    /// Publish an event the bridge wrote itself.
+    fn announce(&self, subject: &str, event: &Value) -> Result<(), String>;
+    /// Connect to the bus again, and read what the server takes from now on.
+    fn renew(&self) -> Result<(), String>;
+}
+
+/// The bus a source publishes to. A server says the largest message it
+/// takes when a connection is made, and that connection keeps the figure:
+/// a reload of the source while it holds connects again
+/// ([`SourceBus::renew`]), so that a limit raised since is read.
+struct SourceConn {
+    url: String,
+    js: std::cell::RefCell<bus::JetStream>,
+}
+
+impl SourceConn {
+    fn on(url: &str, js: &bus::JetStream) -> SourceConn {
+        SourceConn { url: url.to_string(), js: std::cell::RefCell::new(js.clone()) }
+    }
+}
+
+impl SourceBus for SourceConn {
+    fn max_payload(&self) -> usize {
+        self.js.borrow().max_payload()
+    }
+    fn store(&self, subject: &str, body: &[u8]) -> Result<(), bus::Refusal> {
+        self.js.borrow().publish_carrying(subject, body, &Envelope::default()).map(|_| ())
+    }
+    fn announce(&self, subject: &str, event: &Value) -> Result<(), String> {
+        self.js.borrow().publish(subject, serde_json::to_vec(event).unwrap_or_default()).map(|_| ())
+    }
+    fn renew(&self) -> Result<(), String> {
+        // a connection of its own: the one the process shares keeps what the
+        // server said when it was made
+        let js = bus::connect_own(&self.url)?.jetstream();
+        *self.js.borrow_mut() = js;
+        Ok(())
+    }
+}
+
 /// Get under syncpoint, publish to the bus awaiting the JetStream pub-ack, then —
 /// and only then — MQCMIT. Any failure before the commit is an MQBACK, so the
 /// message stays on the queue and is re-got: at-least-once, no loss. The broker is
 /// the durable cursor (no offset KV — contrast Kafka/ADR-0022).
+///
+/// Each message is published whole. One longer than the buffer stays on the
+/// queue and is read again with a buffer of its length, up to the largest
+/// message the bus takes. One the bus can never take holds the source
+/// ([`hold`]).
 fn run_source(
     broker: &mut dyn Broker,
-    js: &bus::JetStream,
-    subject: &str,
-    wait: Duration,
+    bus: &dyn SourceBus,
+    source: &Source,
     alive: impl Fn() -> bool,
+    reloaded: impl Fn() -> bool,
+    pause: &mut dyn FnMut(Duration),
 ) -> Result<(), String> {
-    eprintln!("[vejas-mq] source: MQ → {subject} (get→publish→commit)");
+    eprintln!("[vejas-mq] source: MQ → {} (get→publish→commit)", source.subject);
     let mut fails: u32 = 0;
+    let mut room = source.room.min(bus.max_payload());
     while alive() {
         let got = broker
-            .get_syncpoint(wait)
+            .get_syncpoint(source.wait, room)
             .map_err(|e| format!("get: {e}"))?;
-        let Some(msg) = got else { continue }; // idle: no message within the wait
-        match js.publish(subject, &msg.body) {
-            Ok(_) => {
+        let msg = match got {
+            Got::Nothing => continue, // idle: no message within the wait
+            Got::Message(msg) => msg,
+            Got::Larger(len) => {
+                let max = bus.max_payload();
+                if len <= max {
+                    // it stayed on the queue: the next get has room for it
+                    room = len;
+                } else {
+                    let why = format!("the next message on the queue is {len} bytes, and the bus takes {max} at most");
+                    hold(bus, source, &why, len, &alive, &reloaded, pause);
+                }
+                continue;
+            }
+        };
+        match bus.store(&source.subject, &msg.body) {
+            Ok(()) => {
                 // JetStream pub-ack received (message is durable on the bus) →
                 // safe to remove it from MQ.
                 broker.commit().map_err(|e| format!("commit after publish: {e}"))?;
                 fails = 0;
+            }
+            Err(refused) if refused.lasting => {
+                // the bus never takes it: it goes back to the queue
+                broker.backout().map_err(|e| format!("backout: {e}"))?;
+                let len = msg.body.len();
+                let why = format!("the bus refuses the next message on the queue, {len} bytes, for good: {refused}");
+                hold(bus, source, &why, len, &alive, &reloaded, pause);
             }
             Err(e) => {
                 // bus not confirmed → leave the message on the queue.
@@ -132,6 +244,77 @@ fn run_source(
         }
     }
     Ok(())
+}
+
+/// Hold the source on a message the bus never takes: it stays on the queue,
+/// and the source takes no more messages until a reload (SIGHUP) or a stop.
+/// The hold says why once in the log, and in a `held` event on
+/// `<root>.flow.events`, as a flow that holds does (ADR-0040); it ends with
+/// a `resumed` event on a reload, after which the source connects to the bus
+/// again and gets again, or a `stopped` one.
+fn hold(
+    bus: &dyn SourceBus,
+    source: &Source,
+    why: &str,
+    bytes: usize,
+    alive: &dyn Fn() -> bool,
+    reloaded: &dyn Fn() -> bool,
+    pause: &mut dyn FnMut(Duration),
+) {
+    // a reload asked before the hold does not end it; one asked once the
+    // log says it holds does
+    reloaded();
+    let since = vejas_connector::clock::epoch_secs();
+    eprintln!(
+        "[vejas-mq] the source of {} holds: {why}. The message stays on the queue, and the source takes no more \
+         messages until a reload (SIGHUP)",
+        source.queue
+    );
+    announce(bus, source, "held", since, Some((why, bytes)));
+    loop {
+        if !alive() {
+            announce(bus, source, "stopped", since, None);
+            return;
+        }
+        if reloaded() {
+            // what the server takes is read again before the next get: a
+            // limit raised since the hold began lets the message through
+            if let Err(e) = bus.renew() {
+                eprintln!(
+                    "[vejas-mq] the source of {} cannot connect to the bus again ({e}): it tries on the connection it has",
+                    source.queue
+                );
+            }
+            eprintln!(
+                "[vejas-mq] the source of {} takes messages again on a reload; the bus takes {} bytes at most",
+                source.queue,
+                bus.max_payload()
+            );
+            announce(bus, source, "resumed", since, None);
+            return;
+        }
+        pause(HOLD_LOOK);
+    }
+}
+
+/// A transition of a source's hold on `<root>.flow.events`, with the fields a
+/// flow's hold event has (ADR-0040): no system is down, so `service` is null,
+/// and `reason` says why it holds. It holds what the bridge wrote itself,
+/// never the message.
+fn announce(bus: &dyn SourceBus, source: &Source, transition: &str, since: u64, why: Option<(&str, usize)>) {
+    let now = vejas_connector::clock::epoch_secs();
+    let mut event = json!({
+        "transition": transition, "ts": now, "unit": source.unit, "service": Value::Null,
+        "subject": source.subject, "queue": source.queue, "since": since,
+        "held_secs": now.saturating_sub(since), "probes": 0, "status": Value::Null,
+    });
+    if let Some((why, bytes)) = why {
+        event["reason"] = why.into();
+        event["bytes"] = bytes.into();
+    }
+    if let Err(e) = bus.announce(&source.events, &event) {
+        eprintln!("[vejas-mq] {}: {transition} event not published: {e}", source.unit);
+    }
 }
 
 // ───────────────────────── sink: bus → MQ ─────────────────────────
@@ -214,8 +397,20 @@ fn dedup_key(body: &[u8], field: &str) -> Option<String> {
 /// (`VEJAS_CLUSTER=1`) it never does, and stands by until the bucket opens.
 fn source(cfg: &Config, js: &bus::JetStream) -> Result<(), String> {
     let open = || MqiQueue::open(&cfg.qmgr, &cfg.queue, false);
+    let settings = Source {
+        queue: cfg.queue.clone(),
+        subject: cfg.subject.clone(),
+        unit: format!("connector:{}", cfg.subject),
+        events: format!("{}.flow.events", env_or("VEJAS_SUBJECT_ROOT", "vx")),
+        wait: cfg.wait,
+        room: FIRST_ROOM,
+    };
+    let conn = SourceConn::on(&cfg.nats_url, js);
+    let run = |q: &mut MqiQueue, alive: &dyn Fn() -> bool| {
+        run_source(q, &conn, &settings, alive, reloaded, &mut |pause| std::thread::sleep(pause))
+    };
     if cfg.competing {
-        return open().and_then(|mut q| run_source(&mut q, js, &cfg.subject, cfg.wait, alive));
+        return open().and_then(|mut q| run(&mut q, &alive));
     }
     let key = lease::queue_key("mq", &cfg.queue);
     loop {
@@ -229,7 +424,7 @@ fn source(cfg: &Config, js: &bus::JetStream) -> Result<(), String> {
         };
         // stop getting if the lease is lost (fenced / aged out) as well as on signal
         let source_alive = || alive() && held.as_ref().is_none_or(|l| !l.lost());
-        open().and_then(|mut q| run_source(&mut q, js, &cfg.subject, cfg.wait, source_alive))?;
+        open().and_then(|mut q| run(&mut q, &source_alive))?;
         if !alive() || held.is_none() {
             return Ok(());
         }
@@ -240,14 +435,13 @@ fn source(cfg: &Config, js: &bus::JetStream) -> Result<(), String> {
 
 fn main() {
     // VEJAS_CLUSTER takes 1, true, 0 or false, as the runtime reads it. Any
-    // other value used to read as no: a bridge of a cluster that could not
-    // open the lease's bucket ran its queue unleased, while a peer could hold
-    // the lease (ADR-0020). It refuses the start.
+    // other value refuses the start: a bridge of a cluster runs its queue
+    // under the lease, and never unleased while a peer may hold it
+    // (ADR-0020).
     if let Err(why) = lease::flag("VEJAS_CLUSTER") {
         eprintln!("[vejas-mq] {why}");
         std::process::exit(2);
     }
-    install_signals();
     let cfg = match load_config() {
         Ok(c) => c,
         Err(e) => {
@@ -255,6 +449,7 @@ fn main() {
             std::process::exit(2);
         }
     };
+    install_signals(cfg.mode == "source");
     if cfg.mode == "source" && cfg.competing {
         eprintln!(
             "[vejas-mq] source in COMPETING mode — N getters, no ordering guarantee \
@@ -300,12 +495,18 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::{Cell, RefCell};
     use std::collections::VecDeque;
+    use std::rc::Rc;
+
+    /// A buffer the tests' gets take every message in.
+    const ROOM: usize = 1 << 20;
 
     /// In-memory queue with a single unit of work, modelling MQ syncpoint
     /// semantics so the loops' commit-ordering invariants can be tested without a
     /// live queue manager. `committed` is the durable queue; `in_flight` is a
-    /// got-but-uncommitted message; `staged` is put-but-uncommitted.
+    /// got-but-uncommitted message; `staged` is put-but-uncommitted. A message
+    /// longer than the buffer of a get stays on the queue, as MQGET leaves it.
     #[derive(Default)]
     struct FakeBroker {
         committed: VecDeque<MqMessage>,
@@ -313,6 +514,10 @@ mod tests {
         staged: Vec<MqMessage>,
         delivered: Vec<MqMessage>, // committed puts (the "downstream")
         fail_next_commit: bool,
+        /// The buffer of each get, in order.
+        rooms: Vec<usize>,
+        /// Set once a get found the queue empty.
+        drained: Rc<Cell<bool>>,
     }
     impl FakeBroker {
         fn with(msgs: &[&str]) -> Self {
@@ -324,16 +529,23 @@ mod tests {
         }
     }
     impl Broker for FakeBroker {
-        fn get_syncpoint(&mut self, _wait: Duration) -> Result<Option<MqMessage>, mqi::MqError> {
+        fn get_syncpoint(&mut self, _wait: Duration, room: usize) -> Result<Got, mqi::MqError> {
             if self.in_flight.is_some() {
                 panic!("got a second message before committing the first");
+            }
+            self.rooms.push(room);
+            if let Some(m) = self.committed.front().filter(|m| m.body.len() > room) {
+                return Ok(Got::Larger(m.body.len()));
             }
             match self.committed.pop_front() {
                 Some(m) => {
                     self.in_flight = Some(m.clone());
-                    Ok(Some(m))
+                    Ok(Got::Message(m))
                 }
-                None => Ok(None),
+                None => {
+                    self.drained.set(true);
+                    Ok(Got::Nothing)
+                }
             }
         }
         fn put_syncpoint(&mut self, msg: &MqMessage) -> Result<(), mqi::MqError> {
@@ -358,26 +570,34 @@ mod tests {
         }
     }
 
+    /// The message a get gave, if any.
+    fn message(got: Got) -> Option<MqMessage> {
+        match got {
+            Got::Message(m) => Some(m),
+            _ => None,
+        }
+    }
+
     // The ADR's central claim: a crash after the bus publish but BEFORE MQCMIT must
     // not lose the message — it stays on the queue and is re-got.
     #[test]
     fn source_no_loss_when_crash_before_commit() {
         let mut b = FakeBroker::with(&["m1"]);
-        let got = b.get_syncpoint(Duration::ZERO).unwrap().unwrap();
+        let got = message(b.get_syncpoint(Duration::ZERO, ROOM).unwrap()).unwrap();
         assert_eq!(got.body, b"m1");
         // ...publish to the bus succeeds here... then the process dies before commit.
         // Recovery (a fresh unit of work) rolls the uncommitted get back:
         b.backout().unwrap();
-        let again = b.get_syncpoint(Duration::ZERO).unwrap().unwrap();
+        let again = message(b.get_syncpoint(Duration::ZERO, ROOM).unwrap()).unwrap();
         assert_eq!(again.body, b"m1", "message must survive a crash-before-commit");
     }
 
     #[test]
     fn source_consumes_only_after_commit() {
         let mut b = FakeBroker::with(&["m1"]);
-        b.get_syncpoint(Duration::ZERO).unwrap().unwrap();
+        message(b.get_syncpoint(Duration::ZERO, ROOM).unwrap()).unwrap();
         b.commit().unwrap(); // bus confirmed → commit
-        assert!(b.get_syncpoint(Duration::ZERO).unwrap().is_none(), "consumed after commit");
+        assert!(matches!(b.get_syncpoint(Duration::ZERO, ROOM).unwrap(), Got::Nothing), "consumed after commit");
     }
 
     #[test]
@@ -430,23 +650,11 @@ mod tests {
         let mut sub = nc.subscribe(&subject).expect("sub");
 
         let mut broker = FakeBroker::with(&["a1", "b2", "c3"]);
-        // stop once the queue has drained (get returns None) — bounded, no globals.
-        let seen_empty = std::cell::Cell::new(false);
-        let alive = || !seen_empty.get();
-        // wrap so the first empty get flips the stop — model in a small adapter.
-        struct Draining<'a> { inner: FakeBroker, flag: &'a std::cell::Cell<bool> }
-        impl Broker for Draining<'_> {
-            fn get_syncpoint(&mut self, w: Duration) -> Result<Option<MqMessage>, mqi::MqError> {
-                let m = self.inner.get_syncpoint(w)?;
-                if m.is_none() { self.flag.set(true); }
-                Ok(m)
-            }
-            fn put_syncpoint(&mut self, m: &MqMessage) -> Result<(), mqi::MqError> { self.inner.put_syncpoint(m) }
-            fn commit(&mut self) -> Result<(), mqi::MqError> { self.inner.commit() }
-            fn backout(&mut self) -> Result<(), mqi::MqError> { self.inner.backout() }
-        }
-        let mut draining = Draining { inner: std::mem::take(&mut broker), flag: &seen_empty };
-        run_source(&mut draining, &js, &subject, Duration::from_millis(50), alive).expect("source");
+        // stop once the queue has drained (a get finds it empty) — bounded, no globals.
+        let drained = broker.drained.clone();
+        let alive = || !drained.get();
+        let source = settings(&subject, ROOM);
+        run_source(&mut broker, &SourceConn::on(&url, &js), &source, alive, || false, &mut |_| ()).expect("source");
 
         let mut got = Vec::new();
         while let Ok(m) = sub.next_timeout(Duration::from_millis(300)) {
@@ -454,8 +662,199 @@ mod tests {
         }
         assert_eq!(got, vec!["a1", "b2", "c3"], "all MQ messages reached the bus, in order");
         // and the fake queue was fully consumed (each commit fired after publish)
-        assert!(draining.inner.get_syncpoint(Duration::ZERO).unwrap().is_none());
+        assert!(matches!(broker.get_syncpoint(Duration::ZERO, ROOM).unwrap(), Got::Nothing));
         let _ = js.delete_stream(&stream);
+    }
+
+    /// A bus that stores in memory, takes bodies of `max` bytes at most, and
+    /// refuses for good those longer than `stream_max`, as a stream's own
+    /// limit does. Its connection reads the server's limit, `server`, when it
+    /// is made: at first, and at each renewal.
+    struct FakeBus {
+        max: Cell<usize>,
+        server: Cell<usize>,
+        stream_max: usize,
+        renewals: Cell<usize>,
+        stored: RefCell<Vec<Vec<u8>>>,
+        events: RefCell<Vec<(String, Value)>>,
+    }
+    impl FakeBus {
+        fn taking(max: usize) -> FakeBus {
+            FakeBus {
+                max: Cell::new(max),
+                server: Cell::new(max),
+                stream_max: usize::MAX,
+                renewals: Cell::new(0),
+                stored: RefCell::default(),
+                events: RefCell::default(),
+            }
+        }
+        fn transitions(&self) -> Vec<String> {
+            self.events.borrow().iter().map(|(_, e)| e["transition"].as_str().unwrap_or("?").to_string()).collect()
+        }
+    }
+    impl SourceBus for FakeBus {
+        fn max_payload(&self) -> usize {
+            self.max.get()
+        }
+        fn store(&self, _subject: &str, body: &[u8]) -> Result<(), bus::Refusal> {
+            if body.len() > self.max.get().min(self.server.get()).min(self.stream_max) {
+                return Err(bus::Refusal { error: "message size exceeds maximum allowed".into(), lasting: true });
+            }
+            self.stored.borrow_mut().push(body.to_vec());
+            Ok(())
+        }
+        fn announce(&self, subject: &str, event: &Value) -> Result<(), String> {
+            self.events.borrow_mut().push((subject.to_string(), event.clone()));
+            Ok(())
+        }
+        fn renew(&self) -> Result<(), String> {
+            self.renewals.set(self.renewals.get() + 1);
+            self.max.set(self.server.get());
+            Ok(())
+        }
+    }
+
+    fn settings(subject: &str, room: usize) -> Source {
+        Source {
+            queue: "DEV.QUEUE.1".into(),
+            subject: subject.into(),
+            unit: format!("connector:{subject}"),
+            events: "vx.flow.events".into(),
+            wait: Duration::ZERO,
+            room,
+        }
+    }
+
+    fn bodies(msgs: &[Vec<u8>]) -> FakeBroker {
+        let mut b = FakeBroker::default();
+        for m in msgs {
+            b.committed.push_back(MqMessage { body: m.clone(), correlid: [0; 24] });
+        }
+        b
+    }
+
+    /// A message longer than the buffer stays on the queue, and the next get
+    /// reads it whole with a buffer of its length.
+    #[test]
+    fn a_message_longer_than_the_buffer_is_read_again_and_published_whole() {
+        let long = vec![b'x'; 600];
+        let mut broker = bodies(&[b"m1".to_vec(), long.clone(), b"m3".to_vec()]);
+        let drained = broker.drained.clone();
+        let bus = FakeBus::taking(1000);
+        let source = settings("vx.mq.in", 100);
+        run_source(&mut broker, &bus, &source, || !drained.get(), || false, &mut |_| ()).expect("source");
+        assert_eq!(*bus.stored.borrow(), vec![b"m1".to_vec(), long, b"m3".to_vec()], "each message whole, in order");
+        assert_eq!(broker.rooms[..3], [100, 100, 600], "read again with a buffer of its length");
+        assert!(broker.committed.is_empty() && broker.in_flight.is_none(), "each one committed");
+        assert!(bus.events.borrow().is_empty(), "no hold");
+    }
+
+    /// The first buffer is within the largest message the bus takes.
+    #[test]
+    fn the_first_buffer_is_within_what_the_bus_takes() {
+        let mut broker = bodies(&[b"m1".to_vec()]);
+        let drained = broker.drained.clone();
+        let bus = FakeBus::taking(512);
+        run_source(&mut broker, &bus, &settings("vx.mq.in", FIRST_ROOM), || !drained.get(), || false, &mut |_| ())
+            .expect("source");
+        assert_eq!(broker.rooms[0], 512);
+    }
+
+    /// A message longer than the bus takes holds the source: nothing is taken
+    /// from the queue, the hold is announced, and a reload resumes the
+    /// source, which holds again on the same message.
+    #[test]
+    fn a_message_longer_than_the_bus_takes_holds_the_source_until_a_reload() {
+        let long = vec![b'x'; 2000];
+        let mut broker = bodies(&[b"m1".to_vec(), long.clone(), b"m3".to_vec()]);
+        let bus = FakeBus::taking(1000);
+        let source = settings("vx.mq.in", 100);
+        // the first pause of a hold asks for a reload, the second for a stop
+        let (reload, stop, pauses) = (Cell::new(false), Cell::new(false), Cell::new(0));
+        let mut pause = |_: Duration| {
+            pauses.set(pauses.get() + 1);
+            if pauses.get() == 1 {
+                reload.set(true);
+            } else {
+                stop.set(true);
+            }
+        };
+        run_source(&mut broker, &bus, &source, || !stop.get(), || reload.replace(false), &mut pause).expect("source");
+        assert_eq!(*bus.stored.borrow(), vec![b"m1".to_vec()], "nothing after the message the bus does not take");
+        let left: Vec<_> = broker.committed.iter().map(|m| m.body.clone()).collect();
+        assert_eq!(left, vec![long, b"m3".to_vec()], "nothing removed from the queue");
+        assert!(broker.in_flight.is_none(), "nothing taken");
+        assert_eq!(bus.transitions(), ["held", "resumed", "held", "stopped"]);
+        let events = bus.events.borrow();
+        let (subject, held) = &events[0];
+        assert_eq!(subject, "vx.flow.events");
+        assert_eq!(held["unit"], "connector:vx.mq.in");
+        assert_eq!(held["queue"], "DEV.QUEUE.1");
+        assert_eq!(held["subject"], "vx.mq.in");
+        assert_eq!(held["bytes"], 2000);
+        assert!(held["reason"].as_str().is_some_and(|r| r.contains("2000 bytes") && r.contains("1000")), "{held}");
+        assert!(held["service"].is_null());
+    }
+
+    /// The server's limit raised while the source holds: the reload connects
+    /// to the bus again and reads it, and the message is published whole,
+    /// then those after it.
+    #[test]
+    fn a_reload_while_the_source_holds_reads_the_limit_the_server_takes_now() {
+        let mut broker = bodies(&[b"m1".to_vec(), vec![b'x'; 2000], b"m3".to_vec()]);
+        let drained = broker.drained.clone();
+        let bus = FakeBus::taking(1000);
+        let (reload, pauses) = (Cell::new(false), Cell::new(0));
+        // while the source holds, the server's limit is raised, then a
+        // reload asked
+        let mut pause = |_: Duration| {
+            pauses.set(pauses.get() + 1);
+            bus.server.set(4000);
+            reload.set(true);
+        };
+        // at most 5 pauses: a source that holds again stops there
+        let alive = || !drained.get() && pauses.get() < 5;
+        run_source(&mut broker, &bus, &settings("vx.mq.in", 100), alive, || reload.replace(false), &mut pause)
+            .expect("source");
+        let lengths: Vec<usize> = bus.stored.borrow().iter().map(Vec::len).collect();
+        assert_eq!(lengths, [2, 2000, 2], "each message whole, in order");
+        assert!(broker.committed.is_empty() && broker.in_flight.is_none(), "each one committed");
+        assert_eq!(bus.transitions(), ["held", "resumed"]);
+        assert_eq!(bus.renewals.get(), 1, "connected again once, on the reload");
+        assert_eq!(bus.max_payload(), 4000);
+    }
+
+    /// A reload asked before a hold does not end it.
+    #[test]
+    fn a_reload_asked_before_the_hold_does_not_end_it() {
+        let mut broker = bodies(&[vec![b'x'; 2000]]);
+        let bus = FakeBus::taking(1000);
+        let (reload, stop) = (Cell::new(true), Cell::new(false));
+        run_source(&mut broker, &bus, &settings("vx.mq.in", 100), || !stop.get(), || reload.replace(false), &mut |_| {
+            stop.set(true)
+        })
+        .expect("source");
+        assert_eq!(bus.transitions(), ["held", "stopped"]);
+    }
+
+    /// A message the stream refuses for good, within the server's limit, goes
+    /// back to the queue, and holds the source.
+    #[test]
+    fn a_message_the_stream_refuses_for_good_goes_back_and_holds_the_source() {
+        let long = vec![b'x'; 600];
+        let mut broker = bodies(&[long.clone(), b"m2".to_vec()]);
+        let bus = FakeBus { stream_max: 500, ..FakeBus::taking(1000) };
+        let stop = Cell::new(false);
+        run_source(&mut broker, &bus, &settings("vx.mq.in", ROOM), || !stop.get(), || false, &mut |_| stop.set(true))
+            .expect("source");
+        assert!(bus.stored.borrow().is_empty());
+        let left: Vec<_> = broker.committed.iter().map(|m| m.body.clone()).collect();
+        assert_eq!(left, vec![long, b"m2".to_vec()], "it went back to the queue, first");
+        assert!(broker.in_flight.is_none());
+        assert_eq!(bus.transitions(), ["held", "stopped"]);
+        let events = bus.events.borrow();
+        assert!(events[0].1["reason"].as_str().is_some_and(|r| r.contains("for good")), "{}", events[0].1);
     }
 
     #[test]
@@ -466,5 +865,148 @@ mod tests {
         assert_eq!(a, b, "same key → same CorrelId (downstream dedup)");
         assert_ne!(a, c, "different key → different CorrelId");
         assert!(a.iter().any(|&x| x != 0), "fills the 24 bytes");
+    }
+
+    /// Against a real server: the test starts a `nats-server` of its own (on
+    /// PATH), on a config file that it rewrites and has the server reload.
+    /// CI runs it after installing the server. Run:
+    /// `cargo test --manifest-path connectors/mq/Cargo.toml tests::live -- --ignored`
+    mod live {
+        use super::*;
+        use std::io::BufRead;
+        use std::path::PathBuf;
+        use std::process::{Child, Command, Stdio};
+
+        /// A `nats-server` with JetStream, on a port it chooses, and the
+        /// largest message it takes set in its config file.
+        struct Server {
+            child: Child,
+            port: u16,
+            dir: PathBuf,
+        }
+
+        impl Server {
+            fn start(max_payload: usize) -> Server {
+                let dir = std::env::temp_dir().join(format!("vejas-mq-live-{}", std::process::id()));
+                let _ = std::fs::remove_dir_all(&dir);
+                std::fs::create_dir_all(&dir).expect("its directory");
+                configure(&dir, max_payload);
+                let mut child = Command::new("nats-server")
+                    .arg("-c")
+                    .arg(dir.join("nats.conf"))
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .expect("nats-server on PATH");
+                let stderr = child.stderr.take().expect("its log");
+                let (ready, said) = std::sync::mpsc::channel();
+                // read to the end, so that the server never waits on a full pipe
+                std::thread::spawn(move || {
+                    let mut listening = None;
+                    for line in std::io::BufReader::new(stderr).lines().map_while(Result::ok) {
+                        if let Some(at) = line.split("Listening for client connections on ").nth(1) {
+                            listening = at.rsplit(':').next().and_then(|p| p.trim().parse::<u16>().ok());
+                        }
+                        if line.contains("Server is ready") {
+                            let _ = ready.send(listening);
+                        }
+                    }
+                });
+                let port = said.recv_timeout(Duration::from_secs(5)).ok().flatten();
+                if port.is_none() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+                Server { child, port: port.expect("nats-server comes up"), dir }
+            }
+
+            /// Raise the largest message the server takes, by its config and a
+            /// reload of it (SIGHUP), as an operator does.
+            fn raise(&self, max_payload: usize) {
+                configure(&self.dir, max_payload);
+                let done = Command::new("kill").args(["-HUP", &self.child.id().to_string()]).status().expect("kill");
+                assert!(done.success(), "kill -HUP");
+            }
+
+            fn url(&self) -> String {
+                format!("nats://127.0.0.1:{}", self.port)
+            }
+        }
+
+        /// The server's config: a port it chooses, JetStream, and `max_payload`.
+        fn configure(dir: &std::path::Path, max_payload: usize) {
+            let conf = format!(
+                "listen: \"127.0.0.1:-1\"\nmax_payload: {max_payload}\njetstream {{ store_dir: {:?} }}\n",
+                dir.join("js")
+            );
+            std::fs::write(dir.join("nats.conf"), conf).expect("its config");
+        }
+
+        impl Drop for Server {
+            fn drop(&mut self) {
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+                let _ = std::fs::remove_dir_all(&self.dir);
+            }
+        }
+
+        /// A source holds on a message longer than the server takes. The
+        /// operator raises the server's limit, reloads the server, then the
+        /// source: the source reads the new limit, publishes the message
+        /// whole, and the queue moves on.
+        #[test]
+        #[ignore]
+        fn a_reload_reads_the_limit_the_server_was_raised_to() {
+            let server = Server::start(4096);
+            let url = server.url();
+            let js = bus::connect(&url).expect("connect").jetstream();
+            assert_eq!(js.max_payload(), 4096);
+            js.add_stream(&bus::StreamConfig {
+                name: "MQLIVE".into(),
+                subjects: vec!["mqlive.>".into()],
+                ..Default::default()
+            })
+            .expect("the stream");
+            let watch = bus::connect(&url).expect("connect");
+            let mut stored = watch.subscribe("mqlive.in").expect("subscribe");
+            let mut broker = bodies(&[vec![b'q'; 5000], b"m2".to_vec()]);
+            let drained = broker.drained.clone();
+            let mut source = settings("mqlive.in", FIRST_ROOM);
+            source.events = "mqlive.flow.events".into();
+            let conn = SourceConn::on(&url, &js);
+            let (reload, pauses) = (Cell::new(false), Cell::new(0));
+            let mut pause = |_: Duration| {
+                pauses.set(pauses.get() + 1);
+                if pauses.get() == 1 {
+                    server.raise(8192);
+                    // the server has read its config once a new connection is
+                    // told the new limit
+                    let raised = (0..50).any(|_| {
+                        std::thread::sleep(Duration::from_millis(100));
+                        bus::connect_own(&url).is_ok_and(|bus| bus.jetstream().max_payload() == 8192)
+                    });
+                    assert!(raised, "the server took its new config");
+                    reload.set(true);
+                }
+            };
+            // at most 50 pauses: a source that holds again stops there
+            run_source(
+                &mut broker,
+                &conn,
+                &source,
+                || !drained.get() && pauses.get() < 50,
+                || reload.replace(false),
+                &mut pause,
+            )
+            .expect("source");
+            let mut lengths = Vec::new();
+            while let Ok(m) = stored.next_timeout(Duration::from_millis(500)) {
+                lengths.push(m.data.len());
+            }
+            assert_eq!(lengths, [5000, 2], "the message whole, then the next");
+            assert!(broker.committed.is_empty() && broker.in_flight.is_none(), "the queue moved on");
+            assert_eq!(conn.max_payload(), 8192);
+            assert_eq!(pauses.get(), 1, "held once");
+        }
     }
 }

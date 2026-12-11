@@ -718,6 +718,20 @@ the demo, of the book and of the e2e suites give the results they gave.
   not a finite number counts as 1, as one that does not parse, and the
   codings are sorted in a total order: the response is written as without
   the header.
+- **The IBM MQ source publishes each message whole.** A message longer than
+  the source's read buffer stays on the queue, and is read again with a
+  buffer of its length, up to the largest message the bus takes; the first
+  buffer is within that limit too. A message the bus never takes, past the
+  server's limit or the stream's, holds the source: the message stays on
+  the queue, the source takes no more messages, and it says why in one log
+  line and in a `held` event on `<root>.flow.events`, with the message's
+  length and the reason. A reload of the bridge (`SIGHUP`) resumes the
+  source, with a `resumed` event: it connects to the bus again, which reads
+  the server's limit as it is now, so a raised `max_payload` lets the
+  message through, and it holds again if the bus still does not take it; a
+  stop while it holds publishes `stopped`. In `vejas-connector`, a bus of
+  its own (`bus::connect_own`) closes its connection once nothing holds it,
+  so a source that connects again keeps one connection.
 - **A text past the masks' credential bound is masked to its end**,
   whatever its last value, in the dead letters, a time travel and the
   trace record alike.

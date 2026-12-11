@@ -426,15 +426,67 @@ impl std::fmt::Display for MqError {
 }
 impl std::error::Error for MqError {}
 
+/// What a get under syncpoint gave ([`Broker::get_syncpoint`]).
+#[derive(Clone, Debug)]
+pub enum Got {
+    /// No message within the wait.
+    Nothing,
+    /// A message, whole, held under the unit of work until `commit` or
+    /// `backout`.
+    Message(MqMessage),
+    /// The next message is longer than the buffer: this many bytes. It stays
+    /// on the queue, and nothing was taken.
+    Larger(usize),
+}
+
+/// What an MQGET call says, read from its completion code, its reason, the
+/// length of the message it found and the length of the buffer it was given.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// No message within the wait (`MQRC_NO_MSG_AVAILABLE`).
+    Nothing,
+    /// A message of this many bytes, whole in the buffer.
+    Whole(usize),
+    /// A message of this many bytes, more than the buffer: the queue manager
+    /// left it on the queue (`MQRC_TRUNCATED_MSG_FAILED`).
+    Larger(usize),
+    /// A message of this many bytes, more than the buffer, taken under the
+    /// unit of work with what the buffer held of it: a backout gives it back.
+    Cut(usize),
+    /// The call failed.
+    Failed,
+}
+
+/// Read an MQGET's answer. Only the bytes of a message whole in the buffer
+/// are ever read as its body.
+pub fn outcome(comp_code: MqLong, reason: MqLong, data_len: MqLong, buf_len: usize) -> Outcome {
+    let Ok(len) = usize::try_from(data_len) else {
+        return if comp_code == MQCC_FAILED && reason == MQRC_NO_MSG_AVAILABLE { Outcome::Nothing } else { Outcome::Failed };
+    };
+    match (comp_code, reason) {
+        (MQCC_FAILED, MQRC_NO_MSG_AVAILABLE) => Outcome::Nothing,
+        (MQCC_FAILED, _) => Outcome::Failed,
+        // DataLength is the message's own length
+        (MQCC_WARNING, MQRC_TRUNCATED_MSG_FAILED) if len > buf_len => Outcome::Larger(len),
+        // a length that fits the buffer the call said too small: an answer
+        // that contradicts itself
+        (MQCC_WARNING, MQRC_TRUNCATED_MSG_FAILED) => Outcome::Failed,
+        // completed, or with a warning on a message it took
+        _ if len <= buf_len => Outcome::Whole(len),
+        _ => Outcome::Cut(len),
+    }
+}
+
 /// The transactional queue seam. The source/sink loops in `main` are written
 /// against this trait so the commit-ordering invariant can be exercised against an
 /// in-memory fake with fault injection (the ADR's no-loss claim) without a live
 /// queue manager; the real MQI implementation is `MqiQueue`.
 pub trait Broker {
-    /// MQGET one message under syncpoint, waiting up to `wait`. `Ok(None)` = no
-    /// message available within the wait (not an error). The got message is held
-    /// under the unit of work until `commit`/`backout`.
-    fn get_syncpoint(&mut self, wait: Duration) -> Result<Option<MqMessage>, MqError>;
+    /// MQGET one message under syncpoint into a buffer of `room` bytes, waiting
+    /// up to `wait`. A message is got whole, and held under the unit of work
+    /// until `commit`/`backout`; a longer one stays on the queue
+    /// ([`Got::Larger`]).
+    fn get_syncpoint(&mut self, wait: Duration, room: usize) -> Result<Got, MqError>;
     /// MQPUT one message under syncpoint (staged in the unit of work).
     fn put_syncpoint(&mut self, msg: &MqMessage) -> Result<(), MqError>;
     /// MQCMIT — make the staged get/put permanent.
@@ -507,12 +559,15 @@ impl MqiQueue {
             unsafe { (mqi.disc)(&mut hconn, &mut cc, &mut rc) };
             return Err(format!("MQOPEN({queue}) failed: CompCode={cc} Reason={rc}"));
         }
-        Ok(MqiQueue { mqi, hconn, hobj, read_buf: vec![0u8; 4 * 1024 * 1024] })
+        Ok(MqiQueue { mqi, hconn, hobj, read_buf: Vec::new() })
     }
 }
 
 impl Broker for MqiQueue {
-    fn get_syncpoint(&mut self, wait: Duration) -> Result<Option<MqMessage>, MqError> {
+    fn get_syncpoint(&mut self, wait: Duration, room: usize) -> Result<Got, MqError> {
+        if self.read_buf.len() != room {
+            self.read_buf = vec![0u8; room];
+        }
         let mut md = Mqmd::default();
         let mut gmo = Mqgmo::get_under_syncpoint(wait.as_millis().min(i32::MAX as u128) as MqLong);
         let (mut cc, mut rc, mut data_len): (MqLong, MqLong, MqLong) = (0, 0, 0);
@@ -529,14 +584,14 @@ impl Broker for MqiQueue {
                 &mut rc,
             )
         };
-        if cc == MQCC_FAILED {
-            if rc == MQRC_NO_MSG_AVAILABLE {
-                return Ok(None); // idle: no message within the wait, not an error
-            }
-            return Err(MqError { op: "MQGET", comp_code: cc, reason: rc });
+        match outcome(cc, rc, data_len, self.read_buf.len()) {
+            Outcome::Nothing => Ok(Got::Nothing), // idle: no message within the wait, not an error
+            Outcome::Whole(n) => Ok(Got::Message(MqMessage { body: self.read_buf[..n].to_vec(), correlid: md.CorrelId })),
+            Outcome::Larger(len) => Ok(Got::Larger(len)),
+            // the unit of work gives it back, and it is read again whole
+            Outcome::Cut(len) => self.backout().map(|()| Got::Larger(len)),
+            Outcome::Failed => Err(MqError { op: "MQGET", comp_code: cc, reason: rc }),
         }
-        let n = (data_len as usize).min(self.read_buf.len());
-        Ok(Some(MqMessage { body: self.read_buf[..n].to_vec(), correlid: md.CorrelId }))
     }
 
     fn put_syncpoint(&mut self, msg: &MqMessage) -> Result<(), MqError> {
@@ -610,6 +665,44 @@ mod layout {
         assert_eq!(std::mem::size_of::<Mqpmo>(), 128, "MQPMO_LENGTH_1");
         assert_eq!(std::mem::size_of::<Mqcno>(), 200, "MQCNO_LENGTH_5 (64-bit)");
         assert_eq!(std::mem::size_of::<Mqcsp>(), 56, "MQCSP_LENGTH_1 (64-bit)");
+    }
+}
+
+#[cfg(test)]
+mod outcomes {
+    use super::*;
+
+    #[test]
+    fn a_message_whole_in_the_buffer_is_read_at_its_length() {
+        assert_eq!(outcome(MQCC_OK, MQRC_NONE, 5, 4096), Outcome::Whole(5));
+        assert_eq!(outcome(MQCC_OK, MQRC_NONE, 4096, 4096), Outcome::Whole(4096));
+        assert_eq!(outcome(MQCC_OK, MQRC_NONE, 0, 4096), Outcome::Whole(0));
+    }
+
+    #[test]
+    fn a_message_longer_than_the_buffer_stays_on_the_queue_with_its_length() {
+        assert_eq!(outcome(MQCC_WARNING, MQRC_TRUNCATED_MSG_FAILED, 4097, 4096), Outcome::Larger(4097));
+        assert_eq!(outcome(MQCC_WARNING, MQRC_TRUNCATED_MSG_FAILED, 100 << 20, 4 << 20), Outcome::Larger(100 << 20));
+        // a length that fits the buffer the call said too small
+        assert_eq!(outcome(MQCC_WARNING, MQRC_TRUNCATED_MSG_FAILED, 4096, 4096), Outcome::Failed);
+        assert_eq!(outcome(MQCC_WARNING, MQRC_TRUNCATED_MSG_FAILED, -1, 4096), Outcome::Failed);
+    }
+
+    #[test]
+    fn a_message_taken_longer_than_the_buffer_is_never_read_as_whole() {
+        // a warning on a message it took (MQRC_TRUNCATED_MSG_ACCEPTED, 2079)
+        assert_eq!(outcome(MQCC_WARNING, 2079, 4097, 4096), Outcome::Cut(4097));
+        // any other warning on a message whole in the buffer
+        assert_eq!(outcome(MQCC_WARNING, 2110, 10, 4096), Outcome::Whole(10));
+        assert_eq!(outcome(MQCC_OK, MQRC_NONE, 4097, 4096), Outcome::Cut(4097));
+    }
+
+    #[test]
+    fn no_message_and_a_failure_are_told_apart() {
+        assert_eq!(outcome(MQCC_FAILED, MQRC_NO_MSG_AVAILABLE, 0, 4096), Outcome::Nothing);
+        assert_eq!(outcome(MQCC_FAILED, MQRC_NO_MSG_AVAILABLE, -1, 4096), Outcome::Nothing);
+        assert_eq!(outcome(MQCC_FAILED, 2009, 0, 4096), Outcome::Failed);
+        assert_eq!(outcome(MQCC_FAILED, MQRC_TRUNCATED_MSG_FAILED, 4097, 4096), Outcome::Failed);
     }
 }
 
