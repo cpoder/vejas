@@ -2,6 +2,9 @@
 name = "vejas-runtime"
 version = "0.8.0"
 edition = "2021"
+# the oldest Rust whose std has all the runtime takes: payload_as_str is
+# 1.91, File::lock 1.89
+rust-version = "1.91"
 license = "Apache-2.0"
 description = "Vejas runtime: supervises agent-written integration flows and bus connectors. No builder UI."
 

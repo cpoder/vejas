@@ -250,6 +250,13 @@ jobs:
         run: e2e/governed-gate.sh
       - name: Secrets stay write-only in shadow runs (ADR-0008, S4)
         run: e2e/governed-agent.sh
+      # S6 of the next step mounts a file alone in a user and mount namespace
+      # (unshare -rm), which AppArmor may keep from a user unless told
+      # otherwise; S6 says when it is skipped
+      - name: A user may make a user and mount namespace (e2e/secrets-file.sh S6)
+        run: |
+          sysctl kernel.apparmor_restrict_unprivileged_userns || true
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
       - name: Secrets set at once on the file store are all kept, and the file stays whole (ADR-0008)
         run: e2e/secrets-file.sh
       - name: The agent's credential opens /mcp alone, with a rate (ADR-0045)

@@ -2,11 +2,13 @@
 # Secrets set at once on the file store (VEJAS_SECRETS_FILE) are all kept,
 # and the file stays whole (ADR-0008).
 #
-#   S1 a burst     N POST /secrets/set at once, each on a reference of its
-#                  own: each is answered 200, and the file holds the N, each
-#                  with its value. It parses, it is the owner's alone (0600),
-#                  beside it are its lock (0600) and nothing else, and the
-#                  runtime resolves the references a flow reads
+#   S1 a burst     beside the file, two files of a set's own that an earlier
+#                  process with the runtime's number left; then N POST
+#                  /secrets/set at once, each on a reference of its own: each
+#                  is answered 200, and the file holds the N, each with its
+#                  value. It parses, it is the owner's alone (0600), beside it
+#                  are its lock (0600) and nothing else, and the runtime
+#                  resolves the references a flow reads
 #   S2 a rotation  the N set again at once, each to a new value: each is
 #                  answered 200, and the file holds each new value
 #   S3 a bad file  a file that does not parse: the set is answered 422, the
@@ -14,9 +16,21 @@
 #   S4 no lock     a directory the lock cannot be made in: the set is
 #                  answered 422, the answer names the lock, and the file is
 #                  left as it is (skipped as root, whom permissions do not bind)
+#   S5 no sync     a directory the set cannot open to sync it after the
+#                  rename (0300), and a rotation asked for the reference over
+#                  the control channel: the set stands. It is answered 200
+#                  with a note that says so, logged once, the flow that reads
+#                  the reference restarts, and the rotation asked is cleared
+#                  (skipped as root)
+#   S6 two mounts  one file mounted alone in two directories, as two
+#                  containers each mount it, and a runtime on each
+#                  (e2e/secrets/mounts.sh, in a user and mount namespace of
+#                  its own): 50 sets at once, half on each runtime, are each
+#                  answered 200 and the file holds the 50 (skipped where the
+#                  system does not let a user make one, unshare -rm)
 #
 # Throwaway nats(-js)+runtime on ports the system picks; teardown by PID.
-#   e2e/secrets-file.sh             (needs nats-server)
+#   e2e/secrets-file.sh             (needs nats-server and the nats CLI)
 #   BIN=path/to/vejas-runtime e2e/secrets-file.sh
 set -uo pipefail
 cd "$(dirname "$0")/.."
@@ -29,12 +43,16 @@ fi
 [ -x "$BIN" ] || { echo "build first" >&2; exit 1; }
 NATSD="$(command -v nats-server || echo "$HOME/.local/bin/nats-server")"
 [ -x "$NATSD" ] || { echo "need nats-server on PATH or in ~/.local/bin" >&2; exit 1; }
+NATS="$(command -v nats || echo "$HOME/.local/bin/nats")"
+[ -x "$NATS" ] || { echo "need the nats CLI on PATH or in ~/.local/bin" >&2; exit 1; }
 N="${N:-20}"
 
 S=$(mktemp -d)
 NP=""; RT=""
 cleanup() {
   chmod 700 "$S/secrets" 2>/dev/null
+  # the runtimes of S6, should e2e/secrets/mounts.sh not have stopped them
+  for p in $(cat "$S/mounts/pids" 2>/dev/null); do kill "$p" 2>/dev/null; done
   [ -n "$RT" ] && { kill "$RT" 2>/dev/null; wait "$RT" 2>/dev/null; }
   [ -n "$NP" ] && { kill "$NP" 2>/dev/null; wait "$NP" 2>/dev/null; }
   rm -rf "$S"
@@ -61,8 +79,9 @@ printf '# flow: reads\nsource "vxs.in"\nfirst = secret("app/k0")\nlast = secret(
   "$((N - 1))" > "$S/root/flows/reads.vjs"
 PORT=$(free_port)
 API="http://127.0.0.1:$PORT"
+# a tenant, for the control channel S5 asks a rotation on (vxsc.t1.cmd)
 env NATS_URL="nats://127.0.0.1:$NPORT" VEJAS_ROOT="$S/root" VEJAS_HTTP_ADDR="127.0.0.1:$PORT" \
-  VEJAS_STREAM=TSECRETS VEJAS_SUBJECT_ROOT=vxs VEJAS_TRACES=off VEJAS_SECRETS_FILE="$FILE" \
+  VEJAS_STREAM=TSECRETS VEJAS_SUBJECT_ROOT=vxs VEJAS_TRACES=off VEJAS_SECRETS_FILE="$FILE" VEJAS_TENANT=t1 \
   "$BIN" > "$S/rt.out" 2>> "$S/rt.log" &
 RT=$!
 for _ in $(seq 150); do
@@ -124,6 +143,8 @@ set_one() {
 }
 
 echo "== S1: $N sets at once, each on a reference of its own"
+# files of a set's own that an earlier process with the runtime's number left
+for count in 0 1; do echo left > "$FILE.$RT.$count.tmp"; done
 burst v1
 ANSWERED=$(grep -c '^200 ' "$S/answers")
 [ "$ANSWERED" = "$N" ] && ok "each of the $N sets is answered 200" \
@@ -131,6 +152,8 @@ ANSWERED=$(grep -c '^200 ' "$S/answers")
 OUT=$(holds v1) && ok "$OUT" || ko "$OUT"
 [ "$(stat -c %a "$FILE")" = 600 ] && ok "the file is the owner's alone (0600)" || ko "the file's mode is $(stat -c %a "$FILE")"
 [ "$(stat -c %a "$FILE.lock" 2>/dev/null)" = 600 ] && ok "its lock is too" || ko "its lock's mode is '$(stat -c %a "$FILE.lock" 2>/dev/null)'"
+[ ! -e "$FILE.$RT.0.tmp" ] && [ ! -e "$FILE.$RT.1.tmp" ] && ok "the files an earlier process with the runtime's number left are gone" \
+  || ko "an earlier process's file is left: $(ls -A "$S/secrets" | tr '\n' ' ')"
 BESIDE=$(ls -A "$S/secrets" | tr '\n' ' ')
 [ "$BESIDE" = "secrets.json secrets.json.lock " ] && ok "beside the file: its lock and nothing else" || ko "beside the file: $BESIDE"
 RESOLVED=$(curl -s --max-time 10 "$API/secrets" | python3 -I -c 'import json, sys
@@ -171,6 +194,79 @@ else
   cmp -s "$FILE" "$S/before" && ok "the file is left as it is" || ko "the file changed: $(head -c 200 "$FILE")"
 fi
 chmod 700 "$S/secrets"
+
+echo "== S5: a set whose directory cannot be synced stands, and says so"
+# field KEY ANSWER: KEY of the JSON ANSWER, a list's items on one line
+field() {
+  python3 -I -c 'import json, sys
+try:
+    value = json.loads(sys.argv[2]).get(sys.argv[1], f"no {sys.argv[1]}")
+except ValueError:
+    value = "an answer that is not JSON"
+print(" ".join(value) if isinstance(value, list) else value)' "$1" "$2"
+}
+# rotation REF: whether GET /secrets says a rotation of REF is asked for
+rotation() {
+  curl -s --max-time 10 "$API/secrets" | python3 -I -c 'import json, sys
+print(" ".join(str(s["rotation_requested"]) for s in json.load(sys.stdin)["secrets"] if s["ref"] == sys.argv[1]))' "$1"
+}
+for _ in $(seq 20); do
+  ASKED=$("$NATS" -s "nats://127.0.0.1:$NPORT" req vxsc.t1.cmd '{"id": "s5", "cmd": "rotate_requested", "args": {"ref": "app/k0"}}' \
+    --raw --timeout 2s 2>&1)
+  [ "$(rotation app/k0)" = True ] && break
+  sleep 0.5
+done
+[ "$(rotation app/k0)" = True ] && ok "a rotation of app/k0 is asked for" || ko "the rotation asked: $ASKED; GET /secrets says $(rotation app/k0)"
+chmod 300 "$S/secrets"
+if ls "$S/secrets" > /dev/null 2>&1; then
+  echo "  skipped: this user opens a directory without read permission (root)"
+else
+  CODE=$(set_one app/k0 v5-0)
+  ANSWER=$(cat "$S/answer")
+  [ "$CODE" = 200 ] && ok "the set is answered 200" || ko "the set is answered $CODE: $ANSWER"
+  NOTE="secrets file $FILE is written, but its directory $S/secrets could not be synced (Permission denied (os error 13)): the set may not stand after a power loss"
+  SAID=$(field note "$ANSWER")
+  [ "$SAID" = "$NOTE" ] && ok "its answer says so: $SAID" || ko "its answer: $ANSWER"
+  RESTARTED=$(field restarted "$ANSWER")
+  [ "$RESTARTED" = flow:reads ] && ok "the flow that reads app/k0 restarts" || ko "restarted: $RESTARTED"
+  HELD=$(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1])).get("app/k0"))' "$FILE" 2>&1)
+  [ "$HELD" = v5-0 ] && ok "the file holds the new value" || ko "the file holds $HELD"
+  [ "$(rotation app/k0)" = False ] && ok "the rotation asked is cleared" || ko "GET /secrets says a rotation of app/k0 is asked: $(rotation app/k0)"
+  LOGGED=$(grep -cF "[vejas] secret app/k0 set: $NOTE" "$S/rt.log")
+  [ "$LOGGED" = 1 ] && ok "the runtime logs it once" || ko "the runtime logs it $LOGGED times: $(tail -3 "$S/rt.log")"
+fi
+chmod 700 "$S/secrets"
+
+echo "== S6: two runtimes that each mount the file alone"
+mkdir -p "$S/mounts"
+if ! (cd "$S/mounts" && touch probe-a probe-b && unshare -rm mount --bind probe-a probe-b) > /dev/null 2>&1; then
+  echo "  skipped: this system does not let a user mount a file in a namespace of its own (unshare -rm)"
+else
+  rm -f "$S/mounts/probe-a" "$S/mounts/probe-b"
+  M=50
+  unshare -rm bash e2e/secrets/mounts.sh "$S/mounts" "$BIN" "$NPORT" "$M" > "$S/mounts/answers" 2> "$S/mounts/err"
+  ANSWERED=$(grep -c '^200 ' "$S/mounts/answers")
+  [ "$ANSWERED" = "$M" ] && ok "each of the $M sets is answered 200" \
+    || ko "$ANSWERED of $M sets answered 200: $(grep -v '^200 ' "$S/mounts/answers" | head -3 | tr '\n' ' ') $(tail -3 "$S/mounts/err")"
+  OUT=$(python3 -I - "$S/mounts/host.json" "$M" <<'PY'
+import json, sys
+path, n = sys.argv[1], int(sys.argv[2])
+try:
+    held = json.load(open(path))
+except Exception as e:
+    print(f"the file does not parse: {e}")
+    sys.exit(1)
+wrong = [f"app/m{i}" for i in range(n) if held.get(f"app/m{i}") != f"m{i}"]
+if wrong:
+    print(f"{len(wrong)} of {n} references lack their value: {' '.join(wrong[:8])}")
+    sys.exit(1)
+print(f"the file parses and holds the {n} references, each with its value")
+PY
+  ) && ok "$OUT" || ko "$OUT"
+  BESIDE="$(ls -A "$S/mounts/c1" | tr '\n' ' ')| $(ls -A "$S/mounts/c2" | tr '\n' ' ')"
+  [ "$BESIDE" = "secrets.json secrets.json.lock | secrets.json secrets.json.lock " ] \
+    && ok "beside each mount: its lock and nothing else" || ko "beside the mounts: $BESIDE"
+fi
 
 echo
 if [ "$FAILED" = 0 ]; then
