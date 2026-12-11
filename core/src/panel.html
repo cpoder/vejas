@@ -855,9 +855,11 @@ function stateOf(file) {
   const s = String(st.status || '');
   // a running unit keeps the last error it met since it started (a message it failed on)
   if (s.startsWith('running')) return {cls: 'ok', label: 'Running', since: st.last_error};
-  return {cls: st.last_error ? 'bad' : 'off', label: s ? s[0].toUpperCase() + s.slice(1) : 'Not running', error: st.last_error};
+  return {cls: st.last_error ? 'bad' : 'off', label: s ? s[0].toUpperCase() + s.slice(1) : 'Not running', error: st.last_error, wait: st.waiting};
 }
 const stateHtml = st => `<span class="state ${st.cls}"><span class="dot"></span>${esc(st.label)}</span>`;
+// a unit started takes nothing until the run it replaces has ended
+const waitHtml = st => st.wait ? `<p class="note">Waiting since <b class="num">${clock(st.wait.since)}</b>: ${esc(st.wait.reason)}.</p>` : '';
 const callout = msg => `<div class="callout">${icon('alert')}<p>${esc(msg)}</p></div>`;
 
 // NATS subject patterns: `*` is one token, `>` the rest.
@@ -1338,6 +1340,7 @@ async function pageFlow(view, r, hooks) {
     <div class="actions"><button class="btn" type="button" data-act="open-code">${icon('code')}Open the code</button></div></div>
     <p class="lede" id="flow-lede">${flowLede(f)}</p>`;
   if (st.error) html += callout(`It stopped on an error: ${st.error}`);
+  html += waitHtml(st);
   if (preview && preview.error) html += callout(`With the sample event, it fails: ${preview.error}`);
   if (f.lang !== 'vjs') {
     html += `<p class="lede">This flow is not written in VejasScript: the panel shows its values, not its path.</p>`;
@@ -1899,6 +1902,7 @@ async function pageConnector(view, r, hooks) {
     <p class="lede">It uses the driver <code>${esc(c.driver)}</code>${dir ? ` and ${dir}` : ''}.${ties}${evs.length ? ` Latest event at <b class="num">${clock(Math.max(...evs.map(e => e.ts || 0)))}</b>.` : ''}</p>`;
   if (st.error) html += callout(`It stopped on an error: ${st.error}`);
   else if (st.since) html += `<p class="note">The last error it met since it started: ${esc(trunc(st.since, 300))}</p>`;
+  html += waitHtml(st);
   html += valuesSections(ctx, {});
   if (!Object.keys(ctx.entries).length) html += `<section class="section"><h2>Settings</h2><p>It has no setting.</p></section>`;
   const refs = c.secret_refs || [];
