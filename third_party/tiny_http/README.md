@@ -28,28 +28,8 @@ Upstream 0.12.0 let one request take the runtime down or pin it:
   responses waited on one another: one client that pipelined and never read
   filled every handler slot.
 - A request line or a header line had no length bound and the headers no count.
-  Bounded one by one (8 KiB a line, 100 headers), a head could still hold
-  800 KiB.
 - One `accept()` error (`EMFILE`) stopped the accept loop for good, and a
-  refused thread stopped it too. So did a connection accepted with the last
-  free descriptor: its second handle (a `dup` of the socket) was taken for
-  granted, and the loop's thread ended with the listener.
-- A connection reset while it waited in the listener's backlog has no peer
-  address, which the connection's setup took for granted: the thread serving
-  it ended.
-- A `TE` header whose weights were not numbers (`q=NaN`) made the sort of the
-  response's transfer codings stop the thread writing the response; when that
-  response was the 500 of a request dropped as its handler unwound, the whole
-  process stopped.
-- The `Date` header was written from the clock as it was: a clock before 1970
-  or past 9999 stopped the thread writing the response.
-- A response whose writing stopped on an error (a body reader that fails that
-  way) stopped the thread answering, the request still unanswered.
-- A body the handler left unread was drained on the handler's thread, after
-  its response: a request that declared a body and never sent it held its
-  handler for the timeout. Before the first byte of a request, a connection
-  could idle for the whole timeout, and one client address could hold every
-  connection.
+  refused thread panicked it.
 - The task pool queued a new connection whenever one of its threads waited,
   even a thread already woken for another connection. Of the connections a
   browser opens at once, some waited with no thread until a connection being
@@ -60,8 +40,9 @@ Upstream 0.12.0 let one request take the runtime down or pin it:
 - `Limits` (in `ServerConfig`, and `Server::from_listener_with_limits`): the
   largest body (default 8 MiB), one timeout (default 30 s), the connections
   served at once (default 512), how long a request's head may take from its
-  first byte (`head_timeout`, default 10 s) and how long a connection waits for
-  a request (`idle_timeout`, default 15 s), both at most the timeout, and the
+  first byte (`head_timeout`, default 10 s), how long a connection waits for a
+  request (`idle_timeout`, default 15 s) and how long a request body may pause
+  (`body_pause_timeout`, default 10 s), all three at most the timeout, and the
   connections served at once from one client address
   (`max_connections_per_address`, default 0: no bound of its own; the runtime
   sets half of `max_connections`).
@@ -80,7 +61,9 @@ Upstream 0.12.0 let one request take the runtime down or pin it:
   timeout from the first byte of its head, for the head and the body together.
   Every read from the socket waits at most until then (the socket timeout is set
   to what is left before each read), the body's reads and its drain included, so
-  a body never takes more than the timeout. Before the first byte, the connection
+  a body never takes more than the timeout. While a body is read, each read
+  also waits at most the body's pause bound for its next byte, past which it
+  fails with `TimedOut`. Before the first byte, the connection
   waits the idle timeout at most. A socket timeout (`WouldBlock` on Linux) reads as
   `TimedOut`. Over TLS only the plain socket timeouts apply.
 - A response may take the timeout, plus one second per 16 KiB that has left
@@ -133,7 +116,7 @@ Upstream 0.12.0 let one request take the runtime down or pin it:
 - A connection whose peer address cannot be read is served without one
   (`Request::remote_addr` is `None`).
 - A `q` weight that is not a finite number is ignored, as one that does not
-  parse was (`parse_header_value`), and the transfer codings are sorted with
+  parse is (`parse_header_value`), and the transfer codings are sorted with
   `f32::total_cmp`.
 - No `Date` header when the clock is before 1970 or past 9999, the years an
   HTTP date can hold.
@@ -142,12 +125,16 @@ Upstream 0.12.0 let one request take the runtime down or pin it:
   HTTPS connection ends when a request is dropped unanswered.
 - The crate logs through `log`: the runtime prints its warnings and errors as
   `[vejas] http server: ...`.
+- `ByAddress` and `AddressSlot` are public: what is held at once from each
+  client address, an IPv6 one counted by its /64. The server counts its
+  connections with them, and the runtime its requests in flight.
 - The task pool counts a waiting thread as free only when no queued task is
   promised to it (a woken thread counts as waiting until it takes its task),
   and otherwise gives the connection a thread of its own.
 
-A request holds a handler for at most the timeout to read its body, and its
-response for the timeout plus its write allowance. The timeout bounds the whole
+A request holds a handler for at most the timeout to read its body, a body
+that pauses for the pause bound ending its read sooner, and its response for
+the timeout plus its write allowance. The timeout bounds the whole
 request, head and body: at 30 s, a body of 8 MiB needs about 280 KB/s.
 
 A request line in HTTP/2.0 or 3.0 is answered 505 through the request itself,

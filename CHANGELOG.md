@@ -8,16 +8,24 @@ is `0`, minor versions may carry breaking changes — they are called out here.
 ## [Unreleased]
 
 ### Added
-- **Bounds on a request's head, an idle connection and one client
-  address** for the panel and API server. A request's headers arrive
-  within `VEJAS_HTTP_HEAD_TIMEOUT_SECS` (10) of their first byte, or the
-  answer is 408. A connection waits `VEJAS_HTTP_IDLE_TIMEOUT_SECS` (15) at
-  most for a request, once accepted and after each answer, then closes
-  with no answer. One client address holds
-  `VEJAS_HTTP_MAX_CONNECTIONS_PER_ADDRESS` connections at most, by default
-  half of `VEJAS_HTTP_MAX_CONNECTIONS` (256), 0 for no share; an IPv6
-  address counts for its /64. Behind a proxy, the proxy's address holds
-  that share. A head holds 64 KiB at most in all, or the answer is 431.
+- **Bounds on a request's head and body, an idle connection and one
+  client address** for the panel and API server. A request's headers
+  arrive within `VEJAS_HTTP_HEAD_TIMEOUT_SECS` (10) of their first byte, or
+  the answer is 408. A body that pauses `VEJAS_HTTP_BODY_PAUSE_SECS` (10)
+  is 408. A connection waits `VEJAS_HTTP_IDLE_TIMEOUT_SECS` (15) at most for
+  a request, once accepted and after each answer, then closes with no
+  answer. One client address holds `VEJAS_HTTP_MAX_CONNECTIONS_PER_ADDRESS`
+  connections at most, by default half of `VEJAS_HTTP_MAX_CONNECTIONS`, and
+  a quarter of the requests in flight (`VEJAS_HTTP_MAX_INFLIGHT`), one at
+  least; past it a request is 429. A request on one of the runtime's
+  credentials is not counted in that share. An IPv6 address counts for its
+  /64. 0 turns both shares off: behind a reverse proxy, where every request
+  comes from the proxy's address, set 0 and let the proxy bound its
+  clients. A head holds 64 KiB at most in all, or the answer is 431.
+- **The connections fit the limit on open files.** At start the runtime
+  holds no more connections than its descriptors allow, two a connection,
+  once a quarter of them (256 at least) is kept for the rest of its work,
+  and says so when that is fewer than `VEJAS_HTTP_MAX_CONNECTIONS`.
 - **`vejas_http_requests_failed_total`** counts the requests of the panel
   and API server whose handling stopped on an error of the runtime's own.
   The HTTP server's own warnings and errors are in the log, as
@@ -682,27 +690,28 @@ the demo, of the book and of the e2e suites give the results they gave.
   What it held is given back: its slots, the marks its run held while
   its emits waited (the next request with the same key runs), and the
   runtime's locks, which every reader takes as a stopped holder left them.
+  Once its emits are stored, its marks are written, or held for their
+  window, so that the request sent again reads as seen.
   A canary whose runs stop on an error ends, with the reason in its status.
 - **A `TE` header whose weights are not numbers is ignored.** A `q` that is
   not a finite number counts as 1, as one that does not parse, and the
   codings are sorted in a total order: the response is written as without
   the header.
-- **A text past the masks' credential bound is masked to its end.** The
-  masks read 64 credential pairs of a text one by one and mask the rest
-  whole; when the 65th value is empty and ends the text, the text is now
-  shown masked, in the dead letters, a time travel and the trace record
-  alike.
+- **A text past the masks' credential bound is masked to its end**,
+  whatever its last value, in the dead letters, a time travel and the
+  trace record alike.
 - **The server keeps accepting connections when it runs out of file
   descriptors.** A connection it cannot set up is closed, an `accept()`
   error is retried after a wait that grows from 10 ms to 1 s, and the log
   says so at most once every 10 s, with how many since. At start the
   runtime raises its soft limit on open files to the hard one and says
-  both; the commands it starts get the limit it started with.
+  both. The commands of the exec drivers get the soft limit it started
+  with from their shell, and start as before, without a fork of the
+  runtime; the agent CLI gets it as it starts.
 - **A request answered before its body came frees its handler at once.**
-  What is left of the body is read on the connection's thread, so a
-  request that declares a body and never sends it holds no request slot.
+  What is left of the body is read on the connection's thread.
 - **A connection whose peer address cannot be read is served**, without
-  one: one reset while it waited to be accepted.
+  one.
 - **No `Date` header when the clock is before 1970 or past 9999**, the
   years an HTTP date can hold.
 - **A response whose writing stops on an error ends in an error** for the

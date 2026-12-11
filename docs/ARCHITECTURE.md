@@ -59,17 +59,21 @@ The runtime is a single OS process. Inside it:
   endpoints, the editing endpoints, and the MCP endpoint. One request = one
   thread (so a slow `/flows/new` never blocks monitoring), at most
   `VEJAS_HTTP_MAX_INFLIGHT` at once; past it the request gets a 503. The
-  server is tiny_http, vendored and patched (`third_party/tiny_http`): a body,
-  a request, its head, an idle connection, the connections and those of one
-  client address are bounded (`VEJAS_HTTP_MAX_BODY_BYTES`,
+  server is tiny_http, vendored and patched (`third_party/tiny_http`): a body
+  and how long it pauses, a request, its head, an idle connection, the
+  connections and those of one client address are bounded
+  (`VEJAS_HTTP_MAX_BODY_BYTES`, `VEJAS_HTTP_BODY_PAUSE_SECS`,
   `VEJAS_HTTP_TIMEOUT_SECS`, `VEJAS_HTTP_HEAD_TIMEOUT_SECS`,
   `VEJAS_HTTP_IDLE_TIMEOUT_SECS`, `VEJAS_HTTP_MAX_CONNECTIONS`,
-  `VEJAS_HTTP_MAX_CONNECTIONS_PER_ADDRESS`). A request whose handling stops on
-  an error of the runtime's own is answered 500, counted in
-  `vejas_http_requests_failed_total` and given one line in the log; what it
-  held is given back. The accept loop goes on through any error, running out
-  of file descriptors included, and the runtime raises its soft limit on open
-  files to the hard one at start.
+  `VEJAS_HTTP_MAX_CONNECTIONS_PER_ADDRESS`). One client address holds a
+  quarter of the requests in flight at most, past which a request gets a 429;
+  a request on one of the runtime's credentials is not counted there. A
+  request whose handling stops on an error of the runtime's own is answered
+  500, counted in `vejas_http_requests_failed_total` and given one line in the
+  log; what it held is given back. The accept loop goes on through any error,
+  running out of file descriptors included. At start the runtime raises its
+  soft limit on open files to the hard one, and holds no more connections
+  than its descriptors allow once a reserve is kept for its other work.
 - **the bus** (`sdk/src/bus.rs`, ADR-0035) — the only thread that speaks NATS.
   One tokio worker runs the `async-nats` client on one connection, shared by the
   whole process. Everything above stays synchronous: a thread that needs the bus

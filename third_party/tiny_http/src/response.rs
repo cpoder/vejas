@@ -71,7 +71,7 @@ impl FromStr for TransferEncoding {
 
 /// Vejas patch: the first second an HTTP date cannot write, 10000-01-01T00:00:00Z,
 /// in seconds after the Unix epoch. `HttpDate::from` writes the years 1970 to
-/// 9999 and stops the thread on any other.
+/// 9999 only.
 const FIRST_SECOND_PAST_HTTP_DATES: u64 = 253_402_300_800;
 
 /// Builds a Date: header with the current date.
@@ -159,11 +159,8 @@ fn choose_transfer_encoding(
             let mut parse = util::parse_header_value(value.as_str()); // TODO: remove conversion
 
             // sorting elements by most priority
-            // Vejas patch: by a total order. Upstream compared with
-            // `partial_cmp(..).unwrap_or(Equal)`, which is not one when a
-            // weight is NaN, and the standard sort may stop the thread on a
-            // comparison that is not a total order. The weights are finite
-            // (`parse_header_value`); `total_cmp` holds whatever they are.
+            // Vejas patch: by a total order, `total_cmp`, whatever the
+            // weights are; `parse_header_value` keeps them finite.
             parse.sort_by(|a, b| b.1.total_cmp(&a.1));
 
             // trying to parse each requested encoding
@@ -617,8 +614,7 @@ mod tests {
     }
 
     /// A TE header whose weights are not numbers chooses an encoding as one
-    /// without weights does. The list is long enough for the standard sort to
-    /// check that its comparison is a total order.
+    /// without weights does, however long its list.
     #[test]
     fn a_te_weight_that_is_not_a_number_is_ignored() {
         let list = "x0;q=1.0, x1;q=0.5, x2;q=0.9, x3;q=0.9, x4;q=0.1, x5;q=0.1, x6;q=0.9, \
