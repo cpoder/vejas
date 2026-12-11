@@ -45,7 +45,7 @@ jobs:
         run: cargo test --manifest-path connectors/mq/Cargo.toml
 
       - name: An IBM MQ source reads the limit a reload of the server raised, against a real server of its own
-        run: cargo test --manifest-path connectors/mq/Cargo.toml live:: -- --ignored
+        run: cargo test --manifest-path connectors/mq/Cargo.toml tests::live -- --ignored
 
       - name: AMQP on the crate
         run: cargo test --manifest-path connectors/amqp/Cargo.toml

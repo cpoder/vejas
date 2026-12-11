@@ -870,7 +870,7 @@ mod tests {
     /// Against a real server: the test starts a `nats-server` of its own (on
     /// PATH), on a config file that it rewrites and has the server reload.
     /// CI runs it after installing the server. Run:
-    /// `cargo test --manifest-path connectors/mq/Cargo.toml live:: -- --ignored`
+    /// `cargo test --manifest-path connectors/mq/Cargo.toml tests::live -- --ignored`
     mod live {
         use super::*;
         use std::io::BufRead;
