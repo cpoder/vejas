@@ -710,8 +710,10 @@ the demo, of the book and of the e2e suites give the results they gave.
   the queue, the source takes no more messages, and it says why in one log
   line and in a `held` event on `<root>.flow.events`, with the message's
   length and the reason. A reload of the bridge (`SIGHUP`) resumes the
-  source, with a `resumed` event, and it holds again if the message is
-  still there; a stop while it holds publishes `stopped`.
+  source, with a `resumed` event: it connects to the bus again, which reads
+  the server's limit as it is now, so a raised `max_payload` lets the
+  message through, and it holds again if the bus still does not take it; a
+  stop while it holds publishes `stopped`.
 - **A text past the masks' credential bound is masked to its end**,
   whatever its last value, in the dead letters, a time travel and the
   trace record alike.
