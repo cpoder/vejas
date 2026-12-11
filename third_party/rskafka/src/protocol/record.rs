@@ -2326,14 +2326,15 @@ fn carefully_decompress_snappy(
     // - https://github.com/edenhill/librdkafka/blob/747f77c98fbddf7dc6508f76398e0fc9ee91450f/src/snappy.c#L779
     let uncompressed_size = decompress_len(input).map_err(|e| ReadError::Malformed(Box::new(e)))?;
 
-    // figure out how long the encoded size was
-    let uncompressed_size_encoded_length = {
-        let mut buf = Vec::with_capacity(100);
-        UnsignedVarint(uncompressed_size as u64)
-            .write(&mut buf)
-            .expect("this write should never fail");
-        buf.len()
-    };
+    // Vejas patch (ADR-0044): the bytes the length takes in the input, as the
+    // reference decoder reads them: up to the first byte without its
+    // continuation bit, redundant continuation bytes included (`0x9d 0x00` is
+    // 29 on two bytes). The compressed data starts after them.
+    let uncompressed_size_encoded_length = input
+        .iter()
+        .position(|b| b & 0x80 == 0)
+        .map(|at| at + 1)
+        .ok_or_else(|| ReadError::Malformed(Box::new(snap::Error::Header)))?;
 
     // Decode snappy payload.
     // The uncompressed length is unchecked and can be up to 2^32-1 bytes. To avoid a DDoS vector we try to
@@ -2839,6 +2840,157 @@ mod tests {
                 let input2 = carefully_decompress_snappy(&compressed, 1).unwrap();
                 assert_eq!(input, input2);
             }
+        }
+
+        /// Vejas patch (ADR-0044): `n` as a varint on `bytes` bytes, the
+        /// bytes past those it needs written as redundant continuations.
+        fn varint_on(n: u64, bytes: usize) -> Vec<u8> {
+            assert_eq!(n >> (7 * bytes), 0, "{n} does not fit in {bytes} bytes");
+            (0..bytes)
+                .map(|i| {
+                    let group = ((n >> (7 * i)) & 0x7f) as u8;
+                    if i + 1 < bytes { group | 0x80 } else { group }
+                })
+                .collect()
+        }
+
+        /// Vejas patch (ADR-0044): the raw snappy stream `compressed`, its
+        /// length header written on `bytes` bytes.
+        fn header_on(compressed: &[u8], bytes: usize) -> Vec<u8> {
+            let len = snap::raw::decompress_len(compressed).unwrap() as u64;
+            let taken = compressed.iter().position(|b| b & 0x80 == 0).unwrap() + 1;
+            let mut out = varint_on(len, bytes);
+            out.extend_from_slice(&compressed[taken..]);
+            out
+        }
+
+        /// Vejas patch (ADR-0044): a raw snappy length header is read as the
+        /// reference decoder reads it, on as many bytes as it takes, up to
+        /// the five a 32-bit length may take.
+        #[test]
+        fn test_snappy_length_header_read_as_the_reference_decoder_reads_it() {
+            for data in [vec![], b"x".to_vec(), b"value 0 value 1 value 2".repeat(9), (0..=255).collect()] {
+                let compressed = compress(&data);
+                let shortest = compressed.iter().position(|b| b & 0x80 == 0).unwrap() + 1;
+                for bytes in shortest..=5 {
+                    let stream = header_on(&compressed, bytes);
+                    let reference = snap::raw::Decoder::new().decompress_vec(&stream).unwrap();
+                    assert_eq!(reference, data, "snap, a header of {bytes} bytes");
+                    // a buffer of one byte first, then of the length declared
+                    for start in [1, crate::protocol::vec_builder::DEFAULT_BLOCK_SIZE] {
+                        let read = carefully_decompress_snappy(&stream, start).unwrap();
+                        assert_eq!(read, data, "a header of {bytes} bytes, a first buffer of {start}");
+                    }
+                }
+            }
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig{cases: 200, ..Default::default()})]
+            /// Vejas patch (ADR-0044): whatever the data and the header's
+            /// length, the stream reads as snap reads it.
+            #[test]
+            fn test_snappy_any_header_length_reads_as_snap(
+                input in prop::collection::vec(any::<u8>(), 0..10_000),
+                extra in 0usize..4,
+            ) {
+                let compressed = compress(&input);
+                let shortest = compressed.iter().position(|b| b & 0x80 == 0).unwrap() + 1;
+                let stream = header_on(&compressed, (shortest + extra).min(5));
+                let reference = snap::raw::Decoder::new().decompress_vec(&stream).unwrap();
+                assert_eq!(carefully_decompress_snappy(&stream, 1).unwrap(), reference);
+            }
+        }
+
+        /// Vejas patch (ADR-0044): a batch of three records in raw snappy,
+        /// as this crate writes it, and the same batch with its length
+        /// header on two bytes, sealed again, read alike.
+        #[test]
+        fn test_snappy_batch_with_a_longer_length_header_reads_alike() {
+            let batch = || RecordBatch {
+                base_offset: 0,
+                partition_leader_epoch: 0,
+                last_offset_delta: 2,
+                first_timestamp: 0,
+                max_timestamp: 0,
+                producer_id: -1,
+                producer_epoch: -1,
+                base_sequence: -1,
+                records: ControlBatchOrRecords::Records(
+                    (0..3)
+                        .map(|i| Record {
+                            timestamp_delta: 0,
+                            offset_delta: i,
+                            key: None,
+                            value: Some(format!("value {i}").into_bytes()),
+                            headers: vec![],
+                        })
+                        .collect(),
+                ),
+                compression: RecordBatchCompression::Snappy,
+                is_transactional: false,
+                timestamp_type: RecordBatchTimestampType::CreateTime,
+            };
+            let mut plain = vec![];
+            batch().write(&mut plain).unwrap();
+            let mut longer = plain[..HEADER].to_vec();
+            longer.extend_from_slice(&header_on(&plain[HEADER..], 2));
+            let longer = reseal(longer);
+            assert_eq!(longer.len(), plain.len() + 1, "one byte more in the header");
+
+            let read = |bytes: &[u8]| {
+                let set = read_record_set(bytes, &DecodeBudget::new(1 << 20), Some(1_000)).unwrap();
+                assert!(set.refused.is_empty(), "refused: {}", set.refused[0].batch.error);
+                set.batches
+            };
+            assert_eq!(read(&plain), vec![batch()]);
+            assert_eq!(read(&longer), vec![batch()]);
+        }
+
+        /// Vejas patch (ADR-0044): a record whose snappy stream has its
+        /// length header on two bytes holds the value snap reads.
+        #[test]
+        fn test_snappy_record_value_is_the_one_snap_reads() {
+            let mut batch = vec![];
+            RecordBatch {
+                base_offset: 0,
+                partition_leader_epoch: 0,
+                last_offset_delta: 0,
+                first_timestamp: 0,
+                max_timestamp: 0,
+                producer_id: -1,
+                producer_epoch: -1,
+                base_sequence: -1,
+                records: ControlBatchOrRecords::Records(vec![Record {
+                    timestamp_delta: 0,
+                    offset_delta: 0,
+                    key: None,
+                    value: Some(b"x".to_vec()),
+                    headers: vec![],
+                }]),
+                compression: RecordBatchCompression::Snappy,
+                is_transactional: false,
+                timestamp_type: RecordBatchTimestampType::CreateTime,
+            }
+            .write(&mut batch)
+            .unwrap();
+            batch.truncate(HEADER);
+            // the length, 29, on two bytes, then the stream's elements
+            let mut stream = vec![0x80 | 29, 0x00, 56, 56, 0, 0, 0, 1, 44];
+            stream.extend_from_slice(br#"{"risk":""#);
+            stream.extend_from_slice(&[52, 48]);
+            stream.extend_from_slice(br#"","ok":true}"#);
+            stream.push(0);
+            let reference = snap::raw::Decoder::new().decompress_vec(&stream).unwrap();
+            assert_eq!(&reference[6..28], br#"{"risk":"0","ok":true}"#);
+            batch.extend_from_slice(&stream);
+
+            let set = read_record_set(&reseal(batch), &DecodeBudget::new(1 << 20), Some(1_000)).unwrap();
+            assert!(set.refused.is_empty(), "refused: {}", set.refused[0].batch.error);
+            let [read] = &set.batches[..] else { panic!("{} batches", set.batches.len()) };
+            let ControlBatchOrRecords::Records(records) = &read.records else { panic!("a control batch") };
+            assert_eq!(records.len(), 1);
+            assert_eq!(records[0].value.as_deref(), Some(&reference[6..28]));
         }
 
         fn compress(data: &[u8]) -> Vec<u8> {

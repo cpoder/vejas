@@ -704,6 +704,11 @@ the demo, of the book and of the e2e suites give the results they gave.
   Once its emits are stored, its marks are written, or held for their
   window, so that the request sent again reads as seen.
   A canary whose runs stop on an error ends, with the reason in its status.
+- **A raw snappy length header is read as the reference decoder reads it.**
+  `kafka-in` reads the records of a batch compressed with snappy from after
+  the bytes its length header takes in the input, redundant continuation
+  bytes included, as other consumers of the topic read them. The vendored
+  client's patch is in `third_party/rskafka/PATCHES.md`.
 - **A `TE` header whose weights are not numbers is ignored.** A `q` that is
   not a finite number counts as 1, as one that does not parse, and the
   codings are sorted in a total order: the response is written as without

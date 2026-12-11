@@ -35,6 +35,7 @@ The numbers are those of ADR-0044, point 1.
 | | A first batch whose length field goes past the response, set aside | goes with the one above |
 | | A broker that never answers its handshake is passed over | not offered yet |
 | | A throttled answer to a produce is read, not sent again | not offered yet |
+| | A raw snappy length header read as the reference decoder reads it | not offered yet |
 | | SCRAM's iterations bounded at 16384, OAUTHBEARER's keys and values checked | goes with 4 |
 | | `rand` 0.10 and `thiserror` 2 | on upstream main: e4127a16 and [#265] |
 | | The manifest, see below | packaging only |
@@ -541,6 +542,23 @@ caches a topic of one partition, the topic is made again with two, and the
 client reads and writes its partition 1. Without the patch, the test fails
 with the error above.
 
+**A raw snappy length header.** `carefully_decompress_snappy` in
+`src/protocol/record.rs`. A raw snappy block starts with its length as a
+varint, and the reference decoder, as snap, takes redundant continuation
+bytes in it: `0x9d 0x00` is 29 on two bytes. The block's data is read from
+after the bytes the varint takes in the input, as snap and the reference
+decoder read it, whatever its length up to the five bytes a 32-bit length may
+take. The Java framing reads each chunk with snap's own decoder, which reads
+its header so.
+
+Tests. `test_snappy_length_header_read_as_the_reference_decoder_reads_it`
+reads streams whose header takes from the bytes it needs to five, against
+snap, and `test_snappy_any_header_length_reads_as_snap` does so on random
+data. `test_snappy_batch_with_a_longer_length_header_reads_alike` reads a
+batch of three records with its header on one byte and on two, and
+`test_snappy_record_value_is_the_one_snap_reads` a record whose stream has
+its header on two bytes.
+
 **The SASL bounds.** `src/connection/transport/sasl.rs`. SCRAM derives its key
 with PBKDF2 on the task that connects, and patch 4 allowed up to 1,000,000
 iterations. The bound is the broker's own now, 16384, the most Kafka stores a
@@ -646,8 +664,9 @@ Patches 6 and 7 and the fixes the review of step 1 found are above. Open:
     refused login at each place that retries, SCRAM's bound and OAUTHBEARER's
     keys and values, the fetch apart, the records one at a time, what a
     refused batch gives, the topic never made up, a partition added later,
-    the reading past a batch it cannot read, offsets a log cannot have and a
-    broker that never answers: each under its patch above. The tests that bound what a
+    the reading past a batch it cannot read, offsets a log cannot have, a
+    broker that never answers and a raw snappy length header on more bytes
+    than it needs: each under its patch above. The tests that bound what a
     decode takes count the heap of their own thread with a test allocator
     (`src/protocol/test_utils.rs`).
 - Against a real broker: `tests/broker.rs`, with `e2e/kafka/broker.sh`. CI runs
