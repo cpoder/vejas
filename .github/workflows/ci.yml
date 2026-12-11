@@ -38,6 +38,9 @@ jobs:
       - name: An object store lists its objects with their metadata and deletes one, against a real server (a detect unit's snapshots, where each stands)
         run: cargo test --manifest-path sdk/Cargo.toml objects_ -- --ignored
 
+      - name: A bus of its own closes its connection once nothing holds it, against a real server
+        run: cargo test --manifest-path sdk/Cargo.toml closes_its_connection -- --ignored
+
       - name: IBM MQ on the crate
         run: cargo test --manifest-path connectors/mq/Cargo.toml
 

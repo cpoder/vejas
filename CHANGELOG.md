@@ -713,7 +713,9 @@ the demo, of the book and of the e2e suites give the results they gave.
   source, with a `resumed` event: it connects to the bus again, which reads
   the server's limit as it is now, so a raised `max_payload` lets the
   message through, and it holds again if the bus still does not take it; a
-  stop while it holds publishes `stopped`.
+  stop while it holds publishes `stopped`. In `vejas-connector`, a bus of
+  its own (`bus::connect_own`) closes its connection once nothing holds it,
+  so a source that connects again keeps one connection.
 - **A text past the masks' credential bound is masked to its end**,
   whatever its last value, in the dead letters, a time travel and the
   trace record alike.

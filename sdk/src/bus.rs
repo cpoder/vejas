@@ -129,6 +129,17 @@ struct Link {
     echo: Subject,
     next_id: AtomicU64,
     waiting: Arc<Mutex<HashMap<u64, oneshot::Sender<()>>>>,
+    /// The task that hears the echoes. Its subscription holds the connection
+    /// open: it ends with the link.
+    hearing: tokio::task::JoinHandle<()>,
+}
+
+/// A link nothing holds any more closes its connection: the task that hears
+/// its echoes ends, and with it the last hold on the connection.
+impl Drop for Link {
+    fn drop(&mut self) {
+        self.hearing.abort();
+    }
 }
 
 impl Link {
@@ -152,7 +163,7 @@ impl Link {
             .map_err(|e| e.to_string())?;
         let waiting: Arc<Mutex<HashMap<u64, oneshot::Sender<()>>>> = Arc::default();
         let waiters = waiting.clone();
-        tokio::spawn(async move {
+        let hearing = tokio::spawn(async move {
             while let Some(echoed) = echoes.next().await {
                 let id = <[u8; 8]>::try_from(&echoed.payload[..]).map(u64::from_be_bytes);
                 if let Ok(id) = id {
@@ -168,6 +179,7 @@ impl Link {
             echo,
             next_id: AtomicU64::new(0),
             waiting,
+            hearing,
         }))
     }
 
@@ -323,7 +335,9 @@ fn servers_of(url: &str) -> Result<Vec<ServerAddr>, String> {
 
 /// A `Bus` on a connection of its own, outside the one every unit shares: for
 /// traffic that must never queue in front of a unit's emits and acks (the
-/// trace record, ADR-0034). It reconnects on its own like the shared one.
+/// trace record, ADR-0034). It reconnects on its own like the shared one. Its
+/// connection closes once nothing holds the bus, nor anything read through
+/// it: a connection opened again for a fresh look at the server replaces it.
 pub fn connect_own(url: &str) -> Result<Bus, String> {
     open(url)
 }
@@ -3317,6 +3331,45 @@ pub(crate) mod live {
             );
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    /// The connections open to `port` on this machine, as the system lists
+    /// them: their client ends, established.
+    #[cfg(target_os = "linux")]
+    fn connections_to(port: u16) -> usize {
+        let table = std::fs::read_to_string("/proc/net/tcp").unwrap_or_default();
+        let to = format!(":{port:04X}");
+        table
+            .lines()
+            .skip(1)
+            .filter(|line| {
+                let fields: Vec<&str> = line.split_whitespace().collect();
+                fields.len() > 3 && fields[2].ends_with(&to) && fields[3] == "01"
+            })
+            .count()
+    }
+
+    /// A bus of its own that nothing holds any more closes its connection:
+    /// one opened again and again, for a fresh look at the server, leaves
+    /// one connection open.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore]
+    fn a_bus_of_its_own_closes_its_connection_once_dropped() {
+        let server = Server::start();
+        let kept = connect_own(&server.url()).unwrap();
+        for _ in 0..3 {
+            let own = connect_own(&server.url()).unwrap();
+            own.publish("own.x", "x").unwrap();
+            drop(own);
+        }
+        let start = Instant::now();
+        while connections_to(server.port()) != 1 && start.elapsed() < Duration::from_secs(15) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(connections_to(server.port()), 1, "the connections left open: the kept one alone");
+        kept.publish("own.x", "x").unwrap();
+        assert!(kept.connected());
     }
 
     #[test]
