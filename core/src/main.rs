@@ -8676,9 +8676,14 @@ fn secrets_json(root: &Path) -> String {
 }
 
 /// Write one secret, then restart every unit whose file references it (their
-/// config was evaluated at start). Returns the restarted unit names.
-fn set_secret(registry: &Registry, root: &Path, reference: &str, value: &str) -> Result<Vec<String>, String> {
-    secrets::default_store().set(reference, value)?;
+/// config was evaluated at start). Answers the restarted unit names, and the
+/// store's note when it could not make sure of a set that stands all the same
+/// (the note is logged too).
+fn set_secret(registry: &Registry, root: &Path, reference: &str, value: &str) -> Result<Value, String> {
+    let note = secrets::default_store().set(reference, value)?;
+    if let Some(note) = &note {
+        eprintln!("[vejas] secret {reference} set: {note}");
+    }
     clear_rotation(reference); // a set satisfies an operator rotation request
     let mut restarted = Vec::new();
     for spec in scan_all(root) {
@@ -8690,7 +8695,11 @@ fn set_secret(registry: &Registry, root: &Path, reference: &str, value: &str) ->
             restarted.push(spec.name);
         }
     }
-    Ok(restarted)
+    let mut answer = json!({"ok": true, "ref": reference, "restarted": restarted});
+    if let Some(note) = note {
+        answer["note"] = Value::String(note);
+    }
+    Ok(answer)
 }
 
 /// Of the units `specs`, those that read the same durable consumer as
@@ -11552,8 +11561,7 @@ fn mcp_call(root: &Path, registry: &Registry, name: &str, args: &Value, flow_fil
             if v.is_empty() {
                 return Err("empty value".into());
             }
-            let restarted = set_secret(registry, root, r, v)?;
-            text(json!({"ok": true, "ref": r, "restarted": restarted}).to_string())
+            text(set_secret(registry, root, r, v)?.to_string())
         }
         "vejas_test_connector" => {
             let file = args["file"].as_str().ok_or("file required")?;
@@ -12271,12 +12279,7 @@ fn handle_request(mut request: tiny_http::Request, registry: Registry, root: Pat
                 return respond(request, 400, "empty value".into(), "text/plain");
             }
             match set_secret(&registry, &root, r, v) {
-                Ok(restarted) => respond(
-                    request,
-                    200,
-                    json!({"ok": true, "ref": r, "restarted": restarted}).to_string(),
-                    "application/json",
-                ),
+                Ok(answer) => respond(request, 200, answer.to_string(), "application/json"),
                 Err(e) => respond(request, 422, e, "text/plain"),
             }
         }

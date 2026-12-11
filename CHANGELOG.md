@@ -681,6 +681,34 @@ the demo, of the book and of the e2e suites give the results they gave.
   event completes are now emitted in the order their sequences opened.
 
 ### Fixed
+- **Secrets set at once on the file store are all kept, and the file stays
+  whole.** A set on the file store (`VEJAS_SECRETS_FILE`), from the panel,
+  `POST /secrets/set` or `vejas_set_secret`, holds a lock beside the file,
+  `<file>.lock` (0600), from its read of the file to its write: sets that
+  reach the file through its directory take turns, in one process or in
+  several, and each keeps what the others set. It writes the new text to a
+  file of its own beside the file, syncs it, renames it over the file and
+  syncs the directory. A get reads the file whole. Where the file cannot be
+  renamed over (a single-file bind mount), the set takes the file itself,
+  reads it again and writes it in place: containers that each mount the file
+  take turns on it, a get waits for the write and its sync, and the set for
+  the gets under way. In one runtime, the gets that come after the set wait
+  behind it, on a turn the runtime keeps for each secrets file, so a steady
+  stream of gets holds no set back there; between runtimes that mount the
+  same file, a stream of gets in one can hold back a set in another, and the
+  gets that come after the set there. Once the file is renamed in or written
+  in place, the set stands: when the directory, or the file written in
+  place, cannot be synced after it, the set is answered 200 with a `note`
+  that says so, the runtime logs it, and, as after any set, the units that
+  read the secret restart and a rotation asked for it is cleared. A file
+  that does not parse is left as it is: the set is answered 422, and a get
+  fails, each naming the file and why. A set that cannot make or take the
+  lock, in a directory it cannot write in for one, writes nothing and says
+  so. A set passes over a name for its file of its own that a file an
+  earlier process with the same number left has taken, and the store removes
+  the files such a process left at its first set. Building the runtime takes
+  Rust 1.91 or later, which `rust-version` says. `e2e/secrets-file.sh`
+  checks it, and a test that CI runs in a release build checks the turn.
 - **One reload runs at a time, and one supervisor reads a durable consumer
   at a time.** A reload asked while another runs, by the API, an MCP call
   or the control channel, waits for it, and the reloads asked meanwhile

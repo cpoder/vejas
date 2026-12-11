@@ -16,7 +16,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
 
 use serde_json::Value;
 
@@ -155,6 +155,10 @@ pub struct Missing {
     pub later: bool,
 }
 
+/// What a store says of a set it made: nothing, or what it could not do once
+/// the value was in place, the set standing all the same.
+pub type SetNote = Option<String>;
+
 pub trait SecretStore: Send + Sync {
     fn kind(&self) -> &'static str;
     fn get(&self, reference: &str) -> Result<String, String>;
@@ -165,8 +169,10 @@ pub trait SecretStore: Send + Sync {
     }
     /// Write a secret (rotation included). Write-only: a value that enters
     /// here is never rendered back by any surface. Backends that cannot
-    /// write stay read-only and say so.
-    fn set(&self, _reference: &str, _value: &str) -> Result<(), String> {
+    /// write stay read-only and say so. A set that stands, but that the
+    /// store could not make sure of (a file whose directory could not be
+    /// synced), comes with a note that says so.
+    fn set(&self, _reference: &str, _value: &str) -> Result<SetNote, String> {
         Err(format!("the {} secret backend is read-only", self.kind()))
     }
 }
@@ -449,10 +455,10 @@ impl SecretStore for Remembered {
         remember(&value);
         Ok(value)
     }
-    fn set(&self, reference: &str, value: &str) -> Result<(), String> {
-        self.0.set(reference, value)?;
+    fn set(&self, reference: &str, value: &str) -> Result<SetNote, String> {
+        let note = self.0.set(reference, value)?;
         remember(value);
-        Ok(())
+        Ok(note)
     }
 }
 
@@ -460,25 +466,304 @@ impl SecretStore for Remembered {
 /// every get so a rotation needs no restart of the runtime itself. The
 /// on-prem collector's backend: the admin pastes values in the panel, they
 /// land here, they never leave the machine.
+///
+/// A set holds the lock beside the file, `<file>.lock`, exclusive (flock(2)),
+/// from its read of the file to its write: sets that reach the file through
+/// its directory take turns, in one process or in several, and each keeps
+/// what the others set. It writes the new text to a file of its own beside
+/// the file, syncs it, renames it over the file and syncs the directory, so a
+/// get reads the file whole, as it was before the set or as it is after it.
+/// Where the file cannot be renamed over (a single-file bind mount), the set
+/// takes the file itself exclusive, reads it again and writes it in place:
+/// containers that each mount the file, each with a lock of its own beside
+/// it, take turns on the file itself. A get holds the file shared while it
+/// reads it, so there it waits for the write and its sync, and the set waits
+/// for the gets under way. In one process, the gets that come after the set
+/// wait behind it, on the file's turn. A file that does not parse is never
+/// written over.
 pub struct FileStore {
     path: std::path::PathBuf,
+    turn: Arc<RwLock<()>>,
+}
+
+/// The turn of a secrets file in this process, one for each path a store is
+/// given, whichever store reads or writes through it. A get holds it shared
+/// around its lock on the file and its read; a set in place holds it
+/// exclusive around its lock on the file, its read and its write. A set then
+/// waits only for the gets under way, as std's RwLock lets no new reader in
+/// while a writer waits (its futex lock, on Linux): the gets that come after
+/// the set wait behind it, and a stream of gets holds no set back.
+/// `sets_in_place_go_through_gets_in_a_loop` holds the lock to that.
+fn turn_of(path: &std::path::Path) -> Arc<RwLock<()>> {
+    static TURNS: OnceLock<Mutex<HashMap<std::path::PathBuf, Arc<RwLock<()>>>>> = OnceLock::new();
+    let mut turns = TURNS.get_or_init(Default::default).lock().unwrap_or_else(PoisonError::into_inner);
+    turns.entry(path.to_path_buf()).or_default().clone()
+}
+
+/// The names a set tries for its file of its own before it gives up: a name
+/// is taken when an earlier process with the same number left a file under
+/// it (a container's first process, stopped during a set and started again).
+const OWN_FILE_TRIES: u32 = 32;
+
+/// How a set's whole text went to the file.
+enum Replaced {
+    /// Renamed over the file: the set stands, with a note when the
+    /// directory could not be synced after it.
+    Renamed(SetNote),
+    /// The file cannot be renamed over (a single-file bind mount): nothing
+    /// has changed.
+    Busy,
 }
 
 impl FileStore {
     pub fn new(path: std::path::PathBuf) -> Self {
-        FileStore { path }
+        let turn = turn_of(&path);
+        FileStore { path, turn }
     }
+
+    /// `<file>.lock`, never the file itself: a set puts a new file in its
+    /// place, and a lock on the one it replaced would hold nothing.
+    fn lock_path(&self) -> std::path::PathBuf {
+        let mut name = self.path.clone().into_os_string();
+        name.push(".lock");
+        name.into()
+    }
+
+    /// The directory the file is in.
+    fn directory(&self) -> &std::path::Path {
+        match self.path.parent() {
+            Some(dir) if !dir.as_os_str().is_empty() => dir,
+            _ => std::path::Path::new("."),
+        }
+    }
+
+    /// The lock beside the file, exclusive, made if it is not there yet
+    /// (0600). A set that cannot make it or take it writes nothing. It is let
+    /// go when the file returned is dropped.
+    fn lock(&self) -> Result<std::fs::File, String> {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let lock = self.lock_path();
+        let refused = |doing: &str, e: std::io::Error| {
+            format!(
+                "secrets file {}: its lock {} could not be {doing} ({e}), so nothing was written",
+                self.path.display(),
+                lock.display()
+            )
+        };
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(&lock)
+            .map_err(|e| refused("made", e))?;
+        unbroken(|| file.lock()).map_err(|e| refused("taken", e))?;
+        Ok(file)
+    }
+
+    /// What the file holds: nothing when it is not there or is empty. It is
+    /// read under a shared lock on the file itself, which a set that writes
+    /// the file in place holds exclusive until it is whole again, and on the
+    /// file's turn in this process, shared. A file that does not parse as an
+    /// object is an error that says which file and why.
     fn load(&self) -> Result<serde_json::Map<String, Value>, String> {
-        match std::fs::read_to_string(&self.path) {
-            Ok(s) if s.trim().is_empty() => Ok(Default::default()),
-            Ok(s) => serde_json::from_str::<Value>(&s)
-                .ok()
-                .and_then(|v| v.as_object().cloned())
-                .ok_or_else(|| {
-                    format!("secrets file {} is not a JSON object", self.path.display())
-                }),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Default::default()),
-            Err(e) => Err(e.to_string()),
+        use std::io::Read as _;
+        let mut text = String::new();
+        {
+            // let go once the file is read, before it is parsed
+            let _turn = self.turn.read().unwrap_or_else(PoisonError::into_inner);
+            match std::fs::File::open(&self.path) {
+                Ok(opened) => {
+                    // where the lock cannot be taken, a set cannot write in
+                    // place either
+                    let _ = unbroken(|| opened.lock_shared());
+                    // read into room the size of the file, through `take`: a
+                    // File's own read_to_string asks where the file stands
+                    // first, one call more on a path that runs on every get
+                    let _ = text.try_reserve_exact(opened.metadata().map_or(0, |meta| meta.len() as usize));
+                    (&opened)
+                        .take(u64::MAX)
+                        .read_to_string(&mut text)
+                        .map_err(|e| format!("secrets file {} could not be read ({e})", self.path.display()))?;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Default::default()),
+                Err(e) => return Err(format!("secrets file {} could not be read ({e})", self.path.display())),
+            }
+        }
+        self.parse(&text)
+    }
+
+    /// What a text of the file holds: nothing when it is empty. A text that
+    /// does not parse as an object is an error that says which file and why.
+    fn parse(&self, text: &str) -> Result<serde_json::Map<String, Value>, String> {
+        let file = self.path.display();
+        if text.trim().is_empty() {
+            return Ok(Default::default());
+        }
+        match serde_json::from_str::<Value>(text) {
+            Ok(Value::Object(map)) => Ok(map),
+            Ok(_) => Err(format!("secrets file {file} holds JSON that is not an object")),
+            Err(e) => Err(format!("secrets file {file} is not JSON ({e})")),
+        }
+    }
+
+    /// `<file>.<process>.<count>.tmp`: the name of a set's file of its own
+    /// beside the file.
+    fn own_file_name(&self, process: u32, count: u64) -> std::path::PathBuf {
+        let mut name = self.path.clone().into_os_string();
+        name.push(format!(".{process}.{count}.tmp"));
+        name.into()
+    }
+
+    /// A file of the set's own beside the file, made new (0600), named after
+    /// this process and the next count `next` gives. A name taken already, by
+    /// a file that an earlier process with the same number left, is passed
+    /// over for the next one, [`OWN_FILE_TRIES`] names at most.
+    fn own_file(&self, next: &AtomicU64) -> Result<(std::path::PathBuf, std::fs::File), String> {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let mut tried = 1;
+        loop {
+            let own = self.own_file_name(std::process::id(), next.fetch_add(1, Ordering::Relaxed));
+            match std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&own) {
+                Ok(file) => return Ok((own, file)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && tried < OWN_FILE_TRIES => tried += 1,
+                Err(e) => {
+                    return Err(format!(
+                        "secrets file {}: {} could not be made ({e}), so nothing was written",
+                        self.path.display(),
+                        own.display()
+                    ))
+                }
+            }
+        }
+    }
+
+    /// The files of a set's own that an earlier process with this one's
+    /// number left beside the file, removed at this process's first set on
+    /// the file. It runs under the lock beside the file, which every set
+    /// through this directory holds as long as its file of its own is there:
+    /// a file under such a name is left over.
+    fn remove_left_over(&self) {
+        static DONE: OnceLock<Mutex<std::collections::HashSet<std::path::PathBuf>>> = OnceLock::new();
+        if !DONE.get_or_init(Default::default).lock().unwrap().insert(self.path.clone()) {
+            return;
+        }
+        let Some(name) = self.path.file_name().and_then(|name| name.to_str()) else {
+            return;
+        };
+        let Ok(entries) = std::fs::read_dir(self.directory()) else {
+            return;
+        };
+        let own = format!("{name}.{}.", std::process::id());
+        for entry in entries.flatten() {
+            let entry_name = entry.file_name();
+            let count = entry_name.to_str().and_then(|n| n.strip_prefix(&own)).and_then(|rest| rest.strip_suffix(".tmp"));
+            if count.is_some_and(|count| !count.is_empty() && count.bytes().all(|b| b.is_ascii_digit())) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+
+    /// Under the lock: the text to a file of the set's own beside the file,
+    /// synced, then renamed over the file. Once the rename is done the set
+    /// stands, and the directory is synced so that it stands after a power
+    /// loss.
+    fn replace(&self, text: &str) -> Result<Replaced, String> {
+        use std::io::Write as _;
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let (own, mut out) = self.own_file(&NEXT)?;
+        let failed = |doing: &str, e: std::io::Error| {
+            format!(
+                "secrets file {}: {} could not be {doing} ({e}), so nothing was written",
+                self.path.display(),
+                own.display()
+            )
+        };
+        if let Err(e) = out.write_all(text.as_bytes()).and_then(|()| out.sync_all()) {
+            drop(out);
+            let _ = std::fs::remove_file(&own);
+            return Err(failed("written", e));
+        }
+        drop(out);
+        match std::fs::rename(&own, &self.path) {
+            Ok(()) => Ok(Replaced::Renamed(self.sync_directory())),
+            // a single-file bind mount cannot be renamed over (EBUSY): the
+            // file is written in place. Mount a directory to keep the rename
+            // (the collector bundle does).
+            Err(e) if e.raw_os_error() == Some(libc::EBUSY) => {
+                let _ = std::fs::remove_file(&own);
+                Ok(Replaced::Busy)
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&own);
+                Err(failed("renamed over it", e))
+            }
+        }
+    }
+
+    /// The directory of the file synced, once the new file is renamed in,
+    /// and a note when it could not be: the set stands all the same. A file
+    /// system that cannot sync a directory says EINVAL, and there is nothing
+    /// more to do there.
+    fn sync_directory(&self) -> SetNote {
+        let dir = self.directory();
+        match std::fs::File::open(dir).and_then(|opened| opened.sync_all()) {
+            Err(e) if e.raw_os_error() != Some(libc::EINVAL) => Some(format!(
+                "secrets file {} is written, but its directory {} could not be synced ({e}): the set may not stand after a power loss",
+                self.path.display(),
+                dir.display()
+            )),
+            _ => None,
+        }
+    }
+
+    /// The reference written into the file in place, where the file cannot be
+    /// renamed over (a single-file bind mount). The set takes the file itself
+    /// exclusive, reads it again and writes the reference into what it holds
+    /// then: containers that each mount the file, each with a lock of its own
+    /// beside it, take turns on the file and keep each other's sets. A get
+    /// waits for the write and its sync, then reads the file whole. The set
+    /// holds the file's turn in this process exclusive throughout: it waits
+    /// for the gets under way, and the gets that come after it wait behind
+    /// it.
+    fn write_in_place(&self, reference: &str, value: &str) -> Result<SetNote, String> {
+        use std::io::{Read as _, Seek as _, Write as _};
+        // let go after the file, which is dropped first
+        let _turn = self.turn.write().unwrap_or_else(PoisonError::into_inner);
+        let file = self.path.display();
+        let untouched = |doing: &str, e: std::io::Error| {
+            format!("secrets file {file} could not be {doing} ({e}), so nothing was written")
+        };
+        let mut opened = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&self.path)
+            .map_err(|e| untouched("opened", e))?;
+        unbroken(|| opened.lock()).map_err(|e| untouched("locked", e))?;
+        let mut text = String::new();
+        opened.read_to_string(&mut text).map_err(|e| untouched("read", e))?;
+        let mut map = self.parse(&text).map_err(|e| format!("{e}, so nothing was written"))?;
+        map.insert(reference.to_string(), Value::String(value.to_string()));
+        let text = serde_json::to_string_pretty(&Value::Object(map)).map_err(|e| e.to_string())?;
+        opened
+            .rewind()
+            .and_then(|()| opened.set_len(0))
+            .and_then(|()| opened.write_all(text.as_bytes()))
+            .map_err(|e| format!("secrets file {file} could not be written in place ({e})"))?;
+        // the set stands from here on
+        Ok(opened.sync_all().err().map(|e| {
+            format!("secrets file {file} is written in place, but it could not be synced ({e}): the set may not stand after a power loss")
+        }))
+    }
+}
+
+/// A lock taken again while a signal breaks the wait off (EINTR).
+fn unbroken(lock: impl Fn() -> std::io::Result<()>) -> std::io::Result<()> {
+    loop {
+        match lock() {
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            done => return done,
         }
     }
 }
@@ -503,43 +788,16 @@ impl SecretStore for FileStore {
                 later: false,
             })
     }
-    fn set(&self, reference: &str, value: &str) -> Result<(), String> {
-        use std::io::Write as _;
-        use std::os::unix::fs::OpenOptionsExt as _;
-        let mut map = self.load()?;
+    fn set(&self, reference: &str, value: &str) -> Result<SetNote, String> {
+        // held until the file is whole and synced
+        let _lock = self.lock()?;
+        self.remove_left_over();
+        let mut map = self.load().map_err(|e| format!("{e}, so nothing was written"))?;
         map.insert(reference.to_string(), Value::String(value.to_string()));
-        let rendered =
-            serde_json::to_string_pretty(&Value::Object(map)).map_err(|e| e.to_string())?;
-        // atomic replace so a concurrent get never sees a torn file
-        let tmp = self.path.with_extension("tmp");
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp)
-            .and_then(|mut f| f.write_all(rendered.as_bytes()))
-            .map_err(|e| e.to_string())?;
-        match std::fs::rename(&tmp, &self.path) {
-            Ok(()) => Ok(()),
-            // a single-file docker bind mount cannot be renamed over (EBUSY):
-            // fall back to writing in place — mount a DIRECTORY to keep the
-            // atomic path (the collector bundle does)
-            Err(e) if e.raw_os_error() == Some(16) => {
-                let _ = std::fs::remove_file(&tmp);
-                std::fs::OpenOptions::new()
-                    .write(true)
-                    .create(true)
-                    .truncate(true)
-                    .mode(0o600)
-                    .open(&self.path)
-                    .and_then(|mut f| f.write_all(rendered.as_bytes()))
-                    .map_err(|e| e.to_string())
-            }
-            Err(e) => {
-                let _ = std::fs::remove_file(&tmp);
-                Err(e.to_string())
-            }
+        let text = serde_json::to_string_pretty(&Value::Object(map)).map_err(|e| e.to_string())?;
+        match self.replace(&text)? {
+            Replaced::Renamed(note) => Ok(note),
+            Replaced::Busy => self.write_in_place(reference, value),
         }
     }
 }
@@ -612,7 +870,7 @@ impl SecretStore for VaultStore {
             .map(|s| s.to_string())
             .ok_or_else(|| answered(format!("secret key {key:?} not found at {path:?}")))
     }
-    fn set(&self, reference: &str, value: &str) -> Result<(), String> {
+    fn set(&self, reference: &str, value: &str) -> Result<SetNote, String> {
         let (path, key) = reference
             .rsplit_once('/')
             .ok_or_else(|| format!("secret ref {reference:?} must be path/key"))?;
@@ -651,7 +909,7 @@ impl SecretStore for VaultStore {
         let mut headers = headers.to_vec();
         headers.push(("Content-Type".to_string(), "application/json".to_string()));
         match crate::connectors::http_request("POST", &url, &headers, Some(body.as_bytes())) {
-            Ok((code, _)) if (200..300).contains(&code) => Ok(()),
+            Ok((code, _)) if (200..300).contains(&code) => Ok(None),
             Ok((400, answer)) if String::from_utf8_lossy(&answer).contains("check-and-set") => Err(format!(
                 "vault: {path:?} changed between its read and the write, so nothing was written: write it again"
             )),
@@ -798,8 +1056,8 @@ mod tests {
         fn get(&self, _reference: &str) -> Result<String, String> {
             Ok(self.0.to_string())
         }
-        fn set(&self, _reference: &str, _value: &str) -> Result<(), String> {
-            Ok(())
+        fn set(&self, _reference: &str, _value: &str) -> Result<SetNote, String> {
+            Ok(None)
         }
     }
 
@@ -924,11 +1182,11 @@ mod tests {
 
     #[test]
     fn file_store_set_get_rotate_merge_and_mode() {
-        let path = std::env::temp_dir().join(format!("vejas-secrets-{}.json", std::process::id()));
-        let _ = std::fs::remove_file(&path);
+        let dir = scratch("modes");
+        let path = dir.join("secrets.json");
         let s = FileStore::new(path.clone());
         assert!(s.get("a/b").is_err(), "missing secret fails closed");
-        s.set("a/b", "v1").unwrap();
+        assert_eq!(s.set("a/b", "v1"), Ok(None));
         assert_eq!(s.get("a/b").unwrap(), "v1");
         s.set("a/b", "v2").unwrap(); // rotation
         assert_eq!(s.get("a/b").unwrap(), "v2");
@@ -938,8 +1196,370 @@ mod tests {
         use std::os::unix::fs::PermissionsExt as _;
         let mode = std::fs::metadata(&path).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600, "secrets file must be private");
+        let mode = std::fs::metadata(dir.join("secrets.json.lock")).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "its lock too");
         // env backend refuses writes
         assert!(EnvStore.set("a/b", "x").is_err());
-        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A directory of its own under the system's temporary one, empty, and
+    /// removed with what it holds when the test lets it go, a test that
+    /// fails included, whatever mode the test left it in.
+    struct Scratch(std::path::PathBuf);
+
+    impl std::ops::Deref for Scratch {
+        type Target = std::path::Path;
+        fn deref(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn scratch(name: &str) -> Scratch {
+        let dir = std::env::temp_dir().join(format!("vejas-secrets-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Scratch(dir)
+    }
+
+    #[test]
+    fn a_scratch_directory_goes_when_its_test_fails() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let (given, taken) = std::sync::mpsc::channel();
+        let test = std::thread::spawn(move || {
+            let dir = scratch("failed");
+            std::fs::write(dir.join("held"), "x").unwrap();
+            given.send(dir.to_path_buf()).unwrap();
+            std::fs::set_permissions(&*dir, std::fs::Permissions::from_mode(0o300)).unwrap();
+            assert!(dir.join("absent").exists(), "a test that fails");
+        });
+        assert!(test.join().is_err(), "the test failed");
+        let dir = taken.recv().unwrap();
+        assert!(!dir.exists(), "{} is left", dir.display());
+    }
+
+    #[test]
+    fn secrets_set_at_once_are_all_kept_and_the_file_stays_whole() {
+        const N: usize = 32;
+        let dir = scratch("at-once");
+        let path = dir.join("secrets.json");
+        let gate = Arc::new(std::sync::Barrier::new(N));
+        // a store of its own on each thread, as each request of the runtime
+        // takes one
+        let sets: Vec<_> = (0..N)
+            .map(|i| {
+                let (path, gate) = (path.clone(), gate.clone());
+                std::thread::spawn(move || {
+                    gate.wait();
+                    FileStore::new(path).set(&format!("app/k{i}"), &format!("v{i}"))
+                })
+            })
+            .collect();
+        let failed: Vec<String> = sets
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, set)| set.join().unwrap().err().map(|e| format!("app/k{i}: {e}")))
+            .collect();
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        let parsed = serde_json::from_str::<serde_json::Map<String, Value>>(&text);
+        assert!(
+            parsed.is_ok(),
+            "the file does not parse as an object ({parsed:?}), and {} of {N} sets failed: {failed:?}",
+            failed.len()
+        );
+        let held = parsed.unwrap();
+        let missing: Vec<String> = (0..N)
+            .map(|i| (format!("app/k{i}"), format!("v{i}")))
+            .filter(|(reference, value)| held.get(reference).and_then(Value::as_str) != Some(value))
+            .map(|(reference, _)| reference)
+            .collect();
+        assert!(
+            failed.is_empty() && missing.is_empty(),
+            "{} of {N} sets failed: {failed:?}; {} of {N} references are not in the file with their value: {missing:?}",
+            failed.len(),
+            missing.len()
+        );
+        assert_eq!(beside(&dir), ["secrets.json", "secrets.json.lock"], "the file and its lock, and nothing else");
+    }
+
+    /// The names of the files in `dir`, in order.
+    fn beside(dir: &std::path::Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn a_file_that_does_not_parse_is_left_as_it_is_and_named() {
+        let dir = scratch("unparsed");
+        let path = dir.join("secrets.json");
+        let store = FileStore::new(path.clone());
+        let file = path.display().to_string();
+        let cut = "{\n  \"app/a\": \"v1\",\n  \"app/b\": \"v";
+        std::fs::write(&path, cut).unwrap();
+        let error = store.set("app/c", "v3").unwrap_err();
+        assert!(
+            error.starts_with(&format!("secrets file {file} is not JSON (EOF while parsing"))
+                && error.ends_with("), so nothing was written"),
+            "{error}"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), cut, "the file is left as it is");
+        let error = store.get("app/a").unwrap_err();
+        assert!(error.starts_with(&format!("secrets file {file} is not JSON (")), "{error}");
+        std::fs::write(&path, "[1, 2]").unwrap();
+        let error = store.set("app/c", "v3").unwrap_err();
+        assert_eq!(error, format!("secrets file {file} holds JSON that is not an object, so nothing was written"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "[1, 2]");
+        // where the set writes in place, the file it reads again there
+        std::fs::write(&path, cut).unwrap();
+        let error = store.write_in_place("app/c", "v3").unwrap_err();
+        assert!(error.starts_with(&format!("secrets file {file} is not JSON (")) && error.ends_with("), so nothing was written"), "{error}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), cut, "the file is left as it is");
+    }
+
+    #[test]
+    fn a_set_that_cannot_make_its_lock_writes_nothing() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = scratch("read-only");
+        let path = dir.join("secrets.json");
+        std::fs::write(&path, "{\"app/a\": \"v1\"}").unwrap();
+        std::fs::set_permissions(&*dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        // a user the permissions do not bind (root) makes files there anyway
+        if std::fs::File::create(dir.join("probe")).is_ok() {
+            return;
+        }
+        let error = FileStore::new(path.clone()).set("app/b", "v2").unwrap_err();
+        let lock = format!("{}.lock", path.display());
+        assert!(
+            error.contains(&format!("its lock {lock} could not be made (")) && error.ends_with("so nothing was written"),
+            "{error}"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\"app/a\": \"v1\"}", "the file is left as it is");
+    }
+
+    #[test]
+    fn a_set_whose_directory_cannot_be_synced_stands_and_says_so() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = scratch("unsynced");
+        let path = dir.join("secrets.json");
+        let store = FileStore::new(path.clone());
+        store.set("app/a", "v1").unwrap();
+        // its owner makes files there and renames them, and cannot open it
+        // to sync it
+        std::fs::set_permissions(&*dir, std::fs::Permissions::from_mode(0o300)).unwrap();
+        // a user the permissions do not bind (root) opens it anyway
+        if std::fs::File::open(&*dir).is_ok() {
+            return;
+        }
+        let note = store.set("app/a", "v2").unwrap();
+        assert_eq!(
+            note,
+            Some(format!(
+                "secrets file {} is written, but its directory {} could not be synced (Permission denied (os error 13)): the set may not stand after a power loss",
+                path.display(),
+                dir.display()
+            ))
+        );
+        assert_eq!(store.get("app/a").unwrap(), "v2", "the set stands");
+    }
+
+    #[test]
+    fn sets_in_place_from_two_directories_of_one_file_are_all_kept() {
+        // one file in two directories (two links), as containers that each
+        // mount the file alone: each directory has its lock beside the file,
+        // and the sets written in place take turns on the file itself
+        const N: usize = 32;
+        let dir = scratch("two-directories");
+        let paths = [dir.join("c1"), dir.join("c2")].map(|holder| {
+            std::fs::create_dir(&holder).unwrap();
+            holder.join("secrets.json")
+        });
+        std::fs::write(&paths[0], "{}").unwrap();
+        std::fs::hard_link(&paths[0], &paths[1]).unwrap();
+        let gate = Arc::new(std::sync::Barrier::new(N));
+        let sets: Vec<_> = (0..N)
+            .map(|i| {
+                let (path, gate) = (paths[i % 2].clone(), gate.clone());
+                std::thread::spawn(move || {
+                    let store = FileStore::new(path);
+                    gate.wait();
+                    // as a set does once the rename says the file cannot be
+                    // renamed over
+                    let _lock = store.lock()?;
+                    store.write_in_place(&format!("app/k{i}"), &format!("v{i}"))
+                })
+            })
+            .collect();
+        let failed: Vec<String> = sets
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, set)| set.join().unwrap().err().map(|e| format!("app/k{i}: {e}")))
+            .collect();
+        let held: serde_json::Map<String, Value> = serde_json::from_str(&std::fs::read_to_string(&paths[1]).unwrap()).unwrap();
+        let missing: Vec<String> = (0..N)
+            .map(|i| (format!("app/k{i}"), format!("v{i}")))
+            .filter(|(reference, value)| held.get(reference).and_then(Value::as_str) != Some(value))
+            .map(|(reference, _)| reference)
+            .collect();
+        assert!(
+            failed.is_empty() && missing.is_empty(),
+            "{} of {N} sets failed: {failed:?}; {} of {N} references are not in the file with their value: {missing:?}",
+            failed.len(),
+            missing.len()
+        );
+    }
+
+    #[test]
+    fn a_name_an_earlier_process_left_a_file_under_is_passed_over() {
+        let dir = scratch("names");
+        let store = FileStore::new(dir.join("secrets.json"));
+        let process = std::process::id();
+        for count in 0..2 {
+            std::fs::write(store.own_file_name(process, count), "left").unwrap();
+        }
+        let next = AtomicU64::new(0);
+        let (own, _) = store.own_file(&next).unwrap();
+        assert_eq!(own, store.own_file_name(process, 2));
+        // past the names a set tries, it gives up, and says why
+        for count in 3..3 + u64::from(OWN_FILE_TRIES) {
+            std::fs::write(store.own_file_name(process, count), "left").unwrap();
+        }
+        let error = store.own_file(&next).unwrap_err();
+        assert!(error.contains("could not be made (File exists") && error.ends_with(", so nothing was written"), "{error}");
+    }
+
+    #[test]
+    fn the_files_an_earlier_process_with_this_number_left_go_at_its_first_set() {
+        let dir = scratch("left-over");
+        let store = FileStore::new(dir.join("secrets.json"));
+        let process = std::process::id();
+        let other = process.wrapping_add(1);
+        for name in [
+            format!("secrets.json.{process}.0.tmp"),
+            format!("secrets.json.{process}.12345.tmp"),
+            format!("secrets.json.{other}.0.tmp"),
+            format!("secrets.json.{process}.x.tmp"),
+            format!("other.json.{process}.0.tmp"),
+        ] {
+            std::fs::write(dir.join(name), "left").unwrap();
+        }
+        store.set("app/a", "v").unwrap();
+        let mut kept = vec![
+            format!("other.json.{process}.0.tmp"),
+            "secrets.json".to_string(),
+            format!("secrets.json.{other}.0.tmp"),
+            format!("secrets.json.{process}.x.tmp"),
+            "secrets.json.lock".to_string(),
+        ];
+        kept.sort();
+        assert_eq!(beside(&dir), kept, "this process's files of its own go, and nothing else");
+    }
+
+    #[test]
+    fn a_get_never_reads_the_file_while_a_set_writes_it_in_place() {
+        let dir = scratch("in-place");
+        let path = dir.join("secrets.json");
+        // a text of many pages: a get that reads it half written misses
+        // app/key or its value
+        let mut map = serde_json::Map::new();
+        map.insert("app/key".into(), Value::String("a".into()));
+        for i in 0..16 {
+            map.insert(format!("app/pad{i:02}"), Value::String("x".repeat(8192)));
+        }
+        std::fs::write(&path, serde_json::to_string_pretty(&Value::Object(map)).unwrap()).unwrap();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let gets: Vec<_> = (0..4)
+            .map(|_| {
+                let (path, stop) = (path.clone(), stop.clone());
+                std::thread::spawn(move || {
+                    let store = FileStore::new(path);
+                    let (mut reads, mut wrong) = (0, Vec::new());
+                    while !stop.load(Ordering::Relaxed) {
+                        match store.get("app/key") {
+                            Ok(value) if value == "a" || value == "b" => {}
+                            other => wrong.push(format!("{other:?}")),
+                        }
+                        reads += 1;
+                    }
+                    (reads, wrong)
+                })
+            })
+            .collect();
+        // as a set does where the file cannot be renamed over
+        let store = FileStore::new(path.clone());
+        for i in 0..100 {
+            let _lock = store.lock().unwrap();
+            store.write_in_place("app/key", if i % 2 == 0 { "b" } else { "a" }).unwrap();
+        }
+        stop.store(true, Ordering::Relaxed);
+        for get in gets {
+            let (reads, wrong) = get.join().unwrap();
+            assert!(wrong.is_empty(), "{} of {reads} gets read the file half written: {:?}", wrong.len(), &wrong[..wrong.len().min(2)]);
+        }
+    }
+
+    /// In one process, a set in place waits for the gets under way, and the
+    /// gets that come after it wait behind it: 50 sets written in place
+    /// while 64 threads get in a loop each take less than 2 s. It needs a
+    /// release build, where the gets come close enough on each other's heels
+    /// to keep the file shared from one to the next. CI runs it so:
+    /// `cargo test --release sets_in_place_go_through_gets_in_a_loop -- --ignored`.
+    #[test]
+    #[ignore = "meaningful in a release build, where CI runs it"]
+    fn sets_in_place_go_through_gets_in_a_loop() {
+        let dir = scratch("turn");
+        let path = dir.join("secrets.json");
+        let mut map = serde_json::Map::new();
+        map.insert("app/key".into(), Value::String("v".into()));
+        for i in 0..16 {
+            map.insert(format!("app/pad{i:02}"), Value::String("x".repeat(8192)));
+        }
+        std::fs::write(&path, serde_json::to_string_pretty(&Value::Object(map)).unwrap()).unwrap();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        // the gets stop then at the latest, so that a set they hold back
+        // ends, late, and the test with it
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let gets: Vec<_> = (0..64)
+            .map(|_| {
+                let (path, stop) = (path.clone(), stop.clone());
+                std::thread::spawn(move || {
+                    let store = FileStore::new(path);
+                    let mut reads = 0u64;
+                    while !stop.load(Ordering::Relaxed) && std::time::Instant::now() < until {
+                        let value = store.get("app/key");
+                        assert!(value.as_ref().is_ok_and(|value| value.starts_with('v')), "a get gave {value:?}");
+                        reads += 1;
+                    }
+                    reads
+                })
+            })
+            .collect();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        // as a set does where the file cannot be renamed over
+        let store = FileStore::new(path.clone());
+        let mut late = Vec::new();
+        for i in 0..50 {
+            let began = std::time::Instant::now();
+            let _lock = store.lock().unwrap();
+            store.write_in_place("app/key", &format!("v{i}")).unwrap();
+            let took = began.elapsed();
+            if took > std::time::Duration::from_secs(2) {
+                late.push(format!("set {i} in {took:?}"));
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        let reads: u64 = gets.into_iter().map(|get| get.join().unwrap()).sum();
+        assert!(late.is_empty(), "{} of 50 sets in place took more than 2 s, beside {reads} gets: {late:?}", late.len());
+        assert_eq!(store.get("app/key").unwrap(), "v49");
     }
 }

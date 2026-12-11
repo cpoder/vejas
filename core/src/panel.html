@@ -2462,7 +2462,11 @@ async function setSecretRow(btn) {
   try {
     const res = await (await post('/secrets/set', {ref: input.dataset.ref, value: input.value})).json();
     input.value = '';
-    toast(`Secret set. Restarted: ${(res.restarted || []).join(', ') || 'nothing'}.`);
+    const restarted = `Restarted: ${(res.restarted || []).join(', ') || 'nothing'}.`;
+    // a set that stands, which the store could not make sure of: shown as an
+    // error is, and as long
+    if (res.note) toast(`Secret set. ${restarted} ${res.note}`, true);
+    else toast(`Secret set. ${restarted}`);
     await loadCore();
     await render({keepScroll: true});
   } catch (e) { fail(e); btn.disabled = false; }

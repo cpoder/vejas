@@ -129,6 +129,13 @@ jobs:
           n=$(grep -c -a VEJAS_TEST_ core/target/release/vejas-runtime || true)
           [ "$n" = 0 ] || { echo "the release build holds a test fault"; exit 1; }
 
+      # In one process, sets in place go through a stream of gets
+      # (core/src/secrets.rs), in a release build: there the gets come close
+      # enough on each other's heels to keep the file shared from one to the
+      # next
+      - name: Sets in place go through gets in a loop, in a release build
+        run: cargo test --release --manifest-path core/Cargo.toml sets_in_place_go_through_gets_in_a_loop -- --ignored
+
       - name: Golden end-to-end cases
         run: core/target/release/vejas-runtime vjs-test tests/vjs
 
@@ -250,6 +257,15 @@ jobs:
         run: e2e/governed-gate.sh
       - name: Secrets stay write-only in shadow runs (ADR-0008, S4)
         run: e2e/governed-agent.sh
+      # S6 of the next step mounts a file alone in a user and mount namespace
+      # (unshare -rm), which AppArmor may keep from a user unless told
+      # otherwise; S6 says when it is skipped
+      - name: A user may make a user and mount namespace (e2e/secrets-file.sh S6)
+        run: |
+          sysctl kernel.apparmor_restrict_unprivileged_userns || true
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+      - name: Secrets set at once on the file store are all kept, and the file stays whole (ADR-0008)
+        run: e2e/secrets-file.sh
       - name: The agent's credential opens /mcp alone, with a rate (ADR-0045)
         run: e2e/agent-door.sh
       - name: No call of the agent stops or starves the runtime (ADR-0045 point 7)
