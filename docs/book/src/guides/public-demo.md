@@ -122,10 +122,13 @@ the public.
 
 ### Slow clients
 
-The runtime's HTTP server holds 512 connections and waits 30 s for a request.
-A client that opens a few hundred connections and sends its headers a byte at
-a time fills it, and `/healthz` stops answering. The runtime cannot tell such
-a client apart. The proxy in front must:
+The runtime's HTTP server holds 512 connections, 256 at most from one client
+address. A connection waits 15 s at most for a request, a request's headers
+take 10 s at most, and a request 30 s in all. Behind a proxy every client
+comes from the proxy's address, which then holds that share: clients that
+open a few hundred connections through it and send their headers a byte at a
+time fill it, and `/healthz` stops answering. The runtime cannot tell such a
+client apart. The proxy in front must:
 
 - read the headers within a few seconds, and close the connection otherwise;
 - cap the connections each client holds at once;

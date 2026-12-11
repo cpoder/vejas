@@ -28,8 +28,28 @@ Upstream 0.12.0 let one request take the runtime down or pin it:
   responses waited on one another: one client that pipelined and never read
   filled every handler slot.
 - A request line or a header line had no length bound and the headers no count.
+  Bounded one by one (8 KiB a line, 100 headers), a head could still hold
+  800 KiB.
 - One `accept()` error (`EMFILE`) stopped the accept loop for good, and a
-  refused thread panicked it.
+  refused thread stopped it too. So did a connection accepted with the last
+  free descriptor: its second handle (a `dup` of the socket) was taken for
+  granted, and the loop's thread ended with the listener.
+- A connection reset while it waited in the listener's backlog has no peer
+  address, which the connection's setup took for granted: the thread serving
+  it ended.
+- A `TE` header whose weights were not numbers (`q=NaN`) made the sort of the
+  response's transfer codings stop the thread writing the response; when that
+  response was the 500 of a request dropped as its handler unwound, the whole
+  process stopped.
+- The `Date` header was written from the clock as it was: a clock before 1970
+  or past 9999 stopped the thread writing the response.
+- A response whose writing stopped on an error (a body reader that fails that
+  way) stopped the thread answering, the request still unanswered.
+- A body the handler left unread was drained on the handler's thread, after
+  its response: a request that declared a body and never sent it held its
+  handler for the timeout. Before the first byte of a request, a connection
+  could idle for the whole timeout, and one client address could hold every
+  connection.
 - The task pool queued a new connection whenever one of its threads waited,
   even a thread already woken for another connection. Of the connections a
   browser opens at once, some waited with no thread until a connection being
@@ -38,15 +58,22 @@ Upstream 0.12.0 let one request take the runtime down or pin it:
 ## What changed
 
 - `Limits` (in `ServerConfig`, and `Server::from_listener_with_limits`): the
-  largest body (default 8 MiB), one timeout (default 30 s) and the connections
-  served at once (default 512).
+  largest body (default 8 MiB), one timeout (default 30 s), the connections
+  served at once (default 512), how long a request's head may take from its
+  first byte (`head_timeout`, default 10 s) and how long a connection waits for
+  a request (`idle_timeout`, default 15 s), both at most the timeout, and the
+  connections served at once from one client address
+  (`max_connections_per_address`, default 0: no bound of its own; the runtime
+  sets half of `max_connections`).
 - `ClientConnection` answers before the body is read, then closes: 413 for a
   declared `Content-Length` past the bound, 400 for one that is not one number
   (or two that differ), for a `Content-Length` with a `Transfer-Encoding`, or for
   a line that ends in a bare LF, 501 for a `Transfer-Encoding` other than
-  `chunked` (`identity` before it is allowed), 431 for a line past 8 KiB or more
-  than 100 headers, 408 for a head that does not arrive within the timeout (idle
-  keep-alive included). After a 400, 413, 431 or 501 it reads and throws away
+  `chunked` (`identity` before it is allowed), 431 for a line past 8 KiB, more
+  than 100 headers or a head past 64 KiB in all, 408 for a head that does not
+  arrive within the head timeout from its first byte. A connection that sends
+  no byte of a request within the idle timeout, once accepted or after an
+  answer, closes with no answer. After a 400, 413, 431 or 501 it reads and throws away
   up to 64 KiB, for at most 2 s and until the client pauses 250 ms, so the
   answer is not lost to a reset while the client is still sending.
 - One deadline per request (`Clock`, `src/util/refined_tcp_stream.rs`): the
@@ -54,7 +81,7 @@ Upstream 0.12.0 let one request take the runtime down or pin it:
   Every read from the socket waits at most until then (the socket timeout is set
   to what is left before each read), the body's reads and its drain included, so
   a body never takes more than the timeout. Before the first byte, the connection
-  may idle for the timeout. A socket timeout (`WouldBlock` on Linux) reads as
+  waits the idle timeout at most. A socket timeout (`WouldBlock` on Linux) reads as
   `TimedOut`. Over TLS only the plain socket timeouts apply.
 - A response may take the timeout, plus one second per 16 KiB that has left
   the socket since it began, up to its flush; each write waits at most the
@@ -75,10 +102,12 @@ Upstream 0.12.0 let one request take the runtime down or pin it:
   bound.
 - Every body read from the socket goes through `BodyGuard`
   (`src/util/body_guard.rs`): at most the bound (past it, the read fails with
-  `BodyTooLarge`), within the timeout (past it, `TimedOut`). On drop it drains
-  what the handler left unread into a fixed 8 KiB buffer, within the timeout
-  and up to 64 KiB past the bound (so a 413 for a body a little over it is not
-  lost to a reset). A body it does not read to its end closes the connection: the next
+  `BodyTooLarge`), within the timeout (past it, `TimedOut`). What the handler
+  left unread goes back, as the request drops, to the connection's thread,
+  which drains it before it reads the next head: the handler's thread is free
+  once it answered. The drain reads into a fixed 8 KiB buffer, within the
+  timeout and up to 64 KiB past the bound (so a 413 for a body a little over it
+  is not lost to a reset). A body it does not read to its end closes the connection: the next
   request is never read from the middle of a body. `EqualReader` no longer
   drains on its own drop.
 - `Request::respond_and_close`: answers, then closes the connection without
@@ -87,9 +116,32 @@ Upstream 0.12.0 let one request take the runtime down or pin it:
   of its own, and closes a request that gets no thread with the second, so its
   dispatch loop never writes.
 - The socket gets the timeout as its read and write timeout, before the TLS
-  handshake. Past `max_connections`, a new connection is closed as accepted.
+  handshake. Past `max_connections`, or past `max_connections_per_address` from
+  one client address (an IPv6 one counted by its /64, an IPv4-mapped one as its
+  IPv4), a new connection is closed as accepted.
 - The task pool spawns with `thread::Builder` and drops the connection when the
-  OS refuses a thread; the accept loop logs an `accept()` error and goes on.
+  OS refuses a thread.
+- The accept loop (`src/util/accepting.rs`) ends with the server and nothing
+  else. A connection it cannot set up, for want of a descriptor for its second
+  handle among others, is closed; an `accept()` error is retried. After either
+  it waits, 10 ms at first, twice as long at each failure in a row, 1 s at
+  most. What stops the setup of one connection closes that connection alone
+  (`catch_unwind`). Each kind of line it logs, a failure or a connection
+  closed at a bound, goes to the log at most once every 10 s, with how many
+  were not logged since. Its thread is named `http-accept`; when the system
+  gives none, the server is not made and says why.
+- A connection whose peer address cannot be read is served without one
+  (`Request::remote_addr` is `None`).
+- A `q` weight that is not a finite number is ignored, as one that does not
+  parse was (`parse_header_value`), and the transfer codings are sorted with
+  `f32::total_cmp`.
+- No `Date` header when the clock is before 1970 or past 9999, the years an
+  HTTP date can hold.
+- `Request::respond` returns an error, and the connection closes, when writing
+  the response stops on an error of its own: the thread answering goes on. An
+  HTTPS connection ends when a request is dropped unanswered.
+- The crate logs through `log`: the runtime prints its warnings and errors as
+  `[vejas] http server: ...`.
 - The task pool counts a waiting thread as free only when no queued task is
   promised to it (a woken thread counts as waiting until it takes its task),
   and otherwise gives the connection a thread of its own.
@@ -108,4 +160,5 @@ at most the timeout for the one before it, then fails with `TimedOut`.
 
 If upstream releases a version with an equivalent fix, drop this directory and
 the `[patch.crates-io]` entry, and keep the runtime's tests in
-`core/src/main.rs` (`http_limits_tests`) and `e2e/http-limits.sh` green.
+`core/src/main.rs` (`http_limits_tests`), `e2e/http-limits.sh`,
+`e2e/http-accept.sh` and `e2e/http-contained.sh` green.

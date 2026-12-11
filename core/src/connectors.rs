@@ -41,7 +41,7 @@ pub(crate) use drivers::HttpOutHeaders;
 pub use host::host;
 pub use http_client::http_request;
 pub(crate) use http_client::host_of;
-pub use process::{stop_commands, without_runtime_credentials};
+pub use process::{started_with_open_files, stop_commands, with_started_limits, without_runtime_credentials};
 pub use slot::Slot;
 pub use snapshots::{
     furthest_other, furthest_seq, open_state_store, restore_choice, snapshot_get, snapshot_heads, snapshot_object, snapshot_prune,

@@ -102,6 +102,7 @@ use std::io::Error as IoError;
 use std::io::ErrorKind as IoErrorKind;
 use std::io::Result as IoResult;
 use std::net::{Shutdown, TcpStream, ToSocketAddrs};
+use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::mpsc;
@@ -163,6 +164,14 @@ impl From<Request> for Message {
     }
 }
 
+/// Vejas patch: what the accept loop did with a connection it accepted.
+enum Taken {
+    /// Given to a thread, or closed by a TLS handshake that failed.
+    Served,
+    /// Closed at once: a bound is reached, for this reason.
+    Refused(&'static str),
+}
+
 // this trait is to make sure that Server implements Share and Send
 #[doc(hidden)]
 trait MustBeShareDummy: Sync + Send {}
@@ -193,13 +202,26 @@ pub struct Limits {
     /// is answered 413 before the body is read, and the connection closes; a
     /// chunked body past it fails its read with [`BodyTooLarge`].
     pub max_body_bytes: usize,
-    /// How long a socket read or write may wait, how long the request line and
-    /// headers may take to arrive (idle keep-alive included), and how long a
-    /// body may take to arrive. `None`: no bound, as upstream.
+    /// How long a socket read or write may wait, and how long a request may
+    /// take to arrive, its head and its body, from its first byte. `None`: no
+    /// bound, as upstream.
     pub timeout: Option<Duration>,
     /// Connections served at once, one thread each. Past it a new connection
     /// is closed as soon as it is accepted.
     pub max_connections: usize,
+    /// How long the request line and the headers may take to arrive, from
+    /// their first byte; past it, 408 and the connection closes. At most the
+    /// timeout; `None`: the timeout.
+    pub head_timeout: Option<Duration>,
+    /// How long a connection may wait for the first byte of a request: once
+    /// accepted, and after each response on a kept-alive connection. Past it
+    /// the connection closes, with no answer. At most the timeout; `None`:
+    /// the timeout.
+    pub idle_timeout: Option<Duration>,
+    /// Connections served at once from one client address, an IPv6 address
+    /// counting for its /64. Past it a new connection from that address is
+    /// closed as soon as it is accepted. 0: no bound of its own.
+    pub max_connections_per_address: usize,
 }
 
 impl Default for Limits {
@@ -208,7 +230,31 @@ impl Default for Limits {
             max_body_bytes: 8 * 1024 * 1024,
             timeout: Some(Duration::from_secs(30)),
             max_connections: 512,
+            head_timeout: Some(Duration::from_secs(10)),
+            idle_timeout: Some(Duration::from_secs(15)),
+            max_connections_per_address: 0,
         }
+    }
+}
+
+impl Limits {
+    /// How long a connection waits for the first byte of a request.
+    pub(crate) fn idle(&self) -> Option<Duration> {
+        within(self.idle_timeout, self.timeout)
+    }
+
+    /// How long a request's head may take, from its first byte.
+    pub(crate) fn head(&self) -> Option<Duration> {
+        within(self.head_timeout, self.timeout)
+    }
+}
+
+/// `d`, at most `timeout`; `timeout` when `d` is not set.
+fn within(d: Option<Duration>, timeout: Option<Duration>) -> Option<Duration> {
+    match (d, timeout) {
+        (Some(d), Some(t)) => Some(d.min(t)),
+        (Some(d), None) => Some(d),
+        (None, t) => t,
     }
 }
 
@@ -330,85 +376,122 @@ impl Server {
 
         let inside_close_trigger = close_trigger.clone();
         let inside_messages = messages.clone();
-        thread::spawn(move || {
+        // Vejas patch: a thread with a name, and an error here when the
+        // system refuses it.
+        let spawned = thread::Builder::new().name("http-accept".into()).spawn(move || {
             // a tasks pool is used to dispatch the connections into threads
             let tasks_pool = util::TaskPool::new();
-            // Vejas patch: connections being served, one thread each.
+            // Vejas patch: connections being served, one thread each, in all
+            // and by client address.
             let open = Arc::new(AtomicUsize::new(0));
+            let by_address = util::ByAddress::new(limits.max_connections_per_address);
+            // Vejas patch: what the loop meets in a burst is logged a line at
+            // a time, and after a failure it waits a little before it accepts
+            // again. Nothing ends the loop but the server's drop.
+            let mut failing = util::Quiet::new();
+            let mut refusing = util::Quiet::new();
+            let mut backoff = util::Backoff::new();
 
             log::debug!("Running accept thread");
             while !inside_close_trigger.load(Relaxed) {
-                let new_client = match server.accept() {
-                    Ok((sock, _)) => {
-                        use util::RefinedTcpStream;
-                        // Vejas patch: past the bound, the connection closes
-                        // here, before a thread or a byte is spent on it.
-                        if open.load(Relaxed) >= limits.max_connections {
-                            log::debug!("connection refused: {} open", limits.max_connections);
-                            continue;
-                        }
-                        // Vejas patch: no read or write waits for good, the
-                        // TLS handshake included.
-                        sock.set_timeouts(limits.timeout);
-                        let clock = util::Clock::new(limits.timeout);
-                        let (read_closable, write_closable) = match ssl {
-                            None => RefinedTcpStream::new(sock, Some(clock)),
-                            #[cfg(any(feature = "ssl-openssl", feature = "ssl-rustls"))]
-                            Some(ref ssl) => {
-                                // trying to apply SSL over the connection
-                                // if an error occurs, we just close the socket and resume listening
-                                let sock = match ssl.accept(sock) {
-                                    Ok(s) => s,
-                                    Err(_) => continue,
-                                };
-
-                                RefinedTcpStream::new(sock, Some(clock))
+                let failed = match server.accept() {
+                    Ok((sock, addr)) => {
+                        // Vejas patch: whatever stops the setup of one
+                        // connection closes that connection only.
+                        let set_up = panic::catch_unwind(AssertUnwindSafe(|| -> IoResult<Taken> {
+                            use util::RefinedTcpStream;
+                            // Vejas patch: past a bound, the connection closes
+                            // here, before a thread or a byte is spent on it.
+                            if open.load(Relaxed) >= limits.max_connections {
+                                return Ok(Taken::Refused("the server holds as many connections as it may"));
                             }
-                            #[cfg(not(any(feature = "ssl-openssl", feature = "ssl-rustls")))]
-                            Some(ref _ssl) => unreachable!(),
-                        };
+                            let address_slot = match by_address.take(addr) {
+                                Some(slot) => slot,
+                                None => {
+                                    return Ok(Taken::Refused(
+                                        "the client's address holds as many connections as one address may",
+                                    ))
+                                }
+                            };
+                            // Vejas patch: no read or write waits for good, the
+                            // TLS handshake included.
+                            sock.set_timeouts(limits.timeout);
+                            let clock = util::Clock::new(limits.timeout);
+                            // Vejas patch: the two halves of a connection take
+                            // two descriptors; with none left, that connection
+                            // closes and the loop goes on.
+                            let (read_closable, write_closable) = match ssl {
+                                None => RefinedTcpStream::new(sock, Some(clock))?,
+                                #[cfg(any(feature = "ssl-openssl", feature = "ssl-rustls"))]
+                                Some(ref ssl) => {
+                                    // trying to apply SSL over the connection
+                                    // if an error occurs, we just close the socket and resume listening
+                                    let sock = match ssl.accept(sock) {
+                                        Ok(s) => s,
+                                        Err(_) => return Ok(Taken::Served),
+                                    };
 
-                        Ok(ClientConnection::new(write_closable, read_closable, limits.clone()))
-                    }
-                    Err(e) => Err(e),
-                };
+                                    RefinedTcpStream::new(sock, Some(clock))?
+                                }
+                                #[cfg(not(any(feature = "ssl-openssl", feature = "ssl-rustls")))]
+                                Some(ref _ssl) => unreachable!(),
+                            };
 
-                match new_client {
-                    Ok(client) => {
-                        let messages = inside_messages.clone();
-                        let mut client = Some(client);
-                        let slot = util::Slot::take(&open);
-                        let mut slot = Some(slot);
-                        tasks_pool.spawn(Box::new(move || {
-                            let _slot = slot.take();
-                            if let Some(client) = client.take() {
-                                // Synchronization is needed for HTTPS requests to avoid a deadlock
-                                if client.secure() {
-                                    let (sender, receiver) = mpsc::channel();
-                                    for rq in client {
-                                        messages.push(rq.with_notify_sender(sender.clone()).into());
-                                        receiver.recv().unwrap();
-                                    }
-                                } else {
-                                    for rq in client {
-                                        messages.push(rq.into());
+                            let client = ClientConnection::new(write_closable, read_closable, limits.clone());
+                            let messages = inside_messages.clone();
+                            let mut client = Some(client);
+                            let mut slots = Some((util::Slot::take(&open), address_slot));
+                            tasks_pool.spawn(Box::new(move || {
+                                let _slots = slots.take();
+                                if let Some(client) = client.take() {
+                                    // Synchronization is needed for HTTPS requests to avoid a deadlock
+                                    if client.secure() {
+                                        let (sender, receiver) = mpsc::channel();
+                                        for rq in client {
+                                            messages.push(rq.with_notify_sender(sender.clone()).into());
+                                            // Vejas patch: a request gone unanswered ends the connection
+                                            if receiver.recv().is_err() {
+                                                break;
+                                            }
+                                        }
+                                    } else {
+                                        for rq in client {
+                                            messages.push(rq.into());
+                                        }
                                     }
                                 }
-                            }
+                            }));
+                            Ok(Taken::Served)
                         }));
+                        match set_up {
+                            Ok(Ok(taken)) => {
+                                backoff.reset();
+                                if let Taken::Refused(why) = taken {
+                                    if let Some(more) = refusing.due() {
+                                        log::warn!("a connection was closed as it was accepted: {}{}", why, util::quiet_more(more));
+                                    }
+                                }
+                                None
+                            }
+                            Ok(Err(e)) => Some(format!("a connection was closed as it was accepted: {}", e)),
+                            Err(_) => Some("a connection was closed as it was accepted: its setup stopped on an error".to_owned()),
+                        }
                     }
-
                     // Vejas patch: upstream pushed the error and stopped
-                    // accepting for good, so one EMFILE ended the server. The
-                    // error is logged and accepting resumes.
-                    Err(e) => {
-                        log::error!("Error accepting new client: {}", e);
-                        thread::sleep(Duration::from_millis(50));
+                    // accepting for good. The error is logged and accepting
+                    // resumes after a short wait.
+                    Err(e) => Some(format!("accept() failed: {}", e)),
+                };
+                if let Some(e) = failed {
+                    if let Some(more) = failing.due() {
+                        log::error!("{}{}", e, util::quiet_more(more));
                     }
+                    thread::sleep(backoff.next());
                 }
             }
             log::debug!("Terminating accept thread");
         });
+        spawned?;
 
         // result
         Ok(Server {
@@ -503,5 +586,258 @@ impl Drop for Server {
                 let _ = std::fs::remove_file(path);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Limits, Response, Server, StatusCode};
+    use std::io::{self, Read, Write};
+    use std::net::{SocketAddr, TcpListener, TcpStream};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    /// A server on a port of its own, held to `limits`.
+    fn server(limits: Limits) -> (Server, SocketAddr) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        (Server::from_listener_with_limits(listener, None, limits).unwrap(), addr)
+    }
+
+    /// A server that answers every request "ok" on a thread of its own.
+    fn serve(limits: Limits) -> SocketAddr {
+        let (server, addr) = server(limits);
+        thread::spawn(move || {
+            for rq in server.incoming_requests() {
+                thread::spawn(move || {
+                    let _ = rq.respond(Response::from_string("ok"));
+                });
+            }
+        });
+        addr
+    }
+
+    /// What the server sends until it closes, or until `wait` passes.
+    fn read_until_closed(s: &mut TcpStream, wait: Duration) -> (String, bool) {
+        s.set_read_timeout(Some(wait)).unwrap();
+        let mut got = Vec::new();
+        let mut buf = [0u8; 4096];
+        let closed = loop {
+            match s.read(&mut buf) {
+                Ok(0) => break true,
+                Ok(n) => got.extend_from_slice(&buf[..n]),
+                Err(e) if e.kind() == io::ErrorKind::ConnectionReset => break true,
+                Err(_) => break false,
+            }
+        };
+        (String::from_utf8_lossy(&got).into_owned(), closed)
+    }
+
+    fn timeout(secs: u64) -> Limits {
+        Limits {
+            timeout: Some(Duration::from_secs(secs)),
+            ..Limits::default()
+        }
+    }
+
+    /// A socket whose close resets the connection (SO_LINGER 0).
+    #[cfg(target_os = "linux")]
+    #[allow(unsafe_code)]
+    fn reset_on_close(s: &TcpStream) {
+        use std::os::unix::io::AsRawFd;
+        let linger = libc::linger {
+            l_onoff: 1,
+            l_linger: 0,
+        };
+        // SAFETY: a socket the test holds open, and a struct that lives
+        // across the call that reads it.
+        let set = unsafe {
+            libc::setsockopt(
+                s.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_LINGER,
+                &linger as *const libc::linger as *const libc::c_void,
+                std::mem::size_of::<libc::linger>() as libc::socklen_t,
+            )
+        };
+        assert_eq!(set, 0, "SO_LINGER");
+    }
+
+    /// A client sends a request, then resets its connection before the
+    /// server accepts it. The system keeps the connection and its bytes for
+    /// the server to accept, but can no longer say the client's address: the
+    /// request is served, with no address.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_connection_reset_before_it_is_accepted_is_served_without_an_address() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        client.write_all(b"GET /reset HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+        reset_on_close(&client);
+        drop(client);
+        // the reset reaches the connection while it waits to be accepted
+        thread::sleep(Duration::from_millis(200));
+        let server = Server::from_listener(listener, None).unwrap();
+        let rq = server
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .expect("the request is served");
+        assert_eq!(rq.url(), "/reset");
+        assert!(rq.remote_addr().is_none(), "{:?}", rq.remote_addr());
+    }
+
+    /// A request whose declared body never comes is answered at once, and the
+    /// thread that answers is free at once: what is left of the body is
+    /// drained on the connection's own thread, within the timeout.
+    #[test]
+    fn answering_a_request_whose_body_never_comes_returns_at_once() {
+        let (server, addr) = server(timeout(5));
+        let mut client = TcpStream::connect(addr).unwrap();
+        client
+            .write_all(b"GET /healthz HTTP/1.1\r\nHost: x\r\nContent-Length: 4096\r\n\r\n")
+            .unwrap();
+        let rq = server.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+        let start = Instant::now();
+        rq.respond(Response::from_string("ok")).unwrap();
+        let took = start.elapsed();
+        assert!(took < Duration::from_secs(1), "respond returned after {:?}", took);
+        client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut answer = [0u8; 12];
+        client.read_exact(&mut answer).unwrap();
+        assert_eq!(&answer, b"HTTP/1.1 200");
+    }
+
+    /// A head of more than 64 KiB in all is 431, whatever its lines and
+    /// their count.
+    #[test]
+    fn a_head_past_64_kib_is_431() {
+        let addr = serve(timeout(5));
+        let mut head = String::from("GET /healthz HTTP/1.1\r\nHost: x\r\n");
+        for i in 0..20 {
+            head.push_str(&format!("X-Big-{}: {}\r\n", i, "a".repeat(4000)));
+        }
+        head.push_str("\r\n");
+        let mut client = TcpStream::connect(addr).unwrap();
+        client.write_all(head.as_bytes()).unwrap();
+        let (out, closed) = read_until_closed(&mut client, Duration::from_secs(5));
+        assert!(out.starts_with("HTTP/1.1 431"), "{}", out);
+        assert!(closed);
+        // a head of 40 KB is served
+        let mut head = String::from("GET /healthz HTTP/1.1\r\nHost: x\r\nConnection: close\r\n");
+        for i in 0..10 {
+            head.push_str(&format!("X-Big-{}: {}\r\n", i, "a".repeat(4000)));
+        }
+        head.push_str("\r\n");
+        let mut client = TcpStream::connect(addr).unwrap();
+        client.write_all(head.as_bytes()).unwrap();
+        let (out, _) = read_until_closed(&mut client, Duration::from_secs(5));
+        assert!(out.starts_with("HTTP/1.1 200"), "{}", out);
+    }
+
+    /// A body reader that stops on an error of its own while it is read.
+    struct Unreadable;
+
+    impl Read for Unreadable {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            panic!("this body cannot be read");
+        }
+    }
+
+    /// A response whose body stops on an error while it is written ends with
+    /// an error, on the thread that answered, and its connection closes.
+    #[test]
+    fn a_response_that_cannot_be_written_ends_in_an_error_and_closes() {
+        let (server, addr) = server(timeout(5));
+        let mut client = TcpStream::connect(addr).unwrap();
+        client.write_all(b"GET /x HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+        let rq = server.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+        let response = Response::new(StatusCode(200), Vec::new(), Unreadable, Some(10), None);
+        assert!(rq.respond(response).is_err());
+        let (_, closed) = read_until_closed(&mut client, Duration::from_secs(5));
+        assert!(closed, "the connection closes");
+        // the server goes on
+        let mut client = TcpStream::connect(addr).unwrap();
+        client.write_all(b"GET /y HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+        let rq = server.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+        assert_eq!(rq.url(), "/y");
+    }
+
+    fn quick(idle_ms: u64, head_ms: u64) -> Limits {
+        Limits {
+            timeout: Some(Duration::from_secs(5)),
+            idle_timeout: Some(Duration::from_millis(idle_ms)),
+            head_timeout: Some(Duration::from_millis(head_ms)),
+            ..Limits::default()
+        }
+    }
+
+    /// A connection that sends nothing closes at the idle timeout, with no
+    /// answer.
+    #[test]
+    fn a_connection_that_sends_nothing_closes_at_the_idle_timeout() {
+        let addr = serve(quick(300, 5000));
+        let mut client = TcpStream::connect(addr).unwrap();
+        let start = Instant::now();
+        let (out, closed) = read_until_closed(&mut client, Duration::from_secs(4));
+        assert!(closed && out.is_empty(), "{:?} {:?}", closed, out);
+        assert!(start.elapsed() < Duration::from_secs(2), "{:?}", start.elapsed());
+    }
+
+    /// A kept-alive connection that sends no next request closes at the idle
+    /// timeout, with nothing after its last answer.
+    #[test]
+    fn a_kept_alive_connection_closes_once_idle() {
+        let addr = serve(quick(300, 5000));
+        let mut client = TcpStream::connect(addr).unwrap();
+        client.write_all(b"GET /a HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+        let start = Instant::now();
+        let (out, closed) = read_until_closed(&mut client, Duration::from_secs(4));
+        assert!(closed, "the connection closes");
+        assert!(out.starts_with("HTTP/1.1 200") && out.ends_with("\r\n\r\nok"), "{}", out);
+        assert!(start.elapsed() < Duration::from_secs(2), "{:?}", start.elapsed());
+    }
+
+    /// A head that comes a byte at a time is cut at the head timeout, well
+    /// before the timeout: 408, and the connection closes.
+    #[test]
+    fn a_slow_head_is_cut_at_the_head_timeout() {
+        let addr = serve(quick(5000, 500));
+        let mut client = TcpStream::connect(addr).unwrap();
+        let start = Instant::now();
+        for b in b"GET /healthz HTTP/1.1\r\nHost: x\r\nX-Slow: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".iter() {
+            if client.write_all(&[*b]).is_err() || start.elapsed() > Duration::from_secs(4) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        let (out, closed) = read_until_closed(&mut client, Duration::from_secs(4));
+        assert!(closed);
+        assert!(out.is_empty() || out.starts_with("HTTP/1.1 408"), "{}", out);
+        assert!(start.elapsed() < Duration::from_millis(2500), "{:?}", start.elapsed());
+    }
+
+    /// One address holds at most its share of the connections: the next one
+    /// from it closes as soon as it is accepted, and a share given back is
+    /// served again.
+    #[test]
+    fn an_address_past_its_share_is_closed_at_once() {
+        let addr = serve(Limits {
+            max_connections_per_address: 2,
+            ..timeout(5)
+        });
+        let first = TcpStream::connect(addr).unwrap();
+        let _second = TcpStream::connect(addr).unwrap();
+        // both are counted once accepted
+        thread::sleep(Duration::from_millis(200));
+        let mut third = TcpStream::connect(addr).unwrap();
+        third.write_all(b"GET /3 HTTP/1.1\r\nHost: x\r\n\r\n").ok();
+        let (out, closed) = read_until_closed(&mut third, Duration::from_secs(4));
+        assert!(closed && out.is_empty(), "{:?} {:?}", closed, out);
+        drop(first);
+        thread::sleep(Duration::from_millis(200));
+        let mut again = TcpStream::connect(addr).unwrap();
+        again.write_all(b"GET /4 HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").unwrap();
+        let (out, _) = read_until_closed(&mut again, Duration::from_secs(4));
+        assert!(out.starts_with("HTTP/1.1 200"), "{}", out);
     }
 }

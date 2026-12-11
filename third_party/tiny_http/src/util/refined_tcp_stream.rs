@@ -16,12 +16,15 @@ pub(crate) enum Stream {
     Https(SslStream),
 }
 
-impl Clone for Stream {
-    fn clone(&self) -> Self {
+impl Stream {
+    /// Vejas patch: a second handle on the same socket, or the error that
+    /// kept the system from making one (no descriptor left, `EMFILE`). The
+    /// accept loop then closes that connection and goes on accepting.
+    fn try_clone(&self) -> IoResult<Stream> {
         match self {
-            Stream::Http(tcp_stream) => Stream::Http(tcp_stream.try_clone().unwrap()),
+            Stream::Http(tcp_stream) => tcp_stream.try_clone().map(Stream::Http),
             #[cfg(any(feature = "ssl-openssl", feature = "ssl-rustls"))]
-            Stream::Https(ssl_stream) => Stream::Https(ssl_stream.clone()),
+            Stream::Https(ssl_stream) => Ok(Stream::Https(ssl_stream.clone())),
         }
     }
 }
@@ -192,8 +195,13 @@ impl Clock {
         let by = d
             .or(self.timeout)
             .and_then(|d| Instant::now().checked_add(d));
-        self.read_by.store(by.map_or(0, |b| self.stamp(b)), Ordering::SeqCst);
+        self.read_until(by);
         by
+    }
+
+    /// Reads from now on must be done by `by`; none: no deadline of their own.
+    pub(crate) fn read_until(&self, by: Option<Instant>) {
+        self.read_by.store(by.map_or(0, |b| self.stamp(b)), Ordering::SeqCst);
     }
 
     /// What a read may still wait; past the deadline, `TimedOut`.
@@ -260,16 +268,20 @@ fn timed_out(e: IoError) -> IoError {
 }
 
 impl RefinedTcpStream {
+    /// The read half and the write half of a connection.
+    ///
+    /// Vejas patch: an error when the socket cannot be duplicated (see
+    /// `Stream::try_clone`).
     pub(crate) fn new<S>(
         stream: S,
         clock: Option<Arc<Clock>>,
-    ) -> (RefinedTcpStream, RefinedTcpStream)
+    ) -> IoResult<(RefinedTcpStream, RefinedTcpStream)>
     where
         S: Into<Stream>,
     {
         let stream: Stream = stream.into();
 
-        let (read, write) = (stream.clone(), stream);
+        let (read, write) = (stream.try_clone()?, stream);
 
         let read = RefinedTcpStream {
             stream: read,
@@ -285,7 +297,7 @@ impl RefinedTcpStream {
             clock,
         };
 
-        (read, write)
+        Ok((read, write))
     }
 
     /// Returns true if this struct wraps around a secure connection.
@@ -458,7 +470,7 @@ mod tests {
         let (server, _) = listener.accept().unwrap();
         let timeout = Duration::from_secs(1);
         let (_read, mut write) =
-            RefinedTcpStream::new(Connection::from(server), Some(Clock::new(Some(timeout))));
+            RefinedTcpStream::new(Connection::from(server), Some(Clock::new(Some(timeout)))).unwrap();
         let chunk = vec![b'x'; 64 * 1024];
         let (start, mut written) = (Instant::now(), 0u64);
         // A response's writers write again after a write fails (a flush on

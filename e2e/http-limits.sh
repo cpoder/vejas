@@ -212,7 +212,8 @@ C=$(strict 'GET /healthz HTTP/1.1\nHost: x\n\n'); [ "$C" = "400" ] && ok "bare L
 kill $RT 2>/dev/null; wait $RT 2>/dev/null; RT=""
 
 # Eight connection slots: an HTTP/2.0 line on each must give its slot back.
-start_runtime VEJAS_HTTP_MAX_CONNECTIONS=8
+# They come from one address, which may hold them all here.
+start_runtime VEJAS_HTTP_MAX_CONNECTIONS=8 VEJAS_HTTP_MAX_CONNECTIONS_PER_ADDRESS=8
 
 echo "── HTTP/2.0 request lines on every connection slot: each 505, the slots come back"
 OUT=$(python3 - "$PORT" <<'PY'
@@ -371,6 +372,125 @@ else
   ko "shed requests: $OUT"
 fi
 wait $HOLD 2>/dev/null
+
+kill $RT 2>/dev/null; wait $RT 2>/dev/null; RT=""
+start_runtime VEJAS_HTTP_MAX_INFLIGHT=4
+
+echo "── a request answered before its body came holds no request slot"
+# Four requests declare a body they never send, and their connections stay
+# open: each is answered, and what is left of its body is read on its
+# connection's thread, so the four request slots are free at once.
+OUT=$(python3 - "$PORT" <<'PY2'
+import socket, sys, time
+port = int(sys.argv[1]); held, codes = [], []
+for _ in range(4):
+    s = socket.create_connection(("127.0.0.1", port))
+    s.settimeout(5)
+    s.sendall(b"GET /healthz HTTP/1.1\r\nHost: x\r\nContent-Length: 4096\r\n\r\n")
+    held.append(s)
+for s in held:
+    try:
+        codes.append(s.makefile("rb").readline().split(b" ")[1].decode())
+    except Exception:
+        codes.append("none")
+after = []
+for _ in range(3):  # another client, while the four stay open
+    c = socket.create_connection(("127.0.0.1", port))
+    c.settimeout(5)
+    c.sendall(b"GET /healthz HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+    try:
+        after.append(c.makefile("rb").readline().split(b" ")[1].decode())
+    except Exception:
+        after.append("none")
+    c.close()
+    time.sleep(0.2)
+print(" ".join(codes), "|", " ".join(after))
+PY2
+)
+[ "$OUT" = "200 200 200 200 | 200 200 200" ] && ok "the four answered, then another client: $OUT" || ko "four bodies never sent: $OUT"
+
+kill $RT 2>/dev/null; wait $RT 2>/dev/null; RT=""
+# a long timeout, so that what ends a connection below is the head's or the
+# idle connection's own bound
+start_runtime VEJAS_HTTP_TIMEOUT_SECS=30 VEJAS_HTTP_HEAD_TIMEOUT_SECS=2 VEJAS_HTTP_IDLE_TIMEOUT_SECS=2
+
+echo "── a connection waits a bounded time for a request, and a head has its own bound"
+# how: what a connection gets, and when, in seconds from its last write
+how(){ python3 - "$PORT" "$1" <<'PY2'
+import socket, sys, time
+port, what = int(sys.argv[1]), sys.argv[2]
+s = socket.create_connection(("127.0.0.1", port))
+s.settimeout(10)
+if what == "kept":
+    s.sendall(b"GET /healthz HTTP/1.1\r\nHost: x\r\n\r\n")
+    first = s.recv(4096)  # the answer, the connection kept alive
+    assert first.startswith(b"HTTP/1.1 200"), first
+t0 = time.time(); got = b""
+if what == "slow":
+    # a header line every half second, the head never ends
+    s.sendall(b"GET /healthz HTTP/1.1\r\n")
+    s.settimeout(0.5)
+    while time.time() - t0 < 10:
+        try:
+            got = s.recv(4096)
+            break
+        except socket.timeout:
+            try:
+                s.sendall(b"X-a: b\r\n")
+            except OSError:
+                break
+        except OSError:
+            break
+    else:
+        print("open", f"{time.time() - t0:.1f}"); sys.exit()
+else:
+    try:
+        got = s.recv(4096)
+    except socket.timeout:
+        print("open", f"{time.time() - t0:.1f}"); sys.exit()
+    except OSError:
+        pass
+line = got.split(b"\r\n")[0].decode() if got else "closed"
+print(line.split(" ")[1] if line.startswith("HTTP/") else line, f"{time.time() - t0:.1f}")
+PY2
+}
+within(){ python3 -c "import sys; sys.exit(0 if $1 <= float('$2') <= $3 else 1)"; }
+read -r GOT SECS <<< "$(how idle)"
+[ "$GOT" = closed ] && within 1.5 "$SECS" 4 && ok "one that sends nothing: closed with no answer after ${SECS}s" || ko "one that sends nothing: $GOT after ${SECS}s"
+read -r GOT SECS <<< "$(how kept)"
+[ "$GOT" = closed ] && within 1.5 "$SECS" 4 && ok "one kept alive after an answer: closed after ${SECS}s idle" || ko "one kept alive: $GOT after ${SECS}s"
+read -r GOT SECS <<< "$(how slow)"
+[ "$GOT" = 408 ] && within 1.5 "$SECS" 4 && ok "a head that never ends: $GOT after ${SECS}s" || ko "a head that never ends: $GOT after ${SECS}s"
+
+kill $RT 2>/dev/null; wait $RT 2>/dev/null; RT=""
+# eight connections: one address holds half of them, four
+start_runtime VEJAS_HTTP_TIMEOUT_SECS=30 VEJAS_HTTP_MAX_CONNECTIONS=8
+
+echo "── one client address holds its share of the connections, no more"
+OUT=$(python3 - "$PORT" <<'PY2'
+import socket, sys, time
+port = int(sys.argv[1])
+def ask(source="127.0.0.1"):
+    s = socket.create_connection(("127.0.0.1", port), timeout=5, source_address=(source, 0))
+    s.sendall(b"GET /healthz HTTP/1.1\r\nHost: x\r\n\r\n")
+    try:
+        got = s.recv(4096)
+    except OSError:
+        got = b""
+    return s, (got.split(b" ")[1].decode() if got.startswith(b"HTTP/") else "closed")
+held = [ask() for _ in range(4)]  # four kept alive
+fifth = ask()
+other = ask("127.0.0.2")
+held[0][0].close()
+time.sleep(0.3)
+again = ask()
+print(" ".join(c for _, c in held), "|", fifth[1], other[1], again[1])
+PY2
+)
+[ "$OUT" = "200 200 200 200 | closed 200 200" ] \
+  && ok "4 served, a 5th closed, another address served, one freed is taken again: $OUT" || ko "per address: $OUT"
+matches -F "a connection was closed as it was accepted: the client's address holds as many connections as one address may" < "$S/rt.log" \
+  && ok "said in the log" || ko "not said: $(grep -F 'http server' "$S/rt.log" | head -3)"
 
 [ $fail -eq 0 ] && echo "HTTP LIMITS HOLD" || echo "HTTP LIMITS REGRESSION — do not ship"
 exit $fail

@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use std::io::{self, Read};
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, ExitStatus, Output};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 use nix::errno::Errno;
 use nix::sys::signal::{killpg, Signal};
@@ -32,6 +32,40 @@ pub fn without_runtime_credentials(cmd: &mut std::process::Command) {
     }
 }
 
+/// The limits on open files the runtime started with, soft and hard, once it
+/// raised its soft limit for its own connections (`raise_open_files` in
+/// main.rs).
+static STARTED_OPEN_FILES: OnceLock<(u64, u64)> = OnceLock::new();
+
+/// Note the limits on open files the runtime started with, before it raises
+/// its own: the commands it starts get them back (`with_started_limits`).
+pub fn started_with_open_files(soft: u64, hard: u64) {
+    let _ = STARTED_OPEN_FILES.set((soft, hard));
+}
+
+/// A command the runtime starts gets the soft limit on open files the
+/// runtime started with, not the one it raised for its own connections: a
+/// program that uses select() or closes every descriptor up to its limit
+/// counts on that one.
+pub fn with_started_limits(cmd: &mut Command) {
+    #[cfg(target_os = "linux")]
+    if let Some(&(soft, hard)) = STARTED_OPEN_FILES.get() {
+        // SAFETY: the closure runs in the child between fork and exec, where
+        // only async-signal-safe calls may be made: setrlimit is one, and the
+        // closure allocates nothing and takes no lock. Lowering a soft limit
+        // to one at most the hard limit does not fail; were it to, the
+        // command would still start, with the runtime's limit.
+        unsafe {
+            cmd.pre_exec(move || {
+                let _ = nix::sys::resource::setrlimit(nix::sys::resource::Resource::RLIMIT_NOFILE, soft, hard);
+                Ok(())
+            });
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = cmd;
+}
+
 /// `sh -c <cmd>` for an exec driver, in a process group of its own. The group
 /// holds the shell and every process the command starts: both sides of a
 /// pipeline, and the program that dash runs as its child instead of
@@ -40,6 +74,7 @@ pub(super) fn shell(cmd: &str) -> Command {
     let mut child = Command::new("sh");
     child.arg("-c").arg(cmd).process_group(0);
     without_runtime_credentials(&mut child);
+    with_started_limits(&mut child);
     child
 }
 
