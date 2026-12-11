@@ -245,6 +245,7 @@ mod tests {
             release: crate::Ask::default(),
             probe_now: crate::Ask::default(),
             holds: std::sync::atomic::AtomicU64::new(0),
+            exited: crate::Exited::already(),
         });
         let reg: Registry = Arc::new(Mutex::new(HashMap::from([("connector:ctl_probe".to_string(), handle)])));
         let (reply, _) = dispatch(&reg, &std::env::temp_dir(), &json!({"id": "1", "cmd": "status"}));

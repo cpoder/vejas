@@ -681,6 +681,17 @@ the demo, of the book and of the e2e suites give the results they gave.
   event completes are now emitted in the order their sequences opened.
 
 ### Fixed
+- **One reload runs at a time.** A reload asked while another runs, by the
+  API, an MCP call or the control channel, waits for it, and the reloads
+  asked meanwhile then run as one: each caller gets the answer of a reload
+  that started after its request. The restart of one unit, after a
+  promoted version or a secret set again, takes its turn with the reloads.
+  A unit whose file changed starts once the run it replaces has stopped:
+  that run is told to stop, and its supervisor is waited for, 30 s at
+  most; the log says when it has not ended by then. One supervisor runs a
+  unit, the one `/topology` lists and every stop reaches. A unit waiting on
+  its backoff after a failure stops at once. `e2e/reload-serial.sh` checks
+  it.
 - **A request of the panel and API server that fails ends that request
   alone.** Whatever stops the handling of one request, an MCP call, an
   `api` flow's run and a shown run (time travel, replay, preview)
