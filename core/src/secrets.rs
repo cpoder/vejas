@@ -460,6 +460,16 @@ impl SecretStore for Remembered {
 /// every get so a rotation needs no restart of the runtime itself. The
 /// on-prem collector's backend: the admin pastes values in the panel, they
 /// land here, they never leave the machine.
+///
+/// A set holds the lock beside the file, `<file>.lock`, exclusive (flock(2)),
+/// from its read of the file to its write: sets take turns, in one process or
+/// in several, and each keeps what the others set. It writes the new text to
+/// a file of its own beside the file, syncs it, renames it over the file and
+/// syncs the directory, so a get reads the file whole, as it was before the
+/// set or as it is after it. Where the file cannot be renamed over (a
+/// single-file bind mount), the set writes it in place while it holds the
+/// file itself exclusive, and a get holds it shared while it reads it. A file
+/// that does not parse is never written over.
 pub struct FileStore {
     path: std::path::PathBuf,
 }
@@ -468,17 +478,158 @@ impl FileStore {
     pub fn new(path: std::path::PathBuf) -> Self {
         FileStore { path }
     }
+
+    /// `<file>.lock`, never the file itself: a set puts a new file in its
+    /// place, and a lock on the one it replaced would hold nothing.
+    fn lock_path(&self) -> std::path::PathBuf {
+        let mut name = self.path.clone().into_os_string();
+        name.push(".lock");
+        name.into()
+    }
+
+    /// The lock beside the file, exclusive, made if it is not there yet
+    /// (0600). A set that cannot make it or take it writes nothing. It is let
+    /// go when the file returned is dropped.
+    fn lock(&self) -> Result<std::fs::File, String> {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let lock = self.lock_path();
+        let refused = |doing: &str, e: std::io::Error| {
+            format!(
+                "secrets file {}: its lock {} could not be {doing} ({e}), so nothing was written",
+                self.path.display(),
+                lock.display()
+            )
+        };
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .mode(0o600)
+            .open(&lock)
+            .map_err(|e| refused("made", e))?;
+        unbroken(|| file.lock()).map_err(|e| refused("taken", e))?;
+        Ok(file)
+    }
+
+    /// What the file holds: nothing when it is not there or is empty. It is
+    /// read under a shared lock on the file itself, which a set that writes
+    /// the file in place holds exclusive until it is whole again. A file that
+    /// does not parse as an object is an error that says which file and why.
     fn load(&self) -> Result<serde_json::Map<String, Value>, String> {
-        match std::fs::read_to_string(&self.path) {
-            Ok(s) if s.trim().is_empty() => Ok(Default::default()),
-            Ok(s) => serde_json::from_str::<Value>(&s)
-                .ok()
-                .and_then(|v| v.as_object().cloned())
-                .ok_or_else(|| {
-                    format!("secrets file {} is not a JSON object", self.path.display())
-                }),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Default::default()),
-            Err(e) => Err(e.to_string()),
+        use std::io::Read as _;
+        let file = self.path.display();
+        let mut text = String::new();
+        match std::fs::File::open(&self.path) {
+            Ok(opened) => {
+                // where the lock cannot be taken, a set cannot write in place
+                // either
+                let _ = unbroken(|| opened.lock_shared());
+                // read into room the size of the file, through `take`: a
+                // File's own read_to_string asks where the file stands first,
+                // one call more on a path that runs on every get
+                let _ = text.try_reserve_exact(opened.metadata().map_or(0, |meta| meta.len() as usize));
+                (&opened)
+                    .take(u64::MAX)
+                    .read_to_string(&mut text)
+                    .map_err(|e| format!("secrets file {file} could not be read ({e})"))?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Default::default()),
+            Err(e) => return Err(format!("secrets file {file} could not be read ({e})")),
+        }
+        if text.trim().is_empty() {
+            return Ok(Default::default());
+        }
+        match serde_json::from_str::<Value>(&text) {
+            Ok(Value::Object(map)) => Ok(map),
+            Ok(_) => Err(format!("secrets file {file} holds JSON that is not an object")),
+            Err(e) => Err(format!("secrets file {file} is not JSON ({e})")),
+        }
+    }
+
+    /// Under the lock: the text to a file of its own beside the file (the
+    /// process and a count in its name), synced, renamed over the file, and
+    /// the directory synced, so that the set stands after a power loss.
+    fn write_whole(&self, text: &str) -> Result<(), String> {
+        use std::io::Write as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let mut name = self.path.clone().into_os_string();
+        name.push(format!(".{}.{}.tmp", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+        let tmp = std::path::PathBuf::from(name);
+        let failed = |doing: &str, e: std::io::Error| {
+            format!(
+                "secrets file {}: {} could not be {doing} ({e}), so nothing was written",
+                self.path.display(),
+                tmp.display()
+            )
+        };
+        let mut out = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)
+            .map_err(|e| failed("made", e))?;
+        if let Err(e) = out.write_all(text.as_bytes()).and_then(|()| out.sync_all()) {
+            drop(out);
+            let _ = std::fs::remove_file(&tmp);
+            return Err(failed("written", e));
+        }
+        drop(out);
+        match std::fs::rename(&tmp, &self.path) {
+            Ok(()) => self.sync_directory(),
+            // a single-file bind mount cannot be renamed over (EBUSY): the
+            // file is written in place. Mount a directory to keep the rename
+            // (the collector bundle does).
+            Err(e) if e.raw_os_error() == Some(libc::EBUSY) => {
+                let _ = std::fs::remove_file(&tmp);
+                self.write_in_place(text)
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                Err(failed("renamed over it", e))
+            }
+        }
+    }
+
+    /// The directory of the file synced, once the new file is renamed in. A
+    /// file system that cannot sync a directory says EINVAL, and there is
+    /// nothing more to do there.
+    fn sync_directory(&self) -> Result<(), String> {
+        let dir = match self.path.parent() {
+            Some(dir) if !dir.as_os_str().is_empty() => dir,
+            _ => std::path::Path::new("."),
+        };
+        match std::fs::File::open(dir).and_then(|opened| opened.sync_all()) {
+            Err(e) if e.raw_os_error() != Some(libc::EINVAL) => Err(format!(
+                "secrets file {} is written, but its directory {} could not be synced ({e}): the set may not stand after a power loss",
+                self.path.display(),
+                dir.display()
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    /// The file written in place, where it cannot be renamed over. The set
+    /// holds the file itself exclusive from before it empties it until it is
+    /// written and synced: a get waits for it, then reads the file whole.
+    fn write_in_place(&self, text: &str) -> Result<(), String> {
+        use std::io::Write as _;
+        let failed = |e: std::io::Error| format!("secrets file {} could not be written in place ({e})", self.path.display());
+        let mut file = std::fs::OpenOptions::new().write(true).open(&self.path).map_err(failed)?;
+        unbroken(|| file.lock()).map_err(failed)?;
+        file.set_len(0)
+            .and_then(|()| file.write_all(text.as_bytes()))
+            .and_then(|()| file.sync_all())
+            .map_err(failed)
+    }
+}
+
+/// A lock taken again while a signal breaks the wait off (EINTR).
+fn unbroken(lock: impl Fn() -> std::io::Result<()>) -> std::io::Result<()> {
+    loop {
+        match lock() {
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            done => return done,
         }
     }
 }
@@ -504,43 +655,12 @@ impl SecretStore for FileStore {
             })
     }
     fn set(&self, reference: &str, value: &str) -> Result<(), String> {
-        use std::io::Write as _;
-        use std::os::unix::fs::OpenOptionsExt as _;
-        let mut map = self.load()?;
+        // held until the file is whole and synced
+        let _lock = self.lock()?;
+        let mut map = self.load().map_err(|e| format!("{e}, so nothing was written"))?;
         map.insert(reference.to_string(), Value::String(value.to_string()));
-        let rendered =
-            serde_json::to_string_pretty(&Value::Object(map)).map_err(|e| e.to_string())?;
-        // atomic replace so a concurrent get never sees a torn file
-        let tmp = self.path.with_extension("tmp");
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp)
-            .and_then(|mut f| f.write_all(rendered.as_bytes()))
-            .map_err(|e| e.to_string())?;
-        match std::fs::rename(&tmp, &self.path) {
-            Ok(()) => Ok(()),
-            // a single-file docker bind mount cannot be renamed over (EBUSY):
-            // fall back to writing in place — mount a DIRECTORY to keep the
-            // atomic path (the collector bundle does)
-            Err(e) if e.raw_os_error() == Some(16) => {
-                let _ = std::fs::remove_file(&tmp);
-                std::fs::OpenOptions::new()
-                    .write(true)
-                    .create(true)
-                    .truncate(true)
-                    .mode(0o600)
-                    .open(&self.path)
-                    .and_then(|mut f| f.write_all(rendered.as_bytes()))
-                    .map_err(|e| e.to_string())
-            }
-            Err(e) => {
-                let _ = std::fs::remove_file(&tmp);
-                Err(e.to_string())
-            }
-        }
+        let text = serde_json::to_string_pretty(&Value::Object(map)).map_err(|e| e.to_string())?;
+        self.write_whole(&text)
     }
 }
 
@@ -924,8 +1044,8 @@ mod tests {
 
     #[test]
     fn file_store_set_get_rotate_merge_and_mode() {
-        let path = std::env::temp_dir().join(format!("vejas-secrets-{}.json", std::process::id()));
-        let _ = std::fs::remove_file(&path);
+        let dir = scratch("modes");
+        let path = dir.join("secrets.json");
         let s = FileStore::new(path.clone());
         assert!(s.get("a/b").is_err(), "missing secret fails closed");
         s.set("a/b", "v1").unwrap();
@@ -938,8 +1058,163 @@ mod tests {
         use std::os::unix::fs::PermissionsExt as _;
         let mode = std::fs::metadata(&path).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600, "secrets file must be private");
+        let mode = std::fs::metadata(dir.join("secrets.json.lock")).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "its lock too");
         // env backend refuses writes
         assert!(EnvStore.set("a/b", "x").is_err());
-        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A directory of its own under the system's temporary one, empty.
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("vejas-secrets-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn secrets_set_at_once_are_all_kept_and_the_file_stays_whole() {
+        const N: usize = 32;
+        let dir = scratch("at-once");
+        let path = dir.join("secrets.json");
+        let gate = Arc::new(std::sync::Barrier::new(N));
+        // a store of its own on each thread, as each request of the runtime
+        // takes one
+        let sets: Vec<_> = (0..N)
+            .map(|i| {
+                let (path, gate) = (path.clone(), gate.clone());
+                std::thread::spawn(move || {
+                    gate.wait();
+                    FileStore::new(path).set(&format!("app/k{i}"), &format!("v{i}"))
+                })
+            })
+            .collect();
+        let failed: Vec<String> = sets
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, set)| set.join().unwrap().err().map(|e| format!("app/k{i}: {e}")))
+            .collect();
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        let parsed = serde_json::from_str::<serde_json::Map<String, Value>>(&text);
+        assert!(
+            parsed.is_ok(),
+            "the file does not parse as an object ({parsed:?}), and {} of {N} sets failed: {failed:?}",
+            failed.len()
+        );
+        let held = parsed.unwrap();
+        let missing: Vec<String> = (0..N)
+            .map(|i| (format!("app/k{i}"), format!("v{i}")))
+            .filter(|(reference, value)| held.get(reference).and_then(Value::as_str) != Some(value))
+            .map(|(reference, _)| reference)
+            .collect();
+        assert!(
+            failed.is_empty() && missing.is_empty(),
+            "{} of {N} sets failed: {failed:?}; {} of {N} references are not in the file with their value: {missing:?}",
+            failed.len(),
+            missing.len()
+        );
+        let mut beside: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        beside.sort();
+        assert_eq!(beside, ["secrets.json", "secrets.json.lock"], "the file and its lock, and nothing else");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_file_that_does_not_parse_is_left_as_it_is_and_named() {
+        let dir = scratch("unparsed");
+        let path = dir.join("secrets.json");
+        let store = FileStore::new(path.clone());
+        let file = path.display().to_string();
+        let cut = "{\n  \"app/a\": \"v1\",\n  \"app/b\": \"v";
+        std::fs::write(&path, cut).unwrap();
+        let error = store.set("app/c", "v3").unwrap_err();
+        assert!(
+            error.starts_with(&format!("secrets file {file} is not JSON (EOF while parsing"))
+                && error.ends_with("), so nothing was written"),
+            "{error}"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), cut, "the file is left as it is");
+        let error = store.get("app/a").unwrap_err();
+        assert!(error.starts_with(&format!("secrets file {file} is not JSON (")), "{error}");
+        std::fs::write(&path, "[1, 2]").unwrap();
+        let error = store.set("app/c", "v3").unwrap_err();
+        assert_eq!(error, format!("secrets file {file} holds JSON that is not an object, so nothing was written"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "[1, 2]");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_set_that_cannot_make_its_lock_writes_nothing() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = scratch("read-only");
+        let path = dir.join("secrets.json");
+        std::fs::write(&path, "{\"app/a\": \"v1\"}").unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        // a user the permissions do not bind (root) makes files there anyway
+        let bound = std::fs::File::create(dir.join("probe")).is_err();
+        let set = FileStore::new(path.clone()).set("app/b", "v2");
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        if bound {
+            let error = set.unwrap_err();
+            let lock = format!("{}.lock", path.display());
+            assert!(
+                error.contains(&format!("its lock {lock} could not be made (")) && error.ends_with("so nothing was written"),
+                "{error}"
+            );
+            assert_eq!(text, "{\"app/a\": \"v1\"}", "the file is left as it is");
+        }
+    }
+
+    #[test]
+    fn a_get_never_reads_the_file_while_a_set_writes_it_in_place() {
+        let dir = scratch("in-place");
+        let path = dir.join("secrets.json");
+        // two texts of many pages each, that differ in the value of app/key
+        let text = |value: &str| {
+            let mut map = serde_json::Map::new();
+            map.insert("app/key".into(), Value::String(value.into()));
+            for i in 0..16 {
+                map.insert(format!("app/pad{i:02}"), Value::String("x".repeat(8192)));
+            }
+            serde_json::to_string_pretty(&Value::Object(map)).unwrap()
+        };
+        let (a, b) = (text("a"), text("b"));
+        std::fs::write(&path, &a).unwrap();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let gets: Vec<_> = (0..4)
+            .map(|_| {
+                let (path, stop) = (path.clone(), stop.clone());
+                std::thread::spawn(move || {
+                    let store = FileStore::new(path);
+                    let (mut reads, mut wrong) = (0, Vec::new());
+                    while !stop.load(Ordering::Relaxed) {
+                        match store.get("app/key") {
+                            Ok(value) if value == "a" || value == "b" => {}
+                            other => wrong.push(format!("{other:?}")),
+                        }
+                        reads += 1;
+                    }
+                    (reads, wrong)
+                })
+            })
+            .collect();
+        // as a set does where the file cannot be renamed over
+        let store = FileStore::new(path.clone());
+        for i in 0..100 {
+            let _lock = store.lock().unwrap();
+            store.write_in_place(if i % 2 == 0 { &b } else { &a }).unwrap();
+        }
+        stop.store(true, Ordering::Relaxed);
+        for get in gets {
+            let (reads, wrong) = get.join().unwrap();
+            assert!(wrong.is_empty(), "{} of {reads} gets read the file half written: {:?}", wrong.len(), &wrong[..wrong.len().min(2)]);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

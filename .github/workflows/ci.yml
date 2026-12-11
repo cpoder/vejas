@@ -250,6 +250,8 @@ jobs:
         run: e2e/governed-gate.sh
       - name: Secrets stay write-only in shadow runs (ADR-0008, S4)
         run: e2e/governed-agent.sh
+      - name: Secrets set at once on the file store are all kept, and the file stays whole (ADR-0008)
+        run: e2e/secrets-file.sh
       - name: The agent's credential opens /mcp alone, with a rate (ADR-0045)
         run: e2e/agent-door.sh
       - name: No call of the agent stops or starves the runtime (ADR-0045 point 7)

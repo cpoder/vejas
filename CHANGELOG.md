@@ -681,6 +681,19 @@ the demo, of the book and of the e2e suites give the results they gave.
   event completes are now emitted in the order their sequences opened.
 
 ### Fixed
+- **Secrets set at once on the file store are all kept, and the file stays
+  whole.** A set on the file store (`VEJAS_SECRETS_FILE`), from the panel,
+  `POST /secrets/set` or `vejas_set_secret`, holds a lock beside the file,
+  `<file>.lock` (0600), from its read of the file to its write, in one
+  process or in several: each set keeps what the others set. It writes the
+  new text to a file of its own beside the file, syncs it, renames it over
+  the file and syncs the directory. A get reads the file whole. Where the
+  file cannot be renamed over (a single-file bind mount), the set writes it
+  in place while it holds the file itself, and a get waits for it. A file
+  that does not parse is left as it is: the set is answered 422, and a get
+  fails, each naming the file and why. A set that cannot make or take the
+  lock, in a directory it cannot write in for one, writes nothing and says
+  so. `e2e/secrets-file.sh` checks it.
 - **One reload runs at a time, and one supervisor reads a durable consumer
   at a time.** A reload asked while another runs, by the API, an MCP call
   or the control channel, waits for it, and the reloads asked meanwhile

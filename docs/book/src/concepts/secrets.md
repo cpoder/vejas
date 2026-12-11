@@ -6,7 +6,9 @@ The rule is absolute (ADR-0008): **a credential never appears as a literal**
 `secret("path/key")` resolves at run time, fail-closed, from:
 
 - `VEJAS_SECRET_<PATH>` environment entries (containers, CI);
-- a file store (`VEJAS_SECRETS_FILE`) for dev;
+- a file store (`VEJAS_SECRETS_FILE`) for dev. Sets take turns on a lock
+  beside the file, `<file>.lock`, and each writes the file whole beside it
+  and renames it in: the runtime writes in the file's directory;
 - HashiCorp Vault (`VAULT_ADDR` / `VAULT_TOKEN` / `VEJAS_VAULT_MOUNT`).
   The store follows no redirect, which would take the token along:
   `VAULT_ADDR` names the active node, or a balancer that reaches it, since a
