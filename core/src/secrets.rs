@@ -16,7 +16,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
 
 use serde_json::Value;
 
@@ -478,9 +478,26 @@ impl SecretStore for Remembered {
 /// containers that each mount the file, each with a lock of its own beside
 /// it, take turns on the file itself. A get holds the file shared while it
 /// reads it, so there it waits for the write and its sync, and the set waits
-/// for the gets under way. A file that does not parse is never written over.
+/// for the gets under way. In one process, the gets that come after the set
+/// wait behind it, on the file's turn. A file that does not parse is never
+/// written over.
 pub struct FileStore {
     path: std::path::PathBuf,
+    turn: Arc<RwLock<()>>,
+}
+
+/// The turn of a secrets file in this process, one for each path a store is
+/// given, whichever store reads or writes through it. A get holds it shared
+/// around its lock on the file and its read; a set in place holds it
+/// exclusive around its lock on the file, its read and its write. A set then
+/// waits only for the gets under way, as std's RwLock lets no new reader in
+/// while a writer waits (its futex lock, on Linux): the gets that come after
+/// the set wait behind it, and a stream of gets holds no set back.
+/// `sets_in_place_go_through_gets_in_a_loop` holds the lock to that.
+fn turn_of(path: &std::path::Path) -> Arc<RwLock<()>> {
+    static TURNS: OnceLock<Mutex<HashMap<std::path::PathBuf, Arc<RwLock<()>>>>> = OnceLock::new();
+    let mut turns = TURNS.get_or_init(Default::default).lock().unwrap_or_else(PoisonError::into_inner);
+    turns.entry(path.to_path_buf()).or_default().clone()
 }
 
 /// The names a set tries for its file of its own before it gives up: a name
@@ -500,7 +517,8 @@ enum Replaced {
 
 impl FileStore {
     pub fn new(path: std::path::PathBuf) -> Self {
-        FileStore { path }
+        let turn = turn_of(&path);
+        FileStore { path, turn }
     }
 
     /// `<file>.lock`, never the file itself: a set puts a new file in its
@@ -546,27 +564,32 @@ impl FileStore {
 
     /// What the file holds: nothing when it is not there or is empty. It is
     /// read under a shared lock on the file itself, which a set that writes
-    /// the file in place holds exclusive until it is whole again. A file that
-    /// does not parse as an object is an error that says which file and why.
+    /// the file in place holds exclusive until it is whole again, and on the
+    /// file's turn in this process, shared. A file that does not parse as an
+    /// object is an error that says which file and why.
     fn load(&self) -> Result<serde_json::Map<String, Value>, String> {
         use std::io::Read as _;
         let mut text = String::new();
-        match std::fs::File::open(&self.path) {
-            Ok(opened) => {
-                // where the lock cannot be taken, a set cannot write in place
-                // either
-                let _ = unbroken(|| opened.lock_shared());
-                // read into room the size of the file, through `take`: a
-                // File's own read_to_string asks where the file stands first,
-                // one call more on a path that runs on every get
-                let _ = text.try_reserve_exact(opened.metadata().map_or(0, |meta| meta.len() as usize));
-                (&opened)
-                    .take(u64::MAX)
-                    .read_to_string(&mut text)
-                    .map_err(|e| format!("secrets file {} could not be read ({e})", self.path.display()))?;
+        {
+            // let go once the file is read, before it is parsed
+            let _turn = self.turn.read().unwrap_or_else(PoisonError::into_inner);
+            match std::fs::File::open(&self.path) {
+                Ok(opened) => {
+                    // where the lock cannot be taken, a set cannot write in
+                    // place either
+                    let _ = unbroken(|| opened.lock_shared());
+                    // read into room the size of the file, through `take`: a
+                    // File's own read_to_string asks where the file stands
+                    // first, one call more on a path that runs on every get
+                    let _ = text.try_reserve_exact(opened.metadata().map_or(0, |meta| meta.len() as usize));
+                    (&opened)
+                        .take(u64::MAX)
+                        .read_to_string(&mut text)
+                        .map_err(|e| format!("secrets file {} could not be read ({e})", self.path.display()))?;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Default::default()),
+                Err(e) => return Err(format!("secrets file {} could not be read ({e})", self.path.display())),
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Default::default()),
-            Err(e) => return Err(format!("secrets file {} could not be read ({e})", self.path.display())),
         }
         self.parse(&text)
     }
@@ -700,9 +723,14 @@ impl FileStore {
     /// exclusive, reads it again and writes the reference into what it holds
     /// then: containers that each mount the file, each with a lock of its own
     /// beside it, take turns on the file and keep each other's sets. A get
-    /// waits for the write and its sync, then reads the file whole.
+    /// waits for the write and its sync, then reads the file whole. The set
+    /// holds the file's turn in this process exclusive throughout: it waits
+    /// for the gets under way, and the gets that come after it wait behind
+    /// it.
     fn write_in_place(&self, reference: &str, value: &str) -> Result<SetNote, String> {
         use std::io::{Read as _, Seek as _, Write as _};
+        // let go after the file, which is dropped first
+        let _turn = self.turn.write().unwrap_or_else(PoisonError::into_inner);
         let file = self.path.display();
         let untouched = |doing: &str, e: std::io::Error| {
             format!("secrets file {file} could not be {doing} ({e}), so nothing was written")
@@ -1478,5 +1506,60 @@ mod tests {
             let (reads, wrong) = get.join().unwrap();
             assert!(wrong.is_empty(), "{} of {reads} gets read the file half written: {:?}", wrong.len(), &wrong[..wrong.len().min(2)]);
         }
+    }
+
+    /// In one process, a set in place waits for the gets under way, and the
+    /// gets that come after it wait behind it: 50 sets written in place
+    /// while 64 threads get in a loop each take less than 2 s. It needs a
+    /// release build, where the gets come close enough on each other's heels
+    /// to keep the file shared from one to the next. CI runs it so:
+    /// `cargo test --release sets_in_place_go_through_gets_in_a_loop -- --ignored`.
+    #[test]
+    #[ignore = "meaningful in a release build, where CI runs it"]
+    fn sets_in_place_go_through_gets_in_a_loop() {
+        let dir = scratch("turn");
+        let path = dir.join("secrets.json");
+        let mut map = serde_json::Map::new();
+        map.insert("app/key".into(), Value::String("v".into()));
+        for i in 0..16 {
+            map.insert(format!("app/pad{i:02}"), Value::String("x".repeat(8192)));
+        }
+        std::fs::write(&path, serde_json::to_string_pretty(&Value::Object(map)).unwrap()).unwrap();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        // the gets stop then at the latest, so that a set they hold back
+        // ends, late, and the test with it
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let gets: Vec<_> = (0..64)
+            .map(|_| {
+                let (path, stop) = (path.clone(), stop.clone());
+                std::thread::spawn(move || {
+                    let store = FileStore::new(path);
+                    let mut reads = 0u64;
+                    while !stop.load(Ordering::Relaxed) && std::time::Instant::now() < until {
+                        let value = store.get("app/key");
+                        assert!(value.as_ref().is_ok_and(|value| value.starts_with('v')), "a get gave {value:?}");
+                        reads += 1;
+                    }
+                    reads
+                })
+            })
+            .collect();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        // as a set does where the file cannot be renamed over
+        let store = FileStore::new(path.clone());
+        let mut late = Vec::new();
+        for i in 0..50 {
+            let began = std::time::Instant::now();
+            let _lock = store.lock().unwrap();
+            store.write_in_place("app/key", &format!("v{i}")).unwrap();
+            let took = began.elapsed();
+            if took > std::time::Duration::from_secs(2) {
+                late.push(format!("set {i} in {took:?}"));
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        let reads: u64 = gets.into_iter().map(|get| get.join().unwrap()).sum();
+        assert!(late.is_empty(), "{} of 50 sets in place took more than 2 s, beside {reads} gets: {late:?}", late.len());
+        assert_eq!(store.get("app/key").unwrap(), "v49");
     }
 }

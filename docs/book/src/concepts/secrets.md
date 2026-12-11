@@ -11,11 +11,12 @@ The rule is absolute (ADR-0008): **a credential never appears as a literal**
   and renames it in: the runtime writes in the file's directory. A file
   mounted alone (a single-file bind mount) cannot be renamed over: there a
   set takes the file itself, reads it again and writes it in place, so that
-  containers that each mount the file take turns on it. A get then waits
-  for the set's write and its sync, tens of milliseconds on a local disk,
-  and the set waits for the gets under way: with many gets at once both
-  wait longer, and a steady stream of gets can hold a set back for seconds
-  or more. Mount the directory to keep the rename;
+  containers that each mount the file take turns on it. In one runtime, the
+  set waits for the gets under way, and the gets that come after it wait
+  for its write and its sync: tens of milliseconds on a local disk, longer
+  with many gets at once. Between runtimes that mount the same file, a
+  steady stream of gets in one can hold back a set in another, and the gets
+  that come after the set there. Mount the directory to keep the rename;
 - HashiCorp Vault (`VAULT_ADDR` / `VAULT_TOKEN` / `VEJAS_VAULT_MOUNT`).
   The store follows no redirect, which would take the token along:
   `VAULT_ADDR` names the active node, or a balancer that reaches it, since a
