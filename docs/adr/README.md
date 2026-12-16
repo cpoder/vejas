@@ -30,7 +30,7 @@ the old one.
 | [0017](0017-connector-admission-test.md) | The connector admission test | Accepted |
 | [0018](0018-shadow-replay-on-persisted-traffic.md) | Shadow-replay on persisted traffic (+ promote audit trail) | Accepted |
 | [0019](0019-rules-view-read-only-projection.md) | Rules-view: read-only rule projection (N1/N2/N3 doctrine) | Accepted |
-| [0020](0020-clustering-zero-downtime.md) | Clustering & zero-downtime: competing durables + KV singleton leases | Accepted |
+| [0020](0020-clustering-zero-downtime.md) | Clustering & zero-downtime: competing durables + KV singleton leases | Accepted, amended by 0046 |
 | [0021](0021-versioning-canary-timetravel.md) | Versioning, canary & time-travel (cluster-wide promotion) | Accepted |
 | [0022](0022-kafka-connector-exec-bridge.md) | Kafka connector: exec-bridge over kcat (offsets in our KV) | Superseded by 0044, except for Kerberos |
 | [0023](0023-ibm-mq-transactional-connector.md) | IBM MQ: first-class transactional connector (destructive get, syncpoint) | Accepted |
@@ -55,6 +55,7 @@ the old one.
 | [0043](0043-an-emit-has-an-id-and-its-options-are-never-dropped-in-silence.md) | An emit has an id that drops its duplicates, and its options are never dropped in silence | Accepted (partial): built but for IBM MQ message properties |
 | [0044](0044-the-runtime-speaks-kafka-itself.md) | The runtime speaks Kafka itself, on a pure-Rust client | Accepted: steps 1 to 6 built |
 | [0045](0045-a-tool-that-acts-waits-for-a-human.md) | A tool reads at once, and a tool that acts waits for a human | Accepted, partly built |
+| [0046](0046-a-cluster-loses-a-machine-and-nothing-else.md) | A cluster loses a machine and nothing else | Proposed |
 
 ## Template
 
