@@ -1,0 +1,128 @@
+# 0046 — A cluster loses a machine and nothing else
+
+- Status: Proposed. Nothing is built; the bench of point 7 gives the
+  numbers before it is accepted.
+- Date: 2026-12-16
+- Amends: ADR-0020 (the bus itself is replicated, and how a machine joins)
+
+## Context
+
+ADR-0020 makes instances interchangeable. Flows and sinks share durables, and
+a singleton source runs under a lease. A detect also runs under a lease, and
+resumes from its snapshot. The bus is the only shared state. Its bench killed
+an instance under load and lost nothing.
+
+The bus is then what must survive, and today it cannot lose a machine:
+
+- **One replica of everything.** No stream, key-value bucket or object store
+  that the runtime or the SDK creates sets a replica count, so the server's
+  default of one holds. In a NATS cluster, a server that stops takes with it
+  the streams it holds, and a lost disk takes their data.
+- **One server.** `NATS_URL` names one server, `nats://127.0.0.1:4222` by
+  default.
+- **A machine's address.** http-in, the panel, the API and the MCP endpoint
+  are reached at the address of one machine. `/healthz` answers `ok` whatever
+  the bus does.
+- **A manual install.** Adding a machine means installing it by hand.
+
+The need, in order: survive the loss of a machine, then add capacity.
+
+## Decision
+
+1. **Three machines at least.** Each runs a NATS server and a Vejas instance,
+   and the servers form one cluster with JetStream. JetStream keeps a stream
+   while a majority of its replicas answer. With three replicas one machine
+   can stop; with two machines, the loss of either stops the majority.
+
+2. **Every stream, bucket and object store has a replica count.**
+   - `VEJAS_REPLICAS` sets it: 1 by default, 3 in a cluster.
+   - It is set in one place, the SDK's bus layer, so every unit, connector and
+     store gets it.
+   - A stream or bucket that exists with fewer replicas is raised to the count
+     on start, and the runtime says so once. The bench checks that the server
+     allows it; if it does not, a one-off command does it.
+   - With 1, a single instance is unchanged.
+
+3. **The client knows every server.**
+   - `NATS_URL` takes the servers, comma-separated, and an instance whose
+     server stops reconnects to another.
+   - A JetStream call that fails while a stream elects its new leader is
+     retried within a bound, and counted. Past the bound it fails as it does
+     today.
+
+4. **One address that moves.**
+   - The http-in listeners, the panel, the API and the MCP endpoint stay
+     LB-safe (ADR-0020): every instance serves them.
+   - The address senders and users reach sits in front of them: a provider's
+     load balancer, or a floating IP with a health check.
+   - It sends only to a machine whose `/readyz` answers 200. `/readyz` answers
+     200 only while the instance is connected to the bus. `/healthz` keeps
+     saying that the process is alive.
+
+5. **Secrets.** A cluster already needs a shared backend (ADR-0020), Vault
+   today. A store on the bus, replicated and encrypted, would remove that
+   dependency: not decided here.
+
+6. **A machine joins; nothing reaches into it.**
+   - **Issuing a token.** A tool issues a join token. It is a tool that acts,
+     so it waits for a human (ADR-0045). The token is single-use and expires
+     after 15 minutes. It names the cluster's servers and carries a
+     credential that can do one thing: fetch, once, what an instance needs to
+     start. That is the servers, the replica count, and where the manifests
+     and the secrets are.
+   - **Joining.** On the new machine, `vejas join <token>` fetches that,
+     starts the NATS server in the cluster, then the instance. It reports when
+     both are up.
+   - **Leaving.** A machine leaves with `vejas leave`. Its instance drains as
+     in a rolling restart (ADR-0020), then its server leaves the cluster.
+   - **Removing a lost machine.** A machine that is gone for good is removed
+     by a tool that acts. The tool takes its server out of the cluster's
+     peers, so its replicas move to the others.
+   - **No keys to other machines.** No instance holds a key to another
+     machine: no SSH, no remote command.
+
+7. **The proof, before Accepted.**
+   - **The bench.** Three machines, or three containers on one host with
+     their own disks and addresses. A fixed load goes through http-in and a
+     stream, to flows, a detect with a window and a singleton source.
+   - **What it does.**
+     - It stops a whole machine, one at a time: `kill -9` of its server and
+       its instance, first with its disk kept, then with it lost.
+     - It runs a graceful leave.
+   - **What it measures.**
+     - The time until every flow, detect and singleton runs again.
+     - The messages lost. There must be none.
+     - The duplicates, counted. Ack-wait and the lease's TTL bound them.
+     - The write latency of three replicas against one.
+   - **The target.** No loss, and every unit back within ack-wait, the lease's
+     TTL and one election. With ADR-0020's settings that is about 15 to 20 s;
+     the measured figures go in this ADR.
+
+## Consequences
+
+- A cluster costs three machines. Three replicas write each message three
+  times; point 7 measures the disk and the latency.
+- A single instance is unchanged: one replica, one server, the same addresses.
+- The trace ring and the metrics stay per instance (ADR-0020).
+- This ADR does not split one detect's keys across machines for capacity.
+  Until a later ADR does, ADR-0020's answer holds: several manifests, each
+  on a slice, each under its own lease.
+- Order of work:
+  1. points 2 and 3, with the bench of point 7;
+  2. point 4;
+  3. point 6;
+  4. point 5, when a cluster without Vault is asked for.
+
+## Alternatives considered
+
+- **Installing from the runtime over SSH.** It gives a runtime the keys to
+  every machine, and a runtime taken over gives them all away. A machine that
+  joins with a single-use token gives nothing away.
+- **Two machines.** JetStream needs a majority of a stream's replicas, which
+  two machines lose when either stops.
+- **An orchestrator as a requirement.** Kubernetes or Nomad can run the same
+  nodes, and `vejas join` fits a cloud-init script or an init container. The
+  runtime needs neither.
+- **Another store for the state.** A database or a cache that replicates on
+  its own is a second system to run and keep in step, where the bus already
+  replicates.
