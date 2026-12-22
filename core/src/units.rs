@@ -1,0 +1,1070 @@
+//! What runs: kinds, specs, handles, the scan, start, replace, reload and the connectors' supervisor.
+
+use super::*;
+
+#[derive(Clone, PartialEq)]
+pub(crate) enum Kind {
+    Flow,
+    Connector,
+    /// A pattern-detection unit (ADR-0031): a VPL program under `detects/`,
+    /// run by the embedded Varpulis engine.
+    Detect,
+}
+
+#[derive(Clone)]
+pub(crate) struct Spec {
+    pub(crate) name: String,
+    pub(crate) path: PathBuf,
+    pub(crate) pkg: String,
+    pub(crate) kind: Kind,
+    pub(crate) mtime: u64,
+}
+
+pub(crate) struct ProcState {
+    pub(crate) status: String,
+    pub(crate) restarts: u64,
+    pub(crate) started_at: Option<u64>,
+    pub(crate) last_error: Option<String>,
+    /// While the flow holds its message because a system is down (ADR-0040):
+    /// the service, since when, the last error, the probes, the next one.
+    pub(crate) hold: Option<Value>,
+    /// The consumer a detect unit reads now: under a lease, its holding's
+    /// (`detect-seq-41-9f3a2c1b0e7d6a54`), which a new holder makes again
+    /// under another name. None while it stands by, and for a unit that
+    /// reads none.
+    pub(crate) consumer: Option<String>,
+    /// Since when the unit waits for the run it replaces to end, before it
+    /// takes anything ([`after_the_runs_it_replaces`]).
+    pub(crate) waiting: Option<u64>,
+}
+
+pub(crate) struct Handle {
+    pub(crate) spec: Spec,
+    pub(crate) state: Mutex<ProcState>,
+    pub(crate) stop: AtomicBool,
+    /// A person asked to release the held message, or to probe now
+    /// (ADR-0040, point 5). The flow's loop takes them.
+    pub(crate) release: Ask,
+    pub(crate) probe_now: Ask,
+    /// The holds this flow went into: each has its number, its generation.
+    pub(crate) holds: AtomicU64,
+    /// Whether its supervisor has exited: a unit that starts on the durable
+    /// consumer this one reads waits on it once it is stopped
+    /// ([`after_the_runs_it_replaces`]).
+    pub(crate) exited: Exited,
+}
+
+/// Whether a unit's supervisor has exited. A unit refused at load has none,
+/// and counts as exited from the start.
+#[derive(Default)]
+pub(crate) struct Exited {
+    yes: Mutex<bool>,
+    told: std::sync::Condvar,
+}
+
+impl Exited {
+    /// A unit with no supervisor.
+    pub(crate) fn already() -> Exited {
+        Exited { yes: Mutex::new(true), told: std::sync::Condvar::new() }
+    }
+
+    fn now(&self) {
+        *self.yes.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+        self.told.notify_all();
+    }
+
+    /// Wait until the supervisor has exited, `most` at most: whether it has.
+    pub(crate) fn within(&self, most: Duration) -> bool {
+        let deadline = Instant::now() + most;
+        let mut yes = self.yes.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        while !*yes {
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            yes = self.told.wait_timeout(yes, deadline - now).unwrap_or_else(std::sync::PoisonError::into_inner).0;
+        }
+        true
+    }
+}
+
+/// The supervisors that have not exited, by the durable consumer their unit
+/// reads ([`reads`]). A unit that starts takes nothing until those of them
+/// that were stopped before it have exited: one supervisor reads a durable
+/// consumer at a time.
+pub(crate) static SUPERVISORS: Mutex<BTreeMap<String, Vec<Arc<Handle>>>> = Mutex::new(BTreeMap::new());
+
+pub(crate) fn supervisors() -> std::sync::MutexGuard<'static, BTreeMap<String, Vec<Arc<Handle>>>> {
+    SUPERVISORS.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The durable consumer a unit reads, which its name gives: a flow's and a
+/// detect unit's as [`supervise_vjs`] and [`supervise_detect`] name it, a
+/// connector's as a sink names it (`vejas_connector::sink`). A unit that
+/// reads none is known by it all the same: its supervisors run one at a
+/// time, as a reader's do.
+pub(crate) fn reads(spec: &Spec) -> String {
+    match spec.kind {
+        Kind::Flow | Kind::Detect => spec.name.replace([':', '.'], "_"),
+        Kind::Connector => spec.name.replace([':', '.', '-'], "_"),
+    }
+}
+
+/// Marks a supervisor exited as it drops, on every way out of the
+/// supervisor's thread, and takes it out of [`SUPERVISORS`].
+pub(crate) struct Exits(pub(crate) Arc<Handle>);
+
+impl Drop for Exits {
+    fn drop(&mut self) {
+        let mut all = supervisors();
+        let durable = reads(&self.0.spec);
+        if let Some(on) = all.get_mut(&durable) {
+            on.retain(|other| !Arc::ptr_eq(other, &self.0));
+            if on.is_empty() {
+                all.remove(&durable);
+            }
+        }
+        drop(all);
+        self.0.exited.now();
+    }
+}
+
+/// A person's act on a held message (ADR-0040, point 5). What is asked is one
+/// word: the generation of the hold it targets, then a number of the act's
+/// own. Only that hold takes it, and the act that asked is confirmed only by
+/// the hold taking that very word: a hold that ended, a new one, or a second
+/// act asked at the same time confirm nothing.
+#[derive(Default)]
+pub(crate) struct Ask {
+    pub(crate) asked: AtomicU64,
+    pub(crate) taken: AtomicU64,
+}
+
+/// The acts asked of held flows, numbered.
+pub(crate) static ACTS: AtomicU64 = AtomicU64::new(0);
+
+impl Ask {
+    /// The hold of generation `generation` takes what was asked of it.
+    pub(crate) fn take(&self, generation: u64) -> bool {
+        let asked = self.asked.load(Ordering::SeqCst);
+        if asked == 0 || asked >> 32 != generation {
+            return false;
+        }
+        if self.asked.compare_exchange(asked, 0, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+            return false;
+        }
+        self.taken.store(asked, Ordering::SeqCst);
+        true
+    }
+}
+
+pub(crate) type Registry = Arc<Mutex<HashMap<String, Arc<Handle>>>>;
+
+pub(crate) fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+pub(crate) fn mtime_of(path: &Path) -> u64 {
+    // Nanoseconds, not seconds: `vejas_set_literal` writes the file and calls
+    // reload() in the same wall-clock second, so a second-granularity stamp
+    // collides and reload's `old_mtime != spec.mtime` guard misses the change —
+    // the live flow keeps running the pre-promote surface (ADR-0005 no-op).
+    fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0)
+}
+
+// ───────────────────────── package scan ─────────────────────────
+
+pub(crate) fn package_enabled(pkg_dir: &Path) -> bool {
+    let manifest = pkg_dir.join("package.vjs");
+    if let Ok(src) = fs::read_to_string(&manifest) {
+        if let Ok(prog) = vjs::parse(&src) {
+            if let Some(e) = prog.surface.iter().find(|e| e.name == "ENABLED") {
+                return e.value.as_bool().unwrap_or(true);
+            }
+        }
+    }
+    true
+}
+
+pub(crate) fn scan_units(dir: &Path, pkg: &str, kind: Kind, out: &mut Vec<Spec>) {
+    let Ok(entries) = fs::read_dir(dir) else { return };
+    let (prefix, ext) = match kind {
+        Kind::Flow => ("flow", ".vjs"),
+        Kind::Connector => ("connector", ".vjs"),
+        Kind::Detect => ("detect", ".vpl"),
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if fname.starts_with('_') || !fname.ends_with(ext) {
+            continue;
+        }
+        let stem = fname.trim_end_matches(ext).to_string();
+        let name = if pkg == "default" {
+            format!("{prefix}:{stem}")
+        } else {
+            format!("{prefix}:{pkg}:{stem}")
+        };
+        out.push(Spec {
+            name,
+            mtime: mtime_of(&path),
+            path,
+            pkg: pkg.to_string(),
+            kind: kind.clone(),
+        });
+    }
+}
+
+pub(crate) fn scan_all(root: &Path) -> Vec<Spec> {
+    let mut out = Vec::new();
+    scan_units(&root.join("flows"), "default", Kind::Flow, &mut out);
+    scan_units(&root.join("connectors"), "default", Kind::Connector, &mut out);
+    scan_units(&root.join("detects"), "default", Kind::Detect, &mut out);
+    if let Ok(pkgs) = fs::read_dir(root.join("packages")) {
+        for p in pkgs.flatten() {
+            let dir = p.path();
+            if !dir.is_dir() {
+                continue;
+            }
+            let pkg = p.file_name().to_string_lossy().to_string();
+            if !package_enabled(&dir) {
+                continue;
+            }
+            scan_units(&dir.join("flows"), &pkg, Kind::Flow, &mut out);
+            scan_units(&dir.join("connectors"), &pkg, Kind::Connector, &mut out);
+            scan_units(&dir.join("detects"), &pkg, Kind::Detect, &mut out);
+        }
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
+}
+
+// ───────────────────────── supervision ─────────────────────────
+
+pub(crate) fn set_state(handle: &Handle, f: impl FnOnce(&mut ProcState)) {
+    let mut st = handle.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    f(&mut st);
+}
+
+/// How soon a flow picks up an edit of a service it invokes, or of a secret a
+/// declaration reads: its engine loads them again at most this often, and a
+/// declaration's secrets are resolved at most once in that time.
+pub(crate) const SERVICES_FRESH: Duration = Duration::from_secs(1);
+
+/// How long a unit's supervisor waits after a failed attempt, before and
+/// after it gives back what the attempt took and did not settle (ADR-0015,
+/// Amendment E): a second after a panic put on a message, else `delay`, its
+/// backoff. Whatever the wait, the give-back comes a second after the
+/// failure at the latest. The second lets the pull asked ahead expire, which
+/// would take the messages in for no one. Later, a message's ack wait may
+/// have run out: the server delivers it to another reader then, and still
+/// takes this one's answer to its own delivery, and delivers it a third time
+/// while that reader works on it.
+pub(crate) fn pause_plan(on_message: bool, delay: Duration) -> (Duration, Duration) {
+    let pause = if on_message { Duration::from_secs(1) } else { delay };
+    let first = pause.min(Duration::from_secs(1));
+    (first, pause - first)
+}
+
+/// Wait as [`pause_plan`] says, giving back in between what the attempt took
+/// and did not settle, in the order it took them; a backoff doubles, up to
+/// 30 s. A stop of the unit ends the wait after the give-back.
+pub(crate) fn pause_after(handle: &Handle, on_message: bool, delay: &mut Duration, give_back: Vec<bus::Keeper>) {
+    let (first, rest) = pause_plan(on_message, *delay);
+    thread::sleep(first);
+    for keeper in give_back {
+        let _ = keeper.nak();
+    }
+    sleep_unless_stopped(handle, rest);
+    if !on_message {
+        *delay = (*delay * 2).min(Duration::from_secs(30));
+    }
+}
+
+/// Sleep `pause`, or until the unit or the process stops.
+pub(crate) fn sleep_unless_stopped(handle: &Handle, pause: Duration) {
+    let until = Instant::now() + pause;
+    while RUNNING.load(Ordering::SeqCst) && !handle.stop.load(Ordering::SeqCst) {
+        let now = Instant::now();
+        if now >= until {
+            return;
+        }
+        thread::sleep((until - now).min(Duration::from_millis(100)));
+    }
+}
+
+/// The project a script is in: the folder that holds its `flows/` or
+/// `services/`, or the `packages/` its package is in; else VEJAS_ROOT, else
+/// the current folder.
+pub(crate) fn project_of(path: &Path) -> PathBuf {
+    let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let scripts = path
+        .ancestors()
+        .skip(1)
+        .find(|dir| matches!(dir.file_name().and_then(|n| n.to_str()), Some("flows" | "services")));
+    match scripts.and_then(Path::parent) {
+        Some(holder) => match holder.parent() {
+            Some(packages) if packages.file_name().is_some_and(|n| n == "packages") => {
+                packages.parent().unwrap_or(holder).to_path_buf()
+            }
+            _ => holder.to_path_buf(),
+        },
+        None => PathBuf::from(env::var("VEJAS_ROOT").unwrap_or_else(|_| ".".into())),
+    }
+}
+
+pub(crate) fn pkg_of_path(path: &Path) -> String {
+    let s = path.display().to_string();
+    if let Some(rest) = s.split("packages/").nth(1) {
+        if let Some(pkg) = rest.split('/').next() {
+            return pkg.to_string();
+        }
+    }
+    "default".to_string()
+}
+
+/// Run one supervised attempt with its panics caught. Each unit's supervisor is
+/// the thread that runs it, so a panic used to end the supervision too: the unit
+/// stopped for good while its status stayed `running`, `restarts` 0 and
+/// `last_error` null. Caught here, a panic takes the path of any other failure:
+/// `restarting`, the error on record, backoff, another attempt.
+pub(crate) fn contained(attempt: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+    caught(attempt).unwrap_or_else(|text| Err(format!("panic: {text}")))
+}
+
+/// [`contained`], telling a panic from an error: the attempt's own result, or
+/// the text of the panic it ended in.
+pub(crate) fn caught<T>(attempt: impl FnOnce() -> Result<T, String>) -> Result<Result<T, String>, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(attempt)).map_err(|p| {
+        p.downcast_ref::<&str>()
+            .map(|s| s.to_string())
+            .or_else(|| p.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "unknown panic".into())
+    })
+}
+
+/// Start a background loop of the runtime itself, which no supervisor watches.
+/// A panic used to end such a loop for good with nothing to show for it: in v0.4.0
+/// a burst of connections during boot took `version_watch`, and a promoted version
+/// no longer reached that instance. The thread carries a name, and a panic starts
+/// the loop again.
+pub(crate) fn background(name: &'static str, body: impl Fn() + Send + 'static) {
+    let spawned = thread::Builder::new().name(name.into()).spawn(move || {
+        while RUNNING.load(Ordering::SeqCst) {
+            let run = contained(|| {
+                body();
+                Ok(())
+            });
+            match run {
+                Ok(()) => break,
+                Err(e) => {
+                    eprintln!("[vejas] {name}: {e}; starting it again");
+                    thread::sleep(Duration::from_secs(2));
+                }
+            }
+        }
+    });
+    if let Err(e) = spawned {
+        eprintln!("[vejas] {name}: cannot start its thread: {e}");
+    }
+}
+
+/// Raises a flag when dropped, so that a helper thread stops on every way out of
+/// an attempt, a panic included.
+pub(crate) struct StopOnDrop(pub(crate) Arc<AtomicBool>);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+/// A helper thread of an attempt, which raises its flag and waits for it to
+/// end when dropped: on every way out of the attempt, an unwinding one too.
+pub(crate) struct Joined(pub(crate) Arc<AtomicBool>, pub(crate) Option<thread::JoinHandle<()>>);
+
+impl Drop for Joined {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+        if let Some(thread) = self.1.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// How long a clean stop waits for the last snapshots of the detect units
+/// that keep one (`snapshots_owed_by`). A snapshot of 34 MB is taken and
+/// stored in about 0.7 s: 5 s leaves room for a few of them at once, or for a
+/// slower store, and with the trace flush after it (3 s at most) the process
+/// still ends inside the 10 s that `docker stop` gives it before it kills it.
+pub(crate) const LAST_SNAPSHOT_WAIT: Duration = Duration::from_secs(5);
+
+/// The attempts under way of the detect units that keep a snapshot: each may
+/// owe a last one as it stops.
+pub(crate) static SNAPSHOTS_OWED: Mutex<Vec<(u64, String)>> = Mutex::new(Vec::new());
+
+/// An attempt that may owe a last snapshot, for as long as it runs. On every
+/// way out of it, a panic included, it owes none.
+pub(crate) struct Owing(u64);
+
+impl Owing {
+    pub(crate) fn new(unit: &str) -> Owing {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT.fetch_add(1, Ordering::SeqCst);
+        SNAPSHOTS_OWED.lock().unwrap_or_else(|p| p.into_inner()).push((id, unit.to_string()));
+        Owing(id)
+    }
+}
+
+impl Drop for Owing {
+    fn drop(&mut self) {
+        SNAPSHOTS_OWED.lock().unwrap_or_else(|p| p.into_inner()).retain(|(id, _)| *id != self.0);
+    }
+}
+
+/// Wait until no attempt owes a last snapshot, or until `until`: the units
+/// of those that still do then.
+pub(crate) fn snapshots_owed_by(until: Instant) -> Vec<String> {
+    loop {
+        let owed: Vec<String> = SNAPSHOTS_OWED
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .map(|(_, unit)| unit.clone())
+            .collect();
+        if owed.is_empty() || Instant::now() >= until {
+            return owed;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Wait until no attempt of `unit` owes its last snapshot, for
+/// `LAST_SNAPSHOT_WAIT` at most. On a reload, the attempt of the unit as it
+/// was stops while this one starts: it takes its last snapshot, then releases
+/// its lease. This one then restores that snapshot, reads its consumer where
+/// it stands, and takes the key at once, where it would try again a second
+/// later.
+pub(crate) fn after_the_attempt_stopping(unit: &str) {
+    let until = Instant::now() + LAST_SNAPSHOT_WAIT;
+    while Instant::now() < until
+        && SNAPSHOTS_OWED.lock().unwrap_or_else(|p| p.into_inner()).iter().any(|(_, owed)| owed == unit)
+    {
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// How often the log says again that a unit still waits for the run it
+/// replaces to end.
+pub(crate) const STILL_WAITING_EVERY: Duration = Duration::from_secs(300);
+
+/// Put `handle` in the registry in place of the unit's handle before it,
+/// which is stopped. The registry holds the unit's last handle, which a
+/// stop, a reload and the removal of its file reach. The starts and stops
+/// of units run one at a time ([`RELOADS`]).
+pub(crate) fn replace(registry: &Registry, handle: &Arc<Handle>) {
+    let before = registry
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(handle.spec.name.clone(), handle.clone());
+    if let Some(before) = before {
+        before.stop.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Start a unit. It returns at once: the unit's supervisor first waits, in
+/// its own thread, for the runs it replaces to end
+/// ([`after_the_runs_it_replaces`]).
+pub(crate) fn start_proc(registry: &Registry, spec: Spec, root: &Path) {
+    let handle = Arc::new(Handle {
+        spec: spec.clone(),
+        state: Mutex::new(ProcState {
+            status: "starting".into(),
+            restarts: 0,
+            started_at: None,
+            last_error: None,
+            hold: None,
+            consumer: None,
+            waiting: None,
+        }),
+        stop: AtomicBool::new(false),
+        release: Ask::default(),
+        probe_now: Ask::default(),
+        holds: AtomicU64::new(0),
+        exited: Exited::default(),
+    });
+    replace(registry, &handle);
+    // The supervisors stopped so far that read the unit's durable consumer:
+    // the run this one replaces, and that of a unit whose file was renamed
+    // to this one's. Those stopped later are not: they wait on this one.
+    let before: Vec<Arc<Handle>> = {
+        let mut all = supervisors();
+        let on = all.entry(reads(&spec)).or_default();
+        let before = on.iter().filter(|other| other.stop.load(Ordering::SeqCst)).cloned().collect();
+        on.push(handle.clone());
+        before
+    };
+    let root = root.to_path_buf();
+    let supervised = handle.clone();
+    let exits = Exits(handle.clone());
+    let spawned = thread::Builder::new().name(spec.name.clone()).spawn(move || {
+        let _exits = exits;
+        after_the_runs_it_replaces(&handle, &before);
+        match spec.kind {
+            Kind::Flow => supervise_vjs(handle, root),
+            Kind::Connector => supervise_connector(handle, root),
+            Kind::Detect => supervise_detect(handle, root),
+        }
+    });
+    if let Err(e) = spawned {
+        eprintln!("[vejas] {}: cannot start its thread: {e}", supervised.spec.name);
+        set_state(&supervised, |st| {
+            st.status = "failed".into();
+            st.last_error = Some(format!("cannot start its thread: {e}"));
+        });
+    }
+}
+
+/// Wait until every supervisor in `before` has exited: the runs that read
+/// the unit's durable consumer and were stopped before it started. The
+/// unit takes nothing meanwhile, its status says `waiting`, and the log
+/// says so after a second, then every [`STILL_WAITING_EVERY`]. A stop of
+/// the unit does not end the wait: a unit started after it waits for it,
+/// and so for the runs before it too. The end of the process does.
+pub(crate) fn after_the_runs_it_replaces(handle: &Handle, before: &[Arc<Handle>]) {
+    let name = &handle.spec.name;
+    let mut waits: Vec<&Arc<Handle>> = before.iter().collect();
+    waits.retain(|before| !before.exited.within(Duration::ZERO));
+    if waits.is_empty() {
+        return;
+    }
+    set_state(handle, |st| {
+        st.status = "waiting".into();
+        st.waiting = Some(now_secs());
+    });
+    let began = Instant::now();
+    let mut said: Option<Instant> = None;
+    while let Some(first) = waits.first() {
+        if first.exited.within(Duration::from_millis(200)) {
+            waits.remove(0);
+            continue;
+        }
+        if !RUNNING.load(Ordering::SeqCst) {
+            return;
+        }
+        let runs = || waits.iter().map(|before| before.spec.name.as_str()).collect::<Vec<_>>().join(", ");
+        match said {
+            None if began.elapsed() >= Duration::from_secs(1) => {
+                eprintln!("[vejas] {name}: waiting: the run it replaces has not ended ({}); it starts once that run ends", runs());
+                said = Some(Instant::now());
+            }
+            Some(at) if at.elapsed() >= STILL_WAITING_EVERY => {
+                eprintln!(
+                    "[vejas] {name}: waiting for {} s: the run it replaces has not ended ({})",
+                    began.elapsed().as_secs(),
+                    runs()
+                );
+                said = Some(Instant::now());
+            }
+            _ => {}
+        }
+    }
+    set_state(handle, |st| {
+        st.status = "starting".into();
+        st.waiting = None;
+    });
+}
+
+/// A unit refused at load: listed with why, and never run. The run it
+/// replaces is stopped ([`replace`]).
+pub(crate) fn refuse_proc(registry: &Registry, spec: Spec, why: String) {
+    let handle = Arc::new(Handle {
+        spec,
+        state: Mutex::new(ProcState {
+            status: "failed".into(),
+            restarts: 0,
+            started_at: None,
+            last_error: Some(why),
+            hold: None,
+            consumer: None,
+            waiting: None,
+        }),
+        stop: AtomicBool::new(true),
+        release: Ask::default(),
+        probe_now: Ask::default(),
+        holds: AtomicU64::new(0),
+        exited: Exited::already(),
+    });
+    replace(registry, &handle);
+}
+
+/// Native connector instance: a manifest (`driver "..."` + literal config) run
+/// by a compiled-in driver, restarted with backoff on error / file change.
+pub(crate) fn supervise_connector(handle: Arc<Handle>, root: PathBuf) {
+    let url = env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into());
+    let stream = env::var("VEJAS_STREAM").unwrap_or_else(|_| "VEJAS".into());
+    let subj_root = env::var("VEJAS_SUBJECT_ROOT").unwrap_or_else(|_| "vx".into());
+    let mut delay = Duration::from_secs(1);
+    let stop = Arc::new(AtomicBool::new(true));
+    loop {
+        if !RUNNING.load(Ordering::SeqCst) || handle.stop.load(Ordering::SeqCst) {
+            break;
+        }
+        let attempt = contained(|| -> Result<(), String> {
+            let src = fs::read_to_string(&handle.spec.path).map_err(|e| e.to_string())?;
+            let prog = vjs::parse(&src)?;
+            let driver_name = prog.driver.clone().ok_or("no `driver` declaration")?;
+            // A public runtime opens no port but the console's (ADR-0041).
+            if public::on() && driver_name == "http-in" {
+                return Err("http-in does not start on a public runtime (VEJAS_PUBLIC): it would open a port of its own".into());
+            }
+            let driver = connectors::driver_for(&driver_name)
+                .ok_or_else(|| unknown_driver(&driver_name))?;
+            // Resolve config by EVALUATING the manifest (so secret("…") in a
+            // config value resolves to the real value, fail-closed). The
+            // manifest's UPPERCASE variables are the driver's config.
+            let mut cfg_engine =
+                vjs::Engine::live(root.clone(), handle.spec.pkg.clone());
+            let cfg_ctx = vjs::run(&prog, &Value::Object(serde_json::Map::new()), &mut cfg_engine)?;
+            let mut config = serde_json::Map::new();
+            for (k, v) in cfg_ctx.vars {
+                if k != "event"
+                    && k.chars().all(|c| c.is_ascii_uppercase() || c == '_' || c.is_ascii_digit())
+                    && k.chars().any(|c| c.is_ascii_uppercase())
+                {
+                    config.insert(k, v);
+                }
+            }
+            set_state(&handle, |st| {
+                st.status = format!("running ({})", driver.kind());
+                st.started_at = Some(now_secs());
+                st.last_error = None;
+            });
+            // wire this connector's stop flag to the shared running signal
+            let running = stop.clone();
+            running.store(true, Ordering::SeqCst);
+            let ctx = connectors::Ctx {
+                name: handle.spec.name.clone(),
+                nats_url: url.clone(),
+                stream: stream.clone(),
+                subj_root: subj_root.clone(),
+                config: connectors::Config(config),
+                running: running.clone(),
+                host: connectors::host(),
+            };
+            // Singleton sources run on exactly one instance (ADR-0020): stand by
+            // until this instance holds the lease, then run. The lease is
+            // released when it drops (after driver.run returns): instant handoff
+            // on a graceful stop. If it is lost mid-run, the sidecar below clears
+            // `running`, the driver returns, and the supervisor re-enters standby.
+            // In a cluster it never runs without the lease; with no bucket and
+            // no cluster declared it runs unleased, and the lease module says so.
+            let held = if cluster::is_singleton(driver.kind()) {
+                let js = bus::connect(&url)?.jetstream();
+                let key = connectors::dlq_unit_token(&handle.spec.name);
+                set_state(&handle, |st| st.status = format!("standby ({})", driver.kind()));
+                let h3 = handle.clone();
+                let alive = move || RUNNING.load(Ordering::SeqCst) && !h3.stop.load(Ordering::SeqCst);
+                match lease::stand_by(&js, &key, "vejas", alive) {
+                    Some(lease::Singleton::Leased(held)) => {
+                        set_state(&handle, |st| st.status = format!("running ({}, leader)", driver.kind()));
+                        Some(held)
+                    }
+                    Some(lease::Singleton::Unleased) => {
+                        set_state(&handle, |st| st.status = format!("running ({})", driver.kind()));
+                        None
+                    }
+                    None => return Ok(()), // asked to stop while standing by
+                }
+            } else {
+                None
+            };
+            // watch the handle's stop flag and the lease in a sidecar thread →
+            // clears ctx.running. Also exits if `running` was cleared elsewhere,
+            // so it doesn't outlive its attempt.
+            let lost = held.as_ref().map(|held| held.watcher());
+            let h2 = handle.clone();
+            let r2 = running.clone();
+            thread::spawn(move || {
+                while RUNNING.load(Ordering::SeqCst)
+                    && !h2.stop.load(Ordering::SeqCst)
+                    && r2.load(Ordering::SeqCst)
+                    && !lost.as_ref().is_some_and(|lost| lost())
+                {
+                    thread::sleep(Duration::from_millis(200));
+                }
+                r2.store(false, Ordering::SeqCst);
+            });
+            let ran = driver.run(&ctx);
+            drop(held);
+            ran
+        });
+        stop.store(false, Ordering::SeqCst);
+        match attempt {
+            Ok(()) => {
+                // Driver stopped. On shutdown/removal, finish. Otherwise a
+                // singleton lost its lease mid-run — loop back to standby and
+                // re-acquire rather than exiting the connector (ADR-0020).
+                if !RUNNING.load(Ordering::SeqCst) || handle.stop.load(Ordering::SeqCst) {
+                    break;
+                }
+                delay = Duration::from_secs(1);
+                thread::sleep(Duration::from_millis(300));
+            }
+            Err(e) => {
+                eprintln!("[vejas] connector {}: {e}", handle.spec.name);
+                set_state(&handle, |st| {
+                    st.status = "restarting".into();
+                    st.restarts += 1;
+                    st.last_error = Some(e);
+                });
+                if !RUNNING.load(Ordering::SeqCst) || handle.stop.load(Ordering::SeqCst) {
+                    break;
+                }
+                sleep_unless_stopped(&handle, delay);
+                delay = (delay * 2).min(Duration::from_secs(30));
+            }
+        }
+    }
+    set_state(&handle, |st| st.status = "stopped".into());
+}
+
+/// Watch VEJAS_VERSIONS for promotes/evictions and hot-reload the affected flow
+/// on every instance (ADR-0021). The KV value is the authority; this watch is the
+/// notification — a missed event self-heals because the restarted flow re-reads
+/// the current value via `resolve_source`. Reconnects on a dropped watch.
+pub(crate) fn version_watch(registry: Registry, root: PathBuf) {
+    let url = env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into());
+    while RUNNING.load(Ordering::SeqCst) {
+        let js = bus::connect(&url).ok().map(|bus| bus.jetstream());
+        let Some((js, store)) = js.and_then(|js| versions::open_store(&js).map(|store| (js, store))) else {
+            thread::sleep(Duration::from_secs(2));
+            continue;
+        };
+        let mut watch = match store.watch_all() {
+            Ok(w) => w,
+            Err(_) => {
+                thread::sleep(Duration::from_secs(2));
+                continue;
+            }
+        };
+        while RUNNING.load(Ordering::SeqCst) {
+            let key = match watch.next_timeout(Duration::from_millis(500)) {
+                Ok(Some(key)) => key,
+                Ok(None) => continue,
+                Err(_) => break,
+            };
+            // An entry stored under a key of an earlier release, which came from
+            // the flow's name: no flow reads it, so it is evicted once and
+            // audited. The watch opens with what the bucket holds, so this
+            // is the changeover (ADR-0021).
+            if let Some(note) = versions::evict_foreign(&store, &key, now_secs()) {
+                let unit = note["flow"].as_str().unwrap_or("versions").to_string();
+                let _ = connectors::to_audit(&js, &unit, &json!({
+                    "ts": now_secs(), "actor": "eviction", "unit": unit,
+                    "kind": "overlay-evicted", "reason": "changeover",
+                    "key": key, "parent": note["parent"],
+                }));
+                continue;
+            }
+            // map the key back to the flow whose file it names and restart it
+            // (it then re-resolves the overlay: apply on a promote, baseline on
+            // an eviction/delete).
+            let target = {
+                let reg = registry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                reg.values()
+                    .find(|handle| {
+                        matches!(handle.spec.kind, Kind::Flow)
+                            && unit_rel(&root, &handle.spec.path).is_some_and(|rel| versions::key_for(&rel) == key)
+                    })
+                    .map(|handle| handle.spec.name.clone())
+            };
+            if let Some(name) = target {
+                eprintln!("[vejas] version change for {name} → hot-reloading");
+                restart_unit(&registry, &root, &name);
+            }
+        }
+        thread::sleep(Duration::from_secs(1)); // watch ended: reconnect
+    }
+}
+
+/// Stop one unit and start it again from a fresh scan (secret rotation, a
+/// promoted version), when no reload and no other restart runs
+/// ([`RELOADS`]). It returns at once: the unit starts once the run it
+/// replaces has ended ([`start_proc`]).
+pub(crate) fn restart_unit(registry: &Registry, root: &Path, name: &str) -> bool {
+    RELOADS.alone(|| {
+        let all = scan_all(root);
+        // refused at load: it stays so (`durable_clashes`)
+        if durable_clashes(&all).contains_key(name) {
+            return false;
+        }
+        let Some(spec) = all.into_iter().find(|s| s.name == name) else {
+            return false;
+        };
+        start_proc(registry, spec, root);
+        true
+    })
+}
+
+/// Of the units `specs`, those that read the same durable consumer as
+/// another (`detect:pkg:x` and `detect:pkg_x` both read `detect_pkg_x`),
+/// each with the name of one it shares it with. Neither is loaded: two units
+/// on one durable would each take part of the other's messages, and a detect
+/// unit with state deletes, at each start, the consumers that its durable
+/// names and it does not read. Only units that read the bus count
+/// ([`makes_consumer`]): a flow that only answers its api, or a detect unit
+/// of timers alone, reads no durable, and runs beside one whose name gives
+/// the same. Their files are read only when two names give one durable.
+pub(crate) fn durable_clashes(specs: &[Spec]) -> HashMap<String, String> {
+    let mut by_durable: HashMap<String, Vec<&Spec>> = HashMap::new();
+    for spec in specs.iter().filter(|spec| matches!(spec.kind, Kind::Flow | Kind::Detect)) {
+        by_durable.entry(reads(spec)).or_default().push(spec);
+    }
+    let mut clashes = HashMap::new();
+    for given in by_durable.values().filter(|given| given.len() > 1) {
+        let names: Vec<&str> = given.iter().filter(|spec| makes_consumer(spec)).map(|spec| spec.name.as_str()).collect();
+        for name in &names {
+            if let Some(other) = names.iter().find(|other| *other != name) {
+                clashes.insert(name.to_string(), other.to_string());
+            }
+        }
+    }
+    clashes
+}
+
+/// Whether the unit makes its durable consumer when it runs: a flow with a
+/// `source`, a detect unit with a `.from()`. Read off its file as it is now;
+/// a file that cannot be read, parsed or compiled makes none, as its unit
+/// fails before it would.
+pub(crate) fn makes_consumer(spec: &Spec) -> bool {
+    let Ok(src) = fs::read_to_string(&spec.path) else {
+        return false;
+    };
+    match spec.kind {
+        Kind::Flow => vjs::parse(&src).is_ok_and(|prog| prog.source.is_some()),
+        // compiled where a panic of the engine stops nothing but this answer
+        Kind::Detect => matches!(caught(|| compile_detect(&src)), Ok(Ok(program)) if !program.sources().is_empty()),
+        Kind::Connector => false,
+    }
+}
+
+/// The files of the units not loaded because they read the durable consumer
+/// of another (`durable_clashes`): they serve nothing, no api route and no
+/// tool, as their unit runs nothing.
+pub(crate) fn not_loaded(root: &Path) -> HashSet<PathBuf> {
+    let all = scan_all(root);
+    let clashes = durable_clashes(&all);
+    all.into_iter().filter(|spec| clashes.contains_key(&spec.name)).map(|spec| spec.path).collect()
+}
+
+/// What a reload answers: the units it found, those it started and those it
+/// stopped.
+pub(crate) type Counts = (usize, usize, usize);
+
+/// The reloads of the units, and the restarts of one unit, run one at a time
+/// in the process, whoever asks: the API, an MCP call, the control channel,
+/// a promoted version or a secret set again. A reload asked while another
+/// runs waits for it, and the reloads asked meanwhile then run as one: each
+/// caller gets the answer of a reload that started after it asked.
+pub(crate) struct Reloads {
+    turns: Mutex<Turns>,
+    /// Told when a turn ends.
+    next: std::sync::Condvar,
+}
+
+pub(crate) struct Turns {
+    /// A reload, or a restart of one unit, runs.
+    busy: bool,
+    /// The reloads started, and those ended.
+    started: u64,
+    ended: u64,
+    /// What the last reload ended answered, or, when it failed, the message
+    /// it failed with.
+    answer: Result<Counts, String>,
+    /// The callers waiting for their turn.
+    pub(crate) waiting: usize,
+}
+
+pub(crate) static RELOADS: Reloads = Reloads::new();
+
+impl Reloads {
+    pub(crate) const fn new() -> Reloads {
+        Reloads {
+            turns: Mutex::new(Turns { busy: false, started: 0, ended: 0, answer: Ok((0, 0, 0)), waiting: 0 }),
+            next: std::sync::Condvar::new(),
+        }
+    }
+
+    pub(crate) fn turns(&self) -> std::sync::MutexGuard<'_, Turns> {
+        self.turns.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Wait until a turn ends.
+    fn wait<'a>(&self, mut turns: std::sync::MutexGuard<'a, Turns>) -> std::sync::MutexGuard<'a, Turns> {
+        turns.waiting += 1;
+        turns = self.next.wait(turns).unwrap_or_else(std::sync::PoisonError::into_inner);
+        turns.waiting -= 1;
+        turns
+    }
+
+    /// The turn ends: a caller waiting takes the next one.
+    fn end_turn(&self, mut turns: std::sync::MutexGuard<'_, Turns>) {
+        turns.busy = false;
+        if turns.waiting > 0 {
+            self.next.notify_all();
+        }
+    }
+
+    /// Run `reload`, or wait for the reload that runs next: the answer of a
+    /// reload that started after this call. A reload that fails fails each
+    /// of its callers, with its message.
+    pub(crate) fn reload(&self, reload: impl FnOnce() -> Counts) -> Counts {
+        let mut turns = self.turns();
+        // the first reload to start from now on
+        let mine = turns.started + 1;
+        while turns.ended < mine && turns.busy {
+            turns = self.wait(turns);
+        }
+        if turns.ended >= mine {
+            // it ran meanwhile: its answer, or that of a later one
+            let answer = turns.answer.clone();
+            drop(turns);
+            return answer.unwrap_or_else(|text| {
+                std::panic::resume_unwind(Box::new(format!("the reload this call waited for failed: {text}")))
+            });
+        }
+        // nothing runs, and no reload started since this call: this one does
+        turns.busy = true;
+        turns.started += 1;
+        drop(turns);
+        let ran = caught(|| Ok(reload())).and_then(|counts| counts);
+        let mut turns = self.turns();
+        turns.ended = turns.started;
+        turns.answer = ran.clone();
+        self.end_turn(turns);
+        ran.unwrap_or_else(|text| std::panic::resume_unwind(Box::new(text)))
+    }
+
+    /// Run `restart` alone: once no reload and no other restart runs.
+    pub(crate) fn alone<T>(&self, restart: impl FnOnce() -> T) -> T {
+        let mut turns = self.turns();
+        while turns.busy {
+            turns = self.wait(turns);
+        }
+        turns.busy = true;
+        drop(turns);
+        // the turn ends on every way out of `restart`, an unwinding one too
+        struct Ends<'a>(&'a Reloads);
+        impl Drop for Ends<'_> {
+            fn drop(&mut self) {
+                self.0.end_turn(self.0.turns());
+            }
+        }
+        let _ends = Ends(self);
+        restart()
+    }
+}
+
+/// Rescan the files and run the units they give ([`reload_now`]), one reload
+/// at a time ([`Reloads`]).
+pub(crate) fn reload(registry: &Registry, root: &Path) -> Counts {
+    RELOADS.reload(|| reload_now(registry, root))
+}
+
+/// Run the units the files give: a new unit, or one whose file changed,
+/// starts, and a unit whose file is gone stops. It waits on no run: a unit
+/// started takes nothing until the runs it replaces have ended
+/// ([`after_the_runs_it_replaces`]).
+pub(crate) fn reload_now(registry: &Registry, root: &Path) -> Counts {
+    let all = scan_all(root);
+    let clashes = durable_clashes(&all);
+    let mut wanted: HashMap<String, Spec> = HashMap::new();
+    for spec in all {
+        wanted.insert(spec.name.clone(), spec);
+    }
+    // a tool name refused serves none of the files that give it, and says so
+    // once (ADR-0045)
+    let refused: std::collections::BTreeSet<String> = flow_tools(root).1.into_values().collect();
+    for why in refused {
+        eprintln!("[vejas] {why}");
+    }
+    let mut started = 0;
+    let mut stopped = 0;
+    let current: HashMap<String, (bool, u64)> = {
+        let reg = registry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (name, handle) in reg.iter() {
+            if !wanted.contains_key(name) && !handle.stop.load(Ordering::SeqCst) {
+                handle.stop.store(true, Ordering::SeqCst);
+                stopped += 1;
+            }
+        }
+        reg.iter()
+            .map(|(n, h)| (n.clone(), (h.stop.load(Ordering::SeqCst), h.spec.mtime)))
+            .collect()
+    };
+    // Every run this reload replaces is told to stop before any unit starts:
+    // a unit that starts waits for each run stopped before it that reads its
+    // durable consumer, its own and that of a unit whose file was renamed
+    // to its name.
+    let mut refusals: Vec<(Spec, String)> = Vec::new();
+    let mut starts: Vec<Spec> = Vec::new();
+    for (name, spec) in &wanted {
+        if let Some(other) = clashes.get(name) {
+            let why = format!(
+                "not loaded: it reads the durable consumer {} as {other} does; rename one of the two files",
+                reads(spec)
+            );
+            let said = {
+                let reg = registry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                match reg.get(name) {
+                    Some(handle) => {
+                        if !handle.stop.swap(true, Ordering::SeqCst) {
+                            stopped += 1;
+                        }
+                        handle.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).last_error.as_deref() == Some(why.as_str())
+                    }
+                    None => false,
+                }
+            };
+            if !said {
+                eprintln!("[vejas] {name}: {why}");
+                refusals.push((spec.clone(), why));
+            }
+            continue;
+        }
+        let restart = match current.get(name) {
+            None => true,
+            Some((true, _)) => true,
+            Some((false, old_mtime)) if *old_mtime != spec.mtime => {
+                if let Some(handle) = registry.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(name) {
+                    handle.stop.store(true, Ordering::SeqCst);
+                }
+                stopped += 1;
+                true
+            }
+            _ => false,
+        };
+        if restart {
+            starts.push(spec.clone());
+        }
+    }
+    for (spec, why) in refusals {
+        refuse_proc(registry, spec, why);
+    }
+    for spec in starts {
+        start_proc(registry, spec, root);
+        started += 1;
+    }
+    (wanted.len(), started, stopped)
+}

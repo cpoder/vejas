@@ -1,0 +1,644 @@
+//! Flows served over HTTP.
+
+use super::*;
+
+/// A flow run on an input, as a shown run lists its emits: subject, payload,
+/// and the options of those that set some (ADR-0042, point 5). A flow that
+/// reads `envelope` is given `envelope` (`{key, headers, time, id,
+/// subject}`), else an empty one, never the input's field of that name.
+pub(crate) fn run_flow_on_input(root: &Path, file: &str, input: &Value, envelope: Option<&Value>) -> Result<Vec<Value>, String> {
+    let path = guard_path(root, file).ok_or("path not allowed")?;
+    let src = fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    let prog = vjs::parse(&src)?;
+    let mut engine = vjs::Engine::shadow(root.to_path_buf(), pkg_of_path(&path));
+    let ctx = vjs::run_with(&prog, input, envelope_given(&prog, envelope, true), &mut engine)?;
+    Ok(ctx.shown_emits())
+}
+
+// ───────────────────────── HTTP API (flow-as-endpoint) ─────────────────────────
+// A flow declares `api "VERB /path"`; the runtime routes (method, path) to it,
+// runs it on the body as sent, its {path params} variables (ADR-0039), and
+// returns its `respond`. Several flows (one per verb) compose a REST resource. GET /api/openapi.json describes
+// the whole surface. All served under /api/…
+
+pub(crate) enum Seg {
+    Lit(String),
+    Param(String),
+}
+
+pub(crate) struct ApiRoute {
+    method: String,
+    segs: Vec<Seg>,
+    file: String,
+    summary: String,
+    op_id: String,
+    /// Optional typed schemas (field -> type name) from API_REQUEST / API_RESPONSE.
+    req_schema: Option<Value>,
+    resp_schema: Option<Value>,
+    /// The flow takes a body that is not JSON (it reads `unreadable`).
+    takes_unreadable: bool,
+    /// The headers it names in `API_HEADERS`, as written.
+    headers: Vec<String>,
+}
+
+/// Parse an `api` spec ("POST /orders", "GET /orders/{id}") into (method, segs).
+pub(crate) fn parse_api_spec(spec: &str) -> Option<(String, Vec<Seg>)> {
+    let mut it = spec.split_whitespace();
+    let method = it.next()?.to_ascii_uppercase();
+    let path = it.next()?;
+    let segs = path
+        .trim_matches('/')
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            if s.starts_with('{') && s.ends_with('}') {
+                Seg::Param(s[1..s.len() - 1].to_string())
+            } else {
+                Seg::Lit(s.to_string())
+            }
+        })
+        .collect();
+    Some((method, segs))
+}
+
+/// Every flow that declares `api "..."`, as routes. A flow not loaded, as
+/// it reads the durable consumer of another (`durable_clashes`), serves
+/// none.
+pub(crate) fn api_routes(root: &Path) -> Vec<ApiRoute> {
+    let mut out = Vec::new();
+    let refused = not_loaded(root);
+    for (path, _pkg) in vjs_files(root) {
+        if refused.contains(&path) {
+            continue;
+        }
+        let Ok(src) = fs::read_to_string(&path) else { continue };
+        let Ok(prog) = vjs::parse(&src) else { continue };
+        let Some(spec) = prog.api.clone() else { continue };
+        let Some((method, segs)) = parse_api_spec(&spec) else { continue };
+        let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+        let literal = |name: &str| prog.surface.iter().find(|e| e.name == name).map(|e| e.value.clone());
+        out.push(ApiRoute {
+            method,
+            segs,
+            file: path.display().to_string(),
+            summary: prog.tool.clone().unwrap_or_else(|| stem.clone()),
+            op_id: stem,
+            req_schema: literal("API_REQUEST"),
+            resp_schema: literal("API_RESPONSE"),
+            takes_unreadable: prog.reads_var("unreadable"),
+            headers: api_headers_wanted(&prog),
+        });
+    }
+    out
+}
+
+/// Turn a `{field: "type"}` literal into a JSON-Schema object. Unknown types → string.
+pub(crate) fn json_schema_from_literal(v: &Value) -> Value {
+    let map_type = |t: &str| match t.to_ascii_lowercase().as_str() {
+        "number" | "float" | "double" | "decimal" => "number",
+        "int" | "integer" => "integer",
+        "bool" | "boolean" => "boolean",
+        "array" | "list" => "array",
+        "object" | "map" => "object",
+        _ => "string",
+    };
+    match v {
+        Value::Object(o) => {
+            let mut props = serde_json::Map::new();
+            for (k, val) in o {
+                let t = match val {
+                    Value::String(s) => map_type(s),
+                    Value::Object(_) => "object",
+                    Value::Array(_) => "array",
+                    _ => "string",
+                };
+                props.insert(k.clone(), json!({"type": t}));
+            }
+            json!({"type": "object", "properties": Value::Object(props)})
+        }
+        // a list of such items: `[{sku: "string"}]`
+        Value::Array(items) => json!({"type": "array", "items": items.first().map(json_schema_from_literal).unwrap_or_else(|| json!({}))}),
+        Value::String(t) => json!({"type": map_type(t)}),
+        _ => json!({"type": "object"}),
+    }
+}
+
+/// Match a request (method, path under /api/) to a route; capture path params.
+/// A segment is percent-decoded once the path is split, so an encoded `/`
+/// stays inside its parameter: `/orders/a%20b%2Fc` gives `id` = `a b/c`.
+pub(crate) fn match_api_route(root: &Path, method: &str, rel: &str) -> Option<(String, Vec<(String, String)>)> {
+    let parts: Vec<String> = rel
+        .trim_matches('/')
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .map(metrics::percent_decode)
+        .collect();
+    for r in api_routes(root) {
+        if r.method != method || r.segs.len() != parts.len() {
+            continue;
+        }
+        let mut params = Vec::new();
+        let mut ok = true;
+        for (seg, part) in r.segs.iter().zip(parts.iter()) {
+            match seg {
+                Seg::Lit(l) => {
+                    if l != part {
+                        ok = false;
+                        break;
+                    }
+                }
+                Seg::Param(name) => params.push((name.clone(), part.clone())),
+            }
+        }
+        if ok {
+            return Some((r.file, params));
+        }
+    }
+    None
+}
+
+pub(crate) fn method_str(m: &tiny_http::Method) -> String {
+    m.as_str().to_ascii_uppercase()
+}
+
+/// The query string as `request.query`, decoded as clients encode it: `+` is
+/// a space and `%XX` a byte, in names and values alike. Everything after the
+/// first `?` is the query, so a value may hold a `?`. A name given twice keeps
+/// its last value.
+pub(crate) fn parse_query(url: &str) -> Value {
+    let decoded = |s: &str| metrics::percent_decode(&s.replace('+', " "));
+    let mut q = serde_json::Map::new();
+    if let Some((_, qs)) = url.split_once('?') {
+        for pair in qs.split('&').filter(|p| !p.is_empty()) {
+            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+            let k = decoded(k);
+            if !k.is_empty() {
+                q.insert(k, Value::String(decoded(v)));
+            }
+        }
+    }
+    Value::Object(q)
+}
+
+/// Publish an API flow's emits to the bus, carrying the request's trace. An
+/// error means the bus did not confirm them all, so the caller must not take
+/// the request as done: it is answered 503 and sends it again (ADR-0002).
+pub(crate) fn publish_emits(ctx: &vjs::Ctx, carried: &trace::Context) -> Result<(), Unsent> {
+    let emits = &ctx.emits;
+    if emits.is_empty() {
+        return Ok(());
+    }
+    let url = env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into());
+    let nc = bus::connect(&url).map_err(|e| Unsent::Unconfirmed(format!("NATS unreachable: {e}")))?;
+    nc.read_streams();
+    let root = env::var("VEJAS_SUBJECT_ROOT").unwrap_or_else(|_| "vx".into());
+    ensure_stream(&nc, &root);
+    let mut batch = nc.batch_stored(&root);
+    // An api flow's emits have no message, so no id (ADR-0043): their
+    // options alone, when they set some.
+    let mut options = ctx.options.iter().peekable();
+    for (n, (subj, payload)) in emits.iter().enumerate() {
+        let bytes = serde_json::to_vec(payload).unwrap_or_default();
+        let held = match options.next_if(|(i, _)| *i == n) {
+            Some((_, own)) => batch.publish_with(subj, bytes, carried, own),
+            None => batch.publish_traced(subj, bytes, carried),
+        };
+        held.map_err(|e| Unsent::Refused(format!("publish {subj}: {e}, so none of this request's events left")))?;
+    }
+    let refused = batch.confirm_each().map_err(Unsent::Unconfirmed)?;
+    let Some(first) = refused.first() else {
+        return Ok(());
+    };
+    let said = format!("publish {}: {}", first.subject, first.error);
+    // One the stream refused for now may be stored later: the request is sent
+    // again. One no later try could store is the request's own error.
+    match refused.iter().find(|r| r.lasting) {
+        None => Err(Unsent::Unconfirmed(said)),
+        Some(r) => Err(Unsent::Refused(format!(
+            "publish {}: {}, which no later try changes: {} of this request's {} events went out",
+            r.subject,
+            r.error,
+            emits.len() - refused.len(),
+            emits.len()
+        ))),
+    }
+}
+
+/// Make the stream an api flow's emits go to, if the bus has not seen it: a
+/// runtime that only answers HTTP runs no unit on the bus that would, and its
+/// emits would be stored by no stream. One deleted since is made again once
+/// the bus has read the streams again. A stream that cannot be made, or
+/// streams that cannot be listed, are tried again at that pace, not at every
+/// request.
+pub(crate) fn ensure_stream(nc: &bus::Bus, root: &str) {
+    static TRIED: Mutex<Option<Instant>> = Mutex::new(None);
+    let name = env::var("VEJAS_STREAM").unwrap_or_else(|_| "VEJAS".into());
+    if nc.has_stream(&name) {
+        return;
+    }
+    {
+        let mut tried = TRIED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if tried.is_some_and(|at| at.elapsed() < bus::STREAMS_SEEN_FOR) {
+            return;
+        }
+        *tried = Some(Instant::now());
+    }
+    let _ = nc.jetstream().add_stream(&bus::StreamConfig::bus(&name, root));
+}
+
+/// Why an api flow's emits did not all leave.
+pub(crate) enum Unsent {
+    /// The batch refused one, a payload over the server's limit, or the stream
+    /// refused one in a way no later try changes: sending the request again
+    /// changes nothing.
+    Refused(String),
+    /// The bus did not confirm them: some may be missing, and the request can
+    /// be sent again.
+    Unconfirmed(String),
+}
+
+impl Unsent {
+    fn error(&self) -> &str {
+        match self {
+            Unsent::Refused(e) | Unsent::Unconfirmed(e) => e,
+        }
+    }
+}
+
+/// The trace context an HTTP request carries, if any (ADR-0034).
+pub(crate) fn request_trace(request: &tiny_http::Request) -> Option<trace::Context> {
+    let header = |name: &'static str| {
+        request
+            .headers()
+            .iter()
+            .find(|h| h.field.equiv(name))
+            .map(|h| h.value.as_str())
+    };
+    trace::Context::parse(header(trace::TRACEPARENT)?, header(trace::TRACESTATE))
+}
+
+/// Run an API flow on the request event; map its `respond` to (status, body).
+/// Does the /api flow at `file` write to the bus (an `emit`, or an `invoke` of a
+/// service that may emit)? Used to gate read-method routes that write (Finding A,
+/// volet-2). Uses the full AST visitor `Program::writes_bus` — NOT `emit_subjects`
+/// or `invokes`, which list only statically resolvable targets and so miss a
+/// dynamic emit subject (A') or an `invoke` nested in a subexpression (A''); either
+/// gap let a read-method flow publish to the bus unauthenticated.
+pub(crate) fn flow_writes_bus(root: &Path, file: &str) -> bool {
+    guard_path(root, file)
+        .and_then(|p| fs::read_to_string(p).ok())
+        .and_then(|src| vjs::parse(&src).ok())
+        .map(|prog| prog.writes_bus())
+        .unwrap_or(false)
+}
+
+/// What an `api` flow is given (ADR-0039): the body as it came, the path's
+/// parameters, and `request`, the request they came in, whose `headers` are
+/// read from the request's once the flow says which it wants
+/// (`request_headers`).
+pub(crate) struct ApiCall {
+    pub(crate) body: Vec<u8>,
+    pub(crate) params: serde_json::Map<String, Value>,
+    pub(crate) headers: Vec<(String, String)>,
+    pub(crate) request: Value,
+}
+
+/// An `api` flow's event: the body as sent, or null when there is none. A
+/// body that is not JSON is refused, unless the flow reads `unreadable`.
+pub(crate) fn api_event(body: &[u8], takes_unreadable: bool) -> Result<Value, String> {
+    if body.iter().all(u8::is_ascii_whitespace) {
+        return Ok(Value::Null);
+    }
+    match serde_json::from_slice(body) {
+        Ok(event) => Ok(event),
+        Err(e) if takes_unreadable => Ok(unreadable_event(body, &e)),
+        Err(e) => Err(format!("the request's body is not JSON: {e}")),
+    }
+}
+
+/// The marks of an `api` flow's run, held while its emits wait for the
+/// stream's answer (ADR-0039, point 4), and released when this drops. Once
+/// the emits are stored (`emitted`), the marks are the run's to keep: a run
+/// that stops before it wrote them, whatever stops it, has them written as
+/// this drops, or held for their window when they cannot be, so that the
+/// request sent again reads as seen and emits nothing twice.
+pub(crate) struct HeldMarks<'a> {
+    memory: &'a memory::Bucket,
+    marks: &'a [(String, Duration)],
+    emitted: bool,
+}
+
+impl<'a> HeldMarks<'a> {
+    fn hold(memory: &'a memory::Bucket, marks: &'a [(String, Duration)]) -> Self {
+        memory.hold(marks);
+        HeldMarks { memory, marks, emitted: false }
+    }
+
+    /// The run's emits are stored.
+    fn emitted(&mut self) {
+        self.emitted = true;
+    }
+
+    /// The run wrote its marks, or could not and answers so: they are held
+    /// no longer.
+    fn release(mut self) {
+        self.emitted = false;
+    }
+}
+
+impl Drop for HeldMarks<'_> {
+    fn drop(&mut self) {
+        if self.emitted {
+            let (memory, marks) = (self.memory, self.marks);
+            let written = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| memory.write(marks)));
+            if !matches!(written, Ok(Ok(()))) {
+                return;
+            }
+        }
+        self.memory.release(self.marks);
+    }
+}
+
+pub(crate) fn run_api_flow(
+    root: &Path,
+    file: &str,
+    call: ApiCall,
+    method: &str,
+    incoming: Option<trace::Context>,
+) -> (u16, String) {
+    // Instrument the synchronous /api path like the bus hot path (ADR-0016
+    // follow-up): a run-time error is `ok:false`; a `respond 4xx/5xx` is a valid
+    // business outcome, so the flow still counts as processed.
+    // resolved once: each resolution canonicalizes twice
+    let path = guard_path(root, file);
+    let unit = path.as_deref().map(flow_proc_name).unwrap_or_else(|| file.to_string());
+    // The request's trace, honoured when it carries one (ADR-0034): the flow's
+    // span hangs under the caller's, and its emits carry the trace on.
+    let hop = trace::Hop::begin(incoming);
+    let traced = metrics::tracing() && hop.sampled;
+    let t0 = Instant::now();
+    let start_nanos = metrics::now_nanos();
+    let mut version = String::new();
+    let mut route = String::new();
+    let mut invoked = Vec::new();
+    let mut steps = None;
+    let mut failure = None;
+    // what the flow was given, for the record
+    let mut input = json!({"request": call.request.clone()});
+    let mut not_json = false;
+    let mut refused = false;
+    let result = (|| -> Result<vjs::Ctx, String> {
+        let path = path.as_deref().ok_or("path not allowed")?;
+        let src = fs::read_to_string(path).map_err(|e| e.to_string())?;
+        version = versions::hash_content(&src);
+        let prog = vjs::parse(&src)?;
+        // A flow refused at load does not run (ADR-0043, point 3): its
+        // supervisor says so in the topology, and its route answers 503
+        // with the reason, as the bus flow takes no message.
+        if let Err(e) = api_flow_refused(&prog, root, path, &version) {
+            refused = true;
+            return Err(format!("this flow does not start: {e}"));
+        }
+        route = prog
+            .api
+            .as_deref()
+            .and_then(|spec| spec.split_whitespace().nth(1))
+            .unwrap_or_default()
+            .to_string();
+        let mut request = call.request;
+        let (headers, withheld) = request_headers(&call.headers, &api_headers_wanted(&prog));
+        request["headers"] = headers;
+        input["request"] = request_recorded(&request, &withheld);
+        let event = api_event(&call.body, prog.reads_var("unreadable")).inspect_err(|_| not_json = true)?;
+        // path parameters are variables, over the body's fields of the same name
+        let mut given = call.params;
+        given.insert("request".into(), request);
+        let mut engine = vjs::Engine::live(root.to_path_buf(), pkg_of_path(path));
+        engine.trace_under(traced.then_some(&hop));
+        engine.carry(Some(hop.context()));
+        engine.record_steps(record::on());
+        engine.remember_in(Some(Arc::new(memory::OfApi(unit.clone()))));
+        let run = vjs::run_with(&prog, &event, given, &mut engine);
+        invoked = engine.take_spans();
+        steps = engine.take_steps();
+        failure = engine.take_failure();
+        // the body goes to the record once the run is done with it, not copied
+        input["event"] = event;
+        run
+    })();
+    // The emits leave before the answer: a caller told 2xx can count on them.
+    // What the run remembers is held while they do, then marked once they
+    // are stored (ADR-0039, point 4). A run that remembers nothing opens no
+    // memory.
+    let marks: &[(String, Duration)] = result.as_ref().map(|ctx| ctx.marks.as_slice()).unwrap_or_default();
+    let memory = (!marks.is_empty()).then(|| memory::of_api(&unit));
+    // held until the guard drops, at the end of the answer below or as
+    // whatever stops this request unwinds it: a mark held for good would read
+    // as seen by every request after it, for its whole window
+    let mut held = match &memory {
+        Some(Ok(memory)) => Some(HeldMarks::hold(memory, marks)),
+        _ => None,
+    };
+    #[cfg(feature = "test-faults")]
+    faults::api_flow(&call.body);
+    let unsent = result.as_ref().ok().and_then(|ctx| publish_emits(ctx, &hop.context()).err());
+    if result.is_ok() && unsent.is_none() {
+        if let Some(held) = held.as_mut() {
+            held.emitted();
+        }
+    }
+    #[cfg(feature = "test-faults")]
+    faults::api_flow_emitted(&call.body);
+    // A mark that is not written leaves the request answered as the run
+    // says: its emits are stored, and a request sent again would emit twice.
+    let remembered = match (&memory, held) {
+        (Some(Ok(memory)), Some(held)) => {
+            let written = if unsent.is_none() { memory.write(marks).err() } else { None };
+            held.release();
+            written
+        }
+        (Some(Err(e)), _) if unsent.is_none() => Some(e.clone()),
+        _ => None,
+    };
+    if let Some(e) = &remembered {
+        eprintln!("[vejas] {unit}: remember: {e}");
+    }
+    // a body that is not JSON is the caller's error: a 400, as a flow's
+    // `respond 400` is, and no failure of the flow
+    let failed = (result.is_err() && !not_json) || unsent.is_some();
+    // A failed request counts no emit, as a failed run of the flow loop.
+    let emits = match &result {
+        Ok(ctx) if !failed => ctx.emits.len() as u64,
+        _ => 0,
+    };
+    metrics::observe(&unit, !failed, emits, t0.elapsed().as_secs_f64());
+    let (code, body) = match (&result, &unsent) {
+        (Ok(_), Some(Unsent::Refused(e))) => (500, json!({"error": e}).to_string()),
+        (Ok(_), Some(Unsent::Unconfirmed(e))) => (
+            503,
+            json!({"error": format!("the bus did not confirm this request's events ({e}), so some may be missing: send the request again")}).to_string(),
+        ),
+        (Ok(ctx), None) => match &ctx.response {
+            Some((status, body)) => (vjs::http_status(status), body.to_string()),
+            None => (
+                200,
+                json!({"ok": true, "emits": ctx.shown_emits()}).to_string(),
+            ),
+        },
+        (Err(e), _) if not_json => (400, json!({"error": e}).to_string()),
+        (Err(e), _) if refused => (503, json!({"error": e}).to_string()),
+        // A service that answered nothing (ADR-0032): the caller may try again.
+        (Err(e), _) => match &failure {
+            Some(f) if f.timed_out => (504, json!({"error": e}).to_string()),
+            // the flow's memory, which is the runtime's: the bus did not answer
+            Some(f) if f.service.is_empty() => (503, json!({"error": e}).to_string()),
+            Some(_) => (502, json!({"error": e}).to_string()),
+            None => (500, json!({"error": e}).to_string()),
+        },
+    };
+    if traced || (metrics::tracing() && failed) {
+        for span in invoked {
+            metrics::span(invoke_span(&unit, span));
+        }
+    }
+    // a mark that was not written is in the record, sampled or not
+    if metrics::wants(hop.sampled, failed || remembered.is_some()) {
+        let subjects: Vec<String> = match &result {
+            Ok(ctx) => ctx.emits.iter().map(|(s, _)| s.clone()).collect(),
+            Err(_) => Vec::new(),
+        };
+        // what its emits carried: options, no id, since a request is no
+        // message of the stream (ADR-0043)
+        let options = match &result {
+            Ok(ctx) if !ctx.options.is_empty() => {
+                Some(record::EmitOptions {
+                    ids: None,
+                    hashes: Vec::new(),
+                    duplicates: Vec::new(),
+                    count: ctx.emits.len(),
+                    options: ctx.options.clone(),
+                })
+            }
+            _ => None,
+        };
+        let mut span = metrics::Span::hop(&hop, metrics::Kind::Server, &unit, start_nanos)
+            .attr("http.request.method", method)
+            .attr("http.response.status_code", code as i64)
+            .attr("vejas.emits", emits);
+        if !route.is_empty() {
+            span = span.attr("http.route", route);
+        }
+        if !version.is_empty() {
+            span = span.attr("vejas.flow.version", metrics::Attr::Computed(version.into()));
+        }
+        if let Some(path) = &path {
+            span = span.attr("code.file.path", metrics::Attr::Computed(relative_to(root, path).into()));
+        }
+        match &remembered {
+            Some(e) => span = span.attr("vejas.remember.error", e.clone()),
+            None if !failed && !marks.is_empty() => span = span.attr("vejas.remembered", marks.len() as i64),
+            None => {}
+        }
+        if let Some(e) = result.err().filter(|_| !not_json).or(unsent.map(|u| u.error().to_string())) {
+            span = span.failed(e);
+        }
+        record::end(
+            span,
+            record::Extras::new().emits(subjects).input_value(&input).answer(Some(&body)).steps(steps).options(options),
+        );
+    }
+    (code, body)
+}
+
+/// The OpenAPI 3.0 document for every `api` flow. Info configurable via env.
+pub(crate) fn openapi_json(root: &Path) -> Value {
+    let mut paths = serde_json::Map::new();
+    for r in api_routes(root) {
+        let path_str = format!(
+            "/{}",
+            r.segs
+                .iter()
+                .map(|s| match s {
+                    Seg::Lit(l) => l.clone(),
+                    Seg::Param(p) => format!("{{{p}}}"),
+                })
+                .collect::<Vec<_>>()
+                .join("/")
+        );
+        let mut params: Vec<Value> = r
+            .segs
+            .iter()
+            .filter_map(|s| match s {
+                Seg::Param(p) => Some(json!({
+                    "name": p, "in": "path", "required": true, "schema": {"type": "string"}
+                })),
+                _ => None,
+            })
+            .collect();
+        // the headers the flow names, the ones it is given: once each, and
+        // none any spelling of which reads as a credential
+        let mut given: Vec<String> = Vec::new();
+        for name in &r.headers {
+            let lower = name.to_ascii_lowercase();
+            if !given.contains(&lower) && !r.headers.iter().any(|w| w.eq_ignore_ascii_case(name) && header_carries_credential(w)) {
+                given.push(lower);
+            }
+        }
+        params.extend(given.into_iter().map(|name| {
+            json!({"name": name, "in": "header", "required": false, "schema": {"type": "string"}})
+        }));
+        // Tag operations by their resource (the first literal path segment).
+        let tag = r
+            .segs
+            .iter()
+            .find_map(|s| match s {
+                Seg::Lit(l) => Some(l.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| "default".into());
+        let ok_schema = r
+            .resp_schema
+            .as_ref()
+            .map(json_schema_from_literal)
+            .unwrap_or_else(|| json!({"type": "object"}));
+        let mut op = json!({
+            "summary": r.summary,
+            "operationId": r.op_id,
+            "tags": [tag],
+            "responses": {
+                "200": {"description": "OK", "content": {"application/json": {"schema": ok_schema}}},
+                "500": {"description": "Flow error"}
+            },
+        });
+        if !params.is_empty() {
+            op["parameters"] = Value::Array(params);
+        }
+        // a body that is not JSON, whatever the method, unless the flow
+        // reads `unreadable`
+        if !r.takes_unreadable {
+            op["responses"]["400"] = json!({"description": "The body is not JSON"});
+        }
+        if matches!(r.method.as_str(), "POST" | "PUT" | "PATCH") {
+            // the body as sent (ADR-0039): any JSON, none at all, and any
+            // bytes for a flow that reads `unreadable`
+            let req_schema = r.req_schema.as_ref().map(json_schema_from_literal).unwrap_or_else(|| json!({}));
+            let mut content = json!({"application/json": {"schema": req_schema}});
+            if r.takes_unreadable {
+                content["*/*"] = json!({"schema": {"type": "string", "format": "binary"}});
+            }
+            op["requestBody"] = json!({"required": false, "content": content});
+        }
+        let entry = paths.entry(path_str).or_insert_with(|| json!({}));
+        entry[r.method.to_ascii_lowercase()] = op;
+    }
+    json!({
+        "openapi": "3.0.3",
+        "info": {
+            "title": env::var("VEJAS_API_TITLE").unwrap_or_else(|_| "Vejas API".into()),
+            "version": env::var("VEJAS_API_VERSION").unwrap_or_else(|_| "1.0.0".into()),
+            "description": env::var("VEJAS_API_DESCRIPTION").unwrap_or_default(),
+        },
+        "servers": [{"url": "/api"}],
+        "paths": paths,
+    })
+}

@@ -1,0 +1,588 @@
+//! The MCP tools and their server.
+
+use super::*;
+
+/// The tools that flows and services declare (`tool "..."`), as (name, file,
+/// description), and the names refused, with why (ADR-0045 point 7). A tool
+/// lives in a file the runtime runs: under flows/ or services/, of the root
+/// or of an enabled package, with a name that does not start with `_`, of a
+/// flow that is loaded (`not_loaded`). Its
+/// name comes from its file, `flow_<file>` or `flow_<package>_<file>`. It is
+/// what clients take, `[A-Za-z0-9_-]` and 64 characters at most, and unique
+/// even to a client that ignores case: a name two files give is no tool.
+pub(crate) fn flow_tools(root: &Path) -> (Vec<(String, String, String)>, BTreeMap<String, String>) {
+    let mut enabled: HashMap<PathBuf, bool> = HashMap::new();
+    let mut refused = BTreeMap::new();
+    // by the name as a client that ignores case reads it
+    let mut by_name: BTreeMap<String, Vec<(String, String, String)>> = BTreeMap::new();
+    // a flow not loaded, as it reads the durable consumer of another, serves no tool
+    let not_run = not_loaded(root);
+    for (path, pkg) in vjs_files(root) {
+        if path.file_name().is_some_and(|f| f.to_string_lossy().starts_with('_')) || not_run.contains(&path) {
+            continue;
+        }
+        // flows/ or services/, of the root or of packages/<pkg>/
+        let unit_root = path.parent().and_then(Path::parent).unwrap_or(root).to_path_buf();
+        if unit_root != root && !*enabled.entry(unit_root.clone()).or_insert_with(|| package_enabled(&unit_root)) {
+            continue;
+        }
+        let Ok(src) = fs::read_to_string(&path) else { continue };
+        let Ok(prog) = vjs::parse(&src) else { continue };
+        let Some(desc) = prog.tool else { continue };
+        let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+        let name = if pkg == "default" {
+            format!("flow_{stem}")
+        } else {
+            format!("flow_{pkg}_{stem}")
+        };
+        let file = path.display().to_string();
+        if let Some(why) = tool_name_refusal(root, &name, &file) {
+            refused.insert(name, why);
+            continue;
+        }
+        by_name.entry(name.to_ascii_lowercase()).or_default().push((name, file, desc));
+    }
+    let mut tools = Vec::new();
+    for (_, mut given) in by_name {
+        if given.len() == 1 {
+            tools.push(given.remove(0));
+        } else {
+            let why = tool_collision(root, &given);
+            for (name, _, _) in given {
+                refused.insert(name, why.clone());
+            }
+        }
+    }
+    (tools, refused)
+}
+
+/// A file named from the root, for a refusal.
+pub(crate) fn from_root(root: &Path, file: &str) -> String {
+    Path::new(file).strip_prefix(root).map_or_else(|_| file.to_string(), |p| p.display().to_string())
+}
+
+/// Why `name`, the tool `file` declares, is refused for what it holds: a
+/// client may refuse a name outside `[A-Za-z0-9_-]{1,64}`, and with it the
+/// whole server. Outside ASCII, no two names that look alike can both pass.
+pub(crate) fn tool_name_refusal(root: &Path, name: &str, file: &str) -> Option<String> {
+    let file = from_root(root, file);
+    if !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
+        return Some(format!(
+            "refused: the tool name {name:?}, of {file:?}, holds a character outside A-Z, a-z, 0-9, \
+             _ and -, and a client may refuse such a name and the whole server with it: rename \
+             the file (ADR-0045)"
+        ));
+    }
+    (name.len() > 64).then(|| {
+        format!(
+            "refused: the tool name {name}, of {file}, takes {} characters, and a client takes 64 \
+             at most: rename the file (ADR-0045)",
+            name.len()
+        )
+    })
+}
+
+/// The tools flows and services declare and the runtime serves, as (name,
+/// file, description).
+pub(crate) fn tool_flows(root: &Path) -> Vec<(String, String, String)> {
+    flow_tools(root).0
+}
+
+/// Why a tool name more than one file gives, as (name, file, description),
+/// is refused, naming the files from the root. Names that differ only in
+/// case are one name to a client that ignores it.
+pub(crate) fn tool_collision(root: &Path, given: &[(String, String, String)]) -> String {
+    let mut files: Vec<String> = given.iter().map(|(_, file, _)| from_root(root, file)).collect();
+    files.sort_unstable();
+    let mut names: Vec<&str> = given.iter().map(|(name, _, _)| name.as_str()).collect();
+    names.sort_unstable();
+    names.dedup();
+    let named = match names.as_slice() {
+        [name] => format!("the tool {name} is"),
+        _ => format!("the tools {}, one name to a client that ignores case, are", names.join(" and ")),
+    };
+    format!(
+        "refused: {named} declared by {}: a tool's name is unique, so none of them is served \
+         until all but one are renamed (ADR-0045)",
+        files.join(" and ")
+    )
+}
+
+/// The file of the flow tool `name`, None when no file the runtime runs
+/// declares it. A name refused is refused here too, with why.
+pub(crate) fn flow_tool_file(root: &Path, name: &str) -> Result<Option<String>, String> {
+    let (tools, refused) = flow_tools(root);
+    if let Some(why) = refused.get(name) {
+        return Err(why.clone());
+    }
+    Ok(tools.into_iter().find(|(n, _, _)| n == name).map(|(_, file, _)| file))
+}
+
+/// The tools `/mcp` lists. In governed mode the list is the agent's door: the
+/// built-in tools `AGENT_DOOR` serves, and the tools flows declare (ADR-0045
+/// point 7).
+pub(crate) fn mcp_tools(root: &Path, governed: bool) -> Value {
+    let mut tools: Vec<Value> = builtin_tools(agent_available())
+        .into_iter()
+        .filter(|t| !governed || t["name"].as_str().and_then(agent_door) == Some(AgentDoor::Serves))
+        .collect();
+    // flow-as-tool: dynamic tools declared by `tool "..."` in a flow/service
+    for (name, _file, desc) in tool_flows(root) {
+        tools.push(json!({
+            "name": name,
+            "description": desc,
+            "inputSchema": {"type": "object", "description": "the input event for this flow"},
+        }));
+    }
+    Value::Array(tools)
+}
+
+/// The tools the runtime itself serves over MCP. `with_agent` adds those that
+/// generate by prompt, which need an agent CLI. Governed mode serves them as
+/// `AGENT_DOOR` says.
+pub(crate) fn builtin_tools(with_agent: bool) -> Vec<Value> {
+    let obj = |props: Value, req: Vec<&str>| {
+        json!({"type": "object", "properties": props, "required": req})
+    };
+    let mut tools = vec![
+        json!({"name": "vejas_topology", "description": "List running flows, connectors and detect units with their status. A flow that holds its message while a system is down has its `hold`: the service, since when, the last error, the probes, the next one, the messages behind (ADR-0040). A detect unit has the consumer it reads, which a unit with state names after its holding of its lease; its status says `standby` while another instance holds that lease (ADR-0020). A unit that a reload or a restart starts says `waiting`, with since when, until the run it replaces has ended: it takes nothing meanwhile.", "inputSchema": obj(json!({}), vec![])}),
+        json!({"name": "vejas_graph", "description": "The pipeline graph: sources, flows, composed services, destinations, connectors.", "inputSchema": obj(json!({}), vec![])}),
+        json!({"name": "vejas_surface", "description": "The business surface of every flow: mappings, transcoding tables, constants.", "inputSchema": obj(json!({}), vec![])}),
+        json!({"name": "vejas_language", "description": "The VejasScript reference: grammar, builtins, and the rules for flow files and connector manifests. Read this before writing any .vjs.", "inputSchema": obj(json!({}), vec![])}),
+        json!({"name": "vejas_vpl_check", "description": "Check a detect unit (a VPL program in detects/ or in a package's detects/, run by the embedded Varpulis engine — ADR-0031): the engine's own verdict, the same refusal a running unit would give. Reads a .vpl file of 1 MiB at most in those directories, and no other file. Returns {ok, warnings}, the engine's warnings as it writes them, or {ok:false, error}.", "inputSchema": obj(json!({"file": {"type": "string", "description": "path of the .vpl file, as detects/<name>.vpl or packages/<pkg>/detects/<name>.vpl"}}), vec!["file"])}),
+        json!({"name": "vejas_read", "description": "Read a script file (.vjs) or fixture (.json).", "inputSchema": obj(json!({"path": {"type": "string"}}), vec!["path"])}),
+        json!({"name": "vejas_write_flow", "description": "Create or overwrite a .vjs script (parse-validated, hot-reloaded, 1 MiB at most) or a .json fixture. path under flows/, connectors/, or packages/<pkg>/flows|services|fixtures.", "inputSchema": obj(json!({"path": {"type": "string"}, "content": {"type": "string"}}), vec!["path", "content"])}),
+        json!({"name": "vejas_set_literal", "description": "Rewrite one literal of the business surface in place (constant, or a table/mapping entry via key).", "inputSchema": obj(json!({"file": {"type": "string"}, "name": {"type": "string"}, "key": {"type": "string", "description": "entry key, or '-' for a whole constant"}, "value": {}}), vec!["file", "name", "value"])}),
+        json!({"name": "vejas_rollback_literal", "description": "Roll a business-surface literal back to the value it held before its most recent promote (from the VEJAS_AUDIT trail). Rollback is itself an audited promote to the recorded previous value — forward-only, hot-reloaded, previewable first with vejas_replay_literal. Returns {restored, was, rolled_back_promote_ts}.", "inputSchema": obj(json!({"file": {"type": "string"}, "name": {"type": "string"}, "key": {"type": "string", "description": "entry key, or '-' for a whole constant"}}), vec!["file", "name"])}),
+        json!({"name": "vejas_time_travel", "description": "Time-travel (ADR-0021): replay a window of REAL persisted traffic through a whole CANDIDATE version of a flow and diff its emissions against the current effective version, joined by stream sequence. Read-only, the bus untouched, a candidate's emits never reach a real subject. Use to preview an arbitrary rewrite (not just one literal) before promoting it. Returns {events, changed, not_recorded, results:[{seq, before, after, changed, hidden?}]}: `not_recorded` counts the events left out of the comparison because a run called a system whose answer is not recorded, named in that run's `not_recorded`. The replayed events are masked as the record masks them, flags and nulls kept: `hidden` names a field the code reads that the run did not see, and a rule on it may go another way live. Each run has the budget any run has (vejas_language), and the runs of one call share 10000000 steps: once they took them, the call runs no more events, and `stopped` says how many it left. The results show 64 MiB of JSON at most: a result past it keeps its seq and whether it changed, and `cut` says why. The candidate takes at most 1 MiB. `file` is a flow's file, flows/<name>.vjs or packages/<pkg>/flows/<name>.vjs: any other is refused.", "inputSchema": obj(json!({"file": {"type": "string"}, "candidate": {"type": "string", "description": "the whole candidate VejasScript source"}, "n": {"type": "integer", "description": "how many recent events to replay (default 20)"}}), vec!["file", "candidate"])}),
+        json!({"name": "vejas_canary_start", "description": "Start a canary (ADR-0021): shadow-follow a flow's LIVE traffic and diff a candidate version against the current effective version as events arrive, accumulating a diff. Read-only (shadow — no real emit). Refuses if a canary is already running for the flow. At most VEJAS_CANARIES canaries run at once, 2 by default: past that a start is refused with the reason, and nothing waits; a stopped canary gives its place back once its current run ends. Auto-stops if the live version changes under it (reason in status). Each run has the budget any run has (vejas_language), and the canary keeps its last 500 results. The canaries keep 64 MiB of results' JSON at most between them: when room is needed, a stopped canary's results go first, oldest first, then a running one's. The candidate takes at most 1 MiB. `file` is a flow's file, flows/<name>.vjs or packages/<pkg>/flows/<name>.vjs: any other is refused.", "inputSchema": obj(json!({"file": {"type": "string"}, "candidate": {"type": "string", "description": "the whole candidate VejasScript source"}}), vec!["file", "candidate"])}),
+        json!({"name": "vejas_canary_status", "description": "Read a canary's accumulating diff: {running, events, changed, not_recorded, dropped, stop_reason, results:[{seq, before, after, changed, hidden?}]}. `not_recorded` counts the events left out of the comparison because a run called a system whose answer is not recorded. `dropped` counts its results let go to keep the canaries' results within 64 MiB. The replayed events are masked as the record masks them, flags and nulls kept: `hidden` names a field the code reads that the run did not see, and a rule on it may go another way live.", "inputSchema": obj(json!({"file": {"type": "string"}}), vec!["file"])}),
+        json!({"name": "vejas_canary_stop", "description": "Stop a running canary for a flow (its shadow consumer exits; the last diff stays readable).", "inputSchema": obj(json!({"file": {"type": "string"}}), vec!["file"])}),
+        json!({"name": "vejas_propose", "description": "Submit a governed change PROPOSAL for a human to approve in the panel (ADR-0024) — you can propose but never approve. kind='set_literal' (payload {file, name, key, value}) or kind='version' (payload {file, candidate: whole source}). `file` is a flow's file, flows/<name>.vjs or packages/<pkg>/flows/<name>.vjs, or outside a cluster a service's file, services/<name>.vjs or packages/<pkg>/services/<name>.vjs: any other is refused, and so is a file that declares a driver, or a version whose candidate declares one. The proposal is kept under the file's path from the root, as the runtime names it (flows//x.vjs is kept as flows/x.vjs). A version's candidate must parse. A proposal takes at most 512 KiB of JSON, its candidate and its evidence included, and at most VEJAS_PROPOSALS_PENDING_MAX proposals (20 by default) wait at once: past either, or when the queue's bucket is full, it is refused with the reason. The proposal carries the change a person reads before approving it: a line diff of what approving writes against the source the flow runs (its version when one runs, otherwise its file), every line, a credential masked at its own value; approving writes where that source comes from. A change past 500 lines or 64 KiB is refused, so propose it in smaller parts. A proposal never changes a value the panel masks, a credential, nor which of two definitions of one runs: it is refused, and a person changes one in the secret store or in the repository. Attach `evidence` you gathered (vejas_time_travel results, vejas_canary stats) — the panel shows it below the change, marked as yours, and flags 'no evidence' loudly. The proposal is pinned to the current baseline and auto-expires if a deploy/promote moves it, or once it waited half the age the queue keeps a record (3.5 days by default). Returns the stored proposal (id, status:pending, change, created_at).", "inputSchema": obj(json!({"kind": {"type": "string"}, "payload": {"type": "object"}, "evidence": {"type": "object"}}), vec!["kind", "payload"])}),
+        json!({"name": "vejas_proposals", "description": "List the proposal queue with status (pending/approving/approved/failed/rejected/expired) and evidence; an expired or failed one says why in `reason`. Read-only. Approve/reject are human panel actions, not tools.", "inputSchema": obj(json!({}), vec![])}),
+        json!({"name": "vejas_replay_literal", "description": "Shadow-replay a proposed literal change against REAL persisted traffic: hydrate the flow's recent events from JetStream (read-only, the bus untouched — falls back to the in-memory trace ring when the stream is empty or the flow has no bus source), rerun them against the current AND the patched script, and return the before/after emit diff (with `source`: jetstream|trace-ring). `not_recorded` counts the events left out of the comparison because a run called a system whose answer is not recorded. The replayed events are masked as the record masks them, flags and nulls kept: `hidden` names a field the code reads that the run did not see, and a rule on it may go another way live. Each run has the budget any run has (vejas_language), and the runs of one call share 10000000 steps: once they took them, the call runs no more events, and `stopped` says how many it left. The results show 64 MiB of JSON at most: a result past it keeps its ts, its subject and whether it changed, and `cut` says why. Nothing is written — promote with vejas_set_literal.", "inputSchema": obj(json!({"file": {"type": "string"}, "name": {"type": "string"}, "key": {"type": "string", "description": "entry key, or '-' for a whole constant"}, "value": {}, "n": {"type": "integer", "description": "how many recent events to replay (default 20)"}}), vec!["file", "name", "value"])}),
+        json!({"name": "vejas_preview", "description": "Run a flow on its fixture and return the emitted messages plus the final pipeline.", "inputSchema": obj(json!({"file": {"type": "string"}}), vec!["file"])}),
+        json!({"name": "vejas_run_flow", "description": "Run any flow on a supplied input event and return its emits with their options (does not touch the bus). A flow that reads `envelope` is given the optional envelope ({key, headers, time, id, subject}), else an empty one.", "inputSchema": obj(json!({"file": {"type": "string"}, "input": {"type": "object"}, "envelope": {"type": "object"}}), vec!["file", "input"])}),
+        json!({"name": "vejas_events", "description": "The most recent events processed by the flows — subject, ok/error, emitted subjects, payload preview — newest first. Optional filter: flow (e.g. \"flow:stripe_alerts\").", "inputSchema": obj(json!({"flow": {"type": "string"}}), vec![])}),
+        json!({"name": "vejas_reload", "description": "Rescan flows and packages; start new, stop removed, restart changed. It waits on no run: a unit restarted starts once the run it replaces has ended, and says `waiting` until then. Refused in governed mode, where a human decides when code starts: a change an approval applies reloads on its own.", "inputSchema": obj(json!({}), vec![])}),
+        json!({"name": "vejas_drivers", "description": "List the available connector drivers (name, kind, description) for writing connector manifests.", "inputSchema": obj(json!({}), vec![])}),
+        json!({"name": "vejas_secrets", "description": "The secret references declared by flows and connectors, who uses each, and whether it RESOLVES against the store — references and statuses only, never values.", "inputSchema": obj(json!({}), vec![])}),
+        json!({"name": "vejas_set_secret", "description": "Write one secret value into the store (rotation included) and restart the units that reference it. WRITE-ONLY: no surface ever returns the value.", "inputSchema": obj(json!({"ref": {"type": "string", "description": "the secret(\"path/key\") reference"}, "value": {"type": "string"}}), vec!["ref", "value"])}),
+        json!({"name": "vejas_test_connector", "description": "Synchronously test one connector instance: evaluate its manifest with the real secrets and reach the remote side with the driver's probe, which can act there (an http-out probe POSTs its TEST_BODY, an exec probe runs its CMD). Returns {ok, detail} in plain words. Refused in governed mode: a human tests a connector from the panel, with the approval token.", "inputSchema": obj(json!({"file": {"type": "string"}}), vec!["file"])}),
+        json!({"name": "vejas_provision", "description": "Instantiate a tenant package from a template (templates/<name>/, ${param} substitution, every file parse-checked, hot-started). Returns created files, started units and the secret references left to write. Refuses an existing package unless force (which overwrites template-rendered files).", "inputSchema": obj(json!({"template": {"type": "string"}, "tenant_slug": {"type": "string"}, "params": {"type": "object"}, "force": {"type": "boolean"}}), vec!["template", "tenant_slug"])}),
+        json!({"name": "sap_list", "description": "List SAP function modules (BAPIs/RFCs) on the live system whose name matches a pattern (SAP wildcards, e.g. \"BAPI_USER*\"). Needs one exec-rpc connector whose CMD starts the SAP bridge, vejas-sap-rfc: with none, or with several, the sap_* tools are refused.", "inputSchema": obj(json!({"pattern": {"type": "string"}}), vec![])}),
+        json!({"name": "sap_describe", "description": "Describe a SAP function module's interface: every parameter's name, direction (import/export/changing/tables), type and length. Read this before sap_call.", "inputSchema": obj(json!({"func": {"type": "string"}}), vec!["func"])}),
+        json!({"name": "sap_call", "description": "Call a SAP function module (BAPI/RFC) on the live system and return its outputs. `import` values may be scalars, structures (a JSON object) or tables (an array of row objects); every EXPORT/CHANGING scalar & structure and every TABLES parameter comes back auto-marshalled from metadata. `max_rows` caps table output. E.g. func=\"RFC_READ_TABLE\", import={\"QUERY_TABLE\":\"T000\"}. Refused in governed mode: a function can change the system, and no human approved the call.", "inputSchema": obj(json!({"func": {"type": "string"}, "import": {"type": "object"}, "max_rows": {"type": "integer"}}), vec!["func"])}),
+        json!({"name": "sap_send_idoc", "description": "Send an IDoc INTO SAP via transactional RFC (exactly-once). `control` is the EDI_DC40 control record (e.g. {TABNAM:\"EDI_DC40\", IDOCTYP:\"MATMAS05\", MESTYP:\"MATMAS\", SNDPRN, SNDPRT:\"LS\", RCVPRN, RCVPRT:\"LS\", DIRECT:\"2\"}); `data` is the array of EDI_DD40 segments ({SEGNAM, SDATA}). Pass a stable `tid` (24 chars) derived from an idempotency key for dedup across retries; omit for a fresh one. Returns the transaction id. Refused in governed mode: no human approved the send.", "inputSchema": obj(json!({"control": {"type": "object"}, "data": {"type": "array"}, "tid": {"type": "string"}}), vec!["control", "data"])}),
+        json!({"name": "vejas_trace", "description": "What happened to one business event, end to end, from the trace record (ADR-0034). With `trace_id` (32 hex digits, as /events, vejas_events and every dead letter give it): every hop the event went through, in the order they started: unit, subject, delivery attempt, flow version, the subjects it emitted, the payload it received (credential-named keys masked, vault values taken out), the statements each flow ran with their line of code, a sink's downstream answer, the error and whether it was dead-lettered. With `search` instead (an order number, a customer id, any text): the latest traces whose payloads, subjects, units or errors mention it, newest first; read one of them by its trace_id. Answer from the record, not from a guess.", "inputSchema": obj(json!({"trace_id": {"type": "string"}, "search": {"type": "string"}, "limit": {"type": "integer"}}), vec![])}),
+        json!({"name": "vejas_dlq", "description": "List dead letters — poison messages parked in the DLQ (ADR-0015) instead of dropped: unit, original subject, attempts, last error, payload, each with a `seq` for replay/purge. Newest first, at most 200; a payload past 16 KB is cut there.", "inputSchema": obj(json!({"limit": {"type": "integer"}}), vec![])}),
+        json!({"name": "vejas_dlq_replay", "description": "Replay dead letters — re-inject each to its ORIGINAL subject, for the unit it died in alone (no other consumer of the subject runs it), so the (now corrected) flow reprocesses it, then remove it from the DLQ. The letter of an alert a stream refused (`emit`) goes to its subject for every reader. A letter that no unit would take (its unit removed, or reading another subject now) stays, and `errors` says why, as does one whose payload was cut to fit (`cut`). Target one by `seq`, a whole `unit`, or all (omit both); several go back in the order their events came on the bus. Do this AFTER fixing the cause (vejas_set_literal, previewed with vejas_replay_literal). Refused in governed mode: a human replays them in the panel, after approving the fix.", "inputSchema": obj(json!({"seq": {"type": "integer"}, "unit": {"type": "string"}}), vec![])}),
+        json!({"name": "vejas_dlq_purge", "description": "Discard dead letters without replaying — by `seq`, by `unit`, or all (omit both). Refused in governed mode: a human discards them in the panel.", "inputSchema": obj(json!({"seq": {"type": "integer"}, "unit": {"type": "string"}}), vec![])}),
+    ];
+    // generation-by-prompt shells out to the agent CLI: only advertised where
+    // one exists (the stock container has none — external agents write .vjs)
+    if with_agent {
+        tools.push(json!({"name": "vejas_new_flow", "description": "Ask the agent to write a new VejasScript flow from a natural-language request; it lands running.", "inputSchema": obj(json!({"prompt": {"type": "string"}}), vec!["prompt"])}));
+        tools.push(json!({"name": "vejas_new_connector", "description": "Ask the agent to write a new connector manifest from a natural-language request (picks a driver, writes config, uses secret() for credentials); it lands running.", "inputSchema": obj(json!({"prompt": {"type": "string"}}), vec!["prompt"])}));
+    }
+    tools
+}
+
+/// The file of the flow whose tool `name` is, None for a built-in tool; or
+/// why the door refuses the call before any tool runs (ADR-0045 point 7).
+pub(crate) fn mcp_tool_door(root: &Path, name: &str) -> Result<Option<String>, String> {
+    // A name the list does not know is a flow's tool, by the name tools/list
+    // shows, and none when two files give it or clients may not take it.
+    let flow_file = if agent_door(name).is_none() { flow_tool_file(root, name)? } else { None };
+    // Governed mode serves what its list says, and a tool it does not know only
+    // when a flow declares it (ADR-0024): the arms of `mcp_call` gate their
+    // own writes too, and this stops the tools that act before any of them runs.
+    if require_approval() {
+        if let Some(why) = governed_refusal(name, flow_file.is_some()) {
+            return Err(why);
+        }
+    }
+    Ok(flow_file)
+}
+
+/// Call the tool `name`, past its door (`mcp_tool_door`): `flow_file` is the
+/// flow whose tool it is, None for a built-in tool.
+pub(crate) fn mcp_call(root: &Path, registry: &Registry, name: &str, args: &Value, flow_file: Option<String>) -> Result<Value, String> {
+    let text = |v: String| Ok(json!({"content": [{"type": "text", "text": v}]}));
+    match name {
+        "vejas_topology" => text(as_shown(topology_json(registry)).to_string()),
+        "vejas_graph" => text(graph_json(root).to_string()),
+        "vejas_surface" => text(surface_json(root).to_string()),
+        "vejas_read" => {
+            let p = args["path"].as_str().ok_or("path required")?;
+            let path = guard_path(root, p).ok_or("path not allowed")?;
+            text(fs::read_to_string(&path).map_err(|e| e.to_string())?)
+        }
+        "vejas_language" => text(LANGUAGE_VJS.to_string()),
+        "vejas_vpl_check" => {
+            let file = args["file"].as_str().ok_or("file required")?;
+            let src = read_detect(root, file)?;
+            match check_detect(&src) {
+                Ok(warnings) => text(json!({"ok": true, "file": file, "warnings": warnings}).to_string()),
+                Err(e) => text(json!({"ok": false, "file": file, "error": e}).to_string()),
+            }
+        }
+        "vejas_events" => text(events_json(args["flow"].as_str())),
+        "vejas_write_flow" => {
+            approval_gate()?;
+            cluster_write_guard()?;
+            let p = args["path"].as_str().ok_or("path required")?;
+            let content = args["content"].as_str().ok_or("content required")?;
+            let path = guard_path(root, p).ok_or("path not allowed")?;
+            // validate before writing: .vjs must parse, .json (fixtures) must be JSON
+            if p.ends_with(".vjs") {
+                code_within("the content", content)?;
+                vjs::parse(content)?;
+            } else if p.ends_with(".json") {
+                serde_json::from_str::<Value>(content)
+                    .map_err(|e| format!("fixture must be valid JSON: {e}"))?;
+            } else {
+                return Err("only .vjs or .json files".into());
+            }
+            fs::write(&path, content).map_err(|e| e.to_string())?;
+            let (_, started, stopped) = reload(registry, root);
+            text(json!({"ok": true, "started": started, "stopped": stopped}).to_string())
+        }
+        "vejas_set_literal" => {
+            approval_gate()?;
+            let file = args["file"].as_str().ok_or("file required")?;
+            let lname = args["name"].as_str().ok_or("name required")?;
+            let key = args["key"].as_str().unwrap_or("-");
+            // In a cluster a promote is a version (fans out), not a local write.
+            if cluster::clustered() {
+                return text(promote_version(root, file, lname, key, &args["value"], "mcp")?.to_string());
+            }
+            let path = guard_path(root, file).ok_or("path not allowed")?;
+            let src = fs::read_to_string(&path).map_err(|e| e.to_string())?;
+            let before = vjs::get_literal(&src, lname, key).unwrap_or(Value::Null);
+            let new_src = vjs::set_literal(&src, lname, key, &args["value"])?;
+            code_within("the patched flow", &new_src)?;
+            fs::write(&path, new_src).map_err(|e| e.to_string())?;
+            record_promote(root, file, lname, key, &before, &args["value"], "mcp");
+            let _ = reload(registry, root);
+            text(json!({"ok": true}).to_string())
+        }
+        "vejas_rollback_literal" => {
+            approval_gate()?;
+            cluster_write_guard()?;
+            let file = args["file"].as_str().ok_or("file required")?;
+            let lname = args["name"].as_str().ok_or("name required")?;
+            let key = args["key"].as_str().unwrap_or("-");
+            let out = rollback_literal(root, file, lname, key, "rollback:mcp")?;
+            let _ = reload(registry, root);
+            text(out.to_string())
+        }
+        "vejas_replay_literal" => {
+            let file = args["file"].as_str().ok_or("file required")?;
+            let lname = args["name"].as_str().ok_or("name required")?;
+            let key = args["key"].as_str().unwrap_or("-");
+            let n = args["n"].as_u64().unwrap_or(20) as usize;
+            text(replay_literal(root, file, lname, key, &args["value"], n)?)
+        }
+        "vejas_time_travel" => {
+            let file = args["file"].as_str().ok_or("file required")?;
+            let candidate = args["candidate"].as_str().ok_or("candidate required")?;
+            let n = args["n"].as_u64().unwrap_or(20) as usize;
+            text(time_travel(root, file, candidate, n)?)
+        }
+        "vejas_canary_start" => {
+            let file = args["file"].as_str().ok_or("file required")?;
+            let candidate = args["candidate"].as_str().ok_or("candidate required")?;
+            text(as_shown(canary_start(root, file, candidate)?).to_string())
+        }
+        "vejas_canary_status" => {
+            let file = args["file"].as_str().ok_or("file required")?;
+            text(canary_read(root, file)?)
+        }
+        "vejas_canary_stop" => {
+            let file = args["file"].as_str().ok_or("file required")?;
+            text(as_shown(canary_stop(root, file)?).to_string())
+        }
+        "vejas_propose" => {
+            let kind = args["kind"].as_str().ok_or("kind required")?;
+            let payload = args["payload"].clone();
+            let evidence = args.get("evidence").cloned().unwrap_or(Value::Null);
+            text(submit_proposal(root, kind, payload, "mcp", evidence)?.to_string())
+        }
+        "vejas_proposals" => text(json!({"proposals": proposals_shown(reconcile_and_list(root)?)}).to_string()),
+        "vejas_preview" => {
+            let file = args["file"].as_str().ok_or("file required")?;
+            text(preview_json(root, file)?)
+        }
+        "vejas_run_flow" => {
+            let file = args["file"].as_str().ok_or("file required")?;
+            let emits = run_flow_on_input(root, file, &args["input"], args.get("envelope"))?;
+            text(json!({"emits": emits}).to_string())
+        }
+        "vejas_new_flow" => {
+            approval_gate()?;
+            cluster_write_guard()?;
+            let prompt = args["prompt"].as_str().ok_or("prompt required")?;
+            let res = generate_flow(root, prompt)?;
+            let _ = reload(registry, root);
+            text(res)
+        }
+        "vejas_new_connector" => {
+            approval_gate()?;
+            cluster_write_guard()?;
+            let prompt = args["prompt"].as_str().ok_or("prompt required")?;
+            let res = generate_connector(root, prompt)?;
+            let _ = reload(registry, root);
+            text(res)
+        }
+        "vejas_reload" => {
+            let (total, started, stopped) = reload(registry, root);
+            text(json!({"total": total, "started": started, "stopped": stopped}).to_string())
+        }
+        "vejas_drivers" => {
+            let list: Vec<Value> = connectors::catalog()
+                .into_iter()
+                .map(|(n, k, a)| json!({"driver": n, "kind": k, "about": a}))
+                .collect();
+            text(Value::Array(list).to_string())
+        }
+        "vejas_secrets" => text(secrets_json(root)),
+        "vejas_set_secret" => {
+            approval_gate()?;
+            // A shared Vault backend is cluster-safe; a local FileStore is not
+            // (one instance's file only). Vault stays allowed, local refuses.
+            if cluster::clustered() && secrets::default_store().kind() != "vault" {
+                return Err("clustered: a local-file secret store would be written on \
+                    one instance only — use a shared Vault backend, see ADR-0020"
+                    .into());
+            }
+            let r = args["ref"].as_str().ok_or("ref required")?;
+            let v = args["value"].as_str().ok_or("value required")?;
+            if v.is_empty() {
+                return Err("empty value".into());
+            }
+            text(set_secret(registry, root, r, v)?.to_string())
+        }
+        "vejas_test_connector" => {
+            let file = args["file"].as_str().ok_or("file required")?;
+            text(as_shown(probe_connector(root, file)).to_string())
+        }
+        "vejas_provision" => {
+            approval_gate()?;
+            cluster_write_guard()?;
+            let template = args["template"].as_str().ok_or("template required")?;
+            let slug = args["tenant_slug"].as_str().ok_or("tenant_slug required")?;
+            let params = args["params"].as_object().cloned().unwrap_or_default();
+            let force = args["force"].as_bool().unwrap_or(false);
+            text(provision(registry, root, template, slug, &params, force)?.to_string())
+        }
+        "sap_list" => {
+            let pattern = args.get("pattern").and_then(|v| v.as_str()).unwrap_or("*");
+            text(sap_rpc_request(root, &json!({"op": "list", "pattern": pattern}))?.to_string())
+        }
+        "sap_describe" => {
+            let func = args["func"].as_str().ok_or("func required")?;
+            text(sap_rpc_request(root, &json!({"op": "describe", "func": func}))?.to_string())
+        }
+        "sap_call" => {
+            let func = args["func"].as_str().ok_or("func required")?;
+            let mut op = json!({"op": "call", "func": func});
+            if let Some(imp) = args.get("import") {
+                op["import"] = imp.clone();
+            }
+            if let Some(mr) = args.get("max_rows") {
+                op["max_rows"] = mr.clone();
+            }
+            text(sap_rpc_request(root, &op)?.to_string())
+        }
+        "sap_send_idoc" => {
+            let mut op = json!({"op": "send_idoc"});
+            op["control"] = args.get("control").cloned().unwrap_or(json!({}));
+            op["data"] = args.get("data").cloned().unwrap_or(json!([]));
+            if let Some(t) = args.get("tid") {
+                op["tid"] = t.clone();
+            }
+            text(sap_rpc_request(root, &op)?.to_string())
+        }
+        "vejas_dlq" => {
+            let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(100).min(200) as usize;
+            text(as_shown(json!({"dead_letters": dlq_list(limit)?})).to_string())
+        }
+        "vejas_trace" => {
+            let found = match (args["trace_id"].as_str(), args["search"].as_str()) {
+                (Some(id), _) => trace_view(root, id),
+                (None, Some(search)) => {
+                    trace_search(search, args["limit"].as_u64().unwrap_or(20) as usize)
+                }
+                (None, None) => Err((400, "give a trace_id, or a search".into())),
+            };
+            text(found.map_err(|(_, e)| e)?.to_string())
+        }
+        "vejas_dlq_replay" => {
+            dlq_agent_gate()?;
+            let seq = args.get("seq").and_then(|v| v.as_u64());
+            let unit = args.get("unit").and_then(|v| v.as_str());
+            text(dlq_replay(root, registry, seq, unit, "mcp")?.to_string())
+        }
+        "vejas_dlq_purge" => {
+            dlq_agent_gate()?;
+            let seq = args.get("seq").and_then(|v| v.as_u64());
+            let unit = args.get("unit").and_then(|v| v.as_str());
+            text(dlq_purge(seq, unit, "mcp")?.to_string())
+        }
+        other => {
+            // flow-as-tool: run the declaring flow on the arguments
+            if let Some(file) = flow_file {
+                let emits = run_flow_on_input(root, &file, args, None)?;
+                text(json!({"emits": emits}).to_string())
+            } else {
+                Err(format!("unknown tool {other:?}"))
+            }
+        }
+    }
+}
+
+/// Answer one JSON-RPC call, and say what became of it for the agent's
+/// trace: served, refused by the door, or served and stopped by a bound.
+pub(crate) fn mcp_dispatch(root: &Path, registry: &Registry, req: &Value) -> (Option<Value>, AgentOutcome) {
+    let id = req.get("id").cloned();
+    let method = req["method"].as_str().unwrap_or("");
+    let ok = |result: Value| {
+        Some(json!({"jsonrpc": "2.0", "id": id, "result": result}))
+    };
+    let err = |code: i64, msg: String| {
+        Some(json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": msg}}))
+    };
+    let failed = |e: String| ok(json!({"content": [{"type": "text", "text": format!("error: {e}")}], "isError": true}));
+    let served = match method {
+        "initialize" => ok(json!({
+            "protocolVersion": "2024-11-05",
+            "capabilities": {"tools": {"listChanged": true}},
+            "serverInfo": {"name": "vejas", "version": env!("CARGO_PKG_VERSION")},
+        })),
+        "notifications/initialized" | "notifications/cancelled" => None, // notifications: no reply
+        "ping" => ok(json!({})),
+        "tools/list" => ok(json!({"tools": mcp_tools(root, require_approval())})),
+        "tools/call" => {
+            let params = &req["params"];
+            let name = params["name"].as_str().unwrap_or("");
+            let args = params.get("arguments").cloned().unwrap_or(json!({}));
+            let flow_file = match mcp_tool_door(root, name) {
+                Ok(file) => file,
+                Err(why) => return (failed(why), AgentOutcome::Door),
+            };
+            // what an earlier call left noted is not this one's
+            budget::noted();
+            noted_no_place();
+            let reply = match mcp_call(root, registry, name, &args, flow_file) {
+                Ok(result) => ok(result),
+                Err(e) => failed(e),
+            };
+            let outcome = if noted_no_place() {
+                AgentOutcome::Slots
+            } else if budget::noted() {
+                AgentOutcome::Budget
+            } else {
+                AgentOutcome::Served
+            };
+            return (reply, outcome);
+        }
+        _ => err(-32601, format!("method not found: {method}")),
+    };
+    (served, AgentOutcome::Served)
+}
+
+/// What a JSON-RPC call names in the agent's trace: its method, and the tool
+/// a `tools/call` calls. Never its arguments.
+pub(crate) fn mcp_named(call: &Value) -> String {
+    let method = call.get("method").and_then(Value::as_str).unwrap_or("(no method)");
+    match call.pointer("/params/name").and_then(Value::as_str) {
+        Some(tool) if method == "tools/call" => format!("{method} {tool}"),
+        _ => method.to_string(),
+    }
+}
+
+/// At most this many calls in one JSON-RPC batch on governed `/mcp`
+/// (ADR-0045 point 7).
+pub(crate) const MCP_BATCH_MAX: usize = 10;
+
+/// `/mcp`: JSON-RPC 2.0, one call or a batch, behind its door (`mcp_door`).
+/// In governed mode a batch holds `MCP_BATCH_MAX` calls at most, and each call
+/// on the agent's credential, in every mode, counts against its rate
+/// (`VEJAS_AGENT_RATE`): past it, the call is refused with the reason, and
+/// nothing waits.
+pub(crate) fn serve_mcp(mut request: tiny_http::Request, registry: &Registry, root: &Path) {
+    if *request.method() != tiny_http::Method::Post {
+        // no route, for the agent's credential as for any
+        if agent_token().is_some_and(|t| bearer_authorized(&request, &t)) {
+            agent_trace(&format!("{} /mcp", request.method()), AgentOutcome::Closed);
+        }
+        return respond(request, 404, "not found".into(), "text/plain");
+    }
+    let governed = require_approval();
+    let door = mcp_door(governed, agent_token().as_deref(), write_token().as_deref(), |t| {
+        bearer_authorized(&request, t)
+    });
+    let caller = match door {
+        Ok(caller) => caller,
+        Err((code, why)) => return respond(request, code, why, "text/plain"),
+    };
+    let body = read_body(&mut request);
+    let (batch, calls) = match body {
+        Value::Array(calls) => (true, calls),
+        one => (false, vec![one]),
+    };
+    let agent = caller == McpCaller::Agent;
+    if governed && calls.len() > MCP_BATCH_MAX {
+        if agent {
+            agent_trace(&format!("a batch of {} calls", calls.len()), AgentOutcome::Batch);
+        }
+        let why = format!(
+            "refused: governed /mcp takes at most {MCP_BATCH_MAX} calls in one batch, and this \
+             one holds {} (ADR-0045)",
+            calls.len()
+        );
+        let reply = json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32600, "message": why}});
+        return respond(request, 400, reply.to_string(), "application/json");
+    }
+    let rate = agent_rate_set().unwrap_or(AGENT_RATE_DEFAULT);
+    let mut limited = false;
+    let replies: Vec<Value> = calls
+        .iter()
+        .filter_map(|call| {
+            if agent {
+                let refused = {
+                    let mut made = AGENT_CALLS.lock().unwrap_or_else(|e| e.into_inner());
+                    agent_call(&mut made, rate, Instant::now()).err()
+                };
+                if let Some(wait) = refused {
+                    limited = true;
+                    agent_trace(&mcp_named(call), AgentOutcome::Rate);
+                    let why = format!(
+                        "refused: the agent's credential takes at most {rate} calls a minute \
+                         (VEJAS_AGENT_RATE), and the next is taken in {} s; nothing waits \
+                         (ADR-0045)",
+                        (wait.as_millis() as u64).div_ceil(1000).max(1)
+                    );
+                    let id = call.get("id").cloned().unwrap_or(Value::Null);
+                    return Some(json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32000, "message": why}}));
+                }
+            }
+            let (reply, outcome) = mcp_dispatch(root, registry, call);
+            if agent {
+                agent_trace(&mcp_named(call), outcome);
+            }
+            reply
+        })
+        .collect();
+    if batch {
+        if replies.is_empty() {
+            return respond(request, 202, String::new(), "application/json");
+        }
+        return respond(request, 200, Value::Array(replies).to_string(), "application/json");
+    }
+    match replies.into_iter().next() {
+        Some(reply) => respond(request, if limited { 429 } else { 200 }, reply.to_string(), "application/json"),
+        None => respond(request, 202, String::new(), "application/json"),
+    }
+}

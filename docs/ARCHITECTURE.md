@@ -17,7 +17,20 @@ sdk/                      the connector crate, vejas-connector (ADR-0038): what 
   src/dlq.rs, offsets.rs, pull.rs, clock.rs
 core/                     the runtime (Rust, one binary)
   Cargo.toml
-  src/main.rs             supervision, HTTP surface, panel, MCP server, CLI
+  src/main.rs             the start of the process, and the CLI
+  src/units.rs            what runs: the scan, start, replace, reload, connectors' supervisor
+  src/flows.rs, flows/    a flow's loop, the hold, what becomes of a run
+  src/detects.rs          the rules' units
+  src/guard.rs, faults.rs marks, panics, letters written once; test faults
+  src/files.rs            the files of units: paths, fixtures, promotes, refusals
+  src/decide.rs, access.rs proposals; tokens, agents' limits, gates
+  src/travel.rs, canary.rs replay, time travel, canaries
+  src/events.rs, traces.rs recent events and how a value is shown; a trace's view
+  src/http.rs, api.rs, mcp.rs the HTTP server and its routes, flows over HTTP, MCP
+  src/panel.rs, letters.rs the panel's page, secrets' doors, dead letters' doors
+  src/topology.rs         topology, graph, surface, shapes, previews
+  src/provision.rs        generated files, templates, probes
+  src/tests/              the unit tests of these modules
   src/vjs.rs              VejasScript: lexer, parser, interpreter, editing, tests
   src/connectors.rs       what the runtime adds to the connector crate, and the host that records hops
   src/connectors/         what in-process drivers share: HTTP client, child processes, thread pool

@@ -78,7 +78,7 @@ log = "0.4"
 
 [features]
 # Faults a test puts in a detect unit, where the environment says (`faults` in
-# src/main.rs): its engine panics, its store refuses a snapshot. Off by
+# src/faults.rs): its engine panics, its store refuses a snapshot. Off by
 # default, and a build without debug assertions refuses it: no release build
 # and no image has it. CI builds it for e2e/detect-poison.sh alone, in a job of
 # its own, and checks that the release binary and the image's hold none of

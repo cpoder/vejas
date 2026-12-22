@@ -28,9 +28,9 @@
 //!   the tool, the status and the times. Never the payload, the evidence or
 //!   the change.
 //!
-//! This module holds the records and their arithmetic. The runtime (main.rs)
-//! holds the policy: the credentials, each kind's checks, what approving
-//! writes, the audit and the events.
+//! This module holds the records and their arithmetic. The runtime (decide.rs,
+//! access.rs) holds the policy: the credentials, each kind's checks, what
+//! approving writes, the audit and the events.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};

@@ -28,7 +28,7 @@ BIN_A="${BIN_A:-$BIN}"
 [ -x "$BIN_A" ] || { echo "BIN_A: no such program: $BIN_A" >&2; exit 1; }
 
 # The bounds on the ticks come from the code's worst case (sdk/src/lease.rs,
-# the timer driver, the supervisor in core/src/main.rs).
+# the timer driver, the supervisor in core/src/units.rs).
 #
 # kill -9, the longest wait between two ticks around the kill:
 #     1.0 s  the holder's last tick, up to an interval before the kill
