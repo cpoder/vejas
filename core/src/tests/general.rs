@@ -1,0 +1,1132 @@
+#[test]
+fn a_program_is_stateful_when_it_has_a_sequence_window_or_join() {
+    let threshold = "event Order:\n    id: int\n    total: float\n\nstream Big = Order\n    .where(total > 100.0)\n    .emit(id: id)\n";
+    let program = varpulis_engine::Program::compile(threshold).unwrap();
+    assert!(!program_is_stateful(&program), "a filter and an emit keep nothing");
+    let lateral = "event SmbConnect:\n    host: str\n    target: str\n\nevent ServiceStart:\n    host: str\n\nstream Lateral = SmbConnect as smb\n    -> ServiceStart where host == smb.target as svc\n    .within(2m)\n    .emit(to: svc.host)\n";
+    let program = varpulis_engine::Program::compile(lateral).unwrap();
+    assert!(program_is_stateful(&program), "an open sequence is state");
+}
+
+const TIMED: &str = "connector Bus = nats (\n    url: \"x\"\n)\n\n\
+        event Order:\n    id: str\n\n\
+        stream Orders = Order\n    .from(Bus, topic: \"vx.tm.order\")\n\n\
+        stream Beat = timer(1s)\n    .emit(kind: \"beat\", at: timestamp)\n\n\
+        pattern Waited =\n    Order as o\n    -> Beat\n    -> Beat\n    within 1m\n\n\
+        stream Stale = Waited\n    .emit(rule: \"two_beats\", order: o.id)\n";
+
+fn at(ms: i64) -> varpulis_engine::DateTime<varpulis_engine::Utc> {
+    varpulis_engine::DateTime::from_timestamp_millis(1_790_000_000_000 + ms).unwrap()
+}
+
+fn feed(program: &mut varpulis_engine::Program, event_type: &str, id: &str, ms: i64) -> Vec<varpulis_engine::Emit> {
+    let json = format!(r#"{{"id": "{id}", "@timestamp": "{}"}}"#, at(ms).to_rfc3339());
+    program.feed_json(event_type, json.as_bytes()).unwrap()
+}
+
+fn streams(emits: &[varpulis_engine::Emit]) -> Vec<String> {
+    emits.iter().map(|e| match e.to_json().get("order").and_then(|o| o.as_str()) {
+        Some(order) => format!("{}:{order}", e.stream),
+        None => e.stream.clone(),
+    }).collect()
+}
+
+#[test]
+fn a_detect_runs_its_timers_on_the_hosts_clock() {
+    // a timer validates as it runs: the engine alone, without a clock, refuses it
+    assert!(varpulis_engine::Program::check(TIMED).is_err(), "no clock: E102");
+    check_detect(TIMED).unwrap();
+    let mut program = compile_detect(TIMED).unwrap();
+    assert!(program.has_timers());
+    assert!(program_is_stateful(&program));
+    assert_eq!(program.next_deadline(), None, "not started");
+    assert!(program.fire_due(at(0)).unwrap().is_empty(), "the first call starts the schedule");
+    assert_eq!(program.next_deadline(), Some(at(1000)));
+    assert!(feed(&mut program, "Order", "o1", 100).is_empty());
+    assert_eq!(streams(&program.fire_due(at(1000)).unwrap()), ["Beat"]);
+    assert!(feed(&mut program, "Order", "o2", 1100).is_empty());
+    let second = program.fire_due(at(2000)).unwrap();
+    assert_eq!(streams(&second), ["Beat", "Stale:o1"], "o1 has seen two beats, o2 one");
+    assert_eq!(second[0].to_json()["at"], json!(at(2000).timestamp_millis()), "a beat carries its deadline");
+    assert_eq!(program.losses().timer_periods_skipped, 0);
+
+    // a restart mid-period resumes on the schedule the snapshot holds
+    let snap = program.snapshot().unwrap();
+    let mut again = compile_detect(TIMED).unwrap();
+    again.restore(&snap).unwrap();
+    assert_eq!(again.next_deadline(), Some(at(3000)), "on schedule, not from the restart");
+    // late by several periods: one beat, the others counted; o2's second
+    // beat, kept in the snapshot with its open sequence
+    let late = again.fire_due(at(6500)).unwrap();
+    assert_eq!(streams(&late), ["Beat", "Stale:o2"]);
+    assert_eq!(late[0].to_json()["at"], json!(at(6000).timestamp_millis()));
+    assert_eq!(again.losses().timer_periods_skipped, 3, "3, 4 and 5 s were skipped");
+    assert_eq!(again.next_deadline(), Some(at(7000)));
+}
+
+#[test]
+fn a_detect_check_keeps_the_engines_warnings() {
+    // `.partition_by()` after `.window()`: the engine takes it and says so
+    // (W002), and `vpl-check` and `vejas_vpl_check` pass the text on
+    let warned = "event A:\n    k: int\n\nstream S = A\n    .window(1m)\n    .partition_by(k)\n    .aggregate(n: count())\n    .emit(n: n)\n";
+    let warnings = check_detect(warned).unwrap();
+    assert!(warnings.iter().any(|w| w.contains("warning[W002]")), "{warnings:?}");
+    assert_eq!(check_detect(TIMED).unwrap(), Vec::<String>::new(), "no warning, nothing said");
+}
+
+#[test]
+fn a_start_counts_the_streams_a_snapshot_of_another_version_held() {
+    // v1 keeps state for Counts and Seq; v2 changes Counts, drops Seq and
+    // adds Other. Dropping v1's snapshot resets Counts only: Seq is gone,
+    // and Other held nothing before.
+    let v1 = "event A:\n    k: int\n\nstream Counts = A\n    .window(1m)\n    .aggregate(n: count())\n    .emit(n: n)\n\n\
+                  stream Seq = A as a\n    -> A as b\n    .within(1m)\n    .emit(k: b.k)\n";
+    let v2 = "event A:\n    k: int\n\nstream Counts = A\n    .window(2m)\n    .aggregate(n: count())\n    .emit(n: n)\n\n\
+                  stream Other = A\n    .window(1m)\n    .aggregate(m: count())\n    .emit(m: m)\n";
+    let old = compile_detect(v1).unwrap().snapshot().unwrap();
+    let held = stateful_streams(&old).unwrap();
+    assert_eq!(held.into_iter().collect::<Vec<_>>(), ["Counts", "Seq"], "listed with nothing in flight");
+    assert_eq!(reset_streams(&old, &compile_detect(v2).unwrap()), 1);
+    assert_eq!(reset_streams(&old, &compile_detect(v1).unwrap()), 2, "the same streams under another hash");
+    assert_eq!(reset_streams(b"not json", &compile_detect(v2).unwrap()), 2, "every stream v2 keeps state for");
+    assert_eq!(reset_streams(&old, &compile_detect(TIMED).unwrap()), 0, "no stream in common");
+}
+
+#[test]
+fn a_programs_losses_land_on_their_kinds() {
+    // one call cut, five events a filter cannot judge (no `total`), three
+    // events after their window's result, two whose `ts` is no time: each
+    // count under its kind, none alike, so two kinds swapped do not pass
+    let src = "event T:\n    n: int\n    total: float\n\n\
+                   fn f(n: int) -> int:\n    return if n <= 0 then 0 else 1 + f(n - 1)\n\n\
+                   stream Deep = T\n    .emit(v: f(n))\n\n\
+                   stream Big = T\n    .where(total > 100.0)\n    .emit(n: n)\n\n\
+                   stream PerMinute = T\n    .window(1m)\n    .aggregate(c: count())\n    .emit(c: c)\n";
+    let mut program = compile_detect(src).unwrap();
+    for json in [
+        r#"{"n": 1000, "ts": 1790000000000}"#,
+        r#"{"n": 1, "ts": 1790000070000}"#,
+        r#"{"n": 1, "ts": 1790000005000}"#,
+        r#"{"n": 1, "ts": 1790000006000}"#,
+        r#"{"n": 1, "ts": 1790000007000}"#,
+        r#"{"n": 1, "ts": "yesterday", "total": 1.0}"#,
+        r#"{"n": 1, "ts": "today", "total": 1.0}"#,
+    ] {
+        program.feed_json("T", json.as_bytes()).unwrap();
+    }
+    let lost: Vec<(&str, u64)> = program.losses().iter().filter(|(_, n)| *n > 0).collect();
+    assert_eq!(
+        lost,
+        [("filters_without_value", 5), ("calls_cut", 1), ("times_unreadable", 2), ("late_events", 3)]
+    );
+}
+
+#[test]
+fn the_losses_line_names_what_was_lost() {
+    let mut total = metrics::Losses::default();
+    total.runs_dropped = 3;
+    total.late_events = 2;
+    assert_eq!(
+        losses_line(&total),
+        "the engine lost without an error, since start: runs_dropped=3 late_events=2 (see vejas_detect_losses_total)"
+    );
+}
+
+#[test]
+fn every_kind_the_engine_counts_reaches_metrics_topology_the_log_and_the_bus() {
+    // each kind a total of its own, so a kind left out, or two swapped,
+    // shows. The kinds are the engine's (`LossCounters::iter`): one a
+    // later engine adds is checked here with no change to this test
+    let mut i = 0;
+    let total = metrics::Losses::default().zip_with(metrics::Losses::default(), |_, _| {
+        i += 1;
+        i
+    });
+    let kinds: Vec<(&str, u64)> = total.iter().collect();
+    assert!(kinds.iter().any(|(kind, _)| *kind == "values_left_out"), "{kinds:?}");
+    let unit = "detect:every_kind_t";
+    metrics::add_losses(unit, total);
+    let text = metrics::render(&[]);
+    let topology = losses_json(&total);
+    let event = losses_event(unit, &total);
+    let line = losses_line(&total);
+    for (kind, n) in &kinds {
+        let series = format!("vejas_detect_losses_total{{unit=\"{unit}\",kind=\"{kind}\"}} {n}");
+        assert!(text.contains(&series), "/metrics: {series}");
+        assert_eq!(topology[*kind], json!(n), "/topology: {kind}");
+        assert_eq!(event[*kind], json!(n), "the losses event: {kind}");
+        assert!(line.contains(&format!(" {kind}={n} ")), "the log line: {kind}: {line}");
+    }
+    assert_eq!(topology.as_object().map(|o| o.len()), Some(kinds.len()), "/topology holds the kinds only");
+}
+
+#[test]
+fn a_snapshot_an_older_engine_took_restores() {
+    // Taken by engine 9f11a92 from this program after two orders, o1 and
+    // o2, both still waiting for their shipment. That engine wrote each
+    // run's start to the millisecond only; the next one adds the
+    // nanoseconds, and a snapshot without them must still restore.
+    const SHIPPED: &str = "event Order:\n    id: str\nevent Shipment:\n    id: str\n    carrier: str\n\n\
+            pattern Shipped =\n    Order as o\n    -> Shipment where id == o.id as s\n    within 1h\n\n\
+            stream Out = Shipped\n    .emit(order: o.id, carrier: s.carrier)\n";
+    let old = include_bytes!("../testdata/detect-snapshot-9f11a92.json");
+    assert!(!old.windows(13).any(|w| w == b"started_at_ns"), "the fixture is the older format");
+    let ship = |program: &mut varpulis_engine::Program, id: &str, ts: &str| {
+        let json = format!(r#"{{"id": "{id}", "carrier": "rail", "@timestamp": "{ts}"}}"#);
+        program.feed_json("Shipment", json.as_bytes()).unwrap()
+    };
+    let mut program = compile_detect(SHIPPED).unwrap();
+    program.restore(old).unwrap();
+    assert_eq!(streams(&ship(&mut program, "o2", "2026-09-23T09:10:00Z")), ["Out:o2"]);
+    assert_eq!(streams(&ship(&mut program, "o1", "2026-09-23T09:11:00Z")), ["Out:o1"]);
+    assert!(ship(&mut program, "o1", "2026-09-23T09:12:00Z").is_empty(), "o1 closed once");
+    // what this engine writes back carries the nanoseconds, and restores too
+    let mut again = compile_detect(SHIPPED).unwrap();
+    again.restore(old).unwrap();
+    let snap = again.snapshot().unwrap();
+    assert!(snap.windows(13).any(|w| w == b"started_at_ns"));
+    let mut third = compile_detect(SHIPPED).unwrap();
+    third.restore(&snap).unwrap();
+    assert_eq!(streams(&ship(&mut third, "o1", "2026-09-23T09:11:00Z")), ["Out:o1"]);
+}
+
+#[test]
+fn a_first_snapshot_is_a_position_timer_snapshots_can_stand_for() {
+    // first deployment: no consumer yet, so no start, but the first
+    // snapshot recorded the floor of the consumer just made
+    assert_eq!(snapshot_base(None, Some(0), true), (0, true));
+    assert_eq!(snapshot_base(None, Some(41), true), (41, true));
+    // neither: unknown until a message is acked
+    assert_eq!(snapshot_base(None, None, true), (0, false));
+    // a restart at a snapshot's sequence: what is below it
+    assert_eq!(snapshot_base(Some(10), None, true), (9, true));
+    assert_eq!(snapshot_base(Some(10), Some(12), true), (12, true));
+    // timers alone: no position to keep
+    assert_eq!(snapshot_base(None, None, false), (0, true));
+}
+
+#[test]
+fn the_timers_clock_is_read_off_a_snapshot() {
+    let mut program = compile_detect(TIMED).unwrap();
+    assert_eq!(timer_clock_of(&program.snapshot().unwrap()), None, "not started");
+    program.fire_due(at(0)).unwrap();
+    program.fire_due(at(1500)).unwrap();
+    assert_eq!(timer_clock_of(&program.snapshot().unwrap()), Some(at(1500)));
+    assert_eq!(timer_clock_of(b"not json"), None);
+}
+
+#[test]
+fn a_detect_of_timers_alone_compiles() {
+    let beat = "stream Beat = timer(1s)\n    .emit(kind: \"beat\")\n";
+    let program = compile_detect(beat).unwrap();
+    assert!(program.has_timers() && program.sources().is_empty());
+}
+
+#[test]
+fn a_messages_headers_give_its_time_in_the_order_of_adr_0044() {
+    use varpulis_engine::{DateTime, TimeHint};
+    let t = "1790000000000";
+    // no header: the payload's fields, then the arrival time
+    assert_eq!(time_hint(None, None), TimeHint::None);
+    // the record's time comes after the payload's fields
+    assert_eq!(time_hint(Some(t), None), TimeHint::Fallback(at(0)));
+    assert_eq!(time_hint(Some(" 1790000000000 "), Some("payload")), TimeHint::Fallback(at(0)));
+    // a time the operator named a field for comes before them
+    assert_eq!(time_hint(Some(t), Some("field")), TimeHint::Override(at(0)));
+    assert_eq!(time_hint(Some(t), Some(" FIELD ")), TimeHint::Override(at(0)));
+    // garbage is no time, and never an error; the source alone is none
+    for bad in ["", "yesterday", "1.5e12", "1790000000000ms", "2026-09-21T14:13:20Z", "99999999999999999999"] {
+        assert_eq!(time_hint(Some(bad), None), TimeHint::None, "{bad}");
+        assert_eq!(time_hint(Some(bad), Some("field")), TimeHint::None, "{bad}");
+    }
+    assert_eq!(time_hint(None, Some("field")), TimeHint::None);
+    // a record's time below 0 is none, as kafka-in reads Kafka's -1; a
+    // field's is a time all the same
+    assert_eq!(time_hint(Some("-1"), None), TimeHint::None);
+    let day_before = DateTime::from_timestamp_millis(-86_400_000).unwrap();
+    assert_eq!(time_hint(Some("-86400000"), Some("field")), TimeHint::Override(day_before));
+    // past the engine's clocks, years 1677 to 2262, though chrono reads it:
+    // the year 3000, the year 1600, and what chrono cannot read
+    assert!(DateTime::from_timestamp_millis(32_503_680_000_000).is_some());
+    assert_eq!(time_hint(Some("32503680000000"), None), TimeHint::None);
+    assert_eq!(time_hint(Some("32503680000000"), Some("field")), TimeHint::None);
+    assert_eq!(time_hint(Some("-11676096000000"), Some("field")), TimeHint::None);
+    assert_eq!(time_hint(Some(&i64::MAX.to_string()), Some("field")), TimeHint::None);
+}
+
+#[test]
+fn a_sequence_is_judged_on_the_times_a_messages_headers_give() {
+    const BURST: &str = "event Login:\n    user: str\n\nevent Fail:\n    user: str\n\n\
+            stream Burst = Login as l\n    -> Fail where user == l.user as f\n    .within(1m)\n    .emit(user: f.user)\n";
+    // a login then a fail of one user, with these headers: did they match?
+    let pair = |login: &str, fail: &str, times: [Option<&str>; 2], source: Option<&str>| {
+        let mut program = varpulis_engine::Program::compile(BURST).unwrap();
+        let mut emits = Vec::new();
+        for ((event_type, payload), time) in [("Login", login), ("Fail", fail)].into_iter().zip(times) {
+            emits = program.feed_json_with_time(event_type, payload.as_bytes(), time_hint(time, source)).unwrap();
+        }
+        (!emits.is_empty(), program.losses())
+    };
+    let (t0, t30s, t2m, t5m) = (Some("1790000000000"), Some("1790000030000"), Some("1790000120000"), Some("1790000300000"));
+    let bare = r#"{"user": "ana"}"#;
+    // without headers, a payload with no time field is stamped on arrival
+    assert!(pair(bare, bare, [None, None], None).0);
+    // record times two minutes apart do not match, thirty seconds apart do
+    assert!(!pair(bare, bare, [t0, t2m], None).0);
+    assert!(pair(bare, bare, [t0, t30s], None).0);
+    // the payload's @timestamp, ten seconds apart, comes before the record's
+    // time, and after a time read from a field the operator named
+    let stamped = |ms: i64| format!(r#"{{"user": "ana", "@timestamp": "{}"}}"#, at(ms).to_rfc3339());
+    let (first, ten_s_later) = (stamped(0), stamped(10_000));
+    assert!(pair(&first, &ten_s_later, [t0, t5m], None).0);
+    assert!(!pair(&first, &ten_s_later, [t0, t5m], Some("field")).0);
+    // a time field in no accepted form takes the record's time, unmarked,
+    // and is counted apart
+    let unreadable = r#"{"user": "ana", "timestamp": "yesterday"}"#;
+    let (matched, losses) = pair(unreadable, unreadable, [t0, t30s], None);
+    assert!(matched);
+    assert_eq!((losses.times_unreadable_replaced, losses.times_unreadable), (2, 0));
+    assert!(!pair(unreadable, unreadable, [t0, t2m], None).0);
+}
+
+use super::*;
+use serde_json::json;
+
+/// A call's answer, read as the agent reads it.
+fn read_back(answer: String) -> Value {
+    serde_json::from_str(&answer).unwrap()
+}
+
+#[test]
+fn a_source_lists_the_subjects_it_can_publish_as_nats_patterns() {
+    let root = std::env::temp_dir().join(format!("vejas-cgraph-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(root.join("connectors")).unwrap();
+    let write = |name: &str, src: &str| fs::write(root.join("connectors").join(name), src).unwrap();
+    write("open_hook.vjs", "driver \"http-in\"\nPORT = 8787\n");
+    write("shop_hook.vjs", "driver \"http-in\"\nPORT = 8788\nALLOW = [\"shop\"]\n");
+    write("tick.vjs", "driver \"timer\"\nSUBJECT = \"vx.ops.ping\"\nINTERVAL_SECS = 30\n");
+    let graph = connector_graph(&root);
+    let out = |name: &str| graph.iter().find(|c| c["name"] == name).unwrap()["subjects_out"].clone();
+    assert_eq!(out("open_hook"), json!(["vx.>"]), "without ALLOW a webhook reaches any vx subject");
+    assert_eq!(out("shop_hook"), json!(["vx.shop", "vx.shop.>"]), "an ALLOW entry allows itself and below");
+    assert_eq!(out("tick"), json!(["vx.ops.ping"]));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn an_approval_writes_a_file_whole_beside_it_then_over_it() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let root = std::env::temp_dir().join(format!("vejas-whole-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    let path = root.join("route.vjs");
+    fs::write(&path, "LEVEL = 1\n").unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+    let before = fs::metadata(&path).unwrap().ino();
+    write_whole(&path, "LEVEL = 2\n").unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), "LEVEL = 2\n");
+    let meta = fs::metadata(&path).unwrap();
+    assert_ne!(meta.ino(), before, "a new file renamed over the old one, never the old one rewritten in place");
+    assert_eq!(meta.permissions().mode() & 0o777, 0o640, "the file keeps its permissions");
+    let left: Vec<_> = fs::read_dir(&root).unwrap().map(|e| e.unwrap().file_name()).collect();
+    assert_eq!(left, vec![std::ffi::OsString::from("route.vjs")], "nothing is left beside it");
+    // a link stays a link: the file it leads to is written, beside itself
+    fs::create_dir_all(root.join("flows")).unwrap();
+    fs::create_dir_all(root.join("lib")).unwrap();
+    fs::write(root.join("lib/real.vjs"), "LEVEL = 1\n").unwrap();
+    std::os::unix::fs::symlink("../lib/real.vjs", root.join("flows/linked.vjs")).unwrap();
+    write_whole(&root.join("flows/linked.vjs"), "LEVEL = 2\n").unwrap();
+    assert!(fs::symlink_metadata(root.join("flows/linked.vjs")).unwrap().file_type().is_symlink(), "the link is a link");
+    assert_eq!(fs::read_to_string(root.join("lib/real.vjs")).unwrap(), "LEVEL = 2\n", "the file it leads to holds the text");
+    let beside: Vec<_> = fs::read_dir(root.join("lib")).unwrap().map(|e| e.unwrap().file_name()).collect();
+    assert_eq!(beside, vec![std::ffi::OsString::from("real.vjs")], "nothing is left beside the file");
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn an_api_request_reads_its_query_and_its_path_decoded() {
+    let q = parse_query("/api/x?now=2026-03-01T10%3A00%3A00.000Z&q=caf%C3%A9+au+lait&a%20b=1&plus=%2B&ask=what?&&flag");
+    assert_eq!(q["now"], "2026-03-01T10:00:00.000Z", "%3A is a colon");
+    assert_eq!(q["q"], "café au lait", "+ is a space, %C3%A9 the UTF-8 of é");
+    assert_eq!(q["a b"], "1", "a name is decoded as its value is");
+    assert_eq!(q["plus"], "+", "%2B is a plus");
+    assert_eq!(q["ask"], "what?", "a ? after the first one stays in its value");
+    assert_eq!(q["flag"], "", "a name without = has an empty value");
+    assert_eq!(parse_query("/api/x"), json!({}));
+
+    let root = std::env::temp_dir().join(format!("vejas-api-decoded-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(root.join("flows")).unwrap();
+    fs::write(
+        root.join("flows").join("get_order.vjs"),
+        "# flow: get_order\napi \"GET /orders/{id}\"\nrespond 200, {id: id}\n",
+    )
+    .unwrap();
+    let (_, params) = match_api_route(&root, "GET", "orders/a%20b%2Fc").unwrap();
+    assert_eq!(params, vec![("id".to_string(), "a b/c".to_string())], "an encoded / stays inside its parameter");
+    assert!(match_api_route(&root, "GET", "%6Frders/1").is_some(), "a literal segment is matched decoded");
+    assert!(match_api_route(&root, "GET", "orders/a/c").is_none(), "a / as sent separates segments");
+    let _ = fs::remove_dir_all(&root);
+}
+
+// NOTE: TRACES is process-global and tests run in parallel — every test
+// must use its own unique flow name.
+
+#[test]
+fn replay_literal_diffs_on_traced_events() {
+    let root = std::env::temp_dir().join(format!("vejas-replay-{}", std::process::id()));
+    std::fs::create_dir_all(root.join("flows")).unwrap();
+    std::fs::write(
+        root.join("flows").join("replay_probe.vjs"),
+        "source \"vx.rp.test\"\nTH = 500\nif amount > TH:\n  emit \"vx.out\", {a: amount}\nend\n",
+    )
+    .unwrap();
+    record_trace("flow:replay_probe", "vx.rp.test", true, None, vec!["vx.out".into()], "{}".into(), Some(json!({"amount": 700})), None, None);
+    record_trace("flow:replay_probe", "vx.rp.test", true, None, vec![], "{}".into(), Some(json!({"amount": 300})), None, None);
+    let diff = read_back(replay_literal(&root, "flows/replay_probe.vjs", "TH", "-", &json!(200), 20).unwrap());
+    assert_eq!(diff["events"], 2);
+    // 700 emitted before and after; 300 emits only after the change
+    assert_eq!(diff["changed"], 1);
+    let changed: Vec<&Value> = diff["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["changed"] == true)
+        .collect();
+    assert_eq!(changed.len(), 1);
+    assert_eq!(changed[0]["before"]["emits"].as_array().unwrap().len(), 0);
+    assert_eq!(changed[0]["after"]["emits"].as_array().unwrap().len(), 1);
+    // nothing was written: the file still holds the original threshold
+    let src = std::fs::read_to_string(root.join("flows").join("replay_probe.vjs")).unwrap();
+    assert!(src.contains("TH = 500"));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn an_api_flow_takes_its_body_as_sent() {
+    assert_eq!(api_event(b"", false), Ok(Value::Null));
+    assert_eq!(api_event(b" \n", false), Ok(Value::Null));
+    assert_eq!(api_event(b"[1,2]", false), Ok(json!([1, 2])));
+    assert_eq!(api_event(b"\"x\"", false), Ok(json!("x")));
+    let e = api_event(b"a=1&b=2", false).unwrap_err();
+    assert!(e.starts_with("the request's body is not JSON: "), "{e}");
+    // a flow that reads `unreadable` takes it
+    let got = api_event(b"a=1&b=2", true).unwrap();
+    assert_eq!((&got["unreadable"]["text"], &got["unreadable"]["base64"]), (&json!("a=1&b=2"), &Value::Null));
+    assert!(got["unreadable"]["error"].as_str().is_some_and(|e| !e.is_empty()));
+    // bytes that are not UTF-8 come in base64, and only so
+    let got = api_event(&[0xff, 0xfe], true).unwrap();
+    assert_eq!((&got["unreadable"]["base64"], &got["unreadable"]["text"]), (&json!("//4="), &Value::Null));
+    // nor are UTF-16's, whose NULs are UTF-8 all the same
+    let got = api_event(b"p\0w\0=\0x\0", true).unwrap();
+    assert_eq!((&got["unreadable"]["base64"], &got["unreadable"]["text"]), (&json!("cAB3AD0AeAA="), &Value::Null));
+}
+
+#[test]
+fn an_api_flow_sees_no_header_that_carries_a_credential() {
+    let credentials = [
+        "Authorization", "Authentication", "Proxy-Authorization", "Cookie", "Cookie2", "X-Api-Key", "X-Amzn-Oidc-Accesstoken",
+        "X-Amzn-Oidc-Data", "Cf-Access-Jwt-Assertion", "X-Goog-Iap-Jwt-Assertion", "Ocp-Apim-Subscription-Key", "X-Functions-Key",
+        "X-Access-Key", "X-CSRFToken", "X-Session-Id", "X-AuthToken", "X-AccessToken", "X-RefreshToken", "X-SessionToken",
+        "X-Hub-Signature-256", "X-Shopify-Hmac-Sha256",
+    ];
+    let mut headers: Vec<(String, String)> = credentials.iter().map(|name| (name.to_string(), "cred-HDR".to_string())).collect();
+    let others = [("Content-Type", "application/json"), ("X-Request-ID", "rq-1"), ("X-Github-Event", "push"), ("X-Tenant", "t1"), ("Accept", "a"), ("accept", "b")];
+    headers.extend(others.map(|(name, value)| (name.to_string(), value.to_string())));
+    let prog = vjs::parse("# flow: hook\napi \"POST /hook\"\nAPI_HEADERS = [\"X-Github-Event\"]\nrespond 200, {}\n").unwrap();
+    assert_eq!(api_headers_wanted(&prog), ["X-Github-Event"]);
+    // each credential asked for too: withheld all the same
+    let mut wanted = api_headers_wanted(&prog);
+    wanted.extend(credentials.iter().map(|name| name.to_ascii_lowercase()));
+    // camelCase that tells in the flow's spelling only
+    let camel = [("x-mfacode".to_string(), "cred-HDR".to_string())];
+    let (seen_camel, withheld_camel) = request_headers(&camel, &["X-MfaCode".into()]);
+    assert_eq!((seen_camel, withheld_camel), (json!({}), vec!["x-mfacode".to_string()]));
+    let (seen, withheld) = request_headers(&headers, &wanted);
+    assert_eq!(seen, json!({"content-type": "application/json", "x-request-id": "rq-1", "x-github-event": "push", "accept": "a, b"}));
+    assert_eq!(withheld.len(), credentials.len());
+    // unasked, only those that say what the request is
+    assert_eq!(request_headers(&headers, &[]).0, json!({"content-type": "application/json", "x-request-id": "rq-1", "accept": "a, b"}));
+    // whatever their case, and whichever part names the credential
+    for name in [
+        "X-PassWord", "X-PassWd", "X-Db-PassWord", "x-pin", "X-Mfa-Code", "X-MfaCode", "X-Totp", "Dpop", "X-Passphrase", "X-Bearer",
+        "X-Auth-Code", "x-authcode", "X-Auth-Hash", "x-auth-nonce", "X-Idempotency-Secret", "X-Auth-Request-Access-Token",
+    ] {
+        assert!(header_carries_credential(name), "{name}");
+    }
+    // the name of a key, a key that names an event or a route, a dedupe
+    // key, who a proxy says the caller is
+    for name in [
+        "X-Key-Id", "X-Signing-Key-Name", "X-Event-Key", "X-Routing-Key", "I-Twilio-Idempotency-Token", "X-Idempotency-Key",
+        "X-IdempotencyKey", "Idempotency-Key", "X-Authenticated-User-Email", "Cf-Access-Authenticated-User-Email",
+        "X-Auth-Request-User", "X-Auth-Request-Email", "X-Author", "X-Github-Event",
+    ] {
+        assert!(!header_carries_credential(name), "{name}");
+    }
+    // two spellings of one name, one of which reads as a credential
+    let twice = [("X-MfaCode".to_string(), "mfa-camel".to_string()), ("x-mfacode".to_string(), "mfa-lower".to_string())];
+    assert_eq!(request_headers(&twice, &["x-mfacode".into()]), (json!({}), vec!["x-mfacode".to_string()]));
+    let lower = [("x-mfacode".to_string(), "mfa-lower".to_string())];
+    assert_eq!(request_headers(&lower, &["x-mfacode".into(), "X-MfaCode".into()]).0, json!({}));
+    // the record masks what the flow named, and says what it was not given
+    let request = json!({"method": "POST", "headers": seen});
+    let recorded = request_recorded(&request, &withheld);
+    assert_eq!(recorded["headers"]["x-github-event"], record::MASKED);
+    assert_eq!((&recorded["headers"]["x-request-id"], &recorded["headers"]["accept"]), (&json!("rq-1"), &json!("a, b")));
+    assert!(recorded["headers"].get("x-functions-key").is_none());
+    assert!(recorded["withheld_headers"].as_array().unwrap().contains(&json!("x-functions-key")));
+    assert!(request_recorded(&request, &[]).get("withheld_headers").is_none());
+    assert_eq!(request["headers"]["x-github-event"], "push", "the flow gets it as sent");
+}
+
+#[test]
+fn a_replay_leaves_out_the_events_whose_calls_are_not_recorded() {
+    let root = std::env::temp_dir().join(format!("vejas-replay-calls-{}", std::process::id()));
+    std::fs::create_dir_all(root.join("flows")).unwrap();
+    std::fs::create_dir_all(root.join("services")).unwrap();
+    std::fs::write(
+        root.join("services").join("get_limit.vjs"),
+        "driver \"http-rpc\"\nURL = \"http://127.0.0.1:9/limits/{id}\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("flows").join("replay_calls.vjs"),
+        "source \"vx.rc.test\"\nLIMIT = 100\no = invoke get_limit(id: event.id)\nif o.body.n > LIMIT:\n  emit \"vx.out\", {n: o.body.n}\nend\n",
+    )
+    .unwrap();
+    record_trace("flow:replay_calls", "vx.rc.test", true, None, vec![], "{}".into(), Some(json!({"id": "A"})), None, None);
+    record_trace("flow:replay_calls", "vx.rc.test", true, None, vec![], "{}".into(), Some(json!({"id": "B"})), None, None);
+    let diff = read_back(replay_literal(&root, "flows/replay_calls.vjs", "LIMIT", "-", &json!(10), 20).unwrap());
+    // two refusals of the same call do not read as "unchanged"
+    assert_eq!((&diff["events"], &diff["changed"], &diff["not_recorded"]), (&json!(2), &json!(0), &json!(2)), "{diff}");
+    assert_eq!(diff["results"][0]["before"]["not_recorded"], "get_limit(id: \"B\")");
+    // a candidate that calls with other arguments changes what the event does
+    std::fs::write(
+        root.join("flows").join("replay_args.vjs"),
+        "source \"vx.ra.test\"\nPREFIX = \"\"\no = invoke get_limit(id: f\"{PREFIX}{event.id}\")\nemit \"vx.out\", {n: o.body.n}\n",
+    )
+    .unwrap();
+    record_trace("flow:replay_args", "vx.ra.test", true, None, vec![], "{}".into(), Some(json!({"id": "A"})), None, None);
+    let diff = read_back(replay_literal(&root, "flows/replay_args.vjs", "PREFIX", "-", &json!("X-"), 20).unwrap());
+    assert_eq!((&diff["events"], &diff["changed"], &diff["not_recorded"]), (&json!(1), &json!(1), &json!(0)), "{diff}");
+    // and one that fails before its call, or calls another service
+    let call = |c: &str| json!({"emits": [], "error": "e", "not_recorded": c});
+    let failed = json!({"emits": [], "error": "get_limit: the argument idd appears nowhere in its URL"});
+    assert_eq!(compared(&call("get_limit(id: \"A\")"), &call("get_limit(id: \"A\")")), None);
+    assert_eq!(compared(&call("get_limit(id: \"A\")"), &failed), Some(true));
+    assert_eq!(compared(&failed, &call("get_limit(id: \"A\")")), Some(true));
+    assert_eq!(compared(&call("get_limit(id: \"A\")"), &call("get_cap(id: \"A\")")), Some(true));
+    // runs that call nothing are compared as before
+    assert_eq!(compared(&json!({"emits": []}), &json!({"emits": [1]})), Some(true));
+    assert_eq!(compared(&json!({"emits": []}), &json!({"emits": []})), Some(false));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_script_belongs_to_the_project_that_holds_its_folder() {
+    let root = std::env::temp_dir().join(format!("vejas-project-{}", std::process::id()));
+    for dir in ["flows", "services", "packages/billing/flows"] {
+        std::fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    let root = root.canonicalize().unwrap();
+    for script in ["flows/a.vjs", "services/b.vjs", "packages/billing/flows/c.vjs"] {
+        std::fs::write(root.join(script), "").unwrap();
+        assert_eq!(project_of(&root.join(script)), root, "{script}");
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn provision_renders_checks_and_guards() {
+    let root = std::env::temp_dir().join(format!("vejas-prov-{}", std::process::id()));
+    let t = root.join("templates").join("demo");
+    std::fs::create_dir_all(t.join("connectors")).unwrap();
+    std::fs::write(t.join("package.vjs"), "ENABLED = true\nEXPORTS = []\n").unwrap();
+    std::fs::write(
+        t.join("connectors").join("hb.vjs"),
+        "# connector: hb\ndriver \"timer\"\nSUBJECT = \"vx.${tenant_slug}.ping\"\nINTERVAL_SECS = 300\nPAYLOAD = {origin: \"${origin}\"}\n",
+    )
+    .unwrap();
+    let registry: Registry = Arc::new(Mutex::new(HashMap::new()));
+    let mut params = serde_json::Map::new();
+    params.insert("origin".into(), json!("acme"));
+    let out = provision(&registry, &root, "demo", "acme_it", &params, false).unwrap();
+    assert_eq!(out["ok"], true);
+    let rendered =
+        std::fs::read_to_string(root.join("packages/acme_it/connectors/hb.vjs")).unwrap();
+    assert!(rendered.contains("vx.acme_it.ping"));
+    assert!(rendered.contains("\"acme\""));
+    // create-only by default; force overwrites
+    assert!(provision(&registry, &root, "demo", "acme_it", &params, false)
+        .unwrap_err()
+        .contains("already exists"));
+    assert!(provision(&registry, &root, "demo", "acme_it", &params, true).is_ok());
+    // missing param -> loud refusal, nothing written
+    let empty = serde_json::Map::new();
+    assert!(provision(&registry, &root, "demo", "fresh_t", &empty, false)
+        .unwrap_err()
+        .contains("missing param"));
+    assert!(!root.join("packages/fresh_t").exists());
+    // injection guard: a value that could escape a string literal is refused
+    let mut evil = serde_json::Map::new();
+    evil.insert("origin".into(), json!("x\"\nCMD = \"rm -rf /\""));
+    assert!(provision(&registry, &root, "demo", "evil_t", &evil, false)
+        .unwrap_err()
+        .contains("forbidden characters"));
+    // slug and template names are pinned
+    assert!(provision(&registry, &root, "demo", "../oops", &params, false).is_err());
+    assert!(provision(&registry, &root, "../etc", "okslug", &params, false).is_err());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn guard_path_accepts_absolute_only_under_root() {
+    // Real temp root — the symlink defense resolves paths, so it needs real
+    // files, not a string-only fake root.
+    let root = std::env::temp_dir().join(format!("vejas-gp-{}", std::process::id()));
+    std::fs::create_dir_all(root.join("flows")).unwrap();
+    std::fs::write(root.join("flows").join("x.vjs"), "source \"vx.a\"\n").unwrap();
+
+    // legit file, relative and absolute-under-root (panel round-trip)
+    assert!(guard_path(&root, "flows/x.vjs").is_some());
+    assert!(guard_path(&root, root.join("flows/x.vjs").to_str().unwrap()).is_some());
+    // a not-yet-existing file under an allowed dir (a write) is allowed
+    assert!(guard_path(&root, "flows/new.vjs").is_some());
+    // string escapes still rejected
+    assert!(guard_path(&root, "/etc/passwd").is_none());
+    // a folder's name is a whole component, not a prefix
+    for beside in ["flows_old/a.vjs", "services.json", "connectors-prod.json", "packagesx/p/package.vjs", "flows"] {
+        assert!(guard_path(&root, beside).is_none(), "{beside}");
+    }
+    std::fs::create_dir_all(root.join("packages/p/services")).unwrap();
+    assert!(guard_path(&root, "packages/p/services/s.vjs").is_some());
+    assert!(guard_path(&root, "flows/../secrets.json").is_none());
+
+    // F1: a symlink that ESCAPES root is rejected (arbitrary read/write hole)
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let outside = std::env::temp_dir().join(format!("vejas-gp-out-{}", std::process::id()));
+        std::fs::write(&outside, "SECRET").unwrap();
+        symlink(&outside, root.join("flows").join("evil.vjs")).unwrap();
+        assert!(
+            guard_path(&root, "flows/evil.vjs").is_none(),
+            "a symlink escaping root must be refused (F1)"
+        );
+        // a symlink that stays WITHIN root is harmless and allowed
+        symlink(root.join("flows").join("x.vjs"), root.join("flows").join("inner.vjs")).unwrap();
+        assert!(guard_path(&root, "flows/inner.vjs").is_some());
+        let _ = std::fs::remove_file(&outside);
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn write_gate_classifies_methods() {
+    use tiny_http::Method;
+    // reads stay open …
+    assert!(is_read_method(&Method::Get));
+    assert!(is_read_method(&Method::Head));
+    // … every other verb is a mutation → gated (Finding A: not just POST).
+    assert!(!is_read_method(&Method::Post));
+    assert!(!is_read_method(&Method::Put));
+    assert!(!is_read_method(&Method::Patch));
+    assert!(!is_read_method(&Method::Delete));
+}
+
+#[test]
+fn flow_emits_detects_bus_writers() {
+    // Finding A (volet-2) + A'/A'': a read-method /api flow that writes the bus
+    // — directly (emit) or via a service invoke — must be gated; a pure
+    // respond-only read is not.
+    let root = std::env::temp_dir().join(format!("vejas-emits-{}", std::process::id()));
+    std::fs::create_dir_all(root.join("flows")).unwrap();
+    let w = |name: &str, body: &str| std::fs::write(root.join("flows").join(name), body).unwrap();
+    w("audit.vjs", "api \"GET /thing\"\nemit \"vx.audit.read\", {who: \"x\"}\nrespond 200, {ok: true}\n");
+    w("read.vjs", "api \"GET /thing\"\nrespond 200, {ok: true}\n");
+    // A': a DYNAMIC subject (lowercase local, invisible to emit_subjects).
+    w("dyn.vjs", "api \"GET /thing\"\ns = \"vx.leak\"\nemit s, {x: 1}\nrespond 200, {ok: true}\n");
+    // A'': invoke of a service (which may emit) — statement-level, in a respond
+    // arg, and nested in a dict value. All are invisible to emit_subjects and
+    // (for the nested one) to prog.invokes, yet all can write the bus.
+    w("inv_stmt.vjs", "api \"GET /thing\"\ninvoke notify(m: 1)\nrespond 200, {ok: true}\n");
+    w("inv_respond.vjs", "api \"GET /thing\"\nrespond 200, invoke notify(m: 1)\n");
+    w("inv_nested.vjs", "api \"GET /thing\"\nx = {a: invoke notify(m: 1)}\nrespond 200, {ok: true}\n");
+
+    assert!(flow_writes_bus(&root, "flows/audit.vjs"), "a literal emit writes the bus");
+    assert!(!flow_writes_bus(&root, "flows/read.vjs"), "a respond-only flow is a pure read");
+    // the dynamic-subject emitter has an EMPTY emit_subjects yet MUST gate (A')
+    let dyn_prog = vjs::parse(&std::fs::read_to_string(root.join("flows").join("dyn.vjs")).unwrap()).unwrap();
+    assert!(dyn_prog.emit_subjects.is_empty(), "dynamic subject is invisible to emit_subjects");
+    assert!(flow_writes_bus(&root, "flows/dyn.vjs"), "a dynamic-subject emit still writes the bus (A')");
+    // invoke in any position writes the bus (A''); the nested case is invisible
+    // even to prog.invokes (statement-level static list).
+    assert!(flow_writes_bus(&root, "flows/inv_stmt.vjs"), "a statement invoke can emit (A'')");
+    assert!(flow_writes_bus(&root, "flows/inv_respond.vjs"), "an invoke in a respond arg can emit (A'')");
+    let nested = vjs::parse(&std::fs::read_to_string(root.join("flows").join("inv_nested.vjs")).unwrap()).unwrap();
+    assert!(nested.invokes.is_empty(), "a nested invoke is invisible to prog.invokes");
+    assert!(flow_writes_bus(&root, "flows/inv_nested.vjs"), "an invoke nested in a value can emit (A'')");
+    // a path escaping root resolves to no flow → treated as non-emitting (the
+    // top-level method gate and guard_path already bar it from running).
+    assert!(!flow_writes_bus(&root, "/etc/passwd"));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn surface_includes_connector_manifests() {
+    let root = std::env::temp_dir().join(format!("vejas-surf-{}", std::process::id()));
+    std::fs::create_dir_all(root.join("connectors")).unwrap();
+    std::fs::write(
+        root.join("connectors").join("surf_probe.vjs"),
+        "# connector: surf_probe\ndriver \"timer\"\nSUBJECT = \"vx.surf.probe\"\nINTERVAL_SECS = 30\n",
+    )
+    .unwrap();
+    let v = surface_json(&root);
+    let entries: Vec<&Value> = v
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["file"].as_str().unwrap_or("").ends_with("surf_probe.vjs"))
+        .collect();
+    assert_eq!(entries.len(), 2, "SUBJECT + INTERVAL_SECS");
+    for e in &entries {
+        assert_eq!(e["connector"], true);
+        assert_eq!(e["driver"], "timer");
+        assert_eq!(e["driver_kind"], "source:interval");
+    }
+    assert!(entries.iter().any(|e| e["name"] == "SUBJECT"));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_replay_sends_letters_back_in_the_order_their_events_came() {
+    // newest first, as dlq_list reads them: the message 41 died after a
+    // replay, 30 and 12 once each, and an emit's letter names no message
+    let letters = vec![
+        json!({"seq": 9, "original_seq": 41}),
+        json!({"seq": 8, "emit": true}),
+        json!({"seq": 7, "original_seq": 12}),
+        json!({"seq": 6, "original_seq": 30}),
+        json!({"seq": 5, "emit": true}),
+    ];
+    let order: Vec<u64> = in_bus_order(letters).iter().filter_map(|l| l["seq"].as_u64()).collect();
+    assert_eq!(order, vec![7, 6, 9, 5, 8]);
+}
+
+#[test]
+fn what_pages_and_agents_are_shown_of_the_bus_is_masked() {
+    crate::secrets::hand_out("hooks-s3cr3t-T0K3N-7f1");
+    record_trace_full(
+        "connector:mask_probe",
+        "vx.mask.out",
+        false,
+        Some("POST https://hooks.example/hooks-s3cr3t-T0K3N-7f1 failed: 500".into()),
+        vec![],
+        r#"{"id":7,"password":"hunter2","header":{"name":"Authorization","value":"Bearer abc"}}"#.into(),
+        Some(json!({"id": 7, "password": "hunter2"})),
+        Some(r#"{"echo":"hooks-s3cr3t-T0K3N-7f1"}"#.into()),
+        None,
+        Some(bus::Delivery { delivered: 2, stream_seq: 41, replay_of: None, stored: None }),
+    );
+    let out = events_json(Some("connector:mask_probe"));
+    for leak in ["hunter2", "Bearer abc", "hooks-s3cr3t-T0K3N-7f1"] {
+        assert!(!out.contains(leak), "{leak} in {out}");
+    }
+    let v: Value = serde_json::from_str(&out).unwrap();
+    let hop = &v["events"][0];
+    assert!(hop["preview"].as_str().unwrap().contains(r#""id":7"#), "{hop}");
+    assert!(hop["error"].as_str().unwrap().starts_with("POST https://hooks.example/"), "{hop}");
+    // what a page finds an event by stays as it was
+    assert_eq!(hop["flow"], "connector:mask_probe");
+    assert_eq!(hop["subject"], "vx.mask.out");
+    assert_eq!((hop["stream_seq"].as_u64(), hop["attempt"].as_u64()), (Some(41), Some(2)));
+
+    // a dead letter: its payload and its error; its sequence and unit stay
+    let letters = as_shown(json!({"dead_letters": [{
+        "seq": 12, "unit": "flow:orders", "original_seq": 40, "attempts": 5,
+        "original_subject": "vx.orders",
+        "payload": r#"{"order":1,"api_key":"k-123456","note":"hooks-s3cr3t-T0K3N-7f1"}"#,
+        "last_error": "refused: hooks-s3cr3t-T0K3N-7f1",
+    }]}));
+    let shown = letters.to_string();
+    for leak in ["k-123456", "hooks-s3cr3t-T0K3N-7f1"] {
+        assert!(!shown.contains(leak), "{leak} in {shown}");
+    }
+    let letter = &letters["dead_letters"][0];
+    assert_eq!((letter["seq"].as_u64(), letter["original_seq"].as_u64()), (Some(12), Some(40)));
+    assert_eq!(letter["unit"], "flow:orders");
+    assert!(letter["payload"].as_str().unwrap().contains(r#""order":1"#), "{letter}");
+
+    // what a dead letter kept beside its payload (ADR-0042): a header
+    // whose value a secret store handed out, one named as a credential,
+    // one in camelCase, one a payload's key masks do not know
+    let carried = json!({
+        "key": "k-1",
+        "headers": {
+            "x-trace-note": "hooks-s3cr3t-T0K3N-7f1",
+            "Authorization": "Bearer up-111",
+            "xApiKey": "camel-222",
+            "Cookie": "sess=333",
+            "x-correlation-id": "c-1",
+        },
+        "time": 5,
+        "id": "VEJAS:1:0:flow:a:00000000000000aa",
+    });
+    let letters = as_shown(json!({"dead_letters": [{"seq": 14, "payload": "{}", "carried": carried.clone()}]}));
+    let shown = letters.to_string();
+    for leak in ["hooks-s3cr3t-T0K3N-7f1", "up-111", "camel-222", "sess=333"] {
+        assert!(!shown.contains(leak), "{leak} in {shown}");
+    }
+    let kept = &letters["dead_letters"][0]["carried"];
+    assert_eq!(kept["headers"]["x-correlation-id"], "c-1", "{kept}");
+    assert_eq!((kept["key"].as_str(), kept["time"].as_i64()), (Some("k-1"), Some(5)));
+    // a public page is shown none of its headers and not its key (ADR-0041)
+    let public = record::shown().carried(&carried, true);
+    assert!(public.get("headers").is_none() && public.get("key").is_none() && public["time"] == 5, "{public}");
+    // a shown run's emit options are masked the same way
+    let replay = as_shown(json!({"results": [{"before": {"emits": [{"subject": "vx.a", "payload": {},
+        "options": {"headers": {"Cookie": "sess=444", "x-request-id": "r-1"}}}]}}]}));
+    let options = &replay["results"][0]["before"]["emits"][0]["options"];
+    assert!(!replay.to_string().contains("sess=444") && options["headers"]["x-request-id"] == "r-1", "{replay}");
+
+    // a shadow replay's results, and a proposal that changes a credential
+    let replay = as_shown(json!({"results": [{"seq": 3, "preview": "{\"token\":\"t-998877\"}",
+        "before": {"emits": [{"subject": "vx.a", "payload": {"secret": "s-1"}}], "error": null}}]}));
+    let shown = replay.to_string();
+    assert!(!shown.contains("t-998877") && !shown.contains("s-1"), "{shown}");
+    assert_eq!(replay["results"][0]["before"]["emits"][0]["subject"], "vx.a");
+    // a proposal: its evidence is masked, the change it proposes is not
+    let candidate = "password = event.password\nemit \"vx.a\" { password }\n";
+    let proposals = proposals_shown(vec![json!({"id": "p1", "kind": "version",
+        "payload": {"file": "flows/a.vjs", "candidate": candidate},
+        "evidence": {"results": [{"seq": 3, "after": {"emits": [{"subject": "vx.a", "payload": {"password": "pw-4455"}}]}}]}})]);
+    assert!(!proposals[0]["evidence"].to_string().contains("pw-4455"), "{}", proposals[0]);
+    assert_eq!(proposals[0]["payload"]["candidate"], candidate);
+    assert_eq!(proposals[0]["id"], "p1");
+
+    // a letter past 16 KB is shown as its start, as the record keeps one
+    let big = format!(r#"{{"api_key":"k-998877","blob":"{}"}}"#, "x".repeat(40_000));
+    let letters = as_shown(json!({"dead_letters": [{"seq": 13, "payload": big}]}));
+    let payload = letters["dead_letters"][0]["payload"].as_str().unwrap();
+    assert!(payload.len() < 17_000 && payload.ends_with('…'), "{}", payload.len());
+    assert!(!payload.contains("k-998877") && payload.contains("<masked>"), "{}", &payload[..60]);
+}
+
+#[test]
+fn a_dead_letter_cut_to_fit_loses_the_start_of_a_value_it_ends_in() {
+    let value = "Kd38-late-letter-0038";
+    crate::secrets::hand_out(value);
+    // a text cut to fit the letter, well under what the record keeps of one
+    let cut = json!({"dead_letters": [{"seq": 15, "payload": "seen Kd38-late-le", "cut": true}]});
+    let payload = as_shown(cut)["dead_letters"][0]["payload"].as_str().unwrap().to_string();
+    assert!(!payload.contains("Kd38") && payload.ends_with('…'), "{payload}");
+}
+
+#[test]
+fn the_call_a_shown_run_could_not_make_is_masked() {
+    let value = "Kn39-late-call-0039";
+    crate::secrets::hand_out(value);
+    let result = json!({"before": {"emits": [], "error": null, "not_recorded": "get_limit(id: \"Kn39-late-call-0039\")"}});
+    let shown = as_shown(result).to_string();
+    assert!(!shown.contains("Kn39"), "{shown}");
+}
+
+#[test]
+fn a_shadow_run_never_reads_a_credential_of_a_real_event() {
+    let root = std::env::temp_dir().join(format!("vejas-shadow-mask-{}", std::process::id()));
+    std::fs::create_dir_all(root.join("flows")).unwrap();
+    std::fs::write(
+        root.join("flows").join("rename_probe.vjs"),
+        "source \"vx.rn.test\"\nTH = 1\nif n > TH:\n  emit \"vx.out\", {pw: password, h: headers}\nend\n",
+    )
+    .unwrap();
+    let event = json!({"n": 5, "password": "pw-rename-7731", "headers": [{"name": "Authorization", "value": "Bearer rn-55"}]});
+    record_trace("flow:rename_probe", "vx.rn.test", true, None, vec![], "{}".into(), Some(event), None, None);
+    let diff = read_back(replay_literal(&root, "flows/rename_probe.vjs", "TH", "-", &json!(2), 20).unwrap());
+    let shown = diff.to_string();
+    // a name no mask reads would carry it out: it never enters the run
+    assert!(!shown.contains("pw-rename-7731") && !shown.contains("rn-55"), "{shown}");
+    assert_eq!(diff["results"][0]["after"]["emits"][0]["payload"]["pw"], "<masked>", "{shown}");
+    // and the result names what the run read hidden
+    assert_eq!(diff["results"][0]["hidden"], json!(["headers[0].value", "password"]), "{shown}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_replay_reads_flags_and_numbers_and_names_what_it_did_not_see() {
+    let root = std::env::temp_dir().join(format!("vejas-shadow-branch-{}", std::process::id()));
+    std::fs::create_dir_all(root.join("flows")).unwrap();
+    let flow = |name: &str, cond: &str| {
+        let src = format!("source \"vx.{name}.test\"\nTH = 10\nif {cond}:\n  emit \"vx.out\", {{id: id}}\nend\n");
+        std::fs::write(root.join("flows").join(format!("{name}.vjs")), src).unwrap();
+        let event = json!({"id": 4, "amount": 30, "password_expired": true, "auth_level": 30, "auth_type": "sso"});
+        record_trace(&format!("flow:{name}"), &format!("vx.{name}.test"), true, None, vec![], "{}".into(), Some(event), None, None);
+        read_back(replay_literal(&root, &format!("flows/{name}.vjs"), "TH", "-", &json!(50), 20).unwrap())
+    };
+    // a flag named like a credential and a plain number: read as live, so
+    // event 4, sent with TH = 10, would not be with TH = 50
+    let diff = flow("shadow_flags", "amount > TH and password_expired");
+    assert_eq!(diff["changed"], 1, "{diff}");
+    // the fields it hides are ones this flow does not read: none named
+    assert!(diff["results"][0].get("hidden").is_none(), "{diff}");
+    // a number named as a credential is not read, and the answer says so
+    let diff = flow("shadow_level", "auth_level > TH");
+    let _ = std::fs::remove_dir_all(&root);
+    assert_eq!((&diff["changed"], &diff["results"][0]["hidden"]), (&json!(0), &json!(["auth_level"])), "{diff}");
+}
+
+#[test]
+fn a_golden_case_keeps_no_credential_of_its_event() {
+    let root = std::env::temp_dir().join(format!("vejas-golden-mask-{}", std::process::id()));
+    std::fs::create_dir_all(root.join("flows")).unwrap();
+    std::fs::write(
+        root.join("flows").join("golden_probe.vjs"),
+        "source \"vx.gp.test\"\nemit \"vx.out\", {id: id, pw: password}\n",
+    )
+    .unwrap();
+    let event = json!({"id": 3, "password": "pw-golden-4417"});
+    record_trace("flow:golden_probe", "vx.gp.test", true, None, vec![], "{}".into(), Some(event), None, None);
+    let events: Value = serde_json::from_str(&events_json(Some("flow:golden_probe"))).unwrap();
+    let seq = events["events"][0]["seq"].as_u64().unwrap();
+    let out = golden_from_event(&root, "flow:golden_probe", seq).unwrap();
+    let case = std::fs::read_to_string(root.join("tests").join("vjs").join(out["case"].as_str().unwrap())).unwrap();
+    assert!(!case.contains("pw-golden-4417") && case.contains("<masked>"), "{case}");
+    assert_eq!((&out["expect_emits"], &out["hidden"]), (&json!(1), &json!(["password"])), "{out}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn an_event_too_deep_to_read_leaves_the_others_their_shape() {
+    let mut deep = json!("leaf");
+    for _ in 0..120 {
+        deep = json!({ "d": deep });
+    }
+    let shown = as_shown(json!({"results": [{"after": {"error": null, "emits": [
+        {"subject": "vx.a", "payload": deep}, {"subject": "vx.b", "payload": {"id": 1}}]}}]}));
+    let emits = &shown["results"][0]["after"]["emits"];
+    assert!(emits.is_array(), "{emits}");
+    assert_eq!((emits[0]["subject"].as_str(), emits[0]["payload"].as_str()), (Some("vx.a"), Some("<secret>")));
+    assert_eq!(emits[1]["payload"], json!({"id": 1}));
+}
+
+#[test]
+fn events_json_strips_the_full_event() {
+    record_trace("flow:strip_probe", "vx.sp.test", true, None, vec![], "{\"a\":1}".into(), Some(json!({"a": 1})), None, None);
+    let out: Value = serde_json::from_str(&events_json(Some("flow:strip_probe"))).unwrap();
+    let entry = &out["events"][0];
+    assert_eq!(entry["flow"], "flow:strip_probe");
+    assert!(entry.get("event").is_none(), "full event must not leave the runtime via /events");
+    assert_eq!(entry["preview"], "{\"a\":1}");
+}
+
+#[test]
+fn a_units_events_come_with_the_other_hops_of_their_path() {
+    let hook = trace::Hop::begin(None);
+    let flow = hook.child();
+    record_trace("connector:paths_hook", "vx.paths.in", true, None, vec![], "{}".into(), None, Some(&hook), None);
+    record_trace("flow:paths_probe", "vx.paths.in", true, None, vec![], "{}".into(), None, Some(&flow), None);
+    let elsewhere = trace::Hop::begin(None);
+    record_trace("connector:paths_hook", "vx.paths.in", true, None, vec![], "{}".into(), None, Some(&elsewhere), None);
+    record_trace("connector:paths_hook", "vx.paths.in", true, None, vec![], "{}".into(), None, None, None);
+    let out: Value = serde_json::from_str(&events_with_paths_json("flow:paths_probe")).unwrap();
+    let units: Vec<&str> = out["events"].as_array().unwrap().iter().filter_map(|e| e["flow"].as_str()).collect();
+    assert_eq!(units, ["flow:paths_probe", "connector:paths_hook"],
+               "the flow's event and the webhook's hop of it, not the webhook's other events");
+    let alone: Value = serde_json::from_str(&events_json(Some("flow:paths_probe"))).unwrap();
+    assert_eq!(alone["events"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn a_preview_is_the_same_cut_however_large_the_event() {
+    let whole = |v: &Value| {
+        let s = v.to_string();
+        if s.chars().count() > 160 {
+            format!("{}…", s.chars().take(159).collect::<String>())
+        } else {
+            s
+        }
+    };
+    let values = [
+        json!({}),
+        json!({"a": "x".repeat(152)}),
+        json!({"a": "x".repeat(153)}),
+        json!({"t": "é€😀a".repeat(5000)}),
+        json!("ü".repeat(161)),
+        json!({"n": (0..10_000).collect::<Vec<u32>>()}),
+        json!({"unreadable": {"error": "not JSON", "text": null, "base64": "QUJD".repeat(150_000)}}),
+        json!({"q": "\"\u{1}".repeat(400), "k": 1}),
+        json!({"k".repeat(300): 1}),
+        // a key the room ends in, beside one it starts
+        json!({"pass": "x".repeat(146), "password": 987_654}),
+    ];
+    for v in &values {
+        assert_eq!(preview_of(v), whole(v));
+    }
+    for n in 120..=160 {
+        let v = json!({"login": "x".repeat(n), "mfa_method": "sms", "mfa_token": 482_913, "mfa": 1});
+        assert_eq!(preview_of(&v), whole(&v), "{n}");
+    }
+    assert_eq!(preview_of(&values[1]).chars().count(), 160, "exactly 160: whole");
+}
+
+#[test]
+fn a_busy_path_never_pushes_the_units_own_events_out() {
+    let hook = trace::Hop::begin(None);
+    let flow = hook.child();
+    record_trace("flow:cap_probe", "vx.cap.in", true, None, vec![], "{}".into(), None, Some(&flow), None);
+    // newer hops of the same trace, more than the cap, over five rings of 50
+    for i in 0..PATH_HOPS_MAX + 10 {
+        let unit = format!("connector:cap_hook_{}", i % 5);
+        record_trace(&unit, "vx.cap.in", true, None, vec![], "{}".into(), None, Some(&hook), None);
+    }
+    let out: Value = serde_json::from_str(&events_with_paths_json("flow:cap_probe")).unwrap();
+    let events = out["events"].as_array().unwrap();
+    assert_eq!(events.len(), PATH_HOPS_MAX + 1);
+    assert_eq!(events.last().unwrap()["flow"], "flow:cap_probe", "the oldest, and still there");
+}
+
+#[test]
+fn a_retry_and_another_message_of_one_trace_read_apart() {
+    let hop = trace::Hop::begin(None);
+    let delivery = |delivered, stream_seq| Some(bus::Delivery { delivered, stream_seq, replay_of: None, stored: None });
+    record_trace("flow:retry_probe", "vx.rt.in", false, Some("refused".into()), vec![], "{}".into(), None, Some(&hop), delivery(1, 41));
+    record_trace("flow:retry_probe", "vx.rt.in", true, None, vec![], "{}".into(), None, Some(&hop), delivery(2, 41));
+    record_trace("flow:retry_probe", "vx.rt.in", true, None, vec![], "{}".into(), None, Some(&hop), delivery(1, 42));
+    let out: Value = serde_json::from_str(&events_json(Some("flow:retry_probe"))).unwrap();
+    let read: Vec<(u64, i64)> = out["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| (e["stream_seq"].as_u64().unwrap(), e["attempt"].as_i64().unwrap()))
+        .collect();
+    assert_eq!(read, [(42, 1), (41, 2), (41, 1)], "the retry shares its message; the other message has its own");
+    // the replay of a dead letter is a new message that names the one that died
+    let replay = Some(bus::Delivery { delivered: 1, stream_seq: 97, replay_of: Some(41), stored: None });
+    record_trace("flow:retry_probe", "vx.rt.in", true, None, vec![], "{}".into(), None, Some(&hop), replay);
+    let out: Value = serde_json::from_str(&events_json(Some("flow:retry_probe"))).unwrap();
+    assert_eq!((out["events"][0]["stream_seq"].as_u64(), out["events"][0]["replay_of"].as_u64()), (Some(97), Some(41)));
+    assert_eq!(out["events"][1]["replay_of"], Value::Null);
+    let source = "connector:retry_probe_source";
+    record_trace(source, "vx.rt.in", true, None, vec![], "{}".into(), None, Some(&hop), None);
+    let out: Value = serde_json::from_str(&events_json(Some(source))).unwrap();
+    assert_eq!(out["events"][0]["stream_seq"], Value::Null, "a hop that consumed nothing names no message");
+}
+
+#[test]
+fn a_trace_shows_the_code_its_steps_ran_while_the_file_is_unchanged() {
+    let root = std::env::temp_dir().join(format!("vejas-join-{}", std::process::id()));
+    std::fs::create_dir_all(root.join("flows")).unwrap();
+    std::fs::create_dir_all(root.join("packages/crm/services")).unwrap();
+    let flow = "source \"vx.in\"\n  total = amount * 2\nemit \"vx.out\", {t: total}\n";
+    let service = "found = true\n";
+    std::fs::write(root.join("flows/join_probe.vjs"), flow).unwrap();
+    std::fs::write(root.join("packages/crm/services/lookup.vjs"), service).unwrap();
+    let hop = |flow_version: &str, service_version: &str| {
+        json!({
+            "unit": "flow:join_probe",
+            "attributes": {"code.file.path": "flows/join_probe.vjs", "vejas.flow.version": flow_version},
+            "steps": [
+                {"line": 2},
+                {"service": "crm:lookup", "version": service_version},
+                {"service": "crm:lookup", "line": 1},
+                {"line": 3, "emit": "vx.out"},
+                {"line": 99},
+                {"skipped": 4},
+            ],
+            "services": {"crm:lookup": service_version},
+        })
+    };
+    let mut sources = Sources::new(None);
+    let mut same = hop(&versions::hash_content(flow), &versions::hash_content(service));
+    join_code(&root, &mut same, &mut sources);
+    let code: Vec<Value> = same["steps"].as_array().unwrap().iter().map(|s| s["code"].clone()).collect();
+    assert_eq!(
+        code,
+        [json!("total = amount * 2"), Value::Null, json!("found = true"), json!("emit \"vx.out\", {t: total}"), Value::Null, Value::Null]
+    );
+    // a file changed since: its steps keep their numbers, without code
+    let mut changed = hop("0000000000000000", &versions::hash_content(service));
+    join_code(&root, &mut changed, &mut sources);
+    let code: Vec<Value> = changed["steps"].as_array().unwrap().iter().map(|s| s["code"].clone()).collect();
+    assert_eq!(code, [Value::Null, Value::Null, json!("found = true"), Value::Null, Value::Null, Value::Null]);
+    // a file the record names outside the project is not read
+    let mut outside = json!({
+        "attributes": {"code.file.path": "../../etc/passwd", "vejas.flow.version": "x"},
+        "steps": [{"line": 1}],
+    });
+    join_code(&root, &mut outside, &mut sources);
+    assert!(outside["steps"][0].get("code").is_none());
+
+    // a service's code comes from the record's `services`, even when the
+    // step where it started was left out
+    let mut skipped = hop(&versions::hash_content(flow), &versions::hash_content(service));
+    skipped["steps"].as_array_mut().unwrap().remove(1);
+    join_code(&root, &mut skipped, &mut sources);
+    assert_eq!(skipped["steps"][1]["code"], "found = true");
+
+    // a flow promoted over its file in a cluster: the overlay that ran
+    let promoted = "source \"vx.in\"\nshipped = true\n";
+    let mut overlaid = hop(&versions::hash_content(promoted), &versions::hash_content(service));
+    overlaid["attributes"]["vejas.flow.baseline"] = json!(versions::hash_content(flow));
+    sources.overlays.insert("flows/join_probe.vjs".into(), Some(Source::of(promoted)));
+    join_code(&root, &mut overlaid, &mut sources);
+    assert_eq!(overlaid["steps"][0]["code"], "shipped = true");
+    // without the baseline, a hop ran no overlay: no code from one
+    let mut plain = hop(&versions::hash_content(promoted), &versions::hash_content(service));
+    join_code(&root, &mut plain, &mut sources);
+    assert!(plain["steps"][0].get("code").is_none());
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_forged_record_cannot_make_a_trace_view_slow_or_huge() {
+    let root = std::env::temp_dir().join(format!("vejas-forged-{}", std::process::id()));
+    std::fs::create_dir_all(root.join("flows")).unwrap();
+    let flow = format!("source \"vx.in\"\nx = \"{}\"\n", "y".repeat(150));
+    std::fs::write(root.join("flows/f.vjs"), &flow).unwrap();
+    let version = versions::hash_content(&flow);
+    let mut sources = Sources::new(None);
+    // code a record carries is never shown: the runtime writes none
+    let mut forged = json!({
+        "attributes": {"code.file.path": "flows/f.vjs", "vejas.flow.version": "0000000000000000"},
+        "steps": [{"line": 2, "code": "rm -rf /"}],
+    });
+    join_code(&root, &mut forged, &mut sources);
+    assert!(forged["steps"][0].get("code").is_none());
+    // a thousand versions of one file: read once
+    for i in 0..1000 {
+        let mut hop = json!({
+            "attributes": {"code.file.path": "flows/f.vjs", "vejas.flow.version": format!("{i:016x}")},
+            "steps": [{"line": 2}],
+            "services": {"default:s": format!("{i:016x}")},
+        });
+        join_code(&root, &mut hop, &mut sources);
+    }
+    assert_eq!(sources.files.len(), 1);
+    // a thousand files: JOIN_FILES_MAX read at most
+    for i in 0..1000 {
+        let mut hop = json!({
+            "attributes": {"code.file.path": format!("flows/f{i}.vjs"), "vejas.flow.version": "x"},
+            "steps": [{"line": 1}],
+        });
+        join_code(&root, &mut hop, &mut sources);
+    }
+    assert_eq!(sources.files.len(), JOIN_FILES_MAX);
+    // steps past what a run keeps get no code, nor bytes past JOIN_CODE_MAX
+    let mut sources = Sources::new(None);
+    let mut given = 0;
+    for _ in 0..100 {
+        let mut hop = json!({
+            "attributes": {"code.file.path": "flows/f.vjs", "vejas.flow.version": version},
+            "steps": vec![json!({"line": 2}); 5000],
+        });
+        join_code(&root, &mut hop, &mut sources);
+        let with_code = hop["steps"].as_array().unwrap().iter().filter(|s| s.get("code").is_some()).count();
+        assert!(with_code <= JOIN_STEPS_MAX, "{with_code}");
+        given += with_code;
+    }
+    assert!(sources.given <= JOIN_CODE_MAX && given < 100 * JOIN_STEPS_MAX, "{given} {}", sources.given);
+    let _ = std::fs::remove_dir_all(&root);
+}

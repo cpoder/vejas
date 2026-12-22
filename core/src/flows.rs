@@ -1,0 +1,1090 @@
+//! A flow's loop.
+
+use super::*;
+
+mod hold;
+mod settle;
+pub(crate) use hold::*;
+pub(crate) use settle::*;
+
+/// Native VejasScript flow: NATS pull consumer + in-process interpreter.
+pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
+    let url = env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into());
+    let stream = env::var("VEJAS_STREAM").unwrap_or_else(|_| "VEJAS".into());
+    let subj_root = env::var("VEJAS_SUBJECT_ROOT").unwrap_or_else(|_| "vx".into());
+    let mut delay = Duration::from_secs(1);
+    // Which message the flow has in hand, and the one it panicked on: kept
+    // across its attempts, which a panic ends (ADR-0015, Amendment E).
+    let mut guard = MessageGuard::default();
+    'outer: loop {
+        if !RUNNING.load(Ordering::SeqCst) || handle.stop.load(Ordering::SeqCst) {
+            break;
+        }
+        let began = Instant::now();
+        // A panic put on a message, and what gives that message back.
+        let mut on_message = false;
+        let mut give_back: Vec<bus::Keeper> = Vec::new();
+        let attempt = caught(|| -> Result<(), String> {
+            let baseline = fs::read_to_string(&handle.spec.path).map_err(|e| e.to_string())?;
+            // Cluster-wide overlay (ADR-0021): a promoted version overrides the
+            // file iff it forked from exactly this baseline; a stale overlay
+            // (baseline advanced) is evicted here, by this flow's supervisor and
+            // no reader — git wins. The git baseline's hash when a promoted
+            // version overrides it: the spans carry both (ADR-0034), the version
+            // being the provenance key.
+            let mut overlay_of: Option<Arc<str>> = None;
+            let src = {
+                let vconn = bus::connect(&url).ok().map(|bus| bus.jetstream());
+                let vstore = vconn.as_ref().and_then(versions::open_store);
+                let rel = unit_rel(&root, &handle.spec.path).unwrap_or_default();
+                let (s, outcome) = versions::resolve_source(vstore.as_ref(), &rel, &baseline);
+                match outcome {
+                    versions::Outcome::Overlay => {
+                        overlay_of = Some(versions::hash_content(&baseline).into());
+                        eprintln!("[vejas] {} on a promoted version (overlay)", handle.spec.name)
+                    }
+                    versions::Outcome::Stale { parent, baseline: base_hash, revision } => {
+                        // a delete on the revision read: of the instances that find
+                        // it stale, one evicts it and audits it (ADR-0018), in the
+                        // trail and not only the log — best-effort.
+                        let name = &handle.spec.name;
+                        let evicted = vstore.as_ref().is_some_and(|store| {
+                            versions::evict(store, &rel, name, revision, &parent, &base_hash, now_secs())
+                        });
+                        if let (true, Some(js)) = (evicted, &vconn) {
+                            let record = json!({
+                                "ts": now_secs(), "actor": "eviction",
+                                "unit": name, "kind": "overlay-evicted", "reason": "superseded",
+                                "file": rel, "parent": parent, "baseline": base_hash,
+                            });
+                            let _ = connectors::to_audit(js, name, &record);
+                        }
+                    }
+                    versions::Outcome::Baseline => {}
+                }
+                s
+            };
+            let prog = vjs::parse(&src)?;
+            // A flow that reads `unreadable` runs the messages that are not JSON
+            // too; for the others they are dead letters (ADR-0039).
+            let takes_unreadable = prog.reads_var("unreadable");
+            // A flow that reads `envelope` is given its message's key, headers,
+            // time and id (ADR-0042, point 3); the others pay nothing for it.
+            let takes_envelope = prog.reads_var("envelope");
+            // A flow whose emits set what a sink of this runtime has no place
+            // for does not start (ADR-0043, point 3).
+            refuse_what_no_sink_carries(&prog, &root, &pkg_of_path(&handle.spec.path))?;
+            // the version (content hash of the effective source) this flow runs —
+            // tags any message it dead-letters (ADR-0021).
+            let flow_version: Arc<str> = versions::hash_content(&src).into();
+            // a message the flow panicked on in another version is forgotten
+            guard.begin(&flow_version);
+            let Some(source) = prog.source.clone() else {
+                // An api-only / tool-only flow has no bus source: it is served
+                // synchronously by the HTTP/API and MCP routers, not consumed
+                // here. Park the supervisor (no consumer) instead of crash-
+                // looping on the missing `source` — only a flow that is neither
+                // is genuinely malformed.
+                if prog.api.is_some() || prog.tool.is_some() {
+                    let how = if prog.api.is_some() { "api" } else { "tool" };
+                    set_state(&handle, |st| {
+                        st.status = format!("serving ({how})");
+                        st.started_at = Some(now_secs());
+                        st.last_error = None;
+                    });
+                    while RUNNING.load(Ordering::SeqCst) && !handle.stop.load(Ordering::SeqCst) {
+                        thread::sleep(Duration::from_millis(200));
+                    }
+                    return Ok(());
+                }
+                return Err("no `source` declaration".into());
+            };
+            let nc = bus::connect(&url)?;
+            // before the first message: see `Bus::read_streams`
+            nc.read_streams();
+            let js = nc.jetstream();
+            let _ = js.add_stream(&bus::StreamConfig::bus(&stream, &subj_root));
+            let durable = reads(&handle.spec);
+            let mut engine = vjs::Engine::live(root.clone(), handle.spec.pkg.clone());
+            // A flow that calls a service that holds its source takes one
+            // message at a time across instances: while one instance holds a
+            // message, the others wait (ADR-0040, point 3). Any other flow
+            // gives the server's default back to a durable that had it.
+            let mut one_at_a_time = engine.holds_its_source(&prog);
+            // create the durable pull consumer (idempotent-ish), then bind
+            let _ = js.create_pull_consumer_with(
+                &stream,
+                &durable,
+                std::slice::from_ref(&source),
+                connectors::ack_wait(),
+                None,
+                one_at_a_time.then_some(1),
+            );
+            let sub = js.pull_durable(&stream, &durable, Some(&source))?;
+            // Where the consumer acked everything, as the attempt starts: the
+            // messages the guard keeps up to there never come back, and it
+            // forgets them (ADR-0015, Amendment E).
+            if let Ok(floor) = js.ack_floor(&stream, &durable) {
+                guard.acked_to(floor);
+            }
+            set_state(&handle, |st| {
+                st.status = "running".into();
+                st.started_at = Some(now_secs());
+                st.last_error = None;
+            });
+            eprintln!(
+                "[vejas] {} (vjs, native) consuming {source}",
+                handle.spec.name
+            );
+            // What `seen` reads and `remember` marks (ADR-0039, point 4).
+            let memory = memory::Bucket::of(&js, &handle.spec.name);
+            engine.remember_in(Some(memory.clone()));
+            // The flow's file as the record names it: a trace joins each
+            // statement it ran with this file's code (ADR-0034, point 8).
+            let code_file: Arc<str> = relative_to(&root, &handle.spec.path).into();
+            // What settling a run needs of this flow.
+            let unit = Unit {
+                handle: &handle,
+                file: &code_file,
+                version: &flow_version,
+                overlay_of: overlay_of.as_ref(),
+                js: &js,
+                durable: &durable,
+                memory: &memory,
+            };
+            // A flow that only computes keeps one pull request in flight ahead
+            // of the round being processed. Without it every round began with ~2 ms of waiting for
+            // its first message — request, round-trip, server delivery — while
+            // this thread sat idle at ~50 % CPU; a Go client on the same
+            // server pulls 72 k msgs/s with the same batch precisely because it
+            // keeps the next request outstanding. The request for round N+1
+            // leaves before round N is processed; its messages queue in the
+            // subscription and are there when N is done. If the stream idles,
+            // the outstanding request expires server-side like any other
+            // (`PULL_EXPIRES_MS`) and its round comes back empty. A stop
+            // leaves at most one request outstanding, whose messages redeliver
+            // un-acked after `ack_wait` — the same as stopping mid-batch.
+            //
+            // A flow that calls a system takes its messages one by one, and asks
+            // for the next one once it is done with this one (ADR-0032). Rounds
+            // of 64, and the next asked for ahead, would hold up to 128 messages
+            // in the client while each one's calls run, and ack a round only at
+            // its end: past `ack_wait`, the server delivers them again, here or
+            // to another instance. A service edited live to call a system turns
+            // this on from the round after its first call.
+            //
+            // A message whose run outlived `ack_wait` can still come back here,
+            // when the server takes the next pull before the late ack: it takes
+            // acks and pull requests on queues of their own. The loop knows the
+            // messages it settled, and acks such a copy without running it.
+            let mut one_by_one = engine.reaches_system(&prog);
+            let mut settled = Settled::default();
+            let mut round = sub.round_of(if one_by_one { 1 } else { bus::PULL_BATCH })?;
+            let mut batch = nc.batch_stored(&subj_root);
+            loop {
+                if !RUNNING.load(Ordering::SeqCst) || handle.stop.load(Ordering::SeqCst) {
+                    return Ok(());
+                }
+                engine.refresh(SERVICES_FRESH); // pick up live service edits
+                let round_t0 = Instant::now();
+                let mut next = if one_by_one { None } else { Some(sub.round()?) };
+                // Messages are processed as they arrive, not once the whole batch
+                // has landed, so reading and working overlap instead of taking
+                // turns.
+                let fetch = &mut round;
+                let mut fetched = 0usize;
+                let mut first_at: Option<Instant> = None;
+                // Emits are held and confirmed once a batch, before their source
+                // messages are acked: the stream's answer to each one it stores,
+                // all awaited together (ADR-0002). A run that succeeded is settled
+                // then: acked and recorded, or failed if the stream refused one
+                // of its emits.
+                let mut ran: Vec<Ran> = Vec::new();
+                // A held message is kept in progress until it is settled (ADR-0040).
+                let mut in_hand: Option<InHand> = None;
+                loop {
+                    // nothing in hand while the next message comes
+                    guard.put_down();
+                    let Some(msg) = fetch.next() else {
+                        break;
+                    };
+                    fetched += 1;
+                    first_at.get_or_insert_with(Instant::now);
+                    if !RUNNING.load(Ordering::SeqCst) || handle.stop.load(Ordering::SeqCst) {
+                        // stopped mid-batch: leave the message un-acked, it
+                        // redelivers to whoever holds the durable next
+                        return Ok(());
+                    }
+                    // Which message the flow has in hand, for its supervisor to
+                    // read if it panics (`MessageGuard`), and what gives it
+                    // back then: from here until its run is settled.
+                    let mark = MessageMark::of(&msg);
+                    let seq = mark.seq;
+                    guard.take(mark, Some(msg.keeper()));
+                    // the replay of another unit's dead letter (ADR-0015 Amendment C)
+                    if msg.replay_elsewhere(&handle.spec.name) {
+                        let _ = msg.ack();
+                        continue;
+                    }
+                    // a message this loop settled, delivered again (`Settled`)
+                    if settled.holds(mark) {
+                        let _ = msg.ack();
+                        continue;
+                    }
+                    // The flow panicked on this message twice, each time in an
+                    // attempt of its own: it is not run a third time. A dead
+                    // letter, then its ack (ADR-0015, Amendment E).
+                    let panics = guard.panics_on(mark);
+                    if panics >= MessageGuard::LIMIT && guard.trips() && !ran.is_empty() {
+                        // What ran before it in its round is settled first: a
+                        // run that passes there starts the count again, and
+                        // the message is a dead letter as any other.
+                        guard.put_down();
+                        settle_ran(&nc, &mut batch, std::mem::take(&mut ran), &mut settled, &unit, &mut guard);
+                        guard.take(mark, Some(msg.keeper()));
+                    }
+                    if panics >= MessageGuard::LIMIT && guard.trips() {
+                        // The last messages it wrote as dead letters for their
+                        // panics came in a row, with no run passing since: the
+                        // fault may be the flow's, or a service's, and this one
+                        // is not written too. The flow holds it in progress, as
+                        // it holds a message while a system is down (ADR-0040),
+                        // and the messages after it go back to the bus, where
+                        // another instance, which counts its own letters, may
+                        // run them. A reload starts the flow again with a
+                        // guard of its own; a person's release makes the
+                        // message a dead letter, and the flow goes on.
+                        guard.put_down();
+                        in_hand = Some(InHand::keep(&msg));
+                        let give_back_after = one_at_a_time_now(&js, &stream, &durable, std::slice::from_ref(&source), &mut one_at_a_time, &handle.spec.name);
+                        let give_back = |rest: bus::Message| {
+                            let _ = match give_back_after {
+                                Some(delay) => rest.nak_after(delay),
+                                None => rest.nak(),
+                            };
+                        };
+                        one_by_one = true;
+                        if let Some(ahead) = next.take() {
+                            for rest in ahead {
+                                give_back(rest);
+                            }
+                        }
+                        for rest in fetch.by_ref() {
+                            give_back(rest);
+                        }
+                        let released = hold_in_a_row(&handle, &msg, seq, &js, &stream, &durable, &subj_root);
+                        drop(in_hand.take());
+                        if !released {
+                            // first in line for the next start
+                            let _ = msg.nak();
+                            return Ok(());
+                        }
+                        guard.ran();
+                        guard.take(mark, Some(msg.keeper()));
+                    }
+                    if panics >= MessageGuard::LIMIT {
+                        letter_after_panics(&unit, &stream, &msg, mark, panics, &mut guard, &mut settled);
+                        continue;
+                    }
+                    // The flow panicked on it once: it runs once more, alone.
+                    // What ran before it in the round is settled and acked
+                    // first, so that a second panic takes nothing else with it,
+                    // and its own run is settled as soon as it ends.
+                    let alone = panics > 0;
+                    if alone {
+                        guard.put_down();
+                        settle_ran(&nc, &mut batch, std::mem::take(&mut ran), &mut settled, &unit, &mut guard);
+                        guard.take(mark, Some(msg.keeper()));
+                    }
+                    // The hop continues the trace the message carries, or starts
+                    // one; its emits and its dead letter carry it on (ADR-0034).
+                    let hop = trace::Hop::begin(trace::of(&msg));
+                    let carried = hop.context();
+                    // The hop's span goes to the exporter and the record; its
+                    // invokes' spans to the exporter alone. A sampled-out hop
+                    // builds no span, unless it fails.
+                    let observing = metrics::observing();
+                    let traced = metrics::tracing() && hop.sampled;
+                    let start_nanos = metrics::now_nanos();
+                    let event: Value = match serde_json::from_slice(&msg.data) {
+                        Ok(v) => v,
+                        Err(e) if takes_unreadable => unreadable_event(&msg.data, &e),
+                        Err(e) => {
+                            // Not JSON: permanent poison. Dead-letter it (ADR-0015)
+                            // — publish before ack, nak if the DLQ write fails.
+                            let err = format!("bad json: {e}");
+                            eprintln!("[vejas] {}: {err}", handle.spec.name);
+                            let delivered =
+                                msg.delivery().map(|i| i.delivered).unwrap_or(1);
+                            let prev: String =
+                                String::from_utf8_lossy(&msg.data).chars().take(160).collect();
+                            metrics::observe(&handle.spec.name, false, 0, 0.0);
+                            let dead = connectors::to_dlq(&js, &handle.spec.name, &msg.subject, delivered, &err, &msg.data, &flow_version, Some(&carried), msg.delivery().map(|d| d.message()), &durable, &msg.envelope());
+                            match &dead {
+                                Ok(()) => {
+                                    metrics::inc_dead_letter(&handle.spec.name);
+                                    record_trace(&handle.spec.name, &msg.subject, false,
+                                        Some(format!("{err} — dead-lettered")), vec![], prev, None, Some(&hop), msg.delivery());
+                                    let _ = msg.ack();
+                                    settled.add(&msg);
+                                }
+                                Err(de) => {
+                                    record_trace(&handle.spec.name, &msg.subject, false,
+                                        Some(format!("{err} — DLQ publish failed: {de}")), vec![], prev, None, Some(&hop), msg.delivery());
+                                    let _ = msg.nak();
+                                }
+                            }
+                            if observing {
+                                let span = hop_span(&hop, &handle.spec.name, &code_file, &msg, &flow_version, overlay_of.as_ref(), start_nanos);
+                                record::end(
+                                    if dead.is_ok() { span.attr("vejas.dlq", true) } else { span }.failed(err),
+                                    record::Extras::new().input(&msg.data),
+                                );
+                            }
+                            if alone {
+                                guard.passed(mark);
+                            }
+                            continue;
+                        }
+                    };
+                    let t0 = Instant::now();
+                    // Each `invoke` leaves a span under the hop, while spans are exported.
+                    engine.trace_under(traced.then_some(&hop));
+                    // A system the run calls continues the message's trace (ADR-0032).
+                    engine.carry(Some(carried.clone()));
+                    // The record says which statements the event went through.
+                    engine.record_steps(record::on());
+                    // A `catch` waits for the delivery that spends a call's attempts.
+                    engine.delivered(Some(msg.delivery().map(|d| d.delivered).unwrap_or(1)));
+                    // Holding an emit is local, so a refusal is final for this message:
+                    // it can never leave, however often it redelivers. That makes it
+                    // a failed run, capped by MAX_DELIVERIES and dead-lettered, and
+                    // the emits it held before the refusal go back out of the batch:
+                    // a run's emits leave all together or not at all (ADR-0032).
+                    let mut held = batch.held();
+                    let emitting = Emitting::of(&msg, takes_envelope, &stream, &handle.spec.name);
+                    let mut outcome = run_into(&prog, &event, &mut engine, &mut batch, &carried, &emitting);
+                    #[cfg(feature = "test-faults")]
+                    faults::run(&msg.data);
+                    if traced {
+                        for invoked in engine.take_spans() {
+                            metrics::span(invoke_span(&handle.spec.name, invoked));
+                        }
+                    }
+                    let mut steps = engine.take_steps();
+                    let mut failure = if outcome.is_err() { engine.take_failure() } else { None };
+                    // A call whose system is down, on a service that holds its
+                    // source: the flow keeps the message in hand and tries it
+                    // again until the system answers (ADR-0040). The hold ends
+                    // with a run that passes, or with a failure that takes the
+                    // path below as spent.
+                    let mut hold_ended = false;
+                    let mut held_note = None;
+                    if let (Err(error), Some(first)) = (&outcome, failure.as_ref().filter(|f| f.holds())) {
+                        in_hand = Some(InHand::keep(&msg));
+                        // One at a time from now on, across instances. Should the
+                        // update fail, the messages given back below come back
+                        // after an ack wait, not at once into a pull.
+                        let give_back_after = one_at_a_time_now(&js, &stream, &durable, std::slice::from_ref(&source), &mut one_at_a_time, &handle.spec.name);
+                        let give_back = |rest: bus::Message| {
+                            let _ = match give_back_after {
+                                Some(delay) => rest.nak_after(delay),
+                                None => rest.nak(),
+                            };
+                        };
+                        // The messages after this one go back, those of the
+                        // round asked for ahead too, and what already ran in
+                        // the round is settled now, so that none waits on the
+                        // hold unkept (ADR-0040). A flow that takes its
+                        // messages in rounds (a service edited to call a
+                        // system) can have both, in the round after its first
+                        // call too: that round was asked for ahead, in rounds,
+                        // before the call. A round of one has neither.
+                        one_by_one = true;
+                        // the round asked for ahead first: drained, it asks
+                        // for nothing more, and none given back comes into it
+                        if let Some(ahead) = next.take() {
+                            for rest in ahead {
+                                give_back(rest);
+                            }
+                        }
+                        for rest in fetch.by_ref() {
+                            give_back(rest);
+                        }
+                        // the round's runs, not this message's
+                        guard.put_down();
+                        settle_ran(&nc, &mut batch, std::mem::take(&mut ran), &mut settled, &unit, &mut guard);
+                        held = batch.held();
+                        let (first, error) = (first.clone(), error.clone());
+                        let mut holding = Holding {
+                            handle: &handle,
+                            prog: &prog,
+                            event: &event,
+                            engine: &mut engine,
+                            batch: &mut batch,
+                            carried: &carried,
+                            msg: &msg,
+                            js: &js,
+                            stream: &stream,
+                            durable: &durable,
+                            subj_root: &subj_root,
+                            emitting: &emitting,
+                            traced,
+                            generation: 0,
+                            guard: &mut guard,
+                            mark,
+                        };
+                        let ended = hold(&mut holding, first, error);
+                        // the message's own again, as it is settled
+                        guard.take(mark, Some(msg.keeper()));
+                        match ended {
+                            Held::Ran { outcome: o, steps: s, failure: f, ended, note } => {
+                                outcome = o;
+                                steps = s;
+                                failure = f;
+                                hold_ended = ended;
+                                held_note = Some(note);
+                            }
+                            Held::Stopped => {
+                                // first in line for the next holder (ADR-0040)
+                                drop(in_hand.take());
+                                let _ = msg.nak();
+                                return Ok(());
+                            }
+                        }
+                    }
+                    match outcome {
+                        Ok(mut ctx) => {
+                            ran.push(Ran {
+                                emits: held..batch.held(),
+                                subjects: ctx.emits.iter().map(|(s, _)| s.clone()).collect(),
+                                options: emitting.options(&mut ctx),
+                                envelope: emitting.envelope.clone(),
+                                marks: {
+                                    // a copy of the message in this round reads them
+                                    memory.hold(&ctx.marks);
+                                    ctx.marks
+                                },
+                                event,
+                                hop,
+                                steps,
+                                start_nanos,
+                                secs: t0.elapsed().as_secs_f64(),
+                                observing,
+                                held: held_note,
+                                mark,
+                                msg,
+                            });
+                            // settled with its round: until then, what
+                            // answers for its message waits with the others
+                            guard.done();
+                        }
+                        Err(e) => {
+                            // settled here: no longer kept in progress
+                            drop(in_hand.take());
+                            eprintln!("[vejas] {}: {e}", handle.spec.name);
+                            metrics::observe(&handle.spec.name, false, 0, t0.elapsed().as_secs_f64());
+                            // poison guard: past MAX_DELIVERIES the message is
+                            // dead-lettered (ADR-0015) rather than dropped; publish
+                            // before ack, nak if the DLQ write fails.
+                            let delivered =
+                                msg.delivery().map(|i| i.delivered).unwrap_or(1);
+                            // A call that got no answer (ADR-0032): the message tries
+                            // again at its next delivery, after the service's delay,
+                            // while the service allows it; a call no later try can
+                            // change, or whose attempts are spent, is a dead letter now.
+                            // A hold that ended on a failure no later try changes
+                            // leaves it to the catch, which has run, or the DLQ now.
+                            let spent = hold_ended
+                                || failure.as_ref().is_some_and(|f| !f.retry || delivered >= f.attempts);
+                            let mut dead_lettered = false;
+                            if delivered >= MAX_DELIVERIES || spent {
+                                match connectors::to_dlq(&js, &handle.spec.name, &msg.subject, delivered, &e, &msg.data, &flow_version, Some(&carried), msg.delivery().map(|d| d.message()), &durable, &msg.envelope()) {
+                                    Ok(()) => {
+                                        dead_lettered = true;
+                                        metrics::inc_dead_letter(&handle.spec.name);
+                                        record_trace(&handle.spec.name, &msg.subject, false,
+                                            Some(format!("{e} — dead-lettered after {delivered} deliveries")),
+                                            vec![], String::new(), Some(event.clone()), Some(&hop), msg.delivery());
+                                        let _ = msg.ack();
+                                        settled.add(&msg);
+                                    }
+                                    Err(de) => {
+                                        record_trace(&handle.spec.name, &msg.subject, false,
+                                            Some(format!("{e} — DLQ publish failed: {de}")),
+                                            vec![], String::new(), Some(event.clone()), Some(&hop), msg.delivery());
+                                        let _ = msg.nak();
+                                    }
+                                }
+                            } else {
+                                record_trace(&handle.spec.name, &msg.subject, false, Some(e.clone()),
+                                    vec![], String::new(), Some(event.clone()), Some(&hop), msg.delivery());
+                                // no ack -> redelivery after ack_wait; after a call,
+                                // after the service's delay
+                                if let Some(failure) = &failure {
+                                    let _ = msg.nak_after(failure.delay);
+                                }
+                            }
+                            if observing {
+                                let span = hop_span(&hop, &handle.spec.name, &code_file, &msg, &flow_version, overlay_of.as_ref(), start_nanos);
+                                let span = if dead_lettered { span.attr("vejas.dlq", true) } else { span };
+                                let span = match &held_note {
+                                    Some(note) => note.on(span),
+                                    None => span,
+                                };
+                                record::end(span.failed(e.clone()), record::Extras::new().input(&msg.data).steps(steps));
+                            }
+                            set_state(&handle, |st| st.last_error = Some(e));
+                        }
+                    }
+                    // Run alone: its emits confirmed and its message acked now,
+                    // before the next message is taken. The confirmation and
+                    // the acks are the round's, with no message in hand; the
+                    // run is settled under its own slot (`settle`).
+                    if alone {
+                        drop(in_hand.take());
+                        guard.put_down();
+                        settle_ran(&nc, &mut batch, std::mem::take(&mut ran), &mut settled, &unit, &mut guard);
+                        guard.passed(mark);
+                    }
+                }
+                // Publish-before-ack for the batch: the stream's answers confirm
+                // every emit it stores (a round trip, any other), THEN the runs
+                // are settled and their messages acked. A batch the bus does not
+                // confirm acks none and redelivers; an emit the stream refused
+                // fails its own run (nothing is lost; at-least-once, ADR-0002).
+                // the round's confirmation and acks: no message in hand
+                guard.put_down();
+                metrics::observe_fetch(&handle.spec.name, fetched);
+                let processed_at = Instant::now();
+                let confirmed = batch.confirm_answered();
+                if let Err(e) = &confirmed {
+                    eprintln!("[vejas] {}: flush before ack failed: {e} (batch redelivers)", handle.spec.name);
+                }
+                #[cfg(feature = "test-faults")]
+                faults::confirm(ran.iter().map(|r| &r.msg.data[..]));
+                let acked = settle(ran, &confirmed, &unit, &mut guard);
+                // done, whether or not the acks get through
+                for msg in &acked {
+                    settled.add(msg);
+                }
+                // no in-progress after the ack
+                drop(in_hand);
+                if let Err(e) = nc.ack_all(&acked) {
+                    eprintln!("[vejas] {}: ack: {e} (redelivers)", handle.spec.name);
+                }
+                if !one_by_one && engine.made_a_call() {
+                    one_by_one = true;
+                }
+                round = match next {
+                    Some(next) => next,
+                    None => sub.round_of(1)?,
+                };
+                let first = first_at.unwrap_or(processed_at);
+                metrics::observe_round(
+                    &handle.spec.name,
+                    (first - round_t0).as_secs_f64(),
+                    (processed_at - first).as_secs_f64(),
+                    processed_at.elapsed().as_secs_f64(),
+                );
+            }
+        });
+        let failure = match attempt {
+            Ok(Ok(())) => break 'outer,
+            Ok(Err(e)) => {
+                eprintln!("[vejas] {}: {e}", handle.spec.name);
+                e
+            }
+            Err(text) => {
+                // The guard reads which message the flow had in hand: the
+                // next attempt runs it once more, alone, or dead-letters it.
+                metrics::inc_flow_panic(&handle.spec.name);
+                let blamed = guard.panicked(&text);
+                // a second soon, for the two tries a message gets; past
+                // them (its letter's write) the backoff paces the restarts
+                on_message = matches!(blamed, Some((_, panics)) if (1..=MessageGuard::LIMIT).contains(&panics));
+                give_back = guard.give_back();
+                let said = match blamed {
+                    Some((seq, 0)) => format!(
+                        "panic on the message at stream seq {seq}: {text}; not counted, the flow keeping {} such \
+                         messages already: it starts again",
+                        MessageGuard::KEPT
+                    ),
+                    Some((seq, panics)) if panics < MessageGuard::LIMIT => {
+                        format!("panic on the message at stream seq {seq}: {text}; it runs once more, alone, after the restart")
+                    }
+                    Some((seq, _)) => {
+                        format!("panic on the message at stream seq {seq}, again: {text}; it is a dead letter after the restart")
+                    }
+                    None => format!("panic with no message in hand: {text}; it starts again"),
+                };
+                eprintln!("[vejas] {}: {said}", handle.spec.name);
+                format!("panic: {text}")
+            }
+        };
+        set_state(&handle, |st| {
+            st.status = "restarting".into();
+            st.restarts += 1;
+            st.last_error = Some(failure);
+        });
+        // a flow that ran a while since its last start starts again soon
+        if began.elapsed() >= Duration::from_secs(60) {
+            delay = Duration::from_secs(1);
+        }
+        // A panic put on a message starts the flow again after a second,
+        // with no backoff: the guard bounds its restarts, two for each
+        // message. The message goes back to the bus a second after the
+        // failure, whatever the pause, after the runs before it in its round
+        // that were not settled, and they come back at once, in that order,
+        // rather than after their ack wait; the messages after it in its
+        // round come back after theirs (`pause_after`).
+        pause_after(&handle, on_message, &mut delay, give_back);
+    }
+    set_state(&handle, |st| {
+        st.status = "stopped".into();
+    });
+}
+
+/// A sink of a project that sends less than an emit may set (ADR-0043, point
+/// 3): its name, its driver, the subject it reads (its manifest's, or its
+/// driver's default), what it sends (what its manifest's `OPTIONS` names,
+/// else its driver's default), what its driver has a place for, and for an
+/// http-out sink, which headers a flow sets that it leaves out.
+pub(crate) struct SinkSends {
+    name: String,
+    driver: String,
+    subject: String,
+    sends: vejas_connector::Carries,
+    can: vejas_connector::Carries,
+    headers: Option<connectors::HttpOutHeaders>,
+}
+
+/// The sinks of a project that send less than all an emit may set. A sink
+/// whose manifest says `OPTIONS = "body"` takes the body alone knowingly, and
+/// is left out. Read again at most once a second: an `api` flow checks
+/// them at each request.
+pub(crate) fn sinks_that_drop(root: &Path) -> Arc<Vec<SinkSends>> {
+    if cfg!(test) {
+        // a test writes its project and reads it at once
+        return Arc::new(sinks_read(root));
+    }
+    /// The project last read, when, and its sinks.
+    type Read = Option<(PathBuf, Instant, Arc<Vec<SinkSends>>)>;
+    static READ: OnceLock<Mutex<Read>> = OnceLock::new();
+    let mut read = READ.get_or_init(|| Mutex::new(None)).lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((at, when, sinks)) = read.as_ref() {
+        if at == root && when.elapsed() < Duration::from_secs(1) {
+            return sinks.clone();
+        }
+    }
+    let sinks = Arc::new(sinks_read(root));
+    *read = Some((root.to_path_buf(), Instant::now(), sinks.clone()));
+    sinks
+}
+
+pub(crate) fn sinks_read(root: &Path) -> Vec<SinkSends> {
+    use vejas_connector::{Carries, Sends};
+    let subj_root = env::var("VEJAS_SUBJECT_ROOT").unwrap_or_else(|_| "vx".into());
+    let mut out = Vec::new();
+    for spec in scan_all(root).into_iter().filter(|s| matches!(s.kind, Kind::Connector)) {
+        let Ok(prog) = fs::read_to_string(&spec.path).map_err(|e| e.to_string()).and_then(|s| vjs::parse(&s)) else {
+            continue;
+        };
+        let Some(driver) = prog.driver.as_deref().and_then(connectors::driver_for) else {
+            continue;
+        };
+        if !driver.kind().starts_with("sink") {
+            continue;
+        }
+        let literal = |name: &str| prog.surface.iter().find(|e| e.name == name).and_then(|e| e.value.as_str().map(str::to_string));
+        let can = driver.carries();
+        // a manifest whose OPTIONS cannot be read does not start: its
+        // driver's default stands for it here
+        let sends = match Carries::declared(literal("OPTIONS").as_deref(), can) {
+            Ok(Some(Sends::Body)) => continue,
+            Ok(Some(Sends::Parts(parts))) => parts,
+            Ok(None) | Err(_) => driver.carries_by_default(),
+        };
+        let Some(subject) = literal("SUBJECT").or_else(|| driver.default_subject().map(str::to_string)) else { continue };
+        let subject = if subject.starts_with(&format!("{subj_root}.")) { subject } else { format!("{subj_root}.{subject}") };
+        // the headers it sets itself, from what its manifest says before it
+        // runs: a URL or a FORWARD_HEADERS computed at run time is read as
+        // none, and the sink names on its hop what it leaves out
+        let headers = (prog.driver.as_deref() == Some("http-out")).then(|| {
+            connectors::HttpOutHeaders::of_names(
+                &literal("URL").unwrap_or_default(),
+                &prog.doc_names("HEADERS").unwrap_or_default(),
+                literal("FORWARD_HEADERS").as_deref(),
+            )
+        });
+        if (sends.key, sends.headers, sends.time) != (true, true, true) || headers.is_some() {
+            out.push(SinkSends { name: spec.name, driver: prog.driver.clone().unwrap_or_default(), subject, sends, can, headers });
+        }
+    }
+    out
+}
+
+/// Refuse a flow whose emit sets a part on a subject that a sink of its
+/// project reads and does not send (ADR-0043, point 3): what the flow says
+/// would not reach the system behind the sink, and nothing would tell. The
+/// emits of the services it invokes by name are its own here, as they are
+/// when it runs. A subject computed at run time escapes this, and so does a
+/// service reached from inside an expression; the sink names what it did
+/// not send on its hop instead.
+pub(crate) fn refuse_what_no_sink_carries(prog: &vjs::Program, root: &Path, pkg: &str) -> Result<(), String> {
+    let sinks = sinks_that_drop(root);
+    if sinks.is_empty() {
+        return Ok(());
+    }
+    let mut emits: Vec<(String, vjs::OptionEmit)> = prog.option_emits().into_iter().map(|e| (String::new(), e)).collect();
+    // the services it invokes, and theirs, each once
+    if !prog.invokes.is_empty() {
+        let mut engine = vjs::Engine::shadow(root.to_path_buf(), pkg.to_string());
+        emits.extend(engine.services_option_emits(prog).into_iter().map(|(service, e)| (format!("service {service}, "), e)));
+    }
+    if emits.is_empty() {
+        return Ok(());
+    }
+    let mut problems = Vec::new();
+    for (place, emit) in &emits {
+        let Some(subject) = &emit.subject else { continue };
+        for sink in sinks.iter() {
+            if !connectors::subject_matches(&sink.subject, subject) {
+                continue;
+            }
+            // what the emit sets that the sink does not send, and whether its
+            // driver has a place for it all the same
+            let lost = [
+                ("key", emit.sets.key && !sink.sends.key, sink.can.key),
+                ("headers", emit.sets.headers && !sink.sends.headers, sink.can.headers),
+                ("time", emit.sets.time && !sink.sends.time, sink.can.time),
+            ];
+            let dropped: Vec<&str> = lost.iter().filter(|(_, lost, _)| *lost).map(|(part, _, _)| *part).collect();
+            // a header it sends the others of, named in the emit's text
+            if dropped.is_empty() && sink.sends.headers {
+                if let Some(headers) = &sink.headers {
+                    for name in &emit.header_names {
+                        if let Some(why) = headers.leaves_out(name) {
+                            problems.push(format!(
+                                "{place}line {}: this emit sets the header {name} of {subject}, which {} ({}) reads and does not send: {why}",
+                                emit.line, sink.name, sink.driver
+                            ));
+                        }
+                    }
+                }
+            }
+            if dropped.is_empty() {
+                continue;
+            }
+            let declarable = lost.iter().all(|(_, lost, can)| !lost || *can);
+            let (sink_name, driver) = (&sink.name, &sink.driver);
+            let them = if dropped.len() == 1 { "it" } else { "them" };
+            problems.push(if declarable {
+                format!(
+                    "{place}line {}: this emit sets the {} of {subject}, which {sink_name} ({driver}) reads and does not send as its manifest stands: \
+                     name {them} in its OPTIONS if what it runs reads {them}, set {them} only on a subject that carries {them}, or write OPTIONS = \"body\" in {sink_name}'s manifest to send the body alone",
+                    emit.line,
+                    dropped.join(" and "),
+                )
+            } else {
+                format!(
+                    "{place}line {}: this emit sets the {} of {subject}, which {sink_name} ({driver}) reads and has no place for: \
+                     set them only on a subject that carries them, or write OPTIONS = \"body\" in {sink_name}'s manifest to send the body alone",
+                    emit.line,
+                    dropped.join(" and ")
+                )
+            });
+        }
+    }
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        Err(problems.join("\n"))
+    }
+}
+
+/// What the load check says of an `api` flow (ADR-0043, point 3), kept a
+/// second for each version of it: a request reads its file, but not the
+/// services it invokes, again.
+pub(crate) fn api_flow_refused(prog: &vjs::Program, root: &Path, path: &Path, version: &str) -> Result<(), String> {
+    if cfg!(test) {
+        // a test writes its project and asks at once
+        return refuse_what_no_sink_carries(prog, root, &pkg_of_path(path));
+    }
+    type Said = HashMap<(PathBuf, String), (Instant, Result<(), String>)>;
+    static SAID: OnceLock<Mutex<Said>> = OnceLock::new();
+    let said = SAID.get_or_init(Default::default);
+    let key = (path.to_path_buf(), version.to_string());
+    if let Some((at, verdict)) = said.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&key) {
+        if at.elapsed() < Duration::from_secs(1) {
+            return verdict.clone();
+        }
+    }
+    let verdict = refuse_what_no_sink_carries(prog, root, &pkg_of_path(path));
+    let mut said = said.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    said.retain(|_, (at, _)| at.elapsed() < Duration::from_secs(1));
+    said.insert(key, (Instant::now(), verdict.clone()));
+    verdict
+}
+
+/// The event of a message that is not JSON, for a flow that reads `unreadable`
+/// (ADR-0039): why it is not, and the message once, its text when its bytes
+/// are UTF-8 text, its bytes in base64 when they are not: another encoding,
+/// or UTF-8 of control characters as UTF-16 is, which the masks hide whole.
+/// Once, so that the masks read the text (ADR-0017) and the event is no
+/// larger than twice the message. A field like another, so a replay of the
+/// event runs the same way.
+pub(crate) fn unreadable_event(data: &[u8], error: &serde_json::Error) -> Value {
+    use base64::Engine as _;
+    let (text, base64) = match std::str::from_utf8(data) {
+        Ok(text) if record::reads_as_text(data, false) => (Value::String(text.to_string()), Value::Null),
+        _ => (Value::Null, Value::String(base64::engine::general_purpose::STANDARD.encode(data))),
+    };
+    json!({"unreadable": {"error": error.to_string(), "text": text, "base64": base64}})
+}
+
+/// A message a shadow run reads (time travel, the canary, a replay): its JSON,
+/// or the event of one that is not JSON (ADR-0039).
+pub(crate) enum Message {
+    Json(Value),
+    Unreadable(Value),
+}
+
+impl Message {
+    pub(crate) fn of(data: &[u8]) -> Message {
+        match serde_json::from_slice(data) {
+            Ok(event) => Message::Json(event),
+            Err(e) => Message::Unreadable(unreadable_event(data, &e)),
+        }
+    }
+
+    pub(crate) fn event(&self) -> &Value {
+        match self {
+            Message::Json(event) | Message::Unreadable(event) => event,
+        }
+    }
+
+    /// Whether a version of the flow runs it: one that does not read
+    /// `unreadable` leaves a message that is not JSON to the dead letters.
+    pub(crate) fn runs_in(&self, prog: &vjs::Program) -> bool {
+        matches!(self, Message::Json(_)) || prog.reads_var("unreadable")
+    }
+
+    /// What a version of the flow does with it, `event` being the event as
+    /// the shadow run reads it (`shadow_input`).
+    pub(crate) fn shadow(
+        &self,
+        prog: &vjs::Program,
+        event: &Value,
+        root: &Path,
+        pkg: &str,
+        envelope: Option<&Value>,
+        call: &mut budget::Call,
+    ) -> Value {
+        if self.runs_in(prog) {
+            shadow_emits(prog, event, root, pkg, envelope, call)
+        } else {
+            json!({"emits": [], "error": "not JSON: a dead letter, since this version does not read `unreadable`"})
+        }
+    }
+}
+
+/// The messages a flow loop settled last, acked after a run or a dead letter,
+/// by stream sequence and the time the stream stored them (`MessageMark`). A
+/// message whose `ack_wait` ran out before its ack was taken is delivered
+/// again although its run is done; the loop acks that copy instead of running
+/// it a second time. The copy comes in the next round or the one after: the
+/// last [`Settled::KEPT`] are remembered.
+///
+/// The stored time tells those copies from the messages of a stream deleted
+/// and made again under the same name, with the flow's durable, which take
+/// the same sequences. The attempt hears of the deletion only from a pull
+/// that waits as the consumer goes, and a flow whose run takes long has none
+/// waiting then: it reads the new stream in the same attempt.
+#[derive(Default)]
+pub(crate) struct Settled {
+    marks: HashSet<MessageMark>,
+    order: VecDeque<MessageMark>,
+}
+
+impl Settled {
+    pub(crate) const KEPT: usize = 4 * bus::PULL_BATCH;
+
+    fn add(&mut self, msg: &bus::Message) {
+        if msg.delivery().is_some() {
+            self.keep(MessageMark::of(msg));
+        }
+    }
+
+    pub(crate) fn keep(&mut self, mark: MessageMark) {
+        if self.marks.insert(mark) {
+            self.order.push_back(mark);
+        }
+        if self.order.len() > Self::KEPT {
+            if let Some(oldest) = self.order.pop_front() {
+                self.marks.remove(&oldest);
+            }
+        }
+    }
+
+    pub(crate) fn holds(&self, mark: MessageMark) -> bool {
+        self.marks.contains(&mark)
+    }
+}
+
+/// A run of a flow that succeeded, held until its batch is confirmed.
+pub(crate) struct Ran {
+    msg: bus::Message,
+    /// Its message, as the flow's guard tells it (`MessageGuard`).
+    mark: MessageMark,
+    /// Where its emits are in the batch.
+    emits: std::ops::Range<usize>,
+    subjects: Vec<String>,
+    /// What it remembers, marked once its emits are stored (ADR-0039).
+    marks: Vec<(String, Duration)>,
+    /// What its emits carried, and what its message did, for the record
+    /// (ADR-0042).
+    options: Option<record::EmitOptions>,
+    envelope: Option<vejas_connector::Envelope>,
+    event: Value,
+    hop: trace::Hop,
+    steps: Option<vjs::Steps>,
+    start_nanos: u128,
+    secs: f64,
+    observing: bool,
+    /// The hold the run ended, when the flow held its message (ADR-0040).
+    held: Option<HoldNote>,
+}
+
+/// Run a flow over one event, holding its emits in `batch` for the round's
+/// confirmation: a run's emits leave all together or not at all (ADR-0032).
+/// Holding an emit is local, so a refusal is final for this message: it can
+/// never leave, however often it redelivers. That makes it a failed run, and
+/// the emits it held before the refusal go back out of the batch.
+pub(crate) fn run_into(
+    prog: &vjs::Program,
+    event: &Value,
+    engine: &mut vjs::Engine,
+    batch: &mut bus::Batch,
+    carried: &trace::Context,
+    emitting: &Emitting,
+) -> Result<vjs::Ctx, String> {
+    let held = batch.held();
+    let mut given = serde_json::Map::new();
+    if let Some(envelope) = &emitting.envelope {
+        given.insert("envelope".into(), envelope.to_value(emitting.subject));
+    }
+    let mut hashes = emitting.hashes.borrow_mut();
+    hashes.clear();
+    let outcome = vjs::run_with(prog, event, given, engine).and_then(|ctx| {
+        let mut options = ctx.options.iter().peekable();
+        for (n, (subj, payload)) in ctx.emits.iter().enumerate() {
+            let bytes = serde_json::to_vec(payload).unwrap_or_default();
+            let own = options.next_if(|(i, _)| *i == n).map(|(_, o)| o);
+            // held; sent and confirmed once per batch
+            let held = match (own, &emitting.ids) {
+                (None, None) => batch.publish_traced(subj, bytes, carried),
+                (own, ids) => {
+                    let mut envelope = own.cloned().unwrap_or_default();
+                    if let Some(ids) = ids {
+                        let hash = emit_hash(subj, &bytes, own);
+                        hashes.push(hash);
+                        envelope.id = Some(record::emit_id(ids, n, emitting.unit, hash));
+                    }
+                    batch.publish_with(subj, bytes, carried, &envelope)
+                }
+            };
+            held.map_err(|e| format!("publish {subj}: {e}"))?;
+        }
+        Ok(ctx)
+    });
+    if outcome.is_err() {
+        batch.rollback(held);
+    }
+    outcome
+}
+
+/// What a run of a bus flow is given beside its event, and what names its
+/// emits (ADR-0042, ADR-0043).
+pub(crate) struct Emitting<'a> {
+    /// The key, headers, time and id of its message, for a flow that reads
+    /// `envelope`.
+    envelope: Option<vejas_connector::Envelope>,
+    /// The subject its message came on, which `envelope` gives too.
+    subject: &'a str,
+    /// `<stream>:<sequence>` of its message: the id of its emit at `n` is
+    /// `<ids>:<n>:<unit>:<hash>` (`record::emit_id`). None with emit ids
+    /// off, or no stream sequence.
+    ids: Option<String>,
+    unit: &'a str,
+    /// The hash of each emit of the last run, in order, for the record.
+    hashes: std::cell::RefCell<Vec<u64>>,
+}
+
+impl<'a> Emitting<'a> {
+    fn of(msg: &'a bus::Message, takes_envelope: bool, stream: &str, unit: &'a str) -> Emitting<'a> {
+        Emitting {
+            envelope: takes_envelope.then(|| msg.envelope()),
+            subject: &msg.subject,
+            ids: emit_ids_on()
+                .then(|| msg.delivery().map(|d| format!("{stream}:{}", d.message())))
+                .flatten(),
+            unit,
+            hashes: std::cell::RefCell::new(Vec::new()),
+        }
+    }
+
+    /// What the record shows of the run's emits.
+    fn options(&self, ctx: &mut vjs::Ctx) -> Option<record::EmitOptions> {
+        Some(record::EmitOptions {
+            ids: self.ids.clone(),
+            hashes: self.hashes.take(),
+            duplicates: Vec::new(),
+            count: ctx.emits.len(),
+            options: std::mem::take(&mut ctx.options),
+        })
+    }
+}
+
+/// The hash an emit's id ends with (ADR-0043): FNV-1a, 64 bits, of what the
+/// emit publishes, its subject, its payload's bytes, its key, headers and
+/// time, each with its length so that no two emits read alike. A fixed
+/// algorithm with no seed: the same at every run, after a restart, and in
+/// the next version, as an id must be. A redelivery that takes another
+/// branch publishes another emit at the same place, and its id differs.
+pub(crate) fn emit_hash(subject: &str, payload: &[u8], options: Option<&vejas_connector::Envelope>) -> u64 {
+    use std::hash::Hasher;
+    fn part(h: &mut fnv::FnvHasher, bytes: &[u8]) {
+        h.write(&(bytes.len() as u64).to_le_bytes());
+        h.write(bytes);
+    }
+    let mut h = fnv::FnvHasher::default();
+    part(&mut h, subject.as_bytes());
+    part(&mut h, payload);
+    if let Some(options) = options {
+        if let Some(key) = &options.key {
+            h.write(b"k");
+            part(&mut h, key.as_bytes());
+        }
+        for (name, value) in &options.headers {
+            h.write(b"h");
+            part(&mut h, name.as_bytes());
+            part(&mut h, value.as_bytes());
+        }
+        if let Some(time) = options.time {
+            h.write(b"t");
+            h.write(&time.to_le_bytes());
+        }
+    }
+    h.finish()
+}
+
+/// Whether the emits of bus flows carry an id (ADR-0043): on unless
+/// `VEJAS_EMIT_IDS` says off.
+pub(crate) fn emit_ids_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let value = env::var("VEJAS_EMIT_IDS").ok();
+        record::switch("VEJAS_EMIT_IDS", value)
+    })
+}

@@ -1,7 +1,7 @@
 #!/bin/bash
 # The public mode (ADR-0041): a runtime with VEJAS_PUBLIC=1 serves the reads the
 # console needs and answers 404 to everything else, whatever the credential.
-# The suite reads every route the runtime serves from core/src/main.rs, so a
+# The suite reads every route the runtime serves from core/src/http.rs, so a
 # route added later is tried here without anyone listing it: it must be refused
 # until the allowlist in core/src/public.rs names it, and that list must match
 # the one written below, so that widening it is a change made twice on purpose.
@@ -80,8 +80,8 @@ expected=$(echo $ALLOWED | tr ' ' '\n' | sort | tr '\n' ' ')
   || ko "public.rs lists [$listed], this suite expects [$expected]"
 grep -q "public mode (VEJAS_PUBLIC)" "$S/rt.log" && ok "the runtime says at start that the mode is on" || ko "no start line: $(tail -3 "$S/rt.log")"
 
-echo "── every route of main.rs outside the allowlist is refused, with and without the token"
-grep -oE 'tiny_http::Method::[A-Za-z]+, "/[^"]*"' core/src/main.rs \
+echo "── every route of http.rs outside the allowlist is refused, with and without the token"
+grep -oE 'tiny_http::Method::[A-Za-z]+, "/[^"]*"' core/src/http.rs \
   | sed -E 's/tiny_http::Method::([A-Za-z]+), "(.*)"/\1 \2/' | sort -u > "$S/routes"
 # the prefix routes: an api flow, its OpenAPI document, a decision on a proposal
 printf 'Get /api/hello\nGet /api/openapi.json\nPost /proposals/p1/approve\nPost /proposals/p1/reject\nPost /mcp\nGet /metrics\nGet /nothing-here\nDelete /api/hello\n' >> "$S/routes"

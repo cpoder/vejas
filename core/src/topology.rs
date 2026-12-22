@@ -1,0 +1,392 @@
+//! Topology, graph, surface, declared subjects, rules, shapes and previews.
+
+use super::*;
+
+// ───────────────────────── introspection ─────────────────────────
+
+pub(crate) fn topology_json(registry: &Registry) -> Value {
+    let reg = registry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut flows = Vec::new();
+    let mut connectors = Vec::new();
+    let mut detects = Vec::new();
+    for handle in reg.values() {
+        let st = handle.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut entry = json!({
+            "name": handle.spec.name,
+            "file": handle.spec.path.display().to_string(),
+            "pkg": handle.spec.pkg,
+            "lang": if matches!(handle.spec.kind, Kind::Detect) { "vpl" } else { "vjs" },
+            "status": st.status,
+            "restarts": st.restarts,
+            "started_at": st.started_at,
+            "last_error": st.last_error,
+            "hold": st.hold,
+            // a unit started takes nothing until the run it replaces has ended
+            "waiting": st.waiting.map(|since| json!({"reason": "the run it replaces has not ended", "since": since})),
+        });
+        // what the engine lost without an error, since the process started
+        if let Some(total) = matches!(handle.spec.kind, Kind::Detect).then(|| metrics::losses(&handle.spec.name)).flatten() {
+            entry["losses"] = losses_json(&total);
+        }
+        // the consumer a detect unit reads now, which a lease names after its holding
+        if matches!(handle.spec.kind, Kind::Detect) {
+            entry["consumer"] = json!(st.consumer);
+        }
+        if let Some(kafka) = matches!(handle.spec.kind, Kind::Connector).then(|| metrics::kafka_of(&handle.spec.name)).flatten() {
+            entry["kafka"] = kafka_topology(&kafka, vejas_connector::lease::instance_id(), public::on());
+        }
+        match handle.spec.kind {
+            Kind::Flow => flows.push(entry),
+            Kind::Connector => connectors.push(entry),
+            Kind::Detect => detects.push(entry),
+        }
+    }
+    json!({ "flows": flows, "connectors": connectors, "detects": detects })
+}
+
+/// A kafka-in unit in the topology (ADR-0044, point 6): its topic, and per
+/// partition the instance that holds its lease, as this instance's view of
+/// the leases saw it, and its lag, which the instance that holds the
+/// partition knows. A public page shows the topic alone: the instances and
+/// the lags are the operator's, as the metrics are (ADR-0041). A kafka-out
+/// unit shows its topic.
+pub(crate) fn kafka_topology(k: &metrics::Kafka, me: &str, public: bool) -> Value {
+    // a kafka-out unit writes every partition from every instance: its topic
+    if public || k.out {
+        return json!({"topic": k.topic});
+    }
+    let partitions: Vec<Value> = (0..k.parts)
+        .map(|part| {
+            let lag = k.lag.get(&part);
+            // a partition it fetches is its own, whatever its view says yet
+            let holder = if lag.is_some() { Some(me) } else { k.holders.as_ref().and_then(|h| h.get(&part)).map(String::as_str) };
+            let mut shown = json!({"partition": part, "holder": holder});
+            if let Some(lag) = lag {
+                shown["lag"] = json!(lag);
+            }
+            shown
+        })
+        .collect();
+    json!({"topic": k.topic, "instance": me, "partitions": partitions})
+}
+
+/// Connector instances (manifests), for the graph: name, driver, kind, in/out.
+pub(crate) fn connector_graph(root: &Path) -> Vec<Value> {
+    let mut out = Vec::new();
+    let subj_root = env::var("VEJAS_SUBJECT_ROOT").unwrap_or_else(|_| "vx".into());
+    let scan = |dir: PathBuf, list: &mut Vec<Value>| {
+        let Ok(entries) = fs::read_dir(&dir) else { return };
+        for e in entries.flatten() {
+            let p = e.path();
+            if !p.extension().map(|x| x == "vjs").unwrap_or(false) {
+                continue;
+            }
+            let Ok(prog) = fs::read_to_string(&p).ok().map(|s| vjs::parse(&s)).unwrap_or(Err("".into()))
+            else { continue };
+            let Some(driver) = prog.driver.clone() else { continue };
+            let cfg: std::collections::HashMap<String, Value> =
+                prog.surface.iter().map(|s| (s.name.clone(), s.value.clone())).collect();
+            let kind = connectors::driver_for(&driver).map(|d| d.kind()).unwrap_or("unknown");
+            let name = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+            let mut entry = json!({"name": name, "driver": driver, "kind": kind});
+            if kind.starts_with("source") {
+                // NATS patterns: `*` is one token, `>` the rest. A webhook
+                // publishes on <root>.<what the caller asked for>, within its
+                // ALLOW list when it has one (an entry allows itself and below).
+                let allow: Vec<&str> = cfg
+                    .get("ALLOW")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
+                    .unwrap_or_default();
+                let subjects: Vec<String> = match cfg.get("SUBJECT").and_then(|v| v.as_str()) {
+                    Some(s) => vec![s.to_string()],
+                    None if driver == "http-in" && !allow.is_empty() => {
+                        allow.iter().flat_map(|a| [format!("{subj_root}.{a}"), format!("{subj_root}.{a}.>")]).collect()
+                    }
+                    None => vec![format!("{subj_root}.>")],
+                };
+                entry["subjects_out"] = json!(subjects);
+            } else if let Some(s) = cfg.get("SUBJECT").and_then(|v| v.as_str()) {
+                entry["subjects_in"] = json!([s]);
+            }
+            // which secrets a connector reads is not a public page's (ADR-0041)
+            if !prog.secret_refs.is_empty() && !public::on() {
+                entry["secret_refs"] = json!(prog
+                    .secret_refs
+                    .iter()
+                    .map(|(n, r)| json!({"var": n, "ref": r}))
+                    .collect::<Vec<_>>());
+            }
+            list.push(entry);
+        }
+    };
+    scan(root.join("connectors"), &mut out);
+    if let Ok(pkgs) = fs::read_dir(root.join("packages")) {
+        for p in pkgs.flatten() {
+            scan(p.path().join("connectors"), &mut out);
+        }
+    }
+    out
+}
+
+pub(crate) fn vjs_kind_of(name: &str, value: &Value) -> &'static str {
+    if name.starts_with("MAPPING") && value.is_object() {
+        "mapping"
+    } else if value.is_object() {
+        "table"
+    } else {
+        "constant"
+    }
+}
+
+pub(crate) fn vjs_files(root: &Path) -> Vec<(PathBuf, String)> {
+    let mut out = Vec::new();
+    let mut push_dir = |dir: PathBuf, pkg: &str| {
+        if let Ok(entries) = fs::read_dir(&dir) {
+            for e in entries.flatten() {
+                let p = e.path();
+                if p.extension().map(|x| x == "vjs").unwrap_or(false)
+                    && p.file_name().map(|f| f != "package.vjs").unwrap_or(false)
+                {
+                    out.push((p, pkg.to_string()));
+                }
+            }
+        }
+    };
+    push_dir(root.join("flows"), "default");
+    push_dir(root.join("services"), "default");
+    if let Ok(pkgs) = fs::read_dir(root.join("packages")) {
+        for p in pkgs.flatten() {
+            let pkg = p.file_name().to_string_lossy().to_string();
+            push_dir(p.path().join("flows"), &pkg);
+            push_dir(p.path().join("services"), &pkg);
+        }
+    }
+    out.sort();
+    out
+}
+
+/// Connector manifests (root connectors/ + packages/<pkg>/connectors/).
+pub(crate) fn connector_files(root: &Path) -> Vec<(PathBuf, String)> {
+    let mut out = Vec::new();
+    fn push_dir(dir: PathBuf, pkg: &str, out: &mut Vec<(PathBuf, String)>) {
+        if let Ok(entries) = fs::read_dir(&dir) {
+            for e in entries.flatten() {
+                let p = e.path();
+                if p.extension().map(|x| x == "vjs").unwrap_or(false) {
+                    out.push((p, pkg.to_string()));
+                }
+            }
+        }
+    }
+    push_dir(root.join("connectors"), "default", &mut out);
+    if let Ok(pkgs) = fs::read_dir(root.join("packages")) {
+        for p in pkgs.flatten() {
+            let pkg = p.file_name().to_string_lossy().to_string();
+            push_dir(p.path().join("connectors"), &pkg, &mut out);
+        }
+    }
+    out.sort();
+    out
+}
+
+pub(crate) fn surface_json(root: &Path) -> Value {
+    let mut entries: Vec<Value> = Vec::new();
+    for (path, pkg) in vjs_files(root) {
+        let Ok(src) = fs::read_to_string(&path) else { continue };
+        let Ok(prog) = vjs::parse(&src) else { continue };
+        let is_service = path
+            .parent()
+            .and_then(|p| p.file_name())
+            .map(|f| f == "services")
+            .unwrap_or(false);
+        for e in prog.surface {
+            entries.push(json!({
+                "file": path.display().to_string(),
+                "doc": vjs::literal_doc(&src, e.value_span.0),
+                "name": e.name,
+                "kind": vjs_kind_of(&e.name, &e.value),
+                "value": e.value,
+                "list": e.value.is_array(),
+                "lang": "vjs",
+                "pkg": pkg,
+                "service": is_service,
+            }));
+        }
+        // ensure a card exists even without surface entries
+        if entries
+            .iter()
+            .all(|v| v["file"].as_str() != Some(&path.display().to_string()))
+        {
+            entries.push(json!({
+                "file": path.display().to_string(),
+                "name": "",
+                "kind": "none",
+                "value": Value::Null,
+                "lang": "vjs",
+                "pkg": pkg,
+                "service": is_service,
+            }));
+        }
+    }
+    // connector manifests get cards too: their literal config IS a business
+    // surface (edited with the same set_literal machinery, applied directly)
+    for (path, pkg) in connector_files(root) {
+        let Ok(src) = fs::read_to_string(&path) else { continue };
+        let Ok(prog) = vjs::parse(&src) else { continue };
+        let Some(driver) = prog.driver.clone() else { continue };
+        let driver_kind = connectors::driver_for(&driver)
+            .map(|d| d.kind())
+            .unwrap_or("unknown");
+        let base = json!({
+            "file": path.display().to_string(),
+            "lang": "vjs",
+            "pkg": pkg,
+            "service": false,
+            "connector": true,
+            "driver": driver,
+            "driver_kind": driver_kind,
+        });
+        let mut pushed = false;
+        for e in &prog.surface {
+            let mut v = base.clone();
+            let o = v.as_object_mut().unwrap();
+            o.insert("name".into(), json!(e.name));
+            o.insert("doc".into(), json!(vjs::literal_doc(&src, e.value_span.0)));
+            o.insert("kind".into(), json!(vjs_kind_of(&e.name, &e.value)));
+            o.insert("value".into(), e.value.clone());
+            o.insert("list".into(), json!(e.value.is_array()));
+            entries.push(v);
+            pushed = true;
+        }
+        if !pushed {
+            let mut v = base.clone();
+            let o = v.as_object_mut().unwrap();
+            o.insert("name".into(), json!(""));
+            o.insert("kind".into(), json!("none"));
+            o.insert("value".into(), Value::Null);
+            entries.push(v);
+        }
+    }
+    Value::Array(entries)
+}
+
+pub(crate) fn graph_json(root: &Path) -> Value {
+    let mut flows: Vec<Value> = Vec::new();
+    let mut services: Vec<Value> = Vec::new();
+    let connectors: Vec<Value> = connector_graph(root);
+    for (path, pkg) in vjs_files(root) {
+        let Ok(src) = fs::read_to_string(&path) else { continue };
+        let Ok(prog) = vjs::parse(&src) else { continue };
+        let stem = path
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let is_service = path
+            .parent()
+            .and_then(|p| p.file_name())
+            .map(|f| f == "services")
+            .unwrap_or(false);
+        let entry = json!({
+            "file": path.display().to_string(),
+            "name": if pkg == "default" { stem.clone() } else { format!("{pkg}:{stem}") },
+            "sources": prog.source.clone().map(|s| vec![s]).unwrap_or_default(),
+            "emits": prog.emit_subjects,
+            "invokes": prog.invokes,
+            "lang": "vjs",
+            "pkg": pkg,
+        });
+        if is_service {
+            services.push(entry);
+        } else {
+            flows.push(entry);
+        }
+    }
+    json!({ "flows": flows, "services": services, "connectors": connectors })
+}
+
+/// The subjects the code under the root declares, as written: the flows'
+/// sources and literal emits, the services' emits, the connectors' subjects.
+pub(crate) fn declared_subjects(root: &Path) -> Vec<String> {
+    let graph = graph_json(root);
+    let mut out = Vec::new();
+    for group in ["flows", "services", "connectors"] {
+        for unit in graph[group].as_array().into_iter().flatten() {
+            for key in ["sources", "emits", "subjects_in", "subjects_out"] {
+                let named = unit[key].as_array().into_iter().flatten().filter_map(Value::as_str);
+                out.extend(named.map(str::to_string));
+            }
+        }
+    }
+    out
+}
+
+/// The rules-view projection of a flow (ADR-0019): its top-level if/elif/else
+/// arms as faithful sentences or verbatim-raw blocks, plus the source file (so
+/// the panel can edit the inline literals through the existing surface loop).
+pub(crate) fn rules_json(root: &Path, file: &str) -> Result<String, String> {
+    let path = guard_path(root, file).ok_or("path not allowed")?;
+    let src = fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    let prog = vjs::parse(&src)?;
+    let rules = vjs::flow_rules(&prog, &src, &prog.surface);
+    Ok(json!({"file": file, "rules": rules}).to_string())
+}
+
+/// A flow as its page shows it: what it reads from its event, each value it
+/// computes and from what, what it checks (the rules-view), where it sends,
+/// and the comment each business literal carries. Derived from the code,
+/// read-only: the panel changes literals through the surface.
+pub(crate) fn shape_json(root: &Path, file: &str) -> Result<String, String> {
+    let path = guard_path(root, file).ok_or("path not allowed")?;
+    let src = fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    let prog = vjs::parse(&src)?;
+    // what each invoked service makes, resolved as a run would resolve it
+    let mut engine = vjs::Engine::shadow(root.to_path_buf(), pkg_of_path(&path));
+    let services: Vec<(String, Vec<String>)> = prog
+        .invokes
+        .iter()
+        .filter_map(|name| engine.service_makes(name).ok().map(|made| (name.clone(), made)))
+        .collect();
+    let mut shape = vjs::flow_shape(&prog, &src, &services);
+    shape["file"] = json!(file);
+    shape["source"] = json!(prog.source);
+    shape["rules"] = Value::Array(vjs::flow_rules(&prog, &src, &prog.surface));
+    Ok(shape.to_string())
+}
+
+pub(crate) fn preview_json(root: &Path, file: &str) -> Result<String, String> {
+    let path = guard_path(root, file).ok_or("path not allowed")?;
+    let src = fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    let prog = vjs::parse(&src)?;
+    let fixture = fixture_path_for(&path);
+    if !fixture.exists() {
+        return Ok(json!({"fixture": null, "entries": {}, "emits": [], "error": null}).to_string());
+    }
+    let event: Value = serde_json::from_str(
+        &fs::read_to_string(&fixture).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| format!("fixture: {e}"))?;
+    // package context: services resolve relative to the file's package
+    let mut engine = vjs::Engine::shadow(root.to_path_buf(), pkg_of_path(&path));
+    // a fixture is an event: the envelope it is given is an empty one
+    let (emits, error, pipeline) = match vjs::run_with(&prog, &event, envelope_given(&prog, None, true), &mut engine) {
+        Ok(ctx) => {
+            let emits = ctx.shown_emits();
+            let mut vars = ctx.vars.clone();
+            vars.remove("event");
+            vars.remove("envelope");
+            (emits, Value::Null, Value::Object(vars))
+        }
+        Err(e) => (vec![], Value::String(e), Value::Null),
+    };
+    Ok(json!({
+        "fixture": fixture.display().to_string(),
+        "input": event,
+        "entries": {},
+        "emits": emits,
+        "pipeline": pipeline,
+        "error": error,
+        "invokes": prog.invokes,
+    })
+    .to_string())
+}

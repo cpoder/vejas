@@ -1,0 +1,534 @@
+//! Contracts, generated files, templates, probes and SAP's names.
+
+use super::*;
+
+// ───────────────────────── agent generation ─────────────────────────
+
+/// The single-source VejasScript reference: served to agents over MCP
+/// (`vejas_language`) and embedded in the generation prompts below.
+pub(crate) const LANGUAGE_VJS: &str = r#"VejasScript in 20 lines:
+  # comment
+  source "vx.domain.name"            <- the flow's input subject, REQUIRED, line 1
+  SEVERITY_CODES = {"critique": "P1", "haute": "P2"}   <- UPPERCASE literal dicts are transcoding tables the business expert edits
+  ALERT_LEVELS = ["P1", "P2"]        <- UPPERCASE literal lists/scalars are editable constants
+  x = priority                       <- the incoming event's top-level fields are variables; `event` is the whole document
+  code = SEVERITY_CODES[priority] ?? "P3"
+  email = lower(requester?.email)    <- builtins: upper lower trim len str num split join replace round abs base64; ?. is null-safe
+  ids = orders[].id                  <- array projection
+  big = orders[total > 100]          <- array filtering
+  out = out + [{sku: l.sku}]         <- array concatenation builds lists inside a for
+  fact = {source: "graph", in: 2}    <- doc keys and .field names may be ANY word, keywords included
+  invoke format_alert(sev: code)     <- compose a service from services/<name>.vjs; its outputs MERGE into this pipeline
+  d = invoke format_alert(sev: code) <- or capture its whole pipeline as a document
+  invoke pkg:svc(k: v)               <- cross-package composition (the target package must list svc in its EXPORTS)
+  key = secret("slack/webhook")      <- credentials resolve from the Vault at run time; NEVER a literal
+  if code in ALERT_LEVELS:
+      emit "vx.slack.out", {text: f"[{code}] {subject}"}
+  end                                <- every if/for/try closes with `end`
+  try:
+      o = invoke get_quote(id: id)   <- a failure no later delivery may change runs the catch, not a failed run
+  catch e:                           <- e = {error, service, status, attempts}; `catch:` when the flow does not read it
+      emit "vx.quote.rejected", {id: id, status: e.status, why: e.error}
+  end
+  emit "vx.orders.out", order, {key: customer, headers: {eventType: "order.accepted"}, time: placed_at}   <- optional: the key, headers and event time the message carries
+  if seen(event.key):                <- true when a run of this flow remembered the key and its window has not passed
+      emit "vx.quote.duplicate", {key: event.key}
+  else:
+      remember event.key for "7d"    <- marks the key once the run's emits are stored
+  end
+
+Exposing a flow (instead of, or besides, `source`):
+  tool "what calling this flow does" <- exposes the flow as an MCP tool
+  api "POST /orders"                 <- expose the flow as a SYNCHRONOUS HTTP endpoint under /api (POST /api/orders)
+  api "GET /orders/{id}"             <- a REST resource = several flows, ONE per verb; {path params} become variables (here `id`)
+  API_REQUEST = {customer: "string", total: "number"}   <- optional: typed request schema for the generated OpenAPI
+  API_RESPONSE = {id: "string", status: "string"}       <- optional: typed 200 response schema
+  respond 201, {id: id, status: "created"}   <- the SYNCHRONOUS HTTP response (status code + JSON body); `emit` still fires bus side-effects
+
+Rules:
+- Known sinks: vx.slack.out (payload {text: "..."}). All subjects start with "vx.".
+- Put every business-meaningful value (thresholds, tables, queue names) in UPPERCASE literals.
+- A flow file's first line is `# flow: <snake_case_name>`; it lives under flows/ (or packages/<pkg>/flows/).
+- Its sample input lives at flows/fixtures/<flow>.json (or packages/<pkg>/fixtures/) — one JSON event.
+- A flow is triggered by ONE of: `source "vx…"` (bus), `tool "…"` (MCP), or `api "VERB /path"` (HTTP). An `api` flow answers with `respond <status>, {body}`; `event` is the request's JSON body as sent (an object, an array, or null when there is none), {path params} are variables, and `request` holds {method, path, params, query, headers} (`headers`: accept, content-type, idempotency-key, user-agent, x-correlation-id, x-request-id, and those an `API_HEADERS` list names, in lower case, never one whose name reads as a credential, in any spelling; the trace record masks the value of each header the list names, where the request shows it). A path parameter named `event` or `request` is read as `request.params.<name>`, and a body field named `request` as `event.request`. Path parameters and the query arrive decoded: `%3A` is `:`, and a `+` in the query is a space. A body that is not JSON answers 400. The whole API is described at GET /api/openapi.json.
+- A message that is not JSON is a dead letter, unless the flow reads `unreadable`: its event is then {unreadable: {error, text, base64}}: `text` when the bytes are UTF-8 text, `base64` when they are not, the other null. An `api` flow that reads it takes such a body instead of answering 400. A JSON event with its own `unreadable` field sets the variable too. `unreadable.base64 ?? base64(unreadable.text)` is the message in base64 whatever its bytes are, since `base64()` gives a text's UTF-8 bytes. To forward the bytes, keep them under a key that ends in `base64` (`raw_base64`): the masks read base64 under such a key only. The base64 of a short text (256 bytes at most) that holds a secret is masked as the secret is.
+- A string is in double quotes and reads JSON's escapes: `\n`, `\t`, `\r`, `\"`, `\\`, `\/`, `\b`, `\f`, and `\u` with four hex digits. In an f-string, `\{` and `\}` give a brace, as `{{` and `}}` do. Any other escape is an error.
+- An `emit` subject must be a valid subject: no whitespace, no control character. A subject built from an event field is checked when the flow runs, and a value that breaks the rule fails the run, so the message reaches the DLQ after its deliveries. Map such a field through a table rather than trusting it.
+- An `emit`'s third part is optional: `{key, headers, time}` (ADR-0042). `key` is a text, and a number becomes its text. `headers` holds names and values: a value is a text, a number or a boolean becomes its text as `str()` writes it, and null sets no header. `time` is when the event happened: milliseconds since 1970-01-01 UTC, or an RFC 3339 text with its offset (`2026-11-27T10:15:00.123Z`). An emit without a time has none: the runtime does not put the processing time in its place. A header name is a token (letters, digits and `!#$%&'*+-.^_`|~`), at most 128 bytes; the names that start with `Nats-` or `Vejas-`, `traceparent` and `tracestate` are the bus's and the runtime's. At most 64 headers, and the key, the names and the values together at most 16 KiB. A literal options doc that breaks a rule is refused at load; computed options (`meta = {key: id}` then `emit "vx.out", body, meta`) that break one fail the run. A header value written in the flow is ASCII text: an HTTP request carries no other. A flow whose emit, or one of a service it invokes, sets a part that a sink of its project does not send does not start, and says which (ADR-0043): `http-out` sends headers, `exec-sink` the parts its manifest names in `OPTIONS` (`"key,headers"`; none without it), `mqtt-out` and `slack-out` the body alone. A manifest that says `OPTIONS = "body"` takes the body alone knowingly. An `api` flow refused so answers 503.
+- A bus flow reads the message it runs in `envelope`: `{subject, key, headers, time, id}`. `key`, `time` and `id` are null when the message has none; `headers` holds its own, not the bus's or the runtime's, by name, a header sent twice joined with ", ". The headers `http-in` puts on the bus are the request's: a sink sends them on only when a flow sets them on its emit. Nothing is forwarded on its own: `emit "vx.next", out, {key: envelope.key, headers: envelope.headers}` passes them on. An event field named `envelope` stays readable as `event.envelope`. An `api` flow has `request`, and no `envelope`.
+- Each emit of a bus flow has an id, the same at every run of its message that emits the same: `<stream>:<sequence>:<position>:<flow>:<hash>`, the hash of its subject, payload and options (ADR-0043). The stream drops a copy within its duplicate window (two minutes by default), so a redelivery or a restart stores nothing twice, and a run that takes another branch the second time stores what it emits; past the window, a flow downstream can `remember envelope.id`. The trace record shows each emit's id, key, headers and time, masked as the payload is and a header named as a credential as a request's is, and `duplicate: true` on an emit the stream dropped as a copy.
+- `secret()` never yields the value where a run is SHOWN instead of performed (preview, vejas_run_flow, flow-as-tool, shadow-replay, time-travel, canary, golden capture): it stays fail-closed and evaluates to the placeholder `<secret:path/key>`, so a branch comparing with a secret takes the not-equal path there.
+- A service in `services/` is VejasScript, or the declaration of a system that answers: `driver "http-rpc"`, `URL = "{BASE_URL}/orders/{id}"` and its settings (see Composing services). `o = invoke get_order(id: x)` then gives `{status, body, headers}` with the arguments, and a call that gets no answer fails the run with the service's name and the cause. A flow on the bus holds its message while the system is down (`WHEN_DOWN = "hold"`, the default; `HEALTH_URL`, `PROBE_MAX_MS`), or sends it back until it is a dead letter (`WHEN_DOWN = "dead-letter"`) (ADR-0040). Every argument but `body` fills a `{name}` of the URL, and none takes the name of a setting.
+- `try:` ... `catch e:` ... `end`: the catch takes a failure no later delivery may change: an error in the code, a call the service does not try again, or, for a service that says `WHEN_DOWN = "dead-letter"`, a call on the delivery that spends the service's `ATTEMPTS` (5 deliveries at most). Before that the run fails and the message comes back after the service's delay, as without `try`. A service that holds (the default) keeps the message in hand while its system is down, and the catch takes the failure when a person releases it (ADR-0040): the run is made again, the held service answers with the failure it gave and is not called, and the calls before it in the flow are made again. A `secret()` or a `seen()` whose store does not answer is a failure a later delivery may change: the catch takes it on the fifth delivery. A secret the store says it does not have is an error in the code. An `api` flow's request has no later delivery: its catch takes the failure at once. In `e`, `service` is null for an error in the code, `status` is null when the system gave no answer, and `attempts` is the delivery's number (1 for a request). What the `try` emitted, remembered or responded before the failure is dropped; the variables it set stay. A failure in the catch fails the run, or goes to the `try` around it. A run that is SHOWN makes no call, so its catch takes no call's failure.
+- `seen(key)` is true when a run of this flow said `remember key for "<window>"` and the window has not passed. The mark is written once the run's emits are stored: a run that fails marks nothing, so a message that comes back is processed again, and a catch marks only what it remembers. The window is a number and s, m, h or d, up to 3650d, written in the statement or in an UPPERCASE constant that the flow sets once. A key is any value but null; a number or a document is read as its JSON text. A copy of a message finds the mark of a run before it, also in the same batch, but two copies that run at the same instant, on two instances or as two requests, can both pass. Where a run is SHOWN, `seen` is false for every key. `remember` is a write: a read-method `api` flow that remembers needs the token, as one that emits. A flow whose memory does not answer fails its run, as a call that may answer later does (an `api` flow answers 503).
+- A run has a budget, live and shown alike: 10000000 steps (each expression and statement is one, and so is each KiB the run allocates, or walks where it is: a text that `len` or `==` reads, that `in`, `split` or `replace` searches, or that `trim`, `upper`, `lower` or `base64` reads, a list that `in` searches, a value written as JSON; a search and a change of case count what they cost, several KiB for one where it reads back or goes through the tables of Unicode), 256 MiB held at once, the JSON of its emits included, 16 MiB for a text, a list or a doc it builds and for the JSON of an emit or a response, 128 levels for a list or a doc, and 512 KiB of stack for the expressions, blocks and invoked services it is in. A run past one fails with an error that names it, and no `catch` takes that error: a live run fails as one with an error in its code does, and its message reaches the DLQ after its deliveries. A read copies only the value it keeps: `event.currency` in a loop copies the currency, never the event, and `x = x + [..]` or `x = x + ".."` adds to the list or the text in `x` where it is, so a loop over 10000 lines takes steps in proportion to them. Code nests at most 64 levels (a block, a bracket and each operator of an expression is one), and a call takes at most 1 MiB of code.
+- A connector manifest's first line is `# connector: <name>`, then `driver "<name>"` (catalog: vejas_drivers) and UPPERCASE literal config; any credential uses secret("path/key"), never a literal."#;
+
+pub(crate) const CONTRACT_VJS: &str = r#"You write ONE VejasScript file for the Vejas integration platform. Reply with ONLY the file content (no markdown fences, no commentary).
+
+{language}
+
+Task rules:
+- First line must be: # flow: <snake_case_name>
+- Existing flows (do not reuse names): {existing}
+
+Task: {task}"#;
+
+/// Is the agent CLI reachable in THIS deployment? The stock container ships
+/// no CLI, so the generation tools must not be advertised there — an external
+/// agent writes the .vjs itself (vejas_language + vejas_write_flow).
+pub(crate) fn agent_available() -> bool {
+    // A public runtime starts no agent (ADR-0041), whatever is installed.
+    if public::on() {
+        return false;
+    }
+    let agent = env::var("VEJAS_AGENT_CMD").unwrap_or_else(|_| "claude".into());
+    if agent.contains('/') {
+        return Path::new(&agent).exists();
+    }
+    env::var("PATH")
+        .unwrap_or_default()
+        .split(':')
+        .any(|dir| !dir.is_empty() && Path::new(dir).join(&agent).exists())
+}
+
+pub(crate) const NO_AGENT_CLI: &str = "this deployment has no agent CLI (VEJAS_AGENT_CMD): write the file yourself — vejas_language gives the syntax, vejas_write_flow deploys it";
+
+/// Ask the agent CLI for a file and return its content (markdown fences stripped).
+pub(crate) fn ask_agent(prompt: String) -> Result<String, String> {
+    if public::on() {
+        return Err("a public runtime starts no agent".into());
+    }
+    let agent = env::var("VEJAS_AGENT_CMD").unwrap_or_else(|_| "claude".into());
+    let mut command = Command::new(agent);
+    connectors::without_runtime_credentials(&mut command);
+    connectors::with_started_limits(&mut command);
+    let out = command
+        .arg("-p")
+        .arg(prompt)
+        .output()
+        .map_err(|e| format!("agent spawn: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("agent: {}", String::from_utf8_lossy(&out.stderr)));
+    }
+    let mut code = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if code.starts_with("```") {
+        code = code
+            .trim_start_matches(|c| c != '\n')
+            .trim_start_matches('\n')
+            .trim_end_matches("```")
+            .trim()
+            .to_string();
+    }
+    code.push('\n');
+    Ok(code)
+}
+
+pub(crate) fn stem_of(path: &Path) -> Option<String> {
+    path.file_stem().map(|s| s.to_string_lossy().into_owned())
+}
+
+pub(crate) fn unique_target(dir: &Path, name: &str) -> PathBuf {
+    let mut target = dir.join(format!("{name}.vjs"));
+    let mut n = 2;
+    while target.exists() {
+        target = dir.join(format!("{name}_{n}.vjs"));
+        n += 1;
+    }
+    target
+}
+
+pub(crate) fn first_line_name(code: &str, prefix: &str, fallback: &str) -> String {
+    code.lines()
+        .next()
+        .and_then(|l| l.strip_prefix(prefix))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+        .unwrap_or_else(|| format!("{fallback}_{}", now_secs() % 100000))
+}
+
+pub(crate) fn generate_flow(root: &Path, prompt: &str) -> Result<String, String> {
+    if !agent_available() {
+        return Err(NO_AGENT_CLI.into());
+    }
+    let existing: Vec<String> = scan_all(root).iter().map(|s| s.name.clone()).collect();
+    let full = CONTRACT_VJS
+        .replace("{language}", LANGUAGE_VJS)
+        .replace("{existing}", &existing.join(", "))
+        .replace("{task}", prompt);
+    let code = ask_agent(full)?;
+    let prog = vjs::parse(&code)?;
+    if prog.source.is_none() {
+        return Err("generated flow has no `source` declaration".into());
+    }
+    let name = first_line_name(&code, "# flow:", "flow");
+    let target = unique_target(&root.join("flows"), &name);
+    fs::write(&target, &code).map_err(|e| e.to_string())?;
+    // the name it runs under: the file's, which a taken name made order_sync_2
+    let name = stem_of(&target).unwrap_or(name);
+    Ok(json!({"ok": true, "file": target.display().to_string(), "flow": name, "lang": "vjs"})
+        .to_string())
+}
+
+pub(crate) const CONTRACT_CONNECTOR: &str = r#"You write ONE Vejas connector manifest (.vjs). Reply with ONLY the file content (no markdown fences, no commentary).
+
+A connector manifest binds a driver to config. Structure:
+  # connector: <snake_case_name>       <- REQUIRED first line
+  driver "<driver-name>"               <- REQUIRED, exactly one of the catalog below
+  UPPERCASE_KEY = <literal>            <- config values (strings, numbers, {docs})
+  SOME_SECRET = secret("path/key")     <- credentials: NEVER a literal, ALWAYS secret("...")
+
+Available drivers (pick ONE; its description lists the config keys it needs):
+{drivers}
+
+Rules:
+- Every bus subject starts with "vx.". A sink reads a SUBJECT; a source publishes to a SUBJECT.
+- Any credential (token, password, a webhook URL that is secret) MUST use secret("path/key"), never a literal.
+- If no built-in driver fits, use `exec-source` (CMD prints one JSON object per line on stdout, any language) or `exec-sink` (CMD reads a JSON body on stdin). Keep CMD to a single shell command.
+- First line MUST be: # connector: <snake_case_name>
+- Existing connectors (do not reuse names): {existing}
+
+Task: {task}"#;
+
+pub(crate) fn generate_connector(root: &Path, prompt: &str) -> Result<String, String> {
+    if !agent_available() {
+        return Err(NO_AGENT_CLI.into());
+    }
+    let drivers = connectors::catalog()
+        .into_iter()
+        .map(|(n, k, a)| format!("- {n} ({k}): {a}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let existing: Vec<String> = connector_graph(root)
+        .iter()
+        .filter_map(|c| c["name"].as_str().map(|s| s.to_string()))
+        .collect();
+    let full = CONTRACT_CONNECTOR
+        .replace("{drivers}", &drivers)
+        .replace("{existing}", &existing.join(", "))
+        .replace("{task}", prompt);
+    let code = ask_agent(full)?;
+    let prog = vjs::parse(&code)?;
+    let driver = prog
+        .driver
+        .clone()
+        .ok_or("generated connector has no `driver` declaration")?;
+    if connectors::driver_for(&driver).is_none() {
+        return Err(format!("generated connector uses unknown driver {driver:?}"));
+    }
+    let name = first_line_name(&code, "# connector:", "connector");
+    let dir = root.join("connectors");
+    let _ = fs::create_dir_all(&dir);
+    let target = unique_target(&dir, &name);
+    fs::write(&target, &code).map_err(|e| e.to_string())?;
+    let name = stem_of(&target).unwrap_or(name);
+    Ok(json!({"ok": true, "file": target.display().to_string(), "connector": name, "driver": driver})
+        .to_string())
+}
+
+// ───────────────────────── provision (templates) ─────────────────────────
+//
+// Instantiate a tenant package from a template directory: files under
+// templates/<name>/ are rendered with ${param} substitution, parse-checked,
+// written under packages/<tenant_slug>/, and started. This is the machine
+// behind an operator's "connect your account" button — the runtime stays
+// declarative (files on disk), the operator's app calls one operation.
+
+pub(crate) fn valid_slug(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && s.chars().next().map(|c| c.is_ascii_lowercase()).unwrap_or(false)
+        && s.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+}
+
+pub(crate) fn valid_template_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// Params land inside executed .vjs files: a hostile value must not be able
+/// to break out of a string literal or smuggle statements (that path ends at
+/// an exec-source manifest). Whitelist, not blacklist.
+pub(crate) fn valid_param_value(s: &str) -> bool {
+    s.len() <= 512
+        && s.chars().all(|c| {
+            c.is_ascii_alphanumeric() || "-_./:?=&%$@#+, ".contains(c)
+        })
+}
+
+pub(crate) fn render_template(src: &str, slug: &str, params: &serde_json::Map<String, Value>) -> Result<String, String> {
+    let mut out = src.replace("${tenant_slug}", slug);
+    for (k, v) in params {
+        let Some(v) = v.as_str() else {
+            return Err(format!("param {k:?} must be a string"));
+        };
+        out = out.replace(&format!("${{{k}}}"), v);
+    }
+    // an unfilled ${placeholder} means a missing param — refuse loudly
+    let mut rest = out.as_str();
+    while let Some(i) = rest.find("${") {
+        let tail = &rest[i + 2..];
+        if let Some(j) = tail.find('}') {
+            let name = &tail[..j];
+            if !name.is_empty()
+                && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+            {
+                return Err(format!("missing param {name:?}"));
+            }
+        }
+        rest = &rest[i + 2..];
+    }
+    Ok(out)
+}
+
+pub(crate) fn template_files(dir: &Path, base: &Path, out: &mut Vec<PathBuf>) {
+    if let Ok(entries) = fs::read_dir(dir) {
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                template_files(&p, base, out);
+            } else if let Ok(rel) = p.strip_prefix(base) {
+                out.push(rel.to_path_buf());
+            }
+        }
+    }
+}
+
+pub(crate) fn provision(
+    registry: &Registry,
+    root: &Path,
+    template: &str,
+    slug: &str,
+    params: &serde_json::Map<String, Value>,
+    force: bool,
+) -> Result<Value, String> {
+    if !valid_template_name(template) {
+        return Err("invalid template name".into());
+    }
+    if !valid_slug(slug) {
+        return Err("invalid tenant_slug (lowercase [a-z0-9_], starts with a letter)".into());
+    }
+    for (k, v) in params {
+        if !k.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_') {
+            return Err(format!("invalid param name {k:?}"));
+        }
+        match v.as_str() {
+            Some(s) if valid_param_value(s) => {}
+            Some(_) => return Err(format!("param {k:?} contains forbidden characters")),
+            None => return Err(format!("param {k:?} must be a string")),
+        }
+    }
+    let tdir = root.join("templates").join(template);
+    if !tdir.is_dir() {
+        return Err(format!("unknown template {template:?} (no templates/{template}/)"));
+    }
+    let pkg_dir = root.join("packages").join(slug);
+    if pkg_dir.exists() && !force {
+        return Err(format!(
+            "package {slug:?} already exists — pass force to overwrite the template-rendered files (local corrections in them will be lost)"
+        ));
+    }
+    // two phases: render + validate EVERYTHING in memory, then write
+    let mut rels = Vec::new();
+    template_files(&tdir, &tdir, &mut rels);
+    if rels.is_empty() {
+        return Err(format!("template {template:?} is empty"));
+    }
+    let mut rendered: Vec<(PathBuf, String)> = Vec::new();
+    for rel in &rels {
+        let src = fs::read_to_string(tdir.join(rel)).map_err(|e| e.to_string())?;
+        let body = render_template(&src, slug, params)
+            .map_err(|e| format!("{}: {e}", rel.display()))?;
+        let name = rel.to_string_lossy();
+        if name.ends_with(".vjs") {
+            vjs::parse(&body).map_err(|e| format!("{}: {e}", rel.display()))?;
+        } else if name.ends_with(".json") {
+            serde_json::from_str::<Value>(&body)
+                .map_err(|e| format!("{}: invalid JSON: {e}", rel.display()))?;
+        }
+        rendered.push((rel.clone(), body));
+    }
+    let mut created = Vec::new();
+    for (rel, body) in &rendered {
+        let target = pkg_dir.join(rel);
+        if let Some(dir) = target.parent() {
+            fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        }
+        fs::write(&target, body).map_err(|e| e.to_string())?;
+        created.push(format!("packages/{slug}/{}", rel.display()));
+    }
+    let (_, _, _) = reload(registry, root);
+    let started: Vec<String> = scan_all(root)
+        .into_iter()
+        .map(|s| s.name)
+        .filter(|n| n.starts_with(&format!("flow:{slug}:")) || n.starts_with(&format!("connector:{slug}:")))
+        .collect();
+    // the provisioner's next step is writing these — hand it the exact list
+    let store = secrets::default_store();
+    let mut secret_refs = Vec::new();
+    for (rel, body) in &rendered {
+        if rel.to_string_lossy().ends_with(".vjs") {
+            if let Ok(prog) = vjs::parse(body) {
+                for (_, r) in prog.secret_refs {
+                    if !secret_refs.iter().any(|e: &Value| e["ref"] == r.as_str()) {
+                        let status = match store.get(&r) {
+                            Ok(_) => "ok",
+                            Err(_) => "missing",
+                        };
+                        secret_refs.push(json!({"ref": r, "status": status}));
+                    }
+                }
+            }
+        }
+    }
+    Ok(json!({
+        "ok": true, "tenant": slug, "template": template,
+        "created": created, "started": started, "secret_refs": secret_refs,
+    }))
+}
+
+/// Why a manifest's driver runs no connector: a driver a service declares
+/// answers a flow's invoke from `services/` (ADR-0032).
+pub(crate) fn unknown_driver(driver: &str) -> String {
+    if connectors::answer::DRIVERS.contains(&driver) {
+        format!("driver {driver:?} answers a flow's invoke: declare it in services/, and invoke the service")
+    } else {
+        format!("unknown driver {driver:?}")
+    }
+}
+
+/// One synchronous test of a connector instance: evaluate its manifest with
+/// the REAL secrets (a missing one fails here, in words), then run the
+/// driver's probe — reach the remote side, touch nothing.
+pub(crate) fn probe_connector(root: &Path, file: &str) -> Value {
+    let verdict = (|| -> Result<String, String> {
+        let path = guard_path(root, file).ok_or("path not allowed")?;
+        let src = fs::read_to_string(&path).map_err(|e| e.to_string())?;
+        let prog = vjs::parse(&src)?;
+        let driver_name = prog.driver.clone().ok_or("not a connector manifest (no `driver`)")?;
+        let driver = connectors::driver_for(&driver_name)
+            .ok_or_else(|| unknown_driver(&driver_name))?;
+        let mut engine = vjs::Engine::live(root.to_path_buf(), pkg_of_path(&path));
+        let cfg_ctx = vjs::run(&prog, &Value::Object(serde_json::Map::new()), &mut engine)
+            .map_err(|e| connectors::humanize(&e))?;
+        let mut config = serde_json::Map::new();
+        for (k, v) in cfg_ctx.vars {
+            if k != "event"
+                && k.chars().all(|c| c.is_ascii_uppercase() || c == '_' || c.is_ascii_digit())
+                && k.chars().any(|c| c.is_ascii_uppercase())
+            {
+                config.insert(k, v);
+            }
+        }
+        let stem = path
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default();
+        // the unit's own name and bus: a probe reads what its unit keeps
+        // there, kafka-in its commits, and writes nothing
+        let pkg = pkg_of_path(&path);
+        let name = if pkg == "default" { format!("connector:{stem}") } else { format!("connector:{pkg}:{stem}") };
+        let ctx = connectors::Ctx {
+            name,
+            nats_url: env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into()),
+            stream: String::new(),
+            subj_root: env::var("VEJAS_SUBJECT_ROOT").unwrap_or_else(|_| "vx".into()),
+            config: connectors::Config(config),
+            running: Arc::new(AtomicBool::new(true)),
+            host: connectors::host(),
+        };
+        driver.probe(&ctx)
+    })();
+    match verdict {
+        Ok(detail) => json!({"ok": true, "detail": detail}),
+        Err(detail) => json!({"ok": false, "detail": detail}),
+    }
+}
+
+/// Connector manifest paths (root connectors/ + packages/<pkg>/connectors/).
+pub(crate) fn connector_manifest_paths(root: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut scan = |dir: PathBuf| {
+        if let Ok(entries) = fs::read_dir(&dir) {
+            for e in entries.flatten() {
+                let p = e.path();
+                let named = p.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();
+                if p.extension().map(|x| x == "vjs").unwrap_or(false) && !named.starts_with('_') {
+                    out.push(p);
+                }
+            }
+        }
+    };
+    scan(root.join("connectors"));
+    if let Ok(pkgs) = fs::read_dir(root.join("packages")) {
+        for p in pkgs.flatten() {
+            scan(p.path().join("connectors"));
+        }
+    }
+    out
+}
+
+/// The program the `sap_*` tools speak to: the SAP bridge of
+/// `connectors/sap-rfc`, which reads each request as one of its operations.
+pub(crate) const SAP_BRIDGE: &str = "vejas-sap-rfc";
+
+/// Whether a connector's CMD starts the SAP bridge: its first word names the
+/// program.
+pub(crate) fn starts_sap_bridge(cmd: &str) -> bool {
+    cmd.split_whitespace().next().and_then(|program| Path::new(program).file_name()).is_some_and(|name| name == SAP_BRIDGE)
+}
+
+/// The REQUEST_SUBJECT of the one connector the `sap_*` tools reach: an
+/// `exec-rpc` connector the runtime runs whose CMD starts the SAP bridge.
+/// The tools send their caller's text, so they reach no other program.
+/// Read from the manifests' literals, with no secret resolved. With none, or
+/// with several, the call is refused, with why.
+pub(crate) fn sap_subject(root: &Path) -> Result<String, String> {
+    let mut enabled: HashMap<PathBuf, bool> = HashMap::new();
+    let mut found = Vec::new();
+    for path in connector_manifest_paths(root) {
+        // connectors/ of the root or of a package, which runs when enabled
+        let unit_root = path.parent().and_then(Path::parent).unwrap_or(root).to_path_buf();
+        if unit_root != root && !*enabled.entry(unit_root.clone()).or_insert_with(|| package_enabled(&unit_root)) {
+            continue;
+        }
+        let Ok(src) = fs::read_to_string(&path) else { continue };
+        let Ok(prog) = vjs::parse(&src) else { continue };
+        let literal = |name: &str| prog.surface.iter().find(|e| e.name == name).and_then(|e| e.value.as_str().map(str::to_string));
+        if prog.driver.as_deref() != Some("exec-rpc") || !literal("CMD").is_some_and(|cmd| starts_sap_bridge(&cmd)) {
+            continue;
+        }
+        found.push((from_root(root, &path.display().to_string()), literal("REQUEST_SUBJECT")));
+    }
+    match found.as_slice() {
+        [] => Err(format!(
+            "no connector runs the SAP bridge: the sap_* tools reach only an exec-rpc connector \
+             whose CMD starts {SAP_BRIDGE}, with its REQUEST_SUBJECT (see \
+             docs/examples/sap_rpc.vjs.example)"
+        )),
+        [(_, Some(subject))] => Ok(subject.clone()),
+        [(file, None)] => Err(format!("{file} runs the SAP bridge with no REQUEST_SUBJECT given as a text")),
+        several => Err(format!(
+            "{} connectors run the SAP bridge, {}: the sap_* tools reach one, and would not know \
+             which system they reach. Keep one",
+            several.len(),
+            several.iter().map(|(file, _)| file.as_str()).collect::<Vec<_>>().join(" and ")
+        )),
+    }
+}
+
+/// Drive the interactive SAP connector over the bus: send one JSON op to the
+/// REQUEST_SUBJECT of the connector that runs the SAP bridge (`sap_subject`)
+/// via NATS request/reply, return its reply. This is how the sap_* MCP tools
+/// reach the live SAP without holding any state here.
+pub(crate) fn sap_rpc_request(root: &Path, op: &Value) -> Result<Value, String> {
+    let subject = sap_subject(root)?;
+    let url = env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into());
+    let nc = bus::connect(&url)?;
+    let payload = serde_json::to_vec(op).map_err(|e| e.to_string())?;
+    let msg = nc
+        .request(&subject, payload, Duration::from_secs(30))
+        .map_err(|e| format!("SAP connector did not answer on {subject}: {e}"))?;
+    serde_json::from_slice::<Value>(&msg.data).map_err(|e| e.to_string())
+}

@@ -150,12 +150,12 @@ mod tests {
         }
     }
 
-    /// Every path `main.rs` routes on, read from its source: the match arms
+    /// Every path `http.rs` routes on, read from its source: the match arms
     /// `(tiny_http::Method::X, "/path")`, the comparisons `== "/path"` and the
     /// prefixes `strip_prefix("/p/")` and `starts_with("/p/")`. A route added
     /// later, in any of these forms, is in this table without anyone listing it.
     fn paths_of_the_runtime() -> Vec<String> {
-        let src = include_str!("main.rs");
+        let src = include_str!("http.rs");
         let mut paths = Vec::new();
         for opener in ["tiny_http::Method::Get, \"", "tiny_http::Method::Post, \"", "== \"", "strip_prefix(\"", "starts_with(\""] {
             for (at, _) in src.match_indices(opener) {
@@ -189,7 +189,7 @@ mod tests {
         let paths = paths_of_the_runtime();
         // the reading found the runtime's routes, in each form
         for must in ["/mcp", "/reload", "/dlq/replay", "/secrets/set", "/secrets", "/api/x", "/api/openapi.json", "/proposals/x", "/traces/x", "/hold/release"] {
-            assert!(paths.iter().any(|p| p == must), "{must} not found in main.rs");
+            assert!(paths.iter().any(|p| p == must), "{must} not found in http.rs");
         }
         assert!(paths.len() >= 35, "{} paths only", paths.len());
         let mut also = vec!["/x".to_string(), "/panel/".into(), "/MCP".into(), "//mcp".into(), "/mcp/".into(), "/traces/".into()];
@@ -203,7 +203,7 @@ mod tests {
         assert_eq!(READS, SERVED, "READS and SERVED differ: a change made twice on purpose");
         // a listed read the runtime no longer serves is a stale entry
         for read in READS {
-            assert!(paths.iter().any(|p| p == read), "{read} is listed and main.rs does not route it");
+            assert!(paths.iter().any(|p| p == read), "{read} is listed and http.rs does not route it");
         }
     }
 

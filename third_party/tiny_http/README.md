@@ -147,5 +147,5 @@ at most the timeout for the one before it, then fails with `TimedOut`.
 
 If upstream releases a version with an equivalent fix, drop this directory and
 the `[patch.crates-io]` entry, and keep the runtime's tests in
-`core/src/main.rs` (`http_limits_tests`), `e2e/http-limits.sh`,
+`core/src/tests/http_limits.rs` (`http_limits_tests`), `e2e/http-limits.sh`,
 `e2e/http-accept.sh` and `e2e/http-contained.sh` green.

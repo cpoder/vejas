@@ -1,0 +1,110 @@
+//! The panel's page, and the secrets' doors with their rotation flags.
+
+use super::*;
+
+/// Secret references the operator asked to rotate (`rotate_requested` over
+/// the control channel, CONTROL.md). A flag, nothing more: the value is typed
+/// locally, and setting the secret clears it.
+pub(crate) static ROTATIONS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+
+pub fn flag_rotation(reference: &str) {
+    ROTATIONS
+        .get_or_init(|| Mutex::new(HashSet::new()))
+        .lock()
+        .unwrap()
+        .insert(reference.to_string());
+}
+
+pub(crate) fn rotation_flagged(reference: &str) -> bool {
+    ROTATIONS
+        .get_or_init(|| Mutex::new(HashSet::new()))
+        .lock()
+        .unwrap()
+        .contains(reference)
+}
+
+pub(crate) fn clear_rotation(reference: &str) {
+    ROTATIONS
+        .get_or_init(|| Mutex::new(HashSet::new()))
+        .lock()
+        .unwrap()
+        .remove(reference);
+}
+
+/// The panel HTML with the credential-mask pattern injected from its single
+/// definition (secrets::SECRET_KEY_PATTERN) — so the mask and the admission lint
+/// (ADR-0017) share one source and cannot drift.
+pub(crate) fn panel_html() -> String {
+    include_str!("panel.html")
+        .replace("{{SECRET_PATTERN}}", secrets::SECRET_KEY_PATTERN)
+        // what a change shows as an escape, from its single definition (ADR-0024)
+        .replace("{{ESCAPED}}", &review::escaped_class())
+        // the panel shows no action on a public runtime (ADR-0041)
+        .replace("{{PUBLIC}}", if public::on() { "true" } else { "false" })
+}
+
+/// Every secret reference declared anywhere, aggregated: ref -> using files.
+pub(crate) fn secrets_inventory(root: &Path) -> Vec<(String, Vec<String>)> {
+    let mut map: HashMap<String, Vec<String>> = HashMap::new();
+    let mut scan = |files: Vec<(PathBuf, String)>| {
+        for (path, _pkg) in files {
+            let Ok(src) = fs::read_to_string(&path) else { continue };
+            let Ok(prog) = vjs::parse(&src) else { continue };
+            for (_var, r) in prog.secret_refs {
+                map.entry(r).or_default().push(path.display().to_string());
+            }
+        }
+    };
+    scan(vjs_files(root));
+    scan(connector_files(root));
+    let mut out: Vec<(String, Vec<String>)> = map.into_iter().collect();
+    out.sort();
+    out
+}
+
+/// The Secrets surface: references, who uses them, and whether each one
+/// RESOLVES (probed against the store, the value immediately discarded).
+/// Values never appear anywhere.
+pub(crate) fn secrets_json(root: &Path) -> String {
+    let store = secrets::default_store();
+    let list: Vec<Value> = secrets_inventory(root)
+        .into_iter()
+        .map(|(r, used_by)| {
+            let status = match store.get(&r) {
+                Ok(_) => "ok",
+                Err(_) => "missing",
+            };
+            json!({"ref": r, "used_by": used_by, "status": status,
+                   "rotation_requested": rotation_flagged(&r)})
+        })
+        .collect();
+    json!({"backend": store.kind(), "writable": !matches!(store.kind(), "env"), "secrets": list})
+        .to_string()
+}
+
+/// Write one secret, then restart every unit whose file references it (their
+/// config was evaluated at start). Answers the restarted unit names, and the
+/// store's note when it could not make sure of a set that stands all the same
+/// (the note is logged too).
+pub(crate) fn set_secret(registry: &Registry, root: &Path, reference: &str, value: &str) -> Result<Value, String> {
+    let note = secrets::default_store().set(reference, value)?;
+    if let Some(note) = &note {
+        eprintln!("[vejas] secret {reference} set: {note}");
+    }
+    clear_rotation(reference); // a set satisfies an operator rotation request
+    let mut restarted = Vec::new();
+    for spec in scan_all(root) {
+        let Ok(src) = fs::read_to_string(&spec.path) else { continue };
+        let Ok(prog) = vjs::parse(&src) else { continue };
+        if prog.secret_refs.iter().any(|(_, r)| r == reference)
+            && restart_unit(registry, root, &spec.name)
+        {
+            restarted.push(spec.name);
+        }
+    }
+    let mut answer = json!({"ok": true, "ref": reference, "restarted": restarted});
+    if let Some(note) = note {
+        answer["note"] = Value::String(note);
+    }
+    Ok(answer)
+}

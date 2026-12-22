@@ -1,0 +1,395 @@
+use super::*;
+use std::sync::atomic::AtomicUsize;
+
+/// Wait until `done` holds, 10 s at most.
+fn until(what: &str, done: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !done() {
+        assert!(Instant::now() < deadline, "{what}: not within 10 s");
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// One reload at a time: what a reload runs counts itself in `running`,
+/// which must be 0 as it starts, and numbers itself from `runs`.
+fn counted(running: &AtomicUsize, runs: &AtomicUsize, hold: impl Fn()) -> Counts {
+    assert_eq!(running.fetch_add(1, Ordering::SeqCst), 0, "another reload runs");
+    let n = runs.fetch_add(1, Ordering::SeqCst) + 1;
+    hold();
+    running.fetch_sub(1, Ordering::SeqCst);
+    (n, 0, 0)
+}
+
+/// The reloads asked while one runs wait for it, then run as one reload,
+/// whose answer each of them gets.
+#[test]
+fn the_reloads_asked_while_one_runs_run_once_after_it() {
+    let reloads = Reloads::new();
+    let (running, runs, let_go) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicBool::new(false));
+    thread::scope(|s| {
+        let first = s.spawn(|| {
+            reloads.reload(|| {
+                counted(&running, &runs, || {
+                    while !let_go.load(Ordering::SeqCst) {
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                })
+            })
+        });
+        until("the first reload runs", || runs.load(Ordering::SeqCst) == 1);
+        let asks: Vec<_> = (0..8)
+            .map(|_| s.spawn(|| reloads.reload(|| counted(&running, &runs, || thread::sleep(Duration::from_millis(20))))))
+            .collect();
+        until("eight reloads wait", || reloads.turns().waiting == 8);
+        let_go.store(true, Ordering::SeqCst);
+        assert_eq!(first.join().unwrap(), (1, 0, 0));
+        for ask in asks {
+            assert_eq!(ask.join().unwrap(), (2, 0, 0), "the answer of the reload that started after the ask");
+        }
+    });
+    assert_eq!(runs.load(Ordering::SeqCst), 2);
+    // asked once nothing runs: it runs at once, a reload of its own
+    assert_eq!(reloads.reload(|| counted(&running, &runs, || ())), (3, 0, 0));
+}
+
+/// A reload that fails fails each caller that waited for it, with its
+/// message, and the next reload runs.
+#[test]
+fn a_reload_that_fails_fails_its_callers_and_the_next_runs() {
+    let reloads = Reloads::new();
+    let (running, runs, let_go) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicBool::new(false));
+    thread::scope(|s| {
+        let first = s.spawn(|| {
+            reloads.reload(|| {
+                counted(&running, &runs, || {
+                    while !let_go.load(Ordering::SeqCst) {
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                })
+            })
+        });
+        until("the first reload runs", || runs.load(Ordering::SeqCst) == 1);
+        // the reload these two wait for is the second, which fails
+        let asks: Vec<_> = (0..2)
+            .map(|_| {
+                s.spawn(|| {
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        reloads.reload(|| {
+                            runs.fetch_add(1, Ordering::SeqCst);
+                            panic!("a test reload fails")
+                        })
+                    }))
+                    .map_err(|unwound| unwound.downcast_ref::<String>().cloned().unwrap_or_default())
+                })
+            })
+            .collect();
+        until("two reloads wait", || reloads.turns().waiting == 2);
+        let_go.store(true, Ordering::SeqCst);
+        assert_eq!(first.join().unwrap(), (1, 0, 0));
+        for ask in asks {
+            let text = ask.join().unwrap().expect_err("the reload it waited for failed");
+            assert!(text.contains("a test reload fails"), "{text}");
+        }
+    });
+    assert_eq!(runs.load(Ordering::SeqCst), 2, "one reload ran for the two");
+    assert_eq!(reloads.reload(|| (7, 0, 0)), (7, 0, 0), "the turn ended with the failure");
+}
+
+/// A restart of one unit runs alone: while a reload runs it waits, a
+/// reload asked while it runs waits for it, and its turn ends when it
+/// fails.
+#[test]
+fn a_restart_runs_alone() {
+    let reloads = Reloads::new();
+    let (running, runs, let_go) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicBool::new(false));
+    thread::scope(|s| {
+        let restart = s.spawn(|| {
+            reloads.alone(|| {
+                counted(&running, &runs, || {
+                    while !let_go.load(Ordering::SeqCst) {
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                })
+            })
+        });
+        until("the restart runs", || runs.load(Ordering::SeqCst) == 1);
+        let reload = s.spawn(|| reloads.reload(|| counted(&running, &runs, || ())));
+        let other = s.spawn(|| reloads.alone(|| counted(&running, &runs, || ())));
+        until("a reload and a restart wait", || reloads.turns().waiting == 2);
+        let_go.store(true, Ordering::SeqCst);
+        assert_eq!(restart.join().unwrap(), (1, 0, 0));
+        reload.join().unwrap();
+        other.join().unwrap();
+    });
+    assert_eq!(runs.load(Ordering::SeqCst), 3);
+    let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| reloads.alone(|| panic!("a test restart fails"))));
+    assert!(failed.is_err());
+    assert_eq!(reloads.alone(|| 5), 5, "the turn ended with the failure");
+}
+
+/// The threads of this process named `name`.
+fn threads_named(name: &str) -> usize {
+    fs::read_dir("/proc/self/task")
+        .unwrap()
+        .flatten()
+        .filter(|task| fs::read_to_string(task.path().join("comm")).is_ok_and(|comm| comm.trim_end() == name))
+        .count()
+}
+
+fn state(status: &str) -> ProcState {
+    ProcState {
+        status: status.into(),
+        restarts: 0,
+        started_at: None,
+        last_error: None,
+        hold: None,
+        consumer: None,
+        waiting: None,
+    }
+}
+
+/// The spec of a unit whose file is not there, under `root`: its
+/// attempts fail before any connection, and its supervisor waits on its
+/// backoff between them, `restarting`.
+fn missing(root: &Path, name: &str, kind: Kind) -> Spec {
+    let file = name.rsplit(':').next().unwrap();
+    let dir = if matches!(kind, Kind::Flow) { "flows" } else { "connectors" };
+    Spec { name: name.into(), path: root.join(dir).join(format!("{file}.vjs")), pkg: "default".into(), kind, mtime: 0 }
+}
+
+/// A unit's run in the hands of a supervisor, listed in the registry and
+/// among the supervisors: it ends when the guard it comes with drops.
+fn running(registry: &Registry, spec: Spec) -> (Arc<Handle>, Exits) {
+    let handle = Arc::new(Handle {
+        spec,
+        state: Mutex::new(state("running")),
+        stop: AtomicBool::new(false),
+        release: Ask::default(),
+        probe_now: Ask::default(),
+        holds: AtomicU64::new(0),
+        exited: Exited::default(),
+    });
+    registry.lock().unwrap().insert(handle.spec.name.clone(), handle.clone());
+    supervisors().entry(reads(&handle.spec)).or_default().push(handle.clone());
+    (handle.clone(), Exits(handle))
+}
+
+fn status_of(handle: &Handle) -> String {
+    handle.state.lock().unwrap().status.clone()
+}
+
+fn temp_root(what: &str) -> PathBuf {
+    let root = std::env::temp_dir().join(format!("vejas-{what}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(root.join("connectors")).unwrap();
+    fs::create_dir_all(root.join("flows")).unwrap();
+    root
+}
+
+/// A start returns at once and stops the run it replaces. Its unit takes
+/// nothing until that run has ended, however long it lasts, and says it
+/// waits, in the topology too.
+#[test]
+fn a_start_returns_at_once_and_its_unit_waits_for_the_run_it_replaces() {
+    let root = temp_root("replace");
+    let spec = missing(&root, "connector:rsup1", Kind::Connector);
+    let registry: Registry = Arc::new(Mutex::new(HashMap::new()));
+    let (first, first_ends) = running(&registry, spec.clone());
+
+    let asked = Instant::now();
+    start_proc(&registry, spec.clone(), &root);
+    assert!(asked.elapsed() < Duration::from_millis(500), "the start returns at once: {:?}", asked.elapsed());
+    assert!(first.stop.load(Ordering::SeqCst), "the run replaced is stopped");
+    let second = registry.lock().unwrap().get(&spec.name).cloned().unwrap();
+    assert!(!Arc::ptr_eq(&first, &second), "the registry holds the new run");
+    until("the new run waits", || status_of(&second) == "waiting");
+    let shown = topology_json(&registry);
+    let entry = &shown["connectors"][0];
+    assert_eq!(entry["status"], "waiting", "{shown}");
+    assert_eq!(entry["waiting"]["reason"], "the run it replaces has not ended", "{shown}");
+    assert!(entry["waiting"]["since"].as_u64().is_some_and(|since| since + 5 >= now_secs()), "{shown}");
+    // past the log's first second, and still waiting
+    thread::sleep(Duration::from_millis(1500));
+    assert_eq!(status_of(&second), "waiting");
+    assert_eq!(second.state.lock().unwrap().restarts, 0, "it has taken nothing");
+
+    drop(first_ends);
+    until("the new run starts once the run before has ended", || status_of(&second) == "restarting");
+    assert_eq!(second.state.lock().unwrap().waiting, None);
+    assert_eq!(topology_json(&registry)["connectors"][0]["waiting"], Value::Null);
+    second.stop.store(true, Ordering::SeqCst);
+    assert!(second.exited.within(Duration::from_secs(5)));
+    until("no thread runs the unit", || threads_named(&spec.name) == 0);
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// A unit whose file was renamed onto the durable consumer of another,
+/// stopped as its file went, waits for that unit's run to end.
+#[test]
+fn a_unit_on_the_durable_of_a_stopped_run_waits_for_it() {
+    let root = temp_root("rename");
+    let registry: Registry = Arc::new(Mutex::new(HashMap::new()));
+    let (before, before_ends) = running(&registry, missing(&root, "flow:rsup4.a", Kind::Flow));
+    // the file went: the reload stops its unit
+    before.stop.store(true, Ordering::SeqCst);
+    let renamed = missing(&root, "flow:rsup4_a", Kind::Flow);
+    assert_eq!(reads(&renamed), reads(&before.spec));
+    start_proc(&registry, renamed.clone(), &root);
+    let after = registry.lock().unwrap().get(&renamed.name).cloned().unwrap();
+    until("the renamed unit waits", || status_of(&after) == "waiting");
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(status_of(&after), "waiting");
+    drop(before_ends);
+    until("the renamed unit starts", || status_of(&after) == "restarting");
+    after.stop.store(true, Ordering::SeqCst);
+    assert!(after.exited.within(Duration::from_secs(5)));
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// A unit whose file came back after its removal waits for the run the
+/// removal stopped: the reload that removed it did not wait for it.
+#[test]
+fn a_unit_whose_file_came_back_waits_for_the_run_its_removal_stopped() {
+    let root = temp_root("readd");
+    let registry: Registry = Arc::new(Mutex::new(HashMap::new()));
+    let spec = missing(&root, "flow:rsup7", Kind::Flow);
+    let (removed, removed_ends) = running(&registry, spec.clone());
+    // the file went: the reload stops its unit
+    removed.stop.store(true, Ordering::SeqCst);
+    // the file came back: the next reload starts the unit again
+    start_proc(&registry, spec.clone(), &root);
+    let back = registry.lock().unwrap().get(&spec.name).cloned().unwrap();
+    assert!(!Arc::ptr_eq(&removed, &back), "the registry holds the new run");
+    until("the unit waits", || status_of(&back) == "waiting");
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(status_of(&back), "waiting");
+    drop(removed_ends);
+    until("the unit starts once the run removed has ended", || status_of(&back) == "restarting");
+    back.stop.store(true, Ordering::SeqCst);
+    assert!(back.exited.within(Duration::from_secs(5)));
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// A unit stopped while it waits ends once the run before it has ended:
+/// the unit started after it waits for both.
+#[test]
+fn a_unit_stopped_while_it_waits_ends_after_the_run_before_it() {
+    let root = temp_root("chain");
+    let spec = missing(&root, "connector:rsup5", Kind::Connector);
+    let registry: Registry = Arc::new(Mutex::new(HashMap::new()));
+    let (_first, first_ends) = running(&registry, spec.clone());
+    start_proc(&registry, spec.clone(), &root);
+    let second = registry.lock().unwrap().get(&spec.name).cloned().unwrap();
+    until("the second run waits", || status_of(&second) == "waiting");
+    start_proc(&registry, spec.clone(), &root);
+    let third = registry.lock().unwrap().get(&spec.name).cloned().unwrap();
+    assert!(second.stop.load(Ordering::SeqCst), "the second run is stopped");
+    until("the third run waits", || status_of(&third) == "waiting");
+    thread::sleep(Duration::from_millis(300));
+    assert!(!second.exited.within(Duration::ZERO), "the second waits for the first, stopped as it is");
+    assert_eq!(status_of(&third), "waiting");
+
+    drop(first_ends);
+    assert!(second.exited.within(Duration::from_secs(5)), "the second ends once the first has");
+    assert_eq!(status_of(&second), "stopped", "it took nothing");
+    until("the third starts", || status_of(&third) == "restarting");
+    third.stop.store(true, Ordering::SeqCst);
+    assert!(third.exited.within(Duration::from_secs(5)));
+    until("no thread runs the unit", || threads_named(&spec.name) == 0);
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// Starts of a unit one after the other: each stops the run before it,
+/// and one supervisor is left, the one the registry holds.
+#[test]
+fn starts_one_after_the_other_leave_one_supervisor() {
+    let root = temp_root("starts");
+    let spec = missing(&root, "connector:rsup6", Kind::Connector);
+    let registry: Registry = Arc::new(Mutex::new(HashMap::new()));
+    let held = || registry.lock().unwrap().get(&spec.name).cloned().unwrap();
+    start_proc(&registry, spec.clone(), &root);
+    let first = held();
+    until("the first run fails and waits", || status_of(&first) == "restarting");
+    start_proc(&registry, spec.clone(), &root);
+    start_proc(&registry, spec.clone(), &root);
+    let third = held();
+    assert!(first.stop.load(Ordering::SeqCst));
+    assert!(first.exited.within(Duration::from_secs(5)), "its backoff ends on the stop");
+    until("the last run starts", || status_of(&third) == "restarting");
+    until("one thread runs the unit", || threads_named(&spec.name) == 1);
+    assert_eq!(supervisors().get(&reads(&spec)).map(Vec::len), Some(1), "one supervisor reads its durable");
+    third.stop.store(true, Ordering::SeqCst);
+    assert!(third.exited.within(Duration::from_secs(5)));
+    until("no thread runs the unit", || threads_named(&spec.name) == 0);
+    assert!(!supervisors().contains_key(&reads(&spec)));
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// A unit refused at load takes the place of the run before it, which
+/// is stopped.
+#[test]
+fn a_refusal_stops_the_run_it_replaces() {
+    let root = temp_root("refuse");
+    let spec = missing(&root, "connector:rsup2", Kind::Connector);
+    let registry: Registry = Arc::new(Mutex::new(HashMap::new()));
+    start_proc(&registry, spec.clone(), &root);
+    let first = registry.lock().unwrap().get(&spec.name).cloned().unwrap();
+    until("the first run fails and waits", || status_of(&first) == "restarting");
+    refuse_proc(&registry, spec.clone(), "a test refusal".into());
+    assert!(first.stop.load(Ordering::SeqCst), "the run before is stopped");
+    let refused = registry.lock().unwrap().get(&spec.name).cloned().unwrap();
+    assert_eq!(status_of(&refused), "failed");
+    assert!(first.exited.within(Duration::from_secs(5)), "the run before ends");
+    until("no thread runs the unit", || threads_named(&spec.name) == 0);
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// A supervisor's wait on its backoff ends on a stop of its unit.
+#[test]
+fn a_backoff_ends_on_a_stop() {
+    let handle = Handle {
+        spec: Spec {
+            name: "connector:rsup3".into(),
+            path: PathBuf::from("connectors/rsup3.vjs"),
+            pkg: "default".into(),
+            kind: Kind::Connector,
+            mtime: 0,
+        },
+        state: Mutex::new(state("restarting")),
+        stop: AtomicBool::new(false),
+        release: Ask::default(),
+        probe_now: Ask::default(),
+        holds: AtomicU64::new(0),
+        exited: Exited::default(),
+    };
+    let began = Instant::now();
+    thread::scope(|s| {
+        s.spawn(|| {
+            thread::sleep(Duration::from_millis(100));
+            handle.stop.store(true, Ordering::SeqCst);
+        });
+        sleep_unless_stopped(&handle, Duration::from_secs(30));
+    });
+    assert!(began.elapsed() < Duration::from_secs(2), "{:?}", began.elapsed());
+}
+
+/// A helper thread of an attempt, a detect unit's reader, is told to
+/// stop and has ended once the attempt lets it go: it pulls nothing
+/// once the attempt is over.
+#[test]
+fn a_helper_thread_has_ended_once_its_attempt_lets_it_go() {
+    let stop = Arc::new(AtomicBool::new(false));
+    let pulls = Arc::new(AtomicU64::new(0));
+    let (asked, counted) = (stop.clone(), pulls.clone());
+    let reader = thread::spawn(move || {
+        while !asked.load(Ordering::SeqCst) {
+            thread::sleep(Duration::from_millis(5));
+        }
+        // its last round, which ends after the stop
+        thread::sleep(Duration::from_millis(300));
+        counted.fetch_add(1, Ordering::SeqCst);
+    });
+    drop(Joined(stop.clone(), Some(reader)));
+    assert!(stop.load(Ordering::SeqCst), "told to stop");
+    assert_eq!(pulls.load(Ordering::SeqCst), 1, "its last round has ended");
+}
