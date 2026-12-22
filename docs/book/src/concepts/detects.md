@@ -322,7 +322,6 @@ once, like everything else on this bus; downstream must tolerate a repeat,
 by its own key or by the alert's fields. Lower the cadence to shrink the
 window; the snapshot costs a write to the object store at a batch boundary.
 
-Not in a snapshot: forecasts, which start empty after a restart.
 `vejas_snapshots_total`, `vejas_snapshot_seq`, `vejas_snapshot_bytes`,
 `vejas_restores_total` and `vejas_restore_seq` on `/metrics` say what a
 unit is doing about it.
@@ -585,6 +584,12 @@ followed by a `B` with the same `k` within five minutes. It matches nothing
 in the other order, of arrival or of time: a `B` stamped before its `A`
 does not follow it, even when it arrives after. When either may come
 first, write a second sequence with `B` first.
+
+Do not use `.forecast()` in a detect unit. The probability it gives counts
+the types of the events and not the conditions of the pattern's steps, so
+it is not the chance that the pattern completes. The engine's next version
+refuses it at load, until it is rewritten. To be warned before the last
+step, write a detect on the first steps of the pattern.
 
 ## What it costs
 
