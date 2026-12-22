@@ -22,8 +22,11 @@ That capability exists, in the same house, in Rust: Varpulis is a complex
 event processing engine built around SASE+ pattern matching — sequences,
 Kleene closures, negation, `within` bounds evaluated in event time, tumbling
 and sliding windows, joins, trend aggregates and a probabilistic-suffix-tree
-forecast — with published, reproducible comparisons against Arroyo, Proton and
-Apama and a validated APT29 detection set.
+forecast — with published, reproducible comparisons against Arroyo and Proton
+and a validated APT29 detection set.
+
+*2026-12-22:* the forecast is withdrawn until it is rewritten. The engine's
+next version refuses `.forecast()` at load.
 
 On 2026-09-21 the two products were evaluated for a merge, on adoption alone
 (best stack, simplicity, robustness, performance; neither has users). The

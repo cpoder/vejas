@@ -233,6 +233,11 @@ the demo, of the book and of the e2e suites give the results they gave.
   the detects page says how to stamp every source.
 
 ### Changed
+- **Do not use `.forecast()` in a detect.** The probability it gives counts
+  the types of the events and not the conditions of the pattern's steps. The
+  engine's next version refuses it at load, until it is rewritten. The
+  detects page says so and no longer lists forecasts among what a snapshot
+  leaves out.
 - **A detect unit with state runs under a lease** (ADR-0020, amendment of
   2026-12-10). Runtimes on one bus can run the same detect units: one runs
   each unit with state, and the others stand by (`standby` in
