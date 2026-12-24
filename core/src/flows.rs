@@ -743,7 +743,12 @@ pub(crate) fn sinks_read(root: &Path) -> Vec<SinkSends> {
     use vejas_connector::{Carries, Sends};
     let subj_root = vejas_connector::names::here().root.clone();
     let mut out = Vec::new();
+    let not_running = packages_not_running(root);
     for spec in scan_all(root).into_iter().filter(|s| matches!(s.kind, Kind::Connector)) {
+        // the sink of a refused package reads nothing
+        if spec.path.parent().and_then(Path::parent).is_some_and(|dir| not_running.contains_key(dir)) {
+            continue;
+        }
         let Ok(prog) = fs::read_to_string(&spec.path).map_err(|e| e.to_string()).and_then(|s| vjs::parse(&s)) else {
             continue;
         };

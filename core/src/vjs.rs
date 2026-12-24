@@ -532,6 +532,13 @@ pub struct Program {
     pub secret_refs: Vec<(String, String)>,
 }
 
+impl Program {
+    /// How many statements set the variable `name`.
+    pub fn sets(&self, name: &str) -> usize {
+        assignments(&self.stmts, name)
+    }
+}
+
 // ───────────────────────── rules-view projection (ADR-0019) ─────────────────────────
 //
 // N2 of the rule-editing doctrine: a READ-ONLY projection of a flow's top-level

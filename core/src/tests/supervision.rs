@@ -511,3 +511,68 @@ fn a_slot_comes_back_when_its_thread_panics() {
     .join();
     assert!(connectors::Slot::try_take(&open, 1).is_some(), "the slot came back");
 }
+
+/// A route and a tool are those of the files that run: not of a `_` file, of
+/// a package switched off, or of one whose manifest is refused.
+#[test]
+fn a_package_that_does_not_run_serves_nothing() {
+    let root = std::env::temp_dir().join(format!("vejas-packages-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let write = |file: &str, src: &str| {
+        let path = root.join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, src).unwrap();
+    };
+    // a package, its manifest, and what is said of it when it is refused
+    let packages: [(&str, Option<&str>, Option<&str>); 7] = [
+        ("bare", None, None),
+        ("silent", Some("NAME = \"silent\"\n"), None),
+        ("on", Some("ENABLED = true\n"), None),
+        ("off", Some("ENABLED = false\n"), None),
+        ("text", Some("ENABLED = \"false\"\n"), Some("ENABLED is true or false, not \"false\"")),
+        ("twice", Some("ENABLED = true\nENABLED = false\n"), Some("ENABLED is true or false, written once as it is")),
+        ("broken", Some("ENABLED = \n"), Some("line ")),
+    ];
+    for (pkg, manifest, _) in packages {
+        if let Some(manifest) = manifest {
+            write(&format!("packages/{pkg}/package.vjs"), manifest);
+        }
+        for dir in ["flows", "services"] {
+            let name = format!("{pkg}_{dir}");
+            write(&format!("packages/{pkg}/{dir}/{dir}.vjs"), &format!("api \"GET /{name}\"\ntool \"t\"\nrespond 200, {{}}\n"));
+        }
+        write(&format!("packages/{pkg}/flows/_draft.vjs"), "api \"GET /draft\"\nrespond 200, {}\n");
+    }
+    let runs = ["bare", "on", "silent"];
+    let mut served: Vec<String> =
+        serving_files(&root).iter().map(|(path, _)| unit_rel(&root, path).unwrap()).collect();
+    served.sort();
+    let wanted: Vec<String> = runs
+        .iter()
+        .flat_map(|pkg| ["flows", "services"].map(|dir| format!("packages/{pkg}/{dir}/{dir}.vjs")))
+        .collect();
+    assert_eq!(served, wanted);
+    for (pkg, _, _) in packages {
+        let found = match_api_route(&root, "GET", &format!("{pkg}_services")).unwrap();
+        assert_eq!(found.is_some(), runs.contains(&pkg), "{pkg}");
+    }
+    assert!(match_api_route(&root, "GET", "draft").unwrap().is_none());
+    let tools: Vec<String> = flow_tools(&root).unwrap().0.into_iter().map(|(name, _, _)| name).collect();
+    assert_eq!(tools.len(), 6, "{tools:?}");
+    // the units of a refused package are listed, each with the reason
+    let not_running = packages_not_running(&root);
+    let all = scan_all(&root);
+    let refused = unloaded(&all, &not_running);
+    for (pkg, _, said) in packages {
+        let unit = format!("flow:{pkg}:flows");
+        assert_eq!(all.iter().any(|spec| spec.name == unit), pkg != "off", "{pkg}");
+        match said {
+            Some(said) => {
+                let why = &refused[&unit];
+                assert!(why.starts_with(&format!("packages/{pkg}/package.vjs: {said}")), "{why}");
+            }
+            None => assert!(!refused.contains_key(&unit), "{pkg}"),
+        }
+    }
+    let _ = fs::remove_dir_all(&root);
+}

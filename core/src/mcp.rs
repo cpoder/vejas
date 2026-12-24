@@ -4,9 +4,7 @@ use super::*;
 
 /// The tools that flows and services declare (`tool "..."`), as (name, file,
 /// description), and the names refused, with why (ADR-0045 point 7). A tool
-/// lives in a file the runtime runs: under flows/ or services/, of the root
-/// or of an enabled package, with a name that does not start with `_`, of a
-/// flow that is loaded (`not_loaded`). Its
+/// lives in a file that serves (`serving_files`). Its
 /// name comes from its file, `flow_<file>` or `flow_<package>_<file>`. It is
 /// what clients take, `[A-Za-z0-9_-]` and 64 characters at most, and unique
 /// even to a client that ignores case: a name two files give is no tool.
@@ -20,21 +18,10 @@ pub(crate) type Tools = (Vec<(String, String, String)>, BTreeMap<String, String>
 
 /// `flow_tools` of the sources `read` gives.
 pub(crate) fn tools_in(root: &Path, read: impl Fn(&Path) -> Result<Arc<versions::Running>, String>) -> Tools {
-    let mut enabled: HashMap<PathBuf, bool> = HashMap::new();
     let mut refused = BTreeMap::new();
     // by the name as a client that ignores case reads it
     let mut by_name: BTreeMap<String, Vec<(String, String, String)>> = BTreeMap::new();
-    // a flow not loaded, as it reads the durable consumer of another, serves no tool
-    let not_run = not_loaded(root);
-    for (path, pkg) in vjs_files(root) {
-        if path.file_name().is_some_and(|f| f.to_string_lossy().starts_with('_')) || not_run.contains(&path) {
-            continue;
-        }
-        // flows/ or services/, of the root or of packages/<pkg>/
-        let unit_root = path.parent().and_then(Path::parent).unwrap_or(root).to_path_buf();
-        if unit_root != root && !*enabled.entry(unit_root.clone()).or_insert_with(|| package_enabled(&unit_root)) {
-            continue;
-        }
+    for (path, pkg) in serving_files(root) {
         let Ok(flow) = read(&path) else { continue };
         let Ok(prog) = &flow.prog else { continue };
         let Some(desc) = prog.tool.clone() else { continue };

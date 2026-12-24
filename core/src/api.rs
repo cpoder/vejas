@@ -75,17 +75,12 @@ pub(crate) fn parse_api_spec(spec: &str) -> Option<(String, Vec<Seg>)> {
 }
 
 /// Every flow that declares `api "..."`, as routes, read from the source
-/// that runs. A flow not loaded, as it reads the durable consumer of another
-/// (`durable_clashes`), serves none. An error in a cluster whose versions are
-/// not read yet.
+/// that runs, of the files that serve (`serving_files`). An error in a
+/// cluster whose versions are not read yet.
 pub(crate) fn api_routes(root: &Path) -> Result<Vec<ApiRoute>, String> {
     versions::answers()?;
     let mut out = Vec::new();
-    let refused = not_loaded(root);
-    for (path, _pkg) in vjs_files(root) {
-        if refused.contains(&path) {
-            continue;
-        }
+    for (path, _pkg) in serving_files(root) {
         let Ok(flow) = versions::running(root, &path) else { continue };
         let Ok(prog) = &flow.prog else { continue };
         let Some(spec) = prog.api.clone() else { continue };
