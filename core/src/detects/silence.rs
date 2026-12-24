@@ -30,6 +30,12 @@ fn bus_clock(consumer: &Value) -> Option<DateTime<Utc>> {
     consumer["ts"].as_str().and_then(vejas_connector::envelope::rfc3339_nanos).map(DateTime::from_timestamp_nanos)
 }
 
+/// The server that described a consumer is one of a cluster, which it then
+/// names, whatever copies the consumer has.
+fn in_a_cluster(consumer: &Value) -> bool {
+    consumer["cluster"]["name"].as_str().is_some_and(|name| !name.is_empty())
+}
+
 /// What a unit keeps of the silence since the last message it took.
 pub(super) struct Quiet {
     /// How many of the alerts it raised had each hash: the number in their ids
@@ -37,13 +43,25 @@ pub(super) struct Quiet {
     alike: std::collections::HashMap<u64, usize>,
     /// When the unit last asked the bus.
     asked: Instant,
+    /// The bus's time as it last said that nothing more is left to read.
+    read_by: Option<DateTime<Utc>>,
     /// It said that the bus gives no time.
     no_clock: bool,
 }
 
 impl Quiet {
     pub(super) fn new() -> Self {
-        Quiet { alike: Default::default(), asked: Instant::now(), no_clock: false }
+        Quiet { alike: Default::default(), asked: Instant::now(), read_by: None, no_clock: false }
+    }
+
+    /// The bus says at `at` that nothing more is left to read: up to when
+    /// that holds. A server of a cluster that stood still says so before it
+    /// has caught up with what the others stored meanwhile, and says by the
+    /// next question that something is left: there, an answer stands for the
+    /// time of the one before.
+    fn all_read_by(&mut self, at: DateTime<Utc>, in_a_cluster: bool) -> Option<DateTime<Utc>> {
+        let before = self.read_by.replace(at);
+        if in_a_cluster { before } else { Some(at) }
     }
 
     /// A message was taken: the silence after it is another one.
@@ -112,25 +130,27 @@ impl Books {
         if self.quiet.asked.elapsed() < ask_every(grace) {
             return Ok(());
         }
+        // Before the question: what is stored after it can be missing from the
+        // answer.
+        let mut now = Utc::now();
         let consumer = if unit.consumes { self.all_is_read(unit, begun) } else { None };
         // After the answer: one that never comes is waited for 10 s.
         self.quiet.asked = Instant::now();
-        let now = match unit.consumes {
-            true => {
-                let Some(consumer) = consumer else { return Ok(()) };
-                bus_clock(&consumer).unwrap_or_else(|| {
-                    if !std::mem::replace(&mut self.quiet.no_clock, true) {
-                        eprintln!(
-                            "[vejas] {}: the bus gives no time with what it says of its consumer (NATS before 2.10): what \
-                             silence closes goes by this machine's clock",
-                            unit.handle.spec.name
-                        );
-                    }
-                    Utc::now()
-                })
-            }
-            false => Utc::now(),
-        };
+        if unit.consumes {
+            let Some(consumer) = consumer else { return Ok(()) };
+            let at = bus_clock(&consumer).unwrap_or_else(|| {
+                if !std::mem::replace(&mut self.quiet.no_clock, true) {
+                    eprintln!(
+                        "[vejas] {}: the bus gives no time with what it says of its consumer (NATS before 2.10): what \
+                         silence closes goes by this machine's clock",
+                        unit.handle.spec.name
+                    );
+                }
+                now
+            });
+            let Some(by) = self.quiet.all_read_by(at, in_a_cluster(&consumer)) else { return Ok(()) };
+            now = by;
+        }
         if let Some(raised) = self.silence_until(now, unit, program, outbox)? {
             raised.publish(outbox, unit)?;
             self.moved = true;
@@ -203,5 +223,29 @@ mod tests {
         assert_eq!(told.map(|at| at.to_rfc3339()).as_deref(), Some("2026-12-24T15:04:05.123456789+00:00"));
         assert_eq!(bus_clock(&json!({ "num_pending": 0 })), None, "a server before 2.10");
         assert_eq!(bus_clock(&json!({ "ts": "yesterday" })), None);
+    }
+
+    #[test]
+    fn in_a_cluster_an_answer_stands_for_the_time_of_the_one_before() {
+        let at = |secs: i64| DateTime::from_timestamp_nanos(secs * 1_000_000_000);
+        let mut alone = Quiet::new();
+        assert_eq!([7, 8, 12].map(|t| alone.all_read_by(at(t), false)), [7, 8, 12].map(|t| Some(at(t))));
+        let mut cluster = Quiet::new();
+        assert_eq!([7, 8, 12].map(|t| cluster.all_read_by(at(t), true)), [None, Some(at(7)), Some(at(8))]);
+        // a message in between, or an answer that something is left, takes
+        // nothing back: what was stored by then is read once the next one comes
+        cluster.ends();
+        assert_eq!(cluster.all_read_by(at(20), true), Some(at(12)));
+    }
+
+    /// What nats-server 2.10.24 answers, alone, then in a cluster for a
+    /// consumer with one copy and with three.
+    #[test]
+    fn a_server_of_a_cluster_names_it() {
+        assert!(!in_a_cluster(&json!({ "num_pending": 0 })));
+        assert!(!in_a_cluster(&json!({ "cluster": { "leader": "n0" } })), "a server alone that says who it is");
+        assert!(!in_a_cluster(&json!({ "cluster": { "name": "", "leader": "n0" } })));
+        assert!(in_a_cluster(&json!({ "cluster": { "name": "c", "leader": "n0" } })));
+        assert!(in_a_cluster(&json!({ "cluster": { "name": "c", "leader": "n0", "replicas": [{ "name": "n1", "current": true }] } })));
     }
 }
