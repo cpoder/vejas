@@ -139,6 +139,9 @@ jobs:
       - name: Golden end-to-end cases
         run: core/target/release/vejas-runtime vjs-test tests/vjs
 
+      - name: With an argument the binary runs that command or says what it did not understand, and ends
+        run: e2e/command-line.sh
+
       # Every script in the repo — bundled flows/services/connectors AND every
       # example (.vjs and .vjs.example, nested dirs included) — must parse.
       # Examples are contract, not dead documentation.

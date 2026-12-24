@@ -26,6 +26,7 @@
 
 mod budget;
 mod cluster;
+mod command_line;
 mod connectors;
 mod control;
 mod memory;
@@ -151,166 +152,18 @@ fn main() {
     // before anything starts: no child yet, and no credential read
     #[cfg(target_os = "linux")]
     not_dumpable();
-    // vjs one-shot helpers for scripting/tests:
-    //   vejas-runtime vjs-check <file>
-    //   vejas-runtime vjs-run <file> <fixture.json>
-    let args: Vec<String> = env::args().collect();
-    // `--version` answers and exits. It used to start a runtime, like any
-    // argument the binary does not know: `docker run IMAGE --version` stayed
-    // up for a day.
-    if args.len() == 2 && matches!(args[1].as_str(), "--version" | "-V") {
-        println!("vejas-runtime {}", env!("CARGO_PKG_VERSION"));
-        return;
-    }
-    // Print the single credential-mask pattern (secrets::SECRET_KEY_PATTERN) so
-    // the admission lint (ADR-0017) reads it without parsing source — one
-    // definition, shared by the panel mask and the lint.
-    if args.len() >= 2 && args[1] == "secret-pattern" {
-        println!("{}", secrets::SECRET_KEY_PATTERN);
-        return;
-    }
-    if args.len() >= 3 && args[1] == "vjs-check" {
-        let path = PathBuf::from(&args[2]);
-        let checked = fs::read_to_string(&path).map_err(|e| e.to_string()).and_then(|s| vjs::parse(&s)).and_then(|prog| {
-            // the arguments of its calls, against the services of its project
-            let mut engine = vjs::Engine::shadow(project_of(&path), pkg_of_path(&path));
-            match engine.check_invokes(&prog) {
-                problems if problems.is_empty() => Ok(()),
-                problems => Err(problems.join("\n")),
-            }?;
-            // what its emits set, against the sinks of its project (ADR-0043)
-            refuse_what_no_sink_carries(&prog, &project_of(&path), &pkg_of_path(&path))
-        });
-        match checked {
-            Ok(()) => {
-                println!("ok");
-                return;
-            }
-            Err(e) => {
-                eprintln!("{e}");
-                std::process::exit(1);
-            }
-        }
-    }
-    if args.len() >= 3 && args[1] == "vpl-check" {
-        // The embedded engine's own verdict (ADR-0031, point 8): the same
-        // refusal a running detect unit would give, and its warnings on
-        // stderr before the `ok`.
-        match fs::read_to_string(&args[2])
-            .map_err(|e| e.to_string())
-            .and_then(|s| check_detect(&s))
-        {
-            Ok(warnings) => {
-                for warning in &warnings {
-                    eprintln!("{warning}");
-                }
-                println!("ok");
-                return;
-            }
-            Err(e) => {
-                eprintln!("{e}");
-                std::process::exit(1);
-            }
-        }
-    }
-    if args.len() >= 4 && args[1] == "vjs-run" {
-        let src = fs::read_to_string(&args[2]).expect("read flow");
-        let prog = vjs::parse(&src).expect("parse");
-        let event: Value =
-            serde_json::from_str(&fs::read_to_string(&args[3]).expect("read fixture"))
-                .expect("fixture json");
-        let root = PathBuf::from(env::var("VEJAS_ROOT").unwrap_or_else(|_| ".".into()));
-        let mut engine = vjs::Engine::live(root, pkg_of_path(&PathBuf::from(&args[2])));
-        match vjs::run(&prog, &event, &mut engine) {
-            Ok(ctx) => {
-                for (n, (s, p)) in ctx.emits.iter().enumerate() {
-                    match ctx.options_of(n) {
-                        Some(options) => println!("emit {s} {p} {}", options.to_kept()),
-                        None => println!("emit {s} {p}"),
-                    }
-                }
-                return;
-            }
-            Err(e) => {
-                eprintln!("{e}");
-                std::process::exit(1);
-            }
+    // With arguments this process is the one command they name, and ends with it.
+    let arguments: Vec<std::ffi::OsString> = env::args_os().skip(1).collect();
+    match command_line::parse(&arguments) {
+        Ok(None) => {}
+        Ok(Some(command)) => std::process::exit(command.run()),
+        Err(why) => {
+            eprint!("{why}\n\n{}", command_line::usage());
+            std::process::exit(2);
         }
     }
 
-    // Golden-test runner: vejas-runtime vjs-test <dir>
-    // Each <dir>/*.json case: {"flow": path, "input": {...} | "input_file": path,
-    //   "envelope": {...} (optional: what a flow that reads `envelope` is given),
-    //   "expect_emits": [{"subject": s, "payload": {...}, "options": {...}}]} or
-    //   {"expect_error": "substring"}. An emit that sets no option lists none.
-    if args.len() >= 3 && args[1] == "vjs-test" {
-        let root = PathBuf::from(env::var("VEJAS_ROOT").unwrap_or_else(|_| ".".into()));
-        let dir = PathBuf::from(&args[2]);
-        let mut files: Vec<PathBuf> = fs::read_dir(&dir)
-            .expect("test dir")
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.extension().map(|x| x == "json").unwrap_or(false))
-            .collect();
-        files.sort();
-        let (mut pass, mut fail) = (0, 0);
-        for case_path in files {
-            let case: Value =
-                serde_json::from_str(&fs::read_to_string(&case_path).unwrap()).unwrap();
-            let name = case_path.file_stem().unwrap().to_string_lossy().to_string();
-            let flow = case["flow"].as_str().expect("case.flow");
-            let input: Value = if let Some(f) = case["input_file"].as_str() {
-                serde_json::from_str(&fs::read_to_string(f).unwrap()).unwrap()
-            } else {
-                case["input"].clone()
-            };
-            let run = fs::read_to_string(flow)
-                .map_err(|e| e.to_string())
-                .and_then(|src| vjs::parse(&src))
-                .and_then(|prog| {
-                    let mut engine =
-                        vjs::Engine::shadow(root.clone(), pkg_of_path(&PathBuf::from(flow)));
-                    let given = envelope_given(&prog, case.get("envelope"), true);
-                    vjs::run_with(&prog, &input, given, &mut engine).map(|ctx| ctx.shown_emits())
-                });
-            let verdict: Result<(), String> = match (&run, case["expect_error"].as_str()) {
-                (Err(e), Some(want)) => {
-                    if e.contains(want) {
-                        Ok(())
-                    } else {
-                        Err(format!("error mismatch: got {e:?}, want substring {want:?}"))
-                    }
-                }
-                (Err(e), None) => Err(format!("unexpected error: {e}")),
-                (Ok(_), Some(want)) => Err(format!("expected error {want:?}, flow succeeded")),
-                (Ok(emits), None) => {
-                    let got = Value::Array(emits.clone());
-                    let want = case["expect_emits"].clone();
-                    if got == want {
-                        Ok(())
-                    } else {
-                        Err(format!(
-                            "emits mismatch\n     got:  {got}\n     want: {want}"
-                        ))
-                    }
-                }
-            };
-            match verdict {
-                Ok(()) => {
-                    pass += 1;
-                    println!("  ✓ {name}");
-                }
-                Err(e) => {
-                    fail += 1;
-                    println!("  ✗ {name}: {e}");
-                }
-            }
-        }
-        println!("{pass} passed, {fail} failed");
-        std::process::exit(if fail > 0 { 1 } else { 0 });
-    }
-
-    let root = PathBuf::from(env::var("VEJAS_ROOT").unwrap_or_else(|_| ".".into()));
+    let root = vejas_root();
     let addr = env::var("VEJAS_HTTP_ADDR").unwrap_or_else(|_| DEFAULT_HTTP_ADDR.into());
     let registry: Registry = Arc::new(Mutex::new(HashMap::new()));
 

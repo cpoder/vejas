@@ -1,0 +1,146 @@
+#!/bin/bash
+# The command line (docs/book/src/reference/command-line.md). With an argument,
+# vejas-runtime runs the one command it names, or says what it did not
+# understand, and ends by itself with its status. Each writing runs on a bus
+# address where nothing listens: a runtime would wait there for its bus, and
+# only the time limit would end it. The writing with no argument, which starts
+# the runtime, is what every other script runs.
+#   e2e/command-line.sh            (BIN=path/to/vejas-runtime for another build)
+set -uo pipefail
+cd "$(dirname "$0")/.."
+. e2e/lib.sh
+BIN=$(realpath "${BIN:-core/target/release/vejas-runtime}")
+[ -x "$BIN" ] || { echo "build first" >&2; exit 1; }
+BUS=25110; HTTP=25111
+ports_free $BUS $HTTP || exit 1
+S=$(mktemp -d); P="$S/project"
+trap 'rm -rf "$S"' EXIT
+fail=0
+ok(){ echo "  ✓ $1"; }
+ko(){ echo "  ✗ $1"; fail=1; }
+
+# a run of the binary in the project, 10 s at most
+at() {
+  (cd "$P" && NATS_URL=nats://127.0.0.1:$BUS VEJAS_HTTP_ADDR=127.0.0.1:$HTTP VEJAS_ROOT=. \
+    timeout -k 5 10 "$BIN" "$@" < /dev/null)
+}
+# holds FILE TEXT: the file is empty when TEXT is, is what follows a leading =
+# and nothing else, or else has TEXT in it
+holds() {
+  local got; got=$(cat "$1")
+  case "$2" in
+    "") [ -z "$got" ] ;;
+    =*) [ "$got" = "${2#=}" ] ;;
+    *) [[ "$got" == *"$2"* ]] ;;
+  esac
+}
+# ends STATUS STDOUT STDERR ARGUMENT...: this writing ends by itself with
+# STATUS, and its output holds what STDOUT and STDERR say
+ends() {
+  local want=$1 out=$2 err=$3 code writing; shift 3
+  writing=$(printf ' %q' vejas-runtime "$@"); writing=${writing# }
+  at "$@" > "$S/out" 2> "$S/err"; code=$?
+  if [ $code = 124 ] || [ $code = 137 ]; then
+    ko "$writing: did not end by itself, $(grep -c supervising "$S/err") runtime started"
+  elif [ $code != "$want" ]; then
+    ko "$writing: status $code, not $want: $(head -c 300 "$S/err")"
+  elif ! holds "$S/out" "$out"; then
+    ko "$writing: stdout: $(head -c 400 "$S/out")"
+  elif ! holds "$S/err" "$err"; then
+    ko "$writing: stderr: $(head -c 400 "$S/err")"
+  else
+    ok "$writing: $code"
+  fi
+}
+# named FILES: each line the last writing left on stderr begins with the name of
+# one of FILES, and each of them is there
+named() {
+  [ "$(sed 's/: .*//' "$S/err" | sort -u | xargs)" = "$1" ] \
+    && ok "each line on stderr begins with its file's name: $1" || ko "stderr, not $1: $(cat "$S/err")"
+}
+# refused LINE ARGUMENT...: status 2, LINE then the usage on stderr, no stdout
+refused() { local line=$1; shift; ends 2 "" "=$line"$'\n\n'"$USAGE" "$@"; }
+
+mkdir -p "$P"/{flows,detects,tests/vjs,cases,empty}
+printf 'source "vx.in"\nemit "vx.out", {by: who}\n' > "$P/flows/good.vjs"
+printf 'source "vx.in"\nemit "vx.out", {by: \n' > "$P/flows/bad.vjs"
+printf 'event A:\n    k: int\n\nstream S = A\n    .window(1m)\n    .aggregate(n: count())\n    .emit(n: n)\n' > "$P/detects/good.vpl"
+# taken, with a warning of two lines
+printf 'event A:\n    k: int\n\nstream S = A\n    .window(1m)\n    .partition_by(k)\n    .aggregate(n: count())\n    .emit(n: n)\n' > "$P/detects/warned.vpl"
+printf 'event A:\n    k: int\n\nstream S = A\n    .filter(k == 1)\n    .emit(k: k)\n' > "$P/detects/bad.vpl"
+echo '{"who": "ada"}' > "$P/in.json"
+echo 'who: ada' > "$P/words.txt"
+EMITS='"expect_emits": [{"subject": "vx.out", "payload": {"by": "ada"}}]'
+echo '{"flow": "flows/good.vjs", "input": {"who": "ada"}, '"$EMITS}" | tee "$P/tests/vjs/ada.json" > "$P/cases/1_holds.json"
+echo 'who: ada' > "$P/cases/2_words.json"
+echo '{"input": {"who": "ada"}, "expect_emits": []}' > "$P/cases/3_no_flow.json"
+echo '{"flow": "flows/good.vjs", "input_file": "none.json", "expect_error": "none.json"}' > "$P/cases/4_no_input.json"
+echo '{"flow": "flows/good.vjs", "input_file": "in.json", "expect_emits": []}' > "$P/cases/5_other_emits.json"
+echo '{"flow": "flows/good.vjs", "input_file": "in.json", '"$EMITS}" > "$P/cases/6_holds.json"
+echo "no case" > "$P/empty/readme.txt"
+
+echo "── the usage and the version, on stdout"
+USAGE=$(at --help 2>/dev/null)
+for words in "With no argument, vejas-runtime starts the runtime." docs/book/src/reference/env-vars.md \
+  "vjs-check <file>..." "vpl-check <file>..." "vjs-run <file> <input.json>" "vjs-test [<dir>]" \
+  secret-pattern "--version, -V, version" "--help, -h, help"; do
+  [[ "$USAGE" == *"$words"* ]] && ok "the usage says: $words" || ko "the usage does not say: $words"
+done
+for writing in --help -h help; do ends 0 "=$USAGE" "" $writing; done
+VERSION="vejas-runtime $(grep -m1 '^version' core/Cargo.toml | cut -d'"' -f2)"
+for writing in --version -V version; do ends 0 "=$VERSION" "" $writing; done
+
+echo "── a check of one file says ok, or the error; of several, each line after the file's name"
+ends 0 "=ok" "" vjs-check flows/good.vjs
+ends 1 "" "line 3: " vjs-check flows/bad.vjs
+ends 1 "" "=No such file or directory (os error 2)" vjs-check flows/none.vjs
+ends 0 $'=flows/good.vjs: ok\nflows/good.vjs: ok' "" vjs-check flows/good.vjs flows/good.vjs
+ends 1 $'=flows/good.vjs: ok\nflows/good.vjs: ok' "flows/none.vjs: No such file" vjs-check flows/good.vjs flows/bad.vjs flows/none.vjs flows/good.vjs
+named "flows/bad.vjs flows/none.vjs"
+ends 0 "=ok" "" vpl-check detects/good.vpl
+ends 0 "=ok" "warning[W002]" vpl-check detects/warned.vpl
+ends 1 "" "filter" vpl-check detects/bad.vpl
+ends 1 $'=detects/good.vpl: ok\ndetects/warned.vpl: ok' "warning[W002]" vpl-check detects/good.vpl detects/bad.vpl detects/warned.vpl
+named "detects/bad.vpl detects/warned.vpl"
+
+echo "── a run prints its emits, or says which file it cannot take"
+ends 0 '=emit vx.out {"by":"ada"}' "" vjs-run flows/good.vjs in.json
+ends 1 "" "flows/none.vjs cannot be read: " vjs-run flows/none.vjs in.json
+ends 1 "" "flows/bad.vjs: " vjs-run flows/bad.vjs in.json
+ends 1 "" "none.json cannot be read: " vjs-run flows/good.vjs none.json
+ends 1 "" "words.txt is not JSON: " vjs-run flows/good.vjs words.txt
+
+echo "── the golden cases of a folder, tests/vjs when none is given"
+ends 0 $'=  ✓ ada\n1 passed, 0 failed' "" vjs-test
+ends 0 $'=  ✓ ada\n1 passed, 0 failed' "" vjs-test tests/vjs
+ends 1 "2 passed, 4 failed" "" vjs-test cases
+for line in "  ✓ 1_holds" "  ✗ 2_words: cases/2_words.json is not JSON: " '  ✗ 3_no_flow: the case names no "flow"' \
+  '  ✗ 4_no_input: its "input_file": none.json cannot be read: ' "  ✗ 5_other_emits: emits mismatch" "  ✓ 6_holds"; do
+  grep -qF -- "$line" "$S/out" && ok "it says: $line" || ko "it does not say: $line"
+done
+ends 1 "" "no golden case in empty" vjs-test empty
+ends 1 "" "none cannot be read: " vjs-test none
+
+echo "── the pattern of credential names"
+ends 0 "api[_-]?key" "" secret-pattern
+
+echo "── what is not understood is named, with the usage, on stderr"
+refused 'an argument is missing: the command is `vejas-runtime vjs-check <file>...`' vjs-check
+refused 'an argument is missing: the command is `vejas-runtime vpl-check <file>...`' vpl-check
+refused 'an argument is missing: the command is `vejas-runtime vjs-run <file> <input.json>`' vjs-run
+refused 'an argument is missing: the command is `vejas-runtime vjs-run <file> <input.json>`' vjs-run flows/good.vjs
+refused '`more` is one argument too many: the command is `vejas-runtime vjs-run <file> <input.json>`' vjs-run flows/good.vjs in.json more
+refused '`more` is one argument too many: the command is `vejas-runtime vjs-test [<dir>]`' vjs-test tests/vjs more
+refused '`more` is one argument too many: the command is `vejas-runtime secret-pattern`' secret-pattern more
+refused '`more` is one argument too many: the command is `vejas-runtime --version`' --version more
+refused '`vjs-test` is one argument too many: the command is `vejas-runtime help`' help vjs-test
+refused '`--help` is no option of `vjs-test`: the command is `vejas-runtime vjs-test [<dir>]`' vjs-test --help
+refused '`vjs-tset` is no command of vejas-runtime; did you mean `vjs-test`?' vjs-tset tests/vjs
+refused '`--verison` is no option of vejas-runtime; did you mean `--version`?' --verison
+refused '`serve` is no command of vejas-runtime' serve
+refused '`--port` is no option of vejas-runtime' --port 8686
+refused 'argument 1 of vejas-runtime is empty' ""
+refused 'argument 2 of vejas-runtime is empty' vjs-check ""
+
+[ $fail -eq 0 ] && echo "THE COMMAND LINE DOES WHAT IT IS TOLD, OR SAYS WHAT IT DID NOT UNDERSTAND" || echo "THE COMMAND LINE IS WRONG: do not ship"
+exit $fail

@@ -303,9 +303,14 @@ pub(crate) fn sleep_unless_stopped(handle: &Handle, pause: Duration) {
     }
 }
 
+/// The root of the project the process works on: VEJAS_ROOT, else the current
+/// folder.
+pub(crate) fn vejas_root() -> PathBuf {
+    PathBuf::from(env::var("VEJAS_ROOT").unwrap_or_else(|_| ".".into()))
+}
+
 /// The project a script is in: the folder that holds its `flows/` or
-/// `services/`, or the `packages/` its package is in; else VEJAS_ROOT, else
-/// the current folder.
+/// `services/`, or the `packages/` its package is in; else [`vejas_root`].
 pub(crate) fn project_of(path: &Path) -> PathBuf {
     let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
     let scripts = path
@@ -319,7 +324,7 @@ pub(crate) fn project_of(path: &Path) -> PathBuf {
             }
             _ => holder.to_path_buf(),
         },
-        None => PathBuf::from(env::var("VEJAS_ROOT").unwrap_or_else(|_| ".".into())),
+        None => vejas_root(),
     }
 }
 
