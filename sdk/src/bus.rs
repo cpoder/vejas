@@ -3474,12 +3474,14 @@ pub(crate) mod live {
         /// keeps its connections and answers nothing, as a server whose
         /// machine or storage stalls: the clients' links stay up.
         pub(crate) fn freeze(&self, frozen: bool) {
-            let signal = if frozen { "-STOP" } else { "-CONT" };
-            let done = Command::new("kill")
-                .args([signal, &self.child.id().to_string()])
-                .status()
-                .expect("kill");
+            let (signal, id) = (if frozen { "-STOP" } else { "-CONT" }, self.child.id().to_string());
+            let done = Command::new("kill").args([signal, &id]).status().expect("kill");
             assert!(done.success(), "kill {signal}");
+            // until the signal is there, it takes what it is sent
+            let stands = || Command::new("ps").args(["-o", "state=", "-p", &id]).output().expect("ps").stdout.starts_with(b"T");
+            if frozen {
+                until("the server stands still", stands);
+            }
         }
 
         pub(crate) fn stop(&mut self) {
