@@ -63,22 +63,27 @@ machine it connected to: one alert, on `vx.alerts.lateral`.
   3. the message's `Vejas-Time`, its record's time: kafka-in sets it from a
      Kafka record's timestamp, the AMQP bridge from a message's
      `timestamp`, and a flow from an emit's `time`;
-  4. the arrival time.
+  4. the time the bus stored the message.
 
   Every `.within()` and window is judged against it, never against the
-  clock. The headers are kept in the stream with the message, so a replay of
-  the same events gives the same alerts, and a backlog read after an outage,
-  or from `earliest`, keeps its order and spacing: its arrival times would
-  put a day of events within a few seconds. A payload whose time fields hold
-  no time in these forms takes its record's time when the message has one,
-  counted in `times_unreadable_replaced`. Without one it goes at the latest
-  time the unit has read, moves no clock, and the alert it raises carries
-  `@time_unreadable: true`; an event that comes in so marked, another
-  detect's alert, stays marked unless a time read from a field (1) gives it
-  one. A `Vejas-Time` that is not an integer, a record's time below 0 (Kafka
-  writes -1 for none) and a time outside the years 1677 to 2262 count as no
-  time, and a message is never refused for its headers. A `timer()` is the
-  one thing that runs on the wall clock (see [Timers](#timers)).
+  clock. The stream keeps the headers with the message, and when it stored
+  it, so a replay of the same events gives the same alerts. A source that
+  reads a backlog after an outage, or from `earliest`, brings a day of events
+  within a few seconds: with (3) they keep their order and spacing. A payload
+  whose time fields hold no time in these forms takes its record's time when
+  the message has one, counted in `times_unreadable_replaced`. Without one it
+  goes at the latest time the unit has read, moves no clock, and the alert it
+  raises carries `@time_unreadable: true`; an event that comes in so marked,
+  another detect's alert, stays marked unless a time read from a field (1)
+  gives it one. A `Vejas-Time` that is not an integer, a record's time below 0
+  (Kafka writes -1 for none) and a time outside the years 1677 to 2262 count
+  as no time, and a message is never refused for its headers. A `timer()` is
+  the one thing that runs on the wall clock (see [Timers](#timers)).
+- **No event is read later than the bus stored it.** One stamped after that,
+  by a clock that is ahead or in a field that is not when it happened, is
+  read at the time the bus stored it, and takes no window and no deadline
+  further than that. More than a minute ahead, it counts in `times_ahead`
+  ([below](#what-the-engine-loses-counted)).
 - **Who sets the time.** A flow cannot set `Vejas-Time-Source`, a name of
   the runtime's that an emit's options refuse at load. It can set
   `Vejas-Time` with an emit's `time`, which comes after the payload's
@@ -91,7 +96,7 @@ machine it connected to: one alert, on `vx.alerts.lateral`.
   from an event stamped at or after its run's latest event (engine
   c7d2344): a `B` stamped before its run's `A` does not follow it, whatever
   the order they arrive in. An event with no time field and no record time
-  takes its arrival time. When a detect merges such a source with a
+  takes the time the bus stored it. When a detect merges such a source with a
   stamped source that lags, a backlog or a producer some minutes behind,
   the lagging events are older than the runs' latest events: the runs
   ignore them, and `sequence_steps_out_of_order` counts each one. Stamp
@@ -104,17 +109,40 @@ machine it connected to: one alert, on `vx.alerts.lateral`.
   Security event of any kind, even when the attacker got in and stopped. A
   window fed by several types waits for the slowest. A type that sends
   nothing for `VEJAS_IDLE_CLOSE_SECS` (60 by default; 0 turns it off) has
-  its event time move on with the wall clock, less that grace, so a brute
+  its event time move on with the bus's clock, less that grace, so a brute
   force on a sparse source (VPN logons) is raised about a minute after its
-  window ends even if the source never speaks again; the unit also checks
-  while it has nothing to read. A stream whose events arrive late declares
-  `.watermark(out_of_order: 30s)` to hold its windows that much longer.
+  window ends even if the source never speaks again. A stream whose events
+  arrive late declares `.watermark(out_of_order: 30s)` to hold its windows
+  that much longer.
 - **An absence is raised when its deadline passes**, on the same clocks:
   "an order not acknowledged within 4h" (`-> NOT Ack ... within 4h`) is
   raised by the first event that takes the time of the pattern's types past
   the four hours or, when nothing more comes at all, about a grace after
   them. An absence the unit was waiting out when it stopped is in its
-  snapshot, and is still raised after the restart.
+  snapshot, with how long each type has been silent: the time the unit was
+  down counts too.
+- **Silence is counted by the bus's clock**: from when the bus stored a
+  type's last message to when it stored the next one of any type and, once
+  the unit has read all that the bus stored for it, up to the bus's time now.
+  While it has nothing to read, the unit asks the bus for both, every quarter
+  of the grace, between half a second and 5 s. While messages wait to be
+  read, while the bus is out of reach, and once it is back until it says that
+  it still holds what the unit read last, no one knows whether a type is
+  silent, and the unit closes nothing. What it reads then closes each absence
+  and each window in its turn: the alerts are the same for a unit that read
+  each message as it came and for one that was an hour behind. An answer that
+  the bus stores more than a grace after its deadline comes too late: set a
+  grace longer than your sources take to reach the bus. On a bus of several
+  servers, one that stood still can say that all is read before it has caught
+  up with the others. There, the unit goes by the latest answer that is at
+  least 5 s old, and what silence closes comes 5 to 10 s later than on a
+  server alone. In a cluster, give a grace of at least ten seconds: replacing
+  a server that stopped answering takes about that long, and what is
+  published meanwhile is stored after it. A unit made of timers alone goes by
+  the machine's clock, as its timers do; so does a unit whose NATS server is
+  older than 2.10 and does not say its time, which its log says once.
+  `e2e/detect-silence.sh` takes a unit through a bus out of reach, a stop, a
+  `kill -9` and a clock a day ahead.
 - **A `NOT` can sit between two steps** (engine edee746). In
   `Order as o -> NOT Shipment where id == o.id -> Beat as b within 1m`, the
   next `Beat` closes the absence: it raises the orders no matching
@@ -141,8 +169,9 @@ machine it connected to: one alert, on `vx.alerts.lateral`.
   [A message the engine fails on](#a-message-the-engine-fails-on).
 - **What the engine keeps of an event.** Its decoder keeps the first 256 KiB
   of a string, the first 10 000 elements of an array and the first 1 024
-  fields. It cuts the rest, and the runtime is not told: the trace shows the
-  event as it came, and an emit that copies a cut field carries the cut value.
+  fields. It cuts the rest, and counts the event in `inputs_cut`: the trace
+  shows the event as it came, and an emit that copies a cut field carries the
+  cut value.
 - **The connector declaration.** VPL binds sources and sinks to a named
   connector; Vejas ignores its `url` — the bus is `NATS_URL`, there is one.
 
@@ -272,6 +301,11 @@ again. It takes one more as it stops, and one as it starts where none
 stands, so that a crash before the first cadence still has a sequence to
 resume from. It takes none while a message waits for its dead letter.
 
+A snapshot says since when each type has been silent. One that 0.8.0 took
+does not: at the first start after the upgrade, silence counts from the first
+message that the unit reads, or from the start when none comes. An absence
+that is open at the upgrade waits for its whole `within` again, once.
+
 On a clean stop each unit settles the messages it has fed, sends their
 alerts and acks them, then takes its last snapshot at what it acked and
 says so on its log: the next start replays none of it. The runtime waits
@@ -343,20 +377,30 @@ cut: a server whose clock was set back at that moment can cost messages.
 
 A bus stream deleted and made again under the same name is another stream,
 which the server tells by the time it made it, and a snapshot's sequence
-says nothing of it. A unit that finds at its start that the stream was
-made again since its snapshot keeps its state, reads the new stream from
-its first message, takes a snapshot of the new stream at once, says so on
-its log, and counts it in `streams_reset` (below). What the old stream
-held after the snapshot, if anything, was never read. A snapshot taken by
+says nothing of it. Two servers of a cluster can give one stream two times:
+a stream made before the last message that the unit took was stored, or that
+holds one as old, is the stream that stored it, whatever time a server gives.
+A unit that finds at its start that the stream was made again since its
+snapshot keeps its state, reads the new stream from its first message, takes
+a snapshot of the new stream at once, says so on its log, and counts it in
+`streams_reset` (below). What the old stream held after the snapshot, if
+anything, was never read. A snapshot taken by
 0.8.0 or earlier does not name its stream and cannot tell: when the stream
 ends before the snapshot's sequence, the consumer starts at the stream's
 end, the unit says so, counts it in `streams_reset`, and takes a snapshot
 there at once; otherwise the consumer resumes after the sequence. The next
-snapshot names the stream. A stream put back from a backup keeps the time it
-was first made at: the first start on it reads it from its first message,
-unless a snapshot of that very stream is left, and the next ones go on from
-their snapshot. `e2e/detect-remade.sh` makes the stream again under a unit
-and restarts it on the stream untouched.
+snapshot names the stream. `e2e/detect-remade.sh` makes the stream again
+under a unit and restarts it on the stream untouched.
+
+A stream put back from its own backup is the stream it was: the unit goes on
+from where it stands, or reads what is stored after the backup when that ends
+before. A stream that is replaced, under the same name, by the backup of
+another stream which holds older messages is taken for the same one. Before
+such a restore, remove the unit's snapshots
+(`nats object ls VEJAS_DETECT_STATE` lists them, `detect:<name>` and
+`detect:<name>/<holding>`, and
+`nats object rm VEJAS_DETECT_STATE <object> -f` removes one), or give the unit
+another name.
 
 A bus server that comes back without its last writes, after a power cut or
 with its files put back from a copy, gives the sequences of the messages it
@@ -400,11 +444,16 @@ An alert that a message raises has an id, which the runtime sends as
 `<stream>:<sequence>:<number>:<unit>:<hash>`. It names the message and the
 unit; the hash is of what the alert says and of when the message was stored,
 and the number counts the alerts of that message that say the same, from 0,
-whatever the order they are raised in. A unit that starts again after a
-crash, the runtime's or the bus's, reads its last messages again and raises
-the same alerts under the same ids. The stream drops each copy of an alert
-that it stored within its duplicate window, two minutes unless the stream
-says otherwise. `vejas_emit_duplicates_total{flow="detect:<name>"}` counts
+whatever the order they are raised in. An alert that silence raises, for an
+absence or a window that no message closed, has one too. It names the last
+message that the engine was fed before the silence, with a `t` after it:
+`<stream>:<sequence>:t:<number>:<unit>:<hash>`.
+
+A unit that starts again after a crash, the runtime's or the bus's, reads its
+last messages again and raises the same alerts under the same ids. The stream
+drops each copy of an alert that it stored within its duplicate window, two
+minutes unless the stream says otherwise.
+`vejas_emit_duplicates_total{flow="detect:<name>"}` counts
 the copies, and the trace record shows `duplicate: true` on each. An alert
 of a stateless unit, raised again by a message delivered again, is dropped
 the same way. Two alerts that say the same, raised by one message or by two,
@@ -420,15 +469,7 @@ It happens:
 - **when no snapshot could be taken for longer than that window**, even if
   the unit then stopped cleanly: the store refuses them, or a dead letter
   waits. `last_error` says both;
-- **to an alert that a timer or silence raised**: no message names it, so it
-  has no id;
-- **to an alert that an event raised once a type had been quiet for
-  `VEJAS_IDLE_CLOSE_SECS`** (an absence whose awaited type is rare): the
-  silence is counted again from the start, and another event raises it, under
-  another id;
-- **when the events carry no time of their own**, neither a time field nor a
-  `Vejas-Time`: each run gives them the time it reads them at, so the alert
-  says another time, and is another alert;
+- **to an alert that a timer raised**: no message names it, so it has no id;
 - **when no stream stores the alert's subject**, or with
   `VEJAS_EMIT_IDS=off`.
 
@@ -532,6 +573,9 @@ deployment's buckets):
   replaced.
 - `$JS.API.STREAM.MSG.GET.<stream>`: the unit looks up the message it stands
   at, at the same times.
+- `$JS.API.CONSUMER.INFO.<stream>.*`: the unit asks whether it has read all
+  that the bus stored for it, at each start and while no message comes. Its
+  timers, and what silence closes, wait for the answer.
 - `$JS.API.STREAM.INFO.OBJ_<stream>_DETECT_STATE`: it opens the store of its
   snapshots, and `$JS.API.STREAM.CREATE.OBJ_<stream>_DETECT_STATE` makes it
   when the account has none.
@@ -625,9 +669,8 @@ only inside the duplicate window of `VEJAS_DLQ`, 2 minutes by default.
   window.
 - A letter for a payload that is not an event, or for an engine error,
   waits for the snapshot cadence. The unit keeps it in memory until then:
-  a restart of the unit acks a payload that is not an event without
-  feeding it, feeds again a message the engine took in before its error,
-  so that the state is rebuilt as it was, and writes neither letter again.
+  a restart of the unit reads both messages again, so that the state is
+  rebuilt as it was, and writes neither letter again.
   A runtime that stops before that snapshot and starts again after the
   window can write one a second time. A second letter of a message adds
   noise to the queue and loses nothing.
@@ -668,35 +711,51 @@ it would have found is lost. `VEJAS_DETECT_MAX_RUNS` sets the cap for every
 detect unit of the runtime; size it from the formula below, and partition
 before you raise it.
 
-Eleven counters say what was lost without an error, per unit, on `/metrics`
+These counters say what was lost without an error, per unit, on `/metrics`
 as `vejas_detect_losses_total{unit, kind}` and under `losses` in
 `/topology`, one per kind the engine counts:
 
 - `runs_dropped`: sequences never opened because the cap was reached.
 - `runs_evicted`: open sequences closed early to make room (only under an
   eviction strategy, not the default).
+- `join_events_evicted`: events a join let go of while a match could still
+  take them. It holds 1 000 events of a key at most for each of its sources.
+- `and_events_evicted`: events an `and` let go of while its other side could
+  still take them. A sequence holds 20 that wait at most.
 - `filters_without_value`: events a `.where()` or a step's condition could
   not judge, a field missing or of another type, and took as not matching,
-  and window results a `.having()` could not judge, which it drops.
+  events without the key of a `.partition_by()`, and window results a
+  `.having()` could not judge, which it drops.
 - `timer_periods_skipped`: timer periods that came due while the unit was
   late or down, and did not fire on their own (see [Timers](#timers)).
 - `calls_cut`: evaluations that failed because a function call nested past
-  the engine's limit (256 calls): a condition that matched nothing, an
-  emit that gave nothing.
+  the engine's limit (256 calls), because they took more steps or memory
+  than an evaluation or its event may, or because a list or a map nested too
+  deep: a condition that matched nothing, an emit that gave nothing. Also
+  matches past what one event may complete.
 - `values_left_out`: fields an `.emit()` or a `.select()` left out
   because the expression had no value on the event (a field it does not
   carry, a division by zero, an integer past 64 bits), and events an
   aggregate skipped for the same reason. `sum(x)` and the other numeric
   aggregates pass over an event without `x`, or with `x` null, and do not
   count it; one where `x` is not a number is counted.
+- `outputs_without_topic`: alerts not published because the topic their
+  `.to()` computes had no value.
+- `statements_without_value`: statements of a function's body that decided
+  without the value they read: an `if` whose condition has none, a `for`
+  over what is not a list.
 - `times_unreadable`: events whose time fields hold no time in an accepted
   form, placed at the latest time the unit has read.
 - `times_unreadable_replaced`: events whose time fields hold no time in an
   accepted form, and that took their message's record time instead (see
   the order above). They have a usable time; the count says that a
   producer writes a time field the unit cannot read.
+- `times_ahead`: events stamped more than a minute after the bus stored
+  them. The clock that stamped them is ahead, or the field is not when they
+  happened. Each is read at the time the bus stored it.
 - `late_events`: events dropped for coming late, after the window they
-  belong to gave its result, or behind a stream's `.allowed_lateness()`.
+  belong to gave its result, behind a stream's `.allowed_lateness()`, or
+  past what a join still holds.
 - `streams_reset`: streams that started again without what they held,
   because the unit dropped a snapshot of another version of its program,
   or one the engine failed on twice as the unit restored it. 1 for a
@@ -713,16 +772,25 @@ as `vejas_detect_losses_total{unit, kind}` and under `losses` in
   run is right to ignore it. A source with no time field merged with a
   stamped source that lags makes it grow (see "Stamp every source a
   sequence reads" above).
+- `events_read_early`: events a stream read without waiting for what was
+  due before them, because 10 000 waited already. A type that stays behind
+  holds the others back that long.
+- `inputs_cut`: events whose payload is past a limit of the engine's, and
+  that came in without the rest: 1 024 fields of an object, 262 144 bytes of
+  a text, 10 000 elements of a list, 32 levels of nesting.
+- `closure_events_unasked`: events a closure (`all B as b`) took past the
+  20 it lists, where a later step or a condition asks each of its events:
+  the match each would have given does not come.
 
 The totals count since the runtime started and do not go back when a unit
-restarts or reloads. Every kind but `filters_without_value` and
-`values_left_out` is also said: the first, then at most one a minute (a
-loss held back is said once the minute has passed), as a line on the log
-naming each kind lost with its total, and a `losses` event on
-`<root>.flow.events` with every total. Those two are counted, not said: on
-a source that mixes event shapes they are the normal course, and the count
-says how often. A kind a later engine counts is reported and said the same
-way, with no change to Vejas.
+restarts or reloads. Every kind but `filters_without_value`,
+`values_left_out` and `statements_without_value` is also said: the first,
+then at most one a minute (a loss held back is said once the minute has
+passed), as a line on the log naming each kind lost with its total, and a
+`losses` event on `<root>.flow.events` with every total. Those three are
+counted, not said: on a source that mixes event shapes they are the normal
+course, and the count says how often. A kind a later engine counts is
+reported and said the same way, with no change to Vejas.
 
 The engine refuses at load what it would not run: `import`, `context`,
 `.enrich()` and `.alert(webhook: ...)` are errors (E100, E101, E103, E104),
@@ -744,11 +812,11 @@ in the other order, of arrival or of time: a `B` stamped before its `A`
 does not follow it, even when it arrives after. When either may come
 first, write a second sequence with `B` first.
 
-Do not use `.forecast()` in a detect unit. The probability it gives counts
+A detect unit takes no `.forecast()`. The probability it gave counted
 the types of the events and not the conditions of the pattern's steps, so
-it is not the chance that the pattern completes. The engine's next version
-refuses it at load, until it is rewritten. To be warned before the last
-step, write a detect on the first steps of the pattern.
+it is not the chance that the pattern completes. The engine refuses it at load
+(E090), until it is rewritten. To be warned before the last step, write a
+detect on the first steps of the pattern.
 
 ## What it costs
 

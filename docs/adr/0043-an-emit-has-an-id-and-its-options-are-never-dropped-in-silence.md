@@ -1,6 +1,6 @@
 # 0043 — An emit has an id that drops its duplicates, and its options are never dropped in silence
 
-- Status: Accepted (partial). Amended on 2026-12-24: an alert that a message raises in a detect unit has an id too (point 1). Amends ADR-0042: it decides its point 6's id, and replaces the line that let three sinks send the body alone in silence. Built: the emit id, the bounds, the check at load and the run-time note. Not built: IBM MQ message properties; the IBM MQ bridge puts the body alone and says so. Revised the same day after review: the id ends with a hash of what the emit publishes, a dropped duplicate is counted and recorded, a message from outside is read within the bounds, `exec-sink` sends what its manifest names, and the AMQP source keeps `message_id` out of the bus's dedupe unless asked.
+- Status: Accepted (partial). Amended on 2026-12-24: an alert that a message, or silence, raises in a detect unit has an id too (point 1). Amends ADR-0042: it decides its point 6's id, and replaces the line that let three sinks send the body alone in silence. Built: the emit id, the bounds, the check at load and the run-time note. Not built: IBM MQ message properties; the IBM MQ bridge puts the body alone and says so. Revised the same day after review: the id ends with a hash of what the emit publishes, a dropped duplicate is counted and recorded, a message from outside is read within the bounds, `exec-sink` sends what its manifest names, and the AMQP source keeps `message_id` out of the bus's dedupe unless asked.
 - Date: 2026-11-29
 
 ## Context
@@ -76,10 +76,19 @@ the same message runs.
   snapshot reads the messages since again: the alerts come out the same,
   under the same ids, and the stream drops the copies. An alert whose content
   differs at the replay has another id and is stored: a copy is dropped,
-  never an alert. That is so of an event with no time of its own, which each
-  run stamps as it reads it. A copy counts and shows as an emit's does.
+  never an alert. A copy counts and shows as an emit's does.
+- An alert that silence raises in a detect unit, for an absence or a window
+  that no message closed, has the id `<stream>:<sequence>:t:<position>:<unit>:
+  <hash>`. The sequence is that of the last message fed to the engine, and the
+  hash covers when that one was stored: a dead letter that the engine never
+  took, or messages that the stream let go, change no id. Silence is counted
+  by the bus's clock (ADR-0020, amendment of 2026-12-24): what it closes
+  between two messages is the same at each reading, raised while nothing comes
+  the first time, and as the second message comes the next. `position` counts
+  the alerts alike from one message to the next, so two that say the same are
+  both kept.
 - What has no source message has no id: an `api` flow's emits, a timer's, and
-  an alert that a detect unit raises by a timer or on silence. A source
+  an alert that a detect unit raises by a timer. A source
   connector does not pass a protocol's message
   id on as the bus's by default: a producer may reuse one, and a message
   that goes out and comes back through the same stream would be dropped.

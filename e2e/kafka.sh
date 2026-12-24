@@ -26,8 +26,9 @@
 #     tries again after 1, 2, 4 s and so on, with no storm of retries;
 #   - a partition added while the unit runs is read from its first record;
 #   - across a restart, an offset that retention removed restarts at the
-#     earliest one, and the loss is counted; an offset past the end of a
-#     recreated topic restarts at the earliest one, and no loss is counted;
+#     earliest one, and the loss is counted; a topic made again while the
+#     runtime is down, shorter or longer than the commit, is read from its
+#     first record, with the event log_changed, and no loss is counted;
 #   - a kill -9 in the middle of a stream leaves no gap and no duplicate;
 #   - two instances share the partitions; one stalls past its lease, and
 #     back, commits nothing past its fence: no stored offset moves back; one
@@ -321,6 +322,8 @@ topic retained 1
 many retained 10 none
 topic recreated 1
 many recreated 5 none
+topic remade 1
+many remade 3 none
 topic grow 1
 
 # ------------------------------------------------------- phase 1: A runs
@@ -344,6 +347,7 @@ plain hint hint | unit "$RA" hint_in
 plain again again | unit "$RA" again_in
 plain retained retained | unit "$RA" retained_in
 plain recreated recreated | unit "$RA" recreated_in
+plain remade remade | unit "$RA" remade_in
 plain grow grow | unit "$RA" grow_in
 unit "$RA" scram_in <<V
 BROKERS = "$KAFKA_SASL_SSL"
@@ -399,7 +403,7 @@ await_count tomb 2 30 || ko "vx.kafka.tomb"
 await_count orders.a 4 30 && await_count orders.b 4 30 || ko "vx.kafka.orders.*"
 await_count corrupt 4 30 || ko "vx.kafka.corrupt"
 await_count hint 12 30 && await_count again 12 30 || ko "vx.kafka.hint, again"
-await_count retained 10 30 && await_count recreated 5 30 || ko "vx.kafka.retained, recreated"
+await_count retained 10 30 && await_count recreated 5 30 && await_count remade 3 30 || ko "vx.kafka.retained, recreated, remade"
 await_count big 1 30 || ko "vx.kafka.big"
 
 # a partition added while the unit runs: metadata is read every 30 s
@@ -565,28 +569,39 @@ if grep -E -q "$NEVER" "$S/A.log" "$S/events.json" "$S/trace.json"; then ko "a s
 stop A
 
 # ------------------------------------------- phase 2: across a restart
-echo "== phase 2: A again, after retention and a recreated topic"
+echo "== phase 2: A again, after retention and topics made again"
 many retained 10 none --value-prefix 1
 printf '{"partitions":[{"topic":"%s-retained","partition":0,"offset":15}],"version":1}' "$P" \
   | docker exec -i "$KNAME" sh -c 'cat > /tmp/vejas-e2e-delete.json'
 k kafka-delete-records.sh $BS --offset-json-file /tmp/vejas-e2e-delete.json 2>&1 | quiet > /dev/null
-k kafka-topics.sh $BS --delete --topic "$P-recreated" 2>&1 | quiet > /dev/null
-for _ in $(seq 60); do
-  k kafka-topics.sh $BS --create --topic "$P-recreated" --partitions 1 2>&1 | matches "Created topic" && break
-  sleep 1
-done
+# one made again shorter than the commit, one longer
+remake() { # topic
+  k kafka-topics.sh $BS --delete --topic "$P-$1" 2>&1 | quiet > /dev/null
+  for _ in $(seq 60); do
+    k kafka-topics.sh $BS --create --topic "$P-$1" --partitions 1 2>&1 | matches "Created topic" && break
+    sleep 1
+  done
+}
+remake recreated; remake remade
 printf 'src:e2e\tr|{"new":0}\nsrc:e2e\tr|{"new":1}\n' | produce recreated none
+for n in $(seq 0 7); do printf 'src:e2e\tr|new%s\n' "$n"; done | produce remade none
 start A "$RA" || exit 1
 await_count retained 15 40 && ok "retention: records 15 to 19 stored after the restart" || ko "vx.kafka.retained"
 await_count recreated 7 40 && ok "a recreated topic: its 2 records stored" || ko "vx.kafka.recreated"
 [ "$(metric A vejas_kafka_records_lost_total retained_in)" = 5 ] && ok "vejas_kafka_records_lost_total 5" \
   || ko "lost: $(metric A vejas_kafka_records_lost_total retained_in)"
-[ "$(metric A vejas_kafka_records_lost_total recreated_in)" = 0 ] && ok "past the end: no loss counted" \
-  || ko "lost past the end: $(metric A vejas_kafka_records_lost_total recreated_in)"
+[ "$(metric A vejas_kafka_records_lost_total recreated_in)" = 0 ] && ok "a topic made again: no loss counted" \
+  || ko "lost on a topic made again: $(metric A vejas_kafka_records_lost_total recreated_in)"
 events A retained_in | matches 'offset 10 is gone, retention passed it. 5 records lost' && ok "the event says 5 records lost" \
   || ko "no event on the loss: $(events A retained_in | head -c 300)"
-events A recreated_in | matches 'offset 5 is past the end of the log' && ok "the event says the offset was past the end" \
-  || ko "no event past the end: $(events A recreated_in | head -c 300)"
+events A recreated_in | matches 'log_changed: .*the topic was made again' && ok "the event log_changed" \
+  || ko "no event on the topic made again: $(events A recreated_in | head -c 300)"
+await_count remade 11 40 && ok "a topic made again, longer than the commit: its 8 records stored" || ko "vx.kafka.remade"
+check "it is read from its first record" remade '
+import json, sys
+texts = [json.loads(l)["text"] for l in sys.stdin]
+assert texts[3:] == ["new%d" % n for n in range(8)], texts'
+events A remade_in | matches 'log_changed: ' && ok "its event log_changed" || ko "no log_changed: $(events A remade_in | head -c 300)"
 check "the recreated topic's records are no copies of the old ones" recreated '
 import json, sys
 texts = [json.loads(l)["text"] for l in sys.stdin]

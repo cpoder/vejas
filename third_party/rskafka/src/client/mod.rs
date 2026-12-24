@@ -249,6 +249,8 @@ impl Client {
                     .into_iter()
                     .map(|p| p.partition_index.0)
                     .collect(),
+                cluster_id: response.cluster_id.and_then(|id| id.0),
+                topic_id: topic.topic_id,
             })),
             Some(ProtocolError::UnknownTopicOrPartition) => Ok(None),
             Some(protocol_error) => Err(Error::ServerError {
@@ -276,6 +278,7 @@ impl Client {
             .request_metadata(&MetadataLookupMode::ArbitraryBroker, None)
             .await?;
 
+        let cluster_id = response.cluster_id.and_then(|id| id.0);
         Ok(response
             .topics
             .into_iter()
@@ -287,6 +290,8 @@ impl Client {
                     .into_iter()
                     .map(|p| p.partition_index.0)
                     .collect(),
+                cluster_id: cluster_id.clone(),
+                topic_id: t.topic_id,
             })
             .collect())
     }
