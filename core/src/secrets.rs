@@ -596,6 +596,18 @@ impl FileStore {
         FileStore { path, turn }
     }
 
+    /// The file a set writes: what the path points to when it is a link, so
+    /// that the link stays and its file holds the new value.
+    fn target(&self) -> std::path::PathBuf {
+        let mut path = self.path.clone();
+        // as many links as the kernel follows
+        for _ in 0..40 {
+            let Ok(to) = std::fs::read_link(&path) else { break };
+            path = path.parent().map_or_else(|| to.clone(), |dir| dir.join(&to));
+        }
+        path
+    }
+
     /// `<file>.lock`, never the file itself: a set puts a new file in its
     /// place, and a lock on the one it replaced would hold nothing.
     fn lock_path(&self) -> std::path::PathBuf {
@@ -818,18 +830,39 @@ impl FileStore {
         unbroken(|| opened.lock()).map_err(|e| untouched("locked", e))?;
         let mut text = String::new();
         opened.read_to_string(&mut text).map_err(|e| untouched("read", e))?;
+        let held = text.len() as u64;
         let mut map = self.parse(&text).map_err(|e| format!("{e}, so nothing was written"))?;
         map.insert(reference.to_string(), Value::String(value.to_string()));
         let text = serde_json::to_string_pretty(&Value::Object(map)).map_err(|e| e.to_string())?;
+        // room for the new text first, so that a full file system refuses the
+        // set before a byte of the file changes
+        if let Err(e) = reserve(&opened, text.len() as u64) {
+            let _ = opened.set_len(held);
+            return Err(untouched("given room for the new text", e));
+        }
         opened
             .rewind()
-            .and_then(|()| opened.set_len(0))
             .and_then(|()| opened.write_all(text.as_bytes()))
+            .and_then(|()| opened.set_len(text.len() as u64))
             .map_err(|e| format!("secrets file {file} could not be written in place ({e})"))?;
         // the set stands from here on
         Ok(opened.sync_all().err().map(|e| {
             format!("secrets file {file} is written in place, but it could not be synced ({e}): the set may not stand after a power loss")
         }))
+    }
+}
+
+/// Blocks for the first `length` bytes of a file, past its end too. A file
+/// system that cannot reserve any is written as it is.
+fn reserve(file: &std::fs::File, length: u64) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd as _;
+    loop {
+        // SAFETY: a call on a descriptor that `file` holds open
+        match unsafe { libc::posix_fallocate(file.as_raw_fd(), 0, length as libc::off_t) } {
+            0 | libc::EOPNOTSUPP => return Ok(()),
+            libc::EINTR => continue,
+            error => return Err(std::io::Error::from_raw_os_error(error)),
+        }
     }
 }
 
@@ -876,6 +909,11 @@ impl SecretStore for FileStore {
         Some(std::fs::metadata(&self.path).map_or((0, 0, 0, 0), |m| (m.mtime(), m.mtime_nsec(), m.size(), m.ino())))
     }
     fn set(&self, reference: &str, value: &str) -> Result<SetNote, String> {
+        let target = self.target();
+        if target != self.path {
+            // by the rename beside the file, under the lock beside it
+            return FileStore { path: target, turn: self.turn.clone() }.set(reference, value);
+        }
         // held until the file is whole and synced
         let _lock = self.lock()?;
         self.remove_left_over();
@@ -1560,6 +1598,41 @@ mod tests {
             failed.len(),
             missing.len()
         );
+    }
+
+    #[test]
+    fn a_set_through_a_link_writes_the_file_it_points_to() {
+        let dir = scratch("link");
+        std::fs::create_dir(dir.join("held")).unwrap();
+        let (file, between, link) = (dir.join("held/secrets.json"), dir.join("held/between"), dir.join("secrets.json"));
+        std::fs::write(&file, r#"{"app/a":"v1"}"#).unwrap();
+        std::os::unix::fs::symlink("secrets.json", &between).unwrap();
+        std::os::unix::fs::symlink("held/between", &link).unwrap();
+        let store = FileStore::new(link.clone());
+        store.set("app/b", "v2").unwrap();
+        assert_eq!(std::fs::read_link(&link).unwrap().to_str(), Some("held/between"), "the link stays");
+        let held = std::fs::read_to_string(&file).unwrap();
+        assert!(held.contains("v1") && held.contains("v2"), "{held}");
+        assert_eq!((store.get("app/a").unwrap(), store.get("app/b").unwrap()), ("v1".into(), "v2".into()));
+        // a link to a file that is not there yet
+        std::fs::remove_file(&file).unwrap();
+        store.set("app/c", "v3").unwrap();
+        assert_eq!(std::fs::read_link(&link).unwrap().to_str(), Some("held/between"));
+        assert_eq!(store.get("app/c").unwrap(), "v3");
+    }
+
+    #[test]
+    fn a_set_in_place_leaves_no_byte_of_a_longer_text() {
+        let dir = scratch("shorter");
+        let path = dir.join("secrets.json");
+        std::fs::write(&path, format!(r#"{{"app/a":"{}"}}"#, "x".repeat(9000))).unwrap();
+        let store = FileStore::new(path.clone());
+        for value in ["short", &"y".repeat(20_000), "short"] {
+            let _lock = store.lock().unwrap();
+            store.write_in_place("app/a", value).unwrap();
+            assert_eq!(store.get("app/a").unwrap(), value);
+            assert_eq!(std::fs::metadata(&path).unwrap().len(), value.len() as u64 + 17);
+        }
     }
 
     #[test]
