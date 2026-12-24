@@ -734,6 +734,15 @@ impl Running {
     }
 }
 
+/// The version a flow runs and the one that waits, for a list of the units:
+/// without a cluster there is neither, and no file is read.
+pub fn said_of(root: &Path, path: &Path) -> Result<(Option<Version>, Option<Version>), String> {
+    if !kept::clustered() {
+        return Ok((None, None));
+    }
+    running(root, path).map(|flow| (flow.version.clone(), flow.waits.clone()))
+}
+
 /// A file as it is, whatever runs: git's side.
 pub fn on_file(path: &Path) -> Result<Arc<Running>, String> {
     let source = std::fs::read_to_string(path).map_err(|e| e.to_string())?;

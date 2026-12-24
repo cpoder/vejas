@@ -49,8 +49,8 @@ pub(crate) fn topology_json(registry: &Registry, root: &Path) -> Value {
     // which version each flow runs, read once the registry is given back
     for entry in &mut flows {
         let path = PathBuf::from(entry["file"].as_str().unwrap_or(""));
-        match versions::answers().and_then(|()| versions::running(root, &path)) {
-            Ok(flow) => say_version(entry, &flow),
+        match versions::answers().and_then(|()| versions::said_of(root, &path)) {
+            Ok((version, waits)) => say_version(entry, version.as_ref(), waits.as_ref()),
             Err(why) if why == versions::NOT_READ => entry["version_error"] = json!(why),
             Err(_) => {}
         }
@@ -60,10 +60,10 @@ pub(crate) fn topology_json(registry: &Registry, root: &Path) -> Value {
 
 /// `version`, the one that runs, and `waits`, one made from another file
 /// (ADR-0021), each null when there is none.
-fn say_version(entry: &mut Value, flow: &versions::Running) {
+fn say_version(entry: &mut Value, version: Option<&versions::Version>, waits: Option<&versions::Version>) {
     let public = public::on();
-    entry["version"] = versions::Version::shown(flow.version.as_ref(), public);
-    entry["waits"] = versions::Version::shown(flow.waits.as_ref(), public);
+    entry["version"] = versions::Version::shown(version, public);
+    entry["waits"] = versions::Version::shown(waits, public);
 }
 
 /// Give each unit that stands by `held_by`, the instance that holds its
@@ -290,7 +290,8 @@ pub(crate) fn surface_json(root: &Path) -> Result<Value, String> {
             }));
         }
         if !is_service {
-            entries[first..].iter_mut().for_each(|entry| say_version(entry, &flow));
+            let (version, waits) = (flow.version.as_ref(), flow.waits.as_ref());
+            entries[first..].iter_mut().for_each(|entry| say_version(entry, version, waits));
         }
     }
     // connector manifests get cards too: their literal config IS a business
