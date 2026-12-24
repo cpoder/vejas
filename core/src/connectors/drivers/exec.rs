@@ -1,11 +1,12 @@
 //! The exec drivers: exec-source, exec-sink, exec-stream-source and exec-rpc.
 
 use std::io::Write;
+use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
-use vejas_connector::{answer_text, Carries, Failed};
+use vejas_connector::{answer_text, Carries, Envelope, Failed};
 use vejas_connector::offsets::{offset_get, offset_put, open_offset_store};
 
 use crate::bus;
@@ -78,7 +79,7 @@ impl Driver for ExecSink {
         "sink:exec"
     }
     fn about(&self) -> &'static str {
-        "Consumes SUBJECT; pipes each message body to CMD's stdin. Any language, no NATS client. ENV = {\"KEY\": secret(\"…\")} is handed to the child environment (secrets never touch argv). OPTIONS names what CMD reads beside the body, among key, headers, time and id (e.g. \"key,headers\"): each is in the child's environment when a message has it, as VEJAS_KEY, VEJAS_HEADERS (a JSON doc), VEJAS_TIME (milliseconds), VEJAS_EMIT_ID. Without OPTIONS, the body alone. Config: CMD, SUBJECT, ENV (optional), OPTIONS (optional)."
+        "Consumes SUBJECT; pipes each message body to CMD's stdin. Any language, no NATS client. ENV = {\"KEY\": secret(\"…\")} is handed to the child environment (secrets never touch argv). OPTIONS names what CMD reads beside the body, among key, headers, time and id (e.g. \"key,headers\"): each is in the child's environment when a message has it, as VEJAS_KEY, VEJAS_HEADERS (a JSON doc), VEJAS_TIME (milliseconds), VEJAS_EMIT_ID. Without OPTIONS, the body alone. Config: CMD, SUBJECT, ENV (optional), OPTIONS (optional). A command that fails is tried again, then the next message says whether the fault is the message's or the system's (WHEN_DOWN, ATTEMPTS, DELAY_MS, PROBE_MAX_MS, HEALTH_URL)."
     }
     /// It has a place for every part, in the child's environment.
     fn carries(&self) -> Carries {
@@ -109,50 +110,70 @@ impl Driver for ExecSink {
                 // traces picks its parent up from here (ADR-0034).
                 .env("TRACEPARENT", trace.traceparent())
                 .env("TRACESTATE", trace.state.as_deref().unwrap_or(""));
-            // What the message carries beside its body (ADR-0043, point 3),
-            // set only when it has it: a recipe tells "no key" from "".
-            let headers = (!envelope.headers.is_empty()).then(|| {
-                let doc: serde_json::Map<String, serde_json::Value> =
-                    envelope.headers.iter().map(|(n, v)| (n.clone(), v.clone().into())).collect();
-                serde_json::Value::Object(doc).to_string()
-            });
-            for (name, value) in [
-                ("VEJAS_KEY", envelope.key.clone()),
-                ("VEJAS_HEADERS", headers),
-                ("VEJAS_TIME", envelope.time.map(|t| t.to_string())),
-                ("VEJAS_EMIT_ID", envelope.id.clone()),
-            ] {
+            for (var, value) in carried(envelope)? {
                 match value {
-                    Some(value) => child.env(name, value),
-                    None => child.env_remove(name),
+                    Some(value) => child.env(var, value),
+                    None => child.env_remove(var),
                 };
             }
-            let mut group = Group::spawn(
-                child
-                    .stdin(std::process::Stdio::piped())
-                    .stdout(std::process::Stdio::piped())
-                    .stderr(std::process::Stdio::piped()),
-            )
-            .map_err(|e| e.to_string())?;
-            group
-                .child()
-                .stdin
-                .take()
-                .ok_or("no stdin")?
-                .write_all(data)
-                .map_err(|e| e.to_string())?;
-            let out = group.output().map_err(|e| e.to_string())?;
-            if out.status.success() {
-                Ok(answer_text(out.stdout))
-            } else {
-                Err(format!("{name}: exit {:?}: {}", out.status.code(), String::from_utf8_lossy(&out.stderr).trim()).into())
-            }
+            handed(&name, &mut child, data)
         })
+    }
+}
+
+/// Hand one message to its command: what the command printed, or why it did
+/// not take the message.
+fn handed(name: &str, command: &mut Command, data: &[u8]) -> Result<Option<String>, Failed> {
+    let mut group = Group::spawn(
+        command
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped()),
+    )
+    .map_err(|e| Failed::down(format!("{name}: the command does not start: {e}")))?;
+    // From here on its status says whether it took the message, and
+    // nothing says whose fault a failure is. A command may end before
+    // it read all of its input.
+    let mut stdin = group.child().stdin.take().ok_or("no stdin")?;
+    if let Err(e) = stdin.write_all(data) {
+        if e.kind() != std::io::ErrorKind::BrokenPipe {
+            return Err(Failed::answered(format!("{name}: its input: {e}")));
+        }
+    }
+    drop(stdin);
+    let out = group.output().map_err(|e| Failed::answered(e.to_string()))?;
+    if out.status.success() {
+        Ok(answer_text(out.stdout))
+    } else {
+        Err(Failed::answered(format!("{name}: exit {:?}: {}", out.status.code(), String::from_utf8_lossy(&out.stderr).trim())))
     }
 }
 
 /// The variables an exec sink sets from what a message carries (ADR-0043).
 const CARRIED_VARS: [&str; 4] = ["VEJAS_KEY", "VEJAS_HEADERS", "VEJAS_TIME", "VEJAS_EMIT_ID"];
+
+/// What a message carries beside its body, for its command's environment
+/// (ADR-0043, point 3): only what it has, so that a recipe tells "no key" from
+/// "". No command starts with a NUL byte in it, whatever the state of the
+/// system: a message that has one is refused. The headers' JSON escapes it.
+fn carried(envelope: &Envelope) -> Result<[(&'static str, Option<String>); 4], Failed> {
+    for (part, value) in [("key", &envelope.key), ("id", &envelope.id)] {
+        if value.as_ref().is_some_and(|value| value.contains('\0')) {
+            return Err(Failed::Lasting(format!("its {part} holds a NUL byte, which a command's environment cannot")));
+        }
+    }
+    let headers = (!envelope.headers.is_empty()).then(|| {
+        let doc: serde_json::Map<String, serde_json::Value> =
+            envelope.headers.iter().map(|(n, v)| (n.clone(), v.clone().into())).collect();
+        serde_json::Value::Object(doc).to_string()
+    });
+    Ok([
+        ("VEJAS_KEY", envelope.key.clone()),
+        ("VEJAS_HEADERS", headers),
+        ("VEJAS_TIME", envelope.time.map(|t| t.to_string())),
+        ("VEJAS_EMIT_ID", envelope.id.clone()),
+    ])
+}
 
 // ───────────────────────── source: streaming exec ─────────────────────────
 
@@ -426,5 +447,37 @@ impl Driver for ExecRpc {
         } else {
             Err(format!("ping failed: {}", line.trim()))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_command_gets_what_its_message_carries_and_a_nul_byte_is_refused() {
+        let values = |envelope: &Envelope| carried(envelope).unwrap().map(|(_, value)| value);
+        let key = |key: &str| Envelope { key: Some(key.into()), ..Envelope::default() };
+        let all = Envelope { headers: vec![("a".into(), "1".into())], time: Some(5), id: Some("i".into()), ..key("") };
+        assert_eq!(values(&all), ["", r#"{"a":"1"}"#, "5", "i"].map(|v| Some(v.to_string())));
+        assert_eq!(values(&Envelope::default()), [None, None, None, None]);
+        assert_eq!(carried(&all).unwrap().map(|(var, _)| var), CARRIED_VARS);
+        // taken for a command that is not there, it would hold the sink
+        let refused = carried(&key("a\0b")).unwrap_err();
+        assert!(matches!(&refused, Failed::Lasting(why) if why.starts_with("its key holds a NUL byte")), "{refused:?}");
+    }
+
+    /// No command to hand it to says nothing of the message: the sink holds.
+    /// The status of one that ran does not say whose fault a failure is.
+    #[test]
+    fn a_command_that_does_not_start_is_down_and_one_that_fails_is_an_answer() {
+        let hand = |command: &mut Command| handed("sink", command, b"{}");
+        let none = hand(&mut Command::new("/nowhere/deliver"));
+        assert!(matches!(&none, Err(Failed::Down { why, .. }) if why.starts_with("sink: the command does not start: ")), "{none:?}");
+        let failed = hand(&mut shell("cat > /dev/null; echo closed >&2; exit 3"));
+        assert_eq!(failed, Err(Failed::answered("sink: exit Some(3): closed")));
+        assert_eq!(hand(&mut shell("cat")), Ok(Some("{}".into())));
+        // one that read none of it took it all the same
+        assert!(handed("sink", &mut shell("true"), &[b' '; 1 << 20]).is_ok());
     }
 }

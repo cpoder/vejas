@@ -58,6 +58,7 @@ is given as its start.
 |---|---|
 | `GET /dlq` | Dead letters with death envelopes (version-tagged). |
 | `POST /dlq/replay` · `POST /dlq/purge` | Explicit replay / purge (ADR-0015), audited. A replay goes to the unit whose letter it is, and no other consumer of its subject runs it; a letter that no unit would take (its unit removed, or reading another subject now) stays, and `errors` says why. In governed mode they want `X-Approval-Token`. |
+| `POST /hold/release` · `POST /hold/probe` | On a flow or a sink that holds its message while a system is down (`{"unit": "flow:pay"}`, `{"unit": "connector:crm_out"}`; ADR-0040): let go of the message, which its catch or the dead letters take, or try now. Audited, and answered once the unit took it. 409 when it holds nothing on this instance. In governed mode they want `X-Approval-Token`. |
 
 ## Versions, time-travel, canary (ADR-0021)
 

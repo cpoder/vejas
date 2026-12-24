@@ -730,6 +730,8 @@ mod tests {
             config: Config(m),
             running: Default::default(),
             host: crate::connectors::host(),
+            acts: Default::default(),
+            health: None,
         }
     }
 

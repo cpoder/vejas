@@ -2365,7 +2365,8 @@ mod tests {
         until("A gives part 0 up", Duration::from_secs(5), || !round(&mut runs_a, &mut runs_b).0.contains(&0));
         let given = start.elapsed();
         assert!(given >= Duration::from_millis(2900), "after three TTLs of failures: {given:?}");
-        assert!(bucket.kv.get("kafka_m.failing.0.A").unwrap().is_some(), "A marks it");
+        // its thread sends the mark once the part is given up
+        until("A marks it", Duration::from_secs(1), || holder(&bucket, "kafka_m.failing.0.A").is_some());
         until("B takes part 0 and A part 1", Duration::from_secs(6), || {
             round(&mut runs_a, &mut runs_b) == (vec![1], vec![0])
         });
@@ -2450,7 +2451,8 @@ mod tests {
             }
         };
         let given = given_up(&mut runs);
-        assert!(holder(&bucket, "kafka_c.failing.0.A").is_some(), "A marks it");
+        // its thread sends the mark once the part is given up
+        until("A marks it", Duration::from_secs(1), || holder(&bucket, "kafka_c.failing.0.A").is_some());
         until("A takes it again, alone", Duration::from_secs(6), || own(&a, &mut runs) == [0]);
         let back = given.elapsed();
         assert!(back >= Duration::from_millis(2850), "not before three TTLs: {back:?}");
@@ -2458,7 +2460,7 @@ mod tests {
         until("the mark is deleted", Duration::from_secs(1), || holder(&bucket, "kafka_c.failing.0.A").is_none());
         // once more, and A is dropped while it cools down
         given_up(&mut runs);
-        assert!(holder(&bucket, "kafka_c.failing.0.A").is_some());
+        until("A marks it again", Duration::from_secs(1), || holder(&bucket, "kafka_c.failing.0.A").is_some());
         drop(a);
         assert!(holder(&bucket, "kafka_c.failing.0.A").is_none(), "the mark is deleted with the share");
     }

@@ -1,9 +1,9 @@
 //! slack-out: posts each message of vx.slack.out to a Slack webhook.
 
 use serde_json::Value;
-use vejas_connector::answer_text;
+use vejas_connector::{answer_text, Failed};
 
-use crate::connectors::http_client::http_post;
+use crate::connectors::http_client::Outlet;
 use crate::connectors::{Ctx, Driver};
 
 /// The subject it reads unless its manifest says another.
@@ -15,7 +15,7 @@ impl Driver for SlackOut {
         "sink"
     }
     fn about(&self) -> &'static str {
-        "Consumes vx.slack.out and posts {text} to a Slack webhook (DRY-RUN if unset). Config: SUBJECT, WEBHOOK_URL."
+        "Consumes vx.slack.out and posts {text} to a Slack webhook (DRY-RUN if unset). Config: SUBJECT, WEBHOOK_URL, TIMEOUT_MS (default 30000). While Slack is down, or asks for a pause, the sink holds (WHEN_DOWN, ATTEMPTS, DELAY_MS, PROBE_MAX_MS, RETRY_ON)."
     }
     /// The subject it reads when its manifest names none: a flow's emit on
     /// it is checked against what it sends (ADR-0043, point 3).
@@ -29,20 +29,21 @@ impl Driver for SlackOut {
             .str("WEBHOOK_URL")
             .or_else(|| std::env::var("SLACK_WEBHOOK_URL").ok())
             .unwrap_or_default();
+        let headers = [("Content-Type".to_string(), "application/json".to_string())];
+        // no webhook: a dry run
+        let slack = if webhook.is_empty() { None } else { Some(Outlet::of(&webhook, &headers, &ctx.config)?) };
         let name = ctx.name.clone();
-        ctx.consume(&subject, move |data, trace| {
+        ctx.consume(&subject, move |data, trace| -> Result<Option<String>, Failed> {
             let text = serde_json::from_slice::<Value>(data)
                 .ok()
                 .and_then(|v| v["text"].as_str().map(|s| s.to_string()))
                 .unwrap_or_else(|| String::from_utf8_lossy(data).into_owned());
-            if webhook.is_empty() {
+            let Some(slack) = &slack else {
                 eprintln!("[{name}] DRY-RUN would post: {text}");
-                Ok(Some(dry_run(&text)))
-            } else {
-                let payload = serde_json::json!({ "text": text }).to_string();
-                let headers = [("Content-Type".to_string(), "application/json".to_string())];
-                http_post(&webhook, &headers, payload.as_bytes(), Some(trace)).map(answer_text)
-            }
+                return Ok(Some(dry_run(&text)));
+            };
+            let payload = serde_json::json!({ "text": text }).to_string();
+            slack.post(&headers, payload.as_bytes(), trace).map(answer_text)
         })
     }
 }

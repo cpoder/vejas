@@ -100,7 +100,11 @@ Operational notes that matter:
   subject do not order their records between them. A refusal that may clear, such as a timeout or no
   leader, holds the batch: the partition tries again, with a pause that
   grows to 5 s, before any other message is taken, and the bus is told the
-  messages are still in progress. A record the broker refuses for good,
+  messages are still in progress. After two seconds the hold is seen and ended
+  as any sink's ([a sink holds](../concepts/connectors.md#while-its-system-is-down-a-sink-holds)):
+  `held` in `/topology`, on `vx.flow.events` and in `/metrics`, and
+  `POST /hold/release` makes a dead letter of the first message held, the
+  others going back to the bus to come first. A record the broker refuses for good,
   such as one too large, is a dead letter with the broker's reason, and
   the records around it are written. A message keeps its headers, a name
   set twice as two headers in the order they came, and gains

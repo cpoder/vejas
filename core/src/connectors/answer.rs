@@ -4,9 +4,11 @@
 //! answered, or its run fails with an error that names the service and the
 //! cause, and says whether a later delivery of the message may try again.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{Map, Value};
+use vejas_connector::hold::{Down, Health, Pace};
 
 use super::http_client::{excerpt, http_call, urlencode, NoAnswer};
 use super::Config;
@@ -15,8 +17,8 @@ use crate::trace;
 /// The drivers a service can declare.
 pub const DRIVERS: &[&str] = &["http-rpc"];
 
-/// The longest a message waits for its next try, whatever DELAY_MS says.
-const DELAY_MAX: Duration = Duration::from_secs(3600);
+/// A service's `TIMEOUT_MS`, when it has none.
+const TIMEOUT_MS: u64 = 10_000;
 
 /// Why a call gave its run no answer, and what the message does next.
 #[derive(Clone, Debug)]
@@ -36,89 +38,52 @@ pub struct Failure {
     pub timed_out: bool,
     pub attempts: i64,
     pub delay: Duration,
-    /// What the system's outage does to a flow on the bus (ADR-0040): it
-    /// holds its message, or the message comes back until it is a dead letter.
-    pub down: WhenDown,
+    /// How a flow on the bus holds its message while the system is down
+    /// (ADR-0040). None: the message comes back after `delay` until it is a
+    /// dead letter or its catch runs, as the service asks
+    /// (`WHEN_DOWN = "dead-letter"`), and as a failure that is not a call's
+    /// does: a secret store or a memory that did not answer.
+    pub hold: Option<Pace>,
 }
 
-/// What a service's `WHEN_DOWN` says (ADR-0040). `Hold` unless the service
-/// says `"dead-letter"`: the founder chose hold as the default.
-#[derive(Clone, Debug, Default)]
-pub enum WhenDown {
-    /// Today's path: the message comes back after `DELAY_MS`, then it is a
-    /// dead letter or its catch runs. Also what a failure that is not a call's
-    /// takes: a secret store or a memory that did not answer.
-    #[default]
-    DeadLetter,
-    /// The flow holds its message and probes until the system answers.
-    Hold(Probe),
+/// What a declaration's `HEALTH_URL` asks while its system is down
+/// (ADR-0040): a GET with the declaration's headers, up when it answers 2xx.
+/// The URL is filled from the settings: an error when it names one the
+/// declaration does not have. `timeout_ms`: its `TIMEOUT_MS`, when it has none.
+pub fn health(config: &Config, timeout_ms: u64) -> Result<Option<Health>, String> {
+    let Some(template) = config.str("HEALTH_URL") else { return Ok(None) };
+    let url = filled(&template, &Map::new(), config).map_err(|e| format!("HEALTH_URL: {e}"))?;
+    let (headers, timeout) = (config.headers(), Duration::from_millis(config.u64_or("TIMEOUT_MS", timeout_ms)));
+    Ok(Some(Arc::new(move || match http_call("GET", &url, &headers, None, timeout, None) {
+        Ok(answer) if (200..300).contains(&answer.status) => Ok(()),
+        Ok(answer) => Err(format!("HEALTH_URL answered {}", answer.status)),
+        Err(NoAnswer::TimedOut) => Err(format!("HEALTH_URL: timeout after {} ms", timeout.as_millis())),
+        Err(NoAnswer::Network(e)) => Err(shown(format!("HEALTH_URL: network: {e}"))),
+        Err(NoAnswer::Broken(e)) => Err(shown(format!("HEALTH_URL: {e}"))),
+    })))
 }
 
-/// How a held flow asks whether the system is back (ADR-0040).
-#[derive(Clone)]
-pub struct Probe {
-    /// `HEALTH_URL`, filled from the service's settings, with the service's
-    /// headers: a GET that answers 2xx when the system is up. None: the probe
-    /// is the held message's run itself.
-    health: Option<(String, Vec<(String, String)>, Duration)>,
-    /// `PROBE_MAX_MS`: the longest wait between two probes.
-    pub max: Duration,
+/// How a flow holds while the system of this declaration is down, or None
+/// when it says `"dead-letter"` (`WHEN_DOWN`, `HEALTH_URL`, `PROBE_MAX_MS`).
+/// A `HEALTH_URL` that cannot be filled is no probe: the run itself is.
+fn held(config: &Config) -> Option<Pace> {
+    (config.str("WHEN_DOWN").as_deref() != Some("dead-letter"))
+        .then(|| Pace::of(config, health(config, TIMEOUT_MS).unwrap_or_default()))
 }
-
-impl std::fmt::Debug for Probe {
-    // The headers hold the service's credentials: never printed.
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Probe")
-            .field("health", &self.health.as_ref().map(|(url, ..)| url))
-            .field("max", &self.max)
-            .finish()
-    }
-}
-
-impl Probe {
-    /// Whether the probe asks a health URL rather than running the message.
-    pub fn has_health(&self) -> bool {
-        self.health.is_some()
-    }
-    /// Ask the health URL: whether it answered 2xx, or why not. Only called
-    /// when `has_health`.
-    pub fn ask(&self) -> Result<(), String> {
-        let Some((url, headers, timeout)) = &self.health else {
-            return Ok(());
-        };
-        match http_call("GET", url, headers, None, *timeout, None) {
-            Ok(answer) if (200..300).contains(&answer.status) => Ok(()),
-            Ok(answer) => Err(format!("HEALTH_URL answered {}", answer.status)),
-            Err(NoAnswer::TimedOut) => Err(format!("HEALTH_URL: timeout after {} ms", timeout.as_millis())),
-            Err(NoAnswer::Network(e)) => Err(shown(format!("HEALTH_URL: network: {e}"))),
-            Err(NoAnswer::Broken(e)) => Err(shown(format!("HEALTH_URL: {e}"))),
-        }
-    }
-}
-
-/// What a declaration's `WHEN_DOWN`, `HEALTH_URL` and `PROBE_MAX_MS` say.
-fn when_down(config: &Config) -> WhenDown {
-    if config.str("WHEN_DOWN").is_some_and(|w| w == "dead-letter") {
-        return WhenDown::DeadLetter;
-    }
-    let timeout = Duration::from_millis(config.u64_or("TIMEOUT_MS", 10_000));
-    let health = config
-        .str("HEALTH_URL")
-        .and_then(|template| filled(&template, &Map::new(), config).ok())
-        .map(|url| (url, config.headers(), timeout));
-    let max = Duration::from_millis(config.u64_or("PROBE_MAX_MS", 60_000).max(1)).min(DELAY_MAX);
-    WhenDown::Hold(Probe { health, max })
-}
-
-/// The values `WHEN_DOWN` takes.
-pub const WHEN_DOWN: &[&str] = &["hold", "dead-letter"];
 
 impl Failure {
     /// Whether a flow on the bus holds its message on this failure: a later
     /// try may change it, and its service holds while its system is down
     /// (ADR-0040).
     pub fn holds(&self) -> bool {
-        self.retry && matches!(self.down, WhenDown::Hold(_))
+        self.retry && self.hold.is_some()
+    }
+
+    /// What the flow holds its message for, after a run that failed with
+    /// `why`. None: it does not hold on this failure.
+    pub fn down(&self, why: &str) -> Option<Down> {
+        let pace = self.hold.clone().filter(|_| self.holds())?;
+        Some(Down { service: self.service.clone(), why: why.to_string(), status: self.status, after: None, pace })
     }
 
     /// A declaration whose settings could not be resolved. A secret store
@@ -137,7 +102,7 @@ impl Failure {
                 timed_out: false,
                 attempts: 1,
                 delay: Duration::ZERO,
-                down: WhenDown::DeadLetter,
+                hold: None,
             }
         };
         Failure { service: service.to_string(), ..failure }
@@ -162,7 +127,7 @@ impl Failure {
             delay: Some(vejas_connector::pull::ack_wait())
                 .filter(|wait| !wait.is_zero())
                 .unwrap_or(Duration::from_secs(30)),
-            down: WhenDown::DeadLetter,
+            hold: None,
         }
     }
 }
@@ -203,15 +168,18 @@ pub fn call(
         "http-rpc" => http_rpc(config, args, trace),
         other => Err(Why::fixed(format!("no driver {other:?} answers a call; a service declares http-rpc"))),
     };
-    answered.map_err(|why| Failure {
-        error: shown(format!("{name}: {}", why.error)),
-        service: name.to_string(),
-        status: why.status,
-        retry: why.retry,
-        timed_out: why.timed_out,
-        attempts: config.0.get("ATTEMPTS").and_then(Value::as_i64).unwrap_or(3).max(1),
-        delay: Duration::from_millis(config.u64_or("DELAY_MS", 1000)).min(DELAY_MAX),
-        down: when_down(config),
+    answered.map_err(|why| {
+        let pace = Pace::of(config, None);
+        Failure {
+            error: shown(format!("{name}: {}", why.error)),
+            service: name.to_string(),
+            status: why.status,
+            retry: why.retry,
+            timed_out: why.timed_out,
+            attempts: pace.attempts,
+            delay: pace.delay,
+            hold: held(config),
+        }
     })
 }
 
@@ -229,7 +197,7 @@ fn http_rpc(
     if body.is_some() && !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("content-type")) {
         headers.push(("Content-Type".into(), "application/json".into()));
     }
-    let timeout = config.u64_or("TIMEOUT_MS", 10_000);
+    let timeout = config.u64_or("TIMEOUT_MS", TIMEOUT_MS);
     let answer = http_call(&method, &url, &headers, body.as_deref(), Duration::from_millis(timeout), trace)
         .map_err(|no| match no {
             NoAnswer::TimedOut => Why { error: format!("timeout after {timeout} ms"), retry: true, timed_out: true, status: None },
@@ -357,7 +325,7 @@ fn text(value: &Value) -> String {
 
 /// Whether the setting `key` lists `status`: None when the service has no
 /// such setting. A single number is a list of one.
-fn listed(config: &Config, key: &str, status: u16) -> Option<bool> {
+pub(super) fn listed(config: &Config, key: &str, status: u16) -> Option<bool> {
     let is = |v: &Value| v.as_u64() == Some(u64::from(status));
     Some(match config.0.get(key)? {
         Value::Array(list) => list.iter().any(is),
@@ -391,18 +359,16 @@ mod tests {
 
     #[test]
     fn a_service_holds_unless_it_says_dead_letter() {
-        let held = |v: Value| match when_down(&config(v)) {
-            WhenDown::Hold(p) => Some((p.health.map(|(url, ..)| url), p.max)),
-            WhenDown::DeadLetter => None,
-        };
-        assert_eq!(held(json!({})), Some((None, Duration::from_secs(60))));
+        let held = |v: Value| held(&config(v)).map(|pace| (pace.attempts, pace.delay.as_millis(), pace.max.as_secs(), pace.health.is_some()));
+        assert_eq!(held(json!({})), Some((3, 1000, 60, false)));
         assert_eq!(held(json!({"WHEN_DOWN": "dead-letter"})), None);
         assert_eq!(
-            held(json!({"WHEN_DOWN": "hold", "BASE_URL": "http://h:1", "HEALTH_URL": "{BASE_URL}/health", "PROBE_MAX_MS": 5000})),
-            Some((Some("http://h:1/health".to_string()), Duration::from_secs(5)))
+            held(json!({"WHEN_DOWN": "hold", "BASE_URL": "http://h:1", "HEALTH_URL": "{BASE_URL}/health", "PROBE_MAX_MS": 5000, "ATTEMPTS": 5, "DELAY_MS": 20})),
+            Some((5, 20, 5, true))
         );
         // a HEALTH_URL that names no setting is no probe: the run is
-        assert_eq!(held(json!({"HEALTH_URL": "{NOPE}/health"})), Some((None, Duration::from_secs(60))));
+        assert_eq!(held(json!({"HEALTH_URL": "{NOPE}/health"})), Some((3, 1000, 60, false)));
+        assert!(health(&config(json!({"HEALTH_URL": "{NOPE}/health"})), 1000).err().is_some_and(|e| e.contains("{NOPE}")));
     }
 
     fn args(v: Value) -> Map<String, Value> {

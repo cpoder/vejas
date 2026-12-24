@@ -54,7 +54,7 @@ fails when they drift apart (`the_book_lists_the_tools_agents_see`).
 
 ## `vejas_topology`
 
-List running flows, connectors and detect units with their status. A flow that holds its message while a system is down has its `hold`: the service, since when, the last error, the probes, the next one, the messages behind (ADR-0040). A detect unit has the consumer it reads, which a unit with state names after its holding of its lease; its status says `standby` while another instance holds that lease (ADR-0020). A unit that a reload or a restart starts says `waiting`, with since when, until the run it replaces has ended: it takes nothing meanwhile.
+List running flows, connectors and detect units with their status. A flow or a sink that holds its message while a system is down has its `hold`: the service, since when, the last error, the probes, the next one, the messages behind (ADR-0040). A detect unit has the consumer it reads, which a unit with state names after its holding of its lease; its status says `standby` while another instance holds that lease (ADR-0020). A unit that a reload or a restart starts says `waiting`, with since when, until the run it replaces has ended: it takes nothing meanwhile.
 
 ## `vejas_graph`
 

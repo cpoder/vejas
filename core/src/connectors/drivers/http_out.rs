@@ -2,7 +2,7 @@
 
 use vejas_connector::{answer_text, summarize, Carries, Failed};
 
-use crate::connectors::http_client::{host_of, http_post, http_request, refused, Echoes};
+use crate::connectors::http_client::{host_of, http_request, refused, Echoes, Outlet};
 use crate::connectors::{Ctx, Driver, humanize};
 
 pub(super) struct HttpOut;
@@ -11,7 +11,7 @@ impl Driver for HttpOut {
         "sink"
     }
     fn about(&self) -> &'static str {
-        "Consumes a subject and POSTs each message body to a URL, with the headers a flow set on its emit. Config: SUBJECT, URL, HEADERS (optional doc — put credentials there via secret(), e.g. {\"Authorization\": …}), FORWARD_HEADERS (optional comma list of credential headers a message may set, e.g. \"Authorization\"; none by default), OPTIONS (optional, \"body\" to send the body alone), TEST_BODY (optional harmless payload enabling the test probe). A redirect is not followed."
+        "Consumes a subject and POSTs each message body to a URL, with the headers a flow set on its emit. Config: SUBJECT, URL, HEADERS (optional doc — put credentials there via secret(), e.g. {\"Authorization\": …}), FORWARD_HEADERS (optional comma list of credential headers a message may set, e.g. \"Authorization\"; none by default), OPTIONS (optional, \"body\" to send the body alone), TEST_BODY (optional harmless payload enabling the test probe), TIMEOUT_MS (default 30000). A redirect is not followed. While the system is down the sink holds (WHEN_DOWN, ATTEMPTS, DELAY_MS, PROBE_MAX_MS, HEALTH_URL, RETRY_ON)."
     }
     fn probe(&self, ctx: &Ctx) -> Result<String, String> {
         let url = ctx.config.str("URL").ok_or("URL required")?;
@@ -53,6 +53,7 @@ impl Driver for HttpOut {
         // what it sends beside the body: the headers a flow set, unless its
         // manifest says OPTIONS = "body" (ADR-0043, point 3)
         let sends = ctx.sends(self.carries(), self.carries())?;
+        let outlet = Outlet::of(&url, &headers, &ctx.config)?;
         let taken = Taken::of(&url, &headers, ctx.config.str("FORWARD_HEADERS").as_deref());
         // an answer may echo the URL, a 2xx as well as an error, and the
         // record and the events keep it
@@ -62,11 +63,11 @@ impl Driver for HttpOut {
         let leaves = taken.clone();
         ctx.consume_carrying_but(&subject, sends, move |name| leaves.leaves_out(name), move |data, envelope, trace| {
             let sent = if envelope.headers.is_empty() {
-                http_post(&url, &headers, data, Some(trace))
+                outlet.post(&headers, data, trace)
             } else {
-                http_post(&url, &taken.with_message_headers(&headers, &envelope.headers)?, data, Some(trace))
+                outlet.post(&taken.with_message_headers(&headers, &envelope.headers)?, data, trace)
             };
-            sent.map(|body| answer_text(body).map(|text| echoes.masked(text))).map_err(Failed::Again)
+            sent.map(|body| answer_text(body).map(|text| echoes.masked(text)))
         })
     }
     /// A message's headers go as request headers (ADR-0042, point 4); it has

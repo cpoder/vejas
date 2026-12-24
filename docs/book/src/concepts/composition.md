@@ -120,7 +120,8 @@ emit "vx.orders.ready", {id: data.orderId, state: o.body.status}
 
 A declared service holds by default (`WHEN_DOWN = "hold"`, ADR-0040). When a
 run fails on a call a later try may change, the flow keeps the message in
-hand instead of sending it back:
+hand instead of sending it back. A sink does the same for the system it
+delivers to ([Connectors](connectors.md#while-its-system-is-down-a-sink-holds)).
 
 ```
 driver "http-rpc"
@@ -165,7 +166,7 @@ PROBE_MAX_MS = 60000
   letters in a row (ADR-0015, Amendment E) is seen the same way: `held`,
   then `released` or `stopped`, with `service` null and `in_a_row`, and
   `vejas_flow_held` with `service=""`.
-- A person can `POST /hold/release` with `{"flow": "flow:pay"}`: the held
+- A person can `POST /hold/release` with `{"unit": "flow:pay"}`: the held
   message runs once more, the held service answers it with the failure it
   gave and is not called, so its catch runs now, or it is a dead letter.
   Calls the flow makes before that one are made again: a service that
@@ -182,8 +183,12 @@ PROBE_MAX_MS = 60000
 - The message stays in progress for the bus (`+WPI`, every third of the
   `ack_wait`) from its first failure until it is settled, through the runs
   and the probes. A flow that took its messages in rounds settles the runs
-  before the held message in its round and gives the others back, in the
-  round after its first call too.
+  before the held message in its round and gives the others back, first to
+  last, in the round after its first call too. While the connection to the
+  bus is down, no probe is made. When the bus has not answered for two
+  thirds of the `ack_wait`, the message may soon be another instance's: the
+  hold ends (`stopped`), and the flow runs the message again only once the
+  bus gives it again.
 - An `api` flow is never held: it answers at once, 502 or 504, or its catch
   runs. A run that is shown makes no call.
 ## `invoke` — merge, or capture

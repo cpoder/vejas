@@ -2,6 +2,10 @@
 
 use std::time::Duration;
 
+use serde_json::{Map, Value};
+use vejas_connector::Failed;
+
+use super::Config;
 use crate::trace;
 
 // A pure-Rust HTTP client compiled into the runtime — no `curl` shell-out, no
@@ -9,8 +13,8 @@ use crate::trace;
 // world-readable): the URL and every header, Authorization above all, live only
 // in memory. This is what let `curl` leave the Docker image entirely.
 
-/// A pooled, blocking HTTP(S) agent shared by http-out / http-poll / oauth-poll,
-/// so connections stay alive across requests (no process-per-request). Pure-Rust
+/// A pooled, blocking HTTP(S) agent shared by http-poll / oauth-poll and the
+/// drivers' probes, so connections stay alive across requests. Pure-Rust
 /// TLS (rustls); credentials ride in the headers, in memory, never argv. It
 /// follows no redirect, as the calls of a flow do not: ureq would take every
 /// header but `Authorization` to wherever the answer points, an `X-Api-Key`
@@ -415,8 +419,155 @@ pub(crate) enum NoAnswer {
     Broken(String),
 }
 
+/// A request without an answer: whether a connection was made for it, and why
+/// none came.
+struct Unanswered {
+    connected: bool,
+    why: NoAnswer,
+}
+
 /// The most of an answer a call reads.
 const ANSWER_MAX: u64 = 8 << 20;
+
+/// Send `req`, a request to `url`, the trace carried on: what was answered,
+/// whatever its status, with as much of its body as came; and why the rest of
+/// it did not come. `reads`: for a status, whether the headers are wanted, and
+/// the most bytes of the body.
+fn ask(
+    mut req: ureq::Request,
+    url: &str,
+    headers: &[(String, String)],
+    body: Option<&[u8]>,
+    trace: Option<&trace::Context>,
+    reads: fn(u16) -> (bool, u64),
+) -> Result<(Answer, Option<NoAnswer>), Unanswered> {
+    use std::io::Read as _;
+    let timed_out = |e: &std::io::Error| e.kind() == std::io::ErrorKind::TimedOut;
+    for (k, v) in traced(headers, trace) {
+        req = req.set(&k, &v);
+    }
+    let sent = match body {
+        Some(b) => req.send_bytes(b),
+        None => req.call(),
+    };
+    let response = match sent {
+        Ok(r) | Err(ureq::Error::Status(_, r)) => r,
+        Err(ureq::Error::Transport(t)) => {
+            use ureq::ErrorKind::{BadStatus, ConnectionFailed, Dns, Io, ProxyConnect, ProxyUnauthorized};
+            let cause = std::error::Error::source(&t).and_then(|s| s.downcast_ref::<std::io::Error>());
+            // `ConnectionFailed` is the TLS handshake's too
+            let connected = !matches!(t.kind(), Dns | ConnectionFailed | ProxyConnect | ProxyUnauthorized);
+            let why = match t.kind() {
+                _ if cause.is_some_and(timed_out) => NoAnswer::TimedOut,
+                Io | BadStatus => NoAnswer::Network(transport_error(&t, url)),
+                _ if !connected => NoAnswer::Network(transport_error(&t, url)),
+                _ => NoAnswer::Broken(transport_error(&t, url)),
+            };
+            return Err(Unanswered { connected, why });
+        }
+    };
+    let mut status = response.status();
+    let mut names = Map::new();
+    if reads(status).0 {
+        for name in response.headers_names() {
+            let values = response.all(&name).join(", ");
+            names.insert(name.to_ascii_lowercase(), values.into());
+        }
+    }
+    let unread = |e: std::io::Error| if timed_out(&e) { NoAnswer::TimedOut } else { NoAnswer::Network(e.to_string()) };
+    let mut stream = response.into_reader();
+    // An interim answer may come before the one that counts (RFC 9110, 15.2):
+    // ureq takes the first for the answer, and what follows for its body.
+    while matches!(status, 100 | 102..=199) {
+        (status, names, stream) = next_answer(stream).map_err(|e| Unanswered { connected: true, why: unread(e) })?;
+    }
+    let mut body = Vec::new();
+    let cut = stream.take(reads(status).1).read_to_end(&mut body).err().map(unread);
+    Ok((Answer { status, headers: names, body }, cut))
+}
+
+type Stream = Box<dyn std::io::Read + Send + Sync>;
+
+/// The most of an answer's head that is read, as ureq has it.
+const HEAD_MOST: u64 = 100 * 1024;
+
+/// The answer that follows an interim one on `stream`: its status, its headers
+/// as [`Answer`] has them, and its body.
+fn next_answer(stream: Stream) -> std::io::Result<(u16, Map<String, Value>, Stream)> {
+    use std::io::{BufRead as _, ErrorKind, Read as _};
+    let mut stream = std::io::BufReader::new(stream);
+    let mut head = Vec::new();
+    loop {
+        let line = head.len();
+        if stream.by_ref().take(HEAD_MOST.saturating_sub(line as u64)).read_until(b'\n', &mut head)? == 0 {
+            return Err(ErrorKind::UnexpectedEof.into());
+        }
+        if matches!(&head[line..], b"\r\n" | b"\n") {
+            break;
+        }
+    }
+    let head = String::from_utf8_lossy(&head);
+    let mut lines = head.lines();
+    let status: u16 = lines.next().and_then(|line| line.split(' ').nth(1)?.parse().ok()).ok_or(ErrorKind::InvalidData)?;
+    let mut headers = Map::new();
+    for (name, value) in lines.filter_map(|line| line.split_once(':')) {
+        let (name, value) = (name.trim().to_ascii_lowercase(), value.trim());
+        let value = match headers.get(&name).and_then(Value::as_str) {
+            Some(before) => format!("{before}, {value}"),
+            None => value.to_string(),
+        };
+        headers.insert(name, value.into());
+    }
+    let length = headers.get("content-length").and_then(|n| n.as_str()?.parse().ok());
+    let body: Stream = if headers.contains_key("transfer-encoding") {
+        Box::new(Body { stream, left: 0, chunked: true })
+    } else {
+        match length {
+            _ if matches!(status, 204 | 304) => Box::new(std::io::empty()),
+            Some(left) => Box::new(Body { stream, left, chunked: false }),
+            // up to the connection's end; or the next answer, after another interim one
+            None => Box::new(stream),
+        }
+    };
+    Ok((status, headers, body))
+}
+
+/// The body of an answer: `left` bytes, or chunks (RFC 9112, 7.1), of which
+/// `left` are to come from the one under way. Cut before its end, it is an
+/// error.
+struct Body<R> {
+    stream: R,
+    left: u64,
+    chunked: bool,
+}
+
+impl<R: std::io::BufRead> std::io::Read for Body<R> {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        use std::io::{BufRead as _, ErrorKind};
+        while self.left == 0 {
+            if !self.chunked || out.is_empty() {
+                return Ok(0);
+            }
+            // the next chunk's size, past the end of the line of the last one
+            let mut line = String::new();
+            if self.stream.by_ref().take(1024).read_line(&mut line)? == 0 {
+                return Err(ErrorKind::UnexpectedEof.into());
+            }
+            let size = line.split(';').next().unwrap_or_default().trim();
+            if !size.is_empty() {
+                self.left = u64::from_str_radix(size, 16).map_err(|_| ErrorKind::InvalidData)?;
+                self.chunked = self.left > 0;
+            }
+        }
+        let most = usize::try_from(self.left).unwrap_or(usize::MAX).min(out.len());
+        let n = self.stream.read(&mut out[..most])?;
+        if n == 0 && most > 0 {
+            return Err(ErrorKind::UnexpectedEof.into());
+        }
+        self.left -= n as u64;
+        Ok(n)
+    }
+}
 
 /// One call of a service that answers: any method, a timeout of its own, the
 /// run's trace carried on. Every status is an answer here; the service decides
@@ -429,60 +580,116 @@ pub(crate) fn http_call(
     timeout: Duration,
     trace: Option<&trace::Context>,
 ) -> Result<Answer, NoAnswer> {
-    use std::io::Read as _;
-    let timed_out = |e: &std::io::Error| e.kind() == std::io::ErrorKind::TimedOut;
-    let mut req = call_agent().request(method, url).timeout(timeout);
-    for (k, v) in traced(headers, trace) {
-        req = req.set(&k, &v);
+    let req = call_agent().request(method, url).timeout(timeout);
+    let (answer, cut) = ask(req, url, headers, body, trace, |_| (true, ANSWER_MAX + 1)).map_err(|no| no.why)?;
+    if let Some(cut) = cut {
+        return Err(cut);
     }
-    let sent = match body {
-        Some(b) => req.send_bytes(b),
-        None => req.call(),
-    };
-    let response = match sent {
-        Ok(r) | Err(ureq::Error::Status(_, r)) => r,
-        Err(ureq::Error::Transport(t)) => {
-            let cause = std::error::Error::source(&t).and_then(|s| s.downcast_ref::<std::io::Error>());
-            return Err(match t.kind() {
-                _ if cause.is_some_and(timed_out) => NoAnswer::TimedOut,
-                ureq::ErrorKind::Dns
-                | ureq::ErrorKind::ConnectionFailed
-                | ureq::ErrorKind::Io
-                | ureq::ErrorKind::BadStatus
-                | ureq::ErrorKind::ProxyConnect => NoAnswer::Network(transport_error(&t, url)),
-                _ => NoAnswer::Broken(transport_error(&t, url)),
-            });
-        }
-    };
-    let status = response.status();
-    let mut names = serde_json::Map::new();
-    for name in response.headers_names() {
-        let values = response.all(&name).join(", ");
-        names.insert(name.to_ascii_lowercase(), values.into());
-    }
-    let mut body = Vec::new();
-    response
-        .into_reader()
-        .take(ANSWER_MAX + 1)
-        .read_to_end(&mut body)
-        .map_err(|e| if timed_out(&e) { NoAnswer::TimedOut } else { NoAnswer::Network(e.to_string()) })?;
-    if body.len() as u64 > ANSWER_MAX {
+    if answer.body.len() as u64 > ANSWER_MAX {
         return Err(NoAnswer::Broken(format!("its answer is over {} MiB", ANSWER_MAX >> 20)));
     }
-    Ok(Answer { status, headers: names, body })
+    Ok(answer)
 }
 
-/// POST for the sinks, carrying the trace (see [`traced`]).
-pub(super) fn http_post(
-    url: &str,
-    headers: &[(String, String)],
-    body: &[u8],
-    trace: Option<&trace::Context>,
-) -> Result<Vec<u8>, String> {
-    match http_request("POST", url, &traced(headers, trace), Some(body))? {
-        (code, out) if (200..300).contains(&code) => Ok(out),
-        (code, out) => Err(refused(code, url, &out, 300, &[])),
+/// How long a sink waits for an answer when its manifest has no `TIMEOUT_MS`.
+pub const SINK_TIMEOUT_MS: u64 = 30_000;
+
+/// Where a sink that speaks HTTP sends its messages, and what an answer says
+/// of the message it sent (ADR-0040): http-out, slack-out.
+pub(super) struct Outlet {
+    agent: ureq::Agent,
+    url: String,
+    timeout: Duration,
+    /// Its manifest's `RETRY_ON`: statuses that say the system is down, beside
+    /// those that always do.
+    config: Config,
+}
+
+impl Outlet {
+    /// An error when no request can be made to `url` or with `headers`, the
+    /// manifest's: said as the sink starts, not of every message it takes.
+    pub(super) fn of(url: &str, headers: &[(String, String)], config: &Config) -> Result<Outlet, String> {
+        match url::Url::parse(url) {
+            Ok(parsed) if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() => {
+                return Err("its URL is not an http or https one".into());
+            }
+            Ok(_) => {}
+            Err(e) => return Err(format!("its URL does not parse: {e}")),
+        }
+        if let Some((name, _)) = headers.iter().find(|(name, value)| !carried(name, value)) {
+            return Err(format!("its HEADERS set {name:?} to what an HTTP header cannot carry (a line's end, say)"));
+        }
+        let timeout = Duration::from_millis(config.u64_or("TIMEOUT_MS", SINK_TIMEOUT_MS).max(1));
+        // a request's own timeout bounds all but its connection
+        let agent = ureq::AgentBuilder::new().redirects(0).user_agent("vejas").timeout_connect(timeout).build();
+        Ok(Outlet { agent, url: url.to_string(), timeout, config: config.clone() })
     }
+
+    /// POST one message: what the system answered, as much of it as came, or
+    /// why it did not take the message.
+    ///
+    /// - 2xx: it took it, whatever could be read of the answer after that;
+    /// - no connection, 408, 425, 429, 503 or a status of `RETRY_ON`: the
+    ///   system is down, for as long as its `Retry-After` says;
+    /// - another 5xx, a connection it broke once it was made, no answer within
+    ///   `TIMEOUT_MS`: an error that does not say whose fault it is. It was
+    ///   there, and this one message may be what it cannot take;
+    /// - anything else, a redirect among them, or a request that cannot be
+    ///   made: the message can never pass.
+    pub(super) fn post(&self, headers: &[(String, String)], body: &[u8], trace: &trace::Context) -> Result<Vec<u8>, Failed> {
+        // of an answer that took the message, only the body is of use
+        let reads = |status: u16| if (200..300).contains(&status) { (false, ANSWER_MAX) } else { (true, ERROR_BODY_MOST) };
+        let req = self.agent.post(&self.url).timeout(self.timeout);
+        let answer = match ask(req, &self.url, headers, Some(body), Some(trace), reads) {
+            Ok((answer, _)) => answer,
+            Err(Unanswered { connected, why }) => {
+                let within = self.timeout.as_secs_f64();
+                return Err(match why {
+                    NoAnswer::TimedOut if connected => Failed::answered(format!("no answer within {within} s")),
+                    NoAnswer::TimedOut => Failed::down(format!("no connection within {within} s")),
+                    NoAnswer::Network(e) if connected => Failed::answered(format!("it closed the connection before it took the message: {e}")),
+                    NoAnswer::Network(e) => Failed::down(format!("no connection: {e}")),
+                    NoAnswer::Broken(e) => Failed::Lasting(e),
+                });
+            }
+        };
+        let status = answer.status;
+        if (200..300).contains(&status) {
+            return Ok(answer.body);
+        }
+        let why = refused(status, &self.url, &answer.body, 300, &[]);
+        let down = matches!(status, 408 | 425 | 429 | 503) || super::answer::listed(&self.config, "RETRY_ON", status) == Some(true);
+        Err(match status {
+            _ if down => {
+                let after = answer.headers.get("retry-after").and_then(Value::as_str);
+                Failed::Down { why, status: Some(status), after: after.and_then(|after| retry_after(after, vejas_connector::clock::epoch_secs())) }
+            }
+            500.. => Failed::Answered { why, status: Some(status) },
+            _ => Failed::Lasting(why),
+        })
+    }
+}
+
+/// Whether HTTP can carry a header of this name and value (RFC 9110, 5.1 and
+/// 5.5), as ureq checks it: a value of visible ASCII, spaces and tabs.
+fn carried(name: &str, value: &str) -> bool {
+    let token = |b: u8| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b);
+    !name.is_empty() && name.bytes().all(token) && value.bytes().all(|b| matches!(b, b' ' | b'\t' | 0x21..=0x7e))
+}
+
+/// How long a `Retry-After` asks to wait, at `now`: a number of seconds, or
+/// until the date HTTP writes (RFC 9110, 10.2.3).
+fn retry_after(value: &str, now: u64) -> Option<Duration> {
+    let value = value.trim();
+    if let Ok(secs) = value.parse() {
+        return Some(Duration::from_secs(secs));
+    }
+    // Wed, 21 Oct 2015 07:28:00 GMT
+    let [_, day, month, year, time, "GMT"] = value.split(' ').collect::<Vec<_>>()[..] else { return None };
+    let months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    let month = months.iter().position(|m| *m == month)? + 1;
+    let at = vejas_connector::envelope::rfc3339_millis(&format!("{year}-{month:02}-{day}T{time}Z"))? / 1000;
+    Some(Duration::from_secs(u64::try_from(at).unwrap_or(0).saturating_sub(now)))
 }
 
 /// Percent-encoding for form values (RFC 3986 unreserved set passes).
@@ -906,11 +1113,175 @@ mod tests {
         let headers = [("X-Api-Key".to_string(), "SECRET-4".to_string())];
         let url = format!("http://127.0.0.1:{here}/orders");
         let get = http_get(&url, &headers).unwrap_err();
-        let post = http_post(&url, &headers, b"{}", None).unwrap_err();
+        let post = match post(&url, &headers, json!({})) {
+            Err(Failed::Lasting(why)) => why,
+            other => panic!("{other:?}"),
+        };
         answering.join().unwrap();
         for e in [get, post] {
             assert!(e.starts_with(&format!("HTTP 302 from 127.0.0.1:{here}: a redirect, not followed")), "{e}");
         }
         assert!(elsewhere.accept().is_err(), "the redirect's target got a connection");
+    }
+
+    /// What a sink with this configuration is told of one message it sends.
+    fn post(url: &str, headers: &[(String, String)], config: Value) -> Result<Vec<u8>, Failed> {
+        let config = Config(config.as_object().cloned().unwrap_or_default());
+        Outlet::of(url, headers, &config)?.post(headers, b"{}", &trace::Hop::begin(None).context())
+    }
+
+    /// A system that gives each of its connections one of `answers`, as
+    /// written, then closes it.
+    fn system(answers: &[&str]) -> String {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/orders", listener.local_addr().unwrap());
+        let answers: Vec<String> = answers.iter().map(|a| a.to_string()).collect();
+        std::thread::spawn(move || {
+            for answer in answers {
+                let Ok((mut conn, _)) = listener.accept() else { return };
+                let mut request = [0u8; 2048];
+                let _ = conn.read(&mut request);
+                let _ = conn.write_all(answer.as_bytes());
+            }
+        });
+        url
+    }
+
+    #[test]
+    fn a_2xx_took_the_message_whatever_came_of_its_body() {
+        for (answer, body) in [
+            ("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", "ok"),
+            ("HTTP/1.1 204 No Content\r\n\r\n", ""),
+            // cut: ten bytes said, two came
+            ("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nok", "ok"),
+            ("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n", "ok"),
+        ] {
+            let taken = post(&system(&[answer]), &[], json!({}));
+            assert_eq!(taken.map(|b| String::from_utf8(b).unwrap()), Ok(body.to_string()), "{answer:?}");
+        }
+    }
+
+    #[test]
+    fn the_answer_that_counts_comes_after_the_interim_ones() {
+        let interim = "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\n";
+        for (last, body) in [
+            ("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok and what is not its", "ok"),
+            ("HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n2;x=1\r\nok\r\n5\r\n, all\r\n0\r\n\r\n", "ok, all"),
+            ("HTTP/1.1 200 OK\r\n\r\nto the end", "to the end"),
+            ("HTTP/1.1 204 No Content\r\n\r\n", ""),
+        ] {
+            let taken = post(&system(&[&format!("{interim}{last}")]), &[], json!({}));
+            assert_eq!(taken.map(|b| String::from_utf8(b).unwrap()), Ok(body.to_string()), "{last:?}");
+        }
+        let busy = format!("{interim}HTTP/1.1 503 Busy\r\nRetry-After: 7\r\nContent-Length: 4\r\n\r\nwait");
+        let Err(Failed::Down { why, status, after }) = post(&system(&[&busy]), &[], json!({})) else { panic!("down") };
+        assert_eq!((why.as_str(), status, after), ("HTTP 503: wait", Some(503), Some(Duration::from_secs(7))));
+        // a flow's call reads the same answer, and one cut is none
+        let call = |answer: &str| http_call("GET", &system(&[answer]), &[], None, Duration::from_secs(5), None);
+        let whole = call(&format!("{interim}HTTP/1.1 200 OK\r\nX-A: 1\r\nX-A: 2\r\nContent-Length: 2\r\n\r\nok")).ok().unwrap();
+        assert_eq!((whole.status, whole.headers["x-a"].as_str(), whole.body.as_slice()), (200, Some("1, 2"), &b"ok"[..]));
+        for cut in ["Content-Length: 9\r\n\r\nok", "Transfer-Encoding: chunked\r\n\r\n2\r\nok\r\n", ""] {
+            assert!(matches!(call(&format!("{interim}HTTP/1.1 200 OK\r\n{cut}")), Err(NoAnswer::Network(_))), "{cut:?}");
+        }
+    }
+
+    // Whose fault an answer is, as the hold needs to know (ADR-0040).
+    #[test]
+    fn an_answer_says_whose_fault_it_is() {
+        let told = |status: u16, config: Value| {
+            let answer = format!("HTTP/1.1 {status} X\r\nRetry-After: 9\r\nContent-Length: 3\r\n\r\nwhy");
+            match post(&system(&[&answer]), &[], config).unwrap_err() {
+                Failed::Down { why, status, after } => ("down", why, status, after.map(|a| a.as_secs())),
+                Failed::Answered { why, status } => ("answered", why, status, None),
+                Failed::Lasting(why) => ("lasting", why, None, None),
+            }
+        };
+        for status in [408, 425, 429, 503] {
+            assert_eq!(told(status, json!({})), ("down", format!("HTTP {status}: why"), Some(status), Some(9)));
+        }
+        for status in [500, 501, 502, 504, 507] {
+            assert_eq!(told(status, json!({})), ("answered", format!("HTTP {status}: why"), Some(status), None));
+        }
+        for status in [400, 401, 404, 409, 422, 304] {
+            assert_eq!(told(status, json!({})).0, "lasting", "{status}");
+        }
+        // RETRY_ON adds to those that say the system is down
+        for status in [409, 500, 503, 504] {
+            assert_eq!(told(status, json!({"RETRY_ON": [409, 500, 504]})).0, "down", "{status}");
+        }
+    }
+
+    #[test]
+    fn no_connection_is_a_system_that_is_down() {
+        let down = |url: &str| match post(url, &[], json!({"TIMEOUT_MS": 2000})) {
+            Err(Failed::Down { why, status: None, after: None }) => why,
+            other => panic!("{url}: {other:?}"),
+        };
+        // nothing listens there
+        let gone = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        assert!(down(&format!("http://{gone}/orders")).starts_with("no connection: 127.0.0.1"));
+        // a name that no resolver takes: a label has 63 letters at most
+        assert!(down(&format!("http://{}.example/", "a".repeat(64))).starts_with("no connection: "));
+        // what listens there speaks no TLS, or hangs up at the first word
+        for answer in ["HTTP/1.1 400 Bad Request\r\n\r\n", ""] {
+            assert!(down(&system(&[answer]).replace("http:", "https:")).starts_with("no connection: "), "{answer:?}");
+        }
+        // what listens there takes no connection more: the next one is waited
+        // for, and never made
+        let full = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = full.local_addr().unwrap();
+        let connect = || std::net::TcpStream::connect_timeout(&at, Duration::from_millis(200)).ok();
+        let _taken: Vec<_> = std::iter::from_fn(connect).collect();
+        assert_eq!(down(&format!("http://{at}/")), "no connection within 2 s");
+    }
+
+    // It was there: the one message may be what it cannot take.
+    #[test]
+    fn a_connection_that_breaks_and_an_answer_that_does_not_come_say_nothing_of_whose_fault_it_is() {
+        let answered = |url: &str, timeout: u64| match post(url, &[], json!({"TIMEOUT_MS": timeout})) {
+            Err(Failed::Answered { why, status: None }) => why,
+            other => panic!("{url}: {other:?}"),
+        };
+        // it takes the request and hangs up, with no answer or in the middle
+        // of its first line
+        for answer in ["", "HTTP/1.1 4"] {
+            let why = answered(&system(&[answer]), 2000);
+            assert!(why.starts_with("it closed the connection before it took the message: 127.0.0.1"), "{why}");
+        }
+        // it takes the request, and says nothing
+        let mute = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", mute.local_addr().unwrap());
+        assert_eq!(answered(&url, 150), "no answer within 0.15 s");
+    }
+
+    #[test]
+    fn a_request_that_cannot_be_made_is_a_message_refused() {
+        let url = system(&[]);
+        // what a message sets that HTTP cannot carry
+        let outlet = Outlet::of(&url, &[], &Config(Map::new())).unwrap();
+        let refused = outlet.post(&[("X-Note".into(), "a\r\nHost: b".into())], b"{}", &trace::Hop::begin(None).context());
+        assert!(matches!(&refused, Err(Failed::Lasting(why)) if !why.contains("Host")), "{refused:?}");
+    }
+
+    #[test]
+    fn a_sink_starts_only_with_a_url_and_headers_it_can_send() {
+        let of = |url: &str, name: &str, value: &str| {
+            Outlet::of(url, &[(name.to_string(), value.to_string())], &Config(Map::new())).err().unwrap_or_default()
+        };
+        assert_eq!(of("https://api.example/in", "X-Key", "a b"), "");
+        assert!(of("api.example/in", "X-Key", "k").contains("URL"));
+        assert!(of("ftp://api.example/in", "X-Key", "k").contains("not an http or https one"));
+        let refused = of("https://api.example/in", "X-Key", "S3CRET\n");
+        assert!(refused.contains("\"X-Key\"") && !refused.contains("S3CRET"), "{refused}");
+    }
+
+    #[test]
+    fn a_retry_after_is_a_number_of_seconds_or_a_date() {
+        let at = |value: &str| retry_after(value, 1_445_412_400).map(|after| after.as_secs());
+        assert_eq!(at("120"), Some(120));
+        assert_eq!(at("Wed, 21 Oct 2015 07:28:00 GMT"), Some(80));
+        assert_eq!(at("Wed, 21 Oct 2015 07:00:00 GMT"), Some(0), "past: now");
+        assert_eq!((at("soon"), at("-3"), at("Wed, 21 Foo 2015 07:28:00 GMT")), (None, None, None));
     }
 }

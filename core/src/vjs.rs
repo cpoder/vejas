@@ -2952,7 +2952,7 @@ impl Engine {
                 continue;
             }
             if let Some(down) = service.surface.iter().find(|e| e.name == "WHEN_DOWN").map(|e| &e.value) {
-                if !down.as_str().is_some_and(|d| crate::connectors::answer::WHEN_DOWN.contains(&d)) {
+                if !down.as_str().is_some_and(|d| vejas_connector::hold::WHEN_DOWN.contains(&d)) {
                     problems.push(format!("invoke {name}: its WHEN_DOWN is {down}, not \"hold\" or \"dead-letter\""));
                 }
             }

@@ -97,6 +97,7 @@ conn out_caphost <<V
 driver "http-out"
 SUBJECT = "vx.e2e.caphost"
 URL = secret("cap/host")
+ATTEMPTS = 1
 V
 conn out_okpad <<V
 # connector: out_okpad
@@ -273,6 +274,15 @@ for _ in $(seq 1 50); do
 done
 curl -s -m 10 -X POST "$H/connectors/test" -H 'Content-Type: application/json' -d '{"file":"connectors/out_okpad.vjs"}' > "$S/probe"
 
+# nothing answers there: the sink holds its message (ADR-0040), says why, and
+# a person lets go of it
+CAPHELD=""; for _ in $(seq 1 300); do
+  CAPHELD=$(curl -s -m 5 "$H/topology" | python3 -c 'import json,sys
+print((next(c for c in json.load(sys.stdin)["connectors"] if c["name"] == "connector:out_caphost").get("hold") or {}).get("last_error", ""))' 2>/dev/null)
+  [ -n "$CAPHELD" ] && break; sleep 0.1
+done
+curl -s -m 60 -o /dev/null -X POST "$H/hold/release" -H 'Content-Type: application/json' -d '{"unit":"connector:out_caphost"}'
+
 DEAD="out_echo out_moved out_html out_json out_hook out_hook2 out_php out_net out_pyq out_pair out_hdr out_caphost"
 letters(){ curl -s -m 5 "$H/dlq" | python3 -c 'import json,sys; print(" ".join(sorted(d.get("unit","?") for d in json.load(sys.stdin)["dead_letters"])))'; }
 L=""; for _ in $(seq 1 200); do
@@ -327,7 +337,8 @@ e=$(letter out_hook); has "$e" "HTTP 404: no webhook /hook/T0001/B0001/<masked>"
 e=$(letter out_hook2); has "$e" "HTTP 404: no webhook /hook/T0002/B0002/<masked>" \
   && ok "a token of letters alone, in a webhook's address from the store" || ko "hook2 letter: $e"
 e=$(letter out_caphost); has "$e" "a URL a secret store holds" && ! has "$e" "capsecret" \
-  && ok "a URL from the store whose host does not resolve: the letter names none of it" || ko "caphost letter: $e"
+  && has "$CAPHELD" "a URL a secret store holds" && ! has "$CAPHELD" "capsecret" \
+  && ok "a URL from the store whose host does not resolve: neither the hold nor the letter names any of it" || ko "caphost: held on: $CAPHELD; letter: $e"
 e=$(letter out_hdr); has "$e" "HTTP 400: bad key <secret>" \
   && ok "a header's key from the secret store" || ko "hdr letter: $e"
 e=$(letter out_pair); has "$e" "HTTP 400: {" && ! has "$e" "hunter2" \

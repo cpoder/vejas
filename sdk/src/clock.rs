@@ -1,4 +1,31 @@
-//! The wall clock: seconds since the epoch, and ISO 8601 UTC.
+//! The wall clock: seconds since the epoch, and ISO 8601 UTC; and a moment to
+//! count from.
+
+use std::time::{Duration, Instant, SystemTime};
+
+/// A moment, to tell how long ago it was. By the longer of the two clocks: the
+/// monotonic one stands still while a machine sleeps, and the wall clock can
+/// be set back.
+#[derive(Clone, Copy, Debug)]
+pub struct Moment {
+    steady: Instant,
+    wall: SystemTime,
+}
+
+impl Moment {
+    pub fn now() -> Moment {
+        Moment { steady: Instant::now(), wall: SystemTime::now() }
+    }
+
+    pub fn elapsed(&self) -> Duration {
+        self.steady.elapsed().max(self.wall.elapsed().unwrap_or_default())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ago(ago: Duration) -> Moment {
+        Moment { steady: Instant::now() - ago, wall: SystemTime::now() - ago }
+    }
+}
 
 pub fn epoch_secs() -> u64 {
     std::time::SystemTime::now()
@@ -27,6 +54,15 @@ pub fn iso8601_utc(secs: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_moment_is_as_long_ago_as_the_longer_of_the_two_clocks_says() {
+        let (now, hour) = (Moment::now(), Duration::from_secs(3600));
+        let slept = Moment { wall: now.wall - hour, ..now };
+        assert!(slept.elapsed() >= hour);
+        let set_back = Moment { wall: now.wall + hour, ..now };
+        assert!(set_back.elapsed() < hour);
+    }
 
     #[test]
     fn iso8601_epoch_billennium_and_leap() {
