@@ -10,7 +10,7 @@ use std::time::Duration;
 use serde_json::{Map, Value};
 use vejas_connector::hold::{Down, Health, Pace};
 
-use super::http_client::{excerpt, http_call, urlencode, NoAnswer};
+use super::http_client::{excerpt, http_call, requestable, urlencode, NoAnswer};
 use super::Config;
 use crate::trace;
 
@@ -49,10 +49,12 @@ pub struct Failure {
 /// What a declaration's `HEALTH_URL` asks while its system is down
 /// (ADR-0040): a GET with the declaration's headers, up when it answers 2xx.
 /// The URL is filled from the settings: an error when it names one the
-/// declaration does not have. `timeout_ms`: its `TIMEOUT_MS`, when it has none.
+/// declaration does not have, or when no request can be made to it.
+/// `timeout_ms`: its `TIMEOUT_MS`, when it has none.
 pub fn health(config: &Config, timeout_ms: u64) -> Result<Option<Health>, String> {
     let Some(template) = config.str("HEALTH_URL") else { return Ok(None) };
     let url = filled(&template, &Map::new(), config).map_err(|e| format!("HEALTH_URL: {e}"))?;
+    requestable(&url).map_err(|_| "HEALTH_URL is not an http or https URL".to_string())?;
     let (headers, timeout) = (config.headers(), Duration::from_millis(config.u64_or("TIMEOUT_MS", timeout_ms)));
     Ok(Some(Arc::new(move || match http_call("GET", &url, &headers, None, timeout, None) {
         Ok(answer) if (200..300).contains(&answer.status) => Ok(()),
@@ -324,9 +326,10 @@ fn text(value: &Value) -> String {
 }
 
 /// Whether the setting `key` lists `status`: None when the service has no
-/// such setting. A single number is a list of one.
+/// such setting. A single number is a list of one, and a number may be written
+/// as a text.
 pub(super) fn listed(config: &Config, key: &str, status: u16) -> Option<bool> {
-    let is = |v: &Value| v.as_u64() == Some(u64::from(status));
+    let is = |v: &Value| vejas_connector::number(v) == Some(u64::from(status));
     Some(match config.0.get(key)? {
         Value::Array(list) => list.iter().any(is),
         one => is(one),
@@ -369,6 +372,13 @@ mod tests {
         // a HEALTH_URL that names no setting is no probe: the run is
         assert_eq!(held(json!({"HEALTH_URL": "{NOPE}/health"})), Some((3, 1000, 60, false)));
         assert!(health(&config(json!({"HEALTH_URL": "{NOPE}/health"})), 1000).err().is_some_and(|e| e.contains("{NOPE}")));
+        // no request can be made to it
+        for url in ["h:1/health", "ftp://h/health", "http://", "{BASE_URL}/health"] {
+            let settings = json!({"BASE_URL": "orders.example", "HEALTH_URL": url});
+            assert_eq!(health(&config(settings.clone()), 1000).err().as_deref(), Some("HEALTH_URL is not an http or https URL"), "{url}");
+            // a flow's service holds all the same, with the run itself as its probe
+            assert_eq!(held(json!({"HEALTH_URL": url, "BASE_URL": "orders.example"})), Some((3, 1000, 60, false)));
+        }
     }
 
     fn args(v: Value) -> Map<String, Value> {
@@ -434,6 +444,9 @@ mod tests {
         assert_eq!(listed(&c, "ANSWERS", 500), Some(false));
         assert_eq!(listed(&c, "RETRY_ON", 409), Some(true));
         assert_eq!(listed(&config(json!({})), "ANSWERS", 200), None);
+        let texts = config(json!({"ANSWERS": ["500", 502], "RETRY_ON": "500"}));
+        assert_eq!([500, 502, 503].map(|s| listed(&texts, "ANSWERS", s).unwrap()), [true, true, false]);
+        assert_eq!(listed(&texts, "RETRY_ON", 500), Some(true));
         assert_eq!(read(b"{\"a\":1}"), json!({"a": 1}));
         assert_eq!(read(b"plain"), json!("plain"));
         assert_eq!(refusal("http://h/x", b"  "), "");

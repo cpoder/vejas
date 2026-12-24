@@ -502,8 +502,8 @@ pub(crate) fn stop_wait_from(set: Option<String>) -> Result<Duration, String> {
     let Some(set) = set else {
         return Ok(Duration::from_secs(STOP_SECS));
     };
-    match set.trim().parse::<u64>() {
-        Ok(secs) if (1..=600).contains(&secs) => Ok(Duration::from_secs(secs)),
+    match vejas_connector::number(&Value::from(set.as_str())) {
+        Some(secs) if (1..=600).contains(&secs) => Ok(Duration::from_secs(secs)),
         _ => Err(format!("VEJAS_STOP_SECS={set:?} is not a whole number from 1 to 600: refusing to start")),
     }
 }
