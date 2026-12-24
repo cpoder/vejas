@@ -2007,12 +2007,7 @@ impl Scrub {
         let mut cuts = Vec::new();
         self.vault_cuts(text, &views, key, &mut cuts);
         self.mark_cuts(text, &views, key, &mut cuts);
-        // a bare `<secret>` that nothing closes, in a text that was not cut
-        // there or before, is the mark these masks write
-        let closer = OnceCell::new();
-        let is_mark = |at: usize| {
-            !cut && text[at..].starts_with(TAKEN_OUT) && closer.get_or_init(|| last_closer(text, &views)).is_none_or(|c| c < at)
-        };
+        let is_mark = mark_reader(text, cut, &views);
         self.pair_cuts(text, cut, &is_mark, &mut cuts);
         // a key escaped (an entity, %XX, a JSON string) is a key all the same:
         // what a reading masks covers the escapes it was read from
@@ -2717,6 +2712,43 @@ fn last_closer(text: &str, views: &[View]) -> Option<usize> {
     };
     let in_views = views.iter().filter_map(|v| last(&v.bytes).map(|i| v.spans[i].0));
     in_views.chain(last(text.as_bytes())).max()
+}
+
+/// Whether the bare `<secret>` that starts at a byte of `text` is the mark
+/// these masks write, and no element's tag: nothing closes it (`last_closer`),
+/// the text was not cut, what follows it is not the rest of a text that a
+/// sender cut inside an element (`runs_on`, and no white space but what ends
+/// the text), and no element stands in the text. Each thing a whole text is read for is read once, and only when a
+/// mark asks for it.
+fn mark_reader<'a>(text: &'a str, cut: bool, views: &'a [View]) -> impl Fn(usize) -> bool + 'a {
+    let closer = OnceCell::new();
+    let blank = OnceCell::new();
+    let element = OnceCell::new();
+    move |at: usize| {
+        !cut && text[at..].starts_with(TAKEN_OUT)
+            && closer.get_or_init(|| last_closer(text, views)).is_none_or(|c| c < at)
+            && !(runs_on(&text[at + TAKEN_OUT.len()..])
+                && blank.get_or_init(|| text.trim_end().rfind(char::is_whitespace)).is_none_or(|b| b < at + TAKEN_OUT.len()))
+            && !*element.get_or_init(|| holds_element(text))
+    }
+}
+
+/// Does what follows a tag begin as the value of an element does: a letter, a
+/// digit, one of `+ - _`, or a `<` that opens none of the masks' marks?
+fn runs_on(after: &str) -> bool {
+    after.starts_with(|c: char| c.is_alphanumeric() || "+-_<".contains(c)) && !starts_with_mark(after)
+}
+
+fn starts_with_mark(text: &str) -> bool {
+    [TAKEN_OUT, MASKED, "<masked…>"].iter().any(|mark| text.starts_with(mark))
+}
+
+/// Does `text` hold a tag as it is written, the masks' marks apart?
+fn holds_element(text: &str) -> bool {
+    text.match_indices('<').any(|(at, _)| {
+        let tag = &text[at..];
+        tag[1..].starts_with(|c: char| c.is_alphabetic() || "/!?".contains(c)) && !starts_with_mark(tag)
+    })
 }
 
 /// Whether a text begins as JSON does, and is read as JSON if it can be.
@@ -5210,6 +5242,27 @@ mod tests {
     }
 
     #[test]
+    fn an_element_that_its_sender_cut_keeps_no_value() {
+        let (made, other) = ("Zq7-made-up", "Kp61-other-0061");
+        let conf = "<conf><user>ann</user><secret>";
+        for given in [
+            format!("<secret>{made}</secret>"),
+            format!("<secret><![CDATA[{made}]]>"),
+            format!("  <secret>{made}"),
+            format!("{conf}{}...", &made[..8]),
+            format!("{conf}{made}"),
+            format!("<conf><secret>{made} [truncated]"),
+            format!("<conf><secret>{made}</conf>"),
+            format!("<conf><secret>{made}<user>ann</user></conf>"),
+            format!("<conf>\n<secret>{made}\n<user>ann\n</conf>"),
+            format!("\\u003csecret\\u003e{made}"),
+        ] {
+            let got = text(&given, &[other], false);
+            assert!(!got.contains(&made[..6]), "{given}: {got}");
+        }
+    }
+
+    #[test]
     fn the_mark_of_the_masks_is_read_as_text() {
         let value = "Kp61-secret-mark-0061";
         let reason = "the key <secret> is refused: the account 4711 may not write";
@@ -5217,8 +5270,13 @@ mod tests {
             reason,
             "<secret>",
             "a <secret>, then <secret> and more",
-            "</secret> closes before <secret> opens",
             "&lt;/secret&gt; reads before <secret> opens",
+            "could not reach <secret>-db.internal: timed out after 30 s",
+            "keys <secret><secret> are refused: ask ann",
+            "https://h/<secret>/orders",
+            "'<secret>'",
+            "<secret>@host",
+            "<masked> and <secret>: expired",
         ] {
             shown_by_each_path(value, given, given, false);
         }
@@ -5235,6 +5293,17 @@ mod tests {
             ("<ns:secret>hunter2", "<ns:secret><masked>".to_string()),
             ("<Secret>hunter2", "<Secret><masked>".to_string()),
             (&format!("<secret>hunter2{closed}"), format!("<secret><masked>")),
+            // one that its sender cut and did not say so: what follows its
+            // tag runs to the end of the text
+            ("token <secret>hunter2", "token <secret><masked>".to_string()),
+            ("<secret>hunter2...", "<secret><masked>".to_string()),
+            ("  <secret>hunter2\n", "  <secret><masked>".to_string()),
+            ("<secret>hunter2</conf>", "<secret><masked></conf>".to_string()),
+            // and one beside another element
+            ("<conf><secret>hunter2 [truncated]", "<conf><secret><masked>".to_string()),
+            ("<conf>\n<secret>hunter2\n<user>ann\n</conf>", "<conf>\n<secret><masked><user>".to_string()),
+            ("</secret> closes before <secret>hunter2 opens", "</secret> closes before <secret><masked>".to_string()),
+            ("<?xml?> <secret>hunter2 and more", "<?xml?> <secret><masked>".to_string()),
         ] {
             let got = text(given, &[value], false);
             assert!(!got.contains("hunter2"), "{given}: {got}");
