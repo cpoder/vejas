@@ -134,9 +134,10 @@ pub struct Ctx {
 }
 
 impl Ctx {
-    /// Should the driver keep running? It returns once this is false.
+    /// Should the driver keep running? It returns once this is false: its
+    /// unit is to stop, or the process, which its unit hears a moment later.
     pub fn alive(&self) -> bool {
-        self.running.load(Ordering::SeqCst)
+        self.running.load(Ordering::SeqCst) && RUNNING.load(Ordering::SeqCst)
     }
     /// Wait `pause`: false when the driver is to stop meanwhile.
     pub fn pause(&self, pause: Duration) -> bool {

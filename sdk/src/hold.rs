@@ -602,9 +602,12 @@ fn failed(hold: &mut Hold, down: &Down, on: On) {
 // ───────────────────────── in hand ─────────────────────────
 
 /// How long after the runtime was told to stop the messages in hand go back
-/// to the bus although a call of theirs is under way: the process leaves
-/// 800 ms after it told its units.
-const STOP_GRACE: Duration = Duration::from_millis(450);
+/// to the bus although a call of theirs is under way. By then the last
+/// request the unit sent for more is over: the bus would answer it with the
+/// first of them, which would leave with the process and come again after the
+/// ack wait, behind the others. The process leaves 800 ms after it told its
+/// units.
+const STOP_GRACE: Duration = Duration::from_millis(bus::PULL_EXPIRES_MS + 50);
 
 /// The messages a unit has in hand, kept in progress until each is settled,
 /// so that no other instance is given one however long its tries and its

@@ -1384,7 +1384,7 @@ pub const PULL_BATCH: usize = 64;
 /// worst-case stop-response latency (the loop re-checks its `alive` flag each
 /// time a pull returns). 500 ms keeps idle chatter to ~2 pulls/s per consumer
 /// while leaving stop far inside the transport suite's 3 s bound (T5).
-const PULL_EXPIRES_MS: u64 = 500;
+pub(crate) const PULL_EXPIRES_MS: u64 = 500;
 
 /// A continuous long-poll. `no_wait` returns the instant messages are available
 /// (a single message is delivered at once, no batch-fill latency, and a high-rate
@@ -1488,6 +1488,7 @@ impl Puller {
     /// messages are there when that one is done: a second request, behind the
     /// one that the round being read waits on.
     pub fn ahead(&self) -> Result<Round<'_>, String> {
+        // the last request is the business of the round being read
         self.asked.set(Asked { left: 0, ..self.asked.get() });
         self.round()
     }

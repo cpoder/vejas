@@ -1709,10 +1709,12 @@ mod live {
         assert_eq!(sub.round_of(3).unwrap().count(), 0);
         RUNS.store(false, Ordering::SeqCst);
         let stopped = Instant::now();
-        let mut again = Vec::new();
-        while again.len() < 3 && stopped.elapsed() < Duration::from_secs(5) {
-            again.extend(sub.round_of(3).unwrap().map(|msg| text(&msg.data)));
-        }
+        // its own request, sent as it was told to stop, ends before they are
+        // given back: it would take the first of them along
+        assert_eq!(sub.round_of(1).unwrap().count(), 0, "given to the unit that stops");
+        // a request that ends as they come would change their order
+        std::thread::sleep(Duration::from_millis(200));
+        let again: Vec<_> = sub.round_of(3).unwrap().map(|msg| text(&msg.data)).collect();
         assert_eq!(again, ["0", "1", "2"]);
         // told every second that they are in progress, they would come two
         // seconds after the stop at the earliest
