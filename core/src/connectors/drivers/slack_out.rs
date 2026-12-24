@@ -23,7 +23,7 @@ impl Driver for SlackOut {
         Some(SUBJECT)
     }
     fn run(&self, ctx: &Ctx) -> Result<(), String> {
-        let subject = ctx.subject(&ctx.config.str_or("SUBJECT", SUBJECT));
+        let subject = ctx.filter(&ctx.config.str_or("SUBJECT", SUBJECT))?;
         let webhook = ctx
             .config
             .str("WEBHOOK_URL")

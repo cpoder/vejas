@@ -36,7 +36,8 @@ pub enum Failed {
     /// (`Retry-After`).
     Down { why: String, status: Option<u16>, after: Option<Duration> },
     /// The system was there, and nothing says whose fault the failure is: it
-    /// answered an error (HTTP 500, the status of a command), broke the
+    /// answered an error (HTTP 500, the status of a command), refused the
+    /// credential or what it was asked (HTTP 401, 403), broke the
     /// connection once it was made, or gave no answer in time. The message is
     /// tried again, then the message after it says: when that one passes, this
     /// one is a dead letter; when it fails too, the sink holds.

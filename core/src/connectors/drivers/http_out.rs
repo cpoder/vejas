@@ -44,7 +44,7 @@ impl Driver for HttpOut {
         }
     }
     fn run(&self, ctx: &Ctx) -> Result<(), String> {
-        let subject = ctx.subject(&ctx.config.str("SUBJECT").ok_or("SUBJECT required")?);
+        let subject = ctx.filter(&ctx.config.str("SUBJECT").ok_or("SUBJECT required")?)?;
         let url = ctx.config.str("URL").ok_or("URL required")?;
         let mut headers = ctx.config.headers();
         if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("content-type")) {

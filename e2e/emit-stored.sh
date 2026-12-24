@@ -3,8 +3,8 @@
 # for it, comes back, and is a dead letter naming the refusal once its
 # deliveries are spent. The other runs of its batch stand, and an api flow
 # whose emit is refused answers 503. Before, the emit was lost and its message
-# acked. Then, with streams outside the subject root: a refusal no later try
-# changes is a dead letter at the first delivery (500 for an api flow), and a
+# acked. Then, with streams of their own for some subjects under the root: a
+# refusal no later try changes is a dead letter at the first delivery (500 for an api flow), and a
 # detect unit's alert that a stream refuses is a dead letter of its own, which
 # a replay publishes, while its message is acked and not delivered again.
 # Last, a detect unit whose acks never reach the server: the engine of a
@@ -82,8 +82,8 @@ kill $RT $NP 2>/dev/null; wait $RT $NP 2>/dev/null; RT=""; NP=""
 PORT=4294; URL=nats://127.0.0.1:$PORT; H="http://127.0.0.1:8766"; R2="$S/root2"
 mkdir -p "$R2/flows" "$R2/detects"
 PAD=$(python3 -c 'print("x" * 100)')
-printf '# flow: wide\nsource "vx.s6.wide"\nemit "small.out", {id: id, pad: "%s"}\n' "$PAD" > "$R2/flows/wide.vjs"
-printf '# flow: wideapi\napi "POST /wide"\nemit "vx.s6.kept", {id: id}\nemit "small.out", {id: id, pad: "%s"}\nrespond 200, {ok: true}\n' "$PAD" \
+printf '# flow: wide\nsource "vx.s6.wide"\nemit "vx.small.out", {id: id, pad: "%s"}\n' "$PAD" > "$R2/flows/wide.vjs"
+printf '# flow: wideapi\napi "POST /wide"\nemit "vx.s6.kept", {id: id}\nemit "vx.small.out", {id: id, pad: "%s"}\nrespond 200, {ok: true}\n' "$PAD" \
   > "$R2/flows/wideapi.vjs"
 cat > "$R2/detects/big.vpl" <<'VPL'
 connector Bus = nats (
@@ -100,16 +100,17 @@ stream Orders = Order
 stream Big = Order
     .where(total > 100.0)
     .emit(id: id, total: total)
-    .to(Bus, topic: "alerts.big")
+    .to(Bus, topic: "vx.alerts.big")
 VPL
 nats-server -js -sd "$S/n2" -a 127.0.0.1 -p $PORT > /dev/null 2>&1 & NP=$!
 for _ in $(seq 1 50); do nats -s $URL server check connection > /dev/null 2>&1 && break; sleep 0.1; done
-# outside the root: ALERTS takes one message and refuses the next, SMALL
-# refuses any over 64 bytes
+# VEJAS holds what is left of the root: ALERTS takes one message and refuses
+# the next, SMALL refuses any over 64 bytes
 mk(){ nats -s $URL req "\$JS.API.STREAM.CREATE.$1" "$2" > "$S/create-$1" 2>&1
   grep -q '"error"' "$S/create-$1" && { echo "stream $1: $(cat "$S/create-$1")"; exit 1; }; }
-mk ALERTS '{"name":"ALERTS","subjects":["alerts.>"],"retention":"limits","storage":"file","discard":"new","max_msgs":1}'
-mk SMALL '{"name":"SMALL","subjects":["small.>"],"retention":"limits","storage":"file","max_msg_size":64}'
+mk VEJAS '{"name":"VEJAS","subjects":["vx.s6.>","vx.dlq.>","vx.flow.>","vx.proposals.>"],"retention":"limits","storage":"file"}'
+mk ALERTS '{"name":"ALERTS","subjects":["vx.alerts.>"],"retention":"limits","storage":"file","discard":"new","max_msgs":1}'
+mk SMALL '{"name":"SMALL","subjects":["vx.small.>"],"retention":"limits","storage":"file","max_msg_size":64}'
 NATS_URL=$URL VEJAS_ROOT="$R2" VEJAS_HTTP_ADDR=127.0.0.1:8766 VEJAS_ACK_WAIT_SECS=1 \
   "$BIN" > "$S/rt2.log" 2>&1 & RT=$!
 until curl -sf -o /dev/null "$H/healthz"; do sleep 0.1; done
@@ -123,9 +124,9 @@ for d in json.load(sys.stdin)["dead_letters"]:
           json.dumps(d.get("payload")), d.get("last_error"))'; }
 L=""; for _ in $(seq 1 150); do L=$(letters); echo "$L" | matches "detect:big" && echo "$L" | matches "flow:wide" && break; sleep 0.1; done
 
-echo "── a detect unit's alert that a stream outside the root refuses"
+echo "── a detect unit's alert that a stream of its own refuses"
 A=$(echo "$L" | grep " detect:big ")
-echo "$A" | matches " alerts.big 1 True " && echo "$A" | matches 'o2' && echo "$A" | matches "maximum messages exceeded" \
+echo "$A" | matches " vx.alerts.big 1 True " && echo "$A" | matches 'o2' && echo "$A" | matches "maximum messages exceeded" \
   && ok "o2's alert is a dead letter of its own: $(echo "$A" | cut -c1-150)" || ko "alert letter: '$A'"
 [ "$(echo "$A" | grep -c .)" = "1" ] && ok "o1's alert is stored, so one letter" || ko "letters of detect:big: $(echo "$A" | grep -c .)"
 sleep 3   # three ack waits: a message left un-acked would be back by now

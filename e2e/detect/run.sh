@@ -55,6 +55,8 @@ NATS="$(command -v nats || echo "$HOME/.local/bin/nats")"
 [ -x "$BIN" ] || { echo "build first: cargo build --release --manifest-path core/Cargo.toml" >&2; exit 1; }
 [ -x "$NATSD" ] || { echo "need nats-server on PATH or ~/.local/bin" >&2; exit 1; }
 export LLMFORMAT=1
+# the root of this script, for its runtime and for each `vpl-check`
+export VEJAS_SUBJECT_ROOT=vxt
 NATS_P=4320; HTTP_P=8720
 ports_free "$NATS_P" "$HTTP_P" || exit 1
 URL="nats://127.0.0.1:$NATS_P"

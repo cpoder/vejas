@@ -1,0 +1,147 @@
+//! The subjects of a runtime: what a unit reads and what it sends is under
+//! `<root>.`, the subjects the bus stream holds, and nowhere else.
+
+/// The longest subject, in bytes.
+pub const MAX_BYTES: usize = 1024;
+
+/// This deployment's root ([`names::here`](crate::names::here)).
+pub fn root() -> &'static str {
+    &crate::names::here().root
+}
+
+/// Whether `subject` can be published on: `<root>.` and one token or more,
+/// none empty, `*` or `>`, no white space nor control character, 1,024 bytes
+/// at most. The error says which of these, after the start of the subject.
+pub fn own(root: &str, subject: &str) -> Result<(), String> {
+    check(root, subject, false)
+}
+
+/// The same for a filter that is read: `*` as a whole token and `>` as the
+/// last one are allowed.
+pub fn reads(root: &str, filter: &str) -> Result<(), String> {
+    check(root, filter, true)
+}
+
+/// Whether a subject whose first characters are `start`, the rest not known
+/// yet, can be under the root.
+pub fn may_begin(root: &str, start: &str) -> Result<(), String> {
+    let head = format!("{root}.");
+    if start.starts_with(&head) || head.starts_with(start) {
+        Ok(())
+    } else {
+        Err(refused(start, &outside(root)))
+    }
+}
+
+/// A subject as an error shows it: its first 80 characters.
+pub fn shown(subject: &str) -> String {
+    let cut = subject.char_indices().nth(80).map_or(subject.len(), |(at, _)| at);
+    format!("{:?}", &subject[..cut])
+}
+
+fn refused(subject: &str, why: &str) -> String {
+    format!("{}: {why}", shown(subject))
+}
+
+fn outside(root: &str) -> String {
+    format!("a subject begins with {root}. (VEJAS_SUBJECT_ROOT)")
+}
+
+fn check(root: &str, subject: &str, wildcards: bool) -> Result<(), String> {
+    let no = |why: &str| Err(refused(subject, why));
+    if subject.len() > MAX_BYTES {
+        return no("a subject is 1024 bytes at most");
+    }
+    if subject.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return no("a subject holds no white space nor control character");
+    }
+    let Some(rest) = subject.strip_prefix(root).and_then(|rest| rest.strip_prefix('.')) else {
+        return no(&outside(root));
+    };
+    let mut tokens = rest.split('.').peekable();
+    while let Some(token) = tokens.next() {
+        match token {
+            "" => return no("a subject has no empty token"),
+            "*" | ">" if !wildcards => return no("`*` and `>` are for reading, not for publishing"),
+            ">" if tokens.peek().is_some() => return no("`>` is the last token"),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_is_published_and_what_is_read() {
+        let long = format!("vx.{}", "a".repeat(MAX_BYTES - 3));
+        let longer = format!("{long}a");
+        // the subject, whether it is published on, whether it is read
+        let rows: [(&str, bool, bool); 40] = [
+            ("vx.a", true, true),
+            ("vx.a.b.c", true, true),
+            ("vx.orders.eu-west_1", true, true),
+            ("vx.commandes.reçues", true, true),
+            ("vx.注文.新規", true, true),
+            ("vx.a*b", true, true),
+            ("vx.a>b", true, true),
+            ("vx.$x", true, true),
+            ("vx.{x}", true, true),
+            (&long, true, true),
+            (&longer, false, false),
+            ("", false, false),
+            ("vx", false, false),
+            ("vx.", false, false),
+            ("vx..a", false, false),
+            ("vx.a.", false, false),
+            ("vx.a..b", false, false),
+            (".vx.a", false, false),
+            ("vxa.b", false, false),
+            ("vxdlq.x", false, false),
+            ("VX.a", false, false),
+            ("orders.out", false, false),
+            ("$JS.API.STREAM.PURGE.VEJAS", false, false),
+            ("_INBOX.a", false, false),
+            (">", false, false),
+            ("*.a", false, false),
+            ("vx.a b", false, false),
+            ("vx.a\tb", false, false),
+            ("vx.a\nb", false, false),
+            ("vx.a\r\nPUB b 0", false, false),
+            ("vx.a\u{0}b", false, false),
+            ("vx.a\u{a0}b", false, false),
+            ("vx.a\u{2028}b", false, false),
+            ("vx.*", false, true),
+            ("vx.*.b", false, true),
+            ("vx.>", false, true),
+            ("vx.a.>", false, true),
+            ("vx.*.>", false, true),
+            ("vx.>.a", false, false),
+            ("vx.a.>.>", false, false),
+        ];
+        for (subject, published, read) in rows {
+            assert_eq!(own("vx", subject).is_ok(), published, "{subject:?}");
+            assert_eq!(reads("vx", subject).is_ok(), read, "{subject:?}");
+        }
+    }
+
+    #[test]
+    fn an_error_names_the_rule_and_the_start_of_the_subject() {
+        assert_eq!(own("vx", "orders.out").unwrap_err(), "\"orders.out\": a subject begins with vx. (VEJAS_SUBJECT_ROOT)");
+        assert_eq!(own("a.b", "a.b.c"), Ok(()));
+        let err = own("vx", &"é".repeat(5000)).unwrap_err();
+        assert!(err.starts_with(&format!("\"{}\": ", "é".repeat(80))), "{err}");
+    }
+
+    #[test]
+    fn a_start_that_can_still_be_under_the_root() {
+        for start in ["", "v", "vx", "vx.", "vx.region."] {
+            assert_eq!(may_begin("vx", start), Ok(()), "{start:?}");
+        }
+        for start in ["orders.", "vxa", "x"] {
+            assert!(may_begin("vx", start).is_err(), "{start:?}");
+        }
+    }
+}
