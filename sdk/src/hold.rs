@@ -817,10 +817,19 @@ impl InHand {
 
     /// Let go of messages that are the unit's no more, and wait until the bus
     /// has surely taken back those no other instance took: asked for some
-    /// then, it gives them first, before the messages after them. A stop
-    /// ends the wait.
-    pub fn let_go(&self, alive: &dyn Fn() -> bool) {
-        locked(&self.kept.0).keepers.clear();
+    /// then, it gives them first, before the messages after them. A bus that
+    /// stalls reads what it was told once it goes on, and waits anew from
+    /// then: `read` says that it has read it, if it does. A stop ends the wait.
+    pub fn let_go(&self, alive: &dyn Fn() -> bool, read: &dyn Fn() -> bool) {
+        let unheard = {
+            let mut kept = locked(&self.kept.0);
+            kept.keepers.clear();
+            kept.hear();
+            !kept.asked.is_empty()
+        };
+        if unheard && read() {
+            locked(&self.kept.0).told = Some(Instant::now());
+        }
         while alive() {
             let mut kept = locked(&self.kept.0);
             // a word that it takes late has it wait anew

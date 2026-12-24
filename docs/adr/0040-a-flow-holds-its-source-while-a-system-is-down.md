@@ -292,8 +292,12 @@ longer of the wall clock and the monotonic one, which stands still while a
 machine sleeps, the sink drops what it has in hand: it sends none of it,
 makes no dead letter of it and says nothing more of it to the bus. It then
 waits until the bus has surely taken the messages back, and asks for some:
-those that no other instance took come first, in order. A flow that holds
-does the same with its message, for as long as it holds it.
+those that no other instance took come first. A bus that stalls reads what it
+was told once it goes on, and waits an ack wait more: the sink has it answer
+first, and counts from there. The bus gives the messages in the order in
+which it took them back, and the sink sends what it has in hand in the order
+of the stream. A flow that holds drops its message the same way, for as long
+as it holds it.
 
 A sink sends nothing while its connection to the bus is down, and its state
 says so (`waiting`): what it would deliver then could not be acked, and would

@@ -2388,6 +2388,22 @@ impl JetStream {
         answer_of(&reply.payload).ok()?["num_pending"].as_u64()
     }
 
+    /// Wait until the server has read all it was told of a consumer: it
+    /// answers what it is asked about it next. False when `alive` says no
+    /// first, or when the connection it was told on is gone.
+    pub fn has_read(&self, stream: &str, consumer: &str, alive: &dyn Fn() -> bool) -> bool {
+        let (link, ask) = (&self.shared().link, format!("$JS.API.CONSUMER.INFO.{stream}.{consumer}"));
+        let on = link.epoch();
+        let stands = || link.up() && link.epoch() == on;
+        while alive() && stands() {
+            // any answer says it, an error too
+            if wait_for(PULL_WAIT, link.client.request(ask.clone(), Bytes::new())).is_some() {
+                return stands();
+            }
+        }
+        false
+    }
+
     /// The bus's clock now: the time the server that leads `stream` puts on
     /// what it says of it, the clock that stamps what the stream stores. None
     /// from a server that says no time, before NATS 2.10.

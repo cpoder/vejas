@@ -493,6 +493,8 @@ impl<'a> Hand<'a> {
         let holder = self.ctx.holder(self.js, self.durable, &says, &alive);
         while self.ctx.alive() {
             let filled = self.fill(most.max(1), most_bytes, &mut rounds);
+            // those that come again come as the bus took them back
+            self.queue.make_contiguous().sort_unstable_by_key(Pending::stream_seq);
             if !self.queue.is_empty() && holder.ready() {
                 deliver(&mut self)?;
             }
@@ -512,7 +514,8 @@ impl<'a> Hand<'a> {
             self.queue.len()
         );
         self.queue.clear();
-        self.kept.let_go(&|| self.ctx.alive());
+        let alive = || self.ctx.alive();
+        self.kept.let_go(&alive, &|| self.js.has_read(&self.ctx.stream, self.durable, &alive));
     }
 
     fn fill<R: IntoIterator<Item = bus::Message>>(
@@ -1647,11 +1650,83 @@ mod live {
         }
         keep(&again, old);
         js.publish("vx.a.in", "4").unwrap();
-        kept.let_go(&|| true);
+        kept.let_go(&|| true, &|| false);
         assert!(kept.ours(), "none is in hand");
         let first: Vec<_> = sub.round_of(64).unwrap().map(|msg| text(&msg.data)).collect();
         assert_eq!(first[..3], ["0", "1", "2"], "{first:?}");
         assert_eq!(first.last().map(String::as_str), Some("4"));
+    }
+
+    // A server that stalls for longer than that reads what it was told once it
+    // goes on, and waits an ack wait more: it is asked for messages after that.
+    #[test]
+    #[ignore]
+    fn messages_let_go_while_the_bus_stalls_come_again_first() {
+        static RUNS: AtomicBool = AtomicBool::new(true);
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: the live tests run one at a time, and only they read it
+        unsafe { std::env::set_var("VEJAS_ACK_WAIT_SECS", "1") };
+        let server = Server::start();
+        let ctx = sink(&server, "stall_t", json!({}), &Arc::new(AtomicBool::new(true)), &Arc::default());
+        let js = ctx.jetstream().unwrap();
+        for n in 0..3 {
+            js.publish("vx.s.in", n.to_string()).unwrap();
+        }
+        let (_, durable, sub) = ctx.pull("vx.s.in").unwrap();
+        let kept = InHand::while_runs(&RUNS);
+        for msg in sub.round_of(3).unwrap() {
+            kept.keep(msg.keeper(), msg.since());
+        }
+        server.freeze(true);
+        let mut again: Vec<_> = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_secs(3));
+                server.freeze(false);
+                js.publish("vx.s.in", "3").unwrap();
+            });
+            while kept.ours() {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            kept.let_go(&|| true, &|| js.has_read("VEJAS", &durable, &|| true));
+            sub.round_of(64).unwrap().map(|msg| text(&msg.data)).collect()
+        });
+        assert_eq!(again.len(), 4, "{again:?}");
+        again[..3].sort();
+        assert_eq!(again, ["0", "1", "2", "3"]);
+    }
+
+    // The bus gives messages again in the order in which it took them back,
+    // which is here the last one first: they are sent in the stream's order.
+    #[test]
+    #[ignore]
+    fn messages_that_come_again_are_sent_in_the_order_of_the_stream() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let server = Server::start();
+        let running = Arc::new(AtomicBool::new(true));
+        let ctx = sink(&server, "order_t", json!({}), &running, &Arc::default());
+        let js = ctx.jetstream().unwrap();
+        for n in 0..5 {
+            js.publish("vx.o.in", n.to_string()).unwrap();
+        }
+        let (_, _, sub) = ctx.pull("vx.o.in").unwrap();
+        let taken: Vec<_> = sub.round_of(5).unwrap().collect();
+        assert!(taken.iter().rev().all(|msg| msg.nak().is_ok()));
+        // what the bus is told is taken in turn: its word on this one says
+        // that it has them all
+        let (mut word, asked) = (taken[0].keeper().in_progress_said().unwrap(), Instant::now());
+        while !word.came() {
+            assert!(asked.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let sent = Mutex::new(Vec::new());
+        ctx.consume("vx.o.in", |data, _| -> Result<Option<String>, Failed> {
+            let mut sent = sent.lock().unwrap();
+            sent.push(text(data));
+            running.store(sent.len() < 5, Ordering::SeqCst);
+            Ok(None)
+        })
+        .unwrap();
+        assert_eq!(*sent.lock().unwrap(), ["0", "1", "2", "3", "4"]);
     }
 
     // The bus delivers a message again when it heard nothing of it for an ack
