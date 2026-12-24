@@ -200,7 +200,7 @@ pub fn beginning_to_dlq(
     from: &[(&str, &str)],
     beginning: &[u8],
 ) -> Result<(), String> {
-    ensure_dlq_stream(js);
+    let _ = ensure_dlq_stream(js);
     let mut letter = unkept_letter(unit, subject, last_error, size, from, epoch_secs());
     letter["payload"] = String::from_utf8_lossy(beginning).into_owned().into();
     park(js, letter, unit, subject, 1, "", None, None).map(|_| ())

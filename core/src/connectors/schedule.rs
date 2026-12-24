@@ -6,7 +6,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 use vejas_connector::envelope::Envelope;
-use vejas_connector::offsets::OFFSET_BUCKET;
+use vejas_connector::offsets::open_offset_store;
 use vejas_connector::publish_answered;
 
 use crate::bus;
@@ -129,8 +129,7 @@ impl<'a> Schedule<'a> {
 
     fn bucket(&mut self) -> Result<&bus::Kv, String> {
         if self.bucket.is_none() {
-            let config = bus::KvConfig { bucket: OFFSET_BUCKET.to_string(), history: 1, ..Default::default() };
-            self.bucket = Some(self.js.try_key_value(&config)?);
+            self.bucket = Some(open_offset_store(self.js)?);
         }
         Ok(self.bucket.as_ref().expect("opened above"))
     }
@@ -154,7 +153,7 @@ impl<'a> Schedule<'a> {
     fn unanswered(&mut self, why: &str) {
         if !std::mem::replace(&mut self.said, true) {
             eprintln!(
-                "[{}] the schedule is not kept, {OFFSET_BUCKET} does not answer ({why}): the turns go on, and a restart does not know of them all",
+                "[{}] the schedule is not kept, the bus does not answer ({why}): the turns go on, and a restart does not know of them all",
                 self.ctx.name
             );
         }
