@@ -31,7 +31,7 @@ fn ran(stream: Result<Option<(u64, u64)>, String>) -> Result<bool, String> {
 
 /// Did this deployment run before it had names of its own? An error decides
 /// nothing: it is asked again.
-pub(crate) fn ran_before(js: &bus::JetStream) -> Result<bool, String> {
+pub fn ran_before(js: &bus::JetStream) -> Result<bool, String> {
     static DECIDED: OnceLock<bool> = OnceLock::new();
     if !named() {
         return Ok(false);
@@ -115,10 +115,10 @@ pub fn objects(js: &bus::JetStream, into: &bus::Objects, bucket: &str, wanted: i
         return Ok(());
     }
     let _one = COPYING.lock().unwrap_or_else(PoisonError::into_inner);
-    let here = into.list()?;
-    if here.iter().any(|object| object.name == COPIED) {
+    if into.get(COPIED).map_err(|e| e.to_string())?.is_some() {
         return Ok(());
     }
+    let here = into.list()?;
     if js.stream_state_if_any(&format!("OBJ_{older}"))?.is_some() {
         let from = js.object_store(&older)?;
         let mut copied = 0;
