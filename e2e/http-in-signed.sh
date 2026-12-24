@@ -203,7 +203,7 @@ def connect():
 
 with connect() as s:
     status, _ = ask(s, b'POST /ingest/plain HTTP/1.1\r\nHost: e2e\r\n\r\n{"length":"none"}')
-    check(status and " 202 " in status, f"without Content-Length, the body that came with the head is taken as before ({status})")
+    check(status and " 411 " in status and closes(s), f"without Content-Length: {status}, and it closes")
 with connect() as s:
     for n in (1, 2):
         body = b'{"keep":%d}' % n
@@ -228,7 +228,7 @@ sleep 0.5
 [ "$(on_bus vx.stripe)" = 2 ] && ok "two messages on vx.stripe, the signed ones" || ko "$(on_bus vx.stripe) message(s) on vx.stripe, want 2"
 [ "$(on_bus vx.slack)" = 1 ] && ok "one message on vx.slack, the event and not the URL check" \
   || ko "$(on_bus vx.slack) message(s) on vx.slack, want 1"
-[ "$(on_bus vx.plain)" = 3 ] && ok "three messages on vx.plain, none of the refused" || ko "$(on_bus vx.plain) message(s) on vx.plain, want 3"
+[ "$(on_bus vx.plain)" = 2 ] && ok "two messages on vx.plain, none of the refused" || ko "$(on_bus vx.plain) message(s) on vx.plain, want 2"
 [ "$(on_bus vx.other)" = 0 ] && ok "nothing on vx.other" || ko "$(on_bus vx.other) message(s) on vx.other"
 grep -qF '"number":7' "$S/bus.log" && ! grep -qF '"number":8' "$S/bus.log" \
   && ok "the body published is the one signed" || ko "the bus holds a body that was not signed"

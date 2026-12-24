@@ -326,6 +326,22 @@ the demo, of the book and of the e2e suites give the results they gave.
   another root sets `VEJAS_SUBJECT_ROOT` for `vjs-check` and `vpl-check`.
 - `vjs-check` and the unit's log warn of an `emit` that the flow's own
   `source` matches.
+- **Breaking: `http-in` answers 411 to a `POST /ingest/…` without a
+  `Content-Length`** (RFC 9112 reads such a request as one with no body).
+  A client that sends a body sends its length.
+- **`http-in` takes a request whole, and a connection ends with its unit.**
+  A body that stops before its `Content-Length` is 408, and nothing is
+  published or checked. A query is cut from the path. On a connection that
+  was open before, a request read after the connector stopped or started
+  again is 503 with `Retry-After`. Every answer to a request is JSON. A
+  connection that cannot be accepted is counted and logged as a refused one
+  is.
+- **Breaking: a key or a header value with white space at an end does not
+  go on the bus**, whose headers are trimmed when they are read. An `emit`
+  that sets one is refused, at load when it is written in the flow, else its
+  run fails. `kafka-in` leaves it out of the message and the hop names it;
+  `mqtt-in` and the AMQP bridge leave such a header out. To carry such a
+  code, put it in the body, or `trim()` it in the flow before the emit.
 - **Breaking, the connector crate: `Ctx::subject` gives a `Result`**, and
   `Ctx::filter` is its twin for what a sink reads. `vejas_connector::subject`
   holds the check.
