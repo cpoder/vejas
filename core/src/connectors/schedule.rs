@@ -160,18 +160,33 @@ impl<'a> Schedule<'a> {
     }
 }
 
-/// Publish what a turn brought, and try again, the same bytes and id, while
-/// the bus does not take it. What it refuses for good is a failure that is
-/// said, and the turn goes on. False when the unit is to stop before either.
-pub(super) fn publish_through(ctx: &Ctx, js: &bus::JetStream, subject: &str, bytes: &[u8], envelope: &Envelope) -> bool {
-    let mut pause = Duration::from_millis(500);
+/// How a publish that waits for the bus ended.
+pub(super) enum Through {
+    Stored,
+    /// The bus takes this message at no later try.
+    Refused(String),
+    /// The unit is to stop, and the bus has not taken it.
+    Stopped(String),
+}
+
+/// Publish, and try again, the same bytes and id, while the bus does not take
+/// it and a later try may: after `pause`, then twice as long each time, 30 s
+/// at most. The unit's last error says so meanwhile.
+pub(super) fn publish_waiting(
+    ctx: &Ctx,
+    js: &bus::JetStream,
+    subject: &str,
+    bytes: &[u8],
+    envelope: &Envelope,
+    mut pause: Duration,
+) -> Through {
     let mut waits = false;
-    let (through, refused_for_good) = loop {
+    let ended = loop {
         let (_, published) =
             publish_answered(&*ctx.host, &ctx.name, js, subject, bytes, None, Kind::Producer, envelope);
         let refusal = match published {
-            Ok(_) => break (true, None),
-            Err(refusal) if refusal.lasting => break (true, Some(refusal.error)),
+            Ok(_) => break Through::Stored,
+            Err(refusal) if refusal.lasting => break Through::Refused(refusal.error),
             Err(refusal) => refusal,
         };
         if !std::mem::replace(&mut waits, true) {
@@ -180,19 +195,30 @@ pub(super) fn publish_through(ctx: &Ctx, js: &bus::JetStream, subject: &str, byt
             ctx.host.trouble(&ctx.name, Some(&why));
         }
         if !ctx.pause(pause) {
-            break (false, None);
+            break Through::Stopped(refusal.error);
         }
         pause = (pause * 2).min(MOST_PAUSE);
     };
     if waits {
         ctx.host.trouble(&ctx.name, None);
     }
-    if let Some(error) = refused_for_good {
-        let why = format!("publish to {subject}: {error}; the bus takes this message at no later try");
-        eprintln!("[{}] {why}", ctx.name);
-        ctx.failed(subject, why);
+    ended
+}
+
+/// Publish what a turn brought ([`publish_waiting`]). What the bus refuses for
+/// good is a failure that is said, and the turn goes on. False when the unit
+/// is to stop before either.
+pub(super) fn publish_through(ctx: &Ctx, js: &bus::JetStream, subject: &str, bytes: &[u8], envelope: &Envelope) -> bool {
+    match publish_waiting(ctx, js, subject, bytes, envelope, Duration::from_millis(500)) {
+        Through::Stored => true,
+        Through::Refused(error) => {
+            let why = format!("publish to {subject}: {error}; the bus takes this message at no later try");
+            eprintln!("[{}] {why}", ctx.name);
+            ctx.failed(subject, why);
+            true
+        }
+        Through::Stopped(_) => false,
     }
-    through
 }
 
 /// Publish a page that was polled. One over the bus's size is that page's
