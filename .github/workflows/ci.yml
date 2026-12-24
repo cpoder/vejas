@@ -122,6 +122,13 @@ jobs:
       - name: Language unit tests
         run: cargo test --manifest-path core/Cargo.toml
 
+      # the server docker-compose.yml runs, pinned and checked by its SHA-256
+      - name: Install NATS (server)
+        run: scripts/nats-server.sh
+
+      - name: http-in over a socket, each test with a real server of its own
+        run: cargo test --manifest-path core/Cargo.toml http_in::tests -- --ignored
+
       - name: The vendored tiny_http's own tests (third_party/tiny_http/README.md)
         run: cargo test --lib --manifest-path third_party/tiny_http/Cargo.toml
 
