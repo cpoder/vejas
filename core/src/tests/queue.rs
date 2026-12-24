@@ -1,22 +1,6 @@
 use super::*;
 
 #[test]
-fn a_rollback_reads_past_a_promote_s_intent() {
-    let promote = |kind: Option<&str>, before: u32, after: u32| {
-        let mut record = json!({"name": "LEVEL", "key": "-", "before": before, "after": after});
-        if let Some(kind) = kind {
-            record["kind"] = json!(kind);
-        }
-        record
-    };
-    // a promote that landed, then one whose intent alone is in the audit
-    let records = [promote(None, 1, 2), promote(Some(PROMOTE_INTENT), 2, 3)];
-    assert_eq!(last_promote(&records, "LEVEL", "-").map(|r| r["before"].clone()), Some(json!(1)));
-    assert!(last_promote(&records[1..], "LEVEL", "-").is_none());
-    assert!(last_promote(&records, "LIMIT", "-").is_none());
-}
-
-#[test]
 fn the_runtime_says_when_a_claim_lives_less_than_a_minute() {
     let age = |secs| proposals::Bounds { max_age_secs: secs, ..Default::default() };
     let said = short_age(&age(119)).expect("under 120");

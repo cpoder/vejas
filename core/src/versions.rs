@@ -521,6 +521,20 @@ pub fn evict<S: Store + ?Sized>(
     true
 }
 
+/// Delete the version of a file that `at` names, so that the flow runs its
+/// file again: a rollback whose value is all the version had of its own. A
+/// version written since stays. The content stays in the bucket's history.
+pub fn withdraw<S: Store + ?Sized>(store: &S, file: &str, at: u64) -> Result<(), String> {
+    let key = key_for(file);
+    store.delete_if(&key, at).map_err(|e| {
+        format!("the version of {file} could not be deleted, another may have been written since it was read ({e})")
+    })?;
+    if let Ok(Some((None, revision))) = store.last(&key) {
+        saw(&key, held(None, revision));
+    }
+    Ok(())
+}
+
 /// An entry of the bucket that is not the overlay of the file its key names:
 /// an overlay under a key of a release before 2026-12, which came from the
 /// flow's name, or anything else no reader takes. No flow reads it, so the

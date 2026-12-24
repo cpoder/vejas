@@ -1,0 +1,247 @@
+//! What a rollback puts back (ADR-0018), read from the audit's records and the
+//! sources alone.
+
+use serde_json::Value;
+
+use crate::files::{restorable, PROMOTE_INTENT};
+use crate::vjs;
+
+/// The kind of the audit record a rollback writes.
+pub(crate) const ROLLED_BACK: &str = "rolled-back";
+
+/// What a rollback of one literal does.
+#[derive(Debug)]
+pub(crate) struct Back {
+    /// The flow's source once it is done.
+    pub(crate) source: String,
+    /// The value put back, None for a key taken out again.
+    pub(crate) restored: Option<Value>,
+    pub(crate) was: Option<Value>,
+    /// The time of the promote it takes back.
+    pub(crate) promote_ts: Value,
+    /// The version would read as its file: it is evicted, not written again.
+    pub(crate) gives_file: bool,
+}
+
+/// The literal a rollback is asked for, and what the flow runs.
+pub(crate) struct Asked<'a> {
+    pub(crate) name: &'a str,
+    pub(crate) key: &'a str,
+    /// Whether a record that names this file, or none, is of the flow asked.
+    pub(crate) of_file: &'a dyn Fn(Option<&str>) -> bool,
+    pub(crate) on_file: &'a str,
+    /// The source that runs: the version's, or the file.
+    pub(crate) runs: &'a str,
+    pub(crate) versioned: bool,
+}
+
+/// The promotes of the literal that still stand, oldest first. A rollback's
+/// record takes back the newest, and a deploy that superseded the flow's
+/// version ends them all.
+fn standing<'a>(records: &'a [Value], asked: &Asked) -> Vec<&'a Value> {
+    let mut standing: Vec<&Value> = Vec::new();
+    for record in records {
+        let file = record["file"].as_str();
+        if record["kind"] == "overlay-evicted" {
+            if record["reason"] == "superseded" && file.is_some() && (asked.of_file)(file) {
+                standing.clear();
+            }
+            continue;
+        }
+        let ours = record["name"] == asked.name && record["key"] == asked.key && (asked.of_file)(file);
+        if !ours || record["kind"] == PROMOTE_INTENT {
+            continue;
+        }
+        if record["kind"] == ROLLED_BACK {
+            standing.pop();
+        } else if record["actor"].as_str().is_some_and(|actor| actor.starts_with("rollback:"))
+            // an earlier release's rollback has no kind, and could itself be
+            // rolled back: it takes back the promote whose value it puts back
+            && standing.last().is_some_and(|promote| promote["before"] == record["after"])
+        {
+            standing.pop();
+        } else if record["before"] != record["after"] || record["absent"] == true || !record["masked"].is_null() {
+            standing.push(record);
+        }
+    }
+    standing
+}
+
+/// What a rollback of the literal puts back, or why it has nothing to do.
+pub(crate) fn rolled_back(records: &[Value], asked: &Asked) -> Result<Back, String> {
+    let Asked { name, key, on_file, runs, versioned, .. } = *asked;
+    let whole = key.is_empty() || key == "-";
+    let what = if whole { name.to_string() } else { format!("{name}[{key}]") };
+    let mut standing = standing(records, asked);
+    let target = standing
+        .pop()
+        .ok_or_else(|| format!("nothing to roll back: the audit holds no earlier promote of {what} that still stands"))?;
+    let was = vjs::get_literal(runs, name, key);
+    // in a version, the last step back gives what the file holds
+    let restored = if versioned && standing.is_empty() {
+        vjs::get_literal(on_file, name, key)
+    } else if target["absent"] == true && !whole {
+        None
+    } else {
+        Some(restorable(target, name, key)?)
+    };
+    if was == restored {
+        return Err(format!("{what} already holds the value of before its last promote: nothing was written"));
+    }
+    let mut source = match &restored {
+        Some(value) => vjs::set_literal(runs, name, key, value)?,
+        None if whole => return Err(format!("{what} is not in the file any more: change the flow itself")),
+        None => vjs::remove_key(runs, name, key)?,
+    };
+    // the version differs from its file by this literal alone
+    let only_this = || match &was {
+        Some(value) => vjs::set_literal(on_file, name, key, value).is_ok_and(|one| one == runs),
+        None => false,
+    };
+    let gives_file = versioned && (source == on_file || (vjs::get_literal(on_file, name, key) == restored && only_this()));
+    if gives_file {
+        source = on_file.to_string();
+    }
+    Ok(Back { source, restored, was, promote_ts: target["ts"].clone(), gives_file })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    const FILE: &str = "flows/price.vjs";
+
+    fn price(value: u32) -> String {
+        format!("source \"vx.a\"\nPRICE = {value}\nemit \"vx.o\", {{p: PRICE}}\n")
+    }
+
+    fn promote(before: u32, after: u32) -> Value {
+        json!({"ts": after, "actor": "panel", "file": FILE, "name": "PRICE", "key": "-", "before": before, "after": after})
+    }
+
+    fn rollback(before: u32, after: u32) -> Value {
+        let mut record = promote(before, after);
+        record["actor"] = json!("rollback:panel");
+        record["kind"] = json!(ROLLED_BACK);
+        record
+    }
+
+    /// A rollback of v0.8.0: its actor alone tells it, and it names no file.
+    fn former_rollback(before: u32, after: u32) -> Value {
+        json!({"actor": "rollback:mcp", "name": "PRICE", "key": "-", "before": before, "after": after})
+    }
+
+    fn with(mut record: Value, field: &str, value: Value) -> Value {
+        match value {
+            Value::Null => drop(record.as_object_mut().unwrap().remove(field)),
+            value => record[field] = value,
+        }
+        record
+    }
+
+    fn back(records: &[Value], on_file: &str, runs: &str, versioned: bool, alone: bool) -> Result<Back, String> {
+        let of_file = move |file: Option<&str>| file.map_or(alone, |file| file == FILE);
+        rolled_back(records, &Asked { name: "PRICE", key: "-", of_file: &of_file, on_file, runs, versioned })
+    }
+
+    #[test]
+    fn a_rollback_walks_back_one_promote_at_a_time() {
+        let other_file = with(promote(100, 200), "file", json!("services/price.vjs"));
+        let intent = with(promote(3, 4), "kind", json!(PROMOTE_INTENT));
+        let superseded = json!({"kind": "overlay-evicted", "reason": "superseded", "file": FILE});
+        // records, what the flow holds, what comes back
+        let rows: Vec<(Vec<Value>, u32, Option<u32>)> = vec![
+            (vec![promote(1, 2), promote(2, 3)], 3, Some(2)),
+            (vec![promote(1, 2), promote(2, 3), rollback(3, 2)], 2, Some(1)),
+            (vec![promote(1, 2), promote(2, 3), rollback(3, 2), rollback(2, 1)], 1, None),
+            (vec![promote(1, 2), rollback(2, 1), promote(1, 5)], 5, Some(1)),
+            // another file's records, an intent, a promote that changed nothing
+            (vec![promote(1, 2), other_file.clone()], 2, Some(1)),
+            (vec![other_file], 2, None),
+            (vec![promote(1, 3), intent], 3, Some(1)),
+            (vec![promote(1, 2), promote(2, 2)], 2, Some(1)),
+            // v0.8.0: no file, and a rollback of a rollback put the value again
+            (vec![with(promote(1, 2), "file", Value::Null)], 2, Some(1)),
+            (vec![promote(1, 2), former_rollback(2, 1)], 1, None),
+            (vec![promote(1, 2), former_rollback(2, 1), former_rollback(1, 2)], 2, Some(1)),
+            // what a deploy superseded is not taken back
+            (vec![promote(1, 2), superseded.clone()], 9, None),
+            (vec![promote(1, 2), superseded, promote(9, 7)], 7, Some(9)),
+            (vec![], 1, None),
+        ];
+        for (records, holds, gives) in rows {
+            let got = back(&records, &price(holds), &price(holds), false, true);
+            match gives {
+                Some(value) => assert_eq!(got.unwrap().restored, Some(json!(value)), "{records:?}"),
+                None => assert!(got.unwrap_err().starts_with("nothing to roll back"), "{records:?}"),
+            }
+        }
+        // a record without a file, where another file has the flow's name
+        let unnamed = [with(promote(1, 2), "file", Value::Null)];
+        assert!(back(&unnamed, &price(2), &price(2), false, false).is_err());
+    }
+
+    #[test]
+    fn a_value_edited_by_hand_since_is_what_was() {
+        let got = back(&[promote(1, 2)], &price(40), &price(40), false, true).unwrap();
+        assert_eq!((got.restored, got.was, got.source), (Some(json!(1)), Some(json!(40)), price(1)));
+        let same = back(&[promote(1, 2)], &price(1), &price(1), false, true).unwrap_err();
+        assert!(same.contains("already holds"), "{same}");
+    }
+
+    #[test]
+    fn a_version_goes_back_to_its_file() {
+        // two promotes over the file's 10, then two rollbacks
+        let two = [promote(10, 25), promote(25, 30)];
+        let first = back(&two, &price(10), &price(30), true, true).unwrap();
+        assert_eq!((first.restored, first.source, first.gives_file), (Some(json!(25)), price(25), false));
+        let one = [promote(10, 25), promote(25, 30), rollback(30, 25)];
+        let second = back(&one, &price(10), &price(25), true, true).unwrap();
+        assert_eq!((second.restored, second.source, second.gives_file), (Some(json!(10)), price(10), true));
+        // the last step gives the file's value, whatever the audit holds
+        let last = back(&[promote(3, 25)], &price(10), &price(25), true, true).unwrap();
+        assert_eq!((last.restored, last.gives_file), (Some(json!(10)), true));
+        // a version that differs by something else stays a version
+        let longer = |value| format!("{}# tuned\n", price(value));
+        let got = back(&[promote(10, 25)], &price(10), &longer(25), true, true).unwrap();
+        assert_eq!((got.source, got.gives_file), (longer(10), false));
+    }
+
+    #[test]
+    fn a_key_a_promote_added_is_taken_out() {
+        for (before, after) in [
+            ("C = {\"high\": \"P1\"}\n", "C = {\"high\": \"P1\", \"low\": \"P2\"}\n"),
+            ("C = {}\n", "C = {\"low\": \"P2\"}\n"),
+            ("C = {\n  \"high\": \"P1\" # first\n}\n", "C = {\n  \"high\": \"P1\" # first\n, \"low\": \"P2\"}\n"),
+        ] {
+            assert_eq!(vjs::set_literal(before, "C", "low", &json!("P2")).unwrap(), after);
+            let records = [json!({"name": "C", "key": "low", "file": FILE, "before": null, "absent": true, "after": "P2"})];
+            let of_file = |_: Option<&str>| true;
+            let asked = Asked { name: "C", key: "low", of_file: &of_file, on_file: after, runs: after, versioned: false };
+            let got = rolled_back(&records, &asked).unwrap();
+            assert_eq!((got.source.as_str(), got.restored), (before, None));
+        }
+        // a record that does not say the key was absent holds its null
+        let held = "C = {\"low\": \"P2\"}\n";
+        let records = [json!({"name": "C", "key": "low", "file": FILE, "before": null, "after": "P2"})];
+        let of_file = |_: Option<&str>| true;
+        let asked = Asked { name: "C", key: "low", of_file: &of_file, on_file: held, runs: held, versioned: false };
+        assert_eq!(rolled_back(&records, &asked).unwrap().source, "C = {\"low\": null}\n");
+        // an entry taken out of the middle of a table leaves the others
+        let table = "C = {\n  \"a\": 1,\n  \"b\": 2,\n  \"c\": 3\n}\n";
+        assert_eq!(vjs::remove_key(table, "C", "b").unwrap(), "C = {\n  \"a\": 1,\n  \"c\": 3\n}\n");
+        assert_eq!(vjs::remove_key(table, "C", "a").unwrap(), "C = {\n  \"b\": 2,\n  \"c\": 3\n}\n");
+        assert_eq!(vjs::remove_key("C = {\"a\": {\"x\": 1}, \"b\": 2}\n", "C", "a").unwrap(), "C = {\"b\": 2}\n");
+        assert_eq!(vjs::remove_key(table, "C", "z").unwrap(), table);
+    }
+
+    #[test]
+    fn a_value_the_audit_did_not_keep_is_not_put_back() {
+        let masked = json!({"file": FILE, "name": "PRICE", "key": "-", "before": "<masked>", "after": "<masked>", "masked": ["before", "after"]});
+        let why = back(&[masked.clone()], &price(2), &price(2), false, true).unwrap_err();
+        assert!(why.contains("PRICE: its former value was not kept"), "{why}");
+        // the file holds it, when the step is a version's last
+        assert!(back(&[masked], &price(1), &price(2), true, true).unwrap().gives_file);
+    }
+}

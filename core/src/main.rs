@@ -74,6 +74,7 @@ mod traces;
 mod api;
 mod mcp;
 mod http;
+mod rollback;
 use units::*;
 use events::*;
 use travel::*;
