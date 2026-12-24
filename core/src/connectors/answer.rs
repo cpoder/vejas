@@ -324,9 +324,10 @@ fn text(value: &Value) -> String {
 }
 
 /// Whether the setting `key` lists `status`: None when the service has no
-/// such setting. A single number is a list of one.
+/// such setting. A single number is a list of one, and a number may be written
+/// as a text.
 pub(super) fn listed(config: &Config, key: &str, status: u16) -> Option<bool> {
-    let is = |v: &Value| v.as_u64() == Some(u64::from(status));
+    let is = |v: &Value| vejas_connector::number(v) == Some(u64::from(status));
     Some(match config.0.get(key)? {
         Value::Array(list) => list.iter().any(is),
         one => is(one),
@@ -434,6 +435,9 @@ mod tests {
         assert_eq!(listed(&c, "ANSWERS", 500), Some(false));
         assert_eq!(listed(&c, "RETRY_ON", 409), Some(true));
         assert_eq!(listed(&config(json!({})), "ANSWERS", 200), None);
+        let texts = config(json!({"ANSWERS": ["500", 502], "RETRY_ON": "500"}));
+        assert_eq!([500, 502, 503].map(|s| listed(&texts, "ANSWERS", s).unwrap()), [true, true, false]);
+        assert_eq!(listed(&texts, "RETRY_ON", 500), Some(true));
         assert_eq!(read(b"{\"a\":1}"), json!({"a": 1}));
         assert_eq!(read(b"plain"), json!("plain"));
         assert_eq!(refusal("http://h/x", b"  "), "");

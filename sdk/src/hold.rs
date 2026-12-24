@@ -41,6 +41,15 @@ pub fn holds(config: &Config) -> Result<bool, String> {
     }
 }
 
+/// [`holds`], for a sink as it starts: its settings of the hold are ones that
+/// can be. A flow's service takes its default for one that cannot.
+pub(crate) fn of_a_sink(config: &Config) -> Result<bool, String> {
+    for (key, least) in [("ATTEMPTS", 0), ("DELAY_MS", 0), ("PROBE_MAX_MS", 1)] {
+        config.whole(key, 0, least)?;
+    }
+    holds(config)
+}
+
 /// Asks a system whether it is up (`HEALTH_URL`), or says why it is not.
 pub type Health = Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
 
@@ -74,7 +83,10 @@ impl std::fmt::Debug for Pace {
 impl Pace {
     pub fn of(config: &Config, health: Option<Health>) -> Pace {
         Pace {
-            attempts: config.0.get("ATTEMPTS").and_then(Value::as_i64).unwrap_or(3).max(1),
+            attempts: (config.0.get("ATTEMPTS"))
+                .and_then(|v| v.as_i64().or_else(|| v.as_str()?.trim().parse().ok()))
+                .unwrap_or(3)
+                .max(1),
             delay: Duration::from_millis(config.u64_or("DELAY_MS", 1000).max(1)).min(LONGEST),
             max: Duration::from_millis(config.u64_or("PROBE_MAX_MS", 60_000).max(1)).min(LONGEST),
             health,
@@ -866,6 +878,13 @@ impl Drop for InHand {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_pace_reads_a_number_written_as_a_text() {
+        let config = serde_json::json!({"ATTEMPTS": "9", "DELAY_MS": " 20 ", "PROBE_MAX_MS": "500"});
+        let pace = Pace::of(&Config(config.as_object().cloned().unwrap()), None);
+        assert_eq!((pace.attempts, pace.delay.as_millis(), pace.max.as_millis()), (9, 20, 500));
+    }
 
     #[test]
     fn an_act_is_taken_once_by_the_hold_it_was_asked_of() {

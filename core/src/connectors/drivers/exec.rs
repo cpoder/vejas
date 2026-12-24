@@ -101,7 +101,7 @@ impl Driver for ExecSink {
             return Err(format!("ENV sets {taken}, which the sink sets from what a message carries: give it another name"));
         }
         let sends = ctx.sends(self.carries(), self.carries_by_default())?;
-        let within = Duration::from_millis(ctx.config.u64_or("TIMEOUT_MS", TIMEOUT_MS).max(1));
+        let within = Duration::from_millis(ctx.config.whole("TIMEOUT_MS", TIMEOUT_MS, 1)?);
         ctx.consume_carrying(&subject, sends, move |data, envelope, trace| -> Result<Option<String>, Failed> {
             let mut child = shell(&cmd);
             child
@@ -489,6 +489,32 @@ mod tests {
     }
 
     const A_MINUTE: Duration = Duration::from_secs(60);
+
+    /// Why an exec sink of these settings does not start. It has no bus to
+    /// reach: the refusal comes first.
+    fn refused(settings: serde_json::Value) -> String {
+        let mut config = serde_json::json!({"CMD": "true", "SUBJECT": "a"});
+        config.as_object_mut().unwrap().extend(settings.as_object().unwrap().clone());
+        ExecSink
+            .run(&Ctx {
+                name: "connector:s".into(),
+                nats_url: "nats://127.0.0.1:1".into(),
+                stream: "VEJAS".into(),
+                subj_root: "vx".into(),
+                config: crate::connectors::Config(config.as_object().cloned().unwrap()),
+                running: Default::default(),
+                host: crate::connectors::host(),
+                acts: Default::default(),
+                health: None,
+            })
+            .unwrap_err()
+    }
+
+    #[test]
+    fn a_sink_does_not_start_with_a_time_that_cannot_be() {
+        let why = refused(serde_json::json!({"TIMEOUT_MS": 0}));
+        assert_eq!(why, "TIMEOUT_MS is a whole number, 1 or more, not 0");
+    }
 
     #[test]
     fn a_command_may_write_what_it_reads() {

@@ -619,7 +619,7 @@ impl Outlet {
         if let Some((name, _)) = headers.iter().find(|(name, value)| !carried(name, value)) {
             return Err(format!("its HEADERS set {name:?} to what an HTTP header cannot carry (a line's end, say)"));
         }
-        let timeout = Duration::from_millis(config.u64_or("TIMEOUT_MS", SINK_TIMEOUT_MS).max(1));
+        let timeout = Duration::from_millis(config.whole("TIMEOUT_MS", SINK_TIMEOUT_MS, 1)?);
         // a request's own timeout bounds all but its connection
         let agent = ureq::AgentBuilder::new().redirects(0).user_agent("vejas").timeout_connect(timeout).build();
         Ok(Outlet { agent, url: url.to_string(), timeout, config: config.clone() })
@@ -1274,6 +1274,17 @@ mod tests {
         assert!(of("ftp://api.example/in", "X-Key", "k").contains("not an http or https one"));
         let refused = of("https://api.example/in", "X-Key", "S3CRET\n");
         assert!(refused.contains("\"X-Key\"") && !refused.contains("S3CRET"), "{refused}");
+    }
+
+    #[test]
+    fn a_sink_starts_only_with_a_time_that_can_be() {
+        let of = |value: serde_json::Value| {
+            let config = Config([("TIMEOUT_MS".to_string(), value)].into_iter().collect());
+            Outlet::of("https://api.example/in", &[], &config).map(|outlet| outlet.timeout.as_millis())
+        };
+        assert_eq!(of(json!(" 2000 ")), Ok(2000));
+        assert_eq!(of(json!(0)).err().unwrap(), "TIMEOUT_MS is a whole number, 1 or more, not 0");
+        assert!(of(json!("30s")).is_err());
     }
 
     #[test]
