@@ -163,9 +163,13 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
             // leaves before round N is processed; its messages queue in the
             // subscription and are there when N is done. If the stream idles,
             // the outstanding request expires server-side like any other
-            // (`PULL_EXPIRES_MS`) and its round comes back empty. A stop
-            // leaves at most one request outstanding, whose messages redeliver
-            // un-acked after `ack_wait` — the same as stopping mid-batch.
+            // (`PULL_EXPIRES_MS`) and its round comes back empty.
+            //
+            // A stop, of the flow or of the runtime, wherever it is seen: what
+            // ran in the round is settled, and every other message the flow
+            // took, the one in hand, the rest of its round and the round asked
+            // for ahead, is given back to the bus at once, first to last. No
+            // round is asked for after it.
             //
             // A flow that calls a system takes its messages one by one, and asks
             // for the next one once it is done with this one (ADR-0032). Rounds
@@ -181,7 +185,6 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
             // messages it settled, and acks such a copy without running it.
             let mut one_by_one = engine.reaches_system(&prog);
             let mut settled = Settled::default();
-            let mut round = sub.round_of(if one_by_one { 1 } else { bus::PULL_BATCH })?;
             let mut batch = nc.batch_stored(&subj_root);
             // what holds a message while a system is down (ADR-0040)
             let (shown, alive) = (UnitHost::of(&handle, "running"), || RUNNING.load(Ordering::SeqCst) && !handle.stop.load(Ordering::SeqCst));
@@ -194,9 +197,15 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                 alive: &alive,
                 place: Some(Place { js: &js, stream: &stream, durable: &durable, subj_root: &subj_root }),
             };
-            loop {
-                if !RUNNING.load(Ordering::SeqCst) || handle.stop.load(Ordering::SeqCst) {
-                    return Ok(());
+            if !alive() {
+                return Ok(());
+            }
+            let mut round = sub.round_of(if one_by_one { 1 } else { bus::PULL_BATCH })?;
+            'rounds: loop {
+                if !alive() {
+                    // no message of this round is read yet
+                    give_back_at_a_stop(None, &mut round, None);
+                    break;
                 }
                 engine.refresh(SERVICES_FRESH); // pick up live service edits
                 let round_t0 = Instant::now();
@@ -223,11 +232,6 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                     };
                     fetched += 1;
                     first_at.get_or_insert_with(Instant::now);
-                    if !RUNNING.load(Ordering::SeqCst) || handle.stop.load(Ordering::SeqCst) {
-                        // stopped mid-batch: leave the message un-acked, it
-                        // redelivers to whoever holds the durable next
-                        return Ok(());
-                    }
                     // Which message the flow has in hand, for its supervisor to
                     // read if it panics (`MessageGuard`), and what gives it
                     // back then: from here until its run is settled.
@@ -243,6 +247,14 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                     if settled.holds(mark) {
                         let _ = msg.ack();
                         continue;
+                    }
+                    if !alive() {
+                        // no in-progress after the acks
+                        drop(kept.take());
+                        guard.put_down();
+                        settle_ran(&nc, &mut batch, std::mem::take(&mut ran), &mut settled, &unit, &mut guard);
+                        give_back_at_a_stop(Some(&msg), fetch, next.take());
+                        break 'rounds;
                     }
                     // The flow panicked on this message twice, each time in an
                     // attempt of its own: it is not run a third time. A dead
@@ -275,7 +287,7 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                         let ours = || alive() && hand.ours();
                         if !hold_in_a_row(&Holder { alive: &ours, ..holder }, &msg, seq) {
                             if given_back(&says, hand, &msg) {
-                                return Ok(());
+                                break 'rounds;
                             }
                             continue;
                         }
@@ -434,7 +446,7 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                             }
                             Ended::Stopped => {
                                 if given_back(&says, hand, &msg) {
-                                    return Ok(());
+                                    break 'rounds;
                                 }
                                 continue;
                             }
@@ -568,6 +580,7 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                 }
                 round = match next {
                     Some(next) => next,
+                    None if !alive() => break,
                     None => sub.round_of(1)?,
                 };
                 let first = first_at.unwrap_or(processed_at);
@@ -578,6 +591,12 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                     processed_at.elapsed().as_secs_f64(),
                 );
             }
+            // The process ends once its flows have: what this one told the
+            // server, its acks and what it gave back, gets there first.
+            if let Err(e) = nc.read_by_the_server() {
+                eprintln!("[vejas] {}: stop: {e}", handle.spec.name);
+            }
+            Ok(())
         });
         let failure = match attempt {
             Ok(Ok(())) => break 'outer,

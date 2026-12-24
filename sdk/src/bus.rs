@@ -390,6 +390,16 @@ impl Bus {
         JetStream(self.clone())
     }
 
+    /// Wait until the server has read all that this connection told it, its
+    /// acks and the messages it gave back among them: what a process does
+    /// before it ends. With the connection down there is nothing to wait for.
+    pub fn read_by_the_server(&self) -> Result<(), String> {
+        if !self.connected() {
+            return Ok(());
+        }
+        wait(self.0.link.barrier())
+    }
+
     /// The connection is up now. A write while it is down waits for it, as
     /// long as its own bound lets it, before it fails.
     pub fn connected(&self) -> bool {
@@ -1630,8 +1640,9 @@ impl Round<'_> {
     /// End this round, and the one asked for ahead of its end, if any: the
     /// messages still to come of both, in the order of the stream, for a
     /// caller that gives them back to the bus and keeps one in hand. It takes
-    /// three quarters of a second, after which no request of the puller's
-    /// waits at the server: one that waits there would take the messages given
+    /// until the server says that the last request is over, three quarters of
+    /// a second at most, after which no request of the puller's waits at the
+    /// server: one that waits there would take the messages given
     /// back, into an inbox nobody reads meanwhile. A round whose request has
     /// brought all it asked for, with none behind it, has no rest.
     pub fn rest(&mut self, ahead: Option<Round>) -> Vec<Message> {
@@ -1648,6 +1659,9 @@ impl Round<'_> {
                     *puller.fault.borrow_mut() = Some(why);
                     break;
                 }
+                // the last request is over: the ones before it are too, and
+                // nothing comes behind the server's word
+                Pulled::Over if number_of(&message.subject) == Some(puller.asked.get().number) => break,
                 Pulled::Nothing | Pulled::NoOne | Pulled::Over => {}
             }
         }
