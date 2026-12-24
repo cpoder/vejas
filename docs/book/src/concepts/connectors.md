@@ -32,9 +32,8 @@ flows ([the certified catalog](../connectors/catalog.md)).
 A sink does what a flow does while a system it calls is down
 ([the hold](composition.md#while-a-system-is-down-the-hold), ADR-0040): it
 keeps its message, tries again until the system answers, and goes on in
-order. The messages behind it wait on the bus, and an outage makes none of
-them a dead letter. What a sink does with a message depends on what its
-system said of it:
+order. The messages behind it wait on the bus. What a sink does with a
+message depends on what its system said of it:
 
 | What the system said | What the sink does |
 |---|---|
@@ -75,6 +74,14 @@ HEALTH_URL = "https://crm.example/health"
   the system stops answering in the middle of a probe, none is a dead
   letter. With nothing behind it, the message waits for the next one that
   comes.
+- **A status that always means that your system is down** belongs in
+  `RETRY_ON`: with `RETRY_ON = [500, 502]` the sink holds on them as on a 503,
+  sends nothing but the first message, and makes no dead letter. Without it, a
+  system that answers 500 to everything while it is down may come back in the
+  middle of a probe. The messages it refused a moment before are then dead
+  letters, and nothing is wrong with them:
+  [replay](../guides/dlq-replay.md) them. The longer it takes to answer its
+  errors, the likelier that is.
 - **What it has in hand is its own.** A sink takes up to 64 messages at a
   time and keeps them in progress on the bus until each is settled, so no
   other instance is given one, however long the system takes. An instance

@@ -77,11 +77,10 @@ impl Ctx {
     /// When it did not, [`Failed`] says why, and the sink does what a flow
     /// does while a system it calls is down (ADR-0040): it tries the message
     /// again in hand, then holds and probes until the system answers. The
-    /// messages behind it wait, and none is a dead letter for an outage. A
-    /// message the system refuses while it takes the one after it is a dead
-    /// letter, and holds nobody else. With `WHEN_DOWN = "dead-letter"` a
-    /// message that failed comes back later instead, behind others, and is a
-    /// dead letter at its fifth delivery.
+    /// messages behind it wait. A message the system refuses while it takes
+    /// the one after it is a dead letter, and holds nobody else. With
+    /// `WHEN_DOWN = "dead-letter"` a message that failed comes back later
+    /// instead, behind others, and is a dead letter at its fifth delivery.
     ///
     /// `handler` does the side effect for one message and gets the trace
     /// context to hand on (ADR-0034): an HTTP sink sends it as `traceparent`,
@@ -1470,6 +1469,21 @@ mod tests {
         let letters = [1, 2, 3, 4].map(|m| (m, "TakesOthers"));
         assert_eq!(seen.became(), became(&[&[(5, SENT)], &letters[..], &[(6, SENT)]].concat()));
         assert_eq!(seen.holds(), (1, true));
+    }
+
+    // Order comes first: what it refused a moment before is not sent after
+    // the one it takes. RETRY_ON is for a status that means it is down.
+    #[test]
+    fn a_system_that_comes_back_in_a_probe_leaves_those_it_refused_in_it_to_a_replay() {
+        for (says, calls, letters) in [
+            (Failed::answered as fn(&'static str) -> Failed, vec![1, 1, 1, 2, 1, 2, 3, 4], 1),
+            (Failed::down, vec![1, 1, 1, 1, 1, 1, 2, 3, 4], 0),
+        ] {
+            let seen = Seen::default();
+            seen.deliver(&pace(), &[1, 2, 3, 4], &[], &|_, n| if n <= 5 { Err(says("HTTP 500")) } else { Ok(None) });
+            assert_eq!(seen.calls(), calls);
+            assert_eq!(seen.became().iter().filter(|(_, what)| what == "TakesOthers").count(), letters);
+        }
     }
 
     #[test]

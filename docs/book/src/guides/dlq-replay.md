@@ -15,8 +15,8 @@ post-mortem knows *which* logic failed, even after a promote. The envelope
 also keeps the `traceparent` of the event, and a replay continues that
 trace (see [observability](observability.md)).
 
-An outage makes no dead letter: a flow whose call finds its system down, and
-a sink whose system is, **hold** the message until the system answers
+While a system is down, a flow that calls it and a sink that delivers to it
+make no dead letter of the message: they **hold** it until the system answers
 ([Composing services](../concepts/composition.md#while-a-system-is-down-the-hold),
 [Connectors](../concepts/connectors.md#while-its-system-is-down-a-sink-holds)).
 A sink's message is a dead letter when its system refuses it for what it is

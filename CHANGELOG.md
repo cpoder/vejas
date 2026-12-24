@@ -239,13 +239,14 @@ the demo, of the book and of the e2e suites give the results they gave.
   `ATTEMPTS` times (3), `DELAY_MS` apart (1 s) or when the system's
   `Retry-After` says, then hold and probe, up to `PROBE_MAX_MS` apart
   (60 s), with `HEALTH_URL` first when the manifest has one. The messages
-  behind it wait on the bus and go out in order once the system answers, and
-  an outage makes no dead letter. No connection, no answer in time, a 408,
-  425, 429 or 503, and the statuses `RETRY_ON` lists hold the sink. A 2xx is
-  a message sent, whatever comes of the rest of the answer. Another 4xx is a
-  dead letter at once. After another 5xx, or a command that fails, the
-  message behind says whose fault it is: when it passes, the first is a dead
-  letter; when it fails too, the sink holds. A sink whose messages must not
+  behind it wait on the bus and go out in order once the system answers. No
+  connection, no answer in time, a 408, 425, 429 or 503, and the statuses
+  `RETRY_ON` lists hold the sink, and make no dead letter. A 2xx is a message
+  sent, whatever comes of the rest of the answer. Another 4xx is a dead letter
+  at once. After another 5xx, or a command that fails, the message behind says
+  whose fault it is: when it passes, the first is a dead letter; when it fails
+  too, the sink holds. For a system whose 500 always means that it is down,
+  `RETRY_ON = [500]` holds on it as on a 503. A sink whose messages must not
   wait for one another says `WHEN_DOWN = "dead-letter"`: a message that
   failed comes back `DELAY_MS`, 5, 15 and 30 s later while the others pass it,
   and is a dead letter at its fifth delivery. A rule that wakes someone on

@@ -233,6 +233,16 @@ tells, so the sink asks it:
 A message is never sent after one that was behind it and passed. That is why
 a dead letter is written then, and not after a last try.
 
+This can be wrong about a message. A system that answers 500 to everything
+while it is down, and comes back in the middle of a probe, takes a message a
+moment after it refused the ones before: they are dead letters, and nothing is
+wrong with them. The window is the time a probe takes. In a model of the
+default settings, a few such outages in a hundred leave a dead letter when an
+error takes a tenth of a second to come, and up to half of them when it takes
+five seconds. The order rules out sending them after the one that passed, so a
+person replays them. `RETRY_ON` settles it for a system whose status always
+means that it is down: the sink then asks no message behind the first.
+
 ### 9. What a sink has in hand
 
 A sink takes its messages 64 at a time and sends them one by one. It keeps
