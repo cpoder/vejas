@@ -66,7 +66,7 @@ let record = Record {
     key: None,
     value: Some(b"hello kafka".to_vec()),
     headers: vec![
-        ("foo".to_owned(), b"bar".to_vec()),
+        (b"foo".to_vec(), Some(b"bar".to_vec())),
     ],
     timestamp: Utc.timestamp_millis(42),
 };

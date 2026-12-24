@@ -7,7 +7,8 @@
 //! | key, UTF-8 text | key (`Vejas-Key`) |
 //! | key, binary | not carried; the hop says so |
 //! | headers the bus takes | headers, in order, a repeated name kept |
-//! | a reserved name (`Nats-*`, `Vejas-*`) or a binary value | stays in Kafka; the hop names it |
+//! | a header with a null value | a header with an empty value; the hop names it |
+//! | a reserved name (`Nats-*`, `Vejas-*`), a binary value, a name that is not UTF-8 | stays in Kafka; the hop names it |
 //! | `traceparent`, `tracestate` | the trace continues from them, sampled as the runtime samples (the producer's flag is not followed) |
 //! | timestamp | `Vejas-Time` in ms, unless `TIME_FIELD` gives it (`Vejas-Time-Source: field`); none below 0 |
 //! | topic, partition, offset | the id, `Nats-Msg-Id`, and the hop |
@@ -42,6 +43,9 @@ pub(super) struct Mapped {
     /// `header x-sig (binary)`. 16 at most, then `and N more`; a name cut at
     /// 64 bytes once escaped.
     pub not_sent: Vec<String>,
+    /// The headers sent empty for a null value, as the hop names them,
+    /// within the same bounds: `header trace (null: sent empty)`.
+    pub sent_empty: Vec<String>,
     /// Why the message has no time, or not the one `TIME_FIELD` names.
     pub time_note: Option<String>,
     /// The record's bytes as fetched: its key, value and headers.
@@ -62,8 +66,9 @@ impl Mapping<'_> {
         let FetchedRecord { offset, key, value, headers, timestamp_millis } = record;
         let size = key.as_ref().map_or(0, Vec::len)
             + value.as_ref().map_or(0, Vec::len)
-            + headers.iter().map(|(name, value)| name.len() + value.len()).sum::<usize>();
-        let mut not_sent = NotSent::default();
+            + headers.iter().map(|(name, value)| name.len() + value.as_ref().map_or(0, Vec::len)).sum::<usize>();
+        let mut not_sent = Listed::default();
+        let mut sent_empty = Listed::default();
         let key = match key.map(String::from_utf8) {
             None => None,
             Some(Err(_)) => {
@@ -88,15 +93,22 @@ impl Mapping<'_> {
             room = room.saturating_sub(TOMBSTONE.len() + 4);
         }
         for (name, value) in headers {
+            let name = match String::from_utf8(name) {
+                Ok(name) => name,
+                Err(e) => {
+                    not_sent.push(|| format!("header {} (its name is not UTF-8 text)", shown_bytes(e.as_bytes())));
+                    continue;
+                }
+            };
             if name.eq_ignore_ascii_case(trace::TRACEPARENT) {
                 if traceparent.is_none() {
-                    traceparent = String::from_utf8(value).ok();
+                    traceparent = value.and_then(|value| String::from_utf8(value).ok());
                 }
                 continue;
             }
             if name.eq_ignore_ascii_case(trace::TRACESTATE) {
                 if tracestate.is_none() {
-                    tracestate = String::from_utf8(value).ok();
+                    tracestate = value.and_then(|value| String::from_utf8(value).ok());
                 }
                 continue;
             }
@@ -108,7 +120,8 @@ impl Mapping<'_> {
                 not_sent.push(|| format!("header {} (the driver's: it marks a tombstone)", shown(&name)));
                 continue;
             }
-            let Ok(value) = String::from_utf8(value) else {
+            let null = value.is_none();
+            let Ok(value) = String::from_utf8(value.unwrap_or_default()) else {
                 not_sent.push(|| format!("header {} (binary)", shown(&name)));
                 continue;
             };
@@ -121,6 +134,9 @@ impl Mapping<'_> {
                 continue;
             }
             room -= name.len() + value.len();
+            if null {
+                sent_empty.push(|| format!("header {} (null: sent empty)", shown(&name)));
+            }
             carried.push((name, value));
         }
         // the producer's trace, recorded as the runtime records: whether it
@@ -168,6 +184,7 @@ impl Mapping<'_> {
             },
             incoming,
             not_sent: not_sent.into_list(),
+            sent_empty: sent_empty.into_list(),
             time_note,
             size,
         }
@@ -196,8 +213,8 @@ impl Mapping<'_> {
         part(&mut h, record.value.as_deref());
         for (name, value) in &record.headers {
             h.write(b"h");
-            part(&mut h, Some(name.as_bytes()));
-            part(&mut h, Some(value));
+            part(&mut h, Some(name));
+            part(&mut h, value.as_deref());
         }
         match record.timestamp_millis {
             Some(time) => {
@@ -210,15 +227,15 @@ impl Mapping<'_> {
     }
 }
 
-/// What stayed in Kafka: listed up to `NOT_SENT_LISTED`, then counted. Each
-/// entry is written only when it is listed.
+/// What a hop says of a record's headers: listed up to `NOT_SENT_LISTED`,
+/// then counted. Each entry is written only when it is listed.
 #[derive(Default)]
-struct NotSent {
+struct Listed {
     listed: Vec<String>,
     more: usize,
 }
 
-impl NotSent {
+impl Listed {
     fn push(&mut self, entry: impl FnOnce() -> String) {
         if self.listed.len() < NOT_SENT_LISTED {
             self.listed.push(entry());
@@ -247,6 +264,20 @@ fn shown(name: &str) -> String {
         return format!("{}\u{2026} ({} bytes)", &name[..SHOWN_MAX], name.len());
     }
     envelope::quoted(name, SHOWN_MAX)
+}
+
+/// [`shown`] for a name that is not UTF-8 text: what is no text in it shows
+/// as U+FFFD. Only its beginning is converted: a name may take megabytes,
+/// and three times as many once converted.
+fn shown_bytes(name: &[u8]) -> String {
+    let start = String::from_utf8_lossy(&name[..name.len().min(SHOWN_MAX + 1)]);
+    let mut said = envelope::quoted(&start, SHOWN_MAX);
+    if name.len() > SHOWN_MAX {
+        // the start alone is past the bound, so it ends in its length
+        said.truncate(said.rfind(" (").unwrap_or(said.len()));
+        said.push_str(&format!(" ({} bytes)", name.len()));
+    }
+    said
 }
 
 /// The time the top-level field `field` of a JSON object gives, in ms: an
@@ -376,6 +407,10 @@ impl<'de> Visitor<'de> for Time {
 mod tests {
     use super::*;
 
+    fn header(name: &str, value: Option<&[u8]>) -> (Vec<u8>, Option<Vec<u8>>) {
+        (name.as_bytes().to_vec(), value.map(<[u8]>::to_vec))
+    }
+
     fn record(offset: i64) -> FetchedRecord {
         FetchedRecord {
             offset,
@@ -394,9 +429,9 @@ mod tests {
     fn a_record_maps_to_its_value_key_headers_time_and_id() {
         let mut r = record(41);
         r.headers = vec![
-            ("eventType".into(), b"order.accepted".to_vec()),
-            ("tag".into(), b"a".to_vec()),
-            ("tag".into(), b"b".to_vec()),
+            header("eventType", Some(b"order.accepted")),
+            header("tag", Some(b"a")),
+            header("tag", Some(b"b")),
         ];
         let m = mapping(None).map(r.clone());
         assert_eq!(m.offset, 41);
@@ -440,9 +475,18 @@ mod tests {
         assert_ne!(one, mapping(None).id(&later));
         // a header that claims an id does not give it
         let mut claims = r.clone();
-        claims.headers = vec![("Nats-Msg-Id".into(), b"forged".to_vec())];
+        claims.headers = vec![header("Nats-Msg-Id", Some(b"forged"))];
         let m = mapping(None).map(claims);
         assert!(m.envelope.id.unwrap().starts_with("kafka:"));
+    }
+
+    // A runtime that is upgraded sees its copies as copies: the id of a
+    // record is what it was.
+    #[test]
+    fn the_id_of_a_record_with_headers_stays_the_same() {
+        let mut r = record(41);
+        r.headers = vec![header("eventType", Some(b"order.accepted")), header("tag", Some(b"a"))];
+        assert_eq!(mapping(None).id(&r), "kafka:connector:orders_in:orders:2:41:61570348c35c5dbe");
     }
 
     #[test]
@@ -450,12 +494,12 @@ mod tests {
         let mut r = record(1);
         r.key = Some(vec![0xff, 0x00, 0x10]);
         r.headers = vec![
-            ("Nats-Msg-Id".into(), b"x".to_vec()),
-            ("Vejas-Time-Source".into(), b"field".to_vec()),
-            ("sig".into(), vec![0xc3, 0x28]),
-            ("bad name".into(), b"v".to_vec()),
-            ("ok".into(), b"line\nbreak".to_vec()),
-            ("kept".into(), b"yes".to_vec()),
+            header("Nats-Msg-Id", Some(b"x")),
+            header("Vejas-Time-Source", Some(b"field")),
+            header("sig", Some(&[0xc3, 0x28])),
+            header("bad name", Some(b"v")),
+            header("ok", Some(b"line\nbreak")),
+            header("kept", Some(b"yes")),
         ];
         let m = mapping(None).map(r);
         assert_eq!(m.envelope.key, None);
@@ -475,14 +519,43 @@ mod tests {
     }
 
     #[test]
+    fn a_null_header_is_sent_empty_and_a_name_that_is_no_text_stays() {
+        let mut r = record(1);
+        r.headers = vec![
+            header("traceparent", None),
+            header("tracestate", None),
+            header("trace", None),
+            (vec![b'c', b'a', b'f', 0xe9], Some(b"v".to_vec())),
+            header("Nats-Msg-Id", None),
+            header("kept", Some(b"")),
+        ];
+        let m = mapping(None).map(r);
+        assert_eq!(m.envelope.headers, vec![("trace".to_string(), String::new()), ("kept".to_string(), String::new())]);
+        assert!(m.incoming.is_none());
+        assert_eq!(m.sent_empty, vec!["header trace (null: sent empty)"]);
+        assert_eq!(m.not_sent, vec!["header \"caf\u{fffd}\" (its name is not UTF-8 text)", "header Nats-Msg-Id (reserved)"]);
+    }
+
+    // A null value is hashed as an absent part, not as an empty one.
+    #[test]
+    fn a_null_header_and_an_empty_one_have_their_own_ids() {
+        let id = |value: Option<&[u8]>| {
+            let mut r = record(1);
+            r.headers = vec![header("h", value)];
+            mapping(None).id(&r)
+        };
+        assert_ne!(id(None), id(Some(b"")));
+    }
+
+    #[test]
     fn headers_past_the_bounds_stay_in_kafka() {
         let mut r = record(1);
-        r.headers = (0..70).map(|i| (format!("h{i}"), b"v".to_vec())).collect();
+        r.headers = (0..70).map(|i| header(&format!("h{i}"), Some(b"v"))).collect();
         let m = mapping(None).map(r);
         assert_eq!(m.envelope.headers.len(), MAX_HEADERS);
         assert_eq!(m.not_sent.len(), 70 - MAX_HEADERS);
         let mut r = record(1);
-        r.headers = vec![("big".into(), vec![b'a'; MAX_BYTES]), ("small".into(), b"v".to_vec())];
+        r.headers = vec![header("big", Some(&[b'a'; MAX_BYTES])), header("small", Some(b"v"))];
         let m = mapping(None).map(r);
         assert_eq!(m.envelope.headers, vec![("small".to_string(), "v".to_string())]);
         assert!(m.not_sent[0].starts_with("header big (past"), "{:?}", m.not_sent);
@@ -495,8 +568,8 @@ mod tests {
     fn the_trace_continues_from_the_records_traceparent() {
         let mut r = record(1);
         r.headers = vec![
-            ("traceparent".into(), b"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01".to_vec()),
-            ("tracestate".into(), b"congo=t61rcWkgMzE".to_vec()),
+            header("traceparent", Some(b"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")),
+            header("tracestate", Some(b"congo=t61rcWkgMzE")),
         ];
         let m = mapping(None).map(r);
         let incoming = m.incoming.expect("a context");
@@ -514,7 +587,7 @@ mod tests {
     #[test]
     fn a_producers_sampled_flag_is_not_followed() {
         let mut r = record(1);
-        r.headers = vec![("traceparent".into(), b"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00".to_vec())];
+        r.headers = vec![header("traceparent", Some(b"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00"))];
         let incoming = mapping(None).map(r).incoming.expect("a context");
         assert_eq!(incoming.trace_id, 0x4bf92f3577b34da6a3ce929d0e0e4736);
         assert!(incoming.sampled, "the producer's 00 is not followed");
@@ -543,7 +616,7 @@ mod tests {
     fn a_null_value_is_an_empty_payload_said_null() {
         let mut r = record(1);
         r.value = None;
-        r.headers = vec![("kafka-tombstone".into(), b"false".to_vec()), ("kept".into(), b"yes".to_vec())];
+        r.headers = vec![header("kafka-tombstone", Some(b"false")), header("kept", Some(b"yes"))];
         let m = mapping(Some("ts")).map(r);
         assert!(m.null);
         assert!(m.payload.is_empty());
@@ -557,7 +630,7 @@ mod tests {
         // an empty value has no such header, nor a producer's of that name
         let mut r = record(1);
         r.value = Some(Vec::new());
-        r.headers = vec![("Kafka-Tombstone".into(), b"true".to_vec())];
+        r.headers = vec![header("Kafka-Tombstone", Some(b"true"))];
         let m = mapping(None).map(r);
         assert!(!m.null);
         assert!(m.envelope.headers.is_empty());
@@ -572,7 +645,7 @@ mod tests {
         let mut r = record(1);
         let huge = "\u{1}".repeat(30 << 20);
         let long = "a".repeat(30 << 20);
-        r.headers = vec![(huge.clone(), b"v".to_vec()), (long.clone(), vec![0xff])];
+        r.headers = vec![header(&huge, Some(b"v")), header(&long, Some(&[0xff]))];
         let m = mapping(None).map(r);
         assert_eq!(
             m.not_sent,
@@ -582,7 +655,13 @@ mod tests {
             ]
         );
         let mut r = record(1);
-        r.headers = (0..40).map(|i| (format!("nats-{i}"), b"v".to_vec())).collect();
+        r.headers = vec![(vec![0xff; 30 << 20], None)];
+        assert_eq!(
+            mapping(None).map(r).not_sent,
+            vec![format!("header \"{}…\" ({} bytes) (its name is not UTF-8 text)", "\u{fffd}".repeat(22), 30 << 20)]
+        );
+        let mut r = record(1);
+        r.headers = (0..40).map(|i| header(&format!("nats-{i}"), Some(b"v"))).collect();
         let m = mapping(None).map(r);
         assert_eq!(m.not_sent.len(), NOT_SENT_LISTED + 1);
         assert_eq!(m.not_sent[NOT_SENT_LISTED - 1], "header nats-15 (reserved)");

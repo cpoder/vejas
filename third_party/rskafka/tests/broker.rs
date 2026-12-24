@@ -34,6 +34,11 @@ use rskafka::{
 const USER: &str = "alice";
 const PASSWORD: &str = "alice-secret";
 
+/// A header of a name and a value, as the client takes it.
+fn header(name: &str, value: &str) -> (Vec<u8>, Option<Vec<u8>>) {
+    (name.as_bytes().to_vec(), Some(value.as_bytes().to_vec()))
+}
+
 fn env(name: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| {
         panic!("{name} is not set: start a broker with e2e/kafka/broker.sh and load its env file")
@@ -152,9 +157,9 @@ fn records() -> Vec<Record> {
             key: Some(format!("k{n}").into_bytes()),
             value: Some(format!(r#"{{"n":{n}}}"#).into_bytes()),
             headers: vec![
-                ("eventType".to_string(), b"login".to_vec()),
-                ("x-correlation-id".to_string(), format!("c{n}").into_bytes()),
-                ("eventType".to_string(), b"audit".to_vec()),
+                header("eventType", "login"),
+                header("x-correlation-id", &format!("c{n}")),
+                header("eventType", "audit"),
             ],
             timestamp: at(1_700_000_000_000 + n),
         })
@@ -251,7 +256,7 @@ async fn a_large_batch_round_trips_in_every_codec() {
                 value: Some(
                     format!(r#"{{"n":{n},"pad":"{}"}}"#, "x".repeat(n % 2_000)).into_bytes(),
                 ),
-                headers: vec![("n".to_string(), n.to_string().into_bytes())],
+                headers: vec![header("n", &n.to_string())],
                 timestamp: at(1_700_000_000_000 + n as i64),
             })
             .collect();
@@ -296,9 +301,9 @@ async fn records_a_java_producer_wrote_read_in_every_codec() {
             assert_eq!(
                 r.record.headers,
                 vec![
-                    ("eventType".to_string(), b"login".to_vec()),
-                    ("eventType".to_string(), b"audit".to_vec()),
-                    ("x-correlation-id".to_string(), format!("c{n}").into_bytes()),
+                    header("eventType", "login"),
+                    header("eventType", "audit"),
+                    header("x-correlation-id", &format!("c{n}")),
                 ],
                 "{topic}"
             );

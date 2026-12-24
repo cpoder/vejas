@@ -286,7 +286,8 @@ The copy lives in `third_party/rskafka`, and the runtime takes it through
 | key, UTF-8 text | key (`Vejas-Key`) |
 | key, binary | not carried; the hop says so |
 | headers whose name and value the bus accepts | headers, in order, a repeated name kept (a flow reads it joined, ADR-0042) |
-| a header with a reserved name (`Nats-*`, `Vejas-*`) or a binary value | stays in Kafka; the hop names it |
+| a header with a null value | a header with an empty value; the hop names it |
+| a header with a reserved name (`Nats-*`, `Vejas-*`), a binary value or a name that is not UTF-8 text | stays in Kafka; the hop names it |
 | `traceparent`, `tracestate` | the trace continues from them (ADR-0034) |
 | timestamp, the producer's or the broker's | time (`Vejas-Time`), in ms, unless `TIME_FIELD` gives it |
 | topic, partition, offset | the id (point 3) and the hop |
