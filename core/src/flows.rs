@@ -422,7 +422,7 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                     }
                     // Which run of the message this is. Five that began, with
                     // the message still there, are all it gets.
-                    let runs = match counted.begin(&msg) {
+                    let runs = match counted.begin(&msg, delivered) {
                         Next::Run(runs) => runs,
                         Next::Unended(runs) => {
                             letter_unended(&unit, &stream, &msg, mark, runs, &mut settled);
@@ -667,7 +667,6 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                 if let Err(e) = nc.ack_all(&acked) {
                     eprintln!("[vejas] {}: ack: {e} (redelivers)", handle.spec.name);
                 }
-                counted.acked(&acked);
                 keeping.settled();
                 if !one_by_one && engine.made_a_call() {
                     one_by_one = true;

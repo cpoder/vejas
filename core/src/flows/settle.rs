@@ -23,7 +23,7 @@ pub(crate) fn settle(ran: Vec<Ran>, confirmed: &Result<bus::Answered, String>, u
     for mut run in ran {
         guard.take(run.mark, None);
         let msg = &run.msg;
-        let delivered = msg.delivery().map(|i| i.delivered).unwrap_or(1);
+        let delivered = || msg.delivery().map(|i| i.delivered).unwrap_or(1);
         // Run alone, its last run, and still not confirmed: its letter says
         // so. A letter the bus does not take says nothing of the message.
         let never = confirmed.is_err() && run.alone && run.runs >= MAX_DELIVERIES;
@@ -104,6 +104,7 @@ pub(crate) fn settle(ran: Vec<Ran>, confirmed: &Result<bus::Answered, String>, u
         let mut dead_lettered = false;
         // An emit the stream refused fails the run, and its runs count; a
         // batch the bus did not confirm only redelivers.
+        let delivered = delivered();
         let mut again = false;
         if confirmed.is_ok() || never {
             eprintln!("[vejas] {name}: {error}");
@@ -179,6 +180,8 @@ pub(crate) fn settle_ran(
     }
     #[cfg(feature = "test-faults")]
     faults::confirm(ran.iter().map(|r| &r.msg.data[..]));
+    // a message that may have a mark runs alone
+    let alone = ran.iter().any(|run| run.alone);
     let acked = settle(ran, &confirmed, unit, guard);
     for done in &acked {
         settled.add(done);
@@ -186,7 +189,9 @@ pub(crate) fn settle_ran(
     if let Err(e) = nc.ack_all(&acked) {
         eprintln!("[vejas] {}: ack: {e} (redelivers)", unit.handle.spec.name);
     }
-    unit.runs.acked(&acked);
+    if alone {
+        unit.runs.acked(&acked);
+    }
     keeping.settled();
 }
 

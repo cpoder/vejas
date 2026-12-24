@@ -118,9 +118,10 @@ impl<'a> Runs<'a> {
         msg.delivery().map(|d| key(self.durable, d.stream_seq, d.stored))
     }
 
-    /// Before the run of a message.
-    pub(crate) fn begin(&self, msg: &bus::Message) -> Next {
-        next(delivered(msg), || {
+    /// Before the run of a message, at its delivery `delivered`, which the
+    /// loop has read: a first one reads nothing more.
+    pub(crate) fn begin(&self, msg: &bus::Message, delivered: i64) -> Next {
+        next(delivered, || {
             let key = self.key_of(msg)?;
             let held = self.js.count_up(&mut self.kept.borrow_mut(), &self.bucket, &key, MOST as u64, WITHIN);
             held.map_err(|e| eprintln!("[vejas] the runs of a message are not counted: {e}")).ok().map(|n| n as i64)
@@ -148,7 +149,8 @@ impl<'a> Runs<'a> {
         }
     }
 
-    /// The marks of messages that were acked go.
+    /// The marks of messages that were acked go. Only a message that ran
+    /// alone can have one: the others are not asked about.
     pub(crate) fn acked(&self, messages: &[bus::Message]) {
         for msg in messages {
             self.ended(msg, 0, End::Settled);
