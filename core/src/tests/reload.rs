@@ -214,6 +214,33 @@ fn a_unit_that_waits_for_the_bus_says_why_and_then_is_as_it_was() {
     }
 }
 
+/// A trouble is the unit's last error, its status as it was; once over, that
+/// error is cleared, and no other one.
+#[test]
+fn a_units_trouble_is_its_last_error_and_clears_only_itself() {
+    use vejas_connector::Host as _;
+    let root = temp_root("trouble");
+    let registry: Registry = Arc::new(Mutex::new(HashMap::new()));
+    let (handle, _ends) = running(&registry, missing(&root, "connector:trouble1", Kind::Connector));
+    let host = UnitHost::of(&handle, "running");
+    set_state(&handle, |st| st.status = "running".into());
+    let shown = || {
+        let st = handle.state.lock().unwrap();
+        (st.status.clone(), st.last_error.clone())
+    };
+    let is = |last_error: Option<&str>| assert_eq!(shown(), ("running".to_string(), last_error.map(String::from)));
+    for why in ["partition 1 is not read: no leader", "partition 0 is not read: refused"] {
+        host.trouble("connector:trouble1", Some(why));
+        is(Some(why));
+    }
+    host.trouble("connector:trouble1", None);
+    is(None);
+    host.trouble("connector:trouble1", Some("partition 1 is not read: no leader"));
+    set_state(&handle, |st| st.last_error = Some("something else".into()));
+    host.trouble("connector:trouble1", None);
+    is(Some("something else"));
+}
+
 /// A start returns at once and stops the run it replaces. Its unit takes
 /// nothing until that run has ended, however long it lasts, and says it
 /// waits, in the topology too.

@@ -141,11 +141,19 @@ pub(crate) struct UnitHost {
     probes: AtomicU64,
     /// Its status and last error from before it waits.
     before: Mutex<Option<(String, Option<String>)>>,
+    /// The last error it shows for a trouble of its own.
+    trouble: Mutex<Option<String>>,
 }
 
 impl UnitHost {
     pub(crate) fn of(handle: &Arc<Handle>, running: &str) -> UnitHost {
-        UnitHost { handle: handle.clone(), running: running.into(), probes: AtomicU64::new(0), before: Mutex::default() }
+        UnitHost {
+            handle: handle.clone(),
+            running: running.into(),
+            probes: AtomicU64::new(0),
+            before: Mutex::default(),
+            trouble: Mutex::default(),
+        }
     }
 }
 
@@ -184,6 +192,18 @@ impl Host for UnitHost {
                 (st.status, st.last_error) = before;
             }
         });
+    }
+
+    fn trouble(&self, _: &str, why: Option<&str>) {
+        let mut shown = self.trouble.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        set_state(&self.handle, |st| {
+            if let Some(why) = why {
+                st.last_error = Some(why.into());
+            } else if st.last_error == *shown {
+                st.last_error = None;
+            }
+        });
+        *shown = why.map(Into::into);
     }
 }
 

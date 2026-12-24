@@ -20,6 +20,8 @@ The numbers are those of ADR-0044, point 1.
 | | LZ4 and zstd frames checked to their end, as liblz4 and libzstd checked them | goes with 1 |
 | 2 | A batch the broker timed (LogAppendTime) gives its records the broker's time | not offered yet |
 | 3 | Record headers as an ordered list, so a name sent twice keeps both values | not offered yet |
+| | A header's name as bytes, its value null or not | not offered yet |
+| | TLS to a broker given by an IPv6 address | not offered yet |
 | 4 | SASL without `rsasl`: PLAIN, SCRAM-SHA-256, SCRAM-SHA-512 and OAUTHBEARER written in the crate, on `ring` | not offered yet |
 | 5 | `Credentials` no longer prints its password | not offered yet |
 | 6 | Transaction markers read, and the records of aborted transactions left out | not offered yet |
@@ -30,6 +32,7 @@ The numbers are those of ADR-0044, point 1.
 | | A refused batch gives the high watermark and its size | goes with the bound |
 | | No request asks the broker to create a topic; the partitions of one topic | not offered yet |
 | | A partition added after the client was built is found | not offered yet |
+| | A cached leader that no longer holds is dropped | on upstream main: [#303] |
 | | The reading goes on past a batch it cannot read, which keeps no record bytes | not offered yet |
 | | Offsets a log cannot have, set aside | goes with the one above |
 | | A first batch whose length field goes past the response, set aside | goes with the one above |
@@ -100,6 +103,27 @@ name more than once, and the map kept the last value only, in its own order.
 It is a `Vec<(String, Vec<u8>)>` now, in the producer's order. This changes
 the public type; the doc examples in `src/client/producer.rs` and `README.md`
 follow.
+
+**A null header, a name of any bytes.** `RecordHeader` in
+`src/protocol/record.rs` and `Record::headers`. A header is kept as it is on
+the wire: its name as bytes, its value as `Option<Vec<u8>>`, where the length
+-1 is a null value and is written back as such. A length below -1, or a
+name's length below 0, is refused. The public type is
+`Vec<(Vec<u8>, Option<Vec<u8>>)>`, for the records fetched and for those to
+produce. A header takes 48 bytes in memory, as before. The crate has no fuzz
+targets; the proptest round trip of a header draws null values and names of
+any bytes.
+
+Test. `a_null_value_and_a_name_of_any_bytes_are_kept`: a null value, an empty
+one and the name `[0xe9]`, read and written back byte for byte, and the
+lengths refused.
+
+**The server's name of an IPv6 address.** `wrap_tls` in
+`src/connection/transport.rs`. The name the TLS handshake checks is the
+broker's address up to its last colon, without `[` and `]`: an address given
+as `[::1]:9093`, or as the metadata gives it, `::1:9093`.
+
+Test. `the_server_name_is_the_address_without_its_port_and_brackets`.
 
 **4, SASL.** `src/connection/transport/sasl.rs` and `do_sasl` in
 `src/messenger.rs`. SCRAM follows RFC 5802 and RFC 7677: the server's nonce
@@ -542,6 +566,19 @@ caches a topic of one partition, the topic is made again with two, and the
 client reads and writes its partition 1. Without the patch, the test fails
 with the error above.
 
+**A cached leader that no longer holds.** `get_leader` and the partition
+client's `get` in `src/client/partition.rs`, taken from upstream main on
+2026-12-24: [#303], and the part of #282 that it completes. A partition client
+reads its leader from the cached metadata first. A cached entry that names no
+leader for the partition (an error for the topic or for the partition, or
+leader -1) is dropped, and so is one whose leader, once asked, names another
+broker. The next try asks a broker.
+
+Tests. `a_cached_answer_with_no_leader_is_dropped` and
+`a_cached_answer_with_another_leader_is_dropped`, against a broker on a
+socket that holds one partition and answers as told. Without the patch, the
+cached entry answers every try and both run out of time.
+
 **A raw snappy length header.** `carefully_decompress_snappy` in
 `src/protocol/record.rs`. A raw snappy block starts with its length as a
 varint, and the reference decoder, as snap, takes redundant continuation
@@ -698,8 +735,6 @@ Upstream main has changes to take at the next rebase:
 
 - chrono to jiff ([#312]). chrono is flagged unmaintained (RUSTSEC-2026-0543,
   informational). It changes the type of `Record::timestamp`.
-- No leader in cached metadata invalidates it ([#303], after the stuck leader
-  detection of #282).
 - The request timeout covers the send too ([#300]).
 - `ClientBuilder::tcp_nodelay` ([#306]), a choice of rustls crypto provider
   ([#298]), parking_lot 0.13 ([#307]).

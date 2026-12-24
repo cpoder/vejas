@@ -291,7 +291,7 @@ for c in $CODECS; do
   ci=$((ci + 1))
 done
 topic tomb 1
-printf 'src:e2e\tk-live|{"v":1}\nsrc:e2e\tk-gone|NULL\n' | produce tomb none null.marker=NULL
+printf 'src:e2e\tk-live|{"v":1}\nsrc:e2e,trace:NULL\tk-gone|NULL\n' | produce tomb none null.marker=NULL
 topic create-time 1
 many create-time 3 none --message-create-time 1600000000000
 topic log-append-time 1 message.timestamp.type=LogAppendTime
@@ -441,9 +441,12 @@ rows = [json.loads(l) for l in sys.stdin]
 assert [r["size"] for r in rows] == [7, 0], rows
 assert dict(rows[1]["headers"])["Vejas-Key"] == "k-gone"
 assert dict(rows[1]["headers"]).get("Kafka-Tombstone") == "true", rows[1]
-assert "Kafka-Tombstone" not in dict(rows[0]["headers"]), rows[0]'
+assert "Kafka-Tombstone" not in dict(rows[0]["headers"]), rows[0]
+assert dict(rows[1]["headers"]).get("trace") == "", rows[1]'
 events A tomb_in | matches "$P-tomb/0@1 · null value" && ok "the tombstone's hop says null" \
   || ko "no hop says null: $(events A tomb_in | head -c 400)"
+events A tomb_in | matches -F "header trace (null: sent empty)" && ok "its null header is named by the hop" \
+  || ko "no hop names the null header: $(events A tomb_in | head -c 400)"
 
 check "a CreateTime topic gives the producer's time" ctime '
 import json, sys

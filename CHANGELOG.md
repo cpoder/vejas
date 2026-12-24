@@ -253,6 +253,22 @@ the demo, of the book and of the e2e suites give the results they gave.
   A set into a secrets file mounted alone reserves its room first, so a full
   file system leaves the file as it was. A set through a link writes the file
   the link points to.
+- **Breaking: `exec-sink` ends a command after `TIMEOUT_MS`**, 5 minutes by
+  default. Past it, the command's whole process group is killed and the
+  message is answered an error. Give a command that takes longer a higher
+  `TIMEOUT_MS`. A command may write its output while it reads its input.
+- **Breaking: a sink does not start with a setting that cannot be.**
+  `ATTEMPTS` and `DELAY_MS` are whole numbers, 0 or more; `PROBE_MAX_MS` and
+  `TIMEOUT_MS` are whole numbers, 1 or more; `HEALTH_URL`, once filled, is
+  an http or https URL; an `exec-sink`'s `CMD` and `ENV` hold no NUL byte.
+  The unit's state names the setting: correct it in the manifest. A number
+  written as a text, `"9"`, is read as that number, by every connector and
+  service, and `RETRY_ON` and `ANSWERS` take texts too.
+- A sink's dead letter and hops name the subject the message came on, also
+  when the sink's `SUBJECT` has a wildcard. A replay publishes on it.
+- A large batch of publishes waits for the stream's answers group by group.
+- A sink whose `SUBJECT` changed says in the log what it leaves of the old
+  one.
 - **Breaking: a sink holds while its system is down, as a flow does**
   (ADR-0040, amendment of 2026-12-24). `http-out`, `slack-out`, `exec-sink`
   and `mqtt-out` keep the message their system does not take. They try it
@@ -877,6 +893,17 @@ the demo, of the book and of the e2e suites give the results they gave.
   event completes are now emitted in the order their sequences opened.
 
 ### Fixed
+- **`kafka-in` takes a record with a null header** and one with a header name
+  that is not UTF-8 text. The null header goes on the bus with an empty value,
+  the name that is no text stays in Kafka, and the record's hop names either.
+- **A Kafka broker given by an IPv6 address is reached over TLS**: the
+  server's name is the address without its port and its brackets.
+- **The Kafka client finds a partition's leader again.** A leader it has
+  cached is dropped when the entry names none, or when the broker it names
+  leads no more, so that `kafka-in` reads and `kafka-out` writes once the
+  partition has a leader, without a restart.
+- **A `kafka-in` unit says which partition it cannot read**: after 10 s, its
+  `last_error` names the partition and the client's reason, until it is read.
 - **Secrets set at once on the file store are all kept, and the file stays
   whole.** A set on the file store (`VEJAS_SECRETS_FILE`), from the panel,
   `POST /secrets/set` or `vejas_set_secret`, holds a lock beside the file,
