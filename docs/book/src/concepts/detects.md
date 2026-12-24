@@ -366,20 +366,30 @@ cut: a server whose clock was set back at that moment can cost messages.
 
 A bus stream deleted and made again under the same name is another stream,
 which the server tells by the time it made it, and a snapshot's sequence
-says nothing of it. A unit that finds at its start that the stream was
-made again since its snapshot keeps its state, reads the new stream from
-its first message, takes a snapshot of the new stream at once, says so on
-its log, and counts it in `streams_reset` (below). What the old stream
-held after the snapshot, if anything, was never read. A snapshot taken by
+says nothing of it. Two servers of a cluster can give one stream two times:
+a stream made before the last message that the unit took was stored, or that
+holds one as old, is the stream that stored it, whatever time a server gives.
+A unit that finds at its start that the stream was made again since its
+snapshot keeps its state, reads the new stream from its first message, takes
+a snapshot of the new stream at once, says so on its log, and counts it in
+`streams_reset` (below). What the old stream held after the snapshot, if
+anything, was never read. A snapshot taken by
 0.8.0 or earlier does not name its stream and cannot tell: when the stream
 ends before the snapshot's sequence, the consumer starts at the stream's
 end, the unit says so, counts it in `streams_reset`, and takes a snapshot
 there at once; otherwise the consumer resumes after the sequence. The next
-snapshot names the stream. A stream put back from a backup keeps the time it
-was first made at: the first start on it reads it from its first message,
-unless a snapshot of that very stream is left, and the next ones go on from
-their snapshot. `e2e/detect-remade.sh` makes the stream again under a unit
-and restarts it on the stream untouched.
+snapshot names the stream. `e2e/detect-remade.sh` makes the stream again
+under a unit and restarts it on the stream untouched.
+
+A stream put back from its own backup is the stream it was: the unit goes on
+from where it stands, or reads what is stored after the backup when that ends
+before. A stream that is replaced, under the same name, by the backup of
+another stream which holds older messages is taken for the same one. Before
+such a restore, remove the unit's snapshots
+(`nats object ls VEJAS_DETECT_STATE` lists them, `detect:<name>` and
+`detect:<name>/<holding>`, and
+`nats object rm VEJAS_DETECT_STATE <object> -f` removes one), or give the unit
+another name.
 
 A bus server that comes back without its last writes, after a power cut or
 with its files put back from a copy, gives the sequences of the messages it

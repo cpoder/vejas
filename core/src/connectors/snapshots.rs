@@ -210,11 +210,16 @@ pub fn snapshot_heads(store: &bus::Objects, unit: &str) -> Result<Vec<Head>, Str
 }
 
 /// The furthest sequence of the stream `stream_created` names that one of
-/// the unit's snapshots stands for, of any version. None when the stream
+/// the unit's snapshots stands for, of any version. When none names it so,
+/// those whose message was stored since then are of it: two servers of a
+/// cluster can each give one stream a time of its own. None when the stream
 /// cannot be told.
 pub fn furthest_seq(heads: &[Head], stream_created: Option<i64>) -> Option<u64> {
     let now = stream_created?;
-    heads.iter().filter(|head| head.at.stream_created == Some(now)).map(|head| head.at).max().map(|at| at.seq)
+    let furthest = |of_now: fn(&Head, i64) -> bool| heads.iter().filter(|head| of_now(head, now)).map(|head| head.at).max();
+    furthest(|head, now| head.at.stream_created == Some(now))
+        .or_else(|| furthest(|head, now| head.stored.is_some_and(|stored| stored >= now)))
+        .map(|at| at.seq)
 }
 
 /// Delete the unit's snapshots that come before `written`, the one this
@@ -444,6 +449,12 @@ mod tests {
         let mut cut_back = head("detect:seq/4-dd", "v1", Some(100), 550);
         cut_back.at.era = 1;
         assert_eq!(furthest_seq(&[heads[1].clone(), cut_back], Some(100)), Some(550), "a later era is further");
+        // another server names the stream: a message stored since it was made
+        let stored = |head: &Head, at: i64| Head { stored: Some(at), ..head.clone() };
+        let theirs = [stored(&heads[0], 400), stored(&heads[1], 700), stored(&heads[2], 90), heads[3].clone()];
+        assert_eq!(furthest_seq(&theirs, Some(101)), Some(585));
+        assert_eq!(furthest_seq(&theirs, Some(50)), Some(9000), "one that has the name comes first");
+        assert_eq!(furthest_seq(&theirs, Some(701)), None, "made after all that they took");
     }
 
     /// A holder deletes, once it stored its own, every other snapshot that

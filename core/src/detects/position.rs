@@ -111,6 +111,17 @@ impl Stand {
     }
 }
 
+/// The stream as it is `now` is another one than the one made at `created`,
+/// which stored what the unit took last. Two names alone do not say it: the
+/// servers of a cluster can each give one stream a time of its own. A stream
+/// made before that message was stored, or that holds one stored no later, is
+/// the stream that stored it.
+fn another(stand: &Stand, created: Option<i64>, now: &bus::StreamState) -> bool {
+    let (Some(before), Some(made)) = (created, now.created) else { return false };
+    let since = now.first_stored.map_or(made, |first| first.min(made));
+    before != made && stand.stored.is_none_or(|took| took < since)
+}
+
 /// Where a unit begins, which stream that is of when something says it, and
 /// how far something says that it read. At the snapshot that decides (`stand`,
 /// of the stream made at `created`), unless a consumer of the unit acked
@@ -124,7 +135,7 @@ pub(super) fn begins(
     floor: Option<u64>,
     now: &bus::StreamState,
 ) -> (Stand, Option<i64>, u64) {
-    let of_now = created.is_none() || now.created.is_none() || created == now.created;
+    let of_now = stand.is_none_or(|stand| !another(&stand, created, now));
     match (stand, floor) {
         (Some(stand), floor) if floor.is_none_or(|floor| of_now && floor <= stand.seq) => (stand, created, stand.read_to()),
         (stand, Some(floor)) => match stand.filter(|_| of_now) {
@@ -166,7 +177,7 @@ pub(super) enum Ground {
 /// made at `created`, given when the message at that sequence was stored
 /// (`found`, none when the stream holds none there).
 pub(super) fn ground(stand: &Stand, created: Option<i64>, now: &bus::StreamState, found: Option<i64>) -> Ground {
-    if created.is_some() && now.created.is_some() && created != now.created {
+    if another(stand, created, now) {
         return Ground::Remade;
     }
     let same = match found {
@@ -341,8 +352,17 @@ mod tests {
         MessageMark { seq, stored: Some(stored) }
     }
 
+    /// A stream made at `created`, whose first message, when it holds one, was
+    /// stored then.
     fn stream(created: i64, first_seq: u64, last_seq: u64) -> bus::StreamState {
-        bus::StreamState { first_seq, last_seq, messages: (last_seq + 1).saturating_sub(first_seq), max_age: Duration::ZERO, created: Some(created) }
+        let messages = if last_seq > 0 { (last_seq + 1).saturating_sub(first_seq) } else { 0 };
+        let first_stored = (messages > 0).then_some(created);
+        bus::StreamState { first_seq, last_seq, messages, max_age: Duration::ZERO, created: Some(created), first_stored }
+    }
+
+    /// The same, its first message stored at `first`.
+    fn holds_from(first: i64, stream: bus::StreamState) -> bus::StreamState {
+        bus::StreamState { first_stored: Some(first), ..stream }
     }
 
     #[test]
@@ -404,7 +424,24 @@ mod tests {
             (stand, Some(7), stream(7, 35, 40), None, Ground::Same, "it aged out, or was deleted: nothing to compare"),
             (stand, Some(7), stream(7, 1, 40), Some(1_500), Ground::CutBack(1_000), "another message has its sequence"),
             (stand, Some(7), stream(7, 1, 24), None, Ground::CutBack(1_000), "the stream ends before it"),
-            (stand, Some(7), stream(9, 1, 40), Some(1_500), Ground::Remade, "the stream was made again"),
+            (stand, Some(7), stream(1_200, 1, 40), Some(1_500), Ground::Remade, "the stream was made again"),
+            (stand, Some(7), stream(1_200, 1, 24), None, Ground::Remade, "the same, and it ends before it"),
+            (stand, Some(7), stream(1_200, 0, 0), None, Ground::Remade, "the same, and it holds nothing yet"),
+            (unsaid, Some(7), stream(9, 1, 40), Some(1_500), Ground::Remade, "two names, and nothing says when what it took was stored"),
+            (Stand::default(), Some(7), stream(9, 1, 40), None, Ground::Remade, "two names, and it took nothing yet"),
+            // two servers can each name one stream: made before what it took
+            // was stored, it is the one that stored it
+            (stand, Some(7), stream(9, 1, 40), Some(1_000), Ground::Same, "another server names it, and the message it took is there"),
+            (stand, Some(9), stream(7, 1, 40), Some(1_000), Ground::Same, "the same, back on the first server"),
+            (stand, Some(7), stream(9, 35, 40), None, Ground::Same, "another server names it, and what it took aged out"),
+            (stand, Some(7), stream(9, 1, 40), None, Ground::Same, "another server names it, and what it took was deleted alone"),
+            (stand, Some(7), stream(9, 1, 24), None, Ground::CutBack(1_000), "another server names it, and it ends before what it took"),
+            (stand, Some(7), stream(9, 1, 40), Some(1_500), Ground::CutBack(1_000), "not made again: it was there as what the unit took was stored"),
+            // a backup put back on several servers: some name it by the time
+            // of the restore, and its messages keep theirs
+            (stand, Some(7), holds_from(500, stream(2_000, 1, 40)), Some(1_000), Ground::Same, "put back, with what it took"),
+            (stand, Some(7), holds_from(1_000, stream(2_000, 28, 40)), Some(1_000), Ground::Same, "put back, from what it took on"),
+            (stand, Some(7), holds_from(500, stream(2_000, 1, 24)), None, Ground::CutBack(1_000), "put back as it was before what it took"),
             (stand, None, stream(9, 1, 40), Some(1_000), Ground::Same, "its snapshot does not name its stream"),
             (unsaid, Some(7), stream(7, 1, 40), Some(1_500), Ground::Same, "nothing says when what it took was stored"),
             (unsaid, Some(7), stream(7, 1, 24), None, Ground::PastEnd, "the stream ends before it, and nothing says when"),
@@ -416,15 +453,20 @@ mod tests {
 
     #[test]
     fn a_unit_begins_at_its_snapshot_or_where_its_readers_got_to() {
-        let (at, now) = (Stand::at(2, 28, Some(1_000)), stream(7, 1, 40));
-        for (stand, created, floor, begins_, why) in [
-            (Some(at), Some(7), None, (at, Some(7), 28), "at its snapshot"),
-            (Some(at), Some(7), Some(28), (at, Some(7), 28), "its readers acked no further"),
-            (Some(at), Some(7), Some(33), (Stand::at(2, 33, None), Some(7), 28), "they acked further, or the stream let go of what waited"),
-            (Some(at.looked_to(90)), Some(7), Some(33), (Stand::at(2, 33, None).looked_to(90), Some(7), 90), "it had read all that was for it, further on"),
-            (Some(at.looked_to(90)), Some(5), Some(12), (Stand::at(0, 12, None), Some(7), 12), "its snapshot is of a stream before this one"),
-            (Some(at), Some(5), None, (at, Some(5), 28), "the same, with no reader: `ground` says that the stream was made again"),
-            (None, None, Some(12), (Stand::at(0, 12, None), Some(7), 12), "it has no snapshot"),
+        let (at, now, again) = (Stand::at(2, 28, Some(1_000)), stream(7, 1, 40), stream(1_200, 1, 40));
+        let restored = holds_from(500, stream(2_000, 1, 40));
+        for (stand, created, floor, now, begins_, why) in [
+            (Some(at), Some(7), None, now, (at, Some(7), 28), "at its snapshot"),
+            (Some(at), Some(7), Some(28), now, (at, Some(7), 28), "its readers acked no further"),
+            (Some(at), Some(7), Some(33), now, (Stand::at(2, 33, None), Some(7), 28), "they acked further, or the stream let go of what waited"),
+            (Some(at.looked_to(90)), Some(7), Some(33), now, (Stand::at(2, 33, None).looked_to(90), Some(7), 90), "it had read all that was for it, further on"),
+            (Some(at.looked_to(90)), Some(5), Some(12), again, (Stand::at(0, 12, None), Some(1_200), 12), "its snapshot is of a stream before this one"),
+            (Some(at), Some(5), None, again, (at, Some(5), 28), "the same, with no reader: `ground` says that the stream was made again"),
+            (Some(at), Some(5), Some(12), now, (at, Some(5), 28), "another server names the stream, which stored what it took: as at its snapshot"),
+            (Some(at), Some(5), Some(33), now, (Stand::at(2, 33, None), Some(7), 28), "the same, and its readers acked further"),
+            (Some(at), Some(5), Some(12), restored, (at, Some(5), 28), "the stream was put back from a backup, by its time of then"),
+            (Some(Stand::at(2, 28, None)), Some(5), Some(12), now, (Stand::at(0, 12, None), Some(7), 12), "two names, and nothing says when what it took was stored"),
+            (None, None, Some(12), now, (Stand::at(0, 12, None), Some(7), 12), "it has no snapshot"),
         ] {
             assert_eq!(begins(stand, created, floor, &now), begins_, "{why}");
         }

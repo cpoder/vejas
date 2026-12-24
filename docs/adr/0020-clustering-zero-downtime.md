@@ -234,6 +234,14 @@ in `detects/position.rs`, as functions that need no bus.
   sequences it lost. When the answer is another time, or the stream ends
   before, the unit reads what was stored after the time it knows. It keeps
   its state, says so, and counts 1 in `streams_reset`.
+- *Which stream it is.* A server tells a stream from another of its name by
+  when it made it, and two servers of a cluster can give one stream two
+  times: the stream was asked for by several requests at once, or put back
+  from a backup. The message that the unit took last decides: a stream made
+  before it was stored, or that holds one stored no later, is the stream that
+  stored it. The snapshots of one stream keep one name, whichever server
+  answers. Only where nothing says when that message was stored do two times
+  say two streams.
 - *A snapshot's place* is the stream it is of, by when the server made it,
   then an era, then its sequence. The era grows by one each time the unit
   goes back to a lower sequence of the same stream, so that the snapshots

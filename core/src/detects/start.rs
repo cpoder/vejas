@@ -22,9 +22,8 @@ pub(super) fn stream_now(js: &bus::JetStream, stream: &str) -> Result<Option<bus
 
 /// The bus stream as a start finds it: where it starts and ends, and which
 /// stream it is. Read once, before the snapshot is chosen and so before the
-/// consumer is made: should the stream be made again in between, the
-/// snapshots of this attempt name the stream before, and the next start reads
-/// the new one from its first message, a repeat and not a gap.
+/// consumer is made: should the stream be made again in between, the unit
+/// reads the new one from where its consumer is made on it.
 #[derive(Clone, Copy)]
 pub(super) struct Now {
     state: bus::StreamState,
@@ -184,7 +183,8 @@ pub(super) fn restore(
 #[derive(Clone, Copy, Default)]
 pub(super) struct Place {
     pub(super) stand: Stand,
-    /// Which stream it is: the server's, else the one its snapshot named.
+    /// Which stream it is, by the name the unit's snapshots have: one of the
+    /// two that two servers can give it.
     pub(super) stream_created: Option<i64>,
     /// The stream's first sequence, and its last: up to there is the start's
     /// backlog.
@@ -369,9 +369,13 @@ fn place(
             stand.back_to(now.last_seq, stored_at(js, stream, now.last_seq)?)
         }
     };
+    // The snapshots keep one name whichever server answers, as the message
+    // they stand at says which stream it is. Where nothing says when that was
+    // stored, the name alone does: the one the server gives now.
+    let stream_created = if stand.stored.is_some() { created.or(now.created) } else { now.created.or(created) };
     Ok(Place {
         stand,
-        stream_created: now.created.or(created),
+        stream_created,
         stream_first: now.first_seq,
         stream_end: now.last_seq,
         connection,
