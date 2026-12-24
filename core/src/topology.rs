@@ -379,12 +379,13 @@ pub(crate) fn shape_json(root: &Path, file: &str) -> Result<String, String> {
     let path = guard_path(root, file).ok_or("path not allowed")?;
     let src = fs::read_to_string(&path).map_err(|e| e.to_string())?;
     let prog = vjs::parse(&src)?;
-    // what each invoked service makes, resolved as a run would resolve it
+    // what each service invoked as a statement makes, resolved as a run would
+    // resolve it: a call inside an expression merges nothing into the pipeline
     let mut engine = vjs::Engine::shadow(root.to_path_buf(), pkg_of_path(&path));
     let services: Vec<(String, Vec<String>)> = prog
-        .invokes
-        .iter()
-        .filter_map(|name| engine.service_makes(name).ok().map(|made| (name.clone(), made)))
+        .statement_invokes()
+        .into_iter()
+        .filter_map(|name| engine.service_makes(name).ok().map(|made| (name.to_string(), made)))
         .collect();
     let mut shape = vjs::flow_shape(&prog, &src, &services);
     shape["file"] = json!(file);

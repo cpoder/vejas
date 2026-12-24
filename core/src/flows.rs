@@ -751,9 +751,8 @@ pub(crate) fn sinks_read(root: &Path) -> Vec<SinkSends> {
 /// project reads and does not send (ADR-0043, point 3): what the flow says
 /// would not reach the system behind the sink, and nothing would tell. The
 /// emits of the services it invokes by name are its own here, as they are
-/// when it runs. A subject computed at run time escapes this, and so does a
-/// service reached from inside an expression; the sink names what it did
-/// not send on its hop instead.
+/// when it runs. A subject computed at run time escapes this; the sink names
+/// what it did not send on its hop instead.
 pub(crate) fn refuse_what_no_sink_carries(prog: &vjs::Program, root: &Path, pkg: &str) -> Result<(), String> {
     let sinks = sinks_that_drop(root);
     if sinks.is_empty() {
