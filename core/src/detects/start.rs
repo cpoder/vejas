@@ -457,6 +457,11 @@ pub(super) fn begin(
         // The server cannot move an existing consumer: re-create it.
         let _ = js.delete_consumer(&stream, &consumer);
         create(Some(start))?;
+        // The unit asks this again whenever nothing comes, to tell that it
+        // read everything: without an answer, silence would close nothing.
+        js.consumer_info(stream, &consumer).map_err(|e| {
+            unanswered("the consumer of the unit cannot be read", &e, &format!("$JS.API.CONSUMER.INFO.{stream}.*"))
+        })?;
         if from.restored {
             metrics::observe_restore(&handle.spec.name, start);
         }

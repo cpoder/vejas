@@ -516,7 +516,7 @@ if await 30 names_it '$JS.API.CONSUMER.LIST.TBKT' && ! is A running; then
 else
   bad "the unit with state is $(status A): $(field A last_error)"
 fi
-for request in STREAM.INFO.TBKT STREAM.MSG.GET.TBKT STREAM.CREATE.OBJ_VEJAS_DETECT_STATE; do
+for request in STREAM.INFO.TBKT STREAM.MSG.GET.TBKT 'CONSUMER.INFO.TBKT.*' STREAM.CREATE.OBJ_VEJAS_DETECT_STATE; do
   stop A
   refused "\$JS.API.$request"; kill -HUP "$NP"
   # the account has no store yet, for the last one

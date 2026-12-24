@@ -113,10 +113,12 @@ impl Books {
         if self.quiet.asked.elapsed() < ask_every(grace) {
             return Ok(());
         }
+        let consumer = if unit.consumes { self.all_is_read(unit, begun) } else { None };
+        // After the answer: one that never comes is waited for 10 s.
         self.quiet.asked = Instant::now();
         let now = match unit.consumes {
             true => {
-                let Some(consumer) = self.all_is_read(unit, begun) else { return Ok(()) };
+                let Some(consumer) = consumer else { return Ok(()) };
                 bus_clock(&consumer).unwrap_or_else(|| {
                     if !std::mem::replace(&mut self.quiet.no_clock, true) {
                         eprintln!(

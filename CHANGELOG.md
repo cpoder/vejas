@@ -250,17 +250,39 @@ the demo, of the book and of the e2e suites give the results they gave.
   its starting all the same, has to drop it. A script that runs `vjs-test` on
   a folder with no case has to drop that too. The book's new page, The command
   line, gives the commands, and `e2e/command-line.sh` runs each writing in CI.
-- **Do not use `.forecast()` in a detect.** The probability it gives counts
-  the types of the events and not the conditions of the pattern's steps. The
-  engine's next version refuses it at load, until it is rewritten. The
-  detects page says so and no longer lists forecasts among what a snapshot
-  leaves out.
+- **Breaking: `.forecast()` is refused at load** (E090), until it is
+  rewritten. The probability it gave counted the types of the events and not
+  the conditions of the pattern's steps. To be warned before a pattern's last
+  step, write a detect on its first steps.
+- **A detect unit counts silence by the bus's clock** (ADR-0020, amendment of
+  2026-12-24). Silence closes an absence nobody answered, or a window whose
+  sources went quiet, once `VEJAS_IDLE_CLOSE_SECS` have passed with no message
+  of their types. It is counted from when the bus stored one message to when
+  it stored the next and, once the unit has read all that the bus stored for
+  it, up to the bus's time now. So the alerts do not depend on when the unit
+  read its messages: a backlog raises what the same messages raised live, the
+  time a unit was down counts, and nothing closes while the bus is out of
+  reach. An absence can take longer to be raised than it did, by up to a
+  quarter of `VEJAS_IDLE_CLOSE_SECS`, 5 s at most. On a NATS server older than
+  2.10, which does not say its time, the machine's clock counts while no
+  message comes. At the first start after an upgrade from 0.8.0, silence
+  counts from the first message the unit reads. `e2e/detect-silence.sh` takes
+  a unit through these.
+- **In a detect unit, an event with no time of its own takes the time the bus
+  stored it**, the same at each reading. One stamped later than that is read
+  at the time the bus stored it. More than a minute ahead, it counts in the
+  new loss kind `times_ahead`.
+- **The Varpulis engine moves to 7a59f22a.** It refuses at load some rules
+  that the one before took: run `vejas-runtime vpl-check` on each detect
+  before upgrading. It counts eight new kinds of loss, which the detects page
+  lists with the others.
 - **Breaking: a detect unit with state asks the bus where it stands**
   (ADR-0020, amendment of 2026-12-24), at each start and once its connection
-  to the bus was replaced: what the stream holds, and the message the unit
-  stands at. A NATS user with a publish allow-list needs
-  `$JS.API.STREAM.INFO.<stream>` and `$JS.API.STREAM.MSG.GET.<stream>` on it
-  (`<stream>` is `VEJAS` by default). Without one of them, a unit with state
+  to the bus was replaced: what the stream holds, the message the unit stands
+  at, and whether its consumer holds more. A NATS user with a publish
+  allow-list needs `$JS.API.STREAM.INFO.<stream>`,
+  `$JS.API.STREAM.MSG.GET.<stream>` and `$JS.API.CONSUMER.INFO.<stream>.*` on
+  it (`<stream>` is `VEJAS` by default). Without one of them, a unit with state
   does not start, and `last_error` on `/topology` names the subject. The
   detects page lists all that such a user needs.
 - **Breaking: a detect unit with state does not run without its snapshot
@@ -281,8 +303,8 @@ the demo, of the book and of the e2e suites give the results they gave.
   stored since, says so and counts it in `streams_reset`.
   `e2e/detect-position.sh` takes a unit through these, a server killed under
   load, and a rule edited and put back.
-- **An alert that a message raises in a detect unit has an id, and the bus
-  stream drops its copies** (ADR-0043, point 1, amended).
+- **An alert that a message or silence raises in a detect unit has an id, and
+  the bus stream drops its copies** (ADR-0043, point 1, amended).
   `<stream>:<sequence>:<number>:<unit>:<hash>` goes out as `Nats-Msg-Id`, as a
   flow's emit does; the hash is of what the alert says and of when its message
   was stored, and the number counts the alerts of that message that say the
@@ -292,9 +314,9 @@ the demo, of the book and of the e2e suites give the results they gave.
   by default. So it does for a stateless unit whose message is delivered
   again.
   `vejas_emit_duplicates_total{flow="detect:<name>"}` counts the copies, and
-  the trace record shows them. An alert that a timer or silence raises has no
-  id, and one made by events with no time of their own differs at each run:
-  these can come twice after a crash, as the detects page says. A flow that
+  the trace record shows them. An alert that silence raises names the last
+  message before it: `<stream>:<sequence>:t:<number>:<unit>:<hash>`. One that a
+  timer raises has no id: it can come twice after a crash. A flow that
   reads alerts finds the id in `envelope.id`. `VEJAS_EMIT_IDS=off` turns
   these ids off too.
 - **A number keeps each of its digits**, in a payload that is read and written

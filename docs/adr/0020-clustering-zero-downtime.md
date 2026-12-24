@@ -275,17 +275,29 @@ in `detects/position.rs`, as functions that need no bus.
   answer fails the attempt, which tries again.
 - *The start's backlog* ends when the consumer holds nothing more, by what
   the server says of it, not when nothing comes for a while.
+- *Silence* is counted by the bus's clock. The engine is given each message
+  with the time the stream stored it, and first told that nothing came
+  before: what silence closed by then goes out ahead of what the message
+  raises, in the same batch. While nothing comes, the unit asks for its
+  consumer every quarter of the grace, between half a second and 5 s. Once
+  that holds nothing more, the engine is told the time at which the server
+  answered. While messages wait, or the connection is down, it is told
+  nothing, as the messages that would break the silence may be stored
+  already. The snapshot holds since when each type has been silent. So what a
+  unit raises does not depend on when it read its messages, and what silence
+  raises has an id (ADR-0043, point 1).
 
-A NATS user with a publish allow-list needs `$JS.API.STREAM.MSG.GET.<stream>`
-and `$JS.API.STREAM.INFO.<stream>` on it too, and the same `STREAM.INFO` of
-the snapshots' store, `OBJ_VEJAS_DETECT_STATE`: a unit with state does not
+A NATS user with a publish allow-list needs `$JS.API.STREAM.MSG.GET.<stream>`,
+`$JS.API.STREAM.INFO.<stream>` and `$JS.API.CONSUMER.INFO.<stream>.*` on it
+too, and the same `STREAM.INFO` of the snapshots' store,
+`OBJ_VEJAS_DETECT_STATE`: a unit with state does not
 start without an answer, and its error names the subject.
 
 This holds for what a unit reads. What it raises can be raised again: when
 the process ends with no stop, or when the bus does not confirm a batch of
 alerts, the unit replays what came since its last snapshot (ADR-0002). An
-alert that a message raised then has the id it had, and the stream drops the
-copy (ADR-0043, point 1, amended the same day).
+alert that a message or silence raised then has the id it had, and the stream
+drops the copy (ADR-0043, point 1, amended the same day).
 
 Three losses are not seen, and the detects page says so. A stream of one
 replica whose server came back without its last writes, while the runtime
