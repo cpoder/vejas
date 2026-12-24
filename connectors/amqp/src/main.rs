@@ -843,6 +843,11 @@ fn main() {
             std::process::exit(2);
         }
     };
+    let check = if sink { vejas_connector::subject::reads } else { vejas_connector::subject::own };
+    if let Err(e) = check(vejas_connector::subject::root(), &subject) {
+        eprintln!("[vejas-amqp] VEJAS_AMQP_SUBJECT {e}");
+        std::process::exit(2);
+    }
     let nats_url = env_or("NATS_URL", "127.0.0.1:4222");
     let durable = env_or("VEJAS_AMQP_DURABLE", "vejas_amqp");
     let stream = env_or("VEJAS_STREAM", "VEJAS");

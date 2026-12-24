@@ -30,7 +30,7 @@ impl Driver for ExecSource {
     }
     fn run(&self, ctx: &Ctx) -> Result<(), String> {
         let cmd = ctx.config.str("CMD").ok_or("CMD required")?;
-        let subject = ctx.subject(&ctx.config.str("SUBJECT").ok_or("SUBJECT required")?);
+        let subject = ctx.subject(&ctx.config.str("SUBJECT").ok_or("SUBJECT required")?)?;
         let interval = ctx.config.u64_or("INTERVAL_SECS", 10).max(1);
         let js = ctx.jetstream()?;
         eprintln!("[{}] exec-source: `{cmd}` every {interval}s -> {subject}", ctx.name);
@@ -92,7 +92,7 @@ impl Driver for ExecSink {
     }
     fn run(&self, ctx: &Ctx) -> Result<(), String> {
         let cmd = ctx.config.str("CMD").ok_or("CMD required")?;
-        let subject = ctx.subject(&ctx.config.str("SUBJECT").ok_or("SUBJECT required")?);
+        let subject = ctx.filter(&ctx.config.str("SUBJECT").ok_or("SUBJECT required")?)?;
         let name = ctx.name.clone();
         let env = ctx.config.env_vars();
         // the sink sets these from each message: one the manifest set would
@@ -206,7 +206,7 @@ impl Driver for ExecStreamSource {
         use std::sync::mpsc::{sync_channel, RecvTimeoutError};
 
         let cmd = ctx.config.str("CMD").ok_or("CMD required")?;
-        let subject = ctx.subject(&ctx.config.str("SUBJECT").ok_or("SUBJECT required")?);
+        let subject = ctx.subject(&ctx.config.str("SUBJECT").ok_or("SUBJECT required")?)?;
         let env = ctx.config.env_vars();
         let restart = ctx.config.u64_or("RESTART_SECS", 2).max(1);
         let js = ctx.jetstream()?;

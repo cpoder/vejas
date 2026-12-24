@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use vejas_connector::clock::epoch_secs;
-use vejas_connector::{publish_with, Host};
+use vejas_connector::{publish_with, subject, Host};
 
 use crate::bus;
 use crate::connectors::slot::Slot;
@@ -282,8 +282,8 @@ fn handle_http_in(
                 let suffix = path.trim_start_matches("/ingest/").trim_matches('/');
                 if suffix.is_empty() {
                     ("400 Bad Request", "{\"error\":\"missing subject suffix\"}".to_string())
-                } else if !crate::vjs::valid_subject(suffix) {
-                    ("400 Bad Request", "{\"error\":\"invalid subject suffix\"}".to_string())
+                } else if let Err(e) = subject::own(subj_root, &format!("{subj_root}.{suffix}")) {
+                    ("400 Bad Request", serde_json::json!({ "error": e }).to_string())
                 } else {
                     match serde_json::from_slice::<Value>(body) {
                         Err(_) => ("400 Bad Request", "{\"error\":\"body must be JSON\"}".to_string()),
