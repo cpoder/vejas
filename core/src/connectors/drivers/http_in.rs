@@ -78,14 +78,7 @@ impl Driver for HttpIn {
             match s {
                 Ok(mut sock) => {
                     let Some(slot) = Slot::try_take(&open, max_connections) else {
-                        crate::metrics::inc_rejected(&ctx.name);
-                        refused += 1;
-                        if refused.is_power_of_two() {
-                            eprintln!(
-                                "[{}] {refused} connection(s) refused so far: MAX_CONNECTIONS is {max_connections}",
-                                ctx.name
-                            );
-                        }
+                        note_refused(&ctx.name, &mut refused, format_args!("MAX_CONNECTIONS is {max_connections}"));
                         refuse(sock);
                         continue;
                     };
@@ -110,11 +103,7 @@ impl Driver for HttpIn {
                         },
                     );
                     if let Err(e) = spawned {
-                        crate::metrics::inc_rejected(&ctx.name);
-                        refused += 1;
-                        if refused.is_power_of_two() {
-                            eprintln!("[{}] {refused} connection(s) refused so far: {e}", ctx.name);
-                        }
+                        note_refused(&ctx.name, &mut refused, e);
                         thread::sleep(Duration::from_millis(20));
                     }
                 }
@@ -124,7 +113,12 @@ impl Driver for HttpIn {
                     // this only bounds NEW-connection accept latency.
                     thread::sleep(Duration::from_millis(5));
                 }
-                Err(e) => eprintln!("[{}] accept: {e}", ctx.name),
+                // No file descriptor left, mostly: the connection waits in the
+                // backlog, and accept would fail again at once.
+                Err(e) => {
+                    note_refused(&ctx.name, &mut refused, format_args!("accept: {e}"));
+                    thread::sleep(Duration::from_millis(100));
+                }
             }
         }
         Ok(())
@@ -137,6 +131,16 @@ fn suffix_allowed(suffix: &str, allow: &[String]) -> bool {
     allow
         .iter()
         .any(|e| suffix == e || suffix.starts_with(&format!("{e}.")))
+}
+
+/// Count a connection that is not served, and say it at the first, the second,
+/// the fourth and so on.
+fn note_refused(name: &str, refused: &mut u64, why: impl std::fmt::Display) {
+    crate::metrics::inc_rejected(name);
+    *refused += 1;
+    if refused.is_power_of_two() {
+        eprintln!("[{name}] {refused} connection(s) refused so far: {why}");
+    }
 }
 
 /// Past the bound: tell the client, without a thread, then close.
