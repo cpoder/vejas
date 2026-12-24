@@ -362,7 +362,8 @@ for _ in $(seq 1 150); do [ "$(queued e2e.dead)" = 2 ] && break; sleep 0.1; done
 [ "$(queued e2e.dead)" = 2 ] && [ "$(queued e2e.big)" = 0 ] && [ "$(queued e2e.small)" = 0 ] \
   && ok "over the server's limit and over a stream's own: both on the dead-letter exchange's queue, none requeued" \
   || ko "e2e.dead holds $(queued e2e.dead), e2e.big $(queued e2e.big), e2e.small $(queued e2e.small)"
-ON=$SURL get VEJAS_DLQ 'vxdlq.>' > "$S/unkept.jsonl"
+# each source's letters are under its own root
+{ ON=$SURL get VEJAS_DLQ 'vxdlq.>'; ON=$SURL get VEJAS_DLQ 'vsdlq.>'; } > "$S/unkept.jsonl"
 python3 - "$S/unkept.jsonl" <<'PY' && ok "each is a dead letter of its source, with its queue, message_id, size and reason, and no body" || ko "letters: $(cut -c1-600 "$S/unkept.jsonl")"
 import json, sys
 letters = {d["unit"]: d for d in (json.loads(json.loads(line)["body"]) for line in open(sys.argv[1]))}
