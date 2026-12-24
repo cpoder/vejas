@@ -1,6 +1,8 @@
 //! The exec drivers: exec-source, exec-sink, exec-stream-source and exec-rpc.
 
-use std::process::Command;
+use std::io::Read;
+use std::process::{Command, ExitStatus, Stdio};
+use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -12,7 +14,7 @@ use vejas_connector::offsets::{offset_get, offset_put, open_offset_store};
 use crate::bus;
 use crate::connectors::drivers::lines::{self, Line};
 use crate::connectors::process::{shell, Group};
-use crate::connectors::schedule::{publish_waiting, Through};
+use crate::connectors::schedule::{publish_waiting, First, Schedule, Through};
 use crate::connectors::{Ctx, Driver};
 
 //
@@ -82,6 +84,111 @@ fn longest_line(js: &bus::JetStream) -> usize {
     js.max_payload().max(8 << 20)
 }
 
+/// How long a command that closed its output has to end, and how long what
+/// its group left in the pipe is read once the group is killed.
+const CLOSING: Duration = Duration::from_secs(5);
+/// How often a source looks at its stop flag while its command says nothing.
+const LOOK: Duration = Duration::from_millis(250);
+
+/// How the run of a source's command ended.
+enum Ran {
+    /// The unit is to stop: the command's group is killed.
+    Stopped,
+    /// The command ended: its status, and whether its time ran out.
+    Ended(Option<ExitStatus>, bool),
+}
+
+/// Give `take` each line the command prints, until its output ends, and then
+/// wait for the command to end. `take` is also called with None between two
+/// lines and while the command says nothing, and says false when the source
+/// is to stop.
+///
+/// `within` is the command's own time, what `take` uses not counted in it:
+/// past it the group is killed, and what it had printed is still read. A
+/// command that closed its output and runs on is killed `CLOSING` later.
+fn follow(
+    ctx: &Ctx,
+    child: &mut Group,
+    most: usize,
+    within: Option<Duration>,
+    mut take: impl FnMut(Option<Line>) -> bool,
+) -> Result<Ran, String> {
+    let stdout = child.child().stdout.take().ok_or("no child stdout")?;
+    // read a few lines ahead and no more: when the bus is slow the command
+    // waits on its pipe, and memory stays bounded
+    let lines = lines::read_ahead(stdout, ctx.name.clone(), most);
+    let mut deadline = within.and_then(|within| Instant::now().checked_add(within));
+    let mut late = false;
+    loop {
+        if !ctx.alive() || !take(None) {
+            // the whole command: a pipeline's sides, and what dash runs
+            child.stop();
+            return Ok(Ran::Stopped);
+        }
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            if late {
+                // a process that left the group holds the pipe
+                break;
+            }
+            late = true;
+            child.stop();
+            deadline = Instant::now().checked_add(CLOSING);
+        }
+        match lines.recv_timeout(LOOK) {
+            Ok(line) => {
+                let taken = Instant::now();
+                if !take(Some(line)) {
+                    child.stop();
+                    return Ok(Ran::Stopped);
+                }
+                deadline = deadline.and_then(|deadline| deadline.checked_add(taken.elapsed()));
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    let until = Instant::now() + CLOSING;
+    while child.ended().is_none() {
+        if !ctx.alive() {
+            child.stop();
+            return Ok(Ran::Stopped);
+        }
+        if Instant::now() >= until {
+            eprintln!("[{}] the command closed its output and did not end: it is stopped", ctx.name);
+            child.stop();
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    Ok(Ran::Ended(child.wait().ok(), late))
+}
+
+/// The end of what a command writes on its standard error, read while it
+/// runs so that it does not wait on a full pipe.
+fn errors_of(child: &mut Group) -> Receiver<Vec<u8>> {
+    const KEPT: usize = 64 << 10;
+    let (send, errors) = sync_channel(1);
+    if let Some(mut pipe) = child.child().stderr.take() {
+        thread::spawn(move || {
+            let (mut kept, mut read) = (Vec::new(), [0; 4096]);
+            loop {
+                match pipe.read(&mut read) {
+                    Ok(0) => break,
+                    Ok(n) => kept.extend_from_slice(&read[..n]),
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(_) => break,
+                }
+                if kept.len() > 2 * KEPT {
+                    kept.drain(..kept.len() - KEPT);
+                }
+            }
+            kept.drain(..kept.len().saturating_sub(KEPT));
+            let _ = send.send(kept);
+        });
+    }
+    errors
+}
+
 /// Put one record of a source on the bus. While the bus does not take it and
 /// may later, it is tried again, and the source reads nothing more. One that
 /// the bus takes at no later try is a dead letter.
@@ -141,48 +248,47 @@ impl Driver for ExecSource {
         "source:exec"
     }
     fn about(&self) -> &'static str {
-        "Runs CMD every INTERVAL_SECS; each JSON line it prints on stdout is published to SUBJECT. Any language, no NATS client. Config: CMD, SUBJECT, INTERVAL_SECS."
+        "Runs CMD every INTERVAL_SECS; each JSON line it prints on stdout is published to SUBJECT as it comes. Any language, no NATS client. A record the bus does not take is tried again, and one it takes at no later try is a dead letter. A command that has not ended after TIMEOUT_SECS (default 3600, 1 hour) is killed, its whole group. The schedule is kept on the bus. Config: CMD, SUBJECT, INTERVAL_SECS, TIMEOUT_SECS (optional)."
     }
     fn run(&self, ctx: &Ctx) -> Result<(), String> {
         let cmd = ctx.config.str("CMD").ok_or("CMD required")?;
         let subject = ctx.subject(&ctx.config.str("SUBJECT").ok_or("SUBJECT required")?)?;
         let interval = ctx.config.u64_or("INTERVAL_SECS", 10).max(1);
+        let within = Duration::from_secs(ctx.config.whole("TIMEOUT_SECS", 3600, 1)?);
         let js = ctx.jetstream()?;
         eprintln!("[{}] exec-source: `{cmd}` every {interval}s -> {subject}", ctx.name);
         let most = longest_line(&js);
         let mut skipped = Skipped::default();
-        let mut waited = interval * 1000; // fire immediately on start
-        loop {
-            if !ctx.alive() {
-                return Ok(());
+        let mut schedule = Schedule::open(ctx, &js, interval, First::AtOnce);
+        while let Some(due) = schedule.wait() {
+            let mut child = Group::spawn(
+                shell(&cmd)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped()),
+            )
+            .map_err(|e| e.to_string())?;
+            let errors = errors_of(&mut child);
+            let ran = follow(ctx, &mut child, most, Some(within), |line| {
+                let record = line.as_ref().and_then(|line| skipped.record(ctx, &subject, line));
+                record.map_or(true, |(record, _)| kept(ctx, &js, &subject, record, None, false))
+            })?;
+            let Ran::Ended(status, late) = ran else { break };
+            let failure = if late {
+                Some(format!("no end within {} s: the command is stopped", within.as_secs()))
+            } else if status.is_some_and(|status| status.success()) {
+                None
+            } else {
+                let err = errors.recv_timeout(CLOSING).unwrap_or_default();
+                Some(String::from_utf8_lossy(&err).trim().to_string())
+            };
+            if let Some(err) = failure {
+                eprintln!("[{}] exec: {err}", ctx.name);
+                ctx.failed(&subject, format!("exec: {err}"));
             }
-            thread::sleep(Duration::from_millis(250));
-            waited += 250;
-            if waited >= interval * 1000 {
-                waited = 0;
-                let out = Group::spawn(
-                    shell(&cmd)
-                        .stdin(std::process::Stdio::null())
-                        .stdout(std::process::Stdio::piped())
-                        .stderr(std::process::Stdio::piped()),
-                )
-                .and_then(Group::output)
-                .map_err(|e| e.to_string())?;
-                if !out.status.success() {
-                    let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                    eprintln!("[{}] exec: {err}", ctx.name);
-                    ctx.failed(&subject, format!("exec: {err}"));
-                }
-                let mut printed = &out.stdout[..];
-                while let Some(line) = lines::next(&mut printed, most).map_err(|e| e.to_string())? {
-                    if let Some((line, _)) = skipped.record(ctx, &subject, &line) {
-                        if !kept(ctx, &js, &subject, line, None, false) {
-                            return Ok(());
-                        }
-                    }
-                }
-            }
+            schedule.done(due);
         }
+        Ok(())
     }
 }
 
@@ -315,9 +421,6 @@ impl Driver for ExecStreamSource {
         "Runs CMD as a long-running process and publishes each JSON line it streams on stdout to SUBJECT — line by line, with back-pressure (a bounded internal buffer; when the bus is slow the child's stdout blocks, so a burst can't overrun memory). For push sources like SAP IDoc inbound, Salesforce Bulk 2.0, and Kafka (wrap kcat). ENV = {\"KEY\": secret(\"…\")} is handed to the child's environment (secrets never touch argv). On child exit it restarts after RESTART_SECS. Optional offset RESUME (Kafka etc.): set OFFSET_KV to a key and the driver hands the child the last committed offset as $OFFSET at (re)start and commits each record's OFFSET_FIELD (default \"offset\") after publishing it — publish-before-commit, at-least-once, resume in OUR JetStream KV; OFFSET_START (default \"end\") is used on the first run. Config: CMD, SUBJECT, ENV (optional), RESTART_SECS (optional, default 2), OFFSET_KV/OFFSET_FIELD/OFFSET_START (optional)."
     }
     fn run(&self, ctx: &Ctx) -> Result<(), String> {
-        use std::process::Stdio;
-        use std::sync::mpsc::RecvTimeoutError;
-
         let cmd = ctx.config.str("CMD").ok_or("CMD required")?;
         let subject = ctx.subject(&ctx.config.str("SUBJECT").ok_or("SUBJECT required")?)?;
         let env = ctx.config.env_vars();
@@ -364,23 +467,13 @@ impl Driver for ExecStreamSource {
                     .envs(run_env.iter().map(|(k, v)| (k.as_str(), v.as_str()))),
             )
             .map_err(|e| e.to_string())?;
-            let stdout = child.child().stdout.take().ok_or("no child stdout")?;
-
-            // read a few lines ahead and no more: when the bus is slow the
-            // child blocks on its pipe, and memory stays bounded
-            let rx = lines::read_ahead(stdout, ctx.name.clone(), most);
 
             // per-run offset state: advanced in memory per record, flushed to KV on
             // the cadence below and at drain (never per record).
             let mut pending: Option<String> = None;
             let mut committed: Option<String> = None;
             let mut last_commit = Instant::now();
-            loop {
-                if !ctx.alive() {
-                    // the whole command: a pipeline's sides, and what dash runs
-                    child.stop();
-                    break;
-                }
+            let ran = follow(ctx, &mut child, most, None, |line| {
                 // cadence-based offset commit — keeps the KV put out of the per-record path
                 if last_commit.elapsed() >= commit_every {
                     if let (Some(store), Some(key)) = (&offset_store, &offset_kv) {
@@ -391,28 +484,21 @@ impl Driver for ExecStreamSource {
                     }
                     last_commit = Instant::now();
                 }
-                match rx.recv_timeout(Duration::from_millis(250)) {
-                    Ok(line) => {
-                        if let Some((line, rec)) = skipped.record(ctx, &subject, &line) {
-                            let offset = offset_store.as_ref().and_then(|_| rec.get(&offset_field).and_then(|x| x.as_i64()));
-                            let comes_again = resumed || committed.is_some();
-                            if !kept(ctx, &js, &subject, line, offset.map(|o| o.to_string()).as_deref(), comes_again) {
-                                child.stop();
-                                break;
-                            }
-                            // publish-before-commit: advance the offset in
-                            // MEMORY only once the record is on the bus or a
-                            // dead letter; the cadence loop (above) writes it
-                            // to KV. No KV put in the per-record path.
-                            if let Some(offset) = offset {
-                                pending = Some((offset + 1).to_string());
-                            }
-                        }
-                    }
-                    Err(RecvTimeoutError::Timeout) => continue,
-                    Err(RecvTimeoutError::Disconnected) => break, // child stdout closed
+                let Some((line, rec)) = line.as_ref().and_then(|line| skipped.record(ctx, &subject, line)) else {
+                    return true;
+                };
+                let offset = offset_store.as_ref().and_then(|_| rec.get(&offset_field).and_then(|x| x.as_i64()));
+                let comes_again = resumed || committed.is_some();
+                if !kept(ctx, &js, &subject, line, offset.map(|o| o.to_string()).as_deref(), comes_again) {
+                    return false;
                 }
-            }
+                // publish-before-commit: advance the offset in MEMORY only once
+                // the record is on the bus or a dead letter
+                if let Some(offset) = offset {
+                    pending = Some((offset + 1).to_string());
+                }
+                true
+            })?;
             // drain/exit: flush the last published offset so a restart resumes
             // correctly — never lose acked progress.
             if let (Some(store), Some(key)) = (&offset_store, &offset_kv) {
@@ -421,14 +507,11 @@ impl Driver for ExecStreamSource {
                 }
             }
 
-            let status = child.wait();
-            if !ctx.alive() {
-                return Ok(());
-            }
+            let Ran::Ended(status, _) = ran else { return Ok(()) };
             eprintln!(
                 "[{}] stream process ended ({:?}); restart in {restart}s",
                 ctx.name,
-                status.ok().and_then(|s| s.code())
+                status.and_then(|s| s.code())
             );
             let mut slept = 0;
             while slept < restart * 1000 && ctx.alive() {
