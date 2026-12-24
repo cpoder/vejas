@@ -1304,6 +1304,15 @@ the demo, of the book and of the e2e suites give the results they gave.
   stream two times at which it was made. A stream made before the last message
   that the unit took was stored, or that holds one as old, is the stream that
   stored it, whatever time a server gives.
+- **On a bus of several servers, an emit or an alert whose stream has no
+  leader for a moment is tried again until the stream has stored it.** A
+  publish that no one answers, on a subject that a stream takes, leaves its
+  batch unconfirmed: a flow and a detect take their messages again, and no
+  delivery counts against them. It is refused when the server, asked for that
+  stream (`$JS.API.STREAM.INFO`), says that there is none or that it does not
+  take the subject. A list of the streams that names one as missing keeps
+  what was known of it; one never known, other than the runtime's own, is
+  named once on the log.
 - **A detect unit whose consumer is deleted while it runs starts again.**
   When its consumer was deleted, alone or with the bus stream, the unit
   stayed `running` with no error and read nothing more. The unit now ends
