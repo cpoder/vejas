@@ -269,7 +269,11 @@ the demo, of the book and of the e2e suites give the results they gave.
   "subject_transforms": [{"src": "vx.ext.>", "dest": "partner.>"}]}]}`):
   `nats stream add EXT --config ext.json`; or, for a listener that reads no
   stream: `nats stream edit VEJAS --republish-source='vx.ext.>'
-  --republish-destination='ext.>' -f`. A CI that checks a deployment with
+  --republish-destination='ext.>' -f`. To read subjects outside the root, the
+  bus stream takes and renames them as they come in (nats-server 2.10):
+  `nats stream edit VEJAS --subjects='vx.>' --subjects='partner.>'
+  --transform-source='partner.>' --transform-destination='vx.partner.>' -f`.
+  A CI that checks a deployment with
   another root sets `VEJAS_SUBJECT_ROOT` for `vjs-check` and `vpl-check`.
 - `vjs-check` and the unit's log warn of an `emit` that the flow's own
   `source` matches.

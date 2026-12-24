@@ -2001,6 +2001,15 @@ pub struct Refusal {
     pub lasting: bool,
 }
 
+/// The last net under `subject::own`: no publish that waits for its stream is
+/// over the longest subject.
+fn within_length(subject: &str) -> Result<(), String> {
+    if subject.len() > crate::subject::MAX_BYTES {
+        return Err(format!("invalid subject {}", crate::subject::shown(subject)));
+    }
+    Ok(())
+}
+
 impl std::fmt::Display for Refusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.error)
@@ -2097,6 +2106,7 @@ impl JetStream {
     /// refusal says whether a later try may store it: a connector that holds
     /// the message gives it back to its broker, or parks it.
     pub fn publish_carrying(&self, subject: &str, payload: impl AsRef<[u8]>, envelope: &Envelope) -> Result<Stored, Refusal> {
+        within_length(subject).map_err(|error| Refusal { error, lasting: true })?;
         let bytes = Bytes::copy_from_slice(payload.as_ref());
         // an envelope that does not fit with the payload, or that no header holds
         let headers = envelope_headers(envelope, None, bytes.len(), self.max_payload())
@@ -2184,9 +2194,7 @@ impl JetStream {
     }
 
     fn store(&self, subject: &str, headers: Option<HeaderMap>, bytes: Bytes) -> Result<u64, String> {
-        if subject.len() > crate::subject::MAX_BYTES {
-            return Err(format!("invalid subject {}", crate::subject::shown(subject)));
-        }
+        within_length(subject)?;
         self.store_answered(subject, headers, bytes).map(|stored| stored.sequence).map_err(|e| e.to_string())
     }
 
@@ -4062,6 +4070,10 @@ pub(crate) mod live {
         js.api("STREAM.UPDATE.SEALED".into(), seal.to_string().into()).unwrap();
         let refused = js.publish_carrying("z.sealed", "x", &plain).unwrap_err();
         assert!(refused.lasting, "{refused}");
+
+        let long = format!("t.{}", "a".repeat(crate::subject::MAX_BYTES));
+        let refused = js.publish_carrying(&long, "x", &plain).unwrap_err();
+        assert!(refused.lasting && refused.error.starts_with("invalid subject"), "{refused}");
 
         // over the server's limit: with an envelope, or alone
         let limit = js.max_payload();

@@ -11,6 +11,10 @@ for the last one. A flow's `source` and `emit`, a detect's `.from()` and
 `.to()`, a connector's `SUBJECT` and the path under http-in's `/ingest/` all
 follow this rule.
 
+`vejas-runtime vjs-check` and `vpl-check` take the root from
+`VEJAS_SUBJECT_ROOT`. Where the deployment has another root than `vx`, set it
+for the check too.
+
 Bundled connectors are **native Rust drivers** run from a declarative manifest
 (`connectors/<name>.vjs`: `driver "..."` + literal config, editable in the panel,
 hot-addable). No Python, and no subprocess outside the exec drivers, whose job
@@ -70,6 +74,19 @@ Flows (VejasScript) follow the same contract; the runtime does the boring parts
 and guarantees every `emit` is published before the incoming message is acked,
 so a crash means redelivery, never a lost emit.
 
+One sibling root is reserved: `vxc.<tenant>.>` — the remote-collector
+control channel (leaf-node uplink, closed command allowlist, local approval
+for content changes). It lives OUTSIDE `vx.>` on purpose: control traffic is
+transient and must never be captured by a stream (a stream on the command
+subject would hijack request/reply with its pub-ack). Specification:
+[CONTROL.md](CONTROL.md), decision: ADR-0013.
+
+The runtime keeps its own records on three more sibling roots, each in a
+stream of its own, so no flow consumes them by accident: `vxdlq.>` for dead
+letters (`VEJAS_DLQ`, ADR-0015), `vxaudit.>` for the promote audit trail
+(`VEJAS_AUDIT`, ADR-0018) and `vxtrace.<trace id>` for the trace record
+(`VEJAS_TRACES`, ADR-0034), one subject per trace.
+
 ## Sending outside the root
 
 A listener that lives on other subjects reads them from the bus stream. A unit
@@ -99,22 +116,23 @@ nats stream edit VEJAS --republish-source='vx.ext.>' --republish-destination='ex
 A subscriber of `ext.>` then receives what is emitted on `vx.ext.>`. A stream
 has one republish rule.
 
-`vejas-runtime vjs-check` and `vpl-check` take the root from
-`VEJAS_SUBJECT_ROOT`. Where the deployment has another root than `vx`, set it
-for the check too.
+## Reading from outside the root
 
-One sibling root is reserved: `vxc.<tenant>.>` — the remote-collector
-control channel (leaf-node uplink, closed command allowlist, local approval
-for content changes). It lives OUTSIDE `vx.>` on purpose: control traffic is
-transient and must never be captured by a stream (a stream on the command
-subject would hijack request/reply with its pub-ack). Specification:
-[CONTROL.md](CONTROL.md), decision: ADR-0013.
+A publisher that writes on other subjects, `partner.` here, stays as it is: the
+bus stream takes those subjects and renames them as they come in, with its own
+subject transform (nats-server 2.10):
 
-The runtime keeps its own records on three more sibling roots, each in a
-stream of its own, so no flow consumes them by accident: `vxdlq.>` for dead
-letters (`VEJAS_DLQ`, ADR-0015), `vxaudit.>` for the promote audit trail
-(`VEJAS_AUDIT`, ADR-0018) and `vxtrace.<trace id>` for the trace record
-(`VEJAS_TRACES`, ADR-0034), one subject per trace.
+```sh
+nats stream edit VEJAS --subjects='vx.>' --subjects='partner.>' \
+  --transform-source='partner.>' --transform-destination='vx.partner.>' -f
+```
+
+A message published on `partner.orders` is stored on `vx.partner.orders`, which
+a flow reads with `source "vx.partner.orders"`. What is published under `vx.`
+is stored as before. `--subjects` gives the whole list, so name every subject
+the stream already holds. A stream has one transform. The runtime keeps the
+settings of a stream it finds, this one and the republish rule, when it starts
+again.
 
 ## Events the platform publishes
 
