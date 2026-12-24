@@ -235,6 +235,12 @@ ENABLED = true
 EXPORTS = ["notify_slack"]     # callable from other packages; the rest stays private
 ```
 
+`ENABLED` is `true` or `false`. A package switched off runs no unit and serves
+no `api` route and no tool. A `package.vjs` that gives `ENABLED` any other
+value, does not parse or cannot be read refuses the whole package: its units are
+listed as failed, with the reason. With no `package.vjs`, or no `ENABLED` in it,
+the package runs.
+
 Then, from another package:
 
 ```

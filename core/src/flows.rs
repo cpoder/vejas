@@ -87,6 +87,22 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
             for warning in &prog.warnings {
                 eprintln!("[vejas] {}: {warning}", handle.spec.name);
             }
+            // Another file keeps this flow's route: it does not run, and a
+            // reload starts it again once that has changed (`reload_now`).
+            if prog.api.is_some() {
+                let refusals = route_refusals(&root).inspect_err(|_| unread = true)?;
+                if let Some(why) = refusals.get(&handle.spec.path) {
+                    eprintln!("[vejas] {}: {why}", handle.spec.name);
+                    set_state(&handle, |st| {
+                        st.status = "failed".into();
+                        st.last_error = Some(why.clone());
+                    });
+                    while RUNNING.load(Ordering::SeqCst) && !handle.stop.load(Ordering::SeqCst) {
+                        thread::sleep(Duration::from_millis(200));
+                    }
+                    return Ok(());
+                }
+            }
             // A flow that reads `unreadable` runs the messages that are not JSON
             // too; for the others they are dead letters (ADR-0039).
             let takes_unreadable = prog.reads_var("unreadable");
@@ -750,7 +766,12 @@ pub(crate) fn sinks_read(root: &Path) -> Vec<SinkSends> {
     use vejas_connector::{Carries, Sends};
     let subj_root = vejas_connector::names::here().root.clone();
     let mut out = Vec::new();
+    let not_running = packages_not_running(root);
     for spec in scan_all(root).into_iter().filter(|s| matches!(s.kind, Kind::Connector)) {
+        // the sink of a refused package reads nothing
+        if spec.path.parent().and_then(Path::parent).is_some_and(|dir| not_running.contains_key(dir)) {
+            continue;
+        }
         let Ok(prog) = fs::read_to_string(&spec.path).map_err(|e| e.to_string()).and_then(|s| vjs::parse(&s)) else {
             continue;
         };
