@@ -336,7 +336,8 @@ the demo, of the book and of the e2e suites give the results they gave.
   - two comparisons in a row: write `0 < x and x < 10`;
   - a second `else:`, or an `elif` after the `else:`;
   - a second `source`, `api`, `tool` or `driver` line;
-  - a constant written twice, or a key written twice in one document;
+  - a constant written twice or given a value above its line, or a key
+    written twice in one document;
   - an argument named `event` in an `invoke`: write `order: event`.
 
   To find them, run `vejas-runtime vjs-check <file>` on each `.vjs` of the

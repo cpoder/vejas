@@ -536,7 +536,7 @@ pub struct Program {
     /// Top-level `NAME = secret("path/key")` references (name, reference).
     /// Lets the panel show which secrets a flow/connector uses, never values.
     pub secret_refs: Vec<(String, String)>,
-    /// The names of `surface`, which an `invoke` never writes over.
+    /// The names of `surface`, sorted: an `invoke` never writes over them.
     constants: Arc<[String]>,
 }
 
@@ -1299,6 +1299,9 @@ struct Parser<'a> {
     /// Each `remember` window a constant holds, with where it is named: the
     /// constant is checked once the file is read, wherever it is written.
     windows: Vec<(String, usize)>,
+    /// The first line that gives each UPPERCASE name a value by a statement:
+    /// no constant is written below it.
+    assigned: HashMap<String, u32>,
     /// The levels the code being read is in: blocks, and the expressions an
     /// expression is part of (`CODE_DEPTH`).
     depth: usize,
@@ -1476,8 +1479,8 @@ impl<'a> Parser<'a> {
                     self.i += 2;
                     let start = self.pos();
                     if let Some((value, entry_spans, end)) = self.try_literal()? {
-                        if let Some(first) = surface.iter().find(|e| e.name == name) {
-                            let first = self.line_of(first.value_span.0);
+                        let constant = surface.iter().find(|e| e.name == name).map(|e| self.line_of(e.value_span.0));
+                        if let Some(first) = constant.or_else(|| self.assigned.get(&name).copied()) {
                             return Err(format!("line {line}: the constant {name} is written twice, first on line {first}"));
                         }
                         constants.push(0, Stmt::Assign(vec![name.clone()], Expr::Lit(value.clone())));
@@ -1543,7 +1546,9 @@ impl<'a> Parser<'a> {
             secret_refs: Vec::new(),
             constants: Arc::default(),
         };
-        prog.constants = prog.surface.iter().map(|e| e.name.clone()).collect();
+        let mut names: Vec<String> = prog.surface.iter().map(|e| e.name.clone()).collect();
+        names.sort_unstable();
+        prog.constants = names.into();
         let consts: Vec<(String, String)> = prog
             .surface
             .iter()
@@ -1922,6 +1927,7 @@ impl<'a> Parser<'a> {
                 Ok(Stmt::Remember(key, window))
             }
             Tok::Ident(first) => {
+                let line = self.line();
                 self.next();
                 let mut path = vec![first];
                 while *self.peek() == Tok::Dot {
@@ -1931,6 +1937,9 @@ impl<'a> Parser<'a> {
                     self.fits(path.len())?;
                 }
                 self.eat(Tok::Eq, "=")?;
+                if path.len() == 1 && is_upper_name(&path[0]) {
+                    self.assigned.entry(path[0].clone()).or_insert(line);
+                }
                 if *self.peek() == Tok::Invoke {
                     self.next();
                     let (name, args, _) = self.deeper(Self::invoke_args)?;
@@ -1973,6 +1982,7 @@ impl<'a> Parser<'a> {
                                 src: self.src,
                                 newlines: self.newlines,
                                 windows: Vec::new(),
+                                assigned: HashMap::new(),
                                 depth: self.depth,
                             };
                             let (expr, depth) = sub.expr_deep(0)?;
@@ -2399,7 +2409,7 @@ fn check_emits(block: &Block, constants: &HashMap<&str, &str>, source: Option<&s
 pub fn parse(src: &str) -> Result<Program, String> {
     let toks = lex(src)?;
     let newlines: Vec<usize> = src.bytes().enumerate().filter(|(_, b)| *b == b'\n').map(|(i, _)| i).collect();
-    let mut p = Parser { toks: &toks, i: 0, src, newlines: &newlines, windows: Vec::new(), depth: 0 };
+    let mut p = Parser { toks: &toks, i: 0, src, newlines: &newlines, windows: Vec::new(), assigned: HashMap::new(), depth: 0 };
     p.program()
 }
 
@@ -3869,7 +3879,7 @@ fn exec_stmt(stmt: &Stmt, step: Option<u64>, ctx: &mut Ctx, engine: &mut Engine)
             if let Value::Object(o) = out {
                 for (k, v) in o {
                     // a constant of this file stays its own
-                    if !ctx.constants.contains(&k) {
+                    if ctx.constants.binary_search(&k).is_err() {
                         ctx.set(k, v);
                     }
                 }
@@ -4827,6 +4837,8 @@ mod tests {
             ("x = {a: y, b: 1, a: z}", "line 1", "\"a\" is written twice"),
             ("x = [{\"a\": 1, \"a\": 1}]", "line 1", "\"a\" is written twice"),
             ("emit \"vx.o\", {a: 1}, {key: a, key: b}", "line 1", "\"key\" is written twice"),
+            ("LIMIT = num(x)\nLIMIT = 100", "line 2", "LIMIT is written twice, first on line 1"),
+            ("if x:\n  LIMIT = 5\nend\nLIMIT = 100", "line 4", "LIMIT is written twice, first on line 2"),
             ("invoke check(event: event)", "line 1", event),
             ("x = 1\no = invoke check(id: x, event: x)", "line 2", event),
         ];
@@ -4878,6 +4890,9 @@ mod tests {
             ("if total > LIMIT:\n  out = LIMIT\nend\nLIMIT = 100", json!(100)),
             ("out = LIMIT\nLIMIT = 100\nLATER = upper(\"x\")", json!(100)),
             ("out = LATER\nLATER = upper(\"x\")", json!(null)),
+            // a statement below a constant gives it another value
+            ("LIMIT = 100\nLIMIT = LIMIT + b\nout = LIMIT", json!(103)),
+            ("LIMIT = 100\nif b:\n  LIMIT = 5\nend\nout = LIMIT", json!(5)),
             // `[]` goes one level in
             // an order with no lines is one null item
             ("out = orders[].lines[].sku", json!(["A", "B", "C", null])),
