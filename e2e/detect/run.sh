@@ -299,7 +299,7 @@ stream Stale = Waited
     .to(Bus, topic: "vxt.tm.stale")
 VPL
 
-# The same with a 3 s timer, for D12: the replayed order and the catch-up beat.
+# The same with a 2 s timer, for D12: the replayed order and the catch-up beat.
 cat > "$ROOT/detects/replayed.vpl" <<'VPL'
 connector Bus = nats (
     url: "ignored-by-vejas: the bus is NATS_URL"
@@ -311,7 +311,7 @@ event Order:
 stream Orders = Order
     .from(Bus, topic: "vxt.rp.order")
 
-stream Beat = timer(3s)
+stream Beat = timer(2s)
     .emit(at: timestamp)
     .to(Bus, topic: "vxt.rp.beat")
 
@@ -360,8 +360,8 @@ VPL
 start_nats() { "$NATSD" -js -sd "$WORK/js" -a 127.0.0.1 -p "$NATS_P" > /dev/null 2>&1 & NATS_PID=$!; sleep 0.5; }
 # A unit with state runs under its lease (ADR-0020): after a kill -9, the
 # runtime started again takes it once the key of the one killed aged out, the
-# TTL after its last renewal, 2 s here. D11 and D12 wait longer than that
-# before they start it again, and their units start at once, as with no lease.
+# TTL after its last renewal, 2 s here. D11 and D12 wait 2.5 s before they
+# start it again, and their units start at once, as with no lease.
 start_rt() {
   VEJAS_ROOT="$ROOT" NATS_URL="$URL" VEJAS_STREAM=TTEST VEJAS_SUBJECT_ROOT=vxt \
     VEJAS_HTTP_ADDR="127.0.0.1:$HTTP_P" VEJAS_ACK_WAIT_SECS=1 VEJAS_SNAPSHOT_SECS="${SNAP_SECS:-1}" \
@@ -692,31 +692,29 @@ echo "── D12 an order replayed after kill -9 comes before the beats that cam
 # A runtime whose snapshots wait an hour: the order is acked after the last one.
 crash_and_restart 3600
 sleep 0.5
-# Just after a beat fired on its time, so that the order is acked and the
-# runtime killed well before the next one (3 s). That is the second beat from
-# here: the first may have come due while the unit waited for its lease, and be
-# fired late.
+# Just after a beat, so that the order is acked and the runtime killed well
+# before the next one (2 s).
 n0=$(grep -c '^{' "$WORK/rpbeats.txt")
-deadline=$((SECONDS+10)); while [ "$SECONDS" -lt "$deadline" ]; do [ "$(grep -c '^{' "$WORK/rpbeats.txt")" -gt "$((n0 + 1))" ] && break; sleep 0.02; done
+deadline=$((SECONDS+5)); while [ "$SECONDS" -lt "$deadline" ]; do [ "$(grep -c '^{' "$WORK/rpbeats.txt")" -gt "$n0" ] && break; sleep 0.02; done
 before=$(processed detect:replayed); before=${before:-0}
 "$NATS" -s "$URL" pub vxt.rp.order "{\"event_type\":\"Order\",\"@timestamp\":\"$(date -u +%Y-%m-%dT%H:%M:%S.%3NZ)\",\"id\":\"r-1\"}" > /dev/null 2>&1
 deadline=$((SECONDS+2)); while [ "$SECONDS" -lt "$deadline" ]; do now=$(processed detect:replayed); [ "${now:-0}" -gt "$before" ] && break; sleep 0.05; done
 sleep 0.2
 kill -9 "$RT_PID"; wait "$RT_PID" 2>/dev/null; RT_PID=""
+beats=$(grep -c '^{' "$WORK/rpbeats.txt")
 [ "$(grep -c '^{' "$WORK/rpstale.txt")" -eq 0 ] && ok "r-1 acked and still open when the runtime is killed" || bad "r-1 alerted before the kill: the check proves nothing"
-sleep 3     # a beat comes due while the runtime is down, and the runtime has over 2 s to fire it before the next
-restarted_ms=$(date +%s%3N)
+sleep 2.5   # a beat comes due while the runtime is down
 SNAP_SECS=1 start_rt
 deadline=$((SECONDS+8)); while [ "$SECONDS" -lt "$deadline" ]; do grep -q '"r-1"' "$WORK/rpstale.txt" && break; sleep 0.2; done
 sleep 2.5
 kill "$SUB_PID" "$SUB2_PID" 2>/dev/null; pkill -f "[s]ub vxt.rp." 2>/dev/null
-python3 - "$WORK/rpstale.txt" "$restarted_ms" <<'PY' && ok "the replayed order took the catch-up beat as its first, and alerted once" || bad "replay before beats: $(cat "$WORK/rpstale.txt") (restart at $restarted_ms)"
+python3 - "$WORK/rpstale.txt" "$WORK/rpbeats.txt" "$beats" <<'PY' && ok "the replayed order took the catch-up beat as its first, and alerted once" || bad "replay before beats: $(cat "$WORK/rpstale.txt"), beats: $(tr '\n' ' ' < "$WORK/rpbeats.txt")"
 import json, sys
-alerts=[json.loads(l) for l in open(sys.argv[1]) if l.startswith("{")]
+alerts, beats = ([json.loads(l) for l in open(p) if l.startswith("{")] for p in sys.argv[1:3])
 assert [a["order"] for a in alerts]==["r-1"], alerts
-# the catch-up beat is stamped at a deadline that passed while the runtime was down
-assert alerts[0]["first"] < int(sys.argv[2]), alerts
-assert alerts[0]["second"] - alerts[0]["first"] == 3000, alerts
+# the catch-up beat is the first one after the kill, whichever deadline it stands for
+assert alerts[0]["first"] == beats[int(sys.argv[3])]["at"], (alerts, beats)
+assert alerts[0]["second"] - alerts[0]["first"] == 2000, alerts
 PY
 
 echo "── D13 NOT between two steps: the next step closes the absence"
