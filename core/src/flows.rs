@@ -343,7 +343,19 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                             let prev: String =
                                 String::from_utf8_lossy(&msg.data).chars().take(160).collect();
                             metrics::observe(&handle.spec.name, false, 0, 0.0);
-                            let dead = connectors::to_dlq(&js, &connectors::Died { unit: &handle.spec.name, subject: &msg.subject, attempts: delivered, error: &err, payload: &msg.data, version: &flow_version, trace: Some(&carried), message: msg.delivery().map(|d| d.message()), consumer: &durable, stored: msg.delivery().and_then(|d| d.stored), carried: &msg.envelope() });
+                            let dead = connectors::to_dlq(&js, &connectors::Died {
+                                unit: &handle.spec.name,
+                                subject: &msg.subject,
+                                attempts: delivered,
+                                error: &err,
+                                payload: &msg.data,
+                                version: &flow_version,
+                                trace: Some(&carried),
+                                message: msg.delivery().map(|d| d.message()),
+                                consumer: &durable,
+                                stored: msg.delivery().and_then(|d| d.stored),
+                                carried: &msg.envelope(),
+                            });
                             match &dead {
                                 Ok(()) => {
                                     metrics::inc_dead_letter(&handle.spec.name);
@@ -512,7 +524,19 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                                 || failure.as_ref().is_some_and(|f| !f.retry || delivered >= f.attempts);
                             let mut dead_lettered = false;
                             if delivered >= MAX_DELIVERIES || spent {
-                                match connectors::to_dlq(&js, &connectors::Died { unit: &handle.spec.name, subject: &msg.subject, attempts: delivered, error: &e, payload: &msg.data, version: &flow_version, trace: Some(&carried), message: msg.delivery().map(|d| d.message()), consumer: &durable, stored: msg.delivery().and_then(|d| d.stored), carried: &msg.envelope() }) {
+                                match connectors::to_dlq(&js, &connectors::Died {
+                                    unit: &handle.spec.name,
+                                    subject: &msg.subject,
+                                    attempts: delivered,
+                                    error: &e,
+                                    payload: &msg.data,
+                                    version: &flow_version,
+                                    trace: Some(&carried),
+                                    message: msg.delivery().map(|d| d.message()),
+                                    consumer: &durable,
+                                    stored: msg.delivery().and_then(|d| d.stored),
+                                    carried: &msg.envelope(),
+                                }) {
                                     Ok(()) => {
                                         dead_lettered = true;
                                         metrics::inc_dead_letter(&handle.spec.name);

@@ -233,7 +233,7 @@ fn dlq_audit(
         "ts": now_secs(), "actor": actor, "kind": kind,
         "unit": unit, "seq": asked.seq(), "count": count,
     });
-    if let Some(died_under) = died_under {
+    if let Some(died_under) = died_under.filter(|versions| !versions.is_empty()) {
         record["died_under"] = json!(died_under);
     }
     if let Err(e) = connectors::to_audit(js, unit.unwrap_or("dlq"), &record) {
@@ -435,15 +435,15 @@ pub(crate) fn dlq_replay(root: &Path, registry: &Registry, asked: &Asked, actor:
             if carried.id.is_none() {
                 carried.id = Some(letter_id);
             }
-            js.publish_answered(&subj, &payload, &hop.context(), &carried)
+            js.publish_answered(&subj, &payload, &hop.context(), &carried).map_err(|refusal| refusal.error)
         } else {
             js.publish_replay_with(&subj, &payload, &hop.context(), &of_unit, original, &carried, &letter_id)
         };
         if metrics::wants(hop.sampled, published.is_err()) {
             let span = metrics::Span::hop(&hop, metrics::Kind::Producer, "dlq:replay", start_nanos)
                 .messaging("send", &subj)
-                .attr("vejas.dlq.seq", s)
-                .attr("vejas.dlq.died_under", version.as_str());
+                .attr("vejas.dlq.seq", s);
+            let span = if version.is_empty() { span } else { span.attr("vejas.dlq.died_under", version.as_str()) };
             record::end(
                 match &published {
                     Ok(_) => span,
@@ -460,7 +460,9 @@ pub(crate) fn dlq_replay(root: &Path, registry: &Registry, asked: &Asked, actor:
             }
             Ok(_) => {
                 n += 1;
-                *died_under.entry(version).or_default() += 1;
+                if !version.is_empty() {
+                    *died_under.entry(version).or_default() += 1;
+                }
                 if let Err(e) = js.delete_message(letters, s) {
                     // gone already is as good as removed
                     if !matches!(letter_at(&js, letters, &filters, s), Ok(None)) {

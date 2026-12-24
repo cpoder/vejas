@@ -167,7 +167,7 @@ pub fn beginning_to_dlq(
     from: &[(&str, &str)],
     beginning: &[u8],
 ) -> Result<(), String> {
-    ensure_dlq_stream(js);
+    let _ = ensure_dlq_stream(js);
     let mut letter = unkept_letter(unit, subject, last_error, size, from, epoch_secs());
     letter["payload"] = String::from_utf8_lossy(beginning).into_owned().into();
     park(js, letter, unit, subject, 1, "", None, None).map(|_| ())
@@ -484,7 +484,8 @@ mod tests {
         assert_eq!(kept["headers"], serde_json::json!({"X-One": "1", "X-Tag": "a, b"}));
         assert_eq!(kept["repeats"], serde_json::json!([["X-Tag", "a"], ["X-Tag", "b"]]));
         let back = Envelope::from_kept(&kept);
-        assert_eq!(back.headers, [("X-One".to_string(), "1".to_string()), both[0].clone(), both[1].clone()]);
+        assert_eq!(back, carried);
+        assert_eq!(back.each_header(), [("X-One".to_string(), "1".to_string()), both[0].clone(), both[1].clone()]);
     }
 
     fn letter(pending: &mut HashMap<String, DlqAnnouncement>, unit: &str) {

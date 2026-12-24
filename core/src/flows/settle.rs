@@ -104,7 +104,19 @@ pub(crate) fn settle(ran: Vec<Ran>, confirmed: &Result<bus::Answered, String>, u
                 let carried = run.hop.context();
                 let message = msg.delivery().map(|d| d.message());
                 let stored = msg.delivery().and_then(|d| d.stored);
-                match connectors::to_dlq(unit.js, &connectors::Died { unit: name, subject: &msg.subject, attempts: delivered, error: &error, payload: &msg.data, version: unit.version, trace: Some(&carried), message, consumer: unit.durable, stored, carried: &msg.envelope() }) {
+                match connectors::to_dlq(unit.js, &connectors::Died {
+                    unit: name,
+                    subject: &msg.subject,
+                    attempts: delivered,
+                    error: &error,
+                    payload: &msg.data,
+                    version: unit.version,
+                    trace: Some(&carried),
+                    message,
+                    consumer: unit.durable,
+                    stored,
+                    carried: &msg.envelope(),
+                }) {
                     Ok(()) => {
                         dead_lettered = true;
                         metrics::inc_dead_letter(name);

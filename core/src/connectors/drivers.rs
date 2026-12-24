@@ -11,6 +11,8 @@ mod client_credentials;
 mod kafka;
 /// The instance's kafka-in settings, checked when the runtime starts.
 pub use kafka::check_instance as kafka_check_instance;
+/// A name as one token of a key of VEJAS_OFFSETS.
+pub(super) use kafka::token as key_token;
 mod mqtt;
 mod oauth_poll;
 mod slack_out;

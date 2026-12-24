@@ -27,6 +27,35 @@ deployment's secret machinery — never a literal (a CI lint enforces it on
 every certified recipe), and an admission test that proves data actually
 flows ([the certified catalog](../connectors/catalog.md)).
 
+## The schedule of a poll and of a timer
+
+`timer`, `http-poll` and `oauth-poll` take turns, one every `INTERVAL_SECS`.
+The schedule is kept on the bus, in `VEJAS_OFFSETS` under `schedule.<unit>`,
+so it holds over a restart, and for the instance that takes over in a
+cluster.
+
+- A turn is due one interval after the last one was.
+- A turn that fell due while nothing ran goes at once: one, however many were
+  missed. The next ones keep the beat of the first.
+- With no record, or with an edited manifest (a comment counts), a poll goes
+  at once and a timer waits one interval, counted from that start.
+- A turn counts once it went through: a timer's event is stored, or each
+  endpoint of a poll has been asked, whatever it answered. A run that ends
+  before that, a token endpoint that refuses for one, takes the turn again.
+- A clock set back puts the next turn one interval away at most.
+- When `VEJAS_OFFSETS` does not answer, a start waits for it, 30 s at most,
+  as for a bus that starts beside the runtime. Past that, and while the unit
+  runs, the turns go on and the log says so once.
+
+A tick or a page that the bus does not confirm is tried again, 0.5 s to 30 s
+apart, and the unit's `last_error` says so until it is through. One that the
+bus refuses for good, over the stream's size limit or on a sealed stream, is a
+failure of the unit, and the schedule goes on. A poll shows what it leaves out as a failure of the unit and a line on
+the log: a page over what the bus takes (the next ones follow), a next page
+past `MAX_PAGES`, the missing details of an `EXPAND`, an answer that is not
+JSON. An answer takes 8 MiB at most, or what the bus takes if that is more; a
+token endpoint's takes 64 KiB.
+
 ## While its system is down, a sink holds
 
 A sink does what a flow does while a system it calls is down
@@ -38,9 +67,9 @@ message depends on what its system said of it:
 | What the system said | What the sink does |
 |---|---|
 | It took the message: a 2xx, whatever comes of the rest of the answer; a command that exits 0. | The message is acked. |
-| It refuses this message for what it is: a 4xx outside the next line, a 3xx (no redirect is followed), a header HTTP cannot carry, a key with a NUL byte for a command's environment. | A [dead letter](../guides/dlq-replay.md) at once. |
+| It refuses this message for what it is: a 4xx outside the lines below, a 3xx (no redirect is followed), a header HTTP cannot carry, a key with a NUL byte for a command's environment. | A [dead letter](../guides/dlq-replay.md) at once. |
 | It takes nothing now: no connection, a 408, 425, 429 or 503, a status that `RETRY_ON` lists; a broker that is not there; a command that does not start. | The message is tried again, then the sink holds. |
-| Something that does not say whose fault it is: a 500 or another 5xx, a gateway's 504 among them; a connection closed once it was made; no answer within `TIMEOUT_MS`; a broker that took the session and does not acknowledge the message; a command that exits with another status. | The message is tried again, then the message after it says. |
+| Something that does not say whose fault it is: a 401, 403 or 407, which speaks of the sink's credential and may speak of this one message; a 500 or another 5xx, a gateway's 504 among them; a connection closed once it was made; no answer within `TIMEOUT_MS`; a broker that took the session and does not acknowledge the message; a command that exits with another status. | The message is tried again, then the message after it says. |
 
 ```
 driver "http-out"
@@ -54,6 +83,14 @@ PROBE_MAX_MS = 60000
 HEALTH_URL = "https://crm.example/health"
 ```
 
+- **A refused credential** costs no message. On a 401, 403 or 407 the runtime
+  reads its [secret store](secrets.md) at once, at most once every 5 seconds,
+  and a sink whose secret changed starts again with it: what it had in hand
+  goes out with the new value. Until the system takes it, the sink holds, as
+  below. A 403 may also be about one message: when the message behind it
+  passes, it is a dead letter. With `RETRY_ON = [403]` the sink waits on it
+  all the same, and with `WHEN_DOWN = "dead-letter"` every message keeps
+  moving.
 - A number may be written as a text, `"9"`, as `secret()` or an f-string
   gives it. `ATTEMPTS` and `DELAY_MS` are 0 or more, `PROBE_MAX_MS` and
   `TIMEOUT_MS` are 1 or more. A sink does not start with anything else: its

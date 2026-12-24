@@ -2130,20 +2130,27 @@ impl JetStream {
         trace: &impl TraceContext,
         envelope: &Envelope,
     ) -> Result<u64, String> {
-        self.publish_answered(subject, payload, trace, envelope).map(|stored| stored.sequence)
+        self.publish_answered(subject, payload, trace, envelope).map(|stored| stored.sequence).map_err(|refusal| refusal.error)
     }
 
-    /// The same, and whether the stream took it for a copy of one it holds.
+    /// [`JetStream::publish_with`], saying whether the stream took it for a
+    /// copy of one it holds, and, of a refusal, whether a later try may store
+    /// the message.
     pub fn publish_answered(
         &self,
         subject: &str,
         payload: impl AsRef<[u8]>,
         trace: &impl TraceContext,
         envelope: &Envelope,
-    ) -> Result<Stored, String> {
+    ) -> Result<Stored, Refusal> {
         let bytes = Bytes::copy_from_slice(payload.as_ref());
-        let headers = envelope_headers(envelope, Some(trace), bytes.len(), self.max_payload())?;
-        self.store_answered(subject, headers, bytes).map_err(|e| e.to_string())
+        let headers = envelope_headers(envelope, Some(trace), bytes.len(), self.max_payload())
+            .map_err(|error| Refusal { error, lasting: true })?;
+        self.store_answered(subject, headers, bytes).map_err(|e| {
+            // the words of the error itself, as `publish` gives them
+            let error = e.to_string();
+            Refusal { error, ..Refusal::of(e) }
+        })
     }
 
     /// The same with no trace: what a standalone connector lets in, with the
@@ -2236,7 +2243,7 @@ impl JetStream {
         if let Some(seq) = replay_of {
             headers.insert(REPLAY_OF, seq.to_string().as_str());
         }
-        let mut sent = envelope.clone();
+        let mut sent = Envelope { headers: envelope.each_header(), ..envelope.clone() };
         let original = letter_id.map(|letter| sent.id.replace(letter.to_string()));
         let mut own = envelope_headers(&sent, None, 0, usize::MAX)?.unwrap_or_default();
         if let Some(id) = original {

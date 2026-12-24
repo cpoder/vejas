@@ -214,6 +214,13 @@ driver says one of four things:
   gateway that hangs up, or takes a system longer to work through than anyone
   waits. A 504 is a gateway's word for that. Point 8 decides.
 
+Changed 2026-12-24: a 401, 403 or 407 answered to a sink is `Answered`, not
+`Lasting`, since it speaks first of the sink's credential. A 401 or 407
+answered to a flow's service is a failure a later try may change, so the flow
+holds; a 403 is not, since a flow has no message behind to ask. `RETRY_ON`,
+`ANSWERS` and `WHEN_DOWN = "dead-letter"` decide first. The secret store is
+read again on each of the three (ADR-0008).
+
 ### 8. Whose fault an error is: the next message says
 
 An API that answers 500 may be broken for everyone, or choke on this one

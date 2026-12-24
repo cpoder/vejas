@@ -336,29 +336,34 @@ impl Envelope {
         serde_json::Value::Object(kept)
     }
 
-    /// The envelope a dead letter kept ([`Envelope::to_kept`]), a name that
-    /// came more than once with each of its values, as its replay sends them.
+    /// The envelope a dead letter kept ([`Envelope::to_kept`]).
     pub fn from_kept(kept: &serde_json::Value) -> Envelope {
-        let repeats: Vec<(String, String)> = serde_json::from_value(kept["repeats"].clone()).unwrap_or_default();
-        let each = |name: &String, joined: &str| {
-            let mut values: Vec<(String, String)> = repeats.iter().filter(|(n, _)| n == name).cloned().collect();
-            if values.is_empty() {
-                values.push((name.clone(), joined.to_string()));
-            }
-            values
-        };
         Envelope {
             key: kept["key"].as_str().map(str::to_string),
             headers: kept["headers"]
                 .as_object()
-                .map(|o| o.iter().filter_map(|(n, v)| Some(each(n, v.as_str()?))).flatten().collect())
+                .map(|o| o.iter().filter_map(|(n, v)| Some((n.clone(), v.as_str()?.to_string()))).collect())
                 .unwrap_or_default(),
             time: kept["time"].as_i64(),
             id: kept["id"].as_str().map(str::to_string),
             implicit: kept["implicit"].as_bool().unwrap_or(false),
             time_from_field: kept["time"].is_i64() && kept["time_source"].as_str() == Some(TIME_FROM_FIELD),
-            repeats: Vec::new(),
+            repeats: serde_json::from_value(kept["repeats"].clone()).unwrap_or_default(),
         }
+    }
+
+    /// The headers one value at a time, as a replay sends them: the values of
+    /// [`Envelope::repeats`] in place of the joined one.
+    pub fn each_header(&self) -> Vec<(String, String)> {
+        let mut each = Vec::with_capacity(self.headers.len());
+        for (name, value) in &self.headers {
+            let before = each.len();
+            each.extend(self.repeats.iter().filter(|(n, _)| n == name).cloned());
+            if each.len() == before {
+                each.push((name.clone(), value.clone()));
+            }
+        }
+        each
     }
 }
 
@@ -710,15 +715,17 @@ mod tests {
     #[test]
     fn a_kept_envelope_comes_back_the_same() {
         let e = Envelope {
-            repeats: Vec::new(),
+            repeats: vec![("h".into(), "a".into()), ("h".into(), "b".into())],
             key: Some("k".into()),
-            headers: vec![("h".into(), "v".into())],
+            headers: vec![("h".into(), "a, b".into())],
             time: Some(7),
             id: Some("s:1:0:u".into()),
             implicit: true,
             time_from_field: false,
         };
         assert_eq!(Envelope::from_kept(&e.to_kept()), e);
+        // a shown run reads the header as the flow read it, joined
+        assert_eq!(Envelope::from_kept(&e.to_kept()).to_value("vx.in")["headers"]["h"], "a, b");
         assert_eq!(Envelope::default().to_kept(), serde_json::Value::Null);
         // a time read from the payload says so, kept and back
         let field = Envelope { time_from_field: true, ..e.clone() };

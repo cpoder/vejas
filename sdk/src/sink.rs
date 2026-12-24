@@ -36,7 +36,8 @@ pub enum Failed {
     /// (`Retry-After`).
     Down { why: String, status: Option<u16>, after: Option<Duration> },
     /// The system was there, and nothing says whose fault the failure is: it
-    /// answered an error (HTTP 500, the status of a command), broke the
+    /// answered an error (HTTP 500, the status of a command), refused the
+    /// credential or what it was asked (HTTP 401, 403), broke the
     /// connection once it was made, or gave no answer in time. The message is
     /// tried again, then the message after it says: when that one passes, this
     /// one is a dead letter; when it fails too, the sink holds.
@@ -678,7 +679,19 @@ impl<'a> Hand<'a> {
         let written = loop {
             // each question to a bus that is away lasts its whole wait
             let tried = match self.js.connected() {
-                true => to_dlq(self.js, &Died { unit: &ctx.name, subject: &pending.msg.subject, attempts, error: &error, payload: &pending.msg.data, version: "", trace: Some(&pending.carried), message, consumer: self.durable, stored: pending.delivery.as_ref().and_then(|d| d.stored), carried: &pending.kept }),
+                true => to_dlq(self.js, &Died {
+                    unit: &ctx.name,
+                    subject: &pending.msg.subject,
+                    attempts,
+                    error: &error,
+                    payload: &pending.msg.data,
+                    version: "",
+                    trace: Some(&pending.carried),
+                    message,
+                    consumer: self.durable,
+                    stored: pending.delivery.as_ref().and_then(|d| d.stored),
+                    carried: &pending.kept,
+                }),
                 false => Err("the connection to the bus is down".to_string()),
             };
             let Err(e) = tried else { break true };
