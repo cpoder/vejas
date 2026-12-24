@@ -323,13 +323,14 @@ impl Driver for ExecSource {
         "source:exec"
     }
     fn about(&self) -> &'static str {
-        "Runs CMD every INTERVAL_SECS; each JSON line it prints on stdout is published to SUBJECT as it comes. Any language, no NATS client. A record the bus does not take is tried again, and one it takes at no later try is a dead letter. A command that has not ended after TIMEOUT_SECS (default 3600, 1 hour) is killed, its whole group. The schedule is kept on the bus. Config: CMD, SUBJECT, INTERVAL_SECS, TIMEOUT_SECS (optional)."
+        "Runs CMD every INTERVAL_SECS; each JSON line it prints on stdout is published to SUBJECT as it comes. Any language, no NATS client. A record the bus does not take is tried again, and one it takes at no later try is a dead letter. A command that has not ended after TIMEOUT_SECS (default 3600, 1 hour) is killed, its whole group. The schedule is kept on the bus. ENV = {\"KEY\": secret(\"…\")} is handed to the child's environment. Config: CMD, SUBJECT, INTERVAL_SECS, ENV (optional), TIMEOUT_SECS (optional)."
     }
     fn run(&self, ctx: &Ctx) -> Result<(), String> {
         let cmd = ctx.config.str("CMD").ok_or("CMD required")?;
         let subject = ctx.subject(&ctx.config.str("SUBJECT").ok_or("SUBJECT required")?)?;
         let interval = ctx.config.u64_or("INTERVAL_SECS", 10).max(1);
         let within = Duration::from_secs(ctx.config.whole("TIMEOUT_SECS", 3600, 1)?);
+        let env = ctx.config.env_vars();
         let js = ctx.jetstream()?;
         eprintln!("[{}] exec-source: `{cmd}` every {interval}s -> {subject}", ctx.name);
         let most = longest_line(&js);
@@ -340,7 +341,8 @@ impl Driver for ExecSource {
                 shell(&cmd)
                     .stdin(Stdio::null())
                     .stdout(Stdio::piped())
-                    .stderr(Stdio::piped()),
+                    .stderr(Stdio::piped())
+                    .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str()))),
             )
             .map_err(|e| e.to_string())?;
             let errors = errors_of(&mut child);

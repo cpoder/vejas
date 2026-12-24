@@ -11,7 +11,7 @@ driver's settings are in `GET /drivers` and the `vejas_drivers` MCP tool.
 | `exec-sink` | Runs `CMD` for each message of its subject, the body on its standard input. |
 | `exec-rpc` | Keeps `CMD` running and serves its request and reply lines over NATS request/reply. |
 
-`ENV = {"KEY": secret("…")}`, where a driver takes it, puts values in the
+`ENV = {"KEY": secret("…")}`, which each of the four drivers takes, puts values in the
 child's environment and never on its command line. The child inherits
 none of the runtime's own credentials: `NATS_URL`, which may hold a
 password, `VEJAS_TOKEN`, `VEJAS_APPROVAL_TOKEN`, `VEJAS_AGENT_TOKEN`,
@@ -134,6 +134,8 @@ for line in sys.stdin:
   JSON or says `"ready": true`, is the ready line whenever it comes, and is
   never taken for an answer. It is
   awaited `READY_MS` (5000), after which requests are served all the same.
+  A program that takes longer to start spends the rest of its start within a
+  request's `TIMEOUT_MS`: raise `READY_MS` for it.
   Instances of a cluster serve their share once their program is ready.
 - **A request** is JSON. It is written on one line: line breaks between its
   values become spaces. One that is not JSON, an empty one among them, is

@@ -292,8 +292,8 @@ the demo, of the book and of the e2e suites give the results they gave.
 - **Breaking: the command of an exec driver no longer inherits `NATS_URL`,
   `SLACK_WEBHOOK_URL`, `OTEL_EXPORTER_OTLP_HEADERS`,
   `OTEL_EXPORTER_OTLP_TRACES_HEADERS`, `VEJAS_AMQP_URL` or
-  `VEJAS_MQ_PASSWORD`**, nor does the agent CLI. A command that needs one is
-  given it in `ENV`.
+  `VEJAS_MQ_PASSWORD`**, nor does the agent CLI. A command of an exec driver
+  that needs one is given it in `ENV`, which `exec-source` now takes too.
 - **Changed: what a command wrote on its standard error is masked** in the
   errors of `exec-sink` and `exec-source`, which quote its end. A dead letter
   keeps the first 4 KB of its error, whatever unit parked it.
