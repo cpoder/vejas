@@ -272,6 +272,18 @@ fn main() {
     let (total, started, _) = reload(&registry, &root);
     eprintln!("[vejas] supervising {total} units ({started} started)");
 
+    // a value changed in the store restarts the units that read it at their
+    // start, as a set from the panel does
+    {
+        let (registry, root) = (registry.clone(), root.clone());
+        secrets::on_change(move |references| {
+            let restarted = panel::restart_users(&registry, &root, references, false);
+            if !restarted.is_empty() {
+                eprintln!("[vejas] secret {} changed: restarted {}", references.join(", "), restarted.join(", "));
+            }
+        });
+    }
+
     // The stream's age limit, when the operator set one: a stream made by an
     // earlier start takes it too.
     if bus::bus_max_age().is_some() {

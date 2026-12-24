@@ -374,7 +374,7 @@
   a.it.link b { font-weight: 600; }
   a.it.link > svg.sep { margin-left: auto; color: var(--ink3); width: 16px; height: 16px; }
   a.it.link .dot, .sec-row .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--ok); flex: none; }
-  a.it.link .dot.off { background: var(--ink3); } a.it.link .dot.bad, .sec-row .dot.bad { background: var(--err); }
+  a.it.link .dot.off, .sec-row .dot.off { background: var(--ink3); } a.it.link .dot.bad, .sec-row .dot.bad { background: var(--err); }
   .sec-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 6px 18px; padding: 12px 18px; align-items: center; }
   .sec-row .ref { display: flex; align-items: center; gap: 8px; }
   .sec-row .acts { display: flex; gap: 6px; align-items: center; }
@@ -860,6 +860,11 @@ function stateOf(file) {
 const stateHtml = st => `<span class="state ${st.cls}"><span class="dot"></span>${esc(st.label)}</span>`;
 // a unit started takes nothing until the run it replaces has ended
 const waitHtml = st => st.wait ? `<p class="note">Waiting since <b class="num">${clock(st.wait.since)}</b>: ${esc(st.wait.reason)}.</p>` : '';
+// how a secret reads in /secrets: a store that gives no answer is not a
+// missing value, since the value read last stands
+const secretState = s => !s || s.status === 'missing' ? {dot: 'bad', cls: 'bad', word: 'missing', why: (s && s.error) || ''}
+  : s.status === 'unreadable' ? {dot: 'off', cls: 'bad', word: 'store not answering', why: s.error || ''}
+  : {dot: '', cls: 'muted', word: 'resolves', why: ''};
 const callout = msg => `<div class="callout">${icon('alert')}<p>${esc(msg)}</p></div>`;
 // what stopped a unit, or what it holds a message for: a system that is down, or a person (ADR-0040)
 function errorHtml(st) {
@@ -980,7 +985,7 @@ function renderRail() {
   }).join('') || '<p class="none">No flow yet.</p>');
   $('#n-connectors').textContent = (S.graph.connectors || []).length || '';
   $('#n-services').textContent = (S.graph.services || []).length || '';
-  const missing = ((S.secrets && S.secrets.secrets) || []).filter(s => s.status !== 'ok').length;
+  const missing = ((S.secrets && S.secrets.secrets) || []).filter(s => s.status === 'missing').length;
   const ns = $('#n-secrets');
   ns.textContent = missing ? `${missing} missing` : '';
   ns.className = missing ? 'pill' : 'meta';
@@ -1921,8 +1926,8 @@ async function pageConnector(view, r, hooks) {
   if (refs.length) {
     const status = ref => ((S.secrets && S.secrets.secrets) || []).find(s => s.ref === ref);
     html += `<section class="section"><h2>Secrets it uses</h2><p>Values are write-only. <a href="#/secrets">Set or rotate them in Secrets.</a></p><div class="list">${refs.map(x => {
-      const s = status(x.ref), ok = s && s.status === 'ok';
-      return `<div class="it sec-row"><div class="ref"><span class="dot ${ok ? '' : 'bad'}"></span><code>${esc(x.ref)}</code><span class="muted">as ${esc(x.var)}</span></div><span class="${ok ? 'muted' : 'bad'}">${ok ? 'resolves' : 'missing'}</span></div>`;
+      const st = secretState(status(x.ref));
+      return `<div class="it sec-row"><div class="ref"><span class="dot ${st.dot}"></span><code>${esc(x.ref)}</code><span class="muted">as ${esc(x.var)}</span></div><span class="${st.cls}" title="${esc(st.why)}">${st.word}</span></div>`;
     }).join('')}</div></section>`;
   }
   html += `<section class="section"><h2>Test</h2><p>Checks that the connector can reach the other system with its current settings.</p>
@@ -2458,11 +2463,12 @@ async function pageSecrets(view) {
     <p class="lede">The credentials flows and connectors use, by reference. A value is write-only: it is never shown, here or anywhere.</p>
     ${d.error ? callout(d.error) : ''}
     ${list.length ? `<div class="list">${list.map(s => {
-      const ok = s.status === 'ok', users = s.used_by || [];
+      const st = secretState(s), ok = s.status !== 'missing', users = s.used_by || [];
       const act = d.writable
         ? `<input type="password" autocomplete="new-password" aria-label="New value for ${esc(s.ref)}" placeholder="${ok ? 'New value, to rotate' : 'Paste the value'}" data-ref="${esc(s.ref)}"><button class="btn small" type="button" data-act="secret-set">Set</button>`
         : '<span class="muted">Read-only store</span>';
-      return `<div class="it sec-row"><div><div class="ref"><span class="dot ${ok ? '' : 'bad'}"></span><code>${esc(s.ref)}</code><span class="${ok ? 'muted' : 'bad'}">${ok ? 'resolves' : 'missing'}</span>${s.rotation_requested ? '<span class="tag" title="The operator asked for a rotation: paste the new value.">rotation requested</span>' : ''}</div>
+      return `<div class="it sec-row"><div><div class="ref"><span class="dot ${st.dot}"></span><code>${esc(s.ref)}</code><span class="${st.cls}">${st.word}</span>${s.rotation_requested ? '<span class="tag" title="The operator asked for a rotation: paste the new value.">rotation requested</span>' : ''}</div>
+        ${st.why ? `<div class="muted">${esc(st.why)}</div>` : ''}
         <div class="muted" title="${esc(users.join('\n'))}">Used by ${users.length ? esc(users.map(baseName).join(', ')) : 'nothing'}</div></div><div class="acts">${act}</div></div>`;
     }).join('')}</div><p class="muted">Stored in ${esc(d.backend || 'the default store')}. Setting a value restarts the units that use it.</p>`
       : '<div class="empty"><p>No flow or connector references a secret.</p></div>'}`;

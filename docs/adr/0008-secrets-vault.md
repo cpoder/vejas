@@ -43,7 +43,7 @@ a sidecar.
 - **Cost:** a resolution + caching layer with careful failure semantics (a
   missing secret must fail closed, loudly); Vault becomes an operational
   dependency for deployments that use it (the dev backend avoids that locally).
-- **Open questions:** caching/TTL and revocation; per-package scoping of secret
+- **Open questions:** caching/TTL (Amendment B) and revocation; per-package scoping of secret
   paths (a package should not read another's secrets — mirrors ADR-0004's
   private-by-default stance); audit of secret access.
 
@@ -55,6 +55,32 @@ and `GET /preview` gave it to anyone who reached the port. Those paths now use
 `Engine::shadow`, where `secret()` stays fail-closed and yields
 `<secret:path/key>`. `Engine::live` is the only way to a value and there is no
 default constructor, so a new proof path has to choose.
+
+**Amendment B (2026-12-24, normative):** one table in the process holds the
+value of each reference in use, and every reader reads it
+(`core/src/secrets/table.rs`). It answers the open question of caching.
+
+- The store is asked at the first read of a reference, many at once asking
+  once, then every 30 s by one thread for the process (Vault: one request for
+  each path). A secrets file that moved (time, size, inode) is read at the next
+  read. A set updates the table at once. An entry that no unit names and no run
+  read for an hour goes.
+- **A store that gives no answer changes nothing**: the value read last stands,
+  and the reference is `unreadable`. No answer is anything but a value or the
+  store's own word that there is none: no connection, a time-out, 429, 5xx, a
+  sealed Vault, 401, 403, a body that is not the store's, a file that cannot be
+  read or parsed. An answer that there is none (Vault's 404, a key not at its
+  path or not in the file) makes the reference missing.
+- Empty is missing; a number or a boolean is its text; an object, a list or
+  null is an error. Two references that read one environment variable are both
+  an error.
+- A value that changed restarts the units whose file names the reference, by
+  the path a set from the panel takes. A flow needs none.
+- The trace record's masks learn a value when the table takes it.
+
+The cost: a secret revoked in the store is used for up to 30 s more, and one
+revoked by refusing the runtime's token is used for as long as the runtime
+runs.
 
 ## Alternatives considered
 
