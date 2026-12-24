@@ -873,6 +873,24 @@ the demo, of the book and of the e2e suites give the results they gave.
   event completes are now emitted in the order their sequences opened.
 
 ### Fixed
+- **A `kafka-in` offset names the Kafka log it belongs to** (ADR-0044,
+  point 2): the cluster's id and the topic's id, in a header of the commit.
+  The value stays the bare number, and 0.8.0 reads it. A topic deleted and
+  made again is read from its earliest record; when `BROKERS` names another
+  cluster, the unit takes a first start there, by `START`. Either is the
+  event `log_changed`. The vendored Kafka client asks for metadata up to
+  version 12.
+- **Breaking: a value in `VEJAS_OFFSETS` that is no offset holds its
+  partition.** It is said in `last_error` with its key. A value set by hand
+  is a whole number of 0 or more (`nats kv put`), spaces around it apart.
+- **Breaking: `kafka-in` commits what a stream stored, and nothing else.** A
+  unit whose `SUBJECT` no stream stores holds its partitions and says why:
+  give the subject to a stream. The runtime's stream and the unit's buckets
+  are made again when they are gone.
+- **A record that fits the bus only without its headers** goes without them,
+  and its hop names them.
+- **The `vejas_kafka_*` counts of a unit are those of its run**: they start
+  from 0 when the unit starts again.
 - **`kafka-in` takes a record with a null header** and one with a header name
   that is not UTF-8 text. The null header goes on the bus with an empty value,
   the name that is no text stays in Kafka, and the record's hop names either.
