@@ -5,8 +5,8 @@
 # got to. Then what stands beside it: snapshots that all stand at one place,
 # a NATS user that may not list a stream's consumers, an object of the
 # unit's name that holds no snapshot, a start that its lease does not
-# outlast, the snapshot an earlier release left. A lease's TTL of 2 s throughout, and a nats-server of its own for
-# each phase.
+# outlast, the snapshot an earlier release left. A lease's TTL of 2 s
+# throughout, and a nats-server of its own for each phase.
 #
 #   B1 made again, then a start   the bucket's revisions are raised past 400,
 #                                 then the bucket is deleted under the holder,

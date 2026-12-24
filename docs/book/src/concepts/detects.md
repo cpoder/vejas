@@ -463,8 +463,8 @@ that stand no further, and those of another stream than the one it reads: a
 unit that stands still, a timer's alone or one whose stream is quiet, keeps
 one. It never deletes the one under the unit's name alone that names no
 stream, which a release with no lease stored ([the way
-back](#several-runtimes)). An object of the unit's name that holds no snapshot is left aside, and
-the log says so.
+back](#several-runtimes)). An object of the unit's name that holds no
+snapshot is left aside, and the log says so.
 
 With no snapshot of its version to restore, a holder starts after the
 furthest point the unit reached on the stream as it is now: the furthest a
