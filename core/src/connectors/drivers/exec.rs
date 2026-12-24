@@ -100,6 +100,14 @@ impl Driver for ExecSink {
         if let Some((taken, _)) = env.iter().find(|(var, _)| CARRIED_VARS.contains(&var.as_str())) {
             return Err(format!("ENV sets {taken}, which the sink sets from what a message carries: give it another name"));
         }
+        // no command starts with one, whatever the state of its system: the
+        // sink would hold. The value may be a secret: it is never printed
+        if cmd.contains('\0') {
+            return Err("CMD holds a NUL byte".into());
+        }
+        if let Some((var, _)) = env.iter().find(|(_, value)| value.contains('\0')) {
+            return Err(format!("ENV sets {var} to a value that holds a NUL byte"));
+        }
         let sends = ctx.sends(self.carries(), self.carries_by_default())?;
         let within = Duration::from_millis(ctx.config.whole("TIMEOUT_MS", TIMEOUT_MS, 1)?);
         ctx.consume_carrying(&subject, sends, move |data, envelope, trace| -> Result<Option<String>, Failed> {
@@ -514,6 +522,14 @@ mod tests {
     fn a_sink_does_not_start_with_a_time_that_cannot_be() {
         let why = refused(serde_json::json!({"TIMEOUT_MS": 0}));
         assert_eq!(why, "TIMEOUT_MS is a whole number, 1 or more, not 0");
+    }
+
+    #[test]
+    fn a_sink_does_not_start_with_a_nul_byte_in_its_command_or_its_environment() {
+        assert_eq!(refused(serde_json::json!({"CMD": "cat\u{0}"})), "CMD holds a NUL byte");
+        // the variable is named, never its value
+        let why = refused(serde_json::json!({"ENV": {"USER": "u", "PASS": "S3CRET\u{0}"}}));
+        assert_eq!(why, "ENV sets PASS to a value that holds a NUL byte");
     }
 
     #[test]
