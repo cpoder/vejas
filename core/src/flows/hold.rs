@@ -211,7 +211,7 @@ pub(crate) fn hold_in_a_row(holder: &Holder, msg: &bus::Message, seq: u64) -> bo
     hold.say();
     hold.show(Duration::ZERO, 0);
     loop {
-        match hold.wait(Duration::from_secs(3600), &mut || false) {
+        match hold.wait(Duration::from_secs(3600), &mut |_| false) {
             Woken::Stop => {
                 hold.over("stopped");
                 return false;

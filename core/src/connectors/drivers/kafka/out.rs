@@ -368,7 +368,7 @@ impl Writer {
             if hold.said() {
                 hold.show(pause, batch.unsent().saturating_sub(1) as u64);
             }
-            match hold.wait(pause, &mut || false) {
+            match hold.wait(pause, &mut |_| false) {
                 Woken::Stop => break Ok(()),
                 Woken::Release => {
                     // the others go back to the bus, to come first

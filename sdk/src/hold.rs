@@ -266,7 +266,7 @@ impl Holder<'_> {
     /// Wait until a message may be sent. False when none will: the unit
     /// stops, or what it has in hand is its own no more.
     pub(crate) fn ready(&self) -> bool {
-        self.wait(Duration::ZERO, 0, &mut || false) == Woken::Due
+        self.wait(Duration::ZERO, 0, &mut |_| false) == Woken::Due
     }
 
     /// The connection to the bus is up. While it is down, no message is sent:
@@ -275,7 +275,7 @@ impl Holder<'_> {
         self.place.is_none_or(|at| at.js.connected())
     }
 
-    fn wait(&self, pause: Duration, generation: u64, woken: &mut dyn FnMut() -> bool) -> Woken {
+    fn wait(&self, pause: Duration, generation: u64, woken: &mut dyn FnMut(Duration) -> bool) -> Woken {
         let until = Instant::now() + pause;
         let mut away = false;
         let ended = loop {
@@ -288,18 +288,21 @@ impl Holder<'_> {
             if generation != 0 && self.acts.probe_now.take(generation) {
                 break Woken::ProbeNow;
             }
-            let mut left = until.saturating_duration_since(Instant::now());
+            let looked = Instant::now();
+            let left = until.saturating_duration_since(looked);
+            let mut nap = left.min(LOOK_EVERY);
             if !self.reaches_the_bus() {
                 if !away {
                     away = true;
                     eprintln!("{} {BUS_AWAY}", self.says);
                     self.host.waits(self.name, Some(BUS_AWAY));
                 }
-                left = LOOK_EVERY;
-            } else if left.is_zero() || woken() {
+                nap = LOOK_EVERY;
+            } else if left.is_zero() || woken(left) {
                 break Woken::Due;
             }
-            std::thread::sleep(left.min(LOOK_EVERY));
+            // none after a `woken` that waited
+            std::thread::sleep(nap.saturating_sub(looked.elapsed()));
         };
         if away {
             self.host.waits(self.name, None);
@@ -375,7 +378,7 @@ impl<'a> Hold<'a> {
 
     /// Wait `pause`. A stop ends the wait at once; so does `woken`, and, once
     /// the hold is said, a release or a probe a person asked for.
-    pub fn wait(&self, pause: Duration, woken: &mut dyn FnMut() -> bool) -> Woken {
+    pub fn wait(&self, pause: Duration, woken: &mut dyn FnMut(Duration) -> bool) -> Woken {
         self.holder.wait(pause, self.state.generation, woken)
     }
 
@@ -485,8 +488,10 @@ pub trait Again {
     fn on(&self) -> On;
     /// The hold is said: what the unit has to record of it.
     fn held(&mut self, _hold: &Held) {}
-    /// Whether what came meanwhile is worth a probe at once.
-    fn woken(&mut self) -> bool {
+    /// Whether what came meanwhile is worth a probe at once. Asked over and
+    /// over during a wait that has `left` to go: it may itself wait that
+    /// long, half a second at most.
+    fn woken(&mut self, _left: Duration) -> bool {
         false
     }
     /// The messages it has in hand behind the one it holds on.
@@ -519,7 +524,7 @@ pub fn hold<A: Again>(holder: &Holder, first: Down, what: &mut A) -> Ended<A::En
     let mut down = first;
     // 1. In hand.
     while hold.state.tries < attempts && down.after.is_none_or(|after| after <= down.pace.max) {
-        if hold.wait(down.after.unwrap_or_default().max(delay), &mut || false) == Woken::Stop {
+        if hold.wait(down.after.unwrap_or_default().max(delay), &mut |_| false) == Woken::Stop {
             return Ended::Stopped;
         }
         hold.state.tries += 1;
@@ -541,7 +546,7 @@ pub fn hold<A: Again>(holder: &Holder, first: Down, what: &mut A) -> Ended<A::En
     loop {
         let next = pause.max(down.after.unwrap_or_default()).min(LONGEST);
         hold.show(next, what.behind());
-        match hold.wait(next, &mut || what.woken()) {
+        match hold.wait(next, &mut |left| what.woken(left)) {
             Woken::Stop => {
                 hold.over("stopped");
                 return Ended::Stopped;

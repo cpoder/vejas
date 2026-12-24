@@ -243,7 +243,10 @@ tells, so the sink asks it:
 - As soon as one of a probe finds the system down, the probe ends and nobody
   is a dead letter: nothing says any more what the first answer meant.
 - With no message behind it, the message is held until one comes: both are
-  tried at once, first to last.
+  tried at once, first to last. The sink asks the bus for that one as a sink
+  with nothing in hand does, so that it is given one beside the instances that
+  have none, and hears when its consumer is gone. Behind an error that took
+  ten seconds or more, the one that comes waits for the probe that asks it.
 
 A message is never sent after one that was behind it and passed. That is why
 a dead letter is written then, and not after a last try.
