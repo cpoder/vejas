@@ -773,16 +773,10 @@ fn surface_includes_connector_manifests() {
 
 #[test]
 fn a_replay_sends_letters_back_in_the_order_their_events_came() {
-    // newest first, as dlq_list reads them: the message 41 died after a
-    // replay, 30 and 12 once each, and an emit's letter names no message
-    let letters = vec![
-        json!({"seq": 9, "original_seq": 41}),
-        json!({"seq": 8, "emit": true}),
-        json!({"seq": 7, "original_seq": 12}),
-        json!({"seq": 6, "original_seq": 30}),
-        json!({"seq": 5, "emit": true}),
-    ];
-    let order: Vec<u64> = in_bus_order(letters).iter().filter_map(|l| l["seq"].as_u64()).collect();
+    // the message 41 died after a replay, 30 and 12 once each, and an emit's
+    // letter names no message
+    let letters = vec![(Some(41), 9), (None, 8), (Some(12), 7), (Some(30), 6), (None, 5)];
+    let order = in_bus_order(letters);
     assert_eq!(order, vec![7, 6, 9, 5, 8]);
 }
 

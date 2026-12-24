@@ -49,7 +49,7 @@ pub use snapshots::{
     Snapshot,
 };
 pub use vejas_connector::clock::iso8601_utc;
-pub use vejas_connector::dlq::{dlq_unit_token, emit_to_dlq, ensure_dlq_stream, to_dlq, to_dlq_once};
+pub use vejas_connector::dlq::{dlq_unit_token, emit_to_dlq, ensure_dlq_stream, to_dlq, to_dlq_once, Died};
 pub use vejas_connector::pull::{ack_wait, fetch_round, hydrate_recent_with, subject_matches};
 pub use vejas_connector::trace_preview;
 

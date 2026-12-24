@@ -44,30 +44,36 @@ pub fn dlq_unit_token(unit: &str) -> String {
         .collect()
 }
 
+/// A message that died, as its letter records it.
+pub struct Died<'a> {
+    pub unit: &'a str,
+    /// Where the message came, or where the refused emit was going.
+    pub subject: &'a str,
+    pub attempts: i64,
+    pub error: &'a str,
+    pub payload: &'a [u8],
+    /// The version (content hash) that failed it (ADR-0021). Empty for
+    /// unversioned units.
+    pub version: &'a str,
+    pub trace: Option<&'a trace::Context>,
+    /// The stream sequence of the message that died ([`bus::Delivery::message`]),
+    /// which its replay names.
+    pub message: Option<u64>,
+    /// The durable consumer the unit read it with, whose filter a replay
+    /// checks still takes the subject.
+    pub consumer: &'a str,
+    /// When the stream stored it ([`bus::Delivery::stored`]), in nanoseconds.
+    pub stored: Option<i64>,
+    /// The key, headers, time and id the message came with, which its replay
+    /// sends back (ADR-0042, point 5).
+    pub carried: &'a Envelope,
+}
+
 /// Park one poison message in the DLQ as a death envelope. Returns Ok only when
 /// JetStream has stored it — the caller must ack the original only on Ok.
-/// `message`: the stream sequence of the message that died ([`bus::Delivery::message`]),
-/// which its replay names. `consumer`: the durable consumer the unit read it
-/// with, whose filter a replay checks still takes the subject. `carried`: the
-/// key, headers, time and id the message came with, which its replay sends
-/// back (ADR-0042, point 5).
-#[allow(clippy::too_many_arguments)]
-pub fn to_dlq(
-    js: &bus::JetStream,
-    unit: &str,
-    subject: &str,
-    attempts: i64,
-    last_error: &str,
-    payload: &[u8],
-    version: &str,
-    trace: Option<&trace::Context>,
-    message: Option<u64>,
-    consumer: &str,
-    carried: &Envelope,
-) -> Result<(), String> {
+pub fn to_dlq(js: &bus::JetStream, died: &Died) -> Result<(), String> {
     let _ = ensure_dlq_stream(js);
-    let letter = message_letter(unit, subject, attempts, last_error, payload, version, message, consumer, carried);
-    park(js, letter, unit, subject, attempts, version, trace, None).map(|_| ())
+    park(js, message_letter(died, epoch_secs()), died.unit, died.subject, died.attempts, died.version, died.trace, None).map(|_| ())
 }
 
 /// [`to_dlq`] under a fixed id, the letter's `Nats-Msg-Id` (ADR-0015,
@@ -75,99 +81,60 @@ pub fn to_dlq(
 /// keeps the first, only while its duplicate window lasts, 2 minutes on
 /// `VEJAS_DLQ`. Ok(false) when it dropped this one so: the letter is stored
 /// already, and it is not announced again.
-#[allow(clippy::too_many_arguments)]
-pub fn to_dlq_once(
-    js: &bus::JetStream,
-    unit: &str,
-    subject: &str,
-    attempts: i64,
-    last_error: &str,
-    payload: &[u8],
-    version: &str,
-    trace: Option<&trace::Context>,
-    message: Option<u64>,
-    consumer: &str,
-    carried: &Envelope,
-    id: &str,
-) -> Result<bool, String> {
+pub fn to_dlq_once(js: &bus::JetStream, died: &Died, id: &str) -> Result<bool, String> {
     let _ = ensure_dlq_stream(js);
-    let letter = message_letter(unit, subject, attempts, last_error, payload, version, message, consumer, carried);
-    park(js, letter, unit, subject, attempts, version, trace, Some(id))
+    park(js, message_letter(died, epoch_secs()), died.unit, died.subject, died.attempts, died.version, died.trace, Some(id))
+}
+
+/// What every letter of a whole message holds, written at `now`.
+fn letter_of(died: &Died, now: u64) -> Value {
+    let stored = died.stored.and_then(|nanos| u64::try_from(nanos / 1_000_000_000).ok());
+    let mut letter = serde_json::json!({
+        "original_subject": died.subject,
+        "unit": died.unit,
+        "attempts": died.attempts,
+        "first_seen": stored.unwrap_or(now),
+        "dead_at": now,
+        "last_error": died.error,
+        // The version that failed it: "this died under v1 — does it still
+        // fail under the current version?"
+        "version": died.version,
+        // The message as text, replayed as it is when it is UTF-8, so JSON
+        // and non-JSON alike re-inject faithfully; the panel pretty-prints it
+        // if JSON.
+        "payload": String::from_utf8_lossy(died.payload),
+    });
+    // bytes that are no text are kept whole beside it, and replayed
+    if std::str::from_utf8(died.payload).is_err() {
+        letter["payload_base64"] = bus::base64(died.payload).into();
+    }
+    if !died.carried.is_empty() {
+        letter["carried"] = died.carried.to_kept();
+    }
+    letter
 }
 
 /// The letter of a message that died, as [`to_dlq`] parks it.
-#[allow(clippy::too_many_arguments)]
-fn message_letter(
-    unit: &str,
-    subject: &str,
-    attempts: i64,
-    last_error: &str,
-    payload: &[u8],
-    version: &str,
-    message: Option<u64>,
-    consumer: &str,
-    carried: &Envelope,
-) -> Value {
-    let now = epoch_secs();
-    let mut envelope = serde_json::json!({
-        "original_subject": subject,
-        "unit": unit,
-        "attempts": attempts,
-        "first_seen": now,
-        "dead_at": now,
-        "last_error": last_error,
-        // The version (content hash) that failed this message (ADR-0021). Empty
-        // for unversioned units. So a replay after a promote to v2 is legible:
-        // "this died under v1 — does it still fail under the current version?"
-        "version": version,
-        // Raw text of the original message — replayed verbatim, so JSON and
-        // non-JSON alike re-inject faithfully; the panel pretty-prints it if JSON.
-        "payload": String::from_utf8_lossy(payload),
-        // The message that died, which its replay names (bus::REPLAY_OF): the
-        // events ring reads the letter and its second chance as one message.
-        "original_seq": message,
-        // The durable the unit read it with: a replay goes ahead only while its
-        // filter still takes `original_subject` (ADR-0015 Amendment C).
-        "consumer": consumer,
-    });
-    if !carried.is_empty() {
-        envelope["carried"] = carried.to_kept();
-    }
-    envelope
+fn message_letter(died: &Died, now: u64) -> Value {
+    let mut letter = letter_of(died, now);
+    // The message that died, which its replay names (bus::REPLAY_OF): the
+    // events ring reads the letter and its second chance as one message.
+    letter["original_seq"] = died.message.into();
+    // The durable the unit read it with: a replay goes ahead only while its
+    // filter still takes `original_subject` (ADR-0015 Amendment C).
+    letter["consumer"] = died.consumer.into();
+    letter
 }
 
 /// Park an emit that a stream refused, when no redelivery of the message
 /// behind it could send it again: the alert of a detect unit, whose engine has
 /// taken that message in. `subject` is where the emit was going, and its
 /// replay publishes it there, for every reader, not for the unit alone.
-#[allow(clippy::too_many_arguments)]
-pub fn emit_to_dlq(
-    js: &bus::JetStream,
-    unit: &str,
-    subject: &str,
-    last_error: &str,
-    payload: &[u8],
-    version: &str,
-    trace: Option<&trace::Context>,
-    carried: &Envelope,
-) -> Result<(), String> {
+pub fn emit_to_dlq(js: &bus::JetStream, died: &Died) -> Result<(), String> {
     let _ = ensure_dlq_stream(js);
-    let now = epoch_secs();
-    let mut envelope = serde_json::json!({
-        "original_subject": subject,
-        "unit": unit,
-        "attempts": 1,
-        "first_seen": now,
-        "dead_at": now,
-        "last_error": last_error,
-        "version": version,
-        "payload": String::from_utf8_lossy(payload),
-        "emit": true,
-    });
-    if !carried.is_empty() {
-        envelope["carried"] = carried.to_kept();
-    }
-    park(js, envelope, unit, subject, 1, version, trace, None).map(|_| ())
+    let mut letter = letter_of(died, epoch_secs());
+    letter["emit"] = true.into();
+    park(js, letter, died.unit, died.subject, died.attempts, died.version, died.trace, None).map(|_| ())
 }
 
 /// Park what is known of a message whose body is not kept: one a source could
@@ -234,19 +201,64 @@ fn unkept_letter(
     })
 }
 
+/// The text a letter keeps beside its bytes when both do not fit.
+const BEGINNING: usize = 1024;
+
+fn floor(text: &str, mut at: usize) -> usize {
+    at = at.min(text.len());
+    while !text.is_char_boundary(at) {
+        at -= 1;
+    }
+    at
+}
+
+/// A letter and its JSON within `limit` bytes. Bytes that are no text are
+/// kept whole for as long as they fit, beside the beginning of the text when
+/// the whole text does not. Past that the letter is `cut`: the text is what
+/// fits of it, to be read and not replayed, and the bytes are not there.
+fn fitted(mut letter: Value, limit: usize) -> Result<(Value, Vec<u8>), String> {
+    let written = |letter: &Value| serde_json::to_vec(letter).map_err(|e| e.to_string());
+    let mut body = written(&letter)?;
+    if body.len() > limit && letter.get("payload_base64").is_some() {
+        let text = letter["payload"].as_str().unwrap_or_default().to_string();
+        letter["payload"] = text[..floor(&text, BEGINNING)].into();
+        body = written(&letter)?;
+        if body.len() > limit {
+            if let Some(fields) = letter.as_object_mut() {
+                fields.remove("payload_base64");
+            }
+            letter["payload"] = text.into();
+            letter["cut"] = true.into();
+            body = written(&letter)?;
+        }
+    }
+    while body.len() > limit {
+        let text = letter["payload"].as_str().unwrap_or_default();
+        if text.is_empty() {
+            return Err(format!("a letter of {} bytes without its payload is over the server's limit", body.len()));
+        }
+        // escaping may make the text take more room in the letter than its bytes
+        let keep = floor(text, text.len() * (limit - limit / 10) / body.len());
+        let cut = text[..keep].to_string();
+        letter["payload"] = cut.into();
+        letter["cut"] = true.into();
+        body = written(&letter)?;
+    }
+    Ok((letter, body))
+}
+
 /// Store a letter in the DLQ and announce it. The trace the message died in
 /// (ADR-0034): a replay continues it, so the death and the second chance read
-/// as one story. Never at the cost of the letter: if its 70 bytes push the
-/// envelope past the server's limit, the letter goes without it. Nor does a
-/// payload near that limit cost the letter: it is cut until the letter fits,
-/// and the letter says so, since what it holds can be read but not replayed.
+/// as one story. Never at the cost of the letter: if its headers push the
+/// letter past the server's limit, it goes without them. Nor does a payload
+/// near that limit cost the letter ([`fitted`]).
 /// `id`, when given, is the letter's `Nats-Msg-Id`, and the limit leaves it
 /// room. Ok(false) when the stream dropped the letter for a duplicate of one
 /// with that id: nothing is announced then.
 #[allow(clippy::too_many_arguments)]
 fn park(
     js: &bus::JetStream,
-    mut envelope: Value,
+    letter: Value,
     unit: &str,
     subject: &str,
     attempts: i64,
@@ -256,26 +268,15 @@ fn park(
 ) -> Result<bool, String> {
     let headers = Envelope { id: id.map(str::to_string), ..Envelope::default() };
     let limit = js.room(&headers);
-    let mut body = serde_json::to_vec(&envelope).map_err(|e| e.to_string())?;
-    while body.len() > limit {
-        let text = envelope["payload"].as_str().unwrap_or_default();
-        if text.is_empty() {
-            return Err(format!("a letter of {} bytes without its payload is over the server's limit", body.len()));
-        }
-        // escaping may make the text take more room in the letter than its bytes
-        let mut keep = text.len() * (limit - limit / 10) / body.len();
-        while !text.is_char_boundary(keep) {
-            keep -= 1;
-        }
-        let cut = text[..keep].to_string();
-        envelope["payload"] = cut.into();
-        envelope["cut"] = true.into();
-        body = serde_json::to_vec(&envelope).map_err(|e| e.to_string())?;
-    }
+    let (mut letter, mut body) = fitted(letter, limit)?;
     if let Some(t) = trace {
-        envelope["traceparent"] = t.traceparent().into();
-        let traced = serde_json::to_vec(&envelope).map_err(|e| e.to_string())?;
-        if traced.len() <= limit {
+        for (name, value) in [("traceparent", Some(t.traceparent())), ("tracestate", t.state.clone())] {
+            let Some(value) = value else { continue };
+            letter[name] = value.into();
+            let traced = serde_json::to_vec(&letter).map_err(|e| e.to_string())?;
+            if traced.len() > limit {
+                break;
+            }
             body = traced;
         }
     }
@@ -423,6 +424,69 @@ fn announce_dead_letter(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn died<'a>(payload: &'a [u8], carried: &'a Envelope) -> Died<'a> {
+        Died {
+            unit: "flow:a",
+            subject: "vx.in",
+            attempts: 5,
+            error: "boom",
+            payload,
+            version: "v1",
+            trace: None,
+            message: Some(7),
+            consumer: "flow_a",
+            stored: Some(900_000_000_123),
+            carried,
+        }
+    }
+
+    #[test]
+    fn a_payload_that_is_no_text_is_kept_whole_while_it_fits() {
+        let bytes = [b'M', 0xfc, b'l', b'l'].repeat(1000);
+        let none = Envelope::default();
+        let letter = message_letter(&died(&bytes, &none), 1000);
+        assert_eq!((letter["first_seen"].as_u64(), letter["dead_at"].as_u64()), (Some(900), Some(1000)));
+        let whole = bus::base64(&bytes);
+        // room for both
+        let (kept, _) = fitted(letter.clone(), 100_000).unwrap();
+        assert_eq!(kept["payload_base64"], whole.as_str());
+        assert_eq!(kept["payload"], String::from_utf8_lossy(&bytes).as_ref());
+        // room for the bytes and the beginning of the text
+        let (kept, body) = fitted(letter.clone(), 8000).unwrap();
+        assert!(body.len() <= 8000);
+        assert_eq!(kept["payload_base64"], whole.as_str());
+        assert!(kept["payload"].as_str().unwrap().len() <= BEGINNING && kept.get("cut").is_none());
+        // room for neither: cut, to be read and not replayed
+        let (kept, body) = fitted(letter, 3000).unwrap();
+        assert!(body.len() <= 3000);
+        assert!(kept.get("payload_base64").is_none() && kept["cut"] == true);
+        assert!(kept["payload"].as_str().unwrap().len() > BEGINNING);
+    }
+
+    #[test]
+    fn a_text_payload_is_the_letter_s_alone() {
+        let none = Envelope::default();
+        let letter = message_letter(&died("Straße".as_bytes(), &none), 1000);
+        assert_eq!(letter["payload"], "Straße");
+        assert!(letter.get("payload_base64").is_none() && letter.get("carried").is_none());
+    }
+
+    #[test]
+    fn a_header_given_twice_keeps_each_value_in_the_letter() {
+        let both = [("X-Tag".to_string(), "a".to_string()), ("X-Tag".to_string(), "b".to_string())];
+        let carried = Envelope {
+            headers: vec![("X-One".into(), "1".into()), ("X-Tag".into(), "a, b".into())],
+            repeats: both.to_vec(),
+            ..Envelope::default()
+        };
+        let kept = message_letter(&died(b"x", &carried), 1000)["carried"].clone();
+        assert_eq!(kept["headers"], serde_json::json!({"X-One": "1", "X-Tag": "a, b"}));
+        assert_eq!(kept["repeats"], serde_json::json!([["X-Tag", "a"], ["X-Tag", "b"]]));
+        let back = Envelope::from_kept(&kept);
+        assert_eq!(back, carried);
+        assert_eq!(back.each_header(), [("X-One".to_string(), "1".to_string()), both[0].clone(), both[1].clone()]);
+    }
 
     fn letter(pending: &mut HashMap<String, DlqAnnouncement>, unit: &str) {
         let a = pending.entry(unit.to_string()).or_default();

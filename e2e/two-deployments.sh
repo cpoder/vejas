@@ -126,7 +126,7 @@ l = json.load(sys.stdin)["dead_letters"]
 print(len(l), *[x["original_subject"] for x in l])'
 }
 has() { [ "$(letters "$1")" = "$2" ]; }
-purge() { curl -s -m 5 -X POST -H 'Content-Type: application/json' -d '{}' "${HTTP[$1]}/dlq/purge" > /dev/null; }
+purge() { curl -s -m 5 -X POST -H 'Content-Type: application/json' -d '{"all":true}' "${HTTP[$1]}/dlq/purge" > /dev/null; }
 promote() { curl -s -m 10 -X POST -H 'Content-Type: application/json' \
   -d '{"file":"packages/shop/flows/mark.vjs","name":"LEVEL","key":"-","value":2}' "${HTTP[$1]}/surface/set" | matches '"versioned":true'; }
 # mark STREAM ROOT KEY: publish the key, and print what the flow said of it

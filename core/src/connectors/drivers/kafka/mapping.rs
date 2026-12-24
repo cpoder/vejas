@@ -181,6 +181,7 @@ impl Mapping<'_> {
             null: value.is_none(),
             payload: value.map(Bytes::from).unwrap_or_default(),
             envelope: Envelope {
+                repeats: Vec::new(),
                 key,
                 headers: carried,
                 time,

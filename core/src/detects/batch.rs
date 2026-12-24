@@ -219,7 +219,19 @@ fn letter_of_a_panic(
     if guard.message.refusals(seq) == 0 {
         metrics::observe(&handle.spec.name, false, 0, 0.0);
     }
-    let stored = match letter_once(&js, &handle.spec.name, &msg.subject, i64::from(panics), &err, &msg.data, &version, Some(&carried), msg.delivery().map(|d| d.message()), &consumer, &msg.envelope(), &letter_id(&handle.spec.name, &version, &stream, mark)) {
+    let stored = match letter_once(&js, &connectors::Died {
+        unit: &handle.spec.name,
+        subject: &msg.subject,
+        attempts: i64::from(panics),
+        error: &err,
+        payload: &msg.data,
+        version: &version,
+        trace: Some(&carried),
+        message: msg.delivery().map(|d| d.message()),
+        consumer: &consumer,
+        stored: msg.delivery().and_then(|d| d.stored),
+        carried: &msg.envelope(),
+    }, &letter_id(&handle.spec.name, &version, &stream, mark)) {
         Ok(stored) => stored,
         Err(de) => {
             guard.message.refused(seq);
@@ -363,7 +375,19 @@ fn letter(
         at.letters.keep(mark, msg, err.to_string(), carried.clone(), taken_in);
         return false;
     }
-    let written = letter_once(js, name, &msg.subject, delivered, err, &msg.data, version, Some(carried), msg.delivery().map(|d| d.message()), &begun.consumer, &msg.envelope(), &letter_id(name, version, stream, mark));
+    let written = letter_once(js, &connectors::Died {
+        unit: name,
+        subject: &msg.subject,
+        attempts: delivered,
+        error: err,
+        payload: &msg.data,
+        version,
+        trace: Some(carried),
+        message: msg.delivery().map(|d| d.message()),
+        consumer: &begun.consumer,
+        stored: msg.delivery().and_then(|d| d.stored),
+        carried: &msg.envelope(),
+    }, &letter_id(name, version, stream, mark));
     match written {
         Ok(stored) => {
             if stored {
