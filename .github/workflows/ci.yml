@@ -129,6 +129,16 @@ jobs:
           n=$(grep -c -a VEJAS_TEST_ core/target/release/vejas-runtime || true)
           [ "$n" = 0 ] || { echo "the release build holds a test fault"; exit 1; }
 
+      # Kept a week: who reads a pull request tries its runtime without a
+      # build of their own.
+      - name: Keep the runtime that this run built
+        uses: actions/upload-artifact@v4
+        with:
+          name: vejas-runtime
+          path: core/target/release/vejas-runtime
+          if-no-files-found: error
+          retention-days: 7
+
       # In one process, sets in place go through a stream of gets
       # (core/src/secrets.rs), in a release build: there the gets come close
       # enough on each other's heels to keep the file shared from one to the
