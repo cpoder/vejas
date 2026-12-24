@@ -158,10 +158,12 @@ for run in 1 2 3 4 5 6; do
   eventually 60 is_called /pay/stuck "$run" || bad "no run $run"
   kill_rt
 done
-[ -z "$(letter flow:pay)" ] || bad "a letter before the last run ended"
+# the runtime is down: the queue still holds the quote's letter alone
+ask STREAM.INFO.TRUNS_DLQ | python3 -c 'import json,sys; sys.exit(0 if json.load(sys.stdin)["state"]["messages"] == 1 else 1)' \
+  || bad "a letter before the sixth run ended"
 start_rt
 eventually 60 has_letter flow:pay && ok "a dead letter" || bad "no letter"
-letter flow:pay | matches -F '5 run 5 of it began and did not end' && ok "it says what is known" || bad "letter: $(letter flow:pay)"
+letter flow:pay | matches -F '5 at least 5 runs of it began, and the last did not end' && ok "it says what is known" || bad "letter: $(letter flow:pay)"
 eventually 30 is_stored vxr.paid 3 && ok "the orders behind it are out" || bad "paid: $(stored vxr.paid)"
 [ "$(called /pay/stuck)" = 6 ] && ok "not run again" || bad "$(called /pay/stuck) runs"
 [ "$(called /pay/second)" = 1 ] && [ "$(called /pay/third)" = 1 ] && ok "once each" || bad "second or third ran twice"

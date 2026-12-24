@@ -451,8 +451,9 @@ the demo, of the book and of the e2e suites give the results they gave.
   counts the runs of a message, not its deliveries: a message that comes back
   gets a mark before its run, in the bucket `<stream>_RUNS`, and after five
   runs marked, with the message still there, it is a dead letter and is not
-  run again: `run 5 of it began and did not end: …`. The run of a first
-  delivery is marked when it fails, not when it ends the process. A delivery
+  run again: `at least 5 runs of it began, and the last did not end: …`. The
+  run of a first delivery is marked when it fails, not when it ends the
+  process. A delivery
   that never ran (given back by a reload or a stop) counts for nothing:
   `ATTEMPTS`, the delivery a `catch` waits for, the fifth that makes a dead
   letter and the letter's `attempts` go by runs. A message held for a system

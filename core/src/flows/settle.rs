@@ -222,7 +222,7 @@ pub(crate) fn letter_unended(
     runs: i64,
     settled: &mut Settled,
 ) {
-    let err = format!("run {runs} of it began and did not end: the process stopped, or was stopped, during it");
+    let err = format!("at least {runs} runs of it began, and the last did not end: the process stopped, or was stopped, during it");
     let refused = unit.runs.refusals(mark.seq);
     if !letter_unrun(unit, stream, msg, mark, runs, err, refused, settled) {
         unit.runs.refused(mark.seq);

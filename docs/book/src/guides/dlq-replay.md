@@ -41,10 +41,12 @@ most: how many runs of it began. The mark goes once the message is
 acknowledged. The five tries, `ATTEMPTS`, the delivery a `catch` waits for and
 the letter's `attempts` go by that count. After five runs marked, with the
 message still there, the flow writes its letter without running it:
-`run 5 of it began and did not end: the process stopped, or was stopped, during
-it`. This is what becomes of a message whose run ends the process, for want of
-memory for instance. The run of a first delivery is marked only when it fails,
-so such a message is run six times in all. A run that a stop cuts
+`at least 5 runs of it began, and the last did not end: the process stopped, or
+was stopped, during it`. This is what becomes of a message whose run ends the
+process, for want of memory for instance. The run of a first delivery is marked
+only when it fails, so the process may stop six times on one message before it
+is a letter. Meanwhile its flow waits, as the message comes back first and runs
+alone, while the other flows run. A run that a stop cuts
 (`VEJAS_STOP_SECS`) began, and counts. A message held while a system is down
 counts no run for its hold. When the bucket does not answer, the message waits
 2 s at most for it, runs, and is counted by its deliveries. Sinks count
