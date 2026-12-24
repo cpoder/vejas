@@ -1,4 +1,5 @@
-//! The exec drivers: exec-source, exec-sink, exec-stream-source and exec-rpc.
+//! The exec drivers: exec-source, exec-sink and exec-stream-source (`exec-rpc`
+//! is in `exec_rpc`).
 
 use std::io::Read;
 use std::process::{Command, ExitStatus, Stdio};
@@ -31,7 +32,7 @@ const READ_TO_SHOW: usize = 4096;
 
 /// The start of a line, for an error: masked as the record masks a text
 /// (ADR-0017), then cut. `cut`: `line` is already only its start.
-fn excerpt(line: &[u8], cut: bool) -> String {
+pub(super) fn excerpt(line: &[u8], cut: bool) -> String {
     let read = &line[..line.len().min(READ_TO_SHOW)];
     let text = crate::record::shown().text(&String::from_utf8_lossy(read), cut || read.len() < line.len());
     let mut end = text.len().min(SHOWN);
@@ -604,127 +605,6 @@ impl Driver for ExecStreamSource {
             }
         }
         Ok(())
-    }
-}
-
-// ───────────────────────── rpc: request/reply exec ─────────────────────────
-
-pub(super) struct ExecRpc;
-impl Driver for ExecRpc {
-    fn kind(&self) -> &'static str {
-        "rpc:exec"
-    }
-    fn about(&self) -> &'static str {
-        "Runs CMD as a long-running request/reply process (one JSON request per line on stdin -> one JSON reply per line on stdout) and serves it over NATS request/reply on REQUEST_SUBJECT — so MCP tools can drive an interactive connector like SAP (sap_list / sap_describe / sap_call). Keep REQUEST_SUBJECT OUTSIDE the vx.* JetStream subjects (e.g. \"vxrpc.sap\"). ENV = {\"KEY\": secret(\"…\")} is handed to the child environment (secrets never touch argv). One SAP logon is held open and requests are serialized. Config: CMD, REQUEST_SUBJECT, ENV (optional)."
-    }
-    fn run(&self, ctx: &Ctx) -> Result<(), String> {
-        use std::io::{BufRead, BufReader, Write};
-        use std::process::Stdio;
-
-        let cmd = ctx.config.str("CMD").ok_or("CMD required")?;
-        let subject = ctx
-            .config
-            .str("REQUEST_SUBJECT")
-            .ok_or("REQUEST_SUBJECT required")?;
-        if subject.starts_with(&format!("{}.", ctx.subj_root)) {
-            return Err(format!(
-                "REQUEST_SUBJECT must not be under {}.* (JetStream-captured); use e.g. vxrpc.sap",
-                ctx.subj_root
-            ));
-        }
-        let env = ctx.config.env_vars();
-        let nc = bus::connect(&ctx.nats_url)?;
-
-        // a return, an error's among them, drops the group and kills it
-        let mut child = Group::spawn(
-            shell(&cmd)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::inherit())
-                .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str()))),
-        )
-        .map_err(|e| e.to_string())?;
-        let mut stdin = child.child().stdin.take().ok_or("no child stdin")?;
-        let mut stdout = BufReader::new(child.child().stdout.take().ok_or("no child stdout")?);
-        // The process announces readiness with a first stdout line — consume it
-        // so it isn't mistaken for a reply.
-        let mut ready = String::new();
-        stdout.read_line(&mut ready).map_err(|e| e.to_string())?;
-        eprintln!("[{}] exec-rpc: `{cmd}` serving {subject}", ctx.name);
-
-        // Queue group (not a plain subscribe) so N clustered instances share the
-        // requests — exactly one answers each, load-balanced (ADR-0020). Each
-        // instance keeps its own child process (e.g. its own SAP logon).
-        let mut sub = nc.queue_subscribe(&subject, "vejas")?;
-        loop {
-            if !ctx.alive() {
-                child.stop();
-                return Ok(());
-            }
-            match sub.next_timeout(Duration::from_millis(300)) {
-                Ok(msg) => {
-                    // A dead letter's replay is for the JetStream consumer the
-                    // letter died in, never a request (ADR-0015 Amendment C).
-                    if msg.replay_for().is_some() {
-                        continue;
-                    }
-                    // One request line in, one reply line out (serialized).
-                    let mut req = msg.data.to_vec();
-                    req.push(b'\n');
-                    if stdin.write_all(&req).is_err() {
-                        return Err("child stdin closed".into());
-                    }
-                    let _ = stdin.flush();
-                    let mut line = String::new();
-                    match stdout.read_line(&mut line) {
-                        Ok(0) => return Err("child stdout closed".into()),
-                        Ok(_) => {
-                            let _ = msg.respond(line.trim().as_bytes());
-                            ctx.replied(&subject, line.trim().as_bytes());
-                        }
-                        Err(e) => return Err(e.to_string()),
-                    }
-                }
-                Err(_) => {
-                    // Idle timeout: notice if the child died so we restart.
-                    if let Some(code) = child.ended() {
-                        return Err(format!("child exited: {code:?}"));
-                    }
-                }
-            }
-        }
-    }
-    fn probe(&self, ctx: &Ctx) -> Result<String, String> {
-        use std::io::{BufRead, BufReader, Write};
-        use std::process::Stdio;
-        let cmd = ctx.config.str("CMD").ok_or("CMD required")?;
-        let env = ctx.config.env_vars();
-        // a return, an error's among them, drops the group and kills it
-        let mut child = Group::spawn(
-            shell(&cmd)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::inherit())
-                .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str()))),
-        )
-        .map_err(|e| e.to_string())?;
-        let mut stdin = child.child().stdin.take().ok_or("no child stdin")?;
-        let mut stdout = BufReader::new(child.child().stdout.take().ok_or("no child stdout")?);
-        let mut ready = String::new();
-        stdout.read_line(&mut ready).map_err(|e| e.to_string())?; // ready line
-        stdin
-            .write_all(b"{\"op\":\"ping\"}\n")
-            .map_err(|e| e.to_string())?;
-        let _ = stdin.flush();
-        let mut line = String::new();
-        stdout.read_line(&mut line).map_err(|e| e.to_string())?;
-        child.stop();
-        let v: Value = serde_json::from_str(line.trim()).map_err(|e| e.to_string())?;
-        if v.get("ok").and_then(|b| b.as_bool()).unwrap_or(false) {
-            Ok(format!("ping ok — {}", line.trim()))
-        } else {
-            Err(format!("ping failed: {}", line.trim()))
-        }
     }
 }
 
