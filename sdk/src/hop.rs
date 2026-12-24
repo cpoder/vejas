@@ -37,6 +37,11 @@ pub trait Host: Send + Sync {
     /// error; None once it can: that error is cleared if it is still the one
     /// said here. Default: nothing is shown.
     fn trouble(&self, _unit: &str, _why: Option<&str>) {}
+    /// A digest of the manifest the unit runs, which a schedule it keeps is
+    /// tied to. Default: none.
+    fn manifest(&self) -> &str {
+        ""
+    }
 }
 
 /// One hop a connector made: what is recorded of it.

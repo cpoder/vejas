@@ -29,6 +29,7 @@ mod drivers;
 mod host;
 mod http_client;
 mod process;
+mod schedule;
 mod slot;
 mod snapshots;
 

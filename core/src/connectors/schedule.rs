@@ -1,0 +1,263 @@
+//! The schedule of a unit that takes turns, a poll or a timer: kept on the
+//! bus, so that a restart, or another instance, goes on where it was.
+
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use serde_json::{json, Value};
+use vejas_connector::envelope::Envelope;
+use vejas_connector::offsets::OFFSET_BUCKET;
+use vejas_connector::publish_with;
+
+use crate::bus;
+use crate::connectors::drivers::key_token;
+use crate::connectors::Ctx;
+use crate::metrics::Kind;
+
+/// How often a wait looks at whether the unit is to stop.
+const LOOK_MS: u64 = 250;
+/// The longest pause between two tries of a message the bus does not take.
+const MOST_PAUSE: Duration = Duration::from_secs(30);
+
+/// When the first turn of a unit is due when the bus says nothing of one.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(super) enum First {
+    AtOnce,
+    AfterAnInterval,
+}
+
+/// When the next turn is due, in milliseconds since 1970: one interval after
+/// the `last` one was. When that is past, the latest time of the same beat
+/// that is not ahead, so one turn is due now however many were missed. Never
+/// more than one interval ahead of `now`, whatever `last` says.
+fn when(last: Option<u64>, now: u64, interval: u64, first: First) -> u64 {
+    let ahead = now.saturating_add(interval);
+    match last {
+        None if first == First::AtOnce => now,
+        None => ahead,
+        Some(last) => match last.saturating_add(interval) {
+            next if next > now => next.min(ahead),
+            _ => last + (now - last) / interval * interval,
+        },
+    }
+}
+
+/// When the turn after the one of `due` is, once that one is done: the first
+/// time of the same beat that is ahead of `now`, one interval away at most.
+fn after(due: u64, now: u64, interval: u64) -> u64 {
+    if due > now {
+        return now.saturating_add(interval);
+    }
+    due.saturating_add(((now - due) / interval + 1).saturating_mul(interval))
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+}
+
+pub(super) struct Schedule<'a> {
+    ctx: &'a Ctx,
+    js: &'a bus::JetStream,
+    bucket: Option<bus::Kv>,
+    /// The unit's key, among the offsets.
+    key: String,
+    /// What the unit's manifest says, as a digest: a record of another one is
+    /// no record of this schedule.
+    manifest: String,
+    interval: u64,
+    /// When the next turn is due.
+    next: u64,
+    /// The bus not answering is said once.
+    said: bool,
+}
+
+impl<'a> Schedule<'a> {
+    pub(super) fn open(ctx: &'a Ctx, js: &'a bus::JetStream, interval_secs: u64, first: First) -> Schedule<'a> {
+        let mut schedule = Schedule {
+            ctx,
+            js,
+            bucket: None,
+            key: format!("schedule.{}", key_token(&ctx.name)),
+            manifest: ctx.host.manifest().to_string(),
+            interval: interval_secs.max(1).saturating_mul(1000),
+            next: 0,
+            said: false,
+        };
+        let now = now_ms();
+        let kept = schedule.kept();
+        let unkept = matches!(kept, Ok(None));
+        let last = kept.unwrap_or_else(|why| {
+            schedule.unanswered(&why);
+            None
+        });
+        schedule.next = when(last, now, schedule.interval, first);
+        // a unit that waits for its first turn counts it from its first start,
+        // however often it is started again before it
+        if unkept && first == First::AfterAnInterval {
+            schedule.keep(now);
+        }
+        schedule
+    }
+
+    /// Wait for the next turn: when it was due, or None when the unit is to
+    /// stop.
+    pub(super) fn wait(&mut self) -> Option<u64> {
+        while self.ctx.alive() {
+            let now = now_ms();
+            // a clock that was set back does not put the turn off
+            self.next = self.next.min(now.saturating_add(self.interval));
+            if now >= self.next {
+                return Some(self.next + (now - self.next) / self.interval * self.interval);
+            }
+            thread::sleep(Duration::from_millis((self.next - now).min(LOOK_MS)));
+        }
+        None
+    }
+
+    /// The turn of `due` went through.
+    pub(super) fn done(&mut self, due: u64) {
+        self.next = after(due, now_ms(), self.interval);
+        self.keep(due);
+    }
+
+    fn bucket(&mut self) -> Result<&bus::Kv, String> {
+        if self.bucket.is_none() {
+            let config = bus::KvConfig { bucket: OFFSET_BUCKET.to_string(), history: 1, ..Default::default() };
+            self.bucket = Some(self.js.try_key_value(&config)?);
+        }
+        Ok(self.bucket.as_ref().expect("opened above"))
+    }
+
+    /// When the last turn of this manifest was due, if the bus keeps one.
+    fn kept(&mut self) -> Result<Option<u64>, String> {
+        let key = self.key.clone();
+        let kept = self.bucket()?.get(&key)?;
+        let record: Option<Value> = kept.and_then(|bytes| serde_json::from_slice(&bytes).ok());
+        Ok(record.filter(|r| r["manifest"] == self.manifest.as_str()).and_then(|r| r["due"].as_u64()))
+    }
+
+    fn keep(&mut self, due: u64) {
+        let key = self.key.clone();
+        let record = json!({"due": due, "manifest": self.manifest}).to_string();
+        if let Err(why) = self.bucket().and_then(|bucket| bucket.put(&key, record)) {
+            self.unanswered(&why);
+        }
+    }
+
+    fn unanswered(&mut self, why: &str) {
+        if !std::mem::replace(&mut self.said, true) {
+            eprintln!(
+                "[{}] the schedule is not kept, {OFFSET_BUCKET} does not answer ({why}): the turns go on, and a restart does not know of them all",
+                self.ctx.name
+            );
+        }
+    }
+}
+
+/// Publish what a turn brought, and try again, the same bytes and id, while
+/// the bus does not take it. False when the unit is to stop before it did.
+pub(super) fn publish_through(ctx: &Ctx, js: &bus::JetStream, subject: &str, bytes: &[u8], envelope: &Envelope) -> bool {
+    let mut pause = Duration::from_millis(500);
+    let mut said = false;
+    while let (_, Err(why)) = publish_with(&*ctx.host, &ctx.name, js, subject, bytes, None, Kind::Producer, envelope) {
+        if !std::mem::replace(&mut said, true) {
+            eprintln!("[{}] publish to {subject}: {why}; it is tried again until the bus takes it", ctx.name);
+        }
+        if !ctx.pause(pause) {
+            return false;
+        }
+        pause = (pause * 2).min(MOST_PAUSE);
+    }
+    true
+}
+
+/// Publish a page that was polled. One over the bus's size is that page's
+/// failure. False when the unit is to stop before the bus took it.
+pub(super) fn publish_page(ctx: &Ctx, js: &bus::JetStream, subject: &str, label: &str, bytes: &[u8]) -> bool {
+    // an id of its own, so that a try the bus took without saying so is not
+    // stored twice
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let envelope = Envelope { id: Some(format!("poll:{}:{nanos}", ctx.name)), ..Envelope::default() };
+    if !js.fits(bytes.len(), &envelope) {
+        let why = format!(
+            "{label}: a page of {} bytes, more than the bus takes ({} at most): ask for smaller pages",
+            grouped(bytes.len()),
+            grouped(js.room(&envelope))
+        );
+        eprintln!("[{}] {why}", ctx.name);
+        ctx.failed(subject, why);
+        return true;
+    }
+    publish_through(ctx, js, subject, bytes, &envelope)
+}
+
+/// `n` with its thousands apart: 1,048,576.
+fn grouped(n: usize) -> String {
+    let digits = n.to_string();
+    let mut grouped = String::new();
+    for (i, digit) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            grouped.push(',');
+        }
+        grouped.push(digit);
+    }
+    grouped
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// (the last turn's due time, now, interval, first) and when the next is.
+    #[test]
+    fn a_turn_is_due_on_its_beat_and_one_interval_away_at_most() {
+        use First::{AfterAnInterval as Waits, AtOnce};
+        const MAX: u64 = u64::MAX;
+        let rows: &[(Option<u64>, u64, u64, First, u64)] = &[
+            (None, 1_000, 60, AtOnce, 1_000),
+            (None, 1_000, 60, Waits, 1_060),
+            (Some(1_000), 1_000, 60, AtOnce, 1_060),
+            (Some(1_000), 1_001, 60, Waits, 1_060),
+            (Some(1_000), 1_059, 60, AtOnce, 1_060),
+            // past: due now, on the beat of the last one
+            (Some(1_000), 1_060, 60, Waits, 1_060),
+            (Some(1_000), 1_061, 60, Waits, 1_060),
+            (Some(1_000), 1_119, 60, AtOnce, 1_060),
+            // three intervals away give one turn
+            (Some(1_000), 1_180, 60, Waits, 1_180),
+            (Some(1_000), 1_199, 60, AtOnce, 1_180),
+            (Some(0), 1_000_000, 60, Waits, 999_960),
+            // a clock set back: one interval from now at most
+            (Some(2_000), 1_000, 60, Waits, 1_060),
+            (Some(2_000), 1_000, 60, AtOnce, 1_060),
+            (Some(1_030), 1_000, 60, Waits, 1_060),
+            (Some(1_000), 940, 60, Waits, 1_000),
+            // whatever the record says
+            (Some(MAX), 1_000, 60, Waits, 1_060),
+            (Some(MAX - 1), 1_000, 60, AtOnce, 1_060),
+            (Some(1_000), 1_000, MAX, Waits, MAX),
+            (None, 1_000, MAX, Waits, MAX),
+            (Some(0), MAX, 1, AtOnce, MAX),
+        ];
+        for &(last, now, interval, first, due) in rows {
+            assert_eq!(when(last, now, interval, first), due, "{last:?} at {now}, every {interval}, {first:?}");
+        }
+    }
+
+    #[test]
+    fn after_a_turn_the_next_is_the_first_of_its_beat_ahead() {
+        assert_eq!(after(1_000, 1_000, 60), 1_060);
+        assert_eq!(after(1_000, 1_059, 60), 1_060);
+        // a turn that took longer than the interval: those it covered are gone
+        assert_eq!(after(1_000, 1_060, 60), 1_120);
+        assert_eq!(after(1_000, 1_250, 60), 1_300);
+        // the clock was set back during the turn
+        assert_eq!(after(2_000, 1_000, 60), 1_060);
+        assert_eq!(after(u64::MAX - 1, u64::MAX, 60), u64::MAX);
+    }
+
+    #[test]
+    fn a_size_is_written_with_its_thousands_apart() {
+        assert_eq!([0, 999, 1_000, 1_048_576].map(grouped), ["0", "999", "1,000", "1,048,576"]);
+    }
+}
