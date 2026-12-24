@@ -439,8 +439,16 @@ impl Bus {
             bus: self.clone(),
             held: Vec::new(),
             stored: None,
+            stored_only: false,
             wait: BARRIER_WAIT,
         }
+    }
+
+    /// The same, for a source that counts what a stream stored and nothing
+    /// else: each publish waits for a stream's answer, and one to a subject
+    /// no stream stores is refused, as one that may clear.
+    pub fn batch_of_a_source(&self) -> Batch {
+        Batch { stored_only: true, ..self.batch() }
     }
 
     /// The same, for the emits of units: a publish to a subject a stream
@@ -454,6 +462,7 @@ impl Bus {
             bus: self.clone(),
             held: Vec::new(),
             stored: Some(format!("{root}.>")),
+            stored_only: false,
             wait: BARRIER_WAIT,
         }
     }
@@ -674,6 +683,8 @@ pub struct Batch {
     /// For the emits of units, the root's subjects (see [`Bus::batch_stored`]):
     /// a publish to a subject a stream stores waits for its answer.
     stored: Option<String>,
+    /// Every publish waits for a stream's answer ([`Bus::batch_of_a_source`]).
+    stored_only: bool,
     /// How long the stream has to answer a group of publishes.
     wait: Duration,
 }
@@ -829,6 +840,7 @@ impl Batch {
         };
         let (epoch, group_wait) = (link.epoch(), self.wait);
         let js = &self.bus.0.js;
+        let every = self.stored_only;
         let held = &mut self.held;
         wait(async {
             let mut answered = Answered::default();
@@ -840,7 +852,7 @@ impl Batch {
                 let stored = match known.iter().find(|(s, _)| *s == subject) {
                     Some((_, stored)) => *stored,
                     None => {
-                        let stored = stored_by_a_stream(&subject);
+                        let stored = every || stored_by_a_stream(&subject);
                         if known.len() < 64 {
                             known.push((subject.clone(), stored));
                         }
@@ -861,7 +873,7 @@ impl Batch {
                     };
                     answers.push((index, name, kept, answer));
                     if answers.len() >= ANSWERS_AT_ONCE {
-                        heard(&mut answers, &mut answered, group_wait).await?;
+                        heard(&mut answers, &mut answered, group_wait, every).await?;
                     }
                 } else {
                     plain = true;
@@ -874,7 +886,7 @@ impl Batch {
             if plain {
                 link.barrier_since(epoch).await?;
             }
-            heard(&mut answers, &mut answered, group_wait).await?;
+            heard(&mut answers, &mut answered, group_wait, every).await?;
             Ok(answered)
         })
     }
@@ -899,6 +911,7 @@ async fn heard(
     answers: &mut Vec<(usize, Subject, Bytes, jetstream::context::PublishAckFuture)>,
     answered: &mut Answered,
     within: Duration,
+    stored_only: bool,
 ) -> Result<(), String> {
     let waiting = async {
         for (index, subject, payload, answer) in answers.drain(..) {
@@ -906,7 +919,10 @@ async fn heard(
                 Ok(ack) if ack.duplicate => answered.duplicates.push(index),
                 Ok(_) => {}
                 Err(error) => {
-                    if let Some((error, lasting)) = refusal(error)? {
+                    // None: counted as read, which a source does not take
+                    // for stored
+                    let refused = refusal(error)?.or_else(|| stored_only.then(|| ("no stream stores this subject".into(), false)));
+                    if let Some((error, lasting)) = refused {
                         answered.refused.push(Refused { index, subject: subject.to_string(), error, lasting, payload });
                     }
                 }
@@ -2978,6 +2994,41 @@ impl Kv {
         wait(self.store.put(key, value)).map_err(|e| e.to_string())
     }
 
+    /// [`Kv::put`], with `headers` on the same write, which
+    /// [`Kv::last_with`] reads back.
+    pub fn put_with(&self, key: &str, value: impl AsRef<[u8]>, headers: &[(&str, &str)]) -> Result<u64, String> {
+        let mut sent = HeaderMap::new();
+        for (name, value) in headers {
+            sent.insert(*name, *value);
+        }
+        let payload = Bytes::copy_from_slice(value.as_ref());
+        let written = async { self.js.publish_with_headers(self.write_subject(key), sent, payload).await?.await };
+        wait(written).map(|ack| ack.sequence).map_err(|e| e.to_string())
+    }
+
+    /// The value of the key's last write, with its header `name` when it
+    /// carries one, as the stream's leader holds it: a direct get may be
+    /// answered by a replica that is behind. None when nothing was written
+    /// under the key, or its last write is a delete or a purge.
+    pub fn last_with(&self, key: &str, name: &str) -> Result<Option<(Bytes, Option<String>)>, String> {
+        let subject = format!("{}{key}", self.store.prefix);
+        match wait(self.store.stream.get_last_raw_message_by_subject(&subject)) {
+            Ok(write) if write.headers.get("KV-Operation").is_some() => Ok(None),
+            Ok(write) => {
+                let header = write.headers.get(name).map(|value| value.as_str().to_string());
+                Ok(Some((write.payload, header)))
+            }
+            Err(e) if e.kind() == jetstream::stream::LastRawMessageErrorKind::NoMessageFound => Ok(None),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    /// The subject async-nats writes a key on: the runtime's buckets are
+    /// under the default API prefix, with no domain.
+    fn write_subject(&self, key: &str) -> String {
+        format!("{}{key}", self.store.put_prefix.as_deref().unwrap_or(&self.store.prefix))
+    }
+
     /// Atomic create-if-absent: a deleted key counts as absent. The revision
     /// comes back; a key that exists is an error.
     pub fn create(&self, key: &str, value: impl AsRef<[u8]>) -> Result<u64, String> {
@@ -3034,9 +3085,7 @@ impl Kv {
     /// [`Kv::delete_answered`] write them. Its revision comes back; when it
     /// was not written, whether the bus answered ([`KvUnwritten`]).
     pub fn write_with(&self, key: &str, value: Option<&[u8]>, expected: u64, headers: &[(&str, &str)]) -> Result<u64, KvUnwritten> {
-        // the subject async-nats writes the key on: the runtime's buckets are
-        // under the default API prefix, with no domain
-        let subject = format!("{}{key}", self.store.put_prefix.as_deref().unwrap_or(&self.store.prefix));
+        let subject = self.write_subject(key);
         let mut sent = HeaderMap::new();
         sent.insert("Nats-Expected-Last-Subject-Sequence", expected.to_string().as_str());
         if value.is_none() {
@@ -5430,6 +5479,49 @@ pub(crate) mod live {
         // not the key's last
         assert!(kv.write_with("k", None, value, &named("m2")).unwrap_err().answered);
         assert_eq!(kv.last("k").unwrap().unwrap().revision, plain);
+    }
+
+    #[test]
+    #[ignore]
+    fn the_last_write_of_a_key_gives_its_value_and_its_header() {
+        let server = Server::start();
+        let js = connect(&server.url()).unwrap().jetstream();
+        let kv = js.key_value(&KvConfig { bucket: "P".into(), history: 1, ..Default::default() }).unwrap();
+        let last = |key| kv.last_with(key, "Vejas-Log").unwrap().map(|(value, name)| (value.to_vec(), name));
+        assert_eq!(last("k"), None);
+        kv.put_with("k", "5", &[("Vejas-Log", "c/1")]).unwrap();
+        assert_eq!(last("k"), Some((b"5".to_vec(), Some("c/1".into()))));
+        // the value is the value, to one that reads no header
+        assert_eq!(kv.get("k").unwrap().as_deref(), Some(&b"5"[..]));
+        // a write without the header, and another key's with it
+        kv.put("k", "6").unwrap();
+        kv.put_with("other", "1", &[("Vejas-Log", "c/2")]).unwrap();
+        assert_eq!(last("k"), Some((b"6".to_vec(), None)));
+        // a delete marker is no write of a value
+        kv.delete("k").unwrap();
+        assert_eq!(last("k"), None);
+    }
+
+    #[test]
+    #[ignore]
+    fn a_batch_of_a_source_takes_nothing_for_stored_that_no_stream_stores() {
+        let server = Server::start();
+        let bus = connect(&server.url()).unwrap();
+        let mut batch = bus.batch_of_a_source();
+        batch.publish("s.one", "1").unwrap();
+        let refused = batch.confirm_each().unwrap();
+        assert_eq!(refused.len(), 1);
+        assert_eq!((refused[0].error.as_str(), refused[0].lasting), ("no stream stores this subject", false));
+        // one that a service answers on the subject is no more stored
+        let mut service = bus.subscribe("s.one").unwrap();
+        let answers = std::thread::spawn(move || service.next_timeout(Duration::from_secs(5)).unwrap().respond("ok").unwrap());
+        batch.publish("s.one", "2").unwrap();
+        assert_eq!(batch.confirm_each().unwrap().len(), 1);
+        answers.join().unwrap();
+        // a stream stores it, known to the bus or not
+        bus.jetstream().add_stream(&StreamConfig::bus("S", "s")).unwrap();
+        batch.publish("s.one", "3").unwrap();
+        assert!(batch.confirm_each().unwrap().is_empty());
     }
 
     #[test]

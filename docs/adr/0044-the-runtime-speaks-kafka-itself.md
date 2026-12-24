@@ -207,6 +207,47 @@ The copy lives in `third_party/rskafka`, and the runtime takes it through
   take the same leases for their slices when they run on several instances
   (ADR-0031 point 6).
 
+**Amendment (2026-12-24), an offset names the log it belongs to:**
+
+- **A unit's offsets belong to one log**, one topic of one cluster, named by
+  the cluster's id and the topic's id as the broker says them. Two names are
+  of two logs when both say a cluster's id and they differ, or both say a
+  topic's id and they differ; what one of them does not say is not compared
+  (a broker before Kafka 2.8 gives no topic id). The client asks for metadata
+  up to version 12 (point 1).
+- **A commit carries the name** in the header `Vejas-Log: <cluster
+  id>/<topic id in hexadecimal>` of its write. The value stays the bare
+  number, and a value written without the header, by hand or by an earlier
+  build, is read on from and gets the name at once.
+- **At a partition's start** the broker is asked for the name. A commit of a
+  topic made again since starts at the earliest record, whatever `START`
+  says. One of another cluster is a first start on it, by `START`. A value
+  that is no offset holds the partition, which says the key and the value,
+  and reads it again until it is one. The unit never starts from the
+  beginning for a value it cannot read.
+- **The first start's key holds the name too.** When it is of another log it
+  is replaced by compare-and-set, once for all the instances: no offsets for
+  a topic made again, the offsets of that moment for another cluster under
+  `START=latest`. The instance whose write wins says the event
+  `log_changed`.
+- **Offsets lost under a unit that runs** (the bucket gone). Under
+  `START=latest` the run writes where each partition was, where no commit is,
+  before it ends, and the next run goes on there. Under `earliest` it writes
+  nothing, and the topic is read again. Either is the event `offsets_lost`. A
+  record of the first start that only lacks the name stands as it is while
+  the bucket takes no write.
+- **While a unit runs**, its reading of the metadata every 30 s compares the
+  name, and a partition asks for it again when the broker says its offset is
+  out of range or that it does not know the topic. Another name ends the
+  unit's run, and the next one follows the rules above. Its commits carry the
+  name read at its start: what was read in between comes twice, and nothing
+  is skipped.
+- **Only what a stream stored is committed.** A record whose subject no
+  stream stores holds its partition, and the unit makes the runtime's stream
+  when it is gone.
+- **Not seen:** a log an election outside the in-sync replicas cut back, and
+  that has grown past the commit again, keeps its name.
+
 **Amendment A (2026-12-02), after the two reviews of step 2:**
 
 - **A part given up for failing moves, and stays moved.** The instance that

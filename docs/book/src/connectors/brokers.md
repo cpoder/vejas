@@ -85,6 +85,37 @@ Operational notes that matter:
   A null `traceparent` or `tracestate` gives no trace context. A reserved
   name (`Nats-*`, `Vejas-*`) and a binary value stay in Kafka too, named by
   the hop.
+- **The log a `kafka-in` offset belongs to** (ADR-0044, point 2). A commit
+  in `VEJAS_OFFSETS` is the next offset to read, a whole number, and the
+  header `Vejas-Log` of its write names the cluster's id and the topic's id.
+  - A topic deleted and made again is read from its earliest record,
+    whatever `START` says, and the unit says the event `log_changed`. While
+    the unit runs it sees that within 30 s, and starts again: records read
+    in between may be read twice, and none is skipped.
+  - When `BROKERS` names another cluster, the unit takes a first start on
+    it: `START=latest` begins at the offsets of that moment, `earliest` at
+    the first records. It says `log_changed` too.
+  - To go on from an offset you choose, stop the unit on every instance that
+    runs it, then `nats kv put VEJAS_OFFSETS
+    'kafka.connector=3Aorders_in.orders.0' 5`, and start it again. A value
+    written so names no log: it is taken for the topic in front, and gets
+    its name. A value that is no whole number holds the partition, which
+    says it in `last_error`, and the unit goes on once it is one.
+  - A broker before Kafka 2.8 gives no topic id, so a topic made again there
+    is met only when the new log is shorter than the commit.
+  - A log that an election outside the in-sync replicas cut back, and that
+    has grown past the commit again, is not seen: its name is the same.
+- **A `kafka-in` subject must be stored by a stream.** A record whose
+  subject no stream stores holds its partition, and its offset is not
+  committed. The runtime's stream is made again when it is gone, and a unit
+  whose buckets are gone from the bus starts again, which makes them. A bus
+  that came back empty has lost the offsets. A unit that was running goes on
+  where it was under `START=latest`, and reads the topic again from its
+  earliest record under `START=earliest`; either is the event `offsets_lost`,
+  and several instances may each read a few records again. A unit that starts
+  afterwards takes a first start.
+- **A record that fits the bus only without its headers** goes without them,
+  and its hop names each.
 - **A `kafka-in` partition that cannot be read**, for want of a leader for
   one, is tried again until it can. After 10 s of that the unit's
   `last_error` in `/topology` says `partition 1 is not read:` with the
@@ -115,7 +146,8 @@ Operational notes that matter:
   the MCP tool, connects, logs in and reads the topic's metadata, then says
   for each partition where its commit in `VEJAS_OFFSETS` stands: within the
   log with how far behind, below the log start with the records lost to
-  retention, past the high watermark, or not committed yet. A wrong
+  retention, past the high watermark, of another log, a value
+  that is no offset, or not committed yet. A wrong
   password, a missing topic and a broker that does not answer each fail
   with their own message, after one try. The probe commits nothing, joins
   no consumer group, takes no lease and makes no topic or bucket, so it

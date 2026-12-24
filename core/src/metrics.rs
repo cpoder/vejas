@@ -123,6 +123,13 @@ pub fn kafka(unit: &str, change: impl FnOnce(&mut Kafka)) {
     change(map.entry(unit.to_string()).or_default().kafka.get_or_insert_with(Default::default));
 }
 
+/// A run of a kafka unit starts on fresh counts, of its kind (`out`): a unit
+/// changed by a reload may have been of the other one. The refused logins are
+/// kept: each ends a run, and they are counted across them.
+pub fn kafka_run(unit: &str, out: bool, topic: &str) {
+    kafka(unit, |k| *k = Kafka { out, topic: topic.to_string(), auth_errors: k.auth_errors, ..Kafka::default() });
+}
+
 /// A kafka-in or kafka-out unit's counts as they stand, for the topology.
 pub fn kafka_of(unit: &str) -> Option<Kafka> {
     units().get(unit).and_then(|u| u.kafka.as_deref().cloned())
@@ -1249,6 +1256,19 @@ pub(crate) fn json_string(out: &mut String, s: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_run_of_a_kafka_unit_starts_on_fresh_counts_of_its_kind() {
+        let unit = "connector:changed";
+        kafka_run(unit, true, "t");
+        kafka(unit, |k| {
+            k.records_out = 3;
+            k.auth_errors = 1;
+        });
+        kafka_run(unit, false, "u");
+        let k = kafka_of(unit).unwrap();
+        assert_eq!((k.out, k.topic.as_str(), k.records_out, k.auth_errors), (false, "u", 0, 1));
+    }
 
     #[test]
     fn each_outcome_of_the_agents_calls_is_counted() {

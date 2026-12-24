@@ -222,7 +222,16 @@ impl Fetch<'_> {
             let hop = trace::Hop::begin(mapped.incoming.take());
             bytes += mapped.payload.len() + mapped.envelope.key.as_ref().map_or(0, String::len)
                 + mapped.envelope.headers.iter().map(|(n, v)| n.len() + v.len()).sum::<usize>();
-            let held = match out.hold(mapped.payload.clone(), &hop.context(), &mapped.envelope) {
+            let mut held = out.hold(mapped.payload.clone(), &hop.context(), &mapped.envelope);
+            // the headers give way to the value, as the trace does
+            if held.is_err() && !mapped.envelope.headers.is_empty() {
+                let bare = Envelope { headers: Vec::new(), ..mapped.envelope.clone() };
+                if out.hold(mapped.payload.clone(), &hop.context(), &bare).is_ok() {
+                    mapped.without_headers();
+                    held = Ok(());
+                }
+            }
+            let held = match held {
                 Ok(()) => {
                     index += 1;
                     Ok(index - 1)
@@ -615,8 +624,9 @@ pub(super) mod tests {
 
     impl Out for Fake {
         fn hold(&mut self, payload: Bytes, _: &trace::Context, envelope: &Envelope) -> Result<(), String> {
-            if self.limit > 0 && payload.len() > self.limit {
-                return Err(format!("{} bytes is over the server's limit of {}", payload.len(), self.limit));
+            let size = payload.len() + envelope.headers.iter().map(|(n, v)| n.len() + v.len()).sum::<usize>();
+            if self.limit > 0 && size > self.limit {
+                return Err(format!("{size} bytes is over the server's limit of {}", self.limit));
             }
             self.held.push((payload.to_vec(), envelope.clone()));
             Ok(())
@@ -836,6 +846,28 @@ pub(super) mod tests {
         let outcome = fetch(&hops).run(raw(10, 15, five()), &mut out, &mut tally, &mut Skips::default());
         assert_eq!(outcome, Outcome::Done { next: 15 });
         assert_eq!((out.stored.len(), out.letters.len(), tally.refused), (0, 5, 5));
+    }
+
+    // A record that fits the bus only without its headers goes without them,
+    // each named by its hop.
+    #[test]
+    fn headers_that_do_not_fit_beside_the_value_give_way_to_it() {
+        let hops = Hops::default();
+        let mut out = Fake { limit: 10, ..Fake::default() };
+        let mut tally = Tally::default();
+        let headers: &[(&str, &[u8])] = &[("x-sig", b"0123456789")];
+        let records: Vec<(Option<&[u8]>, Option<&[u8]>, &[(&str, &[u8])])> =
+            vec![(Some(&b"k"[..]), Some(&b"v0"[..]), headers), (None, Some(&b"a value too long"[..]), headers)];
+        let set = batch(10, &records, 1_764_000_000_000);
+        let outcome = fetch(&hops).run(raw(10, 12, set), &mut out, &mut tally, &mut Skips::default());
+        assert_eq!(outcome, Outcome::Done { next: 12 });
+        assert_eq!(out.stored.len(), 1);
+        assert_eq!((out.stored[0].0.as_slice(), out.stored[0].1.headers.len()), (&b"v0"[..], 0));
+        assert_eq!(out.stored[0].1.key.as_deref(), Some("k"));
+        // one whose value does not fit alone is a dead letter
+        assert_eq!((out.letters.len(), tally.refused), (1, 1));
+        let hops = hops.0.lock().unwrap();
+        assert_eq!(hops[0].2, ["header x-sig (no room on the bus beside the value)"]);
     }
 
     // A refusal that may clear holds the partition at that record: no commit
