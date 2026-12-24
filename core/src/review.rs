@@ -310,22 +310,35 @@ struct Held {
 /// name or by a key on the way to it (`auth.pass` read part by part), or that
 /// is the value of a pair that names one. A flag, a number and null are never
 /// masked, and a table or a list is never masked whole: the rest of it shows.
-/// A source the parser refuses has no literal to mask.
+/// A source the parser refuses (a key written twice) may be the one a
+/// proposal replaces: each literal that a line gives a name is read from its
+/// tokens. A source that has no tokens has no literal to mask.
 fn hidden(src: &str) -> Held {
     use crate::record::{key_hides, masks_in};
-    let (Ok(program), Ok(toks)) = (crate::vjs::parse(src), crate::vjs::lex(src)) else { return Held::default() };
+    let Ok(toks) = crate::vjs::lex(src) else { return Held::default() };
     let mut held = Held::default();
     // each line that gives a name its value, a literal or not
+    let mut named = Vec::new();
     let mut line_start = true;
     for (i, t) in toks.iter().enumerate() {
         if let (true, Tok::Ident(name)) = (line_start, &t.tok) {
             if crate::vjs::is_upper_name(name) && toks.get(i + 1).map(|n| &n.tok) == Some(&Tok::Eq) {
                 held.defs.push((t.pos, name.clone(), None));
+                named.push((i, name.clone()));
             }
         }
         line_start = t.tok == Tok::Newline;
     }
-    for entry in &program.surface {
+    let program = crate::vjs::parse(src).ok();
+    if program.is_none() {
+        for (i, name) in named {
+            let mut reader = Reader { src, toks: &toks, i: i + 2 };
+            if let Some(literal) = reader.literal().filter(|_| reader.peek() == Some(&Tok::Newline)) {
+                walk(&literal, key_hides(&name), name, &mut held);
+            }
+        }
+    }
+    for entry in program.iter().flat_map(|program| &program.surface) {
         let read = toks.binary_search_by_key(&entry.value_span.0, |t| t.pos).ok().and_then(|at| {
             Reader { src, toks: &toks, i: at }.literal()
         });
@@ -887,6 +900,11 @@ mod tests {
         let why = refused("CREDS = {token: \"a\"}\nCREDS = {user: \"b\"}\n", "CREDS = {user: \"b\"}\nCREDS = {token: \"a\"}\n")
             .expect("the two tables swapped");
         assert!(why.contains("(CREDS.token)"), "{why}");
+        // a source the parser refuses is masked as one that loads
+        assert_eq!(
+            masked_lines("TOKEN = \"one-111\"\nTOKEN = \"two-222\"\nC = {token: \"a\", token: \"b\"}\n"),
+            ["TOKEN = <hidden>", "TOKEN = <hidden>", "C = {token: <hidden>, token: <hidden>}"]
+        );
         // two keys deep: a key above the credential written twice
         let why = refused(
             "X = {conn: {token: \"a\"}, conn: {user: \"b\"}}\n",
