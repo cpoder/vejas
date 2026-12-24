@@ -8,6 +8,10 @@ coordination** (ADR-0020). Turn it on with one variable:
 VEJAS_CLUSTER=1
 ```
 
+The instances of one deployment share its stream and its subject root; two
+deployments on one bus each have their own of both
+([SUBJECTS.md](https://github.com/cpoder/vejas/blob/master/docs/SUBJECTS.md#two-deployments-on-one-bus)).
+
 ## What scales, and what stays single
 
 | Unit | In a cluster | Why |

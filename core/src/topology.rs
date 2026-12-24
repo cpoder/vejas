@@ -50,22 +50,36 @@ pub(crate) fn topology_json(registry: &Registry) -> Value {
 }
 
 /// Give each unit that stands by `held_by`, the instance that holds its
-/// lease, read from the lease's value. A unit that runs leaves it out.
+/// lease, read from the lease's value. A unit that runs leaves it out, and so
+/// does an answer the bus does not give within a second.
 fn say_holders(connectors: &mut [Value], detects: &mut [Value]) {
     let stands_by = |unit: &Value| unit["status"].as_str().is_some_and(|s| s.starts_with("standby"));
-    if !connectors.iter().chain(detects.iter()).any(stands_by) {
+    let name = |unit: &Value| unit["name"].as_str().unwrap_or_default().to_string();
+    let mut waiting: Vec<(&mut Value, String)> = Vec::new();
+    for unit in connectors.iter_mut().filter(|unit| stands_by(unit)) {
+        let key = connectors::dlq_unit_token(&name(unit));
+        waiting.push((unit, key));
+    }
+    for unit in detects.iter_mut().filter(|unit| stands_by(unit)) {
+        let key = vejas_connector::lease::unit_key(&name(unit));
+        waiting.push((unit, key));
+    }
+    if waiting.is_empty() {
         return;
     }
     let url = env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into());
-    let Ok(leases) = bus::connect(&url).and_then(|nc| nc.jetstream().open_key_value(&vejas_connector::names::here().leases)) else { return };
-    let holder = |key: String| leases.get(&key).ok().flatten().map(|id| String::from_utf8_lossy(&id).into_owned());
-    for unit in connectors.iter_mut().filter(|unit| stands_by(unit)) {
-        let name = unit["name"].as_str().unwrap_or_default();
-        unit["held_by"] = json!(holder(connectors::dlq_unit_token(name)));
-    }
-    for unit in detects.iter_mut().filter(|unit| stands_by(unit)) {
-        let name = unit["name"].as_str().unwrap_or_default();
-        unit["held_by"] = json!(holder(vejas_connector::lease::unit_key(name)));
+    let keys: Vec<String> = waiting.iter().map(|(_, key)| key.clone()).collect();
+    // a thread of its own: a frozen server answers in many seconds, and the
+    // topology does not wait for it
+    let (said, heard) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let Ok(leases) = bus::connect(&url).and_then(|nc| nc.jetstream().open_key_value(&vejas_connector::names::here().leases)) else { return };
+        let holder = |key: &String| leases.get(key).ok().flatten().map(|id| String::from_utf8_lossy(&id).into_owned());
+        let _ = said.send(keys.iter().map(holder).collect::<Vec<_>>());
+    });
+    let Ok(holders) = heard.recv_timeout(Duration::from_secs(1)) else { return };
+    for ((unit, _), holder) in waiting.into_iter().zip(holders) {
+        unit["held_by"] = json!(holder);
     }
 }
 
