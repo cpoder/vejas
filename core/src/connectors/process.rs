@@ -14,10 +14,24 @@ use nix::sys::signal::{killpg, Signal};
 use nix::sys::wait::{waitid, Id, WaitPidFlag, WaitStatus};
 use nix::unistd::Pid;
 
+/// The variables of the runtime's own that hold a credential, or may hold one
+/// in a URL, beside the secrets of the environment store (`VEJAS_SECRET_*`).
+const RUNTIME_CREDENTIALS: [&str; 10] = [
+    "NATS_URL",
+    "VEJAS_TOKEN",
+    "VEJAS_APPROVAL_TOKEN",
+    "VEJAS_AGENT_TOKEN",
+    "VAULT_TOKEN",
+    "SLACK_WEBHOOK_URL",
+    "OTEL_EXPORTER_OTLP_HEADERS",
+    "OTEL_EXPORTER_OTLP_TRACES_HEADERS",
+    "VEJAS_AMQP_URL",
+    "VEJAS_MQ_PASSWORD",
+];
+
 /// Is this variable a credential of the runtime itself?
 fn is_runtime_credential(name: &str) -> bool {
-    matches!(name, "VEJAS_TOKEN" | "VEJAS_APPROVAL_TOKEN" | "VEJAS_AGENT_TOKEN" | "VAULT_TOKEN")
-        || name.starts_with("VEJAS_SECRET_")
+    RUNTIME_CREDENTIALS.contains(&name) || name.starts_with("VEJAS_SECRET_")
 }
 
 /// Keep the runtime's own credentials out of a child's environment. A child gets
@@ -409,6 +423,57 @@ mod tests {
         // the script keeps the command on its first line
         assert_eq!(with_started_soft_limit("echo $0", Some(512)), "ulimit -S -n 512 2>/dev/null; echo $0");
         assert_eq!(with_started_soft_limit("echo $0", None), "echo $0");
+    }
+
+    /// Every variable the runtime and its connectors name is read again here:
+    /// one whose name says it holds a credential is cleared, or is listed
+    /// below as one that holds none.
+    #[test]
+    fn what_the_runtime_reads_as_a_secret_is_cleared() {
+        use crate::secrets::{EnvStore, SecretStore};
+        assert!(is_runtime_credential(&EnvStore.variable("a/b").unwrap()));
+        const HOLDS_NONE: [&str; 9] = [
+            "VEJAS_SECRETS_FILE", // a path
+            "VEJAS_HTTP_ADDR",
+            "VAULT_ADDR",
+            "OTEL_EXPORTER_OTLP_ENDPOINT",
+            "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+            "VEJAS_AMQP_ROUTING_KEY",
+            "VEJAS_AMQP_KEY_ROUTES",
+            // what a message carried, which a sink sets for its command
+            "VEJAS_HEADERS",
+            "VEJAS_KEY",
+        ];
+        let secret = ["TOKEN", "SECRET", "SECRETS", "PASSWORD", "WEBHOOK", "HEADERS", "KEY", "URL", "ENDPOINT", "ADDR"];
+        let core = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut dirs: Vec<_> =
+            ["src", "../sdk/src", "../connectors/amqp/src", "../connectors/mq/src"].map(|d| core.join(d)).into();
+        let mut seen = BTreeSet::new();
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                    continue;
+                }
+                let source = std::fs::read_to_string(&path).unwrap_or_default();
+                // the quoted names of variables, however they are read
+                for name in source.split('"') {
+                    let ours = ["NATS_", "VEJAS_", "VAULT_", "SLACK_", "OTEL_"].iter().any(|p| name.starts_with(p));
+                    let upper = name.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_');
+                    if ours && upper && !name.ends_with('_') {
+                        seen.insert(name.to_string());
+                    }
+                }
+            }
+        }
+        for name in RUNTIME_CREDENTIALS.iter().filter(|name| !name.contains("TRACES_HEADERS")) {
+            assert!(seen.contains(*name), "{name} is read nowhere");
+        }
+        for name in seen.iter().filter(|name| name.split('_').any(|word| secret.contains(&word))) {
+            let holds_none = HOLDS_NONE.contains(&name.as_str());
+            assert!(holds_none || is_runtime_credential(name), "{name}: cleared from a child, or listed as holding none?");
+        }
     }
 
     #[test]

@@ -42,6 +42,26 @@ fn excerpt(line: &[u8], cut: bool) -> String {
     format!("{}{more}", &text[..end])
 }
 
+/// What an error keeps of a command's standard error, in bytes: with the
+/// unit's name before it, within what a dead letter keeps of an error. What is
+/// read of it to mask that.
+const SAID: usize = 3840;
+const READ_TO_SAY: usize = 64 << 10;
+
+/// The end of what a command wrote on its standard error, for an error: masked
+/// as the record masks a text (ADR-0017), then cut.
+fn said(stderr: &[u8]) -> String {
+    let read = &stderr[stderr.len().saturating_sub(READ_TO_SAY)..];
+    // `text` and not `error`, which keeps the start of a long one
+    let text = crate::record::shown().text(&String::from_utf8_lossy(read), true);
+    let text = text.trim();
+    let mut at = text.len().saturating_sub(SAID);
+    while !text.is_char_boundary(at) {
+        at += 1;
+    }
+    text[at..].to_string()
+}
+
 /// The lines of a source that are no record: each is a failure of the unit,
 /// and the log names the first one, then each power of two.
 #[derive(Default)]
@@ -333,8 +353,7 @@ impl Driver for ExecSource {
             } else if status.is_some_and(|status| status.success()) {
                 None
             } else {
-                let err = errors.recv_timeout(CLOSING).unwrap_or_default();
-                let err = String::from_utf8_lossy(&err).trim().to_string();
+                let err = said(&errors.recv_timeout(CLOSING).unwrap_or_default());
                 // one that says nothing is named by how it ended
                 Some(match status {
                     Some(status) if err.is_empty() => status.to_string(),
@@ -439,7 +458,7 @@ fn handed(name: &str, command: &mut Command, data: &[u8], within: Duration) -> R
     if out.status.success() {
         Ok(answer_text(out.stdout))
     } else {
-        Err(Failed::answered(format!("{name}: exit {:?}: {}", out.status.code(), String::from_utf8_lossy(&out.stderr).trim())))
+        Err(Failed::answered(format!("{name}: exit {:?}: {}", out.status.code(), said(&out.stderr))))
     }
 }
 
@@ -842,6 +861,14 @@ mod tests {
         }
         let said = excerpt("é".repeat(5_000).as_bytes(), false);
         assert_eq!(said, format!("{}…", "é".repeat(100)));
+    }
+
+    #[test]
+    fn what_a_command_said_is_its_end_masked() {
+        let stderr = format!("{}\npassword=hunter2\nthe last line\n", "trace\n".repeat(20_000));
+        let said = said(stderr.as_bytes());
+        assert!(said.len() <= SAID && said.ends_with("the last line"), "{said}");
+        assert!(!said.contains("hunter2"), "{said}");
     }
 
     #[test]
