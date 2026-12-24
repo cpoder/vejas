@@ -500,7 +500,9 @@ else
 fi
 grep -q 'detect:seen: the consumers of TBKT cannot be listed .*it reads its durable detect_seen alone' "$WORK/b6-A.log" \
   && ok "its log says it reads its durable alone" || bad "its log says nothing of it"
-names_it() { field A last_error | matches -F "$1"; }
+# names_it SUBJECT: the unit says that this request had no answer, and the
+# permission it takes
+names_it() { local said; said=$(field A last_error); matches -F "$1" <<< "$said" && matches -F 'timed out' <<< "$said"; }
 if await 30 names_it '$JS.API.CONSUMER.LIST.TBKT' && ! is A running; then
   ok "the unit with state does not start, and /topology names the permission it needs"
 else
