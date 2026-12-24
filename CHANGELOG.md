@@ -259,6 +259,9 @@ the demo, of the book and of the e2e suites give the results they gave.
   answers 400 to a path that is no subject. A subject is 1,024 bytes at most.
   An `api` is a verb in capitals (GET, POST, PUT, PATCH, DELETE), one space
   and a path that begins with `/`.
+  The AMQP and IBM MQ bridges check their subject the same way, against
+  their own `VEJAS_SUBJECT_ROOT`: one that serves a stream of its own under
+  other subjects sets it.
   What to change: move such a subject under the root. To send outside it,
   emit under `vx.ext.` and let the server take it from there, with a stream
   of your own (`ext.json` holds `{"name": "EXT", "storage": "file",

@@ -321,8 +321,8 @@ for q in give big small full; do
 done
 bridge give NATS_URL=$SURL VEJAS_AMQP_MODE=source VEJAS_AMQP_QUEUE=e2e.give VEJAS_AMQP_SUBJECT=vx.e2e.give
 bridge big NATS_URL=$SURL VEJAS_AMQP_MODE=source VEJAS_AMQP_QUEUE=e2e.big VEJAS_AMQP_SUBJECT=vx.e2e.big
-bridge small NATS_URL=$SURL VEJAS_AMQP_MODE=source VEJAS_AMQP_QUEUE=e2e.small VEJAS_AMQP_SUBJECT=vs.e2e.small
-bridge full NATS_URL=$SURL VEJAS_AMQP_MODE=source VEJAS_AMQP_QUEUE=e2e.full VEJAS_AMQP_SUBJECT=vf.e2e.full
+bridge small NATS_URL=$SURL VEJAS_SUBJECT_ROOT=vs VEJAS_AMQP_MODE=source VEJAS_AMQP_QUEUE=e2e.small VEJAS_AMQP_SUBJECT=vs.e2e.small
+bridge full NATS_URL=$SURL VEJAS_SUBJECT_ROOT=vf VEJAS_AMQP_MODE=source VEJAS_AMQP_QUEUE=e2e.full VEJAS_AMQP_SUBJECT=vf.e2e.full
 for b in nobody topic capped feed_give feed_big feed_small feed_full give big small full; do ready $b || fail=1; done
 # f) first: its five deliveries take a few seconds, checked after j)
 nats -s $URL pub vx.e2e.nobody '{"f":"default exchange"}' > /dev/null 2>&1
