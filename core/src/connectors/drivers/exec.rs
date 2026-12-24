@@ -335,7 +335,11 @@ impl Driver for ExecSource {
             } else {
                 let err = errors.recv_timeout(CLOSING).unwrap_or_default();
                 let err = String::from_utf8_lossy(&err).trim().to_string();
-                Some(if err.is_empty() { format!("exit {:?}", status.and_then(|status| status.code())) } else { err })
+                // one that says nothing is named by how it ended
+                Some(match status {
+                    Some(status) if err.is_empty() => status.to_string(),
+                    _ => err,
+                })
             };
             if let Some(err) = failure {
                 eprintln!("[{}] exec: {err}", ctx.name);
