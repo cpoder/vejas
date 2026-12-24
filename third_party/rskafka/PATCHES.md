@@ -26,6 +26,7 @@ The numbers are those of ADR-0044, point 1.
 | 5 | `Credentials` no longer prints its password | not offered yet |
 | 6 | Transaction markers read, and the records of aborted transactions left out | not offered yet |
 | 7 | A refused login fails at once, with the broker's reason | not offered yet |
+| | Metadata up to version 12, and a topic's cluster id and topic id in `describe_topic` | not offered yet |
 | | A bound on what one fetch decodes | to report privately first |
 | | A fetch's request and its decode apart | not offered yet |
 | | A fetch's records handed out one at a time | not offered yet |
@@ -801,3 +802,19 @@ Not filed yet. Each could go as an issue as it stands.
   Kafka 4.4.0, 200 messages sent in requests of 50 became 636 records
   (`e2e/kafka.sh`, phase 10, before the patch). The answer is read now, and
   the client waits out the throttle before it returns.
+
+**Metadata up to version 12.** `src/protocol/messages/metadata.rs`,
+`describe_topic` in `src/client/mod.rs` and `Topic` in `src/topic.rs`.
+Upstream stops at version 4, which names the cluster but not the topic. The
+request and the answer are read and written up to version 12: the flexible
+form from 9 (compact arrays and strings, tagged fields read and let go), the
+topic's id from 10 (all zeros: none), and the topic's name that may be null
+from 12. No version asks for a topic to be created, and a request that names
+a topic is still refused below version 4. `Topic` gains `cluster_id` and
+`topic_id`. Version 13 is not offered.
+
+Tests. `a_request_is_written_in_the_form_of_its_version`,
+`a_literal_answer_is_read_in_each_form` (versions 4, 8, 9, 10 and 12),
+`a_topic_id_of_zeros_and_a_null_name_are_none`,
+`a_length_that_lies_is_an_error`, and two proptests that read any bytes and
+changed answers.
