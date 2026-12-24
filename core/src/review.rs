@@ -430,9 +430,9 @@ impl Reader<'_> {
                 let (_, end) = crate::vjs::lex_string(self.src, at.pos).ok()?;
                 Some(Literal::Str((at.pos, end), text.clone()))
             }
-            Tok::Num(_) | Tok::True | Tok::False | Tok::Null => Some(Literal::Scalar),
+            Tok::Num(_) | Tok::BadNum(_) | Tok::True | Tok::False | Tok::Null => Some(Literal::Scalar),
             Tok::Minus => match self.peek()? {
-                Tok::Num(_) => {
+                Tok::Num(_) | Tok::BadNum(_) => {
                     self.i += 1;
                     Some(Literal::Scalar)
                 }

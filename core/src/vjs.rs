@@ -27,7 +27,7 @@
 // service starts with exactly its named arguments as pipeline and returns
 // its whole final pipeline.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -43,6 +43,9 @@ pub enum Tok {
     Str(String),
     FStr(Vec<FPart>),
     Num(f64),
+    /// A number that something touches, and what to write: the parser refuses
+    /// it where it meets it, and a reader of tokens takes it for a number.
+    BadNum(String),
     True,
     False,
     Null,
@@ -158,14 +161,9 @@ fn lex_from(src: &str, from: usize, within: usize) -> Result<Vec<Spanned>, Strin
                 i = ni;
             }
             '0'..='9' => {
-                let start = i;
-                while i < b.len() && (b[i].is_ascii_digit() || b[i] == b'.') {
-                    i += 1;
-                }
-                let n: f64 = src[start..i]
-                    .parse()
-                    .map_err(|_| err_at(start, src, "bad number"))?;
-                out.push(Spanned { tok: Tok::Num(n), pos: start });
+                let (tok, end) = lex_number(src, i)?;
+                out.push(Spanned { tok, pos: i });
+                i = end;
             }
             'a'..='z' | 'A'..='Z' | '_' => {
                 let start = i;
@@ -237,6 +235,37 @@ fn lex_from(src: &str, from: usize, within: usize) -> Result<Vec<Spanned>, Strin
     }
     out.push(Spanned { tok: Tok::Newline, pos: b.len() });
     Ok(out)
+}
+
+/// The number that starts at `start`, as JSON writes one, its exponent
+/// included (`set_literal` may write one), and where it ends. A letter or `_`
+/// that touches it is taken with it, for the parser to refuse.
+fn lex_number(src: &str, start: usize) -> Result<(Tok, usize), String> {
+    let b = src.as_bytes();
+    let run = |mut i: usize, more: fn(u8) -> bool| {
+        while b.get(i).is_some_and(|&c| more(c)) {
+            i += 1;
+        }
+        i
+    };
+    let mut end = run(start, |c| c.is_ascii_digit() || c == b'.');
+    if matches!(b.get(end), Some(b'e' | b'E')) {
+        let digits = end + 1 + usize::from(matches!(b.get(end + 1), Some(b'+' | b'-')));
+        if b.get(digits).is_some_and(u8::is_ascii_digit) {
+            end = run(digits, |c| c.is_ascii_digit());
+        }
+    }
+    let n = src[start..end].parse::<f64>().ok().filter(|n| n.is_finite()).ok_or_else(|| err_at(start, src, "bad number"))?;
+    let touched = run(end, |c| c.is_ascii_alphanumeric() || c == b'_');
+    let why = match b.get(end) {
+        _ if touched == end => return Ok((Tok::Num(n), end)),
+        Some(b'_') => {
+            let whole = src[start..run(end, |c| c.is_ascii_digit() || c == b'_' || c == b'.')].replace('_', "");
+            format!("a number holds no `_`: write `{whole}`")
+        }
+        _ => format!("a number ends before `{}`: write a text, or a space", &src[end..touched]),
+    };
+    Ok((Tok::BadNum(why), touched))
 }
 
 /// One escape in a string, the backslash at `at`: what it stands for goes to
@@ -1369,6 +1398,35 @@ impl<'a> Parser<'a> {
     fn err(&self, msg: &str) -> String {
         err_at(self.pos(), self.src, msg)
     }
+    /// An error on the line of the token just read.
+    fn err_before(&self, msg: &str) -> String {
+        err_at(self.toks[self.i - 1].pos, self.src, msg)
+    }
+    /// After an item of a list, a document or a call: a comma, the closing
+    /// bracket or, where `lines` part the items, a line break.
+    fn separator(&mut self, close: Tok, lines: bool) -> Result<(), String> {
+        let broke = lines && *self.peek() == Tok::Newline;
+        if lines {
+            self.skip_newlines();
+        }
+        if *self.peek() == Tok::Comma {
+            self.next();
+            if lines {
+                self.skip_newlines();
+            }
+        } else if !broke && *self.peek() != close && *self.peek() != Tok::Newline {
+            // what follows, as it is written
+            let from = self.pos();
+            let rest = &self.src[from..];
+            let end = match lex_string(self.src, from) {
+                Ok((_, end)) if rest.starts_with('"') => end - from,
+                _ => rest.find(|c: char| c.is_whitespace() || ",)]}".contains(c)).unwrap_or(rest.len()).max(1),
+            };
+            let next: String = rest[..end].chars().take(40).collect();
+            return Err(self.err(&format!("a comma is missing before `{next}`")));
+        }
+        Ok(())
+    }
     /// The line the next token is on, from 1.
     fn line(&self) -> u32 {
         self.line_of(self.pos())
@@ -1709,7 +1767,9 @@ impl<'a> Parser<'a> {
                 };
                 Ok((v, vec![], self.pos()))
             }
+            Tok::BadNum(why) => Err(self.err_before(&why)),
             Tok::Minus => match self.next() {
+                Tok::BadNum(why) => Err(self.err_before(&why)),
                 Tok::Num(n) => Ok((num(-n), vec![], self.pos())),
                 _ => Err(self.err("expected number")),
             },
@@ -1719,11 +1779,7 @@ impl<'a> Parser<'a> {
                 while *self.peek() != Tok::RBrack {
                     let (v, _, _) = self.literal_value()?;
                     items.push(v);
-                    self.skip_newlines();
-                    if *self.peek() == Tok::Comma {
-                        self.next();
-                        self.skip_newlines();
-                    }
+                    self.separator(Tok::RBrack, true)?;
                 }
                 self.next();
                 Ok((Value::Array(items), vec![], self.pos()))
@@ -1746,11 +1802,7 @@ impl<'a> Parser<'a> {
                     let vend = self.pos();
                     spans.push((key.clone(), (vstart, vend)));
                     map.insert(key, v);
-                    self.skip_newlines();
-                    if *self.peek() == Tok::Comma {
-                        self.next();
-                        self.skip_newlines();
-                    }
+                    self.separator(Tok::RBrace, true)?;
                 }
                 self.next();
                 Ok((Value::Object(map), spans, self.pos()))
@@ -1801,18 +1853,20 @@ impl<'a> Parser<'a> {
         self.eat(Tok::LParen, "(")?;
         let mut args = Vec::new();
         let mut deepest = 0;
+        let mut given = HashSet::new();
         while *self.peek() != Tok::RParen {
             if word_of(self.peek()).as_deref() == Some("event") {
                 return Err(self.err("an argument is not named `event`: in a service, `event` is all its arguments, so write `order: event`"));
             }
             let key = self.word("argument name")?;
+            if !given.insert(key.clone()) {
+                return Err(self.err_before(&format!("the argument {key:?} is given twice to this invoke")));
+            }
             self.eat(Tok::Colon, ":")?;
             let (arg, depth) = self.expr_deep(0)?;
             deepest = deepest.max(depth);
             args.push((key, arg));
-            if *self.peek() == Tok::Comma {
-                self.next();
-            }
+            self.separator(Tok::RParen, false)?;
         }
         self.next();
         Ok((name, args, deepest))
@@ -1978,6 +2032,7 @@ impl<'a> Parser<'a> {
     fn expr_here(&mut self, min_bp: u8) -> Result<(Expr, usize), String> {
         let (mut lhs, mut depth) = match self.next() {
             Tok::Num(n) => (Expr::Lit(num(n)), 1),
+            Tok::BadNum(why) => return Err(self.err_before(&why)),
             Tok::Str(s) => (Expr::Lit(Value::String(s)), 1),
             Tok::True => (Expr::Lit(Value::Bool(true)), 1),
             Tok::False => (Expr::Lit(Value::Bool(false)), 1),
@@ -2045,11 +2100,7 @@ impl<'a> Parser<'a> {
                     let (item, depth) = self.expr_deep(0)?;
                     deepest = deepest.max(depth);
                     items.push(item);
-                    self.skip_newlines();
-                    if *self.peek() == Tok::Comma {
-                        self.next();
-                        self.skip_newlines();
-                    }
+                    self.separator(Tok::RBrack, true)?;
                 }
                 self.next();
                 (Expr::Array(items), deepest + 1)
@@ -2071,11 +2122,7 @@ impl<'a> Parser<'a> {
                     let (value, depth) = self.expr_deep(0)?;
                     deepest = deepest.max(depth);
                     fields.push((key, value));
-                    self.skip_newlines();
-                    if *self.peek() == Tok::Comma {
-                        self.next();
-                        self.skip_newlines();
-                    }
+                    self.separator(Tok::RBrace, true)?;
                 }
                 self.next();
                 (Expr::Doc(fields), deepest + 1)
@@ -2089,9 +2136,7 @@ impl<'a> Parser<'a> {
                         let (arg, depth) = self.expr_deep(0)?;
                         deepest = deepest.max(depth);
                         args.push(arg);
-                        if *self.peek() == Tok::Comma {
-                            self.next();
-                        }
+                        self.separator(Tok::RParen, false)?;
                     }
                     self.next();
                     (Expr::Call(name, args), deepest + 1)
@@ -4856,6 +4901,13 @@ mod tests {
     /// line of its error and words of it.
     #[test]
     fn what_would_be_read_in_part_is_refused_with_its_line() {
+        // a number as JSON writes one, and items parted by a line break
+        let read = parse("A = 1e3\nB = [2.5E-7, -1e+2]\nT = {\n  a: 1\n  b: [\n 1\n 2,\n ]\n}\n").unwrap();
+        let values: Vec<String> = read.surface.iter().map(|e| e.value.to_string()).collect();
+        assert_eq!(values, ["1000", "[2.5e-7,-100]", r#"{"a":1,"b":[1,2]}"#]);
+        // `1 -1` is a subtraction wherever it stands: no list of two
+        let both = eval_flow("L = [1 -1]\nemit \"vx.o\", [L, [1 -1]]", json!({})).unwrap();
+        assert_eq!(both[0].1, json!([[0], [0]]));
         let hole = "a hole holds one expression";
         let beside = "write `(a ?? 0) > 5` or `a ?? (0 > 5)`";
         let left = "write `(total > limit) ?? false`";
@@ -4888,6 +4940,22 @@ mod tests {
             ("x = a + b > c ?? d", "line 1", left),
             ("x = a == not b ?? c", "line 1", left),
             ("x = 0 < x < 10", "line 1", two),
+            ("x = 1_000", "line 1", "a number holds no `_`: write `1000`"),
+            ("x = 1\ny = total / 1_000.5", "line 2", "write `1000.5`"),
+            ("L = [1_000, 5_000]", "line 1", "write `1000`"),
+            ("x = 5m", "line 1", "a number ends before `m`: write a text, or a space"),
+            ("x = -10ms", "line 1", "before `ms`"),
+            ("x = 1e", "line 1", "before `e`"),
+            ("x = f\"{n + 1_0}\"", "line 1", "write `10`"),
+            ("T = {a: 2days}", "line 1", "before `days`"),
+            ("x = [\"a\" \"b\"]", "line 1", "before `\"b\"`"),
+            ("x = 1\nL = [\"a b\" \"c d\"]", "line 2", "before `\"c d\"`"),
+            ("T = {a: 1 b: 2}", "line 1", "before `b:`"),
+            ("x = {a: c d: 2}", "line 1", "before `d:`"),
+            ("x = upper(first last)", "line 1", "before `last`"),
+            ("x = f\"{upper(a b)}\"", "line 1", "before `b`"),
+            ("x = invoke s(a: b c: d)", "line 1", "before `c:`"),
+            ("invoke s(a: 1, a: 2)", "line 1", "the argument \"a\" is given twice"),
             ("x = a == b == c", "line 1", two),
             ("x = a != b in c", "line 1", two),
             ("x = a < b + 1 >= c", "line 1", two),
