@@ -19,14 +19,14 @@ cd "$(dirname "$0")/.."
 BIN="${BIN:-$PWD/core/target/release/vejas-runtime}"
 [ -x "$BIN" ] || { echo "build first" >&2; exit 1; }
 S=$(mktemp -d); R=$(mktemp -d)
-RT=""; RT2=""; NP=""; SUB=""; SYS=""; LATE=""
-trap 'kill $RT $RT2 $NP $SUB $SYS $LATE 2>/dev/null; wait $RT $RT2 $NP $SUB $SYS $LATE 2>/dev/null; rm -rf "$S" "$R"' EXIT
+RT=""; RT2=""; RT3=""; NP=""; SUB=""; SYS=""; LATE=""
+trap 'kill $RT $RT2 $RT3 $NP $SUB $SYS $LATE 2>/dev/null; wait $RT $RT2 $RT3 $NP $SUB $SYS $LATE 2>/dev/null; rm -rf "$S" "$R"' EXIT
 fail=0
 ok(){ echo "  ✓ $1"; }
 ko(){ echo "  ✗ $1"; fail=1; }
 
-PORT=4345; URL=nats://127.0.0.1:$PORT; HP=8845; H="http://127.0.0.1:$HP"; HP2=8846; SP=8847; LP=8848
-ports_free "$PORT" "$HP" "$HP2" "$SP" "$LP" || exit 1
+PORT=4345; URL=nats://127.0.0.1:$PORT; HP=8845; H="http://127.0.0.1:$HP"; HP2=8846; SP=8847; LP=8848; HP3=8849
+ports_free "$PORT" "$HP" "$HP2" "$SP" "$LP" "$HP3" || exit 1
 TOK="e2e-sinks-$$"
 
 # The systems the sinks deliver to, one a path: /pay, /fault... What a system
@@ -100,7 +100,10 @@ sink polite 'ATTEMPTS = 2' 'DELAY_MS = 100' 'PROBE_MAX_MS = 5000'
 sink loose 'WHEN_DOWN = "dead-letter"' 'DELAY_MS = 100'
 sink doctor 'ATTEMPTS = 1' 'DELAY_MS = 200' 'PROBE_MAX_MS = 400' "HEALTH_URL = \"http://127.0.0.1:$SP/health\""
 sink slow 'TIMEOUT_MS = 60000'
+# its message has five deliveries, and a stop takes one: this sink runs in a
+# runtime of its own, which nothing below stops
 sink letters 'WHEN_DOWN = "dead-letter"' 'DELAY_MS = 300'
+mkdir -p "$S/own/connectors"; mv "$R/connectors/letters.vjs" "$S/own/connectors/"
 # a system nothing listens for, until the script starts it
 sink late 'ATTEMPTS = 2' 'DELAY_MS = 200' 'PROBE_MAX_MS = 1000'
 sed -i "s/:$SP/:$LP/" "$R/connectors/late.vjs"
@@ -123,14 +126,15 @@ V
 
 nats-server -js -sd "$S/n" -a 127.0.0.1 -p $PORT > /dev/null 2>&1 & NP=$!
 for _ in $(seq 1 50); do nats -s $URL server check connection > /dev/null 2>&1 && break; sleep 0.1; done
-SINKS=11
-start(){ # [port of a second instance]
-  NATS_URL=$URL VEJAS_ROOT="$R" VEJAS_HTTP_ADDR=127.0.0.1:${1:-$HP} VEJAS_TOKEN="$TOK" VEJAS_ACK_WAIT_SECS=4 \
+SINKS=10
+start(){ # [port of another instance [its workspace]]
+  NATS_URL=$URL VEJAS_ROOT="${2:-$R}" VEJAS_HTTP_ADDR=127.0.0.1:${1:-$HP} VEJAS_TOKEN="$TOK" VEJAS_ACK_WAIT_SECS=4 \
     VEJAS_DLQ_EVENT_SECS=0 "$BIN" > "$S/rt${1:-}.log" 2>&1 &
   [ -n "${1:-}" ] && RT2=$! || RT=$!
   until curl -sf -o /dev/null "http://127.0.0.1:${1:-$HP}/healthz"; do sleep 0.1; done
   for _ in $(seq 1 100); do [ "$(grep -c 'consuming vx.sk' "$S/rt${1:-}.log")" -ge $SINKS ] && break; sleep 0.1; done
 }
+SINKS=1 start $HP3 "$S/own"; RT3=$RT2; RT2=""
 start
 nats -s $URL sub 'vx.flow.events' --raw > "$S/events" 2>/dev/null & SUB=$!
 sleep 0.5
