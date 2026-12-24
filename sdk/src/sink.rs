@@ -1698,6 +1698,36 @@ mod live {
         assert_eq!(again, ["0", "1", "2", "3"]);
     }
 
+    // A message read long after the bus was asked for it may be another
+    // instance's by then: it is not sent, and comes again.
+    #[test]
+    #[ignore]
+    fn a_message_that_lay_unread_is_not_sent_until_it_comes_again() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: the live tests run one at a time, and only they read it
+        unsafe { std::env::set_var("VEJAS_ACK_WAIT_SECS", "1") };
+        let server = Server::start();
+        let running = Arc::new(AtomicBool::new(true));
+        let ctx = sink(&server, "late_t", json!({}), &running, &Arc::default());
+        ctx.jetstream().unwrap().publish("vx.l.in", "0").unwrap();
+        let (js, durable, sub) = ctx.pull("vx.l.in").unwrap();
+        let hand = Hand::new(&ctx, &js, &durable, "vx.l.in", Sends::Body, None);
+        let (mut unread, mut sent_at) = (Duration::from_millis(900), None);
+        let late = |_: bool, want: usize| {
+            let round = sub.round_of(want)?;
+            std::thread::sleep(std::mem::take(&mut unread));
+            Ok(round)
+        };
+        hand.rounds(64, usize::MAX, late, |hand| {
+            sent_at = hand.queue[0].delivery.as_ref().map(|d| d.delivered);
+            hand.settle(0, Became::Sent(None), Duration::ZERO);
+            running.store(false, Ordering::SeqCst);
+            Ok(())
+        })
+        .unwrap();
+        assert!(sent_at > Some(1), "at its delivery {sent_at:?}");
+    }
+
     // The bus gives messages again in the order in which it took them back,
     // which is here the last one first: they are sent in the stream's order.
     #[test]

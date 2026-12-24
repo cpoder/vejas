@@ -276,8 +276,8 @@ the demo, of the book and of the e2e suites give the results they gave.
   go out first. While its connection to the bus is down, a sink sends
   nothing: it is `waiting`, and `last_error` says why. When the bus has not
   answered for two thirds of the ack wait, a sink drops what it has in hand
-  and takes it again from the bus, and a flow that holds does the same with
-  its message: another instance may have it.
+  and takes it again from the bus, in order: another instance may have some of
+  it. A flow that holds does the same with its message.
 - **A flow that holds gives back in order what it took behind the message.**
   A flow that calls no system takes its messages in rounds. When it holds in
   one, on a call an edit just gave it or after dead letters in a row, it first
