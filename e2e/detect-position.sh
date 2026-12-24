@@ -16,14 +16,18 @@
 #                          that the stream holds, once
 #   P3 a rule put back     detect:pairs is edited, then put back as it was, with
 #                          pairs published before, between and after: each
-#                          alerts once, under the rule of its time
+#                          alerts once, under the rule of its time, also when
+#                          the snapshot of before the edit is still in the
+#                          store
 #   P4 the stream cut back the bus is killed, and the stream's files are those
 #                          of a copy taken 30 events before, while the server
 #                          still knows the consumers as they were: the stream
 #                          gives the sequences of those 30 to others. The unit
 #                          says it, counts it in streams_reset, and counts the
 #                          30 it had read and the 40 published since, once
-#                          each, over a stop and a start too
+#                          each, over a stop and a start too. Then twice in a
+#                          row, with nothing for the unit in between: it still
+#                          knows the message it stands at
 #   P5 the runtime killed  kill -9 between the alerts and the next snapshot:
 #                          the unit raises them all again, the stream drops
 #                          each copy, and vejas_emit_duplicates_total counts
@@ -35,12 +39,15 @@
 #                          before its answers reach the unit: the unit starts
 #                          again from its last snapshot and raises them again,
 #                          and each pair has one alert on the stream
-#   P7 what went unread    others publish while the units are quiet, and the
+#   P7 deliveries made     the unit's acks are lost on their way for longer
+#      again               than the ack wait: the server gives 100 messages
+#                          again, and the unit acks them and counts each once
+#   P8 what went unread    others publish while the units are quiet, and the
 #                          stream is purged: their next start says nothing. 20
 #                          messages purged while the runtime was down are said,
 #                          and counted, at the start that finds them gone, by
 #                          a unit whose rule was edited meanwhile too
-#   P8 unreadable headers  messages under headers that the NATS client cannot
+#   P9 unreadable headers  messages under headers that the NATS client cannot
 #                          read, one with nothing behind it, then two among
 #                          pairs: each is a dead letter, which says why, and
 #                          each pair alerts once
@@ -64,13 +71,13 @@ API="http://127.0.0.1:$HTTP_P"
 STREAM=TPOSITION
 WORK="$(mktemp -d)"
 ROOT="$WORK/root"; mkdir -p "$ROOT/detects"
-NATS_PID=""; RT_PID=""; LOAD_PID=""; PROXY_PID=""
+NATS_PID=""; RT_PID=""; LOAD_PID=""; PROXY_PID=""; TAKE_PID=""
 RT_NATS_P=$NATS_P; SNAPSHOT_SECS=1; SNAPSHOT_ACKS=10000; LEASE_SECS=5
 fail=0
 ok()   { echo "  ✓ $1"; }
 bad()  { echo "  ✗ $1"; fail=1; }
 cleanup() {
-  for p in "$LOAD_PID" "$RT_PID" "$NATS_PID" "$PROXY_PID"; do [ -n "$p" ] && kill "$p" 2>/dev/null; done
+  for p in "$LOAD_PID" "$TAKE_PID" "$RT_PID" "$NATS_PID" "$PROXY_PID"; do [ -n "$p" ] && kill "$p" 2>/dev/null; done
   wait 2>/dev/null
   rm -rf "$WORK"
 }
@@ -168,19 +175,26 @@ VPL
 #                                   the last first
 #   later                           another host logs out, then in, 100 s later:
 #                                   the login passes every deadline
+#   others N                        N messages that are no unit's
 #   held SUBJECT                    how many messages the stream holds on it
 #   read SUBJECT FIELD...           their fields, a line each
 #   take CONSUMER N                 take N of its deliveries, and ack none
-#   idle UNIT                       the unit's consumer waits for nothing
-#   end                             the stream's last sequence
-#   proxy PORT SUBJECT TEXT         pass the connections of PORT on to the bus.
+#   idle UNIT                       the unit's one consumer waits for nothing
+#   again UNIT                      how many messages in hand it gave again
+#   purge                           take every message off the stream
+#   end [SUBJECT]                   the last sequence, of a subject or of all
+#   keep UNIT FILE                  the unit's snapshots as the store has them
+#   put FILE                        put those back
+#   proxy PORT SUBJECT TEXT FILE    pass the connections of PORT on to the bus.
 #                                   Once a consumer's delivery on SUBJECT that
 #                                   says TEXT has passed, its client gets
 #                                   nothing more from the bus, which still gets
 #                                   what the client sends. It does so once: the
-#                                   connections made after that pass whole
+#                                   connections made after that pass whole.
+#                                   While FILE exists, the clients' acks are
+#                                   lost
 cat > "$WORK/bus.py" <<'PY'
-import base64, json, re, socket, sys, threading, time
+import base64, json, os, re, socket, sys, threading, time
 PORT, STREAM, command, args = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4:]
 
 
@@ -295,10 +309,13 @@ elif command == "take":
         reply, status, _ = bus.next()
         assert reply, f"no message: {status}"
         print(reply.split(".")[6], flush=True)
-elif command == "idle":
+elif command in ("idle", "again"):
     all_ = Bus().js(f"CONSUMER.LIST.{STREAM}").get("consumers") or []
     unit = [c for c in all_ if (c["config"].get("metadata") or {}).get("vejas_unit") == args[0]]
-    sys.exit(0 if len(unit) == 1 and unit[0]["num_pending"] == 0 and unit[0]["num_ack_pending"] == 0 else 1)
+    if command == "again":
+        print(*(c["num_redelivered"] for c in unit))
+    else:
+        sys.exit(0 if len(unit) == 1 and unit[0]["num_pending"] == 0 and unit[0]["num_ack_pending"] == 0 else 1)
 elif command == "others":
     bus = Bus()
     for _ in range(int(args[0])):
@@ -306,7 +323,24 @@ elif command == "others":
 elif command == "purge":
     assert Bus().js(f"STREAM.PURGE.{STREAM}").get("success"), "not purged"
 elif command == "end":
-    print(Bus().js(f"STREAM.INFO.{STREAM}")["state"]["last_seq"])
+    bus = Bus()
+    print(bus.js(f"STREAM.MSG.GET.{STREAM}", {"last_by_subj": args[0]})["message"]["seq"] if args else bus.js(f"STREAM.INFO.{STREAM}")["state"]["last_seq"])
+elif command == "keep":
+    bus, seq, held, store = Bus(), 1, [], "VEJAS_DETECT_STATE"
+    while "message" in (got := bus.js(f"STREAM.MSG.GET.OBJ_{store}", {"seq": seq, "next_by_subj": f"$O.{store}.>"})):
+        held.append(got["message"])
+        seq = held[-1]["seq"] + 1
+    said = {m["subject"]: json.loads(base64.b64decode(m["data"])) for m in held if m["subject"].startswith(f"$O.{store}.M.")}
+    theirs = {subject: d["nuid"] for subject, d in said.items() if d["name"].startswith(args[0] + "/")}
+    chunks = {f"$O.{store}.C.{nuid}" for nuid in theirs.values()}
+    json.dump([m for m in held if m["subject"] in chunks or m["subject"] in theirs], open(args[1], "w"))
+    print(len(theirs))
+elif command == "put":
+    bus = Bus()
+    for m in json.load(open(args[0])):
+        body = base64.b64decode(m["data"])
+        bus.s.sendall(f"PUB {m['subject']} _INBOX.e2e.a {len(body)}\r\n".encode() + body + b"\r\n")
+        assert "seq" in json.loads(bus.next()[2]), "not stored"
 elif command == "proxy":
     last = re.compile(rb"MSG %s \S+ \$JS\.ACK\.[^\r]*\r\n[^\r]*%s" % (re.escape(args[1].encode()), re.escape(args[2].encode())))
     armed = [True]
@@ -315,6 +349,8 @@ elif command == "proxy":
         passed, tail = False, b""
         try:
             while data := src.recv(65536):
+                if not from_bus and os.path.exists(args[3]):
+                    data = data.replace(b"PUB $JS.ACK.", b"PUB $JS.LOST.")
                 if not passed:
                     dst.sendall(data)
                 if from_bus and armed and last.search(tail + data):
@@ -398,6 +434,7 @@ bus_beside take "$(unit detect:total consumer)" 3 > "$WORK/taken" 2>&1; TAKE_PID
 eventually 10 test -s "$WORK/taken"
 bus events 1 "$HOUR" 0 400 200
 wait "$TAKE_PID" || bad "the other reader took no delivery: $(cat "$WORK/taken")"
+TAKE_PID=""
 eventually 40 settled || { bad "the unit never read it all"; diag; }
 matches 'detect:total: .* of its consumer never came' < "$WORK/rt.log" \
   && ok "it says which deliveries never came ($(tail -n +2 "$WORK/taken" | tr '\n' ' ')taken by another reader)" || { bad "nothing says that deliveries never came"; diag; }
@@ -425,6 +462,14 @@ for rule in v1 v2 v1 v2 v1; do
   turn=$((turn + 1))
   bus pairs "$rule-$turn-" 10
   eventually 20 read_all $((turn * 10)) || { bad "the pairs of turn $turn never alerted"; diag; }
+  # what the first turn left in the store is there again at the third, as when
+  # the runtime of the second ends before its deletes
+  if [ "$turn" = 1 ]; then
+    eventually 20 stands detect:pairs "$(bus end vxp.closed)" || { bad "detect:pairs took no snapshot of the first turn"; diag; }
+    [ "$(bus keep detect:pairs "$WORK/first")" = 1 ] || bad "the store does not hold one snapshot of detect:pairs"
+  elif [ "$turn" = 2 ]; then
+    bus put "$WORK/first" || bad "the snapshot of the first turn could not be put back"
+  fi
 done
 sleep 2
 bus read vxp.pairs rule id > "$WORK/pairs"
@@ -443,14 +488,19 @@ start_bus
 eventually 20 running
 bus events 4 "$HOUR" 0 30 100
 eventually 30 settled || { bad "the unit never read the 30 events"; diag; }
-sleep 2   # its snapshot stands past them
+eventually 20 stands detect:total "$(bus end vxp.ev.p4)" || { bad "the unit took no snapshot of the 30 events"; diag; }
 BEFORE="$(bus end)"
-end_bus -9
-FILES="$WORK/js/jetstream/\$G/streams/$STREAM"
-mv "$FILES/obs" "$WORK/obs"; rm -rf "$FILES"
-cp -r "$WORK/copy/jetstream/\$G/streams/$STREAM" "$FILES"
-rm -rf "$FILES/obs"; mv "$WORK/obs" "$FILES/obs"
-start_bus
+# cut_back COPY: the bus is killed, and its stream is the one of this copy,
+# read by the consumers as they were
+cut_back() {
+  end_bus -9
+  local files="$WORK/js/jetstream/\$G/streams/$STREAM"
+  mv "$files/obs" "$WORK/obs"; rm -rf "$files"
+  cp -r "$1/jetstream/\$G/streams/$STREAM" "$files"
+  rm -rf "$files/obs"; mv "$WORK/obs" "$files/obs"
+  start_bus
+}
+cut_back "$WORK/copy"
 AFTER="$(bus end)"
 [ "$AFTER" -lt "$BEFORE" ] && ok "the stream ended at seq $BEFORE, and ends at $AFTER" || bad "the stream still ends at $AFTER"
 bus events 4 "$HOUR" 30 20 100
@@ -463,6 +513,26 @@ bus events 4 "$HOUR" 50 20 100
 start_rt
 eventually 30 settled || { bad "the unit never read what came while it was down"; diag; }
 total 4 "$HOUR" 70
+# twice in a row: the unit stands at the last of these 10 events once the 10
+# that follow are lost, and that sequence goes to an event as well
+HOUR=$((HOUR + 4 * 3600)); lost() { [ "$(grep -c 'detect:total: the bus stream .* gives its sequence to another' "$WORK/rt.log")" -ge "$1" ]; }
+copy() { end_bus -TERM; rm -rf "$1"; cp -r "$WORK/js" "$1"; start_bus; eventually 20 running; }
+copy "$WORK/copy"
+bus events 5 "$HOUR" 0 10 100
+eventually 30 settled || { bad "the unit never read the first 10 events"; diag; }
+copy "$WORK/copy-10"
+bus events 5 "$HOUR" 10 10 100
+eventually 30 settled || { bad "the unit never read the next 10 events"; diag; }
+cut_back "$WORK/copy-10"
+bus others 40
+eventually 30 lost 2 || { bad "nothing says that the stream lost the last 10 events"; diag; }
+eventually 30 settled || { bad "the unit never ran on the stream cut back"; diag; }
+cut_back "$WORK/copy"
+bus events 5 "$HOUR" 20 40 100
+eventually 30 lost 3 && ok "cut back twice more, with nothing for it in between: it says so each time" \
+  || { bad "nothing says that the stream lost the 10 events before those"; diag; }
+eventually 30 settled || { bad "the unit never read what came since"; diag; }
+total 5 "$HOUR" 60
 
 echo "P5  the runtime killed between its alerts and its next snapshot"
 copies() { curl -s "$API/metrics" | grep -F "vejas_emit_duplicates_total{flow=\"${1:-detect:pairs}\"} " | awk '{print $2}'; }
@@ -501,13 +571,15 @@ once again- 40
 
 echo "P6  the bus killed before its answers to the alerts arrive"
 stop_rt
-bus_beside proxy "$PROXY_P" vxp.closed stored-39; PROXY_PID=$BESIDE_PID
+bus_beside proxy "$PROXY_P" vxp.closed stored-39 "$WORK/lose-acks"; PROXY_PID=$BESIDE_PID
 RT_NATS_P=$PROXY_P; LEASE_SECS=30   # its renewals go unanswered too
 start_rt
 HELD="$(bus held vxp.pairs)"
 bus pairs stored- 40   # no answer comes once stored-39, the last, was read
 bus pairs after- 10
-sleep 1   # the unit waits for the answers to a batch; its alerts are stored
+# the unit waits for the answers to a batch once its alerts stop coming
+waits() { local held; held="$(bus held vxp.pairs)"; [ "$held" -gt "$HELD" ] && sleep 0.7 && [ "$(bus held vxp.pairs)" = "$held" ]; }
+eventually 30 waits || { bad "the unit raised no alert"; diag; }
 STORED=$(($(bus held vxp.pairs) - HELD))
 end_bus -9
 start_bus
@@ -519,7 +591,18 @@ once after- 10
 [ "$STORED" -gt 0 ] && copied "$STORED" && ok "it raised the $STORED again, and the stream dropped the copies" \
   || { bad "$(copies) copies were dropped, wanted $STORED"; diag; }
 
-echo "P7  what the stream let go"
+echo "P7  deliveries made again"
+HOUR=$((HOUR + 4 * 3600))
+again() { [ "$(bus again detect:total)" -ge 50 ] 2>/dev/null; }
+touch "$WORK/lose-acks"
+bus events 7 "$HOUR" 0 100 200
+eventually 20 again && ok "their acks lost, the server gives $(bus again detect:total) of 100 messages again" \
+  || bad "the server gave $(bus again detect:total) of 100 messages again"
+rm "$WORK/lose-acks"
+eventually 30 settled || { bad "the unit left deliveries un-acked"; diag; }
+total 7 "$HOUR" 100
+
+echo "P8  what the stream let go"
 aged() { curl -s "$API/metrics" | grep -F "vejas_detect_aged_out_total{unit=\"detect:$1\"} " | awk '{print $2}'; }
 counted() { [ "$(aged total) $(aged pairs)" = "$1 $1" ]; }
 stop_rt
@@ -538,7 +621,7 @@ start_rt
 counted 20 && ok "20 messages purged while the runtime was down, and a rule edited: said, and counted by each unit" \
   || { bad "the units count $(aged total) and $(aged pairs) sequences gone, wanted 20 each"; diag; }
 
-echo "P8  headers that the NATS client cannot read"
+echo "P9  headers that the NATS client cannot read"
 # lettered ID...: the dead letters that say so are of these events, in the stream's order
 lettered() {
   curl -s "$API/dlq" | python3 -c "
