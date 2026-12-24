@@ -3,7 +3,7 @@
 - Status: Accepted (partial) — the unit is built and gated (points 1–5,
   6 by construction, 8 in part); the panel graph and the business surface
   of a VPL program (point 7) are not. Amended by ADR-0044 on event time
-  (point 2).
+  (point 2), and on 2026-12-24 on arrival and silence (point 2).
 - Date: 2026-09-21 (unit built 2026-09-22, snapshot and resume the same day)
 
 ## Context
@@ -25,8 +25,8 @@ and sliding windows, joins, trend aggregates and a probabilistic-suffix-tree
 forecast — with published, reproducible comparisons against Arroyo and Proton
 and a validated APT29 detection set.
 
-*2026-12-22:* the forecast is withdrawn until it is rewritten. The engine's
-next version refuses `.forecast()` at load.
+*2026-12-22:* the forecast is withdrawn until it is rewritten: the engine
+refuses `.forecast()` at load.
 
 On 2026-09-21 the two products were evaluated for a merge, on adoption alone
 (best stack, simplicity, robustness, performance; neither has users). The
@@ -75,6 +75,9 @@ The contract, in eight points:
    the payload's time fields, then the message's `Vejas-Time` (its record's
    time), then the arrival time. The headers are stored with the message,
    so a replay still reads the same times.
+   *Amended on 2026-12-24:* a message's arrival is when the stream stored
+   it. No event is read later than that, and the silence of a type is counted
+   on the same clock (ADR-0020, amendment of 2026-12-24).
 3. **Emission.** The program's `.emit()` and `.to()` publish on the bus
    **before** the acknowledgement, the same contract as `emit` in a flow
    (ADR-0002): a crash re-delivers, it never loses an alert.

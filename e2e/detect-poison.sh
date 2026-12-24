@@ -12,8 +12,10 @@
 #
 #   P1 sequence   a stateful `Opened -> Closed`, with the poison between two
 #                 pairs: one dead letter, with attempts 2, the poison's stream
-#                 sequence and a Nats-Msg-Id; a1 alerts once, a2 never; the
-#                 consumer's ack floor passes the poison and nothing waits
+#                 sequence and a Nats-Msg-Id; the stream stores a1's alert
+#                 once, whether the unit read the backlog in one batch or in
+#                 two and then raised it again under its id; a2 never alerts;
+#                 the consumer's ack floor passes the poison and nothing waits
 #   P2 filter     the same for a stateless filter, by redelivery: orders 1
 #                 and 3 alert once, order 2 is the dead letter
 #   P3 kill -9    after the letters: the restart feeds the poison to neither
@@ -60,6 +62,10 @@
 #                 it. A reload resumes it (`stopped`): the fourth poison is a
 #                 dead letter, the two orders alert once each, and every
 #                 message is acked
+#   P10 silence   an order nobody pays raises an alert by silence; a payload
+#                 that is not an event follows, then the poison: the restart
+#                 reads all three again, the silence before the payload raises
+#                 the alert under the id it had, and the stream drops the copy
 #
 # Throwaway nats(-js)+runtime on their own ports; teardown by captured PID.
 #   VEJAS_BIN=core/target/debug/vejas-runtime e2e/detect-poison.sh
@@ -142,9 +148,8 @@ start_nats() { "$NATSD" -js -sd "$WORK/js" -a 127.0.0.1 -p "$NATS_P" > /dev/null
 # is what the guard left. An ack waits 2 s, so that a stateless unit has its
 # messages back soon.
 start_rt() {
-  env "$@" VEJAS_ROOT="$ROOT" NATS_URL="$URL" VEJAS_STREAM=TPOISON VEJAS_SUBJECT_ROOT=vxq \
+  env VEJAS_IDLE_CLOSE_SECS=0 "$@" VEJAS_ROOT="$ROOT" NATS_URL="$URL" VEJAS_STREAM=TPOISON VEJAS_SUBJECT_ROOT=vxq \
     VEJAS_HTTP_ADDR="127.0.0.1:$HTTP_P" VEJAS_ACK_WAIT_SECS=2 VEJAS_SNAPSHOT_SECS=3600 \
-    VEJAS_IDLE_CLOSE_SECS=0 \
     "$BIN" >> "$WORK/rt.log" 2>&1 &
   RT_PID=$!
   local deadline=$((SECONDS+30))
@@ -171,6 +176,18 @@ sys.exit(0 if d.get('$1', {}).get('status') == 'running' else 1)" 2>/dev/null
 }
 # alerts FILE PATTERN: how many alerts in FILE match the extended regex
 alerts() { grep -cE "$2" "$1"; }
+# stored SUBJECT: the payloads that the stream stores on SUBJECT, one a line
+stored() {
+  local from=1 m
+  while m=$("$NATS" -s "$URL" req "\$JS.API.STREAM.MSG.GET.TPOISON" "{\"seq\":$from,\"next_by_subj\":\"$1\"}" --raw 2>/dev/null \
+    | python3 -c "
+import base64, json, sys
+m = json.load(sys.stdin).get('message') or sys.exit(1)
+print(m['seq'] + 1, base64.b64decode(m['data']).decode())"); do
+    echo "${m#* }"
+    from=${m%% *}
+  done
+}
 # letters UNIT: the unit's dead letters, as /dlq lists them, one JSON per line
 letters() {
   curl -s "$API/dlq" | python3 -c "
@@ -209,7 +226,7 @@ for line in base64.b64decode(m.get('hdrs', '')).decode().split('\r\n'):
         print(line.split(':', 1)[1].strip())"
 }
 diag() {
-  echo "    log:"; grep -E 'detect:(seq|big)' "$WORK/rt.log" | tail -12 | sed 's/^/      /'
+  echo "    log:"; grep -E 'detect:(seq|big|unpaid)' "$WORK/rt.log" | tail -12 | sed 's/^/      /'
 }
 # last_seq SUBJECT: the stream sequence of the last message on SUBJECT
 last_seq() {
@@ -308,8 +325,8 @@ else
   POISON_SEQ=0
 fi
 eventually 10 settled detect:seq || true
-a1=$(alerts "$WORK/seq.txt" '"id": *"a1"'); a2=$(alerts "$WORK/seq.txt" '"id": *"a2"')
-[ "$a1" = 1 ] && ok "a1 alerted once" || bad "a1 alerted $a1 times"
+a1=$(alerts <(stored vxq.seq_alerts) '"id": *"a1"'); a2=$(alerts "$WORK/seq.txt" '"id": *"a2"')
+[ "$a1" = 1 ] && ok "a1's alert is stored once" || bad "a1's alert is stored $a1 times"
 [ "$a2" = 0 ] && ok "a2, whose Opened is the letter, never alerted" || bad "a2 alerted $a2 times"
 read -r floor waiting pending < <(consumer detect:seq)
 if [ "$POISON_SEQ" -gt 0 ] && [ "${floor:-0}" -gt "$POISON_SEQ" ] && [ "$waiting" = 0 ] && [ "$pending" = 0 ]; then
@@ -381,12 +398,13 @@ pub vxq.orders '{"event_type":"Order","id":4,"total":400.0}'
 a3_once() { [ "$(alerts "$WORK/seq.txt" '"id": *"a3"')" -ge 1 ] && [ "$(alerts "$WORK/big.txt" '"id": *4\b')" -ge 1 ]; }
 eventually 15 a3_once || true
 sleep 1
-a1=$(alerts "$WORK/seq.txt" '"id": *"a1"'); a3=$(alerts "$WORK/seq.txt" '"id": *"a3"')
-o1=$(alerts "$WORK/big.txt" '"id": *1\b'); o3=$(alerts "$WORK/big.txt" '"id": *3\b'); o4=$(alerts "$WORK/big.txt" '"id": *4\b')
+a1=$(alerts <(stored vxq.seq_alerts) '"id": *"a1"'); a3=$(alerts "$WORK/seq.txt" '"id": *"a3"')
+stored vxq.big > "$WORK/big_stored.txt"
+o1=$(alerts "$WORK/big_stored.txt" '"id": *1\b'); o3=$(alerts "$WORK/big_stored.txt" '"id": *3\b'); o4=$(alerts "$WORK/big.txt" '"id": *4\b')
 [ "$a3" = 1 ] && ok "a3, after the restart, alerted once" || bad "a3 alerted $a3 times"
 [ "$o4" = 1 ] && ok "order 4, after the restart, alerted once" || bad "order 4 alerted $o4 times"
-[ "$a1" = 1 ] && [ "$o1" = 1 ] && [ "$o3" = 1 ] && ok "a1, orders 1 and 3: still once each" \
-  || bad "after the restart: a1 $a1, order 1 $o1, order 3 $o3"
+[ "$a1" = 1 ] && [ "$o1" = 1 ] && [ "$o3" = 1 ] && ok "a1, orders 1 and 3: still stored once each" \
+  || bad "after the restart, stored: a1 $a1, order 1 $o1, order 3 $o3"
 
 echo "P4 restore"
 # a run the sequence holds, in the snapshot of a clean stop
@@ -817,6 +835,54 @@ eventually 20 both && ok "orders 95 and 96 alerted once each: nothing lost" \
   || bad "order 95 alerted $(alerted 95) times, 96 $(alerted 96)"
 eventually 10 running detect:big && ok "the unit runs" || bad "detect:big is $(status_of detect:big)"
 eventually 10 settled detect:big && ok "every message is acked" || bad "the consumer of detect:big: $(consumer detect:big)"
+
+echo "P10 a silence before a payload that is not an event"
+stop_rt
+cat > "$ROOT/detects/unpaid.vpl" <<'VPL'
+connector Bus = nats (
+    url: "ignored-by-vejas: the bus is NATS_URL"
+)
+
+event Placed:
+    id: str
+event Paid:
+    id: str
+
+stream Orders = Placed
+    .from(Bus, topic: "vxq.placed")
+
+stream Payments = Paid
+    .from(Bus, topic: "vxq.paid")
+
+pattern Open =
+    Placed as o
+    -> NOT Paid where id == o.id
+    within 1s
+    partition by id
+
+stream Unpaid = Open
+    .emit(id: o.id)
+    .to(Bus, topic: "vxq.unpaid")
+VPL
+# unpaid N: the stream holds N alerts of the unit
+unpaid() {
+  [ "$("$NATS" -s "$URL" req "\$JS.API.STREAM.INFO.TPOISON" '{"subjects_filter":"vxq.unpaid"}' --raw 2>/dev/null | python3 -c "
+import json, sys
+print((json.load(sys.stdin)['state'].get('subjects') or {}).get('vxq.unpaid', 0))")" = "$1" ]
+}
+start_rt VEJAS_IDLE_CLOSE_SECS=1 VEJAS_TEST_PANIC_FEED=POISON
+eventually 20 running detect:unpaid || bad "detect:unpaid is not running"
+pub vxq.placed '{"event_type":"Placed","id":"s1"}'
+eventually 10 unpaid 1 && ok "silence raises the order that nobody paid" || { bad "no alert for s1"; diag; }
+pub vxq.placed 'not an event: u-silent'
+pub vxq.paid '{"event_type":"Paid","id":"s2","note":"POISON"}'
+eventually 30 has_letter detect:unpaid s2 && ok "the poison is a dead letter, after two tries" || { bad "the poison is not a dead letter"; diag; }
+copied() { [ "$(metric vejas_emit_duplicates_total 'flow="detect:unpaid"')" = 1 ]; }
+eventually 10 copied; sleep 1
+copied && unpaid 1 && ok "read again, the alert is raised again and stored once" \
+  || bad "copies dropped: $(metric vejas_emit_duplicates_total 'flow="detect:unpaid"'); $(unpaid 2 && echo 2) alerts on the stream"
+n=$(letters_with detect:unpaid u-silent)
+[ "$n" = 1 ] && ok "one letter for the payload" || bad "$n letters for the payload"
 
 echo
 [ "$fail" -eq 0 ] && echo "detect-poison: all passed" || { echo "detect-poison: FAILED"; tail -30 "$WORK/rt.log"; }

@@ -127,9 +127,11 @@ eventually() { # seconds command...: true once the command is, false after the s
 # epoch milliseconds as RFC 3339, to the second
 iso() { date -u -d "@$(( $1 / 1000 ))" +%Y-%m-%dT%H:%M:%SZ; }
 
-# The record times start an hour ahead of the clock, and each case is later
-# than the one before, so that none falls behind the arrival times of T1, T2.
-T0=$(( $(date +%s) * 1000 + 3600000 ))
+# The record times start ten hours back, as those of a backlog, and each case is
+# later than the one before. All are earlier than the arrival times of T1 and
+# T2: a sequence that starts behind the unit's clock is still judged on its own
+# times.
+T0=$(( $(date +%s) * 1000 - 36000000 ))
 H=3600000
 
 start_nats

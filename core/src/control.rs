@@ -65,7 +65,7 @@ fn supervise(registry: Registry, root: PathBuf, tenant: String) {
                 if last_status.elapsed() >= status_every {
                     let _ = nc.publish(
                         &status_subj,
-                        serde_json::to_vec(&status_payload(&registry, &tenant)).unwrap_or_default(),
+                        serde_json::to_vec(&status_payload(&registry, &root, &tenant)).unwrap_or_default(),
                     );
                     last_status = Instant::now();
                 }
@@ -104,9 +104,9 @@ fn supervise(registry: Registry, root: PathBuf, tenant: String) {
     }
 }
 
-fn status_payload(registry: &Registry, tenant: &str) -> Value {
+fn status_payload(registry: &Registry, root: &std::path::Path, tenant: &str) -> Value {
     // a unit's last error, masked as the panel and the agents read it
-    let topo = crate::as_shown(crate::topology_json(registry));
+    let topo = crate::as_shown(crate::topology_json(registry, root));
     let mut units = Vec::new();
     for pool in ["flows", "connectors"] {
         for u in topo[pool].as_array().cloned().unwrap_or_default() {
@@ -177,7 +177,7 @@ fn run(registry: &Registry, root: &std::path::Path, req: &Value, reload: Reload)
         ),
         "status" => {
             let tenant = env::var("VEJAS_TENANT").unwrap_or_default();
-            let mut payload = status_payload(registry, &tenant);
+            let mut payload = status_payload(registry, root, &tenant);
             // secret REFERENCES with resolve-status — statuses only, never values
             let secrets: Value =
                 serde_json::from_str(&crate::secrets_json(root)).unwrap_or(Value::Null);

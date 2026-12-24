@@ -160,6 +160,25 @@ fn every_kind_the_engine_counts_reaches_metrics_topology_the_log_and_the_bus() {
     assert_eq!(topology.as_object().map(|o| o.len()), Some(kinds.len()), "/topology holds the kinds only");
 }
 
+/// The detects page says what each kind the engine counts is, and names
+/// those that are counted and not said.
+#[test]
+fn the_book_lists_every_kind_the_engine_counts() {
+    let book = include_str!("../../../docs/book/src/concepts/detects.md");
+    let section = book.split("\n## What the engine loses, counted\n").nth(1).and_then(|s| s.split("\n## ").next()).unwrap();
+    let mut listed: Vec<&str> = section.lines().filter_map(|line| line.strip_prefix("- `")?.split('`').next()).collect();
+    let mut counted: Vec<&str> = metrics::Losses::default().iter().map(|(kind, _)| kind).collect();
+    listed.sort_unstable();
+    counted.sort_unstable();
+    assert_eq!(listed, counted, "docs/book/src/concepts/detects.md and the engine's LossCounters differ");
+    let quiet = section.split("Every kind but").nth(1).and_then(|s| s.split(" is also said").next()).unwrap();
+    let mut quiet: Vec<&str> = quiet.split('`').skip(1).step_by(2).collect();
+    let mut counted_only = metrics::COUNTED_ONLY.to_vec();
+    quiet.sort_unstable();
+    counted_only.sort_unstable();
+    assert_eq!(quiet, counted_only, "the page names the kinds that are counted, not said");
+}
+
 #[test]
 fn a_snapshot_an_older_engine_took_restores() {
     // Taken by engine 9f11a92 from this program after two orders, o1 and
@@ -435,10 +454,10 @@ fn an_api_request_reads_its_query_and_its_path_decoded() {
         "# flow: get_order\napi \"GET /orders/{id}\"\nrespond 200, {id: id}\n",
     )
     .unwrap();
-    let (_, params) = match_api_route(&root, "GET", "orders/a%20b%2Fc").unwrap();
+    let (_, params, _) = match_api_route(&root, "GET", "orders/a%20b%2Fc").unwrap().unwrap();
     assert_eq!(params, vec![("id".to_string(), "a b/c".to_string())], "an encoded / stays inside its parameter");
-    assert!(match_api_route(&root, "GET", "%6Frders/1").is_some(), "a literal segment is matched decoded");
-    assert!(match_api_route(&root, "GET", "orders/a/c").is_none(), "a / as sent separates segments");
+    assert!(match_api_route(&root, "GET", "%6Frders/1").unwrap().is_some(), "a literal segment is matched decoded");
+    assert!(match_api_route(&root, "GET", "orders/a/c").unwrap().is_none(), "a / as sent separates segments");
     let _ = fs::remove_dir_all(&root);
 }
 
@@ -726,6 +745,12 @@ fn flow_emits_detects_bus_writers() {
     w("inv_respond.vjs", "api \"GET /thing\"\nrespond 200, invoke notify(m: 1)\n");
     w("inv_nested.vjs", "api \"GET /thing\"\nx = {a: invoke notify(m: 1)}\nrespond 200, {ok: true}\n");
 
+    // what a read-method route is gated on (`serve_http`)
+    let flow_writes_bus = |root: &Path, file: &str| {
+        guard_path(root, file)
+            .and_then(|path| versions::running(root, &path).ok())
+            .is_some_and(|flow| flow.prog.as_ref().is_ok_and(|prog| prog.writes_bus()))
+    };
     assert!(flow_writes_bus(&root, "flows/audit.vjs"), "a literal emit writes the bus");
     assert!(!flow_writes_bus(&root, "flows/read.vjs"), "a respond-only flow is a pure read");
     // the dynamic-subject emitter has an EMPTY emit_subjects yet MUST gate (A')
@@ -754,7 +779,7 @@ fn surface_includes_connector_manifests() {
         "# connector: surf_probe\ndriver \"timer\"\nSUBJECT = \"vx.surf.probe\"\nINTERVAL_SECS = 30\n",
     )
     .unwrap();
-    let v = surface_json(&root);
+    let v = surface_json(&root).unwrap();
     let entries: Vec<&Value> = v
         .as_array()
         .unwrap()

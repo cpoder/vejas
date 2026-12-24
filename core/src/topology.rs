@@ -4,7 +4,7 @@ use super::*;
 
 // ───────────────────────── introspection ─────────────────────────
 
-pub(crate) fn topology_json(registry: &Registry) -> Value {
+pub(crate) fn topology_json(registry: &Registry, root: &Path) -> Value {
     let reg = registry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut flows = Vec::new();
     let mut connectors = Vec::new();
@@ -46,7 +46,24 @@ pub(crate) fn topology_json(registry: &Registry) -> Value {
     if !public::on() {
         say_holders(&mut connectors, &mut detects);
     }
+    // which version each flow runs, read once the registry is given back
+    for entry in &mut flows {
+        let path = PathBuf::from(entry["file"].as_str().unwrap_or(""));
+        match versions::answers().and_then(|()| versions::said_of(root, &path)) {
+            Ok((version, waits)) => say_version(entry, version.as_ref(), waits.as_ref()),
+            Err(why) if why == versions::NOT_READ => entry["version_error"] = json!(why),
+            Err(_) => {}
+        }
+    }
     json!({ "flows": flows, "connectors": connectors, "detects": detects })
+}
+
+/// `version`, the one that runs, and `waits`, one made from another file
+/// (ADR-0021), each null when there is none.
+fn say_version(entry: &mut Value, version: Option<&versions::Version>, waits: Option<&versions::Version>) {
+    let public = public::on();
+    entry["version"] = versions::Version::shown(version, public);
+    entry["waits"] = versions::Version::shown(waits, public);
 }
 
 /// Give each unit that stands by `held_by`, the instance that holds its
@@ -229,20 +246,25 @@ pub(crate) fn connector_files(root: &Path) -> Vec<(PathBuf, String)> {
     out
 }
 
-pub(crate) fn surface_json(root: &Path) -> Value {
+/// The business surface of every flow, read from the source that runs, and
+/// of every service and connector. An error in a cluster whose versions are
+/// not read yet.
+pub(crate) fn surface_json(root: &Path) -> Result<Value, String> {
+    versions::answers()?;
     let mut entries: Vec<Value> = Vec::new();
     for (path, pkg) in vjs_files(root) {
-        let Ok(src) = fs::read_to_string(&path) else { continue };
-        let Ok(prog) = vjs::parse(&src) else { continue };
+        let Ok(flow) = versions::running(root, &path) else { continue };
+        let (src, Ok(prog)) = (&flow.src, &flow.prog) else { continue };
         let is_service = path
             .parent()
             .and_then(|p| p.file_name())
             .map(|f| f == "services")
             .unwrap_or(false);
-        for e in prog.surface {
+        let first = entries.len();
+        for e in &prog.surface {
             entries.push(json!({
                 "file": path.display().to_string(),
-                "doc": vjs::literal_doc(&src, e.value_span.0),
+                "doc": vjs::literal_doc(src, e.value_span.0),
                 "name": e.name,
                 "kind": vjs_kind_of(&e.name, &e.value),
                 "value": e.value,
@@ -266,6 +288,10 @@ pub(crate) fn surface_json(root: &Path) -> Value {
                 "pkg": pkg,
                 "service": is_service,
             }));
+        }
+        if !is_service {
+            let (version, waits) = (flow.version.as_ref(), flow.waits.as_ref());
+            entries[first..].iter_mut().for_each(|entry| say_version(entry, version, waits));
         }
     }
     // connector manifests get cards too: their literal config IS a business
@@ -307,16 +333,22 @@ pub(crate) fn surface_json(root: &Path) -> Value {
             entries.push(v);
         }
     }
-    Value::Array(entries)
+    Ok(Value::Array(entries))
 }
 
-pub(crate) fn graph_json(root: &Path) -> Value {
+pub(crate) fn graph_json(root: &Path) -> Result<Value, String> {
+    versions::answers()?;
+    Ok(graph_of(root, |path| versions::running(root, path)))
+}
+
+/// The graph of the sources `read` gives.
+fn graph_of(root: &Path, read: impl Fn(&Path) -> Result<Arc<versions::Running>, String>) -> Value {
     let mut flows: Vec<Value> = Vec::new();
     let mut services: Vec<Value> = Vec::new();
     let connectors: Vec<Value> = connector_graph(root);
     for (path, pkg) in vjs_files(root) {
-        let Ok(src) = fs::read_to_string(&path) else { continue };
-        let Ok(prog) = vjs::parse(&src) else { continue };
+        let Ok(flow) = read(&path) else { continue };
+        let Ok(prog) = &flow.prog else { continue };
         let stem = path
             .file_stem()
             .map(|s| s.to_string_lossy().to_string())
@@ -347,7 +379,8 @@ pub(crate) fn graph_json(root: &Path) -> Value {
 /// The subjects the code under the root declares, as written: the flows'
 /// sources and literal emits, the services' emits, the connectors' subjects.
 pub(crate) fn declared_subjects(root: &Path) -> Vec<String> {
-    let graph = graph_json(root);
+    // what the code declares: the files, not the versions
+    let graph = graph_of(root, versions::on_file);
     let mut out = Vec::new();
     for group in ["flows", "services", "connectors"] {
         for unit in graph[group].as_array().into_iter().flatten() {
@@ -365,9 +398,9 @@ pub(crate) fn declared_subjects(root: &Path) -> Vec<String> {
 /// the panel can edit the inline literals through the existing surface loop).
 pub(crate) fn rules_json(root: &Path, file: &str) -> Result<String, String> {
     let path = guard_path(root, file).ok_or("path not allowed")?;
-    let src = fs::read_to_string(&path).map_err(|e| e.to_string())?;
-    let prog = vjs::parse(&src)?;
-    let rules = vjs::flow_rules(&prog, &src, &prog.surface);
+    let flow = versions::running(root, &path)?;
+    let (src, prog) = (&flow.src, flow.prog.clone()?);
+    let rules = vjs::flow_rules(&prog, src, &prog.surface);
     Ok(json!({"file": file, "rules": rules}).to_string())
 }
 
@@ -377,8 +410,8 @@ pub(crate) fn rules_json(root: &Path, file: &str) -> Result<String, String> {
 /// read-only: the panel changes literals through the surface.
 pub(crate) fn shape_json(root: &Path, file: &str) -> Result<String, String> {
     let path = guard_path(root, file).ok_or("path not allowed")?;
-    let src = fs::read_to_string(&path).map_err(|e| e.to_string())?;
-    let prog = vjs::parse(&src)?;
+    let flow = versions::running(root, &path)?;
+    let (src, prog) = (&flow.src, flow.prog.clone()?);
     // what each invoked service makes, resolved as a run would resolve it
     let mut engine = vjs::Engine::shadow(root.to_path_buf(), pkg_of_path(&path));
     let services: Vec<(String, Vec<String>)> = prog
@@ -386,17 +419,17 @@ pub(crate) fn shape_json(root: &Path, file: &str) -> Result<String, String> {
         .iter()
         .filter_map(|name| engine.service_makes(name).ok().map(|made| (name.clone(), made)))
         .collect();
-    let mut shape = vjs::flow_shape(&prog, &src, &services);
+    let mut shape = vjs::flow_shape(&prog, src, &services);
     shape["file"] = json!(file);
     shape["source"] = json!(prog.source);
-    shape["rules"] = Value::Array(vjs::flow_rules(&prog, &src, &prog.surface));
+    shape["rules"] = Value::Array(vjs::flow_rules(&prog, src, &prog.surface));
     Ok(shape.to_string())
 }
 
 pub(crate) fn preview_json(root: &Path, file: &str) -> Result<String, String> {
     let path = guard_path(root, file).ok_or("path not allowed")?;
-    let src = fs::read_to_string(&path).map_err(|e| e.to_string())?;
-    let prog = vjs::parse(&src)?;
+    let flow = versions::running(root, &path)?;
+    let prog = flow.prog.clone()?;
     let fixture = fixture_path_for(&path);
     if !fixture.exists() {
         return Ok(json!({"fixture": null, "entries": {}, "emits": [], "error": null}).to_string());

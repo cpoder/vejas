@@ -410,8 +410,10 @@ why. The bound is soft: two instances can each admit one record past it.
     flow's file, or outside a cluster a service's, and never a file that
     declares a driver. Any other is refused.
 
-  #94 left open what point 2 meets: an `api` or `tool` flow serves its
-  file, never its version.
+  #94 left open what point 2 meets: an `api` or `tool` flow served its
+  file, never its version. It serves the version that runs since ADR-0021's
+  amendment of 2026-12-24, so an approval of such a flow's version changes
+  what it answers.
 - **#97 (`fix/approval-shows-change`, d51bec1):** the review card shows the
   whole change, the approval is bound to the SHA-256 of what was shown and
   takes two steps, and a lock per file orders the decisions within one

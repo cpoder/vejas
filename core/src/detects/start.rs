@@ -22,9 +22,8 @@ pub(super) fn stream_now(js: &bus::JetStream, stream: &str) -> Result<Option<bus
 
 /// The bus stream as a start finds it: where it starts and ends, and which
 /// stream it is. Read once, before the snapshot is chosen and so before the
-/// consumer is made: should the stream be made again in between, the
-/// snapshots of this attempt name the stream before, and the next start reads
-/// the new one from its first message, a repeat and not a gap.
+/// consumer is made: should the stream be made again in between, the unit
+/// reads the new one from where its consumer is made on it.
 #[derive(Clone, Copy)]
 pub(super) struct Now {
     state: bus::StreamState,
@@ -77,6 +76,10 @@ pub(super) fn restore(
     // `ClockWatch`). Read off the snapshot restored, else the start.
     let mut timers_clock: Option<varpulis_engine::DateTime<varpulis_engine::Utc>> = None;
     let none = heads.is_empty();
+    // Before the restore: each type goes on being silent since its last
+    // message came. A snapshot that does not say when that was, as those of
+    // v0.8.0, has the silence count from the first message or tick.
+    program.set_idle_grace(idle_grace);
     let now = if stateful && consumes { Some(Now::read(unit)?) } else { None };
     // The furthest of the unit's snapshots decides, whichever holding and
     // version stored it (`choice`). One of this version is restored. One of
@@ -103,7 +106,10 @@ pub(super) fn restore(
         // The snapshot's own header, when it is read: its holder may have
         // stored it again since it was listed.
         (stand, snapshot_stream) = match &read {
-            Ok(Some(snap)) => (stand_of(snap.at(), snap.stored, &heads).map(|stand| stand.looked_to(snap.looked)), snap.stream_created),
+            Ok(Some(snap)) => {
+                let stand = stand_of(snap.at(), snap.stored, &heads);
+                (stand.map(|stand| stand.looked_to(snap.looked).with_fed(snap.fed)), snap.stream_created)
+            }
             _ => (stand_of(head.at, head.stored, &heads), head.at.stream_created),
         };
         match read {
@@ -159,9 +165,6 @@ pub(super) fn restore(
             }
         }
     }
-    // After the restore: a restored window's sources start counting
-    // their silence from now.
-    program.set_idle_grace(idle_grace);
     // Timers run on the wall clock, which the host owns (TimerClock::Host).
     // The first `fire_due` starts their schedules and fires nothing; a
     // restored schedule needs none, and the loop fires what came due
@@ -183,7 +186,8 @@ pub(super) fn restore(
 #[derive(Clone, Copy, Default)]
 pub(super) struct Place {
     pub(super) stand: Stand,
-    /// Which stream it is: the server's, else the one its snapshot named.
+    /// Which stream it is, by the name the unit's snapshots have: one of the
+    /// two that two servers can give it.
     pub(super) stream_created: Option<i64>,
     /// The stream's first sequence, and its last: up to there is the start's
     /// backlog.
@@ -283,7 +287,7 @@ fn pass_unreadable(unit: &Attempt, consumer: &str, stand: &mut Stand, guard: &mu
             guard.lettered(next.mark, false);
             eprintln!("[vejas] {name}: stream seq {seq}: {err}: a dead letter, and the unit reads on after it");
         }
-        stand.take(next.mark);
+        stand.pass(next.mark);
         guard.got_past = true;
     }
     guard.looks = false;
@@ -380,9 +384,13 @@ fn place(
             stand.back_to(now.last_seq, stored_at(js, stream, now.last_seq)?)
         }
     };
+    // The snapshots keep one name whichever server answers, as the message
+    // they stand at says which stream it is. Where nothing says when that was
+    // stored, the name alone does: the one the server gives now.
+    let stream_created = if stand.stored.is_some() { created.or(now.created) } else { now.created.or(created) };
     Ok(Place {
         stand,
-        stream_created: now.created.or(created),
+        stream_created,
         stream_first: now.first_seq,
         stream_end: now.last_seq,
         connection,
@@ -393,6 +401,10 @@ fn place(
 pub(super) struct Begun {
     pub(super) consumer: String,
     pub(super) place: Place,
+    /// The last connection on which the stream was found to hold what the
+    /// unit read last (`bus::JetStream::connections`): by the start, then by
+    /// the reader each time the connection was replaced.
+    pub(super) checked_on: Arc<AtomicU64>,
     /// No snapshot of this version stands there: one is owed.
     pub(super) owes: bool,
 }
@@ -468,6 +480,11 @@ pub(super) fn begin(
         // The server cannot move an existing consumer: re-create it.
         let _ = js.delete_consumer(&stream, &consumer);
         create(Some(start))?;
+        // The unit asks this again whenever nothing comes, to tell that it
+        // read everything: without an answer, silence would close nothing.
+        js.consumer_info(stream, &consumer).map_err(|e| {
+            unanswered("the consumer of the unit cannot be read", &e, &format!("$JS.API.CONSUMER.INFO.{stream}.*"))
+        })?;
         if from.restored {
             metrics::observe_restore(&handle.spec.name, start);
         }
@@ -521,7 +538,7 @@ pub(super) fn begin(
             Err(e) => eprintln!("[vejas] {}: first snapshot: {e}", handle.spec.name),
         }
     }
-    Ok(Some(Begun { consumer, place, owes }))
+    Ok(Some(Begun { consumer, checked_on: Arc::new(AtomicU64::new(place.connection)), place, owes }))
 }
 
 /// Every consumer the unit read, with where each acked: those its

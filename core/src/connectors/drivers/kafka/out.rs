@@ -169,10 +169,7 @@ impl OutSettings {
 pub(super) fn run(ctx: &Ctx) -> Result<(), String> {
     let settings = OutSettings::read(ctx)?;
     let sends = ctx.sends(Carries::ALL, Carries::ALL)?;
-    metrics::kafka(&ctx.name, |k| {
-        k.out = true;
-        k.topic = settings.topic.clone();
-    });
+    metrics::kafka_run(&ctx.name, true, &settings.topic);
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string())?;
     let alive = || ctx.alive();
     let brokers = settings.connection.shown();
@@ -190,7 +187,7 @@ pub(super) fn run(ctx: &Ctx) -> Result<(), String> {
             return Err(why);
         }
     };
-    let Some(parts) = topic_parts(&alive, &rt, &client, &settings.topic, &brokers, "kafka-out")? else { return Ok(()) };
+    let Some((parts, _)) = topic_parts(&alive, &rt, &client, &settings.topic, &brokers, "kafka-out")? else { return Ok(()) };
     metrics::kafka(&ctx.name, |k| k.parts = parts);
     eprintln!(
         "[{}] kafka-out {} -> {} topic {}: {parts} partitions, {} compression, batches of {} messages at most",
@@ -238,7 +235,7 @@ pub(super) fn probe(ctx: &Ctx) -> Result<String, String> {
         Some(Ok(client)) => client,
         Some(Err(e)) => return Err(unmade(&brokers, &e).0),
     };
-    let Some(parts) = topic_parts(&alive, &rt, &client, &settings.topic, &brokers, "kafka-out")? else {
+    let Some((parts, _)) = topic_parts(&alive, &rt, &client, &settings.topic, &brokers, "kafka-out")? else {
         return Err("the probe was stopped".into());
     };
     let counted = if parts == 1 { "1 partition".to_string() } else { format!("{parts} partitions") };
