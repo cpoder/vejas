@@ -481,6 +481,10 @@ fn ask(
     while matches!(status, 100 | 102..=199) {
         (status, names, stream) = next_answer(stream).map_err(|e| Unanswered { connected: true, why: unread(e) })?;
     }
+    // the credential may have been changed where it is kept
+    if matches!(status, 401 | 403 | 407) {
+        crate::secrets::soon();
+    }
     let mut body = Vec::new();
     let cut = stream.take(reads(status).1).read_to_end(&mut body).err().map(unread);
     Ok((Answer { status, headers: names, body }, cut))
@@ -635,9 +639,10 @@ impl Outlet {
     /// - 2xx: it took it, whatever could be read of the answer after that;
     /// - no connection, 408, 425, 429, 503 or a status of `RETRY_ON`: the
     ///   system is down, for as long as its `Retry-After` says;
-    /// - another 5xx, a connection it broke once it was made, no answer within
-    ///   `TIMEOUT_MS`: an error that does not say whose fault it is. It was
-    ///   there, and this one message may be what it cannot take;
+    /// - 401, 403, 407, another 5xx, a connection it broke once it was made,
+    ///   no answer within `TIMEOUT_MS`: an error that does not say whose fault
+    ///   it is. The system was there: the sink's credential may be what it
+    ///   refuses, or this one message;
     /// - anything else, a redirect among them, or a request that cannot be
     ///   made: the message can never pass.
     pub(super) fn post(&self, headers: &[(String, String)], body: &[u8], trace: &trace::Context) -> Result<Vec<u8>, Failed> {
@@ -668,7 +673,7 @@ impl Outlet {
                 let after = answer.headers.get("retry-after").and_then(Value::as_str);
                 Failed::Down { why, status: Some(status), after: after.and_then(|after| retry_after(after, vejas_connector::clock::epoch_secs())) }
             }
-            500.. => Failed::Answered { why, status: Some(status) },
+            401 | 403 | 407 | 500.. => Failed::Answered { why, status: Some(status) },
             _ => Failed::Lasting(why),
         })
     }
@@ -1204,15 +1209,15 @@ mod tests {
         for status in [408, 425, 429, 503] {
             assert_eq!(told(status, json!({})), ("down", format!("HTTP {status}: why"), Some(status), Some(9)));
         }
-        for status in [500, 501, 502, 504, 507] {
+        for status in [401, 403, 407, 500, 501, 502, 504, 507] {
             assert_eq!(told(status, json!({})), ("answered", format!("HTTP {status}: why"), Some(status), None));
         }
-        for status in [400, 401, 404, 409, 422, 304] {
+        for status in [400, 404, 409, 422, 304] {
             assert_eq!(told(status, json!({})).0, "lasting", "{status}");
         }
         // RETRY_ON adds to those that say the system is down
-        for status in [409, 500, 503, 504] {
-            assert_eq!(told(status, json!({"RETRY_ON": [409, 500, 504]})).0, "down", "{status}");
+        for status in [401, 409, 500, 503, 504] {
+            assert_eq!(told(status, json!({"RETRY_ON": [401, 409, 500, 504]})).0, "down", "{status}");
         }
     }
 

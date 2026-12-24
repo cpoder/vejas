@@ -46,6 +46,11 @@ impl Holding<'_> {
     /// does not take (a service that says dead-letter, a secret store that
     /// did not answer) counts the message's real deliveries for its catch.
     fn run(&mut self) -> Rerun {
+        // Held on a refused credential: the declarations read their secrets
+        // again, as between two messages.
+        if matches!(self.last.status, Some(401 | 407)) {
+            self.engine.refresh(SERVICES_FRESH);
+        }
         self.guard.take(self.mark, Some(self.msg.keeper()));
         self.engine.record_steps(record::on());
         self.engine.delivered(Some(self.msg.delivery().map(|d| d.delivered).unwrap_or(1)));
