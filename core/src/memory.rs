@@ -213,7 +213,8 @@ impl Bucket {
     /// opened again when it fails: one removed under the flow is made again
     /// by a mark, and holds nothing for `seen`.
     fn on_the_bucket<T>(&self, window: Option<Duration>, op: impl Fn(Option<bus::Kv>) -> Result<T, String>) -> Result<T, String> {
-        op(self.open(window)?).or_else(|_| {
+        let kept = self.open(window)?;
+        op(kept).or_else(|_| {
             let mut state = self.state();
             (state.kv, state.absent_until) = (None, None);
             drop(state);

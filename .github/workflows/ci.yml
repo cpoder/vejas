@@ -347,6 +347,8 @@ jobs:
         run: e2e/public-mode.sh
       - name: A flow holds its source while a system is down (ADR-0040)
         run: e2e/flow-holds.sh
+      - name: The runs of a flow's message are counted, and one that ends the process becomes a dead letter (ADR-0015)
+        run: e2e/flow-runs.sh
       - name: A sink holds its messages while its system is down (ADR-0040)
         run: e2e/sink-holds.sh
       - name: mqtt-in reads what its session kept, and each instance's mqtt-out has its own session (ADR-0025)
