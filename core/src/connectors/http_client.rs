@@ -621,9 +621,9 @@ impl Outlet {
     /// why it did not take the message.
     ///
     /// - 2xx: it took it, whatever could be read of the answer after that;
-    /// - no connection, no answer within `TIMEOUT_MS`, 408, 425, 429, 503 or a
-    ///   status of `RETRY_ON`: the system is down, for as long as its
-    ///   `Retry-After` says;
+    /// - no connection, no answer within `TIMEOUT_MS`, 408, 425, 429, 503, 504
+    ///   (a gateway that had no answer in time) or a status of `RETRY_ON`: the
+    ///   system is down, for as long as its `Retry-After` says;
     /// - another 5xx: an error that does not say whose fault it is;
     /// - anything else, a redirect among them, or a request that cannot be
     ///   made: the message can never pass.
@@ -642,7 +642,7 @@ impl Outlet {
             return Ok(answer.body);
         }
         let why = refused(status, &self.url, &answer.body, 300, &[]);
-        let down = matches!(status, 408 | 425 | 429 | 503) || super::answer::listed(&self.config, "RETRY_ON", status) == Some(true);
+        let down = matches!(status, 408 | 425 | 429 | 503 | 504) || super::answer::listed(&self.config, "RETRY_ON", status) == Some(true);
         Err(match status {
             _ if down => {
                 let after = answer.headers.get("retry-after").and_then(Value::as_str);
@@ -1181,10 +1181,10 @@ mod tests {
                 Failed::Lasting(why) => ("lasting", why, None, None),
             }
         };
-        for status in [408, 425, 429, 503] {
+        for status in [408, 425, 429, 503, 504] {
             assert_eq!(told(status, json!({})), ("down", format!("HTTP {status}: why"), Some(status), Some(9)));
         }
-        for status in [500, 501, 502, 504, 507] {
+        for status in [500, 501, 502, 507] {
             assert_eq!(told(status, json!({})), ("answered", format!("HTTP {status}: why"), Some(status), None));
         }
         for status in [400, 401, 404, 409, 422, 304] {

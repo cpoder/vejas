@@ -201,10 +201,11 @@ driver says one of four things:
   4xx, a 3xx (no redirect is followed), a header HTTP cannot carry. It is a
   dead letter at once.
 - **`Down`**, with the time the system asked for, if it did. It takes no
-  message now: no connection, no answer in time, 408, 425, 429, 503, a status
-  the manifest lists in `RETRY_ON`. The sink tries again in hand, then holds
-  (point 2). A driver that gives its error as a text means this one: a failure
-  nobody classified never costs a message.
+  message now: no connection, no answer in time, 408, 425, 429, 503, 504, a
+  status the manifest lists in `RETRY_ON`. The sink tries again in hand, then
+  holds (point 2). A 504 is "no answer in time" said by a gateway, after a
+  wait of its own. A driver that gives its error as a text means this one: a
+  failure nobody classified never costs a message.
 - **`Answered`**. The system is there and answered an error that does not say
   whose fault it is: another 5xx, a command that exits with a status. Point 8
   decides.

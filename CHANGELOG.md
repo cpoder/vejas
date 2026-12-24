@@ -240,7 +240,7 @@ the demo, of the book and of the e2e suites give the results they gave.
   `Retry-After` says, then hold and probe, up to `PROBE_MAX_MS` apart
   (60 s), with `HEALTH_URL` first when the manifest has one. The messages
   behind it wait on the bus and go out in order once the system answers. No
-  connection, no answer in time, a 408, 425, 429 or 503, and the statuses
+  connection, no answer in time, a 408, 425, 429, 503 or 504, and the statuses
   `RETRY_ON` lists hold the sink, and make no dead letter. A 2xx is a message
   sent, whatever comes of the rest of the answer. Another 4xx is a dead letter
   at once. After another 5xx, or a command that fails, the message behind says

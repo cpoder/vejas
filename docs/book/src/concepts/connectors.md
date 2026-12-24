@@ -39,7 +39,7 @@ message depends on what its system said of it:
 |---|---|
 | It took the message: a 2xx, whatever comes of the rest of the answer; a command that exits 0. | The message is acked. |
 | It refuses this message for what it is: a 4xx outside the next line, a 3xx (no redirect is followed), a header HTTP cannot carry. | A [dead letter](../guides/dlq-replay.md) at once. |
-| It takes nothing now: no connection, no answer within `TIMEOUT_MS`, a 408, 425, 429 or 503, a status that `RETRY_ON` lists; a broker that is not there; a command that does not start. | The message is tried again, then the sink holds. |
+| It takes nothing now: no connection, no answer within `TIMEOUT_MS`, a gateway's 504, a 408, 425, 429 or 503, a status that `RETRY_ON` lists; a broker that is not there; a command that does not start. | The message is tried again, then the sink holds. |
 | An error that does not say whose fault it is: a 500 or another 5xx, a command that exits with another status. | The message is tried again, then the message after it says. |
 
 ```
@@ -81,7 +81,7 @@ HEALTH_URL = "https://crm.example/health"
   middle of a probe. The messages it refused a moment before are then dead
   letters, and nothing is wrong with them:
   [replay](../guides/dlq-replay.md) them. The longer it takes to answer its
-  errors, the likelier that is.
+  errors, the likelier that is: list the ones that take a second or more.
 - **What it has in hand is its own.** A sink takes up to 64 messages at a
   time and keeps them in progress on the bus until each is settled, so no
   other instance is given one, however long the system takes. An instance
