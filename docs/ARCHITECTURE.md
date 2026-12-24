@@ -22,7 +22,7 @@ core/                     the runtime (Rust, one binary)
   src/command_line.rs     the commands: their table, the usage, what each does
   src/units.rs            what runs: the scan, start, replace, reload, connectors' supervisor
   src/flows.rs, flows/    a flow's loop, the hold, what becomes of a run
-  src/detects.rs          the rules' units
+  src/detects.rs, detects/ the rules' units; an attempt's phases: start, reader, turns, batch, end
   src/guard.rs, faults.rs marks, panics, letters written once; test faults
   src/files.rs            the files of units: paths, fixtures, promotes, refusals
   src/decide.rs, access.rs proposals; tokens, agents' limits, gates
