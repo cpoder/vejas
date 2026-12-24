@@ -855,13 +855,14 @@ impl FileStore {
 /// Blocks for the first `length` bytes of a file, past its end too. A file
 /// system that cannot reserve any is written as it is.
 fn reserve(file: &std::fs::File, length: u64) -> std::io::Result<()> {
-    use std::os::fd::AsRawFd as _;
+    use nix::errno::Errno;
     loop {
-        // SAFETY: a call on a descriptor that `file` holds open
-        match unsafe { libc::posix_fallocate(file.as_raw_fd(), 0, length as libc::off_t) } {
-            0 | libc::EOPNOTSUPP => return Ok(()),
-            libc::EINTR => continue,
-            error => return Err(std::io::Error::from_raw_os_error(error)),
+        match nix::fcntl::posix_fallocate(file, 0, length as libc::off_t) {
+            // EINVAL too, which is what a file system without the call gives
+            // for a length that is not 0
+            Ok(()) | Err(Errno::EOPNOTSUPP | Errno::EINVAL) => return Ok(()),
+            Err(Errno::EINTR) => continue,
+            Err(error) => return Err(error.into()),
         }
     }
 }

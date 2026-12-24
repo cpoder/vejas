@@ -238,6 +238,68 @@ fn two_references_that_read_one_variable_are_both_an_error() {
     assert_eq!(says(&table, "table-a/key"), "value-one");
 }
 
+/// A store that panics at its first read, then answers.
+struct PanicsOnce(std::sync::atomic::AtomicBool);
+
+impl SecretStore for PanicsOnce {
+    fn kind(&self) -> &'static str {
+        "panics"
+    }
+    fn get(&self, _reference: &str) -> Result<String, String> {
+        assert!(self.0.swap(true, Ordering::SeqCst), "the first read fails");
+        Ok("value-after-the-panic".into())
+    }
+}
+
+#[test]
+fn a_read_that_panics_leaves_the_entry_to_be_read_again() {
+    let table = Table::new(Arc::new(PanicsOnce(Default::default())));
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| says(&table, "app/key"))).is_err());
+    assert_eq!(says(&table, "app/key"), "value-after-the-panic");
+    // the same in a turn of the thread
+    let table = Table::new(Arc::new(PanicsOnce(Default::default())));
+    entry(&mut table.state(), "app/key");
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| later(&table))).is_err());
+    assert!(!table.state().entries["app/key"].asking);
+    later(&table);
+    assert_eq!(says(&table, "app/key"), "value-after-the-panic");
+}
+
+#[test]
+fn the_log_says_one_line_for_a_cause_whatever_the_references() {
+    let vault = vault(Duration::ZERO);
+    let table = vault.table();
+    let names: Vec<String> = (0..12).map(|n| format!("app{n:02}/key")).collect();
+    vault.holds(r#"{"key":"value-one"}"#);
+    for name in &names {
+        says(&table, name);
+    }
+    let said = |table: &Table| {
+        // the lines a turn would print, taken before it prints them
+        let due: Vec<(String, u64)> = table.state().entries.iter().map(|(r, e)| (r.clone(), e.sets)).collect();
+        for (reference, sets) in due {
+            let got = table.store.read(&reference);
+            land(&mut table.state(), &reference, sets, None, got);
+        }
+        lines(std::mem::take(&mut table.state().unsaid))
+    };
+    vault.answers(503, "{}");
+    assert!(says(&table, "never/read").starts_with("later: "));
+    assert_eq!(
+        said(&table),
+        [
+            r#"[vejas] 1 secret is unreadable: vault: HTTP 503 ("never/read")"#,
+            r#"[vejas] 12 secrets are unreadable, the values read last stand: vault: HTTP 503 ("app00/key", "app01/key", "app02/key", "app03/key", "app04/key", … and 7 others)"#,
+        ]
+    );
+    assert_eq!(said(&table), Vec::<String>::new(), "said when it begins");
+    vault.holds(r#"{"key":"value-one"}"#);
+    assert_eq!(
+        said(&table),
+        [r#"[vejas] 13 secrets are read again ("app00/key", "app01/key", "app02/key", "app03/key", "app04/key", … and 8 others)"#]
+    );
+}
+
 /// What `secret()` costs on a value in the table, printed for the reader:
 /// `cargo test --release what_a_read_costs -- --ignored --nocapture`.
 #[test]

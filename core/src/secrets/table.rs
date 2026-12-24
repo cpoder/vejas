@@ -46,6 +46,64 @@ struct State {
     clashes: HashMap<String, String>,
     /// The references whose value changed, until the thread takes them.
     changed: BTreeSet<String>,
+    /// What the log has yet to say, until the thread's turn: for each cause
+    /// (none: they are read again), with whether a value stands, the
+    /// references.
+    unsaid: BTreeMap<(Option<String>, bool), BTreeSet<String>>,
+}
+
+/// A store's error without the path it was reading, so that one cause reads
+/// as one whatever the reference.
+fn cause(why: &str) -> String {
+    match why.split_once(" reading \"").and_then(|(before, path)| Some((before, path.split_once('"')?.1))) {
+        Some((before, after)) => format!("{before}{after}"),
+        None => why.to_string(),
+    }
+}
+
+/// The lines of a turn: one for each cause, whatever the number of references.
+fn lines(unsaid: BTreeMap<(Option<String>, bool), BTreeSet<String>>) -> Vec<String> {
+    unsaid
+        .into_iter()
+        .map(|((why, stands), references)| {
+            let count = references.len();
+            let mut named: Vec<String> = references.iter().take(5).map(|reference| format!("{reference:?}")).collect();
+            if count > 5 {
+                named.push(format!("… and {} others", count - 5));
+            }
+            let named = named.join(", ");
+            let (secrets, are, values, stand) = match count {
+                1 => ("secret", "is", "value", "stands"),
+                _ => ("secrets", "are", "values", "stand"),
+            };
+            match why {
+                None => format!("[vejas] {count} {secrets} {are} read again ({named})"),
+                Some(why) if stands => format!("[vejas] {count} {secrets} {are} unreadable, the {values} read last {stand}: {why} ({named})"),
+                Some(why) => format!("[vejas] {count} {secrets} {are} unreadable: {why} ({named})"),
+            }
+        })
+        .collect()
+}
+
+/// The entries a read of the store is under way for. Dropped at the end of
+/// the read, one that panicked included: none stays asked for, and whoever
+/// waited goes on.
+struct Asking<'a> {
+    table: &'a Table,
+    /// Those not landed, each with its count of sets when the read began.
+    due: Vec<(String, u64)>,
+}
+
+impl Drop for Asking<'_> {
+    fn drop(&mut self) {
+        let mut state = self.table.state();
+        for (reference, sets) in &self.due {
+            if let Some(entry) = state.entries.get_mut(reference).filter(|entry| entry.sets == *sets) {
+                entry.asking = false;
+            }
+        }
+        self.table.landed.notify_all();
+    }
 }
 
 pub struct Table {
@@ -86,14 +144,16 @@ fn land(state: &mut State, reference: &str, sets: u64, stamp: Option<Stamp>, got
         Err(missing) if !missing.later => Err(missing.error),
         Err(missing) => {
             if entry.trouble.is_none() {
-                eprintln!("[vejas] secret {reference}: unreadable, what was read last stands: {}", missing.error);
+                let stands = matches!(entry.answer, Some(Ok(_)));
+                let said = (Some(cause(&missing.error)), stands);
+                state.unsaid.entry(said).or_default().insert(reference.to_string());
             }
             entry.trouble = Some(missing.error);
             return;
         }
     };
     if entry.trouble.take().is_some() {
-        eprintln!("[vejas] secret {reference}: read again");
+        state.unsaid.entry((None, false)).or_default().insert(reference.to_string());
     }
     if let Ok(value) = &answer {
         remember(value);
@@ -170,13 +230,20 @@ impl Table {
                 .collect()
         };
         if !due.is_empty() {
-            let references: Vec<&str> = due.iter().map(|(reference, _)| reference.as_str()).collect();
+            let mut asking = Asking { table: self, due };
+            let references: Vec<&str> = asking.due.iter().map(|(reference, _)| reference.as_str()).collect();
             let got = self.store.read_many(&references);
             let mut state = self.state();
-            for ((reference, sets), got) in due.iter().zip(got) {
+            for ((reference, sets), got) in asking.due.iter().zip(got) {
                 land(&mut state, reference, *sets, stamp, got);
             }
-            self.landed.notify_all();
+            drop(state);
+            asking.due.clear();
+        }
+        // one line for a turn and a cause, the reads of the runs included
+        let unsaid = std::mem::take(&mut self.state().unsaid);
+        for line in lines(unsaid) {
+            eprintln!("{line}");
         }
         match take {
             true => std::mem::take(&mut self.state().changed).into_iter().collect(),
@@ -216,11 +283,14 @@ impl SecretStore for Table {
             state = self.landed.wait(state).unwrap_or_else(PoisonError::into_inner);
         };
         drop(state);
+        let mut asking = Asking { table: self, due: vec![(reference.to_string(), sets)] };
         let got = self.store.read(reference);
         let mut state = self.state();
         land(&mut state, reference, sets, stamp, got);
-        self.landed.notify_all();
-        given(entry(&mut state, reference))
+        let given = given(entry(&mut state, reference));
+        drop(state);
+        asking.due.clear();
+        given
     }
 
     /// A set is in the table at once: whoever sets restarts the units itself.
