@@ -857,6 +857,9 @@ the demo, of the book and of the e2e suites give the results they gave.
   event completes are now emitted in the order their sequences opened.
 
 ### Fixed
+- **`kafka-in` takes a record with a null header** and one with a header name
+  that is not UTF-8 text. The null header goes on the bus with an empty value,
+  the name that is no text stays in Kafka, and the record's hop names either.
 - **Secrets set at once on the file store are all kept, and the file stays
   whole.** A set on the file store (`VEJAS_SECRETS_FILE`), from the panel,
   `POST /secrets/set` or `vejas_set_secret`, holds a lock beside the file,

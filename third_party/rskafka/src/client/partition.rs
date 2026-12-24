@@ -283,7 +283,7 @@ pub struct FetchedRecord {
     /// `None` for a null value: a tombstone, on a compacted topic.
     pub value: Option<Vec<u8>>,
     /// In the producer's order, a name sent twice kept twice (patch 3).
-    pub headers: Vec<(String, Vec<u8>)>,
+    pub headers: Vec<(Vec<u8>, Option<Vec<u8>>)>,
     /// Milliseconds since 1970-01-01 UTC: the broker's time in a batch it
     /// timed (LogAppendTime, patch 2), or else the batch's first time plus
     /// the record's delta, `None` when that sum overflows. Upstream failed
@@ -1740,8 +1740,8 @@ mod tests {
 
     fn batch(timestamp_type: RecordBatchTimestampType) -> RecordBatch {
         let header = |key: &str, value: &[u8]| RecordHeader {
-            key: key.to_string(),
-            value: value.to_vec(),
+            key: key.as_bytes().to_vec(),
+            value: Some(value.to_vec()),
         };
         RecordBatch {
             base_offset: 10,
@@ -1803,18 +1803,18 @@ mod tests {
     fn a_header_name_sent_twice_keeps_both_values_in_order() {
         let records =
             extract_records(vec![batch(RecordBatchTimestampType::CreateTime)], 0, &[]).unwrap();
-        let headers: Vec<(&str, &[u8])> = records[0]
+        let headers: Vec<(&[u8], Option<&[u8]>)> = records[0]
             .record
             .headers
             .iter()
-            .map(|(k, v)| (k.as_str(), v.as_slice()))
+            .map(|(k, v)| (k.as_slice(), v.as_deref()))
             .collect();
         assert_eq!(
             headers,
             vec![
-                ("eventType", &b"login"[..]),
-                ("x-correlation-id", &b"c1"[..]),
-                ("eventType", &b"audit"[..]),
+                (&b"eventType"[..], Some(&b"login"[..])),
+                (&b"x-correlation-id"[..], Some(&b"c1"[..])),
+                (&b"eventType"[..], Some(&b"audit"[..])),
             ]
         );
         assert_eq!(

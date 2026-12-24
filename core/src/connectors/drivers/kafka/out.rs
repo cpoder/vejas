@@ -441,6 +441,11 @@ pub(super) fn partition_for_key(key: &[u8], parts: u32) -> i32 {
     ((murmur2(key) & 0x7fff_ffff) as u32 % parts.max(1)) as i32
 }
 
+/// A header as a record carries it: the sink writes none with a null value.
+fn header(name: &str, value: &str) -> (Vec<u8>, Option<Vec<u8>>) {
+    (name.as_bytes().to_vec(), Some(value.as_bytes().to_vec()))
+}
+
 /// A message as a Kafka record (point 5): the payload as the value, the key
 /// as the key, the headers in order, the time as the timestamp, or the time
 /// of the produce when it has none (true then), the emit's id in
@@ -462,14 +467,14 @@ pub(super) fn record_of(
         }
         Some(ms) => (DateTime::from_timestamp_millis(ms).ok_or_else(|| format!("the message's time {ms} is no time a Kafka record can carry"))?, false),
     };
-    let mut headers: Vec<(String, Vec<u8>)> = Vec::with_capacity(own.len() + 3);
-    headers.extend(own.iter().map(|(name, value)| (name.clone(), value.as_bytes().to_vec())));
+    let mut headers: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec::with_capacity(own.len() + 3);
+    headers.extend(own.iter().map(|(name, value)| header(name, value)));
     if let Some(id) = &envelope.id {
-        headers.push((EMIT_ID.to_string(), id.as_bytes().to_vec()));
+        headers.push(header(EMIT_ID, id));
     }
-    headers.push(("traceparent".to_string(), trace.traceparent().into_bytes()));
+    headers.push(header("traceparent", &trace.traceparent()));
     if let Some(state) = &trace.state {
-        headers.push(("tracestate".to_string(), state.as_bytes().to_vec()));
+        headers.push(header("tracestate", state));
     }
     let record = Record { key: envelope.key.as_ref().map(|k| k.as_bytes().to_vec()), value: Some(data.to_vec()), headers, timestamp };
     Ok((record, untimed))
@@ -917,7 +922,7 @@ mod tests {
         assert_eq!(record.value.as_deref(), Some(&b"{\"n\":1}"[..]));
         assert_eq!(record.key.as_deref(), Some(&b"k-1"[..]));
         assert_eq!(record.timestamp.timestamp_millis(), 1_764_000_000_123);
-        let headers: Vec<(&str, &str)> = record.headers.iter().map(|(n, v)| (n.as_str(), std::str::from_utf8(v).unwrap())).collect();
+        let headers: Vec<(&str, &str)> = record.headers.iter().map(|(n, v)| (std::str::from_utf8(n).unwrap(), std::str::from_utf8(v.as_deref().unwrap()).unwrap())).collect();
         assert_eq!(
             headers,
             [
@@ -935,7 +940,7 @@ mod tests {
         let (record, untimed) = record_of(b"", &Envelope::default(), &[], &bare, now).unwrap();
         assert!(untimed);
         assert_eq!((record.key, record.value.as_deref(), record.timestamp), (None, Some(&b""[..]), now));
-        let names: Vec<&str> = record.headers.iter().map(|(n, _)| n.as_str()).collect();
+        let names: Vec<&str> = record.headers.iter().map(|(n, _)| std::str::from_utf8(n).unwrap()).collect();
         assert_eq!(names, ["traceparent"]);
         // a time no record can carry
         let before = Envelope { time: Some(-5), ..Envelope::default() };

@@ -20,6 +20,7 @@ The numbers are those of ADR-0044, point 1.
 | | LZ4 and zstd frames checked to their end, as liblz4 and libzstd checked them | goes with 1 |
 | 2 | A batch the broker timed (LogAppendTime) gives its records the broker's time | not offered yet |
 | 3 | Record headers as an ordered list, so a name sent twice keeps both values | not offered yet |
+| | A header's name as bytes, its value null or not | not offered yet |
 | 4 | SASL without `rsasl`: PLAIN, SCRAM-SHA-256, SCRAM-SHA-512 and OAUTHBEARER written in the crate, on `ring` | not offered yet |
 | 5 | `Credentials` no longer prints its password | not offered yet |
 | 6 | Transaction markers read, and the records of aborted transactions left out | not offered yet |
@@ -101,6 +102,20 @@ name more than once, and the map kept the last value only, in its own order.
 It is a `Vec<(String, Vec<u8>)>` now, in the producer's order. This changes
 the public type; the doc examples in `src/client/producer.rs` and `README.md`
 follow.
+
+**A null header, a name of any bytes.** `RecordHeader` in
+`src/protocol/record.rs` and `Record::headers`. A header is kept as it is on
+the wire: its name as bytes, its value as `Option<Vec<u8>>`, where the length
+-1 is a null value and is written back as such. A length below -1, or a
+name's length below 0, is refused. The public type is
+`Vec<(Vec<u8>, Option<Vec<u8>>)>`, for the records fetched and for those to
+produce. A header takes 48 bytes in memory, as before. The crate has no fuzz
+targets; the proptest round trip of a header draws null values and names of
+any bytes.
+
+Test. `a_null_value_and_a_name_of_any_bytes_are_kept`: a null value, an empty
+one and the name `[0xe9]`, read and written back byte for byte, and the
+lengths refused.
 
 **4, SASL.** `src/connection/transport/sasl.rs` and `do_sasl` in
 `src/messenger.rs`. SCRAM follows RFC 5802 and RFC 7677: the server's nonce
