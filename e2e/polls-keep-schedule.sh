@@ -15,8 +15,8 @@ fail=0
 ok(){ echo "  ✓ $1"; }
 ko(){ echo "  ✗ $1"; fail=1; }
 
-URL=nats://127.0.0.1:4298; H="127.0.0.1:8774"; API_PORT=18803
-ports_free 4298 8774 "$API_PORT" || exit 1
+URL=nats://127.0.0.1:4288; H="127.0.0.1:8788"; API_PORT=18811
+ports_free 4288 8788 "$API_PORT" || exit 1
 mkdir -p "$R/connectors"
 cat > "$R/connectors/poll.vjs" <<V
 # connector: poll
@@ -58,7 +58,7 @@ class H(http.server.BaseHTTPRequestHandler):
         elif p == "/hosts": body = json.dumps({"value": [{"id": 41}, {"id": 42}, {}]})
         elif p == "/host/41": body = json.dumps({"lines": 3})
         elif p == "/host/42": body, code = "gone", 404
-        else: body = "\ufeff{\"n\": 1}"
+        else: body = chr(0xfeff) + json.dumps({"n": 1})
         b = body.encode()
         self.send_response(code)
         self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
@@ -67,7 +67,7 @@ class H(http.server.BaseHTTPRequestHandler):
     def log_message(self, *a): pass
 http.server.ThreadingHTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
 ' $API_PORT > "$S/asked" & API=$!
-nats-server -js -sd "$S/n" -a 127.0.0.1 -p 4298 > /dev/null 2>&1 & NP=$!
+nats-server -js -sd "$S/n" -a 127.0.0.1 -p 4288 > /dev/null 2>&1 & NP=$!
 for _ in $(seq 1 50); do nats -s $URL server check connection > /dev/null 2>&1 && break; sleep 0.1; done
 nats -s $URL sub 'vx.e2e.>' > "$S/bus" 2>&1 & SUB=$!
 
@@ -92,7 +92,7 @@ stop
 
 echo "── the timer's beat"
 # the dues of the ticks, from their ids
-T=$(nats -s $URL stream view VEJAS 100 --subject vx.e2e.tick 2>/dev/null | grep -o 'timer:connector:tick:[0-9]*' | cut -d: -f4 | tr '\n' ' ')
+T=$(grep -ao 'timer:connector:tick:[0-9]*' "$S/bus" | cut -d: -f4 | tr '\n' ' ')
 python3 -c 'import sys
 due = [int(x) for x in sys.argv[1].split()]
 sys.exit(not (len(due) >= 2 and all(b - a == 3000 for a, b in zip(due, due[1:]))))' "$T" \
