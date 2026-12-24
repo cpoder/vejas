@@ -46,8 +46,17 @@ command speaks to may be down. The next message tells
 `DELAY_MS` apart (1 s), then once for the message behind it. When that one
 passes, the first is a dead letter with what the command wrote on its
 standard error. When it fails too, the sink holds, and probes until a
-command exits 0. A command that does not start holds the sink. The command
-must end: the sink waits for it, and keeps its messages meanwhile.
+command exits 0. A command that does not start holds the sink.
+
+The sink waits for its command, and keeps its messages meanwhile, for
+`TIMEOUT_MS` at most (300000, 5 minutes). Past that, the whole group is
+killed and the message is answered an error, `no end within 300 s: the
+command is stopped`, which is taken as an exit status other than 0 is. A
+command that takes longer needs a higher value. The command reads its body
+while its output is read, so it may write what it reads, as `tee` does. A
+command that has exited and left a child holding its output or its errors
+keeps the sink until then too: the child is killed, and the command's own
+status says whether it took the message.
 
 `HEALTH_URL` asks the system itself before each probe. `WHEN_DOWN =
 "dead-letter"` lets the other messages pass one that fails, which comes back
