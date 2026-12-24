@@ -208,10 +208,11 @@ driver says one of four things:
   never costs a message.
 - **`Answered`**. The system was there, and nothing says whose fault the
   failure is: another 5xx, a connection it closed once it was made, no answer
-  within `TIMEOUT_MS`, a command that exits with a status. One message can be
-  what a system chokes on in each of these ways: it is too large for a
+  within `TIMEOUT_MS`, a broker that took the session and does not
+  acknowledge the message, a command that exits with a status. One message
+  can be what a system chokes on in each of these ways: it is too large for a
   gateway that hangs up, or takes a system longer to work through than anyone
-  waits. A 504 is the last of them said by a gateway. Point 8 decides.
+  waits. A 504 is a gateway's word for that. Point 8 decides.
 
 ### 8. Whose fault an error is: the next message says
 

@@ -40,7 +40,7 @@ message depends on what its system said of it:
 | It took the message: a 2xx, whatever comes of the rest of the answer; a command that exits 0. | The message is acked. |
 | It refuses this message for what it is: a 4xx outside the next line, a 3xx (no redirect is followed), a header HTTP cannot carry, a key with a NUL byte for a command's environment. | A [dead letter](../guides/dlq-replay.md) at once. |
 | It takes nothing now: no connection, a 408, 425, 429 or 503, a status that `RETRY_ON` lists; a broker that is not there; a command that does not start. | The message is tried again, then the sink holds. |
-| Something that does not say whose fault it is: a 500 or another 5xx, a gateway's 504 among them; a connection closed once it was made; no answer within `TIMEOUT_MS`; a command that exits with another status. | The message is tried again, then the message after it says. |
+| Something that does not say whose fault it is: a 500 or another 5xx, a gateway's 504 among them; a connection closed once it was made; no answer within `TIMEOUT_MS`; a broker that took the session and does not acknowledge the message; a command that exits with another status. | The message is tried again, then the message after it says. |
 
 ```
 driver "http-out"

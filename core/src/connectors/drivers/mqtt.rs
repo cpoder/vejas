@@ -207,7 +207,7 @@ impl Driver for MqttOut {
                             match client.read_packet().map_err(Failed::answered)? {
                                 Some(crate::mqtt::Packet::PubAck { pid }) if pid == want => break,
                                 Some(_) => {}
-                                None => return Err("timed out waiting for PUBACK".into()),
+                                None => return Err(Failed::answered("timed out waiting for PUBACK")),
                             }
                         }
                     }
