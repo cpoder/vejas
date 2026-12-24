@@ -40,6 +40,10 @@
 #                          a unit whose rule was edited meanwhile too
 #
 # Throwaway nats(-js)+runtime on their own ports; teardown by captured PID.
+#   P8 unreadable headers  messages under headers that the NATS client cannot
+#                          read, one with nothing behind it, then two among
+#                          pairs: each is a dead letter, which says why, and
+#                          each pair alerts once
 #   e2e/detect-position.sh   (after cargo build --release --manifest-path core/Cargo.toml)
 #   VEJAS_BIN=path e2e/detect-position.sh     another build of the runtime
 set -uo pipefail
@@ -157,6 +161,13 @@ class Bus:
     def next(self):
         """The next message of the inbox: its reply subject, its status, its body."""
         while True:
+#   odd ID HEADER                   an event that opens a pair, under a header
+#                                   that is not UTF-8 (latin1), or whose name
+#                                   holds a space (space)
+#   sessions N                      N hosts log in, log out, then log in again,
+#                                   the last first
+#   later                           another host logs out, then in, 100 s later:
+#                                   the login passes every deadline
             line = self.f.readline()
             if not line:
                 raise OSError("the bus closed the connection")
@@ -249,6 +260,22 @@ elif command == "end":
     print(Bus().js(f"STREAM.INFO.{STREAM}")["state"]["last_seq"])
 elif command == "proxy":
     last = re.compile(rb"MSG %s \S+ \$JS\.ACK\.[^\r]*\r\n[^\r]*%s" % (re.escape(args[1].encode()), re.escape(args[2].encode())))
+elif command == "odd":
+    # a producer that checks nothing of the headers it writes
+    head = {"latin1": b"NATS/1.0\r\nSource: caf\xe9\r\n\r\n", "space": b"NATS/1.0\r\nSource Host: web1\r\n\r\n"}[args[1]]
+    body, bus = json.dumps({"id": args[0], "@timestamp": iso(time.time())}).encode(), Bus()
+    bus.s.sendall(b"HPUB vxp.opened _INBOX.e2e.a %d %d\r\n" % (len(head), len(head) + len(body)) + head + body + b"\r\n")
+    assert "seq" in json.loads(bus.next()[2]), "not stored"
+elif command in ("sessions", "later"):
+    bus, t0 = Bus(), time.time() - 3600
+    if command == "sessions":
+        hosts = range(int(args[0]))
+        steps = [("login", h, h / 20) for h in hosts] + [("logout", h, 3 + h / 20) for h in hosts]
+        steps += [("login", h, 6 + at / 20) for at, h in enumerate(reversed(hosts))]
+    else:
+        steps = [("logout", "other", 100), ("login", "other", 100)]
+    for step, host, at in steps:
+        assert "seq" in bus.ask(f"vxp.{step}", {"host": f"h{host}", "@timestamp": iso(t0 + at)}), "not stored"
     armed = [True]
 
     def pump(src, dst, from_bus):
@@ -470,3 +497,26 @@ counted 20 && ok "20 messages purged while the runtime was down, and a rule edit
 echo
 if [ "$fail" = 0 ]; then echo "detect-position: green"; else echo "detect-position: FAILED"; fi
 exit "$fail"
+echo "P8  headers that the NATS client cannot read"
+# lettered ID...: the dead letters that say so are of these events, in the stream's order
+lettered() {
+  curl -s "$API/dlq" | python3 -c "
+import json, sys
+said = [l for l in json.load(sys.stdin)['dead_letters'] if l['unit'] == 'detect:pairs' and 'headers cannot be read' in l['last_error']]
+said.sort(key=lambda l: l['original_seq'])
+sys.exit(0 if [json.loads(l['payload'])['id'] for l in said] == sys.argv[1:] else 1)" "$@"
+}
+bus pairs plain- 5
+bus odd odd-1 latin1
+eventually 20 lettered odd-1 && ok "a header that is not UTF-8, and nothing behind it: a dead letter, which says why" \
+  || { bad "no dead letter says that the headers cannot be read"; diag; }
+bus pairs past- 5
+bus odd odd-2 space
+bus odd odd-3 latin1
+bus pairs last- 5
+eventually 30 pairs_read || { bad "the unit never read it all"; diag; }
+lettered odd-1 odd-2 odd-3 && ok "two more in a row among the pairs: a dead letter each" || { bad "not one dead letter for each"; diag; }
+once plain- 5
+once past- 5
+once last- 5
+

@@ -442,8 +442,9 @@ pub(crate) fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
             st.last_error = Some(failure);
         });
         // a batch the bus did not confirm starts the unit again: one
-        // that ran a while since its last start starts again soon
-        if began.elapsed() >= Duration::from_secs(60) {
+        // that ran a while since its last start starts again soon, and so
+        // does one that got past a message it could not read
+        if began.elapsed() >= Duration::from_secs(60) || std::mem::take(&mut guard.got_past) {
             delay = Duration::from_secs(1);
         }
         // A panic put on a message starts the unit again after a second,

@@ -274,7 +274,9 @@ pub(super) fn turns(
                 // delivery never came, or the stream lost what was
                 // read: a snapshot of what the unit acked keeps its
                 // state, and the next start makes the consumer again
-                // after it, on the stream as it finds it (`place`).
+                // after it, on the stream as it finds it (`place`), past
+                // a message that no delivery brings (`pass_unreadable`).
+                guard.looks = true;
                 snapshot_as_it_ends(unit, begun, &mut at, program, guard, "it starts again");
                 return Err(why);
             }

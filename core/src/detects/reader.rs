@@ -17,6 +17,7 @@ struct InOrder {
     nc: bus::Bus,
     js: bus::JetStream,
     stream: String,
+    filters: Vec<String>,
     consumer: String,
     created: Option<i64>,
     order: Order,
@@ -37,6 +38,7 @@ impl InOrder {
             nc: unit.nc.clone(),
             js: unit.js.clone(),
             stream: unit.stream.to_string(),
+            filters: unit.filters.to_vec(),
             consumer: begun.consumer.clone(),
             created: begun.place.stream_created,
             order: Order::new(),
@@ -84,8 +86,10 @@ impl InOrder {
     /// holds what was read last. A server back without its last writes can
     /// know the consumer as it was: it then gives the consumer none of what
     /// it stores under the sequences it lost, and numbers what follows as if
-    /// nothing were missing. An error says what was lost; a server that does
-    /// not answer yet comes back as `Some` of its words.
+    /// nothing were missing. And the next message can be one that no delivery
+    /// brings ([`unreadable_after`]): the next start goes past it. An error
+    /// says what was lost, or what does not come; a server that does not
+    /// answer yet comes back as `Some` of its words.
     fn asks(&mut self) -> Result<Option<String>, String> {
         let connection = self.js.connections();
         if connection == self.connection {
@@ -102,10 +106,14 @@ impl InOrder {
             Err(e) => return Ok(Some(e)),
         };
         match ground(&self.last, self.created, &now, found) {
-            Ground::Same => {
-                self.connection = connection;
-                Ok(None)
-            }
+            Ground::Same => match unreadable_after(&self.js, stream, &self.filters, seq) {
+                Ok(Some((next, why))) => Err(format!("stream seq {next}: {why}: the unit starts again after it")),
+                Ok(None) => {
+                    self.connection = connection;
+                    Ok(None)
+                }
+                Err(e) => Ok(Some(e)),
+            },
             Ground::Remade => Err(format!("the bus stream {stream} was made again")),
             Ground::CutBack(_) | Ground::PastEnd => {
                 Err(format!("the bus stream {stream} lost what the unit read last, at seq {seq}"))

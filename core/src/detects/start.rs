@@ -151,6 +151,77 @@ pub(super) fn stored_at(js: &bus::JetStream, stream: &str, seq: u64) -> Result<O
     Ok(found.filter(|_| seq > 0))
 }
 
+/// The message that comes next to the unit after `after`, as the stream holds
+/// it, whether a delivery can bring it or not.
+struct Next {
+    mark: MessageMark,
+    subject: String,
+    payload: Vec<u8>,
+    /// Why no delivery brings it (`bus::unreadable_headers`).
+    unreadable: Option<String>,
+}
+
+fn next_message(js: &bus::JetStream, stream: &str, filters: &[String], after: u64) -> Result<Option<Next>, String> {
+    let mut next: Option<bus::HeldMessage> = None;
+    for subject in filters {
+        let held = js
+            .next_message(stream, subject, after + 1)
+            .map_err(|e| format!("the message that comes after seq {after} of {stream} cannot be looked up: {e}"))?;
+        next = next.into_iter().chain(held).min_by_key(|held| held.sequence);
+    }
+    let Some(held) = next else { return Ok(None) };
+    let bytes = |text: &str| {
+        base64::Engine::decode(&base64::engine::general_purpose::STANDARD, text)
+            .map_err(|e| format!("the server gives the message at seq {} of {stream} in no base64: {e}", held.sequence))
+    };
+    let headers = held.headers.as_deref().map(bytes).transpose()?;
+    Ok(Some(Next {
+        mark: MessageMark { seq: held.sequence, stored: held.stored },
+        payload: bytes(&held.payload)?,
+        unreadable: headers.and_then(|wire| bus::unreadable_headers(&wire)).map(|why| format!("its headers cannot be read: {why}")),
+        subject: held.subject,
+    }))
+}
+
+/// Why no delivery brings the message that comes next to the unit after
+/// `after`, and its sequence, when that is so.
+pub(super) fn unreadable_after(js: &bus::JetStream, stream: &str, filters: &[String], after: u64) -> Result<Option<(u64, String)>, String> {
+    Ok(next_message(js, stream, filters, after)?.and_then(|next| Some((next.mark.seq, next.unreadable?))))
+}
+
+/// Go past the messages that come next to the unit and that no delivery
+/// brings, up to the first that one can. Each is a dead letter: its payload,
+/// and none of its headers. While the queue refuses the letter, the unit
+/// waits at the message: it starts once the letter is written.
+fn pass_unreadable(unit: &Attempt, consumer: &str, stand: &mut Stand, guard: &mut PanicGuard) -> Result<(), String> {
+    let Attempt { handle, js, stream, version, filters, lease, .. } = *unit;
+    let name = &handle.spec.name;
+    while RUNNING.load(Ordering::SeqCst)
+        && !handle.stop.load(Ordering::SeqCst)
+        && !lease.as_ref().is_some_and(|held| held.lost())
+    {
+        let Some(next) = next_message(js, stream, filters, stand.seq)? else { break };
+        let Some(err) = next.unreadable else { break };
+        let seq = next.mark.seq;
+        if !guard.was_lettered(next.mark) {
+            let id = letter_id(name, version, stream, next.mark);
+            let headers = vejas_connector::Envelope::default();
+            let stored = letter_once(js, name, &next.subject, 1, &err, &next.payload, version, None, Some(seq), consumer, &headers, &id)
+                .map_err(|refusal| format!("stream seq {seq}: {err}, and its dead letter failed: {refusal}"))?;
+            if stored {
+                metrics::inc_dead_letter(name);
+            }
+            metrics::observe(name, false, 0, 0.0);
+            guard.lettered(next.mark, false);
+            eprintln!("[vejas] {name}: stream seq {seq}: {err}: a dead letter, and the unit reads on after it");
+        }
+        stand.take(next.mark);
+        guard.got_past = true;
+    }
+    guard.looks = false;
+    Ok(())
+}
+
 /// Find where the unit stands: at the snapshot that decides, else where its
 /// readers got to, else before the stream's first message. Then ask the
 /// stream what it holds there ([`ground`]). What the unit cannot read any
@@ -287,7 +358,10 @@ pub(super) fn begin(
         None => durable.clone(),
     };
     let theirs = readers(unit)?;
-    let place = if stateful && consumes { place(unit, from, &theirs, &consumer, losses, guard)? } else { Place::default() };
+    let mut place = if stateful && consumes { place(unit, from, &theirs, &consumer, losses, guard)? } else { Place::default() };
+    if stateful && consumes && guard.looks {
+        pass_unreadable(unit, &consumer, &mut place.stand, guard)?;
+    }
     // A unit with state names itself in its consumer's metadata, and
     // its holding under a lease: the next holder finds by them the
     // consumers it reads the floors of and deletes, and a replay of a

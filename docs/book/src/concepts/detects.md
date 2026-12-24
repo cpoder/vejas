@@ -592,8 +592,15 @@ store that refuses snapshots, a dead letter queue that refuses letters,
 two failing messages in a row and four through these cases, on a build with
 test faults that no release build has.
 
-A dead letter the queue refuses, of a payload that is not an event or of an
-engine error, does not stop a unit with state. It keeps the letter with its
+A message whose headers cannot be read is a dead letter too: a header that
+is not UTF-8, a space or an accent in a header's name. No delivery brings
+such a message: a unit with state finds it on the stream, writes the letter
+with its payload and without its headers, and starts again after it. While
+the queue refuses that letter the unit waits at the message, and tries again
+on its backoff; `last_error` says why.
+
+Any other dead letter the queue refuses, of a payload that is not an event
+or of an engine error, does not stop a unit with state. It keeps the letter with its
 message, un-acked, and tries again after 1 s, then 2, 4, and so on up to
 30 s. `last_error` says what the queue answered and when the next try is.
 Until the letter is written the unit takes no snapshot, so that a restart

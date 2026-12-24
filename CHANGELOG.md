@@ -310,6 +310,9 @@ the demo, of the book and of the e2e suites give the results they gave.
   state goes on meanwhile and takes no snapshot; a stateless one gives the
   message back to its consumer for that long.
 - **`vejas_detect_aged_out_total{unit}`** counts the sequences of the bus
+- **A message whose headers cannot be read is a dead letter of a detect unit
+  with state**, with its payload and without its headers: a header that is not
+  UTF-8, a space in a header's name. The unit starts again after it.
   stream that went, by age, by size or by a purge, before a detect unit with
   state read up to them, while the unit was down or too slow for its traffic.
   The log says which.

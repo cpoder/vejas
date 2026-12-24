@@ -260,6 +260,13 @@ pub(crate) struct PanicGuard {
     /// snapshot stands for them, by stream sequence, each with the time the
     /// stream stored it and whether the engine took it in.
     lettered: BTreeMap<u64, (Option<i64>, bool)>,
+    /// The reader of the attempt before ended: the next start looks at the
+    /// message that comes next, which may be one no delivery brings
+    /// (`detects::start::pass_unreadable`).
+    pub(crate) looks: bool,
+    /// This attempt started past such a message: the unit gets further at
+    /// each start of that kind, and the next one does not wait longer for it.
+    pub(crate) got_past: bool,
 }
 
 /// A snapshot as the guard tells one from another: the version it was taken

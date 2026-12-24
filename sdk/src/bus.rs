@@ -1783,6 +1783,54 @@ pub struct StoredMessage {
     pub data: Bytes,
 }
 
+/// A message as the stream holds it ([`JetStream::next_message`]), read
+/// without a delivery: some have headers that no delivery brings
+/// ([`unreadable_headers`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeldMessage {
+    pub sequence: u64,
+    pub subject: String,
+    /// When the stream stored it, as [`Delivery::stored`].
+    pub stored: Option<i64>,
+    /// Its payload, and its headers as they are on the wire when it has any,
+    /// in base64: so the server gives them.
+    pub payload: String,
+    pub headers: Option<String>,
+}
+
+/// Why no delivery brings a message with these headers, as they are on the
+/// wire: the client cannot read them, or takes the message for an answer of
+/// the server's own. None for headers that it reads. These are the checks the
+/// client makes of what it receives, with its own types; a header's value
+/// passes them whatever it holds, as long as it is UTF-8.
+pub fn unreadable_headers(wire: &[u8]) -> Option<&'static str> {
+    let Ok(text) = std::str::from_utf8(wire) else {
+        return Some("they are not UTF-8");
+    };
+    let mut lines = text.lines().peekable();
+    let Some(version) = lines.next().and_then(|line| line.strip_prefix("NATS/1.0")).map(str::trim) else {
+        return Some("their first line does not begin with NATS/1.0");
+    };
+    let status = version.split_once(' ').map_or(version, |(status, _)| status.trim());
+    if !status.is_empty() && status.parse::<StatusCode>().ok() != Some(StatusCode::OK) {
+        return Some("their first line holds a status, as an answer of the server does");
+    }
+    while let Some(line) = lines.next() {
+        if line.is_empty() {
+            continue;
+        }
+        let Some((name, _)) = line.split_once(':') else {
+            return Some("one of their lines has no colon");
+        };
+        if name.parse::<HeaderName>().is_err() {
+            return Some("the name of one holds a space, or a character that is not ASCII");
+        }
+        // the value goes on over the lines that begin with a space
+        while lines.next_if(|line| line.starts_with(char::is_whitespace)).is_some() {}
+    }
+    None
+}
+
 /// What the stream answered a publish it stored.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Stored {
@@ -2149,6 +2197,26 @@ impl JetStream {
             Err((Some(MESSAGE_NOT_FOUND), _)) => Ok(None),
             Err((_, what)) => Err(what),
         }
+    }
+
+    /// The first message of `subject`, which may hold wildcards, that the
+    /// stream holds at `from` or after it. None when it holds none.
+    pub fn next_message(&self, stream: &str, subject: &str, from: u64) -> Result<Option<HeldMessage>, String> {
+        let body = json!({"seq": from.max(1), "next_by_subj": subject}).to_string();
+        let reply = match self.api_coded(format!("STREAM.MSG.GET.{stream}"), body.into()) {
+            Ok(reply) => reply,
+            Err((Some(MESSAGE_NOT_FOUND), _)) => return Ok(None),
+            Err((_, what)) => return Err(what),
+        };
+        let message = &reply["message"];
+        let text = |field: &str| message[field].as_str().map(str::to_string);
+        Ok(Some(HeldMessage {
+            sequence: message["seq"].as_u64().ok_or("the server gives a message without its sequence")?,
+            subject: text("subject").unwrap_or_default(),
+            stored: message["time"].as_str().and_then(crate::envelope::rfc3339_nanos),
+            payload: text("data").unwrap_or_default(),
+            headers: text("hdrs"),
+        }))
     }
 
     /// The sequence after which the stream's messages were all stored later
@@ -4285,6 +4353,66 @@ pub(crate) mod live {
         assert_eq!(store.list().unwrap().len(), 1);
     }
 
+    /// Headers another client can write, and whether this one takes in a
+    /// message with them: `unreadable_headers` says of each what it does.
+    #[test]
+    #[ignore]
+    fn a_consumer_brings_no_message_whose_headers_the_client_cannot_read() {
+        use std::io::{Read, Write};
+        let server = Server::start();
+        let js = connect(&server.url()).unwrap().jetstream();
+        js.add_stream(&StreamConfig { name: "T".into(), subjects: vec!["t.>".into()], ..Default::default() }).unwrap();
+        // a producer that checks nothing of what it writes
+        let mut out = std::net::TcpStream::connect(("127.0.0.1", server.port())).unwrap();
+        out.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        out.write_all(b"CONNECT {\"headers\":true,\"verbose\":false}\r\n").unwrap();
+        let mut put = |headers: &[u8], body: &[u8]| {
+            let mut wire = format!("HPUB t.in {} {}\r\n", headers.len(), headers.len() + body.len()).into_bytes();
+            wire.extend([headers, body, b"\r\nPING\r\n"].concat());
+            out.write_all(&wire).unwrap();
+            let mut said = Vec::new();
+            while !said.ends_with(b"PONG\r\n") {
+                let mut some = [0u8; 4096];
+                let n = out.read(&mut some).unwrap();
+                assert!(n > 0, "the server ends the producer's connection");
+                said.extend(&some[..n]);
+            }
+        };
+        let plain = b"NATS/1.0\r\n\r\n";
+        for (headers, reads) in [
+            (&b"NATS/1.0\r\nSource: web1\r\n\r\n"[..], true),
+            ("NATS/1.0\r\nSource: caf\u{e9}\r\n\r\n".as_bytes(), true),
+            (b"NATS/1.0\r\nSource: a\rb\tc\x01\r\nSource:\r\n\r\n", true),
+            (b"NATS/1.0\r\nSource: web1,\r\n  web2\r\n: none\r\n\r\n", true),
+            (b"NATS/1.0 200 OK\r\nSource: web1\r\n\r\n", true),
+            (b"NATS/1.0\r\nSource: caf\xe9\r\n\r\n", false),
+            (b"NATS/1.0\r\nSource Host: web1\r\n\r\n", false),
+            ("NATS/1.0\r\nH\u{f4}te: web1\r\n\r\n".as_bytes(), false),
+            (b"NATS/1.0\r\nweb1\r\n\r\n", false),
+            (b"NATS/1.0 503\r\n\r\n", false),
+            (b"NATS/1.0 many\r\n\r\n", false),
+        ] {
+            let shown = String::from_utf8_lossy(headers);
+            assert_eq!(unreadable_headers(headers).is_none(), reads, "{shown:?}");
+            js.purge_stream("T").unwrap();
+            put(headers, b"odd");
+            put(plain, b"next");
+            let held = js.next_message("T", "t.in", 1).unwrap().unwrap();
+            assert_eq!((held.payload.as_str(), held.headers.is_some()), ("b2Rk", true), "{shown:?}");
+            let _ = js.delete_consumer("T", "k");
+            js.create_pull_consumer("T", "k", &["t.in".to_string()], Duration::from_secs(30), None).unwrap();
+            let puller = js.pull_durable("T", "k", Some("t.in")).unwrap();
+            // a later pull brings what is behind a message that does not come
+            let mut came: Vec<Bytes> = Vec::new();
+            let start = Instant::now();
+            while !came.iter().any(|body| body == "next") && start.elapsed() < Duration::from_secs(10) {
+                came.extend(puller.round_of(1).into_iter().flatten().map(|m| m.data));
+            }
+            let want: &[&str] = if reads { &["odd", "next"] } else { &["next"] };
+            assert_eq!(came, want, "{shown:?}");
+        }
+    }
+
     /// What a unit with state asks of the stream where it stands: when the
     /// message there was stored, as its delivery said, and where what was
     /// stored since begins.
@@ -4317,8 +4445,15 @@ pub(crate) mod live {
         }
         assert_eq!(js.last_stored_by("T", "ask", said[2].stored.unwrap() - 1).unwrap(), 2);
         assert_eq!(js.last_stored_by("T", "ask", said[5].stored.unwrap() + 3_600_000_000_000).unwrap(), 6, "past the end: the end");
+        // the next message, by its subject: of the wildcard, of the name, of none
+        let next = |subject: &str, from| js.next_message("T", subject, from).unwrap().map(|m| (m.sequence, m.stored, m.payload, m.headers));
+        assert_eq!(next("t.>", 3), Some((3, said[2].stored, "Mg==".into(), None)));
+        assert_eq!(next("t.in", 0).map(|m| m.0), Some(1));
+        assert_eq!((next("t.other", 1), next("t.in", 7)), (None, None));
+        assert!(js.next_message("nowhere", "t.in", 1).is_err());
         js.delete_message("T", 4).unwrap();
         assert_eq!(js.message_stored("T", 4).unwrap(), None, "deleted");
+        assert_eq!(next("t.in", 4).map(|m| m.0), Some(5), "past the one deleted");
         assert_eq!(js.message_stored("T", 7).unwrap(), None, "past the end");
         assert!(js.message_stored("nowhere", 1).is_err());
         assert_eq!(js.consumers("T").unwrap().len(), 1, "the one made to ask is gone");
