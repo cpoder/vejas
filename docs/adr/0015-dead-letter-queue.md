@@ -295,6 +295,15 @@ wrote, and its emits when the failure came after they were stored, as its
 run was settled. An emit sent again as it was carries the same id
 (ADR-0043). The delivery stays at least once (ADR-0002).
 
+**Amendment F (2026-12-24, normative):** a letter is the message. A payload
+that is not UTF-8 is held whole in `payload_base64` while it fits, and the
+replay sends those bytes. A replay is published under
+`Nats-Msg-Id` `dlq:<stream>:<sequence>:<stored at, ms>` of the letter, so the
+stream keeps one of two replays within its duplicate window; the message's
+own id goes in `Vejas-Id`, which is read first. A refused emit keeps its id.
+A request on letters names them: `seq`, `unit` or `all: true`. The audit of
+a replay holds `died_under`, the letters for each version.
+
 ## Alternatives considered
 
 - **Keep dropping after the cap** — rejected: the failed work is lost and

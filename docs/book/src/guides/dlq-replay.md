@@ -87,13 +87,39 @@ run's alerts leave, and each is a dead letter. A payload too large for a
 letter is cut to fit, and the letter says so (`"cut": true`): it can be read,
 not replayed.
 
+## What a letter keeps
+
+A letter holds the message as it came. `first_seen` is when the stream
+stored it, `dead_at` when it became a letter. `carried` holds its key, time,
+id and headers; a header given several times reads joined in
+`carried.headers`, and `carried.repeats` holds each value. `tracestate` is
+kept beside `traceparent`. A letter too large with one of the two trace
+fields goes without it.
+
+A payload that is not UTF-8 text is held whole in `payload_base64`, beside
+`payload`, the text one can read. When both do not fit, `payload` keeps its
+first kilobyte. When the bytes still do not fit, the letter is cut and holds
+no `payload_base64`. What shows letters (`GET /dlq`, `vejas_dlq`, the panel)
+leaves `payload_base64` out and says its length in `bytes`.
+
 ## Seeing and replaying
 
 - Panel: the **To review** page; API: `GET /dlq`; agent: `vejas_dlq`.
 - Replay is **explicit** — `POST /dlq/replay` (`vejas_dlq_replay`), never
   automatic: if the logic was wrong, replaying before fixing just kills the
   message again. Purge (`/dlq/purge`) is equally explicit. Both are recorded
-  in `VEJAS_AUDIT` with the actor and the count.
+  in `VEJAS_AUDIT` with the actor and the count; a replay's record says in
+  `died_under` how many of its letters died under each version.
+- A request names its letters with exactly one of `{"seq": 5}` (one letter),
+  `{"unit": "flow:orders"}` (a unit's) or `{"all": true}`. Anything else is
+  refused: 400 on the routes, an error from the tools.
+- A replay is the same event. The flow reads the same `envelope.id` as at the
+  first delivery, along with the key, the time, each header and the bytes. It
+  is published under an id of the letter's own, so the stream keeps one of
+  two replays of a letter sent within its duplicate window: the second one
+  answers that another replay has just sent it. If a letter was sent again
+  and could not be removed, `errors` says so: discard it, as a second replay
+  would run it twice.
 - A replay goes back on the original subject **for the unit whose letter it
   is** (`Vejas-Replay-For`): the other consumers of that subject, which
   handled the event the first time, do not run it again. It names the

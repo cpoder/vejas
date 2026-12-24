@@ -109,8 +109,7 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   that takes another branch the second time stores what it emits. Each copy
   dropped counts in `vejas_emit_duplicates_total{flow}` and shows as
   `duplicate: true` on its emit in the trace record, sampled or not. `VEJAS_EMIT_IDS=off`
-  turns ids off. A dead letter's replay of a message goes without the id,
-  which the stream already holds.
+  turns ids off. A dead letter's replay of a message keeps the id.
 - **Connectors map them where their protocol has a place.** `http-out`
   sends the headers as request headers: the manifest's win, a URL's user
   and password count as its `Authorization`, framing headers never come
@@ -266,6 +265,26 @@ the demo, of the book and of the e2e suites give the results they gave.
   service, and `RETRY_ON` and `ANSWERS` take texts too.
 - A sink's dead letter and hops name the subject the message came on, also
   when the sink's `SUBJECT` has a wildcard. A replay publishes on it.
+- **Breaking: a replay or a purge of dead letters names its letters.** The
+  routes `/dlq/replay` and `/dlq/purge` and the tools `vejas_dlq_replay` and
+  `vejas_dlq_purge` take exactly one of `{"seq": 5}`, `{"unit":
+  "flow:orders"}` or `{"all": true}`. A script or an agent that sent nothing,
+  to act on every letter, sends `{"all": true}`.
+- **Breaking: a request body that cannot be read is a 400**, on every route
+  that reads one: not JSON, cut, too long or too slow. An empty body is no
+  body. Time travel and the canary need `candidate`, a golden case `flow`
+  and `seq`.
+- **A dead letter keeps the message as it came.** A payload that is not UTF-8
+  text is held whole in `payload_base64` and replayed byte for byte;
+  `GET /dlq`, `vejas_dlq` and the panel show its length in `bytes`. A letter
+  keeps when the stream stored the message (`first_seen`), its `tracestate`
+  and each value of a header given several times.
+- **A replay is the same event, once.** A flow reads the same `envelope.id`
+  as at the first delivery. The stream keeps one of two replays of a letter
+  sent within its duplicate window, and a letter that was sent again but
+  could not be removed is listed in `errors`. The audit's record of a replay
+  says under which versions its letters died (`died_under`).
+- A replay or a purge by unit reads that unit's letters, one at a time.
 - A large batch of publishes waits for the stream's answers group by group.
 - A sink whose `SUBJECT` changed says in the log what it leaves of the old
   one.
