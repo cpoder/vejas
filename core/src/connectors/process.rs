@@ -2,10 +2,12 @@
 //! credentials, in a process group of its own that a stop kills whole.
 
 use std::collections::BTreeSet;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, ExitStatus, Output};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 
 use nix::errno::Errno;
 use nix::sys::signal::{killpg, Signal};
@@ -164,10 +166,15 @@ impl Group {
         if let Some(status) = self.status {
             return Ok(status);
         }
-        // the shell stays unreaped here, so its id is still its group's
+        self.until_ended();
+        self.reap()
+    }
+
+    /// Wait until the shell ends, without reaping it: its id is still its
+    /// group's.
+    fn until_ended(&self) {
         let flags = WaitPidFlag::WEXITED | WaitPidFlag::WNOWAIT;
         while waitid(Id::Pid(Pid::from_raw(self.child.id() as i32)), flags) == Err(Errno::EINTR) {}
-        self.reap()
     }
 
     /// Kill the whole group, then reap the shell.
@@ -205,6 +212,47 @@ impl Group {
         let stderr = stderr.map(|reader| reader.join().unwrap_or_default()).unwrap_or_default();
         let status = self.wait()?;
         Ok(Output { status, stdout, stderr })
+    }
+}
+
+impl Group {
+    /// [`Group::output`] for a command that is fed `input` and must end:
+    /// past `within`, its whole group is killed. The input is written while
+    /// the output is read, so that a command may write what it reads. Beside
+    /// the output: how the writing went, and whether the time ran out. No
+    /// thread outlives the call.
+    pub(super) fn fed(mut self, input: &[u8], within: Duration) -> io::Result<(Output, io::Result<()>, bool)> {
+        let id = self.child.id();
+        let stdin = self.child.stdin.take();
+        let stderr = self.child.stderr.take();
+        let stdout = self.child.stdout.take();
+        let (ended, runs) = mpsc::channel::<()>();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let (read, written, late) = std::thread::scope(|scope| {
+            // a thread that waits for the time, so that a command that ends
+            // at once costs no wait. It is joined before the shell is reaped:
+            // the id it kills is still this group's.
+            let timer = scope.spawn(move || {
+                let late = runs.recv_timeout(within) == Err(RecvTimeoutError::Timeout);
+                if late {
+                    kill_group(id);
+                }
+                late
+            });
+            // a thread to write and one to read the errors: a command may
+            // fill any of its three pipes before it goes on with another
+            let writer = scope.spawn(move || stdin.map_or(Ok(()), |mut pipe| pipe.write_all(input)));
+            let errors = scope.spawn(|| stderr.map(|mut pipe| pipe.read_to_end(&mut err)));
+            let read = stdout.map_or(Ok(0), |mut pipe| pipe.read_to_end(&mut out));
+            let written = writer.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+            let _ = errors.join();
+            self.until_ended();
+            drop(ended);
+            (read, written, timer.join().unwrap_or(false))
+        });
+        read?;
+        let status = self.wait()?;
+        Ok((Output { status, stdout: out, stderr: err }, written, late))
     }
 }
 

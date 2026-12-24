@@ -233,6 +233,22 @@ the demo, of the book and of the e2e suites give the results they gave.
   the detects page says how to stamp every source.
 
 ### Changed
+- **Breaking: `exec-sink` ends a command after `TIMEOUT_MS`**, 5 minutes by
+  default. Past it, the command's whole process group is killed and the
+  message is answered an error. Give a command that takes longer a higher
+  `TIMEOUT_MS`. A command may write its output while it reads its input.
+- **Breaking: a sink does not start with a setting that cannot be.**
+  `ATTEMPTS` and `DELAY_MS` are whole numbers, 0 or more; `PROBE_MAX_MS` and
+  `TIMEOUT_MS` are whole numbers, 1 or more; `HEALTH_URL`, once filled, is
+  an http or https URL; an `exec-sink`'s `CMD` and `ENV` hold no NUL byte.
+  The unit's state names the setting: correct it in the manifest. A number
+  written as a text, `"9"`, is read as that number, by every connector and
+  service, and `RETRY_ON` and `ANSWERS` take texts too.
+- A sink's dead letter and hops name the subject the message came on, also
+  when the sink's `SUBJECT` has a wildcard. A replay publishes on it.
+- A large batch of publishes waits for the stream's answers group by group.
+- A sink whose `SUBJECT` changed says in the log what it leaves of the old
+  one.
 - **Breaking: a sink holds while its system is down, as a flow does**
   (ADR-0040, amendment of 2026-12-24). `http-out`, `slack-out`, `exec-sink`
   and `mqtt-out` keep the message their system does not take. They try it

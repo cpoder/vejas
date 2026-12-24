@@ -179,7 +179,7 @@ impl Ctx {
         leaves_out: Option<&LeavesOut>,
         handler: &Handler,
     ) -> Result<(), String> {
-        let holds = hold::holds(&self.config)?;
+        let holds = hold::of_a_sink(&self.config)?;
         let pace = Pace::of(&self.config, self.health.clone());
         let (js, durable, sub) = self.pull(subject)?;
         let hand = Hand::new(self, &js, &durable, subject, sends, leaves_out);
@@ -227,6 +227,7 @@ impl Ctx {
         most_bytes: usize,
         deliver: impl FnMut(&[Taken], &dyn Fn() -> bool) -> (Vec<Settled>, Result<(), String>),
     ) -> Result<(), String> {
+        hold::of_a_sink(&self.config)?;
         let (js, durable, sub) = self.pull(subject)?;
         self.batches(subject, sends, most, most_bytes, &js, &durable, pulls(&sub), deliver)
     }
@@ -298,10 +299,47 @@ impl Ctx {
         let js = self.jetstream()?;
         let durable = self.durable();
         let filter = [subject.to_string()];
-        let _ = js.create_pull_consumer(&self.stream, &durable, &filter, ack_wait(), None);
-        let sub = js.pull_durable(&self.stream, &durable, Some(subject))?;
+        // the server changes the filter of a consumer in place, and it goes on
+        // from where it stood
+        if let Some(line) = self.leaves(&js, &durable, subject) {
+            eprintln!("[{}] {line}", self.name);
+        }
+        let made = js.create_pull_consumer(&self.stream, &durable, &filter, ack_wait(), None);
+        // a server that refuses to create the consumer may have it all the same
+        let sub = js.pull_durable(&self.stream, &durable, Some(subject)).map_err(|e| match made {
+            Err(first) => format!("{first}; {e}"),
+            Ok(()) => e,
+        })?;
         eprintln!("[{}] consuming {subject}", self.name);
         Ok((js, durable, sub))
+    }
+
+    /// What to say before this sink's consumer, which reads another filter, is
+    /// given `subject`.
+    fn leaves(&self, js: &bus::JetStream, durable: &str, subject: &str) -> Option<String> {
+        let info = js.consumer_info(&self.stream, durable).ok()?;
+        let had = bus::filters_of(&info["config"]);
+        if had.is_empty() || had == [subject] {
+            return None;
+        }
+        // one that covers each filter it had leaves nothing of them; a last
+        // `*` does not cover a last `>`
+        let widened = had.iter().all(|old| {
+            crate::pull::subject_matches(subject, old) && !(old.ends_with('>') && subject.ends_with('*'))
+        });
+        let had = format!("{:?}", had.join(", "));
+        let line = format!("its consumer read {had}, it reads {subject:?} from here on");
+        if widened {
+            return Some(line);
+        }
+        // those it has not given out, and those it has and were not settled
+        let left = info["num_pending"].as_u64().zip(info["num_ack_pending"].as_u64()).map(|(a, b)| a + b);
+        let left = match left {
+            Some(1) => " (1 message)".to_string(),
+            Some(count) => format!(" ({count} messages)"),
+            None => String::new(),
+        };
+        Some(format!("{line}: what it had not sent of {had} is left{left}"))
     }
 }
 
@@ -640,7 +678,7 @@ impl<'a> Hand<'a> {
         let written = loop {
             // each question to a bus that is away lasts its whole wait
             let tried = match self.js.connected() {
-                true => to_dlq(self.js, &ctx.name, self.subject, attempts, &error, &pending.msg.data, "", Some(&pending.carried), message, self.durable, &pending.kept),
+                true => to_dlq(self.js, &ctx.name, &pending.msg.subject, attempts, &error, &pending.msg.data, "", Some(&pending.carried), message, self.durable, &pending.kept),
                 false => Err("the connection to the bus is down".to_string()),
             };
             let Err(e) = tried else { break true };
@@ -718,7 +756,7 @@ impl<'a> Hand<'a> {
         };
         ctx.host.hop(HopEvent {
             unit: &ctx.name,
-            subject: self.subject,
+            subject: &msg.subject,
             trace: Some(&hop),
             error,
             preview,
@@ -1268,6 +1306,115 @@ mod live {
         // twelve deliveries: the batch held three ack waits was delivered
         // once, and only the two left were delivered again
         assert_eq!(info["delivered"]["consumer_seq"].as_u64(), Some(12), "{info}");
+    }
+
+    // A sink whose SUBJECT was edited reads the new one with the consumer it
+    // had, and says what it leaves of the old one.
+    #[test]
+    #[ignore]
+    fn a_sink_whose_subject_changed_says_what_it_leaves() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let server = Server::start();
+        let ctx = sink(&server, "edit_t", json!({}), &Arc::new(AtomicBool::new(true)), &Arc::default());
+        let js = ctx.jetstream().unwrap();
+        for n in 0..3 {
+            js.publish("vx.a", n.to_string()).unwrap();
+        }
+        let (bus_js, durable, sub) = ctx.pull("vx.a").unwrap();
+        assert_eq!(ctx.leaves(&bus_js, &durable, "vx.a"), None);
+        // one of them is in hand
+        assert_eq!(sub.round_of(1).unwrap().count(), 1);
+        assert_eq!(
+            ctx.leaves(&bus_js, &durable, "vx.b").as_deref(),
+            Some(r#"its consumer read "vx.a", it reads "vx.b" from here on: what it had not sent of "vx.a" is left (3 messages)"#)
+        );
+        ctx.pull("vx.b").unwrap();
+        assert_eq!(ctx.leaves(&bus_js, &durable, "vx.b"), None);
+        // a filter that covers the one it had leaves nothing
+        ctx.pull("vx.a").unwrap();
+        assert_eq!(
+            ctx.leaves(&bus_js, &durable, "vx.>").as_deref(),
+            Some(r#"its consumer read "vx.a", it reads "vx.>" from here on"#)
+        );
+        // a last `*` takes one token, a last `>` took any number
+        ctx.pull("vx.>").unwrap();
+        let line = ctx.leaves(&bus_js, &durable, "vx.*").unwrap();
+        assert!(line.starts_with(r#"its consumer read "vx.>", it reads "vx.*" from here on: what it had not sent of "vx.>" is left ("#), "{line}");
+    }
+
+    // A consumer that cannot be made: the error says why, beside what the
+    // sink found when it went to read it.
+    #[test]
+    #[ignore]
+    fn a_consumer_that_cannot_be_made_says_why() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let server = Server::start();
+        let ctx = sink(&server, "unmade_t", json!({}), &Arc::new(AtomicBool::new(true)), &Arc::default());
+        // no server takes this filter
+        let why = ctx.pull("vx..a").map(|_| ()).unwrap_err();
+        assert!(why.starts_with("consumer connector_unmade_t: "), "{why}");
+        assert!(why.contains("; provided durable consumer doesn't exist: "), "{why}");
+        ctx.pull("vx.a").unwrap();
+        let why = ctx.pull("vx..a").map(|_| ()).unwrap_err();
+        assert!(why.starts_with("consumer connector_unmade_t: ") && why.ends_with("; subjects do not match"), "{why}");
+    }
+
+    /// The subject and the error of each hop.
+    #[derive(Default)]
+    struct Subjects(Mutex<Vec<(String, Option<String>)>>);
+
+    impl Host for Subjects {
+        fn observing(&self) -> bool {
+            false
+        }
+        fn hop(&self, hop: HopEvent<'_>) {
+            self.0.lock().unwrap().push((hop.subject.to_string(), hop.error));
+        }
+    }
+
+    // A sink's subject may be a filter: the letter and the hop of a message
+    // name the subject it came on, which a replay publishes on.
+    #[test]
+    #[ignore]
+    fn a_letter_and_a_hop_name_the_subject_of_their_message() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let server = Server::start();
+        for batched in [false, true] {
+            let (seen, running) = (Arc::new(Subjects::default()), Arc::new(AtomicBool::new(true)));
+            let root = if batched { "vx.batched" } else { "vx.round" };
+            let name = if batched { "wild_batch_t" } else { "wild_t" };
+            let ctx = Ctx { host: seen.clone(), ..sink(&server, name, json!({}), &running, &Arc::default()) };
+            let js = ctx.jetstream().unwrap();
+            let before = letters(&js);
+            js.publish(&format!("{root}.a.b"), "refused").unwrap();
+            js.publish(&format!("{root}.c"), "taken").unwrap();
+            std::thread::scope(|scope| {
+                let consumer = scope.spawn(|| {
+                    let filter = format!("{root}.>");
+                    let refused = |data: &[u8]| data == b"refused";
+                    if batched {
+                        ctx.consume_batches(&filter, Sends::Body, 8, 1 << 20, |taken, _| {
+                            let each = taken.iter().map(|t| match refused(t.data) {
+                                true => Settled::Failed(Failed::Lasting("no".into())),
+                                false => Settled::Sent(None),
+                            });
+                            (each.collect(), Ok(()))
+                        })
+                    } else {
+                        ctx.consume(&filter, |data, _| if refused(data) { Err(Failed::Lasting("no".into())) } else { Ok(None) })
+                    }
+                });
+                assert!(comes(|| seen.0.lock().unwrap().len() == 2));
+                running.store(false, Ordering::SeqCst);
+                consumer.join().unwrap().unwrap();
+            });
+            let subjects: Vec<String> = seen.0.lock().unwrap().iter().map(|(subject, _)| subject.clone()).collect();
+            assert_eq!(subjects, [format!("{root}.a.b"), format!("{root}.c")], "batched: {batched}");
+            assert_eq!(letters(&js), before + 1);
+            let letter = js.get_message(crate::dlq::DLQ_STREAM, before + 1).unwrap();
+            let letter: serde_json::Value = serde_json::from_slice(&letter.data).unwrap();
+            assert_eq!(letter["original_subject"], format!("{root}.a.b"), "batched: {batched}");
+        }
     }
 
     // While its system is down, a sink keeps what it has in hand from every
@@ -2346,5 +2493,40 @@ mod tests {
         );
         assert!(not_sent_line(&["key", "time"], "vx.a").starts_with("the key and the time of the messages on vx.a are not sent"));
         assert!(not_sent_line(&["key", "headers", "time"], "vx.a").starts_with("the key, the headers and the time of"));
+    }
+
+    // with no bus to reach: the refusal comes before anything is asked of it
+    #[test]
+    fn a_sink_does_not_start_with_a_setting_that_cannot_be() {
+        for (key, value, why) in [
+            ("ATTEMPTS", serde_json::json!("ten"), "ATTEMPTS is a whole number, 0 or more, not \"ten\""),
+            ("DELAY_MS", serde_json::json!(-1), "DELAY_MS is a whole number, 0 or more, not -1"),
+            ("PROBE_MAX_MS", serde_json::json!(0), "PROBE_MAX_MS is a whole number, 1 or more, not 0"),
+        ] {
+            let ctx = crate::Ctx {
+                name: "connector:s".into(),
+                nats_url: "nats://127.0.0.1:1".into(),
+                stream: "VEJAS".into(),
+                subj_root: "vx".into(),
+                config: crate::Config([(key.to_string(), value)].into_iter().collect()),
+                running: Default::default(),
+                host: std::sync::Arc::new(Quiet),
+                acts: Default::default(),
+                health: None,
+            };
+            let one_by_one = ctx.consume("vx.a", |_, _| -> Result<Option<String>, Failed> { Ok(None) });
+            assert_eq!(one_by_one, Err(why.to_string()));
+            let batched = ctx.consume_batches("vx.a", crate::envelope::Sends::Body, 1, 1, |_, _| (Vec::new(), Ok(())));
+            assert_eq!(batched, Err(why.to_string()));
+        }
+    }
+
+    struct Quiet;
+
+    impl Host for Quiet {
+        fn observing(&self) -> bool {
+            false
+        }
+        fn hop(&self, _: HopEvent<'_>) {}
     }
 }

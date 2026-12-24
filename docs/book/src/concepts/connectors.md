@@ -54,7 +54,14 @@ PROBE_MAX_MS = 60000
 HEALTH_URL = "https://crm.example/health"
 ```
 
-- `TIMEOUT_MS` bounds the connection and the answer of `http-out` and
+- A number may be written as a text, `"9"`, as `secret()` or an f-string
+  gives it. `ATTEMPTS` and `DELAY_MS` are 0 or more, `PROBE_MAX_MS` and
+  `TIMEOUT_MS` are 1 or more. A sink does not start with anything else: its
+  state says which setting and why. Nor does it start with a `HEALTH_URL`
+  that is not an http or https URL.
+- `TIMEOUT_MS` bounds the command of `exec-sink` (5 minutes, see
+  [exec bridges](../connectors/exec.md#when-the-command-of-a-sink-fails)).
+  It bounds the connection and the answer of `http-out` and
   `slack-out` (30 s). A message whose answer comes later is sent again, and
   is a dead letter in the end when the messages after it pass: give a system
   that takes longer a higher value.
