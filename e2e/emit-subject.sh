@@ -14,8 +14,8 @@ cd "$(dirname "$0")/.."
 BIN="$PWD/core/target/release/vejas-runtime"
 [ -x "$BIN" ] || { echo "build first" >&2; exit 1; }
 S=$(mktemp -d); R=$(mktemp -d)
-RT=""; NP=""; SUB=""; EVIL=""; FIRST=""; BLOB=""
-trap 'kill $RT $NP $SUB $EVIL $FIRST $BLOB 2>/dev/null; wait $RT $NP $SUB $EVIL $FIRST $BLOB 2>/dev/null; rm -rf "$S" "$R"' EXIT
+RT=""; NP=""; SUB=""; EVIL=""; FIRST=""; BLOB=""; OWN=""
+trap 'kill $RT $NP $SUB $EVIL $FIRST $BLOB $OWN 2>/dev/null; wait $RT $NP $SUB $EVIL $FIRST $BLOB $OWN 2>/dev/null; rm -rf "$S" "$R"' EXIT
 fail=0
 ok(){ echo "  ✓ $1"; }
 ko(){ echo "  ✗ $1"; fail=1; }
@@ -28,6 +28,8 @@ printf '# connector: http_in\ndriver "http-in"\nPORT = %s\n' $IN > "$R/connector
 # an emit over the server's 1 MB limit: 16 bytes doubled seventeen times
 printf '# flow: big\nsource "vx.big.in"\ns = "xxxxxxxxxxxxxxxx"\nfor i in items:\n    s = s + s\nend\nemit "vx.big.out", {s: s}\n' \
   > "$R/flows/big.vjs"
+# a subject that the event names
+printf '# flow: own\nsource "vx.own.in"\nemit event.to, {id: id}\n' > "$R/flows/own.vjs"
 # the same, after an emit that the refusal must take back with it
 printf '# flow: pair\nsource "vx.pair.in"\nemit "vx.pair.first", {n: 1}\ns = "xxxxxxxxxxxxxxxx"\nfor i in items:\n    s = s + s\nend\nemit "vx.pair.big", {s: s}\n' \
   > "$R/flows/pair.vjs"
@@ -90,9 +92,25 @@ sleep 2
 echo "── the refused run takes the poison path"
 letters(){ curl -s -m 5 "$H/dlq" | python3 -c '
 import json, sys
-print(len([d for d in json.load(sys.stdin)["dead_letters"] if "not a valid subject" in d.get("last_error", "")]))'; }
+print(len([d for d in json.load(sys.stdin)["dead_letters"] if "white space nor control character" in d.get("last_error", "")]))'; }
 for _ in $(seq 1 150); do [ "$(letters)" = "2" ] && break; sleep 0.1; done
 [ "$(letters)" = "2" ] && ok "both messages reached the DLQ with the reason" || ko "$(letters) of 2 reached the DLQ"
+
+echo "── an event that names a subject of its own"
+nats -s $URL sub vx.own.out --raw > "$S/own" 2>/dev/null & OWN=$!
+sleep 0.5
+own(){ curl -s -m 5 -o /dev/null -X POST -H 'Content-Type: application/json' --data-binary @- "http://127.0.0.1:$IN/ingest/own.in"; }
+echo '{"id":1,"to":"elsewhere.x"}' | own
+python3 -c 'import json; print(json.dumps({"id": 2, "to": "vx." + "a" * 4997}))' | own
+echo '{"id":3,"to":"vx.own.out"}' | own
+for _ in $(seq 1 50); do grep -q '"id":3}' "$S/own" && break; sleep 0.1; done
+grep -q '"id":3}' "$S/own" && ok "the message behind them runs" || ko "the message behind them did not run"
+own_letters(){ curl -s -m 5 "$H/dlq" | python3 -c '
+import json, sys
+said = [d.get("last_error", "") for d in json.load(sys.stdin)["dead_letters"] if d.get("unit") == "flow:own"]
+print(len(said), sum("a subject begins with vx." in e for e in said), sum("1024 bytes at most" in e and len(e) < 200 for e in said))'; }
+for _ in $(seq 1 150); do [ "$(own_letters)" = "2 1 1" ] && break; sleep 0.1; done
+[ "$(own_letters)" = "2 1 1" ] && ok "each is a dead letter that says why" || ko "letters: $(own_letters)"
 
 echo "── an emit the server would refuse takes it too"
 curl -s -m 5 -o /dev/null -X POST -H 'Content-Type: application/json' \
@@ -140,7 +158,7 @@ L=$(blob_letters)
 echo "── a shadow run shows the same error"
 curl -s -m 10 -H 'Content-Type: application/json' -d \
   '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"vejas_run_flow","arguments":{"file":"flows/dyn.vjs","input":{"id":1,"tenant":"a b"}}}}' \
-  "$H/mcp" | matches 'not a valid subject' && ok "vejas_run_flow reports it" || ko "the shadow run hides it"
+  "$H/mcp" | matches 'white space nor control character' && ok "vejas_run_flow reports it" || ko "the shadow run hides it"
 
 echo "── http-in refuses such a suffix"
 C=$(python3 -c '

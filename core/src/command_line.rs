@@ -207,7 +207,7 @@ fn check(files: &[PathBuf], verdict: fn(&Path, &str) -> Result<Vec<String>, Stri
     status
 }
 
-/// The verdict on a script, which comes with no warning.
+/// The verdict on a script, and its warnings.
 fn check_script(file: &Path, src: &str) -> Result<Vec<String>, String> {
     let prog = vjs::parse(src)?;
     let (project, pkg) = (project_of(file), pkg_of_path(file));
@@ -218,7 +218,7 @@ fn check_script(file: &Path, src: &str) -> Result<Vec<String>, String> {
     }
     // what its emits set, against the sinks of its project (ADR-0043)
     refuse_what_no_sink_carries(&prog, &project, &pkg)?;
-    Ok(Vec::new())
+    Ok(prog.warnings)
 }
 
 /// The text of a file, or why it cannot be read, with its name.

@@ -32,6 +32,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use serde_json::{json, Map, Number, Value};
+use vejas_connector::pull::subject_matches;
+use vejas_connector::subject;
 
 // ───────────────────────────── lexer ─────────────────────────────
 
@@ -522,6 +524,9 @@ pub struct Program {
     pub surface: Vec<SurfaceEntry>,
     pub emit_subjects: Vec<String>,
     pub invokes: Vec<String>,
+    /// What loads and runs, and likely not as meant: said at load and by
+    /// `vjs-check`.
+    pub warnings: Vec<String>,
     /// Top-level `NAME = secret("path/key")` references (name, reference).
     /// Lets the panel show which secrets a flow/connector uses, never values.
     pub secret_refs: Vec<(String, String)>,
@@ -1400,9 +1405,13 @@ impl<'a> Parser<'a> {
                 break;
             }
             if *self.peek() == Tok::Source {
+                let at = self.pos();
                 self.next();
                 match self.next() {
-                    Tok::Str(s) => source = Some(s),
+                    Tok::Str(s) => {
+                        subject::reads(subject::root(), &s).map_err(|e| err_at(at, self.src, &format!("source {e}")))?;
+                        source = Some(s)
+                    }
                     _ => return Err(self.err("source expects a string subject")),
                 }
                 continue;
@@ -1424,9 +1433,13 @@ impl<'a> Parser<'a> {
                 continue;
             }
             if *self.peek() == Tok::Api {
+                let at = self.pos();
                 self.next();
                 match self.next() {
-                    Tok::Str(s) => api = Some(s),
+                    Tok::Str(s) => {
+                        check_api(&s).map_err(|e| err_at(at, self.src, &e))?;
+                        api = Some(s)
+                    }
                     _ => return Err(self.err("api expects a string like \"POST /orders\"")),
                 }
                 continue;
@@ -1480,6 +1493,13 @@ impl<'a> Parser<'a> {
         if !windows.is_empty() {
             windows_from_constants(&mut stmts, &windows);
         }
+        let mut warnings = Vec::new();
+        let constants: HashMap<&str, &str> = surface
+            .iter()
+            .filter(|e| assignments(&stmts, &e.name) == 1)
+            .filter_map(|e| e.value.as_str().map(|s| (e.name.as_str(), s)))
+            .collect();
+        check_emits(&stmts, &constants, source.as_deref(), &mut warnings)?;
         let mut prog = Program {
             source,
             tool,
@@ -1489,6 +1509,7 @@ impl<'a> Parser<'a> {
             surface,
             emit_subjects: Vec::new(),
             invokes: Vec::new(),
+            warnings,
             secret_refs: Vec::new(),
         };
         let consts: Vec<(String, String)> = prog
@@ -2216,6 +2237,72 @@ fn expr_writes_bus(e: &Expr) -> bool {
         Expr::Unary(_, b) => expr_writes_bus(b),
         Expr::Bin(_, a, b) => expr_writes_bus(a) || expr_writes_bus(b),
     }
+}
+
+/// `api "VERB /path"`: the route the runtime serves the flow on.
+fn check_api(spec: &str) -> Result<(), String> {
+    let segment = |s: &str| {
+        let name = s.strip_prefix('{').and_then(|s| s.strip_suffix('}'));
+        !name.unwrap_or(s).contains(['{', '}']) && name != Some("")
+    };
+    let route = spec.split_once(' ').is_some_and(|(verb, path)| {
+        ["GET", "POST", "PUT", "PATCH", "DELETE"].contains(&verb)
+            && path.starts_with('/')
+            && !path.contains(char::is_whitespace)
+            && path.split('/').all(segment)
+    });
+    if route {
+        return Ok(());
+    }
+    Err(format!(
+        "api {}: an api is a verb (GET, POST, PUT, PATCH, DELETE), one space and a path that begins with /, each segment a text or {{name}}",
+        subject::shown(spec)
+    ))
+}
+
+/// The emits whose subject the text of the flow gives: a literal, a constant
+/// the flow sets once, or an f-string by its first part. One outside the root
+/// refuses the flow; one that the flow's own `source` matches is a warning.
+/// The others are looked at when they run.
+fn check_emits(block: &Block, constants: &HashMap<&str, &str>, source: Option<&str>, warnings: &mut Vec<String>) -> Result<(), String> {
+    for (stmt, line) in block.stmts.iter().zip(&block.lines) {
+        match stmt {
+            Stmt::Emit(subj, _, _) => {
+                let known = match subj {
+                    Expr::Lit(Value::String(s)) => Some(s.as_str()),
+                    Expr::Var(name) => constants.get(name.as_str()).copied(),
+                    Expr::FString(parts) => match parts.as_slice() {
+                        [FStringPart::Lit(s)] => Some(s.as_str()),
+                        [FStringPart::Lit(start), ..] => {
+                            subject::may_begin(subject::root(), start).map_err(|e| format!("line {line}: emit f{e}"))?;
+                            None
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                let Some(known) = known else { continue };
+                subject::own(subject::root(), known).map_err(|e| format!("line {line}: emit {e}"))?;
+                if source.is_some_and(|source| subject_matches(source, known)) {
+                    warnings.push(format!(
+                        "line {line}: this emit is read by the flow itself: each run starts another unless a condition ends it"
+                    ));
+                }
+            }
+            Stmt::If(arms, otherwise) => {
+                for body in arms.iter().map(|(_, _, body)| body).chain(otherwise) {
+                    check_emits(body, constants, source, warnings)?;
+                }
+            }
+            Stmt::For(_, _, body) => check_emits(body, constants, source, warnings)?,
+            Stmt::Try(body, _, handler) => {
+                check_emits(body, constants, source, warnings)?;
+                check_emits(handler, constants, source, warnings)?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 pub fn parse(src: &str) -> Result<Program, String> {
@@ -3700,9 +3787,7 @@ fn exec_stmt(stmt: &Stmt, step: Option<u64>, ctx: &mut Ctx, engine: &mut Engine)
                 Value::String(s) => s,
                 other => return Err(format!("emit subject must be a string, got {}", brief(&other))),
             };
-            if !valid_subject(&s) {
-                return Err(format!("emit subject {s:?} is not a valid subject"));
-            }
+            subject::own(subject::root(), &s).map_err(|e| format!("emit {e}"))?;
             let p = eval(payload, ctx, engine)?;
             // what the run emits is held, and sent as JSON, once it ends
             engine.meter.emit(&p)?;
@@ -3765,15 +3850,6 @@ fn exec_stmt(stmt: &Stmt, step: Option<u64>, ctx: &mut Ctx, engine: &mut Engine)
 /// holds one, and 200 otherwise.
 pub fn http_status(status: &Value) -> u16 {
     status.as_u64().or_else(|| status.as_str().and_then(|s| s.parse().ok())).unwrap_or(200) as u16
-}
-
-/// Can this string go on the wire as a subject? The NATS protocol is line-based
-/// and space-separated, so a line break in a subject is a second protocol
-/// command, and a subject built from an event field hands that to whoever sends
-/// the event. Checked where a flow emits: the run fails, the message takes the
-/// poison path to the DLQ, and a shadow run shows the error a live run would get.
-pub fn valid_subject(subject: &str) -> bool {
-    !subject.is_empty() && !subject.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
 fn set_path(root: &mut Value, path: &[String], v: Value) {
@@ -5301,18 +5377,55 @@ HEADERS = {Authorization: f"Bearer {secret("orders/token")}"}
     }
 
     #[test]
-    fn an_emit_subject_that_cannot_go_on_the_wire_fails_the_run() {
-        let prog = parse("emit f\"vx.{t}\", {a: 1}\n").unwrap();
-        let run_with = |t: &str| {
+    fn an_emit_outside_the_root_fails_the_run() {
+        let prog = parse("emit f\"vx.{t}\", {a: 1}\nemit t2, {a: 1}\n").unwrap();
+        let run_with = |t: &str, t2: &str| {
             let mut engine = Engine::live(std::env::temp_dir(), "default".into());
-            run(&prog, &json!({"t": t}), &mut engine).map(|ctx| ctx.emits.len())
+            run(&prog, &json!({"t": t, "t2": t2}), &mut engine).map(|ctx| ctx.emits.len())
         };
-        assert_eq!(run_with("orders.eu-west_1"), Ok(1));
+        assert_eq!(run_with("orders.eu-west_1", "vx.a"), Ok(2));
         for bad in ["a b", "a\tb", "a\nb", "a\r\nPUB b 0", "a\u{0}b", "a\u{a0}b"] {
-            let err = run_with(bad).unwrap_err();
-            assert!(err.contains("not a valid subject"), "{bad:?}: {err}");
+            let err = run_with(bad, "vx.a").unwrap_err();
+            assert!(err.contains("white space nor control character"), "{bad:?}: {err}");
         }
-        assert!(!valid_subject(""));
+        let err = run_with("a", "elsewhere.x").unwrap_err();
+        assert_eq!(err, "emit \"elsewhere.x\": a subject begins with vx. (VEJAS_SUBJECT_ROOT)");
+    }
+
+    #[test]
+    fn what_a_flow_says_of_its_subjects_is_looked_at_when_it_loads() {
+        let refused = |src: &str| parse(src).map(|_| ()).unwrap_err();
+        assert_eq!(
+            refused("source \"vx.a\"\n\nemit \"orders.out\", {}\n"),
+            "line 3: emit \"orders.out\": a subject begins with vx. (VEJAS_SUBJECT_ROOT)"
+        );
+        for src in [
+            "emit f\"orders.{x}\", {}",
+            "emit f\"orders.out\", {}",
+            "OUT = \"orders.out\"\nemit OUT, {}",
+            "for x in items:\n    if x:\n        emit \"vx.*\", {}\n    end\nend",
+            "source \"orders.>\"",
+            "source \"vx.>.a\"",
+            "api \"FETCH /x\"",
+            "api \"GET  /x\"",
+            "api \"GET x\"",
+            "api \"GET /x/{}\"",
+            "api \"GET /x/a{id}\"",
+        ] {
+            refused(src);
+        }
+        for src in [
+            "source \"vx.*.in\"\napi \"PATCH /a/{id}/b/\"",
+            "api \"GET /\"\nemit f\"vx.region.{x}\", {}\nemit f\"{x}.y\", {}\nemit x, {}",
+            "OUT = \"orders.out\"\nOUT = event.to\nemit OUT, {}",
+        ] {
+            assert!(parse(src).unwrap().warnings.is_empty(), "{src}");
+        }
+        let prog = parse("source \"vx.a.>\"\nif n < 3:\n    emit \"vx.a.again\", {n: n + 1}\nend\nemit \"vx.b\", {}\n").unwrap();
+        assert_eq!(
+            prog.warnings,
+            ["line 3: this emit is read by the flow itself: each run starts another unless a condition ends it"]
+        );
     }
 
     #[test]
@@ -5556,13 +5669,13 @@ HEADERS = {Authorization: f"Bearer {secret("orders/token")}"}
         let Err(err) = run(&prog, &json!({"items": ["ok", "not ok"]}), &mut engine) else {
             panic!("a subject with a space must fail the run");
         };
-        assert!(err.contains("not a valid subject"), "{err}");
+        assert!(err.contains("white space nor control character"), "{err}");
         assert_eq!(steps_of(&mut engine), ["1", "2", "3>vx.ok", "3!"]);
 
         let root = std::env::temp_dir().join(format!("vejas-failed-{}", std::process::id()));
         std::fs::create_dir_all(root.join("services")).unwrap();
         std::fs::write(root.join("services").join("route.vjs"), "o = 1\nsubject = \"vx.bad subject\"\n").unwrap();
-        std::fs::write(root.join("services").join("broken.vjs"), "emit \"vx.bad subject\", {}\n").unwrap();
+        std::fs::write(root.join("services").join("broken.vjs"), "emit lower(\"vx.bad subject\"), {}\n").unwrap();
         let mut engine = Engine::live(root.clone(), "default".into());
         let mut failed = |src: &str| {
             engine.record_steps(true);
@@ -5579,7 +5692,7 @@ HEADERS = {Authorization: f"Bearer {secret("orders/token")}"}
         // statement that invoked it does not say it again
         assert_eq!(failed("r = invoke broken()\n"), ["1", "enter default:broken", "default:broken:1!"]);
         // nor does the block around a statement that failed
-        assert_eq!(failed("if a:\n  emit \"vx.bad subject\", {}\nend\n"), ["1", "2!"]);
+        assert_eq!(failed("if a:\n  emit lower(\"vx.bad subject\"), {}\nend\n"), ["1", "2!"]);
         let _ = std::fs::remove_dir_all(&root);
     }
 

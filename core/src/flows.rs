@@ -67,6 +67,9 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                 s
             };
             let prog = vjs::parse(&src)?;
+            for warning in &prog.warnings {
+                eprintln!("[vejas] {}: {warning}", handle.spec.name);
+            }
             // A flow that reads `unreadable` runs the messages that are not JSON
             // too; for the others they are dead letters (ADR-0039).
             let takes_unreadable = prog.reads_var("unreadable");
