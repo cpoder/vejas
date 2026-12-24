@@ -33,7 +33,9 @@ waits for it after that first read. Vault gets one request for each path,
 whatever the number of keys and of runs. A secrets file that changes is read
 at the next `secret()`. A set from the panel is in the table at once.
 
-**A value that changes in the store is used within 30 seconds.** A flow reads
+**A value that changes in the store is used within 30 seconds**, or at once
+when a system refuses a credential: on a 401, 403 or 407 the store is read
+again, at most once every 5 seconds, and no request waits for it. A flow reads
 it at its next run. A connector read its settings when it started: it is
 restarted, as a set from the panel restarts it. The messages wait on the bus
 meanwhile. A secret that is removed changes too: a flow that reads it fails,

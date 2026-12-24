@@ -1,6 +1,7 @@
 //! The rules' units.
 
 use super::*;
+use vejas_connector::subject;
 
 mod attempt;
 mod batch;
@@ -644,7 +645,26 @@ pub(crate) fn detect_options() -> varpulis_engine::CompileOptions {
 
 /// Compile a detect unit's VPL as the unit runs it.
 pub(crate) fn compile_detect(src: &str) -> Result<varpulis_engine::Program, String> {
-    varpulis_engine::Program::compile_with(src, &detect_options()).map_err(|e| e.to_string())
+    let program = varpulis_engine::Program::compile_with(src, &detect_options()).map_err(|e| e.to_string())?;
+    under_the_root(&program, subject::root())?;
+    Ok(program)
+}
+
+/// The topics a program names are under the root: those it reads, and those a
+/// `.to()` writes as a text.
+fn under_the_root(program: &varpulis_engine::Program, root: &str) -> Result<(), String> {
+    for from in program.sources() {
+        if let Some(topic) = &from.topic_override {
+            subject::reads(root, topic)
+                .map_err(|e| format!("events {}: .from({}) topic {e}", from.event_type, from.connector_name))?;
+        }
+    }
+    for to in program.sinks() {
+        if let Some(topic) = &to.topic {
+            subject::own(root, topic).map_err(|e| format!("stream {}: .to({}) topic {e}", to.stream, to.connector_name))?;
+        }
+    }
+    Ok(())
 }
 
 /// The verdict a detect unit would give its VPL at load (`vpl-check`, the MCP
@@ -652,7 +672,7 @@ pub(crate) fn compile_detect(src: &str) -> Result<varpulis_engine::Program, Stri
 /// A program the engine takes comes with its warnings, one text each as the
 /// engine writes it (`line:col: warning[CODE] message`, then its hint).
 pub(crate) fn check_detect(src: &str) -> Result<Vec<String>, String> {
-    varpulis_engine::Program::check_with(src, &detect_options()).map_err(|e| e.to_string())
+    compile_detect(src).map(|program| program.warnings().to_vec())
 }
 
 /// Whether the program has state worth a snapshot: a sequence, a window or a

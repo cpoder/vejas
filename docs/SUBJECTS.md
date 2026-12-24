@@ -4,6 +4,18 @@ Everything on the bus lives under one subject root: `vx.` (configurable via
 `VEJAS_SUBJECT_ROOT`). One JetStream stream named `VEJAS` (`VEJAS_STREAM`)
 binds `vx.>`.
 
+What a unit reads and what it sends is under `<root>.`, and nowhere else. A
+subject that is published on begins with the root and holds one token or more
+after it: none empty, none `*` or `>`, no white space nor control character,
+1,024 bytes at most. A subject that is read may hold `*` for a token and `>`
+for the last one. A flow's `source` and `emit`, a detect's `.from()` and
+`.to()`, a connector's `SUBJECT` and the path under http-in's `/ingest/` all
+follow this rule.
+
+`vejas-runtime vjs-check` and `vpl-check` take the root from
+`VEJAS_SUBJECT_ROOT`. Where the deployment has another root than `vx`, set it
+for the check too.
+
 Bundled connectors are **native Rust drivers** run from a declarative manifest
 (`connectors/<name>.vjs`: `driver "..."` + literal config, editable in the panel,
 hot-addable). No Python, and no subprocess outside the exec drivers, whose job
@@ -11,19 +23,25 @@ is to run one. Drivers today:
 
 - **http-in** (source:webhook) — `POST /ingest/<suffix>` → `vx.<suffix>`. Config: PORT, MAX_CONNECTIONS.
 - **timer** (source:interval) — emits PAYLOAD on SUBJECT every INTERVAL_SECS
-  (an object payload gains a `ts` field, ISO 8601 UTC, when absent).
-- **http-poll** (source:poll) — GETs URL every INTERVAL_SECS → SUBJECT. Optional HEADERS; optional `ENVELOPE = true` publishes `{endpoint, fetched_at, body}` (like oauth-poll) so a stateless flow gets a `collected_at`; `endpoint` is the URL without its user info and its query. Like http-out and oauth-poll, it follows no redirect: a 3xx is an error.
+  (an object payload gains a `ts` field, ISO 8601 UTC, the time the tick was
+  due, when absent). It keeps its [schedule](book/src/concepts/connectors.md#the-schedule-of-a-poll-and-of-a-timer)
+  over a restart. A tick has the id `timer:<unit>:<due, in milliseconds>`,
+  which the stream drops a copy by.
+- **http-poll** (source:poll) — GETs URL every INTERVAL_SECS → SUBJECT. Optional HEADERS; optional `ENVELOPE = true` publishes `{endpoint, fetched_at, body}` (like oauth-poll) so a stateless flow gets a `collected_at`; `endpoint` is the URL without its user info and its query. Like http-out and oauth-poll, it follows no redirect: a 3xx is an error. An answer that is not JSON is a failure; a byte order mark before the JSON is passed over.
 - **oauth-poll** (source:poll) — OAuth2 client-credentials REST poller: token from
   TOKEN_URL (CLIENT_SECRET via `secret()`), GETs each of ENDPOINTS with the Bearer,
   pagination via NEXT_LINK_FIELD (default `@odata.nextLink`; a next page on
   another scheme, host or port than its page is not followed, since the token
-  would go along) capped by MAX_PAGES, publishes one `{endpoint, fetched_at, body}` message
+  would go along) capped by MAX_PAGES (10; a next page left unread is a
+  failure that is shown), publishes one `{endpoint, fetched_at, body}` message
   per page on SUBJECT. SCOPE is optional (omitted from the token form when empty —
   e.g. CrowdStrike). `EXPAND = [{name, list, detail, key, as, list_field?}]` adds a
   client-side $expand — every item of the list array (`list_field`, default
   `value`; a bare-string item becomes `{key: id}`, so CrowdStrike's
   `resources: [ids]` → per-id detail works) enriched with its detail call, the
   page shipped as one envelope — for list APIs without a server-side expand.
+  An id is a text or a number. An item whose detail is missing has `null`
+  under `as`, and a page says once how many are.
   One generic OAuth+REST driver stands in for most of a connector catalog.
 - **slack-out** (sink) — consumes vx.slack.out → Slack webhook / DRY-RUN.
 - **http-out** (sink) — consumes SUBJECT → POST to URL. Optional HEADERS doc for
@@ -75,6 +93,53 @@ stream of its own, so no flow consumes them by accident: `vxdlq.>` for dead
 letters (`VEJAS_DLQ`, ADR-0015), `vxaudit.>` for the promote audit trail
 (`VEJAS_AUDIT`, ADR-0018) and `vxtrace.<trace id>` for the trace record
 (`VEJAS_TRACES`, ADR-0034), one subject per trace.
+
+## Sending outside the root
+
+A listener that lives on other subjects reads them from the bus stream. A unit
+publishes under the root, `vx.ext.` here, and the server takes it from there.
+
+With a stream of your own that sources the bus stream and renames the
+subjects. Put this in `ext.json`:
+
+```json
+{"name": "EXT", "storage": "file", "retention": "limits", "num_replicas": 1,
+ "sources": [{"name": "VEJAS",
+              "subject_transforms": [{"src": "vx.ext.>", "dest": "partner.>"}]}]}
+```
+
+```sh
+nats stream add EXT --config ext.json
+```
+
+What a unit emits on `vx.ext.orders` is then in `EXT` on `partner.orders`.
+
+For a listener that reads no stream, republish from the bus stream:
+
+```sh
+nats stream edit VEJAS --republish-source='vx.ext.>' --republish-destination='ext.>' -f
+```
+
+A subscriber of `ext.>` then receives what is emitted on `vx.ext.>`. A stream
+has one republish rule.
+
+## Reading from outside the root
+
+A publisher that writes on other subjects, `partner.` here, stays as it is: the
+bus stream takes those subjects and renames them as they come in, with its own
+subject transform (nats-server 2.10):
+
+```sh
+nats stream edit VEJAS --subjects='vx.>' --subjects='partner.>' \
+  --transform-source='partner.>' --transform-destination='vx.partner.>' -f
+```
+
+A message published on `partner.orders` is stored on `vx.partner.orders`, which
+a flow reads with `source "vx.partner.orders"`. What is published under `vx.`
+is stored as before. `--subjects` gives the whole list, so name every subject
+the stream already holds. A stream has one transform. The runtime keeps the
+settings of a stream it finds, this one and the republish rule, when it starts
+again.
 
 ## Two deployments on one bus
 

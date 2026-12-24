@@ -44,6 +44,7 @@ pub mod names;
 pub mod offsets;
 pub mod pull;
 pub mod span;
+pub mod subject;
 pub mod trace;
 
 mod hop;
@@ -56,7 +57,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Map, Value};
 
 pub use envelope::{Carries, Envelope, Sends};
-pub use hop::{answer_text, publish, publish_with, summarize, trace_preview, HopEvent, Host};
+pub use hop::{answer_text, publish, publish_answered, publish_with, summarize, trace_preview, HopEvent, Host};
 pub use sink::{Failed, Settled, Taken};
 
 /// Set while the process runs; cleared when it shuts down. The background
@@ -175,13 +176,23 @@ impl Ctx {
         let _ = js.add_stream(&bus::StreamConfig::bus(&self.stream, &self.subj_root));
         Ok(js)
     }
-    /// Full subject from a config value that may be a bare suffix or a vx.* path.
-    pub fn subject(&self, raw: &str) -> String {
-        if raw.starts_with(&format!("{}.", self.subj_root)) {
+    /// The subject a source publishes on, from its `SUBJECT`: the root is put
+    /// before a value that does not begin with it.
+    pub fn subject(&self, raw: &str) -> Result<String, String> {
+        self.rooted(raw, subject::own)
+    }
+    /// The same for the filter a sink reads, which may hold `*` and `>`.
+    pub fn filter(&self, raw: &str) -> Result<String, String> {
+        self.rooted(raw, subject::reads)
+    }
+    fn rooted(&self, raw: &str, check: fn(&str, &str) -> Result<(), String>) -> Result<String, String> {
+        let full = if raw.starts_with(&format!("{}.", self.subj_root)) {
             raw.to_string()
         } else {
             format!("{}.{}", self.subj_root, raw)
-        }
+        };
+        check(&self.subj_root, &full).map_err(|e| format!("SUBJECT {e}"))?;
+        Ok(full)
     }
 }
 

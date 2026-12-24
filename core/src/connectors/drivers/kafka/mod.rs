@@ -268,7 +268,7 @@ impl Settings {
         };
         Ok(Settings {
             topic,
-            subject: ctx.subject(&subject),
+            subject: ctx.subject(&subject)?,
             start_latest,
             time_field,
             fetch_max_bytes: fetch_max_bytes as i32,
@@ -330,7 +330,7 @@ impl Unit {
 
 /// A name as one token of a key: what is not a letter, a digit, `_` or `-`
 /// is written `=XX`, so that two names never share keys.
-fn token(name: &str) -> String {
+pub(in crate::connectors) fn token(name: &str) -> String {
     let mut token = String::with_capacity(name.len());
     for byte in name.bytes() {
         if byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-' {

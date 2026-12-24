@@ -82,6 +82,10 @@ The cost: a secret revoked in the store is used for up to 30 s more, and one
 revoked by refusing the runtime's token is used for as long as the runtime
 runs.
 
+Added 2026-12-24: a 401, 403 or 407 from a system called over HTTP has the
+thread read the store again at once, unless a read began less than 5 s before.
+The call that was refused does not wait.
+
 ## Alternatives considered
 
 - **Env vars only** (today's stopgap): fine for one Slack webhook, doesn't

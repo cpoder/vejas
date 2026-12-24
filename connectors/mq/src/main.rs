@@ -85,6 +85,8 @@ fn load_config() -> Result<Config, String> {
     let subject = env("VEJAS_MQ_SUBJECT")
         .or_else(|| env("VEJAS_SUBJECT"))
         .ok_or("VEJAS_MQ_SUBJECT required (the bus subject to publish to / consume)")?;
+    let check = if mode == "sink" { vejas_connector::subject::reads } else { vejas_connector::subject::own };
+    check(vejas_connector::subject::root(), &subject).map_err(|e| format!("VEJAS_MQ_SUBJECT {e}"))?;
     Ok(Config {
         mode,
         qmgr: env_or("VEJAS_MQ_QMGR", ""),

@@ -4,7 +4,8 @@
 // manifest, a service's declaration, `/secrets`. The store is asked at the
 // first read, then once every [`EVERY`] by one thread for the process, so no
 // run waits for a refresh and a value changed in the store is used within that
-// time. A store that gives no answer changes nothing: the last value stands.
+// time, or at once when a system refuses a credential ([`Table::soon`]). A
+// store that gives no answer changes nothing: the last value stands.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -14,6 +15,9 @@ use super::{remember, Missing, SecretStore, SetNote, Stamp};
 
 /// How long a value is taken as it stands before the store is asked again.
 pub(super) const EVERY: Duration = Duration::from_secs(30);
+/// How long after a turn that asked the store a refused credential asks for
+/// no other.
+pub(super) const SOONEST: Duration = Duration::from_secs(5);
 /// An entry that no unit names and no run read for this long goes.
 const IDLE: Duration = Duration::from_secs(3600);
 
@@ -46,6 +50,10 @@ struct State {
     clashes: HashMap<String, String>,
     /// The references whose value changed, until the thread takes them.
     changed: BTreeSet<String>,
+    /// When the last turn that asked the store began.
+    began: Option<Instant>,
+    /// The next turn reads every entry, due or not.
+    hurried: bool,
     /// What the log has yet to say, until the thread's turn: for each cause
     /// (none: they are read again), with whether a value stands, the
     /// references.
@@ -115,6 +123,8 @@ pub struct Table {
     state: Mutex<State>,
     /// Signalled when a read lands.
     landed: Condvar,
+    /// Signalled when a turn is asked for before its time.
+    rung: Condvar,
 }
 
 fn entry<'a>(state: &'a mut State, reference: &str) -> &'a mut Entry {
@@ -170,11 +180,28 @@ fn land(state: &mut State, reference: &str, sets: u64, stamp: Option<Stamp>, got
 
 impl Table {
     pub(super) fn new(store: Arc<dyn SecretStore>) -> Self {
-        Table { store, state: Default::default(), landed: Condvar::new() }
+        Table { store, state: Default::default(), landed: Condvar::new(), rung: Condvar::new() }
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// A system refused a credential: the next turn reads every entry, and the
+    /// thread is woken for it, unless a turn asked the store less than
+    /// [`SOONEST`] ago. Nothing is waited for.
+    pub(super) fn soon(&self, now: Instant) {
+        let mut state = self.state();
+        if state.began.is_none_or(|began| now.saturating_duration_since(began) >= SOONEST) {
+            state.hurried = true;
+            self.rung.notify_all();
+        }
+    }
+
+    /// The thread's rest between two turns: `time`, or until [`Table::soon`].
+    pub(super) fn nap(&self, time: Duration) {
+        let state = self.state();
+        drop(self.rung.wait_timeout_while(state, time, |state| !state.hurried));
     }
 
     /// The references the workspace names, from its inventory, at load and at
@@ -209,29 +236,34 @@ impl Table {
 
     /// The references due to be read again, read, and those whose value
     /// changed since the last call (when `take` says someone acts on them).
-    /// One is due [`EVERY`] after its last read, or when the secrets file
-    /// moved; those the store answers together go together.
+    /// One is due [`EVERY`] after its last read, when the secrets file moved,
+    /// or after [`Table::soon`]; those the store answers together go together.
     pub(super) fn turn(&self, now: Instant, take: bool) -> Vec<String> {
         let stamp = self.store.stamp();
         let due: Vec<(String, u64)> = {
             let mut state = self.state();
-            let State { entries, declared, .. } = &mut *state;
+            let State { entries, declared, hurried, began, .. } = &mut *state;
+            let hurried = std::mem::take(hurried);
             entries.retain(|reference, entry| {
                 entry.asking || declared.contains(reference) || now.saturating_duration_since(entry.used_at) < IDLE
             });
             let shared: BTreeSet<String> = entries
                 .iter()
-                .filter(|(_, entry)| now.saturating_duration_since(entry.read_at) >= EVERY || entry.stamp != stamp)
+                .filter(|(_, entry)| hurried || now.saturating_duration_since(entry.read_at) >= EVERY || entry.stamp != stamp)
                 .map(|(reference, _)| self.store.shared(reference).to_string())
                 .collect();
-            entries
+            let due: Vec<_> = entries
                 .iter_mut()
                 .filter(|(reference, entry)| !entry.asking && shared.contains(self.store.shared(reference)))
                 .map(|(reference, entry)| {
                     entry.asking = true;
                     (reference.clone(), entry.sets)
                 })
-                .collect()
+                .collect();
+            if !due.is_empty() {
+                *began = Some(now);
+            }
+            due
         };
         if !due.is_empty() {
             let mut asking = Asking { table: self, due };

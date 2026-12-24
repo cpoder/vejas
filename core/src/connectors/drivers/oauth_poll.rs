@@ -1,18 +1,18 @@
 //! oauth-poll: the OAuth2 client-credentials REST poller.
 
 use std::collections::HashSet;
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use serde_json::Value;
 use vejas_connector::clock::iso8601_utc;
 
 use crate::bus;
 use crate::connectors::http_client::{
-    host_of, http_request, join_url, link_url, next_url, path_segment, path_shown, refused,
+    answered_json, host_of, http_request, http_request_within, join_url, link_url, next_url, path_segment, path_shown,
+    refused, ANSWER_MAX,
 };
+use crate::connectors::schedule::{publish_page, First, Schedule};
 use crate::connectors::{Config, Ctx, Driver, humanize};
-use crate::metrics::Kind;
 
 use super::client_credentials;
 
@@ -36,6 +36,8 @@ struct TokenCache {
     client_id: String,
     client_secret: String,
     scope: String,
+    /// The most bytes an answer of the API takes.
+    bound: u64,
     /// The token in use, and when it is fetched again, before the token
     /// endpoint said it runs out.
     cached: Option<(String, Instant)>,
@@ -73,7 +75,8 @@ impl TokenCache {
 /// its item alone: its route stays refused while the token lives, and a
 /// token revoked meanwhile is replaced at the next list.
 fn authed_get(tc: &mut TokenCache, url: &str, route: &str, item: bool) -> Result<(u16, Vec<u8>), String> {
-    let get = |tok: &str| http_request("GET", url, &[("Authorization".to_string(), format!("Bearer {tok}"))], None);
+    let bound = tc.bound;
+    let get = |tok: &str| http_request_within("GET", url, &[("Authorization".to_string(), format!("Bearer {tok}"))], None, bound);
     let answer = get(&tc.bearer()?)?;
     if answer.0 != 401 {
         if !item {
@@ -95,6 +98,154 @@ fn authed_get(tc: &mut TokenCache, url: &str, route: &str, item: bool) -> Result
 /// `{key}` placeholder substitution for EXPAND detail templates.
 fn fill_template(template: &str, key: &str, value: &str) -> String {
     template.replace(&format!("{{{key}}}"), value)
+}
+
+/// An EXPAND item's id as its detail's path takes it: a text, or a number.
+fn id_text(id: Option<&Value>) -> Option<String> {
+    match id? {
+        Value::String(text) => Some(text.clone()),
+        Value::Number(number) => Some(number.to_string()),
+        _ => None,
+    }
+}
+
+/// The detail of one item of a list, or why it has none.
+fn detail_of(tc: &mut TokenCache, spec: &Expand, base: &str, page: &str, item: &Value) -> Result<Value, String> {
+    let id = id_text(item.get(&spec.key)).ok_or_else(|| format!("an item with no id under \"{}\"", spec.key))?;
+    // a detail that is the item's field alone is its link, followed on the
+    // list page's origin only; an id in a path is one segment of it
+    let url = if spec.detail == format!("{{{}}}", spec.key) {
+        link_url(base, page, &id, "its detail")?
+    } else {
+        let segment = path_segment(&id).ok_or("an id that names no segment of a path")?;
+        join_url(base, &fill_template(&spec.detail, &spec.key, &segment))
+    };
+    match authed_get(tc, &url, &spec.detail, true)? {
+        (code, body) if (200..300).contains(&code) => answered_json(&url, &body).map(|(_, detail)| detail),
+        (code, body) => Err(refused(code, &url, &body, 200, &[])),
+    }
+}
+
+/// Give each item of `items` its detail, `null` where there is none. What is
+/// missing is said once for the page; None when nothing is.
+fn expand(
+    ctx: &Ctx,
+    tc: &mut TokenCache,
+    spec: &Expand,
+    base: &str,
+    page: &str,
+    items: &mut [Value],
+) -> Option<String> {
+    let (mut missing, mut last) = (0, String::new());
+    let of = items.len();
+    for item in items {
+        if !ctx.alive() {
+            break;
+        }
+        // a bare id (CrowdStrike queries → [ids]) becomes {key: id}, so that
+        // detail + as land on it
+        if item.is_string() || item.is_number() {
+            let mut o = serde_json::Map::new();
+            o.insert(spec.key.clone(), item.take());
+            *item = Value::Object(o);
+        }
+        let detail = detail_of(tc, spec, base, page, item).unwrap_or_else(|why| {
+            missing += 1;
+            last = why;
+            Value::Null
+        });
+        if let Some(o) = item.as_object_mut() {
+            o.insert(spec.as_field.clone(), detail);
+        }
+    }
+    (missing > 0).then(|| format!("{}: {missing} of {of} details are missing, the last one: {last}", spec.name))
+}
+
+/// What one turn asks: an endpoint, or the list of an EXPAND.
+struct Route<'a> {
+    /// The path asked for, under BASE_URL.
+    path: &'a str,
+    /// How a page and its failures name it: without its query, where a
+    /// credential may ride (an Azure Functions `code`).
+    name: String,
+    expand: Option<&'a Expand>,
+}
+
+/// Everything a route's pages are read and published with.
+struct Walk<'a> {
+    ctx: &'a Ctx,
+    js: &'a bus::JetStream,
+    subject: String,
+    base: String,
+    next_field: String,
+    max_pages: u64,
+}
+
+impl Walk<'_> {
+    fn failed(&self, msg: String) {
+        eprintln!("[{}] {msg}", self.ctx.name);
+        self.ctx.failed(&self.subject, msg);
+    }
+
+    /// Read a route's pages and publish each. False when the unit is to stop
+    /// before the route is through.
+    fn route(&self, tc: &mut TokenCache, route: &Route) -> bool {
+        let skipped = if route.expand.is_some() { "expand skipped this tick" } else { "endpoint skipped this tick" };
+        let mut url = join_url(&self.base, route.path);
+        let mut pages = 0;
+        loop {
+            if !self.ctx.alive() {
+                return false;
+            }
+            let read = match authed_get(tc, &url, route.path, false) {
+                Ok((code, body)) if (200..300).contains(&code) => answered_json(&url, &body).map(|(_, page)| page),
+                Ok((code, body)) => Err(refused(code, &url, &body, 200, &[])),
+                Err(e) => Err(e),
+            };
+            let mut page = match read {
+                Ok(page) => page,
+                Err(e) => {
+                    self.failed(format!("{}: {e} — {skipped}", route.name));
+                    return true;
+                }
+            };
+            if let Some(spec) = route.expand {
+                if let Some(items) = page.get_mut(&spec.list_field).and_then(|v| v.as_array_mut()) {
+                    let missing = expand(self.ctx, tc, spec, &self.base, &url, items);
+                    // a page cut short by a stop is not published
+                    if !self.ctx.alive() {
+                        return false;
+                    }
+                    if let Some(missing) = missing {
+                        self.failed(missing);
+                    }
+                }
+            }
+            let next = next_url(&self.base, &url, &page, &self.next_field);
+            let envelope = serde_json::json!({
+                "endpoint": route.name,
+                "fetched_at": iso8601_utc(crate::now_secs()),
+                "body": page,
+            });
+            let bytes = serde_json::to_vec(&envelope).unwrap_or_default();
+            if !publish_page(self.ctx, self.js, &self.subject, &route.name, &bytes) {
+                return false;
+            }
+            pages += 1;
+            match next {
+                Ok(Some(_)) if pages >= self.max_pages => {
+                    self.failed(format!("{}: MAX_PAGES ({}) reached, a next page is not read", route.name, self.max_pages));
+                    return true;
+                }
+                Ok(Some(next)) => url = next,
+                Ok(None) => return true,
+                Err(e) => {
+                    self.failed(format!("{}: {e} — {skipped}", route.name));
+                    return true;
+                }
+            }
+        }
+    }
 }
 
 /// A client-side $expand: list endpoint + per-item detail endpoint, joined by
@@ -140,7 +291,7 @@ impl Driver for OAuthPoll {
         "source:poll"
     }
     fn about(&self) -> &'static str {
-        "OAuth2 client-credentials REST poller: takes a token from TOKEN_URL, GETs each of ENDPOINTS with the Bearer (pagination via NEXT_LINK_FIELD, default \"@odata.nextLink\", capped by MAX_PAGES; a next page on another scheme, host or port than its page is not followed, since the token would go along), publishes one {endpoint, fetched_at, body} message per page on SUBJECT every INTERVAL_SECS (endpoint: as ENDPOINTS names it, without its query). EXPAND = [{name, list, detail, key, as, list_field?}] does a client-side $expand: each item of the list response's array (list_field, default \"value\"; use \"resources\"/\"data\" for other APIs; a bare-string item becomes {key: id}) is enriched with its per-item detail call ({key} substituted in the detail path, percent-encoded as one segment of it; a detail that is \"{key}\" alone is the item's link, followed on the list page's origin only) and the page ships as ONE envelope under endpoint=name — sized for list APIs without a server-side expand (sequential detail calls, keep pages small). Config: TOKEN_URL, CLIENT_ID, CLIENT_SECRET (use secret()), SCOPE (optional — omitted when empty, e.g. CrowdStrike), BASE_URL, ENDPOINTS and/or EXPAND, SUBJECT, INTERVAL_SECS, MAX_PAGES."
+        "OAuth2 client-credentials REST poller: takes a token from TOKEN_URL, GETs each of ENDPOINTS with the Bearer (pagination via NEXT_LINK_FIELD, default \"@odata.nextLink\", capped by MAX_PAGES; a next page on another scheme, host or port than its page is not followed, since the token would go along), publishes one {endpoint, fetched_at, body} message per page on SUBJECT every INTERVAL_SECS (endpoint: as ENDPOINTS names it, without its query). EXPAND = [{name, list, detail, key, as, list_field?}] does a client-side $expand: each item of the list response's array (list_field, default \"value\"; use \"resources\"/\"data\" for other APIs; a bare-string item becomes {key: id}) is enriched with its per-item detail call ({key} substituted in the detail path, percent-encoded as one segment of it; an id is a text or a number; a detail that is \"{key}\" alone is the item's link, followed on the list page's origin only) and the page ships as ONE envelope under endpoint=name — sized for list APIs without a server-side expand (sequential detail calls, keep pages small). The schedule is kept on the bus, so a poll that is restarted waits for its turn; one with a new or an edited manifest goes at once. What a turn leaves out is a failure that is shown: a missing detail (null on its item), a page over what the bus takes, a next page past MAX_PAGES, an answer that is not JSON or is over 8 MiB (or what the bus takes, if more). Config: TOKEN_URL, CLIENT_ID, CLIENT_SECRET (use secret()), SCOPE (optional — omitted when empty, e.g. CrowdStrike), BASE_URL, ENDPOINTS and/or EXPAND, SUBJECT, INTERVAL_SECS, MAX_PAGES."
     }
     fn probe(&self, ctx: &Ctx) -> Result<String, String> {
         let token_url = ctx.config.str("TOKEN_URL").ok_or("TOKEN_URL required")?;
@@ -200,7 +351,7 @@ impl Driver for OAuthPoll {
         if endpoints.is_empty() && expands.is_empty() {
             return Err("ENDPOINTS or EXPAND required".into());
         }
-        let subject = ctx.subject(&ctx.config.str("SUBJECT").ok_or("SUBJECT required")?);
+        let subject = ctx.subject(&ctx.config.str("SUBJECT").ok_or("SUBJECT required")?)?;
         let interval = ctx.config.u64_or("INTERVAL_SECS", 300).max(1);
         let max_pages = ctx.config.u64_or("MAX_PAGES", 10).max(1);
         let next_field = ctx.config.str_or("NEXT_LINK_FIELD", "@odata.nextLink");
@@ -218,196 +369,31 @@ impl Driver for OAuthPoll {
             client_id,
             client_secret,
             scope,
+            bound: ANSWER_MAX.max(js.max_payload() as u64),
             cached: None,
             refused: HashSet::new(),
             items_refused: HashSet::new(),
         };
-        let mut waited = interval * 1000; // fire immediately on start
-        loop {
-            if !ctx.alive() {
-                return Ok(());
-            }
-            thread::sleep(Duration::from_millis(250));
-            waited += 250;
-            if waited < interval * 1000 {
-                continue;
-            }
-            waited = 0;
+        let mut routes: Vec<Route> =
+            endpoints.iter().map(|ep| Route { path: ep, name: path_shown(ep).into_owned(), expand: None }).collect();
+        // client-side $expand: list page fetched, every item enriched with its
+        // detail call, ONE envelope per page — flows stay stateless
+        routes.extend(expands.iter().map(|spec| Route { path: &spec.list, name: spec.name.clone(), expand: Some(spec) }));
+        let walk = Walk { ctx, js: &js, subject, base, next_field, max_pages };
+        let mut schedule = Schedule::open(ctx, &js, interval, First::AtOnce);
+        while let Some(due) = schedule.wait() {
             // a broken token config never comes back on its own: validate it
             // once per tick, and fail the run (supervised backoff) if not
             tc.bearer().map_err(|e| {
-                ctx.failed(&subject, e.clone());
+                ctx.failed(&walk.subject, e.clone());
                 e
             })?;
-            let publish_page =
-                |parsed: &Value, logical: &str, js: &bus::JetStream| -> Result<(), String> {
-                    let envelope = serde_json::json!({
-                        "endpoint": logical,
-                        "fetched_at": iso8601_utc(crate::now_secs()),
-                        "body": parsed,
-                    });
-                    let bytes = serde_json::to_vec(&envelope).unwrap_or_default();
-                    if let (_, Err(e)) = ctx.publish(js, &subject, &bytes, None, Kind::Producer) {
-                        return Err(format!("publish: {e}"));
-                    }
-                    Ok(())
-                };
-            for ep in &endpoints {
-                let mut url = join_url(&base, ep);
-                let mut pages = 0;
-                while pages < max_pages {
-                    if !ctx.alive() {
-                        return Ok(());
-                    }
-                    match authed_get(&mut tc, &url, ep, false) {
-                        Ok((code, body)) if (200..300).contains(&code) => {
-                            let parsed: Value = match serde_json::from_slice(&body) {
-                                Ok(v) => v,
-                                Err(e) => {
-                                    eprintln!("[{}] {}: non-JSON page skipped: {e}", ctx.name, path_shown(ep));
-                                    break;
-                                }
-                            };
-                            // the endpoint names the page without its query, where a
-                            // credential may ride (an Azure Functions `code`)
-                            publish_page(&parsed, &path_shown(ep), &js)?;
-                            pages += 1;
-                            match next_url(&base, &url, &parsed, &next_field) {
-                                Ok(Some(next)) => url = next,
-                                Ok(None) => break,
-                                Err(e) => {
-                                    let msg = format!("{}: {e}", path_shown(ep));
-                                    eprintln!("[{}] {msg} — endpoint skipped this tick", ctx.name);
-                                    ctx.failed(&subject, msg);
-                                    break;
-                                }
-                            }
-                        }
-                        Ok((code, body)) => {
-                            let msg = format!("{}: {}", path_shown(ep), refused(code, &url, &body, 200, &[]));
-                            eprintln!("[{}] {msg} — endpoint skipped this tick", ctx.name);
-                            ctx.failed(&subject, msg);
-                            break;
-                        }
-                        Err(e) => {
-                            let msg = format!("{}: {e}", path_shown(ep));
-                            eprintln!("[{}] {msg} — endpoint skipped this tick", ctx.name);
-                            ctx.failed(&subject, msg);
-                            break;
-                        }
-                    }
-                }
+            if !routes.iter().all(|route| walk.route(&mut tc, route)) {
+                break;
             }
-            // client-side $expand: list page fetched, every item enriched with
-            // its detail call, ONE envelope per page — flows stay stateless
-            for spec in &expands {
-                let mut url = join_url(&base, &spec.list);
-                let mut pages = 0;
-                while pages < max_pages {
-                    if !ctx.alive() {
-                        return Ok(());
-                    }
-                    match authed_get(&mut tc, &url, &spec.list, false) {
-                        Ok((code, body)) if (200..300).contains(&code) => {
-                            let mut parsed: Value = match serde_json::from_slice(&body) {
-                                Ok(v) => v,
-                                Err(e) => {
-                                    eprintln!("[{}] {}: non-JSON page skipped: {e}", ctx.name, spec.name);
-                                    break;
-                                }
-                            };
-                            if let Some(items) =
-                                parsed.get_mut(&spec.list_field).and_then(|v| v.as_array_mut())
-                            {
-                                for item in items.iter_mut() {
-                                    if !ctx.alive() {
-                                        return Ok(());
-                                    }
-                                    // an item may be an OBJECT with a {key} field, or a
-                                    // bare STRING id (CrowdStrike queries → [ids]); a
-                                    // scalar becomes {key: id} so detail + as land on it
-                                    if item.is_string() {
-                                        let id = item.as_str().unwrap().to_string();
-                                        let mut o = serde_json::Map::new();
-                                        o.insert(spec.key.clone(), Value::String(id));
-                                        *item = Value::Object(o);
-                                    }
-                                    let Some(id) = item
-                                        .get(&spec.key)
-                                        .and_then(|v| v.as_str())
-                                        .map(|s| s.to_string())
-                                    else {
-                                        continue;
-                                    };
-                                    // a detail that is the item's field alone is its
-                                    // link, followed on the list page's origin only;
-                                    // an id in a path is one segment of it
-                                    let durl = if spec.detail == format!("{{{}}}", spec.key) {
-                                        link_url(&base, &url, &id, "its detail")
-                                    } else {
-                                        path_segment(&id)
-                                            .map(|segment| join_url(&base, &fill_template(&spec.detail, &spec.key, &segment)))
-                                            .ok_or_else(|| "an id that names no segment of a path".to_string())
-                                    };
-                                    // a failing detail leaves null on THAT item;
-                                    // the page still ships (per-item resilience)
-                                    let detail = match durl.and_then(|durl| authed_get(&mut tc, &durl, &spec.detail, true)) {
-                                        Ok((c, b)) if (200..300).contains(&c) => {
-                                            serde_json::from_slice::<Value>(&b)
-                                                .unwrap_or(Value::Null)
-                                        }
-                                        Ok((c, _)) => {
-                                            eprintln!(
-                                                "[{}] {}: detail for {} -> HTTP {c}",
-                                                ctx.name,
-                                                spec.name,
-                                                path_shown(&id)
-                                            );
-                                            Value::Null
-                                        }
-                                        Err(e) => {
-                                            eprintln!(
-                                                "[{}] {}: detail for {}: {e}",
-                                                ctx.name,
-                                                spec.name,
-                                                path_shown(&id)
-                                            );
-                                            Value::Null
-                                        }
-                                    };
-                                    if let Some(o) = item.as_object_mut() {
-                                        o.insert(spec.as_field.clone(), detail);
-                                    }
-                                }
-                            }
-                            publish_page(&parsed, &spec.name, &js)?;
-                            pages += 1;
-                            match next_url(&base, &url, &parsed, &next_field) {
-                                Ok(Some(next)) => url = next,
-                                Ok(None) => break,
-                                Err(e) => {
-                                    let msg = format!("{}: {e}", spec.name);
-                                    eprintln!("[{}] {msg} — expand skipped this tick", ctx.name);
-                                    ctx.failed(&subject, msg);
-                                    break;
-                                }
-                            }
-                        }
-                        Ok((code, body)) => {
-                            let msg = format!("{}: {}", spec.name, refused(code, &url, &body, 200, &[]));
-                            eprintln!("[{}] {msg} — expand skipped this tick", ctx.name);
-                            ctx.failed(&subject, msg);
-                            break;
-                        }
-                        Err(e) => {
-                            eprintln!("[{}] {}: {e} — expand skipped this tick", ctx.name, spec.name);
-                            ctx.failed(&subject, format!("{}: {e}", spec.name));
-                            break;
-                        }
-                    }
-                }
-            }
+            schedule.done(due);
         }
+        Ok(())
     }
 }
 
@@ -418,6 +404,7 @@ mod tests {
     use serde_json::Map;
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::Arc;
+    use std::thread;
 
     /// A token endpoint that numbers its tokens, `prefix` first, and an API
     /// that answers what `api` says to each path and token: the base URL, and
@@ -470,6 +457,7 @@ mod tests {
             client_id: "c".into(),
             client_secret: "s".into(),
             scope: String::new(),
+            bound: ANSWER_MAX,
             cached: None,
             refused: HashSet::new(),
             items_refused: HashSet::new(),
