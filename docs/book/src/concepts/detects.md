@@ -124,7 +124,8 @@ machine it connected to: one alert, on `vx.alerts.lateral`.
   the unit has read all that the bus stored for it, up to the bus's time now.
   While it has nothing to read, the unit asks the bus for both, every quarter
   of the grace, between half a second and 5 s. While messages wait to be
-  read, and while the bus is out of reach, no one knows whether a type is
+  read, while the bus is out of reach, and once it is back until it says that
+  it still holds what the unit read last, no one knows whether a type is
   silent, and the unit closes nothing. What it reads then closes each absence
   and each window in its turn: the alerts are the same for a unit that read
   each message as it came and for one that was an hour behind. An answer that

@@ -23,8 +23,8 @@ struct InOrder {
     order: Order,
     /// The last message read.
     last: Stand,
-    /// The connection the stream last answered on (`JetStream::connections`).
-    connection: u64,
+    /// The connection the stream last answered on ([`Begun::checked_on`]).
+    checked_on: Arc<AtomicU64>,
     /// What the unit's `last_error` says while the stream does not answer.
     said: Option<String>,
     /// How far it received all that was for the unit.
@@ -43,7 +43,7 @@ impl InOrder {
             created: begun.place.stream_created,
             order: Order::new(),
             last: begun.place.stand,
-            connection: begun.place.connection,
+            checked_on: begun.checked_on.clone(),
             said: None,
             reach: Reach::after(
                 begun.place.stand.read_to(),
@@ -92,7 +92,7 @@ impl InOrder {
     /// answer yet comes back as `Some` of its words.
     fn asks(&mut self) -> Result<Option<String>, String> {
         let connection = self.js.connections();
-        if connection == self.connection {
+        if connection == self.checked_on.load(Ordering::SeqCst) {
             return Ok(None);
         }
         let (stream, seq) = (&self.stream, self.last.seq);
@@ -109,7 +109,7 @@ impl InOrder {
             Ground::Same => match unreadable_after(&self.js, stream, &self.filters, seq) {
                 Ok(Some((next, why))) => Err(format!("stream seq {next}: {why}: the unit starts again after it")),
                 Ok(None) => {
-                    self.connection = connection;
+                    self.checked_on.store(connection, Ordering::SeqCst);
                     Ok(None)
                 }
                 Err(e) => Ok(Some(e)),

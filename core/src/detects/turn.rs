@@ -140,15 +140,19 @@ impl Books {
 
     /// What the bus says of the unit's consumer, once it holds nothing more
     /// for the unit. Silence does not say it, as a slow bus is silent too, and
-    /// so is one that is away. A consumer that cannot be asked says nothing,
-    /// once on the log.
+    /// so is one that is away. A bus back without its last writes says it of a
+    /// consumer that stands past the stream's end, whose messages it will
+    /// never bring: its word counts on the connection where the stream was
+    /// checked, still the one in use once it answered. A consumer that cannot
+    /// be asked says nothing, once on the log.
     pub(super) fn all_is_read(&mut self, unit: &Attempt, begun: &Begun) -> Option<Value> {
         let Attempt { handle, nc, js, stream, .. } = *unit;
-        if !nc.connected() {
+        let connection = js.connections();
+        if !nc.connected() || begun.checked_on.load(Ordering::SeqCst) != connection {
             return None;
         }
         match js.consumer_info(stream, &begun.consumer) {
-            Ok(consumer) => all_read(&consumer, self.letters.len()).then_some(consumer),
+            Ok(consumer) => (js.connections() == connection && all_read(&consumer, self.letters.len())).then_some(consumer),
             Err(e) => {
                 if !std::mem::replace(&mut self.unasked, true) {
                     eprintln!(

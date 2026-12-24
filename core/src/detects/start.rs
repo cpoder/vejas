@@ -386,6 +386,10 @@ fn place(
 pub(super) struct Begun {
     pub(super) consumer: String,
     pub(super) place: Place,
+    /// The last connection on which the stream was found to hold what the
+    /// unit read last (`bus::JetStream::connections`): by the start, then by
+    /// the reader each time the connection was replaced.
+    pub(super) checked_on: Arc<AtomicU64>,
     /// No snapshot of this version stands there: one is owed.
     pub(super) owes: bool,
 }
@@ -519,7 +523,7 @@ pub(super) fn begin(
             Err(e) => eprintln!("[vejas] {}: first snapshot: {e}", handle.spec.name),
         }
     }
-    Ok(Some(Begun { consumer, place, owes }))
+    Ok(Some(Begun { consumer, checked_on: Arc::new(AtomicU64::new(place.connection)), place, owes }))
 }
 
 /// Every consumer the unit read, with where each acked: those its

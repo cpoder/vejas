@@ -294,7 +294,8 @@ in `detects/position.rs`, as functions that need no bus.
   raises, in the same batch. While nothing comes, the unit asks for its
   consumer every quarter of the grace, between half a second and 5 s. Once
   that holds nothing more, the engine is told the time at which the server
-  answered. While messages wait, or the connection is down, it is told
+  answered. While messages wait, while the connection is down, and on a new
+  one until the reader found what it read last on the stream, it is told
   nothing, as the messages that would break the silence may be stored
   already. The snapshot holds since when each type has been silent. So what a
   unit raises does not depend on when it read its messages, and what silence
