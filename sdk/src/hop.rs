@@ -29,9 +29,9 @@ pub trait Host: Send + Sync {
     /// the hold starts, before each of its waits, and once as it ends
     /// ([`Held::over`]). Default: nothing is shown.
     fn hold(&self, _unit: &str, _held: &Held) {}
-    /// Show why `unit`, with messages in hand, waits for the bus; None once
-    /// it does no more: it is shown as it was before. Default: nothing is
-    /// shown.
+    /// Show why `unit` waits for the bus, with messages in hand or none; None
+    /// once it does no more: it is shown as it was before. Default: nothing
+    /// is shown.
     fn waits(&self, _unit: &str, _why: Option<&str>) {}
 }
 

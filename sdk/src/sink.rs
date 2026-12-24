@@ -491,7 +491,8 @@ impl<'a> Hand<'a> {
     ) -> Result<(), String> {
         let (says, alive) = (format!("[{}]", self.ctx.name), self.alive());
         let holder = self.ctx.holder(self.js, self.durable, &says, &alive);
-        while self.ctx.alive() {
+        // while the bus is away its state says so, with nothing in hand too
+        while holder.ready() || self.ctx.alive() {
             let filled = self.fill(most.max(1), most_bytes, &mut rounds);
             // those that come again come as the bus took them back
             self.queue.make_contiguous().sort_unstable_by_key(Pending::stream_seq);
@@ -508,14 +509,14 @@ impl<'a> Hand<'a> {
 
     /// Drop what is in hand and the sink's no more.
     fn let_go(&mut self) {
-        eprintln!(
-            "[{}] the bus was not reached for most of an ack wait: the {} messages in hand are dropped, not sent, and come again from the bus, to this instance or another",
-            self.ctx.name,
-            self.queue.len()
-        );
+        let (ctx, dropped) = (self.ctx, self.queue.len());
+        let why = format!("the bus was not reached for most of an ack wait: what was in hand is dropped, not sent, and comes again from the bus, to this instance or another (messages: {dropped})");
+        eprintln!("[{}] {why}", ctx.name);
         self.queue.clear();
-        let alive = || self.ctx.alive();
-        self.kept.let_go(&alive, &|| self.js.has_read(&self.ctx.stream, self.durable, &alive));
+        ctx.host.waits(&ctx.name, Some(&why));
+        let alive = || ctx.alive();
+        self.kept.let_go(&alive, &|| self.js.has_read(&ctx.stream, self.durable, &alive));
+        ctx.host.waits(&ctx.name, None);
     }
 
     fn fill<R: IntoIterator<Item = bus::Message>>(
@@ -1439,6 +1440,43 @@ mod live {
         tried.dedup();
         let first = tried.iter().position(|n| *n == gone.to_string()).expect("the one after the cut");
         assert_eq!(tried[first..], (gone..10).map(|n| n.to_string()).collect::<Vec<_>>()[..], "{tried:?}");
+    }
+
+    // A bus that is away for longer than that, while the sink holds: it drops
+    // what it had in hand, waits for no answer to the event that says so, and
+    // its state says that it waits until the bus is back.
+    #[test]
+    #[ignore]
+    fn a_sink_says_that_it_waits_for_as_long_as_the_bus_is_away() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: the live tests run one at a time, and only they read it
+        unsafe { std::env::set_var("VEJAS_ACK_WAIT_SECS", "1") };
+        let mut server = Server::start();
+        let (waits, running) = (Arc::new(Waits::default()), Arc::new(AtomicBool::new(true)));
+        let ctx = Ctx { host: waits.clone(), ..sink(&server, "gone_for_long_t", json!({"DELAY_MS": 50}), &running, &Arc::default()) };
+        ctx.jetstream().unwrap().publish("vx.g.in", "0").unwrap();
+        let (tries, up) = (Arc::new(Mutex::new(0)), Arc::new(AtomicBool::new(false)));
+        let consumer = {
+            let (tries, up) = (tries.clone(), up.clone());
+            std::thread::spawn(move || {
+                ctx.consume("vx.g.in", |_, _| {
+                    *tries.lock().unwrap() += 1;
+                    if up.load(Ordering::SeqCst) { Ok(None) } else { Err(Failed::from("HTTP 503")) }
+                })
+            })
+        };
+        let says = |what: &str| waits.0.lock().unwrap().iter().flatten().any(|why| why.starts_with(what));
+        let last = || waits.0.lock().unwrap().last().cloned().flatten();
+        assert!(comes(|| *tries.lock().unwrap() > 3), "it is held");
+        server.stop();
+        std::thread::sleep(Duration::from_secs(4));
+        assert!(says("the bus was not reached"), "it drops what it had in hand");
+        assert_eq!(last().as_deref(), Some("the connection to the bus is down: nothing is sent meanwhile"));
+        up.store(true, Ordering::SeqCst);
+        server.start_again();
+        assert!(comes(|| last().is_none()), "the bus is back");
+        running.store(false, Ordering::SeqCst);
+        consumer.join().unwrap().unwrap();
     }
 
     /// The dead letters there are.

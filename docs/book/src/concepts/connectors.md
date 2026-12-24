@@ -130,7 +130,7 @@ every probe, and `/metrics` has `vejas_flow_held{unit,service}` and
 | No connection, or a 408, 425, 429 or 503. | The system takes nothing now. | See to the system. The sink goes on by itself, in order, and loses nothing. `POST /hold/probe` spares it the wait for its next probe. |
 | An error, and that the message after it failed too, or the 2 to 9 after it. | The system answers an error to each message it is sent: it is down, or all these messages are bad. | If the system is down, nothing on the sink. If it is well, release the first message, or see to them all at once (below). |
 | An error alone. | Nothing says yet whose fault it is: there is no message behind it, or the error took ten seconds or more to come, and one probe in ten asks the next message. | Nothing: that message tells. Or release the first. |
-| The unit is `waiting`, not `held`. | The bus is away, or takes no dead letter. | See to the bus. |
+| The unit is `waiting`, not `held`. | The bus is away, does not answer, or takes no dead letter. | See to the bus. |
 
 Ten bad messages in a row look like an outage: a SOAP service answers 500 to
 every order it refuses, and a bad file is enough. Set

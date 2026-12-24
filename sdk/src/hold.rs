@@ -214,11 +214,16 @@ impl Held {
 
     /// Announce a transition of this hold on `<root>.flow.events`, as dead
     /// letters are on `<root>.dlq.events`: an ordinary subject a flow or a
-    /// sink can page someone from.
+    /// sink can page someone from. While the connection to the bus is down it
+    /// goes out once that is back, and no answer is waited for.
     pub fn announce(&self, js: &bus::JetStream, subj_root: &str, unit: &str, transition: &str) {
         let subject = format!("{subj_root}.flow.events");
         let body = serde_json::to_vec(&self.event(unit, transition)).unwrap_or_default();
-        if let Err(e) = js.publish_traced(&subject, body, &self.on.trace) {
+        let told = match js.connected() {
+            true => js.publish_traced(&subject, body, &self.on.trace).map(|_| ()),
+            false => js.bus().publish_traced(&subject, body, &self.on.trace),
+        };
+        if let Err(e) = told {
             eprintln!("[vejas] {unit}: {transition} event not published: {e}");
         }
     }

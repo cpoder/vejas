@@ -2027,6 +2027,12 @@ impl JetStream {
         self.0.connected()
     }
 
+    /// The bus it publishes on: what goes out there waits for no answer of a
+    /// stream.
+    pub(crate) fn bus(&self) -> &Bus {
+        &self.0
+    }
+
     /// The largest message the server takes, headers included.
     pub fn max_payload(&self) -> usize {
         self.shared().link.client.max_payload()
