@@ -279,6 +279,37 @@ the demo, of the book and of the e2e suites give the results they gave.
 - A large batch of publishes waits for the stream's answers group by group.
 - A sink whose `SUBJECT` changed says in the log what it leaves of the old
   one.
+- **Breaking: what a unit reads and what it sends is under the subject
+  root**, `vx` by default (`VEJAS_SUBJECT_ROOT`), and nowhere else
+  (`docs/SUBJECTS.md`). A flow with a `source` or an `emit` outside it, a
+  detect with a `.from()` or `.to()` topic outside it, and a connector whose
+  `SUBJECT` is no subject do not load, and say why; the unit's `last_error`,
+  `vjs-check`, `vpl-check` and the doors that write a flow give the same
+  reason. An `emit` whose subject is computed fails its run. `http-in`
+  answers 400 to a path that is no subject. A subject is 1,024 bytes at most.
+  An `api` is a verb in capitals (GET, POST, PUT, PATCH, DELETE), one space
+  and a path that begins with `/`.
+  The AMQP and IBM MQ bridges check their subject the same way, against
+  their own `VEJAS_SUBJECT_ROOT`: one that serves a stream of its own under
+  other subjects sets it.
+  What to change: move such a subject under the root. To send outside it,
+  emit under `vx.ext.` and let the server take it from there, with a stream
+  of your own (`ext.json` holds `{"name": "EXT", "storage": "file",
+  "retention": "limits", "num_replicas": 1, "sources": [{"name": "VEJAS",
+  "subject_transforms": [{"src": "vx.ext.>", "dest": "partner.>"}]}]}`):
+  `nats stream add EXT --config ext.json`; or, for a listener that reads no
+  stream: `nats stream edit VEJAS --republish-source='vx.ext.>'
+  --republish-destination='ext.>' -f`. To read subjects outside the root, the
+  bus stream takes and renames them as they come in (nats-server 2.10):
+  `nats stream edit VEJAS --subjects='vx.>' --subjects='partner.>'
+  --transform-source='partner.>' --transform-destination='vx.partner.>' -f`.
+  A CI that checks a deployment with
+  another root sets `VEJAS_SUBJECT_ROOT` for `vjs-check` and `vpl-check`.
+- `vjs-check` and the unit's log warn of an `emit` that the flow's own
+  `source` matches.
+- **Breaking, the connector crate: `Ctx::subject` gives a `Result`**, and
+  `Ctx::filter` is its twin for what a sink reads. `vejas_connector::subject`
+  holds the check.
 - **Breaking: a sink holds while its system is down, as a flow does**
   (ADR-0040, amendment of 2026-12-24). `http-out`, `slack-out`, `exec-sink`
   and `mqtt-out` keep the message their system does not take. They try it

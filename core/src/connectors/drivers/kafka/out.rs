@@ -146,7 +146,7 @@ impl OutSettings {
         };
         Ok(OutSettings {
             topic,
-            subject: ctx.subject(&subject),
+            subject: ctx.filter(&subject)?,
             compression,
             compression_name,
             batch,

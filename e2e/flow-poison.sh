@@ -125,6 +125,9 @@ start_rt() {
 }
 stop_rt() { kill -CONT "$RT_PID" 2>/dev/null; kill "$RT_PID" 2>/dev/null; wait "$RT_PID" 2>/dev/null; RT_PID=""; }
 pub() { "$NATS" -s "$URL" pub "$1" "$2" > /dev/null 2>&1; }
+# hold_rt: the runtime stands still, past the expiry of its last pull, so that
+# what is published now takes the stream's next numbers, no emit between them
+hold_rt() { kill -STOP "$RT_PID"; sleep 2; }
 # listen SUBJECT FILE: what the flows send on SUBJECT, one message a line
 listen() {
   ( timeout 600 "$NATS" -s "$URL" sub "$1" --raw > "$2" 2>/dev/null ) & SUB_PIDS+=($!)
@@ -532,10 +535,10 @@ fi
 
 echo "F7 the bus stream made again"
 stop_rt
-# it sends outside the stream, which then holds what is published alone:
-# the n-th message published after the stream is made again is at seq n
-printf 'source "vxg.remade"\nemit "zz.remade_out", {id: event.id}\n' > "$ROOT/flows/remade.vjs"
-listen zz.remade_out "$WORK/remade.txt"
+# the runtime stands still while the messages are published: the n-th published
+# after the stream is made again is at seq n
+printf 'source "vxg.remade"\nemit "vxg.remade_out", {id: event.id}\n' > "$ROOT/flows/remade.vjs"
+listen vxg.remade_out "$WORK/remade.txt"
 pub vxg.remade '{"id":1,"note":"POISON"}'
 X_SEQ=$(last_seq vxg.remade)
 start_rt VEJAS_TEST_PANIC_RUN=POISON
@@ -545,8 +548,10 @@ if eventually 30 has_letters flow:remade 1; then
   made_again() { "$NATS" -s "$URL" consumer info TFLOWP flow_remade > /dev/null 2>&1; }
   if eventually 60 made_again; then
     ok "the stream TFLOWP was deleted, and the flow made it again, and its durable"
+    hold_rt
     for i in $(seq 1 "$X_SEQ"); do pub vxg.remade "{\"id\":$((100 + i))}"; done
     at=$(last_seq vxg.remade)
+    kill -CONT "$RT_PID"
     [ "$at" = "$X_SEQ" ] && ok "message $((100 + X_SEQ)) took stream seq $X_SEQ, the poison's" || bad "the last message is at stream seq $at"
     all_out() {
       local i
@@ -569,15 +574,17 @@ fi
 echo "F8 a run outlasting the bus stream made again"
 stop_rt
 # This flow alone, on a stream made anew: the n-th message published after
-# the stream starts is at stream seq n.
+# the stream starts, the runtime standing still, is at stream seq n.
 mkdir -p "$WORK/parked"
 mv "$ROOT"/flows/*.vjs "$WORK/parked/"
 "$NATS" -s "$URL" stream rm TFLOWP -f > /dev/null 2>&1
-printf 'source "vxg.unseen"\nemit "zz.unseen_out", {id: event.id}\n' > "$ROOT/flows/unseen.vjs"
-listen zz.unseen_out "$WORK/unseen.txt"
+printf 'source "vxg.unseen"\nemit "vxg.unseen_out", {id: event.id}\n' > "$ROOT/flows/unseen.vjs"
+listen vxg.unseen_out "$WORK/unseen.txt"
 start_rt
 eventually 20 running flow:unseen || bad "flow:unseen is $(field flow:unseen status)"
+hold_rt
 for id in 1 2 3 4 5; do pub vxg.unseen "{\"id\":$id}"; done
+kill -CONT "$RT_PID"
 out_once() { local id; for id in "$@"; do [ "$(sent "$WORK/unseen.txt" "$id")" = 1 ] || return 1; done; }
 unseen_out() { grep -oE '"id": *[0-9]+' "$WORK/unseen.txt" | grep -oE '[0-9]+' | tr '\n' ' '; }
 if eventually 20 out_once 1 2 3 4 5; then
@@ -602,8 +609,10 @@ if eventually 20 out_once 1 2 3 4 5; then
   fi
   kill -CONT "$RT_PID"
   sleep 3
+  hold_rt
   for id in 11 12 13 14 15 16 17; do pub vxg.unseen "{\"id\":$id}"; done
   at=$(last_seq vxg.unseen)
+  kill -CONT "$RT_PID"
   [ "$at" = 7 ] && [ "$old" -le 7 ] && ok "orders 11 to 17 took stream seq 1 to 7, those of orders 1 to 5 among them" \
     || bad "the last order is at stream seq $at, order 5 was at $old"
   if eventually 20 out_once 11 12 13 14 15 16 17; then
@@ -622,7 +631,7 @@ fi
 echo "F9 a panic with no message in hand"
 stop_rt
 mv "$ROOT"/flows/*.vjs "$WORK/parked/"
-printf 'source "vxg.stall"\nemit "zz.stall_out", {id: event.id}\n' > "$ROOT/flows/stall.vjs"
+printf 'source "vxg.stall"\nemit "vxg.stall_out", {id: event.id}\n' > "$ROOT/flows/stall.vjs"
 pub vxg.stall '{"id":1,"note":"STALL"}'
 # Acks wait 30 s: the message comes back before that only when the flow
 # gives it back.

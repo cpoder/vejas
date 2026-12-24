@@ -267,7 +267,7 @@ impl Settings {
         };
         Ok(Settings {
             topic,
-            subject: ctx.subject(&subject),
+            subject: ctx.subject(&subject)?,
             start_latest,
             time_field,
             fetch_max_bytes: fetch_max_bytes as i32,

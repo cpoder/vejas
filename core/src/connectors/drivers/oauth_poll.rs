@@ -351,7 +351,7 @@ impl Driver for OAuthPoll {
         if endpoints.is_empty() && expands.is_empty() {
             return Err("ENDPOINTS or EXPAND required".into());
         }
-        let subject = ctx.subject(&ctx.config.str("SUBJECT").ok_or("SUBJECT required")?);
+        let subject = ctx.subject(&ctx.config.str("SUBJECT").ok_or("SUBJECT required")?)?;
         let interval = ctx.config.u64_or("INTERVAL_SECS", 300).max(1);
         let max_pages = ctx.config.u64_or("MAX_PAGES", 10).max(1);
         let next_field = ctx.config.str_or("NEXT_LINK_FIELD", "@odata.nextLink");

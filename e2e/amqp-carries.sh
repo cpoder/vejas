@@ -321,8 +321,8 @@ for q in give big small full; do
 done
 bridge give NATS_URL=$SURL VEJAS_AMQP_MODE=source VEJAS_AMQP_QUEUE=e2e.give VEJAS_AMQP_SUBJECT=vx.e2e.give
 bridge big NATS_URL=$SURL VEJAS_AMQP_MODE=source VEJAS_AMQP_QUEUE=e2e.big VEJAS_AMQP_SUBJECT=vx.e2e.big
-bridge small NATS_URL=$SURL VEJAS_AMQP_MODE=source VEJAS_AMQP_QUEUE=e2e.small VEJAS_AMQP_SUBJECT=vs.e2e.small
-bridge full NATS_URL=$SURL VEJAS_AMQP_MODE=source VEJAS_AMQP_QUEUE=e2e.full VEJAS_AMQP_SUBJECT=vf.e2e.full
+bridge small NATS_URL=$SURL VEJAS_SUBJECT_ROOT=vs VEJAS_AMQP_MODE=source VEJAS_AMQP_QUEUE=e2e.small VEJAS_AMQP_SUBJECT=vs.e2e.small
+bridge full NATS_URL=$SURL VEJAS_SUBJECT_ROOT=vf VEJAS_AMQP_MODE=source VEJAS_AMQP_QUEUE=e2e.full VEJAS_AMQP_SUBJECT=vf.e2e.full
 for b in nobody topic capped feed_give feed_big feed_small feed_full give big small full; do ready $b || fail=1; done
 # f) first: its five deliveries take a few seconds, checked after j)
 nats -s $URL pub vx.e2e.nobody '{"f":"default exchange"}' > /dev/null 2>&1
@@ -362,7 +362,8 @@ for _ in $(seq 1 150); do [ "$(queued e2e.dead)" = 2 ] && break; sleep 0.1; done
 [ "$(queued e2e.dead)" = 2 ] && [ "$(queued e2e.big)" = 0 ] && [ "$(queued e2e.small)" = 0 ] \
   && ok "over the server's limit and over a stream's own: both on the dead-letter exchange's queue, none requeued" \
   || ko "e2e.dead holds $(queued e2e.dead), e2e.big $(queued e2e.big), e2e.small $(queued e2e.small)"
-ON=$SURL get VEJAS_DLQ 'vxdlq.>' > "$S/unkept.jsonl"
+# each source's letters are under its own root
+{ ON=$SURL get VEJAS_DLQ 'vxdlq.>'; ON=$SURL get VEJAS_DLQ 'vsdlq.>'; } > "$S/unkept.jsonl"
 python3 - "$S/unkept.jsonl" <<'PY' && ok "each is a dead letter of its source, with its queue, message_id, size and reason, and no body" || ko "letters: $(cut -c1-600 "$S/unkept.jsonl")"
 import json, sys
 letters = {d["unit"]: d for d in (json.loads(json.loads(line)["body"]) for line in open(sys.argv[1]))}

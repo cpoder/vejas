@@ -39,7 +39,9 @@ machine it connected to: one alert, on `vx.alerts.lateral`.
 ## The contract
 
 - **Source.** Every `.from(<connector>, topic: "...")` names a bus subject
-  under the subject root. The unit gets one durable consumer over all of
+  under the subject root. So does a `.to()` that writes its topic, without
+  `*` or `>`: a program that names a topic elsewhere is refused at load, and
+  by `vpl-check`. The unit gets one durable consumer over all of
   them, like a flow gets one for its `source`: *stopped is not losing*. One
   consumer, not one per subject, so the engine sees the bus in stream
   order: a sequence across two subjects is judged in the order the events

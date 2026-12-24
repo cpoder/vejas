@@ -195,7 +195,7 @@ impl Driver for MqttIn {
     fn run(&self, ctx: &Ctx) -> Result<(), String> {
         let broker = ctx.config.str("BROKER").ok_or("BROKER required")?;
         let topic = ctx.config.str("TOPIC").ok_or("TOPIC required")?;
-        let subject = ctx.subject(&ctx.config.str("SUBJECT").ok_or("SUBJECT required")?);
+        let subject = ctx.subject(&ctx.config.str("SUBJECT").ok_or("SUBJECT required")?)?;
         let qos = ctx.config.u64_or("QOS", 1).min(1) as u8;
         let keepalive = ctx.config.u64_or("KEEPALIVE_SECS", 30) as u16;
         let tls = ctx.config.value("TLS").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -291,7 +291,7 @@ impl Driver for MqttOut {
     fn run(&self, ctx: &Ctx) -> Result<(), String> {
         let broker = ctx.config.str("BROKER").ok_or("BROKER required")?;
         let topic = ctx.config.str("TOPIC").ok_or("TOPIC required")?;
-        let subject = ctx.subject(&ctx.config.str("SUBJECT").ok_or("SUBJECT required")?);
+        let subject = ctx.filter(&ctx.config.str("SUBJECT").ok_or("SUBJECT required")?)?;
         let qos = ctx.config.u64_or("QOS", 1).min(1) as u8;
         let keepalive = ctx.config.u64_or("KEEPALIVE_SECS", 30) as u16;
         let tls = ctx.config.value("TLS").and_then(|v| v.as_bool()).unwrap_or(false);
