@@ -12,27 +12,29 @@ use serde_json::Value;
 use crate::bus;
 use crate::clock::epoch_secs;
 use crate::envelope::Envelope;
+use crate::names::{self, Record};
 use crate::trace;
 
 // Poison messages are parked, not dropped, in a DEDICATED JetStream stream on a
-// sibling root (vxdlq.<unit>, never vx.> — overlapping stream subjects are
+// sibling root (<root>dlq.<unit>, never <root>.> — overlapping stream subjects are
 // forbidden and the DLQ's retention must be independent of the hot path). The
 // caller acks the original ONLY when to_dlq() returns Ok (publish-before-ack).
 
-pub const DLQ_STREAM: &str = "VEJAS_DLQ";
-pub const DLQ_ROOT: &str = "vxdlq";
 pub const DLQ_MAX_MSGS: i64 = 100_000;
 
 /// Ensure the dead-letter stream exists (idempotent). Bounded + discard-oldest:
 /// a full DLQ is itself an operator signal, never a silent unbounded growth.
-pub fn ensure_dlq_stream(js: &bus::JetStream) {
+/// Says the stream's name, when the bus says which it is.
+pub fn ensure_dlq_stream(js: &bus::JetStream) -> Result<&'static str, String> {
+    let name = names::stream_of(js, Record::Letters)?;
     let _ = js.add_stream(&bus::StreamConfig {
-        name: DLQ_STREAM.to_string(),
-        subjects: vec![format!("{DLQ_ROOT}.>")],
+        name: name.to_string(),
+        subjects: vec![format!("{}.>", names::here().dlq_root)],
         max_msgs: DLQ_MAX_MSGS,
         discard: bus::Discard::Old,
         ..Default::default()
     });
+    Ok(name)
 }
 
 /// A unit name (e.g. "connector:sap_out", "flow:orders") as a NATS subject token.
@@ -63,7 +65,7 @@ pub fn to_dlq(
     consumer: &str,
     carried: &Envelope,
 ) -> Result<(), String> {
-    ensure_dlq_stream(js);
+    let _ = ensure_dlq_stream(js);
     let letter = message_letter(unit, subject, attempts, last_error, payload, version, message, consumer, carried);
     park(js, letter, unit, subject, attempts, version, trace, None).map(|_| ())
 }
@@ -88,7 +90,7 @@ pub fn to_dlq_once(
     carried: &Envelope,
     id: &str,
 ) -> Result<bool, String> {
-    ensure_dlq_stream(js);
+    let _ = ensure_dlq_stream(js);
     let letter = message_letter(unit, subject, attempts, last_error, payload, version, message, consumer, carried);
     park(js, letter, unit, subject, attempts, version, trace, Some(id))
 }
@@ -149,7 +151,7 @@ pub fn emit_to_dlq(
     trace: Option<&trace::Context>,
     carried: &Envelope,
 ) -> Result<(), String> {
-    ensure_dlq_stream(js);
+    let _ = ensure_dlq_stream(js);
     let now = epoch_secs();
     let mut envelope = serde_json::json!({
         "original_subject": subject,
@@ -182,8 +184,25 @@ pub fn unkept_to_dlq(
     size: usize,
     from: &[(&str, &str)],
 ) -> Result<(), String> {
-    ensure_dlq_stream(js);
+    let _ = ensure_dlq_stream(js);
     let letter = unkept_letter(unit, subject, last_error, size, from, epoch_secs());
+    park(js, letter, unit, subject, 1, "", None, None).map(|_| ())
+}
+
+/// The same, for a source that holds the beginning of the body: the letter
+/// keeps what fits of it, to be read, and is `cut` all the same.
+pub fn beginning_to_dlq(
+    js: &bus::JetStream,
+    unit: &str,
+    subject: &str,
+    last_error: &str,
+    size: usize,
+    from: &[(&str, &str)],
+    beginning: &[u8],
+) -> Result<(), String> {
+    let _ = ensure_dlq_stream(js);
+    let mut letter = unkept_letter(unit, subject, last_error, size, from, epoch_secs());
+    letter["payload"] = String::from_utf8_lossy(beginning).into_owned().into();
     park(js, letter, unit, subject, 1, "", None, None).map(|_| ())
 }
 
@@ -260,7 +279,7 @@ fn park(
             body = traced;
         }
     }
-    let dlq_subject = format!("{DLQ_ROOT}.{}", dlq_unit_token(unit));
+    let dlq_subject = format!("{}.{}", names::here().dlq_root, dlq_unit_token(unit));
     if headers.is_empty() {
         js.publish(&dlq_subject, body).map_err(|e| e.to_string())?;
     } else if js.publish_carrying(&dlq_subject, body, &headers).map_err(|r| r.error)?.duplicate {
@@ -300,8 +319,7 @@ fn dlq_announcements() -> &'static Mutex<HashMap<String, DlqAnnouncement>> {
 }
 
 fn dlq_events_subject() -> String {
-    let root = std::env::var("VEJAS_SUBJECT_ROOT").unwrap_or_else(|_| "vx".into());
-    format!("{root}.dlq.events")
+    format!("{}.dlq.events", names::here().root)
 }
 
 /// At most one event per unit per this many seconds, so that a burst of poison

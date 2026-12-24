@@ -22,6 +22,7 @@
 // standalone connectors (IBM MQ, AMQP) depend on, and it names no other module
 // of it: no `crate::` import.
 
+use crate::names;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::future::Future;
@@ -388,6 +389,16 @@ fn open(url: &str) -> Result<Bus, String> {
 impl Bus {
     pub fn jetstream(&self) -> JetStream {
         JetStream(self.clone())
+    }
+
+    /// Wait until the server has read all that this connection told it, its
+    /// acks and the messages it gave back among them: what a process does
+    /// before it ends. With the connection down there is nothing to wait for.
+    pub fn read_by_the_server(&self) -> Result<(), String> {
+        if !self.connected() {
+            return Ok(());
+        }
+        wait(self.0.link.barrier())
     }
 
     /// The connection is up now. A write while it is down waits for it, as
@@ -1633,8 +1644,9 @@ impl Round<'_> {
     /// End this round, and the one asked for ahead of its end, if any: the
     /// messages still to come of both, in the order of the stream, for a
     /// caller that gives them back to the bus and keeps one in hand. It takes
-    /// three quarters of a second, after which no request of the puller's
-    /// waits at the server: one that waits there would take the messages given
+    /// until the server says that the last request is over, three quarters of
+    /// a second at most, after which no request of the puller's waits at the
+    /// server: one that waits there would take the messages given
     /// back, into an inbox nobody reads meanwhile. A round whose request has
     /// brought all it asked for, with none behind it, has no rest.
     pub fn rest(&mut self, ahead: Option<Round>) -> Vec<Message> {
@@ -1651,6 +1663,9 @@ impl Round<'_> {
                     *puller.fault.borrow_mut() = Some(why);
                     break;
                 }
+                // the last request is over: the ones before it are too, and
+                // nothing comes behind the server's word
+                Pulled::Over if number_of(&message.subject) == Some(puller.asked.get().number) => break,
                 Pulled::Nothing | Pulled::NoOne | Pulled::Over => {}
             }
         }
@@ -1867,6 +1882,7 @@ pub struct StreamState {
     pub first_seq: u64,
     pub last_seq: u64,
     pub messages: u64,
+    pub consumers: u64,
     /// The longest the stream keeps a message: zero for no limit.
     pub max_age: Duration,
     /// When the server made the stream, in nanoseconds since 1970: a stream
@@ -1923,6 +1939,7 @@ fn state_of(info: &Value) -> StreamState {
         first_seq: seq("first_seq"),
         last_seq: seq("last_seq"),
         messages: seq("messages"),
+        consumers: seq("consumer_count"),
         max_age: Duration::from_nanos(info["config"]["max_age"].as_u64().unwrap_or(0)),
         created: info["created"].as_str().and_then(crate::envelope::rfc3339_nanos),
     }
@@ -1930,6 +1947,7 @@ fn state_of(info: &Value) -> StreamState {
 
 pub struct StoredMessage {
     pub sequence: u64,
+    pub subject: String,
     pub data: Bytes,
 }
 
@@ -2085,9 +2103,26 @@ impl JetStream {
         trace: &impl TraceContext,
         envelope: &Envelope,
     ) -> Result<u64, String> {
+        self.publish_answered(subject, payload, trace, envelope).map_err(|refusal| refusal.error)
+    }
+
+    /// [`JetStream::publish_with`], saying whether a later try may store the
+    /// message.
+    pub fn publish_answered(
+        &self,
+        subject: &str,
+        payload: impl AsRef<[u8]>,
+        trace: &impl TraceContext,
+        envelope: &Envelope,
+    ) -> Result<u64, Refusal> {
         let bytes = Bytes::copy_from_slice(payload.as_ref());
-        let headers = envelope_headers(envelope, Some(trace), bytes.len(), self.max_payload())?;
-        self.store(subject, headers, bytes)
+        let headers = envelope_headers(envelope, Some(trace), bytes.len(), self.max_payload())
+            .map_err(|error| Refusal { error, lasting: true })?;
+        self.store_answered(subject, headers, bytes).map(|stored| stored.sequence).map_err(|e| {
+            // the words of the error itself, as `publish` gives them
+            let error = e.to_string();
+            Refusal { error, ..Refusal::of(e) }
+        })
     }
 
     /// The same with no trace: what a standalone connector lets in, with the
@@ -2211,6 +2246,11 @@ impl JetStream {
     }
 
     fn create_stream(&self, config: &StreamConfig) -> Result<(), (Option<u64>, String)> {
+        // whether the deployment ran before is read off its stream, so
+        // before anything makes it
+        if config.name == names::here().stream {
+            crate::carry::ran_before(self).map_err(|why| (None, why))?;
+        }
         let discard = match config.discard {
             Discard::Old => "old",
             Discard::New => "new",
@@ -2317,6 +2357,25 @@ impl JetStream {
         }
     }
 
+    /// The subjects a stream holds, None when there is no such stream.
+    pub(crate) fn stream_subjects_if_any(&self, stream: &str) -> Result<Option<Vec<String>>, String> {
+        match self.api_coded(format!("STREAM.INFO.{stream}"), Bytes::new()) {
+            Ok(info) => Ok(Some(info["config"]["subjects"].as_array().map(|all| all.iter().filter_map(|s| s.as_str().map(str::to_string)).collect()).unwrap_or_default())),
+            Err((Some(STREAM_NOT_FOUND), _)) => Ok(None),
+            Err((_, what)) => Err(what),
+        }
+    }
+
+    /// Give a stream one more subject, everything it has kept.
+    pub(crate) fn add_stream_subject(&self, stream: &str, subject: &str) -> Result<(), String> {
+        let config = StreamConfig { name: stream.to_string(), subjects: vec![subject.to_string()], ..Default::default() };
+        self.put_stream_with(&config, |current| {
+            if let Some(subjects) = current["subjects"].as_array_mut() {
+                subjects.push(json!(subject));
+            }
+        })
+    }
+
     /// The message at a stream sequence.
     pub fn get_message(&self, stream: &str, sequence: u64) -> Result<StoredMessage, String> {
         let js = &self.shared().js;
@@ -2332,6 +2391,7 @@ impl JetStream {
         })?;
         Ok(StoredMessage {
             sequence: message.sequence,
+            subject: message.subject.to_string(),
             data: message.payload,
         })
     }
@@ -2412,7 +2472,17 @@ impl JetStream {
 
     /// Empty a stream; how many messages went comes back.
     pub fn purge_stream(&self, stream: &str) -> Result<u64, String> {
-        let reply = self.api(format!("STREAM.PURGE.{stream}"), Bytes::new())?;
+        self.purge(stream, Bytes::new())
+    }
+
+    /// Remove every message of a stream on the subjects `filter` takes: how
+    /// many went.
+    pub fn purge_subjects(&self, stream: &str, filter: &str) -> Result<u64, String> {
+        self.purge(stream, json!({"filter": filter}).to_string().into())
+    }
+
+    fn purge(&self, stream: &str, body: Bytes) -> Result<u64, String> {
+        let reply = self.api(format!("STREAM.PURGE.{stream}"), body)?;
         Ok(reply["purged"].as_u64().unwrap_or(0))
     }
 
@@ -3110,6 +3180,7 @@ impl KvWatch {
                 Ok(Some(KvChange {
                     put: entry.operation == kv::Operation::Put,
                     pending: entry.delta,
+                    revision: entry.revision,
                     age: Duration::from_nanos(age as u64),
                     key: entry.key,
                     value: entry.value.to_vec(),
@@ -3129,6 +3200,8 @@ pub struct KvChange {
     /// What the watch still had to deliver behind this change when it came:
     /// 0 once it has caught up with the bucket.
     pub pending: u64,
+    /// Its revision, as [`Kv::last`] gives it.
+    pub revision: u64,
     /// How long ago the server stored it, by this host's clock: zero when the
     /// server's clock is ahead. A watch that opens delivers the keys already
     /// there, each written some time before.

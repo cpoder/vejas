@@ -5,6 +5,7 @@
 //! each key as long as the longest window its flow gave, and `seen` reads the
 //! window of each.
 
+use vejas_connector::carry;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -47,6 +48,8 @@ struct State {
     /// with when its window passes: a copy of their message in the same round
     /// reads them before they are written.
     held: HashMap<String, u64>,
+    /// What a release before kept of it was looked for ([`carry::memory`]).
+    carried: bool,
 }
 
 /// The name of a flow's bucket: `VEJAS_SEEN_` and the flow's name, each
@@ -59,7 +62,7 @@ pub fn bucket_name(unit: &str) -> String {
         .collect();
     let digest = ring::digest::digest(&ring::digest::SHA256, unit.as_bytes());
     let short: String = digest.as_ref()[..4].iter().map(|b| format!("{b:02x}")).collect();
-    format!("VEJAS_SEEN_{readable}_{short}")
+    format!("{}{readable}_{short}", vejas_connector::names::here().seen)
 }
 
 /// A key as the bucket stores it: its SHA-256, in hexadecimal.
@@ -124,6 +127,10 @@ impl Bucket {
     /// The bucket as the bus has it, raised to `window` when it keeps a key
     /// less long, or none when it does not exist and no mark needs it.
     fn read_again(&self, state: &mut State, window: Option<Duration>, now: Instant) -> Result<Option<bus::Kv>, String> {
+        if !state.carried {
+            carry::memory(&self.js, &self.name)?;
+            state.carried = true;
+        }
         let stream = format!("KV_{}", self.name);
         // A bus that does not answer is no absent bucket: `seen` would read
         // a duplicate as new.

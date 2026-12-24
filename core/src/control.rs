@@ -34,7 +34,7 @@ pub fn start(registry: Registry, root: PathBuf) {
 
 fn supervise(registry: Registry, root: PathBuf, tenant: String) {
     let url = env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into());
-    let subj_root = env::var("VEJAS_SUBJECT_ROOT").unwrap_or_else(|_| "vx".into());
+    let subj_root = vejas_connector::names::here().root.clone();
     // Control subjects live under their OWN root, outside the persisted data
     // root: a JetStream stream capturing the command subject answers requests
     // with its pub-ack before the runtime can — found live. Never bind a
@@ -268,6 +268,7 @@ mod tests {
             stop: std::sync::atomic::AtomicBool::new(false),
             acts: Arc::default(),
             exited: crate::Exited::already(),
+            version: Default::default(),
         });
         let reg: Registry = Arc::new(Mutex::new(HashMap::from([("connector:ctl_probe".to_string(), handle)])));
         let (reply, _) = dispatch(&reg, &std::env::temp_dir(), &json!({"id": "1", "cmd": "status"}));

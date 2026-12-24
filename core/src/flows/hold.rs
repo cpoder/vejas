@@ -46,6 +46,11 @@ impl Holding<'_> {
     /// does not take (a service that says dead-letter, a secret store that
     /// did not answer) counts the message's real deliveries for its catch.
     fn run(&mut self) -> Rerun {
+        // Held on a refused credential: the declarations read their secrets
+        // again, as between two messages.
+        if matches!(self.last.status, Some(401 | 407)) {
+            self.engine.refresh(SERVICES_FRESH);
+        }
         self.guard.take(self.mark, Some(self.msg.keeper()));
         self.engine.record_steps(record::on());
         self.engine.delivered(Some(self.msg.delivery().map(|d| d.delivered).unwrap_or(1)));
@@ -185,6 +190,17 @@ pub(crate) fn give_back_the_rest(round: &mut bus::Round, ahead: Option<bus::Roun
             Some(delay) => rest.nak_after(delay),
             None => rest.nak(),
         };
+    }
+}
+
+/// Give back what a stopped flow took and did not run, first to last: the
+/// message in `hand`, then the rest of its `round` and of the round it asked
+/// for `ahead`. The rest is read before the first is given back, as a request
+/// that still waits would take it again.
+pub(crate) fn give_back_at_a_stop(hand: Option<&bus::Message>, round: &mut bus::Round, ahead: Option<bus::Round>) {
+    let rest = round.rest(ahead);
+    for msg in hand.into_iter().chain(&rest) {
+        let _ = msg.nak();
     }
 }
 

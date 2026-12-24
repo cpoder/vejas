@@ -34,11 +34,13 @@
 //! messages to the dead-letter queue. A handler bounds every call it makes.
 
 pub mod bus;
+pub mod carry;
 pub mod clock;
 pub mod dlq;
 pub mod envelope;
 pub mod hold;
 pub mod lease;
+pub mod names;
 pub mod offsets;
 pub mod pull;
 pub mod span;
@@ -54,7 +56,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Map, Value};
 
 pub use envelope::{Carries, Envelope, Sends};
-pub use hop::{answer_text, publish, publish_with, summarize, trace_preview, HopEvent, Host};
+pub use hop::{answer_text, publish, publish_answered, publish_with, summarize, trace_preview, HopEvent, Host};
 pub use sink::{Failed, Settled, Taken};
 
 /// Set while the process runs; cleared when it shuts down. The background

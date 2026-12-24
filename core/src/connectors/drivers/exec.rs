@@ -216,7 +216,9 @@ impl Driver for ExecStreamSource {
         let offset_kv = ctx.config.str("OFFSET_KV");
         let offset_field = ctx.config.str("OFFSET_FIELD").unwrap_or_else(|| "offset".into());
         let offset_start = ctx.config.str("OFFSET_START").unwrap_or_else(|| "end".into());
-        let offset_store = offset_kv.as_ref().and_then(|_| open_offset_store(&js));
+        // without its offsets the source would start at OFFSET_START and miss
+        // what is between: it fails, and is started again
+        let offset_store = offset_kv.as_ref().map(|_| open_offset_store(&js)).transpose()?;
         // Offset commit CADENCE (keeps the KV put out of the per-record hot path).
         // A KV put is itself a request/reply, and committing per record would
         // add a round-trip to every record. Commit

@@ -323,16 +323,22 @@ jobs:
         run: e2e/emit-stored.sh
       - name: The http connectors keep credentials out of logs and dead letters, and follow no redirect
         run: e2e/http-connectors-secrets.sh
+      - name: A poll and a timer keep their schedule over a restart
+        run: e2e/polls-keep-schedule.sh
       - name: A flow sees its message as it came (ADR-0039)
         run: e2e/message-as-sent.sh
       - name: A flow owns its failures and its duplicates (ADR-0039)
         run: e2e/flow-owns-failures.sh
+      - name: Two deployments on one bus keep their own leases, state and letters
+        run: e2e/two-deployments.sh
       - name: A public runtime serves the console's reads and nothing else (ADR-0041)
         run: e2e/public-mode.sh
       - name: A flow holds its source while a system is down (ADR-0040)
         run: e2e/flow-holds.sh
       - name: A sink holds its messages while its system is down (ADR-0040)
         run: e2e/sink-holds.sh
+      - name: mqtt-in reads what its session kept, and each instance's mqtt-out has its own session (ADR-0025)
+        run: e2e/mqtt.sh
       - name: A detect unit's engine losses are counted and said
         run: e2e/detect-losses.sh
       - name: A detect unit takes an event's time from its message's record time (ADR-0044 point 4)

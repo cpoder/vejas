@@ -37,6 +37,11 @@ pub trait Host: Send + Sync {
     /// error; None once it can: that error is cleared if it is still the one
     /// said here. Default: nothing is shown.
     fn trouble(&self, _unit: &str, _why: Option<&str>) {}
+    /// A digest of the manifest the unit runs, which a schedule it keeps is
+    /// tied to. Default: none.
+    fn manifest(&self) -> &str {
+        ""
+    }
 }
 
 /// One hop a connector made: what is recorded of it.
@@ -135,10 +140,26 @@ pub fn publish_with(
     kind: Kind,
     envelope: &Envelope,
 ) -> (trace::Hop, Result<u64, String>) {
+    let (hop, published) = publish_answered(host, unit, js, subject, bytes, incoming, kind, envelope);
+    (hop, published.map_err(|refusal| refusal.error))
+}
+
+/// [`publish_with`], saying whether a later try may store what was refused.
+#[allow(clippy::too_many_arguments)]
+pub fn publish_answered(
+    host: &dyn Host,
+    unit: &str,
+    js: &bus::JetStream,
+    subject: &str,
+    bytes: &[u8],
+    incoming: Option<trace::Context>,
+    kind: Kind,
+    envelope: &Envelope,
+) -> (trace::Hop, Result<u64, bus::Refusal>) {
     let hop = trace::Hop::begin(incoming);
     let start_nanos = now_nanos();
-    let published = js.publish_with(subject, bytes, &hop.context(), envelope);
-    let error = published.as_ref().err().map(|e| format!("publish: {e}"));
+    let published = js.publish_answered(subject, bytes, &hop.context(), envelope);
+    let error = published.as_ref().err().map(|refusal| format!("publish: {}", refusal.error));
     let span = host.wants(hop.sampled, error.is_some()).then(|| {
         let mut span = Span::hop(&hop, kind, unit, start_nanos).messaging("send", subject);
         if kind == Kind::Server {

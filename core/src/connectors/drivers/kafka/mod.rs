@@ -110,7 +110,7 @@ use rskafka::client::Client;
 use serde_json::{json, Value};
 use tokio::sync::{watch, Semaphore};
 use vejas_connector::lease::{self, Held, Share};
-use vejas_connector::offsets::OFFSET_BUCKET;
+use vejas_connector::{carry, names};
 use vejas_connector::{bus, Host};
 
 use crate::connectors::{Ctx, Driver};
@@ -326,7 +326,7 @@ impl Unit {
 
 /// A name as one token of a key: what is not a letter, a digit, `_` or `-`
 /// is written `=XX`, so that two names never share keys.
-fn token(name: &str) -> String {
+pub(in crate::connectors) fn token(name: &str) -> String {
     let mut token = String::with_capacity(name.len());
     for byte in name.bytes() {
         if byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-' {
@@ -363,6 +363,7 @@ fn unmade(brokers: &str, e: &rskafka::client::error::Error) -> (String, bool) {
 }
 
 fn run(ctx: &Ctx) -> Result<(), String> {
+    let bucket = &names::here().offsets;
     let settings = Settings::read(ctx)?;
     metrics::kafka(&ctx.name, |k| k.topic = settings.topic.clone());
     let decode_bytes = decode_bytes()?;
@@ -371,8 +372,9 @@ fn run(ctx: &Ctx) -> Result<(), String> {
     let js = ctx.jetstream()?;
     // no unleased mode, no offset without its store (decision 7)
     let offsets = js
-        .try_key_value(&bus::KvConfig { bucket: OFFSET_BUCKET.to_string(), history: 1, ..Default::default() })
-        .map_err(|e| format!("kafka-in keeps its offsets in {OFFSET_BUCKET}, which cannot be opened: {e}"))?;
+        .try_key_value(&bus::KvConfig { bucket: bucket.clone(), history: 1, ..Default::default() })
+        .map_err(|e| format!("kafka-in keeps its offsets in {bucket}, which cannot be opened: {e}"))?;
+    carry::kv(&bus.jetstream(), &offsets, bucket)?;
     let bucket = lease::Bucket::open(&js, "vejas")
         .map_err(|e| format!("kafka-in shares the topic's partitions under leases, and their bucket cannot be opened: {e}"))?;
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string())?;
@@ -520,10 +522,11 @@ fn first_start(
     settings: &Settings,
     parts: u32,
 ) -> Result<Option<FirstStart>, String> {
+    let bucket = &names::here().offsets;
     let key = format!("{keys}.start");
     let read = |offsets: &bus::Kv| -> Result<Option<FirstStart>, String> {
         let Some(kept) = offsets.get(&key)? else { return Ok(None) };
-        let kept: Value = serde_json::from_slice(&kept).map_err(|e| format!("{key} in {OFFSET_BUCKET} is unreadable: {e}"))?;
+        let kept: Value = serde_json::from_slice(&kept).map_err(|e| format!("{key} in {bucket} is unreadable: {e}"))?;
         let latest = kept["latest"]
             .as_object()
             .map(|o| o.iter().filter_map(|(p, at)| Some((p.parse().ok()?, at.as_i64()?))).collect())
@@ -556,7 +559,7 @@ fn first_start(
     match offsets.create(&key, kept.to_string()) {
         Ok(_) => Ok(Some(first)),
         // another instance came first: its first start is the unit's
-        Err(_) => read(offsets)?.map(Some).ok_or_else(|| format!("{key} in {OFFSET_BUCKET} can be neither made nor read")),
+        Err(_) => read(offsets)?.map(Some).ok_or_else(|| format!("{key} in {bucket} can be neither made nor read")),
     }
 }
 

@@ -1,7 +1,8 @@
 # The subject convention (this is the whole connector interface)
 
 Everything on the bus lives under one subject root: `vx.` (configurable via
-`VEJAS_SUBJECT_ROOT`). One JetStream stream named `VEJAS` binds `vx.>`.
+`VEJAS_SUBJECT_ROOT`). One JetStream stream named `VEJAS` (`VEJAS_STREAM`)
+binds `vx.>`.
 
 Bundled connectors are **native Rust drivers** run from a declarative manifest
 (`connectors/<name>.vjs`: `driver "..."` + literal config, editable in the panel,
@@ -10,19 +11,25 @@ is to run one. Drivers today:
 
 - **http-in** (source:webhook) — `POST /ingest/<suffix>` → `vx.<suffix>`. Config: PORT, MAX_CONNECTIONS.
 - **timer** (source:interval) — emits PAYLOAD on SUBJECT every INTERVAL_SECS
-  (an object payload gains a `ts` field, ISO 8601 UTC, when absent).
-- **http-poll** (source:poll) — GETs URL every INTERVAL_SECS → SUBJECT. Optional HEADERS; optional `ENVELOPE = true` publishes `{endpoint, fetched_at, body}` (like oauth-poll) so a stateless flow gets a `collected_at`; `endpoint` is the URL without its user info and its query. Like http-out and oauth-poll, it follows no redirect: a 3xx is an error.
+  (an object payload gains a `ts` field, ISO 8601 UTC, the time the tick was
+  due, when absent). It keeps its [schedule](book/src/concepts/connectors.md#the-schedule-of-a-poll-and-of-a-timer)
+  over a restart. A tick has the id `timer:<unit>:<due, in milliseconds>`,
+  which the stream drops a copy by.
+- **http-poll** (source:poll) — GETs URL every INTERVAL_SECS → SUBJECT. Optional HEADERS; optional `ENVELOPE = true` publishes `{endpoint, fetched_at, body}` (like oauth-poll) so a stateless flow gets a `collected_at`; `endpoint` is the URL without its user info and its query. Like http-out and oauth-poll, it follows no redirect: a 3xx is an error. An answer that is not JSON is a failure; a byte order mark before the JSON is passed over.
 - **oauth-poll** (source:poll) — OAuth2 client-credentials REST poller: token from
   TOKEN_URL (CLIENT_SECRET via `secret()`), GETs each of ENDPOINTS with the Bearer,
   pagination via NEXT_LINK_FIELD (default `@odata.nextLink`; a next page on
   another scheme, host or port than its page is not followed, since the token
-  would go along) capped by MAX_PAGES, publishes one `{endpoint, fetched_at, body}` message
+  would go along) capped by MAX_PAGES (10; a next page left unread is a
+  failure that is shown), publishes one `{endpoint, fetched_at, body}` message
   per page on SUBJECT. SCOPE is optional (omitted from the token form when empty —
   e.g. CrowdStrike). `EXPAND = [{name, list, detail, key, as, list_field?}]` adds a
   client-side $expand — every item of the list array (`list_field`, default
   `value`; a bare-string item becomes `{key: id}`, so CrowdStrike's
   `resources: [ids]` → per-id detail works) enriched with its detail call, the
   page shipped as one envelope — for list APIs without a server-side expand.
+  An id is a text or a number. An item whose detail is missing has `null`
+  under `as`, and a page says once how many are.
   One generic OAuth+REST driver stands in for most of a connector catalog.
 - **slack-out** (sink) — consumes vx.slack.out → Slack webhook / DRY-RUN.
 - **http-out** (sink) — consumes SUBJECT → POST to URL. Optional HEADERS doc for
@@ -74,6 +81,17 @@ stream of its own, so no flow consumes them by accident: `vxdlq.>` for dead
 letters (`VEJAS_DLQ`, ADR-0015), `vxaudit.>` for the promote audit trail
 (`VEJAS_AUDIT`, ADR-0018) and `vxtrace.<trace id>` for the trace record
 (`VEJAS_TRACES`, ADR-0034), one subject per trace.
+
+## Two deployments on one bus
+
+A deployment is its stream (`VEJAS_STREAM`) and its subject root
+(`VEJAS_SUBJECT_ROOT`): give each one its own of both. They name everything it
+keeps: the buckets `<stream>_LEASES`, `<stream>_OFFSETS`,
+`<stream>_DETECT_STATE`, `<stream>_VERSIONS`, `<stream>_PROPOSALS` and
+`<stream>_SEEN_…`, and the streams `<stream>_DLQ` on `<root>dlq.>`,
+`<stream>_AUDIT` on `<root>audit.>` and `<stream>_TRACES` on `<root>trace.>`.
+A `VEJAS_` stream of records that already holds a deployment's subjects stays
+the one it uses.
 
 ## Events the platform publishes
 

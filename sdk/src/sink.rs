@@ -36,7 +36,8 @@ pub enum Failed {
     /// (`Retry-After`).
     Down { why: String, status: Option<u16>, after: Option<Duration> },
     /// The system was there, and nothing says whose fault the failure is: it
-    /// answered an error (HTTP 500, the status of a command), broke the
+    /// answered an error (HTTP 500, the status of a command), refused the
+    /// credential or what it was asked (HTTP 401, 403), broke the
     /// connection once it was made, or gave no answer in time. The message is
     /// tried again, then the message after it says: when that one passes, this
     /// one is a dead letter; when it fails too, the sink holds.
@@ -1300,7 +1301,7 @@ mod live {
         let failed: Vec<&(String, Option<String>)> = hops.iter().filter(|(_, e)| e.is_some()).collect();
         assert_eq!(failed.len(), 1, "{hops:?}");
         assert!(failed[0].1.as_deref().unwrap().contains("dead-lettered at once"), "{failed:?}");
-        assert_eq!(js.stream_state(crate::dlq::DLQ_STREAM).unwrap().messages, 1);
+        assert_eq!(js.stream_state("VEJAS_DLQ").unwrap().messages, 1);
         let info = js.consumer_info("VEJAS", "connector_batch_t").unwrap();
         assert_eq!((info["num_ack_pending"].as_u64(), info["num_pending"].as_u64()), (Some(0), Some(0)), "{info}");
         // twelve deliveries: the batch held three ack waits was delivered
@@ -1411,7 +1412,7 @@ mod live {
             let subjects: Vec<String> = seen.0.lock().unwrap().iter().map(|(subject, _)| subject.clone()).collect();
             assert_eq!(subjects, [format!("{root}.a.b"), format!("{root}.c")], "batched: {batched}");
             assert_eq!(letters(&js), before + 1);
-            let letter = js.get_message(crate::dlq::DLQ_STREAM, before + 1).unwrap();
+            let letter = js.get_message("VEJAS_DLQ", before + 1).unwrap();
             let letter: serde_json::Value = serde_json::from_slice(&letter.data).unwrap();
             assert_eq!(letter["original_subject"], format!("{root}.a.b"), "batched: {batched}");
         }
@@ -1628,7 +1629,7 @@ mod live {
 
     /// The dead letters there are.
     fn letters(js: &crate::bus::JetStream) -> u64 {
-        js.stream_state(crate::dlq::DLQ_STREAM).map_or(0, |state| state.messages)
+        js.stream_state("VEJAS_DLQ").map_or(0, |state| state.messages)
     }
 
     /// Wait for `what`, twenty seconds at most: whether it came.
@@ -1689,7 +1690,7 @@ mod live {
         let (waits, running) = (Arc::new(Waits::default()), Arc::new(AtomicBool::new(true)));
         let ctx = Arc::new(Ctx { host: waits.clone(), ..sink(&server, "full_t", json!({}), &running, &Arc::default()) });
         let js = ctx.jetstream().unwrap();
-        let _ = js.delete_stream(crate::dlq::DLQ_STREAM);
+        let _ = js.delete_stream("VEJAS_DLQ");
         let full = StreamConfig {
             name: "FULL".into(),
             subjects: vec!["vxdlq.>".into()],

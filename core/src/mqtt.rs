@@ -9,6 +9,10 @@
 //! The end-to-end at-least-once invariant maps onto the QoS 1 handshake with no
 //! KV: on the source, PUBACK is sent only AFTER the bus publish is confirmed, so
 //! the broker retransmits anything not yet acked. The caller drives that ordering.
+//!
+//! The broker sends its packets in its own order: what a session kept comes
+//! before the answer to SUBSCRIBE. So SUBSCRIBE is only sent here, and its
+//! SUBACK is read with the rest.
 
 use std::io::{self, Read, Write};
 use std::time::{Duration, Instant};
@@ -31,7 +35,9 @@ const DISCONNECT: u8 = 14;
 #[allow(dead_code)]
 pub enum Packet {
     ConnAck { session_present: bool, code: u8 },
-    Publish { topic: String, payload: Vec<u8>, qos: u8, pid: u16 },
+    /// `payload` is the beginning of it when it has fewer bytes than `size`
+    /// ([`Client::hold_at_most`]).
+    Publish { topic: String, payload: Vec<u8>, size: usize, qos: u8, pid: u16, retained: bool },
     PubAck { pid: u16 },
     SubAck { pid: u16, code: u8 },
     PingResp,
@@ -67,9 +73,50 @@ fn frame(packet_type: u8, flags: u8, body: &[u8]) -> Vec<u8> {
     out
 }
 
-/// How long a broker has to take a connection, or to answer a CONNECT or a
-/// SUBSCRIBE.
+impl Packet {
+    /// What an error may say of a packet: never what it holds.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Packet::ConnAck { .. } => "CONNACK",
+            Packet::Publish { .. } => "PUBLISH",
+            Packet::PubAck { .. } => "PUBACK",
+            Packet::SubAck { .. } => "SUBACK",
+            Packet::PingResp => "PINGRESP",
+            Packet::Other(_) => "another packet",
+        }
+    }
+}
+
+/// How long a broker has to take a connection, to answer a CONNECT, a
+/// SUBSCRIBE or a PINGREQ, or to go on with a packet it has begun.
 pub const ANSWERS_WITHIN: Duration = Duration::from_secs(10);
+
+/// What a PUBLISH puts before its payload, at most: the topic and its length,
+/// and the packet id.
+const PUBLISH_HEAD: usize = 2 + u16::MAX as usize + 2;
+
+/// Whether a message of `topic` is one that `filter` asks for (3.1.1, 4.7).
+/// The `$share/<group>/` that some brokers take before a filter is not part of
+/// the topics it asks for.
+pub fn topic_matches(filter: &str, topic: &str) -> bool {
+    let filter = filter
+        .strip_prefix("$share/")
+        .and_then(|shared| shared.split_once('/'))
+        .map_or(filter, |(_, rest)| rest);
+    if topic.starts_with('$') && filter.starts_with(['+', '#']) {
+        return false;
+    }
+    let mut levels = topic.split('/');
+    for wanted in filter.split('/') {
+        match (wanted, levels.next()) {
+            ("#", _) => return true,
+            ("+", Some(_)) => {}
+            (wanted, Some(level)) if wanted == level => {}
+            _ => return false,
+        }
+    }
+    levels.next().is_none()
+}
 
 /// A synchronous MQTT client over any `Read + Write` stream (TCP or TLS).
 pub struct Client<S: Read + Write> {
@@ -77,6 +124,12 @@ pub struct Client<S: Read + Write> {
     next_pid: u16,
     keepalive: Duration,
     last_out: Instant,
+    /// When a PINGREQ went out that nothing has come back since.
+    ping_sent: Option<Instant>,
+    /// The most bytes of a packet held in memory.
+    holds: usize,
+    /// [`ANSWERS_WITHIN`], shorter in the tests.
+    answers_within: Duration,
 }
 
 impl<S: Read + Write> Client<S> {
@@ -86,7 +139,25 @@ impl<S: Read + Write> Client<S> {
             next_pid: 1,
             keepalive: Duration::from_secs(keepalive_secs.max(1) as u64),
             last_out: Instant::now(),
+            ping_sent: None,
+            holds: 1 << 20,
+            answers_within: ANSWERS_WITHIN,
         }
+    }
+
+    /// Hold `payload` bytes of a message at least, and drop what a larger one
+    /// has past that as it is read.
+    pub fn hold_at_most(&mut self, payload: usize) {
+        self.holds = payload.saturating_add(PUBLISH_HEAD);
+    }
+
+    pub fn stream(&self) -> &S {
+        &self.stream
+    }
+
+    /// How long ago this end sent its last packet.
+    pub fn quiet(&self) -> Duration {
+        self.last_out.elapsed()
     }
 
     fn pid(&mut self) -> u16 {
@@ -138,12 +209,13 @@ impl<S: Read + Write> Client<S> {
         match self.read_packet_blocking()? {
             Packet::ConnAck { code: 0, .. } => Ok(()),
             Packet::ConnAck { code, .. } => Err(format!("CONNACK refused (code {code})")),
-            other => Err(format!("expected CONNACK, got {other:?}")),
+            other => Err(format!("expected CONNACK, got {}", other.kind())),
         }
     }
 
-    /// SUBSCRIBE to one topic at the given QoS + wait for SUBACK.
-    pub fn subscribe(&mut self, topic: &str, qos: u8) -> Result<(), String> {
+    /// SUBSCRIBE to one topic at the given QoS. Returns the packet id that the
+    /// SUBACK, one packet among those read afterwards, answers to.
+    pub fn subscribe(&mut self, topic: &str, qos: u8) -> Result<u16, String> {
         let pid = self.pid();
         let mut body = Vec::new();
         body.extend_from_slice(&pid.to_be_bytes());
@@ -151,11 +223,7 @@ impl<S: Read + Write> Client<S> {
         body.push(qos);
         // SUBSCRIBE requires the reserved flags 0b0010
         self.send(&frame(SUBSCRIBE, 0x02, &body)).map_err(|e| e.to_string())?;
-        match self.read_packet_blocking()? {
-            Packet::SubAck { code, .. } if code <= 2 => Ok(()),
-            Packet::SubAck { code, .. } => Err(format!("SUBACK failure (0x{code:02x})")),
-            other => Err(format!("expected SUBACK, got {other:?}")),
-        }
+        Ok(pid)
     }
 
     /// PUBLISH a message. QoS 0 returns immediately; QoS 1 returns the packet id
@@ -178,7 +246,7 @@ impl<S: Read + Write> Client<S> {
         self.send(&frame(PUBACK, 0, &pid.to_be_bytes())).map_err(|e| e.to_string())
     }
 
-    pub fn pingreq(&mut self) -> Result<(), String> {
+    fn pingreq(&mut self) -> Result<(), String> {
         self.send(&frame(PINGREQ, 0, &[])).map_err(|e| e.to_string())
     }
 
@@ -186,45 +254,58 @@ impl<S: Read + Write> Client<S> {
         let _ = self.send(&frame(DISCONNECT, 0, &[]));
     }
 
-    /// Send a PINGREQ if the keepalive window is running out and nothing else has
-    /// gone out — the classic hand-rolled-client trap is an idle line starving the
-    /// keepalive until the broker cuts at 1.5× the interval. Call this whenever a
-    /// read times out.
+    /// Send a PINGREQ when nothing else has gone out for half the keepalive,
+    /// and fail when nothing at all came back from the last one. Call this on
+    /// every turn of a loop that reads: a connection that only receives has
+    /// nothing else to send.
     pub fn keepalive_tick(&mut self) -> Result<(), String> {
-        if self.last_out.elapsed() >= self.keepalive / 2 {
-            self.pingreq()?;
+        match self.ping_sent {
+            Some(at) if at.elapsed() >= self.answers_within => Err(format!(
+                "no answer to a ping within {} s",
+                self.answers_within.as_secs()
+            )),
+            None if self.quiet() >= self.keepalive / 2 => {
+                self.pingreq()?;
+                self.ping_sent = Some(Instant::now());
+                Ok(())
+            }
+            _ => Ok(()),
         }
-        Ok(())
     }
 
-    /// Read one packet, treating a read timeout (a set_read_timeout on the
-    /// underlying TcpStream) as "nothing yet" → Ok(None), so the caller can run
-    /// its keepalive tick. A partial-then-timeout mid-packet is a real error.
+    /// Read one packet. A read timeout (a set_read_timeout on the underlying
+    /// TcpStream) before its first byte is "nothing yet" → Ok(None). A packet
+    /// that has begun is read to its end.
     pub fn read_packet(&mut self) -> Result<Option<Packet>, String> {
         let mut b1 = [0u8; 1];
         match self.stream.read(&mut b1) {
             Ok(0) => return Err("connection closed by broker".into()),
-            Ok(_) => {}
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut => {
-                return Ok(None);
-            }
+            Ok(_) => self.ping_sent = None,
+            Err(e) if waiting(&e) => return Ok(None),
             Err(e) => return Err(e.to_string()),
         }
         let remaining = self.read_remaining_len()?;
-        let mut body = vec![0u8; remaining];
-        self.read_exact(&mut body)?;
-        Ok(Some(parse(b1[0], &body)))
+        let mut body = vec![0u8; remaining.min(self.holds)];
+        self.fill(&mut body)?;
+        let mut left = remaining - body.len();
+        let mut dropped = [0u8; 8192];
+        while left > 0 {
+            let n = left.min(dropped.len());
+            self.fill(&mut dropped[..n])?;
+            left -= n;
+        }
+        Ok(Some(parse(b1[0], &body, remaining)))
     }
 
     fn read_packet_blocking(&mut self) -> Result<Packet, String> {
-        // used for CONNACK/SUBACK where we always expect a reply promptly
-        let until = Instant::now() + ANSWERS_WITHIN;
+        // used for CONNACK, where we always expect a reply promptly
+        let until = Instant::now() + self.answers_within;
         while Instant::now() < until {
             if let Some(p) = self.read_packet()? {
                 return Ok(p);
             }
         }
-        Err(format!("no answer from the broker within {} s", ANSWERS_WITHIN.as_secs()))
+        Err(format!("no answer from the broker within {} s", self.answers_within.as_secs()))
     }
 
     fn read_remaining_len(&mut self) -> Result<usize, String> {
@@ -232,7 +313,7 @@ impl<S: Read + Write> Client<S> {
         let mut value = 0usize;
         for _ in 0..4 {
             let mut byte = [0u8; 1];
-            self.read_exact(&mut byte)?;
+            self.fill(&mut byte)?;
             value += (byte[0] & 0x7f) as usize * mult;
             if byte[0] & 0x80 == 0 {
                 return Ok(value);
@@ -242,12 +323,44 @@ impl<S: Read + Write> Client<S> {
         Err("malformed remaining length".into())
     }
 
-    fn read_exact(&mut self, buf: &mut [u8]) -> Result<(), String> {
-        self.stream.read_exact(buf).map_err(|e| e.to_string())
+    /// Fill `buf` from the packet being read, past read timeouts, as long as a
+    /// byte comes at least every [`ANSWERS_WITHIN`].
+    fn fill(&mut self, buf: &mut [u8]) -> Result<(), String> {
+        let mut at = 0;
+        let mut last = Instant::now();
+        while at < buf.len() {
+            match self.stream.read(&mut buf[at..]) {
+                Ok(0) => return Err("connection closed by broker".into()),
+                Ok(n) => {
+                    at += n;
+                    last = Instant::now();
+                }
+                Err(e) if !waiting(&e) => return Err(e.to_string()),
+                Err(_) if last.elapsed() < self.answers_within => {}
+                Err(_) => {
+                    return Err(format!(
+                        "the broker stopped inside a packet for {} s",
+                        self.answers_within.as_secs()
+                    ))
+                }
+            }
+            // the broker counts what we send, and a long packet may take
+            // longer than the keepalive
+            if self.quiet() >= self.keepalive / 2 {
+                self.pingreq()?;
+            }
+        }
+        Ok(())
     }
 }
 
-fn parse(b1: u8, body: &[u8]) -> Packet {
+/// A read that only says that nothing has come yet.
+fn waiting(e: &io::Error) -> bool {
+    matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted)
+}
+
+/// `body` is the first bytes of a packet of `remaining` bytes.
+fn parse(b1: u8, body: &[u8], remaining: usize) -> Packet {
     let ptype = b1 >> 4;
     match ptype {
         CONNACK => Packet::ConnAck {
@@ -277,7 +390,8 @@ fn parse(b1: u8, body: &[u8]) -> Packet {
                 0
             };
             let payload = body.get(i..).unwrap_or(&[]).to_vec();
-            Packet::Publish { topic, payload, qos, pid }
+            let size = remaining.saturating_sub(i);
+            Packet::Publish { topic, payload, size, qos, pid, retained: b1 & 0x01 != 0 }
         }
         other => Packet::Other(other),
     }
@@ -286,16 +400,28 @@ fn parse(b1: u8, body: &[u8]) -> Packet {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Cursor;
+    use std::collections::VecDeque;
 
-    // a fake bidirectional stream: reads from `inbound`, records writes in `out`
+    // a fake bidirectional stream: reads what `inbound` holds, one piece at a
+    // time, and records writes in `out`. A `None`, and the end of the pieces,
+    // are read timeouts.
     struct Fake {
-        inbound: Cursor<Vec<u8>>,
+        inbound: VecDeque<Option<Vec<u8>>>,
         out: Vec<u8>,
     }
     impl Read for Fake {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            self.inbound.read(buf)
+            match self.inbound.pop_front() {
+                Some(Some(mut piece)) => {
+                    let n = piece.len().min(buf.len());
+                    buf[..n].copy_from_slice(&piece[..n]);
+                    if n < piece.len() {
+                        self.inbound.push_front(Some(piece.split_off(n)));
+                    }
+                    Ok(n)
+                }
+                _ => Err(io::ErrorKind::WouldBlock.into()),
+            }
         }
     }
     impl Write for Fake {
@@ -308,12 +434,23 @@ mod tests {
         }
     }
 
+    fn client(pieces: Vec<Option<Vec<u8>>>) -> Client<Fake> {
+        Client::new(Fake { inbound: pieces.into(), out: Vec::new() }, 30)
+    }
+
+    fn publish(topic: &str, pid: u16, payload: &[u8], flags: u8) -> Vec<u8> {
+        let mut body = Vec::new();
+        put_str(&mut body, topic);
+        body.extend_from_slice(&pid.to_be_bytes());
+        body.extend_from_slice(payload);
+        frame(PUBLISH, 0x02 | flags, &body)
+    }
+
     #[test]
     fn connect_encodes_and_reads_connack() {
         // broker replies CONNACK (type 2), session-present 0, code 0
         let connack = vec![0x20, 0x02, 0x00, 0x00];
-        let fake = Fake { inbound: Cursor::new(connack), out: Vec::new() };
-        let mut c = Client::new(fake, 30);
+        let mut c = client(vec![Some(connack)]);
         c.connect("vejas-test", false, Some("u"), Some("p")).unwrap();
         // the first written byte is a CONNECT packet (type 1 → 0x10)
         assert_eq!(c.stream.out[0] >> 4, CONNECT);
@@ -323,8 +460,7 @@ mod tests {
 
     #[test]
     fn publish_qos1_carries_a_packet_id_and_puback_roundtrips() {
-        let fake = Fake { inbound: Cursor::new(vec![]), out: Vec::new() };
-        let mut c = Client::new(fake, 30);
+        let mut c = client(vec![]);
         let pid = c.publish("t/1", b"hi", 1).unwrap();
         assert!(pid.is_some());
         // frame is PUBLISH (type 3) with qos bits = 01
@@ -334,23 +470,104 @@ mod tests {
 
     #[test]
     fn parses_inbound_publish_qos1() {
-        // PUBLISH qos1: byte1 0x32, remaining, topic "a", pid 7, payload "x"
-        let mut body = Vec::new();
-        put_str(&mut body, "a");
-        body.extend_from_slice(&7u16.to_be_bytes());
-        body.extend_from_slice(b"x");
-        let mut wire = frame(PUBLISH, 0x02, &body);
-        wire.extend_from_slice(&[]); // ensure it's a full frame
-        let fake = Fake { inbound: Cursor::new(wire), out: Vec::new() };
-        let mut c = Client::new(fake, 30);
+        let mut c = client(vec![Some(publish("a", 7, b"x", 0x01))]);
         match c.read_packet().unwrap().unwrap() {
-            Packet::Publish { topic, payload, qos, pid } => {
-                assert_eq!(topic, "a");
-                assert_eq!(payload, b"x");
-                assert_eq!(qos, 1);
-                assert_eq!(pid, 7);
+            Packet::Publish { topic, payload, size, qos, pid, retained } => {
+                assert_eq!((topic.as_str(), payload.as_slice(), size), ("a", &b"x"[..], 1));
+                assert_eq!((qos, pid, retained), (1, 7, true));
             }
-            p => panic!("expected Publish, got {p:?}"),
+            p => panic!("expected Publish, got {}", p.kind()),
+        }
+    }
+
+    #[test]
+    fn a_packet_that_comes_in_pieces_is_read_to_its_end() {
+        let pieces = publish("t", 1, b"hello", 0).into_iter().flat_map(|b| [Some(vec![b]), None, None]);
+        let mut c = client(pieces.collect());
+        match c.read_packet().unwrap() {
+            Some(Packet::Publish { payload, .. }) => assert_eq!(payload, b"hello"),
+            _ => panic!("expected Publish"),
+        }
+        assert!(c.read_packet().unwrap().is_none());
+    }
+
+    #[test]
+    fn a_packet_that_stops_is_an_error() {
+        let wire = publish("t", 1, b"hello", 0);
+        let mut c = client(vec![Some(wire[..4].to_vec())]);
+        c.answers_within = Duration::from_millis(20);
+        assert!(c.read_packet().unwrap_err().contains("inside a packet"));
+    }
+
+    #[test]
+    fn what_comes_before_the_suback_is_read_as_any_other_packet() {
+        let mut wire: Vec<u8> = (1..=3).flat_map(|n| publish("t", n, b"kept", 0)).collect();
+        wire.extend(frame(SUBACK, 0, &[0, 1, 1]));
+        let mut c = client(vec![Some(wire)]);
+        let asked = c.subscribe("t", 1).unwrap();
+        for n in 1..=3 {
+            assert!(matches!(c.read_packet().unwrap(), Some(Packet::Publish { pid, .. }) if pid == n));
+        }
+        assert!(matches!(c.read_packet().unwrap(), Some(Packet::SubAck { pid, code: 1 }) if pid == asked));
+    }
+
+    #[test]
+    fn a_ping_without_an_answer_is_an_error_and_any_packet_answers() {
+        let mut c = client(vec![]);
+        c.keepalive = Duration::ZERO;
+        c.answers_within = Duration::from_millis(20);
+        c.keepalive_tick().unwrap();
+        assert_eq!(c.stream.out, [0xc0, 0x00]);
+        std::thread::sleep(Duration::from_millis(30));
+        c.stream.inbound.push_back(Some(publish("t", 1, b"x", 0)));
+        c.read_packet().unwrap().unwrap();
+        c.keepalive_tick().unwrap();
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(c.keepalive_tick().unwrap_err().contains("ping"));
+    }
+
+    #[test]
+    fn a_message_past_the_bound_is_held_in_part() {
+        let mut wire = publish("t", 9, &vec![b'x'; 200_000], 0);
+        wire.extend(publish("t", 10, b"next", 0));
+        let mut c = client(vec![Some(wire)]);
+        c.hold_at_most(10);
+        match c.read_packet().unwrap() {
+            Some(Packet::Publish { payload, size, pid, .. }) => {
+                assert_eq!((size, pid), (200_000, 9));
+                assert!(payload.len() >= 10 && payload.len() < 10 + PUBLISH_HEAD);
+            }
+            _ => panic!("expected Publish"),
+        }
+        assert!(matches!(c.read_packet().unwrap(), Some(Packet::Publish { pid: 10, size: 4, .. })));
+    }
+
+    #[test]
+    fn a_topic_filter_takes_the_topics_it_names() {
+        for (filter, topic) in [
+            ("a/b", "a/b"),
+            ("a/+", "a/b"),
+            ("a/+/c", "a//c"),
+            ("a/#", "a/b/c"),
+            ("a/#", "a"),
+            ("#", "a/b"),
+            ("+/+", "/a"),
+            ("$SYS/#", "$SYS/uptime"),
+            ("$share/group/a/+", "a/b"),
+        ] {
+            assert!(topic_matches(filter, topic), "{filter} takes {topic}");
+        }
+        for (filter, topic) in [
+            ("a/b", "a/c"),
+            ("a/b", "a/b/c"),
+            ("a/b/c", "a/b"),
+            ("a/+", "a"),
+            ("a/+", "a/b/c"),
+            ("#", "$SYS/uptime"),
+            ("+/uptime", "$SYS/uptime"),
+            ("$share/group/a", "b"),
+        ] {
+            assert!(!topic_matches(filter, topic), "{filter} does not take {topic}");
         }
     }
 }
