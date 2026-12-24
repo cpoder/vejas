@@ -4377,7 +4377,6 @@ pub(crate) mod live {
                 said.extend(&some[..n]);
             }
         };
-        let plain = b"NATS/1.0\r\n\r\n";
         for (headers, reads) in [
             (&b"NATS/1.0\r\nSource: web1\r\n\r\n"[..], true),
             ("NATS/1.0\r\nSource: caf\u{e9}\r\n\r\n".as_bytes(), true),
@@ -4395,7 +4394,8 @@ pub(crate) mod live {
             assert_eq!(unreadable_headers(headers).is_none(), reads, "{shown:?}");
             js.purge_stream("T").unwrap();
             put(headers, b"odd");
-            put(plain, b"next");
+            // stored, so what the server was given before is too
+            js.publish("t.in", "next").unwrap();
             let held = js.next_message("T", "t.in", 1).unwrap().unwrap();
             assert_eq!((held.payload.as_str(), held.headers.is_some()), ("b2Rk", true), "{shown:?}");
             let _ = js.delete_consumer("T", "k");
