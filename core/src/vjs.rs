@@ -577,7 +577,7 @@ impl Program {
 
     /// How many statements set the variable `name`.
     pub fn sets(&self, name: &str) -> usize {
-        assignments(&self.stmts, name)
+        assignments(&self.stmts).get(name).copied().unwrap_or(0)
     }
 }
 
@@ -908,25 +908,18 @@ fn collect_own(stmts: &[Stmt], out: &mut Vec<String>) {
     }
 }
 
-/// How many statements give `name` a value, at any depth: an assignment, a
+/// How many statements give each name a value, at any depth: an assignment, a
 /// loop's variable, a catch's name.
-fn assignments(block: &Block, name: &str) -> usize {
-    block
-        .stmts
-        .iter()
-        .map(|st| match st {
-            Stmt::Assign(path, _) => usize::from(path.first().is_some_and(|first| first == name)),
-            Stmt::For(var, _, body) => usize::from(var == name) + assignments(body, name),
-            Stmt::If(arms, otherwise) => {
-                arms.iter().map(|(_, _, body)| assignments(body, name)).sum::<usize>()
-                    + otherwise.as_ref().map_or(0, |body| assignments(body, name))
-            }
-            Stmt::Try(body, caught, handler) => {
-                assignments(body, name) + usize::from(caught.as_deref() == Some(name)) + assignments(handler, name)
-            }
-            Stmt::Emit(..) | Stmt::Respond(..) | Stmt::InvokeMerge(..) | Stmt::Remember(..) => 0,
-        })
-        .sum()
+fn assignments(block: &Block) -> HashMap<&str, usize> {
+    let mut counts = HashMap::new();
+    let mut count = |name| *counts.entry(name).or_insert(0) += 1;
+    walk(&block.stmts, &mut |node| match node {
+        Node::Stmt(Stmt::Assign(path, _)) => path.first().into_iter().for_each(|first| count(first.as_str())),
+        Node::Stmt(Stmt::For(var, ..)) => count(var.as_str()),
+        Node::Stmt(Stmt::Try(_, Some(name), _)) => count(name.as_str()),
+        _ => {}
+    });
+    counts
 }
 
 /// Each `remember` whose window names a constant gets the constant's literal
@@ -1340,8 +1333,8 @@ struct Parser<'a> {
     /// Each `remember` window a constant holds, with where it is named: the
     /// constant is checked once the file is read, wherever it is written.
     windows: Vec<(String, usize)>,
-    /// The first line that gives each UPPERCASE name a value by a statement:
-    /// no constant is written below it.
+    /// The first line that gives each UPPERCASE name a value, a constant or a
+    /// statement: no constant is written below it.
     assigned: HashMap<String, u32>,
     /// The levels the code being read is in: blocks, and the expressions an
     /// expression is part of (`CODE_DEPTH`).
@@ -1549,8 +1542,7 @@ impl<'a> Parser<'a> {
                     self.i += 2;
                     let start = self.pos();
                     if let Some((value, entry_spans, end)) = self.try_literal()? {
-                        let constant = surface.iter().find(|e| e.name == name).map(|e| self.line_of(e.value_span.0));
-                        if let Some(first) = constant.or_else(|| self.assigned.get(&name).copied()) {
+                        if let Some(first) = self.assigned.insert(name.clone(), line) {
                             return Err(format!("line {line}: the constant {name} is written twice, first on line {first}"));
                         }
                         constants.push(0, Stmt::Assign(vec![name.clone()], Expr::Lit(value.clone())));
@@ -1570,6 +1562,7 @@ impl<'a> Parser<'a> {
             stmts.push(line, stmt);
         }
         let mut stmts = constants.followed_by(stmts);
+        let counts = assignments(&stmts);
         for (name, at) in &self.windows {
             let held = surface.iter().find(|e| &e.name == name).map(|e| &e.value);
             match held {
@@ -1577,7 +1570,7 @@ impl<'a> Parser<'a> {
                     window_of(text).map_err(|e| err_at(*at, self.src, &format!("{name}: {e}")))?;
                     // the window is the constant's literal: another value
                     // the flow gives it would not be the window
-                    if assignments(&stmts, name) > 1 {
+                    if counts.get(name.as_str()).is_some_and(|&n| n > 1) {
                         return Err(err_at(*at, self.src, &format!("the window of `remember` is the literal of {name}, and the flow sets {name} elsewhere too: give that window a constant of its own")));
                     }
                 }
@@ -1597,9 +1590,10 @@ impl<'a> Parser<'a> {
             windows_from_constants(&mut stmts, &windows);
         }
         let mut warnings = Vec::new();
+        let counts = assignments(&stmts);
         let constants: HashMap<&str, &str> = surface
             .iter()
-            .filter(|e| assignments(&stmts, &e.name) == 1)
+            .filter(|e| counts.get(e.name.as_str()) == Some(&1))
             .filter_map(|e| e.value.as_str().map(|s| (e.name.as_str(), s)))
             .collect();
         check_emits(&stmts, &constants, source.as_deref(), &mut warnings)?;
