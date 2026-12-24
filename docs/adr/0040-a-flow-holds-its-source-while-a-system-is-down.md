@@ -93,8 +93,7 @@ after `ack_wait`.
 *Amendment (2026-12-24):* a flow that takes its messages one by one keeps each
 in progress from before its first call, not from its first failure, so that a
 call may last longer than `ack_wait`; a stop gives it back once its run has
-ended. What such a flow had taken behind a held message (the round after its
-first call) goes back after it, not as the hold begins.
+ended.
 
 ### 3. Order across instances
 

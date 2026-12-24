@@ -196,10 +196,9 @@ PROBE_MAX_MS = 60000
 - The message stays in progress for the bus (`+WPI`, every third of the
   `ack_wait`) from its first failure, or from before its first call when the
   flow takes its messages one by one, until it is settled, through the runs
-  and the probes. A flow that took its messages in rounds, in the round after
-  its first call, settles the runs before the held message and keeps the ones
-  behind it: they go back after it, first to last, at a stop or once it is
-  settled. While the connection to the
+  and the probes. A flow that took its messages in rounds settles the runs
+  before the held message in its round and gives the others back, first to
+  last, in the round after its first call too. While the connection to the
   bus is down, no probe is made. When the bus has not answered for two
   thirds of the `ack_wait`, the message may soon be another instance's: the
   hold ends (`stopped`), and the flow runs the message again only once the

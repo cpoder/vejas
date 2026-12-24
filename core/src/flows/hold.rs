@@ -124,7 +124,7 @@ fn held_on(msg: &bus::Message, carried: &trace::Context) -> On {
 /// What a flow keeps in progress on the bus: for one that takes its messages
 /// one by one, the message it runs, from before its first call until it is
 /// settled; for any flow, the message it holds while a system is down
-/// (ADR-0040), and those it had taken behind it. One [`InHand`] for the loop,
+/// (ADR-0040). One [`InHand`] for the loop,
 /// so one thread, made when the first message is kept: a flow that keeps none
 /// has none.
 #[derive(Default)]
@@ -134,8 +134,6 @@ pub(crate) struct Keeping {
     now: Option<u64>,
     /// Those whose runs are done and wait to be settled.
     ran: Vec<u64>,
-    /// Those behind a held message, each with its number.
-    behind: Vec<(u64, bus::Message)>,
     /// From a run until what it kept is settled: a stop of the runtime gives
     /// nothing back meanwhile, the call may be on its way. None while a hold
     /// waits: a stop gives back at once.
@@ -178,16 +176,6 @@ impl Keeping {
         self.busy = None;
     }
 
-    /// Keep the messages taken behind the held one, in their order: they are
-    /// given back after it, at a stop or once it is settled.
-    pub(crate) fn hold_behind(&mut self, rest: Vec<bus::Message>) {
-        let Some(hand) = &self.hand else { return };
-        for msg in rest {
-            let _ = msg.in_progress();
-            self.behind.push((hand.keep(msg.keeper(), Moment::now()), msg));
-        }
-    }
-
     /// The hold's last run is under way no more, and is settled next.
     pub(crate) fn held_ran(&mut self, busy: Busy) {
         self.busy = Some(busy);
@@ -220,15 +208,6 @@ impl Keeping {
         self.let_go(ran);
     }
 
-    /// Once the held message is settled, those behind it go back to the bus,
-    /// first to last.
-    pub(crate) fn give_back_behind(&mut self) {
-        for (number, msg) in std::mem::take(&mut self.behind) {
-            let _ = msg.nak();
-            self.let_go(Some(number));
-        }
-    }
-
     fn let_go(&mut self, numbers: impl IntoIterator<Item = u64>) {
         if let Some(hand) = &self.hand {
             numbers.into_iter().for_each(|number| hand.done(number));
@@ -238,7 +217,7 @@ impl Keeping {
         }
     }
 
-    /// Give back all that is kept, the message in hand before those behind it.
+    /// Give back all that is kept.
     fn give_back(&mut self) {
         if let Some(hand) = &self.hand {
             hand.give_back();
@@ -249,15 +228,13 @@ impl Keeping {
     /// Say nothing more of what is kept: it is the flow's no more.
     pub(crate) fn forget(&mut self) {
         self.now = None;
-        let behind = std::mem::take(&mut self.behind).into_iter().map(|(number, _)| number);
-        let numbers: Vec<u64> = std::mem::take(&mut self.ran).into_iter().chain(behind).collect();
-        self.let_go(numbers);
+        let ran = std::mem::take(&mut self.ran);
+        self.let_go(ran);
     }
 }
 
 /// A hold ended with its message neither run through nor released. A stop
-/// gives it back to the bus, first in line for the next holder, and those
-/// behind it after it: true. False when it was the flow's no more
+/// gives it back to the bus, first in line for the next holder: true. False when it was the flow's no more
 /// ([`InHand::ours`]): nothing is said of it to the bus, which gives it again,
 /// to this instance or another.
 pub(crate) fn given_back(says: &str, keeping: &mut Keeping, msg: &bus::Message) -> bool {
@@ -302,9 +279,8 @@ pub(crate) fn one_at_a_time_now(
     }
 }
 
-/// Give back the messages a flow took behind the one it holds after dead
-/// letters in a row, first to last: those left of its round, and those of the
-/// round it asked for `ahead`.
+/// Give back the messages a flow took behind the one it holds, first to last:
+/// those left of its round, and those of the round it asked for `ahead`.
 /// `after`: what [`one_at_a_time_now`] says.
 pub(crate) fn give_back_the_rest(round: &mut bus::Round, ahead: Option<bus::Round>, after: Option<Duration>) {
     for rest in round.rest(ahead) {

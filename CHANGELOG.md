@@ -376,11 +376,10 @@ the demo, of the book and of the e2e suites give the results they gave.
   it. A flow that holds does the same with its message.
 - **A flow that holds gives back in order what it took behind the message.**
   A flow that calls no system takes its messages in rounds. When it holds in
-  one, it first ends its pull requests on the bus, in three quarters of a
-  second at most. After dead letters in a row, the messages behind then go
-  back first to last, for the next that asks, this instance or another. On a
-  call an edit just gave it, the flow keeps them and gives them back after the
-  held one, at a stop or once it is settled (ADR-0040).
+  one, on a call an edit just gave it or after dead letters in a row, it first
+  ends its pull requests on the bus, in three quarters of a second at most.
+  The messages behind then go back first to last, for the next that asks, this
+  instance or another (ADR-0040).
 - **A flow keeps the message it calls a system for, however long the call
   takes.** A flow that takes its messages one by one says that the one it runs
   is in progress, so a call may last longer than `VEJAS_ACK_WAIT_SECS`, and a

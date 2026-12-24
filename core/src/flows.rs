@@ -430,22 +430,23 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                     };
                     if let Some((down, last)) = down {
                         keeping.hold(&msg);
-                        // One at a time from now on, across instances.
-                        let _ = one_at_a_time_now(&js, &stream, &durable, std::slice::from_ref(&source), &mut one_at_a_time, &handle.spec.name);
-                        // What ran in the round is settled now, so that none
-                        // waits on the hold. The messages taken after this one,
-                        // those of the round asked for ahead too, are kept
-                        // behind it (ADR-0040): given back once it is settled,
-                        // or after it at a stop. A flow that takes its messages
-                        // one by one has none; one that takes them in rounds (a
-                        // service edited to call a system) can, in the round
-                        // after its first call.
+                        // One at a time from now on, across instances. Should the
+                        // update fail, the messages given back below come back
+                        // after an ack wait, not at once into a pull.
+                        let after = one_at_a_time_now(&js, &stream, &durable, std::slice::from_ref(&source), &mut one_at_a_time, &handle.spec.name);
+                        // The messages after this one go back, those of the
+                        // round asked for ahead too, and what already ran in
+                        // the round is settled now, so that none waits on the
+                        // hold unkept (ADR-0040). A flow that takes its
+                        // messages in rounds (a service edited to call a
+                        // system) can have both, in the round after its first
+                        // call too: that round was asked for ahead, in rounds,
+                        // before the call. A round of one has neither.
                         one_by_one = true;
-                        let rest = fetch.rest(next.take());
+                        give_back_the_rest(fetch, next.take(), after);
                         // the round's runs, not this message's
                         guard.put_down();
                         settle_ran(&nc, &mut batch, std::mem::take(&mut ran), &mut settled, &unit, &mut guard, &mut keeping);
-                        keeping.hold_behind(rest);
                         held = batch.held();
                         let Some(hand) = keeping.hand() else { unreachable!("a held message is kept") };
                         let mut holding = Holding {
@@ -619,7 +620,6 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                     eprintln!("[vejas] {}: ack: {e} (redelivers)", handle.spec.name);
                 }
                 keeping.settled();
-                keeping.give_back_behind();
                 if !one_by_one && engine.made_a_call() {
                     one_by_one = true;
                 }
