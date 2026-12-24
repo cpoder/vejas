@@ -20,13 +20,16 @@
 //! an entry that is not the overlay of the file its key names (`evict_foreign`):
 //! the keys of an earlier release, once, at the changeover.
 
+use vejas_connector::carry;
 use std::sync::{Mutex, OnceLock};
 
 use serde_json::{json, Value};
 
 use crate::bus;
 
-const VERSIONS_BUCKET: &str = "VEJAS_VERSIONS";
+fn versions_bucket() -> &'static str {
+    &vejas_connector::names::here().versions
+}
 const VERSIONS_HISTORY: i64 = 64; // bounded rollback/audit history per flow (ADR-0021)
 
 /// Content hash of a flow's source — the version id and the baseline fingerprint.
@@ -144,11 +147,18 @@ impl Store for bus::Kv {
 /// unavailable — the caller then uses the baseline file (single-instance, no
 /// overlay), no worse than before versioning existed.
 pub fn open_store(js: &bus::JetStream) -> Option<bus::Kv> {
-    js.key_value(&bus::KvConfig {
-        bucket: VERSIONS_BUCKET.to_string(),
+    let store = js.key_value(&bus::KvConfig {
+        bucket: versions_bucket().to_string(),
         history: VERSIONS_HISTORY,
         ..Default::default()
-    })
+    })?;
+    match carry::kv(js, &store, versions_bucket()) {
+        Ok(()) => Some(store),
+        Err(why) => {
+            eprintln!("[vejas] {} is not filled yet: {why}", versions_bucket());
+            None
+        }
+    }
 }
 
 /// The last write under a flow's file's key, if there is one, with its
@@ -504,7 +514,8 @@ pub fn evict<S: Store + ?Sized>(
     eprintln!(
         "[vejas] overlay for {flow} EVICTED — superseded by a deploy \
          (overlay parent {parent}, current baseline {baseline}); git wins, \
-         content kept in VEJAS_VERSIONS history"
+         content kept in {} history",
+        versions_bucket()
     );
     note_eviction(json!({
         "flow": flow, "file": file, "key": key, "reason": "superseded",
@@ -519,6 +530,9 @@ pub fn evict<S: Store + ?Sized>(
 /// version watch evicts it once, on the revision it read (`evict`'s rule), and
 /// notes it. The note, for the audit, when this call evicted it.
 pub fn evict_foreign<S: Store + ?Sized>(store: &S, key: &str, ts: u64) -> Option<Value> {
+    if key == carry::COPIED {
+        return None;
+    }
     let (value, revision) = store.entry(key).ok()??;
     let record = serde_json::from_slice::<Value>(&value).unwrap_or(Value::Null);
     if record["file"].as_str().is_some_and(|file| key_for(file) == key) {
@@ -530,8 +544,9 @@ pub fn evict_foreign<S: Store + ?Sized>(store: &S, key: &str, ts: u64) -> Option
         "parent": record["parent"], "ts": ts,
     });
     eprintln!(
-        "[vejas] VEJAS_VERSIONS entry {key} EVICTED — it is stored under a key of an \
-         earlier release; its flow runs its file, content kept in VEJAS_VERSIONS history"
+        "[vejas] {bucket} entry {key} EVICTED — it is stored under a key of an \
+         earlier release; its flow runs its file, content kept in {bucket} history",
+        bucket = versions_bucket()
     );
     note_eviction(note.clone());
     Some(note)

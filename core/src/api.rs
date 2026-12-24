@@ -191,7 +191,7 @@ pub(crate) fn publish_emits(ctx: &vjs::Ctx, carried: &trace::Context) -> Result<
     let url = env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into());
     let nc = bus::connect(&url).map_err(|e| Unsent::Unconfirmed(format!("NATS unreachable: {e}")))?;
     nc.read_streams();
-    let root = env::var("VEJAS_SUBJECT_ROOT").unwrap_or_else(|_| "vx".into());
+    let root = vejas_connector::names::here().root.clone();
     crate::connectors::ensure_stream(&nc, &root);
     let mut batch = nc.batch_stored(&root);
     // An api flow's emits have no message, so no id (ADR-0043): their

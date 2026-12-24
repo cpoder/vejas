@@ -36,6 +36,7 @@ use crate::vjs::{Step, Steps, What};
 use aho_corasick::AhoCorasick;
 use serde::de::{self, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::{json, Value};
+use vejas_connector::names::{self, Record};
 use vejas_connector::Envelope;
 use std::borrow::Cow;
 use std::cmp::Reverse;
@@ -46,16 +47,17 @@ use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
-pub const STREAM: &str = "VEJAS_TRACES";
-pub const ROOT: &str = "vxtrace";
-/// A public runtime's record (ADR-0041): a stream of its own, so that it
-/// never reads a hop a private runtime wrote, before or beside it.
-pub const PUBLIC_STREAM: &str = "VEJAS_TRACES_PUBLIC";
-pub const PUBLIC_ROOT: &str = "vxtrace_public";
+/// The record this runtime reads and writes. A public runtime's (ADR-0041)
+/// is a stream of its own, so that it never reads a hop a private runtime
+/// wrote, before or beside it.
+fn kind() -> Record {
+    if crate::public::on() { Record::PublicTraces } else { Record::Traces }
+}
 
-/// The stream this runtime's record reads and writes, and its subjects' root.
-fn names() -> (&'static str, &'static str) {
-    if crate::public::on() { (PUBLIC_STREAM, PUBLIC_ROOT) } else { (STREAM, ROOT) }
+/// The root of this runtime's record's subjects.
+fn subjects_root() -> &'static str {
+    let here = names::here();
+    if crate::public::on() { &here.traces_public_root } else { &here.traces_root }
 }
 
 /// A hop a public page may be shown: one the public renderer wrote, which
@@ -351,10 +353,8 @@ fn for_the_public(mut config: Config) -> Config {
 }
 
 fn stream(config: &Config) -> bus::StreamConfig {
-    let (name, root) = names();
     bus::StreamConfig {
-        name: name.to_string(),
-        subjects: vec![format!("{root}.>")],
+        subjects: vec![format!("{}.>", subjects_root())],
         max_msgs: config.max_hops,
         max_bytes: config.max_bytes,
         max_age: config.max_age,
@@ -374,9 +374,8 @@ pub fn init(url: &str) {
     };
     let config = if crate::public::on() { for_the_public(config) } else { config };
     PAYLOADS.store(config.payloads, Ordering::Relaxed);
-    let said = format!(
-        "[vejas] trace record -> stream {}: the last {} hops, {} MB, {} h at most{}",
-        names().0,
+    let kept = format!(
+        "the last {} hops, {} MB, {} h at most{}",
         config.max_hops,
         config.max_bytes / (1024 * 1024),
         config.max_age.as_secs() / 3600,
@@ -386,11 +385,10 @@ pub fn init(url: &str) {
     let url = url.to_string();
     let started = std::thread::Builder::new()
         .name("vejas-record".into())
-        .spawn(move || run(&url, &config, rx));
+        .spawn(move || run(&url, &config, &kept, rx));
     match started {
         Ok(_) => {
             let _ = TX.set(Some(tx));
-            eprintln!("{said}");
         }
         Err(e) => {
             let _ = TX.set(None);
@@ -473,7 +471,9 @@ pub fn counters() -> (u64, u64, u64) {
     )
 }
 
-fn run(url: &str, config: &Config, rx: Receiver<(Span, Extras)>) {
+/// `kept`: what the stream keeps, said with its name once the bus says which
+/// it is.
+fn run(url: &str, config: &Config, kept: &str, rx: Receiver<(Span, Extras)>) {
     let mut said = false;
     let nc = loop {
         match bus::connect_own(url) {
@@ -488,8 +488,12 @@ fn run(url: &str, config: &Config, rx: Receiver<(Span, Extras)>) {
         }
     };
     let js = nc.jetstream();
-    let wanted = stream(config);
-    let mut ready = ensure(&js, &wanted, true);
+    let mut wanted = stream(config);
+    match names::stream_of(&js, kind()) {
+        Ok(name) => eprintln!("[vejas] trace record -> stream {name}: {kept}"),
+        Err(e) => eprintln!("[vejas] trace record: the bus does not say which stream is its own yet ({e}), retrying"),
+    }
+    let mut ready = ensure(&js, &mut wanted, true);
     let mut retry_at = Instant::now() + RETRY;
     let mut losing = false;
     let mut scrub = Scrub::new();
@@ -508,7 +512,7 @@ fn run(url: &str, config: &Config, rx: Receiver<(Span, Extras)>) {
             pending.push(r);
         }
         if !ready && Instant::now() >= retry_at {
-            ready = ensure(&js, &wanted, false);
+            ready = ensure(&js, &mut wanted, false);
             retry_at = Instant::now() + RETRY;
         }
         if !pending.is_empty() {
@@ -523,7 +527,7 @@ fn run(url: &str, config: &Config, rx: Receiver<(Span, Extras)>) {
                         }
                         // gone (a NATS restarted without its store, a stream
                         // removed by hand) or down: ask for it now, then every RETRY
-                        ready = ensure(&js, &wanted, false);
+                        ready = ensure(&js, &mut wanted, false);
                         retry_at = Instant::now() + RETRY;
                     }
                 }
@@ -556,7 +560,7 @@ fn publish(
     for (span, extras) in pending.drain(..) {
         QUEUED.fetch_sub(queued_weight(&span, &extras), Ordering::Relaxed);
         let record = (
-            format!("{}.{:032x}", names().1, span.trace_id),
+            format!("{}.{:032x}", subjects_root(), span.trace_id),
             render(&span, &extras, scrub).into_bytes(),
         );
         if let Some((subject, bytes)) = last.replace(record) {
@@ -585,7 +589,16 @@ fn publish(
 }
 
 /// Is the stream there, with the limits asked for? Says why not when asked to.
-fn ensure(js: &bus::JetStream, wanted: &bus::StreamConfig, say: bool) -> bool {
+fn ensure(js: &bus::JetStream, wanted: &mut bus::StreamConfig, say: bool) -> bool {
+    match names::stream_of(js, kind()) {
+        Ok(name) => wanted.name = name.to_string(),
+        Err(e) => {
+            if say {
+                eprintln!("[vejas] trace record: its stream: {e}");
+            }
+            return false;
+        }
+    }
     match js.put_stream(wanted) {
         Ok(()) => true,
         Err(e) => {
@@ -3525,26 +3538,28 @@ pub fn trace_key(id: &str) -> Option<String> {
 /// gives an empty list.
 pub fn read(js: &bus::JetStream, trace_id: &str) -> Result<Vec<Value>, String> {
     let key = trace_key(trace_id).ok_or("a trace id is 32 hexadecimal digits")?;
-    let (name, root) = names();
-    let filter = format!("{root}.{key}");
-    let sub = js.pull_ephemeral(
-        name,
-        &bus::EphemeralConfig {
-            filter: &filter,
-            start_seq: Some(1),
-            inactive_threshold: Duration::from_secs(30),
-        },
-    )?;
+    let name = names::stream_of(js, kind())?;
     let mut hops = Vec::new();
-    loop {
-        let round: Vec<bus::Message> = sub.round()?.collect();
-        if round.is_empty() {
-            break;
-        }
-        let read = round.iter().filter_map(|m| serde_json::from_slice::<Value>(&m.data).ok());
-        hops.extend(read.filter(shown_to_the_public));
-        if hops.len() >= READ_MAX {
-            break;
+    for filter in names::here().filters(kind()) {
+        let filter = filter.replace('>', &key);
+        let sub = js.pull_ephemeral(
+            name,
+            &bus::EphemeralConfig {
+                filter: &filter,
+                start_seq: Some(1),
+                inactive_threshold: Duration::from_secs(30),
+            },
+        )?;
+        loop {
+            let round: Vec<bus::Message> = sub.round()?.collect();
+            if round.is_empty() {
+                break;
+            }
+            let read = round.iter().filter_map(|m| serde_json::from_slice::<Value>(&m.data).ok());
+            hops.extend(read.filter(shown_to_the_public));
+            if hops.len() >= READ_MAX {
+                break;
+            }
         }
     }
     hops.sort_by_key(|h| h["start_us"].as_u64().unwrap_or(0));
@@ -3563,47 +3578,48 @@ pub fn search(js: &bus::JetStream, needle: &str, limit: usize, window: u64) -> R
     if needle.is_empty() {
         return Err("nothing to search for".into());
     }
-    let (name, root) = names();
+    let name = names::stream_of(js, kind())?;
     let state = js.stream_state(name)?;
     if state.messages == 0 {
         return Ok((Vec::new(), 0));
     }
     let window = window.clamp(1, SEARCH_WINDOW);
     let start = state.last_seq.saturating_sub(window - 1).max(state.first_seq).max(1);
-    let filter = format!("{root}.>");
-    let sub = js.pull_ephemeral(
-        name,
-        &bus::EphemeralConfig {
-            filter: &filter,
-            start_seq: Some(start),
-            inactive_threshold: Duration::from_secs(30),
-        },
-    )?;
     // JSON escapes a quote or a backslash, so the bytes cannot show those.
     let quick = !needle.contains(['"', '\\']);
     let mut found: HashMap<String, (u64, Value)> = HashMap::new();
     let mut scanned = 0u64;
-    loop {
-        let round: Vec<bus::Message> = sub.round()?.collect();
-        if round.is_empty() {
-            break;
-        }
-        for m in &round {
-            scanned += 1;
-            if quick && !contains(&m.data, needle.as_bytes()) {
-                continue;
+    for filter in names::here().filters(kind()) {
+        let sub = js.pull_ephemeral(
+            name,
+            &bus::EphemeralConfig {
+                filter: &filter,
+                start_seq: Some(start),
+                inactive_threshold: Duration::from_secs(30),
+            },
+        )?;
+        loop {
+            let round: Vec<bus::Message> = sub.round()?.collect();
+            if round.is_empty() {
+                break;
             }
-            let Ok(hop) = serde_json::from_slice::<Value>(&m.data) else { continue };
-            if !shown_to_the_public(&hop) || !mentions(&hop, needle) {
-                continue;
+            for m in &round {
+                scanned += 1;
+                if quick && !contains(&m.data, needle.as_bytes()) {
+                    continue;
+                }
+                let Ok(hop) = serde_json::from_slice::<Value>(&m.data) else { continue };
+                if !shown_to_the_public(&hop) || !mentions(&hop, needle) {
+                    continue;
+                }
+                let seq = m.delivery().map(|d| d.stream_seq).unwrap_or(0);
+                let trace = hop["trace_id"].as_str().unwrap_or_default().to_string();
+                // forward through the stream: the later match is the newer one
+                found.insert(trace, (seq, hop));
             }
-            let seq = m.delivery().map(|d| d.stream_seq).unwrap_or(0);
-            let trace = hop["trace_id"].as_str().unwrap_or_default().to_string();
-            // forward through the stream: the later match is the newer one
-            found.insert(trace, (seq, hop));
-        }
-        if scanned >= window {
-            break;
+            if scanned >= window {
+                break;
+            }
         }
     }
     let mut hits: Vec<(u64, Value)> = found.into_values().collect();

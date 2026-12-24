@@ -41,7 +41,46 @@ pub(crate) fn topology_json(registry: &Registry) -> Value {
             Kind::Detect => detects.push(entry),
         }
     }
+    drop(reg);
+    // the instance names are the operator's, as a partition's holder is
+    if !public::on() {
+        say_holders(&mut connectors, &mut detects);
+    }
     json!({ "flows": flows, "connectors": connectors, "detects": detects })
+}
+
+/// Give each unit that stands by `held_by`, the instance that holds its
+/// lease, read from the lease's value. A unit that runs leaves it out, and so
+/// does an answer the bus does not give within a second.
+fn say_holders(connectors: &mut [Value], detects: &mut [Value]) {
+    let stands_by = |unit: &Value| unit["status"].as_str().is_some_and(|s| s.starts_with("standby"));
+    let name = |unit: &Value| unit["name"].as_str().unwrap_or_default().to_string();
+    let mut waiting: Vec<(&mut Value, String)> = Vec::new();
+    for unit in connectors.iter_mut().filter(|unit| stands_by(unit)) {
+        let key = connectors::dlq_unit_token(&name(unit));
+        waiting.push((unit, key));
+    }
+    for unit in detects.iter_mut().filter(|unit| stands_by(unit)) {
+        let key = vejas_connector::lease::unit_key(&name(unit));
+        waiting.push((unit, key));
+    }
+    if waiting.is_empty() {
+        return;
+    }
+    let url = env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into());
+    let keys: Vec<String> = waiting.iter().map(|(_, key)| key.clone()).collect();
+    // a thread of its own: a frozen server answers in many seconds, and the
+    // topology does not wait for it
+    let (said, heard) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let Ok(leases) = bus::connect(&url).and_then(|nc| nc.jetstream().open_key_value(&vejas_connector::names::here().leases)) else { return };
+        let holder = |key: &String| leases.get(key).ok().flatten().map(|id| String::from_utf8_lossy(&id).into_owned());
+        let _ = said.send(keys.iter().map(holder).collect::<Vec<_>>());
+    });
+    let Ok(holders) = heard.recv_timeout(Duration::from_secs(1)) else { return };
+    for ((unit, _), holder) in waiting.into_iter().zip(holders) {
+        unit["held_by"] = json!(holder);
+    }
 }
 
 /// A kafka-in unit in the topology (ADR-0044, point 6): its topic, and per
@@ -73,7 +112,7 @@ pub(crate) fn kafka_topology(k: &metrics::Kafka, me: &str, public: bool) -> Valu
 /// Connector instances (manifests), for the graph: name, driver, kind, in/out.
 pub(crate) fn connector_graph(root: &Path) -> Vec<Value> {
     let mut out = Vec::new();
-    let subj_root = env::var("VEJAS_SUBJECT_ROOT").unwrap_or_else(|_| "vx".into());
+    let subj_root = vejas_connector::names::here().root.clone();
     let scan = |dir: PathBuf, list: &mut Vec<Value>| {
         let Ok(entries) = fs::read_dir(&dir) else { return };
         for e in entries.flatten() {

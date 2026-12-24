@@ -111,7 +111,7 @@ fn units_that_read_the_same_durable_are_not_loaded() {
 }
 
 #[test]
-fn a_stop_waits_for_the_last_snapshots_owed_and_no_longer_than_its_bound() {
+fn a_stop_waits_for_what_owes_its_end_and_no_longer_than_its_bound() {
     let slow = Owing::new("detect:slow");
     let quick = Owing::new("detect:quick");
     thread::spawn(move || {
@@ -119,12 +119,28 @@ fn a_stop_waits_for_the_last_snapshots_owed_and_no_longer_than_its_bound() {
         drop(quick);
     });
     let t0 = Instant::now();
-    assert_eq!(snapshots_owed_by(t0 + Duration::from_millis(400)), vec!["detect:slow".to_string()]);
+    assert_eq!(ends_owed_by(t0 + Duration::from_millis(400)), vec!["detect:slow".to_string()]);
     assert!(t0.elapsed() >= Duration::from_millis(400));
     drop(slow);
     let t0 = Instant::now();
-    assert!(snapshots_owed_by(t0 + Duration::from_secs(5)).is_empty());
+    assert!(ends_owed_by(t0 + Duration::from_secs(5)).is_empty());
     assert!(t0.elapsed() < Duration::from_millis(100));
+}
+
+#[test]
+fn a_stop_waits_as_long_as_vejas_stop_secs_says() {
+    let of = |set: &str| stop_wait_from(Some(set.to_string()));
+    assert_eq!(stop_wait_from(None), Ok(Duration::from_secs(5)));
+    assert_eq!(of("1"), Ok(Duration::from_secs(1)));
+    assert_eq!(of(" 600 "), Ok(Duration::from_secs(600)));
+    for bad in ["0", "601", "1.5", "-1", "30s", ""] {
+        assert!(of(bad).is_err_and(|why| why.contains("VEJAS_STOP_SECS")), "{bad:?}");
+    }
+    assert_eq!(
+        cut_at_stop("flow:pay", 5),
+        "[vejas] flow:pay: not ended 5 s after the stop (VEJAS_STOP_SECS): the message it runs is run again at the next start"
+    );
+    assert!(cut_at_stop("detect:fraud", 5).contains("no last snapshot"));
 }
 
 #[test]

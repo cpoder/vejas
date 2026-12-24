@@ -11,6 +11,34 @@ spike-then-decide per broker (ADRs 0022, 0023, 0025, 0026, 0027):
 | **IBM MQ** | First-class transactional binary | The no-loss guarantee is an *ordering*: MQGET under syncpoint → bus pub-ack → MQCMIT, in one process. Hand-declared MQI FFI, `dlopen` at runtime — builds with no MQ installed. MQCSP user/password auth. Verified live against a real queue manager: ordered drain, sink, and a bus-outage backout with zero loss. |
 | **Pulsar** | Deferred, documented | The client crate imposes tokio + OpenSSL as hard deps and ~233 crates — the highest cost of the wave for the least established demand. The build path is written down for when a real user asks (ADR-0027). |
 
+## MQTT: the session and its id
+
+- **The session.** `mqtt-in` connects with a session the broker keeps under
+  its client id, `CLIENT_ID` or `vejas-<unit>`. What is published at QoS 1
+  while the source is away waits there, up to the broker's own bounds
+  (mosquitto: `max_queued_messages`, 1000 by default), and comes when it is
+  back. A session also keeps the subscriptions of an earlier `TOPIC`: their
+  messages are acknowledged and not published, and the log says so once. A
+  new `CLIENT_ID` makes a new session, and leaves the old one to the broker's
+  expiry.
+- **Retained messages.** A message the broker keeps for new subscribers comes
+  again each time the source connects. It has the header
+  `mqtt-retained: true`, so a flow can tell it from a new one.
+- **Headers.** Each message has `mqtt-topic`, the topic it came on: with
+  `TOPIC = "sensors/+/temp"`, a flow reads which sensor spoke in
+  `envelope.headers`. A sink sends these headers on only when a flow sets
+  them.
+- **Large messages.** One larger than the bus takes (`max_payload`) is a dead
+  letter with its topic, its size and its beginning. It cannot be replayed.
+- **A broker that is gone.** The source connects again when a ping, sent after
+  half of `KEEPALIVE_SECS` with nothing else to send, has no answer for 10 s.
+  After 10 s without a session, `/topology` shows why as the unit's last
+  error, until the broker answers its subscription.
+- **Cluster.** `mqtt-in` runs on one instance at a time. `mqtt-out` runs on
+  every instance, each with the client id `<client id>-<instance>`: a broker
+  closes a connection when another takes its id. Two deployments that share a
+  broker need ids of their own.
+
 Operational notes that matter:
 
 - **Singleton because order** (MQ and AMQP sources): instances contend

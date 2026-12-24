@@ -87,7 +87,9 @@ use std::time::{Duration, Instant};
 use crate::bus::{self, KvWrite};
 
 /// The bucket, as ADR-0020 named it.
-pub const BUCKET: &str = "VEJAS_LEASES";
+fn bucket_name() -> &'static str {
+    &crate::names::here().leases
+}
 
 /// How often an instance tries again to take what is free: a stand-by's
 /// retry, which ADR-0020 keeps at one second, without a knob.
@@ -210,9 +212,10 @@ impl Bucket {
     /// bucket stands by and tries again, as [`stand_by`] does for a
     /// singleton: it never runs without its lease.
     pub fn open(js: &bus::JetStream, who: &str) -> Result<Bucket, String> {
+        let name = bucket_name();
         let wanted = ttl();
         let kv = js.try_key_value(&bus::KvConfig {
-            bucket: BUCKET.to_string(),
+            bucket: bucket_name().to_string(),
             max_age: wanted,
             history: 1,
             ..Default::default()
@@ -228,7 +231,7 @@ impl Bucket {
         if age.is_zero() {
             SAID.get_or_init(|| {
                 eprintln!(
-                    "[{who}] ERROR: the lease bucket {BUCKET} has no max_age, so a lease whose holder crashed never ages out and no stand-by takes its unit over. Give it one (nats kv edit {BUCKET} --ttl {}s), or delete the bucket and an instance makes it again",
+                    "[{who}] ERROR: the lease bucket {name} has no max_age, so a lease whose holder crashed never ages out and no stand-by takes its unit over. Give it one (nats kv edit {name} --ttl {}s), or delete the bucket and an instance makes it again",
                     wanted.as_secs()
                 )
             });
@@ -237,7 +240,7 @@ impl Bucket {
         if age != wanted {
             SAID.get_or_init(|| {
                 eprintln!(
-                    "[{who}] lease bucket {BUCKET}: its TTL is {:.0} s and VEJAS_LEASE_TTL_SECS says {:.0} s; the bucket's holds, and every instance renews at its pace",
+                    "[{who}] lease bucket {name}: its TTL is {:.0} s and VEJAS_LEASE_TTL_SECS says {:.0} s; the bucket's holds, and every instance renews at its pace",
                     age.as_secs_f64(),
                     wanted.as_secs_f64()
                 )
@@ -251,7 +254,8 @@ impl Bucket {
     /// instance holds is taken by none until the bucket is made again. False
     /// when the server cannot say.
     fn gone(&self) -> bool {
-        matches!(self.js.stream_state_if_any(&format!("KV_{BUCKET}")), Ok(None))
+        let name = bucket_name();
+        matches!(self.js.stream_state_if_any(&format!("KV_{name}")), Ok(None))
     }
 }
 
@@ -264,9 +268,10 @@ static SAID_SHORT: OnceLock<()> = OnceLock::new();
 /// fifth is too short, and TTLs are whole seconds. Not refused: the tests run
 /// there.
 fn short_ttl(ttl: Duration) -> Option<String> {
+    let name = bucket_name();
     (ttl < Duration::from_secs(4)).then(|| {
         format!(
-            "lease bucket {BUCKET}: its TTL is {:.0} s, under 4 s. A holder cut off from the bus stops {:.1} s before its key can age out, and its unit may take 0.7 s to stop, so it can run a moment past its key. Use a TTL of 4 s or more",
+            "lease bucket {name}: its TTL is {:.0} s, under 4 s. A holder cut off from the bus stops {:.1} s before its key can age out, and its unit may take 0.7 s to stop, so it can run a moment past its key. Use a TTL of 4 s or more",
             ttl.as_secs_f64(),
             (ttl / 5).as_secs_f64()
         )
@@ -319,6 +324,7 @@ fn stand_by_as(
 /// and no cluster is declared, so that the singleton runs unleased; None if
 /// `alive` goes false first.
 fn open_for(js: &bus::JetStream, key: &str, who: &str, clustered: bool, alive: impl Fn() -> bool) -> Option<Option<Bucket>> {
+    let name = bucket_name();
     // from the first try: on a frozen server that one alone takes 20 s
     let first_try = Instant::now();
     let mut failing = false;
@@ -332,7 +338,7 @@ fn open_for(js: &bus::JetStream, key: &str, who: &str, clustered: bool, alive: i
                 if !failing {
                     failing = true;
                     eprintln!(
-                        "[{who}] lease {key}: the bucket {BUCKET} cannot be opened ({e}); in a cluster a singleton never runs without its lease, so it stands by and tries again every second"
+                        "[{who}] lease {key}: the bucket {name} cannot be opened ({e}); in a cluster a singleton never runs without its lease, so it stands by and tries again every second"
                     );
                 }
                 let again = Instant::now() + RETRY;
@@ -353,7 +359,7 @@ fn open_for(js: &bus::JetStream, key: &str, who: &str, clustered: bool, alive: i
     };
     if failing {
         eprintln!(
-            "[{who}] lease {key}: the bucket {BUCKET} opened after {:.0} s; it stands by for the lease",
+            "[{who}] lease {key}: the bucket {name} opened after {:.0} s; it stands by for the lease",
             first_try.elapsed().as_secs_f64()
         );
     }
@@ -375,6 +381,7 @@ enum Acquired {
 /// gone, ends the wait ([`Acquired::Gone`]): deleted while no instance held
 /// the key, it is made again by none of them otherwise.
 fn take_as(bucket: &Bucket, key: &str, who: &str, id: &str, alive: impl Fn() -> bool) -> Acquired {
+    let name = bucket_name();
     let share = Share::start(bucket, Keys::One(key.to_string()), who, id);
     let mut looked = Instant::now().checked_sub(RETRY).unwrap_or_else(Instant::now);
     loop {
@@ -392,7 +399,7 @@ fn take_as(bucket: &Bucket, key: &str, who: &str, id: &str, alive: impl Fn() -> 
             looked = Instant::now();
             if bucket.gone() {
                 eprintln!(
-                    "[{who}] lease {key}: the bucket {BUCKET} is gone, so no instance can take the lease: it is made again"
+                    "[{who}] lease {key}: the bucket {name} is gone, so no instance can take the lease: it is made again"
                 );
                 return Acquired::Gone;
             }
@@ -1946,7 +1953,7 @@ mod tests {
     fn bucket_at(url: &str, secs: u64) -> Bucket {
         let js = bus::connect(url).unwrap().jetstream();
         let made = js.key_value(&bus::KvConfig {
-            bucket: BUCKET.into(),
+            bucket: bucket_name().into(),
             max_age: Duration::from_secs(secs),
             history: 1,
             ..Default::default()
@@ -2014,6 +2021,7 @@ mod tests {
     #[test]
     #[ignore]
     fn each_holding_of_a_key_has_a_name_of_its_own() {
+        let name = bucket_name();
         let server = Server::start();
         let bucket = bucket(&server, 2);
         let a = acquire_as(&bucket, "unit_t", "test", "A", || true).expect("A holds it");
@@ -2026,7 +2034,7 @@ mod tests {
         assert_ne!(b.holding(), first);
         drop(b);
         let js = bus::connect(&server.url()).unwrap().jetstream();
-        js.delete_stream(&format!("KV_{BUCKET}")).expect("the bucket deleted");
+        js.delete_stream(&format!("KV_{name}")).expect("the bucket deleted");
         let again = bucket_at(&server.url(), 2);
         let c = acquire_as(&again, "unit_t", "test", "A", || true).expect("A holds it in the bucket made again");
         let revision = |name: &str| name.split('-').next().unwrap().to_string();
@@ -2059,6 +2067,7 @@ mod tests {
     #[test]
     #[ignore]
     fn a_bucket_deleted_while_no_one_holds_the_key_is_made_again() {
+        let name = bucket_name();
         let server = Server::start();
         let bucket = bucket(&server, 2);
         let js = bus::connect(&server.url()).unwrap().jetstream();
@@ -2070,7 +2079,7 @@ mod tests {
             let _ = tx.send(matches!(take_as(&waiting, "unit_g", "test", "B", || true), Acquired::Gone));
         });
         thread::sleep(Duration::from_millis(500));
-        js.delete_stream(&format!("KV_{BUCKET}")).expect("the bucket deleted");
+        js.delete_stream(&format!("KV_{name}")).expect("the bucket deleted");
         assert!(rx.recv_timeout(Duration::from_secs(10)).expect("the wait ends"), "it ends on the bucket gone");
         let (tx, rx) = mpsc::channel();
         thread::spawn(move || {

@@ -15,7 +15,6 @@ use std::future::Future;
 
 use tokio::sync::{watch, Semaphore};
 use vejas_connector::lease::Held;
-use vejas_connector::offsets::OFFSET_BUCKET;
 use vejas_connector::HopEvent;
 
 use super::log::{self, Commit, Log, Place};
@@ -233,8 +232,9 @@ pub(super) async fn run(unit: Arc<Unit>, held: Held, mut stop: watch::Receiver<b
         task.asked = Instant::now();
         let held = match task.read_commit().await {
             Ok(Commit::Unreadable(value)) => format!(
-                "its commit {} in {OFFSET_BUCKET} is {value:?}, no offset: put the next offset to read there, a whole number",
-                task.unit.offset_key(task.held.part)
+                "its commit {} in {} is {value:?}, no offset: put the next offset to read there, a whole number",
+                task.unit.offset_key(task.held.part),
+                vejas_connector::names::here().offsets
             ),
             Ok(commit) => break commit,
             Err(e) => format!("its commit cannot be read: {e}"),
@@ -412,7 +412,8 @@ pub(super) async fn run(unit: Arc<Unit>, held: Held, mut stop: watch::Receiver<b
 /// does not step past the batch by itself, so the line says how to go on.
 fn stopped_below(next: i64, high_watermark: i64, key: &str) -> String {
     format!(
-        "stopped at offset {next}, below its high watermark {high_watermark}: the broker answers from a batch before it, one it cannot read and dead-lettered, and sends nothing from {next} on, even at the largest fetch. The partition stays there. To go on, stop the unit, set {key} in VEJAS_OFFSETS to the first offset after that batch (the first offset of the partition's next segment on the broker), and start the unit again"
+        "stopped at offset {next}, below its high watermark {high_watermark}: the broker answers from a batch before it, one it cannot read and dead-lettered, and sends nothing from {next} on, even at the largest fetch. The partition stays there. To go on, stop the unit, set {key} in {} to the first offset after that batch (the first offset of the partition's next segment on the broker), and start the unit again",
+        vejas_connector::names::here().offsets
     )
 }
 

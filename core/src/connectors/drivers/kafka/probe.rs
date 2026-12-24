@@ -8,7 +8,7 @@
 use rskafka::client::partition::{OffsetAt, UnknownTopicHandling};
 use rskafka::client::Client;
 use vejas_connector::bus;
-use vejas_connector::offsets::OFFSET_BUCKET;
+use vejas_connector::names;
 
 use super::log::{self, Commit, Log, Other};
 use super::partition::{restart, Restart};
@@ -52,10 +52,11 @@ pub(super) fn probe(ctx: &Ctx) -> Result<String, String> {
 /// Each partition's commit, as the unit reads it. A bucket not made yet
 /// holds none, and the probe makes none.
 fn commits(ctx: &Ctx, keys: &str, parts: u32) -> Result<Vec<Commit>, String> {
-    let kv = match bus::connect(&ctx.nats_url)?.jetstream().open_key_value(OFFSET_BUCKET) {
+    let bucket = &names::here().offsets;
+    let kv = match bus::connect(&ctx.nats_url)?.jetstream().open_key_value(bucket) {
         Ok(kv) => kv,
         Err(e) if e.contains("not found") => return Ok(vec![Commit::None; parts as usize]),
-        Err(e) => return Err(format!("the commits cannot be read: {OFFSET_BUCKET} cannot be opened: {e}")),
+        Err(e) => return Err(format!("the commits cannot be read: {bucket} cannot be opened: {e}")),
     };
     (0..parts)
         .map(|part| {

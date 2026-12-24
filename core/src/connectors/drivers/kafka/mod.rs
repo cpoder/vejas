@@ -111,8 +111,7 @@ use rskafka::client::Client;
 use serde_json::{json, Value};
 use tokio::sync::{watch, Semaphore};
 use vejas_connector::lease::{self, Held, Share};
-use vejas_connector::offsets::OFFSET_BUCKET;
-use vejas_connector::{bus, HopEvent, Host};
+use vejas_connector::{bus, carry, names, HopEvent, Host};
 
 use crate::connectors::{Ctx, Driver};
 use crate::metrics;
@@ -368,6 +367,7 @@ fn unmade(brokers: &str, e: &rskafka::client::error::Error) -> (String, bool) {
 }
 
 fn run(ctx: &Ctx) -> Result<(), String> {
+    let bucket = &names::here().offsets;
     let settings = Settings::read(ctx)?;
     metrics::kafka_run(&ctx.name, false, &settings.topic);
     let decode_bytes = decode_bytes()?;
@@ -376,8 +376,9 @@ fn run(ctx: &Ctx) -> Result<(), String> {
     let js = ctx.jetstream()?;
     // no unleased mode, no offset without its store (decision 7)
     let offsets = js
-        .try_key_value(&bus::KvConfig { bucket: OFFSET_BUCKET.to_string(), history: 1, ..Default::default() })
-        .map_err(|e| format!("kafka-in keeps its offsets in {OFFSET_BUCKET}, which cannot be opened: {e}"))?;
+        .try_key_value(&bus::KvConfig { bucket: bucket.clone(), history: 1, ..Default::default() })
+        .map_err(|e| format!("kafka-in keeps its offsets in {bucket}, which cannot be opened: {e}"))?;
+    carry::kv(&bus.jetstream(), &offsets, bucket)?;
     let bucket = lease::Bucket::open(&js, "vejas")
         .map_err(|e| format!("kafka-in shares the topic's partitions under leases, and their bucket cannot be opened: {e}"))?;
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string())?;
@@ -545,7 +546,7 @@ impl FirstStarts<'_> {
                 }
                 continue;
             };
-            let kept_json: Value = serde_json::from_slice(&kept.value).map_err(|e| format!("{key} in {OFFSET_BUCKET} is unreadable: {e}"))?;
+            let kept_json: Value = serde_json::from_slice(&kept.value).map_err(|e| format!("{key} in {} is unreadable: {e}", names::here().offsets))?;
             let latest = kept_json["latest"]
                 .as_object()
                 .map(|o| o.iter().filter_map(|(p, at)| Some((p.parse().ok()?, at.as_i64()?))).collect())
@@ -571,7 +572,7 @@ impl FirstStarts<'_> {
                 }
             }
         }
-        Err(format!("{key} in {OFFSET_BUCKET} can be neither made nor read"))
+        Err(format!("{key} in {} can be neither made nor read", names::here().offsets))
     }
 
     fn written(&self, first: &FirstStart, log: &Log) -> String {
@@ -748,7 +749,8 @@ fn settle(unit: &Unit, held: Held, exit: Exit) {
 /// The first of the unit's buckets that the server says it has no more: a
 /// bus that came back empty lost them. None when it cannot say.
 fn bucket_gone(js: &bus::JetStream) -> Option<&'static str> {
-    [lease::BUCKET, OFFSET_BUCKET].into_iter().find(|bucket| matches!(js.stream_state_if_any(&format!("KV_{bucket}")), Ok(None)))
+    let names = names::here();
+    [&names.leases, &names.offsets].into_iter().find(|bucket| matches!(js.stream_state_if_any(&format!("KV_{bucket}")), Ok(None))).map(String::as_str)
 }
 
 /// Why a run ends when the broker names another log than the one it reads.

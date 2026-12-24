@@ -45,10 +45,10 @@ pub use process::{started_with_open_files, stop_commands, with_started_limits, w
 pub use slot::Slot;
 pub use snapshots::{
     furthest_seq, open_state_store, snapshot_get, snapshot_heads, snapshot_object, snapshot_prune, snapshot_put, Head, Position,
-    Snapshot, DETECT_STATE_BUCKET,
+    Snapshot,
 };
 pub use vejas_connector::clock::iso8601_utc;
-pub use vejas_connector::dlq::{dlq_unit_token, emit_to_dlq, ensure_dlq_stream, to_dlq, to_dlq_once, DLQ_STREAM};
+pub use vejas_connector::dlq::{dlq_unit_token, emit_to_dlq, ensure_dlq_stream, to_dlq, to_dlq_once};
 pub use vejas_connector::pull::{ack_wait, fetch_round, hydrate_recent_with, subject_matches};
 pub use vejas_connector::trace_preview;
 
@@ -62,7 +62,7 @@ pub use vejas_connector::trace_preview;
 pub(crate) fn ensure_stream(nc: &vejas_connector::bus::Bus, root: &str) {
     use vejas_connector::bus;
     static TRIED: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
-    let name = std::env::var("VEJAS_STREAM").unwrap_or_else(|_| "VEJAS".into());
+    let name = vejas_connector::names::here().stream.clone();
     if nc.has_stream(&name) {
         return;
     }
