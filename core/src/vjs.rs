@@ -5434,7 +5434,7 @@ HEADERS = {Authorization: f"Bearer {secret("orders/token")}"}
         map.insert("a/b".to_string(), "s3cret".to_string());
         let store = std::sync::Arc::new(MapStore(map));
         let shadow = std::sync::Arc::new(crate::secrets::RedactedStore::new(store));
-        let prog = parse("v = secret(\"a/b\")\nemit \"o\", {v: v, up: upper(v)}\n").unwrap();
+        let prog = parse("v = secret(\"a/b\")\nemit \"vx.o\", {v: v, up: upper(v)}\n").unwrap();
         let mut engine = Engine::with_secrets(std::env::temp_dir(), "default".into(), shadow.clone());
         let ctx = run(&prog, &json!({}), &mut engine).unwrap();
         let shown = serde_json::to_string(&ctx.emits).unwrap() + &format!("{:?}", ctx.vars);
