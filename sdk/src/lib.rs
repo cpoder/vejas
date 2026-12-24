@@ -183,4 +183,14 @@ mod tests {
         assert_eq!(cfg.headers(), vec![("Authorization".to_string(), "Bearer x".to_string())]);
         assert!(Config::default().headers().is_empty());
     }
+
+    /// A number that was computed, an average for one, has up to 17 digits:
+    /// what reads a payload and writes it again keeps each of them.
+    #[test]
+    fn a_number_is_written_as_it_was_read() {
+        for number in ["61.236000000000004", "57.928000000000004", "0.30000000000000004", "1.7976931348623157e+308", "-2.5", "42"] {
+            let read: Value = serde_json::from_str(&format!(r#"{{"v":{number}}}"#)).unwrap();
+            assert_eq!(read.to_string(), format!(r#"{{"v":{number}}}"#));
+        }
+    }
 }

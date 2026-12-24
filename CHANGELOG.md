@@ -297,6 +297,9 @@ the demo, of the book and of the e2e suites give the results they gave.
   version.** One of the unit's version is restored. One of another version is
   not, and the unit starts after it: a rule edited, then put back as it was,
   reads and raises nothing again. A snapshot of the stream as it is now comes
+- **A number keeps each of its digits**, in a payload that is read and written
+  again and in a detect unit's snapshot: an average of `61.236000000000004`
+  held over a restart is raised as that.
   before those of another stream of its name, so a stream put back from a
   backup is read from its first message by one start, and the next ones go on
   from its snapshot. A snapshot that 0.8.0 took after those of this release,

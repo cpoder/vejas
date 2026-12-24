@@ -271,23 +271,26 @@ fn an_alert_is_named_by_its_message_and_what_it_says() {
 /// order is the engine's: a restore can change it, and no id says it.
 #[test]
 fn a_message_read_again_after_a_snapshot_raises_the_same_alerts() {
-    const RULES: &str = "event Order:\n    id: str\n    shop: str\n\nevent Ack:\n    id: str\n\n\
-            stream PerShop = Order\n    .partition_by(shop)\n    .window(1m)\n    .aggregate(shop: last(shop), n: count())\n    .emit(shop: shop, n: n)\n\n\
+    const RULES: &str = "event Order:\n    id: str\n    shop: str\n    amount: float\n\nevent Ack:\n    id: str\n\n\
+            stream PerShop = Order\n    .partition_by(shop)\n    .window(1m)\n    .aggregate(shop: last(shop), n: count(), mean: avg(amount))\n    .emit(shop: shop, n: n, mean: mean)\n\n\
+            stream Mean = PerShop as p\n    -> Ack as a\n    .within(2h)\n    .emit(shop: p.shop, mean: p.mean)\n\n\
             pattern Unacked =\n    Order as o\n    -> NOT Ack where id == o.id\n    within 2m\n    partition by id\n\n\
             stream Late = Unacked\n    .emit(late: o.id)\n\n\
             stream Acked = Order as o\n    -> Ack where id == o.id as a\n    .within(10m)\n    .emit(acked: a.id)\n";
     // 120 orders over 40 shops, ten at each instant, 30 of them twice; an ack
     // for every third id, then an order again under each of those, the last
     // first; an order an hour later, which ends every window at once, and an
-    // ack, which ends every wait
+    // ack, which ends every wait and follows every average
     let t0 = 1_790_000_000_000i64;
-    let order = |id: String, shop: usize| json!({"id": id, "shop": format!("s{shop}")}).to_string();
+    let order = |id: String, shop: usize, n: usize| {
+        json!({"id": id, "shop": format!("s{shop}"), "amount": (n * 1_013 % 10_000) as f64 / 100.0}).to_string()
+    };
     let mut messages: Vec<(&str, String, i64)> = (0..120)
-        .map(|i| ("Order", order(format!("o{}", i % 90), i % 40), t0 + (i as i64 / 10) * 100))
+        .map(|i| ("Order", order(format!("o{}", i % 90), i % 40, i), t0 + (i as i64 / 10) * 100))
         .collect();
     messages.extend((0..90).step_by(3).map(|i| ("Ack", json!({"id": format!("o{i}")}).to_string(), t0 + 30_000)));
-    messages.extend((0..90).step_by(3).rev().zip(0..).map(|(i, n)| ("Order", order(format!("o{i}"), i % 40), t0 + 31_000 + n * 100)));
-    messages.push(("Order", order("last".into(), 0), t0 + 3_600_000));
+    messages.extend((0..90).step_by(3).rev().zip(0..).map(|(i, n)| ("Order", order(format!("o{i}"), i % 40, 200 + i), t0 + 31_000 + n * 100)));
+    messages.push(("Order", order("last".into(), 0, 0), t0 + 3_600_000));
     messages.push(("Ack", json!({"id": "none"}).to_string(), t0 + 3_600_000));
 
     // the ids of the alerts that each message from `from` on raises, sorted
@@ -311,7 +314,7 @@ fn a_message_read_again_after_a_snapshot_raises_the_same_alerts() {
     };
     let straight = ids(&mut varpulis_engine::Program::compile(RULES).unwrap(), 0, &mut keep);
     assert_eq!(straight[120].len(), 2, "an ack of an order placed twice: two alerts that say the same");
-    assert_eq!((straight[180].len(), straight[181].len()), (40, 110), "every shop's window, and every order not acked");
+    assert_eq!((straight[180].len(), straight[181].len()), (40, 150), "every shop's window, then every average and every order not acked");
     let all: std::collections::HashSet<&String> = straight.iter().flatten().collect();
     assert_eq!(all.len(), straight.iter().flatten().count(), "no two alerts have one id");
 
