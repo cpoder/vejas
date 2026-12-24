@@ -307,6 +307,33 @@ the demo, of the book and of the e2e suites give the results they gave.
   another root sets `VEJAS_SUBJECT_ROOT` for `vjs-check` and `vpl-check`.
 - `vjs-check` and the unit's log warn of an `emit` that the flow's own
   `source` matches.
+- **Breaking: VejasScript refuses what it would read in part.** A flow, a
+  service or a connector manifest with one of these does not load, and the
+  error names the line and what to write:
+  - something after the value of an f-string's hole: `{total:.2f}`,
+    `{first last}`, `{a if b else c}`;
+  - `??` with a comparison or arithmetic on its right, or a comparison on its
+    left, without parentheses: write `(a ?? 0) > 5` or `a ?? (0 > 5)`;
+  - two comparisons in a row: write `0 < x and x < 10`;
+  - a second `else:`, or an `elif` after the `else:`;
+  - a second `source`, `api`, `tool` or `driver` line;
+  - a constant written twice, or a key written twice in one document;
+  - an argument named `event` in an `invoke`: write `order: event`.
+
+  To find them, run `vejas-runtime vjs-check <file>` on each `.vjs` of the
+  project before the upgrade.
+- **Breaking: two readings give another value.** `not` takes the whole
+  comparison (`not x in LIST` is `not (x in LIST)`, `not a == b` is
+  `not (a == b)`, `not a ?? b` is `not (a ?? b)`). `[]` and a filter on a list
+  of lists go one level in: `orders[].lines[].sku` is the list of the skus.
+  Write `(not x) in LIST` where that was meant.
+- The constants of a file are set before its first line runs, so one used
+  above its line has its value and an event's field of that name does not
+  take its place. An `invoke` never writes over a constant of the file that
+  calls it.
+- **Breaking: a run fails on a field set in a value that has none**
+  (`customer.email = x` where `customer` is a text, a number, a boolean or a
+  list), and on an index that is a boolean, a list or a doc (`orders[x]`).
 - **Breaking, the connector crate: `Ctx::subject` gives a `Result`**, and
   `Ctx::filter` is its twin for what a sink reads. `vejas_connector::subject`
   holds the check.

@@ -66,6 +66,41 @@ Rules:
 - A connector manifest's first line is `# connector: <name>`, then `driver "<name>"` (catalog: vejas_drivers) and UPPERCASE literal config; any credential uses secret("path/key"), never a literal. A sink holds its message while its system is down, as a flow does (`WHEN_DOWN = "hold"`, the default; `ATTEMPTS`, `DELAY_MS`, `PROBE_MAX_MS`, `HEALTH_URL`), or sends it back until it is a dead letter (`WHEN_DOWN = "dead-letter"`) (ADR-0040).
 ```
 
+## How an expression is read
+
+From what binds the tightest to what binds the loosest:
+
+| | |
+|---|---|
+| `a.b`, `a?.b`, `a[..]`, `a[]`, `f(..)` | field, index, filter, projection, call |
+| `-a` | |
+| `*` `/` | |
+| `+` `-` | |
+| `==` `!=` `<` `<=` `>` `>=` `in` | two comparisons do not follow each other: write `0 < x and x < 10` |
+| `??` | with parentheses beside a comparison or arithmetic on its right, and beside a comparison on its left: `(a ?? 0) > 5` |
+| `not` | |
+| `and` | |
+| `or` | |
+
+A text that the parser does not read to its end, or that has two readings, is
+an error when the file loads, with its line and what to write. A hole of an
+f-string holds one expression.
+
+- `not` takes the whole comparison: `not country in ALLOWED` is
+  `not (country in ALLOWED)`, and `not a ?? b` is `not (a ?? b)`.
+  `not a and b` is `(not a) and b`.
+- The constants of a file (an UPPERCASE name given a literal at the top
+  level) are set before its first line runs, in the order written. An event's
+  field of that name does not take their place; it stays readable as
+  `event.NAME`. An UPPERCASE name whose value is computed is a statement, in
+  its place.
+- `[]` and a filter on a list of lists go one level in:
+  `orders[].lines[].sku` lists every sku, and `orders[].lines[qty > 1]` the
+  lines that pass. An item that is not a list stays an item.
+- `x.a = v` makes a document where `x` has no value or is null, and fails the
+  run where `x` is a text, a number, a boolean or a list. An index is a number
+  or a text; a null index finds nothing.
+
 ## Design notes
 
 - **Pure by construction** (ADR-0001): no I/O, clock, or network exists in

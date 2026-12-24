@@ -212,6 +212,10 @@ emit "vx.slack.out", {text: d.alert_text}
 ```
 
 Merge is the common case — the service extends the caller's pipeline.
+Every variable the service ends with lands in the caller's, except one that
+the calling file declares as a constant (an UPPERCASE literal at its top
+level): that one keeps the caller's value. A service reads all its arguments
+as `event`, so no argument is named `event`.
 Capture is for when you want the result as a self-contained document (to
 nest, compare, or pass on).
 
