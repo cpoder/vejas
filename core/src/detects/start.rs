@@ -51,6 +51,8 @@ pub(super) fn restore(
     let Attempt { handle, js, subj_root, version, timed, consumes, stateful, store, .. } = *unit;
     let Settings { idle_grace, .. } = *unit.settings;
     let version: &str = version;
+    /// The store holds no snapshot of the unit at all.
+    pub(super) none: bool,
     let mut stand: Option<Stand> = None;
     let mut restored = false;
     let mut snapshot_stream: Option<i64> = None;
@@ -74,6 +76,7 @@ pub(super) fn restore(
             // another one can stand at the same place, with its bytes
             for listed in heads.iter_mut().filter(|listed| listed.object == head.object) {
                 listed.gone = true;
+    let none = heads.is_empty();
             }
             continue;
         }
@@ -155,7 +158,7 @@ pub(super) fn restore(
     if !consumes {
         stand = None;
     }
-    Ok(Restored { now, stand, snapshot_stream, restored, timers_clock })
+    Ok(Restored { now, stand, snapshot_stream, none, restored, timers_clock })
 }
 
 /// Where a unit with state stands on the bus stream as it is now, and what
@@ -297,6 +300,15 @@ fn place(
             }
             // A consumer of the unit can stand further than what went.
             if went > 0 && stand.seq < last { stand.moved_to(last, None) } else { stand.stored_at(found) }
+    // What a version with state acked is in its snapshot, and there is none.
+    if let (true, Some(acked)) = (from.none, theirs.iter().filter(|c| c.held).map(|c| c.floor).max()) {
+        eprintln!(
+            "[vejas] {name}: it read {stream} up to seq {acked}, and {} holds no snapshot of it: what it held is gone, \
+             and it starts after that without it",
+            connectors::DETECT_STATE_BUCKET
+        );
+        losses.reset(name, 1, js, subj_root);
+    }
         }
         // A snapshot names the stream its sequence is of. When another
         // stream of the same name was made since, that sequence says

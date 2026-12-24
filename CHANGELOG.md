@@ -311,7 +311,8 @@ the demo, of the book and of the e2e suites give the results they gave.
   a quiet unit raised. A store that refuses a snapshot is tried again after
   `VEJAS_SNAPSHOT_SECS`, and from the second refusal in a row on `last_error`
   says it. A snapshot whose bytes are gone from the store is dropped, said on
-  the log and counted in `streams_reset`, and a store that does not answer
+  the log and counted in `streams_reset`, and so is a store that lost all the
+  snapshots of a unit that read the stream. A store that does not answer
   within 10 s starts the unit again.
 - **A dead letter that the queue refuses is tried again after 1 s, then 2, 4,
   and so on up to 30 s**, for a payload that is not an event and for an

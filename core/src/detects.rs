@@ -733,6 +733,9 @@ pub(crate) struct UnitConsumer {
     pub(crate) holding: Option<String>,
     /// The stream sequence it acked everything up to (`bus::consumer_floor`).
     pub(crate) floor: u64,
+    /// A version with state read it, and acked some of what it was given:
+    /// a snapshot of the unit holds what that left in its engine.
+    pub(crate) held: bool,
     /// When the server made it.
     created: Option<std::time::SystemTime>,
 }
@@ -746,14 +749,13 @@ pub(crate) fn unit_consumers(all: &[Value], unit: &str, durable: &str) -> Vec<Un
         .filter_map(|c| {
             let name = c["name"].as_str()?;
             let metadata = &c["config"]["metadata"];
-            let ours = match metadata["vejas_unit"].as_str() {
-                Some(of) => of == unit,
-                None => name == durable,
-            };
+            let of = metadata["vejas_unit"].as_str();
+            let ours = of.map_or(name == durable, |of| of == unit);
             ours.then(|| UnitConsumer {
                 name: name.to_string(),
                 holding: metadata["vejas_term"].as_str().map(str::to_string),
                 floor: bus::consumer_floor(c),
+                held: of.is_some() && c["ack_floor"]["consumer_seq"].as_u64().is_some_and(|acked| acked > 0),
                 created: bus::consumer_created(c),
             })
         })

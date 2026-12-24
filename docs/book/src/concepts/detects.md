@@ -300,7 +300,9 @@ held, counted in `streams_reset` (below). So a rule that is edited, then put
 back as it was, reads nothing again that the edited one read, and raises
 nothing again that it raised. A snapshot whose bytes are gone from the store
 is dropped the same way: said on the log, counted, and the unit starts after
-it. A unit of timers alone reads no stream: the last snapshot of its own
+it. So is a store that lost all of the unit's snapshots, deleted or emptied
+while the runtime was down: the unit starts after what its consumer acked,
+says so, and counts one. A unit of timers alone reads no stream: the last snapshot of its own
 version decides, and its schedule goes on from there. A **stateless**
 detection (a threshold, a filter) keeps no snapshot and resumes at its ack
 floor, as a flow does.
