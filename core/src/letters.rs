@@ -561,12 +561,13 @@ pub(crate) fn golden_from_event(root: &Path, flow_unit: &str, seq: u64) -> Resul
         .to_string();
     // the case goes into the repository: a credential of the event does not,
     // and the run it records reads the event as every shadow run does
-    let prog = vjs::parse(&fs::read_to_string(&file).map_err(|e| e.to_string())?)?;
+    let flow = versions::on_file(&file)?;
+    let prog = flow.prog.clone()?;
     let (event, hidden) = shadow_input(&event, &record::shown(), &vjs::event_reads(&prog));
     // re-run to capture the real emits (deterministic — the flow is pure),
     // with their options; the ring keeps no envelope, so the run is given an
     // empty one, as the case's run will be
-    let expect_emits = run_flow_on_input(root, &rel, &event, None)?;
+    let expect_emits = shown_emits(root, &file, &flow, &event, None)?;
     let stem = file
         .file_stem()
         .map(|s| s.to_string_lossy().to_string())

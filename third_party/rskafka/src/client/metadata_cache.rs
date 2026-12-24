@@ -109,6 +109,7 @@ mod tests {
             .into_iter()
             .flatten()
             .map(|t| MetadataResponseTopic {
+                topic_id: None,
                 name: String_(t.to_string()),
                 error: Default::default(),
                 is_internal: Default::default(),
