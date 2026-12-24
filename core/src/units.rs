@@ -1117,8 +1117,11 @@ pub(crate) fn makes_consumer(spec: &Spec) -> bool {
 pub(crate) fn unloaded(specs: &[Spec], not_running: &HashMap<PathBuf, Result<bool, String>>) -> HashMap<String, String> {
     // packages/<pkg>/<flows|connectors|detects>/<file>
     let refusal = |spec: &Spec| not_running.get(spec.path.parent()?.parent()?)?.as_ref().err();
+    // a path is taken apart only where a package does not run: the api
+    // routes are read at each request
+    let refused = if not_running.is_empty() { &[] } else { specs };
     let mut out: HashMap<String, String> =
-        specs.iter().filter_map(|spec| Some((spec.name.clone(), refusal(spec)?.clone()))).collect();
+        refused.iter().filter_map(|spec| Some((spec.name.clone(), refusal(spec)?.clone()))).collect();
     let others: Vec<Spec>;
     let specs = if out.is_empty() {
         specs
@@ -1144,14 +1147,19 @@ pub(crate) fn serving_files(root: &Path) -> Vec<(PathBuf, String)> {
     let not_running = packages_not_running(root);
     let all = scan_packages(root, &not_running);
     let refused = unloaded(&all, &not_running);
-    let refused: HashSet<&Path> =
-        all.iter().filter(|spec| refused.contains_key(&spec.name)).map(|spec| spec.path.as_path()).collect();
+    let refused: HashSet<&Path> = if refused.is_empty() {
+        HashSet::new()
+    } else {
+        all.iter().filter(|spec| refused.contains_key(&spec.name)).map(|spec| spec.path.as_path()).collect()
+    };
     let mut files = vjs_files(root);
     files.retain(|(path, _)| {
-        !path.file_name().is_some_and(|f| f.to_string_lossy().starts_with('_'))
+        let name = path.as_os_str().as_encoded_bytes().rsplit(|b| *b == std::path::MAIN_SEPARATOR as u8).next();
+        !name.is_some_and(|name| name.starts_with(b"_"))
             && !refused.contains(path.as_path())
             // flows/ or services/ of the root, or of a package
-            && !path.parent().and_then(Path::parent).is_some_and(|dir| not_running.contains_key(dir))
+            && (not_running.is_empty()
+                || !path.parent().and_then(Path::parent).is_some_and(|dir| not_running.contains_key(dir)))
     });
     files
 }
