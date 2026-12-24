@@ -1810,8 +1810,12 @@ impl Scrub {
     }
 
     /// Where a text that ends in the start of a value handed out, `PREFIX_MIN`
-    /// bytes of it or more, as it is or once its escapes are read, starts it;
-    /// the text's length when it does not.
+    /// bytes of it or more, as it is or once its escapes are read, is to end;
+    /// the text's length when it does not. A value found whole loses no part
+    /// of itself to that cut: one that ends the text and holds the start stays,
+    /// to be taken out as a value, and one that stands over the start goes
+    /// whole with it. In a text read as JSON it always goes with the cut: the
+    /// strings of the JSON may split it, and no part would be found.
     fn vault_start_at_end(&self, text: &str) -> usize {
         if !matches!(*self.vault, Vault::Values { .. }) {
             return text.len();
@@ -1820,9 +1824,26 @@ impl Scrub {
         // a cut inside a character left U+FFFD: what is before it may start a value
         let probe = text.trim_end_matches('\u{FFFD}');
         let mut at = start_in(probe.as_bytes()).unwrap_or(text.len());
-        for view in readings(probe.as_bytes()) {
+        let views = readings(probe.as_bytes());
+        for view in &views {
             if let Some(i) = start_in(&view.bytes) {
                 at = at.min(view.spans[i].0);
+            }
+        }
+        // no start: the values are not looked for
+        if at >= probe.len() {
+            return floor_boundary(text, at);
+        }
+        let mut whole = Vec::new();
+        self.vault_cuts(probe, &views, false, &mut whole);
+        if !opens_json(text) && whole.iter().any(|c| c.start <= at && c.end == probe.len()) {
+            return text.len();
+        }
+        // from the last to the first: each one that stands over `at` moves it back
+        whole.sort_unstable_by_key(|c| Reverse(c.start));
+        for c in &whole {
+            if c.start < at && at < c.end {
+                at = c.start;
             }
         }
         floor_boundary(text, at)
@@ -2032,7 +2053,7 @@ impl Scrub {
             return;
         }
         let first = text.trim_start().as_bytes().first().copied();
-        if nest < NEST_MAX && matches!(first, Some(b'{' | b'[' | b'"')) && !self.spans_json(text.as_bytes()) {
+        if nest < NEST_MAX && opens_json(text) && !self.spans_json(text.as_bytes()) {
             let text = if cut { &text[..self.vault_start_at_end(text)] } else { text };
             let whole = made_whole(text, !drop);
             let complete = match &whole {
@@ -2684,6 +2705,11 @@ fn last_closer(text: &str, views: &[View]) -> Option<usize> {
     };
     let in_views = views.iter().filter_map(|v| last(&v.bytes).map(|i| v.spans[i].0));
     in_views.chain(last(text.as_bytes())).max()
+}
+
+/// Whether a text begins as JSON does, and is read as JSON if it can be.
+fn opens_json(text: &str) -> bool {
+    matches!(text.trim_start().as_bytes().first(), Some(b'{' | b'[' | b'"'))
 }
 
 fn floor_boundary(text: &str, mut i: usize) -> usize {
@@ -5099,6 +5125,57 @@ mod tests {
         if !cut {
             assert_eq!(input_of(payload.as_bytes(), &[value]), json!({ "note": shown }), "{row}, in a payload");
         }
+    }
+
+    /// Nothing of the values is shown of `given`, which holds `mark` in them,
+    /// on each path that cuts the start of a value off the end of a text.
+    fn hidden_at_the_end(values: &[&str], given: &str, mark: &str) {
+        use base64::Engine as _;
+        let shown = Shown(Arc::new(scrub(values)));
+        let cut_json = json!({ "note": given }).to_string();
+        let cut_json = cut_json.strip_suffix("\"}").expect("a string last");
+        let encoded = base64::engine::general_purpose::STANDARD.encode(given);
+        let kept = json!({ "data_base64": encoded }).to_string();
+        let cut_key = format!("{{\"a\":1,{}", cut_json.strip_prefix("{\"note\":").expect("the key first"));
+        for (path, got) in [
+            ("error", shown.error(given)),
+            ("a cut text", shown.text(given, true)),
+            ("a JSON text cut in a string", shown.text(cut_json, true)),
+            ("an object cut in a key", shown.text(&cut_key, true)),
+            ("a cut base64 field", shown.text(&kept[..kept.len() - 2], true)),
+        ] {
+            assert!(!got.contains(mark) && !got.contains(&encoded), "{path}: {given:?} shows {got}");
+        }
+    }
+
+    #[test]
+    fn a_value_that_ends_a_text_is_taken_out_though_its_end_starts_one() {
+        let lines = ["-----BEGIN PRIVATE KEY-----", "MIIEvQz71MADEUP", "-----END PRIVATE KEY-----"];
+        for pem in [lines.join("\n"), lines.join("\r\n")] {
+            let written = pem.replace('\r', "\\r").replace('\n', "\\n");
+            for given in [format!("401: the key {pem}"), format!("401: the key {written}"), json!({ "k": pem }).to_string()] {
+                hidden_at_the_end(&[&pem], &given, "Qz71");
+            }
+            assert_eq!(Shown(Arc::new(scrub(&[&pem]))).error(&format!("401: {pem}")), "401: <secret>");
+        }
+        let hook = "https://hooks.example/T0/Qz72fQ2pL/orders";
+        hidden_at_the_end(&[hook, "orders-rw-77"], &format!("502 from {hook}"), "Qz72");
+        // a value that stands over the start of another goes whole with it
+        let (a, b, c) = ("Qz73a-first-mnop", "mnop-Qz73b-rstu", "rstu-Qz73c-last");
+        for given in [format!("k {a}-Q"), format!("k {a}-Qz73b-rstu-Qz"), format!("k {a}-Qz73b-rstu-Qz73c-last")] {
+            hidden_at_the_end(&[a, b, c], &given, "Qz73");
+        }
+        // a value that starts with its own end: whole, twice, one byte short
+        let own = "Kw7p-Qz74-Kw7p";
+        let short = &own[..own.len() - 1];
+        for given in [own.to_string(), format!("{own}{own}"), format!("{own}{short}"), short.to_string()] {
+            hidden_at_the_end(&[own], &format!("seen {given}"), "Qz74");
+            hidden_at_the_end(&[own], &format!("seen {given}\u{FFFD}"), "Qz74");
+        }
+        assert_eq!(Shown(Arc::new(scrub(&[own]))).error(&format!("seen {own}")), "seen <secret>");
+        // a quote of the value closes the string of a JSON text it is written in
+        let quoting = "Qz75\"XEED-Qz75";
+        hidden_at_the_end(&[quoting], &format!("{{\"note\":\"{quoting}"), "XEED");
     }
 
     #[test]
