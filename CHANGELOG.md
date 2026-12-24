@@ -266,6 +266,23 @@ the demo, of the book and of the e2e suites give the results they gave.
   default. Past it, the command's whole process group is killed and the
   message is answered an error. Give a command that takes longer a higher
   `TIMEOUT_MS`. A command may write its output while it reads its input.
+- **Changed: an exec source loses no record.** `exec-source` and
+  `exec-stream-source` publish each line as their command prints it. A record
+  the bus does not take is tried again, the command waiting meanwhile, and one
+  it takes at no later try is a dead letter. A line that is not UTF-8, not
+  JSON or too long is skipped, and is a failure of the unit with its start,
+  masked. A command that closed its output and runs on is stopped after 5 s.
+  An offset that is a text is committed as it is: such a command is given the
+  last record's own offset and must start after it. An offset that cannot be
+  read is an error of the unit, which is started again.
+- **Breaking: `exec-source` ends a command after `TIMEOUT_SECS`**, 1 hour by
+  default, its whole process group. Give a command that takes longer a higher
+  value.
+- **Changed: `exec-source` keeps its schedule on the bus**, as a poll does: a
+  restart waits for the unit's turn. Edit its manifest, a comment is enough,
+  to have it run at once.
+- **Breaking, the connector crate: `offsets::offset_get` and
+  `offsets::offset_put` give a `Result`.**
 - **Breaking: a sink does not start with a setting that cannot be.**
   `ATTEMPTS` and `DELAY_MS` are whole numbers, 0 or more; `PROBE_MAX_MS` and
   `TIMEOUT_MS` are whole numbers, 1 or more; `HEALTH_URL`, once filled, is
@@ -284,6 +301,33 @@ the demo, of the book and of the e2e suites give the results they gave.
   that reads one: not JSON, cut, too long or too slow. An empty body is no
   body. Time travel and the canary need `candidate`, a golden case `flow`
   and `seq`.
+- **Breaking: an `api` flow answers once.** `respond` does not end a run, and
+  a second `respond` in one run fails it: nothing it emitted leaves. One in a
+  `try` that failed is undone with the `try`. At load, a `respond` that a run
+  may reach after another is a warning, and one that follows another with
+  nothing in between is refused; `vjs-check`, the log, `vejas_write_flow`,
+  `vejas_propose` and `/file/set` give the warnings. What to change: put what
+  follows a guard under an `else`.
+- **Breaking: a `respond` status is a whole number from 200 to 599.** Anything
+  else fails the run, and a literal that is none does not load. What to
+  change: give a status for a value that may be null, as
+  `respond e.status ?? 503, {...}` does.
+- **Breaking: a run that reaches no `respond` is answered `202 {"ok": true}`**,
+  without the run's emits, and `openapi.json` says 202 for a flow that has no
+  `respond`. What to change: a caller that reads `emits` in the answer is
+  given them by a `respond`.
+- **Breaking: the `api` routes are those of the files that run.** A file of a
+  package switched off, a file whose name starts with `_` and a unit that is
+  not loaded serve no route and no tool.
+- **Breaking: a package whose `package.vjs` is not read as meant does not
+  run.** `ENABLED` is `true` or `false`; any other value, a manifest that does
+  not parse or one that cannot be read refuses the package, and its units say
+  why. What to change: write `ENABLED = true` or `ENABLED = false`.
+- **Breaking: one route, one flow.** Of two routes that match a path, a
+  literal segment wins over a parameter, from the left. Of two files with one
+  verb and one shape, the first in the order of the files keeps the route and
+  the other is refused, with the reason in `/topology` and in the log. What to
+  change: give the second file a route of its own.
 - **A dead letter keeps the message as it came.** A payload that is not UTF-8
   text is held whole in `payload_base64` and replayed byte for byte;
   `GET /dlq`, `vejas_dlq` and the panel show its length in `bytes`. A letter
@@ -346,6 +390,22 @@ the demo, of the book and of the e2e suites give the results they gave.
   another root sets `VEJAS_SUBJECT_ROOT` for `vjs-check` and `vpl-check`.
 - `vjs-check` and the unit's log warn of an `emit` that the flow's own
   `source` matches.
+- **Breaking: `http-in` answers 411 to a `POST /ingest/…` without a
+  `Content-Length`** (RFC 9112 reads such a request as one with no body).
+  A client that sends a body sends its length.
+- **`http-in` takes a request whole, and a connection ends with its unit.**
+  A body that stops before its `Content-Length` is 408, and nothing is
+  published or checked. A query is cut from the path. On a connection that
+  was open before, a request read after the connector stopped or started
+  again is 503 with `Retry-After`. Every answer to a request is JSON. A
+  connection that cannot be accepted is counted and logged as a refused one
+  is.
+- **Breaking: a key or a header value with white space at an end does not
+  go on the bus**, whose headers are trimmed when they are read. An `emit`
+  that sets one is refused, at load when it is written in the flow, else its
+  run fails. `kafka-in` leaves it out of the message and the hop names it;
+  `mqtt-in` and the AMQP bridge leave such a header out. To carry such a
+  code, put it in the body, or `trim()` it in the flow before the emit.
 - **Breaking, the connector crate: `Ctx::subject` gives a `Result`**, and
   `Ctx::filter` is its twin for what a sink reads. `vejas_connector::subject`
   holds the check.
@@ -400,6 +460,20 @@ the demo, of the book and of the e2e suites give the results they gave.
   ends its pull requests on the bus, in three quarters of a second at most.
   The messages behind then go back first to last, for the next that asks, this
   instance or another (ADR-0040).
+- **A flow keeps the message it calls a system for, however long the call
+  takes.** A flow that takes its messages one by one says that the one it runs
+  is in progress, so a call may last longer than `VEJAS_ACK_WAIT_SECS`, and a
+  stop of the runtime gives the message back once its run has ended.
+- **A message that comes back runs alone**, and is settled as soon as it
+  ends. At its fifth delivery, emits that the bus still does not confirm make
+  it a dead letter: `its emits were never confirmed: …`.
+- **Breaking: a call counts wherever a flow writes it**, in an emit's body, a
+  condition, an argument, a text's hole or a list as well as in a statement.
+  Such a flow takes its messages one by one, one at a time across instances
+  when the service holds, and `/graph` and the topology show the call. It does
+  not start when an emit of that service sets a part that a sink does not send
+  (ADR-0043): change the sink's `OPTIONS` as the refusal says. A service that
+  says `WHEN_DOWN = "dead-letter"` holds no flow.
 - **A flow that stops gives back at once what it did not run.** On an edit, a
   promote, a reload or a stop of the runtime, what the flow ran is settled,
   and the other messages it took go back to the bus, first to last, to be
@@ -1292,6 +1366,15 @@ the demo, of the book and of the e2e suites give the results they gave.
   stream two times at which it was made. A stream made before the last message
   that the unit took was stored, or that holds one as old, is the stream that
   stored it, whatever time a server gives.
+- **On a bus of several servers, an emit or an alert whose stream has no
+  leader for a moment is tried again until the stream has stored it.** A
+  publish that no one answers, on a subject that a stream takes, leaves its
+  batch unconfirmed: a flow and a detect take their messages again, and no
+  delivery counts against them. It is refused when the server, asked for that
+  stream (`$JS.API.STREAM.INFO`), says that there is none or that it does not
+  take the subject. A list of the streams that names one as missing keeps
+  what was known of it; one never known, other than the runtime's own, is
+  named once on the log.
 - **A detect unit whose consumer is deleted while it runs starts again.**
   When its consumer was deleted, alone or with the bus stream, the unit
   stayed `running` with no error and read nothing more. The unit now ends

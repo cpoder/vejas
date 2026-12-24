@@ -4,13 +4,13 @@
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use vejas_connector::clock::epoch_secs;
-use vejas_connector::{publish_with, subject, Host};
+use vejas_connector::{publish_with, subject, Host, RUNNING};
 
 use crate::bus;
 use crate::connectors::slot::Slot;
@@ -78,14 +78,7 @@ impl Driver for HttpIn {
             match s {
                 Ok(mut sock) => {
                     let Some(slot) = Slot::try_take(&open, max_connections) else {
-                        crate::metrics::inc_rejected(&ctx.name);
-                        refused += 1;
-                        if refused.is_power_of_two() {
-                            eprintln!(
-                                "[{}] {refused} connection(s) refused so far: MAX_CONNECTIONS is {max_connections}",
-                                ctx.name
-                            );
-                        }
+                        note_refused(&ctx.name, &mut refused, format_args!("MAX_CONNECTIONS is {max_connections}"));
                         refuse(sock);
                         continue;
                     };
@@ -96,6 +89,7 @@ impl Driver for HttpIn {
                     let signature = signature.clone();
                     let wanted = wanted.clone();
                     let host = ctx.host.clone();
+                    let running = ctx.running.clone();
                     // `thread::spawn` panics when the OS has no thread to give (a
                     // pids limit, memory), which here killed the connector and left
                     // it reported as running. The closure drops with the error,
@@ -103,15 +97,13 @@ impl Driver for HttpIn {
                     let spawned = thread::Builder::new().name(format!("{name}:conn")).spawn(
                         move || {
                             let _slot = slot;
-                            handle_http_in(&*host, &name, &mut sock, &js, &root, &allow, signature.as_deref(), &wanted)
+                            // `Ctx::alive`, for a thread that may outlive the run
+                            let alive = || running.load(Ordering::SeqCst) && RUNNING.load(Ordering::SeqCst);
+                            handle_http_in(&*host, &name, &mut sock, &js, &root, &allow, signature.as_deref(), &wanted, &alive)
                         },
                     );
                     if let Err(e) = spawned {
-                        crate::metrics::inc_rejected(&ctx.name);
-                        refused += 1;
-                        if refused.is_power_of_two() {
-                            eprintln!("[{}] {refused} connection(s) refused so far: {e}", ctx.name);
-                        }
+                        note_refused(&ctx.name, &mut refused, e);
                         thread::sleep(Duration::from_millis(20));
                     }
                 }
@@ -121,7 +113,12 @@ impl Driver for HttpIn {
                     // this only bounds NEW-connection accept latency.
                     thread::sleep(Duration::from_millis(5));
                 }
-                Err(e) => eprintln!("[{}] accept: {e}", ctx.name),
+                // No file descriptor left, mostly: the connection waits in the
+                // backlog, and accept would fail again at once.
+                Err(e) => {
+                    note_refused(&ctx.name, &mut refused, format_args!("accept: {e}"));
+                    thread::sleep(Duration::from_millis(100));
+                }
             }
         }
         Ok(())
@@ -134,6 +131,16 @@ fn suffix_allowed(suffix: &str, allow: &[String]) -> bool {
     allow
         .iter()
         .any(|e| suffix == e || suffix.starts_with(&format!("{e}.")))
+}
+
+/// Count a connection that is not served, and say it at the first, the second,
+/// the fourth and so on.
+fn note_refused(name: &str, refused: &mut u64, why: impl std::fmt::Display) {
+    crate::metrics::inc_rejected(name);
+    *refused += 1;
+    if refused.is_power_of_two() {
+        eprintln!("[{name}] {refused} connection(s) refused so far: {why}");
+    }
 }
 
 /// Past the bound: tell the client, without a thread, then close.
@@ -163,6 +170,7 @@ fn handle_http_in(
     allow: &[String],
     signature: Option<&crate::signature::Verifier>,
     wanted: &[String],
+    alive: &dyn Fn() -> bool,
 ) {
     // TCP_NODELAY: without it, the small response write + the client's delayed
     // ACK collide with Nagle for a ~40ms stall on every keep-alive request.
@@ -227,38 +235,53 @@ fn handle_http_in(
         // The head is decoded on its own: an index into the lossy text of the
         // whole buffer could fall inside a character.
         let head = String::from_utf8_lossy(&buf[..he]);
-        // Saturating: a forged Content-Length must not wrap. Without one, the body
-        // is what came with the head, as http-in always took it.
+        // Saturating: a forged Content-Length must not wrap. Without a length no
+        // body is read.
         let end = match framing {
             Framing::Length(len) => he.saturating_add(len),
-            Framing::Unframed | Framing::Chunked | Framing::BadLength => buf.len(),
+            Framing::Unframed | Framing::Chunked | Framing::BadLength => he,
         };
         let too_big = end > MAX_REQUEST_BYTES;
+        // The client stopped, or took too long, before the body was whole.
+        let short = !too_big && buf.len() < end;
+        let mut parts = head.split("\r\n").next().unwrap_or("").split(' ');
+        let method = parts.next().unwrap_or("");
+        // A query is no part of the subject, and nothing here reads one.
+        let path = parts.next().unwrap_or("").split('?').next().unwrap_or("");
+        let ingest = method == "POST" && path.starts_with("/ingest/");
+        // The run that opened this connection is over: its ALLOW and SIGNATURE
+        // may not be the ones of now, so nothing more is taken with them.
+        let stopped = !alive();
         // Where this request ends on the wire is not known, or not all of it was
         // read: what follows is not a next request, and the connection closes.
-        let close = too_big || matches!(framing, Framing::Chunked | Framing::BadLength);
+        let close = stopped
+            || too_big
+            || short
+            || matches!(framing, Framing::Chunked | Framing::BadLength)
+            || (ingest && framing == Framing::Unframed);
         let (code, json): (&str, String) = {
-            let mut parts = head.split("\r\n").next().unwrap_or("").split(' ');
-            let method = parts.next().unwrap_or("");
-            let path = parts.next().unwrap_or("");
             // The body is what Content-Length says: a signature covers those
             // bytes, and nothing read past them.
             let body = &buf[he..end.min(buf.len())];
-            if method == "GET" && path == "/healthz" {
-                ("200 OK", "{\"ok\":true}".to_string())
-            } else if method != "POST" || !path.starts_with("/ingest/") {
-                ("404 Not Found", "{\"error\":\"POST /ingest/<subject-suffix>\"}".to_string())
+            if short {
+                let why = format!("the body stopped at {} of {} bytes", buf.len() - he, end - he);
+                ("408 Request Timeout", error(why))
+            } else if stopped {
+                ("503 Service Unavailable", error("http-in is stopping: send it again"))
+            } else if method == "GET" && path == "/healthz" {
+                ("200 OK", json!({ "ok": true }).to_string())
+            } else if !ingest {
+                ("404 Not Found", error("POST /ingest/<subject-suffix>"))
             } else if framing == Framing::Chunked {
-                (
-                    "411 Length Required",
-                    "{\"error\":\"send the body with a Content-Length: a chunked body is not read here\"}".to_string(),
-                )
+                ("411 Length Required", error("send the body with a Content-Length: a chunked body is not read here"))
+            } else if framing == Framing::Unframed {
+                ("411 Length Required", error("send the body with a Content-Length"))
             } else if framing == Framing::BadLength {
-                ("400 Bad Request", "{\"error\":\"Content-Length is not one number\"}".to_string())
+                ("400 Bad Request", error("Content-Length is not one number"))
             } else if too_big {
                 (
                     "413 Payload Too Large",
-                    format!("{{\"error\":\"a request is at most {MAX_REQUEST_BYTES} bytes, head and body\"}}"),
+                    error(format!("a request is at most {MAX_REQUEST_BYTES} bytes, head and body")),
                 )
             } else if let Some((verifier, refusal)) = signature.and_then(|v| {
                 // Before anything else is read from the request, so a caller without
@@ -274,25 +297,22 @@ fn handle_http_in(
                         "[{name}] {refused} request(s) refused so far for their signature, the last because {refusal}"
                     );
                 }
-                (
-                    "401 Unauthorized",
-                    serde_json::json!({ "error": format!("signature: {refusal}") }).to_string(),
-                )
+                ("401 Unauthorized", error(format!("signature: {refusal}")))
             } else {
                 let suffix = path.trim_start_matches("/ingest/").trim_matches('/');
                 if suffix.is_empty() {
-                    ("400 Bad Request", "{\"error\":\"missing subject suffix\"}".to_string())
+                    ("400 Bad Request", error("missing subject suffix"))
                 } else if let Err(e) = subject::own(subj_root, &format!("{subj_root}.{suffix}")) {
-                    ("400 Bad Request", serde_json::json!({ "error": e }).to_string())
+                    ("400 Bad Request", error(e))
                 } else {
                     match serde_json::from_slice::<Value>(body) {
-                        Err(_) => ("400 Bad Request", "{\"error\":\"body must be JSON\"}".to_string()),
+                        Err(_) => ("400 Bad Request", error("body must be JSON")),
                         // ALLOW set: this unauthenticated surface may only publish to the
                         // declared subjects (defence in depth — without ALLOW a caller can
                         // inject any vx.* event, a SINK subject included; ADR-0029 R7 F2).
                         Ok(_) if !allow.is_empty() && !suffix_allowed(suffix, allow) => (
                             "403 Forbidden",
-                            format!("{{\"error\":\"subject {suffix:?} not permitted by ALLOW\"}}"),
+                            error(format!("subject {suffix:?} not permitted by ALLOW")),
                         ),
                         Ok(event) => match signature.and_then(|v| v.handshake(&event)) {
                             // A sender checking this URL before it sends events to it:
@@ -311,7 +331,7 @@ fn handle_http_in(
                                 // and the log says so once. One that does not fit alone
                                 // is refused for good: no later try changes it.
                                 if !envelope.is_empty() && !js.fits(body.len(), &envelope) {
-                                    if !HEADERS_GAVE_WAY.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                                    if !HEADERS_GAVE_WAY.swap(true, Ordering::Relaxed) {
                                         eprintln!(
                                             "[{name}] a request's headers did not fit on the bus with its body ({} bytes at most): its body went without them, here and on such requests from now on",
                                             js.max_payload()
@@ -322,28 +342,23 @@ fn handle_http_in(
                                 if !js.fits(body.len(), &envelope) {
                                     (
                                         "413 Payload Too Large",
-                                        serde_json::json!({
-                                            "error": format!("the event is {} bytes, more than the bus takes ({} bytes at most)", body.len(), js.max_payload())
-                                        })
-                                        .to_string(),
+                                        error(format!(
+                                            "the event is {} bytes, more than the bus takes ({} bytes at most)",
+                                            body.len(),
+                                            js.max_payload()
+                                        )),
                                     )
                                 } else {
                                 match publish_with(host, name, js, &subject, body, incoming, Kind::Server, &envelope) {
                                     (hop, Ok(_)) => (
                                         "202 Accepted",
-                                        format!(
-                                            "{{\"published\":\"{subject}\",\"trace_id\":\"{}\"}}",
-                                            hop.trace_hex()
-                                        ),
+                                        json!({ "published": subject, "trace_id": hop.trace_hex() }).to_string(),
                                     ),
                                     // The bus did not confirm the event: the sender keeps
                                     // it and sends it again, as a 503 says.
                                     (_, Err(e)) => (
                                         "503 Service Unavailable",
-                                        serde_json::json!({
-                                            "error": format!("the bus did not confirm the event ({e}): send it again")
-                                        })
-                                        .to_string(),
+                                        error(format!("the bus did not confirm the event ({e}): send it again")),
                                     ),
                                 }
                                 }
@@ -356,7 +371,8 @@ fn handle_http_in(
         // One buffer, one write: with TCP_NODELAY `write!` puts each piece of the
         // format string in a segment of its own.
         let response = format!(
-            "HTTP/1.1 {code}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: {}\r\n\r\n{json}",
+            "HTTP/1.1 {code}\r\n{}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: {}\r\n\r\n{json}",
+            if stopped && !short { "Retry-After: 1\r\n" } else { "" },
             json.len(),
             if close { "close" } else { "keep-alive" }
         );
@@ -371,6 +387,11 @@ fn handle_http_in(
             break; // client sent its last request, then closed
         }
     }
+}
+
+/// The body of an answer that says why.
+fn error(why: impl std::fmt::Display) -> String {
+    json!({ "error": why.to_string() }).to_string()
 }
 
 /// Close after an answer the client may still be sending into: the write side
@@ -414,7 +435,8 @@ fn request_envelope(head: &str, wanted: &[String]) -> vejas_connector::Envelope 
         .map(|o| {
             o.iter()
                 .filter_map(|(n, v)| {
-                    let v = v.as_str()?;
+                    // a repeat joined with an empty value ends with a space
+                    let v = v.as_str()?.trim();
                     vejas_connector::envelope::check_header(n, v).is_ok().then(|| (n.clone(), v.to_string()))
                 })
                 .collect()
@@ -437,9 +459,8 @@ enum Framing {
     /// `Content-Length`: the body is that many bytes. Digits past what a `usize`
     /// holds count as the largest length, which is too large, not malformed.
     Length(usize),
-    /// Neither `Content-Length` nor `Transfer-Encoding`: the body is what came
-    /// with the head, as `http-in` always took it (a small device's HTTP stack
-    /// may send no length).
+    /// Neither `Content-Length` nor `Transfer-Encoding`: the request has no
+    /// body (RFC 9112, 6.3). `POST /ingest/…` asks for a length.
     Unframed,
     /// A `Transfer-Encoding`: a chunked body is not read here.
     Chunked,
@@ -478,6 +499,9 @@ impl Framing {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{BufRead, BufReader};
+    use std::process::{Child, Command, Stdio};
+    use std::sync::atomic::AtomicBool;
 
     #[test]
     fn the_request_headers_a_flow_reads_go_on_the_bus() {
@@ -547,5 +571,211 @@ mod tests {
         assert_eq!(Framing::of(&head("")), Framing::Unframed);
         // The request line is not a header, whatever it holds.
         assert_eq!(Framing::of("POST /content-length:5 HTTP/1.1\r\n\r\n"), Framing::Unframed);
+    }
+
+    /// A `nats-server` of the test's own, on a port that it chooses, with the
+    /// stream of `vx.>`: what is on it is what `http-in` published. The tests
+    /// that need one are ignored by default:
+    /// `cargo test http_in::tests -- --ignored`.
+    struct Server {
+        child: Child,
+        store: std::path::PathBuf,
+        js: bus::JetStream,
+    }
+
+    impl Server {
+        fn start() -> Server {
+            static STARTED: AtomicUsize = AtomicUsize::new(0);
+            let nth = STARTED.fetch_add(1, Ordering::Relaxed);
+            let store = std::env::temp_dir().join(format!("vejas-http-in-{}-{nth}", std::process::id()));
+            let mut child = Command::new("nats-server")
+                .args(["-js", "-a", "127.0.0.1", "-p", "-1", "-sd"])
+                .arg(&store)
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("nats-server on PATH");
+            let mut log = BufReader::new(child.stderr.take().unwrap()).lines().map_while(Result::ok);
+            let port: u16 = log
+                .by_ref()
+                .find_map(|l| l.split("Listening for client connections on ").nth(1)?.rsplit(':').next()?.trim().parse().ok())
+                .expect("the port nats-server listens on");
+            log.by_ref().find(|l| l.contains("Server is ready")).expect("nats-server ready");
+            // read to the end, so that the server never waits on a full pipe
+            thread::spawn(move || log.count());
+            let js = bus::connect(&format!("nats://127.0.0.1:{port}")).unwrap().jetstream();
+            js.add_stream(&bus::StreamConfig::bus("T", "vx")).unwrap();
+            Server { child, store, js }
+        }
+
+        fn published(&self) -> u64 {
+            self.js.stream_state("T").unwrap().messages
+        }
+
+        /// The client's end of a connection that `handle_http_in` serves.
+        fn connection(&self, allow: &[&str], signature: Option<crate::signature::Verifier>) -> TcpStream {
+            self.connection_of(allow, signature, Arc::new(AtomicBool::new(true)))
+        }
+
+        /// The same, for a run that goes on while `running` says so.
+        fn connection_of(
+            &self,
+            allow: &[&str],
+            signature: Option<crate::signature::Verifier>,
+            running: Arc<AtomicBool>,
+        ) -> TcpStream {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            client.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+            let (mut served, _) = listener.accept().unwrap();
+            let js = self.js.clone();
+            let allow: Vec<String> = allow.iter().map(|a| a.to_string()).collect();
+            thread::spawn(move || {
+                let alive = || running.load(Ordering::SeqCst);
+                handle_http_in(&Quiet, "connector:t", &mut served, &js, "vx", &allow, signature.as_ref(), &[], &alive)
+            });
+            client
+        }
+    }
+
+    impl Drop for Server {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            let _ = std::fs::remove_dir_all(&self.store);
+        }
+    }
+
+    struct Quiet;
+    impl Host for Quiet {
+        fn observing(&self) -> bool {
+            false
+        }
+        fn hop(&self, _: vejas_connector::HopEvent<'_>) {}
+    }
+
+    fn post(path: &str, body: &str) -> String {
+        format!("POST {path} HTTP/1.1\r\nContent-Length: {}\r\n\r\n{body}", body.len())
+    }
+
+    /// The next answer on the connection: its head, and its body read as JSON.
+    fn answer(client: &mut TcpStream) -> (String, Value) {
+        let mut buf = Vec::new();
+        let mut byte = [0u8];
+        while !buf.ends_with(b"\r\n\r\n") {
+            client.read_exact(&mut byte).expect("an answer");
+            buf.push(byte[0]);
+        }
+        let head = String::from_utf8(buf).unwrap();
+        let len = header_value(&head, "content-length").unwrap().parse().unwrap();
+        let mut body = vec![0; len];
+        client.read_exact(&mut body).unwrap();
+        (head, serde_json::from_slice(&body).expect("a body in JSON"))
+    }
+
+    fn ask(client: &mut TcpStream, request: &str) -> (String, Value) {
+        client.write_all(request.as_bytes()).unwrap();
+        answer(client)
+    }
+
+    fn closed(client: &mut TcpStream) -> bool {
+        matches!(client.read(&mut [0u8]), Ok(0))
+    }
+
+    #[test]
+    #[ignore = "starts a nats-server"]
+    fn once_its_run_stops_a_connection_takes_nothing_more() {
+        let server = Server::start();
+        let stopping = json!({ "error": "http-in is stopping: send it again" });
+        let is_503 = |head: &str| {
+            head.starts_with("HTTP/1.1 503 ") && head.contains("Retry-After: 1\r\n") && head.contains("Connection: close")
+        };
+        // a second request, on a connection that served one
+        let running = Arc::new(AtomicBool::new(true));
+        let mut client = server.connection_of(&[], None, running.clone());
+        let (head, _) = ask(&mut client, &post("/ingest/a", "{}"));
+        assert!(head.starts_with("HTTP/1.1 202 "), "{head}");
+        running.store(false, Ordering::SeqCst);
+        let (head, body) = ask(&mut client, &post("/ingest/a", "{}"));
+        assert!(is_503(&head), "{head}");
+        assert_eq!(body, stopping);
+        assert!(closed(&mut client));
+        // a request that was being read when the stop came
+        let running = Arc::new(AtomicBool::new(true));
+        let mut client = server.connection_of(&[], None, running.clone());
+        client.write_all(b"POST /ingest/a HTTP/1.1\r\nContent-Length: 2\r\n\r\n{").unwrap();
+        running.store(false, Ordering::SeqCst);
+        let (head, body) = ask(&mut client, "}");
+        assert!(is_503(&head), "{head}");
+        assert_eq!(body, stopping);
+        assert_eq!(server.published(), 1);
+    }
+
+    #[test]
+    #[ignore = "starts a nats-server"]
+    fn a_body_shorter_than_its_length_is_no_request() {
+        let server = Server::start();
+        let config = serde_json::from_value(json!({ "SIGNATURE": "token", "SIGNING_SECRET": "s", "SIGNATURE_HEADER": "x-token" })).unwrap();
+        let signature = crate::signature::Verifier::from_config(&crate::connectors::Config(config)).unwrap();
+        for signature in [None, signature] {
+            // cut inside a number, which would read as another one
+            let mut client = server.connection(&[], signature);
+            client.write_all(b"POST /ingest/a HTTP/1.1\r\nContent-Length: 7\r\n\r\n123").unwrap();
+            client.shutdown(std::net::Shutdown::Write).unwrap();
+            let (head, body) = answer(&mut client);
+            assert!(head.starts_with("HTTP/1.1 408 "), "{head}");
+            assert!(head.contains("Connection: close"), "{head}");
+            assert_eq!(body, json!({ "error": "the body stopped at 3 of 7 bytes" }));
+        }
+        assert_eq!(server.published(), 0);
+    }
+
+    #[test]
+    #[ignore = "starts a nats-server"]
+    fn an_ingest_without_a_length_is_411() {
+        let server = Server::start();
+        // a request with no body needs none, and the connection goes on
+        let mut client = server.connection(&[], None);
+        for _ in 0..2 {
+            let (head, body) = ask(&mut client, "GET /healthz HTTP/1.1\r\n\r\n");
+            assert!(head.starts_with("HTTP/1.1 200 ") && head.contains("Connection: keep-alive"), "{head}");
+            assert_eq!(body, json!({ "ok": true }));
+        }
+        let (head, body) = ask(&mut client, "POST /ingest/a HTTP/1.1\r\n\r\n{\"n\":1}");
+        assert!(head.starts_with("HTTP/1.1 411 ") && head.contains("Connection: close"), "{head}");
+        assert_eq!(body, json!({ "error": "send the body with a Content-Length" }));
+        assert!(closed(&mut client));
+        assert_eq!(server.published(), 0);
+    }
+
+    #[test]
+    #[ignore = "starts a nats-server"]
+    fn a_query_is_no_part_of_the_subject() {
+        let server = Server::start();
+        let mut client = server.connection(&["shop"], None);
+        for path in ["/ingest/shop.orders?source=x", "/ingest/shop.orders/?a=1?b=2"] {
+            let (head, body) = ask(&mut client, &post(path, "{}"));
+            assert!(head.starts_with("HTTP/1.1 202 "), "{head}");
+            assert_eq!(body["published"], "vx.shop.orders");
+        }
+        assert_eq!(server.published(), 2);
+    }
+
+    #[test]
+    #[ignore = "starts a nats-server"]
+    fn every_answer_is_json_whatever_the_path_holds() {
+        let server = Server::start();
+        let mut client = server.connection(&["a\"b"], None);
+        let (head, body) = ask(&mut client, &post("/ingest/a\"b", "{}"));
+        assert!(head.starts_with("HTTP/1.1 202 "), "{head}");
+        assert_eq!(body["published"], "vx.a\"b");
+        assert_eq!(body["trace_id"].as_str().map(str::len), Some(32));
+        let (head, body) = ask(&mut client, &post("/ingest/c\"d\\e", "{}"));
+        assert!(head.starts_with("HTTP/1.1 403 "), "{head}");
+        assert!(body["error"].as_str().unwrap().contains("not permitted by ALLOW"), "{body}");
+        // an empty token is the caller's to correct
+        let (head, _) = ask(&mut client, &post("/ingest/a..b", "{}"));
+        assert!(head.starts_with("HTTP/1.1 400 "), "{head}");
+        assert_eq!(server.published(), 1);
     }
 }

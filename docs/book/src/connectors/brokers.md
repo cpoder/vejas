@@ -27,7 +27,8 @@ spike-then-decide per broker (ADRs 0022, 0023, 0025, 0026, 0027):
 - **Headers.** Each message has `mqtt-topic`, the topic it came on: with
   `TOPIC = "sensors/+/temp"`, a flow reads which sensor spoke in
   `envelope.headers`. A sink sends these headers on only when a flow sets
-  them.
+  them. A topic with white space at an end is in no header: the bus would
+  trim it.
 - **Large messages.** One larger than the bus takes (`max_payload`) is a dead
   letter with its topic, its size and its beginning. It cannot be replayed.
 - **A broker that is gone.** The source connects again when a ping, sent after
@@ -85,6 +86,11 @@ Operational notes that matter:
   A null `traceparent` or `tracestate` gives no trace context. A reserved
   name (`Nats-*`, `Vejas-*`) and a binary value stay in Kafka too, named by
   the hop.
+- **White space at an end.** The bus's headers are trimmed when they are
+  read, so a key or a header value that begins or ends with a space, a tab
+  or other white space does not go on them. `kafka-in` leaves it out and the
+  hop names it (`key (a space at one of its ends)`); the record goes on
+  without it. The AMQP bridge leaves such a header in AMQP.
 - **The log a `kafka-in` offset belongs to** (ADR-0044, point 2). A commit
   in `VEJAS_OFFSETS` is the next offset to read, a whole number, and the
   header `Vejas-Log` of its write names the cluster's id and the topic's id.

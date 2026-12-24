@@ -1,17 +1,21 @@
 //! The exec drivers: exec-source, exec-sink, exec-stream-source and exec-rpc.
 
-use std::process::Command;
+use std::io::Read;
+use std::process::{Command, ExitStatus, Stdio};
+use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
-use vejas_connector::{answer_text, Carries, Envelope, Failed};
+use vejas_connector::dlq::beginning_to_dlq;
+use vejas_connector::{answer_text, Carries, Envelope, Failed, HopEvent};
 use vejas_connector::offsets::{offset_get, offset_put, open_offset_store};
 
 use crate::bus;
+use crate::connectors::drivers::lines::{self, Line};
 use crate::connectors::process::{shell, Group};
-use crate::connectors::{Ctx, Driver};
-use crate::metrics::Kind;
+use crate::connectors::schedule::{publish_waiting, First, Schedule, Through};
+use crate::connectors::{emit_to_dlq, Ctx, Died, Driver};
 
 //
 // The hot-add extension path for NEW connector types without recompiling the
@@ -20,55 +24,330 @@ use crate::metrics::Kind;
 // language; the runtime bridges it to the bus over stdio, so the program needs
 // no NATS client. Isolation is by process. See ADR-0011.
 
+/// What is said of a line that is named, in bytes, and what is read of it
+/// to mask that.
+const SHOWN: usize = 200;
+const READ_TO_SHOW: usize = 4096;
+
+/// The start of a line, for an error: masked as the record masks a text
+/// (ADR-0017), then cut. `cut`: `line` is already only its start.
+fn excerpt(line: &[u8], cut: bool) -> String {
+    let read = &line[..line.len().min(READ_TO_SHOW)];
+    let text = crate::record::shown().text(&String::from_utf8_lossy(read), cut || read.len() < line.len());
+    let mut end = text.len().min(SHOWN);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let more = if end < text.len() || cut || read.len() < line.len() { "…" } else { "" };
+    format!("{}{more}", &text[..end])
+}
+
+/// The lines of a source that are no record: each is a failure of the unit,
+/// and the log names the first one, then each power of two.
+#[derive(Default)]
+struct Skipped(u64);
+
+impl Skipped {
+    /// The record a line holds, with its JSON; None for a blank line and for
+    /// one that is skipped.
+    fn record<'l>(&mut self, ctx: &Ctx, subject: &str, line: &'l Line) -> Option<(&'l [u8], Value)> {
+        let why = match line {
+            Line::Long { size, start } => format!("of {size} bytes is too long, skipped: {}", excerpt(start, true)),
+            Line::Whole(line) => {
+                let line = line.trim_ascii();
+                if line.is_empty() {
+                    return None;
+                }
+                let read = std::str::from_utf8(line).map_err(|_| "is not UTF-8").and_then(|text| {
+                    serde_json::from_str(text).map_err(|_| "is not JSON")
+                });
+                match read {
+                    Ok(record) => return Some((line, record)),
+                    Err(why) => format!("{why}, skipped: {}", excerpt(line, false)),
+                }
+            }
+        };
+        self.0 += 1;
+        let why = format!("a line {why}");
+        if self.0.is_power_of_two() {
+            eprintln!("[{}] {why} ({} skipped so far)", ctx.name, self.0);
+        }
+        ctx.failed(subject, why);
+        None
+    }
+}
+
+/// The longest line a source reads whole: what the answer of a polled system
+/// may take, or the largest message the bus takes if that is more. A record
+/// between the two is refused by the bus, and is a dead letter.
+fn longest_line(js: &bus::JetStream) -> usize {
+    js.max_payload().max(8 << 20)
+}
+
+/// How long a command that closed its output has to end, and how long what
+/// its group left in the pipe is read once the group is killed.
+const CLOSING: Duration = Duration::from_secs(5);
+/// How often a source looks at its stop flag while its command says nothing.
+const LOOK: Duration = Duration::from_millis(250);
+
+/// How the run of a source's command ended.
+enum Ran {
+    /// The unit is to stop: the command's group is killed.
+    Stopped,
+    /// The command ended: its status, and whether its time ran out.
+    Ended(Option<ExitStatus>, bool),
+}
+
+/// Give `take` each line the command prints, until its output ends, and then
+/// wait for the command to end. `take` is also called with None between two
+/// lines and while the command says nothing, and says false when the source
+/// is to stop.
+///
+/// `within` is the command's own time, what `take` uses not counted in it:
+/// past it the group is killed, and what it had printed is still read. A
+/// command that closed its output and runs on is killed `CLOSING` later.
+fn follow(
+    ctx: &Ctx,
+    child: &mut Group,
+    most: usize,
+    within: Option<Duration>,
+    mut take: impl FnMut(Option<Line>) -> bool,
+) -> Result<Ran, String> {
+    let stdout = child.child().stdout.take().ok_or("no child stdout")?;
+    // read a few lines ahead and no more: when the bus is slow the command
+    // waits on its pipe, and memory stays bounded
+    let lines = lines::read_ahead(stdout, ctx.name.clone(), most);
+    let mut deadline = within.and_then(|within| Instant::now().checked_add(within));
+    let mut late = false;
+    loop {
+        if !ctx.alive() || !take(None) {
+            // the whole command: a pipeline's sides, and what dash runs
+            child.stop();
+            return Ok(Ran::Stopped);
+        }
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            if late {
+                // a process that left the group holds the pipe
+                break;
+            }
+            late = true;
+            child.stop();
+            deadline = Instant::now().checked_add(CLOSING);
+        }
+        match lines.recv_timeout(LOOK) {
+            Ok(line) => {
+                let taken = Instant::now();
+                if !take(Some(line)) {
+                    child.stop();
+                    return Ok(Ran::Stopped);
+                }
+                deadline = deadline.and_then(|deadline| deadline.checked_add(taken.elapsed()));
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    let until = Instant::now() + CLOSING;
+    while child.ended().is_none() {
+        if !ctx.alive() {
+            child.stop();
+            return Ok(Ran::Stopped);
+        }
+        if Instant::now() >= until {
+            eprintln!("[{}] the command closed its output and did not end: it is stopped", ctx.name);
+            child.stop();
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    Ok(Ran::Ended(child.wait().ok(), late))
+}
+
+/// The end of what a command writes on its standard error, read while it
+/// runs so that it does not wait on a full pipe.
+fn errors_of(child: &mut Group) -> Receiver<Vec<u8>> {
+    const KEPT: usize = 64 << 10;
+    let (send, errors) = sync_channel(1);
+    if let Some(mut pipe) = child.child().stderr.take() {
+        thread::spawn(move || {
+            let (mut kept, mut read) = (Vec::new(), [0; 4096]);
+            loop {
+                match pipe.read(&mut read) {
+                    Ok(0) => break,
+                    Ok(n) => kept.extend_from_slice(&read[..n]),
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(_) => break,
+                }
+                if kept.len() > 2 * KEPT {
+                    kept.drain(..kept.len() - KEPT);
+                }
+            }
+            kept.drain(..kept.len().saturating_sub(KEPT));
+            let _ = send.send(kept);
+        });
+    }
+    errors
+}
+
+/// Put one record of a source on the bus. While the bus does not take it and
+/// may later, it is tried again, and the source reads nothing more. One that
+/// the bus takes at no later try is a dead letter.
+///
+/// True when the source may go past the record: it is stored, or it is a dead
+/// letter. False when the unit is to stop before either. `comes_again` says
+/// that the command prints it again at its next start; without that, a record
+/// that a stop finds waiting is a dead letter if the bus takes one.
+fn kept(
+    ctx: &Ctx,
+    js: &bus::JetStream,
+    subject: &str,
+    record: &[u8],
+    offset: Option<&str>,
+    comes_again: bool,
+) -> bool {
+    let envelope = Envelope::default();
+    let (why, waiting) = match publish_waiting(ctx, js, subject, record, &envelope, Duration::from_secs(1)) {
+        Through::Stored => return true,
+        Through::Refused(error) => (format!("publish to {subject}: {error}; the bus takes this record at no later try"), false),
+        Through::Stopped(_) if comes_again => return false,
+        Through::Stopped(error) => (format!("publish to {subject}: {error}; the source was stopped while the record waited"), true),
+    };
+    let from: Vec<(&str, &str)> = offset.map(|offset| ("offset", offset)).into_iter().collect();
+    let mut pause = Duration::from_secs(1);
+    let mut troubled = false;
+    let lettered = loop {
+        // one that waited is a whole record: its replay publishes it. One the
+        // bus takes at no try is kept to be read
+        let letter = if waiting {
+            let error = match offset {
+                Some(offset) => format!("{why}; its offset is {offset}"),
+                None => why.clone(),
+            };
+            let died = Died {
+                unit: &ctx.name,
+                subject,
+                attempts: 1,
+                error: &error,
+                payload: record,
+                version: "",
+                trace: None,
+                message: None,
+                consumer: "",
+                stored: None,
+                carried: &envelope,
+            };
+            emit_to_dlq(js, &died)
+        } else {
+            beginning_to_dlq(js, &ctx.name, subject, &why, record.len(), &from, record)
+        };
+        let Err(error) = letter else { break true };
+        if waiting {
+            eprintln!("[{}] a record is lost, the bus takes no dead letter ({error}): {}", ctx.name, excerpt(record, false));
+            break false;
+        }
+        if !std::mem::replace(&mut troubled, true) {
+            let why = format!("{why}; its dead letter is refused ({error}) and is tried again");
+            eprintln!("[{}] {why}", ctx.name);
+            ctx.host.trouble(&ctx.name, Some(&why));
+        }
+        if !ctx.pause(pause) {
+            break false;
+        }
+        pause = (pause * 2).min(Duration::from_secs(30));
+    };
+    if troubled {
+        ctx.host.trouble(&ctx.name, None);
+    }
+    if lettered {
+        eprintln!("[{}] {why}: it is a dead letter", ctx.name);
+        ctx.host.hop(HopEvent { unit: &ctx.name, subject, error: Some(why), dead_lettered: true, ..HopEvent::default() });
+    }
+    lettered
+}
+
+/// The longest text that is taken for an offset: it goes back to the command
+/// in its environment.
+const LONGEST_OFFSET: usize = 4096;
+
+/// A record's offset as it is, and the one to resume from once the record is
+/// stored: the number after a whole number, a text as it is. None when the
+/// record's field holds neither, or is not there.
+fn offsets_of(field: Option<&Value>) -> Option<(String, String)> {
+    match field? {
+        Value::Number(n) => match n.as_i64() {
+            // none comes after the last one: it is kept as it is
+            Some(at) => Some((at.to_string(), at.checked_add(1).unwrap_or(at).to_string())),
+            None => n.as_u64().map(|at| (at.to_string(), at.to_string())),
+        },
+        Value::String(at) if !at.trim().is_empty() && !at.contains('\0') && at.len() <= LONGEST_OFFSET => {
+            Some((at.clone(), at.clone()))
+        }
+        _ => None,
+    }
+}
+
+/// Commit `pending` if the bus does not hold it yet. One that is not stored
+/// is tried again at the next commit.
+fn commit(store: &bus::Kv, key: &str, pending: &Option<String>, committed: &mut Option<String>) {
+    if let Some(offset) = pending.as_ref().filter(|_| pending != committed) {
+        if offset_put(store, key, offset).is_ok() {
+            *committed = pending.clone();
+        }
+    }
+}
+
 pub(super) struct ExecSource;
 impl Driver for ExecSource {
     fn kind(&self) -> &'static str {
         "source:exec"
     }
     fn about(&self) -> &'static str {
-        "Runs CMD every INTERVAL_SECS; each JSON line it prints on stdout is published to SUBJECT. Any language, no NATS client. Config: CMD, SUBJECT, INTERVAL_SECS."
+        "Runs CMD every INTERVAL_SECS; each JSON line it prints on stdout is published to SUBJECT as it comes. Any language, no NATS client. A record the bus does not take is tried again, and one it takes at no later try is a dead letter. A command that has not ended after TIMEOUT_SECS (default 3600, 1 hour) is killed, its whole group. The schedule is kept on the bus. Config: CMD, SUBJECT, INTERVAL_SECS, TIMEOUT_SECS (optional)."
     }
     fn run(&self, ctx: &Ctx) -> Result<(), String> {
         let cmd = ctx.config.str("CMD").ok_or("CMD required")?;
         let subject = ctx.subject(&ctx.config.str("SUBJECT").ok_or("SUBJECT required")?)?;
         let interval = ctx.config.u64_or("INTERVAL_SECS", 10).max(1);
+        let within = Duration::from_secs(ctx.config.whole("TIMEOUT_SECS", 3600, 1)?);
         let js = ctx.jetstream()?;
         eprintln!("[{}] exec-source: `{cmd}` every {interval}s -> {subject}", ctx.name);
-        let mut waited = interval * 1000; // fire immediately on start
-        loop {
-            if !ctx.alive() {
-                return Ok(());
+        let most = longest_line(&js);
+        let mut skipped = Skipped::default();
+        let mut schedule = Schedule::open(ctx, &js, interval, First::AtOnce);
+        while let Some(due) = schedule.wait() {
+            let mut child = Group::spawn(
+                shell(&cmd)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped()),
+            )
+            .map_err(|e| e.to_string())?;
+            let errors = errors_of(&mut child);
+            let ran = follow(ctx, &mut child, most, Some(within), |line| {
+                let record = line.as_ref().and_then(|line| skipped.record(ctx, &subject, line));
+                record.map_or(true, |(record, _)| kept(ctx, &js, &subject, record, None, false))
+            })?;
+            let Ran::Ended(status, late) = ran else { break };
+            let failure = if late {
+                Some(format!("no end within {} s: the command is stopped", within.as_secs()))
+            } else if status.is_some_and(|status| status.success()) {
+                None
+            } else {
+                let err = errors.recv_timeout(CLOSING).unwrap_or_default();
+                let err = String::from_utf8_lossy(&err).trim().to_string();
+                // one that says nothing is named by how it ended
+                Some(match status {
+                    Some(status) if err.is_empty() => status.to_string(),
+                    _ => err,
+                })
+            };
+            if let Some(err) = failure {
+                eprintln!("[{}] exec: {err}", ctx.name);
+                ctx.failed(&subject, format!("exec: {err}"));
             }
-            thread::sleep(Duration::from_millis(250));
-            waited += 250;
-            if waited >= interval * 1000 {
-                waited = 0;
-                let out = Group::spawn(
-                    shell(&cmd)
-                        .stdin(std::process::Stdio::null())
-                        .stdout(std::process::Stdio::piped())
-                        .stderr(std::process::Stdio::piped()),
-                )
-                .and_then(Group::output)
-                .map_err(|e| e.to_string())?;
-                if !out.status.success() {
-                    let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                    eprintln!("[{}] exec: {err}", ctx.name);
-                    ctx.failed(&subject, format!("exec: {err}"));
-                }
-                for line in out.stdout.split(|&b| b == b'\n') {
-                    let line = line.strip_suffix(b"\r").unwrap_or(line);
-                    if line.is_empty() {
-                        continue;
-                    }
-                    if serde_json::from_slice::<Value>(line).is_ok() {
-                        let _ = ctx.publish(&js, &subject, line, None, Kind::Producer);
-                    } else {
-                        eprintln!("[{}] exec: non-JSON line skipped", ctx.name);
-                    }
-                }
-            }
+            schedule.done(due);
         }
+        Ok(())
     }
 }
 
@@ -198,13 +477,9 @@ impl Driver for ExecStreamSource {
         "source:stream"
     }
     fn about(&self) -> &'static str {
-        "Runs CMD as a long-running process and publishes each JSON line it streams on stdout to SUBJECT — line by line, with back-pressure (a bounded internal buffer; when the bus is slow the child's stdout blocks, so a burst can't overrun memory). For push sources like SAP IDoc inbound, Salesforce Bulk 2.0, and Kafka (wrap kcat). ENV = {\"KEY\": secret(\"…\")} is handed to the child's environment (secrets never touch argv). On child exit it restarts after RESTART_SECS. Optional offset RESUME (Kafka etc.): set OFFSET_KV to a key and the driver hands the child the last committed offset as $OFFSET at (re)start and commits each record's OFFSET_FIELD (default \"offset\") after publishing it — publish-before-commit, at-least-once, resume in OUR JetStream KV; OFFSET_START (default \"end\") is used on the first run. Config: CMD, SUBJECT, ENV (optional), RESTART_SECS (optional, default 2), OFFSET_KV/OFFSET_FIELD/OFFSET_START (optional)."
+        "Runs CMD as a long-running process and publishes each JSON line it streams on stdout to SUBJECT — line by line, with back-pressure (a bounded internal buffer; when the bus is slow the child's stdout blocks, so a burst can't overrun memory). For push sources like SAP IDoc inbound, Salesforce Bulk 2.0, and Kafka (wrap kcat). ENV = {\"KEY\": secret(\"…\")} is handed to the child's environment (secrets never touch argv). A record the bus does not take is tried again, and one it takes at no later try is a dead letter. On child exit it restarts after RESTART_SECS. Optional offset RESUME (Kafka etc.): set OFFSET_KV to a key and the driver hands the child the last committed offset as $OFFSET at (re)start and commits each record's OFFSET_FIELD (default \"offset\") once it is on the bus or a dead letter — publish-before-commit, at-least-once, resume in OUR JetStream KV. A whole number is committed as the number after it, a text as it is (the command then starts after it); OFFSET_START (default \"end\") is used on the first run. Config: CMD, SUBJECT, ENV (optional), RESTART_SECS (optional, default 2), OFFSET_KV/OFFSET_FIELD/OFFSET_START (optional)."
     }
     fn run(&self, ctx: &Ctx) -> Result<(), String> {
-        use std::io::{BufRead, BufReader};
-        use std::process::Stdio;
-        use std::sync::mpsc::{sync_channel, RecvTimeoutError};
-
         let cmd = ctx.config.str("CMD").ok_or("CMD required")?;
         let subject = ctx.subject(&ctx.config.str("SUBJECT").ok_or("SUBJECT required")?)?;
         let env = ctx.config.env_vars();
@@ -229,12 +504,20 @@ impl Driver for ExecStreamSource {
         let commit_every =
             Duration::from_millis(ctx.config.u64_or("OFFSET_COMMIT_MS", 100).max(1));
         eprintln!("[{}] exec-stream-source: `{cmd}` -> {subject} (streaming)", ctx.name);
+        let most = longest_line(&js);
+        let mut skipped = Skipped::default();
+        let mut no_offset_said = false;
 
         while ctx.alive() {
             // resume from the last committed offset (or OFFSET_START on first run)
             let mut run_env = env.clone();
+            let mut resumed = false;
             if let (Some(store), Some(key)) = (&offset_store, &offset_kv) {
-                let start = offset_get(store, key).unwrap_or_else(|| offset_start.clone());
+                // a read that fails ends this attempt: the source is started
+                // again, and never at OFFSET_START for it
+                let stored = offset_get(store, key)?;
+                resumed = stored.is_some();
+                let start = stored.unwrap_or_else(|| offset_start.clone());
                 eprintln!("[{}] resuming at OFFSET={start}", ctx.name);
                 run_env.push(("OFFSET".to_string(), start));
             }
@@ -246,95 +529,54 @@ impl Driver for ExecStreamSource {
                     .envs(run_env.iter().map(|(k, v)| (k.as_str(), v.as_str()))),
             )
             .map_err(|e| e.to_string())?;
-            let stdout = child.child().stdout.take().ok_or("no child stdout")?;
-
-            // Bounded channel = back-pressure: when we stop consuming (slow bus),
-            // the reader blocks on send, the OS pipe fills, the child blocks on
-            // write. Memory stays bounded no matter how fast SAP pushes.
-            let (tx, rx) = sync_channel::<String>(64);
-            let reader = thread::spawn(move || {
-                for line in BufReader::new(stdout).lines() {
-                    match line {
-                        Ok(l) => {
-                            if tx.send(l).is_err() {
-                                break; // consumer gone
-                            }
-                        }
-                        Err(_) => break,
-                    }
-                }
-            });
 
             // per-run offset state: advanced in memory per record, flushed to KV on
             // the cadence below and at drain (never per record).
             let mut pending: Option<String> = None;
             let mut committed: Option<String> = None;
             let mut last_commit = Instant::now();
-            loop {
-                if !ctx.alive() {
-                    // the whole command: a pipeline's sides, and what dash runs
-                    child.stop();
-                    break;
-                }
+            let ran = follow(ctx, &mut child, most, None, |line| {
                 // cadence-based offset commit — keeps the KV put out of the per-record path
                 if last_commit.elapsed() >= commit_every {
                     if let (Some(store), Some(key)) = (&offset_store, &offset_kv) {
-                        if pending.is_some() && pending != committed {
-                            offset_put(store, key, pending.as_ref().unwrap());
-                            committed = pending.clone();
-                        }
+                        commit(store, key, &pending, &mut committed);
                     }
                     last_commit = Instant::now();
                 }
-                match rx.recv_timeout(Duration::from_millis(250)) {
-                    Ok(line) => {
-                        let line = line.trim();
-                        if line.is_empty() {
-                            continue;
-                        }
-                        if let Ok(rec) = serde_json::from_str::<Value>(line) {
-                            match ctx.publish(&js, &subject, line.as_bytes(), None, Kind::Producer).1 {
-                                Ok(_) => {
-                                    // publish-before-commit: advance the offset in
-                                    // MEMORY only after the record is on the bus; the
-                                    // cadence loop (above) writes it to KV. No KV put
-                                    // in the per-record path.
-                                    if offset_store.is_some() {
-                                        if let Some(off) =
-                                            rec.get(&offset_field).and_then(|x| x.as_i64())
-                                        {
-                                            pending = Some((off + 1).to_string());
-                                        }
-                                    }
-                                }
-                                // ctx.publish recorded the failure
-                                Err(_) => {}
-                            }
-                        } else {
-                            eprintln!("[{}] stream: non-JSON line skipped", ctx.name);
-                        }
-                    }
-                    Err(RecvTimeoutError::Timeout) => continue,
-                    Err(RecvTimeoutError::Disconnected) => break, // child stdout closed
+                let Some((line, rec)) = line.as_ref().and_then(|line| skipped.record(ctx, &subject, line)) else {
+                    return true;
+                };
+                let offset = offset_store.as_ref().and_then(|_| offsets_of(rec.get(&offset_field)));
+                if offset_store.is_some() && offset.is_none() && !std::mem::replace(&mut no_offset_said, true) {
+                    let why = format!(
+                        "a record has no offset in its field {offset_field}, a whole number or a text: the offset does not move with it"
+                    );
+                    eprintln!("[{}] {why}", ctx.name);
+                    ctx.host.trouble(&ctx.name, Some(&why));
                 }
-            }
+                let comes_again = resumed || committed.is_some();
+                let at = offset.as_ref().map(|(at, _)| at.as_str());
+                if !kept(ctx, &js, &subject, line, at, comes_again) {
+                    return false;
+                }
+                // publish-before-commit: advance the offset in MEMORY only once
+                // the record is on the bus or a dead letter
+                if let Some((_, next)) = offset {
+                    pending = Some(next);
+                }
+                true
+            })?;
             // drain/exit: flush the last published offset so a restart resumes
             // correctly — never lose acked progress.
             if let (Some(store), Some(key)) = (&offset_store, &offset_kv) {
-                if pending.is_some() && pending != committed {
-                    offset_put(store, key, pending.as_ref().unwrap());
-                }
+                commit(store, key, &pending, &mut committed);
             }
 
-            let _ = reader.join();
-            let status = child.wait();
-            if !ctx.alive() {
-                return Ok(());
-            }
+            let Ran::Ended(status, _) = ran else { return Ok(()) };
             eprintln!(
                 "[{}] stream process ended ({:?}); restart in {restart}s",
                 ctx.name,
-                status.ok().and_then(|s| s.code())
+                status.and_then(|s| s.code())
             );
             let mut slept = 0;
             while slept < restart * 1000 && ctx.alive() {
@@ -505,19 +747,74 @@ mod tests {
     fn refused(settings: serde_json::Value) -> String {
         let mut config = serde_json::json!({"CMD": "true", "SUBJECT": "a"});
         config.as_object_mut().unwrap().extend(settings.as_object().unwrap().clone());
-        ExecSink
-            .run(&Ctx {
-                name: "connector:s".into(),
-                nats_url: "nats://127.0.0.1:1".into(),
-                stream: "VEJAS".into(),
-                subj_root: "vx".into(),
-                config: crate::connectors::Config(config.as_object().cloned().unwrap()),
-                running: Default::default(),
-                host: crate::connectors::host(),
-                acts: Default::default(),
-                health: None,
-            })
+        ExecSink.run(&ctx(config))
             .unwrap_err()
+    }
+
+    fn ctx(config: Value) -> Ctx {
+        Ctx {
+            name: "connector:s".into(),
+            nats_url: "nats://127.0.0.1:1".into(),
+            stream: "VEJAS".into(),
+            subj_root: "vx".into(),
+            config: crate::connectors::Config(config.as_object().cloned().unwrap()),
+            running: Default::default(),
+            host: crate::connectors::host(),
+            acts: Default::default(),
+            health: None,
+        }
+    }
+
+    /// Run `script` as a source does, its unit running: the lines taken, and
+    /// how the run ended.
+    fn followed(script: &str, within: Option<Duration>, stop_at: Option<&str>) -> (Vec<String>, Ran) {
+        let ctx = ctx(serde_json::json!({}));
+        ctx.running.store(true, std::sync::atomic::Ordering::SeqCst);
+        let mut child = Group::spawn(shell(script).stdout(Stdio::piped())).unwrap();
+        let mut taken = Vec::new();
+        let ran = follow(&ctx, &mut child, 64, within, |line| {
+            if let Some(Line::Whole(line)) = line {
+                let line = String::from_utf8(line).unwrap();
+                if stop_at == Some(line.as_str()) {
+                    ctx.running.store(false, std::sync::atomic::Ordering::SeqCst);
+                }
+                taken.push(line);
+            }
+            true
+        })
+        .unwrap();
+        (taken, ran)
+    }
+
+    #[test]
+    fn a_command_past_its_time_is_killed_and_what_it_printed_is_read() {
+        let began = Instant::now();
+        let (taken, ran) = followed("echo a; echo b; sleep 30", Some(Duration::from_millis(500)), None);
+        assert!(began.elapsed() < Duration::from_secs(5), "{:?}", began.elapsed());
+        assert_eq!(taken, ["a", "b"]);
+        assert!(matches!(ran, Ran::Ended(_, true)));
+        let (taken, ran) = followed("echo a; exit 3", Some(A_MINUTE), None);
+        assert_eq!(taken, ["a"]);
+        assert!(matches!(ran, Ran::Ended(Some(status), false) if status.code() == Some(3)));
+    }
+
+    #[test]
+    fn a_command_that_closed_its_output_and_runs_on_is_stopped() {
+        let began = Instant::now();
+        let (taken, ran) = followed("echo a; exec >&-; sleep 30", None, None);
+        assert!(began.elapsed() >= CLOSING && began.elapsed() < CLOSING * 2, "{:?}", began.elapsed());
+        assert_eq!(taken, ["a"]);
+        assert!(matches!(ran, Ran::Ended(Some(status), false) if !status.success()));
+    }
+
+    #[test]
+    fn a_stop_ends_the_run_of_a_command_that_says_nothing_more() {
+        for script in ["echo a; sleep 30", "echo a; exec >&-; sleep 30"] {
+            let began = Instant::now();
+            let (_, ran) = followed(script, None, Some("a"));
+            assert!(began.elapsed() < Duration::from_secs(2), "{script}: {:?}", began.elapsed());
+            assert!(matches!(ran, Ran::Stopped), "{script}");
+        }
     }
 
     #[test]
@@ -532,6 +829,36 @@ mod tests {
         // the variable is named, never its value
         let why = refused(serde_json::json!({"ENV": {"USER": "u", "PASS": "S3CRET\u{0}"}}));
         assert_eq!(why, "ENV sets PASS to a value that holds a NUL byte");
+    }
+
+    #[test]
+    fn what_is_said_of_a_line_is_masked_and_short() {
+        let said = excerpt(br#"{"password":"hunter2-hunter2","name":"a"}"#, false);
+        assert!(!said.contains("hunter2") && said.contains("name"), "{said}");
+        // a line that ends in the middle of its JSON, and one that is no JSON
+        for line in [&br#"{"password":"hunter2-hunter2","na"#[..], &b"login failed: password=hunter2-hunter2"[..]] {
+            let said = excerpt(line, true);
+            assert!(!said.contains("hunter2"), "{said}");
+        }
+        let said = excerpt("é".repeat(5_000).as_bytes(), false);
+        assert_eq!(said, format!("{}…", "é".repeat(100)));
+    }
+
+    #[test]
+    fn an_offset_is_the_number_after_a_whole_one_or_the_text_itself() {
+        let of = |field: Value| offsets_of(Some(&field)).map(|(_, next)| next);
+        let text = |s: &str| Some(s.to_string());
+        assert_eq!(of(serde_json::json!(105)), text("106"));
+        assert_eq!(of(serde_json::json!(-1)), text("0"));
+        assert_eq!(of(serde_json::json!(i64::MAX)), text(&i64::MAX.to_string()));
+        assert_eq!(of(serde_json::json!(u64::MAX)), text(&u64::MAX.to_string()));
+        assert_eq!(of(serde_json::json!("105")), text("105"));
+        assert_eq!(of(serde_json::json!("2026-12-24T10:00:00Z")), text("2026-12-24T10:00:00Z"));
+        for none in [serde_json::json!(1.5), serde_json::json!(null), serde_json::json!(true), serde_json::json!(""), serde_json::json!("a\u{0}b"), serde_json::json!([1])] {
+            assert_eq!(of(none.clone()), None, "{none}");
+        }
+        assert_eq!(of(Value::String("x".repeat(LONGEST_OFFSET + 1))), None);
+        assert_eq!(offsets_of(None), None);
     }
 
     #[test]

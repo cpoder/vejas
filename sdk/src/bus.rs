@@ -314,6 +314,16 @@ struct StreamsSeen {
     streams: Option<Arc<[Stream]>>,
     /// The last read failed and said so: the next failures keep quiet.
     warned: bool,
+    /// The streams a list left out, said once each.
+    left_out: Vec<String>,
+}
+
+/// What the server's list of the streams gave: those that answered, and the
+/// names of those that did not. A cluster leaves out a stream whose leader
+/// says nothing in time.
+struct Listed {
+    streams: Vec<Stream>,
+    missing: Vec<String>,
 }
 
 /// A stream of the account: its name, and the subjects it stores.
@@ -552,17 +562,36 @@ impl Bus {
     }
 
     /// Keep what a read of the streams found, with the streams made here while
-    /// it was under way.
-    fn streams_read(&self, read: Result<Vec<Stream>, String>) {
+    /// it was under way. A stream the list names as missing stays as it was
+    /// known; the runtime's own, never read, is taken for the root's.
+    fn streams_read(&self, read: Result<Listed, String>) {
         let mut seen = self.streams_lock();
         seen.reading = false;
         seen.read_at = Some(Instant::now());
         let made = std::mem::take(&mut seen.made_while_reading);
         match read {
-            Ok(mut streams) => {
+            Ok(Listed { mut streams, missing }) => {
                 for stream in made {
                     if !streams.iter().any(|s| s.name == stream.name) {
                         streams.push(stream);
+                    }
+                }
+                for name in missing {
+                    if streams.iter().any(|s| s.name == name) {
+                        continue;
+                    }
+                    let known = seen.streams.as_deref().and_then(|all| all.iter().find(|s| s.name == name));
+                    let here = crate::names::here();
+                    if let Some(stream) = known {
+                        streams.push(stream.clone());
+                    } else if name == here.stream {
+                        streams.push(Stream { name, subjects: vec![format!("{}.>", here.root)] });
+                    } else if !seen.left_out.contains(&name) {
+                        eprintln!(
+                            "[vejas] the bus has a stream without a leader, {name}: its subjects are not known until it has one, \
+                             and an emit on one of them does not wait to be stored"
+                        );
+                        seen.left_out.push(name);
                     }
                 }
                 seen.streams = Some(streams.into());
@@ -600,9 +629,10 @@ impl Bus {
     /// The account's streams that answer a publish, every page of the server's
     /// list. A stream that stores without answering, `no_ack`, is left out:
     /// its subjects keep the barrier, since no answer would come.
-    async fn list_streams(&self) -> Result<Vec<Stream>, String> {
+    async fn list_streams(&self) -> Result<Listed, String> {
         let client = &self.0.link.client;
         let mut streams = Vec::new();
+        let mut missing = Vec::new();
         let mut offset = 0;
         loop {
             let ask = client.request("$JS.API.STREAM.LIST", json!({"offset": offset}).to_string().into());
@@ -615,19 +645,20 @@ impl Bus {
                 return Err(error["description"].as_str().unwrap_or("error").to_string());
             }
             let listed = page["streams"].as_array().map(Vec::as_slice).unwrap_or_default();
-            offset += listed.len();
+            let silent = page["missing"].as_array().map(Vec::as_slice).unwrap_or_default();
+            missing.extend(silent.iter().filter_map(Value::as_str).map(String::from));
+            offset += listed.len() + silent.len();
             for stream in listed {
                 if stream["config"]["no_ack"].as_bool() == Some(true) {
                     continue;
                 }
-                let subjects = stream["config"]["subjects"].as_array().map(Vec::as_slice).unwrap_or_default();
                 streams.push(Stream {
                     name: stream["config"]["name"].as_str().unwrap_or_default().to_string(),
-                    subjects: subjects.iter().filter_map(Value::as_str).map(String::from).collect(),
+                    subjects: subjects_of(&stream["config"]),
                 });
             }
-            if listed.is_empty() || offset as u64 >= page["total"].as_u64().unwrap_or(0) {
-                return Ok(streams);
+            if (listed.is_empty() && silent.is_empty()) || offset as u64 >= page["total"].as_u64().unwrap_or(0) {
+                return Ok(Listed { streams, missing });
             }
         }
     }
@@ -837,6 +868,11 @@ impl Batch {
     /// confirmed as a whole: the connection, or an answer that did not come
     /// within the barrier's wait.
     ///
+    /// A publish that no one answered, on a subject a known stream takes, is
+    /// such an answer unless the server, asked for that stream, says that it
+    /// is not there or does not take the subject: a stream of a cluster has no
+    /// leader for a moment when a server dies.
+    ///
     /// A publish to a subject no stream stores, or one answered by a service
     /// that listens on its subject instead of by the stream, counts as read,
     /// as with the barrier.
@@ -855,17 +891,13 @@ impl Batch {
         }
         // before the batch leaves: reading them may ask the server
         let streams = self.stored.as_deref().map(|root| (root, self.bus.streams_seen()));
-        let stored_by_a_stream = |subject: &str| match &streams {
-            None => false,
-            Some((_, Some(streams))) => streams
-                .iter()
-                .any(|s| s.subjects.iter().any(|f| crate::pull::subject_matches(f, subject))),
-            // the streams could not be read: the root's are the runtime's stream's
-            Some((root, None)) => crate::pull::subject_matches(root, subject),
+        let stored_by_a_stream = |subject: &str| {
+            streams.as_ref().is_some_and(|(root, streams)| taker(streams.as_deref(), root, subject).is_some())
         };
         let (epoch, group_wait) = (link.epoch(), self.wait);
         let js = &self.bus.0.js;
         let every = self.stored_only;
+        let bus = &self.bus;
         let held = &mut self.held;
         wait(async {
             let mut answered = Answered::default();
@@ -873,6 +905,8 @@ impl Batch {
             // the subjects of this batch already looked up: a batch has few
             let mut known: Vec<(Subject, bool)> = Vec::new();
             let mut plain = false;
+            // the subjects whose publish no one answered
+            let mut no_one: Vec<Subject> = Vec::new();
             for (index, (subject, headers, payload)) in held.drain(..).enumerate() {
                 let stored = match known.iter().find(|(s, _)| *s == subject) {
                     Some((_, stored)) => *stored,
@@ -898,7 +932,7 @@ impl Batch {
                     };
                     answers.push((index, name, kept, answer));
                     if answers.len() >= ANSWERS_AT_ONCE {
-                        heard(&mut answers, &mut answered, group_wait, every).await?;
+                        heard(&mut answers, &mut answered, &mut no_one, group_wait, every).await?;
                     }
                 } else {
                     plain = true;
@@ -911,7 +945,17 @@ impl Batch {
             if plain {
                 link.barrier_since(epoch).await?;
             }
-            heard(&mut answers, &mut answered, group_wait, every).await?;
+            // the last answers and what is asked about them share one wait
+            let by = tokio::time::Instant::now() + group_wait;
+            heard(&mut answers, &mut answered, &mut no_one, group_wait, every).await?;
+            if !no_one.is_empty() {
+                let (root, streams) = match &streams {
+                    Some((root, streams)) => (root.to_string(), streams.clone()),
+                    // a source's batch read none before it left
+                    None => (format!("{}.>", crate::names::here().root), bus.streams_seen()),
+                };
+                gone(&link.client, &no_one, streams.as_deref(), &root, by).await?;
+            }
             Ok(answered)
         })
     }
@@ -929,12 +973,67 @@ pub struct Answered {
     pub duplicates: Vec<usize>,
 }
 
+/// The stream that takes `subject`, as the bus last read the streams. Before it
+/// could, the runtime's own, for a subject of the root (`root` is its filter).
+fn taker<'a>(streams: Option<&'a [Stream]>, root: &str, subject: &str) -> Option<&'a str> {
+    use crate::pull::subject_matches;
+    match streams {
+        Some(streams) => streams
+            .iter()
+            .find(|s| s.subjects.iter().any(|f| subject_matches(f, subject)))
+            .map(|s| s.name.as_str()),
+        None => subject_matches(root, subject).then(|| crate::names::here().stream.as_str()),
+    }
+}
+
+/// Whether the publishes no one answered, on these subjects, are refused: for
+/// each, the server has not the stream known to take it, or that stream does
+/// not take it. Err when a stream is there for one of them, or nothing says it
+/// is not: its answer did not come. Each stream is asked once, until `by`.
+async fn gone(
+    client: &async_nats::Client,
+    subjects: &[Subject],
+    streams: Option<&[Stream]>,
+    root: &str,
+    by: tokio::time::Instant,
+) -> Result<(), String> {
+    // each stream asked, with what it takes: None when there is no such stream
+    let mut asked: Vec<(&str, Option<Vec<String>>)> = Vec::new();
+    for subject in subjects {
+        let Some(stream) = taker(streams, root, subject) else { continue };
+        let unheard = || format!("{stream} takes {subject}, and none of its servers answers for it now");
+        if !asked.iter().any(|(name, _)| *name == stream) {
+            let ask = client.request(format!("$JS.API.STREAM.INFO.{stream}"), Bytes::new());
+            let reply = tokio::time::timeout_at(by, ask).await.map_err(|_| unheard())?.map_err(|_| unheard())?;
+            let takes = match answer_of(&reply.payload) {
+                Ok(info) => Some(subjects_of(&info["config"])),
+                Err((Some(STREAM_NOT_FOUND), _)) => None,
+                Err(_) => return Err(unheard()),
+            };
+            asked.push((stream, takes));
+        }
+        let takes = asked.iter().find(|(name, _)| *name == stream).and_then(|(_, takes)| takes.as_deref());
+        if takes.is_some_and(|all| all.iter().any(|f| crate::pull::subject_matches(f, subject))) {
+            return Err(unheard());
+        }
+    }
+    Ok(())
+}
+
+/// The subjects of a stream's config, as the server writes it.
+fn subjects_of(config: &Value) -> Vec<String> {
+    let subjects = config["subjects"].as_array().map(Vec::as_slice).unwrap_or_default();
+    subjects.iter().filter_map(Value::as_str).map(String::from).collect()
+}
+
 /// Await the answers of the publishes sent so far, for `within` at most, and
-/// note which ones the stream refused, and which it took for a duplicate.
+/// note which ones the stream refused, which it took for a duplicate, and the
+/// subjects of those no one answered.
 /// Awaited, an answer gives its permit back.
 async fn heard(
     answers: &mut Vec<(usize, Subject, Bytes, jetstream::context::PublishAckFuture)>,
     answered: &mut Answered,
+    no_one: &mut Vec<Subject>,
     within: Duration,
     stored_only: bool,
 ) -> Result<(), String> {
@@ -944,6 +1043,10 @@ async fn heard(
                 Ok(ack) if ack.duplicate => answered.duplicates.push(index),
                 Ok(_) => {}
                 Err(error) => {
+                    let unanswered = error.kind() == jetstream::context::PublishErrorKind::StreamNotFound;
+                    if unanswered && !no_one.contains(&subject) {
+                        no_one.push(subject.clone());
+                    }
                     // None: counted as read, which a source does not take
                     // for stored
                     let refused = refusal(error)?.or_else(|| stored_only.then(|| ("no stream stores this subject".into(), false)));
@@ -967,7 +1070,8 @@ async fn heard(
 fn refusal(error: jetstream::context::PublishError) -> Result<Option<(String, bool)>, String> {
     use jetstream::context::PublishErrorKind;
     match error.kind() {
-        // the stream went away since the bus read the streams: it may be back
+        // no one answered the publish: the stream went away since the bus read
+        // the streams, or has no leader, and may be back
         PublishErrorKind::StreamNotFound => Ok(Some(("no stream stores this subject".into(), false))),
         PublishErrorKind::TimedOut | PublishErrorKind::BrokenPipe => Err(error.to_string()),
         PublishErrorKind::MaxPayloadExceeded => Ok(Some((error.to_string(), true))),
@@ -2487,7 +2591,7 @@ impl JetStream {
     /// The subjects a stream holds, None when there is no such stream.
     pub(crate) fn stream_subjects_if_any(&self, stream: &str) -> Result<Option<Vec<String>>, String> {
         match self.api_coded(format!("STREAM.INFO.{stream}"), Bytes::new()) {
-            Ok(info) => Ok(Some(info["config"]["subjects"].as_array().map(|all| all.iter().filter_map(|s| s.as_str().map(str::to_string)).collect()).unwrap_or_default())),
+            Ok(info) => Ok(Some(subjects_of(&info["config"]))),
             Err((Some(STREAM_NOT_FOUND), _)) => Ok(None),
             Err((_, what)) => Err(what),
         }
@@ -3992,6 +4096,8 @@ pub(crate) mod live {
     use std::path::PathBuf;
     use std::process::{Child, Command, Stdio};
 
+    const NO_JETSTREAM: &str = "no JetStream";
+
     pub(crate) struct Server {
         child: Child,
         port: u16,
@@ -4001,6 +4107,12 @@ pub(crate) mod live {
     impl Server {
         pub(crate) fn start() -> Server {
             Server::start_with(&[])
+        }
+
+        /// A server with no JetStream, where a test answers for it
+        /// ([`Cluster`]).
+        fn without_jetstream() -> Server {
+            Server::start_with(&[NO_JETSTREAM])
         }
 
         pub(crate) fn start_with(args: &[&str]) -> Server {
@@ -4031,8 +4143,12 @@ pub(crate) mod live {
         /// first, and the two tests would share one, until one killed it.
         fn spawn(port: Option<u16>, store: &PathBuf, args: &[&str]) -> (Child, u16) {
             use std::io::BufRead;
+            let args = match args {
+                [NO_JETSTREAM] => Vec::new(),
+                more => [&["-js"], more].concat(),
+            };
             let mut child = Command::new("nats-server")
-                .args(["-js", "-a", "127.0.0.1", "-p", &port.map_or("-1".into(), |p| p.to_string())])
+                .args(["-a", "127.0.0.1", "-p", &port.map_or("-1".into(), |p| p.to_string())])
                 .args(args)
                 .arg("-sd")
                 .arg(store)
@@ -5631,6 +5747,140 @@ pub(crate) mod live {
         bus.jetstream().add_stream(&StreamConfig::bus("S", "s")).unwrap();
         batch.publish("s.one", "3").unwrap();
         assert!(batch.confirm_each().unwrap().is_empty());
+    }
+
+    /// The JetStream API of a bus of several servers, as a test answers it:
+    /// the list of the streams, and what `STREAM.INFO` says, None for no
+    /// answer.
+    struct Cluster {
+        list: Mutex<Value>,
+        info: Mutex<Option<Value>>,
+        asked: Mutex<Vec<String>>,
+    }
+
+    impl Cluster {
+        fn on(server: &Server, list: Value) -> Arc<Cluster> {
+            let cluster = Arc::new(Cluster { list: Mutex::new(list), info: Mutex::new(None), asked: Mutex::default() });
+            let bus = connect_own(&server.url()).unwrap();
+            let mut asks = bus.subscribe("$JS.API.STREAM.>").unwrap();
+            bus.read_by_the_server().unwrap();
+            let answers = cluster.clone();
+            std::thread::spawn(move || {
+                while let Ok(ask) = asks.next_timeout(Duration::from_secs(60)) {
+                    let what = ask.subject.trim_start_matches("$JS.API.STREAM.").to_string();
+                    let said = match what.as_str() {
+                        "LIST" => Some(answers.list.lock().unwrap().clone()),
+                        _ => answers.info.lock().unwrap().clone(),
+                    };
+                    answers.asked.lock().unwrap().push(what);
+                    if let Some(said) = said {
+                        ask.respond(said.to_string()).unwrap();
+                    }
+                }
+            });
+            cluster
+        }
+
+        fn says(&self, info: Option<Value>) {
+            *self.info.lock().unwrap() = info;
+        }
+
+        fn asked(&self) -> Vec<String> {
+            std::mem::take(&mut *self.asked.lock().unwrap())
+        }
+    }
+
+    fn stream(name: &str, subjects: &str) -> Value {
+        json!({"config": {"name": name, "subjects": [subjects]}})
+    }
+
+    fn error(code: u64) -> Value {
+        json!({"error": {"code": 503, "err_code": code, "description": "said"}})
+    }
+
+    /// The batch of `subjects`, confirmed within a second.
+    fn confirmed(mut batch: Batch, subjects: &[&str]) -> Result<Vec<String>, String> {
+        batch.wait = Duration::from_secs(1);
+        for subject in subjects {
+            batch.publish(subject, "x").unwrap();
+        }
+        let refused = batch.confirm_each()?;
+        Ok(refused.into_iter().map(|r| format!("{} {} {}", r.subject, r.error, r.lasting)).collect())
+    }
+
+    #[test]
+    #[ignore]
+    fn no_leader_a_publish_no_one_answers_is_not_confirmed_while_its_stream_is_there() {
+        let server = Server::without_jetstream();
+        let cluster = Cluster::on(&server, json!({"total": 1, "streams": [stream("S", "s.>")]}));
+        let bus = connect_own(&server.url()).unwrap();
+        bus.read_streams();
+        assert_eq!(cluster.asked(), ["LIST"]);
+        let unheard = Err("S takes s.one, and none of its servers answers for it now".to_string());
+        let emits = ["s.one", "s.two", "s.one"];
+        // no answer, "temporarily unavailable", and an answer: it is there
+        for info in [None, Some(error(10008)), Some(stream("S", "s.>"))] {
+            cluster.says(info);
+            let began = Instant::now();
+            assert_eq!(confirmed(bus.batch_stored("s"), &emits), unheard);
+            assert!(began.elapsed() < Duration::from_secs(2), "{:?}", began.elapsed());
+            assert_eq!(cluster.asked(), ["INFO.S"]);
+            assert_eq!(confirmed(bus.batch_of_a_source(), &emits), unheard);
+            assert_eq!(cluster.asked(), ["INFO.S"]);
+        }
+        // the server has no such stream, or it does not take the subject
+        for info in [error(STREAM_NOT_FOUND), stream("S", "other.>")] {
+            cluster.says(Some(info));
+            let refused = confirmed(bus.batch_stored("s"), &emits).unwrap();
+            assert_eq!(refused, emits.map(|s| format!("{s} no stream stores this subject false")));
+            assert_eq!(cluster.asked(), ["INFO.S"]);
+        }
+        // a subject that no known stream takes asks nothing
+        assert_eq!(confirmed(bus.batch_of_a_source(), &["u.one"]).unwrap(), ["u.one no stream stores this subject false"]);
+        assert!(confirmed(bus.batch_stored("s"), &["u.one"]).unwrap().is_empty());
+        assert!(cluster.asked().is_empty());
+    }
+
+    #[test]
+    #[ignore]
+    fn no_leader_before_the_streams_are_read_the_runtimes_own_is_asked() {
+        let server = Server::without_jetstream();
+        let cluster = Cluster::on(&server, error(10008));
+        let bus = connect_own(&server.url()).unwrap();
+        bus.read_streams();
+        let unheard = Err("VEJAS takes vx.a, and none of its servers answers for it now".to_string());
+        assert_eq!(confirmed(bus.batch_stored("vx"), &["vx.a"]), unheard);
+        assert_eq!(confirmed(bus.batch_of_a_source(), &["vx.a"]), unheard);
+        cluster.says(Some(error(STREAM_NOT_FOUND)));
+        assert_eq!(confirmed(bus.batch_stored("vx"), &["vx.a"]).unwrap(), ["vx.a no stream stores this subject false"]);
+    }
+
+    #[test]
+    #[ignore]
+    fn no_leader_a_list_that_names_missing_streams_keeps_what_was_known() {
+        let server = Server::without_jetstream();
+        let first = json!({"total": 3, "streams": [stream("A", "a.>")], "missing": ["B", "VEJAS"]});
+        let cluster = Cluster::on(&server, first);
+        let bus = connect_own(&server.url()).unwrap();
+        let read = |list: Option<Value>| {
+            if let Some(list) = list {
+                *cluster.list.lock().unwrap() = list;
+                bus.streams_lock().read_at = None;
+            }
+            bus.read_streams();
+            let seen = bus.streams_seen().unwrap();
+            seen.iter().map(|s| format!("{} {}", s.name, s.subjects.join(","))).collect::<Vec<_>>()
+        };
+        // those that answered, and the runtime's own; one page was enough
+        assert_eq!(read(None), ["A a.>", "VEJAS vx.>"]);
+        assert_eq!(cluster.asked(), ["LIST"]);
+        let whole = json!({"total": 2, "streams": [stream("A", "a.>"), stream("B", "b.>")]});
+        assert_eq!(read(Some(whole)), ["A a.>", "B b.>"]);
+        let without = json!({"total": 2, "streams": [stream("A", "a.>")], "missing": ["B"]});
+        assert_eq!(read(Some(without)), ["A a.>", "B b.>"]);
+        cluster.asked();
+        let unheard = Err("B takes b.one, and none of its servers answers for it now".to_string());
+        assert_eq!(confirmed(bus.batch_stored("vx"), &["b.one"]), unheard);
     }
 
     #[test]
