@@ -348,21 +348,19 @@ pub(crate) fn compared(before: &Value, after: &Value) -> Option<bool> {
 pub(crate) fn canary_start(root: &Path, file: &str, candidate_src: &str) -> Result<Value, String> {
     code_within("the candidate", candidate_src)?;
     let (path, rel) = flow_source(root, file, "the canary")?;
-    let baseline = fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    let effective = versions::running(root, &path)?;
     let unit = flow_proc_name(&path);
     let pkg = pkg_of_path(&path);
     let url = env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into());
     let js = bus::connect(&url).map_err(|e| format!("NATS unreachable: {e}"))?.jetstream();
-    let store = versions::open_store(&js);
-    let (current_src, _) = versions::resolve_source(store.as_ref(), &rel, &baseline);
-    let current = vjs::parse(&current_src)?;
+    let current = effective.prog.clone()?;
     let candidate = vjs::parse(candidate_src)?;
     let reads = [vjs::event_reads(&current), vjs::event_reads(&candidate)].concat();
     let subject = current.source.clone().ok_or("flow has no bus source to shadow")?;
     let candidate_hash = versions::hash_content(candidate_src);
     // the effective version this canary diffs against — snapshotted so we can
     // detect a live promote / eviction under it.
-    let current_hash = versions::hash_content(&current_src);
+    let current_hash = versions::hash_content(&effective.src);
 
     let running = Arc::new(AtomicBool::new(true));
     let total = Arc::new(AtomicU64::new(0));
@@ -404,7 +402,7 @@ pub(crate) fn canary_start(root: &Path, file: &str, candidate_src: &str) -> Resu
         id
     };
     let place = CanaryPlace(unit.clone());
-    let (root, pkg, path, rel_t, store_t, flow) = (root.to_path_buf(), pkg, path.clone(), rel, store, unit.clone());
+    let (root, pkg, rel_t, flow) = (root.to_path_buf(), pkg, rel, unit.clone());
     let (ended, why) = (running.clone(), stop_reason.clone());
     let follow = move || {
         let stream = vejas_connector::names::here().stream.clone();
@@ -422,9 +420,8 @@ pub(crate) fn canary_start(root: &Path, file: &str, candidate_src: &str) -> Resu
             // Auto-stop if the live version changed under us (a promote or an
             // overlay eviction): the accumulated diff would otherwise silently
             // compare the candidate against a stale baseline.
-            if let Ok(baseline) = fs::read_to_string(&path) {
-                let (eff, _) = versions::resolve_source(store_t.as_ref(), &rel_t, &baseline);
-                if versions::hash_content(&eff) != current_hash {
+            if let Ok(now) = versions::effective(&root, &rel_t) {
+                if versions::hash_content(&now.source) != current_hash {
                     *stop_reason.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
                         Some("baseline changed (live version promoted or overlay evicted)".into());
                     running.store(false, Ordering::SeqCst);

@@ -101,11 +101,11 @@ fn units_that_read_the_same_durable_are_not_loaded() {
     );
     // a flow not loaded serves no api route and no tool, as /topology
     // says it runs nothing; the flows loaded serve theirs
-    assert!(match_api_route(&root, "GET", "s/1").is_none(), "the api of a flow not loaded is served");
-    assert!(match_api_route(&root, "GET", "a/1").is_some() && match_api_route(&root, "GET", "b/1").is_some());
+    assert!(match_api_route(&root, "GET", "s/1").unwrap().is_none(), "the api of a flow not loaded is served");
+    assert!(match_api_route(&root, "GET", "a/1").unwrap().is_some() && match_api_route(&root, "GET", "b/1").unwrap().is_some());
     assert_eq!(flow_tool_file(&root, "flow_pkg_s"), Ok(None), "the tool of a flow not loaded is served");
     fs::remove_file(root.join("packages/pkg/flows/s.vjs")).unwrap();
-    assert!(match_api_route(&root, "GET", "s/1").is_some(), "loaded once the other is gone");
+    assert!(match_api_route(&root, "GET", "s/1").unwrap().is_some(), "loaded once the other is gone");
     assert!(flow_tool_file(&root, "flow_pkg_s").is_ok_and(|file| file.is_some()));
     let _ = fs::remove_dir_all(&root);
 }

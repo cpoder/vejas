@@ -220,7 +220,7 @@ fn in_governed_mode_tools_list_shows_the_door() {
     fs::create_dir_all(root.join("flows")).unwrap();
     fs::write(root.join("flows/lookup.vjs"), "tool \"look an order up\"\nrespond 200, {}\n").unwrap();
     let names = |governed| -> Vec<String> {
-        mcp_tools(&root, governed)
+        mcp_tools(&root, governed).unwrap()
             .as_array()
             .unwrap()
             .iter()
@@ -255,7 +255,7 @@ fn a_tool_lives_in_a_file_the_runtime_runs() {
     }
     fs::write(root.join("packages/on/package.vjs"), "ENABLED = true\n").unwrap();
     fs::write(root.join("packages/off/package.vjs"), "ENABLED = false\n").unwrap();
-    let (tools, collisions) = flow_tools(&root);
+    let (tools, collisions) = flow_tools(&root).unwrap();
     let names: Vec<&str> = tools.iter().map(|(n, _, _)| n.as_str()).collect();
     assert_eq!(names, ["flow_a", "flow_on_c", "flow_s"]);
     assert!(collisions.is_empty(), "{collisions:?}");
@@ -274,7 +274,7 @@ fn a_tool_name_is_what_clients_take() {
     for stem in stems {
         fs::write(root.join(format!("flows/{stem}.vjs")), "tool \"t\"\nrespond 200, {}\n").unwrap();
     }
-    let (tools, refused) = flow_tools(&root);
+    let (tools, refused) = flow_tools(&root).unwrap();
     let names: Vec<&str> = tools.iter().map(|(n, _, _)| n.as_str()).collect();
     assert_eq!(names, ["flow_ok-1_x"]);
     assert_eq!(refused.len(), 7, "{refused:?}");
@@ -302,7 +302,7 @@ fn a_tool_name_two_files_give_serves_neither() {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, "tool \"t\"\nrespond 200, {}\n").unwrap();
     }
-    let (tools, collisions) = flow_tools(&root);
+    let (tools, collisions) = flow_tools(&root).unwrap();
     let names: Vec<&str> = tools.iter().map(|(n, _, _)| n.as_str()).collect();
     assert_eq!(names, ["flow_y"]);
     assert_eq!(collisions.keys().collect::<Vec<_>>(), ["flow_a_b_c", "flow_x"]);
