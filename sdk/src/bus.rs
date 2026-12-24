@@ -2103,9 +2103,26 @@ impl JetStream {
         trace: &impl TraceContext,
         envelope: &Envelope,
     ) -> Result<u64, String> {
+        self.publish_answered(subject, payload, trace, envelope).map_err(|refusal| refusal.error)
+    }
+
+    /// [`JetStream::publish_with`], saying whether a later try may store the
+    /// message.
+    pub fn publish_answered(
+        &self,
+        subject: &str,
+        payload: impl AsRef<[u8]>,
+        trace: &impl TraceContext,
+        envelope: &Envelope,
+    ) -> Result<u64, Refusal> {
         let bytes = Bytes::copy_from_slice(payload.as_ref());
-        let headers = envelope_headers(envelope, Some(trace), bytes.len(), self.max_payload())?;
-        self.store(subject, headers, bytes)
+        let headers = envelope_headers(envelope, Some(trace), bytes.len(), self.max_payload())
+            .map_err(|error| Refusal { error, lasting: true })?;
+        self.store_answered(subject, headers, bytes).map(|stored| stored.sequence).map_err(|e| {
+            // the words of the error itself, as `publish` gives them
+            let error = e.to_string();
+            Refusal { error, ..Refusal::of(e) }
+        })
     }
 
     /// The same with no trace: what a standalone connector lets in, with the

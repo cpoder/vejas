@@ -339,12 +339,23 @@ fn transport_error(t: &ureq::Transport, url: &str) -> String {
 
 /// One HTTP request. Returns (status, body) — the caller decides what a given
 /// status means (401 → token refresh, etc.), so 4xx/5xx are handed back, not
-/// errored.
+/// errored. A 2xx answer over [`ANSWER_MAX`] is a failure.
 pub fn http_request(
     method: &str,
     url: &str,
     headers: &[(String, String)],
     body: Option<&[u8]>,
+) -> Result<(u16, Vec<u8>), String> {
+    http_request_within(method, url, headers, body, ANSWER_MAX)
+}
+
+/// [`http_request`], with a 2xx answer of `bound` bytes at most.
+pub(super) fn http_request_within(
+    method: &str,
+    url: &str,
+    headers: &[(String, String)],
+    body: Option<&[u8]>,
+    bound: u64,
 ) -> Result<(u16, Vec<u8>), String> {
     use std::io::Read as _;
     let mut req = http_agent().request(method, url);
@@ -364,19 +375,42 @@ pub fn http_request(
     let code = response.status();
     let mut buf = Vec::new();
     // of an answer outside 2xx, only its start is ever shown
-    let most = if (200..300).contains(&code) { u64::MAX } else { ERROR_BODY_MOST };
+    let ok = (200..300).contains(&code);
+    let most = if ok { bound.saturating_add(1) } else { ERROR_BODY_MOST };
     response
         .into_reader()
         .take(most)
         .read_to_end(&mut buf)
         .map_err(|e| e.to_string())?;
+    if ok && buf.len() as u64 > bound {
+        return Err(over(bound));
+    }
     Ok((code, buf))
 }
 
-pub(super) fn http_get(url: &str, headers: &[(String, String)]) -> Result<Vec<u8>, String> {
-    match http_request("GET", url, headers, None)? {
+/// What a request says of an answer past its bound.
+fn over(bound: u64) -> String {
+    match bound >> 20 {
+        0 => format!("its answer is over {} KiB", bound >> 10),
+        mib => format!("its answer is over {mib} MiB"),
+    }
+}
+
+pub(super) fn http_get(url: &str, headers: &[(String, String)], bound: u64) -> Result<Vec<u8>, String> {
+    match http_request_within("GET", url, headers, None, bound)? {
         (code, body) if (200..300).contains(&code) => Ok(body),
         (code, body) => Err(refused(code, url, &body, 300, &[])),
+    }
+}
+
+/// What a polled system answered as JSON, and the bytes that hold it, past a
+/// byte order mark.
+pub(super) fn answered_json<'a>(url: &str, body: &'a [u8]) -> Result<(&'a [u8], serde_json::Value), String> {
+    let text = body.strip_prefix(b"\xef\xbb\xbf").unwrap_or(body);
+    match serde_json::from_slice(text) {
+        Ok(value) => Ok((text, value)),
+        Err(_) if text.is_empty() => Err("not JSON: an empty answer".to_string()),
+        Err(_) => Err(format!("not JSON: {}", excerpt(url, text, 160, &[]))),
     }
 }
 
@@ -427,7 +461,7 @@ struct Unanswered {
 }
 
 /// The most of an answer a call reads.
-const ANSWER_MAX: u64 = 8 << 20;
+pub(super) const ANSWER_MAX: u64 = 8 << 20;
 
 /// Send `req`, a request to `url`, the trace carried on: what was answered,
 /// whatever its status, with as much of its body as came; and why the rest of
@@ -590,7 +624,7 @@ pub(crate) fn http_call(
         return Err(cut);
     }
     if answer.body.len() as u64 > ANSWER_MAX {
-        return Err(NoAnswer::Broken(format!("its answer is over {} MiB", ANSWER_MAX >> 20)));
+        return Err(NoAnswer::Broken(over(ANSWER_MAX)));
     }
     Ok(answer)
 }
@@ -1121,7 +1155,7 @@ mod tests {
         });
         let headers = [("X-Api-Key".to_string(), "SECRET-4".to_string())];
         let url = format!("http://127.0.0.1:{here}/orders");
-        let get = http_get(&url, &headers).unwrap_err();
+        let get = http_get(&url, &headers, ANSWER_MAX).unwrap_err();
         let post = match post(&url, &headers, json!({})) {
             Err(Failed::Lasting(why)) => why,
             other => panic!("{other:?}"),

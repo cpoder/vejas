@@ -323,6 +323,8 @@ jobs:
         run: e2e/emit-stored.sh
       - name: The http connectors keep credentials out of logs and dead letters, and follow no redirect
         run: e2e/http-connectors-secrets.sh
+      - name: A poll and a timer keep their schedule over a restart
+        run: e2e/polls-keep-schedule.sh
       - name: A flow sees its message as it came (ADR-0039)
         run: e2e/message-as-sent.sh
       - name: A flow owns its failures and its duplicates (ADR-0039)
