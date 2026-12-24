@@ -167,8 +167,10 @@ fn flow_runs_version(root: &Path, file: &str) -> bool {
     let Some(path) = flow_file(root, file) else { return false };
     let (Some(rel), Ok(src)) = (unit_rel(root, &path), fs::read_to_string(&path)) else { return false };
     let url = env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into());
-    let store = bus::connect(&url).ok().and_then(|bus| versions::open_store(&bus.jetstream()).ok());
-    store.is_some_and(|store| versions::runs_version(&store, &rel, &src))
+    let store = bus::connect(&url)
+        .map_err(|e| e.to_string())
+        .and_then(|bus| versions::open_store(&bus.jetstream()));
+    versions::runs_version(store.as_ref().map_err(Clone::clone), root, &rel, &src)
 }
 
 /// Promote a literal change as a cluster-wide VERSION (ADR-0021) instead of a

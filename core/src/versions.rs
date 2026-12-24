@@ -24,8 +24,9 @@
 //! table for the process: what the version watch saw the bucket hold. A
 //! version runs with or without a cluster: one left from a time in a cluster
 //! goes on running until its file changes. What differs is a table not filled
-//! yet: an error in a cluster, the file without one. A unit's attempt and whoever writes a version read the bucket
-//! itself (`resolve_source_at`), and a read that fails is an error.
+//! yet: an error in a cluster, the file without one. A unit's attempt and
+//! whoever writes a version read the bucket itself (`resolve_source_at`), and
+//! a read that fails is an error.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -657,10 +658,17 @@ fn held_of(key: &str) -> Result<Option<Arc<Held>>, String> {
 }
 
 /// Whether a flow runs a version, read from the bucket, which whoever writes
-/// the flow reads: a write of its file would leave that version in place. No
-/// when the bucket cannot be read, as `read_or` has it without a cluster.
-pub fn runs_version<S: Store + ?Sized>(store: &S, file: &str, baseline: &str) -> bool {
-    takes_versions(file) && matches!(resolve_source_at(store, file, baseline), Ok((_, Outcome::Overlay, _)))
+/// the flow reads: a write of its file would end that version. When the store
+/// cannot be opened or read, what the table holds says; a table not filled
+/// says no.
+pub fn runs_version<S: Store + ?Sized>(store: Result<&S, String>, root: &Path, file: &str, baseline: &str) -> bool {
+    if !takes_versions(file) {
+        return false;
+    }
+    match store.and_then(|store| resolve_source_at(store, file, baseline)) {
+        Ok((_, outcome, _)) => matches!(outcome, Outcome::Overlay),
+        Err(_) => effective(root, file).is_ok_and(|runs| runs.version.is_some()),
+    }
 }
 
 /// A version of a flow, as a reader is told of it.
@@ -1155,15 +1163,26 @@ mod tests {
 
     #[test]
     fn a_direct_write_is_a_version_when_the_flow_runs_one() {
+        let root = project("direct");
         let store = Bucket::default();
-        assert!(!runs_version(&store, ROUTE, V1), "no version");
+        let runs = |file, baseline| runs_version(Ok(&store), &root, file, baseline);
+        assert!(!runs(ROUTE, V1), "no version");
         let two = version_record(ROUTE, "flow:route", PROMOTED, &hash_content(V1), "panel", 1);
         put_version_if(&store, &two, None).unwrap();
-        assert!(runs_version(&store, ROUTE, V1));
-        assert!(!runs_version(&store, ROUTE, V5), "made from another file");
-        assert!(!runs_version(&store, "services/route.vjs", V1), "no flow");
-        store.fail_read.set(true);
-        assert!(!runs_version(&store, ROUTE, V1), "the bucket cannot be read");
+        assert!(runs(ROUTE, V1));
+        assert!(!runs(ROUTE, V5), "made from another file");
+        assert!(!runs("services/route.vjs", V1), "no flow");
+        // the bucket cannot be read, or opened: what the table holds says
+        let unread = || {
+            store.fail_read.set(true);
+            runs(ROUTE, V1)
+        };
+        let unopened = || runs_version(Err::<&Bucket, _>("no bus".into()), &root, ROUTE, V1);
+        for (table, holds) in [(None, false), (Some(Entries::new()), false), (Some(entries_of(PROMOTED, 1)), true)] {
+            kept::write(|kept| *kept = table);
+            assert_eq!((unread(), unopened()), (holds, holds));
+        }
+        std::fs::remove_dir_all(&root).ok();
     }
 
     /// The file's time set back, so that its stamp is settled.
