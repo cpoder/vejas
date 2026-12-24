@@ -21,8 +21,10 @@ pub(super) fn feed(
     let consumer = &begun.consumer;
     let lease_lost = || lease.as_ref().is_some_and(|held| held.lost());
     let mut to_ack: Vec<bus::Message> = Vec::new();
-    // The runs that alerted, recorded once their alerts are confirmed.
+    // The runs that alerted, recorded once their alerts are confirmed, and
+    // those of silence, before a message.
     let mut alerted: Vec<Alerted> = Vec::new();
+    let mut silences: Vec<Unprompted> = Vec::new();
     for msg in batch {
         // On a stop, or once the lease is lost, what was
         // fed is settled below and the rest is not fed:
@@ -48,7 +50,7 @@ pub(super) fn feed(
         // after a restart: acked, and not fed again, however
         // many messages panicked since (ADR-0015, Amendment D).
         if guard.skips(mark) {
-            at.take(mark);
+            at.pass(mark);
             to_ack.push(msg);
             continue;
         }
@@ -107,9 +109,13 @@ pub(super) fn feed(
         // to read if it panics (`PanicGuard`), and what gives
         // it back then.
         guard.message.take(mark, Some(msg.keeper()));
+        // What silence had closed as the message came goes out first, and
+        // is named after the message before it.
+        let arrived = arrival(mark);
+        silences.extend(at.silence_until(arrived, unit, program, outbox)?);
         #[cfg(feature = "test-faults")]
         faults::feed(&msg.data);
-        let fed = program.feed_json_with_time(event_type, &msg.data, hint);
+        let fed = program.feed_json_at(event_type, &msg.data, hint, arrived);
         guard.message.put_down();
         if panics > 0 {
             guard.passed(mark);
@@ -140,10 +146,7 @@ pub(super) fn feed(
                 alerted.push(Alerted {
                     emits: first..outbox.held(),
                     msg,
-                    subjects: held.subjects,
-                    ids: ids.map(|ids| ids.message),
-                    numbers: held.numbers,
-                    hashes: held.hashes,
+                    held,
                     parked,
                     hop,
                     start_nanos,
@@ -153,7 +156,7 @@ pub(super) fn feed(
             }
         }
     }
-    settle(unit, alerted, to_ack, round_t0, outbox)?;
+    settle(unit, alerted, silences, to_ack, round_t0, outbox)?;
     Ok(None)
 }
 
@@ -219,7 +222,19 @@ fn letter_of_a_panic(
     if guard.message.refusals(seq) == 0 {
         metrics::observe(&handle.spec.name, false, 0, 0.0);
     }
-    let stored = match letter_once(&js, &handle.spec.name, &msg.subject, i64::from(panics), &err, &msg.data, &version, Some(&carried), msg.delivery().map(|d| d.message()), &consumer, &msg.envelope(), &letter_id(&handle.spec.name, &version, &stream, mark)) {
+    let stored = match letter_once(&js, &connectors::Died {
+        unit: &handle.spec.name,
+        subject: &msg.subject,
+        attempts: i64::from(panics),
+        error: &err,
+        payload: &msg.data,
+        version: &version,
+        trace: Some(&carried),
+        message: msg.delivery().map(|d| d.message()),
+        consumer: &consumer,
+        stored: msg.delivery().and_then(|d| d.stored),
+        carried: &msg.envelope(),
+    }, &letter_id(&handle.spec.name, &version, &stream, mark)) {
         Ok(stored) => stored,
         Err(de) => {
             guard.message.refused(seq);
@@ -240,7 +255,7 @@ fn letter_of_a_panic(
         vec![], connectors::trace_preview(&msg.data), None, Some(&hop), msg.delivery());
     set_state(&handle, |st| st.last_error = Some(err));
     // its ack, below, is one a snapshot has to stand for
-    at.take(mark);
+    at.pass(mark);
     if store.is_some() {
         guard.lettered(mark, false);
     }
@@ -363,7 +378,19 @@ fn letter(
         at.letters.keep(mark, msg, err.to_string(), carried.clone(), taken_in);
         return false;
     }
-    let written = letter_once(js, name, &msg.subject, delivered, err, &msg.data, version, Some(carried), msg.delivery().map(|d| d.message()), &begun.consumer, &msg.envelope(), &letter_id(name, version, stream, mark));
+    let written = letter_once(js, &connectors::Died {
+        unit: name,
+        subject: &msg.subject,
+        attempts: delivered,
+        error: err,
+        payload: &msg.data,
+        version,
+        trace: Some(carried),
+        message: msg.delivery().map(|d| d.message()),
+        consumer: &begun.consumer,
+        stored: msg.delivery().and_then(|d| d.stored),
+        carried: &msg.envelope(),
+    }, &letter_id(name, version, stream, mark));
     match written {
         Ok(stored) => {
             if stored {
@@ -391,7 +418,9 @@ fn letter(
     }
 }
 
-/// Not an event: permanent poison, a dead letter (ADR-0015).
+/// Not an event: permanent poison, a dead letter (ADR-0015). Read again before
+/// a snapshot stands for it, it has its letter already, and is only acked: its
+/// time told the engine how long the others were silent, as the first one did.
 #[allow(clippy::too_many_arguments)]
 fn not_an_event(
     unit: &Attempt,
@@ -407,13 +436,17 @@ fn not_an_event(
     guard: &mut PanicGuard,
 ) {
     let Attempt { handle, version, code_file, .. } = *unit;
+    if guard.was_lettered(mark) {
+        let _ = msg.ack();
+        return;
+    }
     let err = format!("bad payload: {e}");
     eprintln!("[vejas] {}: {err}", handle.spec.name);
     metrics::observe(&handle.spec.name, false, 0, 0.0);
     let span = observing.then(|| {
         (hop_span(&hop, &handle.spec.name, &code_file, &msg, &version, None, start_nanos), record::Extras::new().input(&msg.data))
     });
-    let dead = letter(unit, begun, msg, mark, &err, carried, false, at, guard);
+    let dead = letter(unit, begun, msg, mark, &err, carried, true, at, guard);
     if let Some((span, extras)) = span {
         record::end(if dead { span.attr("vejas.dlq", true) } else { span }.failed(err), extras);
     }
@@ -459,10 +492,12 @@ fn engine_failed(
     letter(unit, begun, msg, mark, &err, carried, true, at, guard);
 }
 
-/// Confirm the alerts of a batch, record its runs, and ack its messages.
+/// Confirm the alerts of a batch, those of its messages and those of the
+/// silences before them, record its runs, and ack its messages.
 fn settle(
     unit: &Attempt,
     alerted: Vec<Alerted>,
+    silences: Vec<Unprompted>,
     mut to_ack: Vec<bus::Message>,
     round_t0: Instant,
     outbox: &mut bus::Batch,
@@ -471,9 +506,13 @@ fn settle(
     let processed_at = Instant::now();
     // Publish before ack, one round-trip per batch (ADR-0002).
     let confirmed = confirm_alerts(outbox, &js, &handle.spec.name, &version, |index| {
-        alerted.iter().find(|a| a.emits.contains(&index)).map(|a| a.hop.context())
+        let by_message = alerted.iter().find(|a| a.emits.contains(&index)).map(|a| a.hop.context());
+        by_message.or_else(|| silences.iter().find(|s| s.emits.contains(&index)).map(|s| s.hop.context()))
     });
-    let Confirmed { parked: refused, duplicates } = match confirmed {
+    for silence in silences {
+        silence.settled(unit, confirmed.as_ref());
+    }
+    let confirmed = match confirmed {
         Ok(confirmed) => confirmed,
         Err(e) => {
             for a in &alerted {
@@ -487,29 +526,22 @@ fn settle(
             return Err(e);
         }
     };
-    for a in alerted {
+    for mut a in alerted {
         let mut lost = a.parked;
         let held_back = lost.len();
-        lost.extend(refused.iter().filter(|(index, _)| a.emits.contains(index)).map(|(_, e)| e.clone()));
-        let stored = (a.subjects.len() - (lost.len() - held_back)) as u64;
+        lost.extend(confirmed.parked.iter().filter(|(index, _)| a.emits.contains(index)).map(|(_, e)| e.clone()));
+        let stored = (a.held.subjects.len() - (lost.len() - held_back)) as u64;
         metrics::observe(&handle.spec.name, lost.is_empty(), stored, a.secs);
         let said = lost.first().map(|e| format!("{e} — the alert is a dead letter"));
         // Those the stream held already: an earlier run of the message
         // raised them. In the record, sampled or not, as a flow's are.
-        let copies: Vec<usize> = duplicates.iter().filter(|i| a.emits.contains(i)).map(|i| i - a.emits.start).collect();
+        let copies = confirmed.copies(&a.emits);
         if a.observing && (a.hop.sampled || said.is_some() || !copies.is_empty()) {
             let span = hop_span(&a.hop, &handle.spec.name, &code_file, &a.msg, &version, None, a.start_nanos)
                 .attr("vejas.emits", stored);
             let span = if copies.is_empty() { span } else { span.attr("vejas.emit.duplicates", copies.len() as i64) };
-            let options = a.ids.map(|ids| record::EmitOptions {
-                ids: Some(ids),
-                numbers: a.numbers,
-                hashes: a.hashes,
-                duplicates: copies,
-                count: a.subjects.len(),
-                options: Vec::new(),
-            });
-            let extras = record::Extras::new().emits(a.subjects.clone()).input(&a.msg.data).options(options);
+            let options = a.held.options(copies);
+            let extras = record::Extras::new().emits(a.held.subjects.clone()).input(&a.msg.data).options(options);
             match &said {
                 None => record::end(span, extras),
                 Some(e) => record::end(span.attr("vejas.dlq", true).failed(e.clone()), extras),
@@ -518,7 +550,7 @@ fn settle(
         if let Some(e) = &said {
             set_state(&handle, |st| st.last_error = Some(e.clone()));
         }
-        record_trace(&handle.spec.name, &a.msg.subject, said.is_none(), said, a.subjects,
+        record_trace(&handle.spec.name, &a.msg.subject, said.is_none(), said, a.held.subjects,
             connectors::trace_preview(&a.msg.data), None, Some(&a.hop), a.msg.delivery());
         to_ack.push(a.msg);
     }

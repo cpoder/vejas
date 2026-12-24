@@ -109,8 +109,7 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   that takes another branch the second time stores what it emits. Each copy
   dropped counts in `vejas_emit_duplicates_total{flow}` and shows as
   `duplicate: true` on its emit in the trace record, sampled or not. `VEJAS_EMIT_IDS=off`
-  turns ids off. A dead letter's replay of a message goes without the id,
-  which the stream already holds.
+  turns ids off. A dead letter's replay of a message keeps the id.
 - **Connectors map them where their protocol has a place.** `http-out`
   sends the headers as request headers: the manifest's win, a URL's user
   and password count as its `Authorization`, framing headers never come
@@ -267,6 +266,23 @@ the demo, of the book and of the e2e suites give the results they gave.
   default. Past it, the command's whole process group is killed and the
   message is answered an error. Give a command that takes longer a higher
   `TIMEOUT_MS`. A command may write its output while it reads its input.
+- **Changed: an exec source loses no record.** `exec-source` and
+  `exec-stream-source` publish each line as their command prints it. A record
+  the bus does not take is tried again, the command waiting meanwhile, and one
+  it takes at no later try is a dead letter. A line that is not UTF-8, not
+  JSON or too long is skipped, and is a failure of the unit with its start,
+  masked. A command that closed its output and runs on is stopped after 5 s.
+  An offset that is a text is committed as it is: such a command is given the
+  last record's own offset and must start after it. An offset that cannot be
+  read is an error of the unit, which is started again.
+- **Breaking: `exec-source` ends a command after `TIMEOUT_SECS`**, 1 hour by
+  default, its whole process group. Give a command that takes longer a higher
+  value.
+- **Changed: `exec-source` keeps its schedule on the bus**, as a poll does: a
+  restart waits for the unit's turn. Edit its manifest, a comment is enough,
+  to have it run at once.
+- **Breaking, the connector crate: `offsets::offset_get` and
+  `offsets::offset_put` give a `Result`.**
 - **Breaking: a sink does not start with a setting that cannot be.**
   `ATTEMPTS` and `DELAY_MS` are whole numbers, 0 or more; `PROBE_MAX_MS` and
   `TIMEOUT_MS` are whole numbers, 1 or more; `HEALTH_URL`, once filled, is
@@ -276,9 +292,76 @@ the demo, of the book and of the e2e suites give the results they gave.
   service, and `RETRY_ON` and `ANSWERS` take texts too.
 - A sink's dead letter and hops name the subject the message came on, also
   when the sink's `SUBJECT` has a wildcard. A replay publishes on it.
+- **Breaking: a replay or a purge of dead letters names its letters.** The
+  routes `/dlq/replay` and `/dlq/purge` and the tools `vejas_dlq_replay` and
+  `vejas_dlq_purge` take exactly one of `{"seq": 5}`, `{"unit":
+  "flow:orders"}` or `{"all": true}`. A script or an agent that sent nothing,
+  to act on every letter, sends `{"all": true}`.
+- **Breaking: a request body that cannot be read is a 400**, on every route
+  that reads one: not JSON, cut, too long or too slow. An empty body is no
+  body. Time travel and the canary need `candidate`, a golden case `flow`
+  and `seq`.
+- **A dead letter keeps the message as it came.** A payload that is not UTF-8
+  text is held whole in `payload_base64` and replayed byte for byte;
+  `GET /dlq`, `vejas_dlq` and the panel show its length in `bytes`. A letter
+  keeps when the stream stored the message (`first_seen`), its `tracestate`
+  and each value of a header given several times.
+- **A replay is the same event, once.** A flow reads the same `envelope.id`
+  as at the first delivery. The stream keeps one of two replays of a letter
+  sent within its duplicate window, and a letter that was sent again but
+  could not be removed is listed in `errors`. The audit's record of a replay
+  says under which versions its letters died (`died_under`).
+- A replay or a purge by unit reads that unit's letters, one at a time.
 - A large batch of publishes waits for the stream's answers group by group.
 - A sink whose `SUBJECT` changed says in the log what it leaves of the old
   one.
+- **Breaking: what a unit reads and what it sends is under the subject
+  root**, `vx` by default (`VEJAS_SUBJECT_ROOT`), and nowhere else
+  (`docs/SUBJECTS.md`). A flow with a `source` or an `emit` outside it, a
+  detect with a `.from()` or `.to()` topic outside it, and a connector whose
+  `SUBJECT` is no subject do not load, and say why; the unit's `last_error`,
+  `vjs-check`, `vpl-check` and the doors that write a flow give the same
+  reason. An `emit` whose subject is computed fails its run. `http-in`
+  answers 400 to a path that is no subject. A subject is 1,024 bytes at most.
+  An `api` is a verb in capitals (GET, POST, PUT, PATCH, DELETE), one space
+  and a path that begins with `/`.
+  The AMQP and IBM MQ bridges check their subject the same way, against
+  their own `VEJAS_SUBJECT_ROOT`: one that serves a stream of its own under
+  other subjects sets it.
+  What to change: move such a subject under the root. To send outside it,
+  emit under `vx.ext.` and let the server take it from there, with a stream
+  of your own (`ext.json` holds `{"name": "EXT", "storage": "file",
+  "retention": "limits", "num_replicas": 1, "sources": [{"name": "VEJAS",
+  "subject_transforms": [{"src": "vx.ext.>", "dest": "partner.>"}]}]}`):
+  `nats stream add EXT --config ext.json`; or, for a listener that reads no
+  stream: `nats stream edit VEJAS --republish-source='vx.ext.>'
+  --republish-destination='ext.>' -f`. To read subjects outside the root, the
+  bus stream takes and renames them as they come in (nats-server 2.10):
+  `nats stream edit VEJAS --subjects='vx.>' --subjects='partner.>'
+  --transform-source='partner.>' --transform-destination='vx.partner.>' -f`.
+  A CI that checks a deployment with
+  another root sets `VEJAS_SUBJECT_ROOT` for `vjs-check` and `vpl-check`.
+- `vjs-check` and the unit's log warn of an `emit` that the flow's own
+  `source` matches.
+- **Breaking: `http-in` answers 411 to a `POST /ingest/…` without a
+  `Content-Length`** (RFC 9112 reads such a request as one with no body).
+  A client that sends a body sends its length.
+- **`http-in` takes a request whole, and a connection ends with its unit.**
+  A body that stops before its `Content-Length` is 408, and nothing is
+  published or checked. A query is cut from the path. On a connection that
+  was open before, a request read after the connector stopped or started
+  again is 503 with `Retry-After`. Every answer to a request is JSON. A
+  connection that cannot be accepted is counted and logged as a refused one
+  is.
+- **Breaking: a key or a header value with white space at an end does not
+  go on the bus**, whose headers are trimmed when they are read. An `emit`
+  that sets one is refused, at load when it is written in the flow, else its
+  run fails. `kafka-in` leaves it out of the message and the hop names it;
+  `mqtt-in` and the AMQP bridge leave such a header out. To carry such a
+  code, put it in the body, or `trim()` it in the flow before the emit.
+- **Breaking, the connector crate: `Ctx::subject` gives a `Result`**, and
+  `Ctx::filter` is its twin for what a sink reads. `vejas_connector::subject`
+  holds the check.
 - **Breaking: a sink holds while its system is down, as a flow does**
   (ADR-0040, amendment of 2026-12-24). `http-out`, `slack-out`, `exec-sink`
   and `mqtt-out` keep the message their system does not take. They try it
@@ -340,6 +423,15 @@ the demo, of the book and of the e2e suites give the results they gave.
   600, and any other value stops the start. A unit still running then is
   named in the log. Give the orchestrator's own delay (`docker stop -t`,
   `terminationGracePeriodSeconds`) at least 5 s more than `VEJAS_STOP_SECS`.
+- **A stop of `kafka-out` waits for the answers of what it sent.** On a stop
+  of the runtime, a reload or a removal, it begins no request more, and waits
+  for the answers to those in flight, `VEJAS_STOP_SECS` at most (5 by
+  default); each message is settled by its answer. Past it the messages with
+  no answer go back to the bus, may be written twice, and the log says how
+  many they are.
+- **A `TIME_FIELD` number below 100000000000 is named on the hop**, which
+  says the date it gives read as milliseconds: a time written in seconds
+  reads as January 1970.
 - **A unit has one request for messages on the bus at a time**, and a flow that
   calls no system a second one, for the round after (ADR-0035, amendment of
   2026-12-24). That holds when the bus stalls too: as it goes on, a sink, a
@@ -417,17 +509,40 @@ the demo, of the book and of the e2e suites give the results they gave.
   its starting all the same, has to drop it. A script that runs `vjs-test` on
   a folder with no case has to drop that too. The book's new page, The command
   line, gives the commands, and `e2e/command-line.sh` runs each writing in CI.
-- **Do not use `.forecast()` in a detect.** The probability it gives counts
-  the types of the events and not the conditions of the pattern's steps. The
-  engine's next version refuses it at load, until it is rewritten. The
-  detects page says so and no longer lists forecasts among what a snapshot
-  leaves out.
+- **Breaking: `.forecast()` is refused at load** (E090), until it is
+  rewritten. The probability it gave counted the types of the events and not
+  the conditions of the pattern's steps. To be warned before a pattern's last
+  step, write a detect on its first steps.
+- **A detect unit counts silence by the bus's clock** (ADR-0020, amendment of
+  2026-12-24). Silence closes an absence nobody answered, or a window whose
+  sources went quiet, once `VEJAS_IDLE_CLOSE_SECS` have passed with no message
+  of their types. It is counted from when the bus stored one message to when
+  it stored the next and, once the unit has read all that the bus stored for
+  it, up to the bus's time now. So the alerts do not depend on when the unit
+  read its messages: a backlog raises what the same messages raised live, the
+  time a unit was down counts, and nothing closes while the bus is out of
+  reach. An absence can take longer to be raised than it did, by up to a
+  quarter of `VEJAS_IDLE_CLOSE_SECS`, 5 s at most. On a NATS server older than
+  2.10, which does not say its time, the machine's clock counts while no
+  message comes. At the first start after an upgrade from 0.8.0, silence
+  counts from the first message the unit reads, or from the start when none
+  comes: an absence that is open at the upgrade waits for its whole `within`
+  again, once. `e2e/detect-silence.sh` takes a unit through these.
+- **In a detect unit, an event with no time of its own takes the time the bus
+  stored it**, the same at each reading. One stamped later than that is read
+  at the time the bus stored it. More than a minute ahead, it counts in the
+  new loss kind `times_ahead`.
+- **The Varpulis engine moves to 7a59f22a.** It refuses at load some rules
+  that the one before took: run `vejas-runtime vpl-check` on each detect
+  before upgrading. It counts eight new kinds of loss, which the detects page
+  lists with the others.
 - **Breaking: a detect unit with state asks the bus where it stands**
   (ADR-0020, amendment of 2026-12-24), at each start and once its connection
-  to the bus was replaced: what the stream holds, and the message the unit
-  stands at. A NATS user with a publish allow-list needs
-  `$JS.API.STREAM.INFO.<stream>` and `$JS.API.STREAM.MSG.GET.<stream>` on it
-  (`<stream>` is `VEJAS` by default). Without one of them, a unit with state
+  to the bus was replaced: what the stream holds, the message the unit stands
+  at, and whether its consumer holds more. A NATS user with a publish
+  allow-list needs `$JS.API.STREAM.INFO.<stream>`,
+  `$JS.API.STREAM.MSG.GET.<stream>` and `$JS.API.CONSUMER.INFO.<stream>.*` on
+  it (`<stream>` is `VEJAS` by default). Without one of them, a unit with state
   does not start, and `last_error` on `/topology` names the subject. The
   detects page lists all that such a user needs.
 - **Breaking: a detect unit with state does not run without its snapshot
@@ -448,8 +563,8 @@ the demo, of the book and of the e2e suites give the results they gave.
   stored since, says so and counts it in `streams_reset`.
   `e2e/detect-position.sh` takes a unit through these, a server killed under
   load, and a rule edited and put back.
-- **An alert that a message raises in a detect unit has an id, and the bus
-  stream drops its copies** (ADR-0043, point 1, amended).
+- **An alert that a message or silence raises in a detect unit has an id, and
+  the bus stream drops its copies** (ADR-0043, point 1, amended).
   `<stream>:<sequence>:<number>:<unit>:<hash>` goes out as `Nats-Msg-Id`, as a
   flow's emit does; the hash is of what the alert says and of when its message
   was stored, and the number counts the alerts of that message that say the
@@ -459,9 +574,9 @@ the demo, of the book and of the e2e suites give the results they gave.
   by default. So it does for a stateless unit whose message is delivered
   again.
   `vejas_emit_duplicates_total{flow="detect:<name>"}` counts the copies, and
-  the trace record shows them. An alert that a timer or silence raises has no
-  id, and one made by events with no time of their own differs at each run:
-  these can come twice after a crash, as the detects page says. A flow that
+  the trace record shows them. An alert that silence raises names the last
+  message before it: `<stream>:<sequence>:t:<number>:<unit>:<hash>`. One that a
+  timer raises has no id: it can come twice after a crash. A flow that
   reads alerts finds the id in `envelope.id`. `VEJAS_EMIT_IDS=off` turns
   these ids off too.
 - **A number keeps each of its digits**, in a payload that is read and written
@@ -471,11 +586,9 @@ the demo, of the book and of the e2e suites give the results they gave.
   version.** One of the unit's version is restored. One of another version is
   not, and the unit starts after it: a rule edited, then put back as it was,
   reads and raises nothing again. A snapshot of the stream as it is now comes
-  before those of another stream of its name, so a stream put back from a
-  backup is read from its first message by one start, and the next ones go on
-  from its snapshot. A snapshot that 0.8.0 took after those of this release,
-  on a runtime put back to it, decides once this release runs again. A unit of
-  timers alone restores the last snapshot of its version.
+  before those of another stream of its name. A snapshot that 0.8.0 took after
+  those of this release, on a runtime put back to it, decides once this release
+  runs again. A unit of timers alone restores the last snapshot of its version.
 - **A detect unit takes a snapshot whenever its state moved**, by a message,
   a timer or a window that silence closed, every `VEJAS_SNAPSHOT_SECS` or
   `VEJAS_SNAPSHOT_ACKS`, and as it stops: a restart raises none again of what
@@ -857,6 +970,22 @@ the demo, of the book and of the e2e suites give the results they gave.
   credential an auth proxy holds, on every route that records an actor.
   Without it, and on a runtime without `VEJAS_TOKEN`, the audit records the
   channel, `panel`: a name anyone could send is not recorded as who decided.
+- **Breaking: in a cluster, a promoted version is what every reader of a
+  flow gets** (ADR-0021, amended). An `api` or `tool` flow with a promoted
+  version now runs it: its routes, its MCP tool and `vejas_run_flow` answer
+  as the version says, and a route or a tool the version declares is the one
+  served. The surface, the graph, the file, the shape and rules views, the
+  preview, a replayed literal, time travel and the canary read it too.
+  `GET /surface` and `GET /topology` say `version` and `waits`, and the panel
+  shows "promoted" beside the flow's name. An instance that has not read the
+  versions yet answers 503 with `Retry-After: 1` rather than serve its files.
+  A flow whose start cannot read its version says so in `last_error` and
+  tries again a second later. Without a cluster a promote writes the file,
+  and the file runs. A version left from a time in a cluster goes on running,
+  and is what is shown and edited, until its file changes. What to check
+  before upgrading: the versions your cluster holds for `api` and `tool`
+  flows. To have such a flow answer as its file says, promote the file's
+  value again, or change the file through git.
 - **A version promoted in a cluster before this release stops running at
   the upgrade** (ADR-0021, amended). A version's key came from its flow's
   name and is now the flow's file path, hashed. The version watch evicts
@@ -993,6 +1122,26 @@ the demo, of the book and of the e2e suites give the results they gave.
   event completes are now emitted in the order their sequences opened.
 
 ### Fixed
+- **A `kafka-in` offset names the Kafka log it belongs to** (ADR-0044,
+  point 2): the cluster's id and the topic's id, in a header of the commit.
+  The value stays the bare number, and a value written without the header,
+  by hand or by an earlier build, is read on from. A topic deleted and
+  made again is read from its earliest record; when `BROKERS` names another
+  cluster, the unit takes a first start there, by `START`. Either is the
+  event `log_changed`. The vendored Kafka client asks for metadata up to
+  version 12.
+- **A value in `VEJAS_OFFSETS` that is no offset holds its
+  partition.** It is said in `last_error` with its key. A value set by hand
+  is a whole number of 0 or more (`nats kv put`), spaces around it apart.
+- **`kafka-in` commits what a stream stored, and nothing else.** A
+  unit whose `SUBJECT` no stream stores holds its partitions and says why:
+  give the subject to a stream. The runtime's stream and the unit's buckets
+  are made again when they are gone. A unit that was running when its offsets
+  were lost goes on where it was under `START=latest`.
+- **A record that fits the bus only without its headers** goes without them,
+  and its hop names them.
+- **The `vejas_kafka_*` counts of a unit are those of its run**: they start
+  from 0 when the unit starts again, the refused logins apart.
 - **`kafka-in` takes a record with a null header** and one with a header name
   that is not UTF-8 text. The null header goes on the bus with an empty value,
   the name that is no text stays in Kafka, and the record's hop names either.
@@ -1177,6 +1326,20 @@ the demo, of the book and of the e2e suites give the results they gave.
   What the old stream held after the snapshot, if anything, is not read. A
   snapshot taken by 0.8.0 or earlier names no stream and resumes as before;
   the next snapshot names it.
+- **On a bus of several servers, a detect unit with state goes on from where
+  it stands whichever server leads the stream.** Two servers can give one
+  stream two times at which it was made. A stream made before the last message
+  that the unit took was stored, or that holds one as old, is the stream that
+  stored it, whatever time a server gives.
+- **On a bus of several servers, an emit or an alert whose stream has no
+  leader for a moment is tried again until the stream has stored it.** A
+  publish that no one answers, on a subject that a stream takes, leaves its
+  batch unconfirmed: a flow and a detect take their messages again, and no
+  delivery counts against them. It is refused when the server, asked for that
+  stream (`$JS.API.STREAM.INFO`), says that there is none or that it does not
+  take the subject. A list of the streams that names one as missing keeps
+  what was known of it; one never known, other than the runtime's own, is
+  named once on the log.
 - **A detect unit whose consumer is deleted while it runs starts again.**
   When its consumer was deleted, alone or with the bus stream, the unit
   stayed `running` with no error and read nothing more. The unit now ends

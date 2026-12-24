@@ -229,9 +229,10 @@ impl MessageGuard {
 /// letters since its last snapshot: a restart from an earlier snapshot
 /// replays them, and none is written again, however many other messages
 /// panicked since. One the engine never took in (it panicked on it twice, or
-/// its payload is not an event) is acked without being fed; one the engine
-/// took in before it failed is fed again, so that the state rebuilt holds it
-/// as the state before did.
+/// no delivery brings it) is acked without being fed. One the engine took in
+/// before it failed is fed again, so that the state rebuilt holds it as the
+/// state before did, and so is one whose payload is not an event: what silence
+/// had closed as it came closes there again.
 #[derive(Default)]
 pub(crate) struct PanicGuard {
     /// The message the engine takes in now, and the one it panicked on.
@@ -419,22 +420,8 @@ pub(crate) fn letter_id(unit: &str, version: &str, stream: &str, mark: MessageMa
 /// A dead letter whose id is [`letter_id`], written once
 /// (`connectors::to_dlq_once`): a detect unit's, and a flow's for a message
 /// it panicked on twice.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn letter_once(
-    js: &bus::JetStream,
-    unit: &str,
-    subject: &str,
-    attempts: i64,
-    err: &str,
-    payload: &[u8],
-    version: &str,
-    carried: Option<&trace::Context>,
-    message: Option<u64>,
-    consumer: &str,
-    envelope: &vejas_connector::envelope::Envelope,
-    id: &str,
-) -> Result<bool, String> {
+pub(crate) fn letter_once(js: &bus::JetStream, died: &connectors::Died, id: &str) -> Result<bool, String> {
     #[cfg(feature = "test-faults")]
     faults::letter()?;
-    connectors::to_dlq_once(js, unit, subject, attempts, err, payload, version, carried, message, consumer, envelope, id)
+    connectors::to_dlq_once(js, died, id)
 }

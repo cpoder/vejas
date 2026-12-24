@@ -23,7 +23,7 @@ impl Driver for HttpPoll {
     }
     fn run(&self, ctx: &Ctx) -> Result<(), String> {
         let url = ctx.config.str("URL").ok_or("URL required")?;
-        let subject = ctx.subject(&ctx.config.str("SUBJECT").ok_or("SUBJECT required")?);
+        let subject = ctx.subject(&ctx.config.str("SUBJECT").ok_or("SUBJECT required")?)?;
         let interval = ctx.config.u64_or("INTERVAL_SECS", 60).max(1);
         let headers = ctx.config.headers();
         let envelope = ctx.config.0.get("ENVELOPE").and_then(|v| v.as_bool()).unwrap_or(false);

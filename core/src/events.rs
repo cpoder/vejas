@@ -114,6 +114,8 @@ pub(crate) fn as_shown_with(mut v: Value, scrub: &record::Shown) -> Value {
                         ("error" | "last_error" | "detail" | "not_recorded", Value::String(s)) => *s = scrub.error(s),
                         // where it went: a subject can carry a value of the event
                         ("subject" | "original_subject", Value::String(s)) => *s = scrub.name(s),
+                        // the caller's own words about its trace, a header
+                        ("tracestate", Value::String(s)) => *s = if public::on() { String::new() } else { scrub.text(s, false) },
                         // what went through: a dead letter's payload, as the
                         // record keeps a payload; an emitted event's, whole
                         ("payload", Value::String(s)) => *s = scrub.payload(s, cut),

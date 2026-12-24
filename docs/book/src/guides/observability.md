@@ -31,6 +31,24 @@ vejas_agent_calls_total{outcome="door"} 3
 vejas_agent_calls_total{outcome="rate"} 0
 ```
 
+The Kafka units are counted by unit:
+
+- `vejas_kafka_records_in_total`: records `kafka-in` read.
+- `vejas_kafka_bytes_in_total`: bytes of key, value and headers it read.
+- `vejas_kafka_fetch_errors_total`: its fetches that failed.
+- `vejas_kafka_records_out_total`: records `kafka-out` wrote, acked with `acks=all`.
+- `vejas_kafka_bytes_out_total`: bytes of key, value and headers it wrote.
+- `vejas_kafka_produce_errors_total`: its produce requests that failed.
+- `vejas_kafka_auth_errors_total`: logins the brokers refused.
+- `vejas_kafka_partitions_held`: partitions `kafka-in` holds on this instance.
+- `vejas_kafka_lag`: records past its commit, for each partition held here.
+- `vejas_kafka_records_lost_total`: offsets `kafka-in` skipped with no letter that gives them exactly.
+- `vejas_kafka_records_refused_total`: records refused for good and dead-lettered.
+- `vejas_kafka_duplicates_total`: records the stream dropped as copies.
+- `vejas_kafka_batches_refused_total`: batches `kafka-in` could not read, dead-lettered and skipped.
+- `vejas_kafka_out_of_order_total`: records stored out of their order.
+- `vejas_kafka_batches_outside_log_total`: batches whose offsets a log cannot have, where the partition holds.
+
 ## Traces — OTLP
 
 Every event the runtime lets in gets one trace, and every hop it crosses adds

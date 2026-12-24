@@ -21,15 +21,14 @@ pub fn open_offset_store(js: &bus::JetStream) -> Result<bus::Kv, String> {
     Ok(store)
 }
 
-pub fn offset_get(store: &bus::Kv, key: &str) -> Option<String> {
-    store
-        .get(key)
-        .ok()
-        .flatten()
-        .map(|b| String::from_utf8_lossy(&b).trim().to_string())
-        .filter(|s| !s.is_empty())
+/// The offset a key holds, None when it holds none. A read that fails is an
+/// error: it says nothing of where to start.
+pub fn offset_get(store: &bus::Kv, key: &str) -> Result<Option<String>, String> {
+    let kept = store.get(key).map_err(|e| format!("the offset {key} cannot be read: {e}"))?;
+    Ok(kept.map(|b| String::from_utf8_lossy(&b).trim().to_string()).filter(|s| !s.is_empty()))
 }
 
-pub fn offset_put(store: &bus::Kv, key: &str, value: &str) {
-    let _ = store.put(key, value.as_bytes());
+/// Store an offset. An error means the bus may not hold it.
+pub fn offset_put(store: &bus::Kv, key: &str, value: &str) -> Result<(), String> {
+    store.put(key, value.as_bytes()).map(|_| ())
 }

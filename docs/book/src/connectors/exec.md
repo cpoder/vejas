@@ -6,8 +6,8 @@ driver's settings are in `GET /drivers` and the `vejas_drivers` MCP tool.
 
 | Driver | What it does |
 |---|---|
-| `exec-source` | Runs `CMD` every `INTERVAL_SECS` and publishes each JSON line it prints. |
-| `exec-stream-source` | Runs `CMD` as a long-running process and publishes each JSON line it prints, with back-pressure. With `OFFSET_KV`, it hands the child the last committed offset as `$OFFSET` at each start, and commits a record's offset once the record is on the bus. |
+| `exec-source` | Runs `CMD` every `INTERVAL_SECS` and publishes each JSON line it prints, as it comes. |
+| `exec-stream-source` | Runs `CMD` as a long-running process and publishes each JSON line it prints, with back-pressure. With `OFFSET_KV`, it hands the child the last committed offset as `$OFFSET` at each start ([offsets](#offsets)). |
 | `exec-sink` | Runs `CMD` for each message of its subject, the body on its standard input. |
 | `exec-rpc` | Keeps `CMD` running and serves its request and reply lines over NATS request/reply. |
 
@@ -35,6 +35,68 @@ What a stop does not reach:
   of reach.
 - A terminal's Ctrl-C reaches the runtime alone, since the group is not the
   terminal's. The runtime's stop then stops the commands.
+
+## The lines of a source
+
+A record is a line of standard output that holds JSON, up to its newline.
+`exec-source` and `exec-stream-source` publish it as soon as the command
+prints it. A blank line is passed over.
+
+A line that is not UTF-8, not JSON or too long is skipped. Each one is a
+failure of the unit, with its first 200 bytes, masked as the record masks a
+text, and the log names the first one, then the second, the fourth and so
+on. A line is too long past 8 MiB, or past the largest message the server
+takes if that is more.
+
+A record that a command printed is on the bus, or is a dead letter, or
+comes again.
+
+- While the bus does not take a record and may later (no answer, no leader,
+  a full stream or account), the source tries it again after 1 s, 2 s, 4 s,
+  up to 30 s apart, and the unit's `last_error` says so. Nothing after it is
+  published meanwhile, and the command waits on its pipe.
+- A record that the bus takes at no later try, over its size limit or on a
+  sealed stream, is a dead letter with the reason, and its offset when it has
+  one. The letter keeps what fits of the record, to be read; it cannot be
+  replayed. The source goes on.
+- A stop while a record waits ends the run. With offsets, the record is not
+  committed and the command prints it again. Without, it is a dead letter,
+  which a replay publishes; if the bus takes no letter either, the log names
+  the record.
+
+## The runs of `exec-source`
+
+The runs are on a schedule that is kept on the bus, as
+[a poll's](../concepts/connectors.md#the-schedule-of-a-poll-and-of-a-timer)
+is. With no record of one, or with an edited manifest, the command runs at
+once. A run that lasts longer than `INTERVAL_SECS` takes the place of the
+turns it covers: the next one is on the beat. In a cluster one instance runs
+the unit.
+
+A command that has not ended after `TIMEOUT_SECS` (3600, 1 hour) is killed,
+its whole group, and the run is a failure of the unit. The records it had
+printed are published. The time the source waits for the bus is not counted.
+
+Both sources stop the group of a command that closed its standard output and
+has not ended 5 s later.
+
+## Offsets
+
+With `OFFSET_KV`, a record's offset is committed once the record is stored or
+is a dead letter. A line that is skipped is passed with the offset of the
+next record. The offset is the field `OFFSET_FIELD` (`offset`) of the record:
+
+- a whole number is committed as the number after it, which the command is
+  given as `$OFFSET` to start at;
+- a text, a cursor or a date for one, is committed as it is. The command is
+  given the offset of the last record itself, and must start after it. A text
+  of more than 4096 bytes is not taken for an offset.
+
+A record with no such field, or with another kind of value in it, moves no
+offset. The first one of a run is said on the log and as the unit's
+`last_error`. Before the first commit the command is given `OFFSET_START`
+(`end`). An offset that cannot be read is an error of the unit, which is
+started again: it never starts at `OFFSET_START` for that.
 
 ## When the command of a sink fails
 

@@ -3412,6 +3412,7 @@ impl Shown {
             if let Some(fields) = kept.as_object_mut() {
                 fields.remove("key");
                 fields.remove("headers");
+                fields.remove("repeats");
                 fields.remove("implicit");
             }
         }
@@ -3742,6 +3743,14 @@ pub fn headers_masked(mut kept: Value) -> Value {
         for (name, value) in headers.iter_mut() {
             if crate::secrets::header_carries_credential(name) {
                 *value = Value::String(MASKED.into());
+            }
+        }
+    }
+    // each value of a name set twice, as a dead letter keeps them
+    if let Some(repeats) = kept.get_mut("repeats").and_then(Value::as_array_mut) {
+        for pair in repeats.iter_mut().filter_map(Value::as_array_mut) {
+            if pair.first().and_then(Value::as_str).is_some_and(crate::secrets::header_carries_credential) {
+                pair.iter_mut().skip(1).for_each(|value| *value = Value::String(MASKED.into()));
             }
         }
     }
@@ -4078,6 +4087,7 @@ mod tests {
             )],
         };
         let given = Envelope {
+            repeats: Vec::new(),
             key: Some("in-key".into()),
             headers: vec![("x-api-key".into(), "k-123".into()), ("x-correlation-id".into(), "c-1".into()), ("X-AuthToken".into(), "camel-999".into())],
             time: None,

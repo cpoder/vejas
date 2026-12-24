@@ -215,7 +215,10 @@ pub(crate) fn proposal_target(js: &bus::JetStream, root: &Path, file: &str, clus
     let (path, rel) = proposal_file(root, file, clustered)?;
     let file_src = fs::read_to_string(&path).map_err(|e| e.to_string())?;
     let (before, outcome, version_at) = match &rel {
-        Some(rel) => versions::resolve_source_at(versions::open_store(js).as_ref(), rel, &file_src),
+        Some(rel) => versions::read_or(
+            versions::open_store(js).and_then(|store| versions::resolve_source_at(&store, rel, &file_src)),
+            || (file_src.clone(), versions::Outcome::Baseline, None),
+        )?,
         None => (file_src.clone(), versions::Outcome::Baseline, None),
     };
     let baseline = versions::hash_content(&before);
@@ -552,12 +555,12 @@ pub(crate) fn claim_outcome(
     let file = record["payload"]["file"].as_str().ok_or("the claim names no file")?;
     let (path, rel) = proposal_file(root, file, cluster::clustered())?;
     let file_src = fs::read_to_string(&path).map_err(|e| format!("{file}: {e}"))?;
-    let store = || versions::open_store(js).ok_or_else(|| "the version store is unavailable".to_string());
+    let store = || versions::open_store(js);
     if let (Some("version"), Some(rel)) = (record["writes"].as_str(), &rel) {
         return versions::landed(&store()?, rel, &file_src, applies, record["version_at"].as_u64(), fence, name);
     }
     let runs = match rel {
-        Some(rel) => versions::resolve_source_strict(&store()?, &rel, &file_src)?,
+        Some(rel) => versions::resolve_source_at(&store()?, &rel, &file_src)?.0,
         None => file_src,
     };
     Ok(if versions::hash_content(&runs) == applies {
@@ -691,13 +694,14 @@ pub(crate) fn apply_approved(
     };
     let result = if cluster::clustered() || target.runs_version {
         let rel = target.rel.as_deref().ok_or("clustered: a proposal takes a flow's file")?;
-        let store = versions::open_store(js).ok_or("version store unavailable")?;
+        let store = versions::open_store(js)?;
         let unit = flow_proc_name(&target.path);
         let parent = versions::hash_content(&target.file_src);
         // over the version the change was read against: of two approvals of
         // one flow on two instances, one writes (ADR-0045 point 6)
         let record = versions::version_record(rel, &unit, after, &parent, actor, now_secs());
-        versions::put_version_if(&store, &record, target.version_at)?;
+        let revision = versions::put_version_if(&store, &record, target.version_at)?;
+        versions::wrote(rel, &record, revision);
         match literal {
             Some(_) => json!({"ok": true, "versioned": true, "flow": unit, "parent": parent}),
             None => json!({"ok": true, "versioned": true, "flow": unit}),
@@ -1052,7 +1056,7 @@ pub(crate) fn applied_now(js: &bus::JetStream, root: &Path, record: &Value) -> O
     let (path, rel) = proposal_file(root, file, cluster::clustered()).ok()?;
     let file_src = fs::read_to_string(&path).ok()?;
     let runs = match rel {
-        Some(rel) => versions::resolve_source_strict(&versions::open_store(js)?, &rel, &file_src).ok()?,
+        Some(rel) => versions::resolve_source_at(&versions::open_store(js).ok()?, &rel, &file_src).ok()?.0,
         None => file_src,
     };
     Some(versions::hash_content(&runs) == applies)

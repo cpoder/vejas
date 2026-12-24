@@ -7,6 +7,10 @@ answer with a didactic refusal pointing at the proposal queue. The agent's
 credential, `VEJAS_AGENT_TOKEN`, opens `/mcp` and nothing else: every other
 route answers it `403` (ADR-0045).
 
+A route that reads a JSON body answers 400, with the reason, to one that is
+not JSON, is cut, too long or too slow. An empty body is no body. Time travel
+and the canary need `candidate`, a golden case `flow` and `seq`.
+
 What the API gives of the bus (`/events`, `/dlq`, the last errors in
 `/topology`, shadow replays, time travel and canary results, the evidence of
 proposals, `/connectors/test`) is masked as the trace record is:
@@ -29,23 +33,28 @@ is given as its start.
 | `GET /healthz` | Liveness. |
 | `GET /metrics` | Prometheus text format — hand-rolled, always on. |
 | `GET /` · `GET /panel` | The panel (single embedded HTML). |
-| `GET /topology` | Units and their wiring. |
+| `GET /topology` | Units and their wiring. Each flow says the `version` it runs and the one that `waits`, null when there is none. In a cluster whose instance has not read the versions yet, a flow says why in `version_error` instead. |
 | `GET /graph` | The flow graph (drives the panel's map). A connector lists the subjects it reads or publishes as NATS patterns. |
 | `GET /events` | Recent traced events (ring): the newest 100 of all units, or one unit's with `?flow=<unit>` (`flow:order_sync`, `connector:http_in`). With `&paths=1`, that unit's events come with the other hops of each one (the entries that share its trace id, the newest 200), so a page reads each path whole. Each entry names the unit, the subject, `ok` and the error, what it sent (`emits`), the beginning of its payload, its `trace_id`, and for a hop that consumed a JetStream message, that message (`stream_seq`) and which delivery of it this was (`attempt`): a retry shares its message, and a dead letter's replay names the message that died (`replay_of`). |
 | `GET /traces/{trace id}` | One event end to end from the trace record (ADR-0034): every hop kept, in the order they started, each flow hop with the statements it ran and their code, while the file (or, for a flow promoted in a cluster, the version store) still holds the version that ran. 404 when none is. |
 | `GET /traces?search=<text>&limit=20` | The latest traces with a hop that mentions the text (payload, subject, unit, emits, error, answer), newest first, among the last 50 000 hops; `searched_hops` says how many it read. |
 | `GET /drivers` | Live driver catalog with config contracts. |
 | `GET /rules` | The rules view (ADR-0019): N1 parameters, N2 read-only projection. |
-| `GET /surface` | The business surface: editable literals, tables, spans, and the comment written above each literal (`doc`). |
+| `GET /surface` | The business surface: editable literals, tables, spans, and the comment written above each literal (`doc`). A flow's entries are read from the source that runs, and say its `version` and the one that `waits`. |
 | `GET /shape?file=<path>` | A flow's or a service's shape, for the panel's flow page: the event fields it reads, each value it computes with the business literals it uses, its calls, its checks (the rules projection), what it sends, and the comment above each literal. |
 | `GET /evictions` | Version-overlay evictions (git-wins, loud — ADR-0021). |
+
+In a cluster an `api` route runs the flow's promoted version when there is
+one ([change safely](../guides/change-safely.md)). An instance that has not
+read the versions yet answers 503 with `Retry-After: 1` and
+`{"error": "..."}`, and so does every route that reads a flow.
 
 ## Files & surface
 
 | Route | Purpose |
 |---|---|
 | `GET /file` · `POST /file/set` | Read / write a flow or connector file (guarded paths). |
-| `POST /surface/set` | Edit one literal through the product write path (targeted restart). In a cluster it writes the flow's version over the entry it read: 422 when another write came since, 503 when the bus did not answer the write, which can land later (read the flow's version before promoting again). |
+| `POST /surface/set` | Edit one literal through the product write path (targeted restart). In a cluster it writes the flow's version over the entry it read: 422 when another write came since, 503 when the bus did not answer the write, which can land later (read the flow's version before promoting again). Without a cluster it writes the file, or a version when the flow runs one. |
 | `GET /fixture` · `POST /fixture/set` | Per-flow test fixtures. |
 | `GET /preview?file=<path>` | Run a flow against its fixture without publishing. |
 | `POST /flows/new` · `POST /connectors/new` | Create from the panel/agent. |
@@ -56,8 +65,8 @@ is given as its start.
 
 | Route | Purpose |
 |---|---|
-| `GET /dlq` | Dead letters with death envelopes (version-tagged). |
-| `POST /dlq/replay` · `POST /dlq/purge` | Explicit replay / purge (ADR-0015), audited. A replay goes to the unit whose letter it is, and no other consumer of its subject runs it; a letter that no unit would take (its unit removed, or reading another subject now) stays, and `errors` says why. In governed mode they want `X-Approval-Token`. |
+| `GET /dlq` | Dead letters with death envelopes (version-tagged), newest first. A payload that is not text shows its length in `bytes`. |
+| `POST /dlq/replay` · `POST /dlq/purge` | Explicit replay / purge (ADR-0015), audited. The body is exactly one of `{"seq": 5}`, `{"unit": "flow:orders"}` or `{"all": true}`; anything else is 400. A replay goes to the unit whose letter it is, and no other consumer of its subject runs it; a letter that no unit would take (its unit removed, or reading another subject now) stays, and `errors` says why. In governed mode they want `X-Approval-Token`. |
 | `POST /hold/release` · `POST /hold/probe` | On a flow or a sink that holds its message while a system is down (`{"unit": "flow:pay"}`, `{"unit": "connector:crm_out"}`; ADR-0040): let go of the message, which its catch or the dead letters take, or try now. Audited, and answered once the unit took it. 409 when it holds nothing on this instance. In governed mode they want `X-Approval-Token`. |
 
 ## Versions, time-travel, canary (ADR-0021)
@@ -89,4 +98,4 @@ is given as its start.
 | Route | Purpose |
 |---|---|
 | `POST /mcp` | JSON-RPC 2.0 — the runtime **is** the MCP server. It takes `VEJAS_TOKEN` or `VEJAS_AGENT_TOKEN`. In governed mode it takes `VEJAS_AGENT_TOKEN` alone, is closed (403) without it, and refuses a batch of more than 10 calls (400). A call on the agent's credential past `VEJAS_AGENT_RATE` is refused (429). So is a request on the agent's credential while it holds its share of the request slots, with the reason: `VEJAS_AGENT_INFLIGHT` (2 by default), and never `VEJAS_HTTP_MAX_INFLIGHT` less one, so that one slot stays for a request that is not the agent's. A call runs to its end when its client goes away; each run it makes has a budget (see [VejasScript](vejascript.md)). Each call and request on the agent's credential, a refused one included, leaves a line in the log and counts in `vejas_agent_calls_total`. See [MCP tools](mcp-tools.md). |
-| `POST /ingest/<suffix>` *(http-in connector, own port)* | Webhook ingestion → `vx.<suffix>` on the bus, 202 after the JetStream pub-ack, answering `{"published":"vx.<suffix>","trace_id":"…"}`; a caller's `traceparent` is continued. At most `MAX_CONNECTIONS` at once (default 512), then 503. The body is what `Content-Length` says, or, without one, what came with the head. A request over 1 MiB, head and body, gets 413, a `Content-Length` that is not one number 400, a chunked body 411, and the connection closes. A body larger than the bus takes (its server's `max_payload`) gets 413 too; the request headers that go on the bus with it (ADR-0042) give way first. With `SIGNATURE` in the manifest, a request without its sender's valid signature gets 401 and is not published (see [expose an API](../guides/expose-an-api.md)). |
+| `POST /ingest/<suffix>` *(http-in connector, own port)* | Webhook ingestion → `vx.<suffix>` on the bus, 202 after the JetStream pub-ack, answering `{"published":"vx.<suffix>","trace_id":"…"}`; a caller's `traceparent` is continued. At most `MAX_CONNECTIONS` at once (default 512), then 503. The path ends at the first `?`: a query is no part of the subject. The body is what `Content-Length` says. A `POST /ingest/…` without a `Content-Length`, or with a chunked body, gets 411; a body that stops before that length 408, and nothing of it is read or checked; a request over 1 MiB, head and body, 413; a `Content-Length` that is not one number 400; and the connection closes. Once the connector stops or starts again (a reload, a changed or removed manifest, a changed secret), a connection that is open takes nothing more: a request read whole after that gets 503 with `Retry-After: 1` and `Connection: close`, and is not published. Sent again, it meets the settings of now, if the connector still runs. Every answer to a request is JSON, but the 503 past `MAX_CONNECTIONS`, which has no body. A body larger than the bus takes (its server's `max_payload`) gets 413 too; the request headers that go on the bus with it (ADR-0042) give way first. With `SIGNATURE` in the manifest, a request without its sender's valid signature gets 401 and is not published (see [expose an API](../guides/expose-an-api.md)). |

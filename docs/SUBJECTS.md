@@ -4,6 +4,18 @@ Everything on the bus lives under one subject root: `vx.` (configurable via
 `VEJAS_SUBJECT_ROOT`). One JetStream stream named `VEJAS` (`VEJAS_STREAM`)
 binds `vx.>`.
 
+What a unit reads and what it sends is under `<root>.`, and nowhere else. A
+subject that is published on begins with the root and holds one token or more
+after it: none empty, none `*` or `>`, no white space nor control character,
+1,024 bytes at most. A subject that is read may hold `*` for a token and `>`
+for the last one. A flow's `source` and `emit`, a detect's `.from()` and
+`.to()`, a connector's `SUBJECT` and the path under http-in's `/ingest/` all
+follow this rule.
+
+`vejas-runtime vjs-check` and `vpl-check` take the root from
+`VEJAS_SUBJECT_ROOT`. Where the deployment has another root than `vx`, set it
+for the check too.
+
 Bundled connectors are **native Rust drivers** run from a declarative manifest
 (`connectors/<name>.vjs`: `driver "..."` + literal config, editable in the panel,
 hot-addable). No Python, and no subprocess outside the exec drivers, whose job
@@ -81,6 +93,53 @@ stream of its own, so no flow consumes them by accident: `vxdlq.>` for dead
 letters (`VEJAS_DLQ`, ADR-0015), `vxaudit.>` for the promote audit trail
 (`VEJAS_AUDIT`, ADR-0018) and `vxtrace.<trace id>` for the trace record
 (`VEJAS_TRACES`, ADR-0034), one subject per trace.
+
+## Sending outside the root
+
+A listener that lives on other subjects reads them from the bus stream. A unit
+publishes under the root, `vx.ext.` here, and the server takes it from there.
+
+With a stream of your own that sources the bus stream and renames the
+subjects. Put this in `ext.json`:
+
+```json
+{"name": "EXT", "storage": "file", "retention": "limits", "num_replicas": 1,
+ "sources": [{"name": "VEJAS",
+              "subject_transforms": [{"src": "vx.ext.>", "dest": "partner.>"}]}]}
+```
+
+```sh
+nats stream add EXT --config ext.json
+```
+
+What a unit emits on `vx.ext.orders` is then in `EXT` on `partner.orders`.
+
+For a listener that reads no stream, republish from the bus stream:
+
+```sh
+nats stream edit VEJAS --republish-source='vx.ext.>' --republish-destination='ext.>' -f
+```
+
+A subscriber of `ext.>` then receives what is emitted on `vx.ext.>`. A stream
+has one republish rule.
+
+## Reading from outside the root
+
+A publisher that writes on other subjects, `partner.` here, stays as it is: the
+bus stream takes those subjects and renames them as they come in, with its own
+subject transform (nats-server 2.10):
+
+```sh
+nats stream edit VEJAS --subjects='vx.>' --subjects='partner.>' \
+  --transform-source='partner.>' --transform-destination='vx.partner.>' -f
+```
+
+A message published on `partner.orders` is stored on `vx.partner.orders`, which
+a flow reads with `source "vx.partner.orders"`. What is published under `vx.`
+is stored as before. `--subjects` gives the whole list, so name every subject
+the stream already holds. A stream has one transform. The runtime keeps the
+settings of a stream it finds, this one and the republish rule, when it starts
+again.
 
 ## Two deployments on one bus
 

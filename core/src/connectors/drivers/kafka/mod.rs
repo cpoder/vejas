@@ -92,6 +92,7 @@
 //! the `(H + U)·R` term is 34 MiB a partition, and `S` 45 MiB a permit.
 
 mod connection;
+mod log;
 mod mapping;
 #[cfg(test)]
 mod memory;
@@ -110,13 +111,13 @@ use rskafka::client::Client;
 use serde_json::{json, Value};
 use tokio::sync::{watch, Semaphore};
 use vejas_connector::lease::{self, Held, Share};
-use vejas_connector::{carry, names};
-use vejas_connector::{bus, Host};
+use vejas_connector::{bus, carry, names, HopEvent, Host};
 
 use crate::connectors::{Ctx, Driver};
 use crate::metrics;
 
 use connection::Connection;
+use log::{Log, Other, Record};
 use partition::{Exit, Fenced, FirstStart, Health};
 
 /// The decode budget of one fetch, unless VEJAS_KAFKA_DECODE_BYTES says.
@@ -267,7 +268,7 @@ impl Settings {
         };
         Ok(Settings {
             topic,
-            subject: ctx.subject(&subject),
+            subject: ctx.subject(&subject)?,
             start_latest,
             time_field,
             fetch_max_bytes: fetch_max_bytes as i32,
@@ -289,6 +290,9 @@ struct Unit {
     pub share: Share,
     pub host: Arc<dyn Host>,
     pub first: FirstStart,
+    /// The log the run reads, as the broker named it at its start: its
+    /// commits carry it, and another one ends the run.
+    pub log: Log,
     pub decode_bytes: usize,
     /// `kafka.<unit>.<topic>`, escaped: the unit's keys in VEJAS_OFFSETS.
     keys: String,
@@ -312,7 +316,7 @@ impl Unit {
     pub fn commit(&self, held: Held, next: i64) -> Fenced {
         let fenced = partition::fence_then_put(
             || self.share.renew(held),
-            || self.offsets.put(&self.offset_key(held.part), next.to_string()).map(drop),
+            || self.offsets.put_with(&self.offset_key(held.part), next.to_string(), &[(log::HEADER, &self.log.written())]).map(drop),
         );
         if fenced == Fenced::Lost {
             eprintln!(
@@ -362,18 +366,20 @@ fn unmade(brokers: &str, e: &rskafka::client::error::Error) -> (String, bool) {
     }
 }
 
+fn open_offsets(js: &bus::JetStream) -> Result<bus::Kv, String> {
+    js.try_key_value(&bus::KvConfig { bucket: names::here().offsets.clone(), history: 1, ..Default::default() })
+}
+
 fn run(ctx: &Ctx) -> Result<(), String> {
     let bucket = &names::here().offsets;
     let settings = Settings::read(ctx)?;
-    metrics::kafka(&ctx.name, |k| k.topic = settings.topic.clone());
+    metrics::kafka_run(&ctx.name, false, &settings.topic);
     let decode_bytes = decode_bytes()?;
     let frame_bytes = settings.fetch_max_bytes as usize + decode_bytes + (1 << 20);
     let bus = bus::connect(&ctx.nats_url)?;
     let js = ctx.jetstream()?;
     // no unleased mode, no offset without its store (decision 7)
-    let offsets = js
-        .try_key_value(&bus::KvConfig { bucket: bucket.clone(), history: 1, ..Default::default() })
-        .map_err(|e| format!("kafka-in keeps its offsets in {bucket}, which cannot be opened: {e}"))?;
+    let offsets = open_offsets(&js).map_err(|e| format!("kafka-in keeps its offsets in {bucket}, which cannot be opened: {e}"))?;
     carry::kv(&bus.jetstream(), &offsets, bucket)?;
     let bucket = lease::Bucket::open(&js, "vejas")
         .map_err(|e| format!("kafka-in shares the topic's partitions under leases, and their bucket cannot be opened: {e}"))?;
@@ -394,9 +400,10 @@ fn run(ctx: &Ctx) -> Result<(), String> {
             return Err(why);
         }
     };
-    let Some(parts) = topic_parts(&alive, &rt, &client, &settings.topic, &brokers, "kafka-in")? else { return Ok(()) };
+    let Some((parts, log)) = topic_parts(&alive, &rt, &client, &settings.topic, &brokers, "kafka-in")? else { return Ok(()) };
     let keys = keys_of(&ctx.name, &settings.topic);
-    let Some(first) = first_start(&alive, &rt, &client, &offsets, &keys, &settings, parts)? else { return Ok(()) };
+    let first_start = FirstStarts { ctx, rt: &rt, client: &client, offsets: &offsets, key: format!("{keys}.start"), settings: &settings, log: &log, parts };
+    let Some(first) = first_start.take()? else { return Ok(()) };
     let share = Share::join(&bucket, &ctx.name, "vejas");
     share.set_parts(parts);
     eprintln!(
@@ -418,6 +425,7 @@ fn run(ctx: &Ctx) -> Result<(), String> {
         share,
         host: ctx.host.clone(),
         first,
+        log,
         decode_bytes,
         keys,
     });
@@ -464,7 +472,7 @@ fn bounded<T>(
     })
 }
 
-/// How many partitions the topic has; an error when it has none or is not
+/// How many partitions the topic has, and its log's name; an error when it has none or is not
 /// there: neither `driver` creates a topic (decision 1). `None` when the
 /// unit stopped.
 fn topic_parts(
@@ -474,13 +482,13 @@ fn topic_parts(
     topic: &str,
     brokers: &str,
     driver: &str,
-) -> Result<Option<u32>, String> {
+) -> Result<Option<(u32, Log)>, String> {
     let read = bounded(alive, rt, START_BOUND, client.describe_topic(topic), || {
         format!("the metadata of topic {topic} had no answer from {brokers} within {}s", START_BOUND.as_secs())
     })?;
     match read {
         None => Ok(None),
-        Some(Ok(Some(t))) => parts_of(topic, &t.partitions, driver).map(Some),
+        Some(Ok(Some(t))) => parts_of(topic, &t.partitions, driver).map(|parts| Some((parts, Log::of(&t)))),
         Some(Ok(None)) => Err(format!("topic {topic} does not exist: {driver} creates no topic, and starts once it is there")),
         Some(Err(e)) => Err(format!("the metadata of topic {topic} cannot be read: {e}")),
     }
@@ -512,54 +520,115 @@ fn parts_of(topic: &str, partitions: &std::collections::BTreeSet<i32>, driver: &
 /// create at the very first start, by whichever instance comes first, and
 /// read at every start after. For START=latest it holds the offsets resolved
 /// then, so that a crash between a first lease and its first commit does not
-/// make `latest` a later moment, skipping records in silence.
-fn first_start(
-    alive: &dyn Fn() -> bool,
-    rt: &tokio::runtime::Runtime,
-    client: &Client,
-    offsets: &bus::Kv,
-    keys: &str,
-    settings: &Settings,
+/// make `latest` a later moment, skipping records in silence. It names its
+/// log: a record of another one is replaced, by compare-and-set, once for all
+/// the instances.
+struct FirstStarts<'a> {
+    ctx: &'a Ctx,
+    rt: &'a tokio::runtime::Runtime,
+    client: &'a Client,
+    offsets: &'a bus::Kv,
+    key: String,
+    settings: &'a Settings,
+    log: &'a Log,
     parts: u32,
-) -> Result<Option<FirstStart>, String> {
-    let bucket = &names::here().offsets;
-    let key = format!("{keys}.start");
-    let read = |offsets: &bus::Kv| -> Result<Option<FirstStart>, String> {
-        let Some(kept) = offsets.get(&key)? else { return Ok(None) };
-        let kept: Value = serde_json::from_slice(&kept).map_err(|e| format!("{key} in {bucket} is unreadable: {e}"))?;
-        let latest = kept["latest"]
-            .as_object()
-            .map(|o| o.iter().filter_map(|(p, at)| Some((p.parse().ok()?, at.as_i64()?))).collect())
-            .unwrap_or_default();
-        Ok(Some(FirstStart { parts: kept["parts"].as_u64().unwrap_or(0) as u32, latest }))
-    };
-    if let Some(first) = read(offsets)? {
-        return Ok(Some(first));
+}
+
+impl FirstStarts<'_> {
+    /// None when the unit stopped.
+    fn take(&self) -> Result<Option<FirstStart>, String> {
+        let key = &self.key;
+        // another instance may write it between this one's read and write
+        let mut last = String::new();
+        for _ in 0..10 {
+            let Some(kept) = self.offsets.entry(key)? else {
+                let Some(latest) = self.latest(self.settings.start_latest)? else { return Ok(None) };
+                let first = FirstStart { parts: self.parts, latest };
+                match self.offsets.create(key, self.written(&first, self.log)) {
+                    Ok(_) => return Ok(Some(first)),
+                    Err(e) => last = e,
+                }
+                continue;
+            };
+            let kept_json: Value = serde_json::from_slice(&kept.value).map_err(|e| format!("{key} in {} is unreadable: {e}", names::here().offsets))?;
+            let latest = kept_json["latest"]
+                .as_object()
+                .map(|o| o.iter().filter_map(|(p, at)| Some((p.parse().ok()?, at.as_i64()?))).collect())
+                .unwrap_or_default();
+            let first = FirstStart { parts: kept_json["parts"].as_u64().unwrap_or(0) as u32, latest };
+            match log::record(kept_json["log"].as_str().map(Log::read).as_ref(), self.log) {
+                Record::Stands => return Ok(Some(first)),
+                Record::Named(log) => {
+                    let Err(e) = self.offsets.update(key, self.written(&first, &log), kept.revision) else { return Ok(Some(first)) };
+                    // no write of someone else: the bus takes none, and the
+                    // record reads; the name comes at a later start
+                    if self.offsets.entry(key)?.is_some_and(|now| now.revision == kept.revision) {
+                        eprintln!("[{}] kafka-in: {key} keeps no name of its log for now: {e}", self.ctx.name);
+                        return Ok(Some(first));
+                    }
+                    last = e;
+                }
+                Record::Replaced(was, other) => {
+                    // a topic made again is read whole; on another cluster
+                    // START decides, at the offsets of this moment
+                    let resolve = other == Other::Cluster && self.settings.start_latest;
+                    let Some(latest) = self.latest(resolve)? else { return Ok(None) };
+                    let first = FirstStart { parts: self.parts, latest };
+                    match self.offsets.update(key, self.written(&first, self.log), kept.revision) {
+                        Ok(_) => {
+                            self.say_changed(&was, other);
+                            return Ok(Some(first));
+                        }
+                        Err(e) => last = e,
+                    }
+                }
+            }
+        }
+        Err(format!("{key} in {} can be neither made nor read: {last}", names::here().offsets))
     }
-    let mut first = FirstStart { parts, latest: BTreeMap::new() };
-    if settings.start_latest {
-        let topic = &settings.topic;
-        for part in 0..parts {
+
+    fn written(&self, first: &FirstStart, log: &Log) -> String {
+        let latest: serde_json::Map<String, Value> = first.latest.iter().map(|(p, at)| (p.to_string(), json!(at))).collect();
+        let start = if self.settings.start_latest { "latest" } else { "earliest" };
+        json!({"parts": first.parts, "start": start, "latest": latest, "log": log.written()}).to_string()
+    }
+
+    /// Each partition's latest offset when `wanted`, else none; None when the
+    /// unit stopped.
+    fn latest(&self, wanted: bool) -> Result<Option<BTreeMap<u32, i64>>, String> {
+        let mut offsets = BTreeMap::new();
+        let topic = &self.settings.topic;
+        for part in 0..if wanted { self.parts } else { 0 } {
             let latest = async {
-                let client = client.partition_client(topic.clone(), part as i32, UnknownTopicHandling::Retry).await?;
+                let client = self.client.partition_client(topic.clone(), part as i32, UnknownTopicHandling::Retry).await?;
                 client.get_offset(OffsetAt::Latest).await
             };
-            let Some(at) = bounded(alive, rt, START_BOUND, latest, || {
+            let Some(at) = bounded(&|| self.ctx.alive(), self.rt, START_BOUND, latest, || {
                 format!("the latest offset of {topic}/{part} had no answer within {}s: its leader does not answer", START_BOUND.as_secs())
             })?
             else {
                 return Ok(None);
             };
             let at = at.map_err(|e| format!("the latest offset of {topic}/{part} cannot be read: {e}"))?;
-            first.latest.insert(part, at);
+            offsets.insert(part, at);
         }
+        Ok(Some(offsets))
     }
-    let latest: serde_json::Map<String, Value> = first.latest.iter().map(|(p, at)| (p.to_string(), json!(at))).collect();
-    let kept = json!({"parts": parts, "start": if settings.start_latest { "latest" } else { "earliest" }, "latest": latest});
-    match offsets.create(&key, kept.to_string()) {
-        Ok(_) => Ok(Some(first)),
-        // another instance came first: its first start is the unit's
-        Err(_) => read(offsets)?.map(Some).ok_or_else(|| format!("{key} in {bucket} can be neither made nor read")),
+
+    /// The event `log_changed`, of the instance whose write replaced the
+    /// record.
+    fn say_changed(&self, was: &Log, other: Other) {
+        let topic = &self.settings.topic;
+        let does = match other {
+            Other::Topic => "the topic was made again, and every partition is read from its earliest record".to_string(),
+            Other::Cluster => format!(
+                "BROKERS names another cluster, and this is a first start on it, at START={}",
+                if self.settings.start_latest { "latest" } else { "earliest" }
+            ),
+        };
+        let said = format!("log_changed: {topic} was {}, and is {}: {does}", was.said(), self.log.said());
+        eprintln!("[{}] kafka-in {said}", self.ctx.name);
+        self.ctx.host.hop(HopEvent { unit: &self.ctx.name, subject: &self.settings.subject, error: Some(said), ..HopEvent::default() });
     }
 }
 
@@ -580,6 +649,8 @@ fn steps(ctx: &Ctx, rt: &tokio::runtime::Runtime, unit: &Arc<Unit>, mut parts: u
     rt.spawn(watch_topic(unit.clone(), seen.clone(), fatal.clone(), stopped));
     // what the unit says of the partitions it cannot read
     let mut said = None;
+    // where each partition's task was last, should the offsets be lost
+    let mut known = BTreeMap::new();
     let ran = loop {
         if !ctx.alive() {
             break Ok(());
@@ -605,17 +676,28 @@ fn steps(ctx: &Ctx, rt: &tokio::runtime::Runtime, unit: &Arc<Unit>, mut parts: u
                 let _ = task.stop.send(true);
             }
         }
+        for (part, task) in &tasks {
+            note(&mut known, *part, &task.health);
+        }
         let ended: Vec<u32> = tasks.iter().filter(|(_, t)| t.join.is_finished()).map(|(part, _)| *part).collect();
         let mut refused = None;
         for part in ended {
             let task = tasks.remove(&part).expect("a task that ended");
             let exit = rt.block_on(task.join).unwrap_or(Exit::Stopped { next: None, committed: None });
+            note(&mut known, part, &task.health);
             match exit {
                 Exit::Refused(reason) => refused = Some(reason),
+                // the run ends, and the next one reads the log in front
+                Exit::Changed(reason) => *fatal.lock().unwrap() = Some(reason),
                 exit => settle(unit, task.held, exit),
             }
             if !running.contains(&task.held) {
                 unit.share.release(task.held);
+                // handed over, and its holder commits from there: not this
+                // run's to write any more. With the leases gone it still is
+                if matches!(unit.js.stream_state_if_any(&format!("KV_{}", names::here().leases)), Ok(Some(_))) {
+                    known.remove(&part);
+                }
             }
             metrics::kafka(&unit.name, |k| {
                 k.lag.remove(&part);
@@ -661,8 +743,9 @@ fn steps(ctx: &Ctx, rt: &tokio::runtime::Runtime, unit: &Arc<Unit>, mut parts: u
     let until = tokio::time::Instant::now() + STOP_WAIT;
     let exits = rt.block_on(async {
         let mut exits = Vec::new();
-        for (_, task) in tasks.drain() {
+        for (part, task) in tasks.drain() {
             let exit = tokio::time::timeout_at(until, task.join).await;
+            note(&mut known, part, &task.health);
             exits.push((task.held, exit));
         }
         exits
@@ -672,7 +755,55 @@ fn steps(ctx: &Ctx, rt: &tokio::runtime::Runtime, unit: &Arc<Unit>, mut parts: u
             settle(unit, held, exit);
         }
     }
-    ran
+    offsets_lost(unit, &known, ran)
+}
+
+fn note(known: &mut BTreeMap<u32, i64>, part: u32, health: &Health) {
+    if let Some(next) = health.position() {
+        known.insert(part, next);
+    }
+}
+
+/// How a run ends when the offsets' bucket is gone from under it. Under
+/// START=latest the next run would take a first start past what came
+/// meanwhile, so the positions this one knew are written first. Under
+/// `earliest` the next run reads the topic again: the bus lost what it held.
+fn offsets_lost(unit: &Unit, known: &BTreeMap<u32, i64>, ran: Result<(), String>) -> Result<(), String> {
+    let bucket = &names::here().offsets;
+    if !matches!(unit.js.stream_state_if_any(&format!("KV_{bucket}")), Ok(None)) {
+        return ran;
+    }
+    let latest = unit.settings.start_latest;
+    let written = match latest {
+        false => Ok(()),
+        true => open_offsets(&unit.js).and_then(|offsets| {
+            let log = unit.log.written();
+            keep_positions(latest, known, |part, next| {
+                let key = unit.offset_key(part);
+                match offsets.write_with(&key, Some(next.to_string().as_bytes()), 0, &[(log::HEADER, &log)]) {
+                    Ok(_) => Ok(()),
+                    // a commit that is there stays
+                    Err(_) if offsets.entry(&key)?.is_some() => Ok(()),
+                    Err(e) => Err(e.error),
+                }
+            })
+        }),
+    };
+    let does = match written {
+        Ok(()) if latest => "goes on where it was".to_string(),
+        Ok(()) => "reads the topic from its first record".to_string(),
+        Err(e) => format!("takes a first start, since where it was cannot be written: {e}"),
+    };
+    let said = format!("the bucket {bucket} is gone from the bus: the unit starts again and makes it, and {does}");
+    eprintln!("[{}] kafka-in {}: {said}", unit.name, unit.settings.topic);
+    unit.host.hop(HopEvent { unit: &unit.name, subject: &unit.subject, error: Some(format!("offsets_lost: {said}")), ..HopEvent::default() });
+    ran.map_err(|_| said)
+}
+
+/// Under START=latest, each position through `create`, which leaves what is
+/// there; the first one that fails ends it.
+fn keep_positions(latest: bool, known: &BTreeMap<u32, i64>, mut create: impl FnMut(u32, i64) -> Result<(), String>) -> Result<(), String> {
+    known.iter().filter(|_| latest).try_for_each(|(part, next)| create(*part, *next))
 }
 
 /// What a stopped task leaves: its offset, committed behind the fence when
@@ -687,6 +818,18 @@ fn settle(unit: &Unit, held: Held, exit: Exit) {
     }
 }
 
+/// The first of the unit's buckets that the server says it has no more: a
+/// bus that came back empty lost them. None when it cannot say.
+fn bucket_gone(js: &bus::JetStream) -> Option<&'static str> {
+    let names = names::here();
+    [&names.leases, &names.offsets].into_iter().find(|bucket| matches!(js.stream_state_if_any(&format!("KV_{bucket}")), Ok(None))).map(String::as_str)
+}
+
+/// Why a run ends when the broker names another log than the one it reads.
+fn another_log(topic: &str, read: &Log, now: &Log) -> String {
+    format!("topic {topic} is another log now: it was {}, and is {}; the unit starts again", read.said(), now.said())
+}
+
 /// The topic's metadata, read every 30 s: a partition added, or the topic
 /// gone, which stops the unit.
 async fn watch_topic(unit: Arc<Unit>, seen: Arc<AtomicU32>, fatal: Arc<Mutex<Option<String>>>, mut stop: watch::Receiver<bool>) {
@@ -697,7 +840,17 @@ async fn watch_topic(unit: Arc<Unit>, seen: Arc<AtomicU32>, fatal: Arc<Mutex<Opt
             _ = stop.changed() => return,
             _ = tokio::time::sleep(METADATA_EVERY) => {}
         }
+        let js = unit.js.clone();
+        if let Ok(Some(bucket)) = tokio::task::spawn_blocking(move || bucket_gone(&js)).await {
+            // the next run opens its buckets, which makes them
+            *fatal.lock().unwrap() = Some(format!("the bucket {bucket} is gone from the bus: the unit starts again and makes it"));
+            return;
+        }
         match tokio::time::timeout(partition::FETCH_BOUND, unit.client.describe_topic(topic)).await {
+            Ok(Ok(Some(t))) if unit.log.other(&Log::of(&t)).is_some() => {
+                *fatal.lock().unwrap() = Some(another_log(topic, &unit.log, &Log::of(&t)));
+                return;
+            }
             Ok(Ok(Some(t))) => match parts_of(topic, &t.partitions, "kafka-in") {
                 Ok(parts) => {
                     seen.fetch_max(parts, Ordering::Relaxed);
@@ -748,6 +901,23 @@ mod tests {
             acts: Default::default(),
             health: None,
         }
+    }
+
+    #[test]
+    fn the_positions_a_run_knew_are_written_where_no_commit_is() {
+        let known = BTreeMap::from([(0, 7), (1, 9)]);
+        let mut kept = BTreeMap::from([(1u32, 3i64)]);
+        let mut create = |part, next| {
+            kept.entry(part).or_insert(next);
+            Ok(())
+        };
+        keep_positions(false, &known, &mut create).unwrap();
+        keep_positions(true, &known, &mut create).unwrap();
+        assert_eq!(kept, BTreeMap::from([(0, 7), (1, 3)]));
+        let mut none = BTreeMap::new();
+        keep_positions(false, &known, |part, next| Ok(drop(none.insert(part, next)))).unwrap();
+        assert!(none.is_empty());
+        assert_eq!(keep_positions(true, &known, |part, _| Err(format!("no write for {part}"))), Err("no write for 0".into()));
     }
 
     #[test]

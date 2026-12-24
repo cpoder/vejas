@@ -67,6 +67,13 @@ pub(crate) fn unit_rel(root: &Path, path: &Path) -> Option<String> {
     Some(parts?.join("/"))
 }
 
+/// A file under the root as a reader is shown it: a flow's, the source that
+/// runs (`versions::effective`); any other, the file.
+pub(crate) fn shown_source(root: &Path, path: &Path) -> Result<String, String> {
+    let rel = unit_rel(root, path).ok_or("path not allowed")?;
+    versions::effective(root, &rel).map(|effective| effective.source)
+}
+
 /// A service's file, as the engine reads one: `services/<name>.vjs` or
 /// `packages/<pkg>/services/<name>.vjs`, under the path guard.
 pub(crate) fn service_path(root: &Path, rel: &str) -> Option<PathBuf> {
@@ -128,12 +135,50 @@ pub(crate) fn overlay_refusal(root: &Path, file: &str) -> Result<(), String> {
     ))
 }
 
+/// A write of one literal made directly, from the panel or a tool: a version
+/// in a cluster, and without one when the flow runs a version, as an approval
+/// does, so that what is edited is what is shown. Otherwise the file, which is
+/// then reloaded.
+pub(crate) fn set_literal_now(
+    registry: &Registry,
+    root: &Path,
+    file: &str,
+    name: &str,
+    key: &str,
+    value: &Value,
+    actor: &str,
+) -> Result<Value, Refused> {
+    if cluster::clustered() || flow_runs_version(root, file) {
+        return promote_version(root, file, name, key, value, actor);
+    }
+    let path = guard_path(root, file).ok_or_else(|| Refused(400, "path not allowed".into()))?;
+    let src = fs::read_to_string(&path).map_err(|e| Refused(500, e.to_string()))?;
+    let before = vjs::get_literal(&src, name, key).unwrap_or(Value::Null);
+    let new_src = vjs::set_literal(&src, name, key, value)?;
+    code_within("the patched flow", &new_src)?;
+    fs::write(&path, new_src).map_err(|e| Refused(500, e.to_string()))?;
+    record_promote(root, file, name, key, &before, value, actor);
+    let _ = reload(registry, root);
+    Ok(json!({"ok": true, "file": file, "name": name, "key": key}))
+}
+
+/// `versions::runs_version` for the flow's file as it is.
+fn flow_runs_version(root: &Path, file: &str) -> bool {
+    let Some(path) = flow_file(root, file) else { return false };
+    let (Some(rel), Ok(src)) = (unit_rel(root, &path), fs::read_to_string(&path)) else { return false };
+    let url = env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into());
+    let store = bus::connect(&url)
+        .map_err(|e| e.to_string())
+        .and_then(|bus| versions::open_store(&bus.jetstream()));
+    versions::runs_version(store.as_ref().map_err(Clone::clone), root, &rel, &src)
+}
+
 /// Promote a literal change as a cluster-wide VERSION (ADR-0021) instead of a
 /// local file write: compute the new source by applying set_literal to the
 /// current EFFECTIVE source (overlay-or-baseline), then publish it to
 /// VEJAS_VERSIONS forked from the git baseline hash. Every instance's version
 /// watch then hot-reloads the flow. Also records the ADR-0018 audit trail.
-pub(crate) fn promote_version(
+fn promote_version(
     root: &Path,
     file: &str,
     name: &str,
@@ -148,10 +193,11 @@ pub(crate) fn promote_version(
     let unit = flow_proc_name(&path);
     let url = env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into());
     let js = bus::connect(&url).map_err(|e| format!("NATS unreachable: {e}"))?.jetstream();
-    let store = versions::open_store(&js).ok_or("version store unavailable")?;
+    let store = versions::open_store(&js)?;
     // current effective source: a prior overlay if valid, else the baseline,
     // and the entry read, which the write expects
-    let (current, _, at) = versions::resolve_source_at(Some(&store), &rel, &baseline);
+    let (current, _, at) = versions::resolve_source_at(&store, &rel, &baseline)
+        .map_err(|e| Refused(503, format!("the promote wrote nothing: {e}")))?;
     let before = vjs::get_literal(&current, name, key).unwrap_or(Value::Null);
     let new_src = vjs::set_literal(&current, name, key, value)?;
     code_within("the patched flow", &new_src)?;
@@ -175,7 +221,7 @@ pub(crate) fn promote_version(
         return Err(Refused(503, format!("the promote wrote nothing: the audit refused its record ({e})")));
     }
     match versions::put_version_if(&store, &record, at) {
-        Ok(_) => {}
+        Ok(revision) => versions::wrote(&rel, &record, revision),
         // the version may land still, later: neither refused nor written
         Err(versions::NotWritten::Unanswered(e)) => {
             eprintln!("[vejas] promote of {name} in {file}: {e}");
@@ -356,17 +402,22 @@ pub(crate) fn shown_paths(root: &Path, v: Value) -> Value {
 /// named or shaped as a credential, or a text in its code they would mask? A
 /// public page is not served its code, nor what its page derives from it,
 /// since a source cannot be masked and still read as the code (ADR-0041). A
-/// file that cannot be read or parsed counts as one that does.
+/// file that cannot be read or parsed counts as one that does, and so does a
+/// flow whose version is not read yet. Both what runs and the file are read: a
+/// page can show either.
 pub(crate) fn holds_a_credential(root: &Path, rel: &str) -> bool {
     let Some(path) = guard_path(root, rel) else { return true };
-    let Ok(src) = fs::read_to_string(&path) else { return true };
-    let Ok(prog) = vjs::parse(&src) else { return true };
-    let scrub = record::shown();
-    let literal_hidden = prog.surface.iter().any(|e| {
-        let literal = json!({ e.name.clone(): e.value.clone() });
-        scrub.json(&literal) != literal
-    });
-    literal_hidden || scrub.text(&src, false) != src
+    let holds = |flow: Result<Arc<versions::Running>, String>| {
+        let Ok(flow) = flow else { return true };
+        let (src, Ok(prog)) = (&flow.src, &flow.prog) else { return true };
+        let scrub = record::shown();
+        let literal_hidden = prog.surface.iter().any(|e| {
+            let literal = json!({ e.name.clone(): e.value.clone() });
+            scrub.json(&literal) != literal
+        });
+        literal_hidden || scrub.text(src, false) != *src
+    };
+    holds(versions::running(root, &path)) || holds(versions::on_file(&path))
 }
 
 // ───────────────────────── file access guard ─────────────────────────

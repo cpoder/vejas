@@ -1,6 +1,7 @@
 //! The rules' units.
 
 use super::*;
+use vejas_connector::subject;
 
 mod attempt;
 mod batch;
@@ -8,6 +9,7 @@ mod end;
 mod letters;
 mod position;
 mod reader;
+mod silence;
 mod start;
 mod turn;
 use attempt::*;
@@ -16,6 +18,7 @@ use end::*;
 use letters::*;
 use position::*;
 use reader::*;
+use silence::*;
 use start::*;
 use turn::*;
 
@@ -36,12 +39,7 @@ pub(crate) struct Alerted {
     msg: bus::Message,
     /// Where its alerts are in the batch.
     emits: std::ops::Range<usize>,
-    /// Where its alerts went that the batch held.
-    subjects: Vec<String>,
-    /// What their ids start with, then each one's number and hash (ADR-0043).
-    ids: Option<String>,
-    numbers: Vec<usize>,
-    hashes: Vec<u64>,
+    held: Held,
     /// Its alerts the batch could not hold, already dead letters.
     parked: Vec<String>,
     hop: trace::Hop,
@@ -50,12 +48,14 @@ pub(crate) struct Alerted {
     observing: bool,
 }
 
-/// What names the alerts that a message raised (ADR-0043, point 1). A unit
-/// that starts again from its last snapshot reads the message again and raises
-/// them again, under the same ids: the stream drops the copies it holds.
+/// What names the alerts that a message raised, or that silence raised after
+/// it (ADR-0043, point 1). A unit that starts again from its last snapshot
+/// reads the message again and raises them again, under the same ids: the
+/// stream drops the copies it holds.
 pub(crate) struct AlertIds<'a> {
-    /// `<stream>:<sequence>` of the message: the id of an alert is
-    /// `<message>:<number>:<unit>:<hash>` ([`record::emit_id`]).
+    /// `<stream>:<sequence>` of the message, and `:t` after it for what silence
+    /// raised: the id of an alert is `<message>:<number>:<unit>:<hash>`
+    /// ([`record::emit_id`]).
     pub(crate) message: String,
     /// When the stream stored it, which the hash holds: a server back without
     /// its last writes gives their sequences to other messages, whose alerts
@@ -78,6 +78,23 @@ impl<'a> AlertIds<'a> {
         AlertIds { message: format!("{stream}:{seq}"), stored, unit, alike: Default::default() }
     }
 
+    /// Of what silence raises after the last message the engine was fed, the one
+    /// at `seq`, stored at `stored`, with the alerts it raised since then in
+    /// `alike`. As it runs, the unit raises them while nothing comes; as it
+    /// reads its messages again, with the next one: after the same message
+    /// both times. (Two alerts alike in every byte, raised one after the other
+    /// in the same silence, have one id when a snapshot and a crash come
+    /// between them, as the number starts again with the process.)
+    pub(crate) fn after(
+        stream: &str,
+        seq: u64,
+        stored: Option<i64>,
+        unit: &'a str,
+        alike: std::collections::HashMap<u64, usize>,
+    ) -> AlertIds<'a> {
+        AlertIds { message: format!("{stream}:{seq}:t"), stored, unit, alike }
+    }
+
     /// The id of the message's next alert, with its number and its hash. The
     /// number is its place among those of the message with the same hash, 0
     /// for the first: two alerts alike have two ids, and the order in which
@@ -92,16 +109,33 @@ impl<'a> AlertIds<'a> {
 }
 
 /// What the batch holds of a run's alerts: where each goes, and when they
-/// have ids each one's number and hash.
+/// have ids what those start with, then each one's number and hash (ADR-0043).
 #[derive(Default)]
 pub(crate) struct Held {
     subjects: Vec<String>,
+    ids: Option<String>,
     numbers: Vec<usize>,
     hashes: Vec<u64>,
 }
 
+impl Held {
+    /// What the trace record says of the alerts' ids, with the places of the
+    /// `copies` the stream dropped. None when they have none.
+    fn options(&mut self, copies: Vec<usize>) -> Option<record::EmitOptions> {
+        let ids = self.ids.take()?;
+        Some(record::EmitOptions {
+            ids: Some(ids),
+            numbers: std::mem::take(&mut self.numbers),
+            hashes: std::mem::take(&mut self.hashes),
+            duplicates: copies,
+            count: self.subjects.len(),
+            options: Vec::new(),
+        })
+    }
+}
+
 /// Hold the alerts of one run of a detect unit in the batch, under their
-/// `ids` when a message raised them. They leave all together or not at all
+/// `ids` unless a timer raised them. They leave all together or not at all
 /// (ADR-0032): the first one the batch will not hold, a payload over the
 /// server's limit, takes the others back out, and is the error.
 pub(crate) fn hold_alerts(
@@ -113,7 +147,8 @@ pub(crate) fn hold_alerts(
     mut ids: Option<&mut AlertIds>,
 ) -> Result<Held, String> {
     let first = outbox.held();
-    let mut all = Held { subjects: Vec::with_capacity(emits.len()), ..Default::default() };
+    let names = ids.as_ref().map(|ids| ids.message.clone());
+    let mut all = Held { subjects: Vec::with_capacity(emits.len()), ids: names, ..Default::default() };
     for emit in emits {
         let subject = emit_subject(emit, subj_root, stem);
         let payload = emit.to_payload();
@@ -151,7 +186,19 @@ pub(crate) fn park_run(
 ) -> Result<(), String> {
     for emit in emits {
         let subject = emit_subject(emit, subj_root, stem);
-        connectors::emit_to_dlq(js, unit, &subject, error, &emit.to_payload(), version, Some(carried), &Default::default())
+        connectors::emit_to_dlq(js, &connectors::Died {
+            unit,
+            subject: &subject,
+            attempts: 1,
+            error,
+            payload: &emit.to_payload(),
+            version,
+            trace: Some(carried),
+            message: None,
+            consumer: "",
+            stored: None,
+            carried: &Default::default(),
+        })
             .map_err(|de| format!("{error}, and its dead letter failed: {de} (the unit starts again)"))?;
         metrics::inc_dead_letter(unit);
     }
@@ -184,7 +231,19 @@ pub(crate) fn confirm_alerts(
     let mut parked = Vec::with_capacity(answered.refused.len());
     for r in answered.refused {
         let error = format!("publish {}: {}", r.subject, r.error);
-        connectors::emit_to_dlq(js, unit, &r.subject, &error, &r.payload, version, trace_of(r.index).as_ref(), &Default::default())
+        connectors::emit_to_dlq(js, &connectors::Died {
+            unit,
+            subject: &r.subject,
+            attempts: 1,
+            error: &error,
+            payload: &r.payload,
+            version,
+            trace: trace_of(r.index).as_ref(),
+            message: None,
+            consumer: "",
+            stored: None,
+            carried: &Default::default(),
+        })
             .map_err(|de| format!("{error}, and its dead letter failed: {de} (the unit starts again)"))?;
         metrics::inc_dead_letter(unit);
         eprintln!("[vejas] {unit}: {error}: the alert is a dead letter");
@@ -205,6 +264,14 @@ pub(crate) struct Confirmed {
     duplicates: Vec<usize>,
 }
 
+impl Confirmed {
+    /// Of a run's alerts, `emits`, the places of those the stream held
+    /// already: the run raised them before.
+    fn copies(&self, emits: &std::ops::Range<usize>) -> Vec<usize> {
+        self.duplicates.iter().filter(|index| emits.contains(index)).map(|index| index - emits.start).collect()
+    }
+}
+
 /// What names a detect unit in its default subject: its package and itself,
 /// `<package>.<unit>`, or `<unit>` outside a package.
 pub(crate) fn subject_stem(unit: &str) -> String {
@@ -220,64 +287,98 @@ pub(crate) fn emit_subject(emit: &varpulis_engine::Emit, subj_root: &str, stem: 
         .unwrap_or_else(|| format!("{subj_root}.detect.{stem}.{}", emit.stream))
 }
 
-/// Publish what a detect unit's engine emitted with no message behind it:
-/// windows that time closed on quiet sources (a tick), or the timers that came
-/// due (`timer`). Each such run starts a trace of its own, and its alerts take
-/// the path of an event's: held, confirmed, a dead letter when refused. There
-/// is no message to ack, and none to name them by, so a crash before the next
-/// snapshot emits them again, and the stream stores them again.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn publish_unprompted(
-    outbox: &mut bus::Batch,
-    js: &bus::JetStream,
-    unit: &str,
-    emits: &[varpulis_engine::Emit],
-    subj_root: &str,
-    stem: &str,
-    version: &Arc<str>,
+/// The alerts of a run with no message in hand, from the batch that holds
+/// them to the bus's answer: what silence closed (`detects::silence`), or the
+/// timers that came due. Each such run starts a trace of its own, and its
+/// alerts take the path of a message's: held, confirmed, a dead letter when
+/// refused. Those of a timer have no id, as no message names them: a crash
+/// before the next snapshot raises them again, and the stream stores them
+/// again.
+pub(crate) struct Unprompted {
     timer: bool,
-) -> Result<(), String> {
-    let hop = trace::Hop::begin(None);
-    let carried = hop.context();
-    let start_nanos = metrics::now_nanos();
-    let (subjects, mut lost) = match hold_alerts(outbox, emits, subj_root, stem, &carried, None) {
-        Ok(held) => (held.subjects, None),
-        Err(error) => {
-            park_run(js, unit, emits, subj_root, stem, &error, version, &carried)?;
-            (Vec::new(), Some(error))
-        }
-    };
-    // No message to deliver again stands behind them: see `confirm_alerts`.
-    let confirmed = confirm_alerts(outbox, js, unit, version, |_| Some(carried.clone()));
-    let dead = lost.is_some() || confirmed.as_ref().is_ok_and(|c| !c.parked.is_empty());
-    match &confirmed {
-        Ok(confirmed) => {
-            if let Some((_, e)) = confirmed.parked.first() {
-                lost.get_or_insert(e.clone());
+    /// How many alerts it raised, and where those that the batch holds are.
+    raised: u64,
+    emits: std::ops::Range<usize>,
+    held: Held,
+    /// Why the batch holds none of them: each is a dead letter already.
+    parked: Option<String>,
+    hop: trace::Hop,
+    start_nanos: u128,
+}
+
+impl Unprompted {
+    /// Hold the alerts of such a run in the batch: a timer's when they have no
+    /// `ids` to be given.
+    fn hold(
+        outbox: &mut bus::Batch,
+        unit: &Attempt,
+        emits: &[varpulis_engine::Emit],
+        ids: Option<&mut AlertIds>,
+        timer: bool,
+    ) -> Result<Unprompted, String> {
+        let Attempt { handle, js, subj_root, stem, version, .. } = *unit;
+        let hop = trace::Hop::begin(None);
+        let carried = hop.context();
+        let start_nanos = metrics::now_nanos();
+        let first = outbox.held();
+        let (held, parked) = match hold_alerts(outbox, emits, subj_root, stem, &carried, ids) {
+            Ok(held) => (held, None),
+            Err(error) => {
+                park_run(js, &handle.spec.name, emits, subj_root, stem, &error, version, &carried)?;
+                (Held::default(), Some(error))
             }
+        };
+        Ok(Unprompted { timer, raised: emits.len() as u64, emits: first..outbox.held(), held, parked, hop, start_nanos })
+    }
+
+    /// Confirm them now, with no message behind them to ack.
+    fn publish(self, outbox: &mut bus::Batch, unit: &Attempt) -> Result<(), String> {
+        let Attempt { handle, js, version, .. } = *unit;
+        // No message to deliver again stands behind them: see `confirm_alerts`.
+        let confirmed = confirm_alerts(outbox, js, &handle.spec.name, version, |_| Some(self.hop.context()));
+        self.settled(unit, confirmed.as_ref());
+        confirmed.map(|_| ())
+    }
+
+    /// Count them and record their run, once the bus answered for the batch.
+    fn settled(mut self, unit: &Attempt, confirmed: Result<&Confirmed, &String>) {
+        let Attempt { handle, version, .. } = *unit;
+        let name = &handle.spec.name;
+        let mut lost = self.parked.take();
+        let mut copies = Vec::new();
+        if let Ok(confirmed) = confirmed {
+            let refused = confirmed.parked.iter().find(|(index, _)| self.emits.contains(index));
+            lost = lost.or(refused.map(|(_, e)| e.clone()));
+            copies = confirmed.copies(&self.emits);
         }
-        Err(e) => lost = Some(e.clone()),
-    }
-    if timer {
-        metrics::observe_timer_emits(unit, emits.len() as u64);
-    } else {
-        metrics::observe_tick_emits(unit, emits.len() as u64);
-    }
-    if metrics::wants(hop.sampled, lost.is_some()) {
-        let span = metrics::Span::hop(&hop, metrics::Kind::Producer, unit, start_nanos)
+        let dead = lost.is_some();
+        if let Err(e) = confirmed {
+            lost = Some(e.clone());
+        }
+        if self.timer {
+            metrics::observe_timer_emits(name, self.raised);
+        } else {
+            metrics::observe_tick_emits(name, self.raised);
+        }
+        // Copies are in the record, sampled or not, as a flow's are.
+        if !metrics::wants(self.hop.sampled, lost.is_some() || !copies.is_empty()) {
+            return;
+        }
+        let span = metrics::Span::hop(&self.hop, metrics::Kind::Producer, name, self.start_nanos)
             .attr("vejas.flow.version", metrics::Attr::Computed(version.clone()))
-            .attr("vejas.emits", emits.len() as u64);
-        let span = if timer { span.attr("vejas.timer", true) } else { span };
+            .attr("vejas.emits", self.raised);
+        let span = if self.timer { span.attr("vejas.timer", true) } else { span };
+        let span = if copies.is_empty() { span } else { span.attr("vejas.emit.duplicates", copies.len() as i64) };
         let span = if dead { span.attr("vejas.dlq", true) } else { span };
+        let options = self.held.options(copies);
         record::end(
             match lost {
                 Some(e) => span.failed(e),
                 None => span,
             },
-            record::Extras::new().emits(subjects),
+            record::Extras::new().emits(self.held.subjects).options(options),
         );
     }
-    confirmed.map(|_| ())
 }
 
 /// The timers' clock in an engine snapshot, if their schedules had started.
@@ -332,10 +433,10 @@ impl ClockWatch {
 ///   operator named that field at the source (kafka-in's `TIME_FIELD`), and
 ///   the choice wins over the time fields the payload happens to carry;
 /// - `Vejas-Time` alone, the record's time, is a fallback: it comes after the
-///   payload's time fields and before the arrival time;
+///   payload's time fields and before the time the bus stored the message;
 /// - no header, or a value that is not an integer, gives no time: the
-///   payload's fields, then the arrival time, as before. A header never
-///   fails a message or makes a dead letter of it;
+///   payload's fields, then the time the bus stored the message. A header
+///   never fails a message or makes a dead letter of it;
 /// - a record's time below 0 gives none, as kafka-in reads a record's (Kafka
 ///   writes -1 for no time). A time read from a field counts whatever its
 ///   sign: it was a time in the payload;
@@ -380,7 +481,10 @@ pub(crate) fn time_hint(time: Option<&str>, source: Option<&str>) -> varpulis_en
 ///    the forms);
 /// 3. the message's `Vejas-Time`, the record's time, so that a backlog read
 ///    after an outage keeps its order and spacing;
-/// 4. the arrival time.
+/// 4. the time the bus stored the message.
+///
+/// No event is read later than the bus stored it: one stamped by a clock that
+/// is ahead is read at the time it was stored.
 ///
 /// A payload whose time fields hold no time in their forms takes the
 /// record's time when the message has one, counted in
@@ -415,11 +519,12 @@ pub(crate) fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
     );
     let snapshot_every_acks: u64 =
         env::var("VEJAS_SNAPSHOT_ACKS").ok().and_then(|v| v.parse().ok()).unwrap_or(10_000).max(1);
-    // A window whose sources go quiet closes about this long after its end:
-    // once a source has sent nothing for the grace, its event time moves on
-    // with the wall clock (varpulis `Program::set_idle_grace`), at every
-    // batch and on the ticks of an idle unit. 0 turns it off: the unit is
-    // then judged in event time alone, like a replay.
+    // A window whose sources go quiet closes about this long after its end,
+    // and an absence about this long after its deadline: once a source has
+    // sent nothing for the grace, its event time moves on with the bus's clock
+    // (varpulis `Program::set_idle_grace`), told with each message and while
+    // the unit has nothing to read (`detects::silence`). 0 turns it off: the
+    // unit is then judged in event time alone.
     let idle_grace = match env::var("VEJAS_IDLE_CLOSE_SECS").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(60) {
         0 => None,
         secs => Some(Duration::from_secs(secs)),
@@ -489,13 +594,7 @@ pub(crate) fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
 }
 
 /// What one program of a detect unit has lost without an error, each kind
-/// the engine counts (`LossCounters`: a run never opened at the cap, a run
-/// evicted, an event a filter could not judge, a timer period skipped because
-/// the unit fired late, an evaluation cut at the call-depth limit, a value an
-/// emit or an aggregate left out, an event with no usable time, an event
-/// whose unreadable time took its message's record time, an event dropped
-/// for coming late, a stream a start made begin again, a step a sequence's
-/// run did not take because it was stamped before the run's latest event),
+/// the engine counts (`LossCounters`; the detects page lists them all),
 /// handed to `/metrics` and `/topology` as deltas, kind by kind through
 /// `LossCounters::iter`: two programs of the same unit may
 /// overlap for a moment across a reload, and each adds only what it lost
@@ -644,7 +743,26 @@ pub(crate) fn detect_options() -> varpulis_engine::CompileOptions {
 
 /// Compile a detect unit's VPL as the unit runs it.
 pub(crate) fn compile_detect(src: &str) -> Result<varpulis_engine::Program, String> {
-    varpulis_engine::Program::compile_with(src, &detect_options()).map_err(|e| e.to_string())
+    let program = varpulis_engine::Program::compile_with(src, &detect_options()).map_err(|e| e.to_string())?;
+    under_the_root(&program, subject::root())?;
+    Ok(program)
+}
+
+/// The topics a program names are under the root: those it reads, and those a
+/// `.to()` writes as a text.
+fn under_the_root(program: &varpulis_engine::Program, root: &str) -> Result<(), String> {
+    for from in program.sources() {
+        if let Some(topic) = &from.topic_override {
+            subject::reads(root, topic)
+                .map_err(|e| format!("events {}: .from({}) topic {e}", from.event_type, from.connector_name))?;
+        }
+    }
+    for to in program.sinks() {
+        if let Some(topic) = &to.topic {
+            subject::own(root, topic).map_err(|e| format!("stream {}: .to({}) topic {e}", to.stream, to.connector_name))?;
+        }
+    }
+    Ok(())
 }
 
 /// The verdict a detect unit would give its VPL at load (`vpl-check`, the MCP
@@ -652,7 +770,7 @@ pub(crate) fn compile_detect(src: &str) -> Result<varpulis_engine::Program, Stri
 /// A program the engine takes comes with its warnings, one text each as the
 /// engine writes it (`line:col: warning[CODE] message`, then its hint).
 pub(crate) fn check_detect(src: &str) -> Result<Vec<String>, String> {
-    varpulis_engine::Program::check_with(src, &detect_options()).map_err(|e| e.to_string())
+    compile_detect(src).map(|program| program.warnings().to_vec())
 }
 
 /// Whether the program has state worth a snapshot: a sequence, a window or a
@@ -707,6 +825,7 @@ fn snapshot_unit(
         stored: stand.stored,
         era: stand.era,
         looked: stand.read_to(),
+        fed: stand.fed_before(),
         state,
     };
     connectors::snapshot_put(&store.objects, &store.object, &snap)?;

@@ -259,6 +259,7 @@ fn envelope_of(properties: &AmqpProperties, dedupe: Option<(&str, &str)>) -> Env
     // flow reads them, and no sink sends them on unless a flow sets them
     let implicit = !headers.is_empty();
     Envelope {
+        repeats: Vec::new(),
         key: None,
         headers,
         time: properties.timestamp().and_then(|secs| i64::try_from(secs).ok()).map(|secs| secs.saturating_mul(1000)),
@@ -682,16 +683,19 @@ fn run_sink(
                 Outcome::DeadLetter(why) => {
                     let parked = dlq::to_dlq(
                         js,
-                        &settings.unit,
-                        &m.subject,
-                        delivered,
-                        &why,
-                        &m.data,
-                        "",
-                        trace::of(&m).as_ref(),
-                        m.delivery().map(|d| d.message()),
-                        &settings.durable,
-                        &kept,
+                        &dlq::Died {
+                            unit: &settings.unit,
+                            subject: &m.subject,
+                            attempts: delivered,
+                            error: &why,
+                            payload: &m.data,
+                            version: "",
+                            trace: trace::of(&m).as_ref(),
+                            message: m.delivery().map(|d| d.message()),
+                            consumer: &settings.durable,
+                            stored: m.delivery().and_then(|d| d.stored),
+                            carried: &kept,
+                        },
                     );
                     match parked {
                         Ok(()) => {
@@ -844,6 +848,11 @@ fn main() {
             std::process::exit(2);
         }
     };
+    let check = if sink { vejas_connector::subject::reads } else { vejas_connector::subject::own };
+    if let Err(e) = check(vejas_connector::subject::root(), &subject) {
+        eprintln!("[vejas-amqp] VEJAS_AMQP_SUBJECT {e}");
+        std::process::exit(2);
+    }
     let nats_url = env_or("NATS_URL", "127.0.0.1:4222");
     let durable = env_or("VEJAS_AMQP_DURABLE", "vejas_amqp");
     let stream = names::here().stream.clone();
@@ -1228,6 +1237,7 @@ mod tests {
     #[test]
     fn a_message_too_large_with_its_headers_goes_without_them_then_alone() {
         let carried = Envelope {
+            repeats: Vec::new(),
             key: None,
             headers: vec![("eventType".into(), "e".repeat(40))],
             time: Some(1_000),
@@ -1451,6 +1461,7 @@ mod tests {
     #[test]
     fn what_a_message_carries_maps_to_its_properties_and_back() {
         let carried = Envelope {
+            repeats: Vec::new(),
             key: None,
             headers: vec![("eventType".into(), "order.accepted".into()), ("x-correlation-id".into(), "c-1".into())],
             time: Some(1_795_774_500_123),
@@ -1501,6 +1512,7 @@ mod tests {
     #[test]
     fn a_sink_sends_the_headers_a_flow_set_and_not_those_a_source_let_in() {
         let came = |implicit| Envelope {
+            repeats: Vec::new(),
             key: Some("c-7".into()),
             headers: vec![("x-forwarded-for".into(), "10.0.0.1".into())],
             time: Some(1_000),

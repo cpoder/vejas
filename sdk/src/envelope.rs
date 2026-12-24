@@ -37,6 +37,11 @@ pub fn time_of(time: Option<&str>, source: Option<&str>) -> (Option<i64>, bool) 
     (time, from_field)
 }
 
+/// The header a dead letter's replay carries: the id the message had at its
+/// first delivery, empty when it had none. Read before [`MSG_ID`], which on a
+/// replay names the letter (ADR-0015).
+pub const ORIGINAL_ID: &str = "Vejas-Id";
+
 /// At most this many headers on one emit (ADR-0043, point 2).
 pub const MAX_HEADERS: usize = 64;
 /// A header name is at most this many bytes.
@@ -67,6 +72,10 @@ pub struct Envelope {
     /// options have no place for it, and [`TIME_SOURCE`] is a name an emit
     /// cannot set. Without a time it means nothing.
     pub time_from_field: bool,
+    /// Each value of the names that came more than once, in the order they
+    /// came, where [`Envelope::headers`] joins them: what a dead letter keeps
+    /// so that its replay sends each. Empty for almost every message.
+    pub repeats: Vec<(String, String)>,
 }
 
 /// Which parts of an envelope a sink has a place for (ADR-0043, point 3).
@@ -143,6 +152,7 @@ impl Envelope {
             id: self.id.clone().filter(|_| carries.id),
             implicit: false,
             time_from_field: self.time_from_field && carries.time && self.time.is_some(),
+            repeats: Vec::new(),
         }
     }
 
@@ -189,10 +199,8 @@ impl Envelope {
             check_header(name, value)?;
             size += name.len() + value.len();
         }
-        if let Some(key) = &self.key {
-            if key.contains(['\r', '\n', '\0']) {
-                return Err("a key holds no line break".into());
-            }
+        if let Some(why) = self.key.as_deref().and_then(uncarried) {
+            return Err(format!("a key with {why} cannot be carried"));
         }
         if size > MAX_BYTES {
             return Err(format!("the key and the headers of one emit are {size} bytes, at most {MAX_BYTES}"));
@@ -225,7 +233,7 @@ impl Envelope {
     /// The same, bounded as an emit is (ADR-0043, point 2): what a message
     /// from outside Vejas came with, read at the bus. A name that is no
     /// header name a flow could set, or longer than [`MAX_NAME`], and a
-    /// value with a line break or a NUL, are left out; of the rest, the
+    /// value that cannot be carried ([`uncarried`]), are left out; of the rest, the
     /// first [`MAX_HEADERS`] by name, within [`MAX_BYTES`] with the key.
     /// What is left out is counted in the second value. At most
     /// [`MAX_SCANNED`] values are read at all.
@@ -244,7 +252,7 @@ impl Envelope {
                         || name.len() <= MAX_NAME
                             && !name.is_empty()
                             && name.bytes().all(token_byte)
-                            && !value.contains(['\r', '\n', '\0']));
+                            && uncarried(value).is_none());
                 left_out += usize::from(!fits);
                 fits
             })
@@ -270,7 +278,9 @@ impl Envelope {
         let headers: serde_json::Map<String, serde_json::Value> = self
             .headers
             .iter()
-            .map(|(n, v)| (n.clone(), serde_json::Value::String(v.clone())))
+            // an empty repeat leaves the separator's space at the end of the
+            // joined value, which no emit could set ([`uncarried`])
+            .map(|(n, v)| (n.clone(), serde_json::Value::String(v.trim_end().to_string())))
             .collect();
         serde_json::json!({
             "subject": subject,
@@ -308,6 +318,9 @@ impl Envelope {
             }
             kept.insert("headers".into(), serde_json::Value::Object(headers));
         }
+        if !self.repeats.is_empty() {
+            kept.insert("repeats".into(), serde_json::json!(self.repeats));
+        }
         if let Some(time) = self.time {
             kept.insert("time".into(), time.into());
             if self.time_from_field {
@@ -335,7 +348,22 @@ impl Envelope {
             id: kept["id"].as_str().map(str::to_string),
             implicit: kept["implicit"].as_bool().unwrap_or(false),
             time_from_field: kept["time"].is_i64() && kept["time_source"].as_str() == Some(TIME_FROM_FIELD),
+            repeats: serde_json::from_value(kept["repeats"].clone()).unwrap_or_default(),
         }
+    }
+
+    /// The headers one value at a time, as a replay sends them: the values of
+    /// [`Envelope::repeats`] in place of the joined one.
+    pub fn each_header(&self) -> Vec<(String, String)> {
+        let mut each = Vec::with_capacity(self.headers.len());
+        for (name, value) in &self.headers {
+            let before = each.len();
+            each.extend(self.repeats.iter().filter(|(n, _)| n == name).cloned());
+            if each.len() == before {
+                each.push((name.clone(), value.clone()));
+            }
+        }
+        each
     }
 }
 
@@ -351,8 +379,20 @@ pub fn reserved(name: &str) -> bool {
     starts("nats-") || starts("vejas-") || name.eq_ignore_ascii_case("traceparent") || name.eq_ignore_ascii_case("tracestate")
 }
 
+/// Why a key or a header's value cannot go on a message's headers as it is,
+/// in the words of a hop; None when it can. A line break or a NUL would cut
+/// the header, and whoever reads the bus trims the white space at both ends
+/// of a value.
+pub fn uncarried(text: &str) -> Option<&'static str> {
+    if text.contains(['\r', '\n', '\0']) {
+        Some("a line break")
+    } else {
+        (text.trim() != text).then_some("a space at one of its ends")
+    }
+}
+
 /// A header a flow may set: a name that is an HTTP token, not reserved, at
-/// most [`MAX_NAME`] bytes, and a value with no line break.
+/// most [`MAX_NAME`] bytes, and a value the bus carries ([`uncarried`]).
 pub fn check_header(name: &str, value: &str) -> Result<(), String> {
     // the name as a message shows it: a sender's name may take megabytes
     let shown = || quoted(name, SHOWN_MAX);
@@ -365,8 +405,8 @@ pub fn check_header(name: &str, value: &str) -> Result<(), String> {
     if reserved(name) {
         return Err(format!("{} is the bus's or the runtime's: an emit cannot set it", shown()));
     }
-    if value.contains(['\r', '\n', '\0']) {
-        return Err(format!("the value of header {} holds a line break", shown()));
+    if let Some(why) = uncarried(value) {
+        return Err(format!("the value of header {} has {why}: it cannot be carried", shown()));
     }
     Ok(())
 }
@@ -587,6 +627,35 @@ mod tests {
     }
 
     #[test]
+    fn what_a_key_or_a_header_value_can_carry() {
+        let end = Some("a space at one of its ends");
+        for (text, why) in [
+            ("", None),
+            ("0012", None),
+            ("00 12", None),
+            ("00\t12", None),
+            ("00\u{a0}12", None),
+            (" ", end),
+            (" 0012", end),
+            ("0012 ", end),
+            ("\t0012", end),
+            ("0012\t", end),
+            ("0012\u{a0}", end),
+            ("\u{2003}0012", end),
+            ("00\n12", Some("a line break")),
+            ("0012\r", Some("a line break")),
+            ("00\u{0}12", Some("a line break")),
+        ] {
+            assert_eq!(uncarried(text), why, "{text:?}");
+            let key = Envelope { key: Some(text.into()), ..Envelope::default() };
+            assert_eq!(key.check().is_ok(), why.is_none(), "{text:?}");
+            assert_eq!(check_header("h", text).is_ok(), why.is_none(), "{text:?}");
+            let (own, left_out) = Envelope::own_headers_bounded([("h".to_string(), text.to_string())], 0);
+            assert_eq!((own.len(), left_out), if why.is_none() { (1, 0) } else { (0, 1) }, "{text:?}");
+        }
+    }
+
+    #[test]
     fn what_a_sink_does_not_carry_is_named() {
         let e = Envelope { key: Some("k".into()), headers: vec![("h".into(), "v".into())], time: Some(1), id: Some("i".into()), ..Envelope::default() };
         assert_eq!(e.not_carried(Carries::NOTHING), vec!["key", "headers", "time"]);
@@ -655,6 +724,10 @@ mod tests {
             ("b".into(), "3".into()),
         ]);
         assert_eq!(own, vec![("a".to_string(), "x".to_string()), ("b".into(), "1, 2, 3".into())]);
+        // joined with an empty one, what a flow reads can still be set on an emit
+        let headers = Envelope::own_headers(vec![("a".to_string(), "x".to_string()), ("a".into(), String::new())]);
+        let read = Envelope { headers, ..Envelope::default() }.to_value("vx.a")["headers"]["a"].clone();
+        assert_eq!(read, "x,");
     }
 
     #[test]
@@ -687,14 +760,17 @@ mod tests {
     #[test]
     fn a_kept_envelope_comes_back_the_same() {
         let e = Envelope {
+            repeats: vec![("h".into(), "a".into()), ("h".into(), "b".into())],
             key: Some("k".into()),
-            headers: vec![("h".into(), "v".into())],
+            headers: vec![("h".into(), "a, b".into())],
             time: Some(7),
             id: Some("s:1:0:u".into()),
             implicit: true,
             time_from_field: false,
         };
         assert_eq!(Envelope::from_kept(&e.to_kept()), e);
+        // a shown run reads the header as the flow read it, joined
+        assert_eq!(Envelope::from_kept(&e.to_kept()).to_value("vx.in")["headers"]["h"], "a, b");
         assert_eq!(Envelope::default().to_kept(), serde_json::Value::Null);
         // a time read from the payload says so, kept and back
         let field = Envelope { time_from_field: true, ..e.clone() };

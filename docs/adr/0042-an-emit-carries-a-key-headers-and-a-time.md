@@ -47,7 +47,9 @@ emit "vx.orders.priority", order, {key: customerId, headers: {eventType: "order.
 - A header name is a token as HTTP defines it: letters, digits and a few
   marks such as `-`, `_` and `.`. Whatever their case, the names that start
   with `Nats-` or `Vejas-`, `traceparent` and `tracestate` are the bus's and
-  the runtime's, and a flow cannot set them. A value holds no line break.
+  the runtime's, and a flow cannot set them. A key or a value
+  holds no line break, and has no space, tab or other white space at either
+  end: the bus's headers are trimmed when they are read.
 - `vjs-check` refuses a literal options doc with another field or a reserved
   name. When the options are computed, one the runtime cannot use fails the
   run, as any statement that cannot run does.
@@ -126,6 +128,9 @@ emit "vx.orders.priority", order, {key: customerId, headers: {eventType: "order.
   its replay sends them back: the second chance runs on the message as it
   came. A page or an agent is shown them masked the same way; a public page
   is shown none of its headers (ADR-0041).
+  Amended 2026-12-24 (ADR-0015, Amendment F): the letter also keeps the
+  id, each value of a header given several times (`carried.repeats`) and
+  `tracestate`, and the replay sends them.
 - A shown run (a preview, `vejas_run_flow`, a golden test, time travel, the
   canary) lists each emit's options. A recorded event replays with its
   envelope. A run on an event given by hand reads the envelope given with

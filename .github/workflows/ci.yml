@@ -32,6 +32,9 @@ jobs:
       - name: A sink's batches, settled and kept in progress, against a real server (ADR-0044 point 6)
         run: cargo test --manifest-path sdk/Cargo.toml sink::live -- --ignored
 
+      - name: A publish no one answers while its stream has no leader, against a server that answers as a cluster does
+        run: cargo test --manifest-path sdk/Cargo.toml no_leader_ -- --ignored
+
       - name: A large batch waits for each group of the stream's answers, against a real server
         run: cargo test --manifest-path sdk/Cargo.toml a_batch_waits -- --ignored
 
@@ -121,6 +124,13 @@ jobs:
 
       - name: Language unit tests
         run: cargo test --manifest-path core/Cargo.toml
+
+      # the server docker-compose.yml runs, pinned and checked by its SHA-256
+      - name: Install NATS (server)
+        run: scripts/nats-server.sh
+
+      - name: http-in over a socket, each test with a real server of its own
+        run: cargo test --manifest-path core/Cargo.toml http_in::tests -- --ignored
 
       - name: The vendored tiny_http's own tests (third_party/tiny_http/README.md)
         run: cargo test --lib --manifest-path third_party/tiny_http/Cargo.toml
@@ -301,6 +311,8 @@ jobs:
         run: e2e/approval-faults.sh
       - name: An emit subject cannot carry protocol
         run: e2e/emit-subject.sh
+      - name: A dead letter keeps its message and goes back once (e2e/letters.sh)
+        run: e2e/letters.sh
       - name: http-in survives a burst and a thread limit
         run: e2e/http-in-bound.sh
       - name: The panel and api server bounds every client (body, time, connections)
@@ -347,6 +359,8 @@ jobs:
         run: e2e/detect-remade.sh
       - name: A detect unit whose consumer is deleted starts again, and takes its last snapshot as it stops
         run: e2e/detect-lifecycle.sh
+      - name: A detect unit counts silence by the bus's clock, over a bus out of reach, a stop, a kill -9 and a clock that is ahead
+        run: e2e/detect-silence.sh
       - name: A detect unit reads each event once and raises each alert once, over lost deliveries, kills, a rule put back, a stream cut back and a purge
         run: e2e/detect-position.sh
       - name: Two runtimes run one detect unit with state under its lease, through a stop, a kill -9 and a frozen holder, and lose no match (ADR-0020)

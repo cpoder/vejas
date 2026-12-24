@@ -17,6 +17,7 @@ use tokio::sync::{watch, Semaphore};
 use vejas_connector::lease::Held;
 use vejas_connector::HopEvent;
 
+use super::log::{self, Commit, Log, Place};
 use super::publish::{BusOut, Fetch, Outcome, Skips, Tally};
 use super::Unit;
 use crate::metrics;
@@ -151,6 +152,8 @@ pub(super) struct Health {
     /// Since when the partition is not read, and the latest words why. A
     /// lock: the partition's task writes it, the unit's steps read it.
     unread: Mutex<Option<(Instant, String)>>,
+    /// Where the task is: the offset after what a stream stored.
+    next: Mutex<Option<i64>>,
 }
 
 impl Health {
@@ -159,6 +162,15 @@ impl Health {
         let mut unread = self.unread.lock().unwrap_or_else(PoisonError::into_inner);
         let since = unread.as_ref().map_or(asked, |(since, _)| *since);
         *unread = Some((since, why.to_string()));
+    }
+
+    fn at(&self, next: i64) {
+        *self.next.lock().unwrap_or_else(PoisonError::into_inner) = Some(next);
+    }
+
+    /// The last offset [`Health::at`] was told; None before the task had one.
+    pub fn position(&self) -> Option<i64> {
+        *self.next.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// A fetch brought what the partition has.
@@ -210,6 +222,9 @@ pub(super) enum Exit {
     Lost,
     /// The broker refused the login: the unit stops, with its reason.
     Refused(String),
+    /// The broker names another log than the one the run reads: the run ends,
+    /// with this reason.
+    Changed(String),
 }
 
 /// The broker's reason when it refused the login.
@@ -224,22 +239,37 @@ pub(super) fn refused_login(e: &KafkaError) -> Option<String> {
 pub(super) async fn run(unit: Arc<Unit>, held: Held, mut stop: watch::Receiver<bool>, health: Arc<Health>) -> Exit {
     let mut task = Task { unit, held, health, said: None, pause: PAUSE_FIRST, asked: Instant::now() };
     let stopped = |next| Exit::Stopped { next, committed: None };
-    let committed = loop {
-        match task.read_commit().await {
-            Ok(committed) => break committed,
-            Err(e) => {
-                task.say(&format!("its commit cannot be read: {e}"));
-                if task.wait(&mut stop).await {
-                    return stopped(None);
-                }
-            }
+    let commit = loop {
+        task.asked = Instant::now();
+        let held = match task.read_commit().await {
+            Ok(Commit::Unreadable(value)) => format!(
+                "its commit {} in {} is {value:?}, no offset: put the next offset to read there, a whole number",
+                task.unit.offset_key(task.held.part),
+                vejas_connector::names::here().offsets
+            ),
+            Ok(commit) => break commit,
+            Err(e) => format!("its commit cannot be read: {e}"),
+        };
+        // held and said, not failed: another instance would read the same
+        task.health.failed(task.asked, &held);
+        task.say(&held);
+        if task.wait(&mut stop).await {
+            return stopped(None);
         }
     };
+    task.pause = PAUSE_FIRST;
     let mut client = match task.client(&mut stop).await {
         Ok(client) => client,
         Err(exit) => return exit,
     };
-    let mut next = match start(committed, held.part, &task.unit.first) {
+    // the log is asked of the broker before an offset of it is used
+    if let Err(exit) = task.same_log(&mut stop).await {
+        return exit;
+    }
+    let Place::From { start, committed } = log::place(&commit, &task.unit.log, held.part, &task.unit.first) else {
+        return stopped(None); // an unreadable commit does not leave the loop above
+    };
+    let mut next = match start {
         Start::At(at) => at,
         // `offset` tries again until it reads the offset, or is stopped
         Start::Earliest => match task.offset(&client, OffsetAt::Earliest, &mut stop).await {
@@ -252,6 +282,7 @@ pub(super) async fn run(unit: Arc<Unit>, held: Held, mut stop: watch::Receiver<b
     let mut skips = Skips::default();
     let mut hold = PAUSE_FIRST;
     loop {
+        task.health.at(next);
         if commits.due(next, Instant::now()) {
             match task.commit(next).await {
                 Fenced::Committed => commits.tried(Instant::now(), Some(next)),
@@ -288,6 +319,13 @@ pub(super) async fn run(unit: Arc<Unit>, held: Held, mut stop: watch::Receiver<b
                     }
                     continue;
                 }
+                if matches!(e, KafkaError::ServerError { protocol_error: ProtocolError::UnknownTopicOrPartition, .. }) {
+                    match task.same_log(&mut stop).await {
+                        Ok(()) => {}
+                        Err(Exit::Stopped { .. }) => return Exit::Stopped { next: Some(next), committed: commits.committed },
+                        Err(exit) => return exit,
+                    }
+                }
                 task.fetch_failed(&format!("a fetch at offset {next} failed: {}", hint(&e)));
                 if task.wait(&mut stop).await {
                     return Exit::Stopped { next: Some(next), committed: commits.committed };
@@ -321,8 +359,16 @@ pub(super) async fn run(unit: Arc<Unit>, held: Held, mut stop: watch::Receiver<b
         };
         skips = kept;
         task.count(tally);
-        if !matches!(outcome, Outcome::Failed { .. }) {
-            task.health.was_read();
+        match &outcome {
+            Outcome::Failed { .. } => {}
+            // not read further: said by the unit once it lasts
+            Outcome::Held { next: at, reason } => {
+                if *at > next {
+                    task.health.was_read();
+                }
+                task.health.failed(task.asked, reason);
+            }
+            _ => task.health.was_read(),
         }
         match outcome {
             // nothing moved: batches before the offset only, or one the log
@@ -356,6 +402,7 @@ pub(super) async fn run(unit: Arc<Unit>, held: Held, mut stop: watch::Receiver<b
             Outcome::Held { next: at, reason } => {
                 next = at;
                 task.say(&format!("holds at offset {at}: {reason}"));
+                task.make_stream().await;
                 if pause(&mut stop, hold).await {
                     return Exit::Stopped { next: Some(next), committed: commits.committed };
                 }
@@ -460,12 +507,46 @@ impl Task {
         stopped
     }
 
-    async fn read_commit(&self) -> Result<Option<i64>, String> {
+    async fn read_commit(&self) -> Result<Commit, String> {
         let unit = self.unit.clone();
         let part = self.held.part;
-        blocking(move || unit.offsets.get(&unit.offset_key(part)))
-            .await?
-            .map(|value| value.and_then(|v| String::from_utf8_lossy(&v).trim().parse().ok()))
+        let written = blocking(move || unit.offsets.last_with(&unit.offset_key(part), log::HEADER)).await??;
+        Ok(log::commit_of(written.as_ref().map(|(value, log)| (&value[..], log.as_deref()))))
+    }
+
+    /// Ask the broker for the log's name, never from a cache, until it
+    /// answers: an error when it is another log than the run's, or when told
+    /// to stop.
+    async fn same_log(&mut self, stop: &mut watch::Receiver<bool>) -> Result<(), Exit> {
+        loop {
+            self.asked = Instant::now();
+            let topic = &self.unit.settings.topic;
+            let read = tokio::select! {
+                biased;
+                _ = stop.changed() => return Err(Exit::Stopped { next: None, committed: None }),
+                read = tokio::time::timeout(FETCH_BOUND, self.unit.client.describe_topic(topic)) => read,
+            };
+            match read {
+                Ok(Ok(Some(t))) => {
+                    let now = Log::of(&t);
+                    return match self.unit.log.other(&now) {
+                        None => Ok(()),
+                        Some(_) => Err(Exit::Changed(super::another_log(topic, &self.unit.log, &now))),
+                    };
+                }
+                Ok(Ok(None)) => self.fetch_failed("the broker does not know the topic"),
+                Ok(Err(e)) => {
+                    if let Some(reason) = refused_login(&e) {
+                        return Err(Exit::Refused(reason));
+                    }
+                    self.fetch_failed(&format!("the topic's metadata cannot be read: {e}"));
+                }
+                Err(_) => self.fetch_failed("the topic's metadata was not read within 30s"),
+            }
+            if self.wait(stop).await {
+                return Err(Exit::Stopped { next: None, committed: None });
+            }
+        }
     }
 
     async fn commit(&self, next: i64) -> Fenced {
@@ -532,6 +613,11 @@ impl Task {
     /// OFFSET_OUT_OF_RANGE at `next`: where the partition goes on, the
     /// records lost counted, and an event said.
     async fn out_of_range(&mut self, client: &PartitionClient, next: i64, stop: &mut watch::Receiver<bool>) -> Result<Option<i64>, Exit> {
+        match self.same_log(stop).await {
+            Ok(()) => {}
+            Err(Exit::Stopped { .. }) => return Ok(None),
+            Err(exit) => return Err(exit),
+        }
         let Some(earliest) = self.offset(client, OffsetAt::Earliest, stop).await? else { return Ok(None) };
         let Some(latest) = self.offset(client, OffsetAt::Latest, stop).await? else { return Ok(None) };
         let (topic, part) = (&self.unit.settings.topic, self.held.part);
@@ -551,12 +637,19 @@ impl Task {
         Ok(Some(said.0))
     }
 
+    /// A stream that is gone holds the partition: the one the runtime makes
+    /// at its start is made again.
+    async fn make_stream(&self) {
+        let unit = self.unit.clone();
+        let _ = blocking(move || crate::connectors::ensure_stream(&unit.bus, &unit.subj_root)).await;
+    }
+
     async fn publish(&self, raw: RawFetch, mut skips: Skips, next: i64) -> (Outcome, Tally, Skips) {
         let unit = self.unit.clone();
         let part = self.held.part;
         blocking(move || {
             let mut out = BusOut {
-                batch: unit.bus.batch_stored(&unit.subj_root),
+                batch: unit.bus.batch_of_a_source(),
                 js: unit.js.clone(),
                 unit: unit.name.clone(),
                 subject: unit.subject.clone(),
