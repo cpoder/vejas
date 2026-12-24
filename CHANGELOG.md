@@ -330,6 +330,15 @@ the demo, of the book and of the e2e suites give the results they gave.
   600, and any other value stops the start. A unit still running then is
   named in the log. Give the orchestrator's own delay (`docker stop -t`,
   `terminationGracePeriodSeconds`) at least 5 s more than `VEJAS_STOP_SECS`.
+- **A stop of `kafka-out` waits for the answers of what it sent.** On a stop
+  of the runtime, a reload or a removal, it begins no request more, and waits
+  for the answers to those in flight, `VEJAS_STOP_SECS` at most (5 by
+  default); each message is settled by its answer. Past it the messages with
+  no answer go back to the bus, may be written twice, and the log says how
+  many they are.
+- **A `TIME_FIELD` number below 100000000000 is named on the hop**, which
+  says the date it gives read as milliseconds: a time written in seconds
+  reads as January 1970.
 - **A unit has one request for messages on the bus at a time**, and a flow that
   calls no system a second one, for the round after (ADR-0035, amendment of
   2026-12-24). That holds when the bus stalls too: as it goes on, a sink, a
