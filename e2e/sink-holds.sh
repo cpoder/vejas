@@ -7,6 +7,8 @@
 # a flow's is: the state in /topology, `held`/`resumed`/`released`/`stopped`
 # on vx.flow.events, a gauge in /metrics; a person releases the message or
 # has the sink probe now, through the same routes.
+# A 401 speaks of the sink's credential, not of the message: the sink holds,
+# and sends what it has once the secrets file has the new one.
 # A system that answers an error may be well: the message after the one it
 # refuses says so. When that one passes, the first is a dead letter, and it
 # is never sent after one behind it; when they all fail, the sink holds.
@@ -32,7 +34,8 @@ TOK="e2e-sinks-$$"
 # The systems the sinks deliver to, one a path: /pay, /fault... What a system
 # answers is in the file `<name>` of the folder given, one word: up (200),
 # a status, a status and the seconds of its Retry-After (`429/3`), or
-# `slow/<seconds>` (200 after that long). An id with BAD in it is answered 500
+# `slow/<seconds>` (200 after that long), `key/<token>` (200 to that bearer
+# token, 401 to another). An id with BAD in it is answered 500
 # whatever the file says, one with GONE 404. It writes each request down,
 # `<time> <name> <id> <status>`, as it comes, in the file `calls`; the id of
 # a GET, which a HEALTH_URL is asked with, is GET.
@@ -50,7 +53,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             told = open(where + "/" + name).read().split("/")
         except FileNotFoundError:
             told = ["up"]
-        status = 500 if "BAD" in id else 404 if "GONE" in id else 200 if told[0] in ("up", "slow") else int(told[0])
+        status = 500 if "BAD" in id else 404 if "GONE" in id else 200 if told[0] in ("up", "slow") else int(told[0]) if told[0] != "key" else 200 if self.headers.get("Authorization") == "Bearer " + told[1] else 401
         with open(where + "/calls", "a") as f:
             f.write("%.3f %s %s %d\n" % (time.time(), name, id, status))
         if told[0] == "slow":
@@ -104,6 +107,8 @@ sink slow 'TIMEOUT_MS = 60000'
 # runtime of its own, which nothing below stops
 sink letters 'WHEN_DOWN = "dead-letter"' 'DELAY_MS = 300'
 mkdir -p "$S/own/connectors"; mv "$R/connectors/letters.vjs" "$S/own/connectors/"
+sink keyed 'ATTEMPTS = 2' 'DELAY_MS = 300' 'PROBE_MAX_MS = 1000' 'HEADERS = {"Authorization": f"Bearer {secret("keyed/token")}"}'
+printf '{"keyed/token":"first-token"}' > "$S/secrets.json"
 # a system nothing listens for, until the script starts it
 sink late 'ATTEMPTS = 2' 'DELAY_MS = 200' 'PROBE_MAX_MS = 1000'
 sed -i "s/:$SP/:$LP/" "$R/connectors/late.vjs"
@@ -126,10 +131,10 @@ V
 
 nats-server -js -sd "$S/n" -a 127.0.0.1 -p $PORT > /dev/null 2>&1 & NP=$!
 for _ in $(seq 1 50); do nats -s $URL server check connection > /dev/null 2>&1 && break; sleep 0.1; done
-SINKS=10
+SINKS=11
 start(){ # [port of another instance [its workspace]]
   NATS_URL=$URL VEJAS_ROOT="${2:-$R}" VEJAS_HTTP_ADDR=127.0.0.1:${1:-$HP} VEJAS_TOKEN="$TOK" VEJAS_ACK_WAIT_SECS=4 \
-    VEJAS_DLQ_EVENT_SECS=0 "$BIN" > "$S/rt${1:-}.log" 2>&1 &
+    VEJAS_DLQ_EVENT_SECS=0 VEJAS_SECRETS_FILE="$S/secrets.json" "$BIN" > "$S/rt${1:-}.log" 2>&1 &
   [ -n "${1:-}" ] && RT2=$! || RT=$!
   until curl -sf -o /dev/null "http://127.0.0.1:${1:-$HP}/healthz"; do sleep 0.1; done
   for _ in $(seq 1 100); do [ "$(grep -c 'consuming vx.sk' "$S/rt${1:-}.log")" -ge $SINKS ] && break; sleep 0.1; done
@@ -265,6 +270,18 @@ for _ in $(seq 1 60); do took fault | matches 'g3$' && break; sleep 0.1; done
 sleep 0.3
 [ "$(took fault)" = "f1 f2 f3 f5 f6 f7 f8 f9 f10 f11 g1 g2 g3" ] && [ "$(letters fault)" = "BAD-4 GONE-1" ] \
   && ok "back: g1, g2, g3 are taken once each, in order" || ko "after: taken $(took fault), letters $(letters fault)"
+
+echo "── a credential changed where the system checks it: held, then sent with the new one"
+told keyed key/second-token
+at_once vx.sk.keyed k1 k2 k3
+held_until keyed
+sleep 1.5
+state keyed | matches -F 'HTTP 401: not now' && [ -z "$(letters keyed)" ] && [ -z "$(took keyed)" ] \
+  && ok "held on the 401, no dead letter: $(state keyed)" || ko "keyed: $(state keyed), letters $(letters keyed)"
+printf '{"keyed/token":"second-token"}' > "$S/.secrets"; mv "$S/.secrets" "$S/secrets.json"
+for _ in $(seq 1 100); do took keyed | matches 'k3$' && break; sleep 0.1; done
+[ "$(took keyed)" = "k1 k2 k3" ] && [ -z "$(letters keyed)" ] \
+  && ok "the new secret: k1, k2, k3 are taken in order" || ko "keyed: calls $(calls keyed), letters $(letters keyed)"
 
 echo "── alone, it waits for the message that will tell"
 at_once vx.sk.alone BAD-1

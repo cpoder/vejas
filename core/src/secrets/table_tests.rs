@@ -105,6 +105,42 @@ fn a_value_changed_or_removed_is_taken_and_told_once() {
 }
 
 #[test]
+fn a_turn_asked_for_reads_the_store_at_once_and_no_sooner_again() {
+    let vault = vault(Duration::ZERO);
+    vault.holds(r#"{"a":"first-value","b":"other-value"}"#);
+    let table = vault.table();
+    let start = Instant::now();
+    table.soon(start);
+    assert_eq!(table.turn(start, true), Vec::<String>::new());
+    assert_eq!(vault.asked(), 0, "no secret in use: nothing to read");
+    says(&table, "app/a");
+    says(&table, "app/b");
+    let before = vault.asked();
+    vault.holds(r#"{"a":"second-value","b":"other-value"}"#);
+    table.soon(start);
+    table.soon(start);
+    assert_eq!(table.turn(start, true), ["app/a"]);
+    assert_eq!(vault.asked(), before + 1, "one request for the path");
+    table.soon(start + SOONEST - Duration::from_millis(1));
+    assert_eq!(table.turn(start, true), Vec::<String>::new());
+    assert_eq!(vault.asked(), before + 1, "too soon after the last");
+    table.soon(start + SOONEST);
+    table.turn(start + SOONEST, true);
+    assert_eq!(vault.asked(), before + 2);
+}
+
+#[test]
+fn a_turn_asked_for_wakes_the_thread() {
+    let table = Arc::new(vault(Duration::ZERO).table());
+    let asked = table.clone();
+    let ring = std::thread::spawn(move || asked.soon(Instant::now()));
+    let began = Instant::now();
+    table.nap(Duration::from_secs(20));
+    assert!(began.elapsed() < Duration::from_secs(10));
+    ring.join().unwrap();
+}
+
+#[test]
 fn a_store_that_gives_no_answer_changes_nothing() {
     let vault = vault(Duration::ZERO);
     vault.holds(r#"{"key":"value-one"}"#);

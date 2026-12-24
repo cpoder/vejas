@@ -38,9 +38,9 @@ message depends on what its system said of it:
 | What the system said | What the sink does |
 |---|---|
 | It took the message: a 2xx, whatever comes of the rest of the answer; a command that exits 0. | The message is acked. |
-| It refuses this message for what it is: a 4xx outside the next line, a 3xx (no redirect is followed), a header HTTP cannot carry, a key with a NUL byte for a command's environment. | A [dead letter](../guides/dlq-replay.md) at once. |
+| It refuses this message for what it is: a 4xx outside the lines below, a 3xx (no redirect is followed), a header HTTP cannot carry, a key with a NUL byte for a command's environment. | A [dead letter](../guides/dlq-replay.md) at once. |
 | It takes nothing now: no connection, a 408, 425, 429 or 503, a status that `RETRY_ON` lists; a broker that is not there; a command that does not start. | The message is tried again, then the sink holds. |
-| Something that does not say whose fault it is: a 500 or another 5xx, a gateway's 504 among them; a connection closed once it was made; no answer within `TIMEOUT_MS`; a broker that took the session and does not acknowledge the message; a command that exits with another status. | The message is tried again, then the message after it says. |
+| Something that does not say whose fault it is: a 401, 403 or 407, which speaks of the sink's credential and may speak of this one message; a 500 or another 5xx, a gateway's 504 among them; a connection closed once it was made; no answer within `TIMEOUT_MS`; a broker that took the session and does not acknowledge the message; a command that exits with another status. | The message is tried again, then the message after it says. |
 
 ```
 driver "http-out"
@@ -54,6 +54,14 @@ PROBE_MAX_MS = 60000
 HEALTH_URL = "https://crm.example/health"
 ```
 
+- **A refused credential** costs no message. On a 401, 403 or 407 the runtime
+  reads its [secret store](secrets.md) at once, at most once every 5 seconds,
+  and a sink whose secret changed starts again with it: what it had in hand
+  goes out with the new value. Until the system takes it, the sink holds, as
+  below. A 403 may also be about one message: when the message behind it
+  passes, it is a dead letter. With `RETRY_ON = [403]` the sink waits on it
+  all the same, and with `WHEN_DOWN = "dead-letter"` every message keeps
+  moving.
 - A number may be written as a text, `"9"`, as `secret()` or an f-string
   gives it. `ATTEMPTS` and `DELAY_MS` are 0 or more, `PROBE_MAX_MS` and
   `TIMEOUT_MS` are 1 or more. A sink does not start with anything else: its

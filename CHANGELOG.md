@@ -243,6 +243,16 @@ the demo, of the book and of the e2e suites give the results they gave.
   changes nothing: the value read last stands, and `GET /secrets` says
   `unreadable` with why. `status` there is `ok`, `missing` or `unreadable`,
   with `error` for the last two.
+- **Breaking: a system that refuses the credential is waited for** (ADR-0040).
+  A sink that gets a 401, 403 or 407 tries the message again, then the message
+  behind it: when that one passes, the first is a dead letter; when it is
+  refused too, the sink holds and probes. A flow holds on a 401 or 407 from a
+  service it invokes, as on a 503, and an `api` flow answers 503 to it; a 403
+  stays final for a flow. On any of the three the secret store is read at once,
+  at most once every 5 s, so a key changed there is used without waiting for
+  the 30 s. To keep every message moving, give the unit
+  `WHEN_DOWN = "dead-letter"`, or give a service a `RETRY_ON` of its own,
+  which lists what may change in place of the defaults.
 - **Breaking: an empty secret is missing**, in the environment, the file and
   Vault. Set a value, or remove the `secret()` that reads it.
 - **Breaking: two references that read one environment variable are both an
