@@ -5,12 +5,16 @@ use super::*;
 mod attempt;
 mod batch;
 mod end;
+mod letters;
+mod position;
 mod reader;
 mod start;
 mod turn;
 use attempt::*;
 use batch::*;
 use end::*;
+use letters::*;
+use position::*;
 use reader::*;
 use start::*;
 use turn::*;
@@ -30,7 +34,6 @@ pub(crate) struct Unit<'a> {
 /// batch is confirmed.
 pub(crate) struct Alerted {
     msg: bus::Message,
-    seq: u64,
     /// Where its alerts are in the batch.
     emits: std::ops::Range<usize>,
     /// Where its alerts went that the batch held.
@@ -188,23 +191,6 @@ pub(crate) fn publish_unprompted(
         );
     }
     confirmed.map(|_| ())
-}
-
-/// Whether a detect unit takes its snapshot now: something moved since the
-/// last one (a message acked, a timer fired), nothing waits for redelivery,
-/// and the cadence is reached.
-pub(crate) fn snapshot_due(moved: bool, acks: u64, retrying: bool, since: Duration, every_acks: u64, every: Duration) -> bool {
-    moved && !retrying && (acks >= every_acks || since >= every)
-}
-
-/// Where a detect unit's snapshots start from: the stream sequence below the
-/// consumer's start, raised to the floor its first snapshot recorded, and
-/// whether that is a position a snapshot taken after a timer can stand for.
-/// A unit without a consumer has no position to keep, so any will do.
-pub(crate) fn snapshot_base(start: Option<u64>, first_floor: Option<u64>, consumes: bool) -> (u64, bool) {
-    let below_start = start.map(|seq| seq.saturating_sub(1));
-    let base = below_start.into_iter().chain(first_floor).max();
-    (base.unwrap_or(0), base.is_some() || !consumes)
 }
 
 /// The timers' clock in an engine snapshot, if their schedules had started.
@@ -605,19 +591,19 @@ pub(crate) struct SnapshotStore<'a> {
     pruned: std::cell::Cell<bool>,
 }
 
-/// Take the unit's snapshot standing for stream sequence `seq` of the bus
+/// Take the unit's snapshot standing where its engine stands, on the bus
 /// stream `stream_created` names, and store it under the object of the
-/// attempt's holding. Once the first is stored, those that stand behind it
+/// attempt's holding. Once the first is stored, those that stand no further
 /// go, of any holding and version, which no start restores again, once a
 /// renewal says the attempt still holds its lease: once an attempt, as what
 /// stands behind one a holder stored stays behind those that follow.
-pub(crate) fn snapshot_unit(
+fn snapshot_unit(
     store: &SnapshotStore,
     unit: &str,
     version: &str,
     stream_created: Option<i64>,
     program: &varpulis_engine::Program,
-    seq: u64,
+    stand: &Stand,
 ) -> Result<(), String> {
     #[cfg(feature = "test-faults")]
     faults::snapshot()?;
@@ -626,13 +612,15 @@ pub(crate) fn snapshot_unit(
     let bytes = state.len();
     let snap = connectors::Snapshot {
         version: version.to_string(),
-        seq,
+        seq: stand.seq,
         taken_at: now_secs(),
         stream_created,
+        stored: stand.stored,
+        era: stand.era,
         state,
     };
     connectors::snapshot_put(&store.objects, &store.object, &snap)?;
-    metrics::observe_snapshot(unit, seq, bytes, t0.elapsed().as_secs_f64());
+    metrics::observe_snapshot(unit, stand.seq, bytes, t0.elapsed().as_secs_f64());
     if !store.pruned.get() {
         let fence = || store.lease.is_some_and(|held| held.fence());
         let fence: Option<&dyn Fn() -> bool> = store.lease.map(|_| &fence as &dyn Fn() -> bool);
@@ -662,6 +650,8 @@ pub(crate) struct UnitConsumer {
     pub(crate) holding: Option<String>,
     /// The stream sequence it acked everything up to (`bus::consumer_floor`).
     pub(crate) floor: u64,
+    /// How far it looked for the unit's messages (`bus::consumer_looked`).
+    looked: u64,
     /// When the server made it.
     created: Option<std::time::SystemTime>,
 }
@@ -683,6 +673,7 @@ pub(crate) fn unit_consumers(all: &[Value], unit: &str, durable: &str) -> Vec<Un
                 name: name.to_string(),
                 holding: metadata["vejas_term"].as_str().map(str::to_string),
                 floor: bus::consumer_floor(c),
+                looked: bus::consumer_looked(c),
                 created: bus::consumer_created(c),
             })
         })

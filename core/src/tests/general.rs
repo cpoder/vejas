@@ -191,21 +191,6 @@ fn a_snapshot_an_older_engine_took_restores() {
 }
 
 #[test]
-fn a_first_snapshot_is_a_position_timer_snapshots_can_stand_for() {
-    // first deployment: no consumer yet, so no start, but the first
-    // snapshot recorded the floor of the consumer just made
-    assert_eq!(snapshot_base(None, Some(0), true), (0, true));
-    assert_eq!(snapshot_base(None, Some(41), true), (41, true));
-    // neither: unknown until a message is acked
-    assert_eq!(snapshot_base(None, None, true), (0, false));
-    // a restart at a snapshot's sequence: what is below it
-    assert_eq!(snapshot_base(Some(10), None, true), (9, true));
-    assert_eq!(snapshot_base(Some(10), Some(12), true), (12, true));
-    // timers alone: no position to keep
-    assert_eq!(snapshot_base(None, None, false), (0, true));
-}
-
-#[test]
 fn the_timers_clock_is_read_off_a_snapshot() {
     let mut program = compile_detect(TIMED).unwrap();
     assert_eq!(timer_clock_of(&program.snapshot().unwrap()), None, "not started");
@@ -727,7 +712,7 @@ fn what_pages_and_agents_are_shown_of_the_bus_is_masked() {
         Some(json!({"id": 7, "password": "hunter2"})),
         Some(r#"{"echo":"hooks-s3cr3t-T0K3N-7f1"}"#.into()),
         None,
-        Some(bus::Delivery { delivered: 2, stream_seq: 41, replay_of: None, stored: None }),
+        Some(bus::Delivery { delivered: 2, number: 2, stream_seq: 41, replay_of: None, stored: None }),
     );
     let out = events_json(Some("connector:mask_probe"));
     for leak in ["hunter2", "Bearer abc", "hooks-s3cr3t-T0K3N-7f1"] {
@@ -989,7 +974,7 @@ fn a_busy_path_never_pushes_the_units_own_events_out() {
 #[test]
 fn a_retry_and_another_message_of_one_trace_read_apart() {
     let hop = trace::Hop::begin(None);
-    let delivery = |delivered, stream_seq| Some(bus::Delivery { delivered, stream_seq, replay_of: None, stored: None });
+    let delivery = |delivered, stream_seq| Some(bus::Delivery { delivered, number: 1, stream_seq, replay_of: None, stored: None });
     record_trace("flow:retry_probe", "vx.rt.in", false, Some("refused".into()), vec![], "{}".into(), None, Some(&hop), delivery(1, 41));
     record_trace("flow:retry_probe", "vx.rt.in", true, None, vec![], "{}".into(), None, Some(&hop), delivery(2, 41));
     record_trace("flow:retry_probe", "vx.rt.in", true, None, vec![], "{}".into(), None, Some(&hop), delivery(1, 42));
@@ -1002,7 +987,7 @@ fn a_retry_and_another_message_of_one_trace_read_apart() {
         .collect();
     assert_eq!(read, [(42, 1), (41, 2), (41, 1)], "the retry shares its message; the other message has its own");
     // the replay of a dead letter is a new message that names the one that died
-    let replay = Some(bus::Delivery { delivered: 1, stream_seq: 97, replay_of: Some(41), stored: None });
+    let replay = Some(bus::Delivery { delivered: 1, number: 1, stream_seq: 97, replay_of: Some(41), stored: None });
     record_trace("flow:retry_probe", "vx.rt.in", true, None, vec![], "{}".into(), None, Some(&hop), replay);
     let out: Value = serde_json::from_str(&events_json(Some("flow:retry_probe"))).unwrap();
     assert_eq!((out["events"][0]["stream_seq"].as_u64(), out["events"][0]["replay_of"].as_u64()), (Some(97), Some(41)));

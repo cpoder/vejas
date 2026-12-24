@@ -5,9 +5,13 @@ use super::*;
 
 /// What a start found of the unit as it was.
 pub(super) struct Restored {
-    pub(super) resume_seq: Option<u64>,
-    pub(super) restored: bool,
+    /// Where the snapshot that decides of the start stands, whether it was
+    /// restored or not. None when the unit has none.
+    pub(super) stand: Option<Stand>,
+    /// The bus stream it is of, when it says.
     pub(super) snapshot_stream: Option<i64>,
+    /// The engine holds its state.
+    pub(super) restored: bool,
     pub(super) timers_clock: Option<varpulis_engine::DateTime<varpulis_engine::Utc>>,
 }
 
@@ -23,27 +27,40 @@ pub(super) fn restore(
     let Attempt { handle, js, subj_root, version, timed, consumes, store, .. } = *unit;
     let Settings { idle_grace, .. } = *unit.settings;
     let version: &str = version;
-    let mut resume_seq: Option<u64> = None;
+    let mut stand: Option<Stand> = None;
     let mut restored = false;
-    // The bus stream the restored snapshot's sequence is of, when the
-    // snapshot says.
     let mut snapshot_stream: Option<i64> = None;
     // The timers' clock: never earlier than this, or they stall (see
     // `ClockWatch`). Read off the snapshot restored, else the start.
     let mut timers_clock: Option<varpulis_engine::DateTime<varpulis_engine::Utc>> = None;
-    if let Some(store) = &store {
-        // The furthest of this version's is restored, whichever
-        // holding stored it (`connectors::restore_choice`). Else the
-        // furthest of another version's says what is dropped.
-        let chosen = connectors::restore_choice(&heads, &version).or_else(|| connectors::furthest_other(&heads, &version));
-        let snap = match chosen {
-            Some(head) => Some(connectors::snapshot_get(&store.objects, &head.object)?.ok_or_else(|| {
-                format!("its snapshot {} is gone since it was listed: the start tries again", head.object)
-            })?),
-            None => None,
+    // The furthest of the unit's snapshots decides, whichever holding and
+    // version stored it (`choice`). One of this version is restored. One of
+    // another version says where to start: what the unit read, and raised,
+    // under it is not read again, also for a rule put back as it was.
+    if let (Some(store), Some(chosen)) = (&store, choice(&heads, &version)) {
+        let (head, ours) = match chosen {
+            Choice::Restore(head) => (head, true),
+            Choice::After(head) => (head, false),
         };
-        match snap {
-            Some(snap) if *snap.version == *version && !guard.drops(&SnapshotMark::of(&snap)) => {
+        let read = connectors::snapshot_get(&store.objects, &head.object);
+        // The snapshot's own header, when it is read: its holder may have
+        // stored it again since it was listed.
+        (stand, snapshot_stream) = match &read {
+            Ok(Some(snap)) => (Some(Stand::at(snap.era, snap.seq, snap.stored)), snap.stream_created),
+            _ => (Some(Stand::at(head.at.era, head.at.seq, head.stored)), head.at.stream_created),
+        };
+        match read {
+            Ok(None) => return Err(format!("its snapshot {} is gone since it was listed: the start tries again", head.object)),
+            Err(bus::Unread::Failed(e)) => return Err(format!("its snapshot {} cannot be read: {e}", head.object)),
+            Err(gone) => {
+                eprintln!(
+                    "[vejas] {}: its snapshot {} (stream seq {}): {gone}: dropped, the unit starts after it \
+                     without what it held",
+                    handle.spec.name, head.object, head.at.seq
+                );
+                losses.reset(&handle.spec.name, 1, &js, &subj_root);
+            }
+            Ok(Some(snap)) if ours && !guard.drops(&SnapshotMark::of(&snap)) => {
                 guard.restoring = Some(SnapshotMark::of(&snap));
                 #[cfg(feature = "test-faults")]
                 faults::restore(&handle.spec.name);
@@ -57,15 +74,13 @@ pub(super) fn restore(
                     snap.seq,
                     now_secs().saturating_sub(snap.taken_at)
                 );
-                resume_seq = Some(snap.seq + 1);
                 restored = true;
-                snapshot_stream = snap.stream_created;
                 guard.snapshot_at(snap.seq);
                 if timed {
                     timers_clock = timer_clock_of(&snap.state);
                 }
             }
-            Some(snap) => {
+            Ok(Some(snap)) => {
                 // What that program held is dropped: never in silence.
                 let streams = reset_streams(&snap.state, &program);
                 if *snap.version == *version {
@@ -85,7 +100,6 @@ pub(super) fn restore(
                     losses.reset(&handle.spec.name, streams, &js, &subj_root);
                 }
             }
-            None => {}
         }
     }
     // After the restore: a restored window's sources start counting
@@ -102,18 +116,155 @@ pub(super) fn restore(
     }
     // A program without a consumer has no stream position to stand for.
     if !consumes {
-        resume_seq = None;
+        stand = None;
     }
-    Ok(Restored { resume_seq, restored, snapshot_stream, timers_clock })
+    Ok(Restored { stand, snapshot_stream, restored, timers_clock })
+}
+
+/// Where a unit with state stands on the bus stream as it is now, and what
+/// that stream was as it was read.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Place {
+    pub(super) stand: Stand,
+    /// Which stream it is: the server's, else the one its snapshot named.
+    pub(super) stream_created: Option<i64>,
+    /// The stream's last sequence: up to there is the start's backlog.
+    pub(super) stream_end: u64,
+    /// The connection it was read on (`bus::JetStream::connections`).
+    pub(super) connection: u64,
+}
+
+/// When the stream stored the message the unit stands at, as it holds it
+/// now; none when it holds none there. A start asks it, and so does the
+/// reader once its connection was replaced (`reader`). A unit that stands
+/// before the first message asks for that one, and leaves the answer aside:
+/// a permission that is missing shows as the unit first starts.
+pub(super) fn stored_at(js: &bus::JetStream, stream: &str, seq: u64) -> Result<Option<i64>, String> {
+    let found = js.message_stored(stream, seq.max(1)).map_err(|e| {
+        format!(
+            "the message at seq {seq} of {stream} cannot be looked up ({e}): a unit with state asks where it \
+             stands at each start, which takes the permission to publish to $JS.API.STREAM.MSG.GET.{stream}"
+        )
+    })?;
+    Ok(found.filter(|_| seq > 0))
+}
+
+/// Find where the unit stands: at the snapshot that decides, else where its
+/// readers got to, else before the stream's first message. Then ask the
+/// stream what it holds there ([`ground`]). What the unit cannot read any
+/// more is said, and counted.
+fn place(
+    unit: &Attempt,
+    from: &Restored,
+    theirs: &[UnitConsumer],
+    consumer: &str,
+    losses: &mut LossWatch,
+    guard: &mut PanicGuard,
+) -> Result<Place, String> {
+    let Attempt { handle, js, stream, subj_root, .. } = *unit;
+    let name = &handle.spec.name;
+    // Before the stream is read: a connection replaced since has the reader
+    // ask again what the stream holds.
+    let connection = js.connections();
+    // The bus stream as it is now: where it starts and ends, and which
+    // stream it is. Read before the consumer is made: should the stream be
+    // made again in between, the snapshots of this attempt name the stream
+    // before, and the next start reads the new one from its first message,
+    // a repeat and not a gap.
+    let now = js.stream_state(stream).map_err(|e| format!("the bus stream {stream} cannot be read: {e}"))?;
+    let state = if from.restored { "keeps its state and " } else { "" };
+    // Where the unit's readers got to: the furthest that a consumer of the
+    // unit acked, of any holding. A start that restores nothing begins after
+    // it when it is further than the snapshot: a holder that lost its lease
+    // leaves its consumer to tell it, and what was read before it is not
+    // read again.
+    let floor = theirs.iter().map(|c| c.floor).max().filter(|&floor| floor > 0 && !from.restored);
+    let of_now = |created: Option<i64>| created.is_none() || now.created.is_none() || created == now.created;
+    let (stand, created) = match (from.stand, floor) {
+        (Some(stand), floor) if floor.is_none_or(|floor| of_now(from.snapshot_stream) && floor <= stand.seq) => {
+            (stand, from.snapshot_stream)
+        }
+        (stand, Some(floor)) => {
+            let era = stand.filter(|_| of_now(from.snapshot_stream)).map_or(0, |stand| stand.era);
+            (Stand::at(era, floor, None), now.created)
+        }
+        // it never ran: it begins at the stream's first message
+        (_, None) => (Stand::at(0, now.first_seq.saturating_sub(1), None), now.created),
+    };
+    let found = stored_at(js, stream, stand.seq)?;
+    let stand = match ground(&stand, created, &now, found) {
+        Ground::Same => {
+            // A consumer that stopped where the unit stands and looked
+            // further found nothing of the unit's there: what goes on the
+            // stream for others is no loss of a unit that is quiet.
+            let looked = theirs.iter().filter(|c| c.floor <= stand.seq).map(|c| c.looked).fold(stand.seq, u64::max);
+            match aged_out(looked, now.first_seq) {
+                0 => stand.stored_at(found),
+                went => {
+                    let first = now.first_seq;
+                    eprintln!(
+                        "[vejas] {name}: the bus stream {stream} holds nothing from seq {} to {} any more, by age, by size \
+                         or by a purge: what the unit had to read there, if anything, it did not read; it goes on from \
+                         seq {first}",
+                        looked + 1,
+                        first - 1
+                    );
+                    metrics::add_aged_out(name, went);
+                    stand.moved_to(first - 1, None)
+                }
+            }
+        }
+        // A snapshot names the stream its sequence is of. When another
+        // stream of the same name was made since, that sequence says
+        // nothing of this one: the unit reads this stream from its first
+        // message.
+        Ground::Remade => {
+            let first = now.first_seq.max(1);
+            eprintln!(
+                "[vejas] {name}: the bus stream {stream} was made again since its snapshot at stream seq {at}: \
+                 the unit {state}reads the new stream from seq {first}; what the old stream \
+                 held after seq {at}, if anything, was not read",
+                at = stand.seq
+            );
+            losses.reset(name, 1, js, subj_root);
+            guard.stream_made_again();
+            Stand::at(0, first - 1, None)
+        }
+        Ground::CutBack(took) => {
+            let last = js
+                .last_stored_by(stream, consumer, took)
+                .map_err(|e| format!("where the bus stream {stream} goes on after what the unit read cannot be told: {e}"))?;
+            eprintln!(
+                "[vejas] {name}: the bus stream {stream} lost the message the unit stands at, seq {}, and gives its \
+                 sequence to another: the unit {state}reads what was stored since, from seq {}",
+                stand.seq,
+                last + 1
+            );
+            losses.reset(name, 1, js, subj_root);
+            guard.stream_made_again();
+            stand.back_to(last, stored_at(js, stream, last)?)
+        }
+        Ground::PastEnd => {
+            eprintln!(
+                "[vejas] {name}: the bus stream {stream} ends at seq {}, before seq {}, where the unit stands, and \
+                 nothing says when it stored that message: the unit {state}reads what comes after the stream's \
+                 end; a message stored since under a sequence up to there, if there is one, is not read",
+                now.last_seq, stand.seq
+            );
+            losses.reset(name, 1, js, subj_root);
+            guard.stream_made_again();
+            stand.back_to(now.last_seq, stored_at(js, stream, now.last_seq)?)
+        }
+    };
+    Ok(Place { stand, stream_created: now.created.or(created), stream_end: now.last_seq, connection })
 }
 
 /// Where an attempt begins: the consumer it made, and where it stands.
 pub(super) struct Begun {
     pub(super) consumer: String,
-    pub(super) stream_created: Option<i64>,
-    pub(super) start: Option<u64>,
-    pub(super) first_floor: Option<u64>,
-    pub(super) replaying: u64,
+    pub(super) place: Place,
+    /// No snapshot of this version stands there: one is owed.
+    pub(super) owes: bool,
 }
 
 /// Make the unit's consumer where its engine stands, delete the others it
@@ -121,38 +272,18 @@ pub(super) struct Begun {
 /// lost meanwhile.
 pub(super) fn begin(
     unit: &Attempt,
-    heads: &[connectors::Head],
     from: &Restored,
     program: &varpulis_engine::Program,
     losses: &mut LossWatch,
     guard: &mut PanicGuard,
 ) -> Result<Option<Begun>, String> {
-    let Attempt { handle, js, stream, subj_root, version, filters, durable, timed, consumes, stateful, lease, holding, store, .. } = *unit;
-    let Restored { resume_seq, restored, snapshot_stream, .. } = *from;
-    // The bus stream as it is now, for a unit that keeps a position on
-    // it: where it starts and ends, and which stream it is. Read before
-    // the consumer is made: should the stream be made again in between,
-    // the snapshots of this attempt name the stream before, and the
-    // next start reads the new one from its first message, a repeat
-    // and not a gap.
-    let bus_now = if consumes && stateful { js.stream_state(&stream).ok() } else { None };
-    // A snapshot names the stream its sequence is of. When another
-    // stream of the same name was made since, that sequence says
-    // nothing of this one: the unit keeps its state and reads this
-    // stream from its first message. A snapshot taken before
-    // snapshots named their stream cannot tell, nor can a start that
-    // cannot read the stream: either resumes after its sequence.
-    let remade = match (resume_seq, snapshot_stream, bus_now.and_then(|st| st.created)) {
-        (Some(_), Some(was), Some(now)) => was != now,
-        _ => false,
-    };
+    let Attempt { handle, js, stream, version, filters, durable, consumes, stateful, lease, holding, store, .. } = *unit;
     // A program with state has its consumer made again at each start,
-    // after what its engine holds: the snapshot's sequence, else where
-    // the unit's readers got to (below). A message the consumer
-    // delivers a second time is then one this engine took in, and it
-    // is not fed again (see the batch below). A stateless program
-    // keeps its consumer, which other instances may share: a message
-    // delivered again alerts again.
+    // after where it stands (`place`). A message at or before that is
+    // then one this engine took in, and it is not fed again (`Stand`),
+    // and the consumer numbers its deliveries from 1 (`Order`). A
+    // stateless program keeps its consumer, which other instances may
+    // share: a message delivered again alerts again.
     //
     // Under a lease, the consumer is its holding's own
     // (`holding_consumer`), and the unit deletes every other one it
@@ -166,49 +297,7 @@ pub(super) fn begin(
         None => durable.clone(),
     };
     let theirs = readers(unit)?;
-    // Where the unit's readers got to on the stream as it is now: the
-    // furthest sequence of it a snapshot stands for, of any version,
-    // and the furthest a consumer of the unit acked, of any holding.
-    // A start that restores nothing begins after it: a holder that
-    // lost its lease leaves its consumer to tell it, and what was
-    // read before it is not read again.
-    let known: Option<u64> = connectors::furthest_seq(&heads, bus_now.and_then(|st| st.created))
-        .into_iter()
-        .chain(theirs.iter().map(|c| c.floor))
-        .max();
-    let start = match resume_seq {
-        Some(_) if remade => Some(bus_now.map_or(1, |st| st.first_seq.max(1))),
-        Some(seq) => Some(seq),
-        None if stateful && consumes => known.map(|seq| seq + 1),
-        None => None,
-    };
-    // A snapshot of a stream made again since that does not name its
-    // stream can still stand past the stream's end. The consumer
-    // starts at that end, where the server would start it anyway: its
-    // config then holds where it starts, which its ack floor is read
-    // from (`JetStream::ack_floor`), and the snapshots that follow
-    // stand for this stream's sequences. What the stream holds below
-    // that end is not read.
-    let asked = start;
-    let start = start.map(|seq| bus_now.map_or(seq, |st| seq.min(st.last_seq.saturating_add(1))));
-    let made_again = remade || start < asked;
-    if remade {
-        let at = resume_seq.map_or(0, |seq| seq.saturating_sub(1));
-        eprintln!(
-            "[vejas] {}: the bus stream {stream} was made again since its snapshot at stream seq {at}: \
-             the unit keeps its state and reads the new stream from seq {}; what the old stream \
-             held after seq {at}, if anything, was not read",
-            handle.spec.name,
-            start.unwrap_or(1),
-        );
-        losses.reset(&handle.spec.name, 1, &js, &subj_root);
-    }
-    if made_again {
-        guard.stream_made_again();
-    }
-    // The stream the snapshots of this attempt stand for: the one read
-    // above, else the one the snapshot named.
-    let stream_created = bus_now.and_then(|st| st.created).or(snapshot_stream);
+    let place = if stateful && consumes { place(unit, from, &theirs, &consumer, losses, guard)? } else { Place::default() };
     // A unit with state names itself in its consumer's metadata, and
     // its holding under a lease: the next holder finds by them the
     // consumers it reads the floors of and deletes, and a replay of a
@@ -223,7 +312,6 @@ pub(super) fn begin(
     let create = |start: Option<u64>| {
         js.create_pull_consumer_as(&stream, &consumer, &filters, connectors::ack_wait(), start, None, &metadata)
     };
-    let kept_from = kept_from(unit, &theirs, known)?;
     // The unit's other consumers, which go once this attempt's is
     // made (below). Unleased, none that a holding made: it may be
     // the consumer of a holder that runs now, beside this one.
@@ -232,24 +320,23 @@ pub(super) fn begin(
         .filter(|c| c.name != consumer && (holding.is_some() || c.holding.is_none()))
         .map(|c| c.name.as_str())
         .collect();
-    match start {
-        _ if !consumes => {
-            // A unit that dropped its `.from()`s leaves no consumer
-            // behind to hold the stream's messages for it.
-            let _ = js.delete_consumer(&stream, &durable);
-            if restored {
-                metrics::observe_restore(&handle.spec.name, 0);
-            }
+    if !consumes {
+        // A unit that dropped its `.from()`s leaves no consumer
+        // behind to hold the stream's messages for it.
+        let _ = js.delete_consumer(&stream, &durable);
+        if from.restored {
+            metrics::observe_restore(&handle.spec.name, 0);
         }
-        Some(seq) => {
-            // The server cannot move an existing consumer: re-create it.
-            let _ = js.delete_consumer(&stream, &consumer);
-            create(Some(seq))?;
-            if resume_seq.is_some() {
-                metrics::observe_restore(&handle.spec.name, seq);
-            }
+    } else if stateful {
+        let start = place.stand.seq + 1;
+        // The server cannot move an existing consumer: re-create it.
+        let _ = js.delete_consumer(&stream, &consumer);
+        create(Some(start))?;
+        if from.restored {
+            metrics::observe_restore(&handle.spec.name, start);
         }
-        None => create(kept_from)?,
+    } else {
+        create(kept_from(unit, &theirs)?)?;
     }
     // The unit's other consumers go, now that this attempt's holds
     // where it starts: under a lease, once a renewal says this holder
@@ -272,39 +359,30 @@ pub(super) fn begin(
     // Where the consumer acked everything, as it starts. The messages
     // the guard keeps up to there never come back: it forgets them
     // (ADR-0015, Amendment E).
-    let floor_now = if consumes { js.ack_floor(&stream, &consumer).ok() } else { None };
-    if let Some(floor) = floor_now {
+    let floor = match (consumes, stateful) {
+        (false, _) => None,
+        (true, true) => Some(place.stand.seq),
+        (true, false) => js.ack_floor(&stream, &consumer).ok(),
+    };
+    if let Some(floor) = floor {
         guard.message.acked_to(floor);
     }
-    // A first snapshot at the consumer's position, so a crash before the
-    // first cadence still replays from here rather than resuming past
-    // events the state never saw. That position is never below the
-    // consumer's start: the snapshot stands for no message the
-    // consumer will not deliver. A snapshot restored of a stream made
-    // again since names the stream that was, or stands past this
-    // one's end: the restored state gets one too, at this stream's
-    // position, naming this stream.
-    let mut first_floor: Option<u64> = None;
-    if let (Some(store), true) = (&store, !restored || made_again) {
-        let floor = if consumes { floor_now } else { Some(0) };
-        let at = snapshot_base(start, floor, consumes).0;
-        match snapshot_unit(store, &handle.spec.name, &version, stream_created, &program, at) {
+    // A first snapshot where the unit stands, unless the one restored
+    // stands there: a crash before the first cadence still replays from
+    // here rather than resuming past events the state never saw. It names
+    // the stream as it is now, and when the message it stands at was
+    // stored, which a snapshot of an earlier release does not say.
+    let mut owes = !from.restored || (consumes && (from.stand != Some(place.stand) || from.snapshot_stream != place.stream_created));
+    if let (Some(store), true) = (&store, owes) {
+        match snapshot_unit(store, &handle.spec.name, &version, place.stream_created, &program, &place.stand) {
             Ok(()) => {
-                first_floor = floor;
-                guard.snapshot_at(at);
+                owes = false;
+                guard.snapshot_at(place.stand.seq);
             }
             Err(e) => eprintln!("[vejas] {}: first snapshot: {e}", handle.spec.name),
         }
     }
-    // The backlog the consumer holds at the start: a timer waits until
-    // it is replayed, so a replayed event comes before the beats that
-    // came due while the unit was down (see the loop).
-    let replaying: u64 = if timed && consumes {
-        js.consumer_info(&stream, &consumer).ok().and_then(|i| i["num_pending"].as_u64()).unwrap_or(0)
-    } else {
-        0
-    };
-    Ok(Some(Begun { consumer, stream_created, start, first_floor, replaying }))
+    Ok(Some(Begun { consumer, place, owes }))
 }
 
 /// Every consumer the unit read, with where each acked: those its
@@ -348,11 +426,9 @@ fn readers(unit: &Attempt) -> Result<Vec<UnitConsumer>, String> {
 /// the unit alerts on what came since, as the version before would
 /// have. Another runtime that still runs that version stands by,
 /// or has its consumer made again.
-fn kept_from(unit: &Attempt, theirs: &[UnitConsumer], known: Option<u64>) -> Result<Option<u64>, String> {
-    let Attempt { handle, js, stream, durable, consumes, stateful, .. } = *unit;
-    let kept_from = if stateful || !consumes {
-        None
-    } else if theirs.iter().any(|c| c.name == *durable) {
+fn kept_from(unit: &Attempt, theirs: &[UnitConsumer]) -> Result<Option<u64>, String> {
+    let Attempt { handle, js, stream, durable, .. } = *unit;
+    let kept_from = if theirs.iter().any(|c| c.name == *durable) {
         js.consumer_info(&stream, &durable)
             .ok()
             .filter(|info| info["config"]["deliver_policy"] == "by_start_sequence")
@@ -362,11 +438,12 @@ fn kept_from(unit: &Attempt, theirs: &[UnitConsumer], known: Option<u64>) -> Res
         // it is now, which a stateless unit reads none of otherwise
         let now = js.stream_state(&stream).ok().and_then(|st| st.created);
         let kept = js.stream_state_if_any(&format!("OBJ_{}", connectors::DETECT_STATE_BUCKET)).ok().flatten().is_some();
-        let heads = match kept.then(|| connectors::open_state_store(&js)).flatten() {
-            Some(objects) => connectors::snapshot_heads(&objects, &handle.spec.name)?,
-            None => Vec::new(),
+        let heads = match kept {
+            true => connectors::snapshot_heads(&connectors::open_state_store(&js)?, &handle.spec.name)?,
+            false => Vec::new(),
         };
-        connectors::furthest_seq(&heads, now).into_iter().chain(known).max().map(|seq| seq + 1)
+        let acked = theirs.iter().map(|c| c.floor);
+        connectors::furthest_seq(&heads, now).into_iter().chain(acked).max().map(|seq| seq + 1)
     };
     Ok(kept_from)
 }

@@ -446,16 +446,3 @@ pub(crate) fn letter_once(
     faults::letter()?;
     connectors::to_dlq_once(js, unit, subject, attempts, err, payload, version, carried, message, consumer, envelope, id)
 }
-
-/// A dead letter the queue refused, of a message nak'd for redelivery: what
-/// it takes to write it again without that redelivery, while the unit waits
-/// for a snapshot (see `supervise_detect`).
-pub(crate) struct HeldLetter {
-    pub(crate) subject: String,
-    pub(crate) payload: Vec<u8>,
-    pub(crate) envelope: vejas_connector::envelope::Envelope,
-    pub(crate) message: Option<u64>,
-    pub(crate) attempts: i64,
-    pub(crate) err: String,
-    pub(crate) carried: trace::Context,
-}
