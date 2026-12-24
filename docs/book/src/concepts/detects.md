@@ -125,7 +125,8 @@ machine it connected to: one alert, on `vx.alerts.lateral`.
   connector uses.
 - **Emission before acknowledgement.** An `.emit()` goes to the subject its
   stream's `.to(...)` names, or to `<root>.detect.<unit>.<stream>` without
-  one, and it is published before the source messages are acked
+  one (`<root>.detect.<package>.<unit>.<stream>` for a rule of a package),
+  and it is published before the source messages are acked
   ([ADR-0002](../../../adr/0002-nats-only-infrastructure.md)): a crash
   re-delivers, it never loses an alert. The emits of one event leave together
   or not at all: one the server refuses, over its limit, fails the event, and
@@ -190,7 +191,7 @@ A `timer(period)` source fires on the runtime's wall clock: Vejas owns the
 time and asks the engine for its next deadline. The unit waits for its next
 message or that deadline, whichever comes first, and a unit without a timer
 waits as it always did. What a timer emits goes out like any other emit: to
-its stream's `.to()` subject or `<root>.detect.<unit>.<stream>`, with a
+its stream's `.to()` subject or its default subject, with a
 trace of its own, since no message stands behind it. A unit made of timers
 alone has no `.from()` and no consumer; a unit that drops its last
 `.from()` deletes the consumer it had.
@@ -442,7 +443,7 @@ at a time. That runtime holds the unit's key in the lease bucket
 `VEJAS_LEASES`, as a singleton source does
 ([ADR-0020](https://github.com/cpoder/vejas/blob/master/docs/adr/0020-clustering-zero-downtime.md),
 amendment of 2026-12-10), and the others stand by: `/topology` says `standby` for the
-unit there. Two runtimes that both fed it would each see part of its
+unit there, and `held_by` names the holder. Two runtimes that both fed it would each see part of its
 events, and lose most of its matches.
 
 The holder reads a consumer of its own, named after the unit and its holding
@@ -518,7 +519,8 @@ its log says `running unleased`) stores its own snapshots under that name,
 over the earlier release's.
 
 A NATS user with a publish allow-list needs these subjects on it for a unit
-with state (`<stream>` is `VEJAS` by default):
+with state (`<stream>` is `VEJAS` by default, and starts the names of the
+deployment's buckets):
 
 - `$JS.API.CONSUMER.LIST.<stream>`: the unit lists the consumers of the bus
   stream at each start. A stateless unit reads its durable alone without it,
@@ -528,9 +530,9 @@ with state (`<stream>` is `VEJAS` by default):
   replaced.
 - `$JS.API.STREAM.MSG.GET.<stream>`: the unit looks up the message it stands
   at, at the same times.
-- `$JS.API.STREAM.INFO.OBJ_VEJAS_DETECT_STATE`: it opens the store of its
-  snapshots, and `$JS.API.STREAM.CREATE.OBJ_VEJAS_DETECT_STATE` makes it when
-  the account has none.
+- `$JS.API.STREAM.INFO.OBJ_<stream>_DETECT_STATE`: it opens the store of its
+  snapshots, and `$JS.API.STREAM.CREATE.OBJ_<stream>_DETECT_STATE` makes it
+  when the account has none.
 
 Without one of them, a unit with state does not start, and `last_error` on
 `/topology` names the subject it waits for.

@@ -163,6 +163,11 @@ fn main() {
         }
     }
 
+    if let Err(why) = vejas_connector::names::here().check() {
+        eprintln!("[vejas] {why}");
+        std::process::exit(1);
+    }
+
     let root = vejas_root();
     let addr = env::var("VEJAS_HTTP_ADDR").unwrap_or_else(|_| DEFAULT_HTTP_ADDR.into());
     let registry: Registry = Arc::new(Mutex::new(HashMap::new()));
