@@ -40,6 +40,7 @@ use serde_json::{json, Value};
 use vejas_connector::names::{self, Record};
 use vejas_connector::Envelope;
 use std::borrow::Cow;
+use std::cell::OnceCell;
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::fmt::{self, Write as _};
@@ -798,6 +799,9 @@ thread_local! {
     /// The passes over the pairs of a text (`Scrub::pair_cuts`), counted
     /// for the tests.
     static PAIR_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The searches for what closes a `<secret>` (`last_closer`), counted
+    /// as `PAIR_PASSES` are.
+    static CLOSER_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// The places read for the start of a value a text ends in
     /// (`Scrub::start_at_end`), counted for the tests.
     static PLACES_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -1666,7 +1670,7 @@ impl Scrub {
                 forms.push(form);
             }
             let mut pairs = Vec::new();
-            self.pair_cuts(value, false, &mut pairs);
+            self.pair_cuts(value, false, &|_| false, &mut pairs);
             if inner.is_empty() && pairs.is_empty() {
                 continue;
             }
@@ -1708,7 +1712,7 @@ impl Scrub {
             }
             let text = [before, value, after].concat();
             let mut cuts = Vec::new();
-            self.pair_cuts(&text, false, &mut cuts);
+            self.pair_cuts(&text, false, &|_| false, &mut cuts);
             if cuts.is_empty() {
                 continue;
             }
@@ -1829,8 +1833,10 @@ impl Scrub {
     /// URL's query, a header line, an XML tag's attributes, and inside a
     /// value already found, since where a header's value ends is a guess and
     /// may run into the next credential's. Overlapping cuts are made as one.
-    /// A `cut` text may stop inside a value.
-    fn pair_cuts(&self, text: &str, cut: bool, cuts: &mut Vec<Cut>) {
+    /// A `cut` text may stop inside a value. `is_mark` says whether the bare
+    /// `<secret>` that starts at a byte of `text` is the masks' own mark: it
+    /// is text then, and what follows it is no value of its.
+    fn pair_cuts(&self, text: &str, cut: bool, is_mark: &dyn Fn(usize) -> bool, cuts: &mut Vec<Cut>) {
         let bytes = text.as_bytes();
         // a text these masks wrote has its pairs masked: the rules on names
         // do not move, and with the names off only a URL's user info is cut
@@ -1907,7 +1913,8 @@ impl Scrub {
                     .map(|(start, end)| Cut { start, end, with: With::Masked }),
                 Form::Xml => {
                     let empty = text[..value].ends_with("/>");
-                    (!empty && self.hides(key.as_str())).then(|| {
+                    let mark = whole.as_str() == TAKEN_OUT && is_mark(whole.start());
+                    (!empty && !mark && self.hides(key.as_str())).then(|| {
                         let name = &text[caps.name("xp").map_or(key.start(), |p| p.start())..key.end()];
                         Cut { start: value, end: xml_end(text, value, name, cut), with: With::Masked }
                     })
@@ -1967,13 +1974,20 @@ impl Scrub {
         let mut cuts = Vec::new();
         self.vault_cuts(text, &views, key, &mut cuts);
         self.mark_cuts(text, &views, key, &mut cuts);
-        self.pair_cuts(text, cut, &mut cuts);
+        // a bare `<secret>` that nothing closes, in a text that was not cut
+        // there or before, is the mark these masks write
+        let closer = OnceCell::new();
+        let is_mark = |at: usize| {
+            !cut && text[at..].starts_with(TAKEN_OUT) && closer.get_or_init(|| last_closer(text, &views)).is_none_or(|c| c < at)
+        };
+        self.pair_cuts(text, cut, &is_mark, &mut cuts);
         // a key escaped (an entity, %XX, a JSON string) is a key all the same:
         // what a reading masks covers the escapes it was read from
         for view in &views {
             let read = same_length_text(view.bytes.clone());
             let mut found = Vec::new();
-            self.pair_cuts(&read, cut, &mut found);
+            let in_text = |i: usize| view.spans.get(i).is_some_and(|&(at, _)| is_mark(at));
+            self.pair_cuts(&read, cut, &in_text, &mut found);
             for c in found {
                 // a cut of the reading covers the bytes it was read from; one
                 // that starts where the reading ends covers none
@@ -2657,6 +2671,21 @@ fn xml_end(text: &str, at: usize, name: &str, cut: bool) -> usize {
     text[at..].find('<').map_or(bytes.len(), |n| at + n)
 }
 
+/// Where the last thing that may close a bare `<secret>` of `text` starts: an
+/// end tag of the name, in any case, or the mark of a cut, as written or in
+/// one of the `views` of the text.
+fn last_closer(text: &str, views: &[View]) -> Option<usize> {
+    #[cfg(test)]
+    CLOSER_READS.with(|n| n.set(n.get() + 1));
+    let last = |bytes: &[u8]| {
+        let tag = bytes.windows(8).rposition(|w| w.eq_ignore_ascii_case(b"</secret"));
+        let cut = bytes.windows(CUT_MARK.len()).rposition(|w| w == CUT_MARK.as_bytes());
+        tag.max(cut)
+    };
+    let in_views = views.iter().filter_map(|v| last(&v.bytes).map(|i| v.spans[i].0));
+    in_views.chain(last(text.as_bytes())).max()
+}
+
 fn floor_boundary(text: &str, mut i: usize) -> usize {
     i = i.min(text.len());
     while !text.is_char_boundary(i) {
@@ -3238,9 +3267,8 @@ impl Shown {
     /// These masks for what older masks wrote: they take out the values
     /// handed out since, as they are and as the older masks left them, and
     /// read no rule on names. Those do not move from one generation to the
-    /// next, and on what they wrote they would read more than they read the
-    /// first time: `<secret>` reads as an element named so, whose text they
-    /// would mask.
+    /// next, and on what they wrote they might read more than they read the
+    /// first time.
     pub fn again(&self) -> Shown {
         Shown(Arc::new(Scrub { names: false, ..(*self.0).clone() }))
     }
@@ -4368,14 +4396,11 @@ mod tests {
             // masked again, they keep every byte
             assert_eq!(again.0.scrubbed(text, false), *text);
             assert_eq!(read(again.text(&json.to_string(), false)), json);
-            // a first mask shows them as masks that know no value do, which
-            // read `<secret>` as an element a rule on names masks the text of
+            // a first mask shows them as masks that know no value do
             assert_eq!(shown.0.scrubbed(text, false), none.0.scrubbed(text, false), "{text:?}");
             assert_eq!(shown.text(&json.to_string(), false), none.text(&json.to_string(), false), "{text:?}");
-            if !text.contains(TAKEN_OUT) {
-                assert_eq!(shown.0.scrubbed(text, false), *text);
-                assert_eq!(read(shown.text(&json.to_string(), false)), json);
-            }
+            assert_eq!(shown.0.scrubbed(text, false), *text);
+            assert_eq!(read(shown.text(&json.to_string(), false)), json);
         }
     }
 
@@ -5074,6 +5099,57 @@ mod tests {
         if !cut {
             assert_eq!(input_of(payload.as_bytes(), &[value]), json!({ "note": shown }), "{row}, in a payload");
         }
+    }
+
+    #[test]
+    fn the_mark_of_the_masks_is_read_as_text() {
+        let value = "Kp61-secret-mark-0061";
+        let reason = "the key <secret> is refused: the account 4711 may not write";
+        for given in [
+            reason,
+            "<secret>",
+            "a <secret>, then <secret> and more",
+            "</secret> closes before <secret> opens",
+            "&lt;/secret&gt; reads before <secret> opens",
+        ] {
+            shown_by_each_path(value, given, given, false);
+        }
+        shown_by_each_path(value, &format!("the key {value} is refused: {reason}"), &format!("the key <secret> is refused: {reason}"), false);
+        // an element of that name is masked: one that is closed, cut, or
+        // written another way
+        let closed = format!("&lt;/secret{}", "&gt;");
+        for (given, shown) in [
+            ("<secret>hunter2</secret>", "<secret><masked></secret>".to_string()),
+            ("<secret>hunter2</SECRET> x", "<secret><masked>".to_string()),
+            ("<secret>hunter2…", "<secret><masked>".to_string()),
+            ("<secret>hunter2%E2%80%A6", "<secret><masked>".to_string()),
+            ("<secret id=\"1\">hunter2", "<secret id=\"1\"><masked>".to_string()),
+            ("<ns:secret>hunter2", "<ns:secret><masked>".to_string()),
+            ("<Secret>hunter2", "<Secret><masked>".to_string()),
+            (&format!("<secret>hunter2{closed}"), format!("<secret><masked>")),
+        ] {
+            let got = text(given, &[value], false);
+            assert!(!got.contains("hunter2"), "{given}: {got}");
+            assert!(got.starts_with(&shown), "{given}: {got}");
+        }
+        // and one in a text that was cut
+        assert_eq!(text("<secret>hunter2", &[value], true), "<secret><masked>");
+        // masked twice, the text is the same
+        let once = text("a <secret>: hunter2", &[value], false);
+        assert_eq!(text(&once, &[value], false), once);
+    }
+
+    #[test]
+    fn what_closes_a_mark_is_looked_for_once_a_text() {
+        let masks = scrub(&["Kp62-many-marks-0062"]);
+        let reads = || CLOSER_READS.with(|n| n.get());
+        let many = "<secret> and ".repeat(10_000);
+        let before = reads();
+        assert_eq!(masks.scrubbed(&many, false), many);
+        assert_eq!(reads() - before, 1);
+        let before = reads();
+        masks.scrubbed(&"<name> and ".repeat(100), false);
+        assert_eq!(reads() - before, 0);
     }
 
     #[test]
