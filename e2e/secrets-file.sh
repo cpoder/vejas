@@ -294,6 +294,10 @@ class Sink(http.server.BaseHTTPRequestHandler):
 http.server.ThreadingHTTPServer(("127.0.0.1", port), Sink).serve_forever()
 PY
 SINK=$!
+for _ in $(seq 100); do
+  (exec 3<>"/dev/tcp/127.0.0.1/$SPORT") 2>/dev/null && break
+  sleep 0.1
+done
 mkdir -p "$S/root/connectors"
 printf '# connector: crm\ndriver "http-out"\nSUBJECT = "vxs.crm"\nURL = "http://127.0.0.1:%s/in"\nHEADERS = {"Authorization": secret("app/token")}\n' \
   "$SPORT" > "$S/root/connectors/crm.vjs"
@@ -319,8 +323,10 @@ open(path + ".hand", "w").write(json.dumps(held))
 os.replace(path + ".hand", path)
 PY
 CHANGED=$SECONDS
+# the new run says it consumes once the run it replaces has ended: a message
+# published before that may still be that run's
 for _ in $(seq 350); do
-  matches -F "secret app/token changed: restarted connector:crm" < "$S/rt.log" && break
+  [ "$(grep -cF "[connector:crm] consuming vxs.crm" "$S/rt.log")" -ge 2 ] && break
   sleep 0.1
 done
 sent two token-of-another-hand && ok "the sink sends with the new value, $((SECONDS - CHANGED)) s after the file changed" \
