@@ -752,8 +752,8 @@ pub(crate) fn refuse_proc(registry: &Registry, spec: Spec, why: String) {
 /// by a compiled-in driver, restarted with backoff on error / file change.
 pub(crate) fn supervise_connector(handle: Arc<Handle>, root: PathBuf) {
     let url = env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into());
-    let stream = env::var("VEJAS_STREAM").unwrap_or_else(|_| "VEJAS".into());
-    let subj_root = env::var("VEJAS_SUBJECT_ROOT").unwrap_or_else(|_| "vx".into());
+    let stream = vejas_connector::names::here().stream.clone();
+    let subj_root = vejas_connector::names::here().root.clone();
     let mut delay = Duration::from_secs(1);
     let stop = Arc::new(AtomicBool::new(true));
     loop {

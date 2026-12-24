@@ -326,7 +326,7 @@ elif command == "end":
     bus = Bus()
     print(bus.js(f"STREAM.MSG.GET.{STREAM}", {"last_by_subj": args[0]})["message"]["seq"] if args else bus.js(f"STREAM.INFO.{STREAM}")["state"]["last_seq"])
 elif command == "keep":
-    bus, seq, held, store = Bus(), 1, [], "VEJAS_DETECT_STATE"
+    bus, seq, held, store = Bus(), 1, [], "TPOSITION_DETECT_STATE"
     while "message" in (got := bus.js(f"STREAM.MSG.GET.OBJ_{store}", {"seq": seq, "next_by_subj": f"$O.{store}.>"})):
         held.append(got["message"])
         seq = held[-1]["seq"] + 1

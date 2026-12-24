@@ -12,8 +12,8 @@ pub(crate) use vejas_connector::pull::Settled;
 /// Native VejasScript flow: NATS pull consumer + in-process interpreter.
 pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
     let url = env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into());
-    let stream = env::var("VEJAS_STREAM").unwrap_or_else(|_| "VEJAS".into());
-    let subj_root = env::var("VEJAS_SUBJECT_ROOT").unwrap_or_else(|_| "vx".into());
+    let stream = vejas_connector::names::here().stream.clone();
+    let subj_root = vejas_connector::names::here().root.clone();
     let mut delay = Duration::from_secs(1);
     // Which message the flow has in hand, and the one it panicked on: kept
     // across its attempts, which a panic ends (ADR-0015, Amendment E).
@@ -704,7 +704,7 @@ pub(crate) fn sinks_that_drop(root: &Path) -> Arc<Vec<SinkSends>> {
 
 pub(crate) fn sinks_read(root: &Path) -> Vec<SinkSends> {
     use vejas_connector::{Carries, Sends};
-    let subj_root = env::var("VEJAS_SUBJECT_ROOT").unwrap_or_else(|_| "vx".into());
+    let subj_root = vejas_connector::names::here().root.clone();
     let mut out = Vec::new();
     for spec in scan_all(root).into_iter().filter(|s| matches!(s.kind, Kind::Connector)) {
         let Ok(prog) = fs::read_to_string(&spec.path).map_err(|e| e.to_string()).and_then(|s| vjs::parse(&s)) else {

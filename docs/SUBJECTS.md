@@ -1,7 +1,8 @@
 # The subject convention (this is the whole connector interface)
 
 Everything on the bus lives under one subject root: `vx.` (configurable via
-`VEJAS_SUBJECT_ROOT`). One JetStream stream named `VEJAS` binds `vx.>`.
+`VEJAS_SUBJECT_ROOT`). One JetStream stream named `VEJAS` (`VEJAS_STREAM`)
+binds `vx.>`.
 
 Bundled connectors are **native Rust drivers** run from a declarative manifest
 (`connectors/<name>.vjs`: `driver "..."` + literal config, editable in the panel,
@@ -74,6 +75,17 @@ stream of its own, so no flow consumes them by accident: `vxdlq.>` for dead
 letters (`VEJAS_DLQ`, ADR-0015), `vxaudit.>` for the promote audit trail
 (`VEJAS_AUDIT`, ADR-0018) and `vxtrace.<trace id>` for the trace record
 (`VEJAS_TRACES`, ADR-0034), one subject per trace.
+
+## Two deployments on one bus
+
+A deployment is its stream (`VEJAS_STREAM`) and its subject root
+(`VEJAS_SUBJECT_ROOT`): give each one its own of both. They name everything it
+keeps: the buckets `<stream>_LEASES`, `<stream>_OFFSETS`,
+`<stream>_DETECT_STATE`, `<stream>_VERSIONS`, `<stream>_PROPOSALS` and
+`<stream>_SEEN_…`, and the streams `<stream>_DLQ` on `<root>dlq.>`,
+`<stream>_AUDIT` on `<root>audit.>` and `<stream>_TRACES` on `<root>trace.>`.
+A `VEJAS_` stream of records that already holds a deployment's subjects stays
+the one it uses.
 
 ## Events the platform publishes
 

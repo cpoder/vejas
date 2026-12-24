@@ -468,6 +468,46 @@ the demo, of the book and of the e2e suites give the results they gave.
 - **A detect unit's timers, and the windows that silence closes, wait until
   its consumer says that the backlog of its start is read.** A pause in what
   the bus delivers does not end it.
+- **Breaking: a deployment is its stream and its subject root.**
+  `VEJAS_STREAM` and `VEJAS_SUBJECT_ROOT` name everything a deployment keeps
+  on the bus, so that two deployments on one bus keep their own leases,
+  state and letters. With the defaults no name changes. With another stream
+  name, the buckets are `<stream>_LEASES`, `<stream>_OFFSETS`,
+  `<stream>_DETECT_STATE`, `<stream>_VERSIONS`, `<stream>_PROPOSALS` and
+  `<stream>_SEEN_…`. Dead letters, the audit and the traces are in
+  `<stream>_DLQ`, `<stream>_AUDIT` and `<stream>_TRACES`, on `<root>dlq.>`,
+  `<root>audit.>` and `<root>trace.>`. What a deployment with another stream
+  name or another root has to do:
+  - Stop its instances before the first one of this version starts. Those of
+    an earlier version hold their leases elsewhere, and two instances would
+    read one Kafka partition or one source.
+  - At its first start with this version, a deployment with another stream
+    name copies the current value of every key of the offsets, versions,
+    proposals and remembered keys it kept under the `VEJAS_` names, and the
+    detect snapshots of its own stream. It does so when its own stream holds a
+    message or a consumer. Leases are not copied. A deployment that shared its
+    buckets with another one takes the versions, proposals and remembered keys
+    of both with it; the ones of units it does not have change nothing.
+  - A `VEJAS_DLQ`, `VEJAS_AUDIT` or `VEJAS_TRACES` stream that holds the
+    subjects of the deployment's root stays its letters', audit's or traces'
+    stream. A deployment of the stream `VEJAS` with another root adds its
+    subjects to them. A deployment that changed both reads what it left there
+    with `nats stream view VEJAS_DLQ` (`VEJAS_AUDIT`, `VEJAS_TRACES`).
+  - A NATS user with restricted permissions: a `*` does not stand inside a
+    token of a subject, so each name is written out. What the list grants on a
+    name that begins with `VEJAS_` (`$KV.VEJAS_LEASES.>`,
+    `$JS.API.STREAM.INFO.KV_VEJAS_LEASES`) has to be granted on the
+    deployment's own name too (`$KV.<stream>_LEASES.>`,
+    `$JS.API.STREAM.INFO.KV_<stream>_LEASES`, …), with `<root>dlq.>`,
+    `<root>audit.>` and `<root>trace.>`. Those on the `VEJAS_` names stay: the
+    copy reads them, and the runtime asks which stream holds its records.
+  - A stream name that holds anything but letters, digits, `-` and `_` stops
+    the runtime at its start.
+- **Breaking: the default subject of a packaged rule names its package.** It
+  is `<root>.detect.<package>.<unit>.<stream>`; a rule outside a package keeps
+  `<root>.detect.<unit>.<stream>`. To keep a subject, name it with `.to()`.
+- `/topology` gives `held_by`, the instance that holds the lease, for a unit
+  that stands by, and the panel shows it beside the status.
 - **A detect unit with state runs under a lease** (ADR-0020, amendment of
   2026-12-10). Runtimes on one bus can run the same detect units: one runs
   each unit with state, and the others stand by (`standby` in

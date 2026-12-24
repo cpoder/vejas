@@ -259,7 +259,7 @@ pub(crate) fn proposed_source(kind: &str, payload: &Value, before: &str) -> Resu
 /// routes it (ADR-0024): the id, the kind, the file, the status and the
 /// times, never the payload, the evidence or the change (ADR-0045 point 8).
 pub(crate) fn emit_proposal_event(js: &bus::JetStream, transition: &str, proposal: &Value) {
-    let subj_root = env::var("VEJAS_SUBJECT_ROOT").unwrap_or_else(|_| "vx".into());
+    let subj_root = vejas_connector::names::here().root.clone();
     let subject = format!("{subj_root}.proposals.events");
     let ev = proposals::event(transition, now_secs(), proposal);
     let _ = js.publish(&subject, serde_json::to_vec(&ev).unwrap_or_default());
@@ -405,7 +405,7 @@ pub(crate) fn proposal_queue(root: &Path) {
                             eprintln!("{said}");
                         }
                         let sent = SystemTime::now();
-                        if let Ok(Some(bus)) = js.stream_clock(&format!("KV_{}", proposals::BUCKET)) {
+                        if let Ok(Some(bus)) = js.stream_clock(&format!("KV_{}", proposals::bucket())) {
                             if let Some(said) = clock_ahead(sent, bus, &bounds) {
                                 eprintln!("{said}");
                             }
@@ -573,7 +573,7 @@ pub(crate) fn say_queue_bounds(bounds: &proposals::Bounds, size: bus::KvSize) {
     eprintln!(
         "[vejas] proposal queue {}: {} of {max} bytes held, {} kept for decisions; a record kept {} s, \
          a pending one expires after {} s, a claim is resolved after {} s; at most {} wait at once",
-        proposals::BUCKET,
+        proposals::bucket(),
         size.bytes,
         bounds.reserve(),
         bounds.max_age_secs,

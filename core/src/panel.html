@@ -855,7 +855,8 @@ function stateOf(file) {
   const s = String(st.status || '');
   // a running unit keeps the last error it met since it started (a message it failed on)
   if (s.startsWith('running')) return {cls: 'ok', label: 'Running', since: st.last_error};
-  return {cls: st.last_error ? 'bad' : 'off', label: s ? s[0].toUpperCase() + s.slice(1) : 'Not running', error: st.last_error, wait: st.waiting, hold: st.hold, name: st.name};
+  const by = st.held_by ? `, held by ${st.held_by}` : '';
+  return {cls: st.last_error ? 'bad' : 'off', label: s ? s[0].toUpperCase() + s.slice(1) + by : 'Not running', error: st.last_error, wait: st.waiting, hold: st.hold, name: st.name};
 }
 const stateHtml = st => `<span class="state ${st.cls}"><span class="dot"></span>${esc(st.label)}</span>`;
 // a unit started takes nothing until the run it replaces has ended

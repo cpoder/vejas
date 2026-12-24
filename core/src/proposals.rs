@@ -32,6 +32,7 @@
 //! access.rs) holds the policy: the credentials, each kind's checks, what
 //! approving writes, the audit and the events.
 
+use vejas_connector::carry;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
@@ -40,7 +41,9 @@ use serde_json::{json, Map, Value};
 
 use crate::bus;
 
-pub const BUCKET: &str = "VEJAS_PROPOSALS";
+pub fn bucket() -> &'static str {
+    &vejas_connector::names::here().proposals
+}
 /// Revisions kept per record. A record of this release takes three at most:
 /// submitted, claimed by an approval, decided.
 const HISTORY: i64 = 64;
@@ -194,7 +197,7 @@ impl Bounds {
 
     fn kv(&self) -> bus::KvConfig {
         bus::KvConfig {
-            bucket: BUCKET.to_string(),
+            bucket: bucket().to_string(),
             history: HISTORY,
             max_age: Duration::from_secs(self.max_age_secs),
             max_bytes: self.max_bytes as i64,
@@ -213,14 +216,23 @@ pub fn bounds() -> Bounds {
 /// exists is opened as it is: the runtime gives it its bounds when it starts
 /// ([`put_bounds`]). None if JetStream KV is unavailable.
 pub fn open_store(js: &bus::JetStream) -> Option<bus::Kv> {
-    js.key_value(&bounds().kv())
+    let store = js.key_value(&bounds().kv())?;
+    match carry::kv(js, &store, bucket()) {
+        Ok(()) => Some(store),
+        Err(why) => {
+            eprintln!("[vejas] {} is not filled yet: {why}", bucket());
+            None
+        }
+    }
 }
 
 /// Give the bucket its bounds, making it if it is not there, and say what it
 /// holds. The runtime does this when it starts, so that a bucket an earlier
 /// release made, with none, takes them (ADR-0045 point 8).
 pub fn put_bounds(js: &bus::JetStream, bounds: &Bounds) -> Result<bus::KvSize, String> {
-    js.put_key_value(&bounds.kv())?.size()
+    let store = js.put_key_value(&bounds.kv())?;
+    carry::kv(js, &store, bucket())?;
+    store.size()
 }
 
 /// A record as the bucket holds it.
@@ -331,7 +343,7 @@ pub fn read<Q: Queue + ?Sized>(q: &Q, id: &str) -> Result<Option<Stored>, String
 /// Every record, newest first.
 pub fn list<Q: Queue + ?Sized>(q: &Q) -> Result<Vec<Stored>, String> {
     let mut all = Vec::new();
-    for key in q.keys()? {
+    for key in q.keys()?.into_iter().filter(|key| key != carry::COPIED) {
         // a key deleted since it was listed, or a value that is no record
         if let Ok(Some(stored)) = read(q, &key) {
             all.push(stored);

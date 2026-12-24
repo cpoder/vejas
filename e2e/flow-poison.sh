@@ -156,9 +156,9 @@ for l in json.load(sys.stdin)['dead_letters']:
 letter_count() { letters "$1" | wc -l; }
 has_letters() { [ "$(letter_count "$1")" -ge "$2" ]; }
 panics_are() { [ "$(panics_of "$1")" = "$2" ]; }
-# msg_id SEQ: the Nats-Msg-Id of the message at SEQ in VEJAS_DLQ
+# msg_id SEQ: the Nats-Msg-Id of the message at SEQ in TFLOWP_DLQ
 msg_id() {
-  "$NATS" -s "$URL" req "\$JS.API.STREAM.MSG.GET.VEJAS_DLQ" "{\"seq\":$1}" --raw 2>/dev/null | python3 -c "
+  "$NATS" -s "$URL" req "\$JS.API.STREAM.MSG.GET.TFLOWP_DLQ" "{\"seq\":$1}" --raw 2>/dev/null | python3 -c "
 import base64, json, sys
 m = json.load(sys.stdin)['message']
 for line in base64.b64decode(m.get('hdrs', '')).decode().split('\r\n'):

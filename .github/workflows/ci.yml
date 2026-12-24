@@ -327,6 +327,8 @@ jobs:
         run: e2e/message-as-sent.sh
       - name: A flow owns its failures and its duplicates (ADR-0039)
         run: e2e/flow-owns-failures.sh
+      - name: Two deployments on one bus keep their own leases, state and letters
+        run: e2e/two-deployments.sh
       - name: A public runtime serves the console's reads and nothing else (ADR-0041)
         run: e2e/public-mode.sh
       - name: A flow holds its source while a system is down (ADR-0040)
