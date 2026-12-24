@@ -126,7 +126,7 @@ fn an_api_flow_refused_at_load_answers_503() {
     let root = project(&[("to_broker", "driver \"mqtt-out\"\nSUBJECT = \"vx.iot.out\"\nBROKER = \"127.0.0.1:1883\"\n")]);
     std::fs::create_dir_all(root.join("flows")).unwrap();
     std::fs::write(root.join("flows").join("keyed_api.vjs"), "api \"POST /keyed\"\nemit \"vx.iot.out\", {}, {key: \"k\"}\nrespond 200, {}\n").unwrap();
-    let call = ApiCall { body: b"{}".to_vec(), params: serde_json::Map::new(), headers: Vec::new(), request: json!({}) };
+    let call = ApiCall { body: b"{}".to_vec(), params: serde_json::Map::new(), headers: Vec::new(), request: json!({}), recorded_path: "/".into() };
     let file = root.join("flows").join("keyed_api.vjs").display().to_string();
     let (code, out) = run_api_flow(&root, &file, call, "POST", None);
     assert_eq!(code, 503, "{out}");

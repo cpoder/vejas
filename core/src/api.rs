@@ -126,7 +126,8 @@ pub(crate) fn json_schema_from_literal(v: &Value) -> Value {
 /// Match a request (method, path under /api/) to a route; capture path params.
 /// A segment is percent-decoded once the path is split, so an encoded `/`
 /// stays inside its parameter: `/orders/a%20b%2Fc` gives `id` = `a b/c`.
-pub(crate) fn match_api_route(root: &Path, method: &str, rel: &str) -> Option<(String, Vec<(String, String)>)> {
+/// With them comes the path as the record keeps it (`recorded_path`).
+pub(crate) fn match_api_route(root: &Path, method: &str, rel: &str) -> Option<(String, Vec<(String, String)>, String)> {
     let parts: Vec<String> = rel
         .trim_matches('/')
         .split('/')
@@ -151,10 +152,25 @@ pub(crate) fn match_api_route(root: &Path, method: &str, rel: &str) -> Option<(S
             }
         }
         if ok {
-            return Some((r.file, params));
+            let recorded = recorded_path(&r.segs, rel);
+            return Some((r.file, params, recorded));
         }
     }
     None
+}
+
+/// `rel`, which matched `segs`, as it came, but for each parameter whose name
+/// reads as a credential's: it is masked here as it is in `params`.
+fn recorded_path(segs: &[Seg], rel: &str) -> String {
+    let mut segs = segs.iter();
+    let kept: Vec<&str> = rel
+        .split('/')
+        .map(|sent| match (!sent.is_empty()).then(|| segs.next()).flatten() {
+            Some(Seg::Param(name)) if record::key_hides(name) => record::MASKED,
+            _ => sent,
+        })
+        .collect();
+    format!("/{}", kept.join("/"))
 }
 
 pub(crate) fn method_str(m: &tiny_http::Method) -> String {
@@ -301,6 +317,8 @@ pub(crate) struct ApiCall {
     pub(crate) params: serde_json::Map<String, Value>,
     pub(crate) headers: Vec<(String, String)>,
     pub(crate) request: Value,
+    /// `request.path` as the record keeps it (`match_api_route`).
+    pub(crate) recorded_path: String,
 }
 
 /// An `api` flow's event: the body as sent, or null when there is none. A
@@ -385,6 +403,7 @@ pub(crate) fn run_api_flow(
     let mut failure = None;
     // what the flow was given, for the record
     let mut input = json!({"request": call.request.clone()});
+    input["request"]["path"] = Value::String(call.recorded_path.clone());
     let mut not_json = false;
     let mut refused = false;
     let result = (|| -> Result<vjs::Ctx, String> {
@@ -409,6 +428,7 @@ pub(crate) fn run_api_flow(
         let (headers, withheld) = request_headers(&call.headers, &api_headers_wanted(&prog));
         request["headers"] = headers;
         input["request"] = request_recorded(&request, &withheld);
+        input["request"]["path"] = Value::String(call.recorded_path);
         let event = api_event(&call.body, prog.reads_var("unreadable")).inspect_err(|_| not_json = true)?;
         // path parameters are variables, over the body's fields of the same name
         let mut given = call.params;

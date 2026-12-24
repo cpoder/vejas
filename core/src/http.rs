@@ -283,7 +283,7 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
     if let Some(rel) = path_only.strip_prefix("/api/") {
         let m = method_str(&method);
         return match match_api_route(&root, &m, rel) {
-            Some((file, params)) => {
+            Some((file, params, recorded_path)) => {
                 // Finding A (volet-2, +A'/A''): a read-method route that writes the
                 // bus — via emit OR a service invoke — is a mutation; gate it. A
                 // pure read-only flow (no emit, no invoke) stays open, as does a
@@ -318,7 +318,7 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
                     Ok(body) => body,
                     Err((code, e)) => return respond(request, code, e, "application/json"),
                 };
-                let call = ApiCall { body, params, headers, request: given };
+                let call = ApiCall { body, params, headers, request: given, recorded_path };
                 let incoming = request_trace(&request);
                 let (code, out) = run_api_flow(&root, &file, call, &m, incoming);
                 respond(request, code, out, "application/json")
