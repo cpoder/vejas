@@ -53,6 +53,39 @@ pub(crate) struct Handle {
     /// consumer this one reads waits on it once it is stopped
     /// ([`after_the_runs_it_replaces`]).
     pub(crate) exited: Exited,
+    /// Which version a flow read, for the watch of the versions.
+    pub(crate) version: Mutex<VersionSeen>,
+}
+
+/// The entry of its flow's file in VEJAS_VERSIONS, as a unit and the watch
+/// of the versions know it.
+#[derive(Default)]
+pub(crate) struct VersionSeen {
+    /// The revision the unit's last attempt read, 0 where the bucket holds
+    /// none; None until it has read.
+    read: Option<u64>,
+    /// The newest revision the watch told of.
+    told: u64,
+}
+
+impl Handle {
+    /// The watch of the versions saw the entry at `revision`: true when the
+    /// unit read an older one, and starts again. One that has not read yet
+    /// does not: it compares as it reads ([`Handle::has_read_version`]).
+    pub(crate) fn told_of_version(&self, revision: u64) -> bool {
+        let mut seen = self.version.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        seen.told = seen.told.max(revision);
+        seen.read.is_some_and(|read| revision > read)
+    }
+
+    /// The unit read the entry at `revision`, None where there is none. False
+    /// when the watch has told of a newer one meanwhile: the unit reads again.
+    pub(crate) fn has_read_version(&self, revision: Option<u64>) -> bool {
+        let mut seen = self.version.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let read = revision.unwrap_or(0);
+        seen.read = Some(read);
+        read >= seen.told
+    }
 }
 
 /// Whether a unit's supervisor has exited. A unit refused at load has none,
@@ -554,6 +587,7 @@ pub(crate) fn start_proc(registry: &Registry, spec: Spec, root: &Path) {
         stop: AtomicBool::new(false),
         acts: Arc::default(),
         exited: Exited::default(),
+        version: Mutex::default(),
     });
     replace(registry, &handle);
     // The supervisors stopped so far that read the unit's durable consumer:
@@ -654,6 +688,7 @@ pub(crate) fn refuse_proc(registry: &Registry, spec: Spec, why: String) {
         stop: AtomicBool::new(true),
         acts: Arc::default(),
         exited: Exited::already(),
+        version: Mutex::default(),
     });
     replace(registry, &handle);
 }
@@ -800,7 +835,9 @@ pub(crate) fn supervise_connector(handle: Arc<Handle>, root: PathBuf) {
 }
 
 /// Watch VEJAS_VERSIONS for promotes/evictions and hot-reload the affected flow
-/// on every instance (ADR-0021). The KV value is the authority; this watch is the
+/// on every instance (ADR-0021). The watch opens with what the bucket holds: an
+/// entry a flow has read already starts nothing ([`Handle::told_of_version`]).
+/// The KV value is the authority; this watch is the
 /// notification — a missed event self-heals because the restarted flow re-reads
 /// the current value via `resolve_source`. Reconnects on a dropped watch.
 pub(crate) fn version_watch(registry: Registry, root: PathBuf) {
@@ -819,8 +856,8 @@ pub(crate) fn version_watch(registry: Registry, root: PathBuf) {
             }
         };
         while RUNNING.load(Ordering::SeqCst) {
-            let key = match watch.next_timeout(Duration::from_millis(500)) {
-                Ok(Some(key)) => key,
+            let (key, revision) = match watch.next_change(Duration::from_millis(500)) {
+                Ok(Some(change)) => (change.key, change.revision),
                 Ok(None) => continue,
                 Err(_) => break,
             };
@@ -847,6 +884,7 @@ pub(crate) fn version_watch(registry: Registry, root: PathBuf) {
                         matches!(handle.spec.kind, Kind::Flow)
                             && unit_rel(&root, &handle.spec.path).is_some_and(|rel| versions::key_for(&rel) == key)
                     })
+                    .filter(|handle| handle.told_of_version(revision))
                     .map(|handle| handle.spec.name.clone())
             };
             if let Some(name) = target {

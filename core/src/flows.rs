@@ -39,7 +39,14 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                 let vconn = bus::connect(&url).ok().map(|bus| bus.jetstream());
                 let vstore = vconn.as_ref().and_then(versions::open_store);
                 let rel = unit_rel(&root, &handle.spec.path).unwrap_or_default();
-                let (s, outcome) = versions::resolve_source(vstore.as_ref(), &rel, &baseline);
+                let read = || versions::resolve_source_at(vstore.as_ref(), &rel, &baseline);
+                let mut found = read();
+                // a version the watch told of during the read is read now
+                if !handle.has_read_version(found.2) {
+                    found = read();
+                    handle.has_read_version(found.2);
+                }
+                let (s, outcome, _) = found;
                 match outcome {
                     versions::Outcome::Overlay => {
                         overlay_of = Some(versions::hash_content(&baseline).into());

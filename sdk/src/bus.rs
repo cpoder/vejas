@@ -3121,6 +3121,7 @@ impl KvWatch {
                 Ok(Some(KvChange {
                     put: entry.operation == kv::Operation::Put,
                     pending: entry.delta,
+                    revision: entry.revision,
                     age: Duration::from_nanos(age as u64),
                     key: entry.key,
                     value: entry.value.to_vec(),
@@ -3140,6 +3141,8 @@ pub struct KvChange {
     /// What the watch still had to deliver behind this change when it came:
     /// 0 once it has caught up with the bucket.
     pub pending: u64,
+    /// Its revision, as [`Kv::last`] gives it.
+    pub revision: u64,
     /// How long ago the server stored it, by this host's clock: zero when the
     /// server's clock is ahead. A watch that opens delivers the keys already
     /// there, each written some time before.
