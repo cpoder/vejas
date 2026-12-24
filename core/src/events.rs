@@ -103,9 +103,8 @@ pub(crate) fn as_shown_with(mut v: Value, scrub: &record::Shown) -> Value {
     fn walk(v: &mut Value, scrub: &record::Shown) {
         match v {
             Value::Object(o) => {
-                // a dead letter whose text was cut to fit it: `cut`, or beside
-                // bytes that are kept whole
-                let cut = o.get("cut") == Some(&Value::Bool(true)) || o.contains_key("payload_base64");
+                // a dead letter whose payload was cut to fit it
+                let cut = o.get("cut") == Some(&Value::Bool(true));
                 for (k, x) in o.iter_mut() {
                     match (k.as_str(), &mut *x) {
                         // the start of a longer text: a hop's payload, a sink's answer

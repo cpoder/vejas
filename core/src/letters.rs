@@ -99,13 +99,24 @@ fn each_letter(
 /// place of bytes that are no text their length. None for a message that is
 /// no letter.
 pub(crate) fn letter_shown(seq: u64, mut says: Value, scrub: &record::Shown) -> Option<Value> {
-    says.as_object_mut()?.insert("seq".into(), json!(seq));
+    let fields = says.as_object_mut()?;
+    fields.insert("seq".into(), json!(seq));
+    let bytes = fields.remove("payload_base64").and_then(|held| STANDARD.decode(held.as_str()?).ok());
+    // beside its bytes, the text may be their beginning alone: it is masked
+    // as a text that was cut is
+    let beginning = bytes.as_ref().is_some_and(|bytes| {
+        fields["payload"].as_str().is_some_and(|text| text.len() < String::from_utf8_lossy(bytes).len())
+    });
+    if beginning {
+        fields.insert("cut".into(), true.into());
+    }
     let mut shown = as_shown_with(says, scrub);
     let fields = shown.as_object_mut()?;
-    if let Some(bytes) = fields.remove("payload_base64") {
-        let text = bytes.as_str().unwrap_or_default();
-        let padding = text.bytes().rev().take_while(|&b| b == b'=').count();
-        fields.insert("bytes".into(), json!((text.len() / 4 * 3).saturating_sub(padding)));
+    if beginning {
+        fields.remove("cut");
+    }
+    if let Some(bytes) = bytes {
+        fields.insert("bytes".into(), json!(bytes.len()));
     }
     Some(shown)
 }
@@ -594,6 +605,7 @@ mod tests {
         let shown = letter_shown(3, says, &record::shown()).unwrap();
         assert_eq!((shown["seq"].as_u64(), shown["bytes"].as_u64()), (Some(3), Some(6)));
         assert!(shown.get("payload_base64").is_none(), "{shown}");
+        assert_eq!(shown["payload"], "M\u{fffd}ller", "the whole text is not shown as cut");
         assert!(letter_shown(4, Value::Null, &record::shown()).is_none());
     }
 
