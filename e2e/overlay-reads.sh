@@ -51,7 +51,7 @@ echo '{"x": 1}' > "$R/flows/fixtures/route.json"
 # not test: versions::tests holds that its key is its own.)
 flow flows/a_b.vjs a_b vx.ov.ab.in vx.ov.ab.out 1
 flow flows/a-b.vjs a-b vx.ov.adb.in vx.ov.adb.out 1
-printf '# flow: ask\napi "GET /ask"\nLEVEL = 1\nrespond 200, {level: LEVEL}\n' > "$R/flows/ask.vjs"
+printf '# flow: ask\napi "GET /ask"\nsource "vx.ov.ask.in"\nLEVEL = 1\nemit "vx.ov.ask.out", {level: LEVEL}\nrespond 200, {level: LEVEL}\n' > "$R/flows/ask.vjs"
 
 nats-server -js -sd "$S/n" -a 127.0.0.1 -p -1 > "$S/nats.out" 2>&1 & NP=$!
 NATS_PORT=""
@@ -235,6 +235,24 @@ sleep 1
 [ "$(asked)" = 2 ] && ok "a promoted literal is what the api answers" || ko "the api answers '$(asked)'"
 [ "$(surfaced)" = "2 panel None" ] && ok "the surface shows it, and by whom" || ko "the surface shows '$(surfaced)'"
 grep -q 'LEVEL = 1' "$R/flows/ask.vjs" && ok "the file is as it was" || ko "the file was written"
+
+echo "── without a cluster, the version a cluster left goes on running"
+kill $RT 2>/dev/null; wait $RT 2>/dev/null
+SINGLE=1 start
+sleep 1
+if [ "$(asked)" = 2 ] && [ "$(surfaced)" = "2 panel None" ] && await_level vx.ov.ask.in vx.ov.ask.out 2; then
+  ok "the surface, the api and the bus flow say the version"
+else
+  ko "without a cluster the api answers '$(asked)', the surface '$(surfaced)', the flow emits '$(level vx.ov.ask.in vx.ov.ask.out)'"
+fi
+promote flows/ask.vjs 3 || ko "the promote over the version failed: $(head -c 200 "$S/body")"
+if await_level vx.ov.ask.in vx.ov.ask.out 3 && [ "$(asked)" = 3 ] && grep -q 'LEVEL = 1' "$R/flows/ask.vjs"; then
+  ok "a promote over it writes a version, and the file is as it was"
+else
+  ko "after the promote the api answers '$(asked)', the flow emits '$(level vx.ov.ask.in vx.ov.ask.out)', the file holds $(grep LEVEL "$R/flows/ask.vjs" | head -1)"
+fi
+kill $RT 2>/dev/null; wait $RT 2>/dev/null
+start
 
 echo "── a reader leaves a stale overlay; the flow's supervisor evicts it, audited"
 route_promoted || ko "flow:route never ran its promoted version"

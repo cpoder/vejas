@@ -262,19 +262,8 @@ pub(crate) fn mcp_call(root: &Path, registry: &Registry, name: &str, args: &Valu
             let file = args["file"].as_str().ok_or("file required")?;
             let lname = args["name"].as_str().ok_or("name required")?;
             let key = args["key"].as_str().unwrap_or("-");
-            // In a cluster a promote is a version (fans out), not a local write.
-            if cluster::clustered() {
-                return text(promote_version(root, file, lname, key, &args["value"], "mcp")?.to_string());
-            }
-            let path = guard_path(root, file).ok_or("path not allowed")?;
-            let src = fs::read_to_string(&path).map_err(|e| e.to_string())?;
-            let before = vjs::get_literal(&src, lname, key).unwrap_or(Value::Null);
-            let new_src = vjs::set_literal(&src, lname, key, &args["value"])?;
-            code_within("the patched flow", &new_src)?;
-            fs::write(&path, new_src).map_err(|e| e.to_string())?;
-            record_promote(root, file, lname, key, &before, &args["value"], "mcp");
-            let _ = reload(registry, root);
-            text(json!({"ok": true}).to_string())
+            let out = set_literal_now(registry, root, file, lname, key, &args["value"], "mcp")?;
+            text(out.to_string())
         }
         "vejas_rollback_literal" => {
             approval_gate()?;

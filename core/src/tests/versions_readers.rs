@@ -1,5 +1,5 @@
-//! Every reader of a flow gets what runs: in a cluster the version made from
-//! the file, without one the file.
+//! Every reader of a flow gets what runs: the version made from the file, with
+//! or without a cluster.
 
 use super::*;
 
@@ -31,7 +31,7 @@ fn read(root: &Path) -> Vec<(&'static str, Result<String, String>)> {
 }
 
 #[test]
-fn every_reader_gets_the_version_that_runs_and_without_a_cluster_the_file() {
+fn every_reader_gets_the_version_that_runs_with_or_without_a_cluster() {
     let root = std::env::temp_dir().join(format!("vejas-readers-{}", std::process::id()));
     std::fs::create_dir_all(root.join("flows/fixtures")).unwrap();
     std::fs::write(root.join(FILE), source(1)).unwrap();
@@ -45,12 +45,14 @@ fn every_reader_gets_the_version_that_runs_and_without_a_cluster_the_file() {
             || said.contains(&format!("level {level}"))
             || said.contains(&format!("vx.level.{level}"))
     };
-    for (clustered, level) in [(false, 1), (true, 2)] {
+    // without a cluster the version a time in one left runs too, and the file
+    // until the table is filled
+    for (clustered, filled, level) in [(false, false, 1), (false, true, 2), (true, true, 2)] {
         versions::kept::set_clustered(clustered);
-        versions::filled(table.clone());
+        versions::kept::write(|kept| *kept = filled.then(|| table.clone()));
         for (reader, said) in read(&root) {
             let said = said.unwrap_or_else(|why| panic!("{reader}: {why}"));
-            assert!(is(&said, level), "clustered {clustered}, {reader}: {said}");
+            assert!(is(&said, level), "clustered {clustered}, filled {filled}, {reader}: {said}");
         }
     }
     // a cluster that has not read the versions: an error, never the file

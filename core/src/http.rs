@@ -816,39 +816,9 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
             let name = body["name"].as_str().unwrap_or("").to_string();
             let key = body["key"].as_str().unwrap_or("-").to_string();
             let value = body["value"].clone();
-            // In a cluster, a promote is a cluster-wide VERSION, not a local write.
-            if cluster::clustered() {
-                return match promote_version(&root, &file, &name, &key, &value, &actor) {
-                    Ok(out) => respond(request, 200, out.to_string(), "application/json"),
-                    Err(Refused(code, e)) => respond(request, code, e, "text/plain"),
-                };
-            }
-            let Some(p) = guard_path(&root, &file) else {
-                return respond(request, 400, "path not allowed".into(), "text/plain");
-            };
-            let src = match fs::read_to_string(&p) {
-                Ok(s) => s,
-                Err(e) => return respond(request, 500, e.to_string(), "text/plain"),
-            };
-            let before = vjs::get_literal(&src, &name, &key).unwrap_or(Value::Null);
-            match vjs::set_literal(&src, &name, &key, &value) {
-                Ok(new_src) => {
-                    if let Err(e) = code_within("the patched flow", &new_src) {
-                        return respond(request, 422, e, "text/plain");
-                    }
-                    if let Err(e) = fs::write(&p, new_src) {
-                        return respond(request, 500, e.to_string(), "text/plain");
-                    }
-                    record_promote(&root, &file, &name, &key, &before, &value, &actor);
-                    let _ = reload(&registry, &root);
-                    respond(
-                        request,
-                        200,
-                        json!({"ok": true, "file": file, "name": name, "key": key}).to_string(),
-                        "application/json",
-                    )
-                }
-                Err(e) => respond(request, 422, e, "text/plain"),
+            match set_literal_now(&registry, &root, &file, &name, &key, &value, &actor) {
+                Ok(out) => respond(request, 200, out.to_string(), "application/json"),
+                Err(Refused(code, e)) => respond(request, code, e, "text/plain"),
             }
         }
         (tiny_http::Method::Post, "/surface/rollback") => {

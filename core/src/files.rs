@@ -135,12 +135,48 @@ pub(crate) fn overlay_refusal(root: &Path, file: &str) -> Result<(), String> {
     ))
 }
 
+/// A write of one literal made directly, from the panel or a tool: a version
+/// in a cluster, and without one when the flow runs a version, as an approval
+/// does, so that what is edited is what is shown. Otherwise the file, which is
+/// then reloaded.
+pub(crate) fn set_literal_now(
+    registry: &Registry,
+    root: &Path,
+    file: &str,
+    name: &str,
+    key: &str,
+    value: &Value,
+    actor: &str,
+) -> Result<Value, Refused> {
+    if cluster::clustered() || flow_runs_version(root, file) {
+        return promote_version(root, file, name, key, value, actor);
+    }
+    let path = guard_path(root, file).ok_or_else(|| Refused(400, "path not allowed".into()))?;
+    let src = fs::read_to_string(&path).map_err(|e| Refused(500, e.to_string()))?;
+    let before = vjs::get_literal(&src, name, key).unwrap_or(Value::Null);
+    let new_src = vjs::set_literal(&src, name, key, value)?;
+    code_within("the patched flow", &new_src)?;
+    fs::write(&path, new_src).map_err(|e| Refused(500, e.to_string()))?;
+    record_promote(root, file, name, key, &before, value, actor);
+    let _ = reload(registry, root);
+    Ok(json!({"ok": true, "file": file, "name": name, "key": key}))
+}
+
+/// `versions::runs_version` for the flow's file as it is.
+fn flow_runs_version(root: &Path, file: &str) -> bool {
+    let Some(path) = flow_file(root, file) else { return false };
+    let (Some(rel), Ok(src)) = (unit_rel(root, &path), fs::read_to_string(&path)) else { return false };
+    let url = env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into());
+    let store = bus::connect(&url).ok().and_then(|bus| versions::open_store(&bus.jetstream()).ok());
+    store.is_some_and(|store| versions::runs_version(&store, &rel, &src))
+}
+
 /// Promote a literal change as a cluster-wide VERSION (ADR-0021) instead of a
 /// local file write: compute the new source by applying set_literal to the
 /// current EFFECTIVE source (overlay-or-baseline), then publish it to
 /// VEJAS_VERSIONS forked from the git baseline hash. Every instance's version
 /// watch then hot-reloads the flow. Also records the ADR-0018 audit trail.
-pub(crate) fn promote_version(
+fn promote_version(
     root: &Path,
     file: &str,
     name: &str,

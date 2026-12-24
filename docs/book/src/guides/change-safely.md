@@ -80,8 +80,12 @@ files: its `api` routes, and every read above, answer 503 with
 `Retry-After: 1` until the bus answers.
 
 What stays on the file is what belongs to git: `vjs-check`, `vjs-test`, the
-golden cases, and the name of a flow's durable consumer. Without a cluster
-the file is what runs, and no table is kept.
+golden cases, and the name of a flow's durable consumer.
+
+Without a cluster a promote writes the file, and the file runs. A version left
+from a time in a cluster goes on running, and is what is shown and edited,
+until its file changes. A promote over such a version writes a version. Until
+such an instance has read the versions, it shows the files.
 
 A version is kept under its flow's file path, hashed, so two files never
 share one. Reading a flow's version changes nothing: time travel, the canary

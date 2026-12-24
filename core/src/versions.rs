@@ -20,15 +20,17 @@
 //! an entry that is not the overlay of the file its key names (`evict_foreign`):
 //! the keys of an earlier release, once, at the changeover.
 //!
-//! In a cluster, whoever shows or runs a flow asks `effective` or `running`,
-//! which read one table for the process: what the version watch saw the
-//! bucket hold. A unit's attempt and whoever writes a version read the bucket
+//! Whoever shows or runs a flow asks `effective` or `running`, which read one
+//! table for the process: what the version watch saw the bucket hold. A
+//! version runs with or without a cluster: one left from a time in a cluster
+//! goes on running until its file changes. What differs is a table not filled
+//! yet: an error in a cluster, the file without one. A unit's attempt and whoever writes a version read the bucket
 //! itself (`resolve_source_at`), and a read that fails is an error.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 use vejas_connector::carry;
 
 use serde_json::{json, Value};
@@ -616,10 +618,14 @@ pub fn filled(entries: Entries) {
 }
 
 /// A write of a key since. Before the table is filled there is none to feed.
+/// The later of two writes stays: `wrote` can come after the watch gave that
+/// write and one that followed it.
 pub fn saw(key: &str, held: Arc<Held>) {
     kept::write(|table| {
         if let Some(entries) = table {
-            entries.insert(key.to_string(), held);
+            if entries.get(key).is_none_or(|kept| kept.revision < held.revision) {
+                entries.insert(key.to_string(), held);
+            }
         }
     });
 }
@@ -627,13 +633,14 @@ pub fn saw(key: &str, held: Arc<Held>) {
 /// A version this process wrote: its own readers have it before the watch
 /// says so.
 pub fn wrote(file: &str, record: &Value, revision: u64) {
-    if kept::clustered() {
-        saw(&key_for(file), Arc::new(Held { record: Some(record.clone()), revision }));
-    }
+    saw(&key_for(file), Arc::new(Held { record: Some(record.clone()), revision }));
 }
 
 /// Whether the versions can be said: always without a cluster, and in one
 /// once the table is filled. It stays so.
+///
+/// Without a cluster a table not filled yet is no version: the file, as a
+/// unit's attempt does when it cannot read.
 pub fn answers() -> Result<(), String> {
     if kept::clustered() && kept::read(Option::is_none) {
         return Err(NOT_READ.into());
@@ -642,7 +649,18 @@ pub fn answers() -> Result<(), String> {
 }
 
 fn held_of(key: &str) -> Result<Option<Arc<Held>>, String> {
-    kept::read(|table| table.as_ref().map(|entries| entries.get(key).cloned()).ok_or_else(|| NOT_READ.into()))
+    kept::read(|table| match table {
+        Some(entries) => Ok(entries.get(key).cloned()),
+        None if kept::clustered() => Err(NOT_READ.into()),
+        None => Ok(None),
+    })
+}
+
+/// Whether a flow runs a version, read from the bucket, which whoever writes
+/// the flow reads: a write of its file would leave that version in place. No
+/// when the bucket cannot be read, as `read_or` has it without a cluster.
+pub fn runs_version<S: Store + ?Sized>(store: &S, file: &str, baseline: &str) -> bool {
+    takes_versions(file) && matches!(resolve_source_at(store, file, baseline), Ok((_, Outcome::Overlay, _)))
 }
 
 /// A version of a flow, as a reader is told of it.
@@ -706,13 +724,12 @@ fn takes_versions(file: &str) -> bool {
     crate::files::in_unit_dir(Path::new(file), "flows")
 }
 
-/// What `file`, a path from `root`, runs: the file, or in a cluster the
-/// version whose parent is this file. An error when the file cannot be read,
-/// or in a cluster whose table is not filled (`NOT_READ`): nobody falls back
-/// to the file.
+/// What `file`, a path from `root`, runs: the version whose parent is this
+/// file, or the file. An error when the file cannot be read, or in a cluster
+/// whose table is not filled (`NOT_READ`): nobody there falls back to the file.
 pub fn effective(root: &Path, file: &str) -> Result<Effective, String> {
     let baseline = std::fs::read_to_string(root.join(file)).map_err(|e| e.to_string())?;
-    if !kept::clustered() || !takes_versions(file) {
+    if !takes_versions(file) {
         return Ok(Effective::file(baseline));
     }
     let held = held_of(&key_for(file))?;
@@ -734,10 +751,13 @@ impl Running {
     }
 }
 
-/// The version a flow runs and the one that waits, for a list of the units:
-/// without a cluster there is neither, and no file is read.
+/// The version a flow runs and the one that waits, for a list of the units: a
+/// file is read only when the table holds an entry for it.
 pub fn said_of(root: &Path, path: &Path) -> Result<(Option<Version>, Option<Version>), String> {
-    if !kept::clustered() {
+    let Some(file) = crate::files::unit_rel(root, path).filter(|file| takes_versions(file)) else {
+        return Ok((None, None));
+    };
+    if held_of(&key_for(&file))?.is_none() {
         return Ok((None, None));
     }
     running(root, path).map(|flow| (flow.version.clone(), flow.waits.clone()))
@@ -761,6 +781,13 @@ fn stamp(path: &Path) -> Result<Stamp, String> {
     Ok((meta.modified().ok(), meta.len(), inode))
 }
 
+/// Whether a file's stamp tells it from the next write: two writes of one
+/// length within the clock's grain leave the same one, so a file written in
+/// the last two seconds, or ahead of the clock, is not settled.
+fn settled(stamp: &Stamp) -> bool {
+    stamp.0.and_then(|at| SystemTime::now().duration_since(at).ok()).is_some_and(|age| age > Duration::from_secs(2))
+}
+
 /// What was parsed for a flow's file, for the file's stamp and the entry of
 /// the table.
 struct Parsed {
@@ -770,11 +797,11 @@ struct Parsed {
     running: Arc<Running>,
 }
 
-/// `effective`, parsed, for the file at `path` under `root`. In a cluster what
-/// is parsed is kept, and parsed again only when the file or its entry
-/// changed; without one the file is read and parsed.
+/// `effective`, parsed, for the file at `path` under `root`. What is parsed of
+/// a flow is kept once its file is settled, and parsed again only when the
+/// file or its entry changed.
 pub fn running(root: &Path, path: &Path) -> Result<Arc<Running>, String> {
-    let file = crate::files::unit_rel(root, path).filter(|file| kept::clustered() && takes_versions(file));
+    let file = crate::files::unit_rel(root, path).filter(|file| takes_versions(file));
     let Some(file) = file else { return on_file(path) };
     static PARSED: OnceLock<Mutex<HashMap<PathBuf, Parsed>>> = OnceLock::new();
     let lock = || PARSED.get_or_init(Default::default).lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -795,7 +822,9 @@ pub fn running(root: &Path, path: &Path) -> Result<Arc<Running>, String> {
     };
     let baseline = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
     let running = Running::of(over(held.as_deref(), &file, baseline));
-    lock().insert(path.to_path_buf(), Parsed { stamp, key, held, running: running.clone() });
+    if settled(&stamp) {
+        lock().insert(path.to_path_buf(), Parsed { stamp, key, held, running: running.clone() });
+    }
     Ok(running)
 }
 
@@ -1089,12 +1118,14 @@ mod tests {
     fn a_table_not_filled_gives_no_source_in_a_cluster_and_without_one_the_file() {
         let root = project("unread");
         let path = root.join(ROUTE);
-        // no cluster: the file, whatever a table holds, and nothing to wait for
-        for table in [None, Some(entries_of(PROMOTED, 1))] {
+        // no cluster: the file until the table is filled, then the version a
+        // time in a cluster left, and nothing to wait for
+        for (table, runs) in [(None, V1), (Some(entries_of(PROMOTED, 1)), PROMOTED)] {
             kept::write(|kept| *kept = table);
             assert!(answers().is_ok());
-            assert_eq!(effective(&root, ROUTE).unwrap().source, V1);
-            assert_eq!(running(&root, &path).unwrap().src, V1);
+            assert_eq!(effective(&root, ROUTE).unwrap().source, runs);
+            assert_eq!(running(&root, &path).unwrap().src, runs);
+            assert_eq!(said_of(&root, &path).unwrap().0.is_some(), runs == PROMOTED);
         }
         kept::set_clustered(true);
         kept::write(|kept| *kept = None);
@@ -1108,11 +1139,53 @@ mod tests {
     }
 
     #[test]
+    fn the_later_of_two_writes_stays_in_the_table() {
+        let root = project("later");
+        filled(entries_of(PROMOTED, 4));
+        // the write this process made, after the watch gave it and a later one
+        wrote(ROUTE, &version_record(ROUTE, "flow:route", V5, &hash_content(V1), "panel", 1), 3);
+        assert_eq!(effective(&root, ROUTE).unwrap().source, PROMOTED);
+        saw(&key_for(ROUTE), entry_at(V5, 5));
+        assert_eq!(effective(&root, ROUTE).unwrap().source, V5);
+        // a bucket made again counts from 1: its whole table takes the place
+        filled(entries_of(PROMOTED, 1));
+        assert_eq!(effective(&root, ROUTE).unwrap().source, PROMOTED);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn a_direct_write_is_a_version_when_the_flow_runs_one() {
+        let store = Bucket::default();
+        assert!(!runs_version(&store, ROUTE, V1), "no version");
+        let two = version_record(ROUTE, "flow:route", PROMOTED, &hash_content(V1), "panel", 1);
+        put_version_if(&store, &two, None).unwrap();
+        assert!(runs_version(&store, ROUTE, V1));
+        assert!(!runs_version(&store, ROUTE, V5), "made from another file");
+        assert!(!runs_version(&store, "services/route.vjs", V1), "no flow");
+        store.fail_read.set(true);
+        assert!(!runs_version(&store, ROUTE, V1), "the bucket cannot be read");
+    }
+
+    /// The file's time set back, so that its stamp is settled.
+    fn settle(path: &Path, secs: u64) {
+        let file = std::fs::File::options().write(true).open(path).unwrap();
+        file.set_modified(SystemTime::now() - Duration::from_secs(secs)).unwrap();
+    }
+
+    #[test]
     fn what_is_parsed_is_kept_until_the_file_or_its_entry_changes() {
         let root = project("kept");
         let path = root.join(ROUTE);
         kept::set_clustered(true);
         filled(Entries::new());
+        // a file just written, or ahead of the clock, is parsed by each reader
+        let fresh = running(&root, &path).unwrap();
+        assert!(!Arc::ptr_eq(&fresh, &running(&root, &path).unwrap()), "kept at once");
+        let ahead = std::fs::File::options().write(true).open(&path).unwrap();
+        ahead.set_modified(SystemTime::now() + Duration::from_secs(60)).unwrap();
+        let early = running(&root, &path).unwrap();
+        assert!(!Arc::ptr_eq(&early, &running(&root, &path).unwrap()), "kept a time ahead");
+        settle(&path, 60);
         let first = running(&root, &path).unwrap();
         assert!(Arc::ptr_eq(&first, &running(&root, &path).unwrap()), "parsed twice");
         // a promote
@@ -1129,6 +1202,7 @@ mod tests {
         filled(entries_of(PROMOTED, 2));
         std::fs::write(&path, V5).unwrap();
         std::fs::write(&path, format!("{V5}\n")).unwrap();
+        settle(&path, 30);
         let deployed = running(&root, &path).unwrap();
         assert_eq!(deployed.waits.as_ref().map(|v| v.revision), Some(2));
         assert_eq!(deployed.src, format!("{V5}\n"));

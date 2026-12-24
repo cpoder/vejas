@@ -157,8 +157,12 @@ ran the flow read its file. Now:
   unit tries again a second later, and nothing is written over a read that
   failed.
 - git's side stays on the file: `vjs-check`, `vjs-test`, the golden cases,
-  the units found at load and the name of a durable consumer. Without a
-  cluster nothing of this applies.
+  the units found at load and the name of a durable consumer.
+- Without a cluster a promote writes the file, and the file runs. A version
+  left from a time in a cluster goes on running, and is what is shown and
+  edited, until its file changes: the table is kept there too, and a promote
+  over such a version writes a version, as an approval does. A table not
+  filled yet gives the file there.
 
 ### Time-travel and canary are one shadow engine, two traffic sources
 

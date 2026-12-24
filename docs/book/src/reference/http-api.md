@@ -29,7 +29,7 @@ is given as its start.
 | `GET /healthz` | Liveness. |
 | `GET /metrics` | Prometheus text format — hand-rolled, always on. |
 | `GET /` · `GET /panel` | The panel (single embedded HTML). |
-| `GET /topology` | Units and their wiring. In a cluster each flow says the `version` it runs and the one that `waits`, null when there is none. |
+| `GET /topology` | Units and their wiring. Each flow says the `version` it runs and the one that `waits`, null when there is none. In a cluster whose instance has not read the versions yet, a flow says why in `version_error` instead. |
 | `GET /graph` | The flow graph (drives the panel's map). A connector lists the subjects it reads or publishes as NATS patterns. |
 | `GET /events` | Recent traced events (ring): the newest 100 of all units, or one unit's with `?flow=<unit>` (`flow:order_sync`, `connector:http_in`). With `&paths=1`, that unit's events come with the other hops of each one (the entries that share its trace id, the newest 200), so a page reads each path whole. Each entry names the unit, the subject, `ok` and the error, what it sent (`emits`), the beginning of its payload, its `trace_id`, and for a hop that consumed a JetStream message, that message (`stream_seq`) and which delivery of it this was (`attempt`): a retry shares its message, and a dead letter's replay names the message that died (`replay_of`). |
 | `GET /traces/{trace id}` | One event end to end from the trace record (ADR-0034): every hop kept, in the order they started, each flow hop with the statements it ran and their code, while the file (or, for a flow promoted in a cluster, the version store) still holds the version that ran. 404 when none is. |
@@ -50,7 +50,7 @@ read the versions yet answers 503 with `Retry-After: 1` and
 | Route | Purpose |
 |---|---|
 | `GET /file` · `POST /file/set` | Read / write a flow or connector file (guarded paths). |
-| `POST /surface/set` | Edit one literal through the product write path (targeted restart). In a cluster it writes the flow's version over the entry it read: 422 when another write came since, 503 when the bus did not answer the write, which can land later (read the flow's version before promoting again). |
+| `POST /surface/set` | Edit one literal through the product write path (targeted restart). In a cluster it writes the flow's version over the entry it read: 422 when another write came since, 503 when the bus did not answer the write, which can land later (read the flow's version before promoting again). Without a cluster it writes the file, or a version when the flow runs one. |
 | `GET /fixture` · `POST /fixture/set` | Per-flow test fixtures. |
 | `GET /preview?file=<path>` | Run a flow against its fixture without publishing. |
 | `POST /flows/new` · `POST /connectors/new` | Create from the panel/agent. |

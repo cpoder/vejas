@@ -845,10 +845,12 @@ the demo, of the book and of the e2e suites give the results they gave.
   shows "promoted" beside the flow's name. An instance that has not read the
   versions yet answers 503 with `Retry-After: 1` rather than serve its files.
   A flow whose start cannot read its version says so in `last_error` and
-  tries again a second later. What to check before upgrading: the versions
-  your cluster holds for `api` and `tool` flows. To have such a flow answer
-  as its file says, promote the file's value again, or change the file
-  through git.
+  tries again a second later. Without a cluster a promote writes the file,
+  and the file runs. A version left from a time in a cluster goes on running,
+  and is what is shown and edited, until its file changes. What to check
+  before upgrading: the versions your cluster holds for `api` and `tool`
+  flows. To have such a flow answer as its file says, promote the file's
+  value again, or change the file through git.
 - **A version promoted in a cluster before this release stops running at
   the upgrade** (ADR-0021, amended). A version's key came from its flow's
   name and is now the flow's file path, hashed. The version watch evicts

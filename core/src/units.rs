@@ -915,9 +915,8 @@ pub(crate) fn version_watch(registry: Registry, root: PathBuf) {
             thread::sleep(Duration::from_secs(2));
             continue;
         };
-        // what the bucket held as the watch opened, until all of it came;
-        // without a cluster no table is kept
-        let mut filling = cluster::clustered().then(versions::Entries::new);
+        // what the bucket held as the watch opened, until all of it came
+        let mut filling = Some(versions::Entries::new());
         // a bucket made again holds nothing of what a flow read in the former
         let mut made_again = former.replace(made).is_some_and(|former| former != made);
         let mut looked = Instant::now();
