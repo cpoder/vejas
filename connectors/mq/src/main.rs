@@ -19,7 +19,7 @@
 
 // The bus, from the connector crate (ADR-0038): one sync API over `async-nats`
 // on one small tokio runtime, and no NATS type anywhere else (ADR-0035).
-use vejas_connector::{bus, lease, Envelope};
+use vejas_connector::{bus, lease, names, Envelope};
 mod mqi;
 
 use mqi::{Broker, Got, MqMessage, MqiQueue};
@@ -403,7 +403,7 @@ fn source(cfg: &Config, js: &bus::JetStream) -> Result<(), String> {
         queue: cfg.queue.clone(),
         subject: cfg.subject.clone(),
         unit: format!("connector:{}", cfg.subject),
-        events: format!("{}.flow.events", env_or("VEJAS_SUBJECT_ROOT", "vx")),
+        events: format!("{}.flow.events", names::here().root),
         wait: cfg.wait,
         room: FIRST_ROOM,
     };
@@ -474,10 +474,10 @@ fn main() {
         // pull_durable only BINDS an existing durable — the runtime owns the
         // stream, but a standalone connector must declare the consumer first
         // (idempotent), or binding 404s. VEJAS_STREAM names the stream.
-        let stream = env_or("VEJAS_STREAM", "VEJAS");
+        let stream = &names::here().stream;
         let filter = [cfg.subject.clone()];
-        let _ = js.create_pull_consumer(&stream, &cfg.durable, &filter, Duration::ZERO, None);
-        let sub = js.pull_durable(&stream, &cfg.durable, Some(&cfg.subject));
+        let _ = js.create_pull_consumer(stream, &cfg.durable, &filter, Duration::ZERO, None);
+        let sub = js.pull_durable(stream, &cfg.durable, Some(&cfg.subject));
         match (MqiQueue::open(&cfg.qmgr, &cfg.queue, true), sub) {
             (Ok(mut q), Ok(sub)) => run_sink(&mut q, &sub, cfg.dedup_field.as_deref(), alive),
             (Err(e), _) | (_, Err(e)) => Err(e),

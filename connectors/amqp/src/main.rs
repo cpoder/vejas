@@ -86,6 +86,7 @@ use vejas_connector::bus;
 use vejas_connector::dlq;
 use vejas_connector::envelope::{self, Carries, Envelope};
 use vejas_connector::lease;
+use vejas_connector::names;
 use vejas_connector::trace;
 use vejas_connector::MAX_DELIVERIES;
 mod tls;
@@ -850,7 +851,7 @@ fn main() {
     }
     let nats_url = env_or("NATS_URL", "127.0.0.1:4222");
     let durable = env_or("VEJAS_AMQP_DURABLE", "vejas_amqp");
-    let stream = env_or("VEJAS_STREAM", "VEJAS");
+    let stream = names::here().stream.clone();
     let unit = unit_of(env("VEJAS_AMQP_UNIT"), sink, &durable, &subject);
 
     let sink_settings = SinkSettings {

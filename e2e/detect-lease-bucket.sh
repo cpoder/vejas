@@ -316,14 +316,14 @@ fresh b1
 start A VEJAS_STREAM_MAX_AGE_SECS="$AGE"
 await 30 runs A || bad "A never ran the sequence: $(status A)"
 # as days of renewals leave them: then the key is taken past revision 400
-"$NATS" -s "$URL" pub '$KV.VEJAS_LEASES.raise' x --count 400 > /dev/null 2>&1
+"$NATS" -s "$URL" pub '$KV.TBKT_LEASES.raise' x --count 400 > /dev/null 2>&1
 stop A; start A VEJAS_STREAM_MAX_AGE_SECS="$AGE"
 await 30 runs A || bad "A never ran the sequence again: $(status A)"
 FIRST=$(consumer A)
 echo "    · A reads $FIRST"
 pub pair p 100 > /dev/null
 await 30 all_alerted p 100
-"$NATS" -s "$URL" kv del VEJAS_LEASES -f > /dev/null 2>&1
+"$NATS" -s "$URL" kv del TBKT_LEASES -f > /dev/null 2>&1
 if await 30 reads_another A "$FIRST"; then
   echo "    · the bucket made again: A reads $SEEN"
 else
@@ -353,7 +353,7 @@ OLD=$(consumer A)
 pub pair c 300 100 > "$WORK/c.n" & PUB_PID=$!
 sleep 1.5
 kill -STOP "${PID[A]}"
-"$NATS" -s "$URL" kv del VEJAS_LEASES -f > /dev/null 2>&1
+"$NATS" -s "$URL" kv del TBKT_LEASES -f > /dev/null 2>&1
 start B VEJAS_STREAM_MAX_AGE_SECS="$AGE"
 await 30 runs B || bad "B never ran the sequence: $(status B)"
 NEW=$(consumer B)
@@ -388,7 +388,7 @@ await 30 runs A || bad "A never ran the sequence: $(status A)"
 start B
 await 10 is B standby || bad "B is $(status B), not standing by"
 kill -9 "${PID[A]}"; wait "${PID[A]}" 2>/dev/null; PID[A]=""
-"$NATS" -s "$URL" kv del VEJAS_LEASES -f > /dev/null 2>&1
+"$NATS" -s "$URL" kv del TBKT_LEASES -f > /dev/null 2>&1
 T0=$SECONDS
 pub pair s 50 > /dev/null
 if await 20 runs B; then
@@ -396,7 +396,7 @@ if await 20 runs B; then
 else
   bad "B still stands by 20 s after the bucket was deleted: $(status B)"
 fi
-grep -q 'the bucket VEJAS_LEASES is gone' "$WORK/b3-B.log" && ok "B says the bucket is gone, and makes it again" \
+grep -q 'the bucket TBKT_LEASES is gone' "$WORK/b3-B.log" && ok "B says the bucket is gone, and makes it again" \
   || bad "B says nothing of the bucket gone"
 await 20 all_alerted s 50
 alerted s 50 "the pairs since"
@@ -412,7 +412,7 @@ await 30 all_alerted p 200
 sleep 2
 # another holder's write: A's next renewal fails, and no instance takes the
 # key before it ages out
-"$NATS" -s "$URL" kv put VEJAS_LEASES 'detect=3Aseq' elsewhere > /dev/null 2>&1
+"$NATS" -s "$URL" kv put TBKT_LEASES 'detect=3Aseq' elsewhere > /dev/null 2>&1
 await 10 is A standby && ok "A stands by once its key is another's" || bad "A is $(status A) once its key is another's"
 stop A
 await $((TTL + 10)) runs B || bad "B never ran the sequence: $(status B)"
@@ -431,10 +431,10 @@ fresh b5
 UNIT="detect:beat"
 raise_to() { # REVISION: the bucket's next write takes a revision past it
   local last
-  last=$("$NATS" -s "$URL" stream info KV_VEJAS_LEASES --json 2>/dev/null | python3 -c "import json, sys; print(json.load(sys.stdin)['state']['last_seq'])")
-  [ "${last:-0}" -lt "$1" ] && "$NATS" -s "$URL" pub '$KV.VEJAS_LEASES.raise' x --count $(($1 - ${last:-0})) > /dev/null 2>&1
+  last=$("$NATS" -s "$URL" stream info KV_TBKT_LEASES --json 2>/dev/null | python3 -c "import json, sys; print(json.load(sys.stdin)['state']['last_seq'])")
+  [ "${last:-0}" -lt "$1" ] && "$NATS" -s "$URL" pub '$KV.TBKT_LEASES.raise' x --count $(($1 - ${last:-0})) > /dev/null 2>&1
 }
-beats() { "$NATS" -s "$URL" object ls VEJAS_DETECT_STATE 2>/dev/null | grep -o 'detect:beat/[0-9a-f-]*' | sort -u | tr '\n' ' '; }
+beats() { "$NATS" -s "$URL" object ls TBKT_DETECT_STATE 2>/dev/null | grep -o 'detect:beat/[0-9a-f-]*' | sort -u | tr '\n' ' '; }
 beat() { # SECONDS: a start of A on the unit of timers alone, run that long
   start A VEJAS_ROOT="$WORK/root-beat"
   await 30 is A running || bad "A never ran the beat: $(status A) $(field A last_error)"
@@ -520,11 +520,11 @@ if await 30 names_it '$JS.API.CONSUMER.LIST.TBKT' && ! is A running; then
 else
   bad "the unit with state is $(status A): $(field A last_error)"
 fi
-for request in STREAM.INFO.TBKT STREAM.MSG.GET.TBKT STREAM.CREATE.OBJ_VEJAS_DETECT_STATE; do
+for request in STREAM.INFO.TBKT STREAM.MSG.GET.TBKT STREAM.CREATE.OBJ_TBKT_DETECT_STATE; do
   stop A
   refused "\$JS.API.$request"; kill -HUP "$NP"
   # the account has no store yet, for the last one
-  "$NATS" -s "$URL" object rm VEJAS_DETECT_STATE -f > /dev/null 2>&1
+  "$NATS" -s "$URL" object rm TBKT_DETECT_STATE -f > /dev/null 2>&1
   start A VEJAS_ROOT="$WORK/root-perms"
   if await 30 names_it "\$JS.API.$request" && ! is A running; then
     ok "so for $request"
@@ -544,7 +544,7 @@ pub pair p 20 > /dev/null
 await 20 all_alerted p 20
 stop A
 printf 'not a snapshot' > "$WORK/junk.bin"
-"$NATS" -s "$URL" object put VEJAS_DETECT_STATE "$WORK/junk.bin" --name 'detect:seq/junk' -f > /dev/null 2>&1 \
+"$NATS" -s "$URL" object put TBKT_DETECT_STATE "$WORK/junk.bin" --name 'detect:seq/junk' -f > /dev/null 2>&1 \
   || bad "the object could not be put"
 start A
 if await 30 runs A; then
@@ -552,13 +552,13 @@ if await 30 runs A; then
 else
   bad "A never ran the sequence beside it: $(status A), $(field A last_error)"
 fi
-grep -q 'the object detect:seq/junk of VEJAS_DETECT_STATE holds no snapshot' "$WORK/b7-A.log" \
+grep -q 'the object detect:seq/junk of TBKT_DETECT_STATE holds no snapshot' "$WORK/b7-A.log" \
   && ok "the log says it is left aside" || bad "the log says nothing of it"
 grep -q 'detect:seq: restored its snapshot' "$WORK/b7-A.log" && ok "A restored its own snapshot" || bad "A restored no snapshot"
 pub pair q 20 > /dev/null
 await 20 all_alerted q 20
 alerted q 20 "the pairs after"
-"$NATS" -s "$URL" object info VEJAS_DETECT_STATE 'detect:seq/junk' > /dev/null 2>&1 \
+"$NATS" -s "$URL" object info TBKT_DETECT_STATE 'detect:seq/junk' > /dev/null 2>&1 \
   && ok "the object is left where it is" || bad "the object is gone"
 # again PREFIX WHAT LOG: A starts on a store that lost what it held of the unit
 again() {
@@ -571,12 +571,12 @@ again() {
   alerted "$1" 20 "the pairs after"
 }
 stop A
-"$NATS" -s "$URL" stream purge OBJ_VEJAS_DETECT_STATE --subject '$O.VEJAS_DETECT_STATE.C.>' -f > /dev/null 2>&1 \
+"$NATS" -s "$URL" stream purge OBJ_TBKT_DETECT_STATE --subject '$O.TBKT_DETECT_STATE.C.>' -f > /dev/null 2>&1 \
   || bad "the bytes could not be purged"
 again r "the bytes of its snapshots gone" 'its snapshot .* its bytes are gone'
 stop A
-"$NATS" -s "$URL" stream purge OBJ_VEJAS_DETECT_STATE -f > /dev/null 2>&1 || bad "the store could not be purged"
-again s "nothing in its store" 'it read TBKT up to seq [0-9]*, and VEJAS_DETECT_STATE holds no snapshot of it'
+"$NATS" -s "$URL" stream purge OBJ_TBKT_DETECT_STATE -f > /dev/null 2>&1 || bad "the store could not be purged"
+again s "nothing in its store" 'it read TBKT up to seq [0-9]*, and TBKT_DETECT_STATE holds no snapshot of it'
 only_as && ok "its consumer is the only one of the unit" || bad "the unit's consumers are $(readers), it reads $(consumer A)"
 
 echo "B8 a start that comes late: its lease aged out meanwhile"
@@ -620,9 +620,9 @@ await 20 all_alerted p 20
 stop A
 # the unit's snapshot as a release with no lease stores it, taken long ago
 printf '{"version":"earlier","seq":1,"taken_at":1000,"bytes":2}\n{}' > "$WORK/left.bin"
-"$NATS" -s "$URL" object put VEJAS_DETECT_STATE "$WORK/left.bin" --name detect:seq -f > /dev/null 2>&1 \
+"$NATS" -s "$URL" object put TBKT_DETECT_STATE "$WORK/left.bin" --name detect:seq -f > /dev/null 2>&1 \
   || bad "the object could not be put"
-there() { "$NATS" -s "$URL" object info VEJAS_DETECT_STATE detect:seq > /dev/null 2>&1; }
+there() { "$NATS" -s "$URL" object info TBKT_DETECT_STATE detect:seq > /dev/null 2>&1; }
 # then_runs PREFIX: A starts, takes pairs, and stops with a snapshot of its own
 then_runs() {
   start A

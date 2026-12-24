@@ -1,15 +1,12 @@
 //! The subjects of a runtime: what a unit reads and what it sends is under
 //! `<root>.`, the subjects the bus stream holds, and nowhere else.
 
-use std::sync::OnceLock;
-
 /// The longest subject, in bytes.
 pub const MAX_BYTES: usize = 1024;
 
-/// `VEJAS_SUBJECT_ROOT`, `vx` by default, as the process found it.
+/// This deployment's root ([`names::here`](crate::names::here)).
 pub fn root() -> &'static str {
-    static ROOT: OnceLock<String> = OnceLock::new();
-    ROOT.get_or_init(|| std::env::var("VEJAS_SUBJECT_ROOT").unwrap_or_else(|_| "vx".into()))
+    &crate::names::here().root
 }
 
 /// Whether `subject` can be published on: `<root>.` and one token or more,

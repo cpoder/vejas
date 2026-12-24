@@ -188,6 +188,17 @@ pub(crate) fn give_back_the_rest(round: &mut bus::Round, ahead: Option<bus::Roun
     }
 }
 
+/// Give back what a stopped flow took and did not run, first to last: the
+/// message in `hand`, then the rest of its `round` and of the round it asked
+/// for `ahead`. The rest is read before the first is given back, as a request
+/// that still waits would take it again.
+pub(crate) fn give_back_at_a_stop(hand: Option<&bus::Message>, round: &mut bus::Round, ahead: Option<bus::Round>) {
+    let rest = round.rest(ahead);
+    for msg in hand.into_iter().chain(&rest) {
+        let _ = msg.nak();
+    }
+}
+
 /// Hold the message at `seq`, which the flow failed on twice after writing
 /// the [`MessageGuard::IN_A_ROW`] before it as dead letters (ADR-0015,
 /// Amendment E). The caller keeps it in progress. The flow says it holds, as

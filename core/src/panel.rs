@@ -70,20 +70,38 @@ pub(crate) fn secrets_json(root: &Path) -> String {
     let list: Vec<Value> = secrets_inventory(root)
         .into_iter()
         .map(|(r, used_by)| {
-            let status = match store.get(&r) {
-                Ok(_) => "ok",
-                Err(_) => "missing",
-            };
-            json!({"ref": r, "used_by": used_by, "status": status,
-                   "rotation_requested": rotation_flagged(&r)})
+            let (status, error) = secrets::status(&*store, &r);
+            let mut secret = json!({"ref": r, "used_by": used_by, "status": status,
+                                    "rotation_requested": rotation_flagged(&r)});
+            if let Some(error) = error {
+                secret["error"] = Value::String(error);
+            }
+            secret
         })
         .collect();
     json!({"backend": store.kind(), "writable": !matches!(store.kind(), "env"), "secrets": list})
         .to_string()
 }
 
-/// Write one secret, then restart every unit whose file references it (their
-/// config was evaluated at start). Answers the restarted unit names, and the
+/// Restart the units whose file names one of `references`, each once: their
+/// settings were evaluated at start. A flow reads the table at each run, so a
+/// change the store made restarts none (`flows`). Answers their names.
+pub(crate) fn restart_users(registry: &Registry, root: &Path, references: &[String], flows: bool) -> Vec<String> {
+    let mut restarted = Vec::new();
+    for spec in scan_all(root) {
+        if !flows && spec.kind == Kind::Flow {
+            continue;
+        }
+        let Ok(src) = fs::read_to_string(&spec.path) else { continue };
+        let Ok(prog) = vjs::parse(&src) else { continue };
+        if prog.secret_refs.iter().any(|(_, r)| references.contains(r)) && restart_unit(registry, root, &spec.name) {
+            restarted.push(spec.name);
+        }
+    }
+    restarted
+}
+
+/// Write one secret, then restart every unit whose file references it. Answers the restarted unit names, and the
 /// store's note when it could not make sure of a set that stands all the same
 /// (the note is logged too).
 pub(crate) fn set_secret(registry: &Registry, root: &Path, reference: &str, value: &str) -> Result<Value, String> {
@@ -92,16 +110,7 @@ pub(crate) fn set_secret(registry: &Registry, root: &Path, reference: &str, valu
         eprintln!("[vejas] secret {reference} set: {note}");
     }
     clear_rotation(reference); // a set satisfies an operator rotation request
-    let mut restarted = Vec::new();
-    for spec in scan_all(root) {
-        let Ok(src) = fs::read_to_string(&spec.path) else { continue };
-        let Ok(prog) = vjs::parse(&src) else { continue };
-        if prog.secret_refs.iter().any(|(_, r)| r == reference)
-            && restart_unit(registry, root, &spec.name)
-        {
-            restarted.push(spec.name);
-        }
-    }
+    let restarted = restart_users(registry, root, &[reference.to_string()], true);
     let mut answer = json!({"ok": true, "ref": reference, "restarted": restarted});
     if let Some(note) = note {
         answer["note"] = Value::String(note);

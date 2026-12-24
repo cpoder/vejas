@@ -12,9 +12,10 @@ directory is a complete system.
 | `VEJAS_ROOT` | `.` | Root directory: `flows/`, `connectors/`, `services/`, `packages/`, `tests/vjs/`. |
 | `VEJAS_HTTP_ADDR` | `127.0.0.1:8686` (the image sets `0.0.0.0:8686`) | Panel + HTTP API + `/mcp` listen address. Past loopback with no `VEJAS_TOKEN`, the runtime warns at boot. |
 | `VEJAS_TOKEN` | *(unset)* | When set, the whole mutating surface (including `/mcp`) requires `Authorization: Bearer`. In governed mode `/mcp` refuses it and takes `VEJAS_AGENT_TOKEN` alone. |
-| `VEJAS_SUBJECT_ROOT` | `vx` | Bus subject prefix. |
-| `VEJAS_STREAM` | `VEJAS` | JetStream stream name the runtime creates/uses. |
+| `VEJAS_SUBJECT_ROOT` | `vx` | Bus subject prefix. With the stream, it names the deployment: its dead letters, audit and traces are on `<root>dlq.>`, `<root>audit.>` and `<root>trace.>`. |
+| `VEJAS_STREAM` | `VEJAS` | JetStream stream name the runtime creates/uses. It starts the name of every bucket and stream the deployment keeps (`<stream>_LEASES`, `<stream>_DLQ`, …): letters, digits, `-` and `_` only. |
 | `VEJAS_ACK_WAIT_SECS` | `30` | Redelivery window per consumer. Floor is 1s — JetStream silently rejects less. Cluster guidance: 3–5s. |
+| `VEJAS_STOP_SECS` | `5` | How long a stop of the runtime (`SIGTERM`, `SIGINT`) waits for the runs of flows and the last snapshots of detect units to end: a whole number from 1 to 600, anything else stops the start. A unit still running then is named in the log, and a flow's message is run again at the next start. Give the orchestrator's own delay (`docker stop -t`, `terminationGracePeriodSeconds`) at least 5 s more than this. |
 | `VEJAS_STATUS_SECS` | `10` | Status heartbeat cadence. |
 | `VEJAS_TENANT` | *(unset)* | Tenant label for provisioned packages. |
 | `VEJAS_BUNDLE` | *(unset)* | Bundle path for provisioning (`vejas_provision`). |

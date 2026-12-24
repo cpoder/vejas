@@ -45,7 +45,7 @@ pub(crate) fn replay_literal(
     let (events, replay_source): (Vec<Value>, &str) = {
         let hydrated = before.source.as_deref().and_then(|subject| {
             let url = env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into());
-            let stream = env::var("VEJAS_STREAM").unwrap_or_else(|_| "VEJAS".into());
+            let stream = vejas_connector::names::here().stream.clone();
             let js = bus::connect(&url).ok()?.jetstream();
             connectors::hydrate_recent_with(&js, &stream, subject, n, |data, envelope| {
                 let message = Message::of(data);
@@ -173,7 +173,7 @@ pub(crate) fn time_travel(root: &Path, file: &str, candidate_src: &str, n: usize
     let unit = flow_proc_name(&path);
     let pkg = pkg_of_path(&path);
     let url = env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into());
-    let stream = env::var("VEJAS_STREAM").unwrap_or_else(|_| "VEJAS".into());
+    let stream = vejas_connector::names::here().stream.clone();
     let js = bus::connect(&url).map_err(|e| format!("NATS unreachable: {e}"))?.jetstream();
     // diff against the CURRENT EFFECTIVE version (a live overlay if one is valid)
     let store = versions::open_store(&js);

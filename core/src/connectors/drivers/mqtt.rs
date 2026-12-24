@@ -2,9 +2,9 @@
 
 use std::net::ToSocketAddrs as _;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use vejas_connector::Failed;
+use vejas_connector::{bus, dlq, lease, publish_with, Envelope, Failed, HopEvent};
 
 use crate::connectors::{Ctx, Driver};
 use crate::metrics::Kind;
@@ -14,6 +14,14 @@ use crate::metrics::Kind;
 enum MqttTransport {
     Plain(std::net::TcpStream),
     Tls(Box<rustls::StreamOwned<rustls::ClientConnection, std::net::TcpStream>>),
+}
+impl MqttTransport {
+    fn set_read_timeout(&self, timeout: Duration) -> std::io::Result<()> {
+        match self {
+            Self::Plain(s) => s.set_read_timeout(Some(timeout)),
+            Self::Tls(s) => s.sock.set_read_timeout(Some(timeout)),
+        }
+    }
 }
 impl std::io::Read for MqttTransport {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
@@ -99,6 +107,81 @@ fn mqtt_client_id(ctx: &Ctx) -> String {
         .unwrap_or_else(|| format!("vejas-{}", ctx.name.replace([':', '.'], "-")))
 }
 
+/// The read timeout of mqtt-out: how long its broker has for a PUBACK.
+const PUBACK_WITHIN: Duration = Duration::from_secs(5);
+
+/// Whether a session that carries QoS 0 is still one to send on: nothing
+/// answers a publish, and a write into a closed connection succeeds.
+fn still_there(client: &mut crate::mqtt::Client<MqttTransport>, keepalive: u16) -> bool {
+    let quiet = client.quiet();
+    // the broker may have cut us: it allows 1.5 times the keepalive
+    if quiet >= Duration::from_secs(u64::from(keepalive.max(1))) {
+        return false;
+    }
+    if quiet < Duration::from_secs(1) {
+        return true;
+    }
+    // what the broker sent meanwhile, its closing included
+    if client.stream().set_read_timeout(Duration::from_millis(1)).is_err() {
+        return false;
+    }
+    let open = loop {
+        match client.read_packet() {
+            Ok(Some(_)) => {}
+            Ok(None) => break true,
+            Err(_) => break false,
+        }
+    };
+    open && client.stream().set_read_timeout(PUBACK_WITHIN).is_ok()
+}
+
+/// What a message came with, as headers of the source's own (ADR-0043).
+fn came_with(topic: &str, retained: bool) -> Envelope {
+    let mut headers = vec![("mqtt-topic".to_string(), topic.to_string())];
+    if retained {
+        headers.push(("mqtt-retained".to_string(), "true".to_string()));
+    }
+    // a topic no header holds (a line break, or longer than an envelope
+    // takes) is left out
+    let (headers, _) = Envelope::own_headers_bounded(headers, 0);
+    Envelope { headers, implicit: true, ..Envelope::default() }
+}
+
+/// Publish a message on the bus. One that the bus cannot take whole would be
+/// sent again for ever, so it is parked as a dead letter. An error leaves the
+/// message with the broker.
+fn let_in(
+    ctx: &Ctx,
+    js: &bus::JetStream,
+    subject: &str,
+    topic: &str,
+    payload: &[u8],
+    size: usize,
+    retained: bool,
+) -> Result<(), String> {
+    let envelope = came_with(topic, retained);
+    if payload.len() < size || size > js.room(&envelope) {
+        let why = format!(
+            "a message of {size} bytes is over the bus's largest payload ({} bytes). Dead-lettered with its beginning",
+            js.max_payload()
+        );
+        dlq::beginning_to_dlq(js, &ctx.name, subject, &why, size, &[("topic", topic)], payload)
+            .map_err(|e| format!("dead letter: {e}"))?;
+        ctx.host.hop(HopEvent {
+            unit: &ctx.name,
+            subject,
+            error: Some(why),
+            dead_lettered: true,
+            ..HopEvent::default()
+        });
+        return Ok(());
+    }
+    publish_with(&*ctx.host, &ctx.name, js, subject, payload, None, Kind::Producer, &envelope)
+        .1
+        .map(|_| ())
+        .map_err(|e| format!("bus publish: {e}"))
+}
+
 pub(super) struct MqttIn;
 impl Driver for MqttIn {
     fn kind(&self) -> &'static str {
@@ -107,7 +190,7 @@ impl Driver for MqttIn {
         "source:mqtt"
     }
     fn about(&self) -> &'static str {
-        "Subscribes to an MQTT topic and publishes each message to SUBJECT (hand-rolled sync client, 3.1.1, QoS 0/1). At-least-once maps onto QoS 1 with no KV: the PUBACK to the broker is sent only AFTER the bus publish is confirmed, so the broker retransmits anything not yet acked — CLEAN_SESSION=false keeps the subscription across reconnects. Singleton (structural in 3.1.1). Config: BROKER (host:port), TOPIC, SUBJECT, QOS (0/1, default 1), CLIENT_ID (default vejas-<name>), USERNAME/PASSWORD (secret()), KEEPALIVE_SECS (default 30), TLS (bool, default false → rustls). QoS2/MQTT5 → mosquitto exec-bridge."
+        "Subscribes to an MQTT topic and publishes each message to SUBJECT (hand-rolled sync client, 3.1.1, QoS 0/1). At-least-once maps onto QoS 1 with no KV: the PUBACK to the broker is sent only AFTER the bus publish is confirmed, so the broker retransmits anything not yet acked — the broker keeps the session, and what it holds, under the client id across reconnects. Headers: mqtt-topic, and mqtt-retained on a retained message. A message larger than the bus takes is a dead letter. Singleton (structural in 3.1.1). Config: BROKER (host:port), TOPIC, SUBJECT, QOS (0/1, default 1), CLIENT_ID (default vejas-<name>), USERNAME/PASSWORD (secret()), KEEPALIVE_SECS (default 30), TLS (bool, default false → rustls). QoS2/MQTT5 → mosquitto exec-bridge."
     }
     fn run(&self, ctx: &Ctx) -> Result<(), String> {
         let broker = ctx.config.str("BROKER").ok_or("BROKER required")?;
@@ -120,30 +203,58 @@ impl Driver for MqttIn {
         let user = ctx.config.str("USERNAME");
         let pass = ctx.config.str("PASSWORD");
         let js = ctx.jetstream()?;
+        // said once: the broker's session outlives our connections to it
+        let mut told_of_another_topic = false;
+        // since when there is no session, a SUBACK ending it
+        let mut without = Some(Instant::now());
         while ctx.alive() {
             let attempt = (|| -> Result<(), String> {
                 let mut client = mqtt_connect(
                     &broker, &client_id, false, user.as_deref(), pass.as_deref(),
                     keepalive, Duration::from_millis(500), tls,
                 )?;
-                client.subscribe(&topic, qos)?;
-                eprintln!("[{}] mqtt subscribed {topic} @qos{qos} -> {subject}", ctx.name);
+                client.hold_at_most(js.max_payload());
+                let asked = client.subscribe(&topic, qos)?;
+                // until the SUBACK: what the session kept may come first
+                let mut answer_by = Some(Instant::now() + crate::mqtt::ANSWERS_WITHIN);
                 while ctx.alive() {
                     match client.read_packet()? {
-                        Some(crate::mqtt::Packet::Publish { payload, qos: pq, pid, .. }) => {
-                            // publish-before-ack: bus first (await JetStream pub-ack),
-                            // THEN PUBACK — a crash before the bus write re-delivers
-                            // from the broker (ADR-0025).
-                            ctx.publish(&js, &subject, &payload, None, Kind::Producer)
-                                .1
-                                .map_err(|e| format!("bus publish: {e}"))?;
+                        Some(crate::mqtt::Packet::Publish { topic: of, payload, size, qos: pq, pid, retained }) => {
+                            if crate::mqtt::topic_matches(&topic, &of) {
+                                // publish-before-ack: bus first (await JetStream
+                                // pub-ack), THEN PUBACK: a crash before the bus
+                                // write re-delivers from the broker (ADR-0025).
+                                let_in(ctx, &js, &subject, &of, &payload, size, retained)?;
+                            } else if !told_of_another_topic {
+                                told_of_another_topic = true;
+                                eprintln!(
+                                    "[{}] mqtt: the broker's session {client_id} also sends {of:?}, which TOPIC does not ask for: such messages are acknowledged and not published. A new CLIENT_ID makes a new session",
+                                    ctx.name
+                                );
+                            }
                             if pq > 0 {
                                 client.puback(pid)?;
                             }
                         }
-                        Some(_) => {} // PingResp / other
-                        None => client.keepalive_tick()?, // idle read → maybe PINGREQ
+                        Some(crate::mqtt::Packet::SubAck { pid, code }) if pid == asked => {
+                            if code > 2 {
+                                return Err(format!("SUBACK failure (0x{code:02x})"));
+                            }
+                            answer_by = None;
+                            without = None;
+                            ctx.host.trouble(&ctx.name, None);
+                            let lost = if code < qos { ". The broker grants QoS 0: messages can be lost" } else { "" };
+                            eprintln!("[{}] mqtt subscribed {topic} @qos{code} -> {subject}{lost}", ctx.name);
+                        }
+                        _ => {} // PingResp, another packet, or nothing yet
                     }
+                    if answer_by.is_some_and(|by| Instant::now() >= by) {
+                        return Err(format!(
+                            "no answer to SUBSCRIBE within {} s",
+                            crate::mqtt::ANSWERS_WITHIN.as_secs()
+                        ));
+                    }
+                    client.keepalive_tick()?;
                 }
                 client.disconnect();
                 Ok(())
@@ -152,6 +263,10 @@ impl Driver for MqttIn {
                 Ok(()) => break,
                 Err(e) => {
                     ctx.failed(&subject, e.clone());
+                    // one that lasts is the unit's state, not only a line
+                    if without.get_or_insert_with(Instant::now).elapsed() >= crate::mqtt::ANSWERS_WITHIN {
+                        ctx.host.trouble(&ctx.name, Some(&e));
+                    }
                     eprintln!("[{}] mqtt: {e}; reconnect in 2s", ctx.name);
                     let mut slept = 0;
                     while slept < 2000 && ctx.alive() {
@@ -171,7 +286,7 @@ impl Driver for MqttOut {
         "sink:mqtt"
     }
     fn about(&self) -> &'static str {
-        "Consumes SUBJECT and PUBLISHes each message to an MQTT topic (hand-rolled sync client, 3.1.1, QoS 0/1). QoS 1: PUBLISH → await the broker's PUBACK → THEN ack the bus message (side-effect-before-ack); a crash between them redelivers → duplicate PUBLISH (standard at-least-once). Competing-safe (durable pull). Config: BROKER, TOPIC, SUBJECT, QOS (default 1), CLIENT_ID, USERNAME/PASSWORD (secret()), KEEPALIVE_SECS, TLS (bool, default false → rustls). While the broker is down the sink holds (WHEN_DOWN, ATTEMPTS, DELAY_MS, PROBE_MAX_MS). QoS2/MQTT5 → mosquitto exec-bridge."
+        "Consumes SUBJECT and PUBLISHes each message to an MQTT topic (hand-rolled sync client, 3.1.1, QoS 0/1). QoS 1: PUBLISH → await the broker's PUBACK → THEN ack the bus message (side-effect-before-ack); a crash between them redelivers → duplicate PUBLISH (standard at-least-once). Competing-safe (durable pull). Config: BROKER, TOPIC, SUBJECT, QOS (default 1), CLIENT_ID, USERNAME/PASSWORD (secret()), KEEPALIVE_SECS, TLS (bool, default false → rustls). In a cluster each instance adds its name to CLIENT_ID. While the broker is down the sink holds (WHEN_DOWN, ATTEMPTS, DELAY_MS, PROBE_MAX_MS). QoS2/MQTT5 → mosquitto exec-bridge."
     }
     fn run(&self, ctx: &Ctx) -> Result<(), String> {
         let broker = ctx.config.str("BROKER").ok_or("BROKER required")?;
@@ -180,7 +295,12 @@ impl Driver for MqttOut {
         let qos = ctx.config.u64_or("QOS", 1).min(1) as u8;
         let keepalive = ctx.config.u64_or("KEEPALIVE_SECS", 30) as u16;
         let tls = ctx.config.value("TLS").and_then(|v| v.as_bool()).unwrap_or(false);
-        let client_id = mqtt_client_id(ctx);
+        let mut client_id = mqtt_client_id(ctx);
+        // a second connection under an id closes the first: each instance of a
+        // cluster has its own. The session is clean, nothing is kept under it.
+        if lease::clustered() {
+            client_id = format!("{client_id}-{}", lease::instance_id());
+        }
         let user = ctx.config.str("USERNAME");
         let pass = ctx.config.str("PASSWORD");
         // one MQTT session, reconnected on error (Mutex<Option<_>> for the Fn handler)
@@ -190,12 +310,15 @@ impl Driver for MqttOut {
         ctx.consume(&subject, move |data, _trace| -> Result<Option<String>, Failed> {
             let mut guard = slot.lock().unwrap();
             loop {
+                if qos == 0 && guard.as_mut().is_some_and(|c| !still_there(c, keepalive)) {
+                    *guard = None;
+                }
                 let fresh = guard.is_none();
                 if fresh {
                     // no session: the broker is down
                     *guard = Some(mqtt_connect(
                         &broker, &client_id, true, user.as_deref(), pass.as_deref(),
-                        keepalive, Duration::from_secs(5), tls,
+                        keepalive, PUBACK_WITHIN, tls,
                     )?);
                 }
                 let client = guard.as_mut().unwrap();
