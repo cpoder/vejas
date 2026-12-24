@@ -257,7 +257,8 @@ Unlike a flow's (point 3), a sink's consumer is not cut to one message
 across instances: that would make every sink wait for the slowest answer of
 the whole cluster. Each instance holds what it has in hand and says so. The
 order of a subject holds within an instance; a sink that needs it across
-instances runs on one.
+instances runs on one. A crash gives back what was in hand after `ack_wait`,
+as it does for a flow; for a sink, the messages that follow go out first.
 
 ### 10. The default is to hold
 

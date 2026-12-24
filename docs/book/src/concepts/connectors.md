@@ -85,7 +85,8 @@ HEALTH_URL = "https://crm.example/health"
 - **What it has in hand is its own.** A sink takes up to 64 messages at a
   time and keeps them in progress on the bus until each is settled, so no
   other instance is given one, however long the system takes. An instance
-  that dies gives them back after the ack wait (`VEJAS_ACK_WAIT_SECS`).
+  that dies gives them back after the ack wait (`VEJAS_ACK_WAIT_SECS`): the
+  messages that follow them go out first.
 - **A stop waits for no system.** What the sink has in hand goes back to the
   bus at once, first to last, and comes before the messages after it. A
   request under way as the runtime stops may be made again at the next

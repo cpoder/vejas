@@ -265,7 +265,9 @@ the demo, of the book and of the e2e suites give the results they gave.
 - **What a sink has in hand is its own until it is settled.** Its messages
   are kept in progress on the bus however long its system takes, and no other
   instance is given one meanwhile. A stop, a reload or a failure gives back at
-  once those not settled, first to last, and a stop waits for no answer.
+  once those not settled, first to last, and a stop waits for no answer. A
+  crash gives them back after the ack wait, and the messages that follow them
+  go out first.
 - **Breaking: `http-out` and `slack-out` wait `TIMEOUT_MS` for an answer**,
   30 s by default, the connection included. A system that takes longer needs
   a higher value in the manifest: past it, the message is sent again. A `URL`
