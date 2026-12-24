@@ -2814,6 +2814,41 @@ impl Kv {
         wait(self.store.put(key, value)).map_err(|e| e.to_string())
     }
 
+    /// [`Kv::put`], with `headers` on the same write, which
+    /// [`Kv::last_with`] reads back.
+    pub fn put_with(&self, key: &str, value: impl AsRef<[u8]>, headers: &[(&str, &str)]) -> Result<u64, String> {
+        let mut sent = HeaderMap::new();
+        for (name, value) in headers {
+            sent.insert(*name, *value);
+        }
+        let payload = Bytes::copy_from_slice(value.as_ref());
+        let written = async { self.js.publish_with_headers(self.write_subject(key), sent, payload).await?.await };
+        wait(written).map(|ack| ack.sequence).map_err(|e| e.to_string())
+    }
+
+    /// The value of the key's last write, with its header `name` when it
+    /// carries one, as the stream's leader holds it: a direct get may be
+    /// answered by a replica that is behind. None when nothing was written
+    /// under the key, or its last write is a delete or a purge.
+    pub fn last_with(&self, key: &str, name: &str) -> Result<Option<(Bytes, Option<String>)>, String> {
+        let subject = format!("{}{key}", self.store.prefix);
+        match wait(self.store.stream.get_last_raw_message_by_subject(&subject)) {
+            Ok(write) if write.headers.get("KV-Operation").is_some() => Ok(None),
+            Ok(write) => {
+                let header = write.headers.get(name).map(|value| value.as_str().to_string());
+                Ok(Some((write.payload, header)))
+            }
+            Err(e) if e.kind() == jetstream::stream::LastRawMessageErrorKind::NoMessageFound => Ok(None),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    /// The subject async-nats writes a key on: the runtime's buckets are
+    /// under the default API prefix, with no domain.
+    fn write_subject(&self, key: &str) -> String {
+        format!("{}{key}", self.store.put_prefix.as_deref().unwrap_or(&self.store.prefix))
+    }
+
     /// Atomic create-if-absent: a deleted key counts as absent. The revision
     /// comes back; a key that exists is an error.
     pub fn create(&self, key: &str, value: impl AsRef<[u8]>) -> Result<u64, String> {
@@ -2870,9 +2905,7 @@ impl Kv {
     /// [`Kv::delete_answered`] write them. Its revision comes back; when it
     /// was not written, whether the bus answered ([`KvUnwritten`]).
     pub fn write_with(&self, key: &str, value: Option<&[u8]>, expected: u64, headers: &[(&str, &str)]) -> Result<u64, KvUnwritten> {
-        // the subject async-nats writes the key on: the runtime's buckets are
-        // under the default API prefix, with no domain
-        let subject = format!("{}{key}", self.store.put_prefix.as_deref().unwrap_or(&self.store.prefix));
+        let subject = self.write_subject(key);
         let mut sent = HeaderMap::new();
         sent.insert("Nats-Expected-Last-Subject-Sequence", expected.to_string().as_str());
         if value.is_none() {
@@ -5213,6 +5246,27 @@ pub(crate) mod live {
         // not the key's last
         assert!(kv.write_with("k", None, value, &named("m2")).unwrap_err().answered);
         assert_eq!(kv.last("k").unwrap().unwrap().revision, plain);
+    }
+
+    #[test]
+    #[ignore]
+    fn the_last_write_of_a_key_gives_its_value_and_its_header() {
+        let server = Server::start();
+        let js = connect(&server.url()).unwrap().jetstream();
+        let kv = js.key_value(&KvConfig { bucket: "P".into(), history: 1, ..Default::default() }).unwrap();
+        let last = |key| kv.last_with(key, "Vejas-Log").unwrap().map(|(value, name)| (value.to_vec(), name));
+        assert_eq!(last("k"), None);
+        kv.put_with("k", "5", &[("Vejas-Log", "c/1")]).unwrap();
+        assert_eq!(last("k"), Some((b"5".to_vec(), Some("c/1".into()))));
+        // the value is the value, to one that reads no header
+        assert_eq!(kv.get("k").unwrap().as_deref(), Some(&b"5"[..]));
+        // a write without the header, and another key's with it
+        kv.put("k", "6").unwrap();
+        kv.put_with("other", "1", &[("Vejas-Log", "c/2")]).unwrap();
+        assert_eq!(last("k"), Some((b"6".to_vec(), None)));
+        // a delete marker is no write of a value
+        kv.delete("k").unwrap();
+        assert_eq!(last("k"), None);
     }
 
     #[test]
