@@ -280,9 +280,10 @@ the demo, of the book and of the e2e suites give the results they gave.
   load, and a rule edited and put back.
 - **An alert that a message raises in a detect unit has an id, and the bus
   stream drops its copies** (ADR-0043, point 1, amended).
-  `<stream>:<sequence>:<place>:<unit>:<hash>` goes out as `Nats-Msg-Id`, as a
+  `<stream>:<sequence>:<number>:<unit>:<hash>` goes out as `Nats-Msg-Id`, as a
   flow's emit does; the hash is of what the alert says and of when its message
-  was stored. After a crash, of the runtime or of the bus, a unit raises again
+  was stored, and the number counts the alerts of that message that say the
+  same, whatever the order they are raised in. After a crash, of the runtime or of the bus, a unit raises again
   the alerts since its last snapshot, and the stream drops those it stored
   within its duplicate window, two minutes by default. So it does for a
   stateless unit whose message is delivered again.
@@ -309,10 +310,10 @@ the demo, of the book and of the e2e suites give the results they gave.
   engine error. `last_error` says what the queue answered. A detect unit with
   state goes on meanwhile and takes no snapshot; a stateless one gives the
   message back to its consumer for that long.
-- **`vejas_detect_aged_out_total{unit}`** counts the sequences of the bus
 - **A message whose headers cannot be read is a dead letter of a detect unit
   with state**, with its payload and without its headers: a header that is not
   UTF-8, a space in a header's name. The unit starts again after it.
+- **`vejas_detect_aged_out_total{unit}`** counts the sequences of the bus
   stream that went, by age, by size or by a purge, before a detect unit with
   state read up to them, while the unit was down or too slow for its traffic.
   The log says which.

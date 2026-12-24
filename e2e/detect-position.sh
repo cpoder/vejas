@@ -28,7 +28,9 @@
 #                          the unit raises them all again, the stream drops
 #                          each copy, and vejas_emit_duplicates_total counts
 #                          them. Three alerts that say the same, two raised by
-#                          one message and one by another, are all kept
+#                          one message and one by another, are all kept. The 40
+#                          alerts that one message raises as it passes 40
+#                          deadlines are the same, whatever their order
 #   P6 no confirmation     the bus stores the alerts, and is killed (kill -9)
 #                          before its answers reach the unit: the unit starts
 #                          again from its last snapshot and raises them again,
@@ -38,12 +40,12 @@
 #                          messages purged while the runtime was down are said,
 #                          and counted, at the start that finds them gone, by
 #                          a unit whose rule was edited meanwhile too
-#
-# Throwaway nats(-js)+runtime on their own ports; teardown by captured PID.
 #   P8 unreadable headers  messages under headers that the NATS client cannot
 #                          read, one with nothing behind it, then two among
 #                          pairs: each is a dead letter, which says why, and
 #                          each pair alerts once
+#
+# Throwaway nats(-js)+runtime on their own ports; teardown by captured PID.
 #   e2e/detect-position.sh   (after cargo build --release --manifest-path core/Cargo.toml)
 #   VEJAS_BIN=path e2e/detect-position.sh     another build of the runtime
 set -uo pipefail
@@ -63,7 +65,7 @@ STREAM=TPOSITION
 WORK="$(mktemp -d)"
 ROOT="$WORK/root"; mkdir -p "$ROOT/detects"
 NATS_PID=""; RT_PID=""; LOAD_PID=""; PROXY_PID=""
-RT_NATS_P=$NATS_P; SNAPSHOT_SECS=1; LEASE_SECS=5
+RT_NATS_P=$NATS_P; SNAPSHOT_SECS=1; SNAPSHOT_ACKS=10000; LEASE_SECS=5
 fail=0
 ok()   { echo "  ✓ $1"; }
 bad()  { echo "  ✗ $1"; fail=1; }
@@ -118,6 +120,37 @@ stream Pairs = Opened as o
 VPL
 }
 
+# open_rule: detect:open alerts on a host that logs in and does not log out
+# within 10 s
+open_rule() {
+  cat > "$ROOT/detects/open.vpl" <<'VPL'
+connector Bus = nats (
+    url: "ignored-by-vejas: the bus is NATS_URL"
+)
+
+event Login:
+    host: str
+event Logout:
+    host: str
+
+stream Logins = Login
+    .from(Bus, topic: "vxp.login")
+
+stream Logouts = Logout
+    .from(Bus, topic: "vxp.logout")
+
+pattern StillIn =
+    Login as i
+    -> NOT Logout where host == i.host
+    within 10s
+    partition by host
+
+stream Open = StillIn
+    .emit(host: i.host)
+    .to(Bus, topic: "vxp.open")
+VPL
+}
+
 # bus.py COMMAND ...: what the script asks of the bus, over the NATS protocol
 # with no client library.
 #   events PHASE HOUR FROM N RATE   N events of a phase, RATE a second, from
@@ -128,6 +161,13 @@ VPL
 #   pairs PREFIX N                  N pairs, each message stored before the next
 #   alike ID                        two messages of one time that alert on ID:
 #                                   the first ends two pairs, the other one
+#   odd ID HEADER                   an event that opens a pair, under a header
+#                                   that is not UTF-8 (latin1), or whose name
+#                                   holds a space (space)
+#   sessions N                      N hosts log in, log out, then log in again,
+#                                   the last first
+#   later                           another host logs out, then in, 100 s later:
+#                                   the login passes every deadline
 #   held SUBJECT                    how many messages the stream holds on it
 #   read SUBJECT FIELD...           their fields, a line each
 #   take CONSUMER N                 take N of its deliveries, and ack none
@@ -161,13 +201,6 @@ class Bus:
     def next(self):
         """The next message of the inbox: its reply subject, its status, its body."""
         while True:
-#   odd ID HEADER                   an event that opens a pair, under a header
-#                                   that is not UTF-8 (latin1), or whose name
-#                                   holds a space (space)
-#   sessions N                      N hosts log in, log out, then log in again,
-#                                   the last first
-#   later                           another host logs out, then in, 100 s later:
-#                                   the login passes every deadline
             line = self.f.readline()
             if not line:
                 raise OSError("the bus closed the connection")
@@ -227,6 +260,22 @@ elif command == "alike":
     bus, at = Bus(), iso(time.time())
     for step in ("opened", "opened", "closed", "opened", "closed"):
         assert "seq" in bus.ask(f"vxp.{step}", {"id": args[0], "@timestamp": at}), "not stored"
+elif command == "odd":
+    # a producer that checks nothing of the headers it writes
+    head = {"latin1": b"NATS/1.0\r\nSource: caf\xe9\r\n\r\n", "space": b"NATS/1.0\r\nSource Host: web1\r\n\r\n"}[args[1]]
+    body, bus = json.dumps({"id": args[0], "@timestamp": iso(time.time())}).encode(), Bus()
+    bus.s.sendall(b"HPUB vxp.opened _INBOX.e2e.a %d %d\r\n" % (len(head), len(head) + len(body)) + head + body + b"\r\n")
+    assert "seq" in json.loads(bus.next()[2]), "not stored"
+elif command in ("sessions", "later"):
+    bus, t0 = Bus(), time.time() - 3600
+    if command == "sessions":
+        hosts = range(int(args[0]))
+        steps = [("login", h, h / 20) for h in hosts] + [("logout", h, 3 + h / 20) for h in hosts]
+        steps += [("login", h, 6 + at / 20) for at, h in enumerate(reversed(hosts))]
+    else:
+        steps = [("logout", "other", 100), ("login", "other", 100)]
+    for step, host, at in steps:
+        assert "seq" in bus.ask(f"vxp.{step}", {"host": f"h{host}", "@timestamp": iso(t0 + at)}), "not stored"
 elif command == "held":
     print((Bus().js(f"STREAM.INFO.{STREAM}", {"subjects_filter": args[0]})["state"].get("subjects") or {}).get(args[0], 0))
 elif command == "read":
@@ -260,22 +309,6 @@ elif command == "end":
     print(Bus().js(f"STREAM.INFO.{STREAM}")["state"]["last_seq"])
 elif command == "proxy":
     last = re.compile(rb"MSG %s \S+ \$JS\.ACK\.[^\r]*\r\n[^\r]*%s" % (re.escape(args[1].encode()), re.escape(args[2].encode())))
-elif command == "odd":
-    # a producer that checks nothing of the headers it writes
-    head = {"latin1": b"NATS/1.0\r\nSource: caf\xe9\r\n\r\n", "space": b"NATS/1.0\r\nSource Host: web1\r\n\r\n"}[args[1]]
-    body, bus = json.dumps({"id": args[0], "@timestamp": iso(time.time())}).encode(), Bus()
-    bus.s.sendall(b"HPUB vxp.opened _INBOX.e2e.a %d %d\r\n" % (len(head), len(head) + len(body)) + head + body + b"\r\n")
-    assert "seq" in json.loads(bus.next()[2]), "not stored"
-elif command in ("sessions", "later"):
-    bus, t0 = Bus(), time.time() - 3600
-    if command == "sessions":
-        hosts = range(int(args[0]))
-        steps = [("login", h, h / 20) for h in hosts] + [("logout", h, 3 + h / 20) for h in hosts]
-        steps += [("login", h, 6 + at / 20) for at, h in enumerate(reversed(hosts))]
-    else:
-        steps = [("logout", "other", 100), ("login", "other", 100)]
-    for step, host, at in steps:
-        assert "seq" in bus.ask(f"vxp.{step}", {"host": f"h{host}", "@timestamp": iso(t0 + at)}), "not stored"
     armed = [True]
 
     def pump(src, dst, from_bus):
@@ -321,7 +354,7 @@ end_bus() { kill "$1" "$NATS_PID" 2>/dev/null; wait "$NATS_PID" 2>/dev/null; NAT
 start_rt() {
   env VEJAS_ROOT="$ROOT" NATS_URL="nats://127.0.0.1:$RT_NATS_P" VEJAS_STREAM="$STREAM" VEJAS_SUBJECT_ROOT=vxp \
     VEJAS_HTTP_ADDR="127.0.0.1:$HTTP_P" VEJAS_ACK_WAIT_SECS=2 VEJAS_SNAPSHOT_SECS="$SNAPSHOT_SECS" \
-    VEJAS_LEASE_TTL_SECS="$LEASE_SECS" \
+    VEJAS_SNAPSHOT_ACKS="$SNAPSHOT_ACKS" VEJAS_LEASE_TTL_SECS="$LEASE_SECS" \
     VEJAS_IDLE_CLOSE_SECS=0 "$BIN" >> "$WORK/rt.log" 2>&1 & RT_PID=$!
   eventually 30 running || { echo "the units never ran: $(tail -5 "$WORK/rt.log")"; exit 1; }
 }
@@ -336,6 +369,8 @@ unit() {
 import json, sys
 print({d['name']: d for d in json.load(sys.stdin)['detects']}.get(sys.argv[1], {}).get(sys.argv[2]))" "$1" "$2" 2>/dev/null
 }
+# stands UNIT SEQ: its last snapshot stands at this sequence of the stream, or past it
+stands() { [ "$(curl -s "$API/metrics" | grep -F "vejas_snapshot_seq{unit=\"$1\"} " | awk '{print $2 + 0}')" -ge "$2" ] 2>/dev/null; }
 running() { [ "$(unit detect:total status)" = running ] && [ "$(unit detect:pairs status)" = running ]; }
 idle() { running && bus idle detect:total 2>/dev/null; }
 # settled: detect:total read all that the stream holds for it, and stays so
@@ -430,8 +465,8 @@ eventually 30 settled || { bad "the unit never read what came while it was down"
 total 4 "$HOUR" 70
 
 echo "P5  the runtime killed between its alerts and its next snapshot"
-copies() { curl -s "$API/metrics" | grep -F 'vejas_emit_duplicates_total{flow="detect:pairs"} ' | awk '{print $2}'; }
-copied() { [ "$(copies)" = "$1" ]; }
+copies() { curl -s "$API/metrics" | grep -F "vejas_emit_duplicates_total{flow=\"${1:-detect:pairs}\"} " | awk '{print $2}'; }
+copied() { [ "$(copies "${2:-}")" = "$1" ]; }
 alerts() { [ "$(bus held vxp.pairs)" -ge "$1" ]; }
 pairs_read() { running && bus idle detect:pairs 2>/dev/null; }
 # once PREFIX N: each of the N pairs has one alert on the stream
@@ -441,16 +476,25 @@ once() {
   if [ "$held" = "$2" ] && [ "$each" = "$2" ]; then ok "$2 pairs: an alert each"; else bad "$held alerts for $2 pairs, $each of them alerted"; diag; fi
 }
 stop_rt
-SNAPSHOT_SECS=60
+open_rule
+SNAPSHOT_SECS=60; SNAPSHOT_ACKS=120
 start_rt
 HELD="$(bus held vxp.pairs)"
+bus sessions 40   # its 120th message has detect:open take a snapshot, with 40 sessions open
+eventually 20 stands detect:open "$(bus end)" || { bad "detect:open took no snapshot"; diag; }
 bus pairs again- 40
 bus alike alike
+bus later
 eventually 20 alerts $((HELD + 43)) || { bad "the pairs never alerted"; diag; }
+opened() { [ "$(bus held vxp.open)" -ge 40 ]; }
+eventually 20 opened || { bad "the sessions left open never alerted"; diag; }
 kill -9 "$RT_PID"; wait "$RT_PID" 2>/dev/null; RT_PID=""
 start_rt
 eventually 30 copied 43 && ok "it raised the 43 alerts again, and the stream dropped the copies" \
   || { bad "$(copies) copies were dropped, wanted 43"; diag; }
+eventually 30 copied 40 detect:open && [ "$(bus held vxp.open)" = 40 ] && ok "so for the 40 that one message raised" \
+  || { bad "$(bus held vxp.open) alerts for 40 sessions left open, and $(copies detect:open) copies dropped"; diag; }
+rm "$ROOT/detects/open.vpl"
 once again- 40
 [ "$(bus read vxp.pairs id | grep -c '^alike$')" = 3 ] && ok "three alerts that say the same, of two messages: all kept" \
   || bad "$(bus read vxp.pairs id | grep -c '^alike$') alerts kept of three that say the same"
@@ -479,7 +523,7 @@ echo "P7  what the stream let go"
 aged() { curl -s "$API/metrics" | grep -F "vejas_detect_aged_out_total{unit=\"detect:$1\"} " | awk '{print $2}'; }
 counted() { [ "$(aged total) $(aged pairs)" = "$1 $1" ]; }
 stop_rt
-RT_NATS_P=$NATS_P; SNAPSHOT_SECS=1; LEASE_SECS=5
+RT_NATS_P=$NATS_P; SNAPSHOT_SECS=1; SNAPSHOT_ACKS=10000; LEASE_SECS=5
 start_rt
 bus others 50
 bus purge
@@ -494,9 +538,6 @@ start_rt
 counted 20 && ok "20 messages purged while the runtime was down, and a rule edited: said, and counted by each unit" \
   || { bad "the units count $(aged total) and $(aged pairs) sequences gone, wanted 20 each"; diag; }
 
-echo
-if [ "$fail" = 0 ]; then echo "detect-position: green"; else echo "detect-position: FAILED"; fi
-exit "$fail"
 echo "P8  headers that the NATS client cannot read"
 # lettered ID...: the dead letters that say so are of these events, in the stream's order
 lettered() {
@@ -520,3 +561,6 @@ once plain- 5
 once past- 5
 once last- 5
 
+echo
+if [ "$fail" = 0 ]; then echo "detect-position: green"; else echo "detect-position: FAILED"; fi
+exit "$fail"

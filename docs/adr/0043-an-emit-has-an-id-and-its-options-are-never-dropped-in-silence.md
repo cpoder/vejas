@@ -65,14 +65,16 @@ the same message runs.
   message has none. A flow downstream can `remember` it to dedupe past the
   window (ADR-0039).
 - An alert that a message raises in a detect unit has an id of the same form
-  (amendment of 2026-12-24). `position` is its place among the alerts that
-  the message raised, and `unit` is the detect unit. Its hash also covers
+  (amendment of 2026-12-24). `position` is its place among the alerts of
+  that message that say the same, those with its hash: 0 for the first, so
+  two alerts alike have two ids. The engine may raise the alerts of one
+  message in another order after a restart, and no id says that order.
+  `unit` is the detect unit. The hash also covers
   when the stream stored the message: a server that comes back without its
   last writes gives their sequences to other messages, and an alert of one
   of those is no copy. A unit with state that starts again from its last
-  snapshot reads the messages since again. The engine raises what one
-  message raises in a fixed order, so the alerts come out the same, under
-  the same ids, and the stream drops the copies. An alert whose content
+  snapshot reads the messages since again: the alerts come out the same,
+  under the same ids, and the stream drops the copies. An alert whose content
   differs at the replay has another id and is stored: a copy is dropped,
   never an alert. That is so of an event with no time of its own, which each
   run stamps as it reads it. A copy counts and shows as an emit's does.

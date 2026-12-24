@@ -129,8 +129,8 @@ pub(super) fn feed(
                 // a run passed: no dead letter in a row stands
                 guard.message.ran();
                 let first = outbox.held();
-                let ids = AlertIds::of(&msg, stream, &handle.spec.name).filter(|_| !emits.is_empty());
-                let ((subjects, hashes), parked) = match hold_alerts(outbox, &emits, &subj_root, &stem, &carried, ids.as_ref()) {
+                let mut ids = AlertIds::of(&msg, stream, &handle.spec.name).filter(|_| !emits.is_empty());
+                let (held, parked) = match hold_alerts(outbox, &emits, &subj_root, &stem, &carried, ids.as_mut()) {
                     Ok(held) => (held, Vec::new()),
                     Err(error) => {
                         park_run(&js, &handle.spec.name, &emits, &subj_root, &stem, &error, &version, &carried)?;
@@ -140,9 +140,10 @@ pub(super) fn feed(
                 alerted.push(Alerted {
                     emits: first..outbox.held(),
                     msg,
-                    subjects,
+                    subjects: held.subjects,
                     ids: ids.map(|ids| ids.message),
-                    hashes,
+                    numbers: held.numbers,
+                    hashes: held.hashes,
                     parked,
                     hop,
                     start_nanos,
@@ -502,6 +503,7 @@ fn settle(
             let span = if copies.is_empty() { span } else { span.attr("vejas.emit.duplicates", copies.len() as i64) };
             let options = a.ids.map(|ids| record::EmitOptions {
                 ids: Some(ids),
+                numbers: a.numbers,
                 hashes: a.hashes,
                 duplicates: copies,
                 count: a.subjects.len(),

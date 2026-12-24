@@ -382,9 +382,10 @@ unit is doing about it.
 
 An alert that a message raises has an id, which the runtime sends as
 `Nats-Msg-Id` ([ADR-0043](../../../adr/0043-an-emit-has-an-id-and-its-options-are-never-dropped-in-silence.md)):
-`<stream>:<sequence>:<place>:<unit>:<hash>`. It names the message, the
-alert's place among those that message raised, and the unit; the hash is of
-what the alert says and of when the message was stored. A unit that starts
+`<stream>:<sequence>:<number>:<unit>:<hash>`. It names the message and the
+unit; the hash is of what the alert says and of when the message was stored,
+and the number counts the alerts of that message that say the same, from 0,
+whatever the order they are raised in. A unit that starts
 again after a crash, the runtime's or the bus's, reads its last messages
 again and raises the same alerts under the same ids. The stream drops each
 copy of an alert that it stored within its duplicate window, two minutes

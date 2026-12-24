@@ -1038,6 +1038,7 @@ impl<'a> Emitting<'a> {
     fn options(&self, ctx: &mut vjs::Ctx) -> Option<record::EmitOptions> {
         Some(record::EmitOptions {
             ids: self.ids.clone(),
+            numbers: Vec::new(),
             hashes: self.hashes.take(),
             duplicates: Vec::new(),
             count: ctx.emits.len(),

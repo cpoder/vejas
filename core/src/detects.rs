@@ -38,8 +38,9 @@ pub(crate) struct Alerted {
     emits: std::ops::Range<usize>,
     /// Where its alerts went that the batch held.
     subjects: Vec<String>,
-    /// What their ids start with, and each one's hash (ADR-0043).
+    /// What their ids start with, then each one's number and hash (ADR-0043).
     ids: Option<String>,
+    numbers: Vec<usize>,
     hashes: Vec<u64>,
     /// Its alerts the batch could not hold, already dead letters.
     parked: Vec<String>,
@@ -53,54 +54,75 @@ pub(crate) struct Alerted {
 /// that starts again from its last snapshot reads the message again and raises
 /// them again, under the same ids: the stream drops the copies it holds.
 pub(crate) struct AlertIds<'a> {
-    /// `<stream>:<sequence>` of the message: the id of its alert at `n` is
-    /// `<message>:<n>:<unit>:<hash>` ([`record::emit_id`]).
+    /// `<stream>:<sequence>` of the message: the id of an alert is
+    /// `<message>:<number>:<unit>:<hash>` ([`record::emit_id`]).
     pub(crate) message: String,
     /// When the stream stored it, which the hash holds: a server back without
     /// its last writes gives their sequences to other messages, whose alerts
     /// are no copies.
-    pub(crate) stored: Option<i64>,
-    pub(crate) unit: &'a str,
+    stored: Option<i64>,
+    unit: &'a str,
+    /// How many of its alerts had each hash so far.
+    alike: std::collections::HashMap<u64, usize>,
 }
 
 impl<'a> AlertIds<'a> {
     /// None with emit ids off, or no stream sequence.
     fn of(msg: &bus::Message, stream: &str, unit: &'a str) -> Option<AlertIds<'a>> {
         let delivery = emit_ids_on().then(|| msg.delivery()).flatten()?;
-        Some(AlertIds { message: format!("{stream}:{}", delivery.message()), stored: delivery.stored, unit })
+        Some(AlertIds::at(stream, delivery.message(), delivery.stored, unit))
     }
 
-    /// The id of the alert at place `n`, and its hash.
-    pub(crate) fn id(&self, n: usize, subject: &str, payload: &[u8]) -> (String, u64) {
-        let hash = emit_hash(subject, payload, None, self.stored);
-        (record::emit_id(&self.message, n, self.unit, hash), hash)
+    /// Of the message at `seq`, stored at `stored`.
+    pub(crate) fn at(stream: &str, seq: u64, stored: Option<i64>, unit: &'a str) -> AlertIds<'a> {
+        AlertIds { message: format!("{stream}:{seq}"), stored, unit, alike: Default::default() }
     }
+
+    /// The id of the message's next alert, with its number and its hash. The
+    /// number is its place among those of the message with the same hash, 0
+    /// for the first: two alerts alike have two ids, and the order in which
+    /// the engine raises the others, which a restore can change, is in none.
+    pub(crate) fn next(&mut self, subject: &str, payload: &[u8]) -> (String, usize, u64) {
+        let hash = emit_hash(subject, payload, None, self.stored);
+        let alike = self.alike.entry(hash).or_insert(0);
+        let number = *alike;
+        *alike += 1;
+        (record::emit_id(&self.message, number, self.unit, hash), number, hash)
+    }
+}
+
+/// What the batch holds of a run's alerts: where each goes, and when they
+/// have ids each one's number and hash.
+#[derive(Default)]
+pub(crate) struct Held {
+    subjects: Vec<String>,
+    numbers: Vec<usize>,
+    hashes: Vec<u64>,
 }
 
 /// Hold the alerts of one run of a detect unit in the batch, under their
 /// `ids` when a message raised them. They leave all together or not at all
 /// (ADR-0032): the first one the batch will not hold, a payload over the
-/// server's limit, takes the others back out, and is the error. Gives back
-/// their subjects, and their hashes when they have ids.
+/// server's limit, takes the others back out, and is the error.
 pub(crate) fn hold_alerts(
     outbox: &mut bus::Batch,
     emits: &[varpulis_engine::Emit],
     subj_root: &str,
     stem: &str,
     carried: &trace::Context,
-    ids: Option<&AlertIds>,
-) -> Result<(Vec<String>, Vec<u64>), String> {
+    mut ids: Option<&mut AlertIds>,
+) -> Result<Held, String> {
     let first = outbox.held();
-    let mut subjects = Vec::with_capacity(emits.len());
-    let mut hashes = Vec::new();
-    for (n, emit) in emits.iter().enumerate() {
+    let mut all = Held { subjects: Vec::with_capacity(emits.len()), ..Default::default() };
+    for emit in emits {
         let subject = emit_subject(emit, subj_root, stem);
         let payload = emit.to_payload();
-        let held = match ids {
+        let held = match &mut ids {
             None => outbox.publish_traced(&subject, payload, carried),
             Some(ids) => {
-                let (id, hash) = ids.id(n, &subject, &payload);
-                hashes.push(hash);
+                let (id, number, hash) = ids.next(&subject, &payload);
+                all.numbers.push(number);
+                all.hashes.push(hash);
                 let envelope = vejas_connector::Envelope { id: Some(id), ..Default::default() };
                 outbox.publish_with(&subject, payload, carried, &envelope)
             }
@@ -109,9 +131,9 @@ pub(crate) fn hold_alerts(
             outbox.rollback(first);
             return Err(format!("publish {subject}: {e}"));
         }
-        subjects.push(subject);
+        all.subjects.push(subject);
     }
-    Ok((subjects, hashes))
+    Ok(all)
 }
 
 /// The alerts of a run that the batch would not hold: none left, and each is a
@@ -213,7 +235,7 @@ pub(crate) fn publish_unprompted(
     let carried = hop.context();
     let start_nanos = metrics::now_nanos();
     let (subjects, mut lost) = match hold_alerts(outbox, emits, subj_root, stem, &carried, None) {
-        Ok((subjects, _)) => (subjects, None),
+        Ok(held) => (held.subjects, None),
         Err(error) => {
             park_run(js, unit, emits, subj_root, stem, &error, version, &carried)?;
             (Vec::new(), Some(error))
