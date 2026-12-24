@@ -16,6 +16,7 @@
 use std::fmt;
 
 use bytes::Bytes;
+use rskafka::chrono::DateTime;
 use rskafka::client::partition::FetchedRecord;
 use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use vejas_connector::envelope::{self, Envelope, MAX_BYTES, MAX_HEADERS, SHOWN_MAX};
@@ -150,7 +151,12 @@ impl Mapping<'_> {
             _ => None,
         };
         let (time, time_from_field) = match field {
-            Some(Some(time)) => (Some(time), true),
+            Some(Some((time, number))) => {
+                if number && time < SECONDS_BELOW {
+                    time_note = seconds_note(self.time_field.unwrap_or_default(), time);
+                }
+                (Some(time), true)
+            }
             found => {
                 if found.is_some() {
                     time_note = Some(format!("{} holds no time", self.time_field.unwrap_or_default()));
@@ -280,11 +286,24 @@ fn shown_bytes(name: &[u8]) -> String {
     said
 }
 
+/// What the hop says of a time that looks written in seconds.
+fn seconds_note(field: &str, ms: i64) -> Option<String> {
+    let day = DateTime::from_timestamp_millis(ms)?.date_naive();
+    Some(format!("{field} {ms} read as milliseconds: {day}"))
+}
+
+/// A time a field holds: in ms, and whether the value writes it as a number.
+pub(super) type FieldTime = (i64, bool);
+
+/// Under this, a number of ms is a day before March 1973, and more likely a
+/// time in seconds.
+const SECONDS_BELOW: i64 = 100_000_000_000;
+
 /// The time the top-level field `field` of a JSON object gives, in ms: an
 /// RFC 3339 string or epoch milliseconds, at 0 or after. None when the value
 /// is no JSON object or has no such field; `Some(None)` when the field holds
 /// no time. The value is read without building it, its other fields skipped.
-pub(super) fn field_time(value: &[u8], field: &str) -> Option<Option<i64>> {
+pub(super) fn field_time(value: &[u8], field: &str) -> Option<Option<FieldTime>> {
     let mut de = serde_json::Deserializer::from_slice(value);
     let found = Find(field).deserialize(&mut de).ok()?;
     de.end().ok()?;
@@ -294,14 +313,14 @@ pub(super) fn field_time(value: &[u8], field: &str) -> Option<Option<i64>> {
 struct Find<'f>(&'f str);
 
 impl<'de> DeserializeSeed<'de> for Find<'_> {
-    type Value = Option<Option<i64>>;
+    type Value = Option<Option<FieldTime>>;
     fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
         d.deserialize_any(self)
     }
 }
 
 impl<'de> Visitor<'de> for Find<'_> {
-    type Value = Option<Option<i64>>;
+    type Value = Option<Option<FieldTime>>;
     fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
         f.write_str("a JSON value")
     }
@@ -364,40 +383,40 @@ impl<'de> Visitor<'de> for Named<'_> {
 struct Time;
 
 impl<'de> DeserializeSeed<'de> for Time {
-    type Value = Option<i64>;
-    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Option<i64>, D::Error> {
+    type Value = Option<FieldTime>;
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Option<FieldTime>, D::Error> {
         d.deserialize_any(self)
     }
 }
 
 impl<'de> Visitor<'de> for Time {
-    type Value = Option<i64>;
+    type Value = Option<FieldTime>;
     fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
         f.write_str("a time")
     }
-    fn visit_str<E>(self, text: &str) -> Result<Option<i64>, E> {
-        Ok(envelope::rfc3339_millis(text).filter(|ms| *ms >= 0))
+    fn visit_str<E>(self, text: &str) -> Result<Option<FieldTime>, E> {
+        Ok(envelope::rfc3339_millis(text).filter(|ms| *ms >= 0).map(|ms| (ms, false)))
     }
-    fn visit_i64<E>(self, ms: i64) -> Result<Option<i64>, E> {
-        Ok((ms >= 0).then_some(ms))
+    fn visit_i64<E>(self, ms: i64) -> Result<Option<FieldTime>, E> {
+        Ok((ms >= 0).then_some((ms, true)))
     }
-    fn visit_u64<E>(self, ms: u64) -> Result<Option<i64>, E> {
-        Ok(i64::try_from(ms).ok())
+    fn visit_u64<E>(self, ms: u64) -> Result<Option<FieldTime>, E> {
+        Ok(i64::try_from(ms).ok().map(|ms| (ms, true)))
     }
-    fn visit_f64<E>(self, _: f64) -> Result<Option<i64>, E> {
+    fn visit_f64<E>(self, _: f64) -> Result<Option<FieldTime>, E> {
         Ok(None)
     }
-    fn visit_bool<E>(self, _: bool) -> Result<Option<i64>, E> {
+    fn visit_bool<E>(self, _: bool) -> Result<Option<FieldTime>, E> {
         Ok(None)
     }
-    fn visit_unit<E>(self) -> Result<Option<i64>, E> {
+    fn visit_unit<E>(self) -> Result<Option<FieldTime>, E> {
         Ok(None)
     }
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Option<i64>, A::Error> {
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Option<FieldTime>, A::Error> {
         while seq.next_element::<IgnoredAny>()?.is_some() {}
         Ok(None)
     }
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Option<i64>, A::Error> {
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Option<FieldTime>, A::Error> {
         while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
         Ok(None)
     }
@@ -689,6 +708,13 @@ mod tests {
         assert_eq!(at(r#"{"@timestamp":-5}"#).1, false);
         assert_eq!(at(r#"{"@timestamp":1.5e12}"#).1, false);
         // an escaped name is the name
-        assert_eq!(at(r#"{"@timestamp":7}"#), (Some(7), true, None));
+        let (time, from_field, note) = at(r#"{"@timestamp":7}"#);
+        assert_eq!((time, from_field), (Some(7), true));
+        assert_eq!(note.as_deref(), Some("@timestamp 7 read as milliseconds: 1970-01-01"));
+        // a number that looks written in seconds is read as ms, and said
+        let note = at(r#"{"@timestamp":1793980000}"#).2;
+        assert_eq!(note.as_deref(), Some("@timestamp 1793980000 read as milliseconds: 1970-01-21"));
+        assert_eq!(at(r#"{"@timestamp":100000000000}"#).2, None);
+        assert_eq!(at(r#"{"@timestamp":"1970-01-21T00:00:00Z"}"#).2, None);
     }
 }

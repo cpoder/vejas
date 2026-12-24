@@ -226,7 +226,7 @@ impl Ctx {
         sends: Sends,
         most: usize,
         most_bytes: usize,
-        deliver: impl FnMut(&[Taken], &dyn Fn() -> bool) -> (Vec<Settled>, Result<(), String>),
+        deliver: impl FnMut(&[Taken], &dyn Fn() -> bool, &InHand, &mut UntilTold) -> (Vec<Settled>, Result<(), String>),
     ) -> Result<(), String> {
         hold::of_a_sink(&self.config)?;
         let (js, durable, sub) = self.pull(subject)?;
@@ -245,7 +245,7 @@ impl Ctx {
         js: &bus::JetStream,
         durable: &str,
         rounds: impl FnMut(bool, usize) -> Result<R, String>,
-        mut deliver: impl FnMut(&[Taken], &dyn Fn() -> bool) -> (Vec<Settled>, Result<(), String>),
+        mut deliver: impl FnMut(&[Taken], &dyn Fn() -> bool, &InHand, &mut UntilTold) -> (Vec<Settled>, Result<(), String>),
     ) -> Result<(), String> {
         let delay = Pace::of(&self.config, None).delay;
         let hand = Hand::new(self, js, durable, subject, sends, None);
@@ -266,7 +266,8 @@ impl Ctx {
                     trace: &p.carried,
                 })
                 .collect();
-            let (settled, then) = deliver(&taken, &alive);
+            let mut until_told = None;
+            let (settled, then) = deliver(&taken, &alive, &hand.kept, &mut until_told);
             drop(taken);
             let latency = began.0.elapsed();
             let mut at = 0;
@@ -290,6 +291,11 @@ impl Ctx {
                 }
             }
             hand.give_back();
+            // a process that stops must not leave before the bus has read it
+            if until_told.is_some() && !hand.ctx.alive() {
+                let _ = hand.js.read_by_the_server();
+            }
+            drop(until_told);
             then
         })
     }
@@ -356,6 +362,11 @@ const MORE_WITHIN: Duration = Duration::from_millis(5);
 
 /// A message tried again in hand is said in the log once a minute at most.
 const SAY_EVERY: Duration = Duration::from_secs(60);
+
+/// What a delivery of [`Ctx::consume_batches`] has the loop hold until the
+/// bus is told what became of the messages: an [`InHand::busy`] guard, or what
+/// has the process wait for the unit.
+pub type UntilTold = Option<Box<dyn std::any::Any>>;
 
 /// One message of a batch, as a batching sink gets it ([`Ctx::consume_batches`]).
 pub struct Taken<'a> {
@@ -1201,7 +1212,7 @@ mod live {
                     sub.round_within(want, super::MORE_WITHIN)
                 }
             },
-            |taken, _| {
+            |taken, _, _, _| {
                 delivered.push(taken.len());
                 (taken.iter().map(|_| Settled::Sent(None)).collect(), Ok(()))
             },
@@ -1251,7 +1262,7 @@ mod live {
         let payloads = |taken: &[super::Taken]| -> Vec<String> { taken.iter().map(|t| text(t.data)).collect() };
         // the first run: two sent, two left, and the unit fails
         let mut first = Vec::new();
-        let failed = ctx.consume_batches("vx.t.in", Sends::Parts(Carries::ALL), 4, 1 << 20, |taken, _| {
+        let failed = ctx.consume_batches("vx.t.in", Sends::Parts(Carries::ALL), 4, 1 << 20, |taken, _, _, _| {
             first = payloads(taken);
             (vec![Settled::Sent(None), Settled::Sent(None), Settled::Left, Settled::Left], Err("the unit fails".to_string()))
         });
@@ -1262,7 +1273,7 @@ mod live {
         let seen = batches.clone();
         let again = ctx.clone();
         let consumer = std::thread::spawn(move || {
-            again.consume_batches("vx.t.in", Sends::Parts(Carries::ALL), 4, 1 << 20, |taken, _| {
+            again.consume_batches("vx.t.in", Sends::Parts(Carries::ALL), 4, 1 << 20, |taken, _, _, _| {
                 let payloads = payloads(taken);
                 let call = {
                     let mut seen = seen.lock().unwrap();
@@ -1394,7 +1405,7 @@ mod live {
                     let filter = format!("{root}.>");
                     let refused = |data: &[u8]| data == b"refused";
                     if batched {
-                        ctx.consume_batches(&filter, Sends::Body, 8, 1 << 20, |taken, _| {
+                        ctx.consume_batches(&filter, Sends::Body, 8, 1 << 20, |taken, _, _, _| {
                             let each = taken.iter().map(|t| match refused(t.data) {
                                 true => Settled::Failed(Failed::Lasting("no".into())),
                                 false => Settled::Sent(None),
@@ -1912,6 +1923,41 @@ mod live {
         })
         .unwrap();
         assert!(sent_at > Some(1), "at its delivery {sent_at:?}");
+    }
+
+    // While a call is under way and its unit says so, a stop of the runtime
+    // gives nothing back, and the bus hears that the messages are in progress.
+    #[test]
+    #[ignore]
+    fn a_busy_hand_is_not_given_back_at_a_stop() {
+        static RUNS: AtomicBool = AtomicBool::new(true);
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: the live tests run one at a time, and only they read it
+        unsafe { std::env::set_var("VEJAS_ACK_WAIT_SECS", "1") };
+        let server = Server::start();
+        let ctx = sink(&server, "busy_t", json!({}), &Arc::new(AtomicBool::new(true)), &Arc::default());
+        let js = ctx.jetstream().unwrap();
+        for n in 0..3 {
+            js.publish("vx.b.in", n.to_string()).unwrap();
+        }
+        let (_, _, sub) = ctx.pull("vx.b.in").unwrap();
+        let kept = InHand::while_runs(&RUNS);
+        for msg in sub.round_of(3).unwrap() {
+            kept.keep(msg.keeper(), msg.since());
+        }
+        let busy = kept.busy();
+        RUNS.store(false, Ordering::SeqCst);
+        let began = Instant::now();
+        while began.elapsed() < Duration::from_secs(3) {
+            assert_eq!(sub.round_of(3).unwrap().count(), 0, "after {:?}", began.elapsed());
+        }
+        drop(busy);
+        let mut again: Vec<String> = Vec::new();
+        let dropped = Instant::now();
+        while again.len() < 3 && dropped.elapsed() < Duration::from_secs(5) {
+            again.extend(sub.round_of(3).unwrap().map(|msg| text(&msg.data)));
+        }
+        assert_eq!(again, ["0", "1", "2"]);
     }
 
     // The bus gives messages again in the order in which it took them back,
@@ -2517,7 +2563,7 @@ mod tests {
             };
             let one_by_one = ctx.consume("vx.a", |_, _| -> Result<Option<String>, Failed> { Ok(None) });
             assert_eq!(one_by_one, Err(why.to_string()));
-            let batched = ctx.consume_batches("vx.a", crate::envelope::Sends::Body, 1, 1, |_, _| (Vec::new(), Ok(())));
+            let batched = ctx.consume_batches("vx.a", crate::envelope::Sends::Body, 1, 1, |_, _, _, _| (Vec::new(), Ok(())));
             assert_eq!(batched, Err(why.to_string()));
         }
     }
