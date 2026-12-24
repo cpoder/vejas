@@ -42,6 +42,7 @@ pub mod lease;
 pub mod offsets;
 pub mod pull;
 pub mod span;
+pub mod subject;
 pub mod trace;
 
 mod hop;

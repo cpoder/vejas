@@ -734,8 +734,8 @@ impl Batch {
     }
 
     fn hold(&mut self, subject: &str, headers: Option<HeaderMap>, payload: Bytes) -> Result<(), String> {
-        if subject.is_empty() || subject.contains([' ', '\t', '\r', '\n']) {
-            return Err(format!("invalid subject {subject:?}"));
+        if subject.is_empty() || subject.contains([' ', '\t', '\r', '\n']) || subject.len() > crate::subject::MAX_BYTES {
+            return Err(format!("invalid subject {}", crate::subject::shown(subject)));
         }
         // The server's limit covers the headers too.
         let size = payload.len() + headers.as_ref().map(headers_len).unwrap_or(0);
@@ -2184,6 +2184,9 @@ impl JetStream {
     }
 
     fn store(&self, subject: &str, headers: Option<HeaderMap>, bytes: Bytes) -> Result<u64, String> {
+        if subject.len() > crate::subject::MAX_BYTES {
+            return Err(format!("invalid subject {}", crate::subject::shown(subject)));
+        }
         self.store_answered(subject, headers, bytes).map(|stored| stored.sequence).map_err(|e| e.to_string())
     }
 
