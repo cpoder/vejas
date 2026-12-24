@@ -9,6 +9,7 @@ use vejas_connector::{answer_text, Carries, Envelope, Failed};
 use vejas_connector::offsets::{offset_get, offset_put, open_offset_store};
 
 use crate::bus;
+use crate::connectors::drivers::lines::{self, Line};
 use crate::connectors::process::{shell, Group};
 use crate::connectors::{Ctx, Driver};
 use crate::metrics::Kind;
@@ -19,6 +20,66 @@ use crate::metrics::Kind;
 // in-process arbitrary code). A connector is an external program in ANY
 // language; the runtime bridges it to the bus over stdio, so the program needs
 // no NATS client. Isolation is by process. See ADR-0011.
+
+/// What is said of a line that is named, in bytes, and what is read of it
+/// to mask that.
+const SHOWN: usize = 200;
+const READ_TO_SHOW: usize = 4096;
+
+/// The start of a line, for an error: masked as the record masks a text
+/// (ADR-0017), then cut. `cut`: `line` is already only its start.
+fn excerpt(line: &[u8], cut: bool) -> String {
+    let read = &line[..line.len().min(READ_TO_SHOW)];
+    let text = crate::record::shown().text(&String::from_utf8_lossy(read), cut || read.len() < line.len());
+    let mut end = text.len().min(SHOWN);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let more = if end < text.len() || cut || read.len() < line.len() { "…" } else { "" };
+    format!("{}{more}", &text[..end])
+}
+
+/// The lines of a source that are no record: each is a failure of the unit,
+/// and the log names the first one, then each power of two.
+#[derive(Default)]
+struct Skipped(u64);
+
+impl Skipped {
+    /// The record a line holds, with its JSON; None for a blank line and for
+    /// one that is skipped.
+    fn record<'l>(&mut self, ctx: &Ctx, subject: &str, line: &'l Line) -> Option<(&'l [u8], Value)> {
+        let why = match line {
+            Line::Long { size, start } => format!("of {size} bytes is too long, skipped: {}", excerpt(start, true)),
+            Line::Whole(line) => {
+                let line = line.trim_ascii();
+                if line.is_empty() {
+                    return None;
+                }
+                let read = std::str::from_utf8(line).map_err(|_| "is not UTF-8").and_then(|text| {
+                    serde_json::from_str(text).map_err(|_| "is not JSON")
+                });
+                match read {
+                    Ok(record) => return Some((line, record)),
+                    Err(why) => format!("{why}, skipped: {}", excerpt(line, false)),
+                }
+            }
+        };
+        self.0 += 1;
+        let why = format!("a line {why}");
+        if self.0.is_power_of_two() {
+            eprintln!("[{}] {why} ({} skipped so far)", ctx.name, self.0);
+        }
+        ctx.failed(subject, why);
+        None
+    }
+}
+
+/// The longest line a source reads whole: what the answer of a polled system
+/// may take, or the largest message the bus takes if that is more. A record
+/// between the two is refused by the bus, and is a dead letter.
+fn longest_line(js: &bus::JetStream) -> usize {
+    js.max_payload().max(8 << 20)
+}
 
 pub(super) struct ExecSource;
 impl Driver for ExecSource {
@@ -34,6 +95,8 @@ impl Driver for ExecSource {
         let interval = ctx.config.u64_or("INTERVAL_SECS", 10).max(1);
         let js = ctx.jetstream()?;
         eprintln!("[{}] exec-source: `{cmd}` every {interval}s -> {subject}", ctx.name);
+        let most = longest_line(&js);
+        let mut skipped = Skipped::default();
         let mut waited = interval * 1000; // fire immediately on start
         loop {
             if !ctx.alive() {
@@ -56,15 +119,10 @@ impl Driver for ExecSource {
                     eprintln!("[{}] exec: {err}", ctx.name);
                     ctx.failed(&subject, format!("exec: {err}"));
                 }
-                for line in out.stdout.split(|&b| b == b'\n') {
-                    let line = line.strip_suffix(b"\r").unwrap_or(line);
-                    if line.is_empty() {
-                        continue;
-                    }
-                    if serde_json::from_slice::<Value>(line).is_ok() {
+                let mut printed = &out.stdout[..];
+                while let Some(line) = lines::next(&mut printed, most).map_err(|e| e.to_string())? {
+                    if let Some((line, _)) = skipped.record(ctx, &subject, &line) {
                         let _ = ctx.publish(&js, &subject, line, None, Kind::Producer);
-                    } else {
-                        eprintln!("[{}] exec: non-JSON line skipped", ctx.name);
                     }
                 }
             }
@@ -201,9 +259,8 @@ impl Driver for ExecStreamSource {
         "Runs CMD as a long-running process and publishes each JSON line it streams on stdout to SUBJECT — line by line, with back-pressure (a bounded internal buffer; when the bus is slow the child's stdout blocks, so a burst can't overrun memory). For push sources like SAP IDoc inbound, Salesforce Bulk 2.0, and Kafka (wrap kcat). ENV = {\"KEY\": secret(\"…\")} is handed to the child's environment (secrets never touch argv). On child exit it restarts after RESTART_SECS. Optional offset RESUME (Kafka etc.): set OFFSET_KV to a key and the driver hands the child the last committed offset as $OFFSET at (re)start and commits each record's OFFSET_FIELD (default \"offset\") after publishing it — publish-before-commit, at-least-once, resume in OUR JetStream KV; OFFSET_START (default \"end\") is used on the first run. Config: CMD, SUBJECT, ENV (optional), RESTART_SECS (optional, default 2), OFFSET_KV/OFFSET_FIELD/OFFSET_START (optional)."
     }
     fn run(&self, ctx: &Ctx) -> Result<(), String> {
-        use std::io::{BufRead, BufReader};
         use std::process::Stdio;
-        use std::sync::mpsc::{sync_channel, RecvTimeoutError};
+        use std::sync::mpsc::RecvTimeoutError;
 
         let cmd = ctx.config.str("CMD").ok_or("CMD required")?;
         let subject = ctx.subject(&ctx.config.str("SUBJECT").ok_or("SUBJECT required")?)?;
@@ -229,6 +286,8 @@ impl Driver for ExecStreamSource {
         let commit_every =
             Duration::from_millis(ctx.config.u64_or("OFFSET_COMMIT_MS", 100).max(1));
         eprintln!("[{}] exec-stream-source: `{cmd}` -> {subject} (streaming)", ctx.name);
+        let most = longest_line(&js);
+        let mut skipped = Skipped::default();
 
         while ctx.alive() {
             // resume from the last committed offset (or OFFSET_START on first run)
@@ -248,22 +307,9 @@ impl Driver for ExecStreamSource {
             .map_err(|e| e.to_string())?;
             let stdout = child.child().stdout.take().ok_or("no child stdout")?;
 
-            // Bounded channel = back-pressure: when we stop consuming (slow bus),
-            // the reader blocks on send, the OS pipe fills, the child blocks on
-            // write. Memory stays bounded no matter how fast SAP pushes.
-            let (tx, rx) = sync_channel::<String>(64);
-            let reader = thread::spawn(move || {
-                for line in BufReader::new(stdout).lines() {
-                    match line {
-                        Ok(l) => {
-                            if tx.send(l).is_err() {
-                                break; // consumer gone
-                            }
-                        }
-                        Err(_) => break,
-                    }
-                }
-            });
+            // read a few lines ahead and no more: when the bus is slow the
+            // child blocks on its pipe, and memory stays bounded
+            let rx = lines::read_ahead(stdout, ctx.name.clone(), most);
 
             // per-run offset state: advanced in memory per record, flushed to KV on
             // the cadence below and at drain (never per record).
@@ -288,12 +334,8 @@ impl Driver for ExecStreamSource {
                 }
                 match rx.recv_timeout(Duration::from_millis(250)) {
                     Ok(line) => {
-                        let line = line.trim();
-                        if line.is_empty() {
-                            continue;
-                        }
-                        if let Ok(rec) = serde_json::from_str::<Value>(line) {
-                            match ctx.publish(&js, &subject, line.as_bytes(), None, Kind::Producer).1 {
+                        if let Some((line, rec)) = skipped.record(ctx, &subject, &line) {
+                            match ctx.publish(&js, &subject, line, None, Kind::Producer).1 {
                                 Ok(_) => {
                                     // publish-before-commit: advance the offset in
                                     // MEMORY only after the record is on the bus; the
@@ -310,8 +352,6 @@ impl Driver for ExecStreamSource {
                                 // ctx.publish recorded the failure
                                 Err(_) => {}
                             }
-                        } else {
-                            eprintln!("[{}] stream: non-JSON line skipped", ctx.name);
                         }
                     }
                     Err(RecvTimeoutError::Timeout) => continue,
@@ -326,7 +366,6 @@ impl Driver for ExecStreamSource {
                 }
             }
 
-            let _ = reader.join();
             let status = child.wait();
             if !ctx.alive() {
                 return Ok(());
@@ -532,6 +571,19 @@ mod tests {
         // the variable is named, never its value
         let why = refused(serde_json::json!({"ENV": {"USER": "u", "PASS": "S3CRET\u{0}"}}));
         assert_eq!(why, "ENV sets PASS to a value that holds a NUL byte");
+    }
+
+    #[test]
+    fn what_is_said_of_a_line_is_masked_and_short() {
+        let said = excerpt(br#"{"password":"hunter2-hunter2","name":"a"}"#, false);
+        assert!(!said.contains("hunter2") && said.contains("name"), "{said}");
+        // a line that ends in the middle of its JSON, and one that is no JSON
+        for line in [&br#"{"password":"hunter2-hunter2","na"#[..], &b"login failed: password=hunter2-hunter2"[..]] {
+            let said = excerpt(line, true);
+            assert!(!said.contains("hunter2"), "{said}");
+        }
+        let said = excerpt("é".repeat(5_000).as_bytes(), false);
+        assert_eq!(said, format!("{}…", "é".repeat(100)));
     }
 
     #[test]
