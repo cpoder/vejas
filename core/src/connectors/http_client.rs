@@ -1219,9 +1219,10 @@ mod tests {
             other => panic!("{url}: {other:?}"),
         };
         // nothing listens there
-        let gone = system(&[]);
-        assert!(down(&gone).starts_with("no connection: 127.0.0.1"));
-        assert!(down("http://nobody.invalid/").starts_with("no connection: "));
+        let gone = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        assert!(down(&format!("http://{gone}/orders")).starts_with("no connection: 127.0.0.1"));
+        // a name that no resolver takes: a label has 63 letters at most
+        assert!(down(&format!("http://{}.example/", "a".repeat(64))).starts_with("no connection: "));
         // what listens there speaks no TLS, or hangs up at the first word
         for answer in ["HTTP/1.1 400 Bad Request\r\n\r\n", ""] {
             assert!(down(&system(&[answer]).replace("http:", "https:")).starts_with("no connection: "), "{answer:?}");

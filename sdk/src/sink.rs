@@ -1631,7 +1631,9 @@ mod live {
         kept.give_back();
         assert_eq!(sub.round_of(3).unwrap().count(), 0, "no nak: they come after the ack wait");
         js.publish("vx.a.in", "3").unwrap();
-        assert_eq!(sub.round_of(1).unwrap().map(|msg| text(&msg.data)).collect::<Vec<_>>(), ["3"]);
+        let other: Vec<_> = sub.round_of(1).unwrap().collect();
+        assert_eq!(text(&other[0].data), "3");
+        other[0].ack().unwrap();
         // let go, after two that the bus is asked for behind them
         let mut again = Vec::new();
         while again.len() < 3 && began.elapsed() < Duration::from_secs(10) {
