@@ -21,7 +21,11 @@ pub(crate) fn tools_in(root: &Path, read: impl Fn(&Path) -> Result<Arc<versions:
     let mut refused = BTreeMap::new();
     // by the name as a client that ignores case reads it
     let mut by_name: BTreeMap<String, Vec<(String, String, String)>> = BTreeMap::new();
-    for (path, pkg) in serving_files(root) {
+    let mut files = serving_files(root);
+    // a file whose route another keeps is refused, and serves no tool
+    let not_routed = routes_of(&files, &read).1;
+    files.retain(|(path, _)| !not_routed.contains_key(path));
+    for (path, pkg) in files {
         let Ok(flow) = read(&path) else { continue };
         let Ok(prog) = &flow.prog else { continue };
         let Some(desc) = prog.tool.clone() else { continue };

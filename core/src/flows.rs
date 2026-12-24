@@ -87,6 +87,22 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
             for warning in &prog.warnings {
                 eprintln!("[vejas] {}: {warning}", handle.spec.name);
             }
+            // Another file keeps this flow's route: it does not run, and a
+            // reload starts it again once that has changed (`reload_now`).
+            if prog.api.is_some() {
+                let refusals = route_refusals(&root).inspect_err(|_| unread = true)?;
+                if let Some(why) = refusals.get(&handle.spec.path) {
+                    eprintln!("[vejas] {}: {why}", handle.spec.name);
+                    set_state(&handle, |st| {
+                        st.status = "failed".into();
+                        st.last_error = Some(why.clone());
+                    });
+                    while RUNNING.load(Ordering::SeqCst) && !handle.stop.load(Ordering::SeqCst) {
+                        thread::sleep(Duration::from_millis(200));
+                    }
+                    return Ok(());
+                }
+            }
             // A flow that reads `unreadable` runs the messages that are not JSON
             // too; for the others they are dead letters (ADR-0039).
             let takes_unreadable = prog.reads_var("unreadable");

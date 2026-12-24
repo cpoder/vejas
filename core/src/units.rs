@@ -1293,9 +1293,17 @@ pub(crate) fn reload_now(registry: &Registry, root: &Path) -> Counts {
     for why in refused {
         eprintln!("[vejas] {why}");
     }
+    // Routes that another file keeps: a flow refuses its own as it starts
+    // (`supervise_vjs`), so one whose answer changed starts again. A service
+    // is no unit, and is named here.
+    let routes = route_refusals(root).unwrap_or_default();
+    for (path, why) in routes.iter().filter(|(path, _)| wanted.values().all(|spec| spec.path != **path)) {
+        eprintln!("[vejas] {}: {why}", unit_rel(root, path).unwrap_or_default());
+    }
     let mut started = 0;
     let mut stopped = 0;
-    let current: HashMap<String, (bool, u64)> = {
+    // of each unit: whether it is stopped, its file's time, and the route refusal it shows
+    let current: HashMap<String, (bool, u64, Option<String>)> = {
         let reg = registry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         for (name, handle) in reg.iter() {
             if !wanted.contains_key(name) && !handle.stop.load(Ordering::SeqCst) {
@@ -1304,7 +1312,11 @@ pub(crate) fn reload_now(registry: &Registry, root: &Path) -> Counts {
             }
         }
         reg.iter()
-            .map(|(n, h)| (n.clone(), (h.stop.load(Ordering::SeqCst), h.spec.mtime)))
+            .map(|(n, h)| {
+                let state = h.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let refused = state.last_error.clone().filter(|why| why.starts_with("its route, "));
+                (n.clone(), (h.stop.load(Ordering::SeqCst), h.spec.mtime, refused))
+            })
             .collect()
     };
     // Every run this reload replaces is told to stop before any unit starts:
@@ -1338,8 +1350,8 @@ pub(crate) fn reload_now(registry: &Registry, root: &Path) -> Counts {
         }
         let restart = match current.get(name) {
             None => true,
-            Some((true, _)) => true,
-            Some((false, old_mtime)) if *old_mtime != spec.mtime => {
+            Some((true, ..)) => true,
+            Some((false, old_mtime, refused)) if *old_mtime != spec.mtime || refused.as_ref() != routes.get(&spec.path) => {
                 if let Some(handle) = registry.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(name) {
                     handle.stop.store(true, Ordering::SeqCst);
                 }

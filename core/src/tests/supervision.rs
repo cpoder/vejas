@@ -576,3 +576,56 @@ fn a_package_that_does_not_run_serves_nothing() {
     }
     let _ = fs::remove_dir_all(&root);
 }
+
+/// A literal wins over a parameter, from the left; of two files with one
+/// verb and one shape, the first keeps the route and the other is refused.
+#[test]
+fn one_route_has_one_flow() {
+    let root = std::env::temp_dir().join(format!("vejas-routes-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let write = |file: &str, src: &str| {
+        let path = root.join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, src).unwrap();
+    };
+    let api = |route: &str| format!("api \"{route}\"\ntool \"t\"\nrespond 200, {{}}\n");
+    write("flows/a_user.vjs", &api("GET /users/{id}"));
+    write("flows/b_search.vjs", &api("GET /users/search"));
+    write("flows/c_again.vjs", &api("GET /users/{uid}"));
+    write("flows/d_delete.vjs", &api("DELETE /users/{uid}"));
+    write("flows/e_left.vjs", &api("GET /{y}/b/c"));
+    write("flows/f_right.vjs", &api("GET /a/{x}/c"));
+    write("packages/pkg/flows/g.vjs", &api("GET /users/search"));
+    write("services/h.vjs", "api \"POST /quiet\"\nx = 1\n");
+    let served = |method: &str, rel: &str| {
+        let found = match_api_route(&root, method, rel).unwrap();
+        found.map(|(file, params, _)| (Path::new(&file).file_stem().unwrap().to_string_lossy().into_owned(), params.len()))
+    };
+    assert_eq!(served("GET", "users/search"), Some(("b_search".into(), 0)));
+    assert_eq!(served("GET", "users/7"), Some(("a_user".into(), 1)));
+    assert_eq!(served("DELETE", "users/search"), Some(("d_delete".into(), 1)));
+    assert_eq!(served("GET", "a/b/c"), Some(("f_right".into(), 1)));
+    assert_eq!(served("GET", "z/b/c"), Some(("e_left".into(), 1)));
+    let refused: Vec<(String, String)> = route_refusals(&root)
+        .unwrap()
+        .into_iter()
+        .map(|(path, why)| (unit_rel(&root, &path).unwrap(), why))
+        .collect();
+    let want = |file: &str, why: &str| (file.to_string(), why.to_string());
+    assert_eq!(
+        refused,
+        [
+            want("flows/c_again.vjs", "its route, GET /users/{uid}, is that of flow:a_user"),
+            want("packages/pkg/flows/g.vjs", "its route, GET /users/search, is that of flow:b_search"),
+        ]
+    );
+    assert_eq!(flow_tools(&root).unwrap().0.len(), 5);
+    let doc = openapi_json(&root).unwrap();
+    assert_eq!(doc["paths"]["/users/{id}"]["get"]["operationId"], "a_user");
+    assert!(doc["paths"]["/users/{uid}"]["get"].is_null());
+    assert_eq!(doc["paths"]["/users/search"]["get"]["operationId"], "b_search");
+    // a flow with no `respond` answers 202
+    let responses = &doc["paths"]["/quiet"]["post"]["responses"];
+    assert!(responses["200"].is_null() && !responses["202"].is_null(), "{responses}");
+    let _ = fs::remove_dir_all(&root);
+}
