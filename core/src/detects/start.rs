@@ -46,7 +46,7 @@ pub(super) fn restore(
         // The snapshot's own header, when it is read: its holder may have
         // stored it again since it was listed.
         (stand, snapshot_stream) = match &read {
-            Ok(Some(snap)) => (Some(Stand::at(snap.era, snap.seq, snap.stored)), snap.stream_created),
+            Ok(Some(snap)) => (Some(Stand::at(snap.era, snap.seq, snap.stored).looked_to(snap.looked)), snap.stream_created),
             _ => (Some(Stand::at(head.at.era, head.at.seq, head.stored)), head.at.stream_created),
         };
         match read {
@@ -149,6 +149,23 @@ pub(super) fn stored_at(js: &bus::JetStream, stream: &str, seq: u64) -> Result<O
     Ok(found.filter(|_| seq > 0))
 }
 
+/// Say, and count, what the stream let go before the unit, which stands at
+/// `stand`, read it. False when it let nothing go.
+pub(super) fn say_aged_out(name: &str, stream: &str, stand: &Stand, now: &bus::StreamState) -> bool {
+    let went = aged_out(stand.read_to(), now.first_seq);
+    if went > 0 {
+        eprintln!(
+            "[vejas] {name}: the bus stream {stream} holds nothing from seq {} to {} any more, by age, by size or by \
+             a purge: what the unit had to read there, if anything, it did not read; it goes on from seq {}",
+            stand.read_to() + 1,
+            now.first_seq - 1,
+            now.first_seq
+        );
+        metrics::add_aged_out(name, went);
+    }
+    went > 0
+}
+
 /// Find where the unit stands: at the snapshot that decides, else where its
 /// readers got to, else before the stream's first message. Then ask the
 /// stream what it holds there ([`ground`]). What the unit cannot read any
@@ -179,39 +196,14 @@ fn place(
     // leaves its consumer to tell it, and what was read before it is not
     // read again.
     let floor = theirs.iter().map(|c| c.floor).max().filter(|&floor| floor > 0 && !from.restored);
-    let of_now = |created: Option<i64>| created.is_none() || now.created.is_none() || created == now.created;
-    let (stand, created) = match (from.stand, floor) {
-        (Some(stand), floor) if floor.is_none_or(|floor| of_now(from.snapshot_stream) && floor <= stand.seq) => {
-            (stand, from.snapshot_stream)
-        }
-        (stand, Some(floor)) => {
-            let era = stand.filter(|_| of_now(from.snapshot_stream)).map_or(0, |stand| stand.era);
-            (Stand::at(era, floor, None), now.created)
-        }
-        // it never ran: it begins at the stream's first message
-        (_, None) => (Stand::at(0, now.first_seq.saturating_sub(1), None), now.created),
-    };
+    let (stand, created) = begins(from.stand, from.snapshot_stream, floor, &now);
     let found = stored_at(js, stream, stand.seq)?;
     let stand = match ground(&stand, created, &now, found) {
         Ground::Same => {
-            // A consumer that stopped where the unit stands and looked
-            // further found nothing of the unit's there: what goes on the
-            // stream for others is no loss of a unit that is quiet.
-            let looked = theirs.iter().filter(|c| c.floor <= stand.seq).map(|c| c.looked).fold(stand.seq, u64::max);
-            match aged_out(looked, now.first_seq) {
-                0 => stand.stored_at(found),
-                went => {
-                    let first = now.first_seq;
-                    eprintln!(
-                        "[vejas] {name}: the bus stream {stream} holds nothing from seq {} to {} any more, by age, by size \
-                         or by a purge: what the unit had to read there, if anything, it did not read; it goes on from \
-                         seq {first}",
-                        looked + 1,
-                        first - 1
-                    );
-                    metrics::add_aged_out(name, went);
-                    stand.moved_to(first - 1, None)
-                }
+            if say_aged_out(name, stream, &stand, &now) {
+                stand.moved_to(now.first_seq - 1, None)
+            } else {
+                stand.stored_at(found)
             }
         }
         // A snapshot names the stream its sequence is of. When another

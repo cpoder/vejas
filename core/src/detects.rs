@@ -38,6 +38,9 @@ pub(crate) struct Alerted {
     emits: std::ops::Range<usize>,
     /// Where its alerts went that the batch held.
     subjects: Vec<String>,
+    /// What their ids start with, and each one's hash (ADR-0043).
+    ids: Option<String>,
+    hashes: Vec<u64>,
     /// Its alerts the batch could not hold, already dead letters.
     parked: Vec<String>,
     hop: trace::Hop,
@@ -46,27 +49,69 @@ pub(crate) struct Alerted {
     observing: bool,
 }
 
-/// Hold the alerts of one run of a detect unit in the batch. They leave all
-/// together or not at all (ADR-0032): the first one the batch will not hold, a
-/// payload over the server's limit, takes the others back out, and is the error.
+/// What names the alerts that a message raised (ADR-0043, point 1). A unit
+/// that starts again from its last snapshot reads the message again and raises
+/// them again, under the same ids: the stream drops the copies it holds.
+pub(crate) struct AlertIds<'a> {
+    /// `<stream>:<sequence>` of the message: the id of its alert at `n` is
+    /// `<message>:<n>:<unit>:<hash>` ([`record::emit_id`]).
+    pub(crate) message: String,
+    /// When the stream stored it, which the hash holds: a server back without
+    /// its last writes gives their sequences to other messages, whose alerts
+    /// are no copies.
+    pub(crate) stored: Option<i64>,
+    pub(crate) unit: &'a str,
+}
+
+impl<'a> AlertIds<'a> {
+    /// None with emit ids off, or no stream sequence.
+    fn of(msg: &bus::Message, stream: &str, unit: &'a str) -> Option<AlertIds<'a>> {
+        let delivery = emit_ids_on().then(|| msg.delivery()).flatten()?;
+        Some(AlertIds { message: format!("{stream}:{}", delivery.message()), stored: delivery.stored, unit })
+    }
+
+    /// The id of the alert at place `n`, and its hash.
+    pub(crate) fn id(&self, n: usize, subject: &str, payload: &[u8]) -> (String, u64) {
+        let hash = emit_hash(subject, payload, None, self.stored);
+        (record::emit_id(&self.message, n, self.unit, hash), hash)
+    }
+}
+
+/// Hold the alerts of one run of a detect unit in the batch, under their
+/// `ids` when a message raised them. They leave all together or not at all
+/// (ADR-0032): the first one the batch will not hold, a payload over the
+/// server's limit, takes the others back out, and is the error. Gives back
+/// their subjects, and their hashes when they have ids.
 pub(crate) fn hold_alerts(
     outbox: &mut bus::Batch,
     emits: &[varpulis_engine::Emit],
     subj_root: &str,
     stem: &str,
     carried: &trace::Context,
-) -> Result<Vec<String>, String> {
+    ids: Option<&AlertIds>,
+) -> Result<(Vec<String>, Vec<u64>), String> {
     let first = outbox.held();
     let mut subjects = Vec::with_capacity(emits.len());
-    for emit in emits {
+    let mut hashes = Vec::new();
+    for (n, emit) in emits.iter().enumerate() {
         let subject = emit_subject(emit, subj_root, stem);
-        if let Err(e) = outbox.publish_traced(&subject, emit.to_payload(), carried) {
+        let payload = emit.to_payload();
+        let held = match ids {
+            None => outbox.publish_traced(&subject, payload, carried),
+            Some(ids) => {
+                let (id, hash) = ids.id(n, &subject, &payload);
+                hashes.push(hash);
+                let envelope = vejas_connector::Envelope { id: Some(id), ..Default::default() };
+                outbox.publish_with(&subject, payload, carried, &envelope)
+            }
+        };
+        if let Err(e) = held {
             outbox.rollback(first);
             return Err(format!("publish {subject}: {e}"));
         }
         subjects.push(subject);
     }
-    Ok(subjects)
+    Ok((subjects, hashes))
 }
 
 /// The alerts of a run that the batch would not hold: none left, and each is a
@@ -96,11 +141,13 @@ pub(crate) fn park_run(
 /// taken in must not come back to it, where it would count twice, so an alert
 /// is never sent again by delivering its message again. One the stream refuses
 /// is a dead letter of its own (ADR-0015), whose replay publishes it where it
-/// was going, and its message is acked. Gives back those, as their place in the
-/// batch and the refusal. An error means the batch is not confirmed, or a
-/// refused alert could not be kept: the unit starts again, with a new engine,
-/// and its messages come back to it. A unit with a snapshot replays from it and
-/// sends the alerts again (at least once, ADR-0031); one whose program keeps
+/// was going, and its message is acked. One the stream dropped for a copy of
+/// one it holds is stored: an earlier run of its message raised it. An error
+/// means the batch is not confirmed, or a refused alert could not be kept: the
+/// unit starts again, with a new engine, and its messages come back to it. A
+/// unit with a snapshot replays from it and sends the alerts again, under the
+/// ids they had (ADR-0043): the stream drops those it stored within its
+/// duplicate window (at least once past it, ADR-0031). One whose program keeps
 /// state without a store starts empty, as after any crash.
 pub(crate) fn confirm_alerts(
     outbox: &mut bus::Batch,
@@ -108,12 +155,12 @@ pub(crate) fn confirm_alerts(
     unit: &str,
     version: &str,
     trace_of: impl Fn(usize) -> Option<trace::Context>,
-) -> Result<Vec<(usize, String)>, String> {
-    let refused = outbox
-        .confirm_each()
+) -> Result<Confirmed, String> {
+    let answered = outbox
+        .confirm_answered()
         .map_err(|e| format!("flush before ack failed: {e} (the unit starts again)"))?;
-    let mut parked = Vec::with_capacity(refused.len());
-    for r in refused {
+    let mut parked = Vec::with_capacity(answered.refused.len());
+    for r in answered.refused {
         let error = format!("publish {}: {}", r.subject, r.error);
         connectors::emit_to_dlq(js, unit, &r.subject, &error, &r.payload, version, trace_of(r.index).as_ref(), &Default::default())
             .map_err(|de| format!("{error}, and its dead letter failed: {de} (the unit starts again)"))?;
@@ -121,7 +168,19 @@ pub(crate) fn confirm_alerts(
         eprintln!("[vejas] {unit}: {error}: the alert is a dead letter");
         parked.push((r.index, error));
     }
-    Ok(parked)
+    if !answered.duplicates.is_empty() {
+        metrics::inc_emit_duplicates(unit, answered.duplicates.len() as u64);
+    }
+    Ok(Confirmed { parked, duplicates: answered.duplicates })
+}
+
+/// The alerts of a confirmed batch that the stream did not store now, by their
+/// place in the batch.
+pub(crate) struct Confirmed {
+    /// Those it refused, each a dead letter, with the refusal.
+    parked: Vec<(usize, String)>,
+    /// Those it holds already, by their id (ADR-0043).
+    duplicates: Vec<usize>,
 }
 
 /// Where a detect unit publishes an emit: the subject its `.to()` names, else
@@ -137,8 +196,8 @@ pub(crate) fn emit_subject(emit: &varpulis_engine::Emit, subj_root: &str, stem: 
 /// windows that time closed on quiet sources (a tick), or the timers that came
 /// due (`timer`). Each such run starts a trace of its own, and its alerts take
 /// the path of an event's: held, confirmed, a dead letter when refused. There
-/// is no message to ack, so a crash before the next snapshot replays and emits
-/// them again.
+/// is no message to ack, and none to name them by, so a crash before the next
+/// snapshot emits them again, and the stream stores them again.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn publish_unprompted(
     outbox: &mut bus::Batch,
@@ -153,8 +212,8 @@ pub(crate) fn publish_unprompted(
     let hop = trace::Hop::begin(None);
     let carried = hop.context();
     let start_nanos = metrics::now_nanos();
-    let (subjects, mut lost) = match hold_alerts(outbox, emits, subj_root, stem, &carried) {
-        Ok(subjects) => (subjects, None),
+    let (subjects, mut lost) = match hold_alerts(outbox, emits, subj_root, stem, &carried, None) {
+        Ok((subjects, _)) => (subjects, None),
         Err(error) => {
             park_run(js, unit, emits, subj_root, stem, &error, version, &carried)?;
             (Vec::new(), Some(error))
@@ -162,10 +221,10 @@ pub(crate) fn publish_unprompted(
     };
     // No message to deliver again stands behind them: see `confirm_alerts`.
     let confirmed = confirm_alerts(outbox, js, unit, version, |_| Some(carried.clone()));
-    let dead = lost.is_some() || confirmed.as_ref().is_ok_and(|parked| !parked.is_empty());
+    let dead = lost.is_some() || confirmed.as_ref().is_ok_and(|c| !c.parked.is_empty());
     match &confirmed {
-        Ok(parked) => {
-            if let Some((_, e)) = parked.first() {
+        Ok(confirmed) => {
+            if let Some((_, e)) = confirmed.parked.first() {
                 lost.get_or_insert(e.clone());
             }
         }
@@ -617,6 +676,7 @@ fn snapshot_unit(
         stream_created,
         stored: stand.stored,
         era: stand.era,
+        looked: stand.read_to(),
         state,
     };
     connectors::snapshot_put(&store.objects, &store.object, &snap)?;
@@ -650,8 +710,6 @@ pub(crate) struct UnitConsumer {
     pub(crate) holding: Option<String>,
     /// The stream sequence it acked everything up to (`bus::consumer_floor`).
     pub(crate) floor: u64,
-    /// How far it looked for the unit's messages (`bus::consumer_looked`).
-    looked: u64,
     /// When the server made it.
     created: Option<std::time::SystemTime>,
 }
@@ -673,7 +731,6 @@ pub(crate) fn unit_consumers(all: &[Value], unit: &str, durable: &str) -> Vec<Un
                 name: name.to_string(),
                 holding: metadata["vejas_term"].as_str().map(str::to_string),
                 floor: bus::consumer_floor(c),
-                looked: bus::consumer_looked(c),
                 created: bus::consumer_created(c),
             })
         })

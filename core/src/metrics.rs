@@ -349,8 +349,9 @@ pub fn inc_dead_letter(unit: &str) {
     map.entry(unit.to_string()).or_default().dead += 1;
 }
 
-/// Emits of a flow's run that the stream dropped for a duplicate of one it
-/// holds, by their id (ADR-0043): a redelivery ran again what was stored.
+/// Emits of a flow's run, or alerts of a detect unit, that the stream dropped
+/// for a duplicate of one it holds, by their id (ADR-0043): a redelivery, or a
+/// replay after a snapshot, ran again what was stored.
 pub fn inc_emit_duplicates(unit: &str, n: u64) {
     let mut map = units();
     map.entry(unit.to_string()).or_default().duplicates += n;
@@ -607,9 +608,9 @@ pub fn render(gauges: &[(String, String, u64)]) -> String {
         ));
     }
 
-    out.push_str("# HELP vejas_emit_duplicates_total Emits of a flow the stream dropped for a duplicate of one it holds, by their id (ADR-0043).\n");
+    out.push_str("# HELP vejas_emit_duplicates_total Emits of a flow, or alerts of a detect unit, that the stream dropped for a duplicate of one it holds, by their id (ADR-0043).\n");
     out.push_str("# TYPE vejas_emit_duplicates_total counter\n");
-    for (unit, u) in map.iter().filter(|(unit, _)| unit.starts_with("flow:")) {
+    for (unit, u) in map.iter().filter(|(unit, u)| unit.starts_with("flow:") || u.detect) {
         out.push_str(&format!("vejas_emit_duplicates_total{{flow=\"{}\"}} {}\n", esc(unit), u.duplicates));
     }
 

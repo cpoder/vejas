@@ -11,7 +11,8 @@ pub(crate) enum Ended {
 }
 
 /// The snapshot an attempt takes as it ends, `why`, for a unit that owes one:
-/// where its engine stands, so that the next start replays none of it. The
+/// where its engine stands, so that the next start replays none of it, and
+/// how far it read the stream, for the next start to count from. The
 /// letters that wait are tried once more first. It says on the log what it
 /// did, and why it took none: a message waits for its dead letter, which a
 /// snapshot past it would skip; the connection to the bus is down, which the
@@ -26,7 +27,11 @@ pub(super) fn snapshot_as_it_ends(
     why: &str,
 ) {
     let name = &unit.handle.spec.name;
-    if unit.store.is_none() || !at.owed() {
+    if unit.store.is_none() {
+        return;
+    }
+    at.look(unit, begun, true);
+    if !at.owed() {
         return;
     }
     let none = |what: String| {

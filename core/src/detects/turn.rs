@@ -20,7 +20,13 @@ pub(super) struct Books {
     pub(super) last_try: Instant,
     /// How many the store refused since the last it took.
     pub(super) refused: u32,
+    /// When the unit last asked how far it read the stream ([`Books::look`]).
+    last_look: Instant,
 }
+
+/// How many snapshot cadences pass between two looks at how far the unit read
+/// the stream: a minute, at five seconds each.
+const LOOK_EVERY: u32 = 12;
 
 impl Books {
     fn new(begun: &Begun) -> Self {
@@ -31,6 +37,7 @@ impl Books {
             letters: Letters::default(),
             last_try: Instant::now(),
             refused: 0,
+            last_look: Instant::now(),
         }
     }
 
@@ -43,6 +50,33 @@ impl Books {
     /// A snapshot is owed: the state moved since the last one.
     pub(super) fn owed(&self) -> bool {
         self.moved || self.messages > 0
+    }
+
+    /// Ask how far the unit read the stream, which its snapshots say: a start
+    /// counts from there what the stream let go meanwhile. The stream says
+    /// first where it ends, then the consumer whether it holds anything
+    /// more. While the attempt runs, it is worth a snapshot only once more
+    /// than half of the stream came after what the last look found: a unit
+    /// that is quiet takes few. A unit that is so far behind that the stream
+    /// let go of what it had to read says so then.
+    pub(super) fn look(&mut self, unit: &Attempt, begun: &Begun, ends: bool) {
+        let Attempt { handle, nc, js, stream, consumes, .. } = *unit;
+        self.last_look = Instant::now();
+        if !consumes || !nc.connected() {
+            return;
+        }
+        let Ok(now) = js.stream_state(stream) else { return };
+        if !ends && !self.stand.is_old(&now) {
+            return;
+        }
+        let Ok(consumer) = js.consumer_info(stream, &begun.consumer) else { return };
+        let read_to = self.stand.read_to();
+        if all_read(&consumer, self.letters.len()) {
+            self.stand = self.stand.looked_to(now.last_seq);
+        } else if say_aged_out(&handle.spec.name, stream, &self.stand, &now) {
+            self.stand = self.stand.looked_to(now.first_seq - 1);
+        }
+        self.moved |= self.stand.read_to() > read_to;
     }
 
     /// Take a snapshot where the engine stands. The second one in a row that
@@ -304,6 +338,9 @@ pub(super) fn turns(
         }
         if !lease_lost() {
             at.letters.write_due(unit, begun, guard);
+        }
+        if stateful && at.last_look.elapsed() >= snapshot_every.saturating_mul(LOOK_EVERY) {
+            at.look(unit, begun, false);
         }
         // Whatever the turn did, a snapshot is taken here once one is due:
         // after a batch, a timer, an alert that silence raised, or nothing

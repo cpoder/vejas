@@ -239,6 +239,81 @@ fn a_messages_headers_give_its_time_in_the_order_of_adr_0044() {
     assert_eq!(time_hint(Some(&i64::MAX.to_string()), Some("field")), TimeHint::None);
 }
 
+/// An alert's id (ADR-0043): the same for the alert raised again, another for
+/// any other alert.
+#[test]
+fn an_alert_is_named_by_its_message_its_place_and_what_it_says() {
+    let of = |seq: u64, stored: i64| AlertIds { message: format!("VEJAS:{seq}"), stored: Some(stored), unit: "detect:pairs" };
+    let says = br#"{"id":"a"}"#;
+    let id = |of: AlertIds, n: usize, subject: &str, payload: &[u8]| of.id(n, subject, payload).0;
+    let first = id(of(41, 1_000), 0, "vx.o", says);
+    assert_eq!(first, "VEJAS:41:0:detect:pairs:e0d75a429916e96a");
+    for (other, why) in [
+        (id(of(41, 1_000), 1, "vx.o", says), "a second alert of the message that says the same"),
+        (id(of(42, 1_000), 0, "vx.o", says), "an alert of another message that says the same"),
+        (id(of(41, 2_000), 0, "vx.o", says), "a message that the stream gave the same sequence later"),
+        (id(of(41, 1_000), 0, "vx.o", br#"{"id":"b"}"#), "an alert that says something else"),
+        (id(of(41, 1_000), 0, "vx.p", says), "an alert for another subject"),
+    ] {
+        assert_ne!(first, other, "{why}");
+    }
+    // a flow's emit, whose hash holds no stored time, keeps the id it had
+    assert_eq!(emit_hash("vx.o", says, None, None), 0xe307e04e910ba36e);
+}
+
+/// What that id rests on: a message read again after a snapshot raises the
+/// alerts it raised, the same bytes in the same order, however many keys the
+/// engine holds.
+#[test]
+fn a_message_read_again_after_a_snapshot_raises_the_same_alerts_in_the_same_order() {
+    const RULES: &str = "event Order:\n    id: str\n    shop: str\n\nevent Ack:\n    id: str\n\n\
+            stream PerShop = Order\n    .partition_by(shop)\n    .window(1m)\n    .aggregate(shop: last(shop), n: count())\n    .emit(shop: shop, n: n)\n\n\
+            pattern Unacked =\n    Order as o\n    -> NOT Ack where id == o.id\n    within 2m\n    partition by id\n\n\
+            stream Late = Unacked\n    .emit(late: o.id)\n\n\
+            stream Acked = Order as o\n    -> Ack where id == o.id as a\n    .within(10m)\n    .emit(acked: a.id)\n";
+    // 120 orders over 40 shops, ten at each instant, 30 of them twice; an ack
+    // for every third id; an order an hour later, which ends every window at
+    // once, and an ack, which ends every wait
+    let t0 = 1_790_000_000_000i64;
+    let order = |id: String, shop: usize| json!({"id": id, "shop": format!("s{shop}")}).to_string();
+    let mut messages: Vec<(&str, String, i64)> = (0..120)
+        .map(|i| ("Order", order(format!("o{}", i % 90), i % 40), t0 + (i as i64 / 10) * 100))
+        .collect();
+    messages.extend((0..90).step_by(3).map(|i| ("Ack", json!({"id": format!("o{i}")}).to_string(), t0 + 30_000)));
+    messages.push(("Order", order("last".into(), 0), t0 + 3_600_000));
+    messages.push(("Ack", json!({"id": "none"}).to_string(), t0 + 3_600_000));
+
+    // the ids of the alerts that each message from `from` on raises
+    let ids = |program: &mut varpulis_engine::Program, from: usize, snapshots: &mut dyn FnMut(usize, &varpulis_engine::Program)| {
+        let mut raised: Vec<Vec<String>> = Vec::new();
+        for (seq, (event_type, payload, time)) in messages.iter().enumerate().skip(from) {
+            snapshots(seq, program);
+            let emits = program.feed_json_with_time(event_type, payload.as_bytes(), time_hint(Some(&time.to_string()), None)).unwrap();
+            let of = AlertIds { message: format!("VEJAS:{seq}"), stored: Some(*time), unit: "detect:shop" };
+            raised.push(emits.iter().enumerate().map(|(n, emit)| of.id(n, &emit_subject(emit, "vx", "shop"), &emit.to_payload()).0).collect());
+        }
+        raised
+    };
+    let mut kept: Vec<(usize, Vec<u8>)> = Vec::new();
+    let mut keep = |seq: usize, program: &varpulis_engine::Program| {
+        if [1, 57, 119, 131, 150, 151].contains(&seq) {
+            kept.push((seq, program.snapshot().unwrap()));
+        }
+    };
+    let straight = ids(&mut varpulis_engine::Program::compile(RULES).unwrap(), 0, &mut keep);
+    assert_eq!(straight[120].len(), 2, "an ack of an order placed twice: two alerts that say the same");
+    assert_eq!((straight[150].len(), straight[151].len()), (40, 80), "every shop's window, and every order not acked");
+    let all: std::collections::HashSet<&String> = straight.iter().flatten().collect();
+    assert_eq!(all.len(), straight.iter().flatten().count(), "no two alerts have one id");
+
+    assert_eq!(kept.len(), 6);
+    for (seq, snapshot) in &kept {
+        let mut program = varpulis_engine::Program::compile(RULES).unwrap();
+        program.restore(snapshot).unwrap();
+        assert_eq!(ids(&mut program, *seq, &mut |_, _| {}), straight[*seq..], "from the snapshot before message {seq}");
+    }
+}
+
 #[test]
 fn a_sequence_is_judged_on_the_times_a_messages_headers_give() {
     const BURST: &str = "event Login:\n    user: str\n\nevent Fail:\n    user: str\n\n\

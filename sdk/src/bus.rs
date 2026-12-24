@@ -1741,19 +1741,6 @@ pub fn consumer_floor(info: &Value) -> u64 {
     floor_of(info)
 }
 
-/// How far the consumer `info` describes looked on its stream for a message
-/// that its filters take, when none waits for its ack: it found none past the
-/// last one it delivered. With one that waits, its ack floor. A server that
-/// restarted since says no more than the last message it delivered (checked
-/// on nats-server 2.10.24).
-pub fn consumer_looked(info: &Value) -> u64 {
-    let floor = floor_of(info);
-    match info["num_ack_pending"].as_u64() {
-        Some(0) => info["delivered"]["stream_seq"].as_u64().unwrap_or(0).max(floor),
-        _ => floor,
-    }
-}
-
 /// When the server made the consumer `info` describes. None from a server
 /// that does not say.
 pub fn consumer_created(info: &Value) -> Option<std::time::SystemTime> {
@@ -3090,22 +3077,6 @@ mod tests {
     }
 
     #[test]
-    fn a_consumer_looked_past_what_it_delivered_once_all_of_it_is_acked() {
-        let says = |delivered: u64, acked: u64, waiting: Value| {
-            json!({
-                "config": {"deliver_policy": "all"},
-                "delivered": {"consumer_seq": 3, "stream_seq": delivered},
-                "ack_floor": {"consumer_seq": 3, "stream_seq": acked},
-                "num_ack_pending": waiting
-            })
-        };
-        assert_eq!(consumer_looked(&says(53, 3, json!(0))), 53, "4 to 53 were other subjects'");
-        assert_eq!(consumer_looked(&says(3, 3, json!(0))), 3, "the server restarted since");
-        assert_eq!(consumer_looked(&says(53, 3, json!(1))), 3, "one of them waits for its ack");
-        assert_eq!(consumer_looked(&says(53, 3, Value::Null)), 3, "a server that does not say");
-    }
-
-    #[test]
     fn a_consumer_made_past_the_stream_end_has_its_floor_at_that_end() {
         // What nats-server 2.10.24 and 2.10.29 answer for a consumer made at
         // stream seq 50 on a stream that ends at 10: it starts at 11, its
@@ -4317,6 +4288,11 @@ pub(crate) mod live {
         let server = Server::start();
         let js = connect(&server.url()).unwrap().jetstream();
         js.add_stream(&StreamConfig { name: "T".into(), subjects: vec!["t.>".into()], ..Default::default() }).unwrap();
+        // an empty stream holds no message at its first sequence: an answer, no error
+        let ends = || js.stream_state("T").map(|st| (st.first_seq, st.last_seq, st.messages)).unwrap();
+        assert_eq!((js.message_stored("T", 1), ends()), (Ok(None), (0, 0, 0)));
+        js.purge_stream("T").unwrap();
+        assert_eq!((js.message_stored("T", 1), ends()), (Ok(None), (1, 0, 0)), "purged while empty");
         for i in 0..6 {
             js.publish("t.in", i.to_string()).unwrap();
         }
@@ -4340,6 +4316,10 @@ pub(crate) mod live {
         assert_eq!(js.message_stored("T", 7).unwrap(), None, "past the end");
         assert!(js.message_stored("nowhere", 1).is_err());
         assert_eq!(js.consumers("T").unwrap().len(), 1, "the one made to ask is gone");
+        // a purge takes the messages and keeps the sequences
+        assert_eq!(js.purge_stream("T").unwrap(), 5);
+        assert_eq!((js.message_stored("T", 1), js.message_stored("T", 6), ends()), (Ok(None), Ok(None), (7, 6, 0)));
+        assert_eq!(js.last_stored_by("T", "ask", said[2].stored.unwrap()).unwrap(), 6, "nothing was stored since: the end");
         assert_eq!(js.connections(), 1);
     }
 

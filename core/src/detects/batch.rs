@@ -17,7 +17,7 @@ pub(super) fn feed(
     losses: &mut LossWatch,
     guard: &mut PanicGuard,
 ) -> Result<Option<Ended>, String> {
-    let Attempt { handle, js, subj_root, stem, version, sources, stateful, lease, .. } = *unit;
+    let Attempt { handle, js, stream, subj_root, stem, version, sources, stateful, lease, .. } = *unit;
     let consumer = &begun.consumer;
     let lease_lost = || lease.as_ref().is_some_and(|held| held.lost());
     let mut to_ack: Vec<bus::Message> = Vec::new();
@@ -129,17 +129,20 @@ pub(super) fn feed(
                 // a run passed: no dead letter in a row stands
                 guard.message.ran();
                 let first = outbox.held();
-                let (subjects, parked) = match hold_alerts(outbox, &emits, &subj_root, &stem, &carried) {
-                    Ok(subjects) => (subjects, Vec::new()),
+                let ids = AlertIds::of(&msg, stream, &handle.spec.name).filter(|_| !emits.is_empty());
+                let ((subjects, hashes), parked) = match hold_alerts(outbox, &emits, &subj_root, &stem, &carried, ids.as_ref()) {
+                    Ok(held) => (held, Vec::new()),
                     Err(error) => {
                         park_run(&js, &handle.spec.name, &emits, &subj_root, &stem, &error, &version, &carried)?;
-                        (Vec::new(), vec![error])
+                        (Default::default(), vec![error])
                     }
                 };
                 alerted.push(Alerted {
                     emits: first..outbox.held(),
                     msg,
                     subjects,
+                    ids: ids.map(|ids| ids.message),
+                    hashes,
                     parked,
                     hop,
                     start_nanos,
@@ -469,8 +472,8 @@ fn settle(
     let confirmed = confirm_alerts(outbox, &js, &handle.spec.name, &version, |index| {
         alerted.iter().find(|a| a.emits.contains(&index)).map(|a| a.hop.context())
     });
-    let refused = match confirmed {
-        Ok(refused) => refused,
+    let Confirmed { parked: refused, duplicates } = match confirmed {
+        Ok(confirmed) => confirmed,
         Err(e) => {
             for a in &alerted {
                 if a.observing {
@@ -490,10 +493,21 @@ fn settle(
         let stored = (a.subjects.len() - (lost.len() - held_back)) as u64;
         metrics::observe(&handle.spec.name, lost.is_empty(), stored, a.secs);
         let said = lost.first().map(|e| format!("{e} — the alert is a dead letter"));
-        if a.observing && (a.hop.sampled || said.is_some()) {
+        // Those the stream held already: an earlier run of the message
+        // raised them. In the record, sampled or not, as a flow's are.
+        let copies: Vec<usize> = duplicates.iter().filter(|i| a.emits.contains(i)).map(|i| i - a.emits.start).collect();
+        if a.observing && (a.hop.sampled || said.is_some() || !copies.is_empty()) {
             let span = hop_span(&a.hop, &handle.spec.name, &code_file, &a.msg, &version, None, a.start_nanos)
                 .attr("vejas.emits", stored);
-            let extras = record::Extras::new().emits(a.subjects.clone()).input(&a.msg.data);
+            let span = if copies.is_empty() { span } else { span.attr("vejas.emit.duplicates", copies.len() as i64) };
+            let options = a.ids.map(|ids| record::EmitOptions {
+                ids: Some(ids),
+                hashes: a.hashes,
+                duplicates: copies,
+                count: a.subjects.len(),
+                options: Vec::new(),
+            });
+            let extras = record::Extras::new().emits(a.subjects.clone()).input(&a.msg.data).options(options);
             match &said {
                 None => record::end(span, extras),
                 Some(e) => record::end(span.attr("vejas.dlq", true).failed(e.clone()), extras),

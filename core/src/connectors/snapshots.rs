@@ -27,6 +27,10 @@ pub struct Snapshot {
     /// How many times the unit found that (`detects::position`): a sequence
     /// is further than those of an earlier era.
     pub era: u64,
+    /// How far on the stream the unit read all that was for it: past `seq`,
+    /// what is there was others'. A start counts from here what the stream
+    /// let go before the unit read it. 0 when it says no more than `seq`.
+    pub looked: u64,
     pub state: Vec<u8>,
 }
 
@@ -267,6 +271,9 @@ fn encode(snap: &Snapshot) -> Vec<u8> {
     if snap.era > 0 {
         header["era"] = snap.era.into();
     }
+    if snap.looked > snap.seq {
+        header["looked"] = snap.looked.into();
+    }
     let mut bytes = header.to_string().into_bytes();
     bytes.push(b'\n');
     bytes.extend_from_slice(&snap.state);
@@ -275,7 +282,7 @@ fn encode(snap: &Snapshot) -> Vec<u8> {
 
 /// A snapshot from what is stored. A header without `stream_created`, or
 /// without `stored`, of a snapshot taken before snapshots said it, reads as
-/// None, and one without `era` as the first.
+/// None, one without `era` as the first, and one without `looked` as 0.
 fn decode(bytes: &[u8]) -> Result<Snapshot, String> {
     let nl = bytes
         .iter()
@@ -290,6 +297,7 @@ fn decode(bytes: &[u8]) -> Result<Snapshot, String> {
         stream_created: header["stream_created"].as_i64(),
         stored: header["stored"].as_i64(),
         era: header["era"].as_u64().unwrap_or(0),
+        looked: header["looked"].as_u64().unwrap_or(0),
         state: bytes[nl + 1..].to_vec(),
     })
 }
@@ -307,6 +315,7 @@ mod tests {
             stream_created: Some(1_796_871_108_037_928_507),
             stored: Some(1_796_871_200_000_000_001),
             era: 2,
+            looked: 57,
             state: b"{\"sase_states\":{}}\nwith a newline".to_vec(),
         };
         let back = decode(&encode(&snap)).unwrap();
@@ -314,7 +323,7 @@ mod tests {
             (back.version.as_str(), back.seq, back.taken_at, back.stream_created, back.state.as_slice()),
             ("v1", 31, 1_796_871_108, Some(1_796_871_108_037_928_507), snap.state.as_slice())
         );
-        assert_eq!((back.stored, back.era), (Some(1_796_871_200_000_000_001), 2));
+        assert_eq!((back.stored, back.era, back.looked), (Some(1_796_871_200_000_000_001), 2, 57));
         let none = Snapshot { stream_created: None, ..snap };
         assert_eq!(decode(&encode(&none)).unwrap().stream_created, None);
     }
@@ -350,6 +359,7 @@ mod tests {
             stream_created: Some(7),
             stored: None,
             era: 0,
+            looked: 0,
             state: b"{}".to_vec(),
         };
         let metadata: std::collections::HashMap<String, String> =
@@ -467,6 +477,7 @@ mod tests {
         let snap = decode(old).unwrap();
         assert_eq!((snap.seq, snap.stream_created, snap.state.as_slice()), (31, None, b"{}".as_slice()));
         assert_eq!((snap.stored, snap.era), (None, 0), "nor when its message was stored");
+        assert_eq!(snap.looked, 0, "nor how far its unit looked past it");
         assert!(decode(b"no header").is_err());
     }
 }
