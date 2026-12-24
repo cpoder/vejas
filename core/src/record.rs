@@ -984,6 +984,7 @@ const PUBLIC_TEXT_ATTRS: &[&str] = &[
 
 /// The attribute that holds a hop's subject.
 const SUBJECT_ATTR: &str = "messaging.destination.name";
+const UNIT_ATTR: &str = "vejas.unit";
 
 /// Does a record keep this attribute? A public one keeps no text an event may
 /// have made: of the text attributes, the subject, shown as the code declares
@@ -996,7 +997,10 @@ fn keeps(scrub: &Scrub, key: &str, value: &Attr) -> bool {
 /// runtime, masked, and cut at `SUBJECT_MAX`.
 fn write_subject(out: &mut String, subject: &str, scrub: &Scrub) {
     let shown = scrub.public.as_ref().map_or(subject, |d| d.shown(subject));
-    scrub.write_text(out, shown, false, SUBJECT_MAX);
+    if !reads_as_text(shown.as_bytes(), false) {
+        return json_string(out, MASKED);
+    }
+    scrub.write_name(out, shown, SUBJECT_MAX);
 }
 
 /// The values the secret stores handed out, found in one pass however many,
@@ -1061,7 +1065,14 @@ fn read_forms(value: &[u8]) -> Vec<Vec<u8>> {
     if !value.iter().any(|b| matches!(b, b'%' | b'\\' | b'&' | b' ')) && trimmed(value).len() == value.len() {
         return Vec::new();
     }
+    // a value is never cut: an escape that its end leaves open stays in it,
+    // and a text that ends there reads without it
     let mut forms: Vec<Vec<u8>> = readings(value).into_iter().map(|view| view.bytes).collect();
+    for view in readings_of(value, true) {
+        if !forms.contains(&view.bytes) {
+            forms.push(view.bytes);
+        }
+    }
     let bare: Vec<Vec<u8>> = std::iter::once(value)
         .chain(forms.iter().map(Vec::as_slice))
         .filter(|form| trimmed(form).len() < form.len())
@@ -1122,7 +1133,11 @@ impl Vault {
             .flatten()
             .map(f64::to_bits)
             .collect();
-        match AhoCorasick::new(patterns.iter().map(|p| &p.bytes)) {
+        // the automaton a full table would take grows with each long value
+        let finder = AhoCorasick::builder()
+            .kind(Some(aho_corasick::AhoCorasickKind::ContiguousNFA))
+            .build(patterns.iter().map(|p| &p.bytes));
+        match finder {
             Ok(finder) => Vault::Values {
                 finder,
                 longest: patterns.iter().map(|p| p.bytes.len()).max().unwrap_or(0),
@@ -1410,9 +1425,12 @@ fn entity(rest: &[u8]) -> Escape {
 /// `bytes` with one level of escapes read, the bytes around them kept, and an
 /// escape the text was cut inside of left out. `spans` places `bytes` in the
 /// original text: none for the text itself. None when there is nothing to read.
-fn read_escapes(bytes: &[u8], spans: Option<&[(usize, usize)]>) -> Option<View> {
+fn read_escapes(bytes: &[u8], spans: Option<&[(usize, usize)]>, whole: bool) -> Option<View> {
     let escape = |i: usize| match bytes[i] {
-        b'\\' | b'%' | b'&' => escape_at(bytes, i),
+        b'\\' | b'%' | b'&' => match escape_at(bytes, i) {
+            Escape::Cut if whole => Escape::Not,
+            escape => escape,
+        },
         _ => Escape::Not,
     };
     let first = (0..bytes.len()).find(|&i| !matches!(escape(i), Escape::Not))?;
@@ -1460,11 +1478,17 @@ fn same_length_text(mut bytes: Vec<u8>) -> String {
 /// down to `NEST_MAX`: JSON escaped in a string of JSON, a URL percent-encoded
 /// in a query. The text itself is not among them.
 fn readings(text: &[u8]) -> Vec<View> {
+    readings_of(text, false)
+}
+
+/// The same for a `whole` text, which nothing cut: an escape that its end
+/// leaves open is kept as it is.
+fn readings_of(text: &[u8], whole: bool) -> Vec<View> {
     let mut views: Vec<View> = Vec::new();
     while views.len() < usize::from(NEST_MAX) {
         let next = match views.last() {
-            None => read_escapes(text, None),
-            Some(view) => read_escapes(&view.bytes, Some(&view.spans)),
+            None => read_escapes(text, None, whole),
+            Some(view) => read_escapes(&view.bytes, Some(&view.spans), whole),
         };
         let Some(next) = next else { break };
         views.push(next);
@@ -2191,13 +2215,13 @@ impl Scrub {
         self.write_text_in(out, &error[..self.vault_start_at_end(error)], false, TEXT_MAX, 0);
     }
 
-    /// An object key: scrubbed as a text, never read as JSON, and a plain
-    /// value stays in it. The word there is a field's name, and two keys
-    /// would become one.
-    fn write_key(&self, out: &mut String, key: &str) {
+    /// A name (an object key, a subject, a unit's name): scrubbed as a
+    /// text, never read as JSON, and a plain value stays in it. The word there
+    /// says which field, subject or unit it is, and two would become one.
+    fn write_name(&self, out: &mut String, name: &str, max: usize) {
         match *self.vault {
             Vault::Unusable => json_string(out, TAKEN_OUT),
-            _ => json_string(out, &self.scrubbed_as(key, false, true)),
+            _ => json_string(out, &clip(&self.scrubbed_as(name, false, true), max)),
         }
     }
 
@@ -2904,7 +2928,7 @@ impl<'de> Visitor<'de> for Json<'_> {
             }
             comma = true;
             let key = key.as_str();
-            self.scrub.write_key(self.out, key);
+            self.scrub.write_name(self.out, key, usize::MAX);
             self.out.push(':');
             if self.scrub.hides(key) {
                 map.next_value_seed(Hidden(&mut *self.out))?;
@@ -3331,6 +3355,11 @@ impl Shown {
         shown_text(&self.0, text, cut)
     }
 
+    /// A subject, as the pages show one: a plain value stays in it.
+    pub fn name(&self, name: &str) -> String {
+        self.0.scrubbed_as(name, false, true).into_owned()
+    }
+
     /// An error, as the record keeps one: it may quote the start of an answer.
     pub fn error(&self, error: &str) -> String {
         shown_error(&self.0, error)
@@ -3540,6 +3569,8 @@ impl Exported {
         let mut out = String::with_capacity(text.len() + 16);
         if key == SUBJECT_ATTR {
             write_subject(&mut out, text, &self.0);
+        } else if key == UNIT_ATTR {
+            self.0.write_name(&mut out, text, usize::MAX);
         } else {
             self.0.write_attr(&mut out, value);
         }
@@ -3606,6 +3637,7 @@ fn render(span: &Span, extras: &Extras, scrub: &Scrub) -> String {
         out.push(':');
         match value {
             _ if *key == SUBJECT_ATTR => subjects.write_attr(&mut out, value, scrub),
+            Attr::Str(unit) if *key == UNIT_ATTR => scrub.write_name(&mut out, unit, usize::MAX),
             _ => scrub.write_attr(&mut out, value),
         }
     }
@@ -5382,6 +5414,27 @@ mod tests {
         ] {
             let got = text(&given, &[other], false);
             assert!(!got.contains(&made[..6]), "{given}: {got}");
+        }
+    }
+
+    #[test]
+    fn a_plain_value_stays_in_a_subject_and_a_units_name() {
+        let extras = Extras { emits: vec!["vx.orders.out".into(), "vx.Kq77-token-value.in".into()], ..Extras::default() };
+        let record = rendered(&span(), extras, &["orders", "Kq77-token-value"]);
+        assert_eq!(record["subject"], "vx.orders.in");
+        assert_eq!(record["emits"], json!(["vx.orders.out", "vx.<secret>.in"]));
+        assert_eq!(record["attributes"]["vejas.unit"], "flow:orders");
+        let shown = Shown(Arc::new(scrub(&["orders", "Kq77-token-value"])));
+        assert_eq!(shown.name("vx.orders.in"), "vx.orders.in");
+        assert_eq!(shown.name("vx.Kq77-token-value.in"), "vx.<secret>.in");
+    }
+
+    #[test]
+    fn a_value_that_ends_inside_an_escape_loses_no_end() {
+        for end in ["%", "%4", "&b", "&amp;m", "\\u00"] {
+            let value = format!("Qz83\\nbK&#39;UjXP{end}");
+            let written = json!(value).to_string();
+            shown_by_each_path(&value, &format!("say {written} to"), "say \"<secret>\" to", false);
         }
     }
 

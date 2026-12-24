@@ -152,7 +152,7 @@ pub(crate) fn match_api_route(root: &Path, method: &str, rel: &str) -> Option<(S
             }
         }
         if ok {
-            let recorded = recorded_path(&r.segs, rel);
+            let recorded = recorded_path(&r.segs, rel, &params);
             return Some((r.file, params, recorded));
         }
     }
@@ -160,13 +160,20 @@ pub(crate) fn match_api_route(root: &Path, method: &str, rel: &str) -> Option<(S
 }
 
 /// `rel`, which matched `segs`, as it came, but for each parameter whose name
-/// reads as a credential's: it is masked here as it is in `params`.
-fn recorded_path(segs: &[Seg], rel: &str) -> String {
+/// reads as a credential's, or that the masks take out of `params`: it is
+/// masked here as it is there.
+fn recorded_path(segs: &[Seg], rel: &str, params: &[(String, String)]) -> String {
+    // two parameters may be a name and its value, which the masks read together
+    let shown = (params.len() > 1).then(|| {
+        let params: serde_json::Map<_, _> = params.iter().map(|(name, value)| (name.clone(), json!(value))).collect();
+        record::shown().json(&Value::Object(params))
+    });
+    let hidden = |name: &str| record::key_hides(name) || shown.as_ref().is_some_and(|shown| shown[name] == record::MASKED);
     let mut segs = segs.iter();
     let kept: Vec<&str> = rel
         .split('/')
         .map(|sent| match (!sent.is_empty()).then(|| segs.next()).flatten() {
-            Some(Seg::Param(name)) if record::key_hides(name) => record::MASKED,
+            Some(Seg::Param(name)) if hidden(name) => record::MASKED,
             _ => sent,
         })
         .collect();

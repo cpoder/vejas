@@ -62,13 +62,20 @@ pub(crate) fn masked(record: &Value) -> Value {
 
 /// Whether the masks left `value` as it was. They write a string that is a
 /// JSON document anew, so two such strings are compared as documents, and by
-/// the masks' marks, since a document keeps one of two entries of a key.
+/// the masks' marks, since a document keeps one of two entries of a key. One
+/// that is JSON left open is written anew too: two texts that do not read
+/// are compared without their white space.
 fn reads_the_same(value: &Value, shown: &Value) -> bool {
     match (value, shown) {
         (Value::String(a), Value::String(b)) if a != b => {
             let marks = |s: &str| s.matches(MASKED).count() + s.matches("<secret>").count();
             let read = |s: &str| serde_json::from_str::<Value>(s).ok();
-            marks(a) == marks(b) && read(a).is_some() && read(a) == read(b)
+            let same = match (read(a), read(b)) {
+                (Some(a), Some(b)) => a == b,
+                (None, None) => a.split_whitespace().collect::<String>() == b.split_whitespace().collect::<String>(),
+                _ => false,
+            };
+            marks(a) == marks(b) && same
         }
         (Value::Array(a), Value::Array(b)) => a.len() == b.len() && a.iter().zip(b).all(|(a, b)| reads_the_same(a, b)),
         (Value::Object(a), Value::Object(b)) => {
@@ -144,6 +151,8 @@ mod tests {
             json!("P1"),
             json!(["P1", {"sku": "a", "max_tokens": 5}]),
             json!(r#"{ "level" : 1, "tags": [ "a" ] }"#),
+            json!(r#"{ "rows": [ "#),
+            json!("[ 1, 2, "),
         ] {
             let record = json!({"ts": 1, "actor": "panel", "name": "LEVEL", "key": "-", "before": value, "after": value});
             assert_eq!(masked(&record), record, "{value}");

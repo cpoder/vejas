@@ -448,6 +448,15 @@ fn an_api_request_reads_its_query_and_its_path_decoded() {
     let (_, params, path) = match_api_route(&root, "GET", "reset//t%2F1/a%40b/k-2/").unwrap();
     assert_eq!(params[0], ("token".to_string(), "t/1".to_string()), "the flow reads the parameter as sent");
     assert_eq!(path, "/reset//<masked>/a%40b/<masked>/", "the record keeps no credential's parameter");
+    fs::write(
+        root.join("flows").join("config.vjs"),
+        "# flow: config\napi \"PUT /config/{name}/{value}\"\nrespond 200, {}\n",
+    )
+    .unwrap();
+    let (_, params, path) = match_api_route(&root, "PUT", "config/DB_PASSWORD/tok-made-up-77").unwrap();
+    assert_eq!((params[1].1.as_str(), path.as_str()), ("tok-made-up-77", "/config/DB_PASSWORD/<masked>"));
+    let (_, _, path) = match_api_route(&root, "PUT", "config/colour/blue").unwrap();
+    assert_eq!(path, "/config/colour/blue");
     let _ = fs::remove_dir_all(&root);
 }
 
