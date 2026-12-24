@@ -268,6 +268,11 @@ the demo, of the book and of the e2e suites give the results they gave.
   once those not settled, first to last, and a stop waits for no answer. A
   crash gives them back after the ack wait, and the messages that follow them
   go out first.
+- **A unit has one request for messages on the bus at a time**, and a flow that
+  calls no system a second one, for the round after (ADR-0035, amendment of
+  2026-12-24). That holds when the bus stalls too: as it goes on, a sink, a
+  detect unit or a bridge is given the messages of one round, and the others
+  stay on the bus for the instance that asks next.
 - **Breaking: `http-out` and `slack-out` wait `TIMEOUT_MS` for an answer**,
   30 s by default, the connection included. A system that takes longer needs
   a higher value in the manifest: past it, the message is sent again. A `URL`

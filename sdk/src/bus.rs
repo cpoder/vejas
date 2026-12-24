@@ -1358,9 +1358,9 @@ fn pull_request_within(batch: usize, expires: Duration) -> String {
 /// server's own status ends a round and not this timeout.
 const PULL_WAIT: Duration = Duration::from_millis(PULL_EXPIRES_MS + 250);
 
-/// A pull the server did not answer at all asks it whether the consumer is
-/// still there, at most this often: one that is there always answers.
-const GONE_CHECK_EVERY: Duration = Duration::from_secs(5);
+/// A request that nothing was heard of is taken for lost after this long, when
+/// the server does not say that it has read it (`Puller::unanswered`).
+const PULL_LOST: Duration = Duration::from_secs(30);
 
 /// The server's codes for a consumer, and for a stream, it does not have.
 const CONSUMER_NOT_FOUND: u64 = 10014;
@@ -1371,7 +1371,9 @@ const STREAM_NOT_FOUND: u64 = 10059;
 /// caller can keep the next request in flight while it works through a round.
 pub struct Puller {
     next: Subject,
-    inbox: Subject,
+    /// Each request is answered on a subject of its own below this one, its
+    /// number: the server's word on its end says which one it ends.
+    inbox: String,
     sub: RefCell<Subscriber>,
     /// The stream and the consumer this pulls from.
     stream: String,
@@ -1379,24 +1381,57 @@ pub struct Puller {
     /// Set when a round learned that the consumer is gone: every round after
     /// it fails, and the supervisor's attempt starts over from the top.
     fault: RefCell<Option<String>>,
-    /// When a pull the server did not answer last had it asked whether the
-    /// consumer is still there (`Puller::unanswered`).
-    checked: Cell<Option<Instant>>,
+    /// The last request, and the number of the last one known to be over.
+    asked: Cell<Asked>,
+    ended: Cell<u64>,
     link: Arc<Link>,
     /// The stream and name of an ephemeral consumer, deleted with this handle.
     owned: Option<(String, String)>,
     js: JetStream,
 }
 
+/// A pull request, as its puller knows it.
+#[derive(Clone, Copy)]
+struct Asked {
+    number: u64,
+    /// How many messages it may still bring.
+    left: usize,
+    /// The connection it went out on: another one has none of it.
+    epoch: u64,
+    /// When it is over, whatever was heard of it.
+    over: Instant,
+}
+
+impl Asked {
+    /// True while the server may still answer it: `ended` is the last request
+    /// known to be over, and `on` the connection, if there is one.
+    fn open(&self, ended: u64, on: Option<u64>, now: Instant) -> bool {
+        self.left > 0 && self.number > ended && on == Some(self.epoch) && now < self.over
+    }
+}
+
 impl Puller {
     /// Send one pull request and return its round. The request leaves now, and
     /// the messages come back one by one as they arrive.
+    ///
+    /// One request is out at a time. A server that stalls answers it once it
+    /// goes on: until it has, a round that is asked for goes on with it, and
+    /// sends none. Sent one a round, they would all be answered then, with
+    /// messages that nobody has asked for, and that nobody keeps in progress.
     ///
     /// With the connection down no request is sent: the round times out empty,
     /// and the caller's loop keeps its pace and its stop flag until the
     /// connection is back, when it picks up where it was.
     pub fn round(&self) -> Result<Round<'_>, String> {
         self.round_of(PULL_BATCH)
+    }
+
+    /// A round asked for while the one before it is being read, so that its
+    /// messages are there when that one is done: a second request, behind the
+    /// one that the round being read waits on.
+    pub fn ahead(&self) -> Result<Round<'_>, String> {
+        self.asked.set(Asked { left: 0, ..self.asked.get() });
+        self.round()
     }
 
     /// A round of at most `batch` messages (1 to [`PULL_BATCH`]), as
@@ -1431,19 +1466,25 @@ impl Puller {
         if let Some(fault) = self.gone() {
             return Err(fault);
         }
-        let up = self.link.up();
-        if up {
-            let request = self.link.client.publish_with_reply(self.next.clone(), self.inbox.clone(), body);
+        let on = self.link.up().then(|| self.link.epoch());
+        let last = self.asked.get();
+        if last.open(self.ended.get(), on, Instant::now()) {
+            let batch = batch.min(last.left);
+            return Ok(Round { puller: self, number: last.number, taken: 0, batch, wait_most, sent: true });
+        }
+        let number = last.number + 1;
+        if on.is_some() {
+            let answers = Subject::from(format!("{}.{number}", self.inbox));
+            let request = self.link.client.publish_with_reply(self.next.clone(), answers, body);
             wait(sent(request))?;
         }
-        Ok(Round {
-            puller: self,
-            taken: 0,
-            batch,
-            wait_most,
-            sent: up,
-            heard: false,
-        })
+        self.asked.set(Asked {
+            number,
+            left: on.map_or(0, |_| batch),
+            epoch: on.unwrap_or(last.epoch),
+            over: Instant::now() + PULL_LOST,
+        });
+        Ok(Round { puller: self, number, taken: 0, batch, wait_most, sent: on.is_some() })
     }
 
     /// Why the consumer is not there any more, once a round learned it: a
@@ -1459,15 +1500,11 @@ impl Puller {
     /// 503, 2.10.29), which does not say why. A consumer deleted while a pull
     /// waits on it is said to that pull (a 409), but one deleted between two
     /// pulls, or while the connection was down, is said to none: the server
-    /// is asked, at most every [`GONE_CHECK_EVERY`], and for no longer than a
-    /// pull waits. Only its word that it has no such consumer, or no such
-    /// stream, makes the consumer gone.
+    /// is asked, for no longer than a pull waits. Only its word that it has no
+    /// such consumer, or no such stream, makes the consumer gone. Any answer
+    /// says that the server has read the pull, sent before the question: it
+    /// holds it no longer than a pull waits from now on.
     fn unanswered(&self) {
-        let now = Instant::now();
-        if self.checked.get().is_some_and(|at| now.duration_since(at) < GONE_CHECK_EVERY) {
-            return;
-        }
-        self.checked.set(Some(now));
         let ask = format!("$JS.API.CONSUMER.INFO.{}.{}", self.stream, self.consumer);
         let Some(Ok(reply)) = wait_for(PULL_WAIT, self.link.client.request(ask, Bytes::new())) else {
             return;
@@ -1475,6 +1512,8 @@ impl Puller {
         if let Err((Some(CONSUMER_NOT_FOUND | STREAM_NOT_FOUND), what)) = answer_of(&reply.payload) {
             *self.fault.borrow_mut() = Some(format!("consumer gone: {what}"));
         }
+        let asked = self.asked.get();
+        self.asked.set(Asked { over: asked.over.min(Instant::now() + PULL_WAIT), ..asked });
     }
 
     fn receive(&self, deadline: Instant) -> Option<async_nats::Message> {
@@ -1497,45 +1536,52 @@ impl Drop for Puller {
 }
 
 /// The messages of one pull request: it ends with the batch, on the server's own
-/// status, or at the backstop. With a request in flight behind it, a status may
-/// be that request's rather than this one's: both mean "nothing more for now".
-/// A 503, no one took the pull, waits for the backstop as no answer does.
+/// status, or at the backstop. The status of a request sent before it, which
+/// came late, does not end it. That of one sent behind it ([`Puller::ahead`])
+/// does: both mean "nothing more for now". A 503, no one took the pull, waits
+/// for the backstop as no answer does.
 pub struct Round<'a> {
     puller: &'a Puller,
+    /// The number of its request.
+    number: u64,
     taken: usize,
     batch: usize,
     /// The client's backstop for each message: past the server's own wait.
     wait_most: Duration,
     /// The pull went out: the connection was up to take it.
     sent: bool,
-    /// The server said something in this round, a message or a status other
-    /// than a 503.
-    heard: bool,
 }
 
 impl Iterator for Round<'_> {
     type Item = Message;
 
     fn next(&mut self) -> Option<Message> {
+        let puller = self.puller;
         let deadline = Instant::now() + self.wait_most;
-        while self.taken < self.batch {
-            let Some(message) = self.puller.receive(deadline) else {
-                if self.sent && !self.heard {
-                    self.puller.unanswered();
+        while self.taken < self.batch && puller.ended.get() < self.number {
+            let Some(message) = puller.receive(deadline) else {
+                if self.sent {
+                    puller.unanswered();
                 }
                 return None;
             };
-            let pulled = classify(&message);
-            self.heard |= !matches!(pulled, Pulled::NoOne);
-            match pulled {
+            let asked = puller.asked.get();
+            match classify(&message) {
                 Pulled::Message => {
                     self.taken += 1;
-                    return Some(Message::new(message, self.puller.link.clone()));
+                    if asked.number == self.number {
+                        puller.asked.set(Asked { left: asked.left.saturating_sub(1), ..asked });
+                    }
+                    return Some(Message::new(message, puller.link.clone()));
                 }
-                Pulled::Nothing | Pulled::NoOne => {}
-                Pulled::Over => return None,
+                Pulled::Nothing => {}
+                Pulled::NoOne => puller.asked.set(Asked { left: 0, ..asked }),
+                Pulled::Over => {
+                    let ends = number_of(&message.subject).unwrap_or(self.number);
+                    puller.ended.set(puller.ended.get().max(ends));
+                }
                 Pulled::Gone(why) => {
-                    *self.puller.fault.borrow_mut() = Some(why);
+                    *puller.fault.borrow_mut() = Some(why);
                     return None;
                 }
             }
@@ -1568,6 +1614,12 @@ fn answer_of(payload: &[u8]) -> Result<Value, (Option<u64>, String)> {
             Err((error.get("err_code").and_then(Value::as_u64), what.to_string()))
         }
     }
+}
+
+/// The number of the request that a status answers: the last token of the
+/// subject it came on.
+fn number_of(subject: &str) -> Option<u64> {
+    subject.rsplit('.').next()?.parse().ok()
 }
 
 fn classify(message: &async_nats::Message) -> Pulled {
@@ -2322,8 +2374,8 @@ impl JetStream {
         owned: Option<(String, String)>,
     ) -> Result<Puller, String> {
         let shared = self.shared();
-        let inbox: Subject = shared.link.client.new_inbox().into();
-        let sub = wait(sent(shared.link.client.subscribe(inbox.clone())))?;
+        let inbox = shared.link.client.new_inbox();
+        let sub = wait(sent(shared.link.client.subscribe(format!("{inbox}.*"))))?;
         Ok(Puller {
             next: format!("$JS.API.CONSUMER.MSG.NEXT.{stream}.{consumer}").into(),
             inbox,
@@ -2331,7 +2383,8 @@ impl JetStream {
             stream: stream.to_string(),
             consumer: consumer.to_string(),
             fault: RefCell::new(None),
-            checked: Cell::new(None),
+            asked: Cell::new(Asked { number: 0, left: 0, epoch: 0, over: Instant::now() }),
+            ended: Cell::new(0),
             link: shared.link.clone(),
             owned,
             js: self.clone(),
@@ -3037,6 +3090,20 @@ mod tests {
     }
 
     #[test]
+    fn a_request_is_open_until_it_is_known_to_be_over() {
+        let now = Instant::now();
+        let asked = Asked { number: 3, left: 64, epoch: 1, over: now + PULL_LOST };
+        assert!(asked.open(2, Some(1), now));
+        assert!(!asked.open(3, Some(1), now), "the server said so");
+        assert!(!Asked { left: 0, ..asked }.open(2, Some(1), now), "it brought all it was sent for");
+        assert!(!asked.open(2, Some(2), now), "another connection has none of it");
+        assert!(!asked.open(2, None, now));
+        assert!(!asked.open(2, Some(1), now + PULL_LOST), "nothing was heard of it");
+        assert_eq!(number_of("_INBOX.f8Jk2.12"), Some(12));
+        assert_eq!(number_of("_INBOX.f8Jk2"), None);
+    }
+
+    #[test]
     fn the_pull_request_says_what_the_constants_say() {
         let request: Value = serde_json::from_slice(PULL_REQUEST).unwrap();
         assert_eq!(request["batch"], PULL_BATCH);
@@ -3307,10 +3374,18 @@ pub(crate) mod live {
             assert!(done.success(), "kill {signal}");
         }
 
-        fn restart(&mut self) {
+        fn stop(&mut self) {
             self.child.kill().unwrap();
             self.child.wait().unwrap();
+        }
+
+        fn start_again(&mut self) {
             self.child = Server::spawn(Some(self.port), &self.store, &[]).0;
+        }
+
+        fn restart(&mut self) {
+            self.stop();
+            self.start_again();
         }
     }
 
@@ -3914,9 +3989,8 @@ pub(crate) mod live {
             idle >= Duration::from_millis(400) && idle < Duration::from_millis(700),
             "{idle:?}"
         );
-        // An idle round ends on the server's word: nothing asks it whether
-        // the consumer is there.
-        assert!(puller.checked.get().is_none());
+        // An idle round ends on the server's word: its request is over.
+        assert_eq!(puller.ended.get(), puller.asked.get().number);
         // A deleted consumer is told to the request waiting on it, as a 409.
         let waiting = puller.round().unwrap();
         std::thread::sleep(Duration::from_millis(50));
@@ -3989,10 +4063,145 @@ pub(crate) mod live {
         let puller = js.pull_durable("T", "d", None).unwrap();
         server.freeze(true);
         assert_eq!(puller.round().unwrap().count(), 0);
-        assert!(puller.checked.get().is_some(), "an unanswered pull asks");
         server.freeze(false);
         assert!(puller.gone().is_none());
         js.publish("t.in", "one").unwrap();
+        until("the message", || puller.round().unwrap().next().is_some_and(|m| &m.data[..] == b"one"));
+    }
+
+    /// How many requests of the durable `d` wait at the server.
+    fn waiting(js: &JetStream) -> i64 {
+        js.api("CONSUMER.INFO.T.d".into(), Bytes::new()).unwrap()["num_waiting"].as_i64().unwrap()
+    }
+
+    /// A server that stalls for several rounds finds one request when it goes
+    /// on, and the rounds after it have one each. A loop that asks for a round
+    /// ahead has its two again as soon as the late ones are answered.
+    #[test]
+    #[ignore]
+    fn a_server_that_stalled_has_no_more_requests_than_before() {
+        let server = Server::start();
+        let js = connect(&server.url()).unwrap().jetstream();
+        js.add_stream(&StreamConfig {
+            name: "T".into(),
+            subjects: vec!["t.>".into()],
+            ..Default::default()
+        })
+        .unwrap();
+        let filter = ["t.in".to_string()];
+        js.create_pull_consumer("T", "d", &filter, Duration::ZERO, None).unwrap();
+        let puller = js.pull_durable("T", "d", None).unwrap();
+        server.freeze(true);
+        for _ in 0..3 {
+            assert_eq!(puller.round().unwrap().count(), 0);
+        }
+        server.freeze(false);
+        for _ in 0..20 {
+            std::thread::sleep(Duration::from_millis(20));
+            assert!(waiting(&js) <= 1, "one round after another");
+        }
+        js.publish("t.in", "one").unwrap();
+        until("the message", || puller.round().unwrap().next().is_some_and(|m| &m.data[..] == b"one"));
+
+        let mut round = puller.round().unwrap();
+        server.freeze(true);
+        for turn in 0..10 {
+            if turn == 3 {
+                server.freeze(false);
+            }
+            let ahead = puller.ahead().unwrap();
+            if turn > 4 {
+                assert!(waiting(&js) <= 2, "a round ahead");
+            }
+            assert_eq!(std::mem::replace(&mut round, ahead).count(), 0);
+        }
+    }
+
+    /// The rounds of a loop while the bus is away ask it for nothing: no
+    /// request waits there when it is back.
+    #[test]
+    #[ignore]
+    fn a_bus_that_was_away_has_no_request_of_that_time() {
+        let mut server = Server::start();
+        let js = connect(&server.url()).unwrap().jetstream();
+        js.add_stream(&StreamConfig {
+            name: "T".into(),
+            subjects: vec!["t.>".into()],
+            ..Default::default()
+        })
+        .unwrap();
+        let filter = ["t.in".to_string()];
+        js.create_pull_consumer("T", "d", &filter, Duration::ZERO, None).unwrap();
+        let puller = js.pull_durable("T", "d", None).unwrap();
+        server.stop();
+        until("the connection is down", || !puller.link.up());
+        for _ in 0..3 {
+            assert_eq!(puller.round().unwrap().count(), 0);
+        }
+        server.start_again();
+        until("the connection is back", || puller.link.up());
+        assert_eq!((0..10).map(|_| waiting(&js)).max(), Some(0));
+        js.publish("t.in", "one").unwrap();
+        assert!(puller.round().unwrap().next().is_some());
+    }
+
+    /// A round ends on the word that its own request is over, or one sent
+    /// behind it, and not on that of one sent before it.
+    #[test]
+    #[ignore]
+    fn the_end_of_an_older_request_does_not_end_a_round() {
+        let server = Server::start();
+        let js = connect(&server.url()).unwrap().jetstream();
+        js.add_stream(&StreamConfig {
+            name: "T".into(),
+            subjects: vec!["t.>".into()],
+            ..Default::default()
+        })
+        .unwrap();
+        let filter = ["t.in".to_string()];
+        js.create_pull_consumer("T", "d", &filter, Duration::ZERO, None).unwrap();
+        let puller = js.pull_durable("T", "d", None).unwrap();
+        // a request behind the last, as `ahead` sends it, that the server
+        // keeps for `expires`
+        let (soon, long) = (Duration::from_millis(1), Duration::from_secs(20));
+        let ask = |expires| {
+            puller.asked.set(Asked { left: 0, ..puller.asked.get() });
+            puller.round_with(64, pull_request_within(64, expires).into(), long).unwrap()
+        };
+        let (_older, mut round) = (ask(soon), ask(long));
+        until("the older one is over", || waiting(&js) == 1);
+        js.publish("t.in", "one").unwrap();
+        assert_eq!(round.next().map(|m| m.data.to_vec()), Some(b"one".to_vec()));
+        assert_eq!(round.count(), 0);
+
+        let (round, behind, began) = (ask(long), ask(soon), Instant::now());
+        assert_eq!((round.count(), behind.count()), (0, 0));
+        assert!(began.elapsed() < long / 2, "{:?}", began.elapsed());
+    }
+
+    /// A request that no one took, for a consumer that was not there when it
+    /// came and is there again, is sent again within a few rounds.
+    #[test]
+    #[ignore]
+    fn a_request_that_is_lost_is_sent_again() {
+        let server = Server::start();
+        let js = connect(&server.url()).unwrap().jetstream();
+        js.add_stream(&StreamConfig {
+            name: "T".into(),
+            subjects: vec!["t.>".into()],
+            ..Default::default()
+        })
+        .unwrap();
+        let filter = ["t.in".to_string()];
+        js.create_pull_consumer("T", "d", &filter, Duration::ZERO, None).unwrap();
+        let puller = js.pull_durable("T", "d", None).unwrap();
+        js.delete_consumer("T", "d").unwrap();
+        let round = puller.round().unwrap();
+        wait(puller.link.barrier()).unwrap();
+        js.create_pull_consumer("T", "d", &filter, Duration::ZERO, None).unwrap();
+        js.publish("t.in", "one").unwrap();
+        assert_eq!(round.count(), 0);
+        assert!(puller.gone().is_none(), "it is there");
         until("the message", || puller.round().unwrap().next().is_some_and(|m| &m.data[..] == b"one"));
     }
 

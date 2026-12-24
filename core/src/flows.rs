@@ -200,7 +200,7 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                 }
                 engine.refresh(SERVICES_FRESH); // pick up live service edits
                 let round_t0 = Instant::now();
-                let mut next = if one_by_one { None } else { Some(sub.round()?) };
+                let mut next = if one_by_one { None } else { Some(sub.ahead()?) };
                 // Messages are processed as they arrive, not once the whole batch
                 // has landed, so reading and working overlap instead of taking
                 // turns.
