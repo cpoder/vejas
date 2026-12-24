@@ -650,35 +650,51 @@ it would have found is lost. `VEJAS_DETECT_MAX_RUNS` sets the cap for every
 detect unit of the runtime; size it from the formula below, and partition
 before you raise it.
 
-Eleven counters say what was lost without an error, per unit, on `/metrics`
+These counters say what was lost without an error, per unit, on `/metrics`
 as `vejas_detect_losses_total{unit, kind}` and under `losses` in
 `/topology`, one per kind the engine counts:
 
 - `runs_dropped`: sequences never opened because the cap was reached.
 - `runs_evicted`: open sequences closed early to make room (only under an
   eviction strategy, not the default).
+- `join_events_evicted`: events a join let go of while a match could still
+  take them. It holds 1 000 events of a key at most for each of its sources.
+- `and_events_evicted`: events an `and` let go of while its other side could
+  still take them. A sequence holds 20 that wait at most.
 - `filters_without_value`: events a `.where()` or a step's condition could
   not judge, a field missing or of another type, and took as not matching,
-  and window results a `.having()` could not judge, which it drops.
+  events without the key of a `.partition_by()`, and window results a
+  `.having()` could not judge, which it drops.
 - `timer_periods_skipped`: timer periods that came due while the unit was
   late or down, and did not fire on their own (see [Timers](#timers)).
 - `calls_cut`: evaluations that failed because a function call nested past
-  the engine's limit (256 calls): a condition that matched nothing, an
-  emit that gave nothing.
+  the engine's limit (256 calls), because they took more steps or memory
+  than an evaluation or its event may, or because a list or a map nested too
+  deep: a condition that matched nothing, an emit that gave nothing. Also
+  matches past what one event may complete.
 - `values_left_out`: fields an `.emit()` or a `.select()` left out
   because the expression had no value on the event (a field it does not
   carry, a division by zero, an integer past 64 bits), and events an
   aggregate skipped for the same reason. `sum(x)` and the other numeric
   aggregates pass over an event without `x`, or with `x` null, and do not
   count it; one where `x` is not a number is counted.
+- `outputs_without_topic`: alerts not published because the topic their
+  `.to()` computes had no value.
+- `statements_without_value`: statements of a function's body that decided
+  without the value they read: an `if` whose condition has none, a `for`
+  over what is not a list.
 - `times_unreadable`: events whose time fields hold no time in an accepted
   form, placed at the latest time the unit has read.
 - `times_unreadable_replaced`: events whose time fields hold no time in an
   accepted form, and that took their message's record time instead (see
   the order above). They have a usable time; the count says that a
   producer writes a time field the unit cannot read.
+- `times_ahead`: events stamped more than a minute after the bus stored
+  them. The clock that stamped them is ahead, or the field is not when they
+  happened. Each is read at the time the bus stored it.
 - `late_events`: events dropped for coming late, after the window they
-  belong to gave its result, or behind a stream's `.allowed_lateness()`.
+  belong to gave its result, behind a stream's `.allowed_lateness()`, or
+  past what a join still holds.
 - `streams_reset`: streams that started again without what they held,
   because the unit dropped a snapshot of another version of its program,
   or one the engine failed on twice as the unit restored it. 1 for a
@@ -695,16 +711,25 @@ as `vejas_detect_losses_total{unit, kind}` and under `losses` in
   run is right to ignore it. A source with no time field merged with a
   stamped source that lags makes it grow (see "Stamp every source a
   sequence reads" above).
+- `events_read_early`: events a stream read without waiting for what was
+  due before them, because 10 000 waited already. A type that stays behind
+  holds the others back that long.
+- `inputs_cut`: events whose payload is past a limit of the engine's, and
+  that came in without the rest: 1 024 fields of an object, 262 144 bytes of
+  a text, 10 000 elements of a list, 32 levels of nesting.
+- `closure_events_unasked`: events a closure (`all B as b`) took past the
+  20 it lists, where a later step or a condition asks each of its events:
+  the match each would have given does not come.
 
 The totals count since the runtime started and do not go back when a unit
-restarts or reloads. Every kind but `filters_without_value` and
-`values_left_out` is also said: the first, then at most one a minute (a
-loss held back is said once the minute has passed), as a line on the log
-naming each kind lost with its total, and a `losses` event on
-`<root>.flow.events` with every total. Those two are counted, not said: on
-a source that mixes event shapes they are the normal course, and the count
-says how often. A kind a later engine counts is reported and said the same
-way, with no change to Vejas.
+restarts or reloads. Every kind but `filters_without_value`,
+`values_left_out` and `statements_without_value` is also said: the first,
+then at most one a minute (a loss held back is said once the minute has
+passed), as a line on the log naming each kind lost with its total, and a
+`losses` event on `<root>.flow.events` with every total. Those three are
+counted, not said: on a source that mixes event shapes they are the normal
+course, and the count says how often. A kind a later engine counts is
+reported and said the same way, with no change to Vejas.
 
 The engine refuses at load what it would not run: `import`, `context`,
 `.enrich()` and `.alert(webhook: ...)` are errors (E100, E101, E103, E104),

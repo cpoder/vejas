@@ -482,13 +482,7 @@ pub(crate) fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
 }
 
 /// What one program of a detect unit has lost without an error, each kind
-/// the engine counts (`LossCounters`: a run never opened at the cap, a run
-/// evicted, an event a filter could not judge, a timer period skipped because
-/// the unit fired late, an evaluation cut at the call-depth limit, a value an
-/// emit or an aggregate left out, an event with no usable time, an event
-/// whose unreadable time took its message's record time, an event dropped
-/// for coming late, a stream a start made begin again, a step a sequence's
-/// run did not take because it was stamped before the run's latest event),
+/// the engine counts (`LossCounters`; the detects page lists them all),
 /// handed to `/metrics` and `/topology` as deltas, kind by kind through
 /// `LossCounters::iter`: two programs of the same unit may
 /// overlap for a moment across a reload, and each adds only what it lost

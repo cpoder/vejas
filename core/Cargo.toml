@@ -52,7 +52,7 @@ fnv = "1"
 # The Varpulis CEP engine, embedded as a library (ADR-0031): compile a VPL
 # program, feed it events, publish its emits. No async runtime in its tree —
 # its own CI (scripts/check-engine-deps.py) fails if one ever appears.
-varpulis-engine = { git = "https://github.com/varpulis/varpulis", rev = "c7d234450b93839bec31038b653e74d22d3747c0" }
+varpulis-engine = { git = "https://github.com/varpulis/varpulis", rev = "7a59f22a0b96cd38827af69797570b5d4d8f1e48" }
 # The Kafka client of ADR-0044: rskafka 0.6.0, in pure Rust, patched in the
 # repo (third_party/rskafka/PATCHES.md) so LZ4 and zstd need no C, SASL runs on
 # ring, headers keep their order and a record keeps the broker's time. The
