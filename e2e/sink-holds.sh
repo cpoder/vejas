@@ -34,13 +34,17 @@ TOK="e2e-sinks-$$"
 # a status, a status and the seconds of its Retry-After (`429/3`), or
 # `slow/<seconds>` (200 after that long). An id with BAD in it is answered 500
 # whatever the file says, one with GONE 404. It writes each request down,
-# `<time> <name> <id> <status>`, as it comes, in the file `calls`.
+# `<time> <name> <id> <status>`, as it comes, in the file `calls`; the id of
+# a GET, which a HEALTH_URL is asked with, is GET.
 cat > "$S/system.py" <<'PY'
 import http.server, json, sys, time
 where = sys.argv[2]
 class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.answer("GET")
     def do_POST(self):
-        id = json.loads(self.rfile.read(int(self.headers["Content-Length"])))["id"]
+        self.answer(json.loads(self.rfile.read(int(self.headers["Content-Length"])))["id"])
+    def answer(self, id):
         name = self.path.strip("/")
         try:
             told = open(where + "/" + name).read().split("/")
@@ -93,6 +97,8 @@ sink fault 'ATTEMPTS = 2' 'DELAY_MS = 300' 'PROBE_MAX_MS = 1000'
 sink alone 'ATTEMPTS = 1' 'DELAY_MS = 600000' 'PROBE_MAX_MS = 600000'
 sink person 'ATTEMPTS = 1' 'DELAY_MS = 600000' 'PROBE_MAX_MS = 600000'
 sink polite 'ATTEMPTS = 2' 'DELAY_MS = 100' 'PROBE_MAX_MS = 5000'
+sink loose 'WHEN_DOWN = "dead-letter"' 'DELAY_MS = 100'
+sink doctor 'ATTEMPTS = 1' 'DELAY_MS = 200' 'PROBE_MAX_MS = 400' "HEALTH_URL = \"http://127.0.0.1:$SP/health\""
 sink slow 'TIMEOUT_MS = 60000'
 sink letters 'WHEN_DOWN = "dead-letter"' 'DELAY_MS = 300'
 # a system nothing listens for, until the script starts it
@@ -117,7 +123,7 @@ V
 
 nats-server -js -sd "$S/n" -a 127.0.0.1 -p $PORT > /dev/null 2>&1 & NP=$!
 for _ in $(seq 1 50); do nats -s $URL server check connection > /dev/null 2>&1 && break; sleep 0.1; done
-SINKS=9
+SINKS=11
 start(){ # [port of a second instance]
   NATS_URL=$URL VEJAS_ROOT="$R" VEJAS_HTTP_ADDR=127.0.0.1:${1:-$HP} VEJAS_TOKEN="$TOK" VEJAS_ACK_WAIT_SECS=4 \
     VEJAS_DLQ_EVENT_SECS=0 "$BIN" > "$S/rt${1:-}.log" 2>&1 &
@@ -173,6 +179,7 @@ print(n)
 PY
 }
 gauge(){ curl -s "$H/metrics" | grep "^vejas_flow_held{unit=\"connector:$1\"" | awk '{print $2}'; }
+probes(){ curl -s "$H/metrics" | grep "^vejas_hold_probes_total{unit=\"connector:$1\"" | awk '{print $2}'; }
 act(){ curl -s -m 5 -w ' %{http_code}' -X POST -H "Authorization: Bearer $TOK" -H 'Content-Type: application/json' "$@"; }
 # consumer NAME: its messages redelivered, delivered and not acked, and waiting
 consumer(){ nats -s $URL consumer info VEJAS "connector_$1" -j 2>/dev/null | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["num_redelivered"], d["num_ack_pending"], d["num_pending"])'; }
@@ -205,6 +212,20 @@ sleep 0.3
   && ok "resumed: announced, the gauge down, the state clear" || ko "resumed $(event resumed pay), gauge $(gauge pay), $(state pay)"
 grep '^\[connector:pay\] ' "$S/rt.log" | tr '\n' '~' | matches 'held while its system is down: HTTP 503: not now~.*its system answers again, resumed~' \
   && ok "the log says the one and the other" || ko "the log: $(grep '^\[connector:pay\] ' "$S/rt.log")"
+
+echo "── a system with a health URL: the message is sent once that answers"
+told doctor 503; told health 503
+at_once vx.sk.doctor d1 d2
+held_until doctor
+told doctor up
+sleep 1.5
+A=$(ncalls health GET); B=$(probes doctor); C=$(ncalls health GET)
+[ "$(ncalls doctor d1)" = 1 ] && [ "$A" -ge 2 ] && [ "$B" -ge $((A - 1)) ] && [ "$B" -le "$C" ] \
+  && ok "$A probes ask it, $B in /metrics, and the message is not sent: $(state doctor)" || ko "calls $(calls doctor), health asked $A times, $B probes in /metrics"
+told health up
+until_called doctor d2
+sleep 0.2
+[ "$(calls doctor)" = "d1 d1 d2" ] && [ -z "$(letters doctor)" ] && ok "it answers: d1, d2 go out" || ko "doctor: calls $(calls doctor), letters $(letters doctor)"
 
 echo "── nothing listens for the system: the same"
 at_once vx.sk.late t1 t2
@@ -271,14 +292,16 @@ A=$(act -d '{"unit":"connector:person"}' "$H/hold/release")
 echo "$A" | matches ' 409$' && ok "nothing held, nothing to release: 409" || ko "release with nothing held: $A"
 
 echo "── a system that says when to come back"
-told polite 429/3
-at_once vx.sk.polite q1
-until_called polite q1
-told polite up
-for _ in $(seq 1 60); do [ "$(ncalls polite q1)" = 2 ] && break; sleep 0.1; done
-GAP=$(awk '$2 == "polite" { if (n++) printf "%.1f\n", $1 - last; last = $1 }' "$S/sys/calls" | head -1)
-[ "$(ncalls polite q1)" = 2 ] && awk -v g="$GAP" 'BEGIN { exit !(g >= 3) }' \
-  && ok "Retry-After: 3, and the next request comes $GAP s later" || ko "polite: $(calls polite), the next request ${GAP:-never} s later"
+told polite 429/3; told loose 429/3
+at_once vx.sk.polite q1; at_once vx.sk.loose q1
+until_called polite q1; until_called loose q1
+told polite up; told loose up
+for _ in $(seq 1 80); do [ "$(ncalls polite q1)$(ncalls loose q1)" = 22 ] && break; sleep 0.1; done
+for S1 in polite loose; do
+  GAP=$(awk -v s=$S1 '$2 == s { if (n++) printf "%.1f\n", $1 - last; last = $1 }' "$S/sys/calls" | head -1)
+  [ "$(ncalls $S1 q1)" = 2 ] && awk -v g="$GAP" 'BEGIN { exit !(g >= 3) }' \
+    && ok "Retry-After: 3, and the next request of $S1 comes $GAP s later" || ko "$S1: $(calls $S1), the next request ${GAP:-never} s later"
+done
 
 echo "── a command that fails, and a stop: in the hold, and with a request under way"
 at_once vx.sk.cmd c1 c2 c3

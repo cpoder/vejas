@@ -2140,6 +2140,32 @@ mod tests {
     }
 
     #[test]
+    fn the_pause_before_a_probe_doubles_up_to_the_longest() {
+        let ms = Duration::from_millis;
+        let seen = Seen::default();
+        let pace = Pace { attempts: 1, delay: ms(5), max: ms(40), health: None };
+        seen.deliver(&pace, &[1], &[], &|_, n| if n <= 13 { Err(Failed::down("refused")) } else { Ok(None) });
+        let calls = seen.calls.lock().unwrap();
+        let pauses: Vec<_> = calls.windows(2).map(|two| two[1].1 - two[0].1).collect();
+        for (pause, least) in pauses.iter().zip([5, 10, 20, 40, 40]) {
+            assert!(*pause >= ms(least), "{pauses:?}");
+        }
+        // twice as long each time, the thirteenth alone would last 20 s
+        assert!(calls[13].1 - calls[0].1 < Duration::from_secs(10), "{pauses:?}");
+    }
+
+    // The state would say for ever that it holds.
+    #[test]
+    fn a_hold_that_a_panic_ends_is_over() {
+        let seen = Seen::default();
+        let ends = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            seen.deliver(&pace(), &[1], &[], &|_, n| if n <= 5 { Err(Failed::down("refused")) } else { panic!("in the driver") })
+        }));
+        assert!(ends.is_err());
+        assert_eq!(seen.holds(), (1, true));
+    }
+
+    #[test]
     fn a_probe_asks_the_health_url_before_it_sends_the_message() {
         let seen = Seen::default();
         let asked = Arc::new(AtomicUsize::new(0));
