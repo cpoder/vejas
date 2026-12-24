@@ -1,0 +1,212 @@
+//! One attempt of a detect unit: what it reads of the unit's file, the
+//! lease it holds, then its phases: the start, the reader, the turns.
+
+use super::*;
+
+/// What the runtime's settings say of every detect unit (`supervise_detect`).
+pub(super) struct Settings {
+    pub(super) url: String,
+    pub(super) stream: String,
+    pub(super) subj_root: String,
+    pub(super) snapshot_every: Duration,
+    pub(super) snapshot_every_acks: u64,
+    pub(super) idle_grace: Option<Duration>,
+}
+
+/// What the phases of an attempt read, and none of them changes.
+#[derive(Clone, Copy)]
+pub(super) struct Attempt<'a> {
+    pub(super) handle: &'a Arc<Handle>,
+    pub(super) settings: &'a Settings,
+    pub(super) nc: &'a bus::Bus,
+    pub(super) js: &'a bus::JetStream,
+    pub(super) stream: &'a str,
+    pub(super) subj_root: &'a str,
+    pub(super) stem: &'a str,
+    pub(super) version: &'a Arc<str>,
+    pub(super) code_file: &'a Arc<str>,
+    pub(super) sources: &'a [(String, String)],
+    pub(super) filters: &'a [String],
+    pub(super) durable: &'a String,
+    pub(super) timed: bool,
+    pub(super) consumes: bool,
+    pub(super) stateful: bool,
+    pub(super) lease: &'a Option<lease::Lease>,
+    pub(super) holding: &'a Option<String>,
+    pub(super) store: &'a Option<SnapshotStore<'a>>,
+    pub(super) reader_waits: &'a Arc<AtomicBool>,
+}
+
+/// One attempt, from the read of the unit's file to its end.
+pub(super) fn attempt(handle: &Arc<Handle>, root: &Path, settings: &Settings, guard: &mut PanicGuard) -> Result<Ended, String> {
+    let Settings { url, stream, subj_root, .. } = settings;
+    after_the_attempt_stopping(&handle.spec.name);
+    let src = fs::read_to_string(&handle.spec.path).map_err(|e| e.to_string())?;
+    let mut program = compile_detect(&src)?;
+    if let Some(max) = detect_max_runs() {
+        program.set_max_runs(max);
+    }
+    let mut losses = LossWatch::new(&handle.spec.name);
+    let version: Arc<str> = versions::hash_content(&src).into();
+    guard.begin(&version);
+    let code_file: Arc<str> = relative_to(&root, &handle.spec.path).into();
+    let mut sources: Vec<(String, String)> = Vec::new();
+    for b in program.sources() {
+        let Some(subject) = b.topic_override.clone() else {
+            return Err(format!(
+                "`.from({}, ...)` names no topic: a detect unit consumes a bus subject, \
+                 write `.from({}, topic: \"{subj_root}.some.subject\")`",
+                b.connector_name, b.connector_name
+            ));
+        };
+        sources.push((subject, b.event_type.clone()));
+    }
+    // A program of timers alone consumes nothing: it has no consumer.
+    let timed = program.has_timers();
+    let consumes = !sources.is_empty();
+    if !consumes && !timed {
+        return Err("no `.from(<connector>, topic: \"...\")` declaration and no `timer()`: nothing to run".into());
+    }
+    let stem = handle
+        .spec
+        .name
+        .rsplit(':')
+        .next()
+        .unwrap_or(&handle.spec.name)
+        .to_string();
+    let nc = bus::connect(&url)?;
+    // before the first message: see `Bus::read_streams`
+    nc.read_streams();
+    let js = nc.jetstream();
+    let _ = js.add_stream(&bus::StreamConfig::bus(&stream, &subj_root));
+    // One durable consumer per unit over every `.from()` subject, so the
+    // engine sees the bus in stream order: a sequence across two subjects
+    // is judged in the order the events were published, also when a
+    // backlog is replayed after a restart. (One consumer per subject
+    // delivered a backlog subject by subject, and a `->` across subjects
+    // broke: e2e/detect D2, backlog round.) One reader thread pulls it
+    // into one channel. Stop is shared: the unit's flag plus one for
+    // this attempt, so a restart never leaves a stale reader behind.
+    let attempt_stop = Arc::new(AtomicBool::new(false));
+    let _stop_reader = StopOnDrop(attempt_stop.clone());
+    // Set while the unit waits at a message for a snapshot: the reader
+    // fetches nothing meanwhile.
+    let reader_waits = Arc::new(AtomicBool::new(false));
+    let (tx, rx) = std::sync::mpsc::channel::<bus::Message>();
+    // Why the reader ended, when it was its consumer gone.
+    let gone: Arc<Mutex<Option<String>>> = Arc::default();
+    let durable = reads(&handle.spec);
+    let filters: Vec<String> = sources.iter().map(|(s, _)| s.clone()).collect();
+    // Snapshot and resume (ADR-0031 points 4-5), for a program with state
+    // to keep — sequences, windows, joins. Its latest snapshot, if it is
+    // this program's, is restored and the consumer resumes at the sequence
+    // after it: everything acked since then replays, and a sequence that
+    // closed in that window emits again — at least once, like every unit.
+    // A snapshot of another version of the program is ignored: the state
+    // of one program is not the state of another. A stateless program
+    // keeps no snapshot and resumes at its ack floor, as a flow does.
+    // A timer's schedule is state too: a restart resumes it where it
+    // was rather than from the restart.
+    let stateful = timed || program_is_stateful(&program);
+    // A clean stop waits for the last snapshot of this attempt, then
+    // for the release of its lease: `lease`, made after this, is
+    // dropped before it.
+    let _owing = stateful.then(|| Owing::new(&handle.spec.name));
+    // A unit with state runs on one instance at a time (ADR-0020,
+    // amendment of 2026-12-10): it stands by until it holds its key
+    // in VEJAS_LEASES, as a singleton source does. Two instances that
+    // both fed it would each see part of its events, and most of its
+    // matches would be lost. In a cluster it never runs without its
+    // key; alone, with no bucket, it runs unleased and the lease
+    // module says so. A stateless unit shares its consumer with the
+    // other instances that run it, with no lease.
+    let lease = if stateful {
+        set_state(&handle, |st| {
+            st.status = "standby".into();
+            st.consumer = None;
+        });
+        let unit = handle.clone();
+        let alive = move || RUNNING.load(Ordering::SeqCst) && !unit.stop.load(Ordering::SeqCst);
+        match lease::stand_by(&js, &lease::unit_key(&handle.spec.name), "vejas", alive) {
+            Some(lease::Singleton::Leased(held)) => Some(held),
+            Some(lease::Singleton::Unleased) => None,
+            None => return Ok(Ended::Stopped),
+        }
+    } else {
+        None
+    };
+    // Once the lease is lost, the unit feeds nothing more: another
+    // instance may hold it, and feed the same messages.
+    let lease_lost = || lease.as_ref().is_some_and(|held| held.lost());
+    // taken and lost at once: it has no holding to read or keep under
+    if lease_lost() {
+        return Ok(Ended::LeaseLost);
+    }
+    // What names this holding of the lease, its own and no other's:
+    // its consumer and its snapshot's object are named after it.
+    let holding = lease.as_ref().map(|held| held.holding().to_string());
+    let store = if stateful {
+        connectors::open_state_store(&js).map(|objects| SnapshotStore {
+            objects,
+            object: connectors::snapshot_object(&handle.spec.name, holding.as_deref()),
+            lease: lease.as_ref(),
+            pruned: std::cell::Cell::new(false),
+        })
+    } else {
+        None
+    };
+    if stateful && store.is_none() {
+        eprintln!(
+            "[vejas] {}: no snapshot store: open sequences are lost on a crash",
+            handle.spec.name
+        );
+    }
+    // The unit's snapshots, each where it stands, of every holding
+    // and version: read once, without their bytes.
+    let heads = match &store {
+        Some(store) => connectors::snapshot_heads(&store.objects, &handle.spec.name)?,
+        None => Vec::new(),
+    };
+    let unit = Attempt {
+        handle,
+        settings,
+        nc: &nc,
+        js: &js,
+        stream,
+        subj_root,
+        stem: &stem,
+        version: &version,
+        code_file: &code_file,
+        sources: &sources,
+        filters: &filters,
+        durable: &durable,
+        timed,
+        consumes,
+        stateful,
+        lease: &lease,
+        holding: &holding,
+        store: &store,
+        reader_waits: &reader_waits,
+    };
+    let from = restore(&unit, &heads, &mut program, &mut losses, guard)?;
+    let Some(begun) = begin(&unit, &heads, &from, &program, &mut losses, guard)? else {
+        return Ok(Ended::LeaseLost);
+    };
+    let _reading = read(&unit, &begun.consumer, tx, &attempt_stop, &gone)?;
+    set_state(&handle, |st| {
+        st.status = "running".into();
+        st.started_at = Some(now_secs());
+        st.last_error = None;
+        st.consumer = consumes.then(|| begun.consumer.clone());
+    });
+    if consumes {
+        eprintln!(
+            "[vejas] {} (vpl, embedded engine) consuming {}",
+            handle.spec.name,
+            sources.iter().map(|(s, _)| s.as_str()).collect::<Vec<_>>().join(", ")
+        );
+    } else {
+        eprintln!("[vejas] {} (vpl, embedded engine) running its timers", handle.spec.name);
+    }
+    turns(&unit, &begun, from.timers_clock, &rx, &gone, &mut program, &mut losses, guard)
+}
