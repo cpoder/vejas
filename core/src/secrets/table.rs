@@ -62,9 +62,13 @@ fn cause(why: &str) -> String {
 }
 
 /// The lines of a turn: one for each cause, whatever the number of references.
+/// Those read again come last: a read that failed and the turn that found the
+/// value again may both be of one turn, and the log ends on how it stands.
 fn lines(unsaid: BTreeMap<(Option<String>, bool), BTreeSet<String>>) -> Vec<String> {
-    unsaid
+    let (again, unreadable): (Vec<_>, Vec<_>) = unsaid.into_iter().partition(|((why, _), _)| why.is_none());
+    unreadable
         .into_iter()
+        .chain(again)
         .map(|((why, stands), references)| {
             let count = references.len();
             let mut named: Vec<String> = references.iter().take(5).map(|reference| format!("{reference:?}")).collect();

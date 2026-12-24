@@ -298,6 +298,16 @@ fn the_log_says_one_line_for_a_cause_whatever_the_references() {
         said(&table),
         [r#"[vejas] 13 secrets are read again ("app00/key", "app01/key", "app02/key", "app03/key", "app04/key", … and 8 others)"#]
     );
+    // a run's first read fails and the next read finds the value, within one
+    // turn: the line that it is read again is the last
+    vault.answers(503, "{}");
+    assert!(says(&table, "late/key").starts_with("later: "));
+    vault.holds(r#"{"key":"value-one"}"#);
+    assert_eq!(says(&table, "late/key"), "value-one");
+    assert_eq!(
+        lines(std::mem::take(&mut table.state().unsaid)),
+        [r#"[vejas] 1 secret is unreadable: vault: HTTP 503 ("late/key")"#, r#"[vejas] 1 secret is read again ("late/key")"#]
+    );
 }
 
 /// What `secret()` costs on a value in the table, printed for the reader:
