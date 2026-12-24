@@ -15,7 +15,7 @@ use crate::bus;
 use crate::connectors::drivers::lines::{self, Line};
 use crate::connectors::process::{shell, Group};
 use crate::connectors::schedule::{publish_waiting, First, Schedule, Through};
-use crate::connectors::{Ctx, Driver};
+use crate::connectors::{emit_to_dlq, Ctx, Died, Driver};
 
 //
 // The hot-add extension path for NEW connector types without recompiling the
@@ -216,7 +216,30 @@ fn kept(
     let mut pause = Duration::from_secs(1);
     let mut troubled = false;
     let lettered = loop {
-        let letter = beginning_to_dlq(js, &ctx.name, subject, &why, record.len(), &from, record);
+        // one that waited is a whole record: its replay publishes it. One the
+        // bus takes at no try is kept to be read
+        let letter = if waiting {
+            let error = match offset {
+                Some(offset) => format!("{why}; its offset is {offset}"),
+                None => why.clone(),
+            };
+            let died = Died {
+                unit: &ctx.name,
+                subject,
+                attempts: 1,
+                error: &error,
+                payload: record,
+                version: "",
+                trace: None,
+                message: None,
+                consumer: "",
+                stored: None,
+                carried: &envelope,
+            };
+            emit_to_dlq(js, &died)
+        } else {
+            beginning_to_dlq(js, &ctx.name, subject, &why, record.len(), &from, record)
+        };
         let Err(error) = letter else { break true };
         if waiting {
             eprintln!("[{}] a record is lost, the bus takes no dead letter ({error}): {}", ctx.name, excerpt(record, false));
@@ -311,7 +334,8 @@ impl Driver for ExecSource {
                 None
             } else {
                 let err = errors.recv_timeout(CLOSING).unwrap_or_default();
-                Some(String::from_utf8_lossy(&err).trim().to_string())
+                let err = String::from_utf8_lossy(&err).trim().to_string();
+                Some(if err.is_empty() { format!("exit {:?}", status.and_then(|status| status.code())) } else { err })
             };
             if let Some(err) = failure {
                 eprintln!("[{}] exec: {err}", ctx.name);
@@ -719,19 +743,74 @@ mod tests {
     fn refused(settings: serde_json::Value) -> String {
         let mut config = serde_json::json!({"CMD": "true", "SUBJECT": "a"});
         config.as_object_mut().unwrap().extend(settings.as_object().unwrap().clone());
-        ExecSink
-            .run(&Ctx {
-                name: "connector:s".into(),
-                nats_url: "nats://127.0.0.1:1".into(),
-                stream: "VEJAS".into(),
-                subj_root: "vx".into(),
-                config: crate::connectors::Config(config.as_object().cloned().unwrap()),
-                running: Default::default(),
-                host: crate::connectors::host(),
-                acts: Default::default(),
-                health: None,
-            })
+        ExecSink.run(&ctx(config))
             .unwrap_err()
+    }
+
+    fn ctx(config: Value) -> Ctx {
+        Ctx {
+            name: "connector:s".into(),
+            nats_url: "nats://127.0.0.1:1".into(),
+            stream: "VEJAS".into(),
+            subj_root: "vx".into(),
+            config: crate::connectors::Config(config.as_object().cloned().unwrap()),
+            running: Default::default(),
+            host: crate::connectors::host(),
+            acts: Default::default(),
+            health: None,
+        }
+    }
+
+    /// Run `script` as a source does, its unit running: the lines taken, and
+    /// how the run ended.
+    fn followed(script: &str, within: Option<Duration>, stop_at: Option<&str>) -> (Vec<String>, Ran) {
+        let ctx = ctx(serde_json::json!({}));
+        ctx.running.store(true, std::sync::atomic::Ordering::SeqCst);
+        let mut child = Group::spawn(shell(script).stdout(Stdio::piped())).unwrap();
+        let mut taken = Vec::new();
+        let ran = follow(&ctx, &mut child, 64, within, |line| {
+            if let Some(Line::Whole(line)) = line {
+                let line = String::from_utf8(line).unwrap();
+                if stop_at == Some(line.as_str()) {
+                    ctx.running.store(false, std::sync::atomic::Ordering::SeqCst);
+                }
+                taken.push(line);
+            }
+            true
+        })
+        .unwrap();
+        (taken, ran)
+    }
+
+    #[test]
+    fn a_command_past_its_time_is_killed_and_what_it_printed_is_read() {
+        let began = Instant::now();
+        let (taken, ran) = followed("echo a; echo b; sleep 30", Some(Duration::from_millis(500)), None);
+        assert!(began.elapsed() < Duration::from_secs(5), "{:?}", began.elapsed());
+        assert_eq!(taken, ["a", "b"]);
+        assert!(matches!(ran, Ran::Ended(_, true)));
+        let (taken, ran) = followed("echo a; exit 3", Some(A_MINUTE), None);
+        assert_eq!(taken, ["a"]);
+        assert!(matches!(ran, Ran::Ended(Some(status), false) if status.code() == Some(3)));
+    }
+
+    #[test]
+    fn a_command_that_closed_its_output_and_runs_on_is_stopped() {
+        let began = Instant::now();
+        let (taken, ran) = followed("echo a; exec >&-; sleep 30", None, None);
+        assert!(began.elapsed() >= CLOSING && began.elapsed() < CLOSING * 2, "{:?}", began.elapsed());
+        assert_eq!(taken, ["a"]);
+        assert!(matches!(ran, Ran::Ended(Some(status), false) if !status.success()));
+    }
+
+    #[test]
+    fn a_stop_ends_the_run_of_a_command_that_says_nothing_more() {
+        for script in ["echo a; sleep 30", "echo a; exec >&-; sleep 30"] {
+            let began = Instant::now();
+            let (_, ran) = followed(script, None, Some("a"));
+            assert!(began.elapsed() < Duration::from_secs(2), "{script}: {:?}", began.elapsed());
+            assert!(matches!(ran, Ran::Stopped), "{script}");
+        }
     }
 
     #[test]
