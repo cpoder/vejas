@@ -787,7 +787,7 @@ fn what_pages_and_agents_are_shown_of_the_bus_is_masked() {
         Some(json!({"id": 7, "password": "hunter2"})),
         Some(r#"{"echo":"hooks-s3cr3t-T0K3N-7f1"}"#.into()),
         None,
-        Some(bus::Delivery { delivered: 2, number: 2, stream_seq: 41, replay_of: None, stored: None }),
+        Some(bus::Delivery { delivered: 2, number: 2, stream_seq: 41, replay_of: None, stored: None, more: 0 }),
     );
     let out = events_json(Some("connector:mask_probe"));
     for leak in ["hunter2", "Bearer abc", "hooks-s3cr3t-T0K3N-7f1"] {
@@ -1049,7 +1049,7 @@ fn a_busy_path_never_pushes_the_units_own_events_out() {
 #[test]
 fn a_retry_and_another_message_of_one_trace_read_apart() {
     let hop = trace::Hop::begin(None);
-    let delivery = |delivered, stream_seq| Some(bus::Delivery { delivered, number: 1, stream_seq, replay_of: None, stored: None });
+    let delivery = |delivered, stream_seq| Some(bus::Delivery { delivered, number: 1, stream_seq, replay_of: None, stored: None, more: 0 });
     record_trace("flow:retry_probe", "vx.rt.in", false, Some("refused".into()), vec![], "{}".into(), None, Some(&hop), delivery(1, 41));
     record_trace("flow:retry_probe", "vx.rt.in", true, None, vec![], "{}".into(), None, Some(&hop), delivery(2, 41));
     record_trace("flow:retry_probe", "vx.rt.in", true, None, vec![], "{}".into(), None, Some(&hop), delivery(1, 42));
@@ -1062,7 +1062,7 @@ fn a_retry_and_another_message_of_one_trace_read_apart() {
         .collect();
     assert_eq!(read, [(42, 1), (41, 2), (41, 1)], "the retry shares its message; the other message has its own");
     // the replay of a dead letter is a new message that names the one that died
-    let replay = Some(bus::Delivery { delivered: 1, number: 1, stream_seq: 97, replay_of: Some(41), stored: None });
+    let replay = Some(bus::Delivery { delivered: 1, number: 1, stream_seq: 97, replay_of: Some(41), stored: None, more: 0 });
     record_trace("flow:retry_probe", "vx.rt.in", true, None, vec![], "{}".into(), None, Some(&hop), replay);
     let out: Value = serde_json::from_str(&events_json(Some("flow:retry_probe"))).unwrap();
     assert_eq!((out["events"][0]["stream_seq"].as_u64(), out["events"][0]["replay_of"].as_u64()), (Some(97), Some(41)));

@@ -13,8 +13,11 @@ pub(super) struct Reading {
 /// fails the reader ends, with nothing more handed over, and the attempt
 /// with it: the next one starts where the engine stands.
 struct InOrder {
+    name: String,
+    nc: bus::Bus,
     js: bus::JetStream,
     stream: String,
+    consumer: String,
     created: Option<i64>,
     order: Order,
     /// The last message read.
@@ -23,18 +26,57 @@ struct InOrder {
     connection: u64,
     /// What the unit's `last_error` says while the stream does not answer.
     said: Option<String>,
+    /// How far it received all that was for the unit.
+    reach: Reach,
 }
 
 impl InOrder {
     fn new(unit: &Attempt, begun: &Begun) -> Self {
         InOrder {
+            name: unit.handle.spec.name.clone(),
+            nc: unit.nc.clone(),
             js: unit.js.clone(),
             stream: unit.stream.to_string(),
+            consumer: begun.consumer.clone(),
             created: begun.place.stream_created,
             order: Order::new(),
             last: begun.place.stand,
             connection: begun.place.connection,
             said: None,
+            reach: Reach::after(
+                begun.place.stand.read_to(),
+                begun.place.stream_first,
+                unit.settings.snapshot_every,
+                Instant::now(),
+            ),
+        }
+    }
+
+    /// A round of pulls ended, the last one or not. While the reader is
+    /// behind, ask from time to time what the stream let go first, say it and
+    /// count it.
+    fn looks(&mut self, last: bool) {
+        if !self.reach.asks(last, Instant::now()) || !self.nc.connected() {
+            return;
+        }
+        // The stream after the consumer: what goes in between was left for
+        // it, and is counted.
+        let said = self.js.consumer_info(&self.stream, &self.consumer);
+        let said = said.and_then(|consumer| Ok((consumer, self.js.stream_state(&self.stream)?)));
+        self.reach.asked = Instant::now();
+        let Ok((consumer, now)) = said else { return };
+        let given = consumer["delivered"]["stream_seq"].as_u64().unwrap_or(0);
+        let more = consumer["num_pending"].as_u64().unwrap_or(1);
+        // What went after the last message it read, the next start finds.
+        let first = if last { now.first_seq.min(self.last.seq + 1) } else { now.first_seq };
+        let missed = self.reach.missed(given, more, first);
+        if missed > 0 {
+            eprintln!(
+                "[vejas] {}: it is behind: the bus stream {} let go, by age, by size or by a purge, of {missed} \
+                 sequences before seq {first} that the unit did not receive, others' messages counted with its own",
+                self.name, self.stream
+            );
+            metrics::add_aged_out(&self.name, missed);
         }
     }
 
@@ -99,11 +141,12 @@ impl InOrder {
 
     /// The next message, before it is handed over.
     fn takes(&mut self, msg: &bus::Message) -> Result<(), String> {
-        let number = msg.delivery().map(|d| d.number).ok_or("a message came with no delivery number")?;
-        self.order.take(number)?;
+        let delivery = msg.delivery().ok_or("a message came with no delivery number")?;
+        self.order.take(delivery.number)?;
         let mark = MessageMark::of(msg);
         if !self.last.has(mark) {
             self.last.take(mark);
+            self.reach.receives(mark.seq, delivery.more, Instant::now());
         }
         Ok(())
     }
@@ -151,7 +194,7 @@ pub(super) fn read(
                     && !lost.as_ref().is_some_and(|lost| lost())
             };
             let ends = |why: String| *gone.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(why);
-            while runs() {
+            'pulls: while runs() {
                 if waits.load(Ordering::SeqCst) {
                     thread::sleep(Duration::from_millis(100));
                     continue;
@@ -165,15 +208,19 @@ pub(super) fn read(
                             if let Some(in_order) = &mut in_order {
                                 match in_order.holds(&unit, runs) {
                                     Ok(true) => {}
-                                    Ok(false) => return,
-                                    Err(why) => return ends(why),
+                                    Ok(false) => break 'pulls,
+                                    Err(why) => {
+                                        ends(why);
+                                        break 'pulls;
+                                    }
                                 }
                             }
                             let Some(msg) = msg else { break };
                             n += 1;
                             // every delivery counts, whatever becomes of it
                             if let Some(Err(why)) = in_order.as_mut().map(|in_order| in_order.takes(&msg)) {
-                                return ends(format!("{why}: the unit starts again after what its engine holds"));
+                                ends(format!("{why}: the unit starts again after what its engine holds"));
+                                break 'pulls;
                             }
                             // the replay of another unit's dead letter
                             // (ADR-0015 Amendment C)
@@ -182,22 +229,29 @@ pub(super) fn read(
                                 continue;
                             }
                             if tx.send(msg).is_err() {
-                                return;
+                                break 'pulls;
                             }
                         }
                         metrics::observe_fetch(&name, n);
+                        if let Some(in_order) = &mut in_order {
+                            in_order.looks(false);
+                        }
                     }
                     Err(e) => {
                         // A consumer deleted, alone or with its stream,
                         // delivers nothing again: the reader ends, and
                         // the attempt with it (below).
                         if sub.gone().is_some() {
-                            return ends(e);
+                            ends(e);
+                            break 'pulls;
                         }
                         eprintln!("[vejas] {name}: pull: {e}");
                         thread::sleep(Duration::from_secs(1));
                     }
                 }
+            }
+            if let Some(in_order) = &mut in_order {
+                in_order.looks(true);
             }
         });
         _reader = Some(Joined(attempt_stop.clone(), Some(reader)));

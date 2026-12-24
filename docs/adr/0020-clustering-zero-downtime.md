@@ -236,13 +236,16 @@ in `detects/position.rs`, as functions that need no bus.
   before, is read as it was: it resumes after its sequence.
 - *What the stream let go unread* is counted in sequences, from how far the
   unit read to the stream's first message, and said. The header says how far
-  that is, past the unit's last message: the unit asks its consumer, as it
-  ends and once a minute, whether it holds anything more. The numbers of the
-  last consumer do not say it at the next start: an ack moves its floor past
-  what others published, and a purge moves it past what was not read. A
+  that is, past the unit's last message: as it ends and once a minute, a unit
+  that has fed all its reader handed over asks its consumer whether it holds
+  anything more. The numbers of the last consumer do not say it at the next
+  start: an ack moves its floor past what others published, a purge past what
+  was not read, and the stream's age past what was given and never acked. A
   quiet unit takes a snapshot for it only once more than half of what the
-  stream holds came after. A unit that is behind says what went while it
-  runs.
+  stream holds came after. While the unit runs its reader counts, from the
+  last place where it had received all that was for the unit: a pull that
+  waits for each message misses none, so it asks where the stream starts only
+  while more waits for it than it received, at each snapshot cadence.
 - *Which snapshot decides.* The furthest, of any version and any holding;
   at one place, one of the unit's version, then the one taken last. When it
   is of the unit's version it is restored, and otherwise the unit starts
@@ -271,12 +274,9 @@ alerts, the unit replays what came since its last snapshot (ADR-0002). An
 alert that a message raised then has the id it had, and the stream drops the
 copy (ADR-0043, point 1, amended the same day).
 
-Two losses are not seen, and the detects page says so: the messages that
-take the sequences lost by a stream of one replica whose server came back
-without its last writes, while the runtime stayed connected to another
-server; and a purge of messages the unit had not read, when the unit runs
-and has read the rest by its next look, or was edited before it starts
-again.
+One loss is not seen, and the detects page says so: the messages that take
+the sequences lost by a stream of one replica whose server came back without
+its last writes, while the runtime stayed connected to another server.
 
 ### Zero-downtime rolling restart
 

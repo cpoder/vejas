@@ -316,24 +316,19 @@ age, by size, or by a purge. A unit that was down for longer than that finds
 at its start that the stream no longer holds what follows what it read. It
 goes on from the stream's first message, says on its log which sequences
 went, and counts them in `vejas_detect_aged_out_total{unit}`. A unit that is
-too slow for its traffic loses messages the same way while it runs: it looks
-once every twelve snapshot cadences, a minute by default, and says and
-counts it then. The count is the most it can have missed: sequences are
-those of every subject on the stream, and a running unit has received some
-of them already. How many were the unit's is not known any more. A snapshot
-says how far the unit had read, so what others publish while a unit is quiet
-is not counted; after a crash, some of it can be. Keep the stream
-(`VEJAS_STREAM_MAX_AGE_SECS`) longer than a runtime may be down.
+too slow for its traffic loses messages the same way while it runs: for as
+long as more waits for it than it received, it asks the stream at each
+snapshot cadence, and says and counts what went. The count is the most it can
+have missed: sequences are those of every subject on the stream, and how many
+were the unit's is not known any more. A snapshot says how far the unit had
+read, so what others publish while a unit is quiet is not counted; after a
+crash, some of it can be. Keep the stream (`VEJAS_STREAM_MAX_AGE_SECS`)
+longer than a runtime may be down.
 
-Two losses can go unsaid:
-
-- **In a cluster, a stream with one replica whose server comes back without
-  its last writes**, while the runtime is connected to another server: the
-  unit does not read the messages that take the lost sequences. Give the
-  stream three replicas.
-- **A purge of messages that the unit had not read yet**, when the unit runs
-  and has read what is left by its next look, or when its rule was edited
-  before it starts again.
+One loss can go unsaid. In a cluster, when a stream has one replica and its
+server comes back without its last writes while the runtime is connected to
+another server, the unit does not read the messages that take the lost
+sequences. Give the stream three replicas.
 
 A bus stream deleted and made again under the same name is another stream,
 which the server tells by the time it made it, and a snapshot's sequence

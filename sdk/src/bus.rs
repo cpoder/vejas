@@ -990,6 +990,9 @@ pub struct Delivery {
     /// name gives its sequences to other messages, stored at other times:
     /// the sequence and this time tell one message from another.
     pub stored: Option<i64>,
+    /// How many messages the consumer held for its readers behind this one,
+    /// as it was sent. 0 when the reply subject does not say.
+    pub more: u64,
 }
 
 impl Delivery {
@@ -1317,6 +1320,7 @@ fn parse_ack_subject(reply: &str) -> Option<Delivery> {
         number: tokens[at + 2].parse().ok()?,
         replay_of: None,
         stored: tokens[at + 3].parse().ok(),
+        more: tokens[at + 4].parse().unwrap_or(0),
     })
 }
 
@@ -3143,6 +3147,7 @@ mod tests {
                 stream_seq: 17,
                 replay_of: None,
                 stored: Some(1_793_984_542_000_000_000),
+                more: 0,
             })
         );
         let long = "$JS.ACK.dom.ACC.VEJAS.flow_x.2.41.9.1793984542000000001.5.token";
@@ -3154,6 +3159,7 @@ mod tests {
                 stream_seq: 41,
                 replay_of: None,
                 stored: Some(1_793_984_542_000_000_001),
+                more: 5,
             })
         );
         // a time that is not a number says none, and the delivery stands

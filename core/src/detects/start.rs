@@ -128,7 +128,9 @@ pub(super) struct Place {
     pub(super) stand: Stand,
     /// Which stream it is: the server's, else the one its snapshot named.
     pub(super) stream_created: Option<i64>,
-    /// The stream's last sequence: up to there is the start's backlog.
+    /// The stream's first sequence, and its last: up to there is the start's
+    /// backlog.
+    pub(super) stream_first: u64,
     pub(super) stream_end: u64,
     /// The connection it was read on (`bus::JetStream::connections`).
     pub(super) connection: u64,
@@ -147,20 +149,6 @@ pub(super) fn stored_at(js: &bus::JetStream, stream: &str, seq: u64) -> Result<O
         )
     })?;
     Ok(found.filter(|_| seq > 0))
-}
-
-/// Say, and count, that the stream let go of the `went` sequences before its
-/// first message, `first`: `missed` says what the unit has of them.
-pub(super) fn say_aged_out(name: &str, stream: &str, went: u64, first: u64, missed: &str) {
-    if went > 0 {
-        eprintln!(
-            "[vejas] {name}: the bus stream {stream} holds nothing from seq {} to {} any more, by age, by size or by \
-             a purge: {missed}",
-            first - went,
-            first - 1
-        );
-        metrics::add_aged_out(name, went);
-    }
 }
 
 /// Find where the unit stands: at the snapshot that decides, else where its
@@ -193,17 +181,22 @@ fn place(
     // leaves its consumer to tell it, and what was read before it is not
     // read again.
     let floor = theirs.iter().map(|c| c.floor).max().filter(|&floor| floor > 0 && !from.restored);
-    let (stand, created) = begins(from.stand, from.snapshot_stream, floor, &now);
+    let (stand, created, read_to) = begins(from.stand, from.snapshot_stream, floor, &now);
     let found = stored_at(js, stream, stand.seq)?;
     let stand = match ground(&stand, created, &now, found) {
         Ground::Same => {
-            let went = aged_out(stand.read_to(), now.first_seq);
-            say_aged_out(name, stream, went, now.first_seq, "what the unit had to read there, if anything, it did not read");
+            let went = aged_out(read_to, now.first_seq);
+            let last = now.first_seq.saturating_sub(1);
             if went > 0 {
-                stand.moved_to(now.first_seq - 1, None)
-            } else {
-                stand.stored_at(found)
+                eprintln!(
+                    "[vejas] {name}: the bus stream {stream} holds nothing from seq {} to {last} any more, by age, by \
+                     size or by a purge: what the unit had to read there, if anything, it did not read",
+                    last + 1 - went
+                );
+                metrics::add_aged_out(name, went);
             }
+            // A consumer of the unit can stand further than what went.
+            if went > 0 && stand.seq < last { stand.moved_to(last, None) } else { stand.stored_at(found) }
         }
         // A snapshot names the stream its sequence is of. When another
         // stream of the same name was made since, that sequence says
@@ -247,7 +240,13 @@ fn place(
             stand.back_to(now.last_seq, stored_at(js, stream, now.last_seq)?)
         }
     };
-    Ok(Place { stand, stream_created: now.created.or(created), stream_end: now.last_seq, connection })
+    Ok(Place {
+        stand,
+        stream_created: now.created.or(created),
+        stream_first: now.first_seq,
+        stream_end: now.last_seq,
+        connection,
+    })
 }
 
 /// Where an attempt begins: the consumer it made, and where it stands.

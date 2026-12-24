@@ -2,7 +2,7 @@
 //! from it: pure functions, without the bus and without the engine.
 
 use super::*;
-use connectors::{Head, Position};
+use connectors::Head;
 
 /// The numbers a consumer gives its deliveries: one more each time, from 1. A
 /// unit with state makes its consumer at each start, so it knows the next
@@ -109,27 +109,35 @@ impl Stand {
         self.stored = mark.stored;
         self.latest = self.latest.max(mark.stored);
     }
-
-    /// The same place, in the order a unit's snapshots are compared in.
-    pub(super) fn position(&self, stream_created: Option<i64>) -> Position {
-        Position { stream_created, era: self.era, seq: self.seq }
-    }
 }
 
-/// Where a unit begins, and which stream that is of when something says it.
-/// At the snapshot that decides (`stand`, of the stream made at `created`),
-/// unless a consumer of the unit acked further on the stream as it is `now`
-/// (`floor`): then there. A unit that never ran begins before the first
+/// Where a unit begins, which stream that is of when something says it, and
+/// how far something says that it read. At the snapshot that decides (`stand`,
+/// of the stream made at `created`), unless a consumer of the unit acked
+/// further on the stream as it is `now` (`floor`): then there, but the
+/// snapshot still says how far it read, as the server moves a floor past what
+/// the stream let go too. A unit that never ran begins before the first
 /// message that the stream holds, or will hold.
-pub(super) fn begins(stand: Option<Stand>, created: Option<i64>, floor: Option<u64>, now: &bus::StreamState) -> (Stand, Option<i64>) {
+pub(super) fn begins(
+    stand: Option<Stand>,
+    created: Option<i64>,
+    floor: Option<u64>,
+    now: &bus::StreamState,
+) -> (Stand, Option<i64>, u64) {
     let of_now = created.is_none() || now.created.is_none() || created == now.created;
     match (stand, floor) {
-        (Some(stand), floor) if floor.is_none_or(|floor| of_now && floor <= stand.seq) => (stand, created),
-        (stand, Some(floor)) => {
-            let before = stand.filter(|_| of_now).unwrap_or_default();
-            (Stand::at(before.era, floor, None).looked_to(before.looked), now.created)
+        (Some(stand), floor) if floor.is_none_or(|floor| of_now && floor <= stand.seq) => (stand, created, stand.read_to()),
+        (stand, Some(floor)) => match stand.filter(|_| of_now) {
+            Some(before) => {
+                let stand = Stand::at(before.era, floor, None).looked_to(before.looked);
+                (stand, now.created, before.read_to())
+            }
+            None => (Stand::at(0, floor, None), now.created, floor),
+        },
+        (_, None) => {
+            let before = now.first_seq.saturating_sub(1);
+            (Stand::at(0, before, None), now.created, before)
         }
-        (_, None) => (Stand::at(0, now.first_seq.saturating_sub(1), None), now.created),
     }
 }
 
@@ -172,23 +180,76 @@ pub(super) fn ground(stand: &Stand, created: Option<i64>, now: &bus::StreamState
     }
 }
 
-/// The sequences between the last one the unit read up to
-/// ([`Stand::read_to`]) and the stream's first message: what they held went
-/// before the unit read it.
+/// The sequences between the last one the unit read up to ([`begins`]) and
+/// the stream's first message: what they held went before the unit read it.
 pub(super) fn aged_out(read_to: u64, first_seq: u64) -> u64 {
     first_seq.saturating_sub(read_to.saturating_add(1))
 }
 
-/// What a unit that stands at `stand` makes of a look at the stream as it is
-/// `now`: how many sequences the stream let go before the unit read them, and
-/// where it stands then. `all`: its consumer holds nothing more for it, asked
-/// after the stream. `behind`: at the look before, it did. What a unit is
-/// behind on can go all at once, and its consumer holds nothing more then
-/// either; one that had read all, and has again, read what went between.
-pub(super) fn looks(stand: Stand, now: &bus::StreamState, behind: bool, all: bool) -> (u64, Stand) {
-    let went = if behind || !all { aged_out(stand.read_to(), now.first_seq) } else { 0 };
-    let stand = if went > 0 { stand.looked_to(now.first_seq - 1) } else { stand };
-    (went, if all { stand.looked_to(now.last_seq) } else { stand })
+/// How far the reader of a unit received all that was for it, to tell what
+/// the stream let go first. A reader whose pull waits for each message misses
+/// none, whatever others publish: what goes counts only while it is behind.
+#[derive(Debug)]
+pub(super) struct Reach {
+    /// Up to there it received all that was for it, or `missed` said what
+    /// went.
+    place: u64,
+    /// The messages it received after that.
+    received: u64,
+    /// Since then, more waited for it than it had received, or it was away.
+    behind: bool,
+    /// When its last round of pulls ended.
+    round: Instant,
+    /// When it last asked the stream, whether that answered or not.
+    pub(super) asked: Instant,
+    /// How often it asks while it is behind.
+    every: Duration,
+}
+
+impl Reach {
+    /// A reader that starts after `place`, on a stream whose first message
+    /// was `first` as the unit was placed: what went before was said then.
+    pub(super) fn after(place: u64, first: u64, every: Duration, now: Instant) -> Self {
+        Reach { place, received: 0, behind: place >= first, round: now, asked: now, every }
+    }
+
+    /// A round of pulls takes less than a second. More than two after the
+    /// last one, the reader was away: no pull waited for what came.
+    fn away(&mut self, now: Instant) {
+        self.behind |= now.duration_since(self.round) > Duration::from_secs(2);
+    }
+
+    /// It received the message at `seq`, and `more` waited behind that one.
+    pub(super) fn receives(&mut self, seq: u64, more: u64, now: Instant) {
+        self.away(now);
+        self.received += 1;
+        if more > 0 && !self.behind {
+            (self.place, self.received, self.behind) = (seq, 0, true);
+        }
+    }
+
+    /// A round of pulls ended, the reader's `last` or not: whether to ask the
+    /// stream now. Seldom while the reader is not behind, only to know how
+    /// far it got.
+    pub(super) fn asks(&mut self, last: bool, now: Instant) -> bool {
+        self.away(now);
+        self.round = now;
+        let since = now.duration_since(self.asked);
+        if self.behind { last || since >= self.every } else { since >= self.every.saturating_mul(LOOK_EVERY) }
+    }
+
+    /// The server said that the consumer gave what it had up to `given`, with
+    /// `more` left, and then that the stream starts at `first`: how many
+    /// sequences went, at most, that the reader did not receive.
+    pub(super) fn missed(&mut self, given: u64, more: u64, first: u64) -> u64 {
+        let gone = first.saturating_sub(1);
+        let place = self.place.max(given).max(gone);
+        // As many as it can have received past what went are not among it.
+        let had = self.received.saturating_sub(place - gone);
+        let missed = if self.behind { gone.saturating_sub(self.place).saturating_sub(had) } else { 0 };
+        (self.place, self.received, self.behind) = (place, 0, more > 0);
+        missed
+    }
 }
 
 /// More than half of what the stream holds `now` came after `read_to`, or it
@@ -235,6 +296,12 @@ pub(super) fn all_read(consumer: &Value, letters: usize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use connectors::Position;
+
+    /// Where a snapshot taken at `stand` stands, on the stream made at `created`.
+    fn position(stand: &Stand, created: i64) -> Position {
+        Position { stream_created: Some(created), era: stand.era, seq: stand.seq }
+    }
 
     fn mark(seq: u64, stored: i64) -> MessageMark {
         MessageMark { seq, stored: Some(stored) }
@@ -283,13 +350,13 @@ mod tests {
     #[test]
     fn a_unit_that_goes_back_to_a_lower_sequence_stands_further_than_before() {
         let mut stand = Stand::at(0, 28, Some(1_000));
-        let before = stand.position(Some(7));
+        let before = position(&stand, 7);
         stand.take(mark(25, 1_500));
         assert_eq!((stand.era, stand.seq), (1, 25));
-        assert!(stand.position(Some(7)) > before);
+        assert!(position(&stand, 7) > before);
         stand.take(mark(26, 1_600));
         assert_eq!((stand.era, stand.seq), (1, 26), "it goes on in that era");
-        assert!(Stand::at(0, 1, None).position(Some(8)) > stand.position(Some(7)), "a stream made later is further than any era of one before");
+        assert!(position(&Stand::at(0, 1, None), 8) > position(&stand, 7), "a stream made later is further than any era of one before");
     }
 
     #[test]
@@ -315,13 +382,13 @@ mod tests {
     fn a_unit_begins_at_its_snapshot_or_where_its_readers_got_to() {
         let (at, now) = (Stand::at(2, 28, Some(1_000)), stream(7, 1, 40));
         for (stand, created, floor, begins_, why) in [
-            (Some(at), Some(7), None, (at, Some(7)), "at its snapshot"),
-            (Some(at), Some(7), Some(28), (at, Some(7)), "its readers acked no further"),
-            (Some(at), Some(7), Some(33), (Stand::at(2, 33, None), Some(7)), "they acked further, in the same era"),
-            (Some(at.looked_to(90)), Some(7), Some(33), (Stand::at(2, 33, None).looked_to(90), Some(7)), "and it had read all that was for it, further on"),
-            (Some(at.looked_to(90)), Some(5), Some(12), (Stand::at(0, 12, None), Some(7)), "its snapshot is of a stream before this one"),
-            (Some(at), Some(5), None, (at, Some(5)), "the same, with no reader: `ground` says that the stream was made again"),
-            (None, None, Some(12), (Stand::at(0, 12, None), Some(7)), "it has no snapshot"),
+            (Some(at), Some(7), None, (at, Some(7), 28), "at its snapshot"),
+            (Some(at), Some(7), Some(28), (at, Some(7), 28), "its readers acked no further"),
+            (Some(at), Some(7), Some(33), (Stand::at(2, 33, None), Some(7), 28), "they acked further, or the stream let go of what waited"),
+            (Some(at.looked_to(90)), Some(7), Some(33), (Stand::at(2, 33, None).looked_to(90), Some(7), 90), "it had read all that was for it, further on"),
+            (Some(at.looked_to(90)), Some(5), Some(12), (Stand::at(0, 12, None), Some(7), 12), "its snapshot is of a stream before this one"),
+            (Some(at), Some(5), None, (at, Some(5), 28), "the same, with no reader: `ground` says that the stream was made again"),
+            (None, None, Some(12), (Stand::at(0, 12, None), Some(7), 12), "it has no snapshot"),
         ] {
             assert_eq!(begins(stand, created, floor, &now), begins_, "{why}");
         }
@@ -336,11 +403,11 @@ mod tests {
             (stream(7, 1, 0), "the same, once it was purged"),
             (stream(7, 41, 40), "a stream purged of its 40 messages"),
         ] {
-            let (never_ran, created) = begins(None, None, None, &now);
+            let (never_ran, created, read_to) = begins(None, None, None, &now);
             assert_eq!(ground(&never_ran, created, &now, None), Ground::Same, "{why}: a unit that never ran");
-            assert_eq!(aged_out(never_ran.seq, now.first_seq), 0, "{why}: a unit that never ran");
+            assert_eq!(aged_out(read_to, now.first_seq), 0, "{why}: a unit that never ran");
             // one whose snapshot stands before the first message, at 0
-            let (stands_at_0, created) = begins(Some(Stand::default()), Some(7), None, &now);
+            let (stands_at_0, created, _) = begins(Some(Stand::default()), Some(7), None, &now);
             assert_eq!(ground(&stands_at_0, created, &now, None), Ground::Same, "{why}: a unit that stands at 0");
             // the purge took what the unit had read all of
             assert_eq!(aged_out(Stand::at(0, 0, None).looked_to(now.last_seq).read_to(), now.first_seq), 0, "{why}: a unit that stands at 0, and read all that was for it");
@@ -366,25 +433,59 @@ mod tests {
     }
 
     #[test]
-    fn a_look_says_what_went_before_the_unit_read_it() {
-        let at = Stand::at(0, 30, Some(300));
-        // the stream holds 101 to 200, and the unit's last message was 30
-        let now = stream(1, 101, 200);
-        let looked = |behind, all| {
-            let (went, stand) = looks(at, &now, behind, all);
-            (went, stand.seq, stand.read_to())
-        };
-        assert_eq!(looked(false, true), (0, 30, 200), "quiet: what went was others', or purged once it was read");
-        assert_eq!(looked(true, false), (70, 30, 100), "too slow: 31 to 100 went, and it goes on from there");
-        assert_eq!(looked(false, false), (70, 30, 100), "behind since the last look, and by more than the stream keeps");
-        assert_eq!(looked(true, true), (70, 30, 200), "what it was behind on went all at once: nothing is left to read");
-        // the next look says it no more
-        let (_, stand) = looks(at, &now, true, false);
-        assert_eq!(looks(stand, &now, true, false), (0, stand));
-        // behind on what the stream still holds
-        assert_eq!(looks(Stand::at(0, 150, None), &now, true, false), (0, Stand::at(0, 150, None)));
-        // a stream never written to, and a unit that took nothing
-        assert_eq!(looks(Stand::at(0, 0, None), &stream(1, 0, 0), true, true), (0, Stand::at(0, 0, None)));
+    fn a_reader_behind_says_what_the_stream_let_go_before_it_received_it() {
+        let (every, start) = (Duration::from_secs(5), Instant::now());
+        // It starts after 100, on a stream that holds what comes next: it
+        // receives `took` messages up to `given`, `more` are left, and the
+        // stream then starts at `first`.
+        for (took, given, more, first, missed, why) in [
+            (0, 100, 0, 101, 0, "nothing came, and all it had read went"),
+            (200, 300, 50, 50, 0, "behind, on what the stream holds still"),
+            (400, 500, 0, 501, 0, "it received all of it before it went"),
+            (200, 500, 9, 501, 200, "too slow: of 101 to 500, it received 200"),
+            (400, 700, 9, 501, 200, "the same, and the last 200 of its 400 are there still"),
+            (600, 900, 0, 501, 200, "it caught up since, past what went"),
+            (0, 100, 0, 501, 400, "what waited for it went all at once"),
+        ] {
+            let mut reach = Reach::after(100, 40, every, start);
+            for n in 1..=took {
+                reach.receives(given - took + n, more + took - n, start);
+            }
+            assert_eq!(reach.missed(given, more, first), missed, "{why}");
+            assert_eq!(reach.missed(given, more, first), 0, "{why}: said once");
+        }
+    }
+
+    #[test]
+    fn a_reader_with_a_pull_that_waits_misses_nothing_of_what_goes() {
+        let (every, start) = (Duration::from_secs(5), Instant::now());
+        let at = |secs: u64| start + Duration::from_secs(secs);
+        // A unit that never ran: the stream's first message moves on before
+        // it receives one, and that is not its loss.
+        let mut reach = Reach::after(500, 501, every, start);
+        assert!(!reach.asks(false, at(1)), "it is not behind: nothing to ask yet");
+        reach.receives(900, 3, at(1));
+        assert!(!reach.asks(false, at(3)), "behind for 2 s");
+        assert!(reach.asks(false, at(5)), "every 5 s while it is behind");
+        assert_eq!(reach.missed(900, 0, 851), 0, "what went before its first message was not its");
+        reach.asked = at(5);
+        // Quiet since, while others publish: it asks each minute how far it got.
+        for secs in 6..65 {
+            assert!(!reach.asks(false, at(secs)), "second {secs}");
+        }
+        assert!(!reach.asks(true, at(64)), "nor as it ends");
+        assert!(reach.asks(false, at(65)));
+        assert_eq!(reach.missed(5_000, 0, 4_001), 0, "what went was others'");
+        reach.asked = at(65);
+        // A burst: it has all up to the first message of it, whatever went.
+        reach.receives(7_000, 99, at(66));
+        assert!(reach.asks(true, at(66)), "behind, it asks as it ends");
+        assert_eq!(reach.missed(7_000, 0, 7_100), 99, "the rest went before a pull took it");
+        assert_eq!(reach.missed(7_000, 0, 9_000), 0, "and it is not behind any more");
+        // Away for longer than the stream keeps, then one message.
+        reach.receives(12_000, 0, at(80));
+        assert!(reach.asks(false, at(80)));
+        assert_eq!(reach.missed(12_000, 0, 11_001), 2_001, "at most: nothing says whose they were");
     }
 
     #[test]

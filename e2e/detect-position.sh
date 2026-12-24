@@ -36,7 +36,8 @@
 #   P7 what went unread    others publish while the units are quiet, and the
 #                          stream is purged: their next start says nothing. 20
 #                          messages purged while the runtime was down are said,
-#                          and counted, at the start that finds them gone
+#                          and counted, at the start that finds them gone, by
+#                          a unit whose rule was edited meanwhile too
 #
 # Throwaway nats(-js)+runtime on their own ports; teardown by captured PID.
 #   e2e/detect-position.sh   (after cargo build --release --manifest-path core/Cargo.toml)
@@ -461,8 +462,9 @@ counted 0 && ok "50 messages of others and a purge, with the units quiet: nothin
 stop_rt
 bus others 20
 bus purge
+pairs_rule edited
 start_rt
-counted 20 && ok "20 messages purged while the runtime was down: said, and counted by each unit" \
+counted 20 && ok "20 messages purged while the runtime was down, and a rule edited: said, and counted by each unit" \
   || { bad "the units count $(aged total) and $(aged pairs) sequences gone, wanted 20 each"; diag; }
 
 echo
