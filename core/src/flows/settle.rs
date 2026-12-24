@@ -20,10 +20,10 @@ pub(crate) fn settle(ran: Vec<Ran>, confirmed: &Result<bus::Answered, String>, u
     for mut run in ran {
         guard.take(run.mark, None);
         let msg = &run.msg;
-        let delivered = msg.delivery().map(|i| i.delivered).unwrap_or(1);
+        let delivered = || msg.delivery().map(|i| i.delivered).unwrap_or(1);
         // Run alone, at its last delivery, and still not confirmed: its letter
         // says so. A letter the bus does not take says nothing of the message.
-        let never = confirmed.is_err() && run.alone && delivered >= MAX_DELIVERIES;
+        let never = confirmed.is_err() && run.alone && delivered() >= MAX_DELIVERIES;
         let failed = match confirmed {
             Err(e) if never => Some((format!("its emits were never confirmed: {e}"), false)),
             Err(e) => Some((format!("flush before ack failed: {e} (redelivers)"), false)),
@@ -101,6 +101,7 @@ pub(crate) fn settle(ran: Vec<Ran>, confirmed: &Result<bus::Answered, String>, u
         let mut dead_lettered = false;
         // An emit the stream refused fails the run, and its deliveries count;
         // a batch the bus did not confirm only redelivers.
+        let delivered = delivered();
         if confirmed.is_ok() || never {
             eprintln!("[vejas] {name}: {error}");
             set_state(unit.handle, |st| st.last_error = Some(error.clone()));

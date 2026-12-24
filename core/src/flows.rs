@@ -407,7 +407,7 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                     // The record says which statements the event went through.
                     engine.record_steps(record::on());
                     // A `catch` waits for the delivery that spends a call's attempts.
-                    engine.delivered(Some(msg.delivery().map(|d| d.delivered).unwrap_or(1)));
+                    engine.delivered(Some(delivered));
                     // Holding an emit is local, so a refusal is final for this message:
                     // it can never leave, however often it redelivers. That makes it
                     // a failed run, capped by MAX_DELIVERIES and dead-lettered, and
