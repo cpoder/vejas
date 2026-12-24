@@ -2379,6 +2379,14 @@ impl JetStream {
         self.api(format!("CONSUMER.INFO.{stream}.{consumer}"), Bytes::new())
     }
 
+    /// How many messages a consumer has still to give out; None when the bus
+    /// does not say so `within` that long.
+    pub fn pending_within(&self, stream: &str, consumer: &str, within: Duration) -> Option<u64> {
+        let ask = format!("$JS.API.CONSUMER.INFO.{stream}.{consumer}");
+        let reply = wait_for(within, self.shared().link.client.request(ask, Bytes::new()))?.ok()?;
+        answer_of(&reply.payload).ok()?["num_pending"].as_u64()
+    }
+
     /// The bus's clock now: the time the server that leads `stream` puts on
     /// what it says of it, the clock that stamps what the stream stores. None
     /// from a server that says no time, before NATS 2.10.

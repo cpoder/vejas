@@ -228,7 +228,8 @@ tells, so the sink asks it:
   the last, in order, among those in hand, ten at most, and stops at the first
   that passes. Those before it were each refused in this same probe: they are
   dead letters. So several bad messages in a row do not hold the sink for
-  ever.
+  ever. Ten or more do, until a person releases the first: each release lets
+  the probes reach one message further.
 - A probe goes past its second message for one second at most. A system that
   takes three seconds to answer an error would keep a probe of ten for half a
   minute, and would often come back in the middle of one. One probe in ten
@@ -249,7 +250,9 @@ tells, so the sink asks it:
   ten seconds or more, the one that comes waits for the probe that asks it.
 
 A message is never sent after one that was behind it and passed. That is why
-a dead letter is written then, and not after a last try.
+a dead letter is written then, and not after a last try. There is one
+exception: a bus that refuses this letter until the sink stops. The message
+then comes again, after the one that passed.
 
 This can be wrong about a message. A system that answers 500 to everything
 while it is down, and comes back in the middle of a probe, takes a message a
@@ -299,6 +302,10 @@ A dead letter that the bus does not take is tried again, 1 s to 30 s apart,
 with the message in hand and the others behind it. The sink is `waiting`
 meanwhile, its last error says why, and one event says it at the first
 refusal.
+
+A hold is in the state before the bus is told of it, and the bus is asked for
+the number of messages behind for a second at most: what a person sees does
+not wait for a bus that stalls.
 
 Unlike a flow's (point 3), a sink's consumer is not cut to one message
 across instances: that would make every sink wait for the slowest answer of

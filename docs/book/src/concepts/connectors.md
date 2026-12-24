@@ -80,7 +80,9 @@ HEALTH_URL = "https://crm.example/health"
   or until a person releases it. A message is never sent after one that was
   behind it. When the system stops taking messages in the middle of a probe,
   none is a dead letter. With nothing behind it, the message waits for the
-  next one that comes.
+  next one that comes. Ten messages or more in a row that the system refuses
+  so hold the sink until a person releases the first: each release lets the
+  probes reach one message further.
 - **A status that always means that your system is down** belongs in
   `RETRY_ON`: with `RETRY_ON = [500, 502]` the sink holds on them as on a 503,
   sends nothing but the first message, and makes no dead letter. Without it, a

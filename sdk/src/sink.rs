@@ -1092,7 +1092,7 @@ mod live {
     use crate::bus::{Discard, StreamConfig};
     use crate::clock::Moment;
     use crate::envelope::{Carries, Sends};
-    use crate::hold::InHand;
+    use crate::hold::{Held, Hold, InHand, On};
     use crate::hop::{HopEvent, Host};
     use crate::{Config, Ctx};
 
@@ -1450,6 +1450,44 @@ mod live {
             std::thread::sleep(Duration::from_millis(20));
         }
         what()
+    }
+
+    /// When it was shown a hold.
+    #[derive(Default)]
+    struct Shown(Mutex<Vec<Instant>>);
+
+    impl Host for Shown {
+        fn observing(&self) -> bool {
+            false
+        }
+        fn hop(&self, _: HopEvent<'_>) {}
+        fn hold(&self, _: &str, _: &Held) {
+            self.0.lock().unwrap().push(Instant::now());
+        }
+    }
+
+    // The bus may take long to count the messages behind, and to take the
+    // event: the state is there before.
+    #[test]
+    #[ignore]
+    fn a_hold_is_in_the_state_before_a_bus_that_stalls_was_told() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let server = Server::start();
+        let shown = Arc::new(Shown::default());
+        let ctx = Ctx { host: shown.clone(), ..sink(&server, "seen_t", json!({}), &Arc::new(AtomicBool::new(true)), &Arc::default()) };
+        let (js, durable, _sub) = ctx.pull("vx.s.in").unwrap();
+        let (alive, says) = (|| true, "[connector:seen_t]");
+        let holder = ctx.holder(&js, &durable, says, &alive);
+        let on = On { subject: "vx.s.in".into(), stream_seq: Some(1), trace: crate::trace::Hop::begin(None).context() };
+        let mut hold = Hold::of(&holder, Some("s"), "HTTP 503", Some(503), on);
+        server.freeze(true);
+        let began = Instant::now();
+        hold.say();
+        hold.show(Duration::from_secs(1), 0);
+        server.freeze(false);
+        let told = began.elapsed();
+        let seen = shown.0.lock().unwrap()[0] - began;
+        assert!(seen < Duration::from_secs(3) && seen < told, "in the state after {seen:?}, the event after {told:?}");
     }
 
     // A stream that is full refuses the letter: the sink says so for as long

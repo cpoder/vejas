@@ -327,6 +327,8 @@ pub struct Hold<'a> {
     holder: &'a Holder<'a>,
     began: Instant,
     pub state: Held,
+    /// `held` went out on the bus.
+    announced: bool,
 }
 
 impl<'a> Hold<'a> {
@@ -346,7 +348,7 @@ impl<'a> Hold<'a> {
             generation: 0,
             over: false,
         };
-        Hold { holder, began: Instant::now(), state }
+        Hold { holder, began: Instant::now(), state, announced: false }
     }
 
     /// Whether it is said, and a person can act on it.
@@ -354,26 +356,29 @@ impl<'a> Hold<'a> {
         self.state.generation != 0
     }
 
-    /// The unit is held from now on: said in the log, on the bus and in its
-    /// state, with a number of its own for a person's acts.
+    /// The unit is held from now on: said in the log, and with a number of its
+    /// own for a person's acts. Its state says so, then the bus, with the
+    /// first [`Hold::show`].
     pub fn say(&mut self) {
         self.state.generation = self.holder.acts.next_generation();
         match &self.state.service {
             Some(service) => eprintln!("{} held while {service} is down: {}", self.holder.says, self.state.last_error),
             None => eprintln!("{} {}", self.holder.says, self.state.last_error),
         }
-        self.announce("held");
     }
 
     /// Show it as it is, before a wait of `next`: the unit has `in_hand`
-    /// messages behind the one it holds on, and the bus has the others.
+    /// messages behind the one it holds on, and the bus has the others. A bus
+    /// that is away or slow is not waited for to count them: neither the state
+    /// nor the next probe is late for it.
     pub fn show(&mut self, next: Duration, in_hand: u64) {
         self.state.next_probe_at = epoch_secs() + next.as_secs();
-        self.state.behind = self.holder.place.filter(|at| at.js.connected()).and_then(|at| {
-            let info = at.js.consumer_info(at.stream, at.durable).ok()?;
-            Some(info["num_pending"].as_u64()? + in_hand)
-        });
+        let on_the_bus = self.holder.place.filter(|at| at.js.connected()).and_then(|at| at.js.pending_within(at.stream, at.durable, Duration::from_secs(1)));
+        self.state.behind = on_the_bus.map(|pending| pending + in_hand);
         self.holder.host.hold(self.holder.name, &self.state);
+        if !std::mem::replace(&mut self.announced, true) {
+            self.announce("held");
+        }
     }
 
     /// Wait `pause`. A stop ends the wait at once; so does `woken`, and, once
@@ -388,7 +393,6 @@ impl<'a> Hold<'a> {
         if !self.said() || self.state.over {
             return;
         }
-        self.announce(transition);
         self.state.over = true;
         self.holder.host.hold(self.holder.name, &self.state);
         if let Some(service) = &self.state.service {
@@ -398,6 +402,7 @@ impl<'a> Hold<'a> {
                 other => eprintln!("{says} held for {} s, {other}", self.began.elapsed().as_secs()),
             }
         }
+        self.announce(transition);
     }
 
     fn announce(&self, transition: &str) {
