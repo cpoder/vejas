@@ -266,9 +266,7 @@ mod tests {
                 waiting: None,
             }),
             stop: std::sync::atomic::AtomicBool::new(false),
-            release: crate::Ask::default(),
-            probe_now: crate::Ask::default(),
-            holds: std::sync::atomic::AtomicU64::new(0),
+            acts: Arc::default(),
             exited: crate::Exited::already(),
         });
         let reg: Registry = Arc::new(Mutex::new(HashMap::from([("connector:ctl_probe".to_string(), handle)])));

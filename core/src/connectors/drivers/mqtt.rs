@@ -1,7 +1,10 @@
 //! mqtt-in and mqtt-out: a hand-rolled synchronous MQTT 3.1.1 client (ADR-0025).
 
+use std::net::ToSocketAddrs as _;
 use std::thread;
 use std::time::Duration;
+
+use vejas_connector::Failed;
 
 use crate::connectors::{Ctx, Driver};
 use crate::metrics::Kind;
@@ -64,8 +67,16 @@ fn mqtt_connect(
     read_timeout: Duration,
     tls: bool,
 ) -> Result<crate::mqtt::Client<MqttTransport>, String> {
-    let tcp = std::net::TcpStream::connect(broker).map_err(|e| e.to_string())?;
+    let mut tcp = Err("the broker's name has no address".to_string());
+    for address in broker.to_socket_addrs().map_err(|e| e.to_string())? {
+        tcp = std::net::TcpStream::connect_timeout(&address, crate::mqtt::ANSWERS_WITHIN).map_err(|e| e.to_string());
+        if tcp.is_ok() {
+            break;
+        }
+    }
+    let tcp = tcp?;
     tcp.set_read_timeout(Some(read_timeout)).ok();
+    tcp.set_write_timeout(Some(crate::mqtt::ANSWERS_WITHIN)).ok();
     tcp.set_nodelay(true).ok();
     let transport = if tls {
         let host = broker.rsplit_once(':').map(|(h, _)| h).unwrap_or(broker);
@@ -160,7 +171,7 @@ impl Driver for MqttOut {
         "sink:mqtt"
     }
     fn about(&self) -> &'static str {
-        "Consumes SUBJECT and PUBLISHes each message to an MQTT topic (hand-rolled sync client, 3.1.1, QoS 0/1). QoS 1: PUBLISH → await the broker's PUBACK → THEN ack the bus message (side-effect-before-ack); a crash between them redelivers → duplicate PUBLISH (standard at-least-once). Competing-safe (durable pull). Config: BROKER, TOPIC, SUBJECT, QOS (default 1), CLIENT_ID, USERNAME/PASSWORD (secret()), KEEPALIVE_SECS, TLS (bool, default false → rustls). QoS2/MQTT5 → mosquitto exec-bridge."
+        "Consumes SUBJECT and PUBLISHes each message to an MQTT topic (hand-rolled sync client, 3.1.1, QoS 0/1). QoS 1: PUBLISH → await the broker's PUBACK → THEN ack the bus message (side-effect-before-ack); a crash between them redelivers → duplicate PUBLISH (standard at-least-once). Competing-safe (durable pull). Config: BROKER, TOPIC, SUBJECT, QOS (default 1), CLIENT_ID, USERNAME/PASSWORD (secret()), KEEPALIVE_SECS, TLS (bool, default false → rustls). While the broker is down the sink holds (WHEN_DOWN, ATTEMPTS, DELAY_MS, PROBE_MAX_MS). QoS2/MQTT5 → mosquitto exec-bridge."
     }
     fn run(&self, ctx: &Ctx) -> Result<(), String> {
         let broker = ctx.config.str("BROKER").ok_or("BROKER required")?;
@@ -176,33 +187,43 @@ impl Driver for MqttOut {
         let slot: std::sync::Mutex<Option<crate::mqtt::Client<MqttTransport>>> =
             std::sync::Mutex::new(None);
         // MQTT 3.1.1 has no headers: the trace stops at the broker.
-        ctx.consume(&subject, move |data, _trace| {
+        ctx.consume(&subject, move |data, _trace| -> Result<Option<String>, Failed> {
             let mut guard = slot.lock().unwrap();
-            if guard.is_none() {
-                *guard = Some(mqtt_connect(
-                    &broker, &client_id, true, user.as_deref(), pass.as_deref(),
-                    keepalive, Duration::from_secs(5), tls,
-                )?);
-            }
-            let client = guard.as_mut().unwrap();
-            let publish = (|| -> Result<(), String> {
-                let pid = client.publish(&topic, data, qos)?;
-                if let Some(want) = pid {
-                    // side-effect-before-ack: wait for the broker's PUBACK
-                    loop {
-                        match client.read_packet()? {
-                            Some(crate::mqtt::Packet::PubAck { pid }) if pid == want => break,
-                            Some(_) => {}
-                            None => return Err("timed out waiting for PUBACK".into()),
+            loop {
+                let fresh = guard.is_none();
+                if fresh {
+                    // no session: the broker is down
+                    *guard = Some(mqtt_connect(
+                        &broker, &client_id, true, user.as_deref(), pass.as_deref(),
+                        keepalive, Duration::from_secs(5), tls,
+                    )?);
+                }
+                let client = guard.as_mut().unwrap();
+                let publish = (|| -> Result<(), Failed> {
+                    let pid = client.publish(&topic, data, qos).map_err(Failed::answered)?;
+                    if let Some(want) = pid {
+                        // side-effect-before-ack: wait for the broker's PUBACK
+                        loop {
+                            match client.read_packet().map_err(Failed::answered)? {
+                                Some(crate::mqtt::Packet::PubAck { pid }) if pid == want => break,
+                                Some(_) => {}
+                                None => return Err("timed out waiting for PUBACK".into()),
+                            }
                         }
                     }
+                    Ok(())
+                })();
+                let Err(failed) = publish else {
+                    return Ok(None); // ack the bus message (side-effect done)
+                };
+                *guard = None; // drop the broken session so the next try reconnects
+                // A session the broker took a moment ago, and dropped on this
+                // message: the message may be why. An older one may have been
+                // closed while nothing was sent: a new one says.
+                if fresh {
+                    return Err(failed);
                 }
-                Ok(())
-            })();
-            if publish.is_err() {
-                *guard = None; // drop the broken session so the next call reconnects
             }
-            publish.map(|_| None) // Ok → ack the bus message (side-effect done)
         })
     }
 }

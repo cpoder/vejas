@@ -15,6 +15,14 @@ post-mortem knows *which* logic failed, even after a promote. The envelope
 also keeps the `traceparent` of the event, and a replay continues that
 trace (see [observability](observability.md)).
 
+An outage makes no dead letter: a flow whose call finds its system down, and
+a sink whose system is, **hold** the message until the system answers
+([Composing services](../concepts/composition.md#while-a-system-is-down-the-hold),
+[Connectors](../concepts/connectors.md#while-its-system-is-down-a-sink-holds)).
+A sink's message is a dead letter when its system refuses it for what it is
+(a 400), when the system answers it an error and takes the message after it,
+or when a person releases it.
+
 An emit the stream refuses to store (a stream full that discards new
 messages, a full disk, no leader in a cluster) fails its run the same way. A
 refusal no delivery changes, a message over the stream's own size limit, is a
@@ -50,7 +58,7 @@ is published on `<root>.flow.events` with `service` null and `in_a_row`,
 and `vejas_flow_held{unit,service=""}` is 1 until the hold ends, as for a
 hold on a system that is down. Fix the cause, then reload the flow, which
 gives the message two tries of its own (`stopped` is published). Or release
-the hold (`POST /hold/release` with `{"flow": "flow:name"}`): the message
+the hold (`POST /hold/release` with `{"unit": "flow:name"}`): the message
 becomes a dead letter and the flow goes on (`released`). A detect unit in
 the same case waits at the message, status `waiting`, until a reload, and
 says so the same way. `vejas_breaker_trips_total` counts these stops, and

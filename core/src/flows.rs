@@ -6,6 +6,8 @@ mod hold;
 mod settle;
 pub(crate) use hold::*;
 pub(crate) use settle::*;
+use vejas_connector::hold::{self as holds, Ended, Holder, HoldNote, InHand, Place};
+pub(crate) use vejas_connector::pull::Settled;
 
 /// Native VejasScript flow: NATS pull consumer + in-process interpreter.
 pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
@@ -181,6 +183,17 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
             let mut settled = Settled::default();
             let mut round = sub.round_of(if one_by_one { 1 } else { bus::PULL_BATCH })?;
             let mut batch = nc.batch_stored(&subj_root);
+            // what holds a message while a system is down (ADR-0040)
+            let (shown, alive) = (UnitHost::of(&handle, "running"), || RUNNING.load(Ordering::SeqCst) && !handle.stop.load(Ordering::SeqCst));
+            let says = format!("[vejas] {}:", handle.spec.name);
+            let holder = Holder {
+                name: &handle.spec.name,
+                says: &says,
+                host: &shown,
+                acts: &handle.acts,
+                alive: &alive,
+                place: Some(Place { js: &js, stream: &stream, durable: &durable, subj_root: &subj_root }),
+            };
             loop {
                 if !RUNNING.load(Ordering::SeqCst) || handle.stop.load(Ordering::SeqCst) {
                     return Ok(());
@@ -201,7 +214,7 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                 // of its emits.
                 let mut ran: Vec<Ran> = Vec::new();
                 // A held message is kept in progress until it is settled (ADR-0040).
-                let mut in_hand: Option<InHand> = None;
+                let mut kept: Option<InHand> = None;
                 loop {
                     // nothing in hand while the next message comes
                     guard.put_down();
@@ -255,7 +268,7 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                         // guard of its own; a person's release makes the
                         // message a dead letter, and the flow goes on.
                         guard.put_down();
-                        in_hand = Some(InHand::keep(&msg));
+                        kept = Some(in_hand(&msg));
                         let give_back_after = one_at_a_time_now(&js, &stream, &durable, std::slice::from_ref(&source), &mut one_at_a_time, &handle.spec.name);
                         let give_back = |rest: bus::Message| {
                             let _ = match give_back_after {
@@ -272,8 +285,8 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                         for rest in fetch.by_ref() {
                             give_back(rest);
                         }
-                        let released = hold_in_a_row(&handle, &msg, seq, &js, &stream, &durable, &subj_root);
-                        drop(in_hand.take());
+                        let released = hold_in_a_row(&holder, &msg, seq);
+                        drop(kept.take());
                         if !released {
                             // first in line for the next start
                             let _ = msg.nak();
@@ -380,8 +393,12 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                     // path below as spent.
                     let mut hold_ended = false;
                     let mut held_note = None;
-                    if let (Err(error), Some(first)) = (&outcome, failure.as_ref().filter(|f| f.holds())) {
-                        in_hand = Some(InHand::keep(&msg));
+                    let down = match (&outcome, &failure) {
+                        (Err(why), Some(failure)) => failure.down(why).map(|down| (down, failure.clone())),
+                        _ => None,
+                    };
+                    if let Some((down, last)) = down {
+                        kept = Some(in_hand(&msg));
                         // One at a time from now on, across instances. Should the
                         // update fail, the messages given back below come back
                         // after an ack wait, not at once into a pull.
@@ -415,39 +432,34 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                         guard.put_down();
                         settle_ran(&nc, &mut batch, std::mem::take(&mut ran), &mut settled, &unit, &mut guard);
                         held = batch.held();
-                        let (first, error) = (first.clone(), error.clone());
                         let mut holding = Holding {
-                            handle: &handle,
+                            unit: &handle.spec.name,
                             prog: &prog,
                             event: &event,
                             engine: &mut engine,
                             batch: &mut batch,
                             carried: &carried,
                             msg: &msg,
-                            js: &js,
-                            stream: &stream,
-                            durable: &durable,
-                            subj_root: &subj_root,
                             emitting: &emitting,
                             traced,
-                            generation: 0,
                             guard: &mut guard,
                             mark,
+                            last,
                         };
-                        let ended = hold(&mut holding, first, error);
+                        let ended = holds::hold(&holder, down, &mut holding);
                         // the message's own again, as it is settled
                         guard.take(mark, Some(msg.keeper()));
                         match ended {
-                            Held::Ran { outcome: o, steps: s, failure: f, ended, note } => {
-                                outcome = o;
-                                steps = s;
-                                failure = f;
-                                hold_ended = ended;
+                            Ended::Over(ran, note) => {
+                                outcome = ran.outcome;
+                                steps = ran.steps;
+                                failure = ran.failure;
+                                hold_ended = ran.ended;
                                 held_note = Some(note);
                             }
-                            Held::Stopped => {
+                            Ended::Stopped => {
                                 // first in line for the next holder (ADR-0040)
-                                drop(in_hand.take());
+                                drop(kept.take());
                                 let _ = msg.nak();
                                 return Ok(());
                             }
@@ -481,7 +493,7 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                         }
                         Err(e) => {
                             // settled here: no longer kept in progress
-                            drop(in_hand.take());
+                            drop(kept.take());
                             eprintln!("[vejas] {}: {e}", handle.spec.name);
                             metrics::observe(&handle.spec.name, false, 0, t0.elapsed().as_secs_f64());
                             // poison guard: past MAX_DELIVERIES the message is
@@ -542,7 +554,7 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                     // the acks are the round's, with no message in hand; the
                     // run is settled under its own slot (`settle`).
                     if alone {
-                        drop(in_hand.take());
+                        drop(kept.take());
                         guard.put_down();
                         settle_ran(&nc, &mut batch, std::mem::take(&mut ran), &mut settled, &unit, &mut guard);
                         guard.passed(mark);
@@ -569,7 +581,7 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                     settled.add(msg);
                 }
                 // no in-progress after the ack
-                drop(in_hand);
+                drop(kept);
                 if let Err(e) = nc.ack_all(&acked) {
                     eprintln!("[vejas] {}: ack: {e} (redelivers)", handle.spec.name);
                 }
@@ -886,49 +898,6 @@ impl Message {
         } else {
             json!({"emits": [], "error": "not JSON: a dead letter, since this version does not read `unreadable`"})
         }
-    }
-}
-
-/// The messages a flow loop settled last, acked after a run or a dead letter,
-/// by stream sequence and the time the stream stored them (`MessageMark`). A
-/// message whose `ack_wait` ran out before its ack was taken is delivered
-/// again although its run is done; the loop acks that copy instead of running
-/// it a second time. The copy comes in the next round or the one after: the
-/// last [`Settled::KEPT`] are remembered.
-///
-/// The stored time tells those copies from the messages of a stream deleted
-/// and made again under the same name, with the flow's durable, which take
-/// the same sequences. The attempt hears of the deletion only from a pull
-/// that waits as the consumer goes, and a flow whose run takes long has none
-/// waiting then: it reads the new stream in the same attempt.
-#[derive(Default)]
-pub(crate) struct Settled {
-    marks: HashSet<MessageMark>,
-    order: VecDeque<MessageMark>,
-}
-
-impl Settled {
-    pub(crate) const KEPT: usize = 4 * bus::PULL_BATCH;
-
-    fn add(&mut self, msg: &bus::Message) {
-        if msg.delivery().is_some() {
-            self.keep(MessageMark::of(msg));
-        }
-    }
-
-    pub(crate) fn keep(&mut self, mark: MessageMark) {
-        if self.marks.insert(mark) {
-            self.order.push_back(mark);
-        }
-        if self.order.len() > Self::KEPT {
-            if let Some(oldest) = self.order.pop_front() {
-                self.marks.remove(&oldest);
-            }
-        }
-    }
-
-    pub(crate) fn holds(&self, mark: MessageMark) -> bool {
-        self.marks.contains(&mark)
     }
 }
 

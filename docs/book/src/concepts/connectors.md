@@ -27,6 +27,93 @@ deployment's secret machinery — never a literal (a CI lint enforces it on
 every certified recipe), and an admission test that proves data actually
 flows ([the certified catalog](../connectors/catalog.md)).
 
+## While its system is down, a sink holds
+
+A sink does what a flow does while a system it calls is down
+([the hold](composition.md#while-a-system-is-down-the-hold), ADR-0040): it
+keeps its message, tries again until the system answers, and goes on in
+order. The messages behind it wait on the bus, and an outage makes none of
+them a dead letter. What a sink does with a message depends on what its
+system said of it:
+
+| What the system said | What the sink does |
+|---|---|
+| It took the message: a 2xx, whatever comes of the rest of the answer; a command that exits 0. | The message is acked. |
+| It refuses this message for what it is: a 4xx outside the next line, a 3xx (no redirect is followed), a header HTTP cannot carry. | A [dead letter](../guides/dlq-replay.md) at once. |
+| It takes nothing now: no connection, no answer within `TIMEOUT_MS`, a 408, 425, 429 or 503, a status that `RETRY_ON` lists; a broker that is not there; a command that does not start. | The message is tried again, then the sink holds. |
+| An error that does not say whose fault it is: a 500 or another 5xx, a command that exits with another status. | The message is tried again, then the message after it says. |
+
+```
+driver "http-out"
+SUBJECT = "crm.contacts"
+URL = "https://crm.example/api/contacts"
+HEADERS = {"Authorization": secret("env://CRM_AUTH")}
+TIMEOUT_MS = 30000
+ATTEMPTS = 3
+DELAY_MS = 1000
+PROBE_MAX_MS = 60000
+HEALTH_URL = "https://crm.example/health"
+```
+
+- `TIMEOUT_MS` bounds the connection and the answer of `http-out` and
+  `slack-out` (30 s). A message whose answer comes later is sent again: give
+  a system that takes longer a higher value.
+- The message is tried in hand `ATTEMPTS` times (3), `DELAY_MS` apart (1 s),
+  or when the system asked to be tried again (`Retry-After`). Nothing is
+  announced: a blip costs a delay.
+- Then the sink is **held**. It probes after `DELAY_MS`, then twice as long
+  each time, up to `PROBE_MAX_MS` (60 s). A probe is the message itself;
+  with `HEALTH_URL`, it is first a GET with the sink's headers, and the
+  message is sent once that answers 2xx.
+- **Whose fault an error is.** After a 500, the last try of the message is
+  followed at once by the first try of the message behind it. If that one
+  passes, the system is well: the first is a dead letter, whose error ends
+  with "the system takes the messages after it", and the sink goes on. If it
+  fails too, the sink holds, and each probe tries one message more than the
+  last, in order, ten at most, until one passes: those before it are then
+  dead letters. A message is never sent after one that was behind it. When
+  the system stops answering in the middle of a probe, none is a dead
+  letter. With nothing behind it, the message waits for the next one that
+  comes.
+- **What it has in hand is its own.** A sink takes up to 64 messages at a
+  time and keeps them in progress on the bus until each is settled, so no
+  other instance is given one, however long the system takes. An instance
+  that dies gives them back after the ack wait (`VEJAS_ACK_WAIT_SECS`).
+- **A stop waits for no system.** What the sink has in hand goes back to the
+  bus at once, first to last, and comes before the messages after it. A
+  request under way as the runtime stops may be made again at the next
+  start: delivery is at least once.
+- With several instances, each holds what it has in hand and says so. The
+  messages go out in order within an instance.
+
+A hold is seen as a flow's is: the `status` is `held`, and `hold` in
+`GET /topology` and `vejas_topology` gives the sink's name as `service`,
+since when, the last error, the tries, the probes, the next probe, the
+message and how many wait behind it. The panel says it on the connector's
+page. `held`, then `resumed`, `failed`, `released` or `stopped`, is published
+on `vx.flow.events` with `unit: "connector:crm_out"`, once each and not at
+every probe, and `/metrics` has `vejas_flow_held{unit,service}` and
+`vejas_hold_probes_total{unit}`.
+
+A person ends it with `POST /hold/release` and
+`{"unit": "connector:crm_out"}`: the message is a dead letter now, with no
+request more, and the sink goes on with the next one. `POST /hold/probe` has
+the sink try now. Both take the write token, are human acts in governed
+mode, and are in the audit.
+
+**Without the hold.** `WHEN_DOWN = "dead-letter"` lets no message wait for
+another: one that failed goes back to the bus and comes again after
+`DELAY_MS`, then after 5, 15 and 30 s, while the others pass it, and it is a
+dead letter at its fifth delivery. Take it for a sink whose messages do not
+depend on one another and age badly, and expect dead letters to
+[replay](../guides/dlq-replay.md) after an outage longer than a minute.
+
+`kafka-out` holds by partition: a request the cluster does not take is tried
+again, 200 ms to 5 s apart, before the ones after it
+([Brokers](../connectors/brokers.md)). It has no `WHEN_DOWN`; its hold is seen
+and ended as above. The standalone AMQP and IBM MQ connectors have loops of
+their own.
+
 ## What a message carries beside its body
 
 A flow's `emit` can set a key, headers and an event time

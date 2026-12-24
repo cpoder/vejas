@@ -855,12 +855,22 @@ function stateOf(file) {
   const s = String(st.status || '');
   // a running unit keeps the last error it met since it started (a message it failed on)
   if (s.startsWith('running')) return {cls: 'ok', label: 'Running', since: st.last_error};
-  return {cls: st.last_error ? 'bad' : 'off', label: s ? s[0].toUpperCase() + s.slice(1) : 'Not running', error: st.last_error, wait: st.waiting};
+  return {cls: st.last_error ? 'bad' : 'off', label: s ? s[0].toUpperCase() + s.slice(1) : 'Not running', error: st.last_error, wait: st.waiting, hold: st.hold};
 }
 const stateHtml = st => `<span class="state ${st.cls}"><span class="dot"></span>${esc(st.label)}</span>`;
 // a unit started takes nothing until the run it replaces has ended
 const waitHtml = st => st.wait ? `<p class="note">Waiting since <b class="num">${clock(st.wait.since)}</b>: ${esc(st.wait.reason)}.</p>` : '';
 const callout = msg => `<div class="callout">${icon('alert')}<p>${esc(msg)}</p></div>`;
+// what stopped a unit, or what it holds a message for: a system that is down, or a person (ADR-0040)
+function errorHtml(st) {
+  const h = st.hold;
+  if (!h) return st.error ? callout(`It stopped on an error: ${st.error}`) : '';
+  const on = `${h.stream_seq ? `message <b class="num">${esc(h.stream_seq)}</b> of ` : 'a message of '}<span class="subject">${esc(h.subject)}</span>`;
+  const behind = h.behind ? `, with ${plural(h.behind, 'message')} behind it` : '';
+  const next = h.next_probe_at ? `It tries again at <b class="num">${clock(h.next_probe_at)}</b>` : 'It waits for a person';
+  return callout(`Held since ${clock(h.since)}${h.service ? `, while ${h.service} is down` : ''}: ${h.last_error}`)
+    + `<p class="note">It keeps ${on}${behind}. ${next}.</p>`;
+}
 
 // NATS subject patterns: `*` is one token, `>` the rest.
 function matches(pattern, subject) {
@@ -1339,8 +1349,7 @@ async function pageFlow(view, r, hooks) {
   let html = `<div class="head"><h1>${esc(shortName(f.name))}</h1>${stateHtml(st)}${f.pkg && f.pkg !== 'default' ? `<span class="tag">package ${esc(f.pkg)}</span>` : ''}
     <div class="actions"><button class="btn" type="button" data-act="open-code">${icon('code')}Open the code</button></div></div>
     <p class="lede" id="flow-lede">${flowLede(f)}</p>`;
-  if (st.error) html += callout(`It stopped on an error: ${st.error}`);
-  html += waitHtml(st);
+  html += errorHtml(st) + waitHtml(st);
   if (preview && preview.error) html += callout(`With the sample event, it fails: ${preview.error}`);
   if (f.lang !== 'vjs') {
     html += `<p class="lede">This flow is not written in VejasScript: the panel shows its values, not its path.</p>`;
@@ -1900,9 +1909,8 @@ async function pageConnector(view, r, hooks) {
   let html = `<div class="head"><h1>${esc(c.name)}</h1>${stateHtml(st)}<span class="tag">${esc(driverWord(c))}</span>
     <div class="actions"><button class="btn" type="button" data-act="open-code">${icon('code')}Open the code</button></div></div>
     <p class="lede">It uses the driver <code>${esc(c.driver)}</code>${dir ? ` and ${dir}` : ''}.${ties}${evs.length ? ` Latest event at <b class="num">${clock(Math.max(...evs.map(e => e.ts || 0)))}</b>.` : ''}</p>`;
-  if (st.error) html += callout(`It stopped on an error: ${st.error}`);
-  else if (st.since) html += `<p class="note">The last error it met since it started: ${esc(trunc(st.since, 300))}</p>`;
-  html += waitHtml(st);
+  html += errorHtml(st) + waitHtml(st);
+  if (st.since) html += `<p class="note">The last error it met since it started: ${esc(trunc(st.since, 300))}</p>`;
   html += valuesSections(ctx, {});
   if (!Object.keys(ctx.entries).length) html += `<section class="section"><h2>Settings</h2><p>It has no setting.</p></section>`;
   const refs = c.secret_refs || [];

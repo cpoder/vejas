@@ -1,5 +1,8 @@
 //! What runs: kinds, specs, handles, the scan, start, replace, reload and the connectors' supervisor.
 
+use vejas_connector::hold::{Acts, Held};
+use vejas_connector::{HopEvent, Host};
+
 use super::*;
 
 #[derive(Clone, PartialEq)]
@@ -25,8 +28,9 @@ pub(crate) struct ProcState {
     pub(crate) restarts: u64,
     pub(crate) started_at: Option<u64>,
     pub(crate) last_error: Option<String>,
-    /// While the flow holds its message because a system is down (ADR-0040):
-    /// the service, since when, the last error, the probes, the next one.
+    /// While a flow or a sink holds its message because a system is down
+    /// (ADR-0040): the service, since when, the last error, the probes, the
+    /// next one.
     pub(crate) hold: Option<Value>,
     /// The consumer a detect unit reads now: under a lease, its holding's
     /// (`detect-seq-41-9f3a2c1b0e7d6a54`), which a new holder makes again
@@ -42,12 +46,9 @@ pub(crate) struct Handle {
     pub(crate) spec: Spec,
     pub(crate) state: Mutex<ProcState>,
     pub(crate) stop: AtomicBool,
-    /// A person asked to release the held message, or to probe now
-    /// (ADR-0040, point 5). The flow's loop takes them.
-    pub(crate) release: Ask,
-    pub(crate) probe_now: Ask,
-    /// The holds this flow went into: each has its number, its generation.
-    pub(crate) holds: AtomicU64,
+    /// What a person asks of the unit while it holds: to release its message,
+    /// or to probe now (ADR-0040, point 5). Its loop takes them.
+    pub(crate) acts: Arc<Acts>,
     /// Whether its supervisor has exited: a unit that starts on the durable
     /// consumer this one reads waits on it once it is stopped
     /// ([`after_the_runs_it_replaces`]).
@@ -129,32 +130,46 @@ impl Drop for Exits {
     }
 }
 
-/// A person's act on a held message (ADR-0040, point 5). What is asked is one
-/// word: the generation of the hold it targets, then a number of the act's
-/// own. Only that hold takes it, and the act that asked is confirmed only by
-/// the hold taking that very word: a hold that ended, a new one, or a second
-/// act asked at the same time confirm nothing.
-#[derive(Default)]
-pub(crate) struct Ask {
-    pub(crate) asked: AtomicU64,
-    pub(crate) taken: AtomicU64,
+/// Who shows what a unit does: its hops go where every connector's of this
+/// runtime go ([`connectors::host`]), and its holds to its own state, which
+/// `/topology` shows, and to the metrics (ADR-0040, point 4).
+pub(crate) struct UnitHost {
+    handle: Arc<Handle>,
+    /// Its status while it holds nothing.
+    running: String,
+    /// The probes of the hold shown now, as last counted.
+    probes: AtomicU64,
 }
 
-/// The acts asked of held flows, numbered.
-pub(crate) static ACTS: AtomicU64 = AtomicU64::new(0);
+impl UnitHost {
+    pub(crate) fn of(handle: &Arc<Handle>, running: &str) -> UnitHost {
+        UnitHost { handle: handle.clone(), running: running.into(), probes: AtomicU64::new(0) }
+    }
+}
 
-impl Ask {
-    /// The hold of generation `generation` takes what was asked of it.
-    pub(crate) fn take(&self, generation: u64) -> bool {
-        let asked = self.asked.load(Ordering::SeqCst);
-        if asked == 0 || asked >> 32 != generation {
-            return false;
-        }
-        if self.asked.compare_exchange(asked, 0, Ordering::SeqCst, Ordering::SeqCst).is_err() {
-            return false;
-        }
-        self.taken.store(asked, Ordering::SeqCst);
-        true
+impl Host for UnitHost {
+    fn observing(&self) -> bool {
+        connectors::host().observing()
+    }
+
+    fn hop(&self, hop: HopEvent<'_>) {
+        connectors::host().hop(hop)
+    }
+
+    fn hold(&self, unit: &str, held: &Held) {
+        metrics::set_held(unit, held.service.as_deref().unwrap_or_default(), !held.over);
+        let before = self.probes.swap(if held.over { 0 } else { held.probes }, Ordering::SeqCst);
+        metrics::add_probes(unit, held.probes.saturating_sub(before));
+        set_state(&self.handle, |st| {
+            if held.over {
+                st.status = self.running.clone();
+                st.hold = None;
+            } else {
+                st.status = "held".into();
+                st.hold = Some(held.doc());
+                st.last_error = Some(held.last_error.clone());
+            }
+        });
     }
 }
 
@@ -503,9 +518,7 @@ pub(crate) fn start_proc(registry: &Registry, spec: Spec, root: &Path) {
             waiting: None,
         }),
         stop: AtomicBool::new(false),
-        release: Ask::default(),
-        probe_now: Ask::default(),
-        holds: AtomicU64::new(0),
+        acts: Arc::default(),
         exited: Exited::default(),
     });
     replace(registry, &handle);
@@ -605,9 +618,7 @@ pub(crate) fn refuse_proc(registry: &Registry, spec: Spec, why: String) {
             waiting: None,
         }),
         stop: AtomicBool::new(true),
-        release: Ask::default(),
-        probe_now: Ask::default(),
-        holds: AtomicU64::new(0),
+        acts: Arc::default(),
         exited: Exited::already(),
     });
     replace(registry, &handle);
@@ -650,8 +661,16 @@ pub(crate) fn supervise_connector(handle: Arc<Handle>, root: PathBuf) {
                     config.insert(k, v);
                 }
             }
+            let config = connectors::Config(config);
+            // what a sink asks while its system is down (ADR-0040)
+            let health = if driver.kind().starts_with("sink") {
+                connectors::answer::health(&config, connectors::SINK_TIMEOUT_MS)?
+            } else {
+                None
+            };
+            let status = format!("running ({})", driver.kind());
             set_state(&handle, |st| {
-                st.status = format!("running ({})", driver.kind());
+                st.status = status.clone();
                 st.started_at = Some(now_secs());
                 st.last_error = None;
             });
@@ -663,9 +682,11 @@ pub(crate) fn supervise_connector(handle: Arc<Handle>, root: PathBuf) {
                 nats_url: url.clone(),
                 stream: stream.clone(),
                 subj_root: subj_root.clone(),
-                config: connectors::Config(config),
+                config,
                 running: running.clone(),
-                host: connectors::host(),
+                host: Arc::new(UnitHost::of(&handle, &status)),
+                acts: handle.acts.clone(),
+                health,
             };
             // Singleton sources run on exactly one instance (ADR-0020): stand by
             // until this instance holds the lease, then run. The lease is

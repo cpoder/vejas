@@ -164,9 +164,7 @@ fn running(registry: &Registry, spec: Spec) -> (Arc<Handle>, Exits) {
         spec,
         state: Mutex::new(state("running")),
         stop: AtomicBool::new(false),
-        release: Ask::default(),
-        probe_now: Ask::default(),
-        holds: AtomicU64::new(0),
+        acts: Arc::default(),
         exited: Exited::default(),
     });
     registry.lock().unwrap().insert(handle.spec.name.clone(), handle.clone());
@@ -357,9 +355,7 @@ fn a_backoff_ends_on_a_stop() {
         },
         state: Mutex::new(state("restarting")),
         stop: AtomicBool::new(false),
-        release: Ask::default(),
-        probe_now: Ask::default(),
-        holds: AtomicU64::new(0),
+        acts: Arc::default(),
         exited: Exited::default(),
     };
     let began = Instant::now();

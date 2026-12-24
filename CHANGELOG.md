@@ -233,6 +233,50 @@ the demo, of the book and of the e2e suites give the results they gave.
   the detects page says how to stamp every source.
 
 ### Changed
+- **Breaking: a sink holds while its system is down, as a flow does**
+  (ADR-0040, amendment of 2026-12-24). `http-out`, `slack-out`, `exec-sink`
+  and `mqtt-out` keep the message their system does not take. They try it
+  `ATTEMPTS` times (3), `DELAY_MS` apart (1 s) or when the system's
+  `Retry-After` says, then hold and probe, up to `PROBE_MAX_MS` apart
+  (60 s), with `HEALTH_URL` first when the manifest has one. The messages
+  behind it wait on the bus and go out in order once the system answers, and
+  an outage makes no dead letter. No connection, no answer in time, a 408,
+  425, 429 or 503, and the statuses `RETRY_ON` lists hold the sink. A 2xx is
+  a message sent, whatever comes of the rest of the answer. Another 4xx is a
+  dead letter at once. After another 5xx, or a command that fails, the
+  message behind says whose fault it is: when it passes, the first is a dead
+  letter; when it fails too, the sink holds. A sink whose messages must not
+  wait for one another says `WHEN_DOWN = "dead-letter"`: a message that
+  failed comes back `DELAY_MS`, 5, 15 and 30 s later while the others pass it,
+  and is a dead letter at its fifth delivery. A rule that wakes someone on
+  `vx.dlq.events` when a system is down has to read the `held` events of
+  `vx.flow.events` too.
+- **A sink's hold is seen, and a person can end it.** The sink is `held` in
+  `/topology`, with the last error, the probes and the messages behind, and on
+  its page of the panel, as a held flow is on its own. `held` and `resumed`,
+  `failed`, `released` or `stopped` are published once each on
+  `vx.flow.events`, and `vejas_flow_held` and `vejas_hold_probes_total` count
+  sinks. `POST /hold/release` and `POST /hold/probe` take
+  `{"unit": "connector:crm_out"}`; `{"flow": …}` says the same. `kafka-out`
+  says its hold the same way after two seconds, and a release makes a dead
+  letter of the first message it holds. `e2e/sink-holds.sh` runs all this
+  against systems that are down, slow or wrong.
+- **What a sink has in hand is its own until it is settled.** Its messages
+  are kept in progress on the bus however long its system takes, and no other
+  instance is given one meanwhile. A stop, a reload or a failure gives back at
+  once those not settled, first to last, and a stop waits for no answer.
+- **Breaking: `http-out` and `slack-out` wait `TIMEOUT_MS` for an answer**,
+  30 s by default, the connection included. A system that takes longer needs
+  a higher value in the manifest: past it, the message is sent again. A `URL`
+  that is no http or https one, and a header of `HEADERS` that HTTP cannot
+  carry, are refused as the sink starts.
+- **Breaking, the connector crate: a handler of `Ctx::consume` says whose
+  fault a failure is.** `Failed` is `Lasting`, `Down` or `Answered`, and an
+  error given as a text is `Down`: the sink holds. A driver whose messages can
+  fail for what they are says `Lasting` or `Answered`. `Ctx` has two more
+  fields, `acts` and `health`, `Taken` has the message's `subject` and
+  `stream_seq`, and a batching sink says `Settled::Released` of a message a
+  person let go of. `hold` holds a unit; `Host::hold` is told of it.
 - **Breaking: with an argument, `vejas-runtime` runs the one command it
   names, or says what it did not understand.** With no argument it starts
   the runtime, and no other writing starts one or connects to the bus. An

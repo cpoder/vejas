@@ -78,12 +78,19 @@ letters (`VEJAS_DLQ`, ADR-0015), `vxaudit.>` for the promote audit trail
 ## Events the platform publishes
 
 Ordinary subjects under the same root, so a flow or a sink reacts to them like to
-anything else. Both carry metadata the runtime wrote itself.
+anything else. They carry metadata the runtime wrote itself.
 
 - `vx.dlq.events`: a message reached the DLQ (ADR-0015 Amendment A). `{transition,
   ts, unit, subject, attempts, version, count}`, at most one per unit per
   `VEJAS_DLQ_EVENT_SECS`, with `count` for the letters it stands for. Never the
   payload or the error text.
+- `vx.flow.events`: a flow or a sink holds its message while a system is down, and
+  goes on (ADR-0040). `{transition, ts, unit, service, subject, stream_seq,
+  since, held_secs, probes, status, trace_id}`, `transition` one of `held`,
+  `resumed`, `failed`, `released` and `stopped`, each once a hold. `service` is
+  the declared service a flow calls, a sink's own name, or null with `in_a_row`
+  for a unit stopped after dead letters in a row (ADR-0015, Amendment E). The
+  detect units say there what their engine lost.
 - `vx.proposals.events`: a proposal changed state (ADR-0024, ADR-0045 point
   8). `{transition, ts, id, kind, status, created_at, file, decided_at}`,
   `transition` one of `submitted`, `approved`, `failed`, `rejected` and

@@ -345,8 +345,9 @@ pub fn inc_emit_duplicates(unit: &str, n: u64) {
 }
 
 /// A unit holds its message, or no longer: a flow while the system of
-/// `service` is down (ADR-0040), a flow or a detect unit after dead letters in
-/// a row, with `service` empty (ADR-0015, Amendment E).
+/// `service` is down, a sink while its own is (ADR-0040), a flow or a detect
+/// unit after dead letters in a row, with `service` empty (ADR-0015,
+/// Amendment E).
 pub fn set_held(unit: &str, service: &str, held: bool) {
     let mut map = units();
     let u = map.entry(unit.to_string()).or_default();
@@ -354,10 +355,11 @@ pub fn set_held(unit: &str, service: &str, held: bool) {
     u.held = held;
 }
 
-/// A held flow asked whether its system is back (ADR-0040).
-pub fn inc_probe(unit: &str) {
+/// A unit that holds asked `n` times more whether its system is back
+/// (ADR-0040).
+pub fn add_probes(unit: &str, n: u64) {
     let mut map = units();
-    map.entry(unit.to_string()).or_default().probes += 1;
+    map.entry(unit.to_string()).or_default().probes += n;
 }
 
 /// A connection or request refused because a bound was reached, or because the
@@ -596,7 +598,7 @@ pub fn render(gauges: &[(String, String, u64)]) -> String {
         out.push_str(&format!("vejas_emit_duplicates_total{{flow=\"{}\"}} {}\n", esc(unit), u.duplicates));
     }
 
-    out.push_str("# HELP vejas_flow_held Whether a unit holds its message: a flow while the system of a service is down (ADR-0040), a flow or a detect unit after three dead letters in a row, with no service (ADR-0015, Amendment E).\n");
+    out.push_str("# HELP vejas_flow_held Whether a unit holds its message: a flow while the system of a service is down, a sink while its own is (ADR-0040), a flow or a detect unit after three dead letters in a row, with no service (ADR-0015, Amendment E).\n");
     out.push_str("# TYPE vejas_flow_held gauge\n");
     for (unit, u) in map.iter() {
         if let Some(service) = &u.held_on {
@@ -608,7 +610,7 @@ pub fn render(gauges: &[(String, String, u64)]) -> String {
             ));
         }
     }
-    out.push_str("# HELP vejas_hold_probes_total Probes a held flow made to learn whether its system is back (ADR-0040).\n");
+    out.push_str("# HELP vejas_hold_probes_total Probes a held flow or sink made to learn whether its system is back (ADR-0040).\n");
     out.push_str("# TYPE vejas_hold_probes_total counter\n");
     for (unit, u) in map.iter().filter(|(_, u)| u.held_on.is_some()) {
         out.push_str(&format!("vejas_hold_probes_total{{unit=\"{}\"}} {}\n", esc(unit), u.probes));

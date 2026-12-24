@@ -120,7 +120,8 @@ emit "vx.orders.ready", {id: data.orderId, state: o.body.status}
 
 A declared service holds by default (`WHEN_DOWN = "hold"`, ADR-0040). When a
 run fails on a call a later try may change, the flow keeps the message in
-hand instead of sending it back:
+hand instead of sending it back. A sink does the same for the system it
+delivers to ([Connectors](connectors.md#while-its-system-is-down-a-sink-holds)).
 
 ```
 driver "http-rpc"
@@ -165,7 +166,7 @@ PROBE_MAX_MS = 60000
   letters in a row (ADR-0015, Amendment E) is seen the same way: `held`,
   then `released` or `stopped`, with `service` null and `in_a_row`, and
   `vejas_flow_held` with `service=""`.
-- A person can `POST /hold/release` with `{"flow": "flow:pay"}`: the held
+- A person can `POST /hold/release` with `{"unit": "flow:pay"}`: the held
   message runs once more, the held service answers it with the failure it
   gave and is not called, so its catch runs now, or it is a dead letter.
   Calls the flow makes before that one are made again: a service that

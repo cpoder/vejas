@@ -69,6 +69,8 @@
 #     found and written to; a topic deleted under the sink is said, and the
 #     messages it held are written once the topic is back; a topic made
 #     again with fewer partitions is said, and the unit starts again on them;
+#     while a topic takes no write, the sink is seen to hold, and a person
+#     may release the message it holds on;
 #   - the kcat sink of the same route, its command as the example writes it,
 #     puts each key on the partition the Java producer gives it, with its
 #     headers, and its guard refuses an empty body and a body of two lines,
@@ -1531,6 +1533,37 @@ for k, v in seen.items():
     && ok "a topic made again with fewer partitions: said, the unit starts again on them, and the 30 messages are written, each key in order" \
     || ko "a topic made again with fewer partitions: $(cat "$S/fewer.out"); $(grep -m1 "partitions" "$S/F.log")"
   stop F
+
+  # a topic that takes no write for now, as it asks for more replicas in sync
+  # than the cluster has: the sink holds, and is seen to (ADR-0040); a person
+  # lets go of the first message, and the others are written once it does
+  topic insync 1 min.insync.replicas=2
+  RI=$S/i
+  out_plain insync out.insync | DRIVER=kafka-out unit "$RI" out_insync
+  start I "$RI" || exit 1
+  series out.insync insync 3 0
+  # its status, what it waits for, the messages behind the one it holds on
+  hold_of() { curl -sf --max-time 5 "http://127.0.0.1:${PORT[I]}/topology" | python3 -c 'import json, sys
+c = next(c for c in json.load(sys.stdin)["connectors"] if c["name"] == "connector:out_insync")
+h = c.get("hold") or {}
+print(c["status"], h.get("service"), h.get("behind"), h.get("last_error"))'; }
+  for _ in $(seq 120); do hold_of | matches '^held' && break; sleep 0.5; done
+  HELD=$(hold_of)
+  case "$HELD" in "held out_insync 2 "*NotEnoughReplicas*) ok "a topic that takes no write: the sink says it holds: $HELD" ;; *) ko "the hold of out_insync: $HELD" ;; esac
+  RELEASED=$(curl -s --max-time 65 -X POST -H 'Content-Type: application/json' -d '{"unit":"connector:out_insync"}' "http://127.0.0.1:${PORT[I]}/hold/release")
+  k kafka-configs.sh $BS --alter --entity-type topics --entity-name "$P-insync" --add-config min.insync.replicas=1 2>&1 | quiet > /dev/null
+  await_written insync 2 60 && await_settled out_insync 30 || ko "$P-insync once it takes writes"
+  curl -sf "http://127.0.0.1:${PORT[I]}/dlq" > "$S/dlq-insync.json"
+  if [ "$(kread insync | python3 -c 'import json, sys; print([json.loads(json.loads(l)["payload"])["n"] for l in sys.stdin])')" = "[1, 2]" ] \
+    && python3 -c 'import json, sys
+letters = [l for l in json.load(open(sys.argv[1]))["dead_letters"] if l.get("unit") == "connector:out_insync"]
+assert len(letters) == 1 and json.loads(letters[0]["payload"]) == {"n": 0} and "released by a person" in letters[0]["error"], letters' "$S/dlq-insync.json" \
+    && hold_of | matches '^running'; then
+    ok "released by a person, the first message is a dead letter; the two others are written, in order, once the topic takes them"
+  else
+    ko "after the release ($RELEASED): $(kread insync | head -c 300), $(hold_of), $(head -c 600 "$S/dlq-insync.json")"
+  fi
+  stop I
 fi
 
 # ------------------------- phase 11: the kcat sink of the Kerberos route

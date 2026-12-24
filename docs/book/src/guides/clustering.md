@@ -12,7 +12,7 @@ VEJAS_CLUSTER=1
 
 | Unit | In a cluster | Why |
 |---|---|---|
-| Flows, sinks | **All N run** — a shared JetStream durable load-balances | Competing consumers: each message goes to exactly one instance |
+| Flows, sinks | **All N run** — a shared JetStream durable load-balances | Competing consumers: each message goes to exactly one instance. While a system is down, each instance of its sink [holds](../concepts/connectors.md#while-its-system-is-down-a-sink-holds) what it has in hand, and `/topology` on that instance says so |
 | `http-in` | **All N run** behind your load balancer | Each has its own listener; ingestion is stateless |
 | Singleton sources (`interval`, `poll`, `exec`, `stream`, `mqtt`) | **Exactly one runs** | N timers/getters would produce N× the events |
 | Detect units without state (a filter, a threshold) | **All N run** on a shared durable | Competing consumers, as for flows |

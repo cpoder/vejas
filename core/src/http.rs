@@ -530,7 +530,9 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
             }
             let body = read_body(&mut request);
             let release = path_only == "/hold/release";
-            match hold_act(&registry, body.get("flow").and_then(|v| v.as_str()), release, &actor) {
+            // `flow` says the same, from when only flows held
+            let unit = body.get("unit").or_else(|| body.get("flow")).and_then(|v| v.as_str());
+            match hold_act(&registry, unit, release, &actor) {
                 Ok(v) => respond(request, 200, v.to_string(), "application/json"),
                 Err((code, e)) => respond(request, code, e, "text/plain"),
             }

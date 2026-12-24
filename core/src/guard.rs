@@ -2,22 +2,7 @@
 
 use super::*;
 
-/// A message as a unit's guard tells one from another: its stream sequence,
-/// and when the stream stored it, as its delivery says. A stream deleted and
-/// made again under the same name gives its sequences to other messages,
-/// stored at other times (ADR-0015, Amendment E).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(crate) struct MessageMark {
-    pub(crate) seq: u64,
-    pub(crate) stored: Option<i64>,
-}
-
-impl MessageMark {
-    pub(crate) fn of(msg: &bus::Message) -> Self {
-        msg.delivery()
-            .map_or_else(MessageMark::default, |d| MessageMark { seq: d.stream_seq, stored: d.stored })
-    }
-}
+pub(crate) use vejas_connector::pull::MessageMark;
 
 /// Which message a unit takes in now, and the ones it panicked on (ADR-0015,
 /// Amendments D and E), kept by the unit's supervisor across the unit's

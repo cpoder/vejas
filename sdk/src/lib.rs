@@ -10,15 +10,34 @@
 //! What a driver does on the bus goes through the services here, so that
 //! every connector behaves alike: [`Ctx::publish`] opens the trace of what a
 //! source lets in, or continues the caller's; [`Ctx::consume`] is the sink
-//! loop (ack, retries, the dead-letter queue, one hop per delivery);
-//! [`offsets`] keeps where a source stopped; [`dlq`] parks what cannot be
-//! delivered; [`lease`] decides which instance runs a unit, or which part of
-//! it.
+//! loop (ack, tries, the hold while a system is down, the dead-letter queue,
+//! one hop per message); [`offsets`] keeps where a source stopped; [`dlq`]
+//! parks what cannot be delivered; [`lease`] decides which instance runs a
+//! unit, or which part of it.
+//!
+//! # What a sink says of a message
+//!
+//! A sink's handler does the side effect for one message, and returns `Ok`
+//! or a [`Failed`], which says whose fault it is as far as the driver can
+//! tell. The loop does the rest ([`Ctx::consume`]):
+//!
+//! - `Ok`: the system took the message, whatever could be read of its answer.
+//! - [`Failed::Down`]: the system takes no message now: no connection, no
+//!   answer in time, an answer that says so. The sink holds. An error given
+//!   as a text is this one.
+//! - [`Failed::Answered`]: the system answered an error that does not say
+//!   whose fault it is. The message after it tells.
+//! - [`Failed::Lasting`]: the message can never pass. It is a dead letter.
+//!
+//! A driver that cannot tell says `Down`: nothing is lost, and a person sees
+//! the hold. One that says `Lasting` of a system's trouble sends good
+//! messages to the dead-letter queue. A handler bounds every call it makes.
 
 pub mod bus;
 pub mod clock;
 pub mod dlq;
 pub mod envelope;
+pub mod hold;
 pub mod lease;
 pub mod offsets;
 pub mod pull;
@@ -30,6 +49,7 @@ mod sink;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value};
 
@@ -107,12 +127,28 @@ pub struct Ctx {
     pub config: Config,
     pub running: Arc<AtomicBool>,
     pub host: Arc<dyn Host>,
+    /// What a person asks of a sink that holds ([`hold::Acts`]).
+    pub acts: Arc<hold::Acts>,
+    /// What a sink that holds asks before it tries again (`HEALTH_URL`).
+    pub health: Option<hold::Health>,
 }
 
 impl Ctx {
     /// Should the driver keep running? It returns once this is false.
     pub fn alive(&self) -> bool {
         self.running.load(Ordering::SeqCst)
+    }
+    /// Wait `pause`: false when the driver is to stop meanwhile.
+    pub fn pause(&self, pause: Duration) -> bool {
+        let until = Instant::now() + pause;
+        while self.alive() {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return true;
+            }
+            std::thread::sleep(left.min(Duration::from_millis(100)));
+        }
+        false
     }
     /// The bus, with the stream that holds this instance's subjects.
     pub fn jetstream(&self) -> Result<bus::JetStream, String> {

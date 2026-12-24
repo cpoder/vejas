@@ -36,6 +36,23 @@ What a stop does not reach:
 - A terminal's Ctrl-C reaches the runtime alone, since the group is not the
   terminal's. The runtime's stop then stops the commands.
 
+## When the command of a sink fails
+
+A command that exits with a status other than 0 did not take its message, and
+its status does not say why: the message may be a bad one, or the system the
+command speaks to may be down. The next message tells
+([a sink holds](../concepts/connectors.md#while-its-system-is-down-a-sink-holds)).
+`exec-sink` runs the command again for the same message, `ATTEMPTS` times (3),
+`DELAY_MS` apart (1 s), then once for the message behind it. When that one
+passes, the first is a dead letter with what the command wrote on its
+standard error. When it fails too, the sink holds, and probes until a
+command exits 0. A command that does not start holds the sink. The command
+must end: the sink waits for it, and keeps its messages meanwhile.
+
+`HEALTH_URL` asks the system itself before each probe. `WHEN_DOWN =
+"dead-letter"` lets the other messages pass one that fails, which comes back
+later and is a dead letter at its fifth delivery.
+
 ## A Kafka cluster that requires Kerberos
 
 `kafka-in` and `kafka-out`, the runtime's own Kafka client (ADR-0044), log
@@ -75,8 +92,8 @@ writes one record for each line of its input, and on an empty input it
 writes nothing and exits 0: a body with a line break would be several
 records, and an empty body would be acked with no record. `kcat-sink.sh`
 starts kcat, and refuses both, with the reason in the runtime's log. A
-refused message is delivered again, then becomes a dead letter with the
-reason:
+refused message is tried again, then becomes a dead letter with the reason
+once the message after it passes (see below):
 
 ```text
 kcat-sink.sh: refused: the body holds a line break, and kcat -P writes one record for each line, so the message would be several records.

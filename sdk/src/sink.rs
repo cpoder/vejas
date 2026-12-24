@@ -1,15 +1,15 @@
-//! The sink loop every sink driver runs.
+//! The sink loop every sink driver runs, and what a driver says of a message
+//! ([`Failed`]).
 
-use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::collections::{HashSet, VecDeque};
+use std::time::{Duration, Instant};
 
 use crate::bus;
 use crate::dlq::to_dlq;
 use crate::envelope::{Carries, Envelope, Sends};
+use crate::hold::{self, Again, Down, Ended, Held, HoldNote, Holder, InHand, On, Over, Pace, Place, Try, LONGEST};
 use crate::hop::{summarize, trace_preview, HopEvent};
-use crate::pull::ack_wait;
+use crate::pull::{self, ack_wait, MessageMark};
 use crate::span::{now_nanos, Kind, Span};
 use crate::trace;
 use crate::{Ctx, MAX_DELIVERIES};
@@ -19,34 +19,69 @@ type Handler<'a> = dyn Fn(&[u8], &Envelope, &trace::Context) -> Result<Option<St
 /// Why a sink does not send a header a flow set, or None when it does.
 type LeavesOut<'a> = dyn Fn(&str) -> Option<&'static str> + 'a;
 
-/// Why a sink did not deliver one message.
+/// Why a sink did not deliver one message, as its driver can tell: whether
+/// the fault is the message's, the system's, or not known. The loop does the
+/// rest ([`Ctx::consume`]). An error given as a text is [`Failed::Down`].
 #[derive(Debug, PartialEq, Eq)]
 pub enum Failed {
-    /// A later delivery may go through: the system is down, it answered an
-    /// error. The message is tried again, and parked in the dead-letter
-    /// queue past `MAX_DELIVERIES`.
-    Again(String),
-    /// No later delivery can change it (a header value HTTP cannot carry): the
-    /// message is parked in the dead-letter queue at once, with the reason.
+    /// The message cannot pass, however often it is sent: the system refused
+    /// it for what it is (HTTP 400), or it cannot be put in a request. It is
+    /// a dead letter at once.
     Lasting(String),
+    /// The system takes no message now: no connection, no answer in time, or
+    /// an answer that says so (HTTP 503). The message stays first, and the
+    /// sink holds until the system answers. `after`: how long the system asks
+    /// to be left alone (`Retry-After`).
+    Down { why: String, status: Option<u16>, after: Option<Duration> },
+    /// The system answered an error that says nothing of whose fault it is
+    /// (HTTP 500, the status of a command). The message is tried again, then
+    /// the message after it says: when that one passes, this one is a dead
+    /// letter; when it fails too, the sink holds.
+    Answered { why: String, status: Option<u16> },
+}
+
+impl Failed {
+    /// [`Failed::Down`], with no status and no time to come back.
+    pub fn down(why: impl Into<String>) -> Failed {
+        Failed::Down { why: why.into(), status: None, after: None }
+    }
+
+    /// [`Failed::Answered`], with no status.
+    pub fn answered(why: impl Into<String>) -> Failed {
+        Failed::Answered { why: why.into(), status: None }
+    }
+
+    pub fn why(&self) -> &str {
+        match self {
+            Failed::Lasting(why) | Failed::Down { why, .. } | Failed::Answered { why, .. } => why,
+        }
+    }
 }
 
 impl From<String> for Failed {
-    fn from(error: String) -> Failed {
-        Failed::Again(error)
+    fn from(why: String) -> Failed {
+        Failed::down(why)
     }
 }
 
 impl From<&str> for Failed {
-    fn from(error: &str) -> Failed {
-        Failed::Again(error.to_string())
+    fn from(why: &str) -> Failed {
+        Failed::down(why)
     }
 }
 
 impl Ctx {
     /// The sink loop: a durable pull consumer on `subject`, one call of
-    /// `handler` per message; ack on Ok, nak on Err, and past
-    /// `MAX_DELIVERIES` the message goes to the dead-letter queue.
+    /// `handler` per message, in order, and an ack when it passed.
+    ///
+    /// When it did not, [`Failed`] says why, and the sink does what a flow
+    /// does while a system it calls is down (ADR-0040): it tries the message
+    /// again in hand, then holds and probes until the system answers. The
+    /// messages behind it wait, and none is a dead letter for an outage. A
+    /// message the system refuses while it takes the one after it is a dead
+    /// letter, and holds nobody else. With `WHEN_DOWN = "dead-letter"` a
+    /// message that failed comes back later instead, behind others, and is a
+    /// dead letter at its fifth delivery.
     ///
     /// `handler` does the side effect for one message and gets the trace
     /// context to hand on (ADR-0034): an HTTP sink sends it as `traceparent`,
@@ -54,13 +89,15 @@ impl Ctx {
     /// downstream system that traces hangs its spans under the sink's. It may
     /// return what the downstream answered: the events ring shows its
     /// beginning (rejected facts, skips…), the trace record keeps it whole.
-    pub fn consume(
+    /// It must end: bound every call it makes, for the messages in hand are
+    /// kept from every other instance until it does.
+    pub fn consume<E: Into<Failed>>(
         &self,
         subject: &str,
-        handler: impl Fn(&[u8], &trace::Context) -> Result<Option<String>, String>,
+        handler: impl Fn(&[u8], &trace::Context) -> Result<Option<String>, E>,
     ) -> Result<(), String> {
         let sends = if self.body_alone() { Sends::Body } else { Sends::Parts(Carries::NOTHING) };
-        self.consume_with(subject, sends, None, &|data, _, trace| handler(data, trace).map_err(Failed::Again))
+        self.consume_with(subject, sends, None, &|data, _, trace| handler(data, trace).map_err(Into::into))
     }
 
     /// The same loop for a sink that has a place for some of what a message
@@ -69,8 +106,7 @@ impl Ctx {
     /// says the sink sends ([`Ctx::sends`]). A part a flow set that the sink
     /// does not send is named on its hop, never dropped in silence; with
     /// [`Sends::Body`] (`OPTIONS = "body"`) the sink sends the body alone,
-    /// knowingly, and nothing is named. A [`Failed::Lasting`] failure is a
-    /// dead letter at once.
+    /// knowingly, and nothing is named.
     pub fn consume_carrying(
         &self,
         subject: &str,
@@ -107,8 +143,33 @@ impl Ctx {
         Ok(Carries::declared(self.config.str("OPTIONS").as_deref(), can)?.unwrap_or(Sends::Parts(default)))
     }
 
-    /// The loop itself, compiled once for every sink: a closure per driver
-    /// would compile it again for each (see the note in `bus`).
+    /// The durable consumer this sink reads, which its name gives.
+    pub fn durable(&self) -> String {
+        self.name.replace([':', '.', '-'], "_")
+    }
+
+    /// The system a sink delivers to, as the state and the events of its hold
+    /// name it: the sink's own name.
+    pub fn service(&self) -> &str {
+        self.name.strip_prefix("connector:").unwrap_or(&self.name)
+    }
+
+    /// This sink as one that holds (ADR-0040): what [`hold::hold`] and
+    /// [`hold::Hold`] need of it.
+    pub fn holder<'a>(&'a self, js: &'a bus::JetStream, durable: &'a str, says: &'a str, alive: &'a dyn Fn() -> bool) -> Holder<'a> {
+        Holder {
+            name: &self.name,
+            says,
+            host: &*self.host,
+            acts: &self.acts,
+            alive,
+            place: Some(Place { js, stream: &self.stream, durable, subj_root: &self.subj_root }),
+        }
+    }
+
+    /// The loop of a sink that delivers its messages one by one, compiled
+    /// once for every sink: a closure per driver would compile it again for
+    /// each (see the note in `bus`).
     fn consume_with(
         &self,
         subject: &str,
@@ -116,30 +177,24 @@ impl Ctx {
         leaves_out: Option<&LeavesOut>,
         handler: &Handler,
     ) -> Result<(), String> {
-        let ctx = self;
-        let mut said = Said::default();
-        let (js, durable, sub) = ctx.pull(subject)?;
-        loop {
-            if !ctx.alive() {
-                return Ok(());
-            }
-            for msg in sub.round()? {
-                if !ctx.alive() {
-                    // stopped mid-batch: leave the message un-acked, it redelivers
-                    return Ok(());
+        let holds = hold::holds(&self.config)?;
+        let pace = Pace::of(&self.config, self.health.clone());
+        let (js, durable, sub) = self.pull(subject)?;
+        let (says, alive) = (format!("[{}]", self.name), || self.alive());
+        let holder = self.holder(&js, &durable, &says, &alive);
+        let mut said: Option<Instant> = None;
+        let hand = Hand::new(self, &js, &durable, subject, sends, leaves_out);
+        hand.rounds(bus::PULL_BATCH, usize::MAX, pulls(&sub), |hand| {
+            let mut one_by_one = OneByOne { hand, handler, sub: &sub };
+            if holds {
+                in_order(&mut one_by_one, &holder, self.service(), &pace, &mut said);
+            } else {
+                while one_by_one.len() > 0 && self.alive() {
+                    one_by_one.once(pace.delay);
                 }
-                // the replay of another unit's dead letter (ADR-0015 Amendment C)
-                if msg.replay_elsewhere(&ctx.name) {
-                    let _ = msg.ack();
-                    continue;
-                }
-                let taken = ctx.take(msg, subject, sends, leaves_out, &mut said);
-                let t0 = Instant::now();
-                let start_nanos = now_nanos();
-                let outcome = handler(&taken.msg.data, &taken.envelope, &taken.carried);
-                ctx.settle(&js, &durable, subject, taken, outcome, t0.elapsed(), start_nanos);
             }
-        }
+            Ok(())
+        })
     }
 
     /// The sink loop for a sink that delivers its messages in batches
@@ -149,17 +204,15 @@ impl Ctx {
     /// has more at hand, up to `most` messages, or until their payloads
     /// reach `most_bytes`. `deliver` gets them in order, with what the sink
     /// sends of what each carried and the trace context to hand on, and
-    /// says what became of each, in order ([`Settled`]); each is then
-    /// settled as [`Ctx::consume_carrying`] settles one: a hop, and an ack,
-    /// a nak, or a dead letter. No more messages are taken meanwhile.
+    /// says what became of each, in order ([`Settled`]). No more messages are
+    /// taken meanwhile: a system that is down holds the sink for as long as
+    /// `deliver` keeps the batch, which it says itself ([`hold::Hold`]).
     ///
-    /// From the first message taken until the batch is settled, a thread
-    /// tells the bus every third of the ack wait that its messages are in
-    /// progress, so that a delivery that holds (the system is down) keeps
-    /// them, and no other instance is given them. A message `deliver` did
-    /// not get done, when the unit stops or fails, is given back to the bus
-    /// at once ([`Settled::Left`]), to come before the messages after it.
-    /// An error beside the outcomes fails the unit once they are settled.
+    /// The messages are kept in progress until the batch is settled, so that
+    /// no other instance is given them. A message `deliver` did not get done,
+    /// when the unit stops or fails, is given back to the bus at once
+    /// ([`Settled::Left`]), to come before the messages after it. An error
+    /// beside the outcomes fails the unit once they are settled.
     pub fn consume_batches(
         &self,
         subject: &str,
@@ -169,17 +222,11 @@ impl Ctx {
         deliver: impl FnMut(&[Taken]) -> (Vec<Settled>, Result<(), String>),
     ) -> Result<(), String> {
         let (js, durable, sub) = self.pull(subject)?;
-        // the first round waits for a message, as every sink's does; the
-        // rounds after it take what the bus has at hand
-        let rounds = |first: bool, want: usize| if first { sub.round_of(want) } else { sub.round_within(want, MORE_WITHIN) };
-        self.batches(subject, sends, most, most_bytes, &js, &durable, rounds, deliver)
+        self.batches(subject, sends, most, most_bytes, &js, &durable, pulls(&sub), deliver)
     }
 
     /// The loop of [`Ctx::consume_batches`], on the rounds `rounds` gives:
-    /// the pull's, or a test's. A round that fails once messages are in hand
-    /// ends the batch: they are delivered and settled, then the unit fails.
-    /// Left unsettled, they would come back after their ack wait, behind
-    /// newer messages; a nak would go out on the connection that failed.
+    /// the pull's, or a test's.
     #[allow(clippy::too_many_arguments)]
     fn batches<R: IntoIterator<Item = bus::Message>>(
         &self,
@@ -189,252 +236,87 @@ impl Ctx {
         most_bytes: usize,
         js: &bus::JetStream,
         durable: &str,
-        mut rounds: impl FnMut(bool, usize) -> Result<R, String>,
+        rounds: impl FnMut(bool, usize) -> Result<R, String>,
         mut deliver: impl FnMut(&[Taken]) -> (Vec<Settled>, Result<(), String>),
     ) -> Result<(), String> {
-        let ctx = self;
-        let most = most.max(1);
-        let mut said = Said::default();
-        let in_hand = InHand::start();
-        loop {
-            if !ctx.alive() {
-                return Ok(());
-            }
-            let mut batch: Vec<Pending> = Vec::new();
-            let mut bytes = 0usize;
-            let mut first = true;
-            let mut round_failed = None;
-            loop {
-                let want = (most - batch.len()).min(bus::PULL_BATCH);
-                let round = match rounds(first, want) {
-                    Ok(round) => round,
-                    Err(e) if batch.is_empty() => return Err(e),
-                    Err(e) => {
-                        round_failed = Some(e);
-                        break;
-                    }
-                };
-                first = false;
-                let mut got = 0;
-                for msg in round {
-                    got += 1;
-                    if msg.replay_elsewhere(&ctx.name) {
-                        let _ = msg.ack();
-                        continue;
-                    }
-                    in_hand.keep(msg.keeper());
-                    bytes += msg.data.len();
-                    batch.push(ctx.take(msg, subject, sends, None, &mut said));
-                }
-                if got < want || batch.len() >= most || bytes >= most_bytes || !ctx.alive() {
-                    break;
-                }
-            }
-            if batch.is_empty() {
-                continue;
-            }
-            if !ctx.alive() {
-                in_hand.clear();
-                for pending in &batch {
-                    let _ = pending.msg.nak();
-                }
-                return Ok(());
-            }
-            let values: Vec<Vec<(String, String)>> = batch.iter().map(|p| p.msg.header_values(&p.envelope)).collect();
-            let taken: Vec<Taken> = batch
+        let delay = Pace::of(&self.config, None).delay;
+        Hand::new(self, js, durable, subject, sends, None).rounds(most, most_bytes, rounds, |hand| {
+            let began = (Instant::now(), now_nanos());
+            let values: Vec<Vec<(String, String)>> = hand.queue.iter().map(|p| p.msg.header_values(&p.envelope)).collect();
+            let taken: Vec<Taken> = hand
+                .queue
                 .iter()
                 .zip(&values)
-                .map(|(p, headers)| Taken { data: &p.msg.data, envelope: &p.envelope, headers, trace: &p.carried })
+                .map(|(p, headers)| Taken {
+                    data: &p.msg.data,
+                    subject: &p.msg.subject,
+                    stream_seq: p.stream_seq(),
+                    envelope: &p.envelope,
+                    headers,
+                    trace: &p.carried,
+                })
                 .collect();
-            let t0 = Instant::now();
-            let start_nanos = now_nanos();
             let (settled, then) = deliver(&taken);
             drop(taken);
-            let latency = t0.elapsed();
-            // no message is kept in progress past here: each is settled next
-            in_hand.clear();
-            let mut settled = settled.into_iter();
-            for pending in batch {
-                match settled.next() {
-                    Some(Settled::Sent(answer)) => ctx.settle(js, durable, subject, pending, Ok(answer), latency, start_nanos),
-                    Some(Settled::Failed(failed)) => ctx.settle(js, durable, subject, pending, Err(failed), latency, start_nanos),
-                    Some(Settled::Left) | None => {
-                        let _ = pending.msg.nak();
+            let latency = began.0.elapsed();
+            let mut at = 0;
+            for became in settled {
+                let Some(pending) = hand.queue.get_mut(at) else { break };
+                (pending.began, pending.tries) = (Some(began), 1);
+                match became {
+                    Settled::Sent(answer) => hand.settle(at, Became::Sent(answer), latency),
+                    Settled::Failed(failed) => {
+                        if !hand.failed(at, failed, delay, latency) {
+                            break;
+                        }
                     }
+                    Settled::Released(why) => {
+                        pending.failed = why;
+                        if !hand.letter(at, Because::Released, latency, None) {
+                            break;
+                        }
+                    }
+                    Settled::Left => at += 1,
                 }
             }
-            then?;
-            if let Some(e) = round_failed {
-                return Err(e);
-            }
-        }
+            hand.give_back();
+            then
+        })
     }
 
     /// The durable pull consumer of a sink on `subject`, made if it is not
     /// there: the bus, the durable's name, and the consumer.
     fn pull(&self, subject: &str) -> Result<(bus::JetStream, String, bus::Puller), String> {
         let js = self.jetstream()?;
-        let durable = self.name.replace([':', '.', '-'], "_");
+        let durable = self.durable();
         let filter = [subject.to_string()];
         let _ = js.create_pull_consumer(&self.stream, &durable, &filter, ack_wait(), None);
         let sub = js.pull_durable(&self.stream, &durable, Some(subject))?;
         eprintln!("[{}] consuming {subject}", self.name);
         Ok((js, durable, sub))
     }
-
-    /// A message taken from the bus, ready for its handler: its hop begun,
-    /// and what the sink sends of what it carried.
-    fn take(&self, msg: bus::Message, subject: &str, sends: Sends, leaves_out: Option<&LeavesOut>, said: &mut Said) -> Pending {
-        let hop = trace::Hop::begin(trace::of(&msg));
-        let carried = hop.context();
-        let preview = trace_preview(&msg.data);
-        // what the message came with, which its dead letter keeps
-        let kept = msg.envelope();
-        let (mut envelope, parts_not_sent) = match sends {
-            Sends::Body => (Envelope::default(), Vec::new()),
-            // what a flow set that this sink has no place for
-            Sends::Parts(parts) => (kept.sent_by(parts), kept.not_carried(parts)),
-        };
-        if !parts_not_sent.is_empty() && !said.not_sent {
-            said.not_sent = true;
-            eprintln!("[{}] {}", self.name, not_sent_line(&parts_not_sent, subject));
-        }
-        let mut not_sent: Vec<String> = parts_not_sent.iter().map(|part| part.to_string()).collect();
-        if let Some(leaves_out) = leaves_out {
-            envelope.headers.retain(|(name, _)| {
-                let Some(why) = leaves_out(name) else { return true };
-                if said.left_out.len() < 64 && said.left_out.insert(name.to_ascii_lowercase()) {
-                    eprintln!("[{}] the header {name} of the messages on {subject} is not sent: {why} (said once a header)", self.name);
-                }
-                not_sent.push(format!("header {name}"));
-                false
-            });
-        }
-        Pending { msg, hop, carried, preview, kept, envelope, not_sent }
-    }
-
-    /// What became of one message: its hop recorded, then an ack, or a nak,
-    /// or past `MAX_DELIVERIES` (at once for a lasting failure) a dead letter
-    /// and an ack.
-    #[allow(clippy::too_many_arguments)]
-    fn settle(
-        &self,
-        js: &bus::JetStream,
-        durable: &str,
-        subject: &str,
-        pending: Pending,
-        outcome: Result<Option<String>, Failed>,
-        latency: std::time::Duration,
-        start_nanos: u128,
-    ) {
-        let ctx = self;
-        let Pending { msg, hop, carried, preview, kept, not_sent, .. } = pending;
-        // The span of one delivery: kind CLIENT, as the runtime is the client of
-        // the system the sink delivers to.
-        let sink_span = |not_sent: &[String]| {
-            let mut span = Span::hop(&hop, Kind::Client, &ctx.name, start_nanos).messaging("process", &msg.subject);
-            if !not_sent.is_empty() {
-                span = span.attr("vejas.not_sent", not_sent.join(","));
-            }
-            if let Some(d) = msg.delivery() {
-                span = span
-                    .attr("messaging.message.id", d.stream_seq.to_string())
-                    .attr("vejas.delivery.attempt", d.delivered);
-                if let Some(died) = d.replay_of {
-                    span = span.attr("vejas.replay_of", died.to_string());
-                }
-            }
-            span
-        };
-        match outcome {
-            Ok(response) => {
-                let span = ctx.host.wants(hop.sampled, false).then(|| sink_span(&not_sent));
-                ctx.host.hop(HopEvent {
-                    unit: &ctx.name,
-                    subject,
-                    trace: Some(&hop),
-                    preview,
-                    summary: response.as_deref().and_then(|r| summarize(r.as_bytes())),
-                    span,
-                    input: Some(&msg.data),
-                    answer: response.as_deref(),
-                    latency: Some(latency),
-                    delivery: msg.delivery(),
-                    envelope: Some(&kept),
-                    not_sent: not_sent.clone(),
-                    ..HopEvent::default()
-                });
-                let _ = msg.ack();
-            }
-            Err(failed) => {
-                // poison guard: give up after MAX_DELIVERIES attempts,
-                // or at once when no delivery could change it
-                let delivery = msg.delivery();
-                let delivered = delivery.as_ref().map(|i| i.delivered).unwrap_or(1);
-                let (e, lasting) = match failed {
-                    Failed::Again(e) => (e, false),
-                    Failed::Lasting(e) => (e, true),
-                };
-                // Poison: park it in the DLQ, then ack — publish before ack
-                // so it is never lost (ADR-0015). On DLQ failure, nak.
-                let parked = (lasting || delivered >= MAX_DELIVERIES)
-                    .then(|| to_dlq(js, &ctx.name, subject, delivered, &e, &msg.data, "", Some(&carried), delivery.as_ref().map(bus::Delivery::message), durable, &kept));
-                let (ring_error, dead_lettered) = match &parked {
-                    Some(Ok(())) if lasting => {
-                        eprintln!("[{}] {e} -> DLQ at once: no delivery could change it", ctx.name);
-                        (format!("{e} — dead-lettered at once: no delivery could change it"), true)
-                    }
-                    Some(Ok(())) => {
-                        eprintln!("[{}] {e} -> DLQ after {delivered} deliveries", ctx.name);
-                        (format!("{e} — dead-lettered after {delivered} deliveries"), true)
-                    }
-                    Some(Err(de)) => {
-                        eprintln!("[{}] {e} -> DLQ publish failed ({de}); nak", ctx.name);
-                        (format!("{e} — DLQ publish failed: {de}"), false)
-                    }
-                    None => {
-                        eprintln!("[{}] {e} -> nak", ctx.name);
-                        (e.clone(), false)
-                    }
-                };
-                let span = ctx.host.observing().then(|| {
-                    let span = sink_span(&not_sent);
-                    let span = if dead_lettered { span.attr("vejas.dlq", true) } else { span };
-                    span.failed(e)
-                });
-                ctx.host.hop(HopEvent {
-                    unit: &ctx.name,
-                    subject,
-                    trace: Some(&hop),
-                    error: Some(ring_error),
-                    preview,
-                    span,
-                    input: Some(&msg.data),
-                    latency: Some(latency),
-                    dead_lettered,
-                    delivery,
-                    envelope: Some(&kept),
-                    not_sent,
-                    ..HopEvent::default()
-                });
-                if dead_lettered {
-                    let _ = msg.ack();
-                } else {
-                    let _ = msg.nak();
-                }
-            }
-        }
-    }
 }
 
-/// How long a round that fills a batch waits for more once the first round
+/// The rounds of a sink's consumer: the first of a hand waits for a message,
+/// and those after it take what the bus has at hand.
+fn pulls<'p>(sub: &'p bus::Puller) -> impl FnMut(bool, usize) -> Result<bus::Round<'p>, String> {
+    move |first, want| if first { sub.round_of(want) } else { sub.round_within(want, MORE_WITHIN) }
+}
+
+/// How long a round that fills a hand waits for more once the first round
 /// came back full.
-const MORE_WITHIN: std::time::Duration = std::time::Duration::from_millis(5);
+const MORE_WITHIN: Duration = Duration::from_millis(5);
+
+/// A message tried again in hand is said in the log once a minute at most.
+const SAY_EVERY: Duration = Duration::from_secs(60);
 
 /// One message of a batch, as a batching sink gets it ([`Ctx::consume_batches`]).
 pub struct Taken<'a> {
     /// Its payload.
     pub data: &'a [u8],
+    /// The subject it came on, and its sequence in the stream.
+    pub subject: &'a str,
+    pub stream_seq: Option<u64>,
     /// What the sink sends of what it carried beside its payload.
     pub envelope: &'a Envelope,
     /// The envelope's headers one value at a time, in the order they came:
@@ -450,22 +332,41 @@ pub struct Taken<'a> {
 pub enum Settled {
     /// Delivered: what the system answered, if anything, for its hop.
     Sent(Option<String>),
-    /// Not delivered: tried again, or a dead letter, as [`Failed`] says.
+    /// Not delivered: a dead letter at once ([`Failed::Lasting`]), or back to
+    /// the bus for a later delivery, and a dead letter at the fifth.
     Failed(Failed),
+    /// Held until a person let go of it (ADR-0040, point 5): a dead letter,
+    /// with why it was held.
+    Released(String),
     /// Not done when the unit stopped or failed: given back to the bus at
     /// once, with no hop, to come again before the messages after it.
     Left,
 }
 
+// ───────────────────────── the messages in hand ─────────────────────────
+
 /// A message taken from the bus and not settled yet.
 struct Pending {
     msg: bus::Message,
+    mark: MessageMark,
+    /// What `InHand` knows it by.
+    number: u64,
     hop: trace::Hop,
     carried: trace::Context,
     preview: String,
     kept: Envelope,
     envelope: Envelope,
     not_sent: Vec<String>,
+    /// When it was first tried, how often it was, and why it did not pass.
+    began: Option<(Instant, u128)>,
+    tries: i64,
+    failed: String,
+}
+
+impl Pending {
+    fn stream_seq(&self) -> Option<u64> {
+        self.msg.delivery().map(|d| d.stream_seq)
+    }
 }
 
 /// What a sink's log said once: the parts a flow set that it does not send,
@@ -476,73 +377,577 @@ struct Said {
     left_out: HashSet<String>,
 }
 
-/// The messages of a batch in hand, kept in progress by a thread of their
-/// own every third of the ack wait, from the first one taken until the batch
-/// is settled ([`Ctx::consume_batches`]).
-struct InHand {
-    kept: Arc<Mutex<Kept>>,
-    stop: Arc<AtomicBool>,
-    thread: Option<std::thread::JoinHandle<()>>,
+/// What became of a message, its dead letter written if it is one.
+enum Became {
+    Sent(Option<String>),
+    Letter(Because),
+    /// Given back to the bus, which delivers it again after this long.
+    Back(Duration),
 }
 
-#[derive(Default)]
-struct Kept {
-    keepers: Vec<bus::Keeper>,
-    /// When the bus was last told, or the first message taken.
-    last: Option<Instant>,
+/// Why a message is a dead letter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Because {
+    /// No later delivery can change its failure.
+    Lasting,
+    /// Its deliveries are spent.
+    Spent(i64),
+    /// It was answered an error, and the system took the one after it.
+    TakesOthers,
+    /// A person let go of it.
+    Released,
 }
 
-impl InHand {
-    fn start() -> InHand {
-        let wait = ack_wait();
-        // zero is the server's default, 30 s
-        let wait = if wait.is_zero() { std::time::Duration::from_secs(30) } else { wait };
-        let every = (wait / 3).max(std::time::Duration::from_millis(200));
-        let kept: Arc<Mutex<Kept>> = Arc::default();
-        let stop = Arc::new(AtomicBool::new(false));
-        let thread = {
-            let (kept, stop) = (kept.clone(), stop.clone());
-            std::thread::spawn(move || {
-                while !stop.load(Ordering::SeqCst) {
-                    {
-                        // told under the lock: once `clear` returns, no
-                        // message of the batch is told in progress again
-                        let mut kept = kept.lock().unwrap();
-                        if kept.last.is_some_and(|at| at.elapsed() >= every) {
-                            for keeper in &kept.keepers {
-                                let _ = keeper.in_progress();
-                            }
-                            kept.last = Some(Instant::now());
+impl Because {
+    /// How the log and the events ring say it, after "dead-lettered".
+    fn said(self) -> String {
+        match self {
+            Because::Lasting => "at once: no delivery could change it".into(),
+            Because::Spent(delivered) => format!("after {delivered} deliveries"),
+            Because::TakesOthers => "as the system takes the messages after it".into(),
+            Because::Released => "as a person released it".into(),
+        }
+    }
+
+    /// The error its letter keeps: why it failed, and what made it a letter
+    /// when that is not the failure itself.
+    fn letter(self, why: &str) -> String {
+        match self {
+            Because::Lasting | Because::Spent(_) => why.to_string(),
+            Because::TakesOthers => format!("{why}: the system takes the messages after it"),
+            Because::Released => format!("{why}: released by a person"),
+        }
+    }
+}
+
+/// How long a message waits for its next delivery, delivered `delivered`
+/// times by now, when the sink does not hold: `DELAY_MS`, then 5, 15 and 30 s,
+/// or `DELAY_MS` when that is longer.
+fn back_in(delivered: i64, delay: Duration) -> Duration {
+    delay.max(Duration::from_secs(match delivered {
+        ..=1 => 0,
+        2 => 5,
+        3 => 15,
+        _ => 30,
+    }))
+}
+
+/// The messages a sink has in hand, first to last, from the bus to what
+/// became of each. They are kept in progress until each is settled; what is
+/// left when the sink stops or fails goes back to the bus at once, in order.
+struct Hand<'a> {
+    ctx: &'a Ctx,
+    js: &'a bus::JetStream,
+    durable: &'a str,
+    subject: &'a str,
+    sends: Sends,
+    leaves_out: Option<&'a LeavesOut<'a>>,
+    said: Said,
+    queue: VecDeque<Pending>,
+    kept: InHand,
+    settled: pull::Settled,
+}
+
+impl<'a> Hand<'a> {
+    fn new(
+        ctx: &'a Ctx,
+        js: &'a bus::JetStream,
+        durable: &'a str,
+        subject: &'a str,
+        sends: Sends,
+        leaves_out: Option<&'a LeavesOut<'a>>,
+    ) -> Hand<'a> {
+        let (said, queue, kept, settled) = (Said::default(), VecDeque::new(), InHand::start(), pull::Settled::default());
+        Hand { ctx, js, durable, subject, sends, leaves_out, said, queue, kept, settled }
+    }
+
+    /// The loop of every sink, until it stops: fill the hand, deliver what it
+    /// holds, and again. A round that fails once messages are in hand ends
+    /// the filling: they are delivered, then the unit fails. Given back
+    /// instead, they would go out on the connection that failed.
+    fn rounds<R: IntoIterator<Item = bus::Message>>(
+        mut self,
+        most: usize,
+        most_bytes: usize,
+        mut rounds: impl FnMut(bool, usize) -> Result<R, String>,
+        mut deliver: impl FnMut(&mut Hand<'a>) -> Result<(), String>,
+    ) -> Result<(), String> {
+        while self.ctx.alive() {
+            let filled = self.fill(most.max(1), most_bytes, &mut rounds);
+            if !self.queue.is_empty() && self.ctx.alive() {
+                deliver(&mut self)?;
+            }
+            filled?;
+        }
+        Ok(())
+    }
+
+    fn fill<R: IntoIterator<Item = bus::Message>>(
+        &mut self,
+        most: usize,
+        most_bytes: usize,
+        rounds: &mut impl FnMut(bool, usize) -> Result<R, String>,
+    ) -> Result<(), String> {
+        let (mut bytes, mut first) = (0usize, true);
+        loop {
+            let want = (most - self.queue.len()).min(bus::PULL_BATCH);
+            let mut got = 0;
+            for msg in rounds(first, want)? {
+                got += 1;
+                bytes += msg.data.len();
+                self.add(msg);
+            }
+            first = false;
+            if got < want || self.queue.len() >= most || bytes >= most_bytes || !self.ctx.alive() {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Take a message off the bus, behind those in hand.
+    fn add(&mut self, msg: bus::Message) {
+        // the replay of another unit's dead letter (ADR-0015 Amendment C)
+        if msg.replay_elsewhere(&self.ctx.name) {
+            let _ = msg.ack();
+            return;
+        }
+        let mark = MessageMark::of(&msg);
+        if msg.delivery().is_some_and(|d| d.delivered > 1) {
+            // settled, and delivered again (`pull::Settled`)
+            if self.settled.holds(mark) {
+                let _ = msg.ack();
+                return;
+            }
+            // a copy of one in hand, made while the bus was away
+            if self.queue.iter().any(|p| p.mark == mark) {
+                return;
+            }
+        }
+        let number = self.kept.keep(msg.keeper());
+        let pending = self.take(msg, mark, number);
+        self.queue.push_back(pending);
+    }
+
+    /// A message ready for its handler: its hop begun, and what the sink
+    /// sends of what it carried.
+    fn take(&mut self, msg: bus::Message, mark: MessageMark, number: u64) -> Pending {
+        let (name, subject, said) = (&self.ctx.name, self.subject, &mut self.said);
+        let hop = trace::Hop::begin(trace::of(&msg));
+        let carried = hop.context();
+        let preview = trace_preview(&msg.data);
+        // what the message came with, which its dead letter keeps
+        let kept = msg.envelope();
+        let (mut envelope, parts_not_sent) = match self.sends {
+            Sends::Body => (Envelope::default(), Vec::new()),
+            // what a flow set that this sink has no place for
+            Sends::Parts(parts) => (kept.sent_by(parts), kept.not_carried(parts)),
+        };
+        if !parts_not_sent.is_empty() && !said.not_sent {
+            said.not_sent = true;
+            eprintln!("[{name}] {}", not_sent_line(&parts_not_sent, subject));
+        }
+        let mut not_sent: Vec<String> = parts_not_sent.iter().map(|part| part.to_string()).collect();
+        if let Some(leaves_out) = self.leaves_out {
+            envelope.headers.retain(|(header, _)| {
+                let Some(why) = leaves_out(header) else { return true };
+                if said.left_out.len() < 64 && said.left_out.insert(header.to_ascii_lowercase()) {
+                    eprintln!("[{name}] the header {header} of the messages on {subject} is not sent: {why} (said once a header)");
+                }
+                not_sent.push(format!("header {header}"));
+                false
+            });
+        }
+        Pending { msg, mark, number, hop, carried, preview, kept, envelope, not_sent, began: None, tries: 0, failed: String::new() }
+    }
+
+    /// The message at `at` failed, and the sink does not hold for it: a dead
+    /// letter when no delivery can change it or its deliveries are spent, else
+    /// back to the bus for a while. False when the unit stopped before its
+    /// letter was written.
+    fn failed(&mut self, at: usize, failed: Failed, delay: Duration, latency: Duration) -> bool {
+        let pending = &mut self.queue[at];
+        pending.failed = failed.why().to_string();
+        let delivered = pending.msg.delivery().map_or(1, |d| d.delivered);
+        let after = match failed {
+            Failed::Lasting(_) => return self.letter(at, Because::Lasting, latency, None),
+            _ if delivered >= MAX_DELIVERIES => return self.letter(at, Because::Spent(delivered), latency, None),
+            Failed::Down { after, .. } => after.unwrap_or_default().min(LONGEST),
+            Failed::Answered { .. } => Duration::ZERO,
+        };
+        self.settle(at, Became::Back(back_in(delivered, delay).max(after)), latency);
+        true
+    }
+
+    /// Write the message at `at` as a dead letter, then settle it: published
+    /// before the ack, so that it is never lost (ADR-0015). A letter the bus
+    /// does not take is tried again, with the message in hand, until it does
+    /// or the unit stops: false then, and the message is still in hand.
+    fn letter(&mut self, at: usize, because: Because, latency: Duration, note: Option<HoldNote>) -> bool {
+        let ctx = self.ctx;
+        let pending = &self.queue[at];
+        let delivery = pending.msg.delivery();
+        // its deliveries, or its tries in hand when they are more
+        let attempts = delivery.as_ref().map_or(1, |d| d.delivered).max(pending.tries);
+        let error = because.letter(&pending.failed);
+        let message = delivery.as_ref().map(bus::Delivery::message);
+        let mut pause = Duration::from_secs(1);
+        while let Err(e) = to_dlq(self.js, &ctx.name, self.subject, attempts, &error, &pending.msg.data, "", Some(&pending.carried), message, self.durable, &pending.kept) {
+            eprintln!("[{}] {error} -> DLQ publish failed ({e}): the message stays in hand, its letter is tried again in {} s", ctx.name, pause.as_secs());
+            if !ctx.pause(pause) {
+                return false;
+            }
+            pause = (pause * 2).min(Duration::from_secs(30));
+        }
+        self.settle_with(at, Became::Letter(because), latency, note);
+        true
+    }
+
+    fn settle(&mut self, at: usize, became: Became, latency: Duration) {
+        self.settle_with(at, became, latency, None);
+    }
+
+    /// The message at `at` leaves the hand: its hop is recorded, then the bus
+    /// is told. `note`: the hold it went through.
+    fn settle_with(&mut self, at: usize, became: Became, latency: Duration, note: Option<HoldNote>) {
+        let Some(pending) = self.queue.remove(at) else { return };
+        let ctx = self.ctx;
+        let Pending { msg, number, hop, preview, kept, not_sent, began, failed, .. } = pending;
+        let start_nanos = began.map_or_else(now_nanos, |(_, nanos)| nanos);
+        // The span of one delivery: kind CLIENT, as the runtime is the client of
+        // the system the sink delivers to.
+        let sink_span = || {
+            let mut span = Span::hop(&hop, Kind::Client, &ctx.name, start_nanos).messaging("process", &msg.subject);
+            if !not_sent.is_empty() {
+                span = span.attr("vejas.not_sent", not_sent.join(","));
+            }
+            if let Some(d) = msg.delivery() {
+                span = span
+                    .attr("messaging.message.id", d.stream_seq.to_string())
+                    .attr("vejas.delivery.attempt", d.delivered);
+                if let Some(died) = d.replay_of {
+                    span = span.attr("vejas.replay_of", died.to_string());
+                }
+            }
+            match &note {
+                Some(note) => note.on(span),
+                None => span,
+            }
+        };
+        let (answer, error, span) = match &became {
+            Became::Sent(answer) => (answer.as_deref(), None, ctx.host.wants(hop.sampled, false).then(sink_span)),
+            Became::Letter(because) => {
+                eprintln!("[{}] {failed} -> DLQ {}", ctx.name, because.said());
+                let span = ctx.host.observing().then(|| sink_span().attr("vejas.dlq", true).failed(failed.clone()));
+                (None, Some(format!("{failed} — dead-lettered {}", because.said())), span)
+            }
+            Became::Back(after) => {
+                eprintln!("[{}] {failed} -> nak, again in {} ms", ctx.name, after.as_millis());
+                let span = ctx.host.observing().then(|| sink_span().failed(failed.clone()));
+                (None, Some(failed.clone()), span)
+            }
+        };
+        ctx.host.hop(HopEvent {
+            unit: &ctx.name,
+            subject: self.subject,
+            trace: Some(&hop),
+            error,
+            preview,
+            summary: answer.and_then(|a| summarize(a.as_bytes())),
+            span,
+            input: Some(&msg.data),
+            answer,
+            latency: Some(latency),
+            dead_lettered: matches!(became, Became::Letter(_)),
+            delivery: msg.delivery(),
+            envelope: Some(&kept),
+            not_sent: not_sent.clone(),
+            ..HopEvent::default()
+        });
+        // no in-progress after the bus is told
+        self.kept.done(number);
+        let _ = match became {
+            Became::Back(after) => msg.nak_after(after),
+            Became::Sent(_) | Became::Letter(_) => {
+                self.settled.add(&msg);
+                msg.ack()
+            }
+        };
+    }
+
+    /// What is left in hand goes back to the bus at once, first to last, to
+    /// come again before the messages after it.
+    fn give_back(&mut self) {
+        self.kept.give_back();
+        self.queue.clear();
+    }
+}
+
+impl Drop for Hand<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            // the message its driver panicked on comes back after its ack
+            // wait, so that the others are taken before it
+            if let Some(first) = self.queue.front() {
+                self.kept.done(first.number);
+            }
+        }
+        self.give_back();
+    }
+}
+
+// ───────────────────────── trying them ─────────────────────────
+
+/// Deliver the messages in hand, first to last, and hold while their system is
+/// down (ADR-0040), until none is left or the unit stops. `said`: when the log
+/// last said that a message is tried again.
+fn in_order<M: Messages>(messages: &mut M, holder: &Holder, service: &str, pace: &Pace, said: &mut Option<Instant>) {
+    while messages.len() > 0 && (holder.alive)() {
+        let mut tries = Tries { messages, holder, service, pace, width: 2, answered: false, looked: Instant::now(), probes: 0 };
+        let Err(down) = tries.again(Try { last: pace.attempts <= 1, probes: 0 }) else { continue };
+        if said.is_none_or(|at| at.elapsed() >= SAY_EVERY) {
+            *said = Some(Instant::now());
+            eprintln!("{} {}: the message stays in hand and is tried again (said once a minute)", holder.says, down.why);
+        }
+        if let Ended::Stopped = hold::hold(holder, down, &mut tries) {
+            return;
+        }
+    }
+}
+
+/// The messages in hand as [`Tries`] sees them, first to last: a sink's
+/// ([`OneByOne`]), or a test's.
+trait Messages {
+    fn len(&self) -> usize;
+    /// Try the one at `at`: what its system answered, or why it did not pass.
+    fn deliver(&mut self, at: usize) -> Result<Option<String>, Failed>;
+    /// The one at `at` passed.
+    fn sent(&mut self, at: usize, answer: Option<String>, probes: u64);
+    /// The one at `at` is a dead letter, for the failure of its last try.
+    /// False when the unit stopped before its letter was written.
+    fn letter(&mut self, at: usize, because: Because, probes: u64) -> bool;
+    /// Take `want` more off the bus, if it has some now: whether it had.
+    fn more(&mut self, want: usize) -> bool;
+    /// The first one.
+    fn on(&self) -> On;
+    fn held(&mut self, hold: &Held);
+}
+
+/// The most messages one probe tries.
+const WIDEST: usize = 10;
+
+/// How often a sink that holds on what its system answers looks whether the
+/// message that would tell whose fault it is has come.
+const LOOKS_EVERY: Duration = Duration::from_secs(1);
+
+/// The tries of the messages in hand, in order (ADR-0040, amendment of
+/// 2026-12-24). A try is of the first one alone, but for the last in hand and
+/// the probes: there, a message answered an error is followed at once by the
+/// next one, which says whose fault it is. When it passes, the system is
+/// well, and those before it, each answered an error a moment ago, are dead
+/// letters: a message is never sent after one behind it. When all are answered
+/// an error, none is, and the next probe goes one message further, up to
+/// [`WIDEST`]. When the system goes down in the middle, nothing is known, and
+/// the first one waits.
+struct Tries<'m, M> {
+    messages: &'m mut M,
+    holder: &'m Holder<'m>,
+    service: &'m str,
+    pace: &'m Pace,
+    /// How many messages the next probe tries while each is answered an error.
+    width: usize,
+    /// Every message of the last try was answered an error: one more may tell.
+    answered: bool,
+    looked: Instant,
+    probes: u64,
+}
+
+impl<M> Tries<'_, M> {
+    fn down(&self, why: String, status: Option<u16>, after: Option<Duration>) -> Down {
+        Down { service: self.service.to_string(), why, status, after, pace: self.pace.clone() }
+    }
+}
+
+impl<M: Messages> Again for Tries<'_, M> {
+    type End = ();
+
+    fn again(&mut self, at: Try) -> Result<Over<()>, Down> {
+        self.probes = at.probes;
+        self.answered = false;
+        let width = if at.last { self.width } else { 1 };
+        // those before `tried` were each answered an error, and are in hand
+        let mut tried = 0;
+        let mut first: Option<(String, Option<u16>)> = None;
+        let mut latest = String::new();
+        while tried < width {
+            // a stop ends the probe where it is
+            if tried > 0 && !(self.holder.alive)() {
+                break;
+            }
+            if tried == self.messages.len() && !self.messages.more(width - tried) {
+                break;
+            }
+            match self.messages.deliver(tried) {
+                Ok(answer) => {
+                    self.messages.sent(tried, answer, at.probes);
+                    for _ in 0..tried {
+                        if !self.messages.letter(0, Because::TakesOthers, at.probes) {
+                            break;
                         }
                     }
-                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    return Ok(Over { end: (), transition: "resumed", status: None });
                 }
-            })
+                Err(Failed::Lasting(why)) => {
+                    if !self.messages.letter(tried, Because::Lasting, at.probes) {
+                        return Err(self.down(why, None, None));
+                    }
+                    // the one it held on is settled: the next one has its own
+                    // tries. Behind it, this says nothing of those before,
+                    // and the one after it takes its place in the probe
+                    if tried == 0 {
+                        break;
+                    }
+                }
+                Err(Failed::Down { why, status, after }) => return Err(self.down(why, status, after)),
+                Err(Failed::Answered { why, status }) => {
+                    match first {
+                        None => first = Some((why, status)),
+                        Some(_) => latest = why,
+                    }
+                    tried += 1;
+                }
+            }
+        }
+        let Some((why, status)) = first else {
+            return Ok(Over { end: (), transition: "failed", status: None });
         };
-        InHand { kept, stop, thread: Some(thread) }
+        self.answered = true;
+        if at.last && tried == width {
+            self.width = (width + 1).min(WIDEST);
+        }
+        let why = match tried - 1 {
+            0 => why,
+            1 => format!("{why}; the message after it failed too: {latest}"),
+            n => format!("{why}; the {n} messages after it failed too, the last one: {latest}"),
+        };
+        Err(self.down(why, status, None))
     }
 
-    /// Keep this message in progress until the batch is cleared.
-    fn keep(&self, keeper: bus::Keeper) {
-        let mut kept = self.kept.lock().unwrap();
-        kept.keepers.push(keeper);
-        kept.last.get_or_insert_with(Instant::now);
+    fn release(&mut self, _last: &Down) {
+        self.messages.letter(0, Because::Released, self.probes);
     }
 
-    /// The batch is settled, or given back: no message of it is kept now.
-    fn clear(&self) {
-        let mut kept = self.kept.lock().unwrap();
-        kept.keepers.clear();
-        kept.last = None;
+    fn on(&self) -> On {
+        self.messages.on()
+    }
+
+    fn held(&mut self, hold: &Held) {
+        self.messages.held(hold);
+    }
+
+    /// The first message that comes behind those answered an error is the
+    /// next one to try: it does not wait for the next probe.
+    fn woken(&mut self) -> bool {
+        let short = self.width.saturating_sub(self.messages.len());
+        if !self.answered || short == 0 || self.looked.elapsed() < LOOKS_EVERY {
+            return false;
+        }
+        self.looked = Instant::now();
+        self.messages.more(short)
+    }
+
+    fn behind(&self) -> u64 {
+        self.messages.len().saturating_sub(1) as u64
     }
 }
 
-impl Drop for InHand {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+/// The messages in hand of a sink that delivers them one by one.
+struct OneByOne<'h, 'a, 'f> {
+    hand: &'h mut Hand<'a>,
+    handler: &'h Handler<'f>,
+    sub: &'h bus::Puller,
+}
+
+impl OneByOne<'_, '_, '_> {
+    /// Try the first message once, for a sink that does not hold
+    /// (`WHEN_DOWN = "dead-letter"`): it passes, or it comes back later.
+    fn once(&mut self, delay: Duration) {
+        match self.deliver(0) {
+            Ok(answer) => self.sent(0, answer, 0),
+            Err(failed) => {
+                let latency = self.latency(0);
+                self.hand.failed(0, failed, delay, latency);
+            }
         }
+    }
+
+    fn latency(&self, at: usize) -> Duration {
+        self.hand.queue[at].began.map_or(Duration::ZERO, |(began, _)| began.elapsed())
+    }
+
+    /// What its hop says of the hold it went through, tried more than once.
+    fn note(&self, at: usize, probes: u64) -> Option<HoldNote> {
+        let tries = self.hand.queue[at].tries;
+        (tries > 1).then(|| HoldNote {
+            service: self.hand.ctx.service().to_string(),
+            millis: self.latency(at).as_millis() as u64,
+            tries,
+            probes,
+        })
+    }
+}
+
+impl Messages for OneByOne<'_, '_, '_> {
+    fn len(&self) -> usize {
+        self.hand.queue.len()
+    }
+
+    fn deliver(&mut self, at: usize) -> Result<Option<String>, Failed> {
+        let pending = &mut self.hand.queue[at];
+        pending.tries += 1;
+        pending.began.get_or_insert_with(|| (Instant::now(), now_nanos()));
+        let outcome = (self.handler)(&pending.msg.data, &pending.envelope, &pending.carried);
+        if let Err(failed) = &outcome {
+            pending.failed = failed.why().to_string();
+        }
+        outcome
+    }
+
+    fn sent(&mut self, at: usize, answer: Option<String>, probes: u64) {
+        let (latency, note) = (self.latency(at), self.note(at, probes));
+        self.hand.settle_with(at, Became::Sent(answer), latency, note);
+    }
+
+    fn letter(&mut self, at: usize, because: Because, probes: u64) -> bool {
+        let (latency, note) = (self.latency(at), self.note(at, probes));
+        self.hand.letter(at, because, latency, note)
+    }
+
+    fn more(&mut self, want: usize) -> bool {
+        let before = self.hand.queue.len();
+        // a consumer that is gone says so to the next round
+        if let Ok(round) = self.sub.round_within(want, MORE_WITHIN) {
+            for msg in round {
+                self.hand.add(msg);
+            }
+        }
+        self.hand.queue.len() > before
+    }
+
+    fn on(&self) -> On {
+        let first = &self.hand.queue[0];
+        On { subject: first.msg.subject.clone(), stream_seq: first.stream_seq(), trace: first.carried.clone() }
+    }
+
+    fn held(&mut self, hold: &Held) {
+        let (ctx, first) = (self.hand.ctx, &self.hand.queue[0]);
+        ctx.host.hop(HopEvent {
+            unit: &ctx.name,
+            subject: &first.msg.subject,
+            error: Some(format!("{}, held while {} is down", hold.last_error, ctx.service())),
+            preview: first.preview.clone(),
+            delivery: first.msg.delivery(),
+            ..HopEvent::default()
+        });
     }
 }
 
@@ -565,13 +970,16 @@ fn not_sent_line(parts: &[&str], subject: &str) -> String {
 /// the connector-crate job runs them: `cargo test sink::live -- --ignored`.
 #[cfg(test)]
 mod live {
-    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
-    use super::{Failed, Settled};
+    use serde_json::json;
+
+    use super::{Became, Failed, Hand, Settled};
     use crate::bus::live::Server;
     use crate::envelope::{Carries, Sends};
+    use crate::hold::InHand;
     use crate::hop::{HopEvent, Host};
     use crate::{Config, Ctx};
 
@@ -579,8 +987,27 @@ mod live {
     #[derive(Default)]
     struct Hops(Mutex<Vec<(String, Option<String>)>>);
 
-    /// The live tests, one at a time: one sets the environment the others read.
+    /// The live tests, one at a time: some set the environment the others read.
     static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+
+    /// The sink `connector:<name>` on `server`.
+    fn sink(server: &Server, name: &str, config: serde_json::Value, running: &Arc<AtomicBool>, hops: &Arc<Hops>) -> Ctx {
+        Ctx {
+            name: format!("connector:{name}"),
+            nats_url: server.url(),
+            stream: "VEJAS".into(),
+            subj_root: "vx".into(),
+            config: Config(config.as_object().cloned().unwrap_or_default()),
+            running: running.clone(),
+            host: hops.clone(),
+            acts: Arc::default(),
+            health: None,
+        }
+    }
+
+    fn text(data: &[u8]) -> String {
+        String::from_utf8_lossy(data).into_owned()
+    }
 
     // A round that fails once messages are in hand ends the batch: they are
     // delivered and settled, then the unit fails. Left unsettled, they would
@@ -591,15 +1018,7 @@ mod live {
         let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
         let server = Server::start();
         let hops = Arc::new(Hops::default());
-        let ctx = Ctx {
-            name: "connector:round_t".into(),
-            nats_url: server.url(),
-            stream: "VEJAS".into(),
-            subj_root: "vx".into(),
-            config: Config::default(),
-            running: Arc::new(AtomicBool::new(true)),
-            host: hops.clone(),
-        };
+        let ctx = sink(&server, "round_t", json!({}), &Arc::new(AtomicBool::new(true)), &hops);
         let js = ctx.jetstream().unwrap();
         for n in 0..70 {
             js.publish("vx.r.in", n.to_string()).unwrap();
@@ -644,8 +1063,7 @@ mod live {
             false
         }
         fn hop(&self, hop: HopEvent<'_>) {
-            let payload = String::from_utf8_lossy(hop.input.unwrap_or_default()).into_owned();
-            self.0.lock().unwrap().push((payload, hop.error));
+            self.0.lock().unwrap().push((text(hop.input.unwrap_or_default()), hop.error));
         }
     }
 
@@ -663,20 +1081,12 @@ mod live {
         let server = Server::start();
         let hops = Arc::new(Hops::default());
         let running = Arc::new(AtomicBool::new(true));
-        let ctx = Arc::new(Ctx {
-            name: "connector:batch_t".into(),
-            nats_url: server.url(),
-            stream: "VEJAS".into(),
-            subj_root: "vx".into(),
-            config: Config::default(),
-            running: running.clone(),
-            host: hops.clone(),
-        });
+        let ctx = Arc::new(sink(&server, "batch_t", json!({}), &running, &hops));
         let js = ctx.jetstream().unwrap();
         for n in 0..10 {
             js.publish("vx.t.in", n.to_string()).unwrap();
         }
-        let payloads = |taken: &[super::Taken]| -> Vec<String> { taken.iter().map(|t| String::from_utf8_lossy(t.data).into_owned()).collect() };
+        let payloads = |taken: &[super::Taken]| -> Vec<String> { taken.iter().map(|t| text(t.data)).collect() };
         // the first run: two sent, two left, and the unit fails
         let mut first = Vec::new();
         let failed = ctx.consume_batches("vx.t.in", Sends::Parts(Carries::ALL), 4, 1 << 20, |taken| {
@@ -717,7 +1127,7 @@ mod live {
         }
         // a while longer: a message delivered again would show here
         std::thread::sleep(Duration::from_millis(1500));
-        running.store(false, std::sync::atomic::Ordering::SeqCst);
+        running.store(false, Ordering::SeqCst);
         consumer.join().unwrap().unwrap();
         let batches = batches.lock().unwrap().clone();
         assert!(batches.iter().all(|b| b.len() <= 4), "{batches:?}");
@@ -736,11 +1146,461 @@ mod live {
         // once, and only the two left were delivered again
         assert_eq!(info["delivered"]["consumer_seq"].as_u64(), Some(12), "{info}");
     }
+
+    // While its system is down, a sink keeps what it has in hand from every
+    // other instance, however long. As it stops, what it did not deliver goes
+    // back to the bus at once: it comes again first, in its order, before the
+    // messages after it.
+    #[test]
+    #[ignore]
+    fn a_sink_that_holds_keeps_its_messages_and_gives_them_back_in_order() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: the live tests run one at a time, and only they read it
+        unsafe { std::env::set_var("VEJAS_ACK_WAIT_SECS", "1") };
+        let server = Server::start();
+        let (hops, running) = (Arc::new(Hops::default()), Arc::new(AtomicBool::new(true)));
+        let ctx = Arc::new(sink(&server, "hold_t", json!({"ATTEMPTS": 1, "DELAY_MS": 100, "PROBE_MAX_MS": 200}), &running, &hops));
+        let js = ctx.jetstream().unwrap();
+        for n in 0..5 {
+            js.publish("vx.h.in", n.to_string()).unwrap();
+        }
+        let deliveries = || js.consumer_info("VEJAS", "connector_hold_t").unwrap()["delivered"]["consumer_seq"].as_u64();
+        // what the system was sent, and whether it answers
+        let tried: Arc<Mutex<Vec<String>>> = Arc::default();
+        let up = Arc::new(AtomicBool::new(false));
+        let start = || {
+            let (ctx, tried, up) = (ctx.clone(), tried.clone(), up.clone());
+            running.store(true, Ordering::SeqCst);
+            std::thread::spawn(move || {
+                ctx.consume("vx.h.in", |data, _| {
+                    tried.lock().unwrap().push(text(data));
+                    if up.load(Ordering::SeqCst) { Ok(None) } else { Err(Failed::down("refused")) }
+                })
+            })
+        };
+        // held for more than three ack waits
+        let held = start();
+        std::thread::sleep(Duration::from_millis(3500));
+        assert_eq!(deliveries(), Some(5), "each was delivered once");
+        let sent = tried.lock().unwrap().split_off(0);
+        assert!(sent.len() > 5 && sent.iter().all(|m| m == "0"), "the first one is probed alone: {sent:?}");
+        js.publish("vx.h.in", "5").unwrap();
+        let stopped = Instant::now();
+        running.store(false, Ordering::SeqCst);
+        held.join().unwrap().unwrap();
+        assert!(stopped.elapsed() < Duration::from_millis(700), "a stop waits for no probe");
+        // the sink starts again, and the system answers
+        tried.lock().unwrap().clear();
+        up.store(true, Ordering::SeqCst);
+        let again = start();
+        while tried.lock().unwrap().len() < 6 && stopped.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        running.store(false, Ordering::SeqCst);
+        again.join().unwrap().unwrap();
+        assert_eq!(*tried.lock().unwrap(), ["0", "1", "2", "3", "4", "5"]);
+        assert_eq!(deliveries(), Some(11));
+    }
+
+    // The bus delivers a message again when it heard nothing of it for an ack
+    // wait, a broken connection for one. The copy is not sent, neither while
+    // the message is in hand nor once it is settled.
+    #[test]
+    #[ignore]
+    fn a_copy_of_a_message_in_hand_or_settled_is_not_sent() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: the live tests run one at a time, and only they read it
+        unsafe { std::env::set_var("VEJAS_ACK_WAIT_SECS", "1") };
+        let server = Server::start();
+        let ctx = sink(&server, "copy_t", json!({}), &Arc::new(AtomicBool::new(true)), &Arc::default());
+        ctx.jetstream().unwrap().publish("vx.c.in", "0").unwrap();
+        let (js, durable, sub) = ctx.pull("vx.c.in").unwrap();
+        // the message, then a copy of it at each ack wait
+        let next = || {
+            let until = Instant::now() + Duration::from_secs(10);
+            loop {
+                if let Some(msg) = sub.round_of(1).unwrap().next() {
+                    return msg;
+                }
+                assert!(Instant::now() < until, "no delivery");
+            }
+        };
+        let (first, second, third) = (next(), next(), next());
+        assert_eq!(third.delivery().map(|d| d.delivered), Some(3));
+        let mut hand = Hand::new(&ctx, &js, &durable, "vx.c.in", Sends::Body, None);
+        hand.add(first);
+        hand.add(second);
+        assert_eq!(hand.queue.len(), 1, "it is in hand");
+        hand.settle(0, Became::Sent(None), Duration::ZERO);
+        hand.add(third);
+        assert_eq!(hand.queue.len(), 0, "it is settled");
+    }
+
+    // The runtime stops while a call is under way: the messages in hand go
+    // back to the bus, first to last, although the call has not ended.
+    #[test]
+    #[ignore]
+    fn a_stop_gives_the_messages_back_while_a_call_is_under_way() {
+        static RUNS: AtomicBool = AtomicBool::new(true);
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: the live tests run one at a time, and only they read it
+        unsafe { std::env::set_var("VEJAS_ACK_WAIT_SECS", "3") };
+        let server = Server::start();
+        let ctx = sink(&server, "stop_t", json!({}), &Arc::new(AtomicBool::new(true)), &Arc::default());
+        let js = ctx.jetstream().unwrap();
+        for n in 0..3 {
+            js.publish("vx.s.in", n.to_string()).unwrap();
+        }
+        let (_, _, sub) = ctx.pull("vx.s.in").unwrap();
+        let kept = InHand::while_runs(&RUNS);
+        let in_hand: Vec<_> = sub.round_of(3).unwrap().collect();
+        assert_eq!(in_hand.len(), 3);
+        for msg in &in_hand {
+            kept.keep(msg.keeper());
+        }
+        // the call lasts longer than the ack wait, and the messages stay
+        std::thread::sleep(Duration::from_millis(3700));
+        assert_eq!(sub.round_of(3).unwrap().count(), 0);
+        RUNS.store(false, Ordering::SeqCst);
+        let stopped = Instant::now();
+        let mut again = Vec::new();
+        while again.len() < 3 && stopped.elapsed() < Duration::from_secs(5) {
+            again.extend(sub.round_of(3).unwrap().map(|msg| text(&msg.data)));
+        }
+        assert_eq!(again, ["0", "1", "2"]);
+        // told every second that they are in progress, they would come two
+        // seconds after the stop at the earliest
+        assert!(stopped.elapsed() < Duration::from_millis(1500), "{:?}", stopped.elapsed());
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::not_sent_line;
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    use super::{back_in, in_order, not_sent_line, Because, Failed, Messages};
+    use crate::hold::{Acts, Held, Holder, On, Pace};
+    use crate::hop::{HopEvent, Host};
+
+    /// What a message became when it passed.
+    const SENT: &str = "sent";
+
+    type Answer = Result<Option<String>, Failed>;
+
+    /// What the system was sent, what became of each message, and what the
+    /// host was shown.
+    #[derive(Default)]
+    struct Seen {
+        calls: Mutex<Vec<(u32, Instant)>>,
+        became: Mutex<Vec<(u32, String)>>,
+        shown: Mutex<Vec<Held>>,
+        acts: Acts,
+        /// What happens as a hold is first shown.
+        then: Option<fn(&Seen, &Held)>,
+        /// The act a person asked then.
+        asked: AtomicU64,
+        stopped: AtomicBool,
+    }
+
+    impl Host for Seen {
+        fn observing(&self) -> bool {
+            false
+        }
+        fn hop(&self, _: HopEvent<'_>) {}
+        fn hold(&self, unit: &str, held: &Held) {
+            assert_eq!(unit, "connector:t");
+            let first = self.shown.lock().unwrap().is_empty();
+            self.shown.lock().unwrap().push(held.clone());
+            if let (true, Some(then)) = (first, self.then) {
+                then(self, held);
+            }
+        }
+    }
+
+    impl Seen {
+        fn that(then: fn(&Seen, &Held)) -> Seen {
+            Seen { then: Some(then), ..Seen::default() }
+        }
+
+        /// Deliver `hand`, with `stream` behind it, to `system`, as a sink
+        /// does, and give what is still in hand at the end. `system` answers
+        /// a message by the number of the call.
+        fn deliver(&self, pace: &Pace, hand: &[u32], stream: &[u32], system: &dyn Fn(u32, usize) -> Answer) -> Vec<u32> {
+            let alive = || !self.stopped.load(Ordering::SeqCst);
+            let holder = Holder { name: "connector:t", says: "[connector:t]", host: self, acts: &self.acts, alive: &alive, place: None };
+            let mut hand = Hand { hand: hand.to_vec(), stream: stream.iter().copied().collect(), looked: 0, system, seen: self };
+            in_order(&mut hand, &holder, "t", pace, &mut None);
+            hand.hand
+        }
+
+        /// What was sent to the system, in order.
+        fn calls(&self) -> Vec<u32> {
+            self.calls.lock().unwrap().iter().map(|(message, _)| *message).collect()
+        }
+
+        fn became(&self) -> Vec<(u32, String)> {
+            self.became.lock().unwrap().clone()
+        }
+
+        /// The holds shown: how many began, and whether the last is over.
+        fn holds(&self) -> (usize, bool) {
+            let shown = self.shown.lock().unwrap();
+            let mut generations: Vec<u64> = shown.iter().map(|held| held.generation).collect();
+            generations.dedup();
+            (generations.len(), shown.last().is_none_or(|held| held.over))
+        }
+    }
+
+    /// The messages of a sink without a bus: those in hand, and those that
+    /// come on the stream after the sink first looked for more.
+    struct Hand<'t> {
+        hand: Vec<u32>,
+        stream: VecDeque<u32>,
+        looked: usize,
+        system: &'t dyn Fn(u32, usize) -> Answer,
+        seen: &'t Seen,
+    }
+
+    impl Messages for Hand<'_> {
+        fn len(&self) -> usize {
+            self.hand.len()
+        }
+        fn deliver(&mut self, at: usize) -> Answer {
+            let message = self.hand[at];
+            let mut calls = self.seen.calls.lock().unwrap();
+            calls.push((message, Instant::now()));
+            (self.system)(message, calls.len())
+        }
+        fn sent(&mut self, at: usize, _: Option<String>, _: u64) {
+            self.seen.became.lock().unwrap().push((self.hand.remove(at), SENT.into()));
+        }
+        fn letter(&mut self, at: usize, because: Because, _: u64) -> bool {
+            self.seen.became.lock().unwrap().push((self.hand.remove(at), format!("{because:?}")));
+            true
+        }
+        fn more(&mut self, want: usize) -> bool {
+            self.looked += 1;
+            if self.looked == 1 {
+                return false;
+            }
+            let came = want.min(self.stream.len());
+            self.hand.extend(self.stream.drain(..came));
+            came > 0
+        }
+        fn on(&self) -> On {
+            On { subject: "vx.t".into(), stream_seq: Some(self.hand[0].into()), trace: crate::trace::Hop::begin(None).context() }
+        }
+        fn held(&mut self, _: &Held) {}
+    }
+
+    /// Three tries in hand, and probes up to 8 ms apart.
+    fn pace() -> Pace {
+        Pace { attempts: 3, delay: Duration::from_millis(2), max: Duration::from_millis(8), health: None }
+    }
+
+    /// One try, then a probe a minute later.
+    fn a_minute_apart() -> Pace {
+        Pace { attempts: 1, delay: Duration::from_secs(60), max: Duration::from_secs(60), health: None }
+    }
+
+    fn became(each: &[(u32, &str)]) -> Vec<(u32, String)> {
+        each.iter().map(|(message, what)| (*message, what.to_string())).collect()
+    }
+
+    #[test]
+    fn a_blip_costs_a_delay_and_nothing_else() {
+        let seen = Seen::default();
+        seen.deliver(&pace(), &[1, 2], &[], &|_, n| if n <= 2 { Err(Failed::down("refused")) } else { Ok(None) });
+        assert_eq!(seen.calls(), [1, 1, 1, 2]);
+        assert_eq!(seen.became(), became(&[(1, SENT), (2, SENT)]));
+        assert_eq!(seen.holds(), (0, true), "its tries in hand were enough");
+    }
+
+    #[test]
+    fn a_system_that_is_down_is_waited_for_and_gets_every_message_in_order() {
+        let seen = Seen::default();
+        seen.deliver(&pace(), &[1, 2, 3], &[], &|_, n| if n <= 9 { Err(Failed::down("refused")) } else { Ok(None) });
+        assert_eq!(seen.calls(), [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 3], "nothing behind the first is sent meanwhile");
+        assert_eq!(seen.became(), became(&[(1, SENT), (2, SENT), (3, SENT)]));
+        assert_eq!(seen.holds(), (1, true));
+        let shown = seen.shown.lock().unwrap();
+        let (held, last) = (&shown[0], shown.last().unwrap());
+        assert_eq!((held.service.as_deref(), held.last_error.as_str(), held.tries, held.probes), (Some("t"), "refused", 3, 0));
+        assert_eq!((last.tries, last.probes), (10, 7), "each probe is a try");
+    }
+
+    // The next message passes: the fault is the message's own.
+    #[test]
+    fn a_message_answered_an_error_is_a_dead_letter_once_the_next_one_passes() {
+        let seen = Seen::default();
+        seen.deliver(&pace(), &[1, 2, 3, 4], &[], &|m, _| if m == 2 { Err(Failed::answered("HTTP 500")) } else { Ok(None) });
+        assert_eq!(seen.calls(), [1, 2, 2, 2, 3, 4], "its three tries, the last one right before the next message");
+        assert_eq!(seen.became(), became(&[(1, SENT), (3, SENT), (2, "TakesOthers"), (4, SENT)]));
+        assert_eq!(seen.holds(), (0, true));
+    }
+
+    // The next one fails too: the fault is the system's, and none is a dead
+    // letter for it.
+    #[test]
+    fn a_system_that_answers_an_error_to_every_message_is_waited_for() {
+        let seen = Seen::default();
+        seen.deliver(&pace(), &[1, 2, 3], &[], &|_, n| if n <= 10 { Err(Failed::answered("HTTP 500")) } else { Ok(None) });
+        assert_eq!(seen.calls(), [1, 1, 1, 2, 1, 2, 3, 1, 2, 3, 1, 2, 3]);
+        assert_eq!(seen.became(), became(&[(1, SENT), (2, SENT), (3, SENT)]));
+        assert_eq!(seen.holds(), (1, true));
+        assert_eq!(seen.shown.lock().unwrap()[0].last_error, "HTTP 500; the message after it failed too: HTTP 500");
+    }
+
+    #[test]
+    fn each_probe_tries_one_message_more_until_one_passes() {
+        let seen = Seen::default();
+        seen.deliver(&pace(), &[1, 2, 3, 4, 5, 6], &[], &|m, _| if m <= 4 { Err(Failed::answered("HTTP 500")) } else { Ok(None) });
+        assert_eq!(seen.calls(), [1, 1, 1, 2, 1, 2, 3, 1, 2, 3, 4, 1, 2, 3, 4, 5, 6]);
+        let letters = [1, 2, 3, 4].map(|m| (m, "TakesOthers"));
+        assert_eq!(seen.became(), became(&[&[(5, SENT)], &letters[..], &[(6, SENT)]].concat()));
+        assert_eq!(seen.holds(), (1, true));
+    }
+
+    #[test]
+    fn a_probe_tries_ten_messages_at_most() {
+        let seen = Seen::default();
+        let hand: Vec<u32> = (1..=20).collect();
+        let left = seen.deliver(&pace(), &hand, &[], &|_, n| {
+            if n == 100 {
+                seen.stopped.store(true, Ordering::SeqCst);
+            }
+            Err(Failed::answered("HTTP 500"))
+        });
+        assert_eq!((left, seen.became()), (hand, vec![]), "a stop settles nothing");
+        assert_eq!((seen.calls().len(), seen.calls().into_iter().max()), (100, Some(10)), "and ends a probe where it is");
+    }
+
+    // The first is answered an error, then nobody answers: nothing says
+    // whose fault the first one was.
+    #[test]
+    fn a_system_that_goes_down_in_a_probe_makes_no_dead_letter() {
+        let seen = Seen::default();
+        seen.deliver(&pace(), &[1, 2], &[], &|m, n| match m {
+            _ if n > 8 => Ok(None),
+            1 => Err(Failed::answered("HTTP 500")),
+            _ => Err(Failed::down("refused")),
+        });
+        assert_eq!(seen.calls(), [1, 1, 1, 2, 1, 2, 1, 2, 1, 2]);
+        assert_eq!(seen.became(), became(&[(1, SENT), (2, SENT)]));
+    }
+
+    // A message refused for what it is says nothing of the one before it.
+    #[test]
+    fn a_message_refused_for_good_in_a_probe_is_a_dead_letter_of_its_own() {
+        let seen = Seen::default();
+        seen.deliver(&pace(), &[1, 2, 3], &[], &|m, _| match m {
+            1 => Err(Failed::answered("HTTP 500")),
+            2 => Err(Failed::Lasting("HTTP 400".into())),
+            _ => Ok(None),
+        });
+        assert_eq!(seen.calls(), [1, 1, 1, 2, 3]);
+        assert_eq!(seen.became(), became(&[(2, "Lasting"), (3, SENT), (1, "TakesOthers")]));
+    }
+
+    #[test]
+    fn a_message_refused_for_good_after_an_outage_ends_the_hold() {
+        let seen = Seen::default();
+        seen.deliver(&pace(), &[1, 2], &[], &|_, n| match n {
+            ..=5 => Err(Failed::down("refused")),
+            6 => Err(Failed::Lasting("HTTP 400".into())),
+            7 => Err(Failed::answered("HTTP 500")),
+            _ => Ok(None),
+        });
+        assert_eq!(seen.calls(), [1, 1, 1, 1, 1, 1, 2, 2], "the next one has its own tries");
+        assert_eq!(seen.became(), became(&[(1, "Lasting"), (2, SENT)]));
+        assert_eq!(seen.holds(), (1, true));
+    }
+
+    #[test]
+    fn alone_a_message_answered_an_error_waits_for_the_next_one_that_comes() {
+        let seen = Seen::default();
+        let began = Instant::now();
+        seen.deliver(&a_minute_apart(), &[1], &[2], &|m, _| if m == 1 { Err(Failed::answered("HTTP 500")) } else { Ok(None) });
+        assert_eq!(seen.calls(), [1, 1, 2]);
+        assert_eq!(seen.became(), became(&[(2, SENT), (1, "TakesOthers")]));
+        assert_eq!(seen.holds(), (1, true));
+        assert!(began.elapsed() < Duration::from_secs(20), "tried as it comes, not at the next probe");
+    }
+
+    #[test]
+    fn a_person_releases_the_message_it_holds_on() {
+        let seen = Seen::that(|seen, held| seen.asked.store(seen.acts.release.of(held.generation).unwrap(), Ordering::SeqCst));
+        seen.deliver(&a_minute_apart(), &[1, 2], &[], &|m, _| if m == 1 { Err(Failed::down("HTTP 503")) } else { Ok(None) });
+        assert_eq!(seen.became(), became(&[(1, "Released"), (2, SENT)]));
+        assert_eq!(seen.holds(), (1, true));
+        assert!(seen.acts.release.took(seen.asked.load(Ordering::SeqCst)), "the act is confirmed");
+    }
+
+    #[test]
+    fn a_person_asks_for_a_probe_now() {
+        let seen = Seen::that(|seen, held| seen.asked.store(seen.acts.probe_now.of(held.generation).unwrap(), Ordering::SeqCst));
+        let began = Instant::now();
+        seen.deliver(&a_minute_apart(), &[1], &[], &|_, n| if n == 1 { Err(Failed::down("refused")) } else { Ok(None) });
+        assert_eq!(seen.became(), became(&[(1, SENT)]));
+        assert!(began.elapsed() < Duration::from_secs(20));
+    }
+
+    #[test]
+    fn a_stop_ends_a_hold_at_once_and_leaves_its_messages_in_hand() {
+        let seen = Seen::that(|seen, _| seen.stopped.store(true, Ordering::SeqCst));
+        let began = Instant::now();
+        let left = seen.deliver(&a_minute_apart(), &[1, 2, 3], &[], &|_, _| Err(Failed::down("refused")));
+        assert_eq!((left, seen.became()), (vec![1, 2, 3], vec![]));
+        assert_eq!(seen.holds(), (1, true));
+        assert!(began.elapsed() < Duration::from_secs(20));
+    }
+
+    #[test]
+    fn a_system_that_says_when_to_come_back_is_not_asked_before() {
+        let after = Duration::from_millis(120);
+        let busy = move |n| if n == 1 { Err(Failed::Down { why: "HTTP 429".into(), status: Some(429), after: Some(after) }) } else { Ok(None) };
+        let waited = |seen: &Seen| {
+            let calls = seen.calls.lock().unwrap();
+            assert_eq!(calls.len(), 2);
+            calls[1].1 - calls[0].1
+        };
+        // in hand, when it is no longer than the wait between two probes
+        let seen = Seen::default();
+        seen.deliver(&Pace { max: Duration::from_secs(1), ..pace() }, &[1], &[], &|_, n| busy(n));
+        assert!(waited(&seen) >= after);
+        assert_eq!(seen.holds(), (0, true));
+        // held, when it is
+        let seen = Seen::default();
+        seen.deliver(&pace(), &[1], &[], &|_, n| busy(n));
+        assert!(waited(&seen) >= after);
+        assert_eq!(seen.holds(), (1, true));
+        let shown = seen.shown.lock().unwrap();
+        assert_eq!((shown[0].tries, shown[0].status), (1, Some(429)));
+    }
+
+    #[test]
+    fn a_probe_asks_the_health_url_before_it_sends_the_message() {
+        let seen = Seen::default();
+        let asked = Arc::new(AtomicUsize::new(0));
+        let health = {
+            let asked = asked.clone();
+            Arc::new(move || if asked.fetch_add(1, Ordering::SeqCst) < 4 { Err("HTTP 503".to_string()) } else { Ok(()) })
+        };
+        seen.deliver(&Pace { health: Some(health), ..pace() }, &[1], &[], &|_, n| if n <= 3 { Err(Failed::down("refused")) } else { Ok(None) });
+        assert_eq!((seen.calls().len(), asked.load(Ordering::SeqCst)), (4, 5));
+        assert_eq!(seen.shown.lock().unwrap()[2].last_error, "t: HTTP 503");
+        assert_eq!(seen.became(), became(&[(1, SENT)]));
+    }
+
+    #[test]
+    fn a_sink_that_does_not_hold_spaces_the_deliveries_of_a_message() {
+        let secs = |delay| [1, 2, 3, 4].map(|delivered| back_in(delivered, Duration::from_secs(delay)).as_secs());
+        assert_eq!(secs(1), [1, 5, 15, 30]);
+        assert_eq!(secs(20), [20, 20, 20, 30]);
+    }
 
     #[test]
     fn one_part_is_not_sent_and_two_are() {

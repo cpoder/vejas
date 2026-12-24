@@ -84,7 +84,15 @@ source "vx.ec.call"
 tok = secret("api/token")
 emit "vx.ec.api", {id: id}, {key: "cust-1", headers: {Authorization: f"Bearer {tok}", Cookie: f"sid={session_token}", "X-Session-Id": session_token, xApiKey: client_secret, "x-correlation-id": "c-1"}}
 VJS
-printf '# connector: failing\ndriver "exec-sink"\nSUBJECT = "vx.ec.api"\nCMD = "cat > /dev/null; exit 1"\nOPTIONS = "key,headers"\n' > "$R/connectors/failing.vjs"
+# a command that refuses the message 1 and takes the others
+cat > "$R/connectors/failing.vjs" <<'VJS'
+# connector: failing
+driver "exec-sink"
+SUBJECT = "vx.ec.api"
+CMD = "! grep -qx '{\"id\":1}'"
+DELAY_MS = 100
+OPTIONS = "key,headers"
+VJS
 cat > "$R/flows/relay.vjs" <<'VJS'
 # flow: relay
 source "vx.ec.in"
@@ -116,6 +124,8 @@ TID=4bf92f3577b34da6a3ce929d0e0e4801
 nats -s $URL pub vx.ec.strict 'not json at all' -H 'Authorization:Bearer HEADER-S3CRET-111' -H 'x-api-key:APIKEY-222' \
   -H 'x-correlation-id:c-0' > /dev/null 2>&1
 nats -s $URL pub vx.ec.call '{"id":1,"session_token":"sess-abc123def","client_secret":"camel-K3Y-555"}' -H "traceparent:00-$TID-00f067aa0ba902b7-01" > /dev/null 2>&1
+# the message after the refused one passes: the refused one is a dead letter (ADR-0040)
+nats -s $URL pub vx.ec.call '{"id":2,"session_token":"sess-2-abc","client_secret":"camel-2-K3Y"}' > /dev/null 2>&1
 for _ in $(seq 1 600); do [ "$(letters)" -ge 2 ] && break; sleep 0.1; done
 curl -s "$H/dlq" > "$S/dlq.json"
 mcp vejas_dlq '{}' > "$S/mcp-dlq.json"

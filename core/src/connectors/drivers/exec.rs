@@ -78,7 +78,7 @@ impl Driver for ExecSink {
         "sink:exec"
     }
     fn about(&self) -> &'static str {
-        "Consumes SUBJECT; pipes each message body to CMD's stdin. Any language, no NATS client. ENV = {\"KEY\": secret(\"…\")} is handed to the child environment (secrets never touch argv). OPTIONS names what CMD reads beside the body, among key, headers, time and id (e.g. \"key,headers\"): each is in the child's environment when a message has it, as VEJAS_KEY, VEJAS_HEADERS (a JSON doc), VEJAS_TIME (milliseconds), VEJAS_EMIT_ID. Without OPTIONS, the body alone. Config: CMD, SUBJECT, ENV (optional), OPTIONS (optional)."
+        "Consumes SUBJECT; pipes each message body to CMD's stdin. Any language, no NATS client. ENV = {\"KEY\": secret(\"…\")} is handed to the child environment (secrets never touch argv). OPTIONS names what CMD reads beside the body, among key, headers, time and id (e.g. \"key,headers\"): each is in the child's environment when a message has it, as VEJAS_KEY, VEJAS_HEADERS (a JSON doc), VEJAS_TIME (milliseconds), VEJAS_EMIT_ID. Without OPTIONS, the body alone. Config: CMD, SUBJECT, ENV (optional), OPTIONS (optional). A command that fails is tried again, then the next message says whether the fault is the message's or the system's (WHEN_DOWN, ATTEMPTS, DELAY_MS, PROBE_MAX_MS, HEALTH_URL)."
     }
     /// It has a place for every part, in the child's environment.
     fn carries(&self) -> Carries {
@@ -133,19 +133,22 @@ impl Driver for ExecSink {
                     .stdout(std::process::Stdio::piped())
                     .stderr(std::process::Stdio::piped()),
             )
-            .map_err(|e| e.to_string())?;
-            group
-                .child()
-                .stdin
-                .take()
-                .ok_or("no stdin")?
-                .write_all(data)
-                .map_err(|e| e.to_string())?;
-            let out = group.output().map_err(|e| e.to_string())?;
+            .map_err(|e| format!("{name}: the command does not start: {e}"))?;
+            // From here on its status says whether it took the message, and
+            // nothing says whose fault a failure is. A command may end before
+            // it read all of its input.
+            let mut stdin = group.child().stdin.take().ok_or("no stdin")?;
+            if let Err(e) = stdin.write_all(data) {
+                if e.kind() != std::io::ErrorKind::BrokenPipe {
+                    return Err(Failed::answered(format!("{name}: its input: {e}")));
+                }
+            }
+            drop(stdin);
+            let out = group.output().map_err(|e| Failed::answered(e.to_string()))?;
             if out.status.success() {
                 Ok(answer_text(out.stdout))
             } else {
-                Err(format!("{name}: exit {:?}: {}", out.status.code(), String::from_utf8_lossy(&out.stderr).trim()).into())
+                Err(Failed::answered(format!("{name}: exit {:?}: {}", out.status.code(), String::from_utf8_lossy(&out.stderr).trim())))
             }
         })
     }
