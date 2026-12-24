@@ -1027,6 +1027,8 @@ pub(crate) fn reload(registry: &Registry, root: &Path) -> Counts {
 /// started takes nothing until the runs it replaces have ended
 /// ([`after_the_runs_it_replaces`]).
 pub(crate) fn reload_now(registry: &Registry, root: &Path) -> Counts {
+    // before any unit starts: a reference that clashes resolves for none
+    secrets::declare(secrets_inventory(root).into_iter().map(|(reference, _)| reference));
     let all = scan_all(root);
     let clashes = durable_clashes(&all);
     let mut wanted: HashMap<String, Spec> = HashMap::new();
