@@ -423,15 +423,16 @@ pub(crate) enum NoAnswer {
 const ANSWER_MAX: u64 = 8 << 20;
 
 /// Send `req`, a request to `url`, the trace carried on: what was answered,
-/// whatever its status, with as much of its body as came, `most` bytes at most
-/// for a status; and why the rest of it did not come.
+/// whatever its status, with as much of its body as came; and why the rest of
+/// it did not come. `reads`: for a status, whether the headers are wanted, and
+/// the most bytes of the body.
 fn ask(
     mut req: ureq::Request,
     url: &str,
     headers: &[(String, String)],
     body: Option<&[u8]>,
     trace: Option<&trace::Context>,
-    most: fn(u16) -> u64,
+    reads: fn(u16) -> (bool, u64),
 ) -> Result<(Answer, Option<NoAnswer>), NoAnswer> {
     use std::io::Read as _;
     let timed_out = |e: &std::io::Error| e.kind() == std::io::ErrorKind::TimedOut;
@@ -459,9 +460,11 @@ fn ask(
     };
     let mut status = response.status();
     let mut names = Map::new();
-    for name in response.headers_names() {
-        let values = response.all(&name).join(", ");
-        names.insert(name.to_ascii_lowercase(), values.into());
+    if reads(status).0 {
+        for name in response.headers_names() {
+            let values = response.all(&name).join(", ");
+            names.insert(name.to_ascii_lowercase(), values.into());
+        }
     }
     let unread = |e: std::io::Error| if timed_out(&e) { NoAnswer::TimedOut } else { NoAnswer::Network(e.to_string()) };
     let mut stream = response.into_reader();
@@ -471,7 +474,7 @@ fn ask(
         (status, names, stream) = next_answer(stream).map_err(unread)?;
     }
     let mut body = Vec::new();
-    let cut = stream.take(most(status)).read_to_end(&mut body).err().map(unread);
+    let cut = stream.take(reads(status).1).read_to_end(&mut body).err().map(unread);
     Ok((Answer { status, headers: names, body }, cut))
 }
 
@@ -570,7 +573,7 @@ pub(crate) fn http_call(
     trace: Option<&trace::Context>,
 ) -> Result<Answer, NoAnswer> {
     let req = call_agent().request(method, url).timeout(timeout);
-    let (answer, cut) = ask(req, url, headers, body, trace, |_| ANSWER_MAX + 1)?;
+    let (answer, cut) = ask(req, url, headers, body, trace, |_| (true, ANSWER_MAX + 1))?;
     if let Some(cut) = cut {
         return Err(cut);
     }
@@ -625,9 +628,10 @@ impl Outlet {
     /// - anything else, a redirect among them, or a request that cannot be
     ///   made: the message can never pass.
     pub(super) fn post(&self, headers: &[(String, String)], body: &[u8], trace: &trace::Context) -> Result<Vec<u8>, Failed> {
-        let most = |status: u16| if (200..300).contains(&status) { ANSWER_MAX } else { ERROR_BODY_MOST };
+        // of an answer that took the message, only the body is of use
+        let reads = |status: u16| if (200..300).contains(&status) { (false, ANSWER_MAX) } else { (true, ERROR_BODY_MOST) };
         let req = self.agent.post(&self.url).timeout(self.timeout);
-        let answer = match ask(req, &self.url, headers, Some(body), Some(trace), most) {
+        let answer = match ask(req, &self.url, headers, Some(body), Some(trace), reads) {
             Ok((answer, _)) => answer,
             Err(NoAnswer::TimedOut) => return Err(Failed::down(format!("timeout after {} ms", self.timeout.as_millis()))),
             Err(NoAnswer::Network(e)) => return Err(Failed::down(format!("network: {e}"))),

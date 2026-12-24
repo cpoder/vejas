@@ -34,8 +34,11 @@ pub struct MessageMark {
 
 impl MessageMark {
     pub fn of(msg: &bus::Message) -> Self {
-        msg.delivery()
-            .map_or_else(MessageMark::default, |d| MessageMark { seq: d.stream_seq, stored: d.stored })
+        MessageMark::in_delivery(msg.delivery().as_ref())
+    }
+
+    pub fn in_delivery(delivery: Option<&bus::Delivery>) -> Self {
+        delivery.map_or_else(MessageMark::default, |d| MessageMark { seq: d.stream_seq, stored: d.stored })
     }
 }
 

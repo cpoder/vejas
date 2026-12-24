@@ -348,6 +348,7 @@ pub enum Settled {
 /// A message taken from the bus and not settled yet.
 struct Pending {
     msg: bus::Message,
+    delivery: Option<bus::Delivery>,
     mark: MessageMark,
     /// What `InHand` knows it by.
     number: u64,
@@ -365,7 +366,7 @@ struct Pending {
 
 impl Pending {
     fn stream_seq(&self) -> Option<u64> {
-        self.msg.delivery().map(|d| d.stream_seq)
+        self.delivery.as_ref().map(|d| d.stream_seq)
     }
 }
 
@@ -511,8 +512,9 @@ impl<'a> Hand<'a> {
             let _ = msg.ack();
             return;
         }
-        let mark = MessageMark::of(&msg);
-        if msg.delivery().is_some_and(|d| d.delivered > 1) {
+        let delivery = msg.delivery();
+        let mark = MessageMark::in_delivery(delivery.as_ref());
+        if delivery.as_ref().is_some_and(|d| d.delivered > 1) {
             // settled, and delivered again (`pull::Settled`)
             if self.settled.holds(mark) {
                 let _ = msg.ack();
@@ -524,13 +526,13 @@ impl<'a> Hand<'a> {
             }
         }
         let number = self.kept.keep(msg.keeper());
-        let pending = self.take(msg, mark, number);
+        let pending = self.take(msg, delivery, mark, number);
         self.queue.push_back(pending);
     }
 
     /// A message ready for its handler: its hop begun, and what the sink
     /// sends of what it carried.
-    fn take(&mut self, msg: bus::Message, mark: MessageMark, number: u64) -> Pending {
+    fn take(&mut self, msg: bus::Message, delivery: Option<bus::Delivery>, mark: MessageMark, number: u64) -> Pending {
         let (name, subject, said) = (&self.ctx.name, self.subject, &mut self.said);
         let hop = trace::Hop::begin(trace::of(&msg));
         let carried = hop.context();
@@ -557,7 +559,8 @@ impl<'a> Hand<'a> {
                 false
             });
         }
-        Pending { msg, mark, number, hop, carried, preview, kept, envelope, not_sent, began: None, tries: 0, failed: String::new() }
+        let (began, tries, failed) = (None, 0, String::new());
+        Pending { msg, delivery, mark, number, hop, carried, preview, kept, envelope, not_sent, began, tries, failed }
     }
 
     /// The message at `at` failed, and the sink does not hold for it: a dead
@@ -567,7 +570,7 @@ impl<'a> Hand<'a> {
     fn failed(&mut self, at: usize, failed: Failed, delay: Duration, latency: Duration) -> bool {
         let pending = &mut self.queue[at];
         pending.failed = failed.why().to_string();
-        let delivered = pending.msg.delivery().map_or(1, |d| d.delivered);
+        let delivered = pending.delivery.as_ref().map_or(1, |d| d.delivered);
         let after = match failed {
             Failed::Lasting(_) => return self.letter(at, Because::Lasting, latency, None),
             _ if delivered >= MAX_DELIVERIES => return self.letter(at, Because::Spent(delivered), latency, None),
@@ -585,11 +588,10 @@ impl<'a> Hand<'a> {
     fn letter(&mut self, at: usize, because: Because, latency: Duration, note: Option<HoldNote>) -> bool {
         let ctx = self.ctx;
         let pending = &self.queue[at];
-        let delivery = pending.msg.delivery();
         // its deliveries, or its tries in hand when they are more
-        let attempts = delivery.as_ref().map_or(1, |d| d.delivered).max(pending.tries);
+        let attempts = pending.delivery.as_ref().map_or(1, |d| d.delivered).max(pending.tries);
         let error = because.letter(&pending.failed);
-        let message = delivery.as_ref().map(bus::Delivery::message);
+        let message = pending.delivery.as_ref().map(bus::Delivery::message);
         let mut pause = Duration::from_secs(1);
         while let Err(e) = to_dlq(self.js, &ctx.name, self.subject, attempts, &error, &pending.msg.data, "", Some(&pending.carried), message, self.durable, &pending.kept) {
             eprintln!("[{}] {error} -> DLQ publish failed ({e}): the message stays in hand, its letter is tried again in {} s", ctx.name, pause.as_secs());
@@ -611,7 +613,7 @@ impl<'a> Hand<'a> {
     fn settle_with(&mut self, at: usize, became: Became, latency: Duration, note: Option<HoldNote>) {
         let Some(pending) = self.queue.remove(at) else { return };
         let ctx = self.ctx;
-        let Pending { msg, number, hop, preview, kept, not_sent, began, failed, .. } = pending;
+        let Pending { msg, delivery, mark, number, hop, preview, kept, not_sent, began, failed, .. } = pending;
         let start_nanos = began.map_or_else(now_nanos, |(_, nanos)| nanos);
         // The span of one delivery: kind CLIENT, as the runtime is the client of
         // the system the sink delivers to.
@@ -620,7 +622,7 @@ impl<'a> Hand<'a> {
             if !not_sent.is_empty() {
                 span = span.attr("vejas.not_sent", not_sent.join(","));
             }
-            if let Some(d) = msg.delivery() {
+            if let Some(d) = &delivery {
                 span = span
                     .attr("messaging.message.id", d.stream_seq.to_string())
                     .attr("vejas.delivery.attempt", d.delivered);
@@ -658,7 +660,7 @@ impl<'a> Hand<'a> {
             answer,
             latency: Some(latency),
             dead_lettered: matches!(became, Became::Letter(_)),
-            delivery: msg.delivery(),
+            delivery,
             envelope: Some(&kept),
             not_sent: not_sent.clone(),
             ..HopEvent::default()
@@ -668,7 +670,7 @@ impl<'a> Hand<'a> {
         let _ = match became {
             Became::Back(after) => msg.nak_after(after),
             Became::Sent(_) | Became::Letter(_) => {
-                self.settled.add(&msg);
+                self.settled.keep(mark);
                 msg.ack()
             }
         };
