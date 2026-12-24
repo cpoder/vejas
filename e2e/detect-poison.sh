@@ -40,7 +40,9 @@
 #   P6b a letter  the queue refuses dead letters (VEJAS_TEST_DLQ_REFUSED) and
 #                 a payload that is not an event comes before the poison: the
 #                 unit waits at the poison, writes the refused letter from the
-#                 bytes it holds once the queue takes it, then goes on
+#                 bytes it holds once the queue takes it, then goes on. With no
+#                 poison about it goes on at once, and writes the letter once
+#                 the queue takes it
 #   P7 two        a poison is a dead letter while the store refuses the
 #                 snapshot after it, and a second poison follows: the restart
 #                 after the second one replays the first and acks it without
@@ -599,6 +601,19 @@ eventually 15 y1 || true
 y=$(alerts "$WORK/seq.txt" '"id": *"y1"')
 [ "$y" = 1 ] && ok "y1, after the poison, alerted once" || bad "y1 alerted $y times"
 [ "$(counts_of u)" = "2 " ] && ok "the 3 pairs alerted twice in all" || bad "the 3 pairs alerted $(counts_of u)times each"
+# with no poison about, the unit goes on and tries the letter again itself
+touch "$WORK/dlq_refused"
+pub vxq.opened 'not an event: u-alone'
+pub vxq.opened '{"event_type":"Opened","id":"y2"}'
+pub vxq.closed '{"event_type":"Closed","id":"y2"}'
+y2() { [ "$(alerts "$WORK/seq.txt" '"id": *"y2"')" -ge 1 ]; }
+eventually 15 y2 && ok "a pair behind a letter that is refused alerts" || { bad "y2 never alerted"; diag; }
+error_of detect:seq | matches -E 'its dead letter failed: .*; it is tried again in [0-9]+ s, with no snapshot until then' \
+  && ok "last_error says when it is tried again, with no snapshot until then" || bad "its last_error: $(error_of detect:seq)"
+rm -f "$WORK/dlq_refused"
+alone() { [ "$(letters_with detect:seq u-alone)" = 1 ]; }
+eventually 30 alone && running detect:seq && ok "once the queue takes letters, the running unit writes it" \
+  || { bad "$(letters_with detect:seq u-alone) letters for it once the queue takes letters"; diag; }
 
 echo "P7 two poisons, the store refusing"
 stop_rt

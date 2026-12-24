@@ -191,21 +191,6 @@ fn a_snapshot_an_older_engine_took_restores() {
 }
 
 #[test]
-fn a_first_snapshot_is_a_position_timer_snapshots_can_stand_for() {
-    // first deployment: no consumer yet, so no start, but the first
-    // snapshot recorded the floor of the consumer just made
-    assert_eq!(snapshot_base(None, Some(0), true), (0, true));
-    assert_eq!(snapshot_base(None, Some(41), true), (41, true));
-    // neither: unknown until a message is acked
-    assert_eq!(snapshot_base(None, None, true), (0, false));
-    // a restart at a snapshot's sequence: what is below it
-    assert_eq!(snapshot_base(Some(10), None, true), (9, true));
-    assert_eq!(snapshot_base(Some(10), Some(12), true), (12, true));
-    // timers alone: no position to keep
-    assert_eq!(snapshot_base(None, None, false), (0, true));
-}
-
-#[test]
 fn the_timers_clock_is_read_off_a_snapshot() {
     let mut program = compile_detect(TIMED).unwrap();
     assert_eq!(timer_clock_of(&program.snapshot().unwrap()), None, "not started");
@@ -252,6 +237,93 @@ fn a_messages_headers_give_its_time_in_the_order_of_adr_0044() {
     assert_eq!(time_hint(Some("32503680000000"), Some("field")), TimeHint::None);
     assert_eq!(time_hint(Some("-11676096000000"), Some("field")), TimeHint::None);
     assert_eq!(time_hint(Some(&i64::MAX.to_string()), Some("field")), TimeHint::None);
+}
+
+/// An alert's id (ADR-0043): the same for the alert raised again, another for
+/// any other alert.
+#[test]
+fn an_alert_is_named_by_its_message_and_what_it_says() {
+    let of = |seq: u64, stored: i64| AlertIds::at("VEJAS", seq, Some(stored), "detect:pairs");
+    let (a, b) = (&br#"{"id":"a"}"#[..], &br#"{"id":"b"}"#[..]);
+    let mut raised = of(41, 1_000);
+    let first = raised.next("vx.o", a);
+    assert_eq!((first.0.as_str(), first.1), ("VEJAS:41:0:detect:pairs:e0d75a429916e96a", 0));
+    let (other, alike) = (raised.next("vx.o", b), raised.next("vx.o", a));
+    assert_eq!((other.1, alike.1), (0, 1), "a number counts the alerts that say the same");
+    for (id, why) in [
+        (alike.0, "a second alert of the message that says the same"),
+        (other.0.clone(), "an alert that says something else"),
+        (of(42, 1_000).next("vx.o", a).0, "an alert of another message that says the same"),
+        (of(41, 2_000).next("vx.o", a).0, "a message that the stream gave the same sequence later"),
+        (of(41, 1_000).next("vx.p", a).0, "an alert for another subject"),
+    ] {
+        assert_ne!(first.0, id, "{why}");
+    }
+    // raised in another order, each has the id it had
+    let mut again = of(41, 1_000);
+    assert_eq!((again.next("vx.o", b).0, again.next("vx.o", a).0), (other.0, first.0));
+    // a flow's emit, whose hash holds no stored time, keeps the id it had
+    assert_eq!(emit_hash("vx.o", a, None, None), 0xe307e04e910ba36e);
+}
+
+/// What that id rests on: a message read again after a snapshot raises the
+/// alerts it raised, the same bytes, however many keys the engine holds. The
+/// order is the engine's: a restore can change it, and no id says it.
+#[test]
+fn a_message_read_again_after_a_snapshot_raises_the_same_alerts() {
+    const RULES: &str = "event Order:\n    id: str\n    shop: str\n    amount: float\n\nevent Ack:\n    id: str\n\n\
+            stream PerShop = Order\n    .partition_by(shop)\n    .window(1m)\n    .aggregate(shop: last(shop), n: count(), mean: avg(amount))\n    .emit(shop: shop, n: n, mean: mean)\n\n\
+            stream Mean = PerShop as p\n    -> Ack as a\n    .within(2h)\n    .emit(shop: p.shop, mean: p.mean)\n\n\
+            pattern Unacked =\n    Order as o\n    -> NOT Ack where id == o.id\n    within 2m\n    partition by id\n\n\
+            stream Late = Unacked\n    .emit(late: o.id)\n\n\
+            stream Acked = Order as o\n    -> Ack where id == o.id as a\n    .within(10m)\n    .emit(acked: a.id)\n";
+    // 120 orders over 40 shops, ten at each instant, 30 of them twice; an ack
+    // for every third id, then an order again under each of those, the last
+    // first; an order an hour later, which ends every window at once, and an
+    // ack, which ends every wait and follows every average
+    let t0 = 1_790_000_000_000i64;
+    let order = |id: String, shop: usize, n: usize| {
+        json!({"id": id, "shop": format!("s{shop}"), "amount": (n * 1_013 % 10_000) as f64 / 100.0}).to_string()
+    };
+    let mut messages: Vec<(&str, String, i64)> = (0..120)
+        .map(|i| ("Order", order(format!("o{}", i % 90), i % 40, i), t0 + (i as i64 / 10) * 100))
+        .collect();
+    messages.extend((0..90).step_by(3).map(|i| ("Ack", json!({"id": format!("o{i}")}).to_string(), t0 + 30_000)));
+    messages.extend((0..90).step_by(3).rev().zip(0..).map(|(i, n)| ("Order", order(format!("o{i}"), i % 40, 200 + i), t0 + 31_000 + n * 100)));
+    messages.push(("Order", order("last".into(), 0, 0), t0 + 3_600_000));
+    messages.push(("Ack", json!({"id": "none"}).to_string(), t0 + 3_600_000));
+
+    // the ids of the alerts that each message from `from` on raises, sorted
+    let ids = |program: &mut varpulis_engine::Program, from: usize, snapshots: &mut dyn FnMut(usize, &varpulis_engine::Program)| {
+        let mut raised: Vec<Vec<String>> = Vec::new();
+        for (seq, (event_type, payload, time)) in messages.iter().enumerate().skip(from) {
+            snapshots(seq, program);
+            let emits = program.feed_json_with_time(event_type, payload.as_bytes(), time_hint(Some(&time.to_string()), None)).unwrap();
+            let mut of = AlertIds::at("VEJAS", seq as u64, Some(*time), "detect:shop");
+            let mut ids: Vec<String> = emits.iter().map(|emit| of.next(&emit_subject(emit, "vx", "shop"), &emit.to_payload()).0).collect();
+            ids.sort();
+            raised.push(ids);
+        }
+        raised
+    };
+    let mut kept: Vec<(usize, Vec<u8>)> = Vec::new();
+    let mut keep = |seq: usize, program: &varpulis_engine::Program| {
+        if [1, 57, 119, 131, 150, 180, 181].contains(&seq) {
+            kept.push((seq, program.snapshot().unwrap()));
+        }
+    };
+    let straight = ids(&mut varpulis_engine::Program::compile(RULES).unwrap(), 0, &mut keep);
+    assert_eq!(straight[120].len(), 2, "an ack of an order placed twice: two alerts that say the same");
+    assert_eq!((straight[180].len(), straight[181].len()), (40, 150), "every shop's window, then every average and every order not acked");
+    let all: std::collections::HashSet<&String> = straight.iter().flatten().collect();
+    assert_eq!(all.len(), straight.iter().flatten().count(), "no two alerts have one id");
+
+    assert_eq!(kept.len(), 7);
+    for (seq, snapshot) in &kept {
+        let mut program = varpulis_engine::Program::compile(RULES).unwrap();
+        program.restore(snapshot).unwrap();
+        assert_eq!(ids(&mut program, *seq, &mut |_, _| {}), straight[*seq..], "from the snapshot before message {seq}");
+    }
 }
 
 #[test]
@@ -727,7 +799,7 @@ fn what_pages_and_agents_are_shown_of_the_bus_is_masked() {
         Some(json!({"id": 7, "password": "hunter2"})),
         Some(r#"{"echo":"hooks-s3cr3t-T0K3N-7f1"}"#.into()),
         None,
-        Some(bus::Delivery { delivered: 2, stream_seq: 41, replay_of: None, stored: None }),
+        Some(bus::Delivery { delivered: 2, number: 2, stream_seq: 41, replay_of: None, stored: None, more: 0 }),
     );
     let out = events_json(Some("connector:mask_probe"));
     for leak in ["hunter2", "Bearer abc", "hooks-s3cr3t-T0K3N-7f1"] {
@@ -989,7 +1061,7 @@ fn a_busy_path_never_pushes_the_units_own_events_out() {
 #[test]
 fn a_retry_and_another_message_of_one_trace_read_apart() {
     let hop = trace::Hop::begin(None);
-    let delivery = |delivered, stream_seq| Some(bus::Delivery { delivered, stream_seq, replay_of: None, stored: None });
+    let delivery = |delivered, stream_seq| Some(bus::Delivery { delivered, number: 1, stream_seq, replay_of: None, stored: None, more: 0 });
     record_trace("flow:retry_probe", "vx.rt.in", false, Some("refused".into()), vec![], "{}".into(), None, Some(&hop), delivery(1, 41));
     record_trace("flow:retry_probe", "vx.rt.in", true, None, vec![], "{}".into(), None, Some(&hop), delivery(2, 41));
     record_trace("flow:retry_probe", "vx.rt.in", true, None, vec![], "{}".into(), None, Some(&hop), delivery(1, 42));
@@ -1002,7 +1074,7 @@ fn a_retry_and_another_message_of_one_trace_read_apart() {
         .collect();
     assert_eq!(read, [(42, 1), (41, 2), (41, 1)], "the retry shares its message; the other message has its own");
     // the replay of a dead letter is a new message that names the one that died
-    let replay = Some(bus::Delivery { delivered: 1, stream_seq: 97, replay_of: Some(41), stored: None });
+    let replay = Some(bus::Delivery { delivered: 1, number: 1, stream_seq: 97, replay_of: Some(41), stored: None, more: 0 });
     record_trace("flow:retry_probe", "vx.rt.in", true, None, vec![], "{}".into(), None, Some(&hop), replay);
     let out: Value = serde_json::from_str(&events_json(Some("flow:retry_probe"))).unwrap();
     assert_eq!((out["events"][0]["stream_seq"].as_u64(), out["events"][0]["replay_of"].as_u64()), (Some(97), Some(41)));

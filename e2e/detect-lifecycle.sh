@@ -1,16 +1,17 @@
 #!/bin/bash
 # A detect unit's consumer that goes away while the unit runs, and a clean
-# stop. A consumer that is gone ends the unit's attempt with an error its
-# status shows; a unit with state takes a snapshot of what it acked first,
-# and its restart makes the consumer again from that snapshot. A clean stop
-# takes each unit's last snapshot before the process exits.
+# stop. A consumer that is gone ends the unit's attempt with an error that
+# the log says and a restart that /topology counts; a unit with state takes a
+# snapshot of what it acked first, and its restart makes the consumer again
+# from that snapshot. A clean stop takes each unit's last snapshot before the
+# process exits.
 #
 #   L1 the stream   the bus stream is deleted and made again while the runtime
-#                   runs: the sequence goes to `restarting`, its last_error
-#                   saying its consumer is gone, and starts again on its own.
-#                   The pairs published on the new stream alert once each, the
-#                   run left open before the delete closes on the new stream,
-#                   and the filter alerts on the new stream's orders
+#                   runs: the sequence says that its consumer is gone, counts
+#                   a restart, and starts again on its own. The pairs published
+#                   on the new stream alert once each, the run left open before
+#                   the delete closes on the new stream, and the filter alerts on
+#                   the new stream's orders
 #   L2 the durable  the sequence's consumer alone (the one of its holding)
 #                   is deleted while the runtime runs, by hand: it still holds
 #                   its lease, and starts again from its snapshot, and the pairs
@@ -47,7 +48,7 @@ API="http://127.0.0.1:$HTTP_P"
 STREAM=TLIFE
 WORK="$(mktemp -d)"
 ROOT="$WORK/root"; mkdir -p "$ROOT/detects"
-NATS_PID=""; RT_PID=""; SUB_PID=""; BIG_PID=""; WATCH_PID=""; FLOW_PID=""
+NATS_PID=""; RT_PID=""; SUB_PID=""; BIG_PID=""; FLOW_PID=""
 fail=0
 ok()   { echo "  ✓ $1"; }
 bad()  { echo "  ✗ $1"; fail=1; }
@@ -58,7 +59,6 @@ stop_bus() {
   done
 }
 cleanup() {
-  [ -n "$WATCH_PID" ] && { kill "$WATCH_PID" 2>/dev/null; wait "$WATCH_PID" 2>/dev/null; }
   [ -n "$FLOW_PID" ] && { kill "$FLOW_PID" 2>/dev/null; wait "$FLOW_PID" 2>/dev/null; }
   [ -n "$RT_PID" ] && { kill "$RT_PID" 2>/dev/null; wait "$RT_PID" 2>/dev/null; }
   stop_bus
@@ -155,20 +155,6 @@ d = {u['name']: u for u in json.load(sys.stdin)['detects']}
 print(d.get('$1', {}).get('$2'))" 2>/dev/null
 }
 running() { [ "$(unit "$1" status)" = running ]; }
-# watch_status UNIT FILE: write each status and last_error of the unit to FILE,
-# ten times a second, until killed
-watch_status() {
-  while :; do
-    curl -s "$API/topology" 2>/dev/null | python3 -c "
-import json, sys
-d = {u['name']: u for u in json.load(sys.stdin)['detects']}
-u = d.get('$1', {})
-print(u.get('status'), '|', u.get('last_error'))" 2>/dev/null
-    sleep 0.1
-  done >> "$2"
-}
-watch() { watch_status "$1" "$2" & WATCH_PID=$!; }
-unwatch() { kill "$WATCH_PID" 2>/dev/null; wait "$WATCH_PID" 2>/dev/null; WATCH_PID=""; }
 settled() { # UNIT: the consumer it reads now acked every message it delivered, and none waits
   "$NATS" -s "$URL" consumer info "$STREAM" "$(unit "$1" consumer)" --json 2>/dev/null | python3 -c "
 import json, sys
@@ -196,9 +182,10 @@ remade() { # the stream deleted and made again with the same config
   "$NATS" -s "$URL" stream rm "$STREAM" -f > /dev/null 2>&1 || bad "the stream was not deleted"
   "$NATS" -s "$URL" stream add "$STREAM" --config "$WORK/stream.json" > /dev/null 2>&1 || bad "the stream was not made again"
 }
-# went_restarting FILE: the watched statuses hold `restarting` with a last_error
-# that says the consumer is gone
-went_restarting() { matches -E '^restarting \| .*consumer .*gone' < "$1"; }
+# went_restarting LINE: since that line of the log, the sequence ended on an
+# error that says its consumer is gone, and /topology counts a restart. The
+# status `restarting` lasts a second at most: a sample can miss it
+went_restarting() { log_since "$1" | matches -E 'detect:seq: .*consumer .*gone' && [ "$(unit detect:seq restarts)" -ge 1 ]; }
 
 echo "L1 the stream deleted and made again while the runtime runs"
 bus l1
@@ -207,16 +194,13 @@ pair p1; pair p2; pair p3; opened keep; order o1
 l1_before() { once l1.txt p1 p2 p3 && once l1-big.txt o1 && settled detect:seq && settled detect:big; }
 eventually 20 l1_before || bad "before the delete: $(counts l1.txt p1 p2 p3) $(counts l1-big.txt o1)"
 LOG_AT=$(wc -l < "$WORK/rt.log")
-watch detect:seq "$WORK/l1-status"
 remade
 pair q1; pair q2; pair q3; closed keep; order o2
 l1_after() { [ "$(seen l1.txt q3)" -ge 1 ] && [ "$(seen l1.txt keep)" -ge 1 ] && [ "$(seen l1-big.txt o2)" -ge 1 ] \
   && settled detect:seq && settled detect:big; }
 eventually 30 l1_after
-sleep 1
-unwatch
-went_restarting "$WORK/l1-status" && ok "the sequence went to restarting, its last_error saying its consumer is gone: $(grep -m1 '^restarting' "$WORK/l1-status" | cut -c1-110)…" \
-  || bad "the sequence never went to restarting with its consumer gone: $(sort -u "$WORK/l1-status" | head -3 | tr '\n' ';')"
+went_restarting "$LOG_AT" && ok "the sequence says that its consumer is gone, and counts a restart: $(log_since "$LOG_AT" | grep -m1 -E 'detect:seq: .*consumer .*gone' | cut -c1-110)" \
+  || bad "the sequence never said that its consumer is gone, restarts $(unit detect:seq restarts): $(log_since "$LOG_AT" | grep -m3 'detect:seq: ' | cut -c1-120 | tr '\n' ';')"
 running detect:seq && ok "and runs again, with no restart by hand" || bad "the sequence is $(unit detect:seq status)"
 log_since "$LOG_AT" | matches -F 'detect:seq: the bus stream TLIFE was made again since its snapshot' \
   && ok "its restart read the stream made again from its first message" || bad "its restart did not see the stream made again"
@@ -235,17 +219,15 @@ start_rt
 pair r1; pair r2; pair r3; opened hold; order o3
 l2_before() { once l2.txt r1 r2 r3 && once l2-big.txt o3 && settled detect:seq && settled detect:big; }
 eventually 20 l2_before || bad "before the delete: $(counts l2.txt r1 r2 r3) $(counts l2-big.txt o3)"
-watch detect:seq "$WORK/l2-status"
+LOG_AT=$(wc -l < "$WORK/rt.log")
 "$NATS" -s "$URL" consumer rm "$STREAM" "$(unit detect:seq consumer)" -f > /dev/null 2>&1 || bad "the sequence's consumer was not deleted"
 "$NATS" -s "$URL" consumer rm "$STREAM" "$(unit detect:big consumer)" -f > /dev/null 2>&1 || bad "the filter's durable was not deleted"
 pair s1; pair s2; pair s3; closed hold; order o4
 l2_after() { [ "$(seen l2.txt s3)" -ge 1 ] && [ "$(seen l2.txt hold)" -ge 1 ] && [ "$(seen l2-big.txt o4)" -ge 1 ] \
   && settled detect:seq && settled detect:big; }
 eventually 30 l2_after
-sleep 1
-unwatch
-went_restarting "$WORK/l2-status" && ok "the sequence went to restarting, its last_error saying its consumer is gone" \
-  || bad "the sequence never went to restarting with its consumer gone: $(sort -u "$WORK/l2-status" | head -3 | tr '\n' ';')"
+went_restarting "$LOG_AT" && ok "the sequence says that its consumer is gone, and counts a restart" \
+  || bad "the sequence never said that its consumer is gone, restarts $(unit detect:seq restarts): $(log_since "$LOG_AT" | grep -m3 'detect:seq: ' | cut -c1-120 | tr '\n' ';')"
 once l2.txt s1 s2 s3 && ok "the 3 pairs published while its consumer was gone alerted, once each: nothing skipped" \
   || bad "the pairs published while its consumer was gone alerted: $(counts l2.txt s1 s2 s3)"
 [ "$(seen l2.txt hold)" = 1 ] && ok "the run left open closed, once" || bad "the run left open alerted $(seen l2.txt hold) times"

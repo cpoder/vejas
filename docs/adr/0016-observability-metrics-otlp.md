@@ -34,7 +34,8 @@ crate tree, only what the runtime already links (`serde_json`, `ureq`).
 path; gauges are read live from the supervision registry at scrape time:
 
 - `vejas_events_processed_total{unit,result}` — `result` is `ok` / `error`.
-- `vejas_emits_published_total{unit}` — messages a unit put on the bus.
+- `vejas_emits_published_total{unit}` — messages a unit put on the bus, copies
+  that the stream dropped included: `vejas_emit_duplicates_total` counts those.
 - `vejas_dead_letters_total{unit}` — the ADR-0015 subset (deliveries exhausted).
 - `vejas_event_duration_seconds{unit}` — a histogram of *in-process* per-event
   time (interpret + emit-buffer), the "pure" latency that excludes the batch

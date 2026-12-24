@@ -3,28 +3,151 @@
 
 use super::*;
 
-/// Snapshot bookkeeping: the highest acked stream sequence, the
-/// messages left for redelivery (a snapshot must not stand for a
-/// sequence with an unprocessed message below it), acks since the
-/// last snapshot and when it was taken.
-/// A snapshot stands for what is below the consumer's start, until
-/// a message is acked; one taken after a timer fired, with no ack
-/// since the start, stands for that.
-/// The messages left for redelivery are known by their stream
-/// sequence and stored time (`MessageMark`): a message at the
-/// same sequence of a stream made again, which this attempt may
-/// not have seen go, is another one.
+/// What an attempt keeps for its snapshots: where its engine stands, and how
+/// far that moved since the last one. A snapshot stands for every message up
+/// to there: each was taken in, or is a dead letter.
 pub(super) struct Books {
-    pub(super) acked_max: u64,
-    pub(super) position_known: bool,
-    pub(super) retrying: std::collections::BTreeSet<MessageMark>,
-    /// For a unit with a store, what each letter of `retrying` takes to
-    /// be written again without its redelivery.
-    pub(super) held: BTreeMap<MessageMark, HeldLetter>,
-    pub(super) acks_since_snapshot: u64,
-    /// A timer fired since the last snapshot: its schedule moved.
-    pub(super) timers_moved: bool,
-    pub(super) last_snapshot: Instant,
+    pub(super) stand: Stand,
+    /// The messages taken since the last snapshot.
+    pub(super) messages: u64,
+    /// The state moved since the last snapshot with no message behind it: a
+    /// timer fired, or silence closed what raised an alert. An alert raised
+    /// so is raised again by a start from before it.
+    pub(super) moved: bool,
+    /// The dead letters the queue refused: no snapshot is taken past them.
+    pub(super) letters: Letters,
+    /// When the last snapshot was taken, or tried.
+    pub(super) last_try: Instant,
+    /// How many the store refused since the last it took.
+    pub(super) refused: u32,
+    /// When the unit last asked how far it read the stream ([`Books::look`]).
+    last_look: Instant,
+    /// How far the last snapshot says that the unit read.
+    saved: u64,
+    /// The last turn found nothing to feed: the engine has all that the
+    /// reader handed over.
+    idle: bool,
+}
+
+/// How many snapshot cadences pass between two looks at how far the unit read
+/// the stream, the loop's ([`Books::look`]) and that of a reader that is not
+/// behind ([`Reach`]): a minute, at five seconds each.
+pub(super) const LOOK_EVERY: u32 = 12;
+
+impl Books {
+    fn new(begun: &Begun) -> Self {
+        Books {
+            stand: begun.place.stand,
+            messages: 0,
+            moved: begun.owes,
+            letters: Letters::default(),
+            last_try: Instant::now(),
+            refused: 0,
+            last_look: Instant::now(),
+            saved: begun.place.stand.read_to(),
+            idle: false,
+        }
+    }
+
+    /// The engine took this message in, or it is a dead letter.
+    pub(super) fn take(&mut self, mark: MessageMark) {
+        self.stand.take(mark);
+        self.messages += 1;
+    }
+
+    /// A snapshot is owed: the state moved since the last one.
+    pub(super) fn owed(&self) -> bool {
+        self.moved || self.messages > 0
+    }
+
+    /// Ask how far the unit read the stream, for its snapshots to say it: the
+    /// next start counts from there what the stream let go. The stream says
+    /// first where it ends, then the consumer whether it holds anything
+    /// more. Not while a message waits to be fed: the consumer counts it as
+    /// acked once the stream let it go. As the attempt ends it is worth a
+    /// snapshot; while it runs, only once most of the stream came after what
+    /// the last one says, so that a quiet unit takes few.
+    pub(super) fn look(&mut self, unit: &Attempt, begun: &Begun, ends: bool) {
+        let Attempt { nc, js, stream, consumes, .. } = *unit;
+        if !self.idle || !consumes || !nc.connected() {
+            return;
+        }
+        self.last_look = Instant::now();
+        let Ok(now) = js.stream_state(stream) else { return };
+        let Ok(consumer) = js.consumer_info(stream, &begun.consumer) else { return };
+        if all_read(&consumer, self.letters.len()) {
+            self.stand = self.stand.looked_to(now.last_seq);
+        }
+        self.moved |= self.stand.read_to() > self.saved && (ends || is_old(self.saved, &now));
+    }
+
+    /// Take a snapshot where the engine stands. The second one in a row that
+    /// the store refuses is said in `last_error` too: a restart would replay
+    /// all that came since the last it took.
+    pub(super) fn snapshot(
+        &mut self,
+        unit: &Attempt,
+        begun: &Begun,
+        program: &varpulis_engine::Program,
+        guard: &mut PanicGuard,
+    ) -> Result<(), String> {
+        let Attempt { handle, version, store, .. } = *unit;
+        let Some(store) = store else { return Ok(()) };
+        const SAID: &str = "snapshot: ";
+        self.last_try = Instant::now();
+        let taken = snapshot_unit(store, &handle.spec.name, version, begun.place.stream_created, program, &self.stand);
+        match &taken {
+            Ok(()) => {
+                if self.refused > 1 {
+                    set_state(handle, |st| {
+                        if st.last_error.as_deref().is_some_and(|e| e.starts_with(SAID)) {
+                            st.last_error = None;
+                        }
+                    });
+                }
+                self.refused = 0;
+                self.messages = 0;
+                self.moved = false;
+                self.saved = self.stand.read_to();
+                guard.snapshot_at(self.stand.seq);
+            }
+            Err(e) => {
+                self.refused += 1;
+                if self.refused > 1 {
+                    let said = format!("{SAID}{e}: {} in a row, a restart replays what came since the last one taken", self.refused);
+                    set_state(handle, |st| st.last_error = Some(said));
+                }
+            }
+        }
+        taken
+    }
+}
+
+/// Whether what the stream held as the attempt began is read: the engine
+/// stands at the stream's end of then, or the consumer says that it holds
+/// nothing more. Silence does not say it, as a slow bus is silent too. A
+/// consumer that cannot be asked says nothing, once on the log.
+fn caught_up(unit: &Attempt, begun: &Begun, at: &Books, said: &mut bool) -> bool {
+    let Attempt { handle, nc, js, stream, .. } = *unit;
+    if at.stand.seq >= begun.place.stream_end {
+        return true;
+    }
+    if !nc.connected() {
+        return false;
+    }
+    match js.consumer_info(stream, &begun.consumer) {
+        Ok(info) => all_read(&info, at.letters.len()),
+        Err(e) => {
+            if !std::mem::replace(said, true) {
+                eprintln!(
+                    "[vejas] {}: its consumer does not say what it still holds ({e}): its timers, and what silence \
+                     closes, wait until it does",
+                    handle.spec.name
+                );
+            }
+            false
+        }
+    }
 }
 
 /// Take one turn after the other until the attempt ends.
@@ -39,22 +162,17 @@ pub(super) fn turns(
     losses: &mut LossWatch,
     guard: &mut PanicGuard,
 ) -> Result<Ended, String> {
-    let Attempt { handle, nc, js, subj_root, stem, version, timed, consumes, lease, store, .. } = *unit;
+    let Attempt { handle, nc, js, subj_root, stem, version, timed, consumes, stateful, lease, store, .. } = *unit;
     let Settings { snapshot_every, snapshot_every_acks, idle_grace, .. } = *unit.settings;
-    let Begun { stream_created, start, first_floor, mut replaying, .. } = *begun;
     // Once the lease is lost, the unit feeds nothing more: another
     // instance may hold it, and feed the same messages.
     let lease_lost = || lease.as_ref().is_some_and(|held| held.lost());
-    let (acked_max, position_known) = snapshot_base(start, first_floor, consumes);
-    let mut at = Books {
-        acked_max,
-        position_known,
-        retrying: std::collections::BTreeSet::new(),
-        held: BTreeMap::new(),
-        acks_since_snapshot: 0,
-        timers_moved: false,
-        last_snapshot: Instant::now(),
-    };
+    let mut at = Books::new(begun);
+    // The backlog the consumer holds at the start: a timer waits until it is
+    // read, so that a replayed event comes before the beats that came due
+    // while the unit was down, and so does what silence closes.
+    let mut unasked = false;
+    let mut live = !(stateful && consumes) || caught_up(unit, begun, &at, &mut unasked);
     // The last `fire_due` failed and said so in `last_error`.
     let mut timers_failed = false;
     let mut clock_watch = ClockWatch::default();
@@ -78,31 +196,18 @@ pub(super) fn turns(
             // restart replays nothing. The lease is released once
             // this attempt ends, after that snapshot: the next
             // holder starts at once, from it.
-            if let Some(store) = &store {
-                if (at.acks_since_snapshot > 0 || (at.timers_moved && at.position_known))
-                    && snapshot_as_it_ends(&nc, store, &handle.spec.name, &version, stream_created, &program, at.acked_max, at.retrying.len(), "it stops")
-                {
-                    guard.snapshot_at(at.acked_max);
-                }
-            }
+            snapshot_as_it_ends(unit, begun, &mut at, program, guard, "it stops");
             return Ok(Ended::Stopped);
         }
         // The lease is lost: what was fed is settled (the batch
         // before), and nothing more is fed. The last snapshot
         // stands for what this holder acked, under its own
         // holding's object: no other holder's is overwritten, and
-        // a start restores the furthest of its version
-        // (`connectors::restore_choice`). The unit then stands by
-        // again.
+        // the furthest decides of a start (`choice`). The unit then
+        // stands by again.
         if lease_lost() {
             eprintln!("[vejas] {}: its lease is lost: it feeds nothing more, and stands by", handle.spec.name);
-            if let Some(store) = &store {
-                if (at.acks_since_snapshot > 0 || (at.timers_moved && at.position_known))
-                    && snapshot_as_it_ends(&nc, store, &handle.spec.name, &version, stream_created, &program, at.acked_max, at.retrying.len(), "its lease is lost")
-                {
-                    guard.snapshot_at(at.acked_max);
-                }
-            }
+            snapshot_as_it_ends(unit, begun, &mut at, program, guard, "its lease is lost");
             // Its consumer stays: what it acked is where the next
             // holder starts when no snapshot of its version
             // stands there, and that holder deletes it once it
@@ -114,7 +219,10 @@ pub(super) fn turns(
         // spins (a deadline is always past the timers' clock). While
         // the backlog of the start replays, the timers wait for it.
         let mut wait = Duration::from_millis(500);
-        if timed && replaying == 0 {
+        if let Some(left) = at.letters.wait() {
+            wait = wait.min(left);
+        }
+        if timed && live {
             if let Some(due) = program.next_deadline() {
                 let left = (due - varpulis_engine::Utc::now()).to_std().unwrap_or(Duration::ZERO);
                 wait = wait.min(left);
@@ -125,18 +233,18 @@ pub(super) fn turns(
         let got = match carry.pop_front().map(Ok).unwrap_or_else(|| rx.recv_timeout(wait)) {
             Ok(m) => Some(m),
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                // nothing more to read: the start's backlog is replayed
-                replaying = 0;
+                live = live || caught_up(unit, begun, &at, &mut unasked);
                 // a quiet unit still says the losses it held back
                 losses.report(&handle.spec.name, &program, &js, &subj_root);
                 // Nothing to feed: close what time has closed on
                 // quiet sources. Those emits stand for no message,
                 // so there is nothing to ack; a crash before the
                 // next snapshot replays and closes them again.
-                if idle_grace.is_some() && !lease_lost() {
+                if idle_grace.is_some() && live && !lease_lost() {
                     match program.tick() {
                         Ok(emits) if !emits.is_empty() => {
                             publish_unprompted(&mut outbox, &js, &handle.spec.name, &emits, &subj_root, &stem, &version, false)?;
+                            at.moved = true;
                         }
                         Ok(_) => {}
                         Err(e) => eprintln!("[vejas] {}: tick: {e}", handle.spec.name),
@@ -162,21 +270,18 @@ pub(super) fn turns(
                 if lease.as_ref().is_some_and(|held| !held.fence()) {
                     continue;
                 }
-                // The consumer is gone, alone or with its stream: a
-                // snapshot of what the unit acked keeps its state,
-                // and the next start makes the consumer again after
-                // it, or reads a stream made again from its first
-                // message, as that snapshot names the stream it read.
-                if let Some(store) = &store {
-                    if (at.acks_since_snapshot > 0 || (at.timers_moved && at.position_known))
-                        && snapshot_as_it_ends(&nc, store, &handle.spec.name, &version, stream_created, &program, at.acked_max, at.retrying.len(), "its consumer is gone")
-                    {
-                        guard.snapshot_at(at.acked_max);
-                    }
-                }
+                // The consumer is gone, alone or with its stream, or a
+                // delivery never came, or the stream lost what was
+                // read: a snapshot of what the unit acked keeps its
+                // state, and the next start makes the consumer again
+                // after it, on the stream as it finds it (`place`), past
+                // a message that no delivery brings (`pass_unreadable`).
+                guard.looks = true;
+                snapshot_as_it_ends(unit, begun, &mut at, program, guard, "it starts again");
                 return Err(why);
             }
         };
+        at.idle = got.is_none();
         if let Some(first) = got {
             let round_t0 = Instant::now();
             let mut batch = vec![first];
@@ -200,15 +305,15 @@ pub(super) fn turns(
                     carry.push_front(m);
                 }
             }
-            replaying = replaying.saturating_sub(batch.len() as u64);
             if let Some(ended) = feed(unit, begun, batch, round_t0, &mut outbox, &mut at, program, losses, guard)? {
                 return Ok(ended);
             }
+            live = live || at.stand.seq >= begun.place.stream_end;
         }
         // The timers that came due fire after what has arrived is
         // processed, and their alerts go out as a tick's do. Late, a
         // timer fires once and the periods it skipped are a loss.
-        if timed && replaying == 0 && !lease_lost() {
+        if timed && live && !lease_lost() {
             let now = varpulis_engine::Utc::now();
             clock_watch.check(&handle.spec.name, timers_clock, now, &js, &subj_root);
             if program.next_deadline().is_some_and(|due| due <= now) {
@@ -233,28 +338,26 @@ pub(super) fn turns(
                     }
                 }
                 timers_clock = Some(now);
-                at.timers_moved = true;
+                at.moved = true;
                 losses.report(&handle.spec.name, &program, &js, &subj_root);
-                if let Some(store) = &store {
-                    if snapshot_due(
-                        at.position_known,
-                        at.acks_since_snapshot,
-                        !at.retrying.is_empty(),
-                        at.last_snapshot.elapsed(),
-                        snapshot_every_acks,
-                        snapshot_every,
-                    ) {
-                        match snapshot_unit(store, &handle.spec.name, &version, stream_created, &program, at.acked_max) {
-                            Ok(()) => {
-                                at.acks_since_snapshot = 0;
-                                at.timers_moved = false;
-                                at.last_snapshot = Instant::now();
-                                guard.snapshot_at(at.acked_max);
-                            }
-                            Err(e) => eprintln!("[vejas] {}: snapshot: {e} (the next timer tries again)", handle.spec.name),
-                        }
-                    }
-                }
+            }
+        }
+        if !lease_lost() {
+            at.letters.write_due(unit, begun, guard);
+        }
+        if stateful && at.last_look.elapsed() >= snapshot_every.saturating_mul(LOOK_EVERY) {
+            at.look(unit, begun, false);
+        }
+        // Whatever the turn did, a snapshot is taken here once one is due:
+        // after a batch, a timer, an alert that silence raised, or nothing
+        // at all, for what the turns before moved.
+        let due = store.is_some()
+            && at.owed()
+            && at.letters.is_empty()
+            && due(at.messages, at.last_try.elapsed(), at.refused, snapshot_every_acks, snapshot_every);
+        if due {
+            if let Err(e) = at.snapshot(unit, begun, program, guard) {
+                eprintln!("[vejas] {}: snapshot: {e} (the next try is in {} s)", handle.spec.name, snapshot_every.as_secs());
             }
         }
     }

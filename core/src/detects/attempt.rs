@@ -93,7 +93,7 @@ pub(super) fn attempt(handle: &Arc<Handle>, root: &Path, settings: &Settings, gu
     // fetches nothing meanwhile.
     let reader_waits = Arc::new(AtomicBool::new(false));
     let (tx, rx) = std::sync::mpsc::channel::<bus::Message>();
-    // Why the reader ended, when it was its consumer gone.
+    // Why the reader ended, when what it read cannot be gone on from.
     let gone: Arc<Mutex<Option<String>>> = Arc::default();
     let durable = reads(&handle.spec);
     let filters: Vec<String> = sources.iter().map(|(s, _)| s.clone()).collect();
@@ -145,8 +145,16 @@ pub(super) fn attempt(handle: &Arc<Handle>, root: &Path, settings: &Settings, gu
     // What names this holding of the lease, its own and no other's:
     // its consumer and its snapshot's object are named after it.
     let holding = lease.as_ref().map(|held| held.holding().to_string());
+    // Without its store, a unit with state would set aside what its
+    // snapshots hold, and raise it again at the next start that finds them:
+    // it starts once the store opens.
     let store = if stateful {
-        connectors::open_state_store(&js).map(|objects| SnapshotStore {
+        let objects = connectors::open_state_store(&js).map_err(|e| {
+            let store = connectors::DETECT_STATE_BUCKET;
+            let subjects = format!("$JS.API.STREAM.INFO.OBJ_{store}, and to $JS.API.STREAM.CREATE.OBJ_{store} to make it");
+            unanswered(&format!("its snapshot store {store} does not open"), &e, &subjects)
+        })?;
+        Some(SnapshotStore {
             objects,
             object: connectors::snapshot_object(&handle.spec.name, holding.as_deref()),
             lease: lease.as_ref(),
@@ -155,12 +163,6 @@ pub(super) fn attempt(handle: &Arc<Handle>, root: &Path, settings: &Settings, gu
     } else {
         None
     };
-    if stateful && store.is_none() {
-        eprintln!(
-            "[vejas] {}: no snapshot store: open sequences are lost on a crash",
-            handle.spec.name
-        );
-    }
     // The unit's snapshots, each where it stands, of every holding
     // and version: read once, without their bytes.
     let heads = match &store {
@@ -188,11 +190,11 @@ pub(super) fn attempt(handle: &Arc<Handle>, root: &Path, settings: &Settings, gu
         store: &store,
         reader_waits: &reader_waits,
     };
-    let from = restore(&unit, &heads, &mut program, &mut losses, guard)?;
-    let Some(begun) = begin(&unit, &heads, &from, &program, &mut losses, guard)? else {
+    let from = restore(&unit, heads, &mut program, &mut losses, guard)?;
+    let Some(begun) = begin(&unit, &from, &program, &mut losses, guard)? else {
         return Ok(Ended::LeaseLost);
     };
-    let _reading = read(&unit, &begun.consumer, tx, &attempt_stop, &gone)?;
+    let _reading = read(&unit, &begun, tx, &attempt_stop, &gone)?;
     set_state(&handle, |st| {
         st.status = "running".into();
         st.started_at = Some(now_secs());

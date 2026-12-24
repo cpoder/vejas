@@ -513,6 +513,7 @@ pub(crate) fn run_api_flow(
             Ok(ctx) if !ctx.options.is_empty() => {
                 Some(record::EmitOptions {
                     ids: None,
+                    numbers: Vec::new(),
                     hashes: Vec::new(),
                     duplicates: Vec::new(),
                     count: ctx.emits.len(),

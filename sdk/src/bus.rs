@@ -1025,6 +1025,10 @@ impl Keeper {
 pub struct Delivery {
     /// How many times this message has been delivered, this time included.
     pub delivered: i64,
+    /// The number the consumer gave this delivery: one more than the one
+    /// before it, whatever message each is of, from 1. A number that is
+    /// missing is a delivery that was sent and never came.
+    pub number: u64,
     pub stream_seq: u64,
     /// A dead letter's replay names the message that died (its stream
     /// sequence, [`REPLAY_OF`]): a new message, the same event.
@@ -1034,6 +1038,9 @@ pub struct Delivery {
     /// name gives its sequences to other messages, stored at other times:
     /// the sequence and this time tell one message from another.
     pub stored: Option<i64>,
+    /// How many messages the consumer held for its readers behind this one,
+    /// as it was sent. 0 when the reply subject does not say.
+    pub more: u64,
 }
 
 impl Delivery {
@@ -1366,9 +1373,10 @@ fn parse_ack_subject(reply: &str) -> Option<Delivery> {
     Some(Delivery {
         delivered: tokens[at].parse().ok()?,
         stream_seq: tokens[at + 1].parse().ok()?,
+        number: tokens[at + 2].parse().ok()?,
         replay_of: None,
-        // after the consumer's own sequence
         stored: tokens[at + 3].parse().ok(),
+        more: tokens[at + 4].parse().unwrap_or(0),
     })
 }
 
@@ -1418,9 +1426,11 @@ const PULL_WAIT: Duration = Duration::from_millis(PULL_EXPIRES_MS + 250);
 /// the server does not say that it has read it (`Puller::unanswered`).
 const PULL_LOST: Duration = Duration::from_secs(30);
 
-/// The server's codes for a consumer, and for a stream, it does not have.
+/// The server's codes for a consumer, a stream and a message it does not
+/// have.
 const CONSUMER_NOT_FOUND: u64 = 10014;
 const STREAM_NOT_FOUND: u64 = 10059;
+const MESSAGE_NOT_FOUND: u64 = 10037;
 
 /// A pull consumer, bound to one inbox of its own on the shared connection. The
 /// messages of every outstanding request land in that inbox, in order, so a
@@ -1920,6 +1930,54 @@ pub struct StoredMessage {
     pub data: Bytes,
 }
 
+/// A message as the stream holds it ([`JetStream::next_message`]), read
+/// without a delivery: some have headers that no delivery brings
+/// ([`unreadable_headers`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeldMessage {
+    pub sequence: u64,
+    pub subject: String,
+    /// When the stream stored it, as [`Delivery::stored`].
+    pub stored: Option<i64>,
+    /// Its payload, and its headers as they are on the wire when it has any,
+    /// in base64: so the server gives them.
+    pub payload: String,
+    pub headers: Option<String>,
+}
+
+/// Why no delivery brings a message with these headers, as they are on the
+/// wire: the client cannot read them, or takes the message for an answer of
+/// the server's own. None for headers that it reads. These are the checks the
+/// client makes of what it receives, with its own types; a header's value
+/// passes them whatever it holds, as long as it is UTF-8.
+pub fn unreadable_headers(wire: &[u8]) -> Option<&'static str> {
+    let Ok(text) = std::str::from_utf8(wire) else {
+        return Some("they are not UTF-8");
+    };
+    let mut lines = text.lines().peekable();
+    let Some(version) = lines.next().and_then(|line| line.strip_prefix("NATS/1.0")).map(str::trim) else {
+        return Some("their first line does not begin with NATS/1.0");
+    };
+    let status = version.split_once(' ').map_or(version, |(status, _)| status.trim());
+    if !status.is_empty() && status.parse::<StatusCode>().ok() != Some(StatusCode::OK) {
+        return Some("their first line holds a status, as an answer of the server does");
+    }
+    while let Some(line) = lines.next() {
+        if line.is_empty() {
+            continue;
+        }
+        let Some((name, _)) = line.split_once(':') else {
+            return Some("one of their lines has no colon");
+        };
+        if name.parse::<HeaderName>().is_err() {
+            return Some("the name of one holds a space, or a character that is not ASCII");
+        }
+        // the value goes on over the lines that begin with a space
+        while lines.next_if(|line| line.starts_with(char::is_whitespace)).is_some() {}
+    }
+    None
+}
+
 /// What the stream answered a publish it stored.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Stored {
@@ -2269,6 +2327,74 @@ impl JetStream {
         })
     }
 
+    /// How many times the connection was made, the first one counted: it
+    /// moves on every reconnect. The server may then be another one, or the
+    /// same one back without its last writes.
+    pub fn connections(&self) -> u64 {
+        self.shared().link.epoch()
+    }
+
+    /// When the stream stored the message it holds at `sequence`, in
+    /// nanoseconds since 1970, as a delivery of it says
+    /// ([`Delivery::stored`]). None when it holds none there: it ends
+    /// before, or what it held there aged out or was deleted.
+    pub fn message_stored(&self, stream: &str, sequence: u64) -> Result<Option<i64>, String> {
+        let body = json!({"seq": sequence}).to_string();
+        match self.api_coded(format!("STREAM.MSG.GET.{stream}"), body.into()) {
+            Ok(reply) => reply["message"]["time"]
+                .as_str()
+                .and_then(crate::envelope::rfc3339_nanos)
+                .map(Some)
+                .ok_or_else(|| format!("the server does not say when it stored seq {sequence}")),
+            Err((Some(MESSAGE_NOT_FOUND), _)) => Ok(None),
+            Err((_, what)) => Err(what),
+        }
+    }
+
+    /// The first message of `subject`, which may hold wildcards, that the
+    /// stream holds at `from` or after it. None when it holds none.
+    pub fn next_message(&self, stream: &str, subject: &str, from: u64) -> Result<Option<HeldMessage>, String> {
+        let body = json!({"seq": from.max(1), "next_by_subj": subject}).to_string();
+        let reply = match self.api_coded(format!("STREAM.MSG.GET.{stream}"), body.into()) {
+            Ok(reply) => reply,
+            Err((Some(MESSAGE_NOT_FOUND), _)) => return Ok(None),
+            Err((_, what)) => return Err(what),
+        };
+        let message = &reply["message"];
+        let text = |field: &str| message[field].as_str().map(str::to_string);
+        Ok(Some(HeldMessage {
+            sequence: message["seq"].as_u64().ok_or("the server gives a message without its sequence")?,
+            subject: text("subject").unwrap_or_default(),
+            stored: message["time"].as_str().and_then(crate::envelope::rfc3339_nanos),
+            payload: text("data").unwrap_or_default(),
+            headers: text("hdrs"),
+        }))
+    }
+
+    /// The sequence after which the stream's messages were all stored later
+    /// than `nanos` (nanoseconds since 1970): the last one before the first
+    /// stored since, or the stream's end when none was. The server says it of
+    /// a consumer that starts at that time, made for the question under the
+    /// name `consumer` and deleted.
+    pub fn last_stored_by(&self, stream: &str, consumer: &str, nanos: i64) -> Result<u64, String> {
+        let since = nanos.saturating_add(1);
+        let secs = u64::try_from(since / 1_000_000_000).unwrap_or(0);
+        let start = format!("{}.{:09}Z", crate::clock::iso8601_utc(secs).trim_end_matches('Z'), since.rem_euclid(1_000_000_000));
+        let config = json!({
+            "durable_name": consumer,
+            "ack_policy": "explicit",
+            "deliver_policy": "by_start_time",
+            "opt_start_time": start,
+        });
+        let _ = self.delete_consumer(stream, consumer);
+        let body = json!({ "stream_name": stream, "config": config }).to_string();
+        let made = self.api(format!("CONSUMER.DURABLE.CREATE.{stream}.{consumer}"), body.into())?;
+        let _ = self.delete_consumer(stream, consumer);
+        made["delivered"]["stream_seq"]
+            .as_u64()
+            .ok_or_else(|| format!("the server does not say where a consumer that starts at {start} is"))
+    }
+
     pub fn delete_message(&self, stream: &str, sequence: u64) -> Result<(), String> {
         let body = json!({"seq": sequence}).to_string();
         self.api(format!("STREAM.MSG.DELETE.{stream}"), body.into())
@@ -2550,18 +2676,20 @@ impl JetStream {
         Ok(Kv { store, js: self.shared().js.clone() })
     }
 
-    /// Open an object bucket, creating it if it is not there. None if JetStream
-    /// is unavailable.
-    pub fn object_store(&self, bucket: &str) -> Option<Objects> {
-        let _ = self.add_stream(&StreamConfig {
+    /// Open an object bucket, creating it if it is not there.
+    pub fn object_store(&self, bucket: &str) -> Result<Objects, String> {
+        let made = self.add_stream(&StreamConfig {
             name: format!("OBJ_{bucket}"),
             subjects: vec![format!("$O.{bucket}.C.>"), format!("$O.{bucket}.M.>")],
             discard: Discard::New,
             allow_rollup: true,
             ..Default::default()
         });
-        let store = wait(self.shared().js.get_object_store(bucket)).ok()?;
-        Some(Objects { store })
+        match (wait(self.shared().js.get_object_store(bucket)), made) {
+            (Ok(store), _) => Ok(Objects { store, bucket: bucket.to_string(), js: self.clone() }),
+            (Err(e), Ok(_)) => Err(e.to_string()),
+            (Err(_), Err(why)) => Err(why),
+        }
     }
 }
 
@@ -3028,6 +3156,30 @@ pub struct ObjectEntry {
 #[derive(Clone)]
 pub struct Objects {
     store: object_store::ObjectStore,
+    bucket: String,
+    js: JetStream,
+}
+
+/// How long a read of a bucket waits for the next part of its answer.
+const NO_PROGRESS: Duration = Duration::from_secs(10);
+
+/// Why an object's bytes were not read.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Unread {
+    /// The bucket describes the object in `chunks` parts and holds `held` of
+    /// them: its bytes are gone, and no later read gives them.
+    Gone { held: u64, chunks: u64 },
+    /// The bus did not answer, or answered with an error.
+    Failed(String),
+}
+
+impl std::fmt::Display for Unread {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Unread::Gone { held, chunks } => write!(f, "its bytes are gone: the bucket holds {held} of its {chunks} parts"),
+            Unread::Failed(why) => write!(f, "{why}"),
+        }
+    }
 }
 
 impl Objects {
@@ -3053,9 +3205,9 @@ impl Objects {
     /// their bytes.
     pub fn list(&self) -> Result<Vec<ObjectEntry>, String> {
         wait(async {
-            let mut list = self.store.list().await.map_err(|e| e.to_string())?;
+            let mut list = in_time(self.store.list()).await?.map_err(|e| e.to_string())?;
             let mut all = Vec::new();
-            while let Some(info) = list.next().await {
+            while let Some(info) = in_time(list.next()).await? {
                 let info = info.map_err(|e| e.to_string())?;
                 all.push(ObjectEntry { name: info.name, metadata: info.metadata });
             }
@@ -3063,29 +3215,83 @@ impl Objects {
         })
     }
 
-    /// Delete the object `name`.
+    /// Delete the object `name`, its description then its bytes. The NATS
+    /// client's own delete keeps a description marked deleted for ever,
+    /// which every listing reads: this leaves nothing. Stopped between the
+    /// two, it leaves bytes that nothing names, never an object without them.
     pub fn delete(&self, name: &str) -> Result<(), String> {
-        wait(self.store.delete(name)).map_err(|e| e.to_string())
+        let info = wait(self.store.info(name)).map_err(|e| e.to_string())?;
+        self.purge(&format!("$O.{}.M.{}", self.bucket, base64_url(name.as_bytes())))?;
+        self.purge(&self.chunks_of(&info))
     }
 
-    /// The object's bytes, or `None` if there is no such object.
-    pub fn get(&self, name: &str) -> Result<Option<Vec<u8>>, String> {
+    fn purge(&self, subject: &str) -> Result<(), String> {
+        self.js
+            .api(format!("STREAM.PURGE.OBJ_{}", self.bucket), json!({"filter": subject}).to_string().into())
+            .map(|_| ())
+    }
+
+    /// The subject an object's bytes are stored under.
+    fn chunks_of(&self, info: &object_store::ObjectInfo) -> String {
+        format!("$O.{}.C.{}", self.bucket, info.nuid)
+    }
+
+    /// The object's bytes, or `None` if there is no such object. An object
+    /// whose bytes are gone is told from a bus that does not answer: the
+    /// description says in how many parts they are, and the stream how many
+    /// of them it holds.
+    pub fn get(&self, name: &str) -> Result<Option<Vec<u8>>, Unread> {
         use object_store::GetErrorKind;
         use tokio::io::AsyncReadExt;
+        let failed = |why: String| Unread::Failed(why);
+        let mut object = match wait(self.store.get(name)) {
+            Ok(object) => object,
+            Err(e) if e.kind() == GetErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(failed(e.to_string())),
+        };
+        let subject = self.chunks_of(&object.info);
+        let stream = self
+            .js
+            .api(format!("STREAM.INFO.OBJ_{}", self.bucket), json!({"subjects_filter": subject}).to_string().into())
+            .map_err(failed)?;
+        let held = stream["state"]["subjects"][&subject].as_u64().unwrap_or(0);
+        let chunks = object.info.chunks as u64;
+        if held < chunks {
+            // stored again since it was described: its bytes are others
+            let now = wait(self.store.info(name)).map_err(|e| failed(e.to_string()))?;
+            return Err(if now.nuid == object.info.nuid {
+                Unread::Gone { held, chunks }
+            } else {
+                failed("it was stored again as it was read".into())
+            });
+        }
         wait(async {
-            let mut object = match self.store.get(name).await {
-                Ok(object) => object,
-                Err(e) if e.kind() == GetErrorKind::NotFound => return Ok(None),
-                Err(e) => return Err(e.to_string()),
-            };
-            let mut bytes = Vec::new();
-            object
-                .read_to_end(&mut bytes)
-                .await
-                .map_err(|e| e.to_string())?;
+            let mut bytes = Vec::with_capacity(object.info.size);
+            while in_time(object.read_buf(&mut bytes)).await?.map_err(|e| e.to_string())? > 0 {}
             Ok(Some(bytes))
         })
+        .map_err(failed)
     }
+}
+
+/// `next`, the next part of an answer that comes in several, within
+/// [`NO_PROGRESS`].
+async fn in_time<F: Future>(next: F) -> Result<F::Output, String> {
+    timeout(NO_PROGRESS, next).await.map_err(|_| format!("no answer from the bus in {} s", NO_PROGRESS.as_secs()))
+}
+
+/// Base64 with the URL alphabet, padded: how a bucket writes an object's
+/// name in the subject of its description.
+fn base64_url(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut text = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for three in bytes.chunks(3) {
+        let bits = (0..3).fold(0u32, |bits, i| bits << 8 | u32::from(three.get(i).copied().unwrap_or(0)));
+        for i in 0..4 {
+            text.push(if i <= three.len() { ALPHABET[(bits >> (18 - 6 * i) & 63) as usize] as char } else { '=' });
+        }
+    }
+    text
 }
 
 #[cfg(test)]
@@ -3159,15 +3365,33 @@ mod tests {
     }
 
     #[test]
+    fn an_objects_name_is_written_as_the_bucket_writes_it() {
+        // the vectors of RFC 4648, then the two characters of the URL alphabet
+        for (bytes, text) in [
+            (&b""[..], ""),
+            (b"f", "Zg=="),
+            (b"fo", "Zm8="),
+            (b"foo", "Zm9v"),
+            (b"foob", "Zm9vYg=="),
+            (b"detect:seq/41-00ff", "ZGV0ZWN0OnNlcS80MS0wMGZm"),
+            (b"\xfb\xff\xbf", "-_-_"),
+        ] {
+            assert_eq!(base64_url(bytes), text);
+        }
+    }
+
+    #[test]
     fn an_ack_subject_gives_its_delivery() {
         let short = "$JS.ACK.VEJAS.flow_x.3.17.9.1793984542000000000.0";
         assert_eq!(
             parse_ack_subject(short),
             Some(Delivery {
                 delivered: 3,
+                number: 9,
                 stream_seq: 17,
                 replay_of: None,
                 stored: Some(1_793_984_542_000_000_000),
+                more: 0,
             })
         );
         let long = "$JS.ACK.dom.ACC.VEJAS.flow_x.2.41.9.1793984542000000001.5.token";
@@ -3175,9 +3399,11 @@ mod tests {
             parse_ack_subject(long),
             Some(Delivery {
                 delivered: 2,
+                number: 9,
                 stream_seq: 41,
                 replay_of: None,
                 stored: Some(1_793_984_542_000_000_001),
+                more: 5,
             })
         );
         // a time that is not a number says none, and the delivery stands
@@ -4504,6 +4730,148 @@ pub(crate) mod live {
         assert_eq!(names(&store), ["detect:other", "detect:seq/41-00ff"], "a deleted object is not listed");
         assert_eq!(store.get("detect:seq").unwrap(), None);
         assert_eq!(store.get("detect:seq/41-00ff").unwrap().as_deref(), Some(b"later".as_slice()));
+        // and nothing is left of it: a description and one part for each of the two others
+        assert_eq!(js.stream_state("OBJ_S").unwrap().messages, 4);
+    }
+
+    /// An object whose bytes are gone is said so at once, and one the bucket
+    /// does not hold is none.
+    #[test]
+    #[ignore]
+    fn objects_whose_bytes_are_gone_are_told_from_those_that_are_there() {
+        let server = Server::start();
+        let js = connect(&server.url()).unwrap().jetstream();
+        let store = js.object_store("S").unwrap();
+        let big: Vec<u8> = (0..300_000u32).map(|i| i as u8).collect();
+        store.put("detect:seq", &big).unwrap();
+        store.put("detect:none", b"").unwrap();
+        assert_eq!(store.get("detect:none").unwrap().as_deref(), Some(&b""[..]), "stored with no byte");
+        let info = wait(store.store.info("detect:seq")).unwrap();
+        assert!(info.chunks > 1, "{} parts", info.chunks);
+        // one part of several, then all of them
+        let first = js.stream_state("OBJ_S").unwrap().first_seq;
+        js.delete_message("OBJ_S", first).unwrap();
+        let chunks = info.chunks as u64;
+        assert_eq!(store.get("detect:seq"), Err(Unread::Gone { held: chunks - 1, chunks }));
+        store.purge(&store.chunks_of(&info)).unwrap();
+        let asked = Instant::now();
+        assert_eq!(store.get("detect:seq"), Err(Unread::Gone { held: 0, chunks }));
+        assert!(asked.elapsed() < NO_PROGRESS, "known at once");
+        assert_eq!(store.list().unwrap().len(), 2, "it is still described");
+        store.delete("detect:seq").unwrap();
+        assert_eq!(store.get("detect:seq"), Ok(None));
+        assert_eq!(store.list().unwrap().len(), 1);
+    }
+
+    /// Headers another client can write, and whether this one takes in a
+    /// message with them: `unreadable_headers` says of each what it does.
+    #[test]
+    #[ignore]
+    fn a_consumer_brings_no_message_whose_headers_the_client_cannot_read() {
+        use std::io::{Read, Write};
+        let server = Server::start();
+        let js = connect(&server.url()).unwrap().jetstream();
+        js.add_stream(&StreamConfig { name: "T".into(), subjects: vec!["t.>".into()], ..Default::default() }).unwrap();
+        // a producer that checks nothing of what it writes
+        let mut out = std::net::TcpStream::connect(("127.0.0.1", server.port())).unwrap();
+        out.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        out.write_all(b"CONNECT {\"headers\":true,\"verbose\":false}\r\n").unwrap();
+        let mut put = |headers: &[u8], body: &[u8]| {
+            let mut wire = format!("HPUB t.in {} {}\r\n", headers.len(), headers.len() + body.len()).into_bytes();
+            wire.extend([headers, body, b"\r\nPING\r\n"].concat());
+            out.write_all(&wire).unwrap();
+            let mut said = Vec::new();
+            while !said.ends_with(b"PONG\r\n") {
+                let mut some = [0u8; 4096];
+                let n = out.read(&mut some).unwrap();
+                assert!(n > 0, "the server ends the producer's connection");
+                said.extend(&some[..n]);
+            }
+        };
+        for (headers, reads) in [
+            (&b"NATS/1.0\r\nSource: web1\r\n\r\n"[..], true),
+            ("NATS/1.0\r\nSource: caf\u{e9}\r\n\r\n".as_bytes(), true),
+            (b"NATS/1.0\r\nSource: a\rb\tc\x01\r\nSource:\r\n\r\n", true),
+            (b"NATS/1.0\r\nSource: web1,\r\n  web2\r\n: none\r\n\r\n", true),
+            (b"NATS/1.0 200 OK\r\nSource: web1\r\n\r\n", true),
+            (b"NATS/1.0\r\nSource: caf\xe9\r\n\r\n", false),
+            (b"NATS/1.0\r\nSource Host: web1\r\n\r\n", false),
+            ("NATS/1.0\r\nH\u{f4}te: web1\r\n\r\n".as_bytes(), false),
+            (b"NATS/1.0\r\nweb1\r\n\r\n", false),
+            (b"NATS/1.0 503\r\n\r\n", false),
+            (b"NATS/1.0 many\r\n\r\n", false),
+        ] {
+            let shown = String::from_utf8_lossy(headers);
+            assert_eq!(unreadable_headers(headers).is_none(), reads, "{shown:?}");
+            js.purge_stream("T").unwrap();
+            put(headers, b"odd");
+            // stored, so what the server was given before is too
+            js.publish("t.in", "next").unwrap();
+            let held = js.next_message("T", "t.in", 1).unwrap().unwrap();
+            assert_eq!((held.payload.as_str(), held.headers.is_some()), ("b2Rk", true), "{shown:?}");
+            let _ = js.delete_consumer("T", "k");
+            js.create_pull_consumer("T", "k", &["t.in".to_string()], Duration::from_secs(30), None).unwrap();
+            let puller = js.pull_durable("T", "k", Some("t.in")).unwrap();
+            // a later pull brings what is behind a message that does not come
+            let mut came: Vec<Bytes> = Vec::new();
+            let start = Instant::now();
+            while !came.iter().any(|body| body == "next") && start.elapsed() < Duration::from_secs(10) {
+                came.extend(puller.round_of(1).into_iter().flatten().map(|m| m.data));
+            }
+            let want: &[&str] = if reads { &["odd", "next"] } else { &["next"] };
+            assert_eq!(came, want, "{shown:?}");
+        }
+    }
+
+    /// What a unit with state asks of the stream where it stands: when the
+    /// message there was stored, as its delivery said, and where what was
+    /// stored since begins.
+    #[test]
+    #[ignore]
+    fn a_consumer_and_the_stream_say_when_a_message_was_stored() {
+        let server = Server::start();
+        let js = connect(&server.url()).unwrap().jetstream();
+        js.add_stream(&StreamConfig { name: "T".into(), subjects: vec!["t.>".into()], ..Default::default() }).unwrap();
+        // an empty stream holds no message at its first sequence: an answer, no error
+        let ends = || js.stream_state("T").map(|st| (st.first_seq, st.last_seq, st.messages)).unwrap();
+        assert_eq!((js.message_stored("T", 1), ends()), (Ok(None), (0, 0, 0)));
+        js.purge_stream("T").unwrap();
+        assert_eq!((js.message_stored("T", 1), ends()), (Ok(None), (1, 0, 0)), "purged while empty");
+        for i in 0..6 {
+            js.publish("t.in", i.to_string()).unwrap();
+        }
+        js.create_pull_consumer("T", "k", &["t.in".to_string()], Duration::from_secs(30), None).unwrap();
+        let puller = js.pull_durable("T", "k", Some("t.in")).unwrap();
+        let mut got: Vec<Message> = Vec::new();
+        let start = Instant::now();
+        while got.len() < 6 && start.elapsed() < Duration::from_secs(5) {
+            got.extend(puller.round().unwrap());
+        }
+        let said: Vec<Delivery> = got.iter().filter_map(Message::delivery).collect();
+        assert_eq!(said.iter().map(|d| d.number).collect::<Vec<_>>(), [1, 2, 3, 4, 5, 6]);
+        for d in &said {
+            assert_eq!(js.message_stored("T", d.stream_seq).unwrap(), d.stored, "seq {}", d.stream_seq);
+            assert_eq!(js.last_stored_by("T", "ask", d.stored.unwrap()).unwrap(), d.stream_seq);
+        }
+        assert_eq!(js.last_stored_by("T", "ask", said[2].stored.unwrap() - 1).unwrap(), 2);
+        assert_eq!(js.last_stored_by("T", "ask", said[5].stored.unwrap() + 3_600_000_000_000).unwrap(), 6, "past the end: the end");
+        // the next message, by its subject: of the wildcard, of the name, of none
+        let next = |subject: &str, from| js.next_message("T", subject, from).unwrap().map(|m| (m.sequence, m.stored, m.payload, m.headers));
+        assert_eq!(next("t.>", 3), Some((3, said[2].stored, "Mg==".into(), None)));
+        assert_eq!(next("t.in", 0).map(|m| m.0), Some(1));
+        assert_eq!((next("t.other", 1), next("t.in", 7)), (None, None));
+        assert!(js.next_message("nowhere", "t.in", 1).is_err());
+        js.delete_message("T", 4).unwrap();
+        assert_eq!(js.message_stored("T", 4).unwrap(), None, "deleted");
+        assert_eq!(next("t.in", 4).map(|m| m.0), Some(5), "past the one deleted");
+        assert_eq!(js.message_stored("T", 7).unwrap(), None, "past the end");
+        assert!(js.message_stored("nowhere", 1).is_err());
+        assert_eq!(js.consumers("T").unwrap().len(), 1, "the one made to ask is gone");
+        // a purge takes the messages and keeps the sequences
+        assert_eq!(js.purge_stream("T").unwrap(), 5);
+        assert_eq!((js.message_stored("T", 1), js.message_stored("T", 6), ends()), (Ok(None), Ok(None), (7, 6, 0)));
+        assert_eq!(js.last_stored_by("T", "ask", said[2].stored.unwrap()).unwrap(), 6, "nothing was stored since: the end");
+        assert_eq!(js.connections(), 1);
     }
 
     #[test]

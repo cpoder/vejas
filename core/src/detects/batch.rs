@@ -1,5 +1,5 @@
 //! A batch: each of its messages is fed to the engine, their alerts are
-//! confirmed, the messages are acked, and a snapshot is taken when one is due.
+//! confirmed, and the messages are acked.
 
 use super::*;
 
@@ -17,12 +17,10 @@ pub(super) fn feed(
     losses: &mut LossWatch,
     guard: &mut PanicGuard,
 ) -> Result<Option<Ended>, String> {
-    let Attempt { handle, js, subj_root, stem, version, sources, stateful, lease, store, .. } = *unit;
-    let Settings { snapshot_every, snapshot_every_acks, .. } = *unit.settings;
-    let Begun { consumer, stream_created, .. } = begun;
-    let stream_created = *stream_created;
+    let Attempt { handle, js, stream, subj_root, stem, version, sources, stateful, lease, .. } = *unit;
+    let consumer = &begun.consumer;
     let lease_lost = || lease.as_ref().is_some_and(|held| held.lost());
-    let mut to_ack: Vec<(bus::Message, u64)> = Vec::new();
+    let mut to_ack: Vec<bus::Message> = Vec::new();
     // The runs that alerted, recorded once their alerts are confirmed.
     let mut alerted: Vec<Alerted> = Vec::new();
     for msg in batch {
@@ -36,22 +34,22 @@ pub(super) fn feed(
         }
         let mark = MessageMark::of(&msg);
         let seq = mark.seq;
+        // A copy, of an ack lost or late: the engine of a program
+        // with state took the message in, so it is acked and not fed.
+        // One whose dead letter waits for the queue is not acked: its
+        // letter is all that keeps it.
+        if stateful && at.stand.has(mark) {
+            if !at.letters.has(mark) {
+                to_ack.push(msg);
+            }
+            continue;
+        }
         // A dead letter no snapshot stands for yet, replayed
         // after a restart: acked, and not fed again, however
         // many messages panicked since (ADR-0015, Amendment D).
         if guard.skips(mark) {
-            to_ack.push((msg, seq));
-            continue;
-        }
-        // A second delivery, of an ack lost or late: the engine of
-        // a program with state took the message in, its consumer
-        // being made at this start, so it is acked and not fed.
-        // One nak'd when its dead letter failed was never taken in.
-        if stateful
-            && msg.delivery().is_some_and(|d| d.delivered > 1)
-            && !at.retrying.contains(&mark)
-        {
-            to_ack.push((msg, seq));
+            at.take(mark);
+            to_ack.push(msg);
             continue;
         }
         // The consumer's filters are the `.from()` subjects, so one
@@ -117,30 +115,35 @@ pub(super) fn feed(
             guard.passed(mark);
         }
         losses.report(&handle.spec.name, &program, &js, &subj_root);
+        // The engine took it in, or it is a dead letter: either way the
+        // unit stands past it, once this batch is settled.
+        at.take(mark);
         match fed {
             Err(varpulis_engine::Error::Event(e)) => {
-                not_an_event(unit, begun, &msg, mark, e, &hop, &carried, observing, start_nanos, at, guard);
+                not_an_event(unit, begun, msg, mark, e, &hop, &carried, observing, start_nanos, at, guard);
             }
             Err(e) => {
-                engine_failed(unit, begun, &msg, mark, e, &hop, &carried, observing, start_nanos, t0, guard)?;
-                to_ack.push((msg, seq));
+                engine_failed(unit, begun, msg, mark, e, &hop, &carried, observing, start_nanos, t0, at, guard);
             }
             Ok(emits) => {
                 // a run passed: no dead letter in a row stands
                 guard.message.ran();
                 let first = outbox.held();
-                let (subjects, parked) = match hold_alerts(outbox, &emits, &subj_root, &stem, &carried) {
-                    Ok(subjects) => (subjects, Vec::new()),
+                let mut ids = AlertIds::of(&msg, stream, &handle.spec.name).filter(|_| !emits.is_empty());
+                let (held, parked) = match hold_alerts(outbox, &emits, &subj_root, &stem, &carried, ids.as_mut()) {
+                    Ok(held) => (held, Vec::new()),
                     Err(error) => {
                         park_run(&js, &handle.spec.name, &emits, &subj_root, &stem, &error, &version, &carried)?;
-                        (Vec::new(), vec![error])
+                        (Default::default(), vec![error])
                     }
                 };
                 alerted.push(Alerted {
                     emits: first..outbox.held(),
                     msg,
-                    seq,
-                    subjects,
+                    subjects: held.subjects,
+                    ids: ids.map(|ids| ids.message),
+                    numbers: held.numbers,
+                    hashes: held.hashes,
                     parked,
                     hop,
                     start_nanos,
@@ -150,30 +153,7 @@ pub(super) fn feed(
             }
         }
     }
-    settle(unit, alerted, to_ack, round_t0, outbox, at)?;
-    if let Some(store) = &store {
-        if snapshot_due(
-            at.acks_since_snapshot > 0 || (at.timers_moved && at.position_known),
-            at.acks_since_snapshot,
-            !at.retrying.is_empty(),
-            at.last_snapshot.elapsed(),
-            snapshot_every_acks,
-            snapshot_every,
-        ) {
-            match snapshot_unit(store, &handle.spec.name, &version, stream_created, &program, at.acked_max) {
-                Ok(()) => {
-                    at.acks_since_snapshot = 0;
-                    at.timers_moved = false;
-                    at.last_snapshot = Instant::now();
-                    guard.snapshot_at(at.acked_max);
-                }
-                Err(e) => eprintln!(
-                    "[vejas] {}: snapshot: {e} (the next batch tries again)",
-                    handle.spec.name
-                ),
-            }
-        }
-    }
+    settle(unit, alerted, to_ack, round_t0, outbox)?;
     Ok(None)
 }
 
@@ -230,8 +210,7 @@ fn letter_of_a_panic(
     guard: &mut PanicGuard,
 ) -> Result<(), String> {
     let Attempt { handle, js, stream, version, code_file, store, .. } = *unit;
-    let Begun { consumer, stream_created, .. } = begun;
-    let stream_created = *stream_created;
+    let consumer = &begun.consumer;
     let seq = mark.seq;
     let err = format!("the engine panicked on it {panics} times: {}", guard.text_of(seq));
     // Its run is counted failed once, as its letter is
@@ -260,22 +239,14 @@ fn letter_of_a_panic(
     record_trace(&handle.spec.name, &msg.subject, false, Some(format!("{err} — dead-lettered")),
         vec![], connectors::trace_preview(&msg.data), None, Some(&hop), msg.delivery());
     set_state(&handle, |st| st.last_error = Some(err));
-    at.acked_max = at.acked_max.max(seq);
-    at.position_known = true;
     // its ack, below, is one a snapshot has to stand for
-    at.acks_since_snapshot += 1;
+    at.take(mark);
     if store.is_some() {
         guard.lettered(mark, false);
     }
-    if let (Some(store), true) = (&store, at.retrying.is_empty()) {
-        match snapshot_unit(store, &handle.spec.name, &version, stream_created, &program, at.acked_max) {
-            Ok(()) => {
-                at.acks_since_snapshot = 0;
-                at.timers_moved = false;
-                at.last_snapshot = Instant::now();
-                guard.snapshot_at(at.acked_max);
-            }
-            Err(e) => eprintln!("[vejas] {}: snapshot after a dead letter: {e}", handle.spec.name),
+    if at.letters.is_empty() {
+        if let Err(e) = at.snapshot(unit, begun, program, guard) {
+            eprintln!("[vejas] {}: snapshot after a dead letter: {e}", handle.spec.name);
         }
     }
     let _ = msg.ack();
@@ -303,54 +274,23 @@ fn snapshot_before(
     program: &varpulis_engine::Program,
     guard: &mut PanicGuard,
 ) -> Result<Option<Ended>, String> {
-    let Attempt { handle, js, stream, version, lease, store, reader_waits, .. } = *unit;
-    let Begun { consumer, stream_created, .. } = begun;
-    let stream_created = *stream_created;
+    let Attempt { handle, lease, store, reader_waits, .. } = *unit;
     let lease_lost = || lease.as_ref().is_some_and(|held| held.lost());
-    if let Some(store) = &store {
+    if store.is_some() {
         let mut tries: u32 = 0;
         let mut pause = Duration::from_secs(1);
         let waited = Instant::now();
         let before = handle.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).last_error.clone();
         loop {
-            for (s, h) in std::mem::take(&mut at.held) {
-                let id = letter_id(&handle.spec.name, &version, &stream, s);
-                match letter_once(&js, &handle.spec.name, &h.subject, h.attempts, &h.err, &h.payload, &version, Some(&h.carried), h.message, &consumer, &h.envelope, &id) {
-                    Ok(stored) => {
-                        if stored {
-                            metrics::inc_dead_letter(&handle.spec.name);
-                        }
-                        // Written: a snapshot can stand for it, and the
-                        // delivery its nak asked for is acked, not fed.
-                        at.retrying.remove(&s);
-                        guard.lettered(s, false);
-                        at.acked_max = at.acked_max.max(s.seq);
-                        at.position_known = true;
-                        at.acks_since_snapshot += 1;
-                    }
-                    Err(_) => {
-                        at.held.insert(s, h);
-                    }
+            let blocked = match at.letters.write(unit, begun, guard) {
+                Err(refusal) => Some(format!(
+                    "the dead letter queue refuses the letter of {} message(s) before it: {refusal}",
+                    at.letters.len()
+                )),
+                Ok(()) if at.owed() => {
+                    at.snapshot(unit, begun, program, guard).err().map(|e| format!("the snapshot failed: {e}"))
                 }
-            }
-            let blocked = if !at.retrying.is_empty() {
-                Some(format!(
-                    "the dead letter queue refuses the letter of {} message(s) before it",
-                    at.retrying.len()
-                ))
-            } else if at.acks_since_snapshot > 0 || (at.timers_moved && at.position_known) {
-                match snapshot_unit(store, &handle.spec.name, &version, stream_created, &program, at.acked_max) {
-                    Ok(()) => {
-                        at.acks_since_snapshot = 0;
-                        at.timers_moved = false;
-                        at.last_snapshot = Instant::now();
-                        guard.snapshot_at(at.acked_max);
-                        None
-                    }
-                    Err(e) => Some(format!("the snapshot failed: {e}")),
-                }
-            } else {
-                None
+                Ok(()) => None,
             };
             let Some(why) = blocked else { break };
             tries += 1;
@@ -399,14 +339,64 @@ fn snapshot_before(
     Ok(None)
 }
 
-/// Not an event: permanent poison. Dead-letter it
-/// (ADR-0015), publish before ack, nak if the DLQ
-/// write fails.
+/// The dead letter of a message the unit does not take in again, then its
+/// ack: publish before ack. One the queue refuses is tried again, 1 s later,
+/// then 2, 4 and so on up to 30. A unit with state goes on past the message
+/// and keeps the letter ([`Letters`]). A stateless one gives the message back
+/// for that long: it comes back to it, or to another instance.
+fn letter(
+    unit: &Attempt,
+    begun: &Begun,
+    msg: bus::Message,
+    mark: MessageMark,
+    err: &str,
+    carried: &trace::Context,
+    taken_in: bool,
+    at: &mut Books,
+    guard: &mut PanicGuard,
+) -> bool {
+    let Attempt { handle, js, stream, version, stateful, store, .. } = *unit;
+    let name = &handle.spec.name;
+    let delivered = msg.delivery().map_or(1, |d| d.delivered);
+    // Others wait for the queue: it takes them in the stream's order.
+    if !at.letters.is_empty() {
+        at.letters.keep(mark, msg, err.to_string(), carried.clone(), taken_in);
+        return false;
+    }
+    let written = letter_once(js, name, &msg.subject, delivered, err, &msg.data, version, Some(carried), msg.delivery().map(|d| d.message()), &begun.consumer, &msg.envelope(), &letter_id(name, version, stream, mark));
+    match written {
+        Ok(stored) => {
+            if stored {
+                metrics::inc_dead_letter(name);
+            }
+            if store.is_some() {
+                guard.lettered(mark, taken_in);
+            }
+            let _ = msg.ack();
+            true
+        }
+        Err(refusal) if stateful => {
+            at.letters.keep(mark, msg, err.to_string(), carried.clone(), taken_in);
+            at.letters.say(unit, &refusal);
+            false
+        }
+        Err(refusal) => {
+            let pause = refusal_pause(u32::try_from(delivered).unwrap_or(u32::MAX));
+            let said = format!("{err}, and its dead letter failed: {refusal}; it is tried again in {} s", pause.as_secs());
+            eprintln!("[vejas] {name}: stream seq {}: {said}", mark.seq);
+            set_state(handle, |st| st.last_error = Some(said));
+            let _ = msg.nak_after(pause);
+            false
+        }
+    }
+}
+
+/// Not an event: permanent poison, a dead letter (ADR-0015).
 #[allow(clippy::too_many_arguments)]
 fn not_an_event(
     unit: &Attempt,
     begun: &Begun,
-    msg: &bus::Message,
+    msg: bus::Message,
     mark: MessageMark,
     e: String,
     hop: &trace::Hop,
@@ -416,53 +406,16 @@ fn not_an_event(
     at: &mut Books,
     guard: &mut PanicGuard,
 ) {
-    let Attempt { handle, js, stream, version, code_file, store, .. } = *unit;
-    let Begun { consumer, .. } = begun;
-    let seq = mark.seq;
+    let Attempt { handle, version, code_file, .. } = *unit;
     let err = format!("bad payload: {e}");
     eprintln!("[vejas] {}: {err}", handle.spec.name);
-    let delivered =
-        msg.delivery().map(|i| i.delivered).unwrap_or(1);
     metrics::observe(&handle.spec.name, false, 0, 0.0);
-    let dead = letter_once(&js, &handle.spec.name, &msg.subject, delivered, &err, &msg.data, &version, Some(&carried), msg.delivery().map(|d| d.message()), &consumer, &msg.envelope(), &letter_id(&handle.spec.name, &version, &stream, mark));
-    match &dead {
-        Ok(stored) => {
-            if *stored {
-                metrics::inc_dead_letter(&handle.spec.name);
-            }
-            let _ = msg.ack();
-            at.retrying.remove(&mark);
-            at.held.remove(&mark);
-            if store.is_some() {
-                guard.lettered(mark, false);
-            }
-            // acked: a snapshot can stand for it
-            at.acked_max = at.acked_max.max(seq);
-            at.position_known = true;
-            at.acks_since_snapshot += 1;
-        }
-        Err(_) => {
-            let _ = msg.nak();
-            at.retrying.insert(mark);
-            if store.is_some() {
-                at.held.insert(mark, HeldLetter {
-                    subject: msg.subject.clone(),
-                    payload: msg.data.to_vec(),
-                    envelope: msg.envelope(),
-                    message: msg.delivery().map(|d| d.message()),
-                    attempts: delivered,
-                    err: err.clone(),
-                    carried: carried.clone(),
-                });
-            }
-        }
-    }
-    if observing {
-        let span = hop_span(&hop, &handle.spec.name, &code_file, &msg, &version, None, start_nanos);
-        record::end(
-            if dead.is_ok() { span.attr("vejas.dlq", true) } else { span }.failed(err),
-            record::Extras::new().input(&msg.data),
-        );
+    let span = observing.then(|| {
+        (hop_span(&hop, &handle.spec.name, &code_file, &msg, &version, None, start_nanos), record::Extras::new().input(&msg.data))
+    });
+    let dead = letter(unit, begun, msg, mark, &err, carried, false, at, guard);
+    if let Some((span, extras)) = span {
+        record::end(if dead { span.attr("vejas.dlq", true) } else { span }.failed(err), extras);
     }
 }
 
@@ -474,7 +427,7 @@ fn not_an_event(
 fn engine_failed(
     unit: &Attempt,
     begun: &Begun,
-    msg: &bus::Message,
+    msg: bus::Message,
     mark: MessageMark,
     e: varpulis_engine::Error,
     hop: &trace::Hop,
@@ -482,47 +435,37 @@ fn engine_failed(
     observing: bool,
     start_nanos: u128,
     t0: Instant,
+    at: &mut Books,
     guard: &mut PanicGuard,
-) -> Result<(), String> {
-    let Attempt { handle, js, stream, version, code_file, store, .. } = *unit;
-    let Begun { consumer, .. } = begun;
+) {
+    let Attempt { handle, version, code_file, .. } = *unit;
     let err = e.to_string();
     eprintln!("[vejas] {}: {err}", handle.spec.name);
     metrics::observe(&handle.spec.name, false, 0, t0.elapsed().as_secs_f64());
-    let delivered = msg.delivery().map(|i| i.delivered).unwrap_or(1);
-    // A replay feeds it again, so that the state rebuilt
-    // holds it as the state before did; its letter is
-    // written once.
-    let stored = if guard.was_lettered(mark) {
-        false
-    } else {
-        letter_once(&js, &handle.spec.name, &msg.subject, delivered, &err, &msg.data, &version, Some(&carried), msg.delivery().map(|d| d.message()), &consumer, &msg.envelope(), &letter_id(&handle.spec.name, &version, &stream, mark))
-            .map_err(|de| format!("{err}, and its dead letter failed: {de}"))?
-    };
-    if stored {
-        metrics::inc_dead_letter(&handle.spec.name);
-    }
-    if store.is_some() {
-        guard.lettered(mark, true);
-    }
     if observing {
         let span = hop_span(&hop, &handle.spec.name, &code_file, &msg, &version, None, start_nanos);
         record::end(span.attr("vejas.dlq", true).failed(err.clone()), record::Extras::new().input(&msg.data));
     }
     record_trace(&handle.spec.name, &msg.subject, false, Some(format!("{err} — dead-lettered at once: the engine has taken it in")),
         vec![], connectors::trace_preview(&msg.data), None, Some(&hop), msg.delivery());
-    set_state(&handle, |st| st.last_error = Some(err));
-    Ok(())
+    set_state(&handle, |st| st.last_error = Some(err.clone()));
+    // A replay feeds it again, so that the state rebuilt
+    // holds it as the state before did; its letter is
+    // written once.
+    if guard.was_lettered(mark) {
+        let _ = msg.ack();
+        return;
+    }
+    letter(unit, begun, msg, mark, &err, carried, true, at, guard);
 }
 
 /// Confirm the alerts of a batch, record its runs, and ack its messages.
 fn settle(
     unit: &Attempt,
     alerted: Vec<Alerted>,
-    mut to_ack: Vec<(bus::Message, u64)>,
+    mut to_ack: Vec<bus::Message>,
     round_t0: Instant,
     outbox: &mut bus::Batch,
-    at: &mut Books,
 ) -> Result<(), String> {
     let Attempt { handle, nc, js, version, code_file, .. } = *unit;
     let processed_at = Instant::now();
@@ -530,8 +473,8 @@ fn settle(
     let confirmed = confirm_alerts(outbox, &js, &handle.spec.name, &version, |index| {
         alerted.iter().find(|a| a.emits.contains(&index)).map(|a| a.hop.context())
     });
-    let refused = match confirmed {
-        Ok(refused) => refused,
+    let Confirmed { parked: refused, duplicates } = match confirmed {
+        Ok(confirmed) => confirmed,
         Err(e) => {
             for a in &alerted {
                 if a.observing {
@@ -551,10 +494,22 @@ fn settle(
         let stored = (a.subjects.len() - (lost.len() - held_back)) as u64;
         metrics::observe(&handle.spec.name, lost.is_empty(), stored, a.secs);
         let said = lost.first().map(|e| format!("{e} — the alert is a dead letter"));
-        if a.observing && (a.hop.sampled || said.is_some()) {
+        // Those the stream held already: an earlier run of the message
+        // raised them. In the record, sampled or not, as a flow's are.
+        let copies: Vec<usize> = duplicates.iter().filter(|i| a.emits.contains(i)).map(|i| i - a.emits.start).collect();
+        if a.observing && (a.hop.sampled || said.is_some() || !copies.is_empty()) {
             let span = hop_span(&a.hop, &handle.spec.name, &code_file, &a.msg, &version, None, a.start_nanos)
                 .attr("vejas.emits", stored);
-            let extras = record::Extras::new().emits(a.subjects.clone()).input(&a.msg.data);
+            let span = if copies.is_empty() { span } else { span.attr("vejas.emit.duplicates", copies.len() as i64) };
+            let options = a.ids.map(|ids| record::EmitOptions {
+                ids: Some(ids),
+                numbers: a.numbers,
+                hashes: a.hashes,
+                duplicates: copies,
+                count: a.subjects.len(),
+                options: Vec::new(),
+            });
+            let extras = record::Extras::new().emits(a.subjects.clone()).input(&a.msg.data).options(options);
             match &said {
                 None => record::end(span, extras),
                 Some(e) => record::end(span.attr("vejas.dlq", true).failed(e.clone()), extras),
@@ -565,18 +520,9 @@ fn settle(
         }
         record_trace(&handle.spec.name, &a.msg.subject, said.is_none(), said, a.subjects,
             connectors::trace_preview(&a.msg.data), None, Some(&a.hop), a.msg.delivery());
-        to_ack.push((a.msg, a.seq));
+        to_ack.push(a.msg);
     }
-    let _ = nc.ack_all(to_ack.iter().map(|(m, _)| m));
-    for (m, seq) in &to_ack {
-        let mark = MessageMark::of(m);
-        at.retrying.remove(&mark);
-        at.held.remove(&mark);
-        at.acked_max = at.acked_max.max(*seq);
-        // a sequence acked is a position a snapshot can stand for
-        at.position_known = true;
-    }
-    at.acks_since_snapshot += to_ack.len() as u64;
+    let _ = nc.ack_all(&to_ack);
     metrics::observe_round(
         &handle.spec.name,
         0.0,
