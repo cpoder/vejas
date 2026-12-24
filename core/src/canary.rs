@@ -407,7 +407,7 @@ pub(crate) fn canary_start(root: &Path, file: &str, candidate_src: &str) -> Resu
     let (root, pkg, path, rel_t, store_t, flow) = (root.to_path_buf(), pkg, path.clone(), rel, store, unit.clone());
     let (ended, why) = (running.clone(), stop_reason.clone());
     let follow = move || {
-        let stream = env::var("VEJAS_STREAM").unwrap_or_else(|_| "VEJAS".into());
+        let stream = vejas_connector::names::here().stream.clone();
         // Only the live tail, and never acked: read-only.
         let cfg = bus::EphemeralConfig {
             filter: &subject,

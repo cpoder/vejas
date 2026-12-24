@@ -144,7 +144,7 @@ pub(super) fn attempt(handle: &Arc<Handle>, root: &Path, settings: &Settings, gu
     // it starts once the store opens.
     let store = if stateful {
         let objects = connectors::open_state_store(&js).map_err(|e| {
-            let store = connectors::DETECT_STATE_BUCKET;
+            let store = &vejas_connector::names::here().detect_state;
             let subjects = format!("$JS.API.STREAM.INFO.OBJ_{store}, and to $JS.API.STREAM.CREATE.OBJ_{store} to make it");
             unanswered(&format!("its snapshot store {store} does not open"), &e, &subjects)
         })?;

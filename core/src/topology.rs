@@ -98,7 +98,7 @@ pub(crate) fn kafka_topology(k: &metrics::Kafka, me: &str, public: bool) -> Valu
 /// Connector instances (manifests), for the graph: name, driver, kind, in/out.
 pub(crate) fn connector_graph(root: &Path) -> Vec<Value> {
     let mut out = Vec::new();
-    let subj_root = env::var("VEJAS_SUBJECT_ROOT").unwrap_or_else(|_| "vx".into());
+    let subj_root = vejas_connector::names::here().root.clone();
     let scan = |dir: PathBuf, list: &mut Vec<Value>| {
         let Ok(entries) = fs::read_dir(&dir) else { return };
         for e in entries.flatten() {

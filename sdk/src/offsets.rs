@@ -1,6 +1,6 @@
 //! Offset resume for exec stream sources (ADR-0011/0021).
 
-use crate::bus;
+use crate::{bus, carry, names};
 
 //
 // A generic resumption seam for exec stream sources whose remote has an offset
@@ -10,14 +10,16 @@ use crate::bus;
 // crash re-consumes from the last committed offset — at-least-once, our model,
 // not the remote's opaque consumer-group rebalancing).
 
-pub const OFFSET_BUCKET: &str = "VEJAS_OFFSETS";
-
 pub fn open_offset_store(js: &bus::JetStream) -> Option<bus::Kv> {
-    js.key_value(&bus::KvConfig {
-        bucket: OFFSET_BUCKET.to_string(),
-        history: 1,
-        ..Default::default()
-    })
+    let bucket = &names::here().offsets;
+    let store = js.key_value(&bus::KvConfig { bucket: bucket.clone(), history: 1, ..Default::default() })?;
+    match carry::kv(js, &store, bucket) {
+        Ok(()) => Some(store),
+        Err(why) => {
+            eprintln!("[vejas] {bucket} is not filled yet: {why}");
+            None
+        }
+    }
 }
 
 pub fn offset_get(store: &bus::Kv, key: &str) -> Option<String> {

@@ -34,7 +34,7 @@ pub fn start(registry: Registry, root: PathBuf) {
 
 fn supervise(registry: Registry, root: PathBuf, tenant: String) {
     let url = env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into());
-    let subj_root = env::var("VEJAS_SUBJECT_ROOT").unwrap_or_else(|_| "vx".into());
+    let subj_root = vejas_connector::names::here().root.clone();
     // Control subjects live under their OWN root, outside the persisted data
     // root: a JetStream stream capturing the command subject answers requests
     // with its pub-ack before the runtime can — found live. Never bind a

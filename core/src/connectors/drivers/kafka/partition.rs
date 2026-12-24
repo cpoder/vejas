@@ -377,7 +377,8 @@ pub(super) async fn run(unit: Arc<Unit>, held: Held, mut stop: watch::Receiver<b
 /// does not step past the batch by itself, so the line says how to go on.
 fn stopped_below(next: i64, high_watermark: i64, key: &str) -> String {
     format!(
-        "stopped at offset {next}, below its high watermark {high_watermark}: the broker answers from a batch before it, one it cannot read and dead-lettered, and sends nothing from {next} on, even at the largest fetch. The partition stays there. To go on, stop the unit, set {key} in VEJAS_OFFSETS to the first offset after that batch (the first offset of the partition's next segment on the broker), and start the unit again"
+        "stopped at offset {next}, below its high watermark {high_watermark}: the broker answers from a batch before it, one it cannot read and dead-lettered, and sends nothing from {next} on, even at the largest fetch. The partition stays there. To go on, stop the unit, set {key} in {} to the first offset after that batch (the first offset of the partition's next segment on the broker), and start the unit again",
+        vejas_connector::names::here().offsets
     )
 }
 
