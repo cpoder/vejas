@@ -166,13 +166,15 @@ their metadata names, and its durable) and notes where each acked. It
 makes its own, renews the key once more (`Lease::fence`), then deletes the
 others. What it deletes it listed before that renewal, when no holding
 after its own had made a consumer: a holder that stalls past its lease
-between the renewal and the deletes deletes none of the next holder's. A
-consumer a holder reads that goes all the same (by hand, say) only starts
-its attempt again from its snapshot (#125): duplicates, never a loss. With
-no snapshot of its version to restore, the holder starts after the
-furthest point the unit reached on the stream as it is now: the furthest
-sequence a snapshot of that stream stands for, of any version, and the
-furthest a consumer of the unit acked. A unit edited to keep no state
+between the renewal and the deletes deletes none of the next holder's. When
+that renewal says the key is lost, the holder deletes the consumer it made
+and stands by: the next holder may have listed the unit's consumers before
+it came. A consumer a holder reads that goes all the same (by hand, say)
+only starts its attempt again from its snapshot (#125): duplicates, never a
+loss. With no snapshot of its version to restore, the holder starts after
+the furthest point the unit reached on the stream as it is now: the
+furthest sequence a snapshot of that stream stands for, of any version, and
+the furthest a consumer of the unit acked. A unit edited to keep no state
 starts its durable there too. A unit with state that cannot list the
 stream's consumers (a NATS user without `$JS.API.CONSUMER.LIST.<stream>`)
 fails its attempt, with why, and tries again. A stateless unit reads its
