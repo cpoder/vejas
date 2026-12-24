@@ -187,6 +187,23 @@ pub fn unkept_to_dlq(
     park(js, letter, unit, subject, 1, "", None, None).map(|_| ())
 }
 
+/// The same, for a source that holds the beginning of the body: the letter
+/// keeps what fits of it, to be read, and is `cut` all the same.
+pub fn beginning_to_dlq(
+    js: &bus::JetStream,
+    unit: &str,
+    subject: &str,
+    last_error: &str,
+    size: usize,
+    from: &[(&str, &str)],
+    beginning: &[u8],
+) -> Result<(), String> {
+    ensure_dlq_stream(js);
+    let mut letter = unkept_letter(unit, subject, last_error, size, from, epoch_secs());
+    letter["payload"] = String::from_utf8_lossy(beginning).into_owned().into();
+    park(js, letter, unit, subject, 1, "", None, None).map(|_| ())
+}
+
 /// The letter [`unkept_to_dlq`] parks, written at `now`.
 fn unkept_letter(
     unit: &str,
