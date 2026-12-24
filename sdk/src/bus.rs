@@ -132,6 +132,8 @@ struct Link {
     inbox: String,
     next_id: AtomicU64,
     waiting: Arc<Waiting>,
+    /// What the server said it refuses this user: its permissions errors.
+    refusals: Arc<Mutex<Vec<String>>>,
     /// The task that hears the inbox. Its subscription holds the connection
     /// open: it ends with the link.
     hearing: tokio::task::JoinHandle<()>,
@@ -150,13 +152,28 @@ impl Drop for Link {
 
 impl Link {
     async fn open(servers: Vec<ServerAddr>) -> Result<Arc<Link>, String> {
+        let refusals: Arc<Mutex<Vec<String>>> = Arc::default();
+        let heard_refused = refusals.clone();
         let client = with_url_credentials(ConnectOptions::new(), &servers)
             .name("vejas-runtime")
-            .event_callback(|event| async move {
-                match event {
-                    Event::Connected | Event::Closed => {}
-                    Event::Disconnected => eprintln!("[bus] disconnected, reconnecting"),
-                    other => eprintln!("[bus] {other}"),
+            .event_callback(move |event| {
+                let refusals = heard_refused.clone();
+                async move {
+                    match event {
+                        Event::Connected | Event::Closed => {}
+                        Event::Disconnected => eprintln!("[bus] disconnected, reconnecting"),
+                        other => {
+                            let said = other.to_string();
+                            eprintln!("[bus] {said}");
+                            // one of each, and only those `consumer_names` asks about
+                            if said.contains("CONSUMER.NAMES.") {
+                                let mut all = refusals.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                                if !all.contains(&said) {
+                                    all.push(said);
+                                }
+                            }
+                        }
+                    }
                 }
             })
             .connect(servers)
@@ -187,8 +204,16 @@ impl Link {
             inbox,
             next_id: AtomicU64::new(0),
             waiting,
+            refusals,
             hearing,
         }))
+    }
+
+    /// Whether the server said that this user may not publish on `subject`.
+    fn refused(&self, subject: &str) -> bool {
+        let quoted = format!("\"{subject}\"");
+        let all = self.refusals.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        all.iter().any(|said| said.contains("Publish") && said.contains(&quoted))
     }
 
     fn up(&self) -> bool {
@@ -2626,6 +2651,38 @@ impl JetStream {
         max_ack_pending: Option<i64>,
         metadata: &[(&str, &str)],
     ) -> Result<(), String> {
+        self.consumer_with(stream, durable, filters, ack_wait, start_seq, max_ack_pending, metadata, None)
+    }
+
+    /// The same, for a consumer that is not there yet: a server from 2.10 on
+    /// refuses one that is there with another config, which an older one
+    /// takes for an update.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn create_new_consumer(
+        &self,
+        stream: &str,
+        durable: &str,
+        filters: &[String],
+        ack_wait: Duration,
+        start_seq: Option<u64>,
+        max_ack_pending: Option<i64>,
+        metadata: &[(&str, &str)],
+    ) -> Result<(), String> {
+        self.consumer_with(stream, durable, filters, ack_wait, start_seq, max_ack_pending, metadata, Some("create"))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn consumer_with(
+        &self,
+        stream: &str,
+        durable: &str,
+        filters: &[String],
+        ack_wait: Duration,
+        start_seq: Option<u64>,
+        max_ack_pending: Option<i64>,
+        metadata: &[(&str, &str)],
+        action: Option<&str>,
+    ) -> Result<(), String> {
         let mut config = json!({
             "durable_name": durable,
             "ack_policy": "explicit",
@@ -2650,7 +2707,11 @@ impl JetStream {
             [one] => config["filter_subject"] = Value::String(one.clone()),
             many => config["filter_subjects"] = Value::from(many.to_vec()),
         }
-        let body = json!({ "stream_name": stream, "config": config }).to_string();
+        let mut body = json!({ "stream_name": stream, "config": config });
+        if let Some(action) = action {
+            body["action"] = Value::from(action);
+        }
+        let body = body.to_string();
         let reply = self
             .api(
                 format!("CONSUMER.DURABLE.CREATE.{stream}.{durable}"),
@@ -2674,6 +2735,43 @@ impl JetStream {
     /// delivered and not had acked, those still to deliver (`num_pending`).
     pub fn consumer_info(&self, stream: &str, consumer: &str) -> Result<Value, String> {
         self.api(format!("CONSUMER.INFO.{stream}.{consumer}"), Bytes::new())
+    }
+
+    /// The same, None when the server has no consumer of that name: any other
+    /// error is the bus's, and is one.
+    pub(crate) fn consumer_info_if_any(&self, stream: &str, consumer: &str) -> Result<Option<Value>, String> {
+        match self.api_coded(format!("CONSUMER.INFO.{stream}.{consumer}"), Bytes::new()) {
+            Ok(info) => Ok(Some(info)),
+            Err((Some(CONSUMER_NOT_FOUND), _)) => Ok(None),
+            Err((_, what)) => Err(format!("consumer {consumer}: {what}")),
+        }
+    }
+
+    /// The names of the consumers of `stream`, None when the server refused
+    /// the permission to ask for them.
+    pub(crate) fn consumer_names(&self, stream: &str) -> Result<Option<Vec<String>>, String> {
+        let mut all: Vec<String> = Vec::new();
+        loop {
+            let verb = format!("CONSUMER.NAMES.{stream}");
+            let body = json!({ "offset": all.len() }).to_string();
+            let page = match self.api(verb.clone(), body.into()) {
+                Ok(page) => page,
+                Err(_) if self.shared().link.refused(&format!("$JS.API.{verb}")) => return Ok(None),
+                Err(e) => return Err(format!("the consumers of {stream} cannot be listed: {e}")),
+            };
+            let got = page["consumers"].as_array().map(Vec::as_slice).unwrap_or_default();
+            all.extend(got.iter().filter_map(|name| name.as_str().map(str::to_string)));
+            if got.is_empty() || all.len() as u64 >= page["total"].as_u64().unwrap_or(0) {
+                return Ok(Some(all));
+            }
+        }
+    }
+
+    /// Give a consumer the `config` it has with what was changed in it.
+    pub(crate) fn update_consumer(&self, stream: &str, consumer: &str, config: &Value) -> Result<(), String> {
+        let body = json!({ "stream_name": stream, "config": config }).to_string();
+        self.api(format!("CONSUMER.DURABLE.CREATE.{stream}.{consumer}"), body.into())
+            .map(|_| ())
     }
 
     /// How many messages a consumer has still to give out; None when the bus
