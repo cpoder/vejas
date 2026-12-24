@@ -855,7 +855,7 @@ function stateOf(file) {
   const s = String(st.status || '');
   // a running unit keeps the last error it met since it started (a message it failed on)
   if (s.startsWith('running')) return {cls: 'ok', label: 'Running', since: st.last_error};
-  return {cls: st.last_error ? 'bad' : 'off', label: s ? s[0].toUpperCase() + s.slice(1) : 'Not running', error: st.last_error, wait: st.waiting, hold: st.hold};
+  return {cls: st.last_error ? 'bad' : 'off', label: s ? s[0].toUpperCase() + s.slice(1) : 'Not running', error: st.last_error, wait: st.waiting, hold: st.hold, name: st.name};
 }
 const stateHtml = st => `<span class="state ${st.cls}"><span class="dot"></span>${esc(st.label)}</span>`;
 // a unit started takes nothing until the run it replaces has ended
@@ -870,7 +870,9 @@ function errorHtml(st) {
   const on = `${h.stream_seq ? `message <b class="num">${esc(h.stream_seq)}</b> of ` : 'a message of '}<span class="subject">${esc(h.subject)}</span>`;
   const behind = h.behind ? `, with ${plural(h.behind, 'message')} behind it` : '';
   const next = h.next_probe_at ? `It tries again at <b class="num">${clock(h.next_probe_at)}</b>` : 'It waits for a person';
-  return waits + callout(`Held since ${clock(h.since)}${h.service ? `, while ${h.service} is down` : ''}: ${h.last_error}`)
+  // a sink's system has no name but the sink's
+  const system = st.name === 'connector:' + h.service ? 'its system' : h.service;
+  return waits + callout(`Held since ${clock(h.since)}${system ? `, while ${system} is down` : ''}: ${h.last_error}`)
     + `<p class="note">It keeps ${on}${behind}. ${next}.</p>`;
 }
 

@@ -228,9 +228,10 @@ tells, so the sink asks it:
 - While it holds on such an answer, each probe tries one message more than
   the last, in order, among those in hand, ten at most, and stops at the first
   that passes. Those before it were each refused in this same probe: they are
-  dead letters. So several bad messages in a row do not hold the sink for
-  ever. Ten or more do, until a person releases the first: each release lets
-  the probes reach one message further.
+  dead letters. So up to nine bad messages in a row do not hold the sink for
+  ever. Ten or more do: nothing tells them from an outage any more, and a
+  person decides. A release lets the probes reach one message further, and
+  `WHEN_DOWN = "dead-letter"` sees to them all (point 10).
 - A probe goes past its second message for one second at most. A system that
   takes three seconds to answer an error would keep a probe of ten for half a
   minute, and would often come back in the middle of one. One probe in ten

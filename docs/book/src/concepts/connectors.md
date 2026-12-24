@@ -60,7 +60,11 @@ HEALTH_URL = "https://crm.example/health"
   that takes longer a higher value.
 - The message is tried in hand `ATTEMPTS` times (3), `DELAY_MS` apart (1 s),
   or when the system asked to be tried again (`Retry-After`). Nothing is
-  announced: a blip costs a delay.
+  announced: a blip costs a delay. A message that the system refuses with a
+  500 costs the messages behind it the same delay, `(ATTEMPTS - 1) x
+  DELAY_MS`, 2 s with the defaults: the price of keeping the order. For a
+  system that often answers 500 to what it refuses, take `ATTEMPTS = 1`: the
+  next message is asked at once, and nothing waits.
 - Then the sink is **held**. It probes after `DELAY_MS`, then twice as long
   each time, up to `PROBE_MAX_MS` (60 s). A probe is the message itself;
   with `HEALTH_URL`, it is first a GET with the sink's headers, and the
@@ -80,9 +84,8 @@ HEALTH_URL = "https://crm.example/health"
   or until a person releases it. A message is never sent after one that was
   behind it. When the system stops taking messages in the middle of a probe,
   none is a dead letter. With nothing behind it, the message waits for the
-  next one that comes. Ten messages or more in a row that the system refuses
-  so hold the sink until a person releases the first: each release lets the
-  probes reach one message further.
+  next one that comes. Up to nine bad messages in a row are found so. Ten or
+  more hold the sink until a person comes (see the table below).
 - **A status that always means that your system is down** belongs in
   `RETRY_ON`: with `RETRY_ON = [500, 502]` the sink holds on them as on a 503,
   sends nothing but the first message, and makes no dead letter. Without it, a
@@ -120,7 +123,21 @@ on `vx.flow.events` with `unit: "connector:crm_out"`, once each and not at
 every probe, and `/metrics` has `vejas_flow_held{unit,service}` and
 `vejas_hold_probes_total{unit}`.
 
-A person ends it with `POST /hold/release` and
+**Woken by a `held`.** The hold's `last_error` says which case it is:
+
+| `last_error` | What it means | What to do |
+|---|---|---|
+| No connection, or a 408, 425, 429 or 503. | The system takes nothing now. | See to the system. The sink goes on by itself, in order, and loses nothing. `POST /hold/probe` spares it the wait for its next probe. |
+| An error, and that the message after it failed too, or the 2 to 9 after it. | The system answers an error to each message it is sent: it is down, or all these messages are bad. | If the system is down, nothing on the sink. If it is well, release the first message, or see to them all at once (below). |
+| An error alone. | Nothing says yet whose fault it is: there is no message behind it, or the error took ten seconds or more to come, and one probe in ten asks the next message. | Nothing: that message tells. Or release the first. |
+| The unit is `waiting`, not `held`. | The bus is away, or takes no dead letter. | See to the bus. |
+
+Ten bad messages in a row look like an outage: a SOAP service answers 500 to
+every order it refuses, and a bad file is enough. Set
+`WHEN_DOWN = "dead-letter"` in the manifest and reload: the good messages pass
+at once, and each bad one is a dead letter within a minute. Then set it back.
+
+A person ends a hold with `POST /hold/release` and
 `{"unit": "connector:crm_out"}`: the message is a dead letter now, with no
 request more, and the sink goes on with the next one. `POST /hold/probe` has
 the sink try now. Both take the write token, are human acts in governed

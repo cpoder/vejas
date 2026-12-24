@@ -1054,7 +1054,7 @@ impl Messages for OneByOne<'_, '_, '_> {
         ctx.host.hop(HopEvent {
             unit: &ctx.name,
             subject: &first.msg.subject,
-            error: Some(format!("{}, held while {} is down", hold.last_error, ctx.service())),
+            error: Some(format!("{}, held while its system is down", hold.last_error)),
             preview: first.preview.clone(),
             delivery: first.msg.delivery(),
             ..HopEvent::default()

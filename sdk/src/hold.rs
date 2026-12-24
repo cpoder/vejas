@@ -361,10 +361,18 @@ impl<'a> Hold<'a> {
     /// first [`Hold::show`].
     pub fn say(&mut self) {
         self.state.generation = self.holder.acts.next_generation();
-        match &self.state.service {
-            Some(service) => eprintln!("{} held while {service} is down: {}", self.holder.says, self.state.last_error),
+        match self.system() {
+            Some(system) => eprintln!("{} held while {system} is down: {}", self.holder.says, self.state.last_error),
             None => eprintln!("{} {}", self.holder.says, self.state.last_error),
         }
+    }
+
+    /// What the log calls the system that is down. A sink's has no name but
+    /// the sink's own.
+    fn system(&self) -> Option<&str> {
+        let service = self.state.service.as_deref()?;
+        let unit = self.holder.name;
+        Some(if unit.strip_prefix("connector:").unwrap_or(unit) == service { "its system" } else { service })
     }
 
     /// Show it as it is, before a wait of `next`: the unit has `in_hand`
@@ -395,10 +403,10 @@ impl<'a> Hold<'a> {
         }
         self.state.over = true;
         self.holder.host.hold(self.holder.name, &self.state);
-        if let Some(service) = &self.state.service {
+        if let Some(system) = self.system() {
             let says = self.holder.says;
             match transition {
-                "resumed" | "failed" => eprintln!("{says} {service} answers again, {transition}"),
+                "resumed" | "failed" => eprintln!("{says} {system} answers again, {transition}"),
                 other => eprintln!("{says} held for {} s, {other}", self.began.elapsed().as_secs()),
             }
         }

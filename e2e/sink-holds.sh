@@ -203,6 +203,8 @@ sleep 0.3
   && ok "p1, p2, p3 went out in order, p2 and p3 with one request each" || ko "after: $(calls pay)"
 [ "$(event resumed pay)" = 1 ] && [ "$(gauge pay)" = 0 ] && [ "$(state pay)" = "running (sink) | None | None | None | None" ] \
   && ok "resumed: announced, the gauge down, the state clear" || ko "resumed $(event resumed pay), gauge $(gauge pay), $(state pay)"
+grep '^\[connector:pay\] ' "$S/rt.log" | tr '\n' '~' | matches 'held while its system is down: HTTP 503: not now~.*its system answers again, resumed~' \
+  && ok "the log says the one and the other" || ko "the log: $(grep '^\[connector:pay\] ' "$S/rt.log")"
 
 echo "── nothing listens for the system: the same"
 at_once vx.sk.late t1 t2

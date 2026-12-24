@@ -248,7 +248,11 @@ the demo, of the book and of the e2e suites give the results they gave.
   `TIMEOUT_MS`, or a command that fails, the message behind says whose fault
   it is: when it passes, the first is a dead letter; when it fails too, the
   sink holds. For a system whose 500 always means that it is down,
-  `RETRY_ON = [500]` holds on it as on a 503. A sink whose messages must not
+  `RETRY_ON = [500]` holds on it as on a 503. A message that a system refuses
+  with a 500 stops the ones behind for its tries in hand, `(ATTEMPTS - 1) x
+  DELAY_MS`, 2 s by default: `ATTEMPTS = 1` is for a system that does so
+  often. Ten or more in a row hold the sink until a person comes: the
+  connectors page says what to do. A sink whose messages must not
   wait for one another says `WHEN_DOWN = "dead-letter"`: a message that
   failed comes back `DELAY_MS`, 5, 15 and 30 s later while the others pass it,
   and is a dead letter at its fifth delivery. A rule that wakes someone on
