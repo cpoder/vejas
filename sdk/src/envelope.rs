@@ -227,10 +227,6 @@ impl Envelope {
                 _ => own.push((name, value)),
             }
         }
-        // an empty repeat would leave the separator's space at the end
-        for (_, value) in &mut own {
-            value.truncate(value.trim_end().len());
-        }
         own
     }
 
@@ -282,7 +278,9 @@ impl Envelope {
         let headers: serde_json::Map<String, serde_json::Value> = self
             .headers
             .iter()
-            .map(|(n, v)| (n.clone(), serde_json::Value::String(v.clone())))
+            // an empty repeat leaves the separator's space at the end of the
+            // joined value, which no emit could set ([`uncarried`])
+            .map(|(n, v)| (n.clone(), serde_json::Value::String(v.trim_end().to_string())))
             .collect();
         serde_json::json!({
             "subject": subject,
@@ -726,9 +724,10 @@ mod tests {
             ("b".into(), "3".into()),
         ]);
         assert_eq!(own, vec![("a".to_string(), "x".to_string()), ("b".into(), "1, 2, 3".into())]);
-        // joined with an empty one, a value can still be set on an emit
-        let own = Envelope::own_headers(vec![("a".to_string(), "x".to_string()), ("a".into(), String::new())]);
-        assert_eq!(own, vec![("a".to_string(), "x,".to_string())]);
+        // joined with an empty one, what a flow reads can still be set on an emit
+        let headers = Envelope::own_headers(vec![("a".to_string(), "x".to_string()), ("a".into(), String::new())]);
+        let read = Envelope { headers, ..Envelope::default() }.to_value("vx.a")["headers"]["a"].clone();
+        assert_eq!(read, "x,");
     }
 
     #[test]
