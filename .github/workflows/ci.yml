@@ -339,6 +339,8 @@ jobs:
         run: e2e/flow-holds.sh
       - name: A sink holds its messages while its system is down (ADR-0040)
         run: e2e/sink-holds.sh
+      - name: Two versions of a unit each read their own subjects, and lose none (ADR-0020)
+        run: e2e/subject-change.sh
       - name: mqtt-in reads what its session kept, and each instance's mqtt-out has its own session (ADR-0025)
         run: e2e/mqtt.sh
       - name: A detect unit's engine losses are counted and said
