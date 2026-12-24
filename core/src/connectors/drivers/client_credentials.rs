@@ -5,7 +5,10 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use crate::connectors::http_client::{http_request, refused, urlencode};
+use crate::connectors::http_client::{http_request_within, refused, urlencode};
+
+/// The most a token endpoint answers: a token is a few kilobytes.
+const TOKEN_ANSWER_MAX: u64 = 64 << 10;
 
 /// A token from `token_url`, and how long to use it. `holder` is the
 /// connector: the token is masked as its own (`secrets::hold`).
@@ -30,7 +33,7 @@ pub(super) fn token(
         "Content-Type".to_string(),
         "application/x-www-form-urlencoded".to_string(),
     )];
-    let (code, body) = http_request("POST", token_url, &headers, Some(form.as_bytes()))?;
+    let (code, body) = http_request_within("POST", token_url, &headers, Some(form.as_bytes()), TOKEN_ANSWER_MAX)?;
     if !(200..300).contains(&code) {
         // an endpoint may echo the form, the client secret in it
         return Err(format!("token endpoint {}", refused(code, token_url, &body, 300, &[client_secret])));
