@@ -2863,8 +2863,19 @@ impl Kv {
     /// bucket deleted and made again counts its revisions from 1, and this
     /// tells it from the former.
     pub fn made(&self) -> Result<i128, String> {
-        let status = wait(self.store.status()).map_err(|e| e.to_string())?;
-        Ok(status.info.created.unix_timestamp_nanos())
+        Ok(self.info_now()?.created.unix_timestamp_nanos())
+    }
+
+    /// Whether the bucket holds no write at all, asked now.
+    pub fn empty(&self) -> Result<bool, String> {
+        Ok(self.info_now()?.state.bytes == 0)
+    }
+
+    /// The stream's info from the server: `status` gives what it was as the
+    /// bucket was opened.
+    fn info_now(&self) -> Result<jetstream::stream::Info, String> {
+        let mut stream = self.store.stream.clone();
+        wait(async move { stream.info().await.map(Clone::clone) }).map_err(|e| e.to_string())
     }
 
     pub fn put(&self, key: &str, value: impl AsRef<[u8]>) -> Result<u64, String> {

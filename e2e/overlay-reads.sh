@@ -254,6 +254,13 @@ fi
 kill $RT 2>/dev/null; wait $RT 2>/dev/null
 start
 
+echo "── the versions' bucket deleted and made again: its promote is read within seconds"
+nats -s "$NATS" stream rm KV_VEJAS_VERSIONS -f > /dev/null 2>&1
+promote flows/ask.vjs 4 || ko "the promote into the new bucket failed: $(head -c 200 "$S/body")"
+for _ in $(seq 12); do [ "$(asked)" = 4 ] && break; sleep 0.5; done
+[ "$(asked)" = 4 ] && ok "the api answers the version of the new bucket" \
+  || ko "6 s after the promote into the new bucket the api answers '$(asked)'"
+
 echo "── a reader leaves a stale overlay; the flow's supervisor evicts it, audited"
 route_promoted || ko "flow:route never ran its promoted version"
 flow flows/route.vjs route vx.ov.route.in vx.ov.route.out 5   # a deploy, not reloaded yet

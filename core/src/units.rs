@@ -923,7 +923,9 @@ pub(crate) fn version_watch(registry: Registry, root: PathBuf) {
         while RUNNING.load(Ordering::SeqCst) {
             if looked.elapsed() >= Duration::from_secs(1) {
                 looked = Instant::now();
-                if store.made() != Ok(made) {
+                // another bucket under the name: not an answer that failed,
+                // which the watch itself ends on
+                if store.made().is_ok_and(|now| now != made) {
                     break;
                 }
             }
@@ -935,7 +937,7 @@ pub(crate) fn version_watch(registry: Registry, root: PathBuf) {
             // no write
             let all = match &change {
                 Some(change) => change.pending == 0,
-                None => filling.is_some() && store.size().is_ok_and(|size| size.bytes == 0),
+                None => filling.is_some() && store.empty() == Ok(true),
             };
             if let Some(change) = &change {
                 let held = versions::held(change.put.then_some(change.value.as_slice()), change.revision);
