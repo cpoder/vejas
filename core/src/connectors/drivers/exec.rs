@@ -1,6 +1,7 @@
 //! The exec drivers: exec-source, exec-sink, exec-stream-source and exec-rpc.
 
 use std::io::Write;
+use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -115,30 +116,36 @@ impl Driver for ExecSink {
                     None => child.env_remove(var),
                 };
             }
-            let mut group = Group::spawn(
-                child
-                    .stdin(std::process::Stdio::piped())
-                    .stdout(std::process::Stdio::piped())
-                    .stderr(std::process::Stdio::piped()),
-            )
-            .map_err(|e| format!("{name}: the command does not start: {e}"))?;
-            // From here on its status says whether it took the message, and
-            // nothing says whose fault a failure is. A command may end before
-            // it read all of its input.
-            let mut stdin = group.child().stdin.take().ok_or("no stdin")?;
-            if let Err(e) = stdin.write_all(data) {
-                if e.kind() != std::io::ErrorKind::BrokenPipe {
-                    return Err(Failed::answered(format!("{name}: its input: {e}")));
-                }
-            }
-            drop(stdin);
-            let out = group.output().map_err(|e| Failed::answered(e.to_string()))?;
-            if out.status.success() {
-                Ok(answer_text(out.stdout))
-            } else {
-                Err(Failed::answered(format!("{name}: exit {:?}: {}", out.status.code(), String::from_utf8_lossy(&out.stderr).trim())))
-            }
+            handed(&name, &mut child, data)
         })
+    }
+}
+
+/// Hand one message to its command: what the command printed, or why it did
+/// not take the message.
+fn handed(name: &str, command: &mut Command, data: &[u8]) -> Result<Option<String>, Failed> {
+    let mut group = Group::spawn(
+        command
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped()),
+    )
+    .map_err(|e| Failed::down(format!("{name}: the command does not start: {e}")))?;
+    // From here on its status says whether it took the message, and
+    // nothing says whose fault a failure is. A command may end before
+    // it read all of its input.
+    let mut stdin = group.child().stdin.take().ok_or("no stdin")?;
+    if let Err(e) = stdin.write_all(data) {
+        if e.kind() != std::io::ErrorKind::BrokenPipe {
+            return Err(Failed::answered(format!("{name}: its input: {e}")));
+        }
+    }
+    drop(stdin);
+    let out = group.output().map_err(|e| Failed::answered(e.to_string()))?;
+    if out.status.success() {
+        Ok(answer_text(out.stdout))
+    } else {
+        Err(Failed::answered(format!("{name}: exit {:?}: {}", out.status.code(), String::from_utf8_lossy(&out.stderr).trim())))
     }
 }
 
@@ -458,5 +465,19 @@ mod tests {
         // taken for a command that is not there, it would hold the sink
         let refused = carried(&key("a\0b")).unwrap_err();
         assert!(matches!(&refused, Failed::Lasting(why) if why.starts_with("its key holds a NUL byte")), "{refused:?}");
+    }
+
+    /// No command to hand it to says nothing of the message: the sink holds.
+    /// The status of one that ran does not say whose fault a failure is.
+    #[test]
+    fn a_command_that_does_not_start_is_down_and_one_that_fails_is_an_answer() {
+        let hand = |command: &mut Command| handed("sink", command, b"{}");
+        let none = hand(&mut Command::new("/nowhere/deliver"));
+        assert!(matches!(&none, Err(Failed::Down { why, .. }) if why.starts_with("sink: the command does not start: ")), "{none:?}");
+        let failed = hand(&mut shell("cat > /dev/null; echo closed >&2; exit 3"));
+        assert_eq!(failed, Err(Failed::answered("sink: exit Some(3): closed")));
+        assert_eq!(hand(&mut shell("cat")), Ok(Some("{}".into())));
+        // one that read none of it took it all the same
+        assert!(handed("sink", &mut shell("true"), &[b' '; 1 << 20]).is_ok());
     }
 }
