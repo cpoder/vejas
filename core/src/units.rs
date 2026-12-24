@@ -89,6 +89,11 @@ impl Handle {
         }
     }
 
+    /// Whether the unit's last read gave an entry.
+    pub(crate) fn read_an_entry(&self) -> bool {
+        self.version_seen().read.is_some_and(|read| read != 0)
+    }
+
     /// A read of the entry begins: what the watch told before it is what it
     /// reads, or older.
     pub(crate) fn reads_version(&self) {
@@ -889,33 +894,71 @@ pub(crate) fn supervise_connector(handle: Arc<Handle>, root: PathBuf) {
     set_state(&handle, |st| st.status = "stopped".into());
 }
 
-/// Watch VEJAS_VERSIONS for promotes/evictions and hot-reload the affected flow
-/// on every instance (ADR-0021). The watch opens with what the bucket holds: an
-/// entry a flow has read already starts nothing ([`Handle::told_of_version`]).
-/// The KV value is the authority; this watch is the
-/// notification — a missed event self-heals because the restarted flow re-reads
-/// the current value via `resolve_source`. Reconnects on a dropped watch.
+/// Watch VEJAS_VERSIONS for promotes/evictions, keep the table of what it
+/// holds (`versions::effective`), and hot-reload the affected flow on every
+/// instance (ADR-0021). The watch opens with what the bucket holds: an entry a
+/// flow has read already starts nothing ([`Handle::told_of_version`]). A unit
+/// reads the bucket itself as it starts, so a missed event self-heals. While
+/// the bus is away the table stays as it was, and the watch that comes back
+/// fills it again. The watch is opened again too when the bucket was deleted
+/// and made again, which it does not see by itself for a while, or ever.
 pub(crate) fn version_watch(registry: Registry, root: PathBuf) {
     let url = env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into());
+    let mut former = None;
     while RUNNING.load(Ordering::SeqCst) {
         let js = bus::connect(&url).ok().map(|bus| bus.jetstream());
-        let Some((js, store)) = js.and_then(|js| versions::open_store(&js).map(|store| (js, store))) else {
+        let Some((js, store)) = js.and_then(|js| versions::open_store(&js).ok().map(|store| (js, store))) else {
             thread::sleep(Duration::from_secs(2));
             continue;
         };
-        let mut watch = match store.watch_all() {
-            Ok(w) => w,
-            Err(_) => {
-                thread::sleep(Duration::from_secs(2));
-                continue;
-            }
+        let (Ok(made), Ok(mut watch)) = (store.made(), store.watch_all()) else {
+            thread::sleep(Duration::from_secs(2));
+            continue;
         };
+        // what the bucket held as the watch opened, until all of it came;
+        // without a cluster no table is kept
+        let mut filling = cluster::clustered().then(versions::Entries::new);
+        // a bucket made again holds nothing of what a flow read in the former
+        let mut made_again = former.replace(made).is_some_and(|former| former != made);
+        let mut looked = Instant::now();
         while RUNNING.load(Ordering::SeqCst) {
-            let (key, revision) = match watch.next_change(Duration::from_millis(500)) {
-                Ok(Some(change)) => (change.key, change.revision),
-                Ok(None) => continue,
+            if looked.elapsed() >= Duration::from_secs(1) {
+                looked = Instant::now();
+                if store.made() != Ok(made) {
+                    break;
+                }
+            }
+            let change = match watch.next_change(Duration::from_millis(500)) {
+                Ok(change) => change,
                 Err(_) => break,
             };
+            // all of it came with its last write, or with none when it holds
+            // no write
+            let all = match &change {
+                Some(change) => change.pending == 0,
+                None => filling.is_some() && store.size().is_ok_and(|size| size.bytes == 0),
+            };
+            if let Some(change) = &change {
+                let held = versions::held(change.put.then_some(change.value.as_slice()), change.revision);
+                match &mut filling {
+                    Some(entries) => {
+                        entries.insert(change.key.clone(), held);
+                    }
+                    None => versions::saw(&change.key, held),
+                }
+            }
+            if all {
+                if let Some(entries) = filling.take() {
+                    versions::filled(entries);
+                }
+            }
+            // once the table holds the new bucket: its flows start again on it
+            if made_again && filling.is_none() {
+                made_again = false;
+                restart_versioned(&registry, &root);
+            }
+            let Some(changed) = change else { continue };
+            let (key, revision) = (changed.key, changed.revision);
             // An entry stored under a key of an earlier release, which came from
             // the flow's name: no flow reads it, so it is evicted once and
             // audited. The watch opens with what the bucket holds, so this
@@ -948,6 +991,18 @@ pub(crate) fn version_watch(registry: Registry, root: PathBuf) {
             }
         }
         thread::sleep(Duration::from_secs(1)); // watch ended: reconnect
+    }
+}
+
+/// Start again each flow that read an entry of a bucket that is gone.
+fn restart_versioned(registry: &Registry, root: &Path) {
+    let names: Vec<String> = {
+        let reg = registry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        reg.values().filter(|handle| handle.read_an_entry()).map(|handle| handle.spec.name.clone()).collect()
+    };
+    for name in names {
+        eprintln!("[vejas] the versions' bucket was made again → hot-reloading {name}");
+        restart_unit(registry, root, &name);
     }
 }
 

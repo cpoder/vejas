@@ -19,13 +19,21 @@
 //! (`evict`), on the revision it read, and audits it. The version watch evicts
 //! an entry that is not the overlay of the file its key names (`evict_foreign`):
 //! the keys of an earlier release, once, at the changeover.
+//!
+//! In a cluster, whoever shows or runs a flow asks `effective` or `running`,
+//! which read one table for the process: what the version watch saw the
+//! bucket hold. A unit's attempt and whoever writes a version read the bucket
+//! itself (`resolve_source_at`), and a read that fails is an error.
 
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::SystemTime;
 use vejas_connector::carry;
-use std::sync::{Mutex, OnceLock};
 
 use serde_json::{json, Value};
 
-use crate::bus;
+use crate::{bus, vjs};
 
 fn versions_bucket() -> &'static str {
     &vejas_connector::names::here().versions
@@ -143,30 +151,37 @@ impl Store for bus::Kv {
     }
 }
 
-/// Open (or create) the shared version bucket. None if JetStream KV is
-/// unavailable — the caller then uses the baseline file (single-instance, no
-/// overlay), no worse than before versioning existed.
-pub fn open_store(js: &bus::JetStream) -> Option<bus::Kv> {
-    let store = js.key_value(&bus::KvConfig {
-        bucket: versions_bucket().to_string(),
-        history: VERSIONS_HISTORY,
-        ..Default::default()
-    })?;
-    match carry::kv(js, &store, versions_bucket()) {
-        Ok(()) => Some(store),
-        Err(why) => {
-            eprintln!("[vejas] {} is not filled yet: {why}", versions_bucket());
-            None
-        }
+/// Open (or create) the shared version bucket, filled with what it takes from
+/// an earlier release's (`carry`), or why it is not there.
+pub fn open_store(js: &bus::JetStream) -> Result<bus::Kv, String> {
+    let unavailable = |why: String| format!("the version store is unavailable: {why}");
+    let store = js
+        .try_key_value(&bus::KvConfig {
+            bucket: versions_bucket().to_string(),
+            history: VERSIONS_HISTORY,
+            ..Default::default()
+        })
+        .map_err(unavailable)?;
+    carry::kv(js, &store, versions_bucket()).map_err(|why| unavailable(format!("{} is not filled yet: {why}", versions_bucket())))?;
+    Ok(store)
+}
+
+/// A read of the bucket by a unit's attempt or by a writer. In a cluster a
+/// read that failed is an error: no answer is not "no version". Without one
+/// the file runs when the bucket cannot be read, and `none` says so.
+pub fn read_or<T>(read: Result<T, String>, none: impl FnOnce() -> T) -> Result<T, String> {
+    match read {
+        Err(_) if !kept::clustered() => Ok(none()),
+        read => read,
     }
 }
 
 /// The last write under a flow's file's key, if there is one, with its
 /// revision, and the overlay it holds: the record that names this file, none
 /// for a delete marker.
-fn entry_of<S: Store + ?Sized>(store: &S, file: &str) -> Option<(Option<Value>, u64)> {
-    let (value, revision) = store.last(&key_for(file)).ok()??;
-    Some((overlay_record(value.as_deref(), file), revision))
+fn entry_of<S: Store + ?Sized>(store: &S, file: &str) -> Result<Option<(Option<Value>, u64)>, String> {
+    let last = store.last(&key_for(file)).map_err(|e| format!("the version of {file} could not be read: {e}"))?;
+    Ok(last.map(|(value, revision)| (overlay_record(value.as_deref(), file), revision)))
 }
 
 /// A value under a file's key as the overlay of that file: the record that
@@ -175,16 +190,11 @@ fn overlay_record(value: Option<&[u8]>, file: &str) -> Option<Value> {
     serde_json::from_slice::<Value>(value?).ok().filter(|record| record["file"].as_str() == Some(file))
 }
 
-/// The overlay promoted over a flow's file, if there is one, with the revision
-/// it was read at: the record under the file's key that names this file.
-fn overlay_of<S: Store + ?Sized>(store: &S, file: &str) -> Option<(Value, u64)> {
-    let (record, revision) = entry_of(store, file)?;
-    Some((record?, revision))
-}
-
-/// The current overlay of a flow's file, if any (the parsed snapshot value).
+/// The current overlay of a flow's file, if any (the parsed snapshot value):
+/// what a recorded run is joined to. None when the read fails too: a step
+/// then keeps its line number only.
 pub fn get_version<S: Store + ?Sized>(store: &S, file: &str) -> Option<Value> {
-    overlay_of(store, file).map(|(record, _)| record)
+    entry_of(store, file).ok().flatten().and_then(|(record, _)| record)
 }
 
 /// Publish a new version of a flow over whatever its key holds: its file, its
@@ -343,27 +353,26 @@ pub fn recent_evictions() -> Vec<Value> {
         .clone()
 }
 
-/// The EFFECTIVE source of a flow's file: its overlay if it forked from this
-/// baseline, else the baseline. A stale overlay (the baseline moved since the
-/// promote) is left where it is: reading changes nothing, and `Stale` says what
-/// the flow's supervisor needs to evict it. `file` is the flow's path from the
-/// root, as `key_for` takes it.
-pub fn resolve_source<S: Store + ?Sized>(store: Option<&S>, file: &str, baseline: &str) -> (String, Outcome) {
-    let (source, outcome, _) = resolve_source_at(store, file, baseline);
-    (source, outcome)
-}
-
-/// `resolve_source`, and the revision of the entry under the file's key it
-/// read, which a write that replaces that source expects (`put_version_if`):
-/// None when there was none. One read gives both.
-pub fn resolve_source_at<S: Store + ?Sized>(store: Option<&S>, file: &str, baseline: &str) -> (String, Outcome, Option<u64>) {
-    let read = store.and_then(|store| entry_of(store, file));
+/// The EFFECTIVE source of a flow's file as the bucket holds it now: its
+/// overlay if it forked from this baseline, else the baseline. A stale overlay
+/// (the baseline moved since the promote) is left where it is: reading changes
+/// nothing, and `Stale` says what the flow's supervisor needs to evict it.
+/// With it the revision of the entry under the file's key, which a write that
+/// replaces that source expects (`put_version_if`): None when there was none.
+/// One read gives all. `file` is the flow's path from the root, as `key_for`
+/// takes it.
+pub fn resolve_source_at<S: Store + ?Sized>(
+    store: &S,
+    file: &str,
+    baseline: &str,
+) -> Result<(String, Outcome, Option<u64>), String> {
+    let read = entry_of(store, file)?;
     let at = read.as_ref().map(|(_, revision)| *revision);
     let Some((record, revision)) = read.and_then(|(record, revision)| Some((record?, revision))) else {
-        return (baseline.to_string(), Outcome::Baseline, at);
+        return Ok((baseline.to_string(), Outcome::Baseline, at));
     };
-    let (source, outcome) = resolved(record, revision, baseline);
-    (source, outcome, at)
+    let (source, outcome) = resolved(&record, revision, baseline);
+    Ok((source, outcome, at))
 }
 
 /// What became of the change a claim carries, written as a version of a
@@ -415,7 +424,7 @@ pub fn landed<S: Store + ?Sized>(
         let last = store.last(&key).map_err(|e| format!("the version of {file} could not be read: {e}"))?;
         let runs = match &last {
             Some((value, revision)) => match overlay_record(value.as_deref(), file) {
-                Some(record) => resolved(record, *revision, baseline).0,
+                Some(record) => resolved(&record, *revision, baseline).0,
                 None => baseline.to_string(),
             },
             None => baseline.to_string(),
@@ -464,24 +473,9 @@ pub fn landed<S: Store + ?Sized>(
     Err(format!("the version of {file} changed each time the sweep read it"))
 }
 
-/// The source a flow's file runs, as `resolve_source` gives it, with a read
-/// of the bucket that fails as an error: what says whether a change runs
-/// (ADR-0045 point 8), where a read that failed is not a file without a
-/// version.
-pub fn resolve_source_strict<S: Store + ?Sized>(store: &S, file: &str, baseline: &str) -> Result<String, String> {
-    let record = store.entry(&key_for(file))?.and_then(|(value, revision)| {
-        let record = serde_json::from_slice::<Value>(&value).ok()?;
-        (record["file"].as_str() == Some(file)).then_some((record, revision))
-    });
-    Ok(match record {
-        Some((record, revision)) => resolved(record, revision, baseline).0,
-        None => baseline.to_string(),
-    })
-}
-
 /// What an overlay `record`, read at `revision`, makes of a file whose
-/// source is `baseline` (`resolve_source`).
-fn resolved(record: Value, revision: u64, baseline: &str) -> (String, Outcome) {
+/// source is `baseline` (`resolve_source_at`).
+fn resolved(record: &Value, revision: u64, baseline: &str) -> (String, Outcome) {
     let parent = record["parent"].as_str().unwrap_or("").to_string();
     let base_hash = hash_content(baseline);
     match record["source"].as_str() {
@@ -550,6 +544,250 @@ pub fn evict_foreign<S: Store + ?Sized>(store: &S, key: &str, ts: u64) -> Option
     );
     note_eviction(note.clone());
     Some(note)
+}
+
+// ───────────────────────── what a flow runs ─────────────────────────
+
+/// Why a reader in a cluster is given no version of any flow: the watch of
+/// the versions has not yet given what the bucket holds.
+pub const NOT_READ: &str = "the versions of the flows have not been read yet: the bus has not answered";
+
+/// The last write of a key, as the watch of the versions saw it.
+pub struct Held {
+    record: Option<Value>,
+    revision: u64,
+}
+
+/// The entries of the table, by key.
+pub type Entries = HashMap<String, Arc<Held>>;
+
+/// A key's last write: its value, None for a delete marker.
+pub fn held(value: Option<&[u8]>, revision: u64) -> Arc<Held> {
+    let record = value.and_then(|value| serde_json::from_slice(value).ok());
+    Arc::new(Held { record, revision })
+}
+
+/// The process's table, None until the watch has once given all the bucket
+/// holds, and whether this is a cluster. A test has its own, by thread.
+#[cfg(not(test))]
+mod kept {
+    use std::sync::{PoisonError, RwLock};
+
+    static TABLE: RwLock<Option<super::Entries>> = RwLock::new(None);
+
+    pub fn clustered() -> bool {
+        crate::cluster::clustered()
+    }
+    pub fn read<T>(with: impl FnOnce(&Option<super::Entries>) -> T) -> T {
+        with(&TABLE.read().unwrap_or_else(PoisonError::into_inner))
+    }
+    pub fn write<T>(with: impl FnOnce(&mut Option<super::Entries>) -> T) -> T {
+        with(&mut TABLE.write().unwrap_or_else(PoisonError::into_inner))
+    }
+}
+
+#[cfg(test)]
+pub mod kept {
+    use std::cell::{Cell, RefCell};
+
+    thread_local! {
+        static TABLE: RefCell<Option<super::Entries>> = const { RefCell::new(None) };
+        static CLUSTERED: Cell<bool> = const { Cell::new(false) };
+    }
+
+    pub fn set_clustered(yes: bool) {
+        CLUSTERED.set(yes);
+    }
+    pub fn clustered() -> bool {
+        CLUSTERED.get() || crate::cluster::clustered()
+    }
+    pub fn read<T>(with: impl FnOnce(&Option<super::Entries>) -> T) -> T {
+        TABLE.with_borrow(with)
+    }
+    pub fn write<T>(with: impl FnOnce(&mut Option<super::Entries>) -> T) -> T {
+        TABLE.with_borrow_mut(with)
+    }
+}
+
+/// The watch has given all the bucket held as it opened: the table is that,
+/// and nothing of what it was before.
+pub fn filled(entries: Entries) {
+    kept::write(|table| *table = Some(entries));
+}
+
+/// A write of a key since. Before the table is filled there is none to feed.
+pub fn saw(key: &str, held: Arc<Held>) {
+    kept::write(|table| {
+        if let Some(entries) = table {
+            entries.insert(key.to_string(), held);
+        }
+    });
+}
+
+/// A version this process wrote: its own readers have it before the watch
+/// says so.
+pub fn wrote(file: &str, record: &Value, revision: u64) {
+    if kept::clustered() {
+        saw(&key_for(file), Arc::new(Held { record: Some(record.clone()), revision }));
+    }
+}
+
+/// Whether the versions can be said: always without a cluster, and in one
+/// once the table is filled. It stays so.
+pub fn answers() -> Result<(), String> {
+    if kept::clustered() && kept::read(Option::is_none) {
+        return Err(NOT_READ.into());
+    }
+    Ok(())
+}
+
+fn held_of(key: &str) -> Result<Option<Arc<Held>>, String> {
+    kept::read(|table| table.as_ref().map(|entries| entries.get(key).cloned()).ok_or_else(|| NOT_READ.into()))
+}
+
+/// A version of a flow, as a reader is told of it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Version {
+    pub revision: u64,
+    pub promoted_at: u64,
+    pub actor: String,
+}
+
+impl Version {
+    /// What `/surface` and `/topology` say of it, `by` left out of a public
+    /// page (ADR-0041).
+    pub fn shown(version: Option<&Version>, public: bool) -> Value {
+        let Some(version) = version else { return Value::Null };
+        let mut shown = json!({"revision": version.revision, "promoted_at": version.promoted_at});
+        if !public {
+            shown["by"] = json!(version.actor);
+        }
+        shown
+    }
+}
+
+/// What a flow's file runs.
+pub struct Effective {
+    pub source: String,
+    /// The version that runs, forked from this file.
+    pub version: Option<Version>,
+    /// A version made from another file: it does not run here, and is said,
+    /// not taken.
+    pub waits: Option<Version>,
+}
+
+impl Effective {
+    fn file(source: String) -> Effective {
+        Effective { source, version: None, waits: None }
+    }
+}
+
+/// What the entry `held` of a flow's file makes of `baseline`, the file's
+/// source.
+fn over(held: Option<&Held>, file: &str, baseline: String) -> Effective {
+    let record = held.and_then(|held| Some((held.record.as_ref()?, held.revision)));
+    let Some((record, revision)) = record.filter(|(record, _)| record["file"].as_str() == Some(file)) else {
+        return Effective::file(baseline);
+    };
+    let version = Version {
+        revision,
+        promoted_at: record["ts"].as_u64().unwrap_or(0),
+        actor: record["actor"].as_str().unwrap_or("").to_string(),
+    };
+    match resolved(record, revision, &baseline) {
+        (source, Outcome::Overlay) => Effective { source, version: Some(version), waits: None },
+        _ => Effective { source: baseline, version: None, waits: Some(version) },
+    }
+}
+
+/// Whether a path from the root is a flow's, the one kind a version runs for:
+/// a service is read from its file, and a connector reads its manifest.
+fn takes_versions(file: &str) -> bool {
+    crate::files::in_unit_dir(Path::new(file), "flows")
+}
+
+/// What `file`, a path from `root`, runs: the file, or in a cluster the
+/// version whose parent is this file. An error when the file cannot be read,
+/// or in a cluster whose table is not filled (`NOT_READ`): nobody falls back
+/// to the file.
+pub fn effective(root: &Path, file: &str) -> Result<Effective, String> {
+    let baseline = std::fs::read_to_string(root.join(file)).map_err(|e| e.to_string())?;
+    if !kept::clustered() || !takes_versions(file) {
+        return Ok(Effective::file(baseline));
+    }
+    let held = held_of(&key_for(file))?;
+    Ok(over(held.as_deref(), file, baseline))
+}
+
+/// A source that runs, parsed.
+pub struct Running {
+    pub src: String,
+    pub prog: Result<Arc<vjs::Program>, String>,
+    pub version: Option<Version>,
+    pub waits: Option<Version>,
+}
+
+impl Running {
+    fn of(effective: Effective) -> Arc<Running> {
+        let prog = vjs::parse(&effective.source).map(Arc::new);
+        Arc::new(Running { src: effective.source, prog, version: effective.version, waits: effective.waits })
+    }
+}
+
+/// A file as it is, whatever runs: git's side.
+pub fn on_file(path: &Path) -> Result<Arc<Running>, String> {
+    let source = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+    Ok(Running::of(Effective::file(source)))
+}
+
+/// What tells that a file changed: its time, size and inode.
+type Stamp = (Option<SystemTime>, u64, u64);
+
+fn stamp(path: &Path) -> Result<Stamp, String> {
+    let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    let inode = std::os::unix::fs::MetadataExt::ino(&meta);
+    #[cfg(not(unix))]
+    let inode = 0;
+    Ok((meta.modified().ok(), meta.len(), inode))
+}
+
+/// What was parsed for a flow's file, for the file's stamp and the entry of
+/// the table.
+struct Parsed {
+    stamp: Stamp,
+    key: String,
+    held: Option<Arc<Held>>,
+    running: Arc<Running>,
+}
+
+/// `effective`, parsed, for the file at `path` under `root`. In a cluster what
+/// is parsed is kept, and parsed again only when the file or its entry
+/// changed; without one the file is read and parsed.
+pub fn running(root: &Path, path: &Path) -> Result<Arc<Running>, String> {
+    let file = crate::files::unit_rel(root, path).filter(|file| kept::clustered() && takes_versions(file));
+    let Some(file) = file else { return on_file(path) };
+    static PARSED: OnceLock<Mutex<HashMap<PathBuf, Parsed>>> = OnceLock::new();
+    let lock = || PARSED.get_or_init(Default::default).lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let stamp = stamp(path)?;
+    let (key, held) = match lock().get(path) {
+        Some(parsed) => {
+            let held = held_of(&parsed.key)?;
+            if parsed.stamp == stamp && held.as_ref().map(Arc::as_ptr) == parsed.held.as_ref().map(Arc::as_ptr) {
+                return Ok(parsed.running.clone());
+            }
+            (parsed.key.clone(), held)
+        }
+        None => {
+            let key = key_for(&file);
+            let held = held_of(&key)?;
+            (key, held)
+        }
+    };
+    let baseline = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+    let running = Running::of(over(held.as_deref(), &file, baseline));
+    lock().insert(path.to_path_buf(), Parsed { stamp, key, held, running: running.clone() });
+    Ok(running)
 }
 
 #[cfg(test)]
@@ -678,6 +916,16 @@ mod tests {
         }
     }
 
+    fn resolve_source(store: Option<&Bucket>, file: &str, baseline: &str) -> (String, Outcome) {
+        match store {
+            Some(store) => {
+                let (source, outcome, _) = resolve_source_at(store, file, baseline).unwrap();
+                (source, outcome)
+            }
+            None => (baseline.to_string(), Outcome::Baseline),
+        }
+    }
+
     const ROUTE: &str = "flows/route.vjs";
     const V1: &str = "source \"vx.in\"\nLEVEL = 1\n";
     const PROMOTED: &str = "source \"vx.in\"\nLEVEL = 2\n";
@@ -691,7 +939,7 @@ mod tests {
     fn a_version_written_against_a_read_is_refused_once_another_came() {
         let store = Bucket::default();
         // no entry: of two writes made against that read, one is written
-        let (_, _, at) = resolve_source_at(Some(&store), ROUTE, V1);
+        let (_, _, at) = resolve_source_at(&store, ROUTE, V1).unwrap();
         assert_eq!(at, None);
         let two = version_record(ROUTE, "flow:route", PROMOTED, &hash_content(V1), "panel", 1);
         let three = version_record(ROUTE, "flow:route", "source \"vx.in\"\nLEVEL = 3\n", &hash_content(V1), "panel", 1);
@@ -699,7 +947,7 @@ mod tests {
         let refused = put_version_if(&store, &three, at).unwrap_err();
         assert!(matches!(refused, NotWritten::Refused(_)), "{refused}");
         assert!(refused.to_string().contains("changed since the source it replaces was read"), "{refused}");
-        let (source, outcome, at) = resolve_source_at(Some(&store), ROUTE, V1);
+        let (source, outcome, at) = resolve_source_at(&store, ROUTE, V1).unwrap();
         assert_eq!(level_of(&source), "2");
         assert!(matches!(outcome, Outcome::Overlay));
         // over the entry read: written, and a write against the older read is not
@@ -707,7 +955,7 @@ mod tests {
         assert!(put_version_if(&store, &two, at).is_err());
         assert_eq!(level_of(&resolve_source(Some(&store), ROUTE, V1).0), "3");
         // a stale overlay is an entry too: a write expects its revision
-        let (source, outcome, stale) = resolve_source_at(Some(&store), ROUTE, V5);
+        let (source, outcome, stale) = resolve_source_at(&store, ROUTE, V5).unwrap();
         assert_eq!(level_of(&source), "5");
         assert!(matches!(outcome, Outcome::Stale { .. }));
         assert!(put_version_if(&store, &two, None).is_err());
@@ -728,7 +976,7 @@ mod tests {
         let refused = put_version_if(&store, &three, Some(at)).unwrap_err().to_string();
         assert!(refused.contains("the bus did not take the version") && refused.contains("maximum bytes"), "{refused}");
         // a stale version, evicted since it was read: the reason names the eviction
-        let (_, outcome, stale) = resolve_source_at(Some(&store), ROUTE, V5);
+        let (_, outcome, stale) = resolve_source_at(&store, ROUTE, V5).unwrap();
         assert!(matches!(outcome, Outcome::Stale { .. }));
         assert!(evict(&store, ROUTE, "flow:route", stale.unwrap(), "p", "b", 3));
         let five = version_record(ROUTE, "flow:route", "source \"vx.in\"\nLEVEL = 6\n", &hash_content(V5), "panel", 3);
@@ -772,16 +1020,110 @@ mod tests {
     #[test]
     fn what_runs_is_read_strictly() {
         let store = Bucket::default();
-        assert_eq!(resolve_source_strict(&store, ROUTE, V1).unwrap(), V1, "no version: the file runs");
+        let read = |baseline| resolve_source_at(&store, ROUTE, baseline).map(|read| read.0);
+        assert_eq!(read(V1).unwrap(), V1, "no version: the file runs");
         let two = version_record(ROUTE, "flow:route", PROMOTED, &hash_content(V1), "panel", 1);
         put_version_if(&store, &two, None).unwrap();
-        assert_eq!(resolve_source_strict(&store, ROUTE, V1).unwrap(), PROMOTED);
-        assert_eq!(resolve_source_strict(&store, ROUTE, V5).unwrap(), V5, "a stale version: the file runs");
-        // a read that failed is not a file without a version
+        assert_eq!(read(V1).unwrap(), PROMOTED);
+        assert_eq!(read(V5).unwrap(), V5, "a stale version: the file runs");
+        // a read that failed is not a file without a version: without a
+        // cluster the file runs all the same
         store.fail_read.set(true);
-        assert!(resolve_source_strict(&store, ROUTE, V1).is_err());
+        assert!(read(V1).unwrap_err().contains("could not be read"));
         store.fail_read.set(true);
-        assert_eq!(resolve_source(Some(&store), ROUTE, V1).0, V1, "what the lenient reader makes of it");
+        assert_eq!(read_or(read(V1), || V1.to_string()).unwrap(), V1);
+        kept::set_clustered(true);
+        store.fail_read.set(true);
+        assert!(read_or(read(V1), || V1.to_string()).is_err());
+    }
+
+    #[test]
+    fn a_cluster_runs_the_version_made_from_the_file_and_says_the_other() {
+        let record = version_record(ROUTE, "flow:route", PROMOTED, &hash_content(V1), "panel", 7);
+        let held = held(Some(record.to_string().as_bytes()), 3);
+        let version = Version { revision: 3, promoted_at: 7, actor: "panel".into() };
+        let runs = over(Some(&held), ROUTE, V1.into());
+        assert_eq!((runs.source.as_str(), runs.version, runs.waits), (PROMOTED, Some(version.clone()), None));
+        // made from another file: it waits, and the file runs
+        let waits = over(Some(&held), ROUTE, V5.into());
+        assert_eq!((waits.source.as_str(), waits.version, waits.waits), (V5, None, Some(version.clone())));
+        // the record of another file, a delete marker, no entry: the file
+        let none = [(Some(held.clone()), "flows/other.vjs"), (Some(super::held(None, 4)), ROUTE), (None, ROUTE)];
+        for (entry, file) in none {
+            let got = over(entry.as_deref(), file, V1.into());
+            assert_eq!((got.source.as_str(), got.version, got.waits), (V1, None, None));
+        }
+        assert_eq!(Version::shown(Some(&version), false), json!({"revision": 3, "promoted_at": 7, "by": "panel"}));
+        assert_eq!(Version::shown(Some(&version), true), json!({"revision": 3, "promoted_at": 7}));
+        assert_eq!(Version::shown(None, false), Value::Null);
+    }
+
+    /// A project of one flow whose file is V1.
+    fn project(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("vejas-versions-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("flows")).unwrap();
+        std::fs::write(root.join(ROUTE), V1).unwrap();
+        root
+    }
+
+    /// The entry of ROUTE's key: a version forked from V1.
+    fn entry_at(source: &str, revision: u64) -> Arc<Held> {
+        let record = version_record(ROUTE, "flow:route", source, &hash_content(V1), "panel", 1);
+        held(Some(record.to_string().as_bytes()), revision)
+    }
+
+    fn entries_of(source: &str, revision: u64) -> Entries {
+        [(key_for(ROUTE), entry_at(source, revision))].into()
+    }
+
+    #[test]
+    fn a_table_not_filled_gives_no_source_in_a_cluster_and_without_one_the_file() {
+        let root = project("unread");
+        let path = root.join(ROUTE);
+        // no cluster: the file, whatever a table holds, and nothing to wait for
+        for table in [None, Some(entries_of(PROMOTED, 1))] {
+            kept::write(|kept| *kept = table);
+            assert!(answers().is_ok());
+            assert_eq!(effective(&root, ROUTE).unwrap().source, V1);
+            assert_eq!(running(&root, &path).unwrap().src, V1);
+        }
+        kept::set_clustered(true);
+        kept::write(|kept| *kept = None);
+        assert_eq!(answers(), Err(NOT_READ.to_string()));
+        assert_eq!(effective(&root, ROUTE).err().as_deref(), Some(NOT_READ));
+        assert_eq!(running(&root, &path).err().as_deref(), Some(NOT_READ));
+        // a write before the table is filled feeds nothing
+        wrote(ROUTE, &version_record(ROUTE, "flow:route", PROMOTED, &hash_content(V1), "panel", 1), 1);
+        assert_eq!(answers(), Err(NOT_READ.to_string()));
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn what_is_parsed_is_kept_until_the_file_or_its_entry_changes() {
+        let root = project("kept");
+        let path = root.join(ROUTE);
+        kept::set_clustered(true);
+        filled(Entries::new());
+        let first = running(&root, &path).unwrap();
+        assert!(Arc::ptr_eq(&first, &running(&root, &path).unwrap()), "parsed twice");
+        // a promote
+        saw(&key_for(ROUTE), entry_at(PROMOTED, 5));
+        let promoted = running(&root, &path).unwrap();
+        assert_eq!((promoted.src.as_str(), promoted.version.as_ref().map(|v| v.revision)), (PROMOTED, Some(5)));
+        assert!(Arc::ptr_eq(&promoted, &running(&root, &path).unwrap()), "parsed twice");
+        // a bucket made again counts from 1: what it holds, nothing of the former
+        filled(entries_of(V5, 1));
+        assert_eq!(running(&root, &path).unwrap().src, V5);
+        filled(Entries::new());
+        assert_eq!(running(&root, &path).unwrap().src, V1);
+        // a deploy: the version waits
+        filled(entries_of(PROMOTED, 2));
+        std::fs::write(&path, V5).unwrap();
+        std::fs::write(&path, format!("{V5}\n")).unwrap();
+        let deployed = running(&root, &path).unwrap();
+        assert_eq!(deployed.waits.as_ref().map(|v| v.revision), Some(2));
+        assert_eq!(deployed.src, format!("{V5}\n"));
+        std::fs::remove_dir_all(&root).ok();
     }
 
     #[test]
@@ -801,7 +1143,7 @@ mod tests {
         assert!(store.deleted.borrow().is_empty(), "a reader deleted {:?}", store.deleted.borrow());
         assert!(get_version(&store, ROUTE).is_some());
         // no bucket, or nothing in it: the file
-        assert_eq!(resolve_source(None::<&Bucket>, ROUTE, V5).0, V5);
+        assert_eq!(resolve_source(None, ROUTE, V5).0, V5);
         assert!(matches!(resolve_source(Some(&Bucket::default()), ROUTE, V5).1, Outcome::Baseline));
     }
 
@@ -914,7 +1256,7 @@ mod tests {
         let Outcome::Stale { revision, .. } = resolve_source(Some(&store), ROUTE, V5).1 else { panic!("stale") };
         assert!(evict(&store, ROUTE, "flow:route", revision, "p", "b", 1));
         // the marker is the write the next one expects, and a read gives it
-        let (source, outcome, marker) = resolve_source_at(Some(&store), ROUTE, V1);
+        let (source, outcome, marker) = resolve_source_at(&store, ROUTE, V1).unwrap();
         assert_eq!((source.as_str(), matches!(outcome, Outcome::Baseline)), (V1, true));
         assert!(marker.is_some_and(|marker| marker > at), "{marker:?}");
         assert!(put_version_if(&store, &level(3), None).is_err(), "a write that expects no write");

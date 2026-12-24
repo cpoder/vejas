@@ -148,10 +148,11 @@ pub(crate) fn promote_version(
     let unit = flow_proc_name(&path);
     let url = env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into());
     let js = bus::connect(&url).map_err(|e| format!("NATS unreachable: {e}"))?.jetstream();
-    let store = versions::open_store(&js).ok_or("version store unavailable")?;
+    let store = versions::open_store(&js)?;
     // current effective source: a prior overlay if valid, else the baseline,
     // and the entry read, which the write expects
-    let (current, _, at) = versions::resolve_source_at(Some(&store), &rel, &baseline);
+    let (current, _, at) = versions::resolve_source_at(&store, &rel, &baseline)
+        .map_err(|e| Refused(503, format!("the promote wrote nothing: {e}")))?;
     let before = vjs::get_literal(&current, name, key).unwrap_or(Value::Null);
     let new_src = vjs::set_literal(&current, name, key, value)?;
     code_within("the patched flow", &new_src)?;
@@ -175,7 +176,7 @@ pub(crate) fn promote_version(
         return Err(Refused(503, format!("the promote wrote nothing: the audit refused its record ({e})")));
     }
     match versions::put_version_if(&store, &record, at) {
-        Ok(_) => {}
+        Ok(revision) => versions::wrote(&rel, &record, revision),
         // the version may land still, later: neither refused nor written
         Err(versions::NotWritten::Unanswered(e)) => {
             eprintln!("[vejas] promote of {name} in {file}: {e}");

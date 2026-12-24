@@ -25,6 +25,8 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
         let began = Instant::now();
         // A panic put on a message, and what gives that message back.
         let mut on_message = false;
+        // The version could not be read.
+        let mut unread = false;
         let mut give_back: Vec<bus::Keeper> = Vec::new();
         let attempt = caught(|| -> Result<(), String> {
             let baseline = fs::read_to_string(&handle.spec.path).map_err(|e| e.to_string())?;
@@ -37,17 +39,23 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
             let mut overlay_of: Option<Arc<str>> = None;
             let src = {
                 let vconn = bus::connect(&url).ok().map(|bus| bus.jetstream());
-                let vstore = vconn.as_ref().and_then(versions::open_store);
+                let vstore = vconn.as_ref().ok_or_else(|| "NATS unreachable".to_string()).and_then(versions::open_store);
                 let rel = unit_rel(&root, &handle.spec.path).unwrap_or_default();
                 // again when the watch of the versions told of another one
                 // during the read
                 let found = loop {
                     handle.reads_version();
-                    let found = versions::resolve_source_at(vstore.as_ref(), &rel, &baseline);
+                    let read = vstore.as_ref().map_err(String::clone);
+                    let read = read.and_then(|store| versions::resolve_source_at(store, &rel, &baseline));
+                    // in a cluster no answer is not "no version": the attempt
+                    // fails, and tries again a second later
+                    let found = versions::read_or(read, || (baseline.clone(), versions::Outcome::Baseline, None))
+                        .inspect_err(|_| unread = true)?;
                     if handle.has_read_version(found.2) {
                         break found;
                     }
                 };
+                let vstore = vstore.ok();
                 let (s, outcome, _) = found;
                 match outcome {
                     versions::Outcome::Overlay => {
@@ -658,7 +666,9 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
         // that were not settled, and they come back at once, in that order,
         // rather than after their ack wait; the messages after it in its
         // round come back after theirs (`pause_after`).
-        pause_after(&handle, on_message, &mut delay, give_back);
+        // A version that could not be read is asked for again a second
+        // later, with no backoff either.
+        pause_after(&handle, on_message || unread, &mut delay, give_back);
     }
     set_state(&handle, |st| {
         st.status = "stopped".into();

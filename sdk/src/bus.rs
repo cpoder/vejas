@@ -2859,6 +2859,14 @@ impl Kv {
         })
     }
 
+    /// When the bucket's stream was made, in nanoseconds since the epoch: a
+    /// bucket deleted and made again counts its revisions from 1, and this
+    /// tells it from the former.
+    pub fn made(&self) -> Result<i128, String> {
+        let status = wait(self.store.status()).map_err(|e| e.to_string())?;
+        Ok(status.info.created.unix_timestamp_nanos())
+    }
+
     pub fn put(&self, key: &str, value: impl AsRef<[u8]>) -> Result<u64, String> {
         self.put_bytes(key, Bytes::copy_from_slice(value.as_ref()))
     }

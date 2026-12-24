@@ -30,10 +30,10 @@ pub(crate) fn replay_literal(
     n: usize,
 ) -> Result<String, String> {
     let path = guard_path(root, file).ok_or("path not allowed")?;
-    let src = fs::read_to_string(&path).map_err(|e| e.to_string())?;
-    let patched = vjs::set_literal(&src, name, key, value)?;
+    let effective = versions::running(root, &path)?;
+    let patched = vjs::set_literal(&effective.src, name, key, value)?;
     code_within("the patched flow", &patched)?;
-    let before = vjs::parse(&src)?;
+    let before = effective.prog.clone()?;
     let after = vjs::parse(&patched)?;
     let proc = flow_proc_name(&path);
     // Shadow-replay fuel (ADR-0018): prefer REAL persisted traffic hydrated from
@@ -168,17 +168,15 @@ pub(crate) fn cut_note() -> (&'static str, String) {
 /// `Engine::shadow` holds no secret value, so a candidate cannot read one back.
 pub(crate) fn time_travel(root: &Path, file: &str, candidate_src: &str, n: usize) -> Result<String, String> {
     code_within("the candidate", candidate_src)?;
-    let (path, rel) = flow_source(root, file, "time travel")?;
-    let baseline = fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    let (path, _) = flow_source(root, file, "time travel")?;
+    // diff against the CURRENT EFFECTIVE version (the one that runs)
+    let effective = versions::running(root, &path)?;
     let unit = flow_proc_name(&path);
     let pkg = pkg_of_path(&path);
     let url = env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into());
     let stream = vejas_connector::names::here().stream.clone();
     let js = bus::connect(&url).map_err(|e| format!("NATS unreachable: {e}"))?.jetstream();
-    // diff against the CURRENT EFFECTIVE version (a live overlay if one is valid)
-    let store = versions::open_store(&js);
-    let (current_src, _) = versions::resolve_source(store.as_ref(), &rel, &baseline);
-    let current = vjs::parse(&current_src)?;
+    let current = effective.prog.clone()?;
     let candidate = vjs::parse(candidate_src)?;
     let source_subj = current
         .source
