@@ -198,6 +198,8 @@ pub(crate) struct UnitHost {
     before: Mutex<Option<(String, Option<String>)>>,
     /// The last error it shows for a trouble of its own.
     trouble: Mutex<Option<String>>,
+    /// The digest of its manifest ([`Host::manifest`]).
+    manifest: String,
 }
 
 impl UnitHost {
@@ -208,6 +210,7 @@ impl UnitHost {
             probes: AtomicU64::new(0),
             before: Mutex::default(),
             trouble: Mutex::default(),
+            manifest: String::new(),
         }
     }
 }
@@ -259,6 +262,10 @@ impl Host for UnitHost {
             }
         });
         *shown = why.map(Into::into);
+    }
+
+    fn manifest(&self) -> &str {
+        &self.manifest
     }
 }
 
@@ -811,7 +818,7 @@ pub(crate) fn supervise_connector(handle: Arc<Handle>, root: PathBuf) {
                 subj_root: subj_root.clone(),
                 config,
                 running: running.clone(),
-                host: Arc::new(UnitHost::of(&handle, &status)),
+                host: Arc::new(UnitHost { manifest: review::sha256_hex(&src), ..UnitHost::of(&handle, &status) }),
                 acts: handle.acts.clone(),
                 health,
             };

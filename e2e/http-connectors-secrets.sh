@@ -368,7 +368,7 @@ grep -q "oauth_next\] /bearer: HTTP 403: access token <secret> lacks the scope" 
   && ok "the access token an answer quotes is masked as a store's value" || ko "bearer error: $(grep 'oauth_next.*bearer' "$S/rt.log" | head -1 | cut -c1-200)"
 grep -q "oauth_next\] /data: the next page is at http://127.0.0.1:$FAR, not http://127.0.0.1:$API_PORT: not followed" "$S/rt.log" \
   && ok "a next page on another host is not followed" || ko "next page: $(grep 'oauth_next.*data' "$S/rt.log" | head -1 | cut -c1-200)"
-grep -q "oauth_expand\] items: detail for http://127.0.0.1:$FAR/steal-detail: its detail is at http://127.0.0.1:$FAR, not http://127.0.0.1:$API_PORT: not followed" "$S/rt.log" \
+grep -q "oauth_expand\] items: 1 of 2 details are missing, the last one: its detail is at http://127.0.0.1:$FAR, not http://127.0.0.1:$API_PORT: not followed" "$S/rt.log" \
   && ok "nor an item's detail there" || ko "expand detail: $(grep 'oauth_expand' "$S/rt.log" | head -1 | cut -c1-200)"
 ! grep -q "$SIG" "$S/rt.log" && ok "the log names the item's link without its query" || ko "the link's sig is in the log: $(grep -m1 -o ".\{0,60\}$SIG" "$S/rt.log")"
 grep -q '"item":"/item/1"' "$S/oauth" && ok "an item's detail on the page's host is fetched" || ko "expand page: $(grep -m1 items "$S/oauth" | cut -c1-200)"

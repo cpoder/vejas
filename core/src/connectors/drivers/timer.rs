@@ -1,13 +1,11 @@
 //! timer: emits a payload on a subject every INTERVAL_SECS.
 
-use std::thread;
-use std::time::Duration;
-
 use serde_json::{Map, Value};
 use vejas_connector::clock::iso8601_utc;
+use vejas_connector::envelope::Envelope;
 
+use crate::connectors::schedule::{publish_through, First, Schedule};
 use crate::connectors::{Ctx, Driver};
-use crate::metrics::Kind;
 
 /// A timer event carries its tick timestamp: an object payload without a `ts`
 /// field gets one (ISO 8601 UTC). A dated event is what lets downstream flows
@@ -30,7 +28,7 @@ impl Driver for Timer {
         "source:interval"
     }
     fn about(&self) -> &'static str {
-        "Emits PAYLOAD on SUBJECT every INTERVAL_SECS; an object payload gains a ts field (ISO 8601 UTC) when absent. Config: SUBJECT, INTERVAL_SECS, PAYLOAD."
+        "Emits PAYLOAD on SUBJECT every INTERVAL_SECS; an object payload gains a ts field (ISO 8601 UTC, the time the tick was due) when absent. The schedule is kept on the bus, so a restart goes on with the same beat: a tick that fell due meanwhile is sent at once, one however many were missed. Config: SUBJECT, INTERVAL_SECS, PAYLOAD."
     }
     fn run(&self, ctx: &Ctx) -> Result<(), String> {
         let subject = ctx.subject(&ctx.config.str("SUBJECT").ok_or("SUBJECT required")?);
@@ -38,22 +36,21 @@ impl Driver for Timer {
         let payload = ctx.config.value("PAYLOAD").unwrap_or(Value::Object(Map::new()));
         let js = ctx.jetstream()?;
         eprintln!("[{}] timer every {interval}s -> {subject}", ctx.name);
-        let mut waited = 0;
-        loop {
-            if !ctx.alive() {
-                return Ok(());
+        let mut schedule = Schedule::open(ctx, &js, interval, First::AfterAnInterval);
+        while let Some(due) = schedule.wait() {
+            let bytes = serde_json::to_vec(&stamp_ts(&payload, due / 1000)).unwrap_or_default();
+            // the same tick sent twice is one message of the stream
+            let envelope = Envelope { id: Some(format!("timer:{}:{due}", ctx.name)), ..Envelope::default() };
+            if !js.fits(bytes.len(), &envelope) {
+                let why = format!("a tick of {} bytes, more than the bus takes: make PAYLOAD smaller", bytes.len());
+                eprintln!("[{}] {why}", ctx.name);
+                ctx.failed(&subject, why);
+            } else if !publish_through(ctx, &js, &subject, &bytes, &envelope) {
+                break;
             }
-            thread::sleep(Duration::from_millis(250));
-            waited += 250;
-            if waited >= interval * 1000 {
-                waited = 0;
-                let bytes = serde_json::to_vec(&stamp_ts(&payload, crate::now_secs()))
-                    .unwrap_or_default();
-                if let (_, Err(e)) = ctx.publish(&js, &subject, &bytes, None, Kind::Producer) {
-                    return Err(format!("publish: {e}"));
-                }
-            }
+            schedule.done(due);
         }
+        Ok(())
     }
 }
 
