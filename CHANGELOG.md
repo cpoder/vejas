@@ -287,15 +287,15 @@ the demo, of the book and of the e2e suites give the results they gave.
   for `TIMEOUT_MS` (30000): a program that is late, or ends, is stopped and
   started again, and its caller is answered an error. The ready line is
   optional and awaited `READY_MS` (5000). An answer larger than the bus takes
-  is answered an error. A line that no request is waiting for is dropped and
-  named on the log. The connector's test has the same bounds.
+  is answered an error. A line that no request is waiting for is dropped; the
+  first one of each start is named on the log. The connector's test has the same bounds.
 - **Breaking: the command of an exec driver no longer inherits `NATS_URL`,
   `SLACK_WEBHOOK_URL`, `OTEL_EXPORTER_OTLP_HEADERS`,
   `OTEL_EXPORTER_OTLP_TRACES_HEADERS`, `VEJAS_AMQP_URL` or
   `VEJAS_MQ_PASSWORD`**, nor does the agent CLI. A command that needs one is
   given it in `ENV`.
 - **Changed: what a command wrote on its standard error is masked** in the
-  errors of `exec-sink` and `exec-source`, which keep its end. A dead letter
+  errors of `exec-sink` and `exec-source`, which quote its end. A dead letter
   keeps the first 4 KB of its error, whatever unit parked it.
 - **Breaking, the connector crate: `offsets::offset_get` and
   `offsets::offset_put` give a `Result`.**

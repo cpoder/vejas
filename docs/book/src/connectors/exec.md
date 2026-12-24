@@ -21,9 +21,9 @@ every `VEJAS_SECRET_*`, `VAULT_TOKEN`, `SLACK_WEBHOOK_URL`,
 given it on purpose: `ENV = {"NATS_URL": "nats://127.0.0.1:4222"}`, with
 `secret("…")` for a value that holds a password.
 
-What a command of `exec-sink` or `exec-source` wrote on its standard error
-goes in the error that says it failed: its end, masked as the record masks
-a text, 3840 bytes of it at most. A dead letter keeps the first 4096 bytes
+An error that says a command of `exec-sink` or `exec-source` failed quotes
+the end of what the command said on its standard error, masked as the record
+masks a text, 1900 bytes at most. A dead letter keeps the first 4096 bytes
 of its error. What an `exec-rpc` program writes on its standard error goes
 to the runtime's log as it is.
 
@@ -118,7 +118,8 @@ started again: it never starts at `OFFSET_START` for that.
 The program reads one request on a line of its standard input and writes
 one answer, a line of JSON, on its standard output. It is given one request
 at a time, and writes nothing else there: a line that no request is waiting
-for is dropped, and the log says so.
+for is dropped, the first one of each start is named on the log, and the
+others are counted, the count said when the program is stopped.
 
 ```python
 import json, sys
@@ -129,8 +130,9 @@ for line in sys.stdin:
     print(json.dumps({"ok": True, "got": request}), flush=True)
 ```
 
-- **The ready line** is optional. It is the program's first line, if that
-  is not JSON or has `"ready": true`; it is never taken for an answer. It is
+- **The ready line** is optional. The program's first line, when it is not
+  JSON or says `"ready": true`, is the ready line whenever it comes, and is
+  never taken for an answer. It is
   awaited `READY_MS` (5000), after which requests are served all the same.
   Instances of a cluster serve their share once their program is ready.
 - **A request** is JSON. It is written on one line: line breaks between its

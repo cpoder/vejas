@@ -44,9 +44,9 @@ pub(super) fn excerpt(line: &[u8], cut: bool) -> String {
 }
 
 /// What an error keeps of a command's standard error, in bytes: with the
-/// unit's name before it, within what a dead letter keeps of an error. What is
-/// read of it to mask that.
-const SAID: usize = 3840;
+/// unit's name before it, within what `/events` and `/dlq` show of an error,
+/// so that the last line is there. What is read of it to mask that.
+const SAID: usize = 1900;
 const READ_TO_SAY: usize = 64 << 10;
 
 /// The end of what a command wrote on its standard error, for an error: masked

@@ -75,8 +75,20 @@ struct Program {
     /// Whether its ready line may still come: its first line, when that is no
     /// JSON or has `ready` true.
     first: bool,
-    /// The lines that answered no request, and the last of them.
-    unasked: (u64, String),
+    /// The lines that answered no request: the first one is named on the log,
+    /// the others are counted until the program is let go.
+    unasked: u64,
+    /// The last of them, masked.
+    said: String,
+    name: String,
+}
+
+impl Drop for Program {
+    fn drop(&mut self) {
+        if self.unasked > 1 {
+            eprintln!("[{}] {} lines that answered no request were dropped", self.name, self.unasked);
+        }
+    }
 }
 
 impl Program {
@@ -101,7 +113,8 @@ impl Program {
             }
         });
         let lines = lines::read_ahead(stdout, name.to_string(), most);
-        Ok(Program { group, requests, lines, first: true, unasked: (0, String::new()) })
+        let (unasked, said, name) = (0, String::new(), name.to_string());
+        Ok(Program { group, requests, lines, first: true, unasked, said, name })
     }
 
     /// The next line that is not blank.
@@ -142,9 +155,8 @@ impl Program {
         ready
     }
 
-    /// A line that no request is waiting for: the first one is said, then
-    /// each power of two.
-    fn unasked(&mut self, ctx: &Ctx, line: Line) {
+    /// A line that no request is waiting for is dropped.
+    fn unasked(&mut self, line: Line) {
         if self.is_ready(&line) {
             return;
         }
@@ -152,23 +164,20 @@ impl Program {
             Line::Whole(line) => (line.as_slice(), false),
             Line::Long { start, .. } => (start.as_slice(), true),
         };
-        self.unasked.0 += 1;
-        self.unasked.1 = excerpt(start, cut);
-        if self.unasked.0.is_power_of_two() {
-            eprintln!(
-                "[{}] a line that answers no request is dropped ({} so far): {}",
-                ctx.name, self.unasked.0, self.unasked.1
-            );
+        self.unasked += 1;
+        self.said = excerpt(start, cut);
+        if self.unasked == 1 {
+            eprintln!("[{}] a line that answers no request is dropped: {}", self.name, self.said);
         }
     }
 
     /// Take what the program said on its own, a few lines at a time so that
     /// one that never stops talking holds nobody.
-    fn drain(&mut self, ctx: &Ctx) {
+    fn drain(&mut self) {
         for _ in 0..64 {
             let Ok(line) = self.lines.try_recv() else { break };
             if !matches!(&line, Line::Whole(line) if line.trim_ascii().is_empty()) {
-                self.unasked(ctx, line);
+                self.unasked(line);
             }
         }
     }
@@ -179,7 +188,7 @@ impl Program {
         let until = Instant::now() + within;
         while self.first {
             match self.line(ctx, until) {
-                Ok(line) => self.unasked(ctx, line),
+                Ok(line) => self.unasked(line),
                 Err(Silent::Late) => break,
                 Err(silent) => return Err(silent),
             }
@@ -189,7 +198,7 @@ impl Program {
 
     /// Give the program one request, and wait `within` at most for its answer.
     fn ask(&mut self, ctx: &Ctx, request: Vec<u8>, within: Duration) -> Result<Line, Silent> {
-        self.drain(ctx);
+        self.drain();
         // a program that no longer reads is found by the wait
         let _ = self.requests.send(request);
         let until = Instant::now() + within;
@@ -232,7 +241,7 @@ fn started(ctx: &Ctx, settings: &Settings, most: usize) -> Result<Option<Program
         Err(Silent::Stopped) => Ok(None),
         Err(silent) => {
             let why = program.why(&silent, settings.ready);
-            let said = program.unasked.1;
+            let said = std::mem::take(&mut program.said);
             Err(if said.is_empty() { why } else { format!("{why}, after: {said}") })
         }
     }
@@ -272,7 +281,7 @@ impl Driver for ExecRpc {
         "rpc:exec"
     }
     fn about(&self) -> &'static str {
-        "Runs CMD as a long-running request/reply process (one JSON request per line on stdin -> one JSON reply per line on stdout) and serves it over NATS request/reply on REQUEST_SUBJECT — so MCP tools can drive an interactive connector like SAP (sap_list / sap_describe / sap_call). Keep REQUEST_SUBJECT OUTSIDE the vx.* JetStream subjects (e.g. \"vxrpc.sap\"). ENV = {\"KEY\": secret(\"…\")} is handed to the child environment (secrets never touch argv). One SAP logon is held open and requests are serialized. The program may print one line when it is ready: its first line, if it is not JSON or has \"ready\": true. It is awaited READY_MS (default 5000), after which requests are served all the same. A request that is not JSON is answered an error and not given to the program. A program that has not answered after TIMEOUT_MS (default 30000), or that ends, is stopped and started again, and the caller is answered {\"error\": …}. Config: CMD, REQUEST_SUBJECT, ENV (optional), TIMEOUT_MS (optional), READY_MS (optional)."
+        "Runs CMD as a long-running request/reply process (one JSON request per line on stdin -> one JSON reply per line on stdout) and serves it over NATS request/reply on REQUEST_SUBJECT — so MCP tools can drive an interactive connector like SAP (sap_list / sap_describe / sap_call). Keep REQUEST_SUBJECT OUTSIDE the vx.* JetStream subjects (e.g. \"vxrpc.sap\"). ENV = {\"KEY\": secret(\"…\")} is handed to the child environment (secrets never touch argv). One SAP logon is held open and requests are serialized. The program may print one line when it is ready: its first line, if it is not JSON or has \"ready\": true, is that line whenever it comes. It is awaited READY_MS (default 5000), after which requests are served all the same. A line that no request is waiting for is dropped, and the first one of each start is named on the log. A request that is not JSON is answered an error and not given to the program. A program that has not answered after TIMEOUT_MS (default 30000), or that ends, is stopped and started again, and the caller is answered {\"error\": …}. Config: CMD, REQUEST_SUBJECT, ENV (optional), TIMEOUT_MS (optional), READY_MS (optional)."
     }
     fn run(&self, ctx: &Ctx) -> Result<(), String> {
         let settings = Settings::of(ctx)?;
@@ -297,7 +306,7 @@ impl Driver for ExecRpc {
         while ctx.alive() {
             let Ok(msg) = sub.next_timeout(Duration::from_millis(300)) else {
                 // Idle timeout: notice if the child died so we restart.
-                program.drain(ctx);
+                program.drain();
                 if let Some(code) = program.group.ended() {
                     return Err(format!("child exited: {code:?}"));
                 }
