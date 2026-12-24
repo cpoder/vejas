@@ -21,6 +21,7 @@ The numbers are those of ADR-0044, point 1.
 | 2 | A batch the broker timed (LogAppendTime) gives its records the broker's time | not offered yet |
 | 3 | Record headers as an ordered list, so a name sent twice keeps both values | not offered yet |
 | | A header's name as bytes, its value null or not | not offered yet |
+| | TLS to a broker given by an IPv6 address | not offered yet |
 | 4 | SASL without `rsasl`: PLAIN, SCRAM-SHA-256, SCRAM-SHA-512 and OAUTHBEARER written in the crate, on `ring` | not offered yet |
 | 5 | `Credentials` no longer prints its password | not offered yet |
 | 6 | Transaction markers read, and the records of aborted transactions left out | not offered yet |
@@ -116,6 +117,13 @@ any bytes.
 Test. `a_null_value_and_a_name_of_any_bytes_are_kept`: a null value, an empty
 one and the name `[0xe9]`, read and written back byte for byte, and the
 lengths refused.
+
+**The server's name of an IPv6 address.** `wrap_tls` in
+`src/connection/transport.rs`. The name the TLS handshake checks is the
+broker's address up to its last colon, without `[` and `]`: an address given
+as `[::1]:9093`, or as the metadata gives it, `::1:9093`.
+
+Test. `the_server_name_is_the_address_without_its_port_and_brackets`.
 
 **4, SASL.** `src/connection/transport/sasl.rs` and `do_sasl` in
 `src/messenger.rs`. SCRAM follows RFC 5802 and RFC 7677: the server's nonce

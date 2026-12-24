@@ -860,6 +860,12 @@ the demo, of the book and of the e2e suites give the results they gave.
 - **`kafka-in` takes a record with a null header** and one with a header name
   that is not UTF-8 text. The null header goes on the bus with an empty value,
   the name that is no text stays in Kafka, and the record's hop names either.
+- **A Kafka broker given by an IPv6 address is reached over TLS**: the
+  server's name is the address without its port and its brackets.
+- **The Kafka client finds a partition's leader again.** A leader it has
+  cached is dropped when the entry names none, or when the broker it names
+  leads no more, so that `kafka-in` reads and `kafka-out` writes once the
+  partition has a leader, without a restart.
 - **Secrets set at once on the file store are all kept, and the file stays
   whole.** A set on the file store (`VEJAS_SECRETS_FILE`), from the panel,
   `POST /secrets/set` or `vejas_set_secret`, holds a lock beside the file,
