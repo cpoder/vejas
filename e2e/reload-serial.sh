@@ -17,6 +17,11 @@
 #                 ends; its new code runs after, and none of its old code
 #   R5 a rename   a flow file renamed onto the same durable consumer while its
 #                 run waits on a system: the renamed unit waits for that run
+#   R6 in a burst a flow edited and reloaded twice, then the runtime stopped
+#                 and started, while 5 000 numbered messages arrive: each runs
+#                 once, in order, and none waits for its ack wait
+#   R7 two        of two runtimes that run one flow, one is stopped in a burst:
+#                 the other takes what it gives back, and each runs once
 #
 # Throwaway nats(-js)+runtime on ports the system picks; teardown by PID.
 #   e2e/reload-serial.sh             (needs nats-server and the nats CLI)
@@ -36,8 +41,10 @@ NATS="$(command -v nats || echo "$HOME/.local/bin/nats")"
 F="${F:-200}"; N="${N:-8}"
 
 S=$(mktemp -d)
-NP=""; RT=""; SUB=""; SLOW=""
+NP=""; RT=""; RT2=""; PUB=""; SUB=""; SLOW=""
 cleanup() {
+  [ -n "$PUB" ] && { kill "$PUB" 2>/dev/null; wait "$PUB" 2>/dev/null; }
+  [ -n "$RT2" ] && { kill "$RT2" 2>/dev/null; wait "$RT2" 2>/dev/null; }
   [ -n "$SUB" ] && { kill "$SUB" 2>/dev/null; wait "$SUB" 2>/dev/null; }
   [ -n "$RT" ] && { kill "$RT" 2>/dev/null; wait "$RT" 2>/dev/null; }
   [ -n "$SLOW" ] && { kill "$SLOW" 2>/dev/null; wait "$SLOW" 2>/dev/null; }
@@ -63,15 +70,19 @@ FLOWS="$S/root/flows"
 mkdir -p "$FLOWS"
 PORT=$(free_port)
 API="http://127.0.0.1:$PORT"
-env NATS_URL="$URL" VEJAS_ROOT="$S/root" VEJAS_HTTP_ADDR="127.0.0.1:$PORT" \
-  VEJAS_STREAM=TRELOAD VEJAS_SUBJECT_ROOT=vxr VEJAS_TRACES=off \
-  "$BIN" > "$S/rt.out" 2>> "$S/rt.log" &
-RT=$!
-for _ in $(seq 150); do
-  curl -sf --max-time 2 -o /dev/null "$API/healthz" && break
-  sleep 0.1
-done
-curl -sf --max-time 2 -o /dev/null "$API/healthz" || { ko "the runtime never came up: $(tail -3 "$S/rt.log")"; exit 1; }
+# start_runtime PORT: a runtime of this script's flows, its pid in $STARTED
+start_runtime() {
+  env NATS_URL="$URL" VEJAS_ROOT="$S/root" VEJAS_HTTP_ADDR="127.0.0.1:$1" \
+    VEJAS_STREAM=TRELOAD VEJAS_SUBJECT_ROOT=vxr VEJAS_TRACES=off \
+    "$BIN" >> "$S/rt.out" 2>> "$S/rt.log" &
+  STARTED=$!
+  for _ in $(seq 150); do
+    curl -sf --max-time 2 -o /dev/null "http://127.0.0.1:$1/healthz" && return 0
+    sleep 0.1
+  done
+  ko "the runtime never came up: $(tail -3 "$S/rt.log")"; exit 1
+}
+start_runtime "$PORT"; RT=$STARTED
 
 # supervisors [NAME]: the runtime's threads named after a flow of this script,
 # or after flow NAME
@@ -304,6 +315,62 @@ if in_order n && ! has n n2:1; then
 else
   ko "the outputs of n.a and n_a, in the order stored: $(runs_of n)"
 fi
+kill "$SUB" 2>/dev/null; wait "$SUB" 2>/dev/null; SUB=""
+
+# burst_of FIRST: 5 000 messages numbered from FIRST, one a millisecond or so,
+# published behind the script's back ($PUB)
+burst_of() {
+  "$NATS" -s "$URL" pub vxr.k --count 5000 --sleep 1ms "{\"i\": {{Count}}, \"from\": $1}" > /dev/null 2>&1 & PUB=$!
+}
+# outputs_of FROM: how many outputs of the burst FROM came, and whether they
+# are each message once ("once"), in the order published ("in order")
+outputs_of() {
+  python3 -I -c '
+import json, sys
+seen = []
+for line in open(sys.argv[1]):
+    try: e = json.loads(line)
+    except ValueError: continue
+    if e["from"] == int(sys.argv[2]): seen.append(e["i"])
+each = list(range(1, 5001))
+print(len(seen), "once" if sorted(seen) == each else "not-once", "in-order" if seen == each else "not-in-order")' "$S/k.out" "$1"
+}
+came() { [ "$(outputs_of "$1" | cut -d' ' -f1)" -ge 5000 ]; }
+
+echo "== R6: a flow reloaded twice, then the runtime stopped and started, in a burst"
+printf 'source "vxr.k"\nemit "vxr.kout", {i: i, from: from, v: 1}\n' > "$FLOWS/k.vjs"
+curl -sf --max-time 120 -o /dev/null -X POST "$API/reload" || ko "POST /reload failed"
+eventually 20 is running topo k status || ko "flow k does not run"
+"$NATS" -s "$URL" sub vxr.kout --raw > "$S/k.out" 2>/dev/null & SUB=$!
+sleep 0.5
+burst_of 1
+for v in 2 3; do
+  sleep 1.2
+  sed -i "s/v: [0-9]/v: $v/" "$FLOWS/k.vjs"
+  curl -sf --max-time 120 -o /dev/null -X POST "$API/reload" || ko "POST /reload failed"
+done
+sleep 1.2
+kill -TERM "$RT"; wait "$RT"
+start_runtime "$PORT"; RT=$STARTED
+wait "$PUB"; PUB=""
+# under the 30 s of the ack wait
+eventually 15 came 1 || ko "of 5000 messages, $(outputs_of 1) 15 s after the last one"
+sleep 1
+[ "$(outputs_of 1)" = "5000 once in-order" ] && ok "each of the 5000 messages ran once, in order" \
+  || ko "the outputs of the 5000 messages: $(outputs_of 1)"
+
+echo "== R7: of two runtimes on one flow, one stopped in a burst"
+PORT2=$(free_port)
+start_runtime "$PORT2"; RT2=$STARTED
+sleep 1
+burst_of 2
+sleep 2
+kill -TERM "$RT2"; wait "$RT2"; RT2=""
+wait "$PUB"; PUB=""
+eventually 10 came 2 || ko "of 5000 messages, $(outputs_of 2) 10 s after the last one"
+sleep 1
+[[ "$(outputs_of 2)" == "5000 once "* ]] && ok "each of the 5000 messages ran once, none after its ack wait" \
+  || ko "the outputs of the 5000 messages: $(outputs_of 2)"
 kill "$SUB" 2>/dev/null; wait "$SUB" 2>/dev/null; SUB=""
 
 echo

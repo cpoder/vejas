@@ -93,8 +93,12 @@ survivor.
   comment derives the bounds.
 
 ([benchmarks](../reference/benchmarks.md).) Graceful shutdown rides
-`SIGTERM` (a k8s rolling restart): the lease hands off, in-flight work
-drains, the instance exits.
+`SIGTERM` (a k8s rolling restart): the lease hands off, each flow ends the
+run it is in and gives back what it did not run, which another instance takes
+at once, and the instance exits. It waits `VEJAS_STOP_SECS` at most (5 by
+default), then names each unit still running. Give the orchestrator's own
+delay (`docker stop -t`, `terminationGracePeriodSeconds`) at least 5 s more
+than `VEJAS_STOP_SECS`. A second `SIGTERM` or `SIGINT` changes nothing.
 
 **An upgrade to detect units under a lease.** For this upgrade, stop
 every earlier runtime first, then start the upgraded ones: in a rolling
@@ -122,7 +126,9 @@ In cluster mode a local file write is **refused** (`409`) — a split where
 one instance fixed a rule and the others did not is the worst failure for a
 business surface. Change flows through GitOps, or through a **version** that
 publishes cluster-wide and every instance converges on in **20 ms,
-lossless** ([change safely](change-safely.md)).
+lossless** ([change safely](change-safely.md)): each flow ends the run it is
+in and gives back what it did not run, which the new version takes at once,
+in its order.
 
 ## Scaling past one getter
 
