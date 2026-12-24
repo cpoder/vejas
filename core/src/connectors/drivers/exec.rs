@@ -1,6 +1,5 @@
 //! The exec drivers: exec-source, exec-sink, exec-stream-source and exec-rpc.
 
-use std::io::Write;
 use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -79,7 +78,7 @@ impl Driver for ExecSink {
         "sink:exec"
     }
     fn about(&self) -> &'static str {
-        "Consumes SUBJECT; pipes each message body to CMD's stdin. Any language, no NATS client. ENV = {\"KEY\": secret(\"…\")} is handed to the child environment (secrets never touch argv). OPTIONS names what CMD reads beside the body, among key, headers, time and id (e.g. \"key,headers\"): each is in the child's environment when a message has it, as VEJAS_KEY, VEJAS_HEADERS (a JSON doc), VEJAS_TIME (milliseconds), VEJAS_EMIT_ID. Without OPTIONS, the body alone. Config: CMD, SUBJECT, ENV (optional), OPTIONS (optional). A command that fails is tried again, then the next message says whether the fault is the message's or the system's (WHEN_DOWN, ATTEMPTS, DELAY_MS, PROBE_MAX_MS, HEALTH_URL)."
+        "Consumes SUBJECT; pipes each message body to CMD's stdin. Any language, no NATS client. A command that has not ended after TIMEOUT_MS (default 300000, 5 minutes) is killed, its whole group. ENV = {\"KEY\": secret(\"…\")} is handed to the child environment (secrets never touch argv). OPTIONS names what CMD reads beside the body, among key, headers, time and id (e.g. \"key,headers\"): each is in the child's environment when a message has it, as VEJAS_KEY, VEJAS_HEADERS (a JSON doc), VEJAS_TIME (milliseconds), VEJAS_EMIT_ID. Without OPTIONS, the body alone. Config: CMD, SUBJECT, ENV (optional), OPTIONS (optional), TIMEOUT_MS (optional). A command that fails is tried again, then the next message says whether the fault is the message's or the system's (WHEN_DOWN, ATTEMPTS, DELAY_MS, PROBE_MAX_MS, HEALTH_URL)."
     }
     /// It has a place for every part, in the child's environment.
     fn carries(&self) -> Carries {
@@ -102,6 +101,7 @@ impl Driver for ExecSink {
             return Err(format!("ENV sets {taken}, which the sink sets from what a message carries: give it another name"));
         }
         let sends = ctx.sends(self.carries(), self.carries_by_default())?;
+        let within = Duration::from_millis(ctx.config.u64_or("TIMEOUT_MS", TIMEOUT_MS).max(1));
         ctx.consume_carrying(&subject, sends, move |data, envelope, trace| -> Result<Option<String>, Failed> {
             let mut child = shell(&cmd);
             child
@@ -116,15 +116,19 @@ impl Driver for ExecSink {
                     None => child.env_remove(var),
                 };
             }
-            handed(&name, &mut child, data)
+            handed(&name, &mut child, data, within)
         })
     }
 }
 
+/// An `exec-sink`'s `TIMEOUT_MS`, when it has none.
+const TIMEOUT_MS: u64 = 300_000;
+
 /// Hand one message to its command: what the command printed, or why it did
-/// not take the message.
-fn handed(name: &str, command: &mut Command, data: &[u8]) -> Result<Option<String>, Failed> {
-    let mut group = Group::spawn(
+/// not take the message. A command that has not ended `within` that long is
+/// killed, its whole group.
+fn handed(name: &str, command: &mut Command, data: &[u8], within: Duration) -> Result<Option<String>, Failed> {
+    let group = Group::spawn(
         command
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
@@ -134,14 +138,17 @@ fn handed(name: &str, command: &mut Command, data: &[u8]) -> Result<Option<Strin
     // From here on its status says whether it took the message, and
     // nothing says whose fault a failure is. A command may end before
     // it read all of its input.
-    let mut stdin = group.child().stdin.take().ok_or("no stdin")?;
-    if let Err(e) = stdin.write_all(data) {
+    let (out, written, late) = group.fed(data, within).map_err(|e| Failed::answered(e.to_string()))?;
+    // one that had ended on its own, a child of it left behind, has a status
+    if late && out.status.code().is_none() {
+        let within = within.as_secs_f64();
+        return Err(Failed::answered(format!("{name}: no end within {within} s: the command is stopped")));
+    }
+    if let Err(e) = written {
         if e.kind() != std::io::ErrorKind::BrokenPipe {
             return Err(Failed::answered(format!("{name}: its input: {e}")));
         }
     }
-    drop(stdin);
-    let out = group.output().map_err(|e| Failed::answered(e.to_string()))?;
     if out.status.success() {
         Ok(answer_text(out.stdout))
     } else {
@@ -471,13 +478,48 @@ mod tests {
     /// The status of one that ran does not say whose fault a failure is.
     #[test]
     fn a_command_that_does_not_start_is_down_and_one_that_fails_is_an_answer() {
-        let hand = |command: &mut Command| handed("sink", command, b"{}");
+        let hand = |command: &mut Command| handed("sink", command, b"{}", A_MINUTE);
         let none = hand(&mut Command::new("/nowhere/deliver"));
         assert!(matches!(&none, Err(Failed::Down { why, .. }) if why.starts_with("sink: the command does not start: ")), "{none:?}");
         let failed = hand(&mut shell("cat > /dev/null; echo closed >&2; exit 3"));
         assert_eq!(failed, Err(Failed::answered("sink: exit Some(3): closed")));
         assert_eq!(hand(&mut shell("cat")), Ok(Some("{}".into())));
         // one that read none of it took it all the same
-        assert!(handed("sink", &mut shell("true"), &[b' '; 1 << 20]).is_ok());
+        assert!(handed("sink", &mut shell("true"), &[b' '; 1 << 20], A_MINUTE).is_ok());
+    }
+
+    const A_MINUTE: Duration = Duration::from_secs(60);
+
+    #[test]
+    fn a_command_may_write_what_it_reads() {
+        let body = vec![b'x'; 1 << 20];
+        let back = handed("sink", &mut shell("cat"), &body, A_MINUTE).unwrap().unwrap();
+        assert_eq!(back.as_bytes(), body);
+    }
+
+    #[test]
+    fn a_command_that_does_not_end_is_killed_with_its_children() {
+        let pid_file = std::env::temp_dir().join(format!("vejas-exec-late-{}", std::process::id()));
+        let script = format!("sleep 30 & echo $! > {}; wait", pid_file.display());
+        let began = Instant::now();
+        let late = handed("sink", &mut shell(&script), b"{}", Duration::from_millis(200));
+        assert!(began.elapsed() < Duration::from_secs(1), "{:?}", began.elapsed());
+        assert_eq!(late, Err(Failed::answered("sink: no end within 0.2 s: the command is stopped")));
+        let child: i32 = std::fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
+        let _ = std::fs::remove_file(&pid_file);
+        // init reaps it a moment after the kill
+        let there = || nix::sys::signal::kill(nix::unistd::Pid::from_raw(child), None).is_ok();
+        while there() && began.elapsed() < Duration::from_secs(5) {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!there(), "its child {child} runs on");
+    }
+
+    /// The status says whether the command took the message: one that ended
+    /// and left a child holding its output keeps the sink until the time.
+    #[test]
+    fn a_command_that_ended_and_left_a_child_took_its_message() {
+        let left = handed("sink", &mut shell("sleep 30 & echo ok"), b"{}", Duration::from_millis(200));
+        assert_eq!(left, Ok(Some("ok\n".into())));
     }
 }
