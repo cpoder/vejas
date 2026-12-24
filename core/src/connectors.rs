@@ -44,11 +44,9 @@ pub(crate) use http_client::host_of;
 pub use process::{started_with_open_files, stop_commands, with_started_limits, without_runtime_credentials};
 pub use slot::Slot;
 pub use snapshots::{
-    furthest_seq, open_state_store, snapshot_get, snapshot_heads, snapshot_object, snapshot_prune, snapshot_put, Head, Snapshot,
-    DETECT_STATE_BUCKET,
+    furthest_seq, open_state_store, snapshot_get, snapshot_heads, snapshot_object, snapshot_prune, snapshot_put, Head, Position,
+    Snapshot, DETECT_STATE_BUCKET,
 };
-#[cfg(test)]
-pub(crate) use snapshots::Position;
 pub use vejas_connector::clock::iso8601_utc;
 pub use vejas_connector::dlq::{dlq_unit_token, emit_to_dlq, ensure_dlq_stream, to_dlq, to_dlq_once, DLQ_STREAM};
 pub use vejas_connector::pull::{ack_wait, fetch_round, hydrate_recent_with, subject_matches};

@@ -390,6 +390,8 @@ mod tests {
         assert!(position(&stand, 7) > before);
         stand.take(mark(26, 1_600));
         assert_eq!((stand.era, stand.seq), (1, 26), "it goes on in that era");
+        let cut = Stand::at(0, 28, Some(1_000)).back_to(20, Some(900));
+        assert!(position(&cut, 7) > before, "a start on a stream cut back stands past the snapshots of before");
         assert!(position(&Stand::at(0, 1, None), 8) > position(&stand, 7), "a stream made later is further than any era of one before");
     }
 
