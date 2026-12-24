@@ -322,7 +322,16 @@ impl Ctx {
         if had.is_empty() || had == [subject] {
             return None;
         }
+        // one that covers each filter it had leaves nothing of them; a last
+        // `*` does not cover a last `>`
+        let widened = had.iter().all(|old| {
+            crate::pull::subject_matches(subject, old) && !(old.ends_with('>') && subject.ends_with('*'))
+        });
         let had = format!("{:?}", had.join(", "));
+        let line = format!("its consumer read {had}, it reads {subject:?} from here on");
+        if widened {
+            return Some(line);
+        }
         // those it has not given out, and those it has and were not settled
         let left = info["num_pending"].as_u64().zip(info["num_ack_pending"].as_u64()).map(|(a, b)| a + b);
         let left = match left {
@@ -330,7 +339,7 @@ impl Ctx {
             Some(count) => format!(" ({count} messages)"),
             None => String::new(),
         };
-        Some(format!("its consumer read {had}, it reads {subject:?} from here on: what it had not sent of {had} is left{left}"))
+        Some(format!("{line}: what it had not sent of {had} is left{left}"))
     }
 }
 
@@ -1321,6 +1330,16 @@ mod live {
         );
         ctx.pull("vx.b").unwrap();
         assert_eq!(ctx.leaves(&bus_js, &durable, "vx.b"), None);
+        // a filter that covers the one it had leaves nothing
+        ctx.pull("vx.a").unwrap();
+        assert_eq!(
+            ctx.leaves(&bus_js, &durable, "vx.>").as_deref(),
+            Some(r#"its consumer read "vx.a", it reads "vx.>" from here on"#)
+        );
+        // a last `*` takes one token, a last `>` took any number
+        ctx.pull("vx.>").unwrap();
+        let line = ctx.leaves(&bus_js, &durable, "vx.*").unwrap();
+        assert!(line.starts_with(r#"its consumer read "vx.>", it reads "vx.*" from here on: what it had not sent of "vx.>" is left ("#), "{line}");
     }
 
     // A consumer that cannot be made: the error says why, beside what the
