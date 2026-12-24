@@ -481,7 +481,7 @@ pub(crate) fn run_api_flow(
             json!({"error": format!("the bus did not confirm this request's events ({e}), so some may be missing: send the request again")}).to_string(),
         ),
         (Ok(ctx), None) => match &ctx.response {
-            Some((status, body)) => (vjs::http_status(status), body.to_string()),
+            Some((status, body, _)) => (*status, body.to_string()),
             None => (
                 200,
                 json!({"ok": true, "emits": ctx.shown_emits()}).to_string(),

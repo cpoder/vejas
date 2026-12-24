@@ -722,12 +722,9 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
                 return respond(request, 500, e.to_string(), "text/plain");
             }
             let (_, started, stopped) = reload(&registry, &root);
-            respond(
-                request,
-                200,
-                json!({"ok": true, "started": started, "stopped": stopped}).to_string(),
-                "application/json",
-            )
+            let answer = json!({"ok": true, "started": started, "stopped": stopped});
+            let answer = if pstr.ends_with(".vjs") { warned(answer, content) } else { answer };
+            respond(request, 200, answer.to_string(), "application/json")
         }
         (tiny_http::Method::Get, "/fixture") => {
             let Some(file) = qparam(&url, "file") else {

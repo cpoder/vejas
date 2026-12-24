@@ -533,6 +533,11 @@ pub struct Program {
 }
 
 impl Program {
+    /// Whether the flow has a `respond` at all.
+    pub fn responds(&self) -> bool {
+        last_respond(&self.stmts).is_some()
+    }
+
     /// How many statements set the variable `name`.
     pub fn sets(&self, name: &str) -> usize {
         assignments(&self.stmts, name)
@@ -1507,6 +1512,7 @@ impl<'a> Parser<'a> {
             .filter_map(|e| e.value.as_str().map(|s| (e.name.as_str(), s)))
             .collect();
         check_emits(&stmts, &constants, source.as_deref(), &mut warnings)?;
+        check_responds(&stmts, None, &mut warnings)?;
         let mut prog = Program {
             source,
             tool,
@@ -2310,6 +2316,80 @@ fn check_emits(block: &Block, constants: &HashMap<&str, &str>, source: Option<&s
         }
     }
     Ok(())
+}
+
+/// The line of the last `respond` written in `block`, at any depth.
+fn last_respond(block: &Block) -> Option<u32> {
+    block
+        .stmts
+        .iter()
+        .zip(&block.lines)
+        .map(|(stmt, &line)| match stmt {
+            Stmt::Respond(..) => Some(line),
+            Stmt::If(arms, otherwise) => {
+                arms.iter().map(|(_, _, body)| body).chain(otherwise).filter_map(last_respond).max()
+            }
+            Stmt::For(_, _, body) => last_respond(body),
+            Stmt::Try(body, _, handler) => last_respond(body).max(last_respond(handler)),
+            _ => None,
+        })
+        .max()
+        .flatten()
+}
+
+/// A literal status that is none refuses the flow, and so does a `respond`
+/// that every run reaching the one before it in the same block reaches too.
+/// One that a run may reach after another is a warning. `answered` is the
+/// line of the last `respond` that may have run before `block`; the answer is
+/// that line once `block` ran.
+fn check_responds(block: &Block, mut answered: Option<u32>, warnings: &mut Vec<String>) -> Result<Option<u32>, String> {
+    // the `respond` of this block since which nothing can have failed the run
+    let mut just: Option<u32> = None;
+    for (stmt, &line) in block.stmts.iter().zip(&block.lines) {
+        match stmt {
+            Stmt::Respond(status, _) => {
+                if let Expr::Lit(status) = status {
+                    if http_status(status).is_none() {
+                        return Err(format!("line {line}: {}", no_status(status)));
+                    }
+                }
+                if let Some(first) = just {
+                    return Err(format!("line {line}: {}", answered_already(first)));
+                }
+                if let Some(first) = answered {
+                    warnings.push(format!(
+                        "line {line}: a run that answered at line {first} answers again here, which fails it: put this under an else"
+                    ));
+                }
+                answered = Some(line);
+                just = Some(line);
+                continue;
+            }
+            // a value or a variable set cannot fail
+            Stmt::Assign(_, Expr::Lit(_) | Expr::Var(_)) => continue,
+            Stmt::If(arms, otherwise) => {
+                let mut after = if otherwise.is_none() { answered } else { None };
+                for body in arms.iter().map(|(_, _, body)| body).chain(otherwise) {
+                    after = after.max(check_responds(body, answered, warnings)?);
+                }
+                answered = after;
+            }
+            // the body may run again after itself
+            Stmt::For(_, _, body) => {
+                answered = answered.max(last_respond(body));
+                check_responds(body, answered, warnings)?;
+            }
+            // what a `try` that failed answered is undone: its catch starts
+            // from what was there before
+            Stmt::Try(body, _, handler) => {
+                let tried = check_responds(body, answered, warnings)?;
+                answered = tried.max(check_responds(handler, answered, warnings)?);
+            }
+            _ => {}
+        }
+        just = None;
+    }
+    Ok(answered)
 }
 
 pub fn parse(src: &str) -> Result<Program, String> {
@@ -3533,8 +3613,9 @@ pub struct Ctx {
     /// The options of the emits that have some (ADR-0042), each with its
     /// place in `emits`: an emit without options costs nothing here.
     pub options: Vec<(usize, vejas_connector::Envelope)>,
-    /// Set by `respond <status>, <body>` in an `api` flow: the HTTP response.
-    pub response: Option<(Value, Value)>,
+    /// Set by `respond <status>, <body>` in an `api` flow: the HTTP response,
+    /// and the line that gave it. A run answers once.
+    pub response: Option<(u16, Value, u32)>,
     /// What the run remembers, each key with its window: the runtime marks
     /// them once the run's emits are stored (ADR-0039, point 4).
     pub marks: Vec<(String, std::time::Duration)>,
@@ -3718,7 +3799,7 @@ fn exec_statements(block: &Block, ctx: &mut Ctx, engine: &mut Engine) -> Result<
     for (stmt, &line) in block.stmts.iter().zip(&block.lines) {
         let step = if line > 0 { engine.step(What::Line(line)) } else { None };
         // a statement is a step of the run's budget
-        if let Err(e) = engine.meter.tick().and_then(|()| exec_stmt(stmt, step, ctx, engine)) {
+        if let Err(e) = engine.meter.tick().and_then(|()| exec_stmt(stmt, line, step, ctx, engine)) {
             engine.failed_on(step, line);
             return Err(e);
         }
@@ -3726,8 +3807,8 @@ fn exec_statements(block: &Block, ctx: &mut Ctx, engine: &mut Engine) -> Result<
     Ok(())
 }
 
-/// One statement; `step` is its own, if the run records steps.
-fn exec_stmt(stmt: &Stmt, step: Option<u64>, ctx: &mut Ctx, engine: &mut Engine) -> Result<(), String> {
+/// One statement, on `line`; `step` is its own, if the run records steps.
+fn exec_stmt(stmt: &Stmt, line: u32, step: Option<u64>, ctx: &mut Ctx, engine: &mut Engine) -> Result<(), String> {
     match stmt {
         Stmt::Assign(path, e) => {
             let v = match e {
@@ -3838,25 +3919,38 @@ fn exec_stmt(stmt: &Stmt, step: Option<u64>, ctx: &mut Ctx, engine: &mut Engine)
             ctx.marks.push((key, window));
         }
         Stmt::Respond(status, body) => {
+            // a service's `respond` answers no one: run_service drops it
+            let answers = engine.depth == 0;
+            if let Some((_, _, first)) = ctx.response.as_ref().filter(|_| answers) {
+                return Err(format!("line {line}: {}", answered_already(*first)));
+            }
             let st = eval(status, ctx, engine)?;
+            let code = http_status(&st).ok_or_else(|| format!("line {line}: {}", no_status(&st)))?;
             let b = eval(body, ctx, engine)?;
             // sent as JSON once the run ends
             engine.meter.json(&b)?;
-            // a service's `respond` answers no one: run_service drops it
-            if engine.in_service.is_none() {
-                let code = http_status(&st);
+            if answers {
                 engine.mark(step, |line| What::Respond(line, code));
             }
-            ctx.response = Some((st, b));
+            ctx.response = Some((code, b, line));
         }
     }
     Ok(())
 }
 
-/// The HTTP status a `respond` sets: a number, or a string that
-/// holds one, and 200 otherwise.
-pub fn http_status(status: &Value) -> u16 {
-    status.as_u64().or_else(|| status.as_str().and_then(|s| s.parse().ok())).unwrap_or(200) as u16
+/// The HTTP status a `respond` sets: a whole number from 200 to 599, or a
+/// text that holds one. None for anything else.
+fn http_status(status: &Value) -> Option<u16> {
+    let n = status.as_f64().or_else(|| status.as_str()?.parse::<u16>().ok().map(f64::from))?;
+    (n.fract() == 0.0 && (200.0..600.0).contains(&n)).then_some(n as u16)
+}
+
+fn no_status(status: &Value) -> String {
+    format!("respond: the status is {}: it is a whole number from 200 to 599", brief(status))
+}
+
+fn answered_already(first: u32) -> String {
+    format!("this run has answered at line {first} already: put what follows under an else")
 }
 
 fn set_path(root: &mut Value, path: &[String], v: Value) {
@@ -4653,7 +4747,7 @@ mod tests {
         let given = json!({"id": "from-path", "request": {"query": {"page": "2"}}});
         let Value::Object(given) = given else { unreachable!() };
         let ctx = run_with(&prog, &json!({"id": "from-body", "x": 1}), given, &mut engine).unwrap();
-        let (_, body) = ctx.response.unwrap();
+        let (_, body, _) = ctx.response.unwrap();
         assert_eq!(body, json!({"id": "from-path", "body_id": "from-body", "n": 2, "page": "2"}));
         // an array is the event as it came
         let prog = parse("api \"POST /bulk\"\nrespond 200, {n: len(event), first: event[0].id}\n").unwrap();
@@ -5704,6 +5798,90 @@ HEADERS = {Authorization: f"Bearer {secret("orders/token")}"}
     }
 
     #[test]
+    fn a_status_is_a_whole_number_from_200_to_599() {
+        let run_with_status = |status: Value| {
+            let prog = parse("api \"GET /x\"\n\nrespond event.s, {}\n").unwrap();
+            let mut engine = Engine::shadow(std::env::temp_dir(), "default".into());
+            run(&prog, &json!({"s": status}), &mut engine).map(|ctx| ctx.response.map(|(code, _, _)| code))
+        };
+        for (status, code) in [(json!(200), 200), (json!(599), 599), (json!(404.0), 404), (json!("404"), 404)] {
+            assert_eq!(run_with_status(status.clone()), Ok(Some(code)), "{status}");
+        }
+        for status in [json!(null), json!(199), json!(600), json!(200.5), json!(-200), json!(65736), json!("ok"), json!(true), json!([200])] {
+            assert_eq!(
+                run_with_status(status.clone()),
+                Err(format!("line 3: respond: the status is {status}: it is a whole number from 200 to 599")),
+            );
+        }
+        // `??` gives its right side for a null
+        let prog = parse("respond event.status ?? 503, {}\n").unwrap();
+        let mut engine = Engine::shadow(std::env::temp_dir(), "default".into());
+        assert_eq!(run(&prog, &json!({}), &mut engine).unwrap().response.unwrap().0, 503);
+        // a literal is refused as the flow is loaded
+        for status in ["null", "0", "199", "600", "200.5", "\"ok\"", "true"] {
+            let refused = parse(&format!("x = 1\nif x:\n  respond {status}, {{}}\nend\n")).err().unwrap();
+            assert!(refused.starts_with("line 3: respond: the status is "), "{refused}");
+        }
+    }
+
+    #[test]
+    fn a_run_answers_once() {
+        // a flow, and the lines that a warning names: (again, first)
+        let loads: [(&str, &[(u32, u32)]); 12] = [
+            ("if event.a:\n respond 400, {}\nelse:\n respond 200, {}\nend\n", &[]),
+            ("if event.a:\n respond 400, {}\nend\nrespond 200, {}\n", &[(4, 2)]),
+            ("if event.a:\n respond 400, {}\nelif event.b:\n x = 1\nend\nrespond 200, {}\n", &[(6, 2)]),
+            ("if event.a:\n if event.b:\n  respond 400, {}\n end\nend\nrespond 200, {}\n", &[(6, 3)]),
+            ("for x in event.l:\n respond 200, {}\nend\n", &[(2, 2)]),
+            ("for x in event.l:\n for y in x:\n  emit \"vx.a\", {}\n end\nend\nrespond 200, {}\n", &[]),
+            ("try:\n respond 200, {}\ncatch:\n respond 500, {}\nend\n", &[]),
+            ("try:\n respond 200, {}\ncatch:\n x = 1\nend\nrespond 201, {}\n", &[(6, 2)]),
+            ("try:\n x = 1\ncatch:\n respond 500, {}\nend\nrespond 201, {}\n", &[(6, 4)]),
+            ("try:\n respond 200, {}\ncatch:\n respond 500, {}\nend\nrespond 201, {}\n", &[(6, 4)]),
+            ("respond 200, {}\nemit \"vx.a\", {}\nrespond 201, {}\n", &[(3, 1)]),
+            ("if event.a:\n respond 400, {}\nelse:\n respond 200, {}\nend\nx = len(event.l)\nrespond 201, {}\n", &[(7, 4)]),
+        ];
+        for (src, again) in loads {
+            let said: Vec<String> = again
+                .iter()
+                .map(|(line, first)| format!(
+                    "line {line}: a run that answered at line {first} answers again here, which fails it: put this under an else"
+                ))
+                .collect();
+            assert_eq!(parse(src).map(|prog| prog.warnings), Ok(said), "{src}");
+        }
+        for (src, line, first) in [
+            ("respond 200, {}\nrespond 201, {}\n", 2, 1),
+            ("respond 200, {}\nstatus = 201\ny = status\nrespond status, {}\n", 4, 1),
+            ("for x in event.l:\n respond 200, {}\n respond 201, {}\nend\n", 3, 2),
+        ] {
+            assert_eq!(
+                parse(src).err(),
+                Some(format!("line {line}: this run has answered at line {first} already: put what follows under an else")),
+                "{src}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_second_respond_fails_the_run() {
+        let go = |src: &str, event: Value| {
+            let mut engine = Engine::shadow(std::env::temp_dir(), "default".into());
+            run(&parse(src).unwrap(), &event, &mut engine)
+        };
+        let guard = "if event.bad:\n  respond 400, {}\nend\nemit \"vx.stored\", {}\nrespond 201, {}\n";
+        assert_eq!(
+            go(guard, json!({"bad": true})).err().unwrap(),
+            "line 5: this run has answered at line 2 already: put what follows under an else"
+        );
+        assert_eq!(go(guard, json!({})).unwrap().response.unwrap().0, 201);
+        // a `respond` in a `try` that failed is undone with it
+        let undone = "try:\n  respond 200, {}\n  emit event.to, {}\ncatch:\n  respond 500, {}\nend\n";
+        assert_eq!(go(undone, json!({})).unwrap().response.unwrap().0, 500);
+        assert_eq!(go(undone, json!({"to": "vx.a"})).unwrap().response.unwrap().0, 200);
+    }
+
+    #[test]
     fn a_respond_in_a_service_answers_no_one() {
         let root = std::env::temp_dir().join(format!("vejas-respond-{}", std::process::id()));
         std::fs::create_dir_all(root.join("services")).unwrap();
@@ -5712,7 +5890,7 @@ HEADERS = {Authorization: f"Bearer {secret("orders/token")}"}
         let mut engine = Engine::live(root.clone(), "default".into());
         engine.record_steps(true);
         let ctx = run(&prog, &json!({"t": "x"}), &mut engine).unwrap();
-        assert_eq!(ctx.response.map(|(status, _)| status), Some(json!(201)));
+        assert_eq!(ctx.response.map(|(status, _, _)| status), Some(201));
         // run_service drops the service's response: its line is a line, no more
         assert_eq!(
             steps_of(&mut engine),
@@ -5838,7 +6016,7 @@ emit "vx.after", {x: x}
         let ctx = run(&prog, &json!({"n": {"deep": 7}}), &mut engine).unwrap();
         assert_eq!(subjects(&ctx), ["vx.before", "vx.inside", "vx.after"]);
         assert_eq!(ctx.marks, [("k1".to_string(), std::time::Duration::from_secs(86_400))]);
-        assert_eq!(ctx.response.as_ref().map(|(s, _)| s.clone()), Some(json!(201)));
+        assert_eq!(ctx.response.as_ref().map(|(status, _, _)| *status), Some(201));
         assert_eq!(ctx.emits[2].1, json!({"x": 7}));
         // a failure in a catch goes to the try around it, with what the inner catch sent
         let nested = parse(
@@ -6607,8 +6785,9 @@ mod budget_tests {
             ("trim of a text", format!("{blank}{}", times("n = trim(t)")), json!({}), 5),
             // 65,536 pieces of JSON, a number or a comma each, written twice
             ("a list as a text", format!("{list}{}", times("n = str(l)")), json!({}), 4),
-            // and once for a response
-            ("a list in a response", format!("{list}{}", times("respond 200, l")), json!({}), 2),
+            // and once for a response, which the failed `try` undoes, as a
+            // run answers once
+            ("a list in a response", format!("{list}{}", times("try:\n    respond 200, l\n    emit 1, 1\n  catch:\n  end")), json!({}), 2),
             // a search walks the text four times over, and what it looks
             // for eight times (`search_walk`)
             ("a text in a text", format!("{text}{}", times("n = \"zz\" in t")), json!({}), 4),
