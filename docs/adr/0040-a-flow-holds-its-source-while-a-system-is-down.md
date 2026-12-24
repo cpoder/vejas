@@ -261,6 +261,24 @@ gives back what is not settled, at once and first to last. A stop waits for
 no system: when the runtime stops with a request under way, the message goes
 back all the same, and may be sent again (at least once).
 
+What a sink has in hand is its own as long as the bus takes its word for it,
+and no longer: past an ack wait with no word, the bus gives the messages to
+another instance. So the bus is asked to answer. A word counts from when it
+was said, once the consumer has answered it, and that of a message just
+taken from when the sink asked for messages, since it may have waited on its
+way. When the last word is as old as two thirds of the ack wait, by the
+longer of the wall clock and the monotonic one, which stands still while a
+machine sleeps, the sink drops what it has in hand: it sends none of it,
+makes no dead letter of it and says nothing more of it to the bus. It then
+waits until the bus has surely taken the messages back, and asks for some:
+those that no other instance took come first, in order. A flow that holds
+does the same with its message, for as long as it holds it.
+
+A sink sends nothing while its connection to the bus is down, and its state
+says so (`waiting`): what it would deliver then could not be acked, and would
+be delivered again. A flow that holds makes no probe then. The message under
+way as the connection goes may be sent twice (at least once).
+
 Unlike a flow's (point 3), a sink's consumer is not cut to one message
 across instances: that would make every sink wait for the slowest answer of
 the whole cluster. Each instance holds what it has in hand and says so. The

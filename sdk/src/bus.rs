@@ -42,6 +42,7 @@ use tokio::runtime::Runtime;
 use tokio::sync::oneshot;
 use tokio::time::timeout;
 
+use crate::clock::Moment;
 use crate::envelope::{self, Envelope};
 
 // ───────────────────────── the runtime ─────────────────────────
@@ -125,17 +126,21 @@ async fn sent<T, E: std::fmt::Display>(
 struct Link {
     client: Client,
     stats: Arc<Statistics>,
-    /// A subject only this connection listens to, for the barrier.
-    echo: Subject,
+    /// An inbox only this connection listens to. What the link waits for on
+    /// it comes on a subject of its own below it, its number.
+    inbox: String,
     next_id: AtomicU64,
-    waiting: Arc<Mutex<HashMap<u64, oneshot::Sender<()>>>>,
-    /// The task that hears the echoes. Its subscription holds the connection
+    waiting: Arc<Waiting>,
+    /// The task that hears the inbox. Its subscription holds the connection
     /// open: it ends with the link.
     hearing: tokio::task::JoinHandle<()>,
 }
 
+/// Who waits for which number of a link's inbox.
+type Waiting = Mutex<HashMap<u64, oneshot::Sender<()>>>;
+
 /// A link nothing holds any more closes its connection: the task that hears
-/// its echoes ends, and with it the last hold on the connection.
+/// its inbox ends, and with it the last hold on the connection.
 impl Drop for Link {
     fn drop(&mut self) {
         self.hearing.abort();
@@ -156,27 +161,29 @@ impl Link {
             .connect(servers)
             .await
             .map_err(|e| e.to_string())?;
-        let echo: Subject = client.new_inbox().into();
-        let mut echoes = client
-            .subscribe(echo.clone())
+        let inbox = client.new_inbox();
+        let mut heard = client
+            .subscribe(format!("{inbox}.*"))
             .await
             .map_err(|e| e.to_string())?;
-        let waiting: Arc<Mutex<HashMap<u64, oneshot::Sender<()>>>> = Arc::default();
+        let waiting: Arc<Waiting> = Arc::default();
         let waiters = waiting.clone();
         let hearing = tokio::spawn(async move {
-            while let Some(echoed) = echoes.next().await {
-                let id = <[u8; 8]>::try_from(&echoed.payload[..]).map(u64::from_be_bytes);
-                if let Ok(id) = id {
-                    if let Some(waiter) = waiters.lock().unwrap().remove(&id) {
-                        let _ = waiter.send(());
-                    }
+            while let Some(answer) = heard.next().await {
+                // a status says that nobody took what was asked (a 503)
+                if answer.status.is_some() {
+                    continue;
+                }
+                let waiter = number_of(&answer.subject).and_then(|id| waiters.lock().unwrap().remove(&id));
+                if let Some(waiter) = waiter {
+                    let _ = waiter.send(());
                 }
             }
         });
         Ok(Arc::new(Link {
             stats: client.statistics(),
             client,
-            echo,
+            inbox,
             next_id: AtomicU64::new(0),
             waiting,
             hearing,
@@ -192,28 +199,25 @@ impl Link {
         self.stats.connects.load(Ordering::Relaxed)
     }
 
+    /// Wait for a message on a subject of its own, which this gives.
+    fn expect(&self) -> (Subject, Word) {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, heard) = oneshot::channel();
+        self.waiting.lock().unwrap().insert(id, tx);
+        (format!("{}.{id}", self.inbox).into(), Word { id, heard, waiting: self.waiting.clone() })
+    }
+
     /// Prove the server has read everything sent on this link so far: publish
     /// to ourselves and wait to hear it. A connection's messages are handled in
     /// the order they were sent, so the echo cannot overtake them.
     async fn barrier(&self) -> Result<(), String> {
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let (tx, rx) = oneshot::channel();
-        self.waiting.lock().unwrap().insert(id, tx);
-        let ask = self
-            .client
-            .publish(self.echo.clone(), Bytes::copy_from_slice(&id.to_be_bytes()));
-        let heard = match sent(ask).await {
-            Err(error) => Err(error),
-            Ok(()) => match timeout(BARRIER_WAIT, rx).await {
-                Ok(Ok(())) => Ok(()),
-                Ok(Err(_)) => Err("the barrier was dropped".to_string()),
-                Err(_) => Err("timed out waiting for the server".to_string()),
-            },
-        };
-        if heard.is_err() {
-            self.waiting.lock().unwrap().remove(&id);
+        let (echo, mut word) = self.expect();
+        sent(self.client.publish(echo, Bytes::new())).await?;
+        match timeout(BARRIER_WAIT, &mut word.heard).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(_)) => Err("the barrier was dropped".to_string()),
+            Err(_) => Err("timed out waiting for the server".to_string()),
         }
-        heard
     }
 
     /// The barrier, on the connection `epoch` names: one that was replaced in
@@ -224,6 +228,34 @@ impl Link {
             return Err("the connection was replaced during the batch".into());
         }
         Ok(())
+    }
+}
+
+/// A word the bus was asked for: that it took what it was told. Dropped, it is
+/// waited for no longer.
+pub struct Word {
+    id: u64,
+    heard: oneshot::Receiver<()>,
+    waiting: Arc<Waiting>,
+}
+
+impl Word {
+    /// Whether it came by now: true once.
+    pub fn came(&mut self) -> bool {
+        self.heard.try_recv().is_ok()
+    }
+
+    /// A word, and what says it, for a test without a bus.
+    #[cfg(test)]
+    pub(crate) fn of_test() -> (oneshot::Sender<()>, Word) {
+        let (says, heard) = oneshot::channel();
+        (says, Word { id: 0, heard, waiting: Arc::default() })
+    }
+}
+
+impl Drop for Word {
+    fn drop(&mut self) {
+        self.waiting.lock().unwrap().remove(&self.id);
     }
 }
 
@@ -933,6 +965,8 @@ pub struct Message {
     reply: Option<Subject>,
     headers: Option<HeaderMap>,
     link: Arc<Link>,
+    /// When the pull that brought it was asked, if one did.
+    asked: Option<Moment>,
 }
 
 /// The answer that says a message is still being worked on. JetStream spells
@@ -949,6 +983,11 @@ pub struct Keeper {
 }
 
 impl Keeper {
+    /// Whether the message's connection is up now.
+    pub fn connected(&self) -> bool {
+        self.link.up()
+    }
+
     /// Tell the server the message is still being worked on, as
     /// [`Message::in_progress`].
     pub fn in_progress(&self) -> Result<(), String> {
@@ -956,6 +995,15 @@ impl Keeper {
             return Ok(());
         };
         wait(sent(self.link.client.publish(reply.clone(), Bytes::from_static(IN_PROGRESS))))
+    }
+
+    /// The same, and ask the server for its word that it took it, and what it
+    /// was told of the same consumer's messages before. None: it was not told.
+    pub fn in_progress_said(&self) -> Option<Word> {
+        let reply = self.reply.as_ref()?;
+        let (answer, word) = self.link.expect();
+        let told = self.link.client.publish_with_reply(reply.clone(), answer, Bytes::from_static(IN_PROGRESS));
+        wait(sent(told)).ok().map(|()| word)
     }
 
     /// Give the message back for redelivery now, as [`Message::nak`]. The
@@ -1015,7 +1063,15 @@ impl Message {
             reply: message.reply,
             headers: message.headers,
             link,
+            asked: None,
         }
+    }
+
+    /// Since when, at the earliest, the bus counts this delivery's ack wait:
+    /// it gave the message once it was asked for, and the message may have
+    /// waited on its way since. Now, for one that no pull brought.
+    pub fn since(&self) -> Moment {
+        self.asked.unwrap_or_else(Moment::now)
     }
 
     /// A header of this message, whatever the case of its name: a producer
@@ -1394,6 +1450,8 @@ pub struct Puller {
 #[derive(Clone, Copy)]
 struct Asked {
     number: u64,
+    /// When it was, or one before it that may still bring some.
+    at: Moment,
     /// How many messages it may still bring.
     left: usize,
     /// The connection it went out on: another one has none of it.
@@ -1470,9 +1528,12 @@ impl Puller {
         let last = self.asked.get();
         if last.open(self.ended.get(), on, Instant::now()) {
             let batch = batch.min(last.left);
-            return Ok(Round { puller: self, number: last.number, taken: 0, batch, wait_most, sent: true });
+            return Ok(Round { puller: self, number: last.number, at: last.at, taken: 0, batch, wait_most, sent: true });
         }
         let number = last.number + 1;
+        // the last one was taken for lost, on a connection that stands
+        let late = last.left > 0 && last.number > self.ended.get() && on == Some(last.epoch);
+        let at = if late { last.at } else { Moment::now() };
         if on.is_some() {
             let answers = Subject::from(format!("{}.{number}", self.inbox));
             let request = self.link.client.publish_with_reply(self.next.clone(), answers, body);
@@ -1480,11 +1541,12 @@ impl Puller {
         }
         self.asked.set(Asked {
             number,
+            at,
             left: on.map_or(0, |_| batch),
             epoch: on.unwrap_or(last.epoch),
             over: Instant::now() + PULL_LOST,
         });
-        Ok(Round { puller: self, number, taken: 0, batch, wait_most, sent: on.is_some() })
+        Ok(Round { puller: self, number, at, taken: 0, batch, wait_most, sent: on.is_some() })
     }
 
     /// Why the consumer is not there any more, once a round learned it: a
@@ -1542,8 +1604,9 @@ impl Drop for Puller {
 /// for the backstop as no answer does.
 pub struct Round<'a> {
     puller: &'a Puller,
-    /// The number of its request.
+    /// The number of its request, and when it was asked.
     number: u64,
+    at: Moment,
     taken: usize,
     batch: usize,
     /// The client's backstop for each message: past the server's own wait.
@@ -1603,7 +1666,7 @@ impl Iterator for Round<'_> {
                     if asked.number == self.number {
                         puller.asked.set(Asked { left: asked.left.saturating_sub(1), ..asked });
                     }
-                    return Some(Message::new(message, puller.link.clone()));
+                    return Some(Message { asked: Some(self.at), ..Message::new(message, puller.link.clone()) });
                 }
                 Pulled::Nothing => {}
                 Pulled::NoOne => puller.asked.set(Asked { left: 0, ..asked }),
@@ -1898,6 +1961,11 @@ impl Refusal {
 impl JetStream {
     fn shared(&self) -> &Shared {
         &(self.0).0
+    }
+
+    /// The connection is up now ([`Bus::connected`]).
+    pub fn connected(&self) -> bool {
+        self.0.connected()
     }
 
     /// The largest message the server takes, headers included.
@@ -2414,7 +2482,7 @@ impl JetStream {
             stream: stream.to_string(),
             consumer: consumer.to_string(),
             fault: RefCell::new(None),
-            asked: Cell::new(Asked { number: 0, left: 0, epoch: 0, over: Instant::now() }),
+            asked: Cell::new(Asked { number: 0, at: Moment::now(), left: 0, epoch: 0, over: Instant::now() }),
             ended: Cell::new(0),
             link: shared.link.clone(),
             owned,
@@ -3123,7 +3191,7 @@ mod tests {
     #[test]
     fn a_request_is_open_until_it_is_known_to_be_over() {
         let now = Instant::now();
-        let asked = Asked { number: 3, left: 64, epoch: 1, over: now + PULL_LOST };
+        let asked = Asked { number: 3, at: Moment::now(), left: 64, epoch: 1, over: now + PULL_LOST };
         assert!(asked.open(2, Some(1), now));
         assert!(!asked.open(3, Some(1), now), "the server said so");
         assert!(!Asked { left: 0, ..asked }.open(2, Some(1), now), "it brought all it was sent for");
@@ -3405,12 +3473,12 @@ pub(crate) mod live {
             assert!(done.success(), "kill {signal}");
         }
 
-        fn stop(&mut self) {
+        pub(crate) fn stop(&mut self) {
             self.child.kill().unwrap();
             self.child.wait().unwrap();
         }
 
-        fn start_again(&mut self) {
+        pub(crate) fn start_again(&mut self) {
             self.child = Server::spawn(Some(self.port), &self.store, &[]).0;
         }
 
@@ -4431,6 +4499,78 @@ pub(crate) mod live {
             again.extend(other.round_of(1).unwrap().map(|m| m.delivery().map(|d| d.delivered)));
         }
         assert_eq!(again, vec![Some(2)]);
+    }
+
+    /// The consumer gives its word that it took a message for one in progress:
+    /// once it goes on when it stalls, and never when it is not there.
+    #[test]
+    #[ignore]
+    fn a_consumer_gives_its_word_that_a_message_is_in_progress() {
+        let server = Server::start();
+        let js = connect(&server.url()).unwrap().jetstream();
+        js.add_stream(&StreamConfig {
+            name: "W".into(),
+            subjects: vec!["w.>".into()],
+            ..Default::default()
+        })
+        .unwrap();
+        let filter = ["w.in".to_string()];
+        js.create_pull_consumer("W", "d", &filter, Duration::ZERO, None).unwrap();
+        js.publish("w.in", "one").unwrap();
+        let puller = js.pull_durable("W", "d", None).unwrap();
+        let keeper = puller.round_of(1).unwrap().next().expect("delivered").keeper();
+        let ask = || RefCell::new(keeper.in_progress_said().expect("told"));
+        let word = ask();
+        until("its word", || word.borrow_mut().came());
+
+        server.freeze(true);
+        let word = ask();
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!word.borrow_mut().came());
+        server.freeze(false);
+        until("its word, once it goes on", || word.borrow_mut().came());
+
+        js.delete_consumer("W", "d").unwrap();
+        let word = ask();
+        wait(puller.link.barrier()).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!word.borrow_mut().came(), "no consumer took it");
+        drop(word);
+        assert!(puller.link.waiting.lock().unwrap().is_empty(), "nobody waits for it any more");
+    }
+
+    /// A message's ack wait may run since its pull was asked for, however long
+    /// it waited to be read, and since the pull before, when that one was
+    /// taken for lost and may have brought it.
+    #[test]
+    #[ignore]
+    fn a_message_of_a_consumer_is_as_old_as_the_pull_that_may_have_brought_it() {
+        let server = Server::start();
+        let js = connect(&server.url()).unwrap().jetstream();
+        js.add_stream(&StreamConfig {
+            name: "W".into(),
+            subjects: vec!["w.>".into()],
+            ..Default::default()
+        })
+        .unwrap();
+        let filter = ["w.in".to_string()];
+        js.create_pull_consumer("W", "d", &filter, Duration::ZERO, None).unwrap();
+        let puller = js.pull_durable("W", "d", None).unwrap();
+        let waited = Duration::from_millis(300);
+        let mut round = puller.round_of(1).unwrap();
+        js.publish("w.in", "one").unwrap();
+        std::thread::sleep(waited);
+        let one = round.next().expect("delivered");
+        assert!(one.since().elapsed() >= waited);
+
+        js.publish("w.in", "two").unwrap();
+        let mut round = puller.round_of(1).unwrap();
+        assert!(round.next().expect("delivered").since().elapsed() < waited, "asked for anew");
+
+        drop(puller.round_of(1).unwrap());
+        std::thread::sleep(waited);
+        puller.asked.set(Asked { over: Instant::now(), ..puller.asked.get() });
+        assert!(puller.round_of(1).unwrap().at.elapsed() >= waited, "the one before may still bring one");
     }
 
     #[test]

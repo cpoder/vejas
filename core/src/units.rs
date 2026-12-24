@@ -139,11 +139,13 @@ pub(crate) struct UnitHost {
     running: String,
     /// The probes of the hold shown now, as last counted.
     probes: AtomicU64,
+    /// Its status and last error from before it waits.
+    before: Mutex<Option<(String, Option<String>)>>,
 }
 
 impl UnitHost {
     pub(crate) fn of(handle: &Arc<Handle>, running: &str) -> UnitHost {
-        UnitHost { handle: handle.clone(), running: running.into(), probes: AtomicU64::new(0) }
+        UnitHost { handle: handle.clone(), running: running.into(), probes: AtomicU64::new(0), before: Mutex::default() }
     }
 }
 
@@ -168,6 +170,18 @@ impl Host for UnitHost {
                 st.status = "held".into();
                 st.hold = Some(held.doc());
                 st.last_error = Some(held.last_error.clone());
+            }
+        });
+    }
+
+    fn waits(&self, _: &str, why: Option<&str>) {
+        let mut before = self.before.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        set_state(&self.handle, |st| {
+            if let Some(why) = why {
+                before.get_or_insert_with(|| (st.status.clone(), st.last_error.clone()));
+                (st.status, st.last_error) = ("waiting".into(), Some(why.into()));
+            } else if let Some(before) = before.take() {
+                (st.status, st.last_error) = before;
             }
         });
     }

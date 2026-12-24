@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 use crate::bus;
-use crate::clock::epoch_secs;
+use crate::clock::{epoch_secs, Moment};
 use crate::hop::Host;
 use crate::pull::ack_wait;
 use crate::span::Span;
@@ -243,31 +243,68 @@ pub struct Holder<'a> {
     /// Who shows its state ([`Host::hold`]).
     pub host: &'a dyn Host,
     pub acts: &'a Acts,
-    /// Whether it runs: a stop ends every wait.
+    /// Whether it runs, and what it has in hand is its own
+    /// ([`InHand::ours`]): every wait ends once it does not.
     pub alive: &'a dyn Fn() -> bool,
     /// None in a test without a bus: nothing is announced.
     pub place: Option<Place<'a>>,
 }
 
+/// What a unit says while its connection to the bus is down.
+const BUS_AWAY: &str = "the connection to the bus is down: nothing is sent meanwhile";
+
+/// How often a unit that waits looks for what ends its wait.
+const LOOK_EVERY: Duration = Duration::from_millis(100);
+
 impl Holder<'_> {
+    /// Whether a message may be sent now: the unit runs, what it has in hand
+    /// is its own, and the bus can take the ack.
+    pub(crate) fn may_send(&self) -> bool {
+        (self.alive)() && self.reaches_the_bus()
+    }
+
+    /// Wait until a message may be sent. False when none will: the unit
+    /// stops, or what it has in hand is its own no more.
+    pub(crate) fn ready(&self) -> bool {
+        self.wait(Duration::ZERO, 0, &mut || false) == Woken::Due
+    }
+
+    /// The connection to the bus is up. While it is down, no message is sent:
+    /// its ack would go nowhere, and the bus would give it again.
+    fn reaches_the_bus(&self) -> bool {
+        self.place.is_none_or(|at| at.js.connected())
+    }
+
     fn wait(&self, pause: Duration, generation: u64, woken: &mut dyn FnMut() -> bool) -> Woken {
         let until = Instant::now() + pause;
-        loop {
+        let mut away = false;
+        let ended = loop {
             if !(self.alive)() {
-                return Woken::Stop;
+                break Woken::Stop;
             }
             if generation != 0 && self.acts.release.take(generation) {
-                return Woken::Release;
+                break Woken::Release;
             }
             if generation != 0 && self.acts.probe_now.take(generation) {
-                return Woken::ProbeNow;
+                break Woken::ProbeNow;
             }
-            let now = Instant::now();
-            if now >= until || woken() {
-                return Woken::Due;
+            let mut left = until.saturating_duration_since(Instant::now());
+            if !self.reaches_the_bus() {
+                if !away {
+                    away = true;
+                    eprintln!("{} {BUS_AWAY}", self.says);
+                    self.host.waits(self.name, Some(BUS_AWAY));
+                }
+                left = LOOK_EVERY;
+            } else if left.is_zero() || woken() {
+                break Woken::Due;
             }
-            std::thread::sleep((until - now).min(Duration::from_millis(100)));
+            std::thread::sleep(left.min(LOOK_EVERY));
+        };
+        if away {
+            self.host.waits(self.name, None);
         }
+        ended
     }
 }
 
@@ -329,7 +366,7 @@ impl<'a> Hold<'a> {
     /// messages behind the one it holds on, and the bus has the others.
     pub fn show(&mut self, next: Duration, in_hand: u64) {
         self.state.next_probe_at = epoch_secs() + next.as_secs();
-        self.state.behind = self.holder.place.and_then(|at| {
+        self.state.behind = self.holder.place.filter(|at| at.js.connected()).and_then(|at| {
             let info = at.js.consumer_info(at.stream, at.durable).ok()?;
             Some(info["num_pending"].as_u64()? + in_hand)
         });
@@ -461,7 +498,8 @@ pub trait Again {
 /// What became of what a unit held.
 pub enum Ended<E> {
     Over(E, HoldNote),
-    /// The unit stops: what it has in hand goes back to the bus now.
+    /// The unit stops: what it has in hand goes back to the bus now. Or the
+    /// bus has taken it back ([`InHand::ours`]).
     Stopped,
 }
 
@@ -523,6 +561,10 @@ pub fn hold<A: Again>(holder: &Holder, first: Down, what: &mut A) -> Ended<A::En
             pause = (pause * 2).min(down.pace.max);
             continue;
         }
+        // the check may have lasted
+        if !holder.may_send() {
+            continue;
+        }
         hold.state.tries += 1;
         match what.again(Try { last: true, probes: hold.state.probes }) {
             Ok(over) => {
@@ -560,41 +602,112 @@ const STOP_GRACE: Duration = Duration::from_millis(450);
 /// wait, and sleeps while there is none. When the runtime stops while a call
 /// is under way, the thread gives them back, first to last: a stop waits for
 /// no system, and they are the first the next holder takes, in order.
+///
+/// They are the unit's ([`InHand::ours`]) while the bus takes its word for
+/// them. A bus that was not reached for an ack wait gives them to another
+/// instance: a third of it before, the unit sends none of them any more, and
+/// says no more of them.
 pub struct InHand {
     /// What is kept, and the bell that says it is some again, or over.
     kept: Arc<(Mutex<Kept>, Condvar)>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
-#[derive(Default)]
 struct Kept {
     keepers: VecDeque<(u64, bus::Keeper)>,
     next: u64,
-    /// When the bus was last told, or the first message taken.
-    last: Option<Instant>,
+    /// How long the bus waits for word of a message, and how often it is told.
+    wait: Duration,
+    every: Duration,
+    /// Since when, at the earliest, the bus waits for word of one of them:
+    /// when it last took the unit's, or was asked for the message.
+    word: Option<Moment>,
+    /// What it was told since, when, and its own word on it.
+    asked: Vec<(Moment, bus::Word)>,
+    /// When it may have begun to wait anew, at the latest. By the clock that
+    /// is never ahead: what waits for the bus to take them back must not be
+    /// cut short by a wall clock that is set.
+    told: Option<Instant>,
+    /// It took no word in time: they are the unit's no more, whatever comes.
+    lost: bool,
     over: bool,
 }
 
+/// How long after an ack wait the bus has surely taken a message back.
+const TAKEN_BACK: Duration = Duration::from_millis(500);
+
 impl Kept {
-    fn tell(&mut self, every: Duration) {
-        if self.last.is_some_and(|at| at.elapsed() >= every) {
-            for (_, keeper) in &self.keepers {
-                if keeper.in_progress().is_err() {
-                    // the connection takes no writes: each would wait for it
-                    break;
-                }
-            }
-            self.last = Some(Instant::now());
+    fn of(wait: Duration) -> Kept {
+        Kept {
+            keepers: VecDeque::new(),
+            next: 0,
+            wait,
+            every: (wait / 3).max(Duration::from_millis(200)),
+            word: None,
+            asked: Vec::new(),
+            told: None,
+            lost: false,
+            over: false,
         }
     }
 
+    /// Hear what the bus took. A word counts from when it was said, and for
+    /// nothing once the one before it is too old: the bus may have given the
+    /// messages away between the two.
+    fn hear(&mut self) {
+        self.lost |= self.word.is_some_and(|word| word.elapsed() >= self.wait - self.every);
+        // the last one that came speaks for those before it
+        let Some(came) = self.asked.iter_mut().rposition(|(_, word)| word.came()) else { return };
+        let said = self.asked.drain(..=came).next_back().map(|(said, _)| said);
+        if !self.lost {
+            self.word = said;
+        }
+        self.told = Some(Instant::now());
+    }
+
+    /// Tell the bus that they are in progress, every third of its wait, and
+    /// again at each third of that while it says nothing.
+    fn tell(&mut self) {
+        self.hear();
+        let lately = |at: Moment, within: Duration| at.elapsed() < within;
+        if self.lost
+            || self.word.is_none_or(|word| lately(word, self.every))
+            || self.asked.last().is_some_and(|(said, _)| lately(*said, self.every / 3))
+        {
+            return;
+        }
+        // told while the connection is down, it would hear it once that is
+        // back, theirs or not
+        let Some((_, last)) = self.keepers.back().filter(|(_, last)| last.connected()) else { return };
+        let said = Moment::now();
+        // none after an error: the connection takes no writes, and each would
+        // wait for it
+        let before = self.keepers.len() - 1;
+        if self.keepers.iter().take(before).all(|(_, keeper)| keeper.in_progress().is_ok()) {
+            self.asked.extend(last.in_progress_said().map(|word| (said, word)));
+        }
+        self.told = Some(Instant::now());
+    }
+
     fn give_back(&mut self) {
-        for (_, keeper) in self.keepers.drain(..) {
-            if keeper.nak().is_err() {
-                break;
+        self.hear();
+        // those that are the unit's no more may be in another's hands: given
+        // back, they would go to a third
+        if !self.lost {
+            for (_, keeper) in &self.keepers {
+                if keeper.nak().is_err() {
+                    break;
+                }
             }
         }
-        self.last = None;
+        self.empty();
+    }
+
+    /// None is in hand any more.
+    fn empty(&mut self) {
+        self.keepers.clear();
+        self.asked.clear();
+        (self.word, self.told, self.lost) = (None, None, false);
     }
 }
 
@@ -608,8 +721,7 @@ impl InHand {
         let wait = ack_wait();
         // zero is the server's default, 30 s
         let wait = if wait.is_zero() { Duration::from_secs(30) } else { wait };
-        let every = (wait / 3).max(Duration::from_millis(200));
-        let shared: Arc<(Mutex<Kept>, Condvar)> = Arc::default();
+        let shared = Arc::new((Mutex::new(Kept::of(wait)), Condvar::new()));
         let thread = {
             let shared = shared.clone();
             std::thread::spawn(move || {
@@ -624,7 +736,7 @@ impl InHand {
                         continue;
                     }
                     if running.load(Ordering::SeqCst) {
-                        kept.tell(every);
+                        kept.tell();
                     } else if stopping.get_or_insert_with(Instant::now).elapsed() >= STOP_GRACE {
                         kept.give_back();
                         return;
@@ -637,17 +749,32 @@ impl InHand {
     }
 
     /// Keep a message in progress, behind those in hand, until [`InHand::done`]
-    /// is told the number this gives.
-    pub fn keep(&self, keeper: bus::Keeper) -> u64 {
+    /// is told the number this gives. The bus has waited for word of it
+    /// `since` then, at the earliest.
+    pub fn keep(&self, keeper: bus::Keeper, since: Moment) -> u64 {
         let mut kept = locked(&self.kept.0);
         if kept.keepers.is_empty() {
-            kept.last = Some(Instant::now());
             self.kept.1.notify_one();
         }
+        // the oldest word stands for them all, and what the bus was told
+        // before says nothing of this one
+        kept.word = kept.word.filter(|word| word.elapsed() > since.elapsed()).or(Some(since));
+        kept.asked.clear();
+        kept.told = Some(Instant::now());
         kept.next += 1;
         let number = kept.next;
         kept.keepers.push_back((number, keeper));
         number
+    }
+
+    /// Whether the messages in hand are still the unit's: the bus took its
+    /// word for them within the ack wait, less a third of it. One it sends
+    /// later may be in another instance's hands. Once they are not, they stay
+    /// so until they are let go ([`InHand::let_go`]).
+    pub fn ours(&self) -> bool {
+        let mut kept = locked(&self.kept.0);
+        kept.hear();
+        !kept.lost
     }
 
     /// A message is settled next: it is kept no longer.
@@ -656,12 +783,34 @@ impl InHand {
         if let Some(at) = kept.keepers.iter().position(|(n, _)| *n == number) {
             kept.keepers.remove(at);
         }
+        if kept.keepers.is_empty() {
+            kept.empty();
+        }
     }
 
     /// Give the messages still in hand back to the bus at once, first to
     /// last, to come before those after them.
     pub fn give_back(&self) {
         locked(&self.kept.0).give_back();
+    }
+
+    /// Let go of messages that are the unit's no more, and wait until the bus
+    /// has surely taken back those no other instance took: asked for some
+    /// then, it gives them first, before the messages after them. A stop
+    /// ends the wait.
+    pub fn let_go(&self, alive: &dyn Fn() -> bool) {
+        locked(&self.kept.0).keepers.clear();
+        while alive() {
+            let mut kept = locked(&self.kept.0);
+            // a word that it takes late has it wait anew
+            kept.hear();
+            if kept.told.is_none_or(|told| told.elapsed() >= kept.wait + TAKEN_BACK) {
+                break;
+            }
+            drop(kept);
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        locked(&self.kept.0).empty();
     }
 }
 
@@ -695,5 +844,74 @@ mod tests {
         // nobody took it in time: it is asked no longer
         let word = acts.release.of(second).unwrap();
         assert!(acts.release.withdraw(word) && !acts.release.take(second) && !acts.release.took(word));
+    }
+
+    /// What is kept with an ack wait of 30 s, told every 10, when the bus
+    /// last took a word `secs` ago.
+    fn last_word(secs: u64) -> Kept {
+        Kept { word: Some(ago(secs)), ..Kept::of(Duration::from_secs(30)) }
+    }
+
+    fn ago(secs: u64) -> Moment {
+        Moment::ago(Duration::from_secs(secs))
+    }
+
+    /// How long ago the bus last took a word, in seconds.
+    fn age(kept: &Kept) -> u64 {
+        kept.word.unwrap().elapsed().as_secs()
+    }
+
+    #[test]
+    fn what_is_in_hand_is_the_units_until_a_third_before_the_ack_wait_is_over() {
+        for (secs, lost) in [(0, false), (19, false), (20, true), (3600, true)] {
+            let mut kept = last_word(secs);
+            kept.hear();
+            assert_eq!(kept.lost, lost, "{secs} s after the last word");
+        }
+    }
+
+    #[test]
+    fn a_word_that_the_bus_took_counts_from_when_it_was_said() {
+        let mut kept = last_word(19);
+        let (says, word) = bus::Word::of_test();
+        kept.asked.push((ago(9), word));
+        kept.hear();
+        assert_eq!((kept.lost, age(&kept)), (false, 19), "it said nothing yet");
+        says.send(()).unwrap();
+        kept.hear();
+        assert_eq!((kept.lost, age(&kept)), (false, 9));
+        assert!(kept.asked.is_empty() && kept.told.unwrap().elapsed() < Duration::from_secs(5));
+    }
+
+    // Asked again while it says nothing: the last word speaks for those before.
+    #[test]
+    fn a_word_speaks_for_those_before_it_and_not_for_those_after() {
+        let mut kept = last_word(18);
+        let (mut say, mut words): (Vec<_>, Vec<_>) = (0..3).map(|_| bus::Word::of_test()).unzip();
+        kept.asked = [8, 5, 2].map(ago).into_iter().zip(words.drain(..)).collect();
+        say.remove(1).send(()).unwrap();
+        kept.hear();
+        assert_eq!((age(&kept), kept.asked.len()), (5, 1));
+        // one that comes after a later one says nothing new
+        let _ = say.remove(0).send(());
+        kept.hear();
+        assert_eq!((age(&kept), kept.asked.len()), (5, 1));
+        say.remove(0).send(()).unwrap();
+        kept.hear();
+        assert_eq!((age(&kept), kept.asked.len()), (2, 0));
+    }
+
+    // The bus may have given the messages away between the two words.
+    #[test]
+    fn a_word_that_comes_too_late_gives_nothing_back() {
+        let mut kept = last_word(21);
+        let (says, word) = bus::Word::of_test();
+        kept.asked.push((ago(1), word));
+        says.send(()).unwrap();
+        for _ in 0..2 {
+            kept.hear();
+            assert!(kept.lost);
+        }
+        assert!(kept.told.is_some(), "the bus waits anew all the same");
     }
 }

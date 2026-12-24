@@ -304,8 +304,20 @@ for _ in $(seq 1 100); do [ "$(wc -l < "$S/taken")" -ge 3 ] && break; sleep 0.1;
 [ "$(grep -o '"id":"[^"]*"' "$S/taken" | cut -d'"' -f4 | tr '\n' ' ')" = "c1 c2 c3 " ] \
   && ok "the next start delivered c1, c2, c3" || ko "after the restart: $(cat "$S/taken")"
 
-echo "── two instances, and a burst that lasts longer than the ack wait: one request a message"
+echo "── an instance that stands still for longer than the ack wait: what it had in hand is another's"
+at_once vx.sk.slow $(seq -f 'f%g' 1 80)
+until_called slow f2
 start $HP2
+kill -STOP $RT
+still(){ calls slow | tr ' ' '\n' | grep '^f'; }
+for _ in $(seq 1 400); do [ "$(still | sort -u | wc -l)" -ge 80 ] && break; sleep 0.1; done
+kill -CONT $RT
+sleep 3
+N=$(still | wc -l); U=$(still | sort -u | wc -l)
+# the one under way as it stood still may be sent again
+[ "$U" = 80 ] && [ "$N" -le 81 ] && [ -z "$(letters slow)" ] && ok "80 messages, $N requests, no dead letter" || ko "$N requests for $U of 80 messages, letters $(letters slow)"
+
+echo "── two instances, and a burst that lasts longer than the ack wait: one request a message"
 at_once vx.sk.slow $(seq -f 'b%g' 1 100)
 burst(){ calls slow | tr ' ' '\n' | grep '^b'; }
 for _ in $(seq 1 400); do [ "$(burst | wc -l)" -ge 100 ] && [ "$(consumer slow | cut -d' ' -f2-)" = "0 0" ] && break; sleep 0.1; done

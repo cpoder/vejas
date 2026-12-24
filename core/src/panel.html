@@ -864,11 +864,13 @@ const callout = msg => `<div class="callout">${icon('alert')}<p>${esc(msg)}</p><
 // what stopped a unit, or what it holds a message for: a system that is down, or a person (ADR-0040)
 function errorHtml(st) {
   const h = st.hold;
-  if (!h) return st.error ? callout(`It stopped on an error: ${st.error}`) : '';
+  // a unit that waits says why, whatever it holds
+  const waits = st.label === 'Waiting' && st.error ? callout(`It waits: ${st.error}`) : '';
+  if (!h) return waits || (st.error ? callout(`It stopped on an error: ${st.error}`) : '');
   const on = `${h.stream_seq ? `message <b class="num">${esc(h.stream_seq)}</b> of ` : 'a message of '}<span class="subject">${esc(h.subject)}</span>`;
   const behind = h.behind ? `, with ${plural(h.behind, 'message')} behind it` : '';
   const next = h.next_probe_at ? `It tries again at <b class="num">${clock(h.next_probe_at)}</b>` : 'It waits for a person';
-  return callout(`Held since ${clock(h.since)}${h.service ? `, while ${h.service} is down` : ''}: ${h.last_error}`)
+  return waits + callout(`Held since ${clock(h.since)}${h.service ? `, while ${h.service} is down` : ''}: ${h.last_error}`)
     + `<p class="note">It keeps ${on}${behind}. ${next}.</p>`;
 }
 

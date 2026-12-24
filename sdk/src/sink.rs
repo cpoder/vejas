@@ -2,6 +2,7 @@
 //! ([`Failed`]).
 
 use std::collections::{HashSet, VecDeque};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::bus;
@@ -179,16 +180,16 @@ impl Ctx {
         let holds = hold::holds(&self.config)?;
         let pace = Pace::of(&self.config, self.health.clone());
         let (js, durable, sub) = self.pull(subject)?;
-        let (says, alive) = (format!("[{}]", self.name), || self.alive());
+        let hand = Hand::new(self, &js, &durable, subject, sends, leaves_out);
+        let (says, alive) = (format!("[{}]", self.name), hand.alive());
         let holder = self.holder(&js, &durable, &says, &alive);
         let mut said: Option<Instant> = None;
-        let hand = Hand::new(self, &js, &durable, subject, sends, leaves_out);
         hand.rounds(bus::PULL_BATCH, usize::MAX, pulls(&sub), |hand| {
             let mut one_by_one = OneByOne { hand, handler, sub: &sub };
             if holds {
                 in_order(&mut one_by_one, &holder, self.service(), &pace, &mut said);
             } else {
-                while one_by_one.len() > 0 && self.alive() {
+                while one_by_one.len() > 0 && holder.ready() {
                     one_by_one.once(pace.delay);
                 }
             }
@@ -208,17 +209,20 @@ impl Ctx {
     /// `deliver` keeps the batch, which it says itself ([`hold::Hold`]).
     ///
     /// The messages are kept in progress until the batch is settled, so that
-    /// no other instance is given them. A message `deliver` did not get done,
-    /// when the unit stops or fails, is given back to the bus at once
-    /// ([`Settled::Left`]), to come before the messages after it. An error
-    /// beside the outcomes fails the unit once they are settled.
+    /// no other instance is given them. Once the bus was not reached for too
+    /// long they may be another's: `deliver` gets, beside them, whether the
+    /// unit runs and they are its own, and sends none after that says no. A
+    /// message it did not get done, when the unit stops or fails, is given
+    /// back to the bus at once ([`Settled::Left`]), to come before the
+    /// messages after it. An error beside the outcomes fails the unit once
+    /// they are settled.
     pub fn consume_batches(
         &self,
         subject: &str,
         sends: Sends,
         most: usize,
         most_bytes: usize,
-        deliver: impl FnMut(&[Taken]) -> (Vec<Settled>, Result<(), String>),
+        deliver: impl FnMut(&[Taken], &dyn Fn() -> bool) -> (Vec<Settled>, Result<(), String>),
     ) -> Result<(), String> {
         let (js, durable, sub) = self.pull(subject)?;
         self.batches(subject, sends, most, most_bytes, &js, &durable, pulls(&sub), deliver)
@@ -236,10 +240,12 @@ impl Ctx {
         js: &bus::JetStream,
         durable: &str,
         rounds: impl FnMut(bool, usize) -> Result<R, String>,
-        mut deliver: impl FnMut(&[Taken]) -> (Vec<Settled>, Result<(), String>),
+        mut deliver: impl FnMut(&[Taken], &dyn Fn() -> bool) -> (Vec<Settled>, Result<(), String>),
     ) -> Result<(), String> {
         let delay = Pace::of(&self.config, None).delay;
-        Hand::new(self, js, durable, subject, sends, None).rounds(most, most_bytes, rounds, |hand| {
+        let hand = Hand::new(self, js, durable, subject, sends, None);
+        let alive = hand.alive();
+        hand.rounds(most, most_bytes, rounds, |hand| {
             let began = (Instant::now(), now_nanos());
             let values: Vec<Vec<(String, String)>> = hand.queue.iter().map(|p| p.msg.header_values(&p.envelope)).collect();
             let taken: Vec<Taken> = hand
@@ -255,7 +261,7 @@ impl Ctx {
                     trace: &p.carried,
                 })
                 .collect();
-            let (settled, then) = deliver(&taken);
+            let (settled, then) = deliver(&taken, &alive);
             drop(taken);
             let latency = began.0.elapsed();
             let mut at = 0;
@@ -435,6 +441,8 @@ fn back_in(delivered: i64, delay: Duration) -> Duration {
 /// The messages a sink has in hand, first to last, from the bus to what
 /// became of each. They are kept in progress until each is settled; what is
 /// left when the sink stops or fails goes back to the bus at once, in order.
+/// Those that are the sink's no more ([`InHand::ours`]) are dropped: none is
+/// sent, nor made a dead letter of, and nothing is said of them to the bus.
 struct Hand<'a> {
     ctx: &'a Ctx,
     js: &'a bus::JetStream,
@@ -444,7 +452,7 @@ struct Hand<'a> {
     leaves_out: Option<&'a LeavesOut<'a>>,
     said: Said,
     queue: VecDeque<Pending>,
-    kept: InHand,
+    kept: Arc<InHand>,
     settled: pull::Settled,
 }
 
@@ -457,8 +465,14 @@ impl<'a> Hand<'a> {
         sends: Sends,
         leaves_out: Option<&'a LeavesOut<'a>>,
     ) -> Hand<'a> {
-        let (said, queue, kept, settled) = (Said::default(), VecDeque::new(), InHand::start(), pull::Settled::default());
+        let (said, queue, kept, settled) = (Said::default(), VecDeque::new(), Arc::new(InHand::start()), pull::Settled::default());
         Hand { ctx, js, durable, subject, sends, leaves_out, said, queue, kept, settled }
+    }
+
+    /// Whether the unit runs and what is in hand is its own.
+    fn alive(&self) -> impl Fn() -> bool + 'a {
+        let (ctx, kept) = (self.ctx, self.kept.clone());
+        move || ctx.alive() && kept.ours()
     }
 
     /// The loop of every sink, until it stops: fill the hand, deliver what it
@@ -472,14 +486,30 @@ impl<'a> Hand<'a> {
         mut rounds: impl FnMut(bool, usize) -> Result<R, String>,
         mut deliver: impl FnMut(&mut Hand<'a>) -> Result<(), String>,
     ) -> Result<(), String> {
+        let (says, alive) = (format!("[{}]", self.ctx.name), self.alive());
+        let holder = self.ctx.holder(self.js, self.durable, &says, &alive);
         while self.ctx.alive() {
             let filled = self.fill(most.max(1), most_bytes, &mut rounds);
-            if !self.queue.is_empty() && self.ctx.alive() {
+            if !self.queue.is_empty() && holder.ready() {
                 deliver(&mut self)?;
             }
             filled?;
+            if !self.kept.ours() {
+                self.let_go();
+            }
         }
         Ok(())
+    }
+
+    /// Drop what is in hand and the sink's no more.
+    fn let_go(&mut self) {
+        eprintln!(
+            "[{}] the bus was not reached for most of an ack wait: the {} messages in hand are dropped, not sent, and come again from the bus, to this instance or another",
+            self.ctx.name,
+            self.queue.len()
+        );
+        self.queue.clear();
+        self.kept.let_go(&|| self.ctx.alive());
     }
 
     fn fill<R: IntoIterator<Item = bus::Message>>(
@@ -524,7 +554,7 @@ impl<'a> Hand<'a> {
                 return;
             }
         }
-        let number = self.kept.keep(msg.keeper());
+        let number = self.kept.keep(msg.keeper(), msg.since());
         let pending = self.take(msg, delivery, mark, number);
         self.queue.push_back(pending);
     }
@@ -565,8 +595,11 @@ impl<'a> Hand<'a> {
     /// The message at `at` failed, and the sink does not hold for it: a dead
     /// letter when no delivery can change it or its deliveries are spent, else
     /// back to the bus for a while. False when the unit stopped before its
-    /// letter was written.
+    /// letter was written, or the message is its own no more.
     fn failed(&mut self, at: usize, failed: Failed, delay: Duration, latency: Duration) -> bool {
+        if !self.kept.ours() {
+            return false;
+        }
         let pending = &mut self.queue[at];
         pending.failed = failed.why().to_string();
         let delivered = pending.delivery.as_ref().map_or(1, |d| d.delivered);
@@ -582,10 +615,14 @@ impl<'a> Hand<'a> {
 
     /// Write the message at `at` as a dead letter, then settle it: published
     /// before the ack, so that it is never lost (ADR-0015). A letter the bus
-    /// does not take is tried again, with the message in hand, until it does
-    /// or the unit stops: false then, and the message is still in hand.
+    /// does not take is tried again, with the message in hand, until it does,
+    /// the unit stops or the message is its own no more: false then, and the
+    /// message is still in hand.
     fn letter(&mut self, at: usize, because: Because, latency: Duration, note: Option<HoldNote>) -> bool {
         let ctx = self.ctx;
+        if !self.kept.ours() {
+            return false;
+        }
         let pending = &self.queue[at];
         // its deliveries, or its tries in hand when they are more
         let attempts = pending.delivery.as_ref().map_or(1, |d| d.delivered).max(pending.tries);
@@ -594,7 +631,7 @@ impl<'a> Hand<'a> {
         let mut pause = Duration::from_secs(1);
         while let Err(e) = to_dlq(self.js, &ctx.name, self.subject, attempts, &error, &pending.msg.data, "", Some(&pending.carried), message, self.durable, &pending.kept) {
             eprintln!("[{}] {error} -> DLQ publish failed ({e}): the message stays in hand, its letter is tried again in {} s", ctx.name, pause.as_secs());
-            if !ctx.pause(pause) {
+            if !ctx.pause(pause) || !self.kept.ours() {
                 return false;
             }
             pause = (pause * 2).min(Duration::from_secs(30));
@@ -678,8 +715,10 @@ impl<'a> Hand<'a> {
     /// What is left in hand goes back to the bus at once, first to last, to
     /// come again before the messages after it.
     fn give_back(&mut self) {
-        self.kept.give_back();
-        self.queue.clear();
+        if self.kept.ours() {
+            self.kept.give_back();
+            self.queue.clear();
+        }
     }
 }
 
@@ -702,7 +741,7 @@ impl Drop for Hand<'_> {
 /// down (ADR-0040), until none is left or the unit stops. `said`: when the log
 /// last said that a message is tried again.
 fn in_order<M: Messages>(messages: &mut M, holder: &Holder, service: &str, pace: &Pace, said: &mut Option<Instant>) {
-    while messages.len() > 0 && (holder.alive)() {
+    while messages.len() > 0 && holder.ready() {
         let mut tries = Tries { messages, holder, service, pace, width: 2, answered: false, looked: Instant::now(), probes: 0 };
         let Err(down) = tries.again(Try { last: pace.attempts <= 1, probes: 0 }) else { continue };
         if said.is_none_or(|at| at.elapsed() >= SAY_EVERY) {
@@ -724,7 +763,8 @@ trait Messages {
     /// The one at `at` passed.
     fn sent(&mut self, at: usize, answer: Option<String>, probes: u64);
     /// The one at `at` is a dead letter, for the failure of its last try.
-    /// False when the unit stopped before its letter was written.
+    /// False when the unit stopped before its letter was written, or the
+    /// message is its own no more.
     fn letter(&mut self, at: usize, because: Because, probes: u64) -> bool;
     /// Take `want` more off the bus, if it has some now: whether it had.
     fn more(&mut self, want: usize) -> bool;
@@ -801,8 +841,8 @@ impl<M: Messages> Again for Tries<'_, M> {
         let mut first: Option<(String, Option<u16>)> = None;
         let mut latest = String::new();
         while tried < width {
-            // a stop ends the probe where it is
-            if tried > 0 && !(self.holder.alive)() {
+            // a stop ends the probe where it is, and so does a bus that goes
+            if tried > 0 && !self.holder.may_send() {
                 break;
             }
             if tried > 1 && !at_length && self.messages.now() - began >= PAST_THE_SECOND {
@@ -1002,6 +1042,7 @@ mod live {
 
     use super::{Became, Failed, Hand, Settled};
     use crate::bus::live::Server;
+    use crate::clock::Moment;
     use crate::envelope::{Carries, Sends};
     use crate::hold::InHand;
     use crate::hop::{HopEvent, Host};
@@ -1069,7 +1110,7 @@ mod live {
                     sub.round_within(want, super::MORE_WITHIN)
                 }
             },
-            |taken| {
+            |taken, _| {
                 delivered.push(taken.len());
                 (taken.iter().map(|_| Settled::Sent(None)).collect(), Ok(()))
             },
@@ -1119,7 +1160,7 @@ mod live {
         let payloads = |taken: &[super::Taken]| -> Vec<String> { taken.iter().map(|t| text(t.data)).collect() };
         // the first run: two sent, two left, and the unit fails
         let mut first = Vec::new();
-        let failed = ctx.consume_batches("vx.t.in", Sends::Parts(Carries::ALL), 4, 1 << 20, |taken| {
+        let failed = ctx.consume_batches("vx.t.in", Sends::Parts(Carries::ALL), 4, 1 << 20, |taken, _| {
             first = payloads(taken);
             (vec![Settled::Sent(None), Settled::Sent(None), Settled::Left, Settled::Left], Err("the unit fails".to_string()))
         });
@@ -1130,7 +1171,7 @@ mod live {
         let seen = batches.clone();
         let again = ctx.clone();
         let consumer = std::thread::spawn(move || {
-            again.consume_batches("vx.t.in", Sends::Parts(Carries::ALL), 4, 1 << 20, |taken| {
+            again.consume_batches("vx.t.in", Sends::Parts(Carries::ALL), 4, 1 << 20, |taken, _| {
                 let payloads = payloads(taken);
                 let call = {
                     let mut seen = seen.lock().unwrap();
@@ -1232,6 +1273,169 @@ mod live {
         assert_eq!(deliveries(), Some(11));
     }
 
+    // The bus stalls for longer than an ack wait, and the system comes back
+    // meanwhile. What the sink has in hand may be another instance's by then:
+    // it sends none of it before the bus gives it again, and then in order.
+    #[test]
+    #[ignore]
+    fn what_the_bus_had_no_word_of_is_not_sent_before_it_gives_it_again() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: the live tests run one at a time, and only they read it
+        unsafe { std::env::set_var("VEJAS_ACK_WAIT_SECS", "2") };
+        let server = Server::start();
+        let (hops, running) = (Arc::new(Hops::default()), Arc::new(AtomicBool::new(true)));
+        let ctx = Arc::new(sink(&server, "lost_t", json!({"ATTEMPTS": 1, "DELAY_MS": 50, "PROBE_MAX_MS": 100}), &running, &hops));
+        let js = ctx.jetstream().unwrap();
+        for n in 0..5 {
+            js.publish("vx.l.in", n.to_string()).unwrap();
+        }
+        let tried: Arc<Mutex<Vec<String>>> = Arc::default();
+        let up = Arc::new(AtomicBool::new(false));
+        let consumer = {
+            let (ctx, tried, up) = (ctx.clone(), tried.clone(), up.clone());
+            std::thread::spawn(move || {
+                ctx.consume("vx.l.in", |data, _| {
+                    tried.lock().unwrap().push(text(data));
+                    if up.load(Ordering::SeqCst) { Ok(None) } else { Err(Failed::down("refused")) }
+                })
+            })
+        };
+        // it holds, for longer than an ack wait, and the bus takes its word
+        std::thread::sleep(Duration::from_millis(3000));
+        assert!(tried.lock().unwrap().len() > 5);
+        server.freeze(true);
+        std::thread::sleep(Duration::from_millis(1900));
+        tried.lock().unwrap().clear();
+        up.store(true, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(1600));
+        assert_eq!(*tried.lock().unwrap(), Vec::<String>::new(), "sent, and maybe by another instance too");
+        server.freeze(false);
+        js.publish("vx.l.in", "5").unwrap();
+        let until = Instant::now() + Duration::from_secs(15);
+        while hops.0.lock().unwrap().iter().filter(|(_, error)| error.is_none()).count() < 6 && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        running.store(false, Ordering::SeqCst);
+        consumer.join().unwrap().unwrap();
+        assert_eq!(*tried.lock().unwrap(), ["0", "1", "2", "3", "4", "5"]);
+        let info = js.consumer_info("VEJAS", "connector_lost_t").unwrap();
+        assert_eq!(info["num_ack_pending"].as_u64(), Some(0), "{info}");
+    }
+
+    /// What the state says a sink waits for.
+    #[derive(Default)]
+    struct Waits(Mutex<Vec<Option<String>>>);
+
+    impl Host for Waits {
+        fn observing(&self) -> bool {
+            false
+        }
+        fn hop(&self, _: HopEvent<'_>) {}
+        fn waits(&self, _: &str, why: Option<&str>) {
+            self.0.lock().unwrap().push(why.map(str::to_string));
+        }
+    }
+
+    // What it sent while the bus is away could not be acked, and the bus
+    // would give it again.
+    #[test]
+    #[ignore]
+    fn nothing_is_sent_while_the_bus_is_away() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: the live tests run one at a time, and only they read it
+        unsafe { std::env::set_var("VEJAS_ACK_WAIT_SECS", "4") };
+        let mut server = Server::start();
+        let (waits, running) = (Arc::new(Waits::default()), Arc::new(AtomicBool::new(true)));
+        let ctx = Arc::new(Ctx { host: waits.clone(), ..sink(&server, "away_t", json!({}), &running, &Arc::default()) });
+        let js = ctx.jetstream().unwrap();
+        for n in 0..10 {
+            js.publish("vx.w.in", n.to_string()).unwrap();
+        }
+        let tried: Arc<Mutex<Vec<String>>> = Arc::default();
+        let consumer = {
+            let (ctx, tried) = (ctx.clone(), tried.clone());
+            std::thread::spawn(move || {
+                ctx.consume("vx.w.in", |data, _| -> Result<Option<String>, Failed> {
+                    tried.lock().unwrap().push(text(data));
+                    std::thread::sleep(Duration::from_millis(150));
+                    Ok(None)
+                })
+            })
+        };
+        let sent = || tried.lock().unwrap().len();
+        let until = Instant::now() + Duration::from_secs(20);
+        while sent() < 3 && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        server.stop();
+        std::thread::sleep(Duration::from_millis(300));
+        let gone = sent();
+        std::thread::sleep(Duration::from_millis(1200));
+        assert_eq!(sent(), gone);
+        assert!(waits.0.lock().unwrap()[0].as_ref().unwrap().starts_with("the connection to the bus is down"));
+        server.start_again();
+        let all = || (0..10).all(|n| tried.lock().unwrap().contains(&n.to_string()));
+        while !all() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        running.store(false, Ordering::SeqCst);
+        consumer.join().unwrap().unwrap();
+        assert_eq!(*waits.0.lock().unwrap().last().unwrap(), None, "it waits no more");
+        let mut tried = tried.lock().unwrap().clone();
+        // those acked as it went may be given again, and sent once more
+        tried.dedup();
+        let first = tried.iter().position(|n| *n == gone.to_string()).expect("the one after the cut");
+        assert_eq!(tried[first..], (gone..10).map(|n| n.to_string()).collect::<Vec<_>>()[..], "{tried:?}");
+    }
+
+    // The messages that are the unit's no more go to no third instance: the
+    // bus gets no nak. Asked for some once they are let go, it gives them
+    // first, before those that came after them.
+    #[test]
+    #[ignore]
+    fn messages_that_are_let_go_come_again_first_and_after_the_ack_wait() {
+        static RUNS: AtomicBool = AtomicBool::new(true);
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: the live tests run one at a time, and only they read it
+        unsafe { std::env::set_var("VEJAS_ACK_WAIT_SECS", "2") };
+        let server = Server::start();
+        let ctx = sink(&server, "again_t", json!({}), &Arc::new(AtomicBool::new(true)), &Arc::default());
+        let js = ctx.jetstream().unwrap();
+        for n in 0..3 {
+            js.publish("vx.a.in", n.to_string()).unwrap();
+        }
+        let (_, _, sub) = ctx.pull("vx.a.in").unwrap();
+        let kept = InHand::while_runs(&RUNS);
+        let keep = |msgs: &[crate::bus::Message], since: fn(&crate::bus::Message) -> Moment| {
+            for msg in msgs {
+                kept.keep(msg.keeper(), since(msg));
+            }
+        };
+        let old = |_: &crate::bus::Message| Moment::ago(Duration::from_secs(5));
+        let taken: Vec<_> = sub.round_of(3).unwrap().collect();
+        keep(&taken, |msg| msg.since());
+        assert!(kept.ours());
+        keep(&taken[..1], old);
+        assert!(!kept.ours(), "the oldest word stands for them all");
+        let began = Instant::now();
+        kept.give_back();
+        assert_eq!(sub.round_of(3).unwrap().count(), 0, "no nak: they come after the ack wait");
+        js.publish("vx.a.in", "3").unwrap();
+        assert_eq!(sub.round_of(1).unwrap().map(|msg| text(&msg.data)).collect::<Vec<_>>(), ["3"]);
+        // let go, after two that the bus is asked for behind them
+        let mut again = Vec::new();
+        while again.len() < 3 && began.elapsed() < Duration::from_secs(10) {
+            again.extend(sub.round_of(3).unwrap());
+        }
+        keep(&again, old);
+        js.publish("vx.a.in", "4").unwrap();
+        kept.let_go(&|| true);
+        assert!(kept.ours(), "none is in hand");
+        let first: Vec<_> = sub.round_of(64).unwrap().map(|msg| text(&msg.data)).collect();
+        assert_eq!(first[..3], ["0", "1", "2"], "{first:?}");
+        assert_eq!(first.last().map(String::as_str), Some("4"));
+    }
+
     // The bus delivers a message again when it heard nothing of it for an ack
     // wait, a broken connection for one. The copy is not sent, neither while
     // the message is in hand nor once it is settled.
@@ -1286,7 +1490,7 @@ mod live {
         let in_hand: Vec<_> = sub.round_of(3).unwrap().collect();
         assert_eq!(in_hand.len(), 3);
         for msg in &in_hand {
-            kept.keep(msg.keeper());
+            kept.keep(msg.keeper(), msg.since());
         }
         // the call lasts longer than the ack wait, and the messages stay
         std::thread::sleep(Duration::from_millis(3700));

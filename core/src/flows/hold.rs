@@ -2,6 +2,7 @@
 //! what is seen of it, are the connector crate's, which a sink shares
 //! (`vejas_connector::hold`).
 
+use vejas_connector::clock::Moment;
 use vejas_connector::hold::{Again, Down, Held, Hold, Holder, InHand, On, Over, Try, Woken};
 
 use super::*;
@@ -118,8 +119,31 @@ fn held_on(msg: &bus::Message, carried: &trace::Context) -> On {
 pub(crate) fn in_hand(msg: &bus::Message) -> InHand {
     let _ = msg.in_progress();
     let kept = InHand::start();
-    kept.keep(msg.keeper());
+    let number = kept.keep(msg.keeper(), msg.since());
+    // the run that failed lasted as long as the ack wait, or it came behind
+    // others that did: its hold begins now all the same
+    if !kept.ours() {
+        kept.done(number);
+        kept.keep(msg.keeper(), Moment::now());
+    }
     kept
+}
+
+/// A hold ended with its message neither run through nor released. A stop
+/// gives it back to the bus, first in line for the next holder: true. False
+/// when it was the flow's no more ([`InHand::ours`]): nothing is said of it to
+/// the bus, which gives it again, to this instance or another.
+pub(crate) fn given_back(says: &str, kept: InHand, msg: &bus::Message) -> bool {
+    let ours = kept.ours();
+    // no in-progress after the bus is told
+    drop(kept);
+    if ours {
+        let _ = msg.nak();
+    } else {
+        let seq = msg.delivery().map_or(0, |d| d.stream_seq);
+        eprintln!("{says} the bus was not reached for most of an ack wait: the message it held, stream seq {seq}, is not run again here before the bus gives it again");
+    }
+    ours
 }
 
 /// One message at a time on the flow's durable from now on (ADR-0040, point
@@ -169,7 +193,8 @@ pub(crate) fn give_back_the_rest(round: &mut bus::Round, ahead: Option<bus::Roun
 /// Amendment E). The caller keeps it in progress. The flow says it holds, as
 /// it does while a system is down (ADR-0040, point 4), and waits for a stop (a
 /// reload, or the runtime's) or a person's release (point 5): true for a
-/// release. A probe asked for is taken, and probes nothing.
+/// release, false once the holder is not alive. A probe asked for is taken,
+/// and probes nothing.
 pub(crate) fn hold_in_a_row(holder: &Holder, msg: &bus::Message, seq: u64) -> bool {
     let name = holder.name;
     let said = format!(

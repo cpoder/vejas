@@ -184,6 +184,36 @@ fn temp_root(what: &str) -> PathBuf {
     root
 }
 
+/// A unit that waits for the bus says why, whatever it says first, and is
+/// shown as it was once it waits no more: running, or held.
+#[test]
+fn a_unit_that_waits_for_the_bus_says_why_and_then_is_as_it_was() {
+    use vejas_connector::Host as _;
+    let root = temp_root("waits");
+    let registry: Registry = Arc::new(Mutex::new(HashMap::new()));
+    let (handle, _ends) = running(&registry, missing(&root, "connector:waits1", Kind::Connector));
+    let host = UnitHost::of(&handle, "running (sink)");
+    let shown = || {
+        let st = handle.state.lock().unwrap();
+        (st.status.clone(), st.last_error.clone().unwrap_or_default())
+    };
+    let is = |status: &str, last_error: &str| assert_eq!(shown(), (status.to_string(), last_error.to_string()));
+    for (status, last_error) in [("running (sink)", ""), ("held", "HTTP 503")] {
+        set_state(&handle, |st| {
+            st.status = status.into();
+            st.last_error = (!last_error.is_empty()).then(|| last_error.to_string());
+        });
+        for why in ["the bus is away", "still"] {
+            host.waits("connector:waits1", Some(why));
+            is("waiting", why);
+        }
+        for _ in 0..2 {
+            host.waits("connector:waits1", None);
+            is(status, last_error);
+        }
+    }
+}
+
 /// A start returns at once and stops the run it replaces. Its unit takes
 /// nothing until that run has ended, however long it lasts, and says it
 /// waits, in the topology too.

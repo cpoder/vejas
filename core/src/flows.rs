@@ -268,17 +268,18 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                         // guard of its own; a person's release makes the
                         // message a dead letter, and the flow goes on.
                         guard.put_down();
-                        kept = Some(in_hand(&msg));
+                        let hand = in_hand(&msg);
                         let after = one_at_a_time_now(&js, &stream, &durable, std::slice::from_ref(&source), &mut one_at_a_time, &handle.spec.name);
                         one_by_one = true;
                         give_back_the_rest(fetch, next.take(), after);
-                        let released = hold_in_a_row(&holder, &msg, seq);
-                        drop(kept.take());
-                        if !released {
-                            // first in line for the next start
-                            let _ = msg.nak();
-                            return Ok(());
+                        let ours = || alive() && hand.ours();
+                        if !hold_in_a_row(&Holder { alive: &ours, ..holder }, &msg, seq) {
+                            if given_back(&says, hand, &msg) {
+                                return Ok(());
+                            }
+                            continue;
                         }
+                        drop(hand);
                         guard.ran();
                         guard.take(mark, Some(msg.keeper()));
                     }
@@ -385,7 +386,7 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                         _ => None,
                     };
                     if let Some((down, last)) = down {
-                        kept = Some(in_hand(&msg));
+                        let hand = in_hand(&msg);
                         // One at a time from now on, across instances. Should the
                         // update fail, the messages given back below come back
                         // after an ack wait, not at once into a pull.
@@ -418,7 +419,8 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                             mark,
                             last,
                         };
-                        let ended = holds::hold(&holder, down, &mut holding);
+                        let ours = || alive() && hand.ours();
+                        let ended = holds::hold(&Holder { alive: &ours, ..holder }, down, &mut holding);
                         // the message's own again, as it is settled
                         guard.take(mark, Some(msg.keeper()));
                         match ended {
@@ -428,12 +430,13 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                                 failure = ran.failure;
                                 hold_ended = ran.ended;
                                 held_note = Some(note);
+                                kept = Some(hand);
                             }
                             Ended::Stopped => {
-                                // first in line for the next holder (ADR-0040)
-                                drop(kept.take());
-                                let _ = msg.nak();
-                                return Ok(());
+                                if given_back(&says, hand, &msg) {
+                                    return Ok(());
+                                }
+                                continue;
                             }
                         }
                     }
@@ -464,9 +467,12 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                             guard.done();
                         }
                         Err(e) => {
-                            // settled here: no longer kept in progress
-                            drop(kept.take());
                             eprintln!("[vejas] {}: {e}", handle.spec.name);
+                            // settled here, no longer kept in progress; or
+                            // not here, once it is the flow's no more
+                            if kept.take().is_some_and(|kept| !kept.ours()) {
+                                continue;
+                            }
                             metrics::observe(&handle.spec.name, false, 0, t0.elapsed().as_secs_f64());
                             // poison guard: past MAX_DELIVERIES the message is
                             // dead-lettered (ADR-0015) rather than dropped; publish

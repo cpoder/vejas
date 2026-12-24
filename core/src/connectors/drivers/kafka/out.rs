@@ -200,8 +200,9 @@ pub(super) fn run(ctx: &Ctx) -> Result<(), String> {
         said: None,
     };
     let (js, durable, says) = (ctx.jetstream()?, ctx.durable(), format!("[{}]", ctx.name));
-    let holder = ctx.holder(&js, &durable, &says, &alive);
-    let ran = ctx.consume_batches(&settings.subject, sends, settings.batch, BATCH_BYTES, |taken| writer.deliver(&rt, &holder, ctx.service(), taken));
+    let ran = ctx.consume_batches(&settings.subject, sends, settings.batch, BATCH_BYTES, |taken, alive| {
+        writer.deliver(&rt, &ctx.holder(&js, &durable, &says, alive), ctx.service(), taken)
+    });
     drop(writer);
     rt.shutdown_timeout(Duration::from_secs(1));
     metrics::kafka(&ctx.name, |k| k.parts = 0);

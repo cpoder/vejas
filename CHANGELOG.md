@@ -267,7 +267,11 @@ the demo, of the book and of the e2e suites give the results they gave.
   instance is given one meanwhile. A stop, a reload or a failure gives back at
   once those not settled, first to last, and a stop waits for no answer. A
   crash gives them back after the ack wait, and the messages that follow them
-  go out first.
+  go out first. While its connection to the bus is down, a sink sends
+  nothing: it is `waiting`, and `last_error` says why. When the bus has not
+  answered for two thirds of the ack wait, a sink drops what it has in hand
+  and takes it again from the bus, and a flow that holds does the same with
+  its message: another instance may have it.
 - **A flow that holds gives back in order what it took behind the message.**
   A flow that calls no system takes its messages in rounds. When it holds in
   one, on a call an edit just gave it or after dead letters in a row, it first
@@ -284,6 +288,9 @@ the demo, of the book and of the e2e suites give the results they gave.
   a higher value in the manifest: past it, the message is sent again. A `URL`
   that is no http or https one, and a header of `HEADERS` that HTTP cannot
   carry, are refused as the sink starts.
+- **Breaking, the connector crate: `Ctx::consume_batches` gives `deliver`
+  whether the messages are still the unit's**, beside them. A driver sends
+  none after that says no.
 - **Breaking, the connector crate: a handler of `Ctx::consume` says whose
   fault a failure is.** `Failed` is `Lasting`, `Down` or `Answered`, and an
   error given as a text is `Down`: the sink holds. A driver whose messages can

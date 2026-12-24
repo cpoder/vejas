@@ -184,7 +184,11 @@ PROBE_MAX_MS = 60000
   `ack_wait`) from its first failure until it is settled, through the runs
   and the probes. A flow that took its messages in rounds settles the runs
   before the held message in its round and gives the others back, first to
-  last, in the round after its first call too.
+  last, in the round after its first call too. While the connection to the
+  bus is down, no probe is made. When the bus has not answered for two
+  thirds of the `ack_wait`, the message may soon be another instance's: the
+  hold ends (`stopped`), and the flow runs the message again only once the
+  bus gives it again.
 - An `api` flow is never held: it answers at once, 502 or 504, or its catch
   runs. A run that is shown makes no call.
 ## `invoke` — merge, or capture
