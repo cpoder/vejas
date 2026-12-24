@@ -199,7 +199,12 @@ An instance of a release before this amendment runs a unit with state on
 its durable, with no lease. Beside an upgraded instance, which deletes
 that durable as it takes the key, it reads the stream again from its
 start. Stop every instance of an earlier release before the first upgraded
-one starts. A NATS user with a publish allow-list needs
+one starts. A holder never deletes the snapshot under the unit's name
+alone that names no stream: the earlier release stored it, and a runtime put
+back to that release goes on from it, once every upgraded instance is
+stopped. It reads again what came after that snapshot. A unit with state
+whose rule was edited since finds no snapshot of its version, and reads the
+stream from its start. A NATS user with a publish allow-list needs
 `$JS.API.CONSUMER.LIST.<stream>` on it.
 
 Two units whose names give one durable (`detect:pkg:x` and `detect:pkg_x`)
