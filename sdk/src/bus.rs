@@ -3668,8 +3668,20 @@ pub(crate) mod live {
                 std::process::id(),
                 STARTED.fetch_add(1, Ordering::Relaxed)
             ));
-            let (child, port) = Server::spawn(None, &store, args);
-            Server { child, port, store }
+            // `connect` keeps one connection for each address as long as the
+            // process lives: on a port that an earlier test's server had, a
+            // test would be given that one's connection, which is down
+            static HAD: Mutex<Vec<u16>> = Mutex::new(Vec::new());
+            loop {
+                let (mut child, port) = Server::spawn(None, &store, args);
+                let mut had = HAD.lock().unwrap_or_else(|e| e.into_inner());
+                if !had.contains(&port) {
+                    had.push(port);
+                    return Server { child, port, store };
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+            }
         }
 
         /// The server chooses its port the first time, and says it: a port
