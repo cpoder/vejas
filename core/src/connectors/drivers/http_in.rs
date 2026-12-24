@@ -435,7 +435,8 @@ fn request_envelope(head: &str, wanted: &[String]) -> vejas_connector::Envelope 
         .map(|o| {
             o.iter()
                 .filter_map(|(n, v)| {
-                    let v = v.as_str()?;
+                    // a repeat joined with an empty value ends with a space
+                    let v = v.as_str()?.trim();
                     vejas_connector::envelope::check_header(n, v).is_ok().then(|| (n.clone(), v.to_string()))
                 })
                 .collect()

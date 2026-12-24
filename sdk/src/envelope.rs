@@ -189,10 +189,8 @@ impl Envelope {
             check_header(name, value)?;
             size += name.len() + value.len();
         }
-        if let Some(key) = &self.key {
-            if key.contains(['\r', '\n', '\0']) {
-                return Err("a key holds no line break".into());
-            }
+        if let Some(why) = self.key.as_deref().and_then(uncarried) {
+            return Err(format!("a key with {why} cannot be carried"));
         }
         if size > MAX_BYTES {
             return Err(format!("the key and the headers of one emit are {size} bytes, at most {MAX_BYTES}"));
@@ -219,13 +217,17 @@ impl Envelope {
                 _ => own.push((name, value)),
             }
         }
+        // an empty repeat would leave the separator's space at the end
+        for (_, value) in &mut own {
+            value.truncate(value.trim_end().len());
+        }
         own
     }
 
     /// The same, bounded as an emit is (ADR-0043, point 2): what a message
     /// from outside Vejas came with, read at the bus. A name that is no
     /// header name a flow could set, or longer than [`MAX_NAME`], and a
-    /// value with a line break or a NUL, are left out; of the rest, the
+    /// value that cannot be carried ([`uncarried`]), are left out; of the rest, the
     /// first [`MAX_HEADERS`] by name, within [`MAX_BYTES`] with the key.
     /// What is left out is counted in the second value. At most
     /// [`MAX_SCANNED`] values are read at all.
@@ -244,7 +246,7 @@ impl Envelope {
                         || name.len() <= MAX_NAME
                             && !name.is_empty()
                             && name.bytes().all(token_byte)
-                            && !value.contains(['\r', '\n', '\0']));
+                            && uncarried(value).is_none());
                 left_out += usize::from(!fits);
                 fits
             })
@@ -351,8 +353,20 @@ pub fn reserved(name: &str) -> bool {
     starts("nats-") || starts("vejas-") || name.eq_ignore_ascii_case("traceparent") || name.eq_ignore_ascii_case("tracestate")
 }
 
+/// Why a key or a header's value cannot go on a message's headers as it is,
+/// in the words of a hop; None when it can. A line break or a NUL would cut
+/// the header, and whoever reads the bus trims the white space at both ends
+/// of a value.
+pub fn uncarried(text: &str) -> Option<&'static str> {
+    if text.contains(['\r', '\n', '\0']) {
+        Some("a line break")
+    } else {
+        (text.trim() != text).then_some("a space at one of its ends")
+    }
+}
+
 /// A header a flow may set: a name that is an HTTP token, not reserved, at
-/// most [`MAX_NAME`] bytes, and a value with no line break.
+/// most [`MAX_NAME`] bytes, and a value the bus carries ([`uncarried`]).
 pub fn check_header(name: &str, value: &str) -> Result<(), String> {
     // the name as a message shows it: a sender's name may take megabytes
     let shown = || quoted(name, SHOWN_MAX);
@@ -365,8 +379,8 @@ pub fn check_header(name: &str, value: &str) -> Result<(), String> {
     if reserved(name) {
         return Err(format!("{} is the bus's or the runtime's: an emit cannot set it", shown()));
     }
-    if value.contains(['\r', '\n', '\0']) {
-        return Err(format!("the value of header {} holds a line break", shown()));
+    if let Some(why) = uncarried(value) {
+        return Err(format!("the value of header {} has {why}: it cannot be carried", shown()));
     }
     Ok(())
 }
@@ -587,6 +601,35 @@ mod tests {
     }
 
     #[test]
+    fn what_a_key_or_a_header_value_can_carry() {
+        let end = Some("a space at one of its ends");
+        for (text, why) in [
+            ("", None),
+            ("0012", None),
+            ("00 12", None),
+            ("00\t12", None),
+            ("00\u{a0}12", None),
+            (" ", end),
+            (" 0012", end),
+            ("0012 ", end),
+            ("\t0012", end),
+            ("0012\t", end),
+            ("0012\u{a0}", end),
+            ("\u{2003}0012", end),
+            ("00\n12", Some("a line break")),
+            ("0012\r", Some("a line break")),
+            ("00\u{0}12", Some("a line break")),
+        ] {
+            assert_eq!(uncarried(text), why, "{text:?}");
+            let key = Envelope { key: Some(text.into()), ..Envelope::default() };
+            assert_eq!(key.check().is_ok(), why.is_none(), "{text:?}");
+            assert_eq!(check_header("h", text).is_ok(), why.is_none(), "{text:?}");
+            let (own, left_out) = Envelope::own_headers_bounded([("h".to_string(), text.to_string())], 0);
+            assert_eq!((own.len(), left_out), if why.is_none() { (1, 0) } else { (0, 1) }, "{text:?}");
+        }
+    }
+
+    #[test]
     fn what_a_sink_does_not_carry_is_named() {
         let e = Envelope { key: Some("k".into()), headers: vec![("h".into(), "v".into())], time: Some(1), id: Some("i".into()), ..Envelope::default() };
         assert_eq!(e.not_carried(Carries::NOTHING), vec!["key", "headers", "time"]);
@@ -655,6 +698,9 @@ mod tests {
             ("b".into(), "3".into()),
         ]);
         assert_eq!(own, vec![("a".to_string(), "x".to_string()), ("b".into(), "1, 2, 3".into())]);
+        // joined with an empty one, a value can still be set on an emit
+        let own = Envelope::own_headers(vec![("a".to_string(), "x".to_string()), ("a".into(), String::new())]);
+        assert_eq!(own, vec![("a".to_string(), "x,".to_string())]);
     }
 
     #[test]
