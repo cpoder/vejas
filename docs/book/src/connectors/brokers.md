@@ -32,6 +32,8 @@ spike-then-decide per broker (ADRs 0022, 0023, 0025, 0026, 0027):
   letter with its topic, its size and its beginning. It cannot be replayed.
 - **A broker that is gone.** The source connects again when a ping, sent after
   half of `KEEPALIVE_SECS` with nothing else to send, has no answer for 10 s.
+  After 10 s without a session, `/topology` shows why as the unit's last
+  error, until the broker answers its subscription.
 - **Cluster.** `mqtt-in` runs on one instance at a time. `mqtt-out` runs on
   every instance, each with the client id `<client id>-<instance>`: a broker
   closes a connection when another takes its id. Two deployments that share a

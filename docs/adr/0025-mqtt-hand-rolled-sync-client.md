@@ -107,7 +107,8 @@ discipline is what keeps a hand-rolled protocol maintainable.
 - **A broker that is gone is seen.** A PINGREQ goes out whenever one is due,
   whether the connection is idle or only receives, and no packet at all within
   10 s of it ends the session. A packet that has begun is read to its end while
-  a byte comes at least every 10 s.
+  a byte comes at least every 10 s. After 10 s without a session, the unit's
+  state says why, until a SUBACK.
 - **A session outlives a `TOPIC`.** 3.1.1 has no way to list a session's
   subscriptions, so `mqtt-in` publishes the messages that `TOPIC` asks for and
   acknowledges the others. A new `CLIENT_ID` makes a new session.

@@ -205,6 +205,8 @@ impl Driver for MqttIn {
         let js = ctx.jetstream()?;
         // said once: the broker's session outlives our connections to it
         let mut told_of_another_topic = false;
+        // since when there is no session, a SUBACK ending it
+        let mut without = Some(Instant::now());
         while ctx.alive() {
             let attempt = (|| -> Result<(), String> {
                 let mut client = mqtt_connect(
@@ -239,6 +241,8 @@ impl Driver for MqttIn {
                                 return Err(format!("SUBACK failure (0x{code:02x})"));
                             }
                             answer_by = None;
+                            without = None;
+                            ctx.host.trouble(&ctx.name, None);
                             let lost = if code < qos { ". The broker grants QoS 0: messages can be lost" } else { "" };
                             eprintln!("[{}] mqtt subscribed {topic} @qos{code} -> {subject}{lost}", ctx.name);
                         }
@@ -259,6 +263,10 @@ impl Driver for MqttIn {
                 Ok(()) => break,
                 Err(e) => {
                     ctx.failed(&subject, e.clone());
+                    // one that lasts is the unit's state, not only a line
+                    if without.get_or_insert_with(Instant::now).elapsed() >= crate::mqtt::ANSWERS_WITHIN {
+                        ctx.host.trouble(&ctx.name, Some(&e));
+                    }
                     eprintln!("[{}] mqtt: {e}; reconnect in 2s", ctx.name);
                     let mut slept = 0;
                     while slept < 2000 && ctx.alive() {

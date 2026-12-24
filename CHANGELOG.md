@@ -237,7 +237,8 @@ the demo, of the book and of the e2e suites give the results they gave.
   broker that is gone** (ADR-0025, amendment of 2026-12-24). `mqtt-in` takes
   messages from the first packet on, those sent before the answer to its
   SUBSCRIBE included. It pings whenever one is due, and a ping or a
-  SUBSCRIBE that nothing answers within 10 s makes it connect again. A
+  SUBSCRIBE that nothing answers within 10 s makes it connect again, and
+  after 10 s without a session `/topology` shows why as its last error. A
   packet that has begun is read to its end. A message of a topic that
   `TOPIC` does not ask for, which the session still sends after `TOPIC`
   changed, is acknowledged and not published. A message larger than the bus
