@@ -1563,18 +1563,31 @@ mod tests {
         assert_eq!(seen.became(), became(&[&[(4, SENT)], &letters[..], &[(5, SENT)]].concat()));
     }
 
-    // Tried at once, each message that comes would make a probe of its own.
-    #[test]
-    fn a_message_that_comes_behind_two_waits_for_the_next_probe() {
+    /// The calls made in two seconds and a half for `hand`, whose system says
+    /// `failed` to each, while another message comes: none asks for it.
+    fn while_another_comes(hand: &[u32], failed: fn(&'static str) -> Failed) -> Vec<u32> {
         let seen = Seen::default();
         std::thread::scope(|scope| {
             scope.spawn(|| {
                 std::thread::sleep(Duration::from_millis(2500));
                 seen.stopped.store(true, Ordering::SeqCst);
             });
-            let left = seen.deliver(&a_minute_apart(), &[1, 2], &[3], &|_, _| Err(Failed::answered("HTTP 500")));
-            assert_eq!((seen.calls(), left), (vec![1, 2], vec![1, 2]));
+            let left = seen.deliver(&a_minute_apart(), hand, &[3], &|_, _| Err(failed("no")));
+            assert_eq!(left, hand);
         });
+        seen.calls()
+    }
+
+    // Tried at once, each message that comes would make a probe of its own.
+    #[test]
+    fn a_message_that_comes_behind_two_waits_for_the_next_probe() {
+        assert_eq!(while_another_comes(&[1, 2], Failed::answered), [1, 2]);
+    }
+
+    // A system that is down is down for the next message too.
+    #[test]
+    fn a_message_that_comes_while_the_system_is_down_waits_for_the_next_probe() {
+        assert_eq!(while_another_comes(&[1], Failed::down), [1]);
     }
 
     // The first is answered an error, then nobody answers: nothing says
