@@ -190,7 +190,7 @@ impl Driver for MqttIn {
         "source:mqtt"
     }
     fn about(&self) -> &'static str {
-        "Subscribes to an MQTT topic and publishes each message to SUBJECT (hand-rolled sync client, 3.1.1, QoS 0/1). At-least-once maps onto QoS 1 with no KV: the PUBACK to the broker is sent only AFTER the bus publish is confirmed, so the broker retransmits anything not yet acked — CLEAN_SESSION=false keeps the subscription across reconnects. Singleton (structural in 3.1.1). Config: BROKER (host:port), TOPIC, SUBJECT, QOS (0/1, default 1), CLIENT_ID (default vejas-<name>), USERNAME/PASSWORD (secret()), KEEPALIVE_SECS (default 30), TLS (bool, default false → rustls). QoS2/MQTT5 → mosquitto exec-bridge."
+        "Subscribes to an MQTT topic and publishes each message to SUBJECT (hand-rolled sync client, 3.1.1, QoS 0/1). At-least-once maps onto QoS 1 with no KV: the PUBACK to the broker is sent only AFTER the bus publish is confirmed, so the broker retransmits anything not yet acked — the broker keeps the session, and what it holds, under the client id across reconnects. Headers: mqtt-topic, and mqtt-retained on a retained message. A message larger than the bus takes is a dead letter. Singleton (structural in 3.1.1). Config: BROKER (host:port), TOPIC, SUBJECT, QOS (0/1, default 1), CLIENT_ID (default vejas-<name>), USERNAME/PASSWORD (secret()), KEEPALIVE_SECS (default 30), TLS (bool, default false → rustls). QoS2/MQTT5 → mosquitto exec-bridge."
     }
     fn run(&self, ctx: &Ctx) -> Result<(), String> {
         let broker = ctx.config.str("BROKER").ok_or("BROKER required")?;
@@ -278,7 +278,7 @@ impl Driver for MqttOut {
         "sink:mqtt"
     }
     fn about(&self) -> &'static str {
-        "Consumes SUBJECT and PUBLISHes each message to an MQTT topic (hand-rolled sync client, 3.1.1, QoS 0/1). QoS 1: PUBLISH → await the broker's PUBACK → THEN ack the bus message (side-effect-before-ack); a crash between them redelivers → duplicate PUBLISH (standard at-least-once). Competing-safe (durable pull). Config: BROKER, TOPIC, SUBJECT, QOS (default 1), CLIENT_ID, USERNAME/PASSWORD (secret()), KEEPALIVE_SECS, TLS (bool, default false → rustls). While the broker is down the sink holds (WHEN_DOWN, ATTEMPTS, DELAY_MS, PROBE_MAX_MS). QoS2/MQTT5 → mosquitto exec-bridge."
+        "Consumes SUBJECT and PUBLISHes each message to an MQTT topic (hand-rolled sync client, 3.1.1, QoS 0/1). QoS 1: PUBLISH → await the broker's PUBACK → THEN ack the bus message (side-effect-before-ack); a crash between them redelivers → duplicate PUBLISH (standard at-least-once). Competing-safe (durable pull). Config: BROKER, TOPIC, SUBJECT, QOS (default 1), CLIENT_ID, USERNAME/PASSWORD (secret()), KEEPALIVE_SECS, TLS (bool, default false → rustls). In a cluster each instance adds its name to CLIENT_ID. While the broker is down the sink holds (WHEN_DOWN, ATTEMPTS, DELAY_MS, PROBE_MAX_MS). QoS2/MQTT5 → mosquitto exec-bridge."
     }
     fn run(&self, ctx: &Ctx) -> Result<(), String> {
         let broker = ctx.config.str("BROKER").ok_or("BROKER required")?;

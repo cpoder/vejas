@@ -98,6 +98,30 @@ discipline is what keeps a hand-rolled protocol maintainable.
    one source, so this is consistent).
 3. Keepalive/backoff tuning defaults — reuse the connector restart/backoff.
 
+## Amendment of 2026-12-24: the session, a broker that is gone, the cluster
+
+- **The broker sends in its own order.** A session with `cleanSession = false`
+  may send what it kept before the SUBACK (3.1.1, 3.8.4). The SUBACK is
+  therefore one packet among the others, told by its packet id, and it has 10 s
+  to come.
+- **A broker that is gone is seen.** A PINGREQ goes out whenever one is due,
+  whether the connection is idle or only receives, and no packet at all within
+  10 s of it ends the session. A packet that has begun is read to its end while
+  a byte comes at least every 10 s.
+- **A session outlives a `TOPIC`.** 3.1.1 has no way to list a session's
+  subscriptions, so `mqtt-in` publishes the messages that `TOPIC` asks for and
+  acknowledges the others. A new `CLIENT_ID` makes a new session.
+- **A message the bus cannot take whole** is a dead letter with its topic, its
+  size and its beginning, and is acknowledged. What is past the bus's largest
+  payload is not held in memory.
+- **One client id per connection.** This settles open question 2: in a cluster
+  each instance of `mqtt-out` adds its name to the id. Its session is clean.
+  `mqtt-in` runs on one instance at a time and keeps its id, which names the
+  session that holds its messages.
+- **QoS 0 on the sink** has no answer to read, so a session that sent nothing
+  for a keepalive is replaced before the next message, and one idle for a
+  second is read first, so that a closed one is replaced.
+
 ## Rejected
 
 - **rumqttc / any tokio client** — the async runtime is the footprint the whole
