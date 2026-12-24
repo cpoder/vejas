@@ -100,8 +100,9 @@ drains, the instance exits.
 every earlier runtime first, then start the upgraded ones: in a rolling
 restart, an earlier runtime would read a unit's durable, which an
 upgraded runtime deletes as it takes the unit's key. To go back, stop every
-upgraded runtime first too: the earlier release then reads the stream again
-from its first message, and raises again what its rules find there. See
+upgraded runtime first too: a unit whose rule was not edited since goes on
+from the snapshot that the earlier release stored, which the upgraded
+runtime keeps. See
 [Detects, several runtimes](../concepts/detects.md#several-runtimes).
 
 **A deploy that changes the proposal queue.** While a deploy rolls, the
