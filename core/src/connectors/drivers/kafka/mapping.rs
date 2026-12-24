@@ -235,6 +235,19 @@ struct Listed {
     more: usize,
 }
 
+impl Mapped {
+    /// Take its headers off, for a record that fits the bus only without
+    /// them: each is named among what stayed in Kafka.
+    pub fn without_headers(&mut self) {
+        let mut listed = Listed { listed: std::mem::take(&mut self.not_sent), more: 0 };
+        for (name, _) in self.envelope.headers.drain(..) {
+            listed.push(|| format!("header {} (no room on the bus beside the value)", shown(&name)));
+        }
+        self.not_sent = listed.into_list();
+        self.sent_empty.clear();
+    }
+}
+
 impl Listed {
     fn push(&mut self, entry: impl FnOnce() -> String) {
         if self.listed.len() < NOT_SENT_LISTED {
