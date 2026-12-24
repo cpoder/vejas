@@ -76,6 +76,19 @@ Operational notes that matter:
   declares its queue without arguments, and RabbitMQ refuses a declare
   whose arguments differ (406 PRECONDITION_FAILED). Bind the exchange to
   another queue than the one the source reads.
+- **A record's headers in `kafka-in`** (ADR-0044, point 4) go on the bus in
+  order. A header with a null value goes with an empty value, and the hop
+  says `header trace (null: sent empty)`. A header whose name is not UTF-8
+  text stays in Kafka, the record goes on without it, and the hop names it.
+  A null `traceparent` or `tracestate` gives no trace context. A reserved
+  name (`Nats-*`, `Vejas-*`) and a binary value stay in Kafka too, named by
+  the hop.
+- **A `kafka-in` partition that cannot be read**, for want of a leader for
+  one, is tried again until it can. After 10 s of that the unit's
+  `last_error` in `/topology` says `partition 1 is not read:` with the
+  client's words (and `(and 2 more)` with three such partitions), its status
+  still `running`, since the others are read; it is cleared once they are
+  read again.
 - **A `kafka-in` partition that stopped** (ADR-0044, amendment B). The
   runtime's own Kafka source reads past a batch it cannot read, with a dead
   letter. One case stops the partition: a batch whose header claims offsets

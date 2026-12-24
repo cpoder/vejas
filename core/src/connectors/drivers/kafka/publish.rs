@@ -547,6 +547,10 @@ impl Fetch<'_> {
             summary.push_str(" · ");
             summary.push_str(note);
         }
+        for said in &m.sent_empty {
+            summary.push_str(" · ");
+            summary.push_str(said);
+        }
         let span = self.host.wants(entry.hop.sampled, !stored).then(|| {
             let span = Span::hop(&entry.hop, Kind::Producer, self.mapping.unit, entry.start)
                 .messaging("send", self.subject)
