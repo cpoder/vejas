@@ -130,6 +130,8 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                 one_at_a_time.then_some(1),
             );
             let sub = js.pull_durable(&stream, &durable, Some(&source))?;
+            // A clean stop of the process waits for this attempt to end.
+            let _owing = Owing::new(&handle.spec.name);
             // Where the consumer acked everything, as the attempt starts: the
             // messages the guard keeps up to there never come back, and it
             // forgets them (ADR-0015, Amendment E).

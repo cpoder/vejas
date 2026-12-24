@@ -489,41 +489,64 @@ impl Drop for Joined {
     }
 }
 
-/// How long a clean stop waits for the last snapshots of the detect units
-/// that keep one (`snapshots_owed_by`). A snapshot of 34 MB is taken and
-/// stored in about 0.7 s: 5 s leaves room for a few of them at once, or for a
-/// slower store, and with the trace flush after it (3 s at most) the process
-/// still ends inside the 10 s that `docker stop` gives it before it kills it.
-pub(crate) const LAST_SNAPSHOT_WAIT: Duration = Duration::from_secs(5);
+/// How long a clean stop waits for what runs to end (`ends_owed_by`), where
+/// VEJAS_STOP_SECS says nothing else: a run of a flow, or a last snapshot. A
+/// snapshot of 34 MB is taken and stored in about 0.7 s, and with the trace
+/// flush after it (3 s at most) the process still ends inside the 10 s that
+/// `docker stop` gives it before it kills it.
+const STOP_SECS: u64 = 5;
 
-/// The attempts under way of the detect units that keep a snapshot: each may
-/// owe a last one as it stops.
-pub(crate) static SNAPSHOTS_OWED: Mutex<Vec<(u64, String)>> = Mutex::new(Vec::new());
+/// The wait that the value `set` of VEJAS_STOP_SECS gives: a whole number of
+/// seconds from 1 to 600. Anything else is refused at start.
+pub(crate) fn stop_wait_from(set: Option<String>) -> Result<Duration, String> {
+    let Some(set) = set else {
+        return Ok(Duration::from_secs(STOP_SECS));
+    };
+    match set.trim().parse::<u64>() {
+        Ok(secs) if (1..=600).contains(&secs) => Ok(Duration::from_secs(secs)),
+        _ => Err(format!("VEJAS_STOP_SECS={set:?} is not a whole number from 1 to 600: refusing to start")),
+    }
+}
 
-/// An attempt that may owe a last snapshot, for as long as it runs. On every
-/// way out of it, a panic included, it owes none.
+/// VEJAS_STOP_SECS, as the environment has it.
+pub(crate) fn stop_wait_set() -> Result<Duration, String> {
+    stop_wait_from(env::var_os("VEJAS_STOP_SECS").map(|set| set.to_string_lossy().into_owned()))
+}
+
+/// The same, once the start has refused what it cannot read.
+pub(crate) fn stop_wait() -> Duration {
+    stop_wait_set().unwrap_or(Duration::from_secs(STOP_SECS))
+}
+
+/// The attempts under way that a clean stop waits for: of the flows that read
+/// the bus, which end once their run has, and of the detect units that keep a
+/// snapshot, which may owe a last one as they stop.
+pub(crate) static ENDS_OWED: Mutex<Vec<(u64, String)>> = Mutex::new(Vec::new());
+
+/// An attempt that the stop of the process waits for, for as long as it runs.
+/// On every way out of it, a panic included, it owes nothing.
 pub(crate) struct Owing(u64);
 
 impl Owing {
     pub(crate) fn new(unit: &str) -> Owing {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let id = NEXT.fetch_add(1, Ordering::SeqCst);
-        SNAPSHOTS_OWED.lock().unwrap_or_else(|p| p.into_inner()).push((id, unit.to_string()));
+        ENDS_OWED.lock().unwrap_or_else(|p| p.into_inner()).push((id, unit.to_string()));
         Owing(id)
     }
 }
 
 impl Drop for Owing {
     fn drop(&mut self) {
-        SNAPSHOTS_OWED.lock().unwrap_or_else(|p| p.into_inner()).retain(|(id, _)| *id != self.0);
+        ENDS_OWED.lock().unwrap_or_else(|p| p.into_inner()).retain(|(id, _)| *id != self.0);
     }
 }
 
-/// Wait until no attempt owes a last snapshot, or until `until`: the units
-/// of those that still do then.
-pub(crate) fn snapshots_owed_by(until: Instant) -> Vec<String> {
+/// Wait until no attempt that owes its end is under way, or until `until`:
+/// the units of those that still are then.
+pub(crate) fn ends_owed_by(until: Instant) -> Vec<String> {
     loop {
-        let owed: Vec<String> = SNAPSHOTS_OWED
+        let owed: Vec<String> = ENDS_OWED
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .iter()
@@ -536,16 +559,26 @@ pub(crate) fn snapshots_owed_by(until: Instant) -> Vec<String> {
     }
 }
 
-/// Wait until no attempt of `unit` owes its last snapshot, for
-/// `LAST_SNAPSHOT_WAIT` at most. On a reload, the attempt of the unit as it
+/// What the log says of a unit still not ended `secs` s after the stop.
+pub(crate) fn cut_at_stop(unit: &str, secs: u64) -> String {
+    let lost = if unit.starts_with("flow:") {
+        "(VEJAS_STOP_SECS): the message it runs is run again at the next start"
+    } else {
+        "(VEJAS_STOP_SECS): no last snapshot, the next start replays what it acked since the snapshot before"
+    };
+    format!("[vejas] {unit}: not ended {secs} s after the stop {lost}")
+}
+
+/// Wait until no attempt of `unit`, a detect unit, owes its last snapshot, for
+/// VEJAS_STOP_SECS at most. On a reload, the attempt of the unit as it
 /// was stops while this one starts: it takes its last snapshot, then releases
 /// its lease. This one then restores that snapshot, reads its consumer where
 /// it stands, and takes the key at once, where it would try again a second
 /// later.
 pub(crate) fn after_the_attempt_stopping(unit: &str) {
-    let until = Instant::now() + LAST_SNAPSHOT_WAIT;
+    let until = Instant::now() + stop_wait();
     while Instant::now() < until
-        && SNAPSHOTS_OWED.lock().unwrap_or_else(|p| p.into_inner()).iter().any(|(_, owed)| owed == unit)
+        && ENDS_OWED.lock().unwrap_or_else(|p| p.into_inner()).iter().any(|(_, owed)| owed == unit)
     {
         thread::sleep(Duration::from_millis(20));
     }
