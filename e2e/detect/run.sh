@@ -703,19 +703,19 @@ before=$(processed detect:replayed); before=${before:-0}
 deadline=$((SECONDS+2)); while [ "$SECONDS" -lt "$deadline" ]; do now=$(processed detect:replayed); [ "${now:-0}" -gt "$before" ] && break; sleep 0.05; done
 sleep 0.2
 kill -9 "$RT_PID"; wait "$RT_PID" 2>/dev/null; RT_PID=""
+beats=$(grep -c '^{' "$WORK/rpbeats.txt")
 [ "$(grep -c '^{' "$WORK/rpstale.txt")" -eq 0 ] && ok "r-1 acked and still open when the runtime is killed" || bad "r-1 alerted before the kill: the check proves nothing"
 sleep 2.5   # a beat comes due while the runtime is down
-restarted_ms=$(date +%s%3N)
 SNAP_SECS=1 start_rt
 deadline=$((SECONDS+8)); while [ "$SECONDS" -lt "$deadline" ]; do grep -q '"r-1"' "$WORK/rpstale.txt" && break; sleep 0.2; done
 sleep 2.5
 kill "$SUB_PID" "$SUB2_PID" 2>/dev/null; pkill -f "[s]ub vxt.rp." 2>/dev/null
-python3 - "$WORK/rpstale.txt" "$restarted_ms" <<'PY' && ok "the replayed order took the catch-up beat as its first, and alerted once" || bad "replay before beats: $(cat "$WORK/rpstale.txt") (restart at $restarted_ms)"
+python3 - "$WORK/rpstale.txt" "$WORK/rpbeats.txt" "$beats" <<'PY' && ok "the replayed order took the catch-up beat as its first, and alerted once" || bad "replay before beats: $(cat "$WORK/rpstale.txt"), beats: $(tr '\n' ' ' < "$WORK/rpbeats.txt")"
 import json, sys
-alerts=[json.loads(l) for l in open(sys.argv[1]) if l.startswith("{")]
+alerts, beats = ([json.loads(l) for l in open(p) if l.startswith("{")] for p in sys.argv[1:3])
 assert [a["order"] for a in alerts]==["r-1"], alerts
-# the catch-up beat is stamped at a deadline that passed while the runtime was down
-assert alerts[0]["first"] < int(sys.argv[2]), alerts
+# the catch-up beat is the first one after the kill, whichever deadline it stands for
+assert alerts[0]["first"] == beats[int(sys.argv[3])]["at"], (alerts, beats)
 assert alerts[0]["second"] - alerts[0]["first"] == 2000, alerts
 PY
 
