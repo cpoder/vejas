@@ -260,6 +260,13 @@ pub(crate) struct PanicGuard {
     /// snapshot stands for them, by stream sequence, each with the time the
     /// stream stored it and whether the engine took it in.
     lettered: BTreeMap<u64, (Option<i64>, bool)>,
+    /// The reader of the attempt before ended: the next start looks at the
+    /// message that comes next, which may be one no delivery brings
+    /// (`detects::start::pass_unreadable`).
+    pub(crate) looks: bool,
+    /// This attempt started past such a message: the unit gets further at
+    /// each start of that kind, and the next one does not wait longer for it.
+    pub(crate) got_past: bool,
 }
 
 /// A snapshot as the guard tells one from another: the version it was taken
@@ -445,17 +452,4 @@ pub(crate) fn letter_once(
     #[cfg(feature = "test-faults")]
     faults::letter()?;
     connectors::to_dlq_once(js, unit, subject, attempts, err, payload, version, carried, message, consumer, envelope, id)
-}
-
-/// A dead letter the queue refused, of a message nak'd for redelivery: what
-/// it takes to write it again without that redelivery, while the unit waits
-/// for a snapshot (see `supervise_detect`).
-pub(crate) struct HeldLetter {
-    pub(crate) subject: String,
-    pub(crate) payload: Vec<u8>,
-    pub(crate) envelope: vejas_connector::envelope::Envelope,
-    pub(crate) message: Option<u64>,
-    pub(crate) attempts: i64,
-    pub(crate) err: String,
-    pub(crate) carried: trace::Context,
 }

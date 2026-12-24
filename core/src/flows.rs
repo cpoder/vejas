@@ -987,7 +987,7 @@ pub(crate) fn run_into(
                 (own, ids) => {
                     let mut envelope = own.cloned().unwrap_or_default();
                     if let Some(ids) = ids {
-                        let hash = emit_hash(subj, &bytes, own);
+                        let hash = emit_hash(subj, &bytes, own, None);
                         hashes.push(hash);
                         envelope.id = Some(record::emit_id(ids, n, emitting.unit, hash));
                     }
@@ -1038,6 +1038,7 @@ impl<'a> Emitting<'a> {
     fn options(&self, ctx: &mut vjs::Ctx) -> Option<record::EmitOptions> {
         Some(record::EmitOptions {
             ids: self.ids.clone(),
+            numbers: Vec::new(),
             hashes: self.hashes.take(),
             duplicates: Vec::new(),
             count: ctx.emits.len(),
@@ -1052,7 +1053,9 @@ impl<'a> Emitting<'a> {
 /// algorithm with no seed: the same at every run, after a restart, and in
 /// the next version, as an id must be. A redelivery that takes another
 /// branch publishes another emit at the same place, and its id differs.
-pub(crate) fn emit_hash(subject: &str, payload: &[u8], options: Option<&vejas_connector::Envelope>) -> u64 {
+/// `stored` is when the stream stored the message, which an alert's hash
+/// holds ([`AlertIds`]).
+pub(crate) fn emit_hash(subject: &str, payload: &[u8], options: Option<&vejas_connector::Envelope>, stored: Option<i64>) -> u64 {
     use std::hash::Hasher;
     fn part(h: &mut fnv::FnvHasher, bytes: &[u8]) {
         h.write(&(bytes.len() as u64).to_le_bytes());
@@ -1076,11 +1079,15 @@ pub(crate) fn emit_hash(subject: &str, payload: &[u8], options: Option<&vejas_co
             h.write(&time.to_le_bytes());
         }
     }
+    if let Some(stored) = stored {
+        h.write(b"s");
+        h.write(&stored.to_le_bytes());
+    }
     h.finish()
 }
 
-/// Whether the emits of bus flows carry an id (ADR-0043): on unless
-/// `VEJAS_EMIT_IDS` says off.
+/// Whether the emits of bus flows, and the alerts that a message raises in a
+/// detect unit, carry an id (ADR-0043): on unless `VEJAS_EMIT_IDS` says off.
 pub(crate) fn emit_ids_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {

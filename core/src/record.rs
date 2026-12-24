@@ -160,8 +160,11 @@ pub struct Extras {
 /// thread writes it out.
 pub struct EmitOptions {
     /// `<stream>:<sequence>`: the id of the emit at `n` is
-    /// `<ids>:<n>:<unit>:<hash>`, its hash at `hashes[n]`.
+    /// `<ids>:<number>:<unit>:<hash>`, its hash at `hashes[n]`.
     pub ids: Option<String>,
+    /// Each emit's number in its id, for a detect unit's alerts; none for a
+    /// flow's emits, whose number is their place `n`.
+    pub numbers: Vec<usize>,
     /// Each emit's hash of what it published (ADR-0043), in order, when the
     /// run's emits have ids.
     pub hashes: Vec<u64>,
@@ -3334,7 +3337,8 @@ fn write_options(out: &mut String, options: &EmitOptions, unit: &str, scrub: &Sc
         push_u64(out, n as u64);
         if let Some(ids) = &options.ids {
             out.push_str(r#","id":"#);
-            json_string(out, &emit_id(ids, n, unit, options.hashes.get(n).copied().unwrap_or_default()));
+            let number = options.numbers.get(n).copied().unwrap_or(n);
+            json_string(out, &emit_id(ids, number, unit, options.hashes.get(n).copied().unwrap_or_default()));
         }
         if options.duplicates.contains(&n) {
             out.push_str(r#","duplicate":true"#);
@@ -3360,13 +3364,15 @@ fn write_options(out: &mut String, options: &EmitOptions, unit: &str, scrub: &Sc
     out.push(']');
 }
 
-/// The id of a flow's emit (ADR-0043): its message (`<stream>:<sequence>`,
-/// `ids`), its place among the run's emits, the flow, and the hash of what
-/// it published (subject, payload, options), 16 hex digits. A run that
-/// takes another branch at a redelivery publishes other emits, which other
-/// ids name: only a true copy is dropped.
-pub fn emit_id(ids: &str, n: usize, unit: &str, hash: u64) -> String {
-    format!("{ids}:{n}:{unit}:{hash:016x}")
+/// The id of an emit (ADR-0043): its message (`<stream>:<sequence>`,
+/// `ids`), its number, the unit, and the hash of what it published (subject,
+/// payload, options), 16 hex digits. The number of a flow's emit is its place
+/// among the run's, in the order of the script's lines; that of a detect
+/// unit's alert is its place among the message's alerts with the same hash. A
+/// run that takes another branch at a redelivery publishes other emits, which
+/// other ids name: only a true copy is dropped.
+pub fn emit_id(ids: &str, number: usize, unit: &str, hash: u64) -> String {
+    format!("{ids}:{number}:{unit}:{hash:016x}")
 }
 
 /// An envelope's doc ([`Envelope::to_kept`]) with the value of each header
@@ -3687,6 +3693,7 @@ mod tests {
     fn an_emits_options_are_shown_with_its_id_and_masked() {
         let options = EmitOptions {
             ids: Some("VEJAS:42".into()),
+            numbers: vec![],
             hashes: vec![0x1f, 0xab_cdef_0123_4567, 7],
             duplicates: vec![2],
             count: 3,
@@ -3738,8 +3745,13 @@ mod tests {
         for secret in ["s3cr3t", "k-123", "SESS-111aaa", "APIM-222bbb", "FUNC-333ccc", "ACC-444ddd", "camel-999"] {
             assert!(!text.contains(secret), "{secret}: {text}");
         }
+        // a detect unit's alerts say their number, whatever their place
+        let alerts = EmitOptions { ids: Some("VEJAS:7".into()), numbers: vec![0, 0, 1], hashes: vec![5, 6, 5], duplicates: vec![], count: 3, options: vec![] };
+        let r = rendered(&span(), Extras::new().options(Some(alerts)), &[]);
+        let ids: Vec<&str> = r["emit_options"].as_array().unwrap().iter().map(|o| o["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, ["VEJAS:7:0:flow:orders:0000000000000005", "VEJAS:7:0:flow:orders:0000000000000006", "VEJAS:7:1:flow:orders:0000000000000005"]);
         // no ids and no options: nothing to show
-        let r = rendered(&span(), Extras::new().options(Some(EmitOptions { ids: None, hashes: vec![], duplicates: vec![], count: 2, options: vec![] })), &[]);
+        let r = rendered(&span(), Extras::new().options(Some(EmitOptions { ids: None, numbers: vec![], hashes: vec![], duplicates: vec![], count: 2, options: vec![] })), &[]);
         assert!(r.get("emit_options").is_none(), "{r}");
         // a public record keeps none of it: a key or a header is the event's text
         let mut sc = scrub(&[]);
@@ -3747,6 +3759,7 @@ mod tests {
         let extras = Extras::new()
             .options(Some(EmitOptions {
                 ids: Some("VEJAS:1".into()),
+                numbers: vec![],
                 hashes: vec![1],
                 duplicates: vec![0],
                 count: 1,

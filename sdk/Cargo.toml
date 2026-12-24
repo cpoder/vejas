@@ -13,7 +13,9 @@ async-nats = { version = "0.52", default-features = false, features = ["jetstrea
 tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "time"] }
 bytes = "1"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
-serde_json = "1"
+# `float_roundtrip`: a payload that is read and written again keeps each digit
+# of its numbers.
+serde_json = { version = "1", features = ["float_roundtrip"] }
 # Seeds the trace and span ids (ADR-0034).
 getrandom = "0.2"
 

@@ -145,7 +145,10 @@ deletes its durable and re-creates it at the sequence after the snapshot
 (the server cannot move a consumer, the sync client cannot update one):
 what was acked since replays, at least once. Another program version's
 snapshot is ignored; a stateless program keeps none and resumes at its ack
-floor. The engine's side is `Program::snapshot`/`restore` (varpulis#266).
+floor. *Amended on 2026-12-24:* an alert that a message raises has an id
+(ADR-0043, point 1), so the stream drops the copies a replay raises within
+its duplicate window; and which snapshot decides of a start is in ADR-0020,
+amendment of the same day. The engine's side is `Program::snapshot`/`restore` (varpulis#266).
 D5: twenty sequences opened, `kill -9`, closed after the restart — from the
 snapshot (round A) and, with the cadence set to an hour, from the bus
 replay (round B).

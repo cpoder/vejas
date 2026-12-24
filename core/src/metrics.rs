@@ -69,6 +69,8 @@ struct Unit {
     loss_pending: bool,
     /// Emits of a detect unit's timers, also counted in `emits`.
     timer_emits: u64,
+    /// Stream sequences that went before a detect unit read them.
+    aged_out: u64,
     /// Panics a detect unit caught, each one followed by a restart.
     panics: u64,
     /// Times a flow or detect unit stopped at a message it failed on twice,
@@ -307,6 +309,16 @@ pub fn losses(unit: &str) -> Option<Losses> {
     Some(u.loss)
 }
 
+/// `sequences` of the bus stream went, by age, by size or by a purge, before
+/// a detect unit with state read up to them. The stream counts every
+/// subject's: how many were the unit's is not known any more.
+pub fn add_aged_out(unit: &str, sequences: u64) {
+    let mut map = units();
+    let u = map.entry(unit.to_string()).or_default();
+    u.detect = true;
+    u.aged_out = u.aged_out.saturating_add(sequences);
+}
+
 /// A detect unit caught a panic, and starts again (ADR-0015, Amendment D).
 pub fn inc_detect_panic(unit: &str) {
     let mut map = units();
@@ -337,8 +349,9 @@ pub fn inc_dead_letter(unit: &str) {
     map.entry(unit.to_string()).or_default().dead += 1;
 }
 
-/// Emits of a flow's run that the stream dropped for a duplicate of one it
-/// holds, by their id (ADR-0043): a redelivery ran again what was stored.
+/// Emits of a flow's run, or alerts of a detect unit, that the stream dropped
+/// for a duplicate of one it holds, by their id (ADR-0043): a redelivery, or a
+/// replay after a snapshot, ran again what was stored.
 pub fn inc_emit_duplicates(unit: &str, n: u64) {
     let mut map = units();
     map.entry(unit.to_string()).or_default().duplicates += n;
@@ -526,7 +539,7 @@ pub fn render(gauges: &[(String, String, u64)]) -> String {
         ));
     }
 
-    out.push_str("# HELP vejas_emits_published_total Messages a unit published to the bus.\n");
+    out.push_str("# HELP vejas_emits_published_total Messages a unit published to the bus, copies that the stream dropped included: vejas_emit_duplicates_total counts those.\n");
     out.push_str("# TYPE vejas_emits_published_total counter\n");
     for (unit, u) in map.iter() {
         out.push_str(&format!(
@@ -539,6 +552,11 @@ pub fn render(gauges: &[(String, String, u64)]) -> String {
     out.push_str("# TYPE vejas_detect_timer_emits_total counter\n");
     for (unit, u) in map.iter().filter(|(_, u)| u.detect) {
         out.push_str(&format!("vejas_detect_timer_emits_total{{unit=\"{}\"}} {}\n", esc(unit), u.timer_emits));
+    }
+    out.push_str("# HELP vejas_detect_aged_out_total Sequences of the bus stream that went, by age, by size or by a purge, before a detect unit with state read up to them, the most it can have missed: those of every subject, the unit's own or not.\n");
+    out.push_str("# TYPE vejas_detect_aged_out_total counter\n");
+    for (unit, u) in map.iter().filter(|(_, u)| u.detect) {
+        out.push_str(&format!("vejas_detect_aged_out_total{{unit=\"{}\"}} {}\n", esc(unit), u.aged_out));
     }
     out.push_str("# HELP vejas_detect_panics_total Panics a detect unit caught, each one followed by a restart: on a message, which a second one on it makes a dead letter; on the restore of a snapshot, which a second one drops; or elsewhere.\n");
     out.push_str("# TYPE vejas_detect_panics_total counter\n");
@@ -590,9 +608,9 @@ pub fn render(gauges: &[(String, String, u64)]) -> String {
         ));
     }
 
-    out.push_str("# HELP vejas_emit_duplicates_total Emits of a flow the stream dropped for a duplicate of one it holds, by their id (ADR-0043).\n");
+    out.push_str("# HELP vejas_emit_duplicates_total Emits of a flow, or alerts of a detect unit, that the stream dropped for a duplicate of one it holds, by their id (ADR-0043).\n");
     out.push_str("# TYPE vejas_emit_duplicates_total counter\n");
-    for (unit, u) in map.iter().filter(|(unit, _)| unit.starts_with("flow:")) {
+    for (unit, u) in map.iter().filter(|(unit, u)| unit.starts_with("flow:") || u.detect) {
         out.push_str(&format!("vejas_emit_duplicates_total{{flow=\"{}\"}} {}\n", esc(unit), u.duplicates));
     }
 
@@ -1314,6 +1332,10 @@ mod tests {
         assert!(text.contains("vejas_detect_timer_emits_total{unit=\"detect:losses_t\"} 2"), "a tick's emits are not a timer's");
         assert!(text.contains("vejas_emits_published_total{unit=\"detect:losses_t\"} 3"));
         assert!(text.contains("vejas_detect_panics_total{unit=\"detect:losses_t\"} 0"), "a detect unit shows its panics, none");
+        assert!(text.contains("vejas_detect_aged_out_total{unit=\"detect:losses_t\"} 0"), "and what went before it read it, none");
+        add_aged_out("detect:losses_t", 55);
+        add_aged_out("detect:losses_t", 2);
+        assert!(render(&[]).contains("vejas_detect_aged_out_total{unit=\"detect:losses_t\"} 57"));
         inc_detect_panic(unit);
         inc_detect_panic(unit);
         assert!(render(&[]).contains("vejas_detect_panics_total{unit=\"detect:losses_t\"} 2"));
