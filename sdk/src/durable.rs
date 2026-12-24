@@ -53,17 +53,25 @@ struct There {
     left: u64,
     /// Whether a pull waits on it.
     pulled: bool,
+    /// Whether a message was ever asked of it: one that an instance has just
+    /// made has nothing left of a quiet subject, and has read none of it.
+    asked: bool,
     config: Value,
 }
 
 impl There {
     fn of(info: &Value) -> There {
         let count = |field: &str| info[field].as_u64().unwrap_or(0);
+        let floor = bus::consumer_floor(info);
+        let delivered = |field: &str| info["delivered"][field].as_u64().unwrap_or(0);
+        let pulled = count("num_waiting") > 0;
         There {
             filters: bus::filters_of(&info["config"]),
-            floor: bus::consumer_floor(info),
+            floor,
             left: count("num_pending") + count("num_ack_pending"),
-            pulled: count("num_waiting") > 0,
+            pulled,
+            // an empty pull moves what it delivered to the stream's end
+            asked: pulled || delivered("consumer_seq") > 0 || delivered("stream_seq") > floor,
             config: info["config"].clone(),
         }
     }
@@ -90,9 +98,9 @@ struct Choice {
 ///
 /// A new one starts after where the unit stands on its subject, by the
 /// consumers that read it, or by all of them when none does: at the stream's
-/// end, `last_seq`, when one of those has nothing left, else after their
-/// furthest ack floor; and no earlier than `start`. A unit that has none
-/// starts at `start`, and its first is its own durable.
+/// end, `last_seq`, when one of those was asked for messages and has nothing
+/// left, else after their furthest ack floor; and no earlier than `start`. A
+/// unit that has none starts at `start`, and its first is its own durable.
 fn choose(durable: &str, wanted: &[String], there: &BTreeMap<String, There>, last_seq: u64, start: Option<u64>) -> Choice {
     let own = there.get(durable).filter(|own| !own.filters.is_empty() && own.filters.iter().all(|f| wanted.contains(f)));
     let from = |subject: &String| {
@@ -100,7 +108,7 @@ fn choose(durable: &str, wanted: &[String], there: &BTreeMap<String, There>, las
         if of.is_empty() {
             of = there.values().collect();
         }
-        let stands = match of.iter().any(|c| c.left == 0) {
+        let stands = match of.iter().any(|c| c.asked && c.left == 0) {
             true => Some(last_seq),
             false => of.iter().map(|c| c.floor).max(),
         };
@@ -297,12 +305,18 @@ fn say_left(js: &JetStream, stream: &str, unit: &str, durable: &str, wanted: &[S
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    /// As `left`: nothing left, and no message was ever asked of it.
+    const NEVER_ASKED: u64 = u64::MAX;
 
     fn there(of: &[(&str, &[&str], u64, u64)]) -> BTreeMap<String, There> {
         of.iter()
             .map(|(name, filters, floor, left)| {
                 let filters = filters.iter().map(|f| f.to_string()).collect();
-                (name.to_string(), There { filters, floor: *floor, left: *left, pulled: false, config: Value::Null })
+                let asked = *left != NEVER_ASKED;
+                let left = if asked { *left } else { 0 };
+                (name.to_string(), There { filters, floor: *floor, left, pulled: false, asked, config: Value::Null })
             })
             .collect()
     }
@@ -323,6 +337,26 @@ mod tests {
         assert!(is_of_subject("flow_orders", &of_subject("flow_orders", "vx.b")));
         for other in ["flow_orders", "flow-orders-x-b3011a2e0b62", "flow-orders-41-9f3a2c1b0e7d6a54", "flow-orders-B3011A2E0B62"] {
             assert!(!is_of_subject("flow_orders", other), "{other}");
+        }
+    }
+
+    #[test]
+    fn a_consumer_was_asked_once_it_has_delivered_or_has_a_pull() {
+        // as nats-server 2.10.24 describes them
+        let info = |start: u64, delivered: (u64, u64), waiting: u64| {
+            let policy = if start == 0 { "all" } else { "by_start_sequence" };
+            json!({"config": {"deliver_policy": policy, "opt_start_seq": start}, "num_waiting": waiting,
+                   "delivered": {"consumer_seq": delivered.0, "stream_seq": delivered.1}, "ack_floor": {"stream_seq": 0}})
+        };
+        for (what, info, asked) in [
+            ("just made, from the beginning", info(0, (0, 0), 0), false),
+            ("just made, from a sequence", info(3, (0, 2), 0), false),
+            ("after an empty pull", info(0, (0, 3), 0), true),
+            ("after an empty pull, from a sequence", info(3, (0, 3), 0), true),
+            ("a pull waits", info(0, (0, 0), 1), true),
+            ("it delivered", info(0, (1, 1), 0), true),
+        ] {
+            assert_eq!(There::of(&info).asked, asked, "{what}");
         }
     }
 
@@ -391,6 +425,22 @@ mod tests {
                 None,
                 vec![z],
                 vec![make(z, "vx.z", Some(91))],
+            ),
+            (
+                "a durable just made says nothing of where the unit stands",
+                vec![(d, &["vx.a"], 0, NEVER_ASKED)],
+                &["vx.a", "vx.b"],
+                None,
+                vec![d, b],
+                vec![make(b, "vx.b", Some(1))],
+            ),
+            (
+                "once asked, nothing left is the stream's end",
+                vec![(d, &["vx.a"], 0, 0)],
+                &["vx.a", "vx.b"],
+                None,
+                vec![d, b],
+                vec![make(b, "vx.b", Some(91))],
             ),
             ("the subject's durable is there", vec![(d, &["vx.a"], 3, 9), (b, &["vx.b"], 7, 9)], &["vx.b"], None, vec![b], vec![]),
             ("back to the first subject", vec![(d, &["vx.a"], 3, 9), (b, &["vx.b"], 7, 9)], &["vx.a"], None, vec![d], vec![]),

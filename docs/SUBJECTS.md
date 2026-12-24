@@ -109,9 +109,9 @@ as a rolling deploy runs them, each read their own subjects.
   low 48 bits of the FNV-1a of the subject (`flow_orders` reading `vx.a`:
   `flow-orders-b3011a2e0b62`). It starts after where the unit stands on that
   subject, by the durables that read it, or by all of the unit's when none
-  does: at the stream's end when one of those has nothing left, else after
-  their furthest ack. Its metadata names the unit (`vejas_unit`, NATS 2.10 or
-  newer).
+  does: at the stream's end when one of those was asked for messages and has
+  nothing left, else after their furthest ack. Its metadata names the unit
+  (`vejas_unit`, NATS 2.10 or newer).
 - A durable whose subject the unit does not read any more keeps its place,
   and the log says so at a start that no instance pulls on it. A unit that
   reads that subject again goes on from there. `nats consumer rm <stream>
