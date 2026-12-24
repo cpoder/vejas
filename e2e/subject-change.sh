@@ -26,12 +26,12 @@ ports_free "$NATS_P" "${HTTP[A]}" "${HTTP[B]}" || exit 1
 URL="nats://127.0.0.1:$NATS_P"
 WORK="$(mktemp -d)"
 declare -A PID=()
-NP=""
+NP=""; SUBS=""
 fail=0
 ok()  { echo "  ✓ $1"; }
 bad() { echo "  ✗ $1"; fail=1; }
 cleanup() {
-  for p in ${PID[@]+"${PID[@]}"} $NP; do kill "$p" 2>/dev/null; done
+  for p in ${PID[@]+"${PID[@]}"} $SUBS $NP; do kill "$p" 2>/dev/null; done
   wait 2>/dev/null
   [ "$fail" = 0 ] || tail -n 40 "$WORK"/*.log
   rm -rf "$WORK"
@@ -115,24 +115,23 @@ publish() {
 EVERY="vx.a vx.b vx.s1 vx.s2 vx.fw vx.dns"
 
 # What was taken, as "key n" lines: the flow's and the rule's from what they
-# published, the sink's from what its command was given.
+# published, which a subscriber hears also when the stream drops a copy, the
+# sink's from what its command was given.
 taken() {
-  python3 - "$URL" "$WORK" "$NATS" <<'PY'
-import json, subprocess, sys
-url, work, nats = sys.argv[1:]
-def stored(subject):
-    out = subprocess.run([nats, "-s", url, "stream", "view", "VEJAS", "--subject", subject, "--raw", "1000"],
-                         capture_output=True, text=True, input="", timeout=30).stdout
-    return [json.loads(line) for line in out.splitlines() if line.startswith("{")]
-for m in stored("vx.out"):
+  python3 - "$WORK" <<'PY'
+import json, sys
+work = sys.argv[1]
+def lines(name):
+    with open(work + "/" + name) as f:
+        for line in f:
+            if line.startswith("{") and line.endswith("\n"):
+                yield json.loads(line)
+for m in lines("out.txt"):
     print(m["from"], m["n"])
-for m in stored("vx.seen"):
+for m in lines("seen.txt"):
     print("vx." + m["src"], m["n"])
-with open(work + "/sink.txt") as sink:
-    for line in sink:
-        if line.startswith("{"):
-            m = json.loads(line)
-            print(m["on"], m["n"])
+for m in lines("sink.txt"):
+    print(m["on"], m["n"])
 PY
 }
 # expect SUBJECT FIRST-LAST...: the numbers of SUBJECT taken are those, each once
@@ -163,6 +162,9 @@ delivered() {
 "$NATSD" -js -sd "$WORK/js" -a 127.0.0.1 -p "$NATS_P" > "$WORK/nats.log" 2>&1 & NP=$!
 await 10 n account info || { echo "nats-server did not start" >&2; exit 1; }
 : > "$WORK/sink.txt"
+timeout 600 "$NATS" -s "$URL" sub vx.out --raw > "$WORK/out.txt" 2>/dev/null & SUBS="$!"
+timeout 600 "$NATS" -s "$URL" sub vx.seen --raw > "$WORK/seen.txt" 2>/dev/null & SUBS="$SUBS $!"
+sleep 0.5
 
 echo "1 both instances run the first version"
 version A 1; version B 1
