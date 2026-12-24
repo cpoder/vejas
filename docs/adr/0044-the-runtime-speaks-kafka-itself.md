@@ -307,7 +307,7 @@ A detect unit takes an event's time in this order, which amends ADR-0031:
    time;
 2. the payload's `@timestamp`, then `ts`, then `timestamp`, as ADR-0031 says;
 3. the message's `Vejas-Time`, the record's time;
-4. the arrival time.
+4. the arrival time: when the bus stored the message (since 2026-12-24).
 
 The record's time comes before the arrival time because a backlog, read after
 an outage or from `earliest`, would otherwise put a day of events into a few

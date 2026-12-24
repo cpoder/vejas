@@ -160,6 +160,25 @@ fn every_kind_the_engine_counts_reaches_metrics_topology_the_log_and_the_bus() {
     assert_eq!(topology.as_object().map(|o| o.len()), Some(kinds.len()), "/topology holds the kinds only");
 }
 
+/// The detects page says what each kind the engine counts is, and names
+/// those that are counted and not said.
+#[test]
+fn the_book_lists_every_kind_the_engine_counts() {
+    let book = include_str!("../../../docs/book/src/concepts/detects.md");
+    let section = book.split("\n## What the engine loses, counted\n").nth(1).and_then(|s| s.split("\n## ").next()).unwrap();
+    let mut listed: Vec<&str> = section.lines().filter_map(|line| line.strip_prefix("- `")?.split('`').next()).collect();
+    let mut counted: Vec<&str> = metrics::Losses::default().iter().map(|(kind, _)| kind).collect();
+    listed.sort_unstable();
+    counted.sort_unstable();
+    assert_eq!(listed, counted, "docs/book/src/concepts/detects.md and the engine's LossCounters differ");
+    let quiet = section.split("Every kind but").nth(1).and_then(|s| s.split(" is also said").next()).unwrap();
+    let mut quiet: Vec<&str> = quiet.split('`').skip(1).step_by(2).collect();
+    let mut counted_only = metrics::COUNTED_ONLY.to_vec();
+    quiet.sort_unstable();
+    counted_only.sort_unstable();
+    assert_eq!(quiet, counted_only, "the page names the kinds that are counted, not said");
+}
+
 #[test]
 fn a_snapshot_an_older_engine_took_restores() {
     // Taken by engine 9f11a92 from this program after two orders, o1 and

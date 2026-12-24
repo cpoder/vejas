@@ -232,11 +232,12 @@ pub fn observe_restore(unit: &str, seq: u64) {
 pub type Losses = varpulis_engine::LossCounters;
 
 /// The kinds that are counted and not said: an event a filter could not
-/// judge, and a value an emit or an aggregate left out because its
-/// expression had none. On a source that mixes event shapes both are the
+/// judge, a value an emit or an aggregate left out because its expression
+/// had none, and a statement of a function's body that decided without the
+/// value it reads. On a source that mixes event shapes all three are the
 /// normal course. Every other kind is news, said on the log and the bus, a
 /// kind a later engine adds included.
-pub const COUNTED_ONLY: [&str; 2] = ["filters_without_value", "values_left_out"];
+pub const COUNTED_ONLY: [&str; 3] = ["filters_without_value", "values_left_out", "statements_without_value"];
 
 /// Whether a delta holds a loss of a kind that is said.
 fn is_news(delta: &Losses) -> bool {
@@ -1309,8 +1310,8 @@ mod tests {
         let total = total.zip_with(only("timer_periods_skipped", 4), u64::saturating_add);
         assert_eq!(flush_losses(unit), LossNews::Say(total), "a skipped timer period is said");
         // and so is every other kind the engine counts, one a later engine
-        // adds included: only these two are not news
-        let quiet = ["filters_without_value", "values_left_out"];
+        // adds included: only these three are not news
+        let quiet = ["filters_without_value", "values_left_out", "statements_without_value"];
         for (kind, _) in Losses::default().iter() {
             units().get_mut(unit).unwrap().loss_said =
                 Some(Instant::now() - LOSS_WARN_EVERY);

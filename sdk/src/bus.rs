@@ -1914,10 +1914,15 @@ pub struct StreamState {
     pub max_age: Duration,
     /// When the server made the stream, in nanoseconds since 1970: a stream
     /// deleted and made again under the same name has another. An update of
-    /// its config, a purge, a server restart, a change of leader and a backup
-    /// restored keep it (checked on nats-server 2.10.24 and 2.10.29). None
+    /// its config, a purge and a server restart keep it, and so does a backup
+    /// put back on one server (checked on nats-server 2.10.24 and 2.10.29).
+    /// The servers of a cluster can each say another time for one stream:
+    /// asked for by several requests at once, or put back from a backup. None
     /// when the server does not say.
     pub created: Option<i64>,
+    /// When it stored the first message that it holds, as
+    /// [`Delivery::stored`]. None when it holds none.
+    pub first_stored: Option<i64>,
 }
 
 /// A consumer's ack floor, as CONSUMER.INFO answers it: the stream sequence
@@ -1962,13 +1967,15 @@ fn floor_of(info: &Value) -> u64 {
 /// A stream's state, as STREAM.INFO answers it.
 fn state_of(info: &Value) -> StreamState {
     let seq = |field: &str| info["state"][field].as_u64().unwrap_or(0);
+    let time = |at: &Value| at.as_str().and_then(crate::envelope::rfc3339_nanos);
     StreamState {
         first_seq: seq("first_seq"),
         last_seq: seq("last_seq"),
         messages: seq("messages"),
         consumers: seq("consumer_count"),
         max_age: Duration::from_nanos(info["config"]["max_age"].as_u64().unwrap_or(0)),
-        created: info["created"].as_str().and_then(crate::envelope::rfc3339_nanos),
+        created: time(&info["created"]),
+        first_stored: time(&info["state"]["first_ts"]).filter(|_| seq("messages") > 0),
     }
 }
 
@@ -3534,11 +3541,17 @@ mod tests {
         let st = state_of(&info);
         assert_eq!((st.first_seq, st.last_seq, st.messages), (1, 4, 4));
         assert_eq!(st.created, Some(1_796_871_108_037_928_507));
+        assert_eq!(st.first_stored, Some(1_796_871_109_100_000_000));
         // made again a millisecond later, still empty: another stream
         let again = state_of(&json!({"created": "2026-12-10T02:51:48.038928507Z", "state": {"first_seq": 0, "last_seq": 0}}));
         assert_ne!(again.created, st.created);
         assert_eq!((again.first_seq, again.last_seq), (0, 0));
         assert_eq!(state_of(&json!({"state": {}})).created, None, "a server that does not say");
+        // purged: what it says of a first message is of none that it holds
+        for first_ts in ["0001-01-01T00:00:00Z", "2026-12-10T02:51:49.1Z"] {
+            let purged = json!({"state": {"messages": 0, "first_seq": 5, "first_ts": first_ts, "last_seq": 4}});
+            assert_eq!(state_of(&purged).first_stored, None, "{first_ts}");
+        }
     }
 
     #[test]
