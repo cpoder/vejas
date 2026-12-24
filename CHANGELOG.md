@@ -376,10 +376,25 @@ the demo, of the book and of the e2e suites give the results they gave.
   it. A flow that holds does the same with its message.
 - **A flow that holds gives back in order what it took behind the message.**
   A flow that calls no system takes its messages in rounds. When it holds in
-  one, on a call an edit just gave it or after dead letters in a row, it first
-  ends its pull requests on the bus, in three quarters of a second at most.
-  The messages behind then go back first to last, for the next that asks, this
-  instance or another (ADR-0040).
+  one, it first ends its pull requests on the bus, in three quarters of a
+  second at most. After dead letters in a row, the messages behind then go
+  back first to last, for the next that asks, this instance or another. On a
+  call an edit just gave it, the flow keeps them and gives them back after the
+  held one, at a stop or once it is settled (ADR-0040).
+- **A flow keeps the message it calls a system for, however long the call
+  takes.** A flow that takes its messages one by one says that the one it runs
+  is in progress, so a call may last longer than `VEJAS_ACK_WAIT_SECS`, and a
+  stop of the runtime gives the message back once its run has ended.
+- **A message that comes back runs alone**, and is settled as soon as it
+  ends. At its fifth delivery, emits that the bus still does not confirm make
+  it a dead letter: `its emits were never confirmed: …`.
+- **Breaking: a call counts wherever a flow writes it**, in an emit's body, a
+  condition, an argument, a text's hole or a list as well as in a statement.
+  Such a flow takes its messages one by one, one at a time across instances
+  when the service holds, and `/graph` and the topology show the call. It does
+  not start when an emit of that service sets a part that a sink does not send
+  (ADR-0043): change the sink's `OPTIONS` as the refusal says. A service that
+  says `WHEN_DOWN = "dead-letter"` holds no flow.
 - **A flow that stops gives back at once what it did not run.** On an edit, a
   promote, a reload or a stop of the runtime, what the flow ran is settled,
   and the other messages it took go back to the bus, first to last, to be
