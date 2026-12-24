@@ -1191,6 +1191,17 @@ impl Message {
     }
 
     /// The JetStream delivery behind this message, if it is one.
+    /// The consumer that gave the message out, as its ack names it.
+    pub fn consumer(&self) -> Option<&str> {
+        let tokens: Vec<&str> = self.reply.as_deref()?.strip_prefix("$JS.ACK.")?.split('.').collect();
+        let at = match tokens.len() {
+            7 => 1,
+            n if n >= 9 => 3,
+            _ => return None,
+        };
+        Some(tokens[at])
+    }
+
     pub fn delivery(&self) -> Option<Delivery> {
         let mut delivery = parse_ack_subject(self.reply.as_deref()?)?;
         delivery.replay_of = self.header(REPLAY_OF).and_then(|v| v.trim().parse().ok());
@@ -2986,7 +2997,7 @@ fn unlimited(n: i64) -> i64 {
 }
 
 /// The subject filters of a consumer's config, however it holds them.
-pub(crate) fn filters_of(config: &Value) -> Vec<String> {
+pub fn filters_of(config: &Value) -> Vec<String> {
     match config.get("filter_subjects").and_then(Value::as_array) {
         Some(all) => all
             .iter()

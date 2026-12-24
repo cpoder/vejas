@@ -859,6 +859,10 @@ pub(crate) struct UnitConsumer {
     pub(crate) holding: Option<String>,
     /// The stream sequence it acked everything up to (`bus::consumer_floor`).
     pub(crate) floor: u64,
+    /// The subjects it reads.
+    filters: Vec<String>,
+    /// It has messages to give out, or gave some that are not acked.
+    behind: bool,
     /// A version with state read it, and acked some of what it was given:
     /// a snapshot of the unit holds what that left in its engine.
     pub(crate) held: bool,
@@ -881,6 +885,8 @@ pub(crate) fn unit_consumers(all: &[Value], unit: &str, durable: &str) -> Vec<Un
                 name: name.to_string(),
                 holding: metadata["vejas_term"].as_str().map(str::to_string),
                 floor: bus::consumer_floor(c),
+                filters: bus::filters_of(&c["config"]),
+                behind: c["num_pending"].as_u64().unwrap_or(0) + c["num_ack_pending"].as_u64().unwrap_or(0) > 0,
                 held: of.is_some() && c["ack_floor"]["consumer_seq"].as_u64().is_some_and(|acked| acked > 0),
                 created: bus::consumer_created(c),
             })

@@ -18,7 +18,6 @@ pub(super) fn feed(
     guard: &mut PanicGuard,
 ) -> Result<Option<Ended>, String> {
     let Attempt { handle, js, stream, subj_root, stem, version, sources, stateful, lease, .. } = *unit;
-    let consumer = &begun.consumer;
     let lease_lost = || lease.as_ref().is_some_and(|held| held.lost());
     let mut to_ack: Vec<bus::Message> = Vec::new();
     // The runs that alerted, recorded once their alerts are confirmed, and
@@ -61,10 +60,13 @@ pub(super) fn feed(
             .find(|(topic, _)| connectors::subject_matches(topic, &msg.subject))
             .map(|(_, event_type)| event_type.as_str())
         else {
+            // back to the bus, for an instance that reads it
+            let _ = msg.nak_after(Duration::from_secs(1));
             return Err(format!(
-                "received {} which no `.from()` subject matches: consumer `{consumer}` \
-                 is not the one this unit created",
-                msg.subject
+                "received {} which no `.from()` subject matches: consumer `{}` \
+                 was given other subjects",
+                msg.subject,
+                msg.consumer().unwrap_or(&begun.consumer)
             ));
         };
         let t0 = Instant::now();
@@ -213,7 +215,7 @@ fn letter_of_a_panic(
     guard: &mut PanicGuard,
 ) -> Result<(), String> {
     let Attempt { handle, js, stream, version, code_file, store, .. } = *unit;
-    let consumer = &begun.consumer;
+    let consumer = msg.consumer().unwrap_or(&begun.consumer).to_string();
     let seq = mark.seq;
     let err = format!("the engine panicked on it {panics} times: {}", guard.text_of(seq));
     // Its run is counted failed once, as its letter is
@@ -387,7 +389,7 @@ fn letter(
         version,
         trace: Some(carried),
         message: msg.delivery().map(|d| d.message()),
-        consumer: &begun.consumer,
+        consumer: msg.consumer().unwrap_or(&begun.consumer),
         stored: msg.delivery().and_then(|d| d.stored),
         carried: &msg.envelope(),
     }, &letter_id(name, version, stream, mark));

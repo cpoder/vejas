@@ -81,7 +81,7 @@ impl Letters {
                 version,
                 trace: Some(&kept.carried),
                 message,
-                consumer: &begun.consumer,
+                consumer: kept.msg.consumer().unwrap_or(&begun.consumer),
                 stored: kept.msg.delivery().and_then(|d| d.stored),
                 carried: &kept.msg.envelope(),
             }, &id) {

@@ -194,6 +194,7 @@ pub(super) fn attempt(handle: &Arc<Handle>, root: &Path, settings: &Settings, gu
         st.started_at = Some(now_secs());
         st.last_error = None;
         st.consumer = consumes.then(|| begun.consumer.clone());
+        st.reads = filters.clone();
     });
     if consumes {
         eprintln!(
