@@ -310,6 +310,25 @@ the demo, of the book and of the e2e suites give the results they gave.
   a higher value in the manifest: past it, the message is sent again. A `URL`
   that is no http or https one, and a header of `HEADERS` that HTTP cannot
   carry, are refused as the sink starts.
+- **Changed: `timer`, `http-poll` and `oauth-poll` keep their schedule on the
+  bus, over a restart and from one instance to another.** A turn is due one
+  interval after the last one was. One that fell due while nothing ran goes
+  at once, one however many were missed, and the next ones keep the same
+  beat. A poll that is restarted therefore waits for its turn: edit its
+  manifest, a comment is enough, to have it go at once. A timer counts its
+  first interval from its first start. The schedule is in `VEJAS_OFFSETS`,
+  under `schedule.<unit>`. A tick has the id
+  `timer:<unit>:<due, in milliseconds>`, its `ts` is the time it was due, and
+  one the bus does not take is tried again until it does.
+- **Changed: a poll goes to its end and shows what it leaves out**, as a
+  failure of the unit and a line: a page over what the bus takes, a next page
+  past `MAX_PAGES`, the `EXPAND` details that are missing (once a page), and a
+  200 that is not JSON. A byte order mark before the JSON is passed over. An
+  `EXPAND` id may be a number. A page the bus does not confirm is tried again.
+  The answer of a polled system takes 8 MiB at most, or what the bus takes if
+  that is more, a token endpoint's 64 KiB, and any other request of the
+  runtime 8 MiB. The connector crate's `Host` has a `manifest` method, a
+  digest that a schedule is tied to.
 - **Breaking, the connector crate: `Ctx::consume_batches` gives `deliver`
   whether the messages are still the unit's**, beside them. A driver sends
   none after that says no.

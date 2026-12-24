@@ -27,6 +27,32 @@ deployment's secret machinery — never a literal (a CI lint enforces it on
 every certified recipe), and an admission test that proves data actually
 flows ([the certified catalog](../connectors/catalog.md)).
 
+## The schedule of a poll and of a timer
+
+`timer`, `http-poll` and `oauth-poll` take turns, one every `INTERVAL_SECS`.
+The schedule is kept on the bus, in `VEJAS_OFFSETS` under `schedule.<unit>`,
+so it holds over a restart, and for the instance that takes over in a
+cluster.
+
+- A turn is due one interval after the last one was.
+- A turn that fell due while nothing ran goes at once: one, however many were
+  missed. The next ones keep the beat of the first.
+- With no record, or with an edited manifest (a comment counts), a poll goes
+  at once and a timer waits one interval, counted from that start.
+- A turn counts once it went through: a timer's event is stored, or each
+  endpoint of a poll has been asked, whatever it answered. A run that ends
+  before that, a token endpoint that refuses for one, takes the turn again.
+- A clock set back puts the next turn one interval away at most.
+- When `VEJAS_OFFSETS` does not answer, the turns go on and the log says so
+  once.
+
+A tick or a page that the bus does not confirm is tried again, 0.5 s to 30 s
+apart. A poll shows what it leaves out as a failure of the unit and a line on
+the log: a page over what the bus takes (the next ones follow), a next page
+past `MAX_PAGES`, the missing details of an `EXPAND`, an answer that is not
+JSON. An answer takes 8 MiB at most, or what the bus takes if that is more; a
+token endpoint's takes 64 KiB.
+
 ## While its system is down, a sink holds
 
 A sink does what a flow does while a system it calls is down
