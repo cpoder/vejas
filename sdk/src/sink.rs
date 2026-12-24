@@ -1590,6 +1590,9 @@ mod live {
     #[ignore]
     fn alone_on_an_error_a_sink_hears_that_its_consumer_is_gone() {
         let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: the live tests run one at a time, and only they read it. Long,
+        // so that no word that is missing ends the hold first
+        unsafe { std::env::set_var("VEJAS_ACK_WAIT_SECS", "30") };
         let server = Server::start();
         let (hops, running) = (Arc::new(Hops::default()), Arc::new(AtomicBool::new(true)));
         let ctx = Arc::new(sink(&server, "gone_t", json!({"ATTEMPTS": 1, "DELAY_MS": 60_000, "PROBE_MAX_MS": 60_000}), &running, &hops));

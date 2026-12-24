@@ -254,9 +254,9 @@ taken(){ nats -s $URL consumer info VEJAS "$1" -j 2>/dev/null | python3 -c 'impo
 d = json.load(sys.stdin)
 print(d["ack_floor"]["consumer_seq"], d["num_ack_pending"])'; }
 # free CONSUMER: the ids of the messages another reader gets at once, those
-# the flow gave back (read here and not acked: they come back after the ack
-# wait). A message the flow keeps in hand is not among them.
-free(){ nats -s $URL consumer next VEJAS "$1" --count 2 --no-ack --timeout 1s 2>/dev/null \
+# the flow gave back; it gives them back too, in order. A message the flow
+# keeps in hand is not among them.
+free(){ nats -s $URL consumer next VEJAS "$1" --count 2 --no-ack --nak --timeout 1s 2>/dev/null \
   | python3 -c 'import json,sys
 ids = []
 for line in sys.stdin:
