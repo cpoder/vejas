@@ -67,13 +67,7 @@ pub(super) fn attempt(handle: &Arc<Handle>, root: &Path, settings: &Settings, gu
     if !consumes && !timed {
         return Err("no `.from(<connector>, topic: \"...\")` declaration and no `timer()`: nothing to run".into());
     }
-    let stem = handle
-        .spec
-        .name
-        .rsplit(':')
-        .next()
-        .unwrap_or(&handle.spec.name)
-        .to_string();
+    let stem = subject_stem(&handle.spec.name);
     let nc = bus::connect(&url)?;
     // before the first message: see `Bus::read_streams`
     nc.read_streams();
