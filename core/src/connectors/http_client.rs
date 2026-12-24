@@ -594,6 +594,16 @@ pub(crate) fn http_call(
 /// How long a sink waits for an answer when its manifest has no `TIMEOUT_MS`.
 pub const SINK_TIMEOUT_MS: u64 = 30_000;
 
+/// Whether a request can be made to `url`: an http or https one, with a host.
+/// Else what is wrong with it.
+pub(super) fn requestable(url: &str) -> Result<(), String> {
+    match url::Url::parse(url) {
+        Ok(parsed) if matches!(parsed.scheme(), "http" | "https") && parsed.host_str().is_some() => Ok(()),
+        Ok(_) => Err("is not an http or https one".into()),
+        Err(e) => Err(format!("does not parse: {e}")),
+    }
+}
+
 /// Where a sink that speaks HTTP sends its messages, and what an answer says
 /// of the message it sent (ADR-0040): http-out, slack-out.
 pub(super) struct Outlet {
@@ -609,13 +619,7 @@ impl Outlet {
     /// An error when no request can be made to `url` or with `headers`, the
     /// manifest's: said as the sink starts, not of every message it takes.
     pub(super) fn of(url: &str, headers: &[(String, String)], config: &Config) -> Result<Outlet, String> {
-        match url::Url::parse(url) {
-            Ok(parsed) if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() => {
-                return Err("its URL is not an http or https one".into());
-            }
-            Ok(_) => {}
-            Err(e) => return Err(format!("its URL does not parse: {e}")),
-        }
+        requestable(url).map_err(|wrong| format!("its URL {wrong}"))?;
         if let Some((name, _)) = headers.iter().find(|(name, value)| !carried(name, value)) {
             return Err(format!("its HEADERS set {name:?} to what an HTTP header cannot carry (a line's end, say)"));
         }
