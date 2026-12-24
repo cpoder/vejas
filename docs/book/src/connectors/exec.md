@@ -13,7 +13,19 @@ driver's settings are in `GET /drivers` and the `vejas_drivers` MCP tool.
 
 `ENV = {"KEY": secret("…")}`, where a driver takes it, puts values in the
 child's environment and never on its command line. The child inherits
-none of the runtime's own credentials.
+none of the runtime's own credentials: `NATS_URL`, which may hold a
+password, `VEJAS_TOKEN`, `VEJAS_APPROVAL_TOKEN`, `VEJAS_AGENT_TOKEN`,
+every `VEJAS_SECRET_*`, `VAULT_TOKEN`, `SLACK_WEBHOOK_URL`,
+`OTEL_EXPORTER_OTLP_HEADERS`, `OTEL_EXPORTER_OTLP_TRACES_HEADERS`,
+`VEJAS_AMQP_URL` and `VEJAS_MQ_PASSWORD`. A command that needs one is
+given it on purpose: `ENV = {"NATS_URL": "nats://127.0.0.1:4222"}`, with
+`secret("…")` for a value that holds a password.
+
+What a command of `exec-sink` or `exec-source` wrote on its standard error
+goes in the error that says it failed: its end, masked as the record masks
+a text, 3840 bytes of it at most. A dead letter keeps the first 4096 bytes
+of its error. What an `exec-rpc` program writes on its standard error goes
+to the runtime's log as it is.
 
 `CMD` runs with `sh -c`, in a process group of its own. The group holds
 the shell and every process the command starts: both sides of a pipeline,
@@ -49,7 +61,10 @@ on. A line is too long past 8 MiB, or past the largest message the server
 takes if that is more.
 
 A record that a command printed is on the bus, or is a dead letter, or
-comes again.
+comes again. One case is outside this: without `OFFSET_KV`, the lines that
+the command of an `exec-stream-source` had printed and that the source had
+not read yet are gone at a stop or a crash. Give it offsets to have them
+again.
 
 - While the bus does not take a record and may later (no answer, no leader,
   a full stream or account), the source tries it again after 1 s, 2 s, 4 s,
@@ -97,6 +112,44 @@ offset. The first one of a run is said on the log and as the unit's
 `last_error`. Before the first commit the command is given `OFFSET_START`
 (`end`). An offset that cannot be read is an error of the unit, which is
 started again: it never starts at `OFFSET_START` for that.
+
+## The program of `exec-rpc`
+
+The program reads one request on a line of its standard input and writes
+one answer, a line of JSON, on its standard output. It is given one request
+at a time, and writes nothing else there: a line that no request is waiting
+for is dropped, and the log says so.
+
+```python
+import json, sys
+
+print(json.dumps({"ready": True}), flush=True)   # optional
+for line in sys.stdin:
+    request = json.loads(line)
+    print(json.dumps({"ok": True, "got": request}), flush=True)
+```
+
+- **The ready line** is optional. It is the program's first line, if that
+  is not JSON or has `"ready": true`; it is never taken for an answer. It is
+  awaited `READY_MS` (5000), after which requests are served all the same.
+  Instances of a cluster serve their share once their program is ready.
+- **A request** is JSON. It is written on one line: line breaks between its
+  values become spaces. One that is not JSON, an empty one among them, is
+  answered `{"error": "the request is not JSON: …"}` and the program does not
+  see it. A request whose caller gave up, or asked for no answer, is still
+  given to the program in its turn.
+- **The answer** is waited for `TIMEOUT_MS` (30000). Without one, the caller
+  is answered `{"error": "no answer within 30 s"}`, and the program is
+  stopped and started again, so that what it says later answers nobody. The
+  same when it ends before it answered. A program that ends while no request
+  is waiting is an error of the unit, which is started again.
+- An answer larger than the largest message the server takes (1 MB by
+  default) is not sent: the caller is answered
+  `{"error": "the answer is N bytes, more than the bus takes (M)"}`.
+
+Each of these errors is also a failure of the unit, in the events. The test
+of the connector (`vejas_test_connector`) starts the program, sends
+`{"op":"ping"}` and expects `"ok": true`, within the same bounds.
 
 ## When the command of a sink fails
 
