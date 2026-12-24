@@ -53,8 +53,8 @@ pub(super) fn feed(
             to_ack.push(msg);
             continue;
         }
-        // The consumer's filters are the `.from()` subjects, so one
-        // matches; the first declared wins when two overlap.
+        // The consumers read the `.from()` subjects, so one matches; those
+        // that overlap declare one type (`filters`).
         let Some(event_type) = sources
             .iter()
             .find(|(topic, _)| connectors::subject_matches(topic, &msg.subject))

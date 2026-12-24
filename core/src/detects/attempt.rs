@@ -90,7 +90,7 @@ pub(super) fn attempt(handle: &Arc<Handle>, root: &Path, settings: &Settings, gu
     // Why the reader ended, when what it read cannot be gone on from.
     let gone: Arc<Mutex<Option<String>>> = Arc::default();
     let durable = reads(&handle.spec);
-    let filters: Vec<String> = sources.iter().map(|(s, _)| s.clone()).collect();
+    let filters = filters(&sources)?;
     // Snapshot and resume (ADR-0031 points 4-5), for a program with state
     // to keep — sequences, windows, joins. Its latest snapshot, if it is
     // this program's, is restored and the consumer resumes at the sequence
