@@ -188,7 +188,7 @@ pub(super) fn attempt(handle: &Arc<Handle>, root: &Path, settings: &Settings, gu
         store: &store,
         reader_waits: &reader_waits,
     };
-    let from = restore(&unit, &heads, &mut program, &mut losses, guard)?;
+    let from = restore(&unit, heads, &mut program, &mut losses, guard)?;
     let Some(begun) = begin(&unit, &from, &program, &mut losses, guard)? else {
         return Ok(Ended::LeaseLost);
     };

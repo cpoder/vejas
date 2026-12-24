@@ -296,7 +296,12 @@ the demo, of the book and of the e2e suites give the results they gave.
 - **The furthest snapshot of a detect unit decides of a start, whatever its
   version.** One of the unit's version is restored. One of another version is
   not, and the unit starts after it: a rule edited, then put back as it was,
-  reads and raises nothing again.
+  reads and raises nothing again. A snapshot of the stream as it is now comes
+  before those of another stream of its name, so a stream put back from a
+  backup is read from its first message by one start, and the next ones go on
+  from its snapshot. A snapshot that 0.8.0 took after those of this release,
+  on a runtime put back to it, decides once this release runs again. A unit of
+  timers alone restores the last snapshot of its version.
 - **A detect unit takes a snapshot whenever its state moved**, by a message,
   a timer or a window that silence closed, every `VEJAS_SNAPSHOT_SECS` or
   `VEJAS_SNAPSHOT_ACKS`, and as it stops: a restart raises none again of what

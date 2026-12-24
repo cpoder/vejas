@@ -3,10 +3,34 @@
 
 use super::*;
 
+/// The bus stream as a start finds it: where it starts and ends, and which
+/// stream it is. Read once, before the snapshot is chosen and so before the
+/// consumer is made: should the stream be made again in between, the
+/// snapshots of this attempt name the stream before, and the next start reads
+/// the new one from its first message, a repeat and not a gap.
+#[derive(Clone, Copy)]
+pub(super) struct Now {
+    state: bus::StreamState,
+    /// The connection it was read on (`bus::JetStream::connections`): one
+    /// replaced since has the reader ask again what the stream holds.
+    connection: u64,
+}
+
+impl Now {
+    fn read(unit: &Attempt) -> Result<Now, String> {
+        let Attempt { js, stream, .. } = *unit;
+        let connection = js.connections();
+        let state = js.stream_state(stream).map_err(|e| format!("the bus stream {stream} cannot be read: {e}"))?;
+        Ok(Now { state, connection })
+    }
+}
+
 /// What a start found of the unit as it was.
 pub(super) struct Restored {
+    /// The stream it reads, for a unit with state that reads one.
+    pub(super) now: Option<Now>,
     /// Where the snapshot that decides of the start stands, whether it was
-    /// restored or not. None when the unit has none.
+    /// restored or not. None when the unit has none that says it.
     pub(super) stand: Option<Stand>,
     /// The bus stream it is of, when it says.
     pub(super) snapshot_stream: Option<i64>,
@@ -19,12 +43,12 @@ pub(super) struct Restored {
 /// start its timers.
 pub(super) fn restore(
     unit: &Attempt,
-    heads: &[connectors::Head],
+    mut heads: Vec<connectors::Head>,
     program: &mut varpulis_engine::Program,
     losses: &mut LossWatch,
     guard: &mut PanicGuard,
 ) -> Result<Restored, String> {
-    let Attempt { handle, js, subj_root, version, timed, consumes, store, .. } = *unit;
+    let Attempt { handle, js, subj_root, version, timed, consumes, stateful, store, .. } = *unit;
     let Settings { idle_grace, .. } = *unit.settings;
     let version: &str = version;
     let mut stand: Option<Stand> = None;
@@ -33,21 +57,34 @@ pub(super) fn restore(
     // The timers' clock: never earlier than this, or they stall (see
     // `ClockWatch`). Read off the snapshot restored, else the start.
     let mut timers_clock: Option<varpulis_engine::DateTime<varpulis_engine::Utc>> = None;
+    let now = if stateful && consumes { Some(Now::read(unit)?) } else { None };
     // The furthest of the unit's snapshots decides, whichever holding and
     // version stored it (`choice`). One of this version is restored. One of
     // another version says where to start: what the unit read, and raised,
     // under it is not read again, also for a rule put back as it was.
-    if let (Some(store), Some(chosen)) = (&store, choice(&heads, &version)) {
-        let (head, ours) = match chosen {
-            Choice::Restore(head) => (head, true),
-            Choice::After(head) => (head, false),
+    let decides = loop {
+        let Some(store) = &store else { break None };
+        let (head, ours) = match choice(&heads, &version, consumes, now.and_then(|now| now.state.created)) {
+            None => break None,
+            Some(Choice::Restore(head)) => (head.clone(), true),
+            Some(Choice::After(head)) => (head.clone(), false),
         };
         let read = connectors::snapshot_get(&store.objects, &head.object);
+        if matches!(read, Err(bus::Unread::Gone { .. })) && !head.gone {
+            // another one can stand at the same place, with its bytes
+            for listed in heads.iter_mut().filter(|listed| listed.object == head.object) {
+                listed.gone = true;
+            }
+            continue;
+        }
+        break Some((head, ours, read));
+    };
+    if let Some((head, ours, read)) = decides {
         // The snapshot's own header, when it is read: its holder may have
         // stored it again since it was listed.
         (stand, snapshot_stream) = match &read {
-            Ok(Some(snap)) => (Some(Stand::at(snap.era, snap.seq, snap.stored).looked_to(snap.looked)), snap.stream_created),
-            _ => (Some(Stand::at(head.at.era, head.at.seq, head.stored)), head.at.stream_created),
+            Ok(Some(snap)) => (stand_of(snap.at(), snap.stored, &heads).map(|stand| stand.looked_to(snap.looked)), snap.stream_created),
+            _ => (stand_of(head.at, head.stored, &heads), head.at.stream_created),
         };
         match read {
             Ok(None) => return Err(format!("its snapshot {} is gone since it was listed: the start tries again", head.object)),
@@ -118,7 +155,7 @@ pub(super) fn restore(
     if !consumes {
         stand = None;
     }
-    Ok(Restored { stand, snapshot_stream, restored, timers_clock })
+    Ok(Restored { now, stand, snapshot_stream, restored, timers_clock })
 }
 
 /// Where a unit with state stands on the bus stream as it is now, and what
@@ -229,6 +266,7 @@ fn pass_unreadable(unit: &Attempt, consumer: &str, stand: &mut Stand, guard: &mu
 fn place(
     unit: &Attempt,
     from: &Restored,
+    Now { state: now, connection }: Now,
     theirs: &[UnitConsumer],
     consumer: &str,
     losses: &mut LossWatch,
@@ -236,15 +274,6 @@ fn place(
 ) -> Result<Place, String> {
     let Attempt { handle, js, stream, subj_root, .. } = *unit;
     let name = &handle.spec.name;
-    // Before the stream is read: a connection replaced since has the reader
-    // ask again what the stream holds.
-    let connection = js.connections();
-    // The bus stream as it is now: where it starts and ends, and which
-    // stream it is. Read before the consumer is made: should the stream be
-    // made again in between, the snapshots of this attempt name the stream
-    // before, and the next start reads the new one from its first message,
-    // a repeat and not a gap.
-    let now = js.stream_state(stream).map_err(|e| format!("the bus stream {stream} cannot be read: {e}"))?;
     let state = if from.restored { "keeps its state and " } else { "" };
     // Where the unit's readers got to: the furthest that a consumer of the
     // unit acked, of any holding. A start that restores nothing begins after
@@ -358,8 +387,11 @@ pub(super) fn begin(
         None => durable.clone(),
     };
     let theirs = readers(unit)?;
-    let mut place = if stateful && consumes { place(unit, from, &theirs, &consumer, losses, guard)? } else { Place::default() };
-    if stateful && consumes && guard.looks {
+    let mut place = match from.now {
+        Some(now) => place(unit, from, now, &theirs, &consumer, losses, guard)?,
+        None => Place::default(),
+    };
+    if from.now.is_some() && guard.looks {
         pass_unreadable(unit, &consumer, &mut place.stand, guard)?;
     }
     // A unit with state names itself in its consumer's metadata, and

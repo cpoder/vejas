@@ -3038,15 +3038,14 @@ impl Objects {
         })
     }
 
-    /// Delete the object `name`, its bytes then its description. The NATS
+    /// Delete the object `name`, its description then its bytes. The NATS
     /// client's own delete keeps a description marked deleted for ever,
     /// which every listing reads: this leaves nothing. Stopped between the
-    /// two, it leaves an object whose bytes are gone ([`Unread::Gone`]),
-    /// still listed, for another delete.
+    /// two, it leaves bytes that nothing names, never an object without them.
     pub fn delete(&self, name: &str) -> Result<(), String> {
         let info = wait(self.store.info(name)).map_err(|e| e.to_string())?;
-        self.purge(&self.chunks_of(&info))?;
-        self.purge(&format!("$O.{}.M.{}", self.bucket, base64_url(name.as_bytes())))
+        self.purge(&format!("$O.{}.M.{}", self.bucket, base64_url(name.as_bytes())))?;
+        self.purge(&self.chunks_of(&info))
     }
 
     fn purge(&self, subject: &str) -> Result<(), String> {

@@ -2,7 +2,7 @@
 //! from it: pure functions, without the bus and without the engine.
 
 use super::*;
-use connectors::Head;
+use connectors::{Head, Position};
 
 /// The numbers a consumer gives its deliveries: one more each time, from 1. A
 /// unit with state makes its consumer at each start, so it knows the next
@@ -269,13 +269,48 @@ pub(super) enum Choice<'a> {
     After(&'a Head),
 }
 
-/// Of a unit's snapshots, the one that stands furthest, whatever its version;
-/// at one place, one of the program `version`, then the one taken last, then
-/// by the object's name, so that every start picks the same.
-pub(super) fn choice<'a>(heads: &'a [Head], version: &str) -> Option<Choice<'a>> {
-    let order = |head: &'a Head| (head.at, head.version == version, head.taken_at, &head.object);
-    let furthest = heads.iter().max_by_key(|head| order(head))?;
-    Some(if furthest.version == version { Choice::Restore(furthest) } else { Choice::After(furthest) })
+/// The snapshot names no stream, and stands at no message of one: its unit
+/// read none, or nothing yet. It says of no stream where to start.
+fn nowhere(at: &Position) -> bool {
+    at.stream_created.is_none() && at.seq == 0
+}
+
+/// Of a unit's snapshots, the one that decides of its start, whatever the
+/// holding that took it, so that every start picks the same.
+///
+/// A unit that `reads` the stream made at `now` starts from the one that
+/// stands furthest, whatever its version: those of the stream as it is now
+/// before those of another one of its name, which a backup put back can have
+/// made older. One that names no stream was taken by an earlier release: it
+/// stands before the others, unless it was taken after all of them, by a
+/// runtime put back to that release. At one place, one whose bytes are not
+/// known to be gone, one of the program `version`, the one taken last, then
+/// by the object's name.
+///
+/// For a unit that reads no stream, no place says anything: one of its
+/// version comes first, whatever the others stand at.
+pub(super) fn choice<'a>(heads: &'a [Head], version: &str, reads: bool, now: Option<i64>) -> Option<Choice<'a>> {
+    let ours = |head: &Head| head.version == version;
+    let named = heads.iter().filter(|head| head.at.stream_created.is_some()).map(|head| head.taken_at).max();
+    let place = |head: &Head| {
+        let since = head.at.stream_created.is_none() && !nowhere(&head.at) && named.is_none_or(|named| head.taken_at > named);
+        (since, now.is_some() && head.at.stream_created == now, head.at)
+    };
+    let decides = match reads {
+        true => heads.iter().max_by_key(|head| (place(head), !head.gone, ours(head), head.taken_at, &head.object)),
+        false => heads.iter().max_by_key(|head| (ours(head), !head.gone, head.taken_at, &head.object)),
+    }?;
+    Some(if ours(decides) { Choice::Restore(decides) } else { Choice::After(decides) })
+}
+
+/// Where the snapshot that decides, one of `heads`, says that its unit
+/// stands: none when it says of no stream where to start. One that names no
+/// stream is in no era of those that name theirs: it stands past them, as it
+/// was taken after them.
+pub(super) fn stand_of(at: Position, stored: Option<i64>, heads: &[Head]) -> Option<Stand> {
+    let past = |head: &Head| head.at.stream_created.map(|_| head.at.era + 1);
+    let era = if at.stream_created.is_some() { at.era } else { heads.iter().filter_map(past).max().unwrap_or(0) };
+    (!nowhere(&at)).then(|| Stand::at(era, at.seq, stored))
 }
 
 /// A snapshot is due, for a unit that owes one: `every` after the last try,
@@ -296,7 +331,6 @@ pub(super) fn all_read(consumer: &Value, letters: usize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use connectors::Position;
 
     /// Where a snapshot taken at `stand` stands, on the stream made at `created`.
     fn position(stand: &Stand, created: i64) -> Position {
@@ -513,11 +547,18 @@ mod tests {
     }
 
     fn head(object: &str, version: &str, era: u64, seq: u64, taken_at: u64) -> Head {
-        Head { object: object.into(), version: version.into(), at: Position { stream_created: Some(7), era, seq }, stored: None, taken_at }
+        let at = Position { stream_created: Some(7), era, seq };
+        Head { object: object.into(), version: version.into(), at, stored: None, taken_at, gone: false }
+    }
+
+    /// The same, of the stream made at `created`, or of none it names.
+    fn of(created: Option<i64>, head: Head) -> Head {
+        Head { at: Position { stream_created: created, ..head.at }, ..head }
     }
 
     #[test]
     fn the_furthest_snapshot_decides_whatever_its_version() {
+        let choice = |heads, version| choice(heads, version, true, Some(7));
         let (one, two) = (head("u/1", "v1", 0, 29, 100), head("u/2", "v2", 0, 120, 100));
         let heads = [one.clone(), two.clone()];
         assert_eq!(choice(&heads, "v2"), Some(Choice::Restore(&heads[1])));
@@ -530,10 +571,59 @@ mod tests {
         // of the version's own at one place, the one taken last, then by name
         let heads = [head("u/1", "v1", 0, 29, 160), head("u/2", "v1", 0, 29, 100), head("u/3", "v1", 0, 29, 160)];
         assert_eq!(choice(&heads, "v1"), Some(Choice::Restore(&heads[2])));
+        // whose bytes are there: one whose bytes are gone decides alone at its place
+        let gone = Head { gone: true, ..heads[2].clone() };
+        let heads = [heads[0].clone(), gone.clone(), head("u/4", "v1", 0, 28, 170)];
+        assert_eq!(choice(&heads, "v1"), Some(Choice::Restore(&heads[0])));
+        assert_eq!(choice(&heads[1..], "v1"), Some(Choice::Restore(&heads[1])));
         // a sequence of a later era is further than a higher one before it
         let heads = [head("u/1", "v1", 0, 28, 100), head("u/2", "v1", 1, 24, 100)];
         assert_eq!(choice(&heads, "v1"), Some(Choice::Restore(&heads[1])));
         assert_eq!(choice(&[], "v1"), None);
+    }
+
+    /// A backup put back gives a stream the time it was first made at: older
+    /// than one that was made meanwhile.
+    #[test]
+    fn a_snapshot_of_the_stream_as_it_is_now_comes_before_any_of_another() {
+        let heads = [head("u/1", "v1", 0, 40, 100), of(Some(9), head("u/2", "v1", 0, 3, 160))];
+        assert_eq!(choice(&heads, "v1", true, Some(7)), Some(Choice::Restore(&heads[0])));
+        assert_eq!(choice(&heads, "v1", true, Some(9)), Some(Choice::Restore(&heads[1])));
+        assert_eq!(choice(&heads, "v1", true, Some(12)), Some(Choice::Restore(&heads[1])), "of two others, the one made last");
+        assert_eq!(choice(&heads, "v1", true, None), Some(Choice::Restore(&heads[1])), "a server that does not say");
+    }
+
+    /// An earlier release keeps one snapshot that names no stream.
+    #[test]
+    fn a_snapshot_that_names_no_stream_decides_once_it_was_taken_after_the_others() {
+        let named = head("u/1", "v1", 2, 123, 100);
+        let before = [named.clone(), of(None, head("u", "v1", 0, 90, 80)), of(None, head("u/0", "v1", 0, 99, 100))];
+        assert_eq!(choice(&before, "v1", true, Some(7)), Some(Choice::Restore(&before[0])), "an upgrade");
+        let since = [named.clone(), of(None, head("u", "v1", 0, 240, 134)), of(Some(9), head("u/3", "v1", 0, 4, 90))];
+        assert_eq!(choice(&since, "v1", true, Some(7)), Some(Choice::Restore(&since[1])), "a release put back since");
+        // it stands past those that name the stream, in whatever era
+        assert_eq!(stand_of(since[1].at, None, &since), Some(Stand::at(3, 240, None)));
+        assert_eq!(stand_of(named.at, Some(9_000), &since), Some(Stand::at(2, 123, Some(9_000))));
+        assert_eq!(stand_of(since[1].at, None, &since[1..2]), Some(Stand::at(0, 240, None)), "alone, the first era");
+        // one of a unit that read no stream says of none where to start
+        let nowhere = of(None, head("u/2", "v2", 0, 0, 500));
+        let heads = [named, nowhere.clone()];
+        assert_eq!(choice(&heads, "v1", true, Some(7)), Some(Choice::Restore(&heads[0])));
+        assert_eq!(choice(&heads[1..], "v1", true, Some(7)), Some(Choice::After(&heads[1])));
+        assert_eq!(stand_of(nowhere.at, None, &heads), None);
+    }
+
+    #[test]
+    fn a_unit_that_reads_no_stream_restores_the_last_snapshot_of_its_version() {
+        let timer = |object: &str, version: &str, taken_at: u64| of(None, head(object, version, 0, 0, taken_at));
+        let heads = [head("u/1", "v1", 0, 123, 100), timer("u/2", "v2", 130), timer("u/3", "v2", 160), timer("u/4", "v3", 190)];
+        assert_eq!(choice(&heads, "v2", false, None), Some(Choice::Restore(&heads[2])));
+        assert_eq!(choice(&heads, "v4", false, None), Some(Choice::After(&heads[3])), "none of its version");
+        let gone = [heads[0].clone(), heads[1].clone(), Head { gone: true, ..heads[2].clone() }];
+        assert_eq!(choice(&gone, "v2", false, None), Some(Choice::Restore(&gone[1])));
+        assert_eq!(choice(&gone[2..], "v2", false, None), Some(Choice::Restore(&gone[2])));
+        // the version that read the stream, put back
+        assert_eq!(choice(&heads, "v1", true, Some(7)), Some(Choice::Restore(&heads[0])));
     }
 
     #[test]

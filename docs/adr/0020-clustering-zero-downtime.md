@@ -247,12 +247,21 @@ in `detects/position.rs`, as functions that need no bus.
   waits for each message misses none, so it asks where the stream starts only
   while more waits for it than it received, at each snapshot cadence.
 - *Which snapshot decides.* The furthest, of any version and any holding;
-  at one place, one of the unit's version, then the one taken last. When it
-  is of the unit's version it is restored, and otherwise the unit starts
-  after it. It replaces "the furthest of its version" above, by which a rule
-  put back as it was restored a snapshot from before the edit when one was
-  still there. A holder deletes every other snapshot that stands no further
-  than its first, whenever it was taken, bytes and description.
+  at one place, one whose bytes are there, one of the unit's version, then
+  the one taken last. When it is of the unit's version it is restored, and
+  otherwise the unit starts after it. It replaces "the furthest of its
+  version" above, by which a rule put back as it was restored a snapshot
+  from before the edit when one was still there. A snapshot of the stream as
+  it is now comes before any of another stream of its name: a stream put back
+  from a backup keeps the time it was first made at, and one made meanwhile
+  is younger. One that names no stream was taken by 0.8.0 or earlier. Taken
+  before all the others, it stands before them; taken after them, by a runtime
+  put back to that release, it decides. A unit of timers alone reads no
+  stream: the last of its version decides, and no place is compared. A
+  holder deletes every other snapshot that stands no further than its first,
+  whenever it was taken, and every one of another stream than the one it
+  reads, description and bytes. One of timers alone leaves those that name a
+  stream: a version that read it, put back, goes on from its own.
 - *When one is taken.* One place decides, at the end of each turn: whatever
   moved the state since the last one, a message, a timer or an alert that
   silence raised, is owed one, at the cadence and at each way out. None is

@@ -92,6 +92,9 @@ pub struct Head {
     /// When the stream stored the message at its sequence, if it says.
     pub stored: Option<i64>,
     pub taken_at: u64,
+    /// A start found its bytes gone (`detects::start::restore`): a listing
+    /// does not tell.
+    pub gone: bool,
 }
 
 impl Snapshot {
@@ -143,6 +146,7 @@ fn head_in(object: &str, metadata: &std::collections::HashMap<String, String>) -
         at: Position { stream_created, era, seq: metadata.get("vejas_seq")?.parse().ok()? },
         stored,
         taken_at: metadata.get("vejas_taken_at")?.parse().ok()?,
+        gone: false,
     })
 }
 
@@ -194,6 +198,7 @@ pub fn snapshot_heads(store: &bus::Objects, unit: &str) -> Result<Vec<Head>, Str
                 stored: snap.stored,
                 version: snap.version,
                 taken_at: snap.taken_at,
+                gone: false,
             }),
             Err(why) => eprintln!(
                 "[vejas] {unit}: the object {} of {DETECT_STATE_BUCKET} holds no snapshot ({why}): left aside",
@@ -244,8 +249,9 @@ pub fn snapshot_prune(
 /// Of a unit's snapshots, those a holder deletes once it stored its own
 /// under `object`, standing at `written`: every other one that stands no
 /// further, of any version and any holding, whatever the clock of the
-/// machine that took it says. No start restores those again, as the one
-/// written stands further, or as far and later. A unit that stands still, a
+/// machine that took it says, and every one of another stream than the one
+/// it reads, when `written` names it. No start restores those again, as the
+/// one written stands further, or as far and later. A unit that stands still, a
 /// timer's alone or one whose stream is quiet, keeps one snapshot, not one
 /// for every start. Never one past it: a holder that stalled past its lease,
 /// and stores a snapshot as it wakes, leaves alone those of a holder that
@@ -255,7 +261,9 @@ fn prunable(heads: &[Head], object: &str, written: Position, leased: bool) -> Ve
     if !leased {
         return Vec::new();
     }
-    heads.iter().filter(|head| head.object != object && head.at <= written).map(|head| head.object.clone()).collect()
+    let elsewhere = |at: &Position| written.stream_created.is_some() && at.stream_created != written.stream_created;
+    let behind = |head: &&Head| head.object != object && (head.at <= written || elsewhere(&head.at));
+    heads.iter().filter(behind).map(|head| head.object.clone()).collect()
 }
 
 /// A snapshot as it is stored.
@@ -329,7 +337,7 @@ mod tests {
     }
 
     fn head(object: &str, version: &str, stream_created: Option<i64>, seq: u64) -> Head {
-        Head { object: object.into(), version: version.into(), at: Position { stream_created, era: 0, seq }, stored: None, taken_at: 0 }
+        Head { object: object.into(), version: version.into(), at: Position { stream_created, era: 0, seq }, stored: None, taken_at: 0, gone: false }
     }
 
     #[test]
@@ -455,7 +463,11 @@ mod tests {
         let written = Position { stream_created: Some(100), era: 0, seq: 500 };
         let mut gone = prunable(&heads, "detect:seq/7-ee", written, true);
         gone.sort();
-        assert_eq!(gone, ["detect:seq", "detect:seq/3-cc", "detect:seq/400-bb", "detect:seq/6-dd", "detect:seq/8-ff"]);
+        assert_eq!(
+            gone,
+            ["detect:seq", "detect:seq/3-cc", "detect:seq/400-bb", "detect:seq/6-dd", "detect:seq/8-ff", "detect:seq/9-gg"],
+            "8-ff and 9-gg are of streams made before and after the one it reads"
+        );
         // its own object, whatever it held before, is not deleted
         assert!(prunable(&heads, "detect:seq/400-bb", written, true).iter().all(|o| o != "detect:seq/400-bb"));
         // an unleased unit deletes none: they may be a holder's that runs now
@@ -469,6 +481,10 @@ mod tests {
         let heads = [at("detect:beat/1-aa", "v1", 1_000), at("detect:beat/5-bb", "v2", 1_040), at("detect:beat/50-dd", "v1", 1_031)];
         let written = Position { stream_created: None, era: 0, seq: 0 };
         assert_eq!(prunable(&heads, "detect:beat/50-dd", written, true), ["detect:beat/1-aa", "detect:beat/5-bb"]);
+        // a version that read a stream goes on from its own when it is put
+        // back: a unit that reads none leaves it there
+        let read = [head("detect:beat/2-cc", "v3", Some(100), 40), heads[0].clone()];
+        assert_eq!(prunable(&read, "detect:beat/50-dd", written, true), ["detect:beat/1-aa"]);
     }
 
     #[test]

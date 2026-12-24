@@ -291,16 +291,19 @@ time, so a sequence that was open at the snapshot closes on the event that
 was to close it. One that closed inside the replay window alerts again,
 under the id it had, and the stream drops that copy ([below](#each-alert-once)).
 
-The furthest of the unit's snapshots decides, whichever version of the
-program took it. One of another version is not restored, as the state of one
+The furthest of the unit's snapshots on the stream as it is now decides,
+whichever version of the program took it. One of another version is not
+restored, as the state of one
 program is not the state of another: the unit starts empty after it, and
 each stream that both versions keep state for starts again without what it
 held, counted in `streams_reset` (below). So a rule that is edited, then put
 back as it was, reads nothing again that the edited one read, and raises
 nothing again that it raised. A snapshot whose bytes are gone from the store
 is dropped the same way: said on the log, counted, and the unit starts after
-it. A **stateless** detection (a threshold, a filter) keeps no snapshot and
-resumes at its ack floor, as a flow does.
+it. A unit of timers alone reads no stream: the last snapshot of its own
+version decides, and its schedule goes on from there. A **stateless**
+detection (a threshold, a filter) keeps no snapshot and resumes at its ack
+floor, as a flow does.
 
 **Each event once, in the stream's order.** A unit with state makes its
 consumer again at each start, and the server numbers what it delivers. A
@@ -341,8 +344,11 @@ held after the snapshot, if anything, was never read. A snapshot taken by
 ends before the snapshot's sequence, the consumer starts at the stream's
 end, the unit says so, counts it in `streams_reset`, and takes a snapshot
 there at once; otherwise the consumer resumes after the sequence. The next
-snapshot names the stream. `e2e/detect-remade.sh` makes the stream again
-under a unit and restarts it on the stream untouched.
+snapshot names the stream. A stream put back from a backup keeps the time it
+was first made at: the first start on it reads it from its first message,
+unless a snapshot of that very stream is left, and the next ones go on from
+their snapshot. `e2e/detect-remade.sh` makes the stream again under a unit
+and restarts it on the stream untouched.
 
 A bus server that comes back without its last writes, after a power cut or
 with its files put back from a copy, gives the sequences of the messages it
@@ -435,12 +441,13 @@ each consumer of the unit acked, then deletes all but its own. A runtime
 that stalled past its lease (a pause, a frozen process) wakes to a
 consumer that is gone: it can pull or ack none of the new holder's
 messages. Each holding keeps its snapshot under its own object too, and the
-one that stands furthest on the stream decides of a start, whichever holding
-and version stored it. Of those at one place, one of the unit's own version
-comes first, then the one taken last. A late snapshot from such a runtime
-can make a start replay events, never skip one. Once a holder stored its
-first snapshot, and a renewal says it still holds its key, it deletes those
-that stand no further: a unit that stands still, a timer's alone or one
+one that stands furthest on the stream as it is now decides of a start,
+whichever holding and version stored it. Of those at one place, one of the
+unit's own version comes first, then the one taken last. A late snapshot
+from such a runtime can make a start replay events, never skip one. Once a
+holder stored its first snapshot, and a renewal says it still holds its key,
+it deletes those that stand no further, and those of another stream than the
+one it reads: a unit that stands still, a timer's alone or one
 whose stream is quiet, keeps one. An object of the unit's name that holds no
 snapshot is left aside, and the log says so.
 
