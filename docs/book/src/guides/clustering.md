@@ -84,7 +84,9 @@ made again`, makes it again, and takes the key.
 
 Because every publish is confirmed by JetStream **before** the source acks
 its input, a killed instance loses nothing — the message redelivers to a
-survivor.
+survivor. When the server that leads a stream dies, the stream has no leader
+until another is elected: an emit or an alert for it is tried again until the
+stream has stored it.
 
 - Instance `kill -9` under load: **20 000/20 000, zero loss** — measured at
   two instances and again at **three** (`bench/cluster.sh 3 20000`,

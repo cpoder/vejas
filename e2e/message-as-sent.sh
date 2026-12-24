@@ -11,7 +11,9 @@
 # base64 when they are not text, which the record masks when they hold a
 # credential, and whole when no mask can read them. On the bus, a flow that
 # reads `unreadable` runs a message that is not JSON instead of leaving it to
-# the dead letter queue, and time travel runs such messages too.
+# the dead letter queue, and time travel runs such messages too. A run of an
+# api flow answers once: a second `respond` fails it, and nothing it emitted
+# leaves. A package switched off serves no route.
 #   e2e/message-as-sent.sh                    (needs the nats CLI)
 set -uo pipefail
 cd "$(dirname "$0")/.."
@@ -27,7 +29,22 @@ ko(){ echo "  ✗ $1"; fail=1; }
 
 PORT=4298; URL=nats://127.0.0.1:$PORT; H="http://127.0.0.1:8771"
 ports_free "$PORT" 8771 || exit 1
-mkdir -p "$R/flows"
+mkdir -p "$R/flows" "$R/packages/off/flows"
+echo 'ENABLED = false' > "$R/packages/off/package.vjs"
+cat > "$R/packages/off/flows/refund.vjs" <<'V'
+# flow: refund
+api "POST /refunds"
+respond 202, {}
+V
+cat > "$R/flows/guard.vjs" <<'V'
+# flow: guard
+api "POST /guard"
+if not customer:
+  respond 400, {error: "no customer"}
+end
+emit "vx.mas.guard", {customer: customer}
+respond 201, {}
+V
 cat > "$R/flows/bulk.vjs" <<'V'
 # flow: bulk
 api "POST /bulk"
@@ -129,6 +146,19 @@ A=$(post -X PUT -H 'Content-Type: application/json' -d '{"id":"from-body"}' "$H/
 [ "$A" = '{"body_id":"from-body","id":"from-path"} 200' ] && ok "a path parameter over a body field: $A" || ko "put: $A"
 A=$(post "$H/api/ping")
 [ "$A" = '{"event":null} 200' ] && ok "no body: event is null" || ko "ping: $A"
+
+echo "── a run answers once, and a package switched off serves nothing"
+A=$(post -X POST -d '{}' "$H/api/guard")
+echo "$A" | matches 'this run has answered at line 4 already' && echo "$A" | matches ' 500$' \
+  && ok "a guard without else: $A" || ko "guard: $A"
+# one that passes the guard is stored, and it alone
+A=$(post -X POST -d '{"customer":"acme"}' "$H/api/guard")
+for _ in $(seq 1 50); do grep -q '"customer":"acme"' "$S/bus" && break; sleep 0.1; done
+[ "$A" = '{} 201' ] && [ "$(grep -c 'Received on "vx.mas.guard"' "$S/bus")" = 1 ] \
+  && ok "nothing the failed run emitted left" || ko "guard: $A, bus: $(cat "$S/bus")"
+A=$(post -X POST -d '{}' "$H/api/refunds")
+echo "$A" | matches ' 404$' && ! curl -s "$H/api/openapi.json" | matches '/refunds' \
+  && ok "a package switched off has no route: 404" || ko "refunds: $A"
 
 echo "── a body that is not JSON"
 A=$(post -X POST -d 'not json' "$H/api/bulk")
