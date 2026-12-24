@@ -62,6 +62,27 @@ the promote was made against, the overlay is **evicted loudly** (git wins;
 the promoted content is kept in version history to re-promote) — visible at
 `GET /evictions`. You never get a half-cluster running two meanings.
 
+### What runs is what answers
+
+A promoted version is what every reader of the flow gets, not only its
+consumer: its `api` route and its MCP `tool`, `vejas_run_flow`, the surface,
+the graph, the file and its code view, the preview on its fixture, a
+replayed literal, time travel and the canary. A flow with a `source` and an
+`api` runs one version. `GET /surface` and `GET /topology` say which:
+`"version"` (`revision`, `promoted_at`, `by`), null when the file runs, and
+`"waits"`, a version made from another file, which does not run. The panel
+shows "promoted" beside the flow's name.
+
+Each instance keeps what the version bucket holds, fed by its watch of it.
+While the bus is away it goes on with the versions it had. An instance that
+has not read them yet, started without its bus, does not fall back to the
+files: its `api` routes, and every read above, answer 503 with
+`Retry-After: 1` until the bus answers.
+
+What stays on the file is what belongs to git: `vjs-check`, `vjs-test`, the
+golden cases, and the name of a flow's durable consumer. Without a cluster
+the file is what runs, and no table is kept.
+
 A version is kept under its flow's file path, hashed, so two files never
 share one. Reading a flow's version changes nothing: time travel, the canary
 and the proposal queue read it and leave it. Only the flow evicts it, when it

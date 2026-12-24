@@ -133,6 +133,33 @@ the panel's poll of the queue deleted each new one within seconds. Now:
   ADR-0024 accepted the same cost for its hash change. An older instance
   reads only the old keys, so nothing is promoted while both releases run.
 
+**Amendment (2026-12-24): every reader of a flow gets the source that
+runs.** A version was run by a flow's consumer, and whatever else showed or
+ran the flow read its file. Now:
+
+- Each instance keeps one table of what the bucket holds: for each key, the
+  last write and its revision. The version watch feeds it. It is *known* once
+  the watch has given all the bucket held as it opened, and it stays known:
+  while the bus is away it stays as it was, and the watch that comes back
+  fills it again. A bucket deleted and made again counts its revisions from
+  1, so the watch compares when the bucket was made, every second, and opens
+  again on a new one; the flows that had read a version start again.
+- `versions::effective` gives a flow's file, or in a cluster the version whose
+  parent is that file, and names one made from another file as waiting. The
+  `api` routes and their runs, the flow's MCP tool, shown runs, the surface,
+  the graph, the file, the shape and rules views, the preview, a replayed
+  literal, time travel and the canary read it. An `api` route and its
+  declaration are read from the source that runs.
+- A table that is not known is an error for whoever asks, 503 over HTTP with
+  `Retry-After`. Nobody falls back to the file.
+- A unit's own start, and whoever writes a version, read the bucket itself. A
+  read that fails is an error there: no answer is not "no version". The
+  unit tries again a second later, and nothing is written over a read that
+  failed.
+- git's side stays on the file: `vjs-check`, `vjs-test`, the golden cases,
+  the units found at load and the name of a durable consumer. Without a
+  cluster nothing of this applies.
+
 ### Time-travel and canary are one shadow engine, two traffic sources
 
 Both reuse the ADR-0018 read-only hydration and extend it from a literal to a

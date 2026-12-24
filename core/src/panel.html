@@ -1356,7 +1356,8 @@ async function pageFlow(view, r, hooks) {
   const ctx = makeCtx(f.file, 'flow', {pipeline: (preview && preview.pipeline) || {}, input: preview && preview.fixture ? preview.input : undefined});
   hooks.ctx = ctx;
   const st = stateOf(f.file);
-  let html = `<div class="head"><h1>${esc(shortName(f.name))}</h1>${stateHtml(st)}${f.pkg && f.pkg !== 'default' ? `<span class="tag">package ${esc(f.pkg)}</span>` : ''}
+  const promoted = (unitStatus(f.file) || {}).version ? '<span class="tag">promoted</span>' : '';
+  let html = `<div class="head"><h1>${esc(shortName(f.name))}</h1>${promoted}${stateHtml(st)}${f.pkg && f.pkg !== 'default' ? `<span class="tag">package ${esc(f.pkg)}</span>` : ''}
     <div class="actions"><button class="btn" type="button" data-act="open-code">${icon('code')}Open the code</button></div></div>
     <p class="lede" id="flow-lede">${flowLede(f)}</p>`;
   html += errorHtml(st) + waitHtml(st);
