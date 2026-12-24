@@ -486,7 +486,8 @@ instance.
 When the holder loses its lease while it runs, it feeds nothing more,
 settles what it fed (its alerts and acks), takes its last snapshot, and
 stands by. Its consumer stays, so that the next holder reads where it got
-to; that holder deletes it.
+to; that holder deletes it. When it loses its lease as it starts, before it
+read anything, it deletes the consumer it made.
 
 When the lease bucket is deleted while no runtime holds the unit's key, the
 runtime that stands by says so on its log and makes the bucket again, then
@@ -527,8 +528,9 @@ did, and says so on its log. `e2e/detect-lease.sh` runs two runtimes under
 load through a stop, a `kill -9` and a frozen holder, and
 `e2e/detect-lease-bucket.sh` through a lease bucket made again, a key lost
 while the holder runs, a holder of another version, snapshots that all
-stand at one place, a NATS user that may not list consumers, and an
-object that holds no snapshot.
+stand at one place, a NATS user refused one of the requests above, an
+object that holds no snapshot, a store that lost what it held, and a holder
+whose lease ages out as it starts.
 
 Two units whose names give the same durable (`detect:pkg:x` and
 `detect:pkg_x` both give `detect_pkg_x`) are not loaded when both read the

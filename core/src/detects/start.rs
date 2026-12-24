@@ -474,6 +474,9 @@ pub(super) fn begin(
     // fed again, a duplicate and never a loss.
     if !others.is_empty() {
         if lease.as_ref().is_some_and(|held| !held.fence()) {
+            // The next holder may have listed the unit's consumers before
+            // this one was made: this holding, whose name it has, deletes it.
+            let _ = js.delete_consumer(&stream, &consumer);
             return Ok(None);
         }
         for name in &others {

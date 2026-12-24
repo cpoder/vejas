@@ -4,8 +4,9 @@
 # its key while it runs: it keeps every match, and starts where its readers
 # got to. Then what stands beside it: snapshots that all stand at one place,
 # a NATS user that may not list a stream's consumers, an object of the
-# unit's name that holds no snapshot. A lease's TTL of 2 s throughout, and a
-# nats-server of its own for each phase.
+# unit's name that holds no snapshot, a start that its lease does not
+# outlast. A lease's TTL of 2 s throughout, and a nats-server of its own for
+# each phase.
 #
 #   B1 made again, then a start   the bucket's revisions are raised past 400,
 #                                 then the bucket is deleted under the holder,
@@ -52,6 +53,10 @@
 #                                 the store holds nothing: it runs on, says it
 #                                 and counts it. Its consumer is then the only
 #                                 one of the unit on the stream
+#   B8 a start that comes late    what a holder asks as it starts reaches the
+#                                 server once its lease aged out and another
+#                                 runtime runs the unit: it stands by, and
+#                                 deletes the consumer it made
 #
 #   e2e/detect-lease-bucket.sh        (after cargo build --release --manifest-path core/Cargo.toml)
 #   VEJAS_BIN=path e2e/detect-lease-bucket.sh     another build of the runtime
@@ -73,7 +78,7 @@ AGE=8
 STREAM=TBKT
 WORK="$(mktemp -d)"
 declare -A PID PORT
-NP=""; SUB_PID=""; PUB_PID=""; PH=""; SEEN=""
+NP=""; SUB_PID=""; PUB_PID=""; PROXY_PID=""; PH=""; SEEN=""
 # the unit the helpers below read in /topology; AUTH, user:password on the bus
 UNIT="detect:seq"; AUTH=""
 fail=0
@@ -81,9 +86,9 @@ ok()  { echo "  ✓ $1"; }
 bad() { echo "  ✗ $1"; fail=1; }
 stop_all() {
   for p in "${PID[@]}"; do [ -n "$p" ] && { kill -CONT "$p"; kill -9 "$p"; } 2>/dev/null; done
-  for p in "$PUB_PID" "$SUB_PID" "$NP"; do [ -n "$p" ] && kill "$p" 2>/dev/null; done
+  for p in "$PUB_PID" "$SUB_PID" "$PROXY_PID" "$NP"; do [ -n "$p" ] && kill "$p" 2>/dev/null; done
   wait 2>/dev/null
-  PID=(); PUB_PID=""; SUB_PID=""; NP=""
+  PID=(); PUB_PID=""; SUB_PID=""; PROXY_PID=""; NP=""
 }
 cleanup() { stop_all; rm -rf "$WORK"; }
 trap cleanup EXIT
@@ -295,6 +300,9 @@ print(' '.join(str(eval('c' + ''.join(f'[{k!r}]' for k in f.split('.')))) for f 
 }
 # resets INSTANCE: the losses it counts for UNIT in streams_reset
 resets() { curl -s --max-time 2 "http://127.0.0.1:${PORT[$1]}/metrics" | grep -F "vejas_detect_losses_total{unit=\"$UNIT\",kind=\"streams_reset\"} " | awk '{print $2}'; }
+# the consumers of the sequence's holdings, and whether A's is the only one
+readers() { "$NATS" -s "$URL" consumer ls "$STREAM" 2>/dev/null | grep -o 'detect-seq-[0-9a-f-]*' | sort -u | tr '\n' ' '; }
+only_as() { [ "$(readers)" = "$(consumer A) " ]; }
 # aged_out SEQ: the stream holds nothing at or below SEQ any more
 aged_out() { [ "$(stream_state | cut -d' ' -f1)" -gt "$1" ]; }
 echo "nats-server $("$NATSD" --version 2>/dev/null | grep -o 'v[0-9][0-9.]*'), runtime $BIN"
@@ -565,8 +573,39 @@ again r "the bytes of its snapshots gone" 'its snapshot .* its bytes are gone'
 stop A
 "$NATS" -s "$URL" stream purge OBJ_VEJAS_DETECT_STATE -f > /dev/null 2>&1 || bad "the store could not be purged"
 again s "nothing in its store" 'it read TBKT up to seq [0-9]*, and VEJAS_DETECT_STATE holds no snapshot of it'
-READERS=$("$NATS" -s "$URL" consumer ls "$STREAM" 2>/dev/null | grep -o 'detect-seq-[0-9a-f-]*' | sort -u | tr '\n' ' ')
-[ "$READERS" = "$(consumer A) " ] && ok "its consumer is the only one of the unit" || bad "the unit's consumers are $READERS, it reads $(consumer A)"
+only_as && ok "its consumer is the only one of the unit" || bad "the unit's consumers are $(readers), it reads $(consumer A)"
+
+echo "B8 a start that comes late: its lease aged out meanwhile"
+fresh b8
+# the consumers in the order they are made
+timeout 600 "$NATS" -s "$URL" sub '$JS.EVENT.ADVISORY.CONSUMER.CREATED.>' --raw > "$WORK/b8-made.txt" 2>/dev/null & PUB_PID=$!
+start A
+await 30 runs A || bad "A never ran the sequence: $(status A)"
+pub pair p 20 > /dev/null
+await 20 all_alerted p 20
+stop A
+# B's request for its consumer waits 6 s on its way, and what B sends after
+# it, the renewals of its lease too
+mkdir "$WORK/b8-proxy"
+echo '[{"name": "late", "subject": "$JS.API.CONSUMER.DURABLE.CREATE.*", "contains": "detect:seq", "action": "delay", "secs": 6}]' > "$WORK/b8-proxy/rules.json"
+python3 e2e/nats-proxy.py "$WORK/b8-proxy" "$NATS_PORT" 2> "$WORK/b8-proxy.log" & PROXY_PID=$!
+await 10 test -s "$WORK/b8-proxy/port" || bad "the proxy never said its port: $(tail -3 "$WORK/b8-proxy.log")"
+start B NATS_URL="nats://127.0.0.1:$(cat "$WORK/b8-proxy/port")"
+await 30 test -s "$WORK/b8-proxy/fired" || bad "B asked for no consumer: $(status B), $(field B last_error)"
+LATE=$(grep -o 'detect-seq-[0-9a-f-]*' "$WORK/b8-proxy/fired" | head -1)
+start A
+await 30 runs A || bad "A never took the unit: $(status A), $(field A last_error)"
+last_made() { [ "$(grep -o 'detect-seq-[0-9a-f-]*' "$WORK/b8-made.txt" | tail -1)" = "$1" ]; }
+if await 15 last_made "$LATE"; then
+  ok "B's consumer was made after A took the unit"
+else
+  bad "B's consumer $LATE was not the last made: $(grep -o 'detect-seq-[0-9a-f-]*' "$WORK/b8-made.txt" | tr '\n' ' ')"
+fi
+if await 10 only_as; then ok "B deleted it: A's is the only one of the unit"; else bad "the unit's consumers are $(readers), A reads $(consumer A)"; fi
+is B standby && ok "B stands by" || bad "B is $(status B)"
+pub pair q 20 > /dev/null
+await 20 all_alerted q 20
+alerted q 20 "the pairs after"
 
 if [ "$fail" != 0 ]; then
   for f in "$WORK"/b?-?.log; do echo "--- $(basename "$f")"; grep -E 'detect:|lease' "$f" | grep -v 'renewed late' | tail -10; done
