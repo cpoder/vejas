@@ -103,7 +103,8 @@ pub(crate) fn settle(ran: Vec<Ran>, confirmed: &Result<bus::Answered, String>, u
             if lasting || delivered >= MAX_DELIVERIES {
                 let carried = run.hop.context();
                 let message = msg.delivery().map(|d| d.message());
-                match connectors::to_dlq(unit.js, name, &msg.subject, delivered, &error, &msg.data, unit.version, Some(&carried), message, unit.durable, &msg.envelope()) {
+                let stored = msg.delivery().and_then(|d| d.stored);
+                match connectors::to_dlq(unit.js, &connectors::Died { unit: name, subject: &msg.subject, attempts: delivered, error: &error, payload: &msg.data, version: unit.version, trace: Some(&carried), message, consumer: unit.durable, stored, carried: &msg.envelope() }) {
                     Ok(()) => {
                         dead_lettered = true;
                         metrics::inc_dead_letter(name);
@@ -189,16 +190,19 @@ pub(crate) fn letter_after_panics(
     let refused_before = guard.refusals(seq);
     let written = letter_once(
         unit.js,
-        name,
-        &msg.subject,
-        i64::from(panics),
-        &err,
-        &msg.data,
-        unit.version,
-        Some(&hop.context()),
-        msg.delivery().map(|d| d.message()),
-        unit.durable,
-        &msg.envelope(),
+        &connectors::Died {
+            unit: name,
+            subject: &msg.subject,
+            attempts: i64::from(panics),
+            error: &err,
+            payload: &msg.data,
+            version: unit.version,
+            trace: Some(&hop.context()),
+            message: msg.delivery().map(|d| d.message()),
+            consumer: unit.durable,
+            stored: msg.delivery().and_then(|d| d.stored),
+            carried: &msg.envelope(),
+        },
         &id,
     );
     let (said, recorded) = match &written {

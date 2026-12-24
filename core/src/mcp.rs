@@ -406,7 +406,7 @@ pub(crate) fn mcp_call(root: &Path, registry: &Registry, name: &str, args: &Valu
         }
         "vejas_dlq" => {
             let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(100).min(200) as usize;
-            text(as_shown(json!({"dead_letters": dlq_list(limit)?})).to_string())
+            text(json!({"dead_letters": dlq_list(limit)?}).to_string())
         }
         "vejas_trace" => {
             let found = match (args["trace_id"].as_str(), args["search"].as_str()) {
@@ -424,7 +424,7 @@ pub(crate) fn mcp_call(root: &Path, registry: &Registry, name: &str, args: &Valu
         }
         "vejas_dlq_purge" => {
             dlq_agent_gate()?;
-            text(dlq_purge(&Asked::read(args)?, "mcp")?.to_string())
+            text(dlq_purge(root, &Asked::read(args)?, "mcp")?.to_string())
         }
         other => {
             // flow-as-tool: run the declaring flow on the arguments

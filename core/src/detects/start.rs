@@ -262,7 +262,7 @@ fn pass_unreadable(unit: &Attempt, consumer: &str, stand: &mut Stand, guard: &mu
         if !guard.was_lettered(next.mark) {
             let id = letter_id(name, version, stream, next.mark);
             let headers = vejas_connector::Envelope::default();
-            let stored = letter_once(js, name, &next.subject, 1, &err, &next.payload, version, None, Some(seq), consumer, &headers, &id)
+            let stored = letter_once(js, &connectors::Died { unit: name, subject: &next.subject, attempts: 1, error: &err, payload: &next.payload, version: version, trace: None, message: Some(seq), consumer: consumer, stored: next.mark.stored, carried: &headers }, &id)
                 .map_err(|refusal| format!("stream seq {seq}: {err}, and its dead letter failed: {refusal}"))?;
             if stored {
                 metrics::inc_dead_letter(name);

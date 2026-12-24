@@ -1339,14 +1339,41 @@ fn envelope_of(headers: Option<&HeaderMap>) -> Envelope {
     }
     let (time, time_from_field) =
         envelope::time_of(header(headers, envelope::TIME), header(headers, envelope::TIME_SOURCE));
+    let repeats = repeats_of(headers, &own);
     Envelope {
+        repeats,
         key,
         time_from_field,
         time,
-        id: header(headers, envelope::MSG_ID).map(str::to_string),
+        // a dead letter's replay names the message's own id apart
+        id: match header(headers, envelope::ORIGINAL_ID) {
+            Some(id) => Some(id).filter(|id| !id.is_empty()),
+            None => header(headers, envelope::MSG_ID),
+        }
+        .map(str::to_string),
         implicit: !own.is_empty() && header(headers, envelope::IMPLICIT).is_some_and(|v| v.eq_ignore_ascii_case(IMPLICIT_HEADERS)),
         headers: own,
     }
+}
+
+/// Each value of the names among `own` that the message holds more than once,
+/// when `own` joins all of them.
+fn repeats_of(headers: &HeaderMap, own: &[(String, String)]) -> Vec<(String, String)> {
+    let mut repeats = Vec::new();
+    if headers.iter().all(|(_, values)| values.len() < 2) {
+        return repeats;
+    }
+    for (name, joined) in own {
+        let values: Vec<&str> = headers
+            .iter()
+            .filter(|(n, _)| AsRef::<str>::as_ref(*n) == name)
+            .flat_map(|(_, values)| values.iter().map(|v| v.as_str()))
+            .collect();
+        if values.len() > 1 && values.join(", ") == *joined {
+            repeats.extend(values.iter().map(|v| (name.clone(), v.to_string())));
+        }
+    }
+    repeats
 }
 
 /// What headers add to a message on the wire: the `NATS/1.0` line, each
@@ -2103,9 +2130,20 @@ impl JetStream {
         trace: &impl TraceContext,
         envelope: &Envelope,
     ) -> Result<u64, String> {
+        self.publish_answered(subject, payload, trace, envelope).map(|stored| stored.sequence)
+    }
+
+    /// The same, and whether the stream took it for a copy of one it holds.
+    pub fn publish_answered(
+        &self,
+        subject: &str,
+        payload: impl AsRef<[u8]>,
+        trace: &impl TraceContext,
+        envelope: &Envelope,
+    ) -> Result<Stored, String> {
         let bytes = Bytes::copy_from_slice(payload.as_ref());
         let headers = envelope_headers(envelope, Some(trace), bytes.len(), self.max_payload())?;
-        self.store(subject, headers, bytes)
+        self.store_answered(subject, headers, bytes).map_err(|e| e.to_string())
     }
 
     /// The same with no trace: what a standalone connector lets in, with the
@@ -2157,13 +2195,16 @@ impl JetStream {
         unit: &str,
         replay_of: Option<u64>,
     ) -> Result<u64, String> {
-        self.publish_replay_with(subject, payload, trace, unit, replay_of, &Envelope::default())
+        self.replay(subject, payload.as_ref(), trace, unit, replay_of, &Envelope::default(), None).map(|stored| stored.sequence)
     }
 
     /// The same, sending back the key, headers and time the message came with
     /// (ADR-0042, point 5): the second chance runs on the message as it came.
     /// The trace and the message that died give way first; the unit, the
-    /// envelope and the payload are the replay.
+    /// envelope and the payload are the replay. It is published under
+    /// `letter_id`, so that the stream keeps one copy of two replays, and the
+    /// message's own id goes beside, under [`envelope::ORIGINAL_ID`].
+    #[allow(clippy::too_many_arguments)]
     pub fn publish_replay_with(
         &self,
         subject: &str,
@@ -2172,15 +2213,36 @@ impl JetStream {
         unit: &str,
         replay_of: Option<u64>,
         envelope: &Envelope,
-    ) -> Result<u64, String> {
-        let bytes = Bytes::copy_from_slice(payload.as_ref());
+        letter_id: &str,
+    ) -> Result<Stored, String> {
+        self.replay(subject, payload.as_ref(), trace, unit, replay_of, envelope, Some(letter_id))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn replay(
+        &self,
+        subject: &str,
+        payload: &[u8],
+        trace: &dyn TraceContext,
+        unit: &str,
+        replay_of: Option<u64>,
+        envelope: &Envelope,
+        letter_id: Option<&str>,
+    ) -> Result<Stored, String> {
+        let bytes = Bytes::copy_from_slice(payload);
         let limit = self.max_payload();
         let mut headers = trace_headers(trace);
         headers.insert(REPLAY_FOR, unit);
         if let Some(seq) = replay_of {
             headers.insert(REPLAY_OF, seq.to_string().as_str());
         }
-        let own = envelope_headers(envelope, None, 0, usize::MAX)?.unwrap_or_default();
+        let mut sent = envelope.clone();
+        let original = letter_id.map(|letter| sent.id.replace(letter.to_string()));
+        let mut own = envelope_headers(&sent, None, 0, usize::MAX)?.unwrap_or_default();
+        if let Some(id) = original {
+            const ORIGINAL_ID: HeaderName = HeaderName::from_static(envelope::ORIGINAL_ID);
+            own.insert(ORIGINAL_ID, id.unwrap_or_default().as_str());
+        }
         // appended: each value of a name set twice goes back
         let merge = |headers: &mut HeaderMap| {
             for (name, values) in own.iter() {
@@ -2198,7 +2260,7 @@ impl JetStream {
                 return Err(format!("a replay for {unit} would pass the server's limit"));
             }
         }
-        self.store(subject, Some(headers), bytes)
+        self.store_answered(subject, Some(headers), bytes).map_err(|e| e.to_string())
     }
 
     fn store(&self, subject: &str, headers: Option<HeaderMap>, bytes: Bytes) -> Result<u64, String> {
@@ -3348,12 +3410,20 @@ async fn in_time<F: Future>(next: F) -> Result<F::Output, String> {
 /// Base64 with the URL alphabet, padded: how a bucket writes an object's
 /// name in the subject of its description.
 fn base64_url(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    base64_with(b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_", bytes)
+}
+
+/// Base64, padded: how a dead letter holds bytes that are not text.
+pub(crate) fn base64(bytes: &[u8]) -> String {
+    base64_with(b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/", bytes)
+}
+
+fn base64_with(alphabet: &[u8; 64], bytes: &[u8]) -> String {
     let mut text = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for three in bytes.chunks(3) {
         let bits = (0..3).fold(0u32, |bits, i| bits << 8 | u32::from(three.get(i).copied().unwrap_or(0)));
         for i in 0..4 {
-            text.push(if i <= three.len() { ALPHABET[(bits >> (18 - 6 * i) & 63) as usize] as char } else { '=' });
+            text.push(if i <= three.len() { alphabet[(bits >> (18 - 6 * i) & 63) as usize] as char } else { '=' });
         }
     }
     text
@@ -4235,6 +4305,7 @@ pub(crate) mod live {
         let puller = js.pull_durable("T", "e", Some("t.e")).unwrap();
         let tp = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
         let sent = Envelope {
+            repeats: Vec::new(),
             key: Some("customer-7".into()),
             headers: vec![("eventType".into(), "order.accepted".into()), ("x-correlation-id".into(), "c-1".into())],
             time: Some(1_795_774_500_123),
@@ -4303,6 +4374,7 @@ pub(crate) mod live {
         let tp = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
         // headers a source let in stay its own on the replay (`implicit`)
         let carried = Envelope {
+            repeats: Vec::new(),
             key: Some("k".into()),
             headers: vec![("h".into(), "v".into()), ("h".into(), "w".into())],
             time: Some(5),
@@ -4310,16 +4382,46 @@ pub(crate) mod live {
             implicit: true,
             time_from_field: true,
         };
-        js.publish_replay_with("t.in", "event", &Carried(tp, None), "flow:r", Some(3), &carried).unwrap();
+        js.publish_replay_with("t.in", "event", &Carried(tp, None), "flow:r", Some(3), &carried, "dlq:T:1:0").unwrap();
         let mut got: Vec<Message> = Vec::new();
         let start = Instant::now();
         while got.is_empty() && start.elapsed() < Duration::from_secs(5) {
             got.extend(puller.round().unwrap());
         }
         // both values of the name set twice went back, and read joined
-        assert_eq!(got[0].envelope(), Envelope { headers: vec![("h".into(), "v, w".into())], ..carried });
+        let joined = vec![("h".into(), "v, w".into())];
+        assert_eq!(got[0].envelope(), Envelope { headers: joined, repeats: carried.headers.clone(), ..carried });
         assert_eq!(got[0].replay_for(), Some("flow:r"));
         assert_eq!(got[0].delivery().unwrap().replay_of, Some(3));
+    }
+
+    #[test]
+    #[ignore]
+    fn a_replay_keeps_the_id_and_the_stream_keeps_one_of_two() {
+        let server = Server::start();
+        let js = connect(&server.url()).unwrap().jetstream();
+        js.add_stream(&StreamConfig { name: "T".into(), subjects: vec!["t.>".into()], ..Default::default() }).unwrap();
+        js.create_pull_consumer("T", "r", &["t.in".to_string()], Duration::ZERO, None).unwrap();
+        let puller = js.pull_durable("T", "r", Some("t.in")).unwrap();
+        let trace = Carried("00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01", None);
+        // one that came with an id, one that came with none
+        let came = Envelope { id: Some("ext-2".into()), ..Envelope::default() };
+        let send = |envelope: &Envelope, letter: &str| {
+            js.publish_replay_with("t.in", "event", &trace, "flow:r", Some(1), envelope, letter).unwrap()
+        };
+        assert!(!send(&came, "dlq:T:1:0").duplicate);
+        assert!(send(&came, "dlq:T:1:0").duplicate, "a second replay of the letter");
+        assert!(!send(&Envelope::default(), "dlq:T:2:0").duplicate);
+        let mut got: Vec<Message> = Vec::new();
+        let start = Instant::now();
+        while got.len() < 2 && start.elapsed() < Duration::from_secs(5) {
+            got.extend(puller.round().unwrap());
+        }
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].envelope().id.as_deref(), Some("ext-2"));
+        assert_eq!(got[0].header(envelope::MSG_ID), Some("dlq:T:1:0"));
+        assert_eq!(got[1].envelope().id, None);
+        assert!(got[0].envelope().headers.is_empty(), "the runtime's header is no header of the message");
     }
 
     #[test]

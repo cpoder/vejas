@@ -525,7 +525,7 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
             respond(request, 200, json!({"dead_letters": []}).to_string(), "application/json")
         }
         (tiny_http::Method::Get, "/dlq") => match dlq_list(if public::on() { public::DEAD_LETTERS_SHOWN } else { 200 }) {
-            Ok(l) => respond(request, 200, as_shown(json!({"dead_letters": l})).to_string(), "application/json"),
+            Ok(l) => respond(request, 200, json!({"dead_letters": l}).to_string(), "application/json"),
             Err(e) => respond(request, 500, e, "text/plain"),
         },
         (tiny_http::Method::Post, "/dlq/replay") => {
@@ -562,7 +562,7 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
                 Ok(asked) => asked,
                 Err(why) => return respond(request, 400, why, "text/plain"),
             };
-            match dlq_purge(&asked, &actor) {
+            match dlq_purge(&root, &asked, &actor) {
                 Ok(v) => respond(request, 200, v.to_string(), "application/json"),
                 Err(e) => respond(request, 422, e, "text/plain"),
             }

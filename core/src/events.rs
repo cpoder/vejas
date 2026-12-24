@@ -103,8 +103,9 @@ pub(crate) fn as_shown_with(mut v: Value, scrub: &record::Shown) -> Value {
     fn walk(v: &mut Value, scrub: &record::Shown) {
         match v {
             Value::Object(o) => {
-                // a dead letter whose payload was cut to fit it
-                let cut = o.get("cut") == Some(&Value::Bool(true));
+                // a dead letter whose text was cut to fit it: `cut`, or beside
+                // bytes that are kept whole
+                let cut = o.get("cut") == Some(&Value::Bool(true)) || o.contains_key("payload_base64");
                 for (k, x) in o.iter_mut() {
                     match (k.as_str(), &mut *x) {
                         // the start of a longer text: a hop's payload, a sink's answer
@@ -114,6 +115,8 @@ pub(crate) fn as_shown_with(mut v: Value, scrub: &record::Shown) -> Value {
                         ("error" | "last_error" | "detail" | "not_recorded", Value::String(s)) => *s = scrub.error(s),
                         // where it went: a subject can carry a value of the event
                         ("subject" | "original_subject", Value::String(s)) => *s = scrub.text(s, false),
+                        // the caller's own words about its trace, a header
+                        ("tracestate", Value::String(s)) => *s = if public::on() { String::new() } else { scrub.text(s, false) },
                         // what went through: a dead letter's payload, as the
                         // record keeps a payload; an emitted event's, whole
                         ("payload", Value::String(s)) => *s = scrub.payload(s, cut),

@@ -72,7 +72,7 @@ impl Letters {
         while let Some((&mark, kept)) = self.kept.first_key_value() {
             let id = letter_id(name, version, stream, mark);
             let (attempts, message) = kept.msg.delivery().map_or((1, None), |d| (d.delivered, Some(d.message())));
-            let stored = match letter_once(js, name, &kept.msg.subject, attempts, &kept.err, &kept.msg.data, version, Some(&kept.carried), message, &begun.consumer, &kept.msg.envelope(), &id) {
+            let stored = match letter_once(js, &connectors::Died { unit: name, subject: &kept.msg.subject, attempts: attempts, error: &kept.err, payload: &kept.msg.data, version: version, trace: Some(&kept.carried), message: message, consumer: &begun.consumer, stored: kept.msg.delivery().and_then(|d| d.stored), carried: &kept.msg.envelope() }, &id) {
                 Ok(stored) => stored,
                 Err(refusal) => {
                     self.put_off();
