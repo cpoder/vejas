@@ -3,6 +3,22 @@
 use super::*;
 use vejas_connector::names::{self, Record};
 
+/// The answer to what could not be read of what runs: `code` with why, and
+/// for a cluster whose versions are not read yet, 503, to be asked again in a
+/// second (ADR-0021).
+pub(crate) fn failed(request: tiny_http::Request, code: u16, why: String) {
+    if why != versions::NOT_READ {
+        return respond(request, code, why, "text/plain");
+    }
+    let header = |name: &[u8], value: &[u8]| tiny_http::Header::from_bytes(name, value).unwrap();
+    let _ = request.respond(
+        tiny_http::Response::from_string(json!({"error": why}).to_string())
+            .with_status_code(503)
+            .with_header(header(b"Content-Type", b"application/json"))
+            .with_header(header(b"Retry-After", b"1")),
+    );
+}
+
 pub(crate) fn respond(request: tiny_http::Request, code: u16, body: String, ctype: &str) {
     let header = tiny_http::Header::from_bytes(&b"Content-Type"[..], ctype.as_bytes()).unwrap();
     let _ = request.respond(
@@ -291,19 +307,23 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
     let actor = header_actor(&request, "panel");
     // ── HTTP API surface: flows declared `api "VERB /path"`, served under /api/ ──
     if path_only == "/api/openapi.json" {
-        return respond(request, 200, openapi_json(&root).to_string(), "application/json");
+        return match openapi_json(&root) {
+            Ok(doc) => respond(request, 200, doc.to_string(), "application/json"),
+            Err(why) => failed(request, 500, why),
+        };
     }
     if let Some(rel) = path_only.strip_prefix("/api/") {
         let m = method_str(&method);
         return match match_api_route(&root, &m, rel) {
-            Some((file, params)) => {
+            Err(why) => failed(request, 500, why),
+            Ok(Some((file, params, flow))) => {
                 // Finding A (volet-2, +A'/A''): a read-method route that writes the
                 // bus — via emit OR a service invoke — is a mutation; gate it. A
                 // pure read-only flow (no emit, no invoke) stays open, as does a
                 // writing read once authorized.
                 if let Some(tok) = &wtoken {
                     if is_read_method(&method)
-                        && flow_writes_bus(&root, &file)
+                        && flow.prog.as_ref().is_ok_and(|prog| prog.writes_bus())
                         && !bearer_authorized(&request, tok)
                     {
                         return respond(
@@ -333,10 +353,10 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
                 };
                 let call = ApiCall { body, params, headers, request: given };
                 let incoming = request_trace(&request);
-                let (code, out) = run_api_flow(&root, &file, call, &m, incoming);
+                let (code, out) = run_api_flow(&root, &file, &flow, call, &m, incoming);
                 respond(request, code, out, "application/json")
             }
-            None => respond(
+            Ok(None) => respond(
                 request,
                 404,
                 json!({"error": "no API route", "method": m, "path": format!("/{rel}")}).to_string(),
@@ -477,17 +497,18 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
         (tiny_http::Method::Get, "/topology") => respond(
             request,
             200,
-            shown_paths(&root, as_shown(topology_json(&registry))).to_string(),
+            shown_paths(&root, as_shown(topology_json(&registry, &root))).to_string(),
             "application/json",
         ),
-        (tiny_http::Method::Get, "/graph") => respond(
-            request,
-            200,
-            shown_paths(&root, graph_json(&root)).to_string(),
-            "application/json",
-        ),
+        (tiny_http::Method::Get, "/graph") => match graph_json(&root) {
+            Ok(graph) => respond(request, 200, shown_paths(&root, graph).to_string(), "application/json"),
+            Err(why) => failed(request, 500, why),
+        },
         (tiny_http::Method::Get, "/surface") => {
-            let surface = surface_json(&root);
+            let surface = match surface_json(&root) {
+                Ok(surface) => surface,
+                Err(why) => return failed(request, 500, why),
+            };
             // A public page is shown the literals masked here, by the record's
             // masks (ADR-0017), never by the browser alone (ADR-0041).
             let surface = if public::on() { shown_paths(&root, record::shown().json(&surface)) } else { surface };
@@ -640,7 +661,7 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
             };
             match preview_json(&root, &file) {
                 Ok(json) => respond(request, 200, json, "application/json"),
-                Err(err) => respond(request, 500, err, "text/plain"),
+                Err(err) => failed(request, 500, err),
             }
         }
         (tiny_http::Method::Get, "/rules") => {
@@ -649,7 +670,7 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
             };
             match rules_json(&root, &file) {
                 Ok(json) => respond(request, 200, json, "application/json"),
-                Err(err) => respond(request, 500, err, "text/plain"),
+                Err(err) => failed(request, 500, err),
             }
         }
         (tiny_http::Method::Get, "/shape") => {
@@ -658,21 +679,21 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
             };
             match shape_json(&root, &file) {
                 Ok(json) => respond(request, 200, json, "application/json"),
-                Err(err) => respond(request, 500, err, "text/plain"),
+                Err(err) => failed(request, 500, err),
             }
         }
         (tiny_http::Method::Get, "/file") => {
             let Some(p) = qparam(&url, "path").and_then(|p| guard_path(&root, &p)) else {
                 return respond(request, 400, "path not allowed".into(), "text/plain");
             };
-            match fs::read_to_string(&p) {
+            match shown_source(&root, &p) {
                 Ok(content) => respond(
                     request,
                     200,
                     shown_paths(&root, json!({"path": p.display().to_string(), "content": content})).to_string(),
                     "application/json",
                 ),
-                Err(e) => respond(request, 404, e.to_string(), "text/plain"),
+                Err(e) => failed(request, 404, e),
             }
         }
         (tiny_http::Method::Post, "/file/set") => {
@@ -817,39 +838,9 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
             let name = body["name"].as_str().unwrap_or("").to_string();
             let key = body["key"].as_str().unwrap_or("-").to_string();
             let value = body["value"].clone();
-            // In a cluster, a promote is a cluster-wide VERSION, not a local write.
-            if cluster::clustered() {
-                return match promote_version(&root, &file, &name, &key, &value, &actor) {
-                    Ok(out) => respond(request, 200, out.to_string(), "application/json"),
-                    Err(Refused(code, e)) => respond(request, code, e, "text/plain"),
-                };
-            }
-            let Some(p) = guard_path(&root, &file) else {
-                return respond(request, 400, "path not allowed".into(), "text/plain");
-            };
-            let src = match fs::read_to_string(&p) {
-                Ok(s) => s,
-                Err(e) => return respond(request, 500, e.to_string(), "text/plain"),
-            };
-            let before = vjs::get_literal(&src, &name, &key).unwrap_or(Value::Null);
-            match vjs::set_literal(&src, &name, &key, &value) {
-                Ok(new_src) => {
-                    if let Err(e) = code_within("the patched flow", &new_src) {
-                        return respond(request, 422, e, "text/plain");
-                    }
-                    if let Err(e) = fs::write(&p, new_src) {
-                        return respond(request, 500, e.to_string(), "text/plain");
-                    }
-                    record_promote(&root, &file, &name, &key, &before, &value, &actor);
-                    let _ = reload(&registry, &root);
-                    respond(
-                        request,
-                        200,
-                        json!({"ok": true, "file": file, "name": name, "key": key}).to_string(),
-                        "application/json",
-                    )
-                }
-                Err(e) => respond(request, 422, e, "text/plain"),
+            match set_literal_now(&registry, &root, &file, &name, &key, &value, &actor) {
+                Ok(out) => respond(request, 200, out.to_string(), "application/json"),
+                Err(Refused(code, e)) => respond(request, code, e, "text/plain"),
             }
         }
         (tiny_http::Method::Post, "/surface/rollback") => {

@@ -8,9 +8,20 @@ use super::*;
 /// subject}`), else an empty one, never the input's field of that name.
 pub(crate) fn run_flow_on_input(root: &Path, file: &str, input: &Value, envelope: Option<&Value>) -> Result<Vec<Value>, String> {
     let path = guard_path(root, file).ok_or("path not allowed")?;
-    let src = fs::read_to_string(&path).map_err(|e| e.to_string())?;
-    let prog = vjs::parse(&src)?;
-    let mut engine = vjs::Engine::shadow(root.to_path_buf(), pkg_of_path(&path));
+    let flow = versions::running(root, &path)?;
+    shown_emits(root, &path, &flow, input, envelope)
+}
+
+/// A shown run of the source `flow` of the file at `path`: what it would emit.
+pub(crate) fn shown_emits(
+    root: &Path,
+    path: &Path,
+    flow: &versions::Running,
+    input: &Value,
+    envelope: Option<&Value>,
+) -> Result<Vec<Value>, String> {
+    let prog = flow.prog.clone()?;
+    let mut engine = vjs::Engine::shadow(root.to_path_buf(), pkg_of_path(path));
     let ctx = vjs::run_with(&prog, input, envelope_given(&prog, envelope, true), &mut engine)?;
     Ok(ctx.shown_emits())
 }
@@ -39,6 +50,8 @@ pub(crate) struct ApiRoute {
     takes_unreadable: bool,
     /// The headers it names in `API_HEADERS`, as written.
     headers: Vec<String>,
+    /// The source that runs, which declared the route and runs its requests.
+    flow: Arc<versions::Running>,
 }
 
 /// Parse an `api` spec ("POST /orders", "GET /orders/{id}") into (method, segs).
@@ -61,18 +74,20 @@ pub(crate) fn parse_api_spec(spec: &str) -> Option<(String, Vec<Seg>)> {
     Some((method, segs))
 }
 
-/// Every flow that declares `api "..."`, as routes. A flow not loaded, as
-/// it reads the durable consumer of another (`durable_clashes`), serves
-/// none.
-pub(crate) fn api_routes(root: &Path) -> Vec<ApiRoute> {
+/// Every flow that declares `api "..."`, as routes, read from the source
+/// that runs. A flow not loaded, as it reads the durable consumer of another
+/// (`durable_clashes`), serves none. An error in a cluster whose versions are
+/// not read yet.
+pub(crate) fn api_routes(root: &Path) -> Result<Vec<ApiRoute>, String> {
+    versions::answers()?;
     let mut out = Vec::new();
     let refused = not_loaded(root);
     for (path, _pkg) in vjs_files(root) {
         if refused.contains(&path) {
             continue;
         }
-        let Ok(src) = fs::read_to_string(&path) else { continue };
-        let Ok(prog) = vjs::parse(&src) else { continue };
+        let Ok(flow) = versions::running(root, &path) else { continue };
+        let Ok(prog) = &flow.prog else { continue };
         let Some(spec) = prog.api.clone() else { continue };
         let Some((method, segs)) = parse_api_spec(&spec) else { continue };
         let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
@@ -86,10 +101,11 @@ pub(crate) fn api_routes(root: &Path) -> Vec<ApiRoute> {
             req_schema: literal("API_REQUEST"),
             resp_schema: literal("API_RESPONSE"),
             takes_unreadable: prog.reads_var("unreadable"),
-            headers: api_headers_wanted(&prog),
+            headers: api_headers_wanted(prog),
+            flow: flow.clone(),
         });
     }
-    out
+    Ok(out)
 }
 
 /// Turn a `{field: "type"}` literal into a JSON-Schema object. Unknown types → string.
@@ -123,17 +139,21 @@ pub(crate) fn json_schema_from_literal(v: &Value) -> Value {
     }
 }
 
+/// A request's route: its flow's file, its path parameters, and the source
+/// that runs it.
+pub(crate) type ApiMatch = (String, Vec<(String, String)>, Arc<versions::Running>);
+
 /// Match a request (method, path under /api/) to a route; capture path params.
 /// A segment is percent-decoded once the path is split, so an encoded `/`
 /// stays inside its parameter: `/orders/a%20b%2Fc` gives `id` = `a b/c`.
-pub(crate) fn match_api_route(root: &Path, method: &str, rel: &str) -> Option<(String, Vec<(String, String)>)> {
+pub(crate) fn match_api_route(root: &Path, method: &str, rel: &str) -> Result<Option<ApiMatch>, String> {
     let parts: Vec<String> = rel
         .trim_matches('/')
         .split('/')
         .filter(|s| !s.is_empty())
         .map(metrics::percent_decode)
         .collect();
-    for r in api_routes(root) {
+    for r in api_routes(root)? {
         if r.method != method || r.segs.len() != parts.len() {
             continue;
         }
@@ -151,10 +171,10 @@ pub(crate) fn match_api_route(root: &Path, method: &str, rel: &str) -> Option<(S
             }
         }
         if ok {
-            return Some((r.file, params));
+            return Ok(Some((r.file, params, r.flow)));
         }
     }
-    None
+    Ok(None)
 }
 
 pub(crate) fn method_str(m: &tiny_http::Method) -> String {
@@ -277,21 +297,6 @@ pub(crate) fn request_trace(request: &tiny_http::Request) -> Option<trace::Conte
     trace::Context::parse(header(trace::TRACEPARENT)?, header(trace::TRACESTATE))
 }
 
-/// Run an API flow on the request event; map its `respond` to (status, body).
-/// Does the /api flow at `file` write to the bus (an `emit`, or an `invoke` of a
-/// service that may emit)? Used to gate read-method routes that write (Finding A,
-/// volet-2). Uses the full AST visitor `Program::writes_bus` — NOT `emit_subjects`
-/// or `invokes`, which list only statically resolvable targets and so miss a
-/// dynamic emit subject (A') or an `invoke` nested in a subexpression (A''); either
-/// gap let a read-method flow publish to the bus unauthenticated.
-pub(crate) fn flow_writes_bus(root: &Path, file: &str) -> bool {
-    guard_path(root, file)
-        .and_then(|p| fs::read_to_string(p).ok())
-        .and_then(|src| vjs::parse(&src).ok())
-        .map(|prog| prog.writes_bus())
-        .unwrap_or(false)
-}
-
 /// What an `api` flow is given (ADR-0039): the body as it came, the path's
 /// parameters, and `request`, the request they came in, whose `headers` are
 /// read from the request's once the flow says which it wants
@@ -359,9 +364,12 @@ impl Drop for HeldMarks<'_> {
     }
 }
 
+/// Run an API flow on the request event; map its `respond` to (status, body).
+/// `flow` is the source its route was read from (`match_api_route`).
 pub(crate) fn run_api_flow(
     root: &Path,
     file: &str,
+    flow: &versions::Running,
     call: ApiCall,
     method: &str,
     incoming: Option<trace::Context>,
@@ -389,9 +397,8 @@ pub(crate) fn run_api_flow(
     let mut refused = false;
     let result = (|| -> Result<vjs::Ctx, String> {
         let path = path.as_deref().ok_or("path not allowed")?;
-        let src = fs::read_to_string(path).map_err(|e| e.to_string())?;
-        version = versions::hash_content(&src);
-        let prog = vjs::parse(&src)?;
+        version = versions::hash_content(&flow.src);
+        let prog = flow.prog.clone()?;
         // A flow refused at load does not run (ADR-0043, point 3): its
         // supervisor says so in the topology, and its route answers 503
         // with the reason, as the bus flow takes no message.
@@ -552,9 +559,9 @@ pub(crate) fn run_api_flow(
 }
 
 /// The OpenAPI 3.0 document for every `api` flow. Info configurable via env.
-pub(crate) fn openapi_json(root: &Path) -> Value {
+pub(crate) fn openapi_json(root: &Path) -> Result<Value, String> {
     let mut paths = serde_json::Map::new();
-    for r in api_routes(root) {
+    for r in api_routes(root)? {
         let path_str = format!(
             "/{}",
             r.segs
@@ -632,7 +639,7 @@ pub(crate) fn openapi_json(root: &Path) -> Value {
         let entry = paths.entry(path_str).or_insert_with(|| json!({}));
         entry[r.method.to_ascii_lowercase()] = op;
     }
-    json!({
+    Ok(json!({
         "openapi": "3.0.3",
         "info": {
             "title": env::var("VEJAS_API_TITLE").unwrap_or_else(|_| "Vejas API".into()),
@@ -641,5 +648,5 @@ pub(crate) fn openapi_json(root: &Path) -> Value {
         },
         "servers": [{"url": "/api"}],
         "paths": paths,
-    })
+    }))
 }

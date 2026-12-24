@@ -10,7 +10,16 @@ use super::*;
 /// name comes from its file, `flow_<file>` or `flow_<package>_<file>`. It is
 /// what clients take, `[A-Za-z0-9_-]` and 64 characters at most, and unique
 /// even to a client that ignores case: a name two files give is no tool.
-pub(crate) fn flow_tools(root: &Path) -> (Vec<(String, String, String)>, BTreeMap<String, String>) {
+pub(crate) fn flow_tools(root: &Path) -> Result<Tools, String> {
+    versions::answers()?;
+    Ok(tools_in(root, |path| versions::running(root, path)))
+}
+
+/// The tools served, and the names refused with why.
+pub(crate) type Tools = (Vec<(String, String, String)>, BTreeMap<String, String>);
+
+/// `flow_tools` of the sources `read` gives.
+pub(crate) fn tools_in(root: &Path, read: impl Fn(&Path) -> Result<Arc<versions::Running>, String>) -> Tools {
     let mut enabled: HashMap<PathBuf, bool> = HashMap::new();
     let mut refused = BTreeMap::new();
     // by the name as a client that ignores case reads it
@@ -26,9 +35,9 @@ pub(crate) fn flow_tools(root: &Path) -> (Vec<(String, String, String)>, BTreeMa
         if unit_root != root && !*enabled.entry(unit_root.clone()).or_insert_with(|| package_enabled(&unit_root)) {
             continue;
         }
-        let Ok(src) = fs::read_to_string(&path) else { continue };
-        let Ok(prog) = vjs::parse(&src) else { continue };
-        let Some(desc) = prog.tool else { continue };
+        let Ok(flow) = read(&path) else { continue };
+        let Ok(prog) = &flow.prog else { continue };
+        let Some(desc) = prog.tool.clone() else { continue };
         let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
         let name = if pkg == "default" {
             format!("flow_{stem}")
@@ -84,8 +93,8 @@ pub(crate) fn tool_name_refusal(root: &Path, name: &str, file: &str) -> Option<S
 
 /// The tools flows and services declare and the runtime serves, as (name,
 /// file, description).
-pub(crate) fn tool_flows(root: &Path) -> Vec<(String, String, String)> {
-    flow_tools(root).0
+pub(crate) fn tool_flows(root: &Path) -> Result<Vec<(String, String, String)>, String> {
+    Ok(flow_tools(root)?.0)
 }
 
 /// Why a tool name more than one file gives, as (name, file, description),
@@ -111,7 +120,7 @@ pub(crate) fn tool_collision(root: &Path, given: &[(String, String, String)]) ->
 /// The file of the flow tool `name`, None when no file the runtime runs
 /// declares it. A name refused is refused here too, with why.
 pub(crate) fn flow_tool_file(root: &Path, name: &str) -> Result<Option<String>, String> {
-    let (tools, refused) = flow_tools(root);
+    let (tools, refused) = flow_tools(root)?;
     if let Some(why) = refused.get(name) {
         return Err(why.clone());
     }
@@ -121,20 +130,20 @@ pub(crate) fn flow_tool_file(root: &Path, name: &str) -> Result<Option<String>, 
 /// The tools `/mcp` lists. In governed mode the list is the agent's door: the
 /// built-in tools `AGENT_DOOR` serves, and the tools flows declare (ADR-0045
 /// point 7).
-pub(crate) fn mcp_tools(root: &Path, governed: bool) -> Value {
+pub(crate) fn mcp_tools(root: &Path, governed: bool) -> Result<Value, String> {
     let mut tools: Vec<Value> = builtin_tools(agent_available())
         .into_iter()
         .filter(|t| !governed || t["name"].as_str().and_then(agent_door) == Some(AgentDoor::Serves))
         .collect();
     // flow-as-tool: dynamic tools declared by `tool "..."` in a flow/service
-    for (name, _file, desc) in tool_flows(root) {
+    for (name, _file, desc) in tool_flows(root)? {
         tools.push(json!({
             "name": name,
             "description": desc,
             "inputSchema": {"type": "object", "description": "the input event for this flow"},
         }));
     }
-    Value::Array(tools)
+    Ok(Value::Array(tools))
 }
 
 /// The tools the runtime itself serves over MCP. `with_agent` adds those that
@@ -210,13 +219,13 @@ pub(crate) fn mcp_tool_door(root: &Path, name: &str) -> Result<Option<String>, S
 pub(crate) fn mcp_call(root: &Path, registry: &Registry, name: &str, args: &Value, flow_file: Option<String>) -> Result<Value, String> {
     let text = |v: String| Ok(json!({"content": [{"type": "text", "text": v}]}));
     match name {
-        "vejas_topology" => text(as_shown(topology_json(registry)).to_string()),
-        "vejas_graph" => text(graph_json(root).to_string()),
-        "vejas_surface" => text(surface_json(root).to_string()),
+        "vejas_topology" => text(as_shown(topology_json(registry, root)).to_string()),
+        "vejas_graph" => text(graph_json(root)?.to_string()),
+        "vejas_surface" => text(surface_json(root)?.to_string()),
         "vejas_read" => {
             let p = args["path"].as_str().ok_or("path required")?;
             let path = guard_path(root, p).ok_or("path not allowed")?;
-            text(fs::read_to_string(&path).map_err(|e| e.to_string())?)
+            text(shown_source(root, &path)?)
         }
         "vejas_language" => text(LANGUAGE_VJS.to_string()),
         "vejas_vpl_check" => {
@@ -253,19 +262,8 @@ pub(crate) fn mcp_call(root: &Path, registry: &Registry, name: &str, args: &Valu
             let file = args["file"].as_str().ok_or("file required")?;
             let lname = args["name"].as_str().ok_or("name required")?;
             let key = args["key"].as_str().unwrap_or("-");
-            // In a cluster a promote is a version (fans out), not a local write.
-            if cluster::clustered() {
-                return text(promote_version(root, file, lname, key, &args["value"], "mcp")?.to_string());
-            }
-            let path = guard_path(root, file).ok_or("path not allowed")?;
-            let src = fs::read_to_string(&path).map_err(|e| e.to_string())?;
-            let before = vjs::get_literal(&src, lname, key).unwrap_or(Value::Null);
-            let new_src = vjs::set_literal(&src, lname, key, &args["value"])?;
-            code_within("the patched flow", &new_src)?;
-            fs::write(&path, new_src).map_err(|e| e.to_string())?;
-            record_promote(root, file, lname, key, &before, &args["value"], "mcp");
-            let _ = reload(registry, root);
-            text(json!({"ok": true}).to_string())
+            let out = set_literal_now(registry, root, file, lname, key, &args["value"], "mcp")?;
+            text(out.to_string())
         }
         "vejas_rollback_literal" => {
             approval_gate()?;
@@ -458,7 +456,10 @@ pub(crate) fn mcp_dispatch(root: &Path, registry: &Registry, req: &Value) -> (Op
         })),
         "notifications/initialized" | "notifications/cancelled" => None, // notifications: no reply
         "ping" => ok(json!({})),
-        "tools/list" => ok(json!({"tools": mcp_tools(root, require_approval())})),
+        "tools/list" => match mcp_tools(root, require_approval()) {
+            Ok(tools) => ok(json!({"tools": tools})),
+            Err(why) => err(-32603, why),
+        },
         "tools/call" => {
             let params = &req["params"];
             let name = params["name"].as_str().unwrap_or("");

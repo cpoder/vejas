@@ -128,7 +128,7 @@ fn an_api_flow_refused_at_load_answers_503() {
     std::fs::write(root.join("flows").join("keyed_api.vjs"), "api \"POST /keyed\"\nemit \"vx.iot.out\", {}, {key: \"k\"}\nrespond 200, {}\n").unwrap();
     let call = ApiCall { body: b"{}".to_vec(), params: serde_json::Map::new(), headers: Vec::new(), request: json!({}) };
     let file = root.join("flows").join("keyed_api.vjs").display().to_string();
-    let (code, out) = run_api_flow(&root, &file, call, "POST", None);
+    let (code, out) = run_api_flow(&root, &file, &super::versions::running(&root, &root.join(&file)).unwrap(), call, "POST", None);
     assert_eq!(code, 503, "{out}");
     assert!(out.contains("does not start") && out.contains("the key of vx.iot.out"), "{out}");
     let _ = std::fs::remove_dir_all(&root);

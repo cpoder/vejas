@@ -706,7 +706,8 @@ for name in ("l1", "l2", "l3"):
 PY
 [ "$(grep -c ' 200$' "$S/lost.first")" = 3 ] || ko "the first versions: $(tr '\n' ' ' < "$S/lost.first")"
 LOST_W='{"name":"NAME","subject":"$KV.VEJAS_VERSIONS.*","action":"drop_reply"}'
-LOST_R='{"name":"NAMEd","subject":"$JS.API.DIRECT.GET.KV_VEJAS_VERSIONS.*","action":"drop_reply","after":"NAME","after_secs":4,"count":COUNT},{"name":"NAMEm","subject":"$JS.API.STREAM.MSG.GET.KV_VEJAS_VERSIONS","action":"drop_reply","after":"NAME","after_secs":4,"count":COUNT}'
+# of the case's own key alone: no other flow's read of its version is one of them
+LOST_R='{"name":"NAMEd","subject":"$JS.API.DIRECT.GET.KV_VEJAS_VERSIONS.*flows_NAME_*","action":"drop_reply","after":"NAME","after_secs":4,"count":COUNT},{"name":"NAMEm","subject":"$JS.API.STREAM.MSG.GET.KV_VEJAS_VERSIONS","contains":"flows_NAME_","action":"drop_reply","after":"NAME","after_secs":4,"count":COUNT}'
 lost(){ local name=$1 count=$2 r="${LOST_W//NAME/$1}"; [ "$count" -gt 0 ] && r="$r,$(printf '%s' "$LOST_R" | sed "s/NAME/$name/g; s/COUNT/$count/g")"; rules "[$r]"; }
 for case in "l1 0" "l2 1" "l3 2"; do
   read -r name reads <<< "$case"

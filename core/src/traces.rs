@@ -97,7 +97,7 @@ impl Sources {
                 return None;
             }
             let js = &self.js;
-            let store = self.store.get_or_insert_with(|| js.as_ref().and_then(versions::open_store));
+            let store = self.store.get_or_insert_with(|| js.as_ref().and_then(|js| versions::open_store(js).ok()));
             let source = store
                 .as_ref()
                 .and_then(|store| versions::get_version(store, file))
