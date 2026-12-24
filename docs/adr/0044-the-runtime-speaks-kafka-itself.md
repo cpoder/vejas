@@ -217,8 +217,8 @@ The copy lives in `third_party/rskafka`, and the runtime takes it through
   up to version 12 (point 1).
 - **A commit carries the name** in the header `Vejas-Log: <cluster
   id>/<topic id in hexadecimal>` of its write. The value stays the bare
-  number, which 0.8.0 reads, and a value written without the header, by
-  0.8.0 or by hand, is read on from and gets the name at once.
+  number, and a value written without the header, by hand or by an earlier
+  build, is read on from and gets the name at once.
 - **At a partition's start** the broker is asked for the name. A commit of a
   topic made again since starts at the earliest record, whatever `START`
   says. One of another cluster is a first start on it, by `START`. A value
