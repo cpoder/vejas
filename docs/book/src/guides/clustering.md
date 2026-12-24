@@ -113,9 +113,12 @@ The new one starts after where the unit stands. The durable of the subject
 that is left keeps its place: a version put back goes on from there, and so
 reads what came meanwhile. A unit that comes back to a subject after a month
 reads that month. Once you will not go back, forget the place with
-`nats consumer rm`, as the log says. An earlier release changes a unit's
-durable to its own subjects: an upgraded instance that gets a message it
-does not read gives it back, and starts again with a durable that reads its
+`nats consumer rm`, as the log says. A durable that an earlier release made
+for several `.from()`s is read only by a version that reads them all. A version
+that reads fewer has a durable of its own for each, and what both versions read
+is judged by both while they run side by side. An earlier release changes a
+unit's durable to its own subjects: an upgraded instance that gets a message
+it does not read gives it back, and starts again with a durable that reads its
 own.
 
 **An upgrade to detect units under a lease.** For this upgrade, stop

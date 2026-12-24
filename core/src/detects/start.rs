@@ -311,11 +311,10 @@ fn place(
     let Attempt { handle, js, stream, subj_root, .. } = *unit;
     let name = &handle.spec.name;
     let state = if from.restored { "keeps its state and " } else { "" };
-    // Where the unit's readers got to: the furthest that a consumer of the
-    // unit acked, of any holding ([`got_to`]). A start that restores nothing begins after
-    // it when it is further than the snapshot: a holder that lost its lease
-    // leaves its consumer to tell it, and what was read before it is not
-    // read again.
+    // Where the unit's readers got to, by what its consumers acked, of any
+    // holding ([`got_to`]). A start that restores nothing begins after it when
+    // it is further than the snapshot: a holder that lost its lease leaves its
+    // consumer to tell it, and what was read before it is not read again.
     let floor = got_to(theirs, unit.filters).filter(|&floor| floor > 0 && !from.restored);
     // What a version with state acked is in its snapshot, and there is none.
     if let (true, Some(acked)) = (from.none, theirs.iter().filter(|c| c.held).map(|c| c.floor).max()) {

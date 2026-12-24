@@ -107,9 +107,10 @@ as a rolling deploy runs them, each read their own subjects.
 - A subject that none of the unit's durables reads gets one of its own,
   `<kind>-<name>-<12 hex>`: the kind and name of the durable above, then the
   low 48 bits of the FNV-1a of the subject (`flow_orders` reading `vx.a`:
-  `flow-orders-b3011a2e0b62`). It starts after where the unit stands: at the
-  stream's end when one of its consumers has nothing left, else after the
-  furthest ack. Its metadata names the unit (`vejas_unit`, NATS 2.10 or
+  `flow-orders-b3011a2e0b62`). It starts after where the unit stands on that
+  subject, by the durables that read it, or by all of the unit's when none
+  does: at the stream's end when one of those has nothing left, else after
+  their furthest ack. Its metadata names the unit (`vejas_unit`, NATS 2.10 or
   newer).
 - A durable whose subject the unit does not read any more keeps its place,
   and the log says so at a start that no instance pulls on it. A unit that

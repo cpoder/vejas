@@ -1190,7 +1190,6 @@ impl Message {
         self.replay_for().is_some_and(|u| u != unit)
     }
 
-    /// The JetStream delivery behind this message, if it is one.
     /// The consumer that gave the message out, as its ack names it.
     pub fn consumer(&self) -> Option<&str> {
         let tokens: Vec<&str> = self.reply.as_deref()?.strip_prefix("$JS.ACK.")?.split('.').collect();
@@ -1202,6 +1201,7 @@ impl Message {
         Some(tokens[at])
     }
 
+    /// The JetStream delivery behind this message, if it is one.
     pub fn delivery(&self) -> Option<Delivery> {
         let mut delivery = parse_ack_subject(self.reply.as_deref()?)?;
         delivery.replay_of = self.header(REPLAY_OF).and_then(|v| v.trim().parse().ok());
