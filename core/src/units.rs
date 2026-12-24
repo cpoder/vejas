@@ -37,6 +37,9 @@ pub(crate) struct ProcState {
     /// under another name. None while it stands by, and for a unit that
     /// reads none.
     pub(crate) consumer: Option<String>,
+    /// The subjects it reads, as it last started to: what a replay of its
+    /// dead letter asks. Empty until then.
+    pub(crate) reads: Vec<String>,
     /// Since when the unit waits for the run it replaces to end, before it
     /// takes anything ([`after_the_runs_it_replaces`]).
     pub(crate) waiting: Option<u64>,
@@ -221,6 +224,10 @@ impl UnitHost {
 }
 
 impl Host for UnitHost {
+    fn reads(&self, _unit: &str, subjects: &[String]) {
+        set_state(&self.handle, |st| st.reads = subjects.to_vec());
+    }
+
     fn observing(&self) -> bool {
         connectors::host().observing()
     }
@@ -652,6 +659,7 @@ pub(crate) fn start_proc(registry: &Registry, spec: Spec, root: &Path) {
             last_error: None,
             hold: None,
             consumer: None,
+            reads: Vec::new(),
             waiting: None,
         }),
         stop: AtomicBool::new(false),
@@ -753,6 +761,7 @@ pub(crate) fn refuse_proc(registry: &Registry, spec: Spec, why: String) {
             last_error: Some(why),
             hold: None,
             consumer: None,
+            reads: Vec::new(),
             waiting: None,
         }),
         stop: AtomicBool::new(true),
