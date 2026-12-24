@@ -284,6 +284,33 @@ the demo, of the book and of the e2e suites give the results they gave.
   that reads one: not JSON, cut, too long or too slow. An empty body is no
   body. Time travel and the canary need `candidate`, a golden case `flow`
   and `seq`.
+- **Breaking: an `api` flow answers once.** `respond` does not end a run, and
+  a second `respond` in one run fails it: nothing it emitted leaves. One in a
+  `try` that failed is undone with the `try`. At load, a `respond` that a run
+  may reach after another is a warning, and one that follows another with
+  nothing in between is refused; `vjs-check`, the log, `vejas_write_flow`,
+  `vejas_propose` and `/file/set` give the warnings. What to change: put what
+  follows a guard under an `else`.
+- **Breaking: a `respond` status is a whole number from 200 to 599.** Anything
+  else fails the run, and a literal that is none does not load. What to
+  change: give a status for a value that may be null, as
+  `respond e.status ?? 503, {...}` does.
+- **Breaking: a run that reaches no `respond` is answered `202 {"ok": true}`**,
+  without the run's emits, and `openapi.json` says 202 for a flow that has no
+  `respond`. What to change: a caller that reads `emits` in the answer is
+  given them by a `respond`.
+- **Breaking: the `api` routes are those of the files that run.** A file of a
+  package switched off, a file whose name starts with `_` and a unit that is
+  not loaded serve no route and no tool.
+- **Breaking: a package whose `package.vjs` is not read as meant does not
+  run.** `ENABLED` is `true` or `false`; any other value, a manifest that does
+  not parse or one that cannot be read refuses the package, and its units say
+  why. What to change: write `ENABLED = true` or `ENABLED = false`.
+- **Breaking: one route, one flow.** Of two routes that match a path, a
+  literal segment wins over a parameter, from the left. Of two files with one
+  verb and one shape, the first in the order of the files keeps the route and
+  the other is refused, with the reason in `/topology` and in the log. What to
+  change: give the second file a route of its own.
 - **A dead letter keeps the message as it came.** A payload that is not UTF-8
   text is held whole in `payload_base64` and replayed byte for byte;
   `GET /dlq`, `vejas_dlq` and the panel show its length in `bytes`. A letter
