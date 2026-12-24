@@ -657,7 +657,7 @@ const NEST_MAX: u8 = 6;
 const DEPTH_MAX: u16 = 100;
 /// A text cut before the record saw it loses a value handed out that it ends
 /// in the start of, from this many bytes of it.
-const PREFIX_MIN: usize = 4;
+pub(crate) const PREFIX_MIN: usize = 4;
 
 /// What marks where a text was cut inside a longer one: an error's brief of a
 /// value, the call it names, the start of an answer it quotes. What comes
@@ -1017,16 +1017,28 @@ fn in_text(spans: Option<&[(usize, usize)]>, start: usize, end: usize) -> (usize
     spans.map_or((start, end), |s| (s[start].0, s[end - 1].1))
 }
 
-/// What a value that holds escapes of its own reads as: each of its
-/// `readings`, and a `+` for each space, as a form writes one, in the value
-/// and in each. A text gives a value so once its own escapes are read, since
-/// those of the value are read with them. A value with neither an escape nor
-/// a space has none.
+/// `bytes` without the white space at their ends, as `str::trim` takes it.
+fn trimmed(bytes: &[u8]) -> &[u8] {
+    std::str::from_utf8(bytes).map_or_else(|_| bytes.trim_ascii(), |text| text.trim().as_bytes())
+}
+
+/// What a value is also found as. One that holds escapes of its own: each of
+/// its `readings`, since a text gives a value so once its own escapes are
+/// read, and those of the value are read with them. One with white space at
+/// an end, or whose reading has: without it, as `trim()` leaves it in a flow.
+/// And a `+` for each space, as a form writes one, in the value and in each.
+/// A value with no escape, no space and no white space at an end has none.
 fn read_forms(value: &[u8]) -> Vec<Vec<u8>> {
-    if !value.iter().any(|b| matches!(b, b'%' | b'\\' | b'&' | b' ')) {
+    if !value.iter().any(|b| matches!(b, b'%' | b'\\' | b'&' | b' ')) && trimmed(value).len() == value.len() {
         return Vec::new();
     }
     let mut forms: Vec<Vec<u8>> = readings(value).into_iter().map(|view| view.bytes).collect();
+    let bare: Vec<Vec<u8>> = std::iter::once(value)
+        .chain(forms.iter().map(Vec::as_slice))
+        .filter(|form| trimmed(form).len() < form.len())
+        .map(|form| trimmed(form).to_vec())
+        .collect();
+    forms.extend(bare);
     let spaced = std::iter::once(value).chain(forms.iter().map(Vec::as_slice)).filter(|form| form.contains(&b' '));
     let plus: Vec<Vec<u8>> = spaced.map(|form| form.iter().map(|&b| if b == b' ' { b'+' } else { b }).collect()).collect();
     forms.extend(plus);
@@ -5176,6 +5188,25 @@ mod tests {
         // a quote of the value closes the string of a JSON text it is written in
         let quoting = "Qz75\"XEED-Qz75";
         hidden_at_the_end(&[quoting], &format!("{{\"note\":\"{quoting}"), "XEED");
+    }
+
+    #[test]
+    fn a_value_is_found_without_the_white_space_at_its_ends() {
+        let token = "Qz81-made-up-token";
+        for value in [format!("{token}\n"), format!("{token}\r\n"), format!("  {token}  "), format!("\u{a0}{token}\u{a0}"), format!("{token}%0A")] {
+            shown_by_each_path(&value, &format!("sent {token} on"), "sent <secret> on", false);
+            hidden_at_the_end(&[&value], &format!("401: {token}"), "Qz81");
+        }
+        let pem = "-----BEGIN PRIVATE KEY-----\nMIIEvQz82MADEUP\n-----END PRIVATE KEY-----";
+        let kept = format!("{pem}\n");
+        shown_by_each_path(&kept, &format!("key {pem} refused"), "key <secret> refused", false);
+        hidden_at_the_end(&[&kept], &format!("401: the key {pem}"), "Qz82");
+        // too little is left of it without its blanks
+        assert!(read_forms(b"  ok ").iter().all(|form| form != b"ok"));
+        // one that is plain without them is taken out where it stands alone
+        shown_by_each_path("user\n", "user of users", "<secret> of users", false);
+        // and one with none at its ends learns nothing more
+        assert!(read_forms(token.as_bytes()).is_empty());
     }
 
     #[test]
