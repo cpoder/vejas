@@ -640,7 +640,7 @@ impl<'a> Hand<'a> {
         let written = loop {
             // each question to a bus that is away lasts its whole wait
             let tried = match self.js.connected() {
-                true => to_dlq(self.js, &ctx.name, self.subject, attempts, &error, &pending.msg.data, "", Some(&pending.carried), message, self.durable, &pending.kept),
+                true => to_dlq(self.js, &ctx.name, &pending.msg.subject, attempts, &error, &pending.msg.data, "", Some(&pending.carried), message, self.durable, &pending.kept),
                 false => Err("the connection to the bus is down".to_string()),
             };
             let Err(e) = tried else { break true };
@@ -718,7 +718,7 @@ impl<'a> Hand<'a> {
         };
         ctx.host.hop(HopEvent {
             unit: &ctx.name,
-            subject: self.subject,
+            subject: &msg.subject,
             trace: Some(&hop),
             error,
             preview,
@@ -1268,6 +1268,64 @@ mod live {
         // twelve deliveries: the batch held three ack waits was delivered
         // once, and only the two left were delivered again
         assert_eq!(info["delivered"]["consumer_seq"].as_u64(), Some(12), "{info}");
+    }
+
+    /// The subject and the error of each hop.
+    #[derive(Default)]
+    struct Subjects(Mutex<Vec<(String, Option<String>)>>);
+
+    impl Host for Subjects {
+        fn observing(&self) -> bool {
+            false
+        }
+        fn hop(&self, hop: HopEvent<'_>) {
+            self.0.lock().unwrap().push((hop.subject.to_string(), hop.error));
+        }
+    }
+
+    // A sink's subject may be a filter: the letter and the hop of a message
+    // name the subject it came on, which a replay publishes on.
+    #[test]
+    #[ignore]
+    fn a_letter_and_a_hop_name_the_subject_of_their_message() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let server = Server::start();
+        for batched in [false, true] {
+            let (seen, running) = (Arc::new(Subjects::default()), Arc::new(AtomicBool::new(true)));
+            let root = if batched { "vx.batched" } else { "vx.round" };
+            let name = if batched { "wild_batch_t" } else { "wild_t" };
+            let ctx = Ctx { host: seen.clone(), ..sink(&server, name, json!({}), &running, &Arc::default()) };
+            let js = ctx.jetstream().unwrap();
+            let before = letters(&js);
+            js.publish(&format!("{root}.a.b"), "refused").unwrap();
+            js.publish(&format!("{root}.c"), "taken").unwrap();
+            std::thread::scope(|scope| {
+                let consumer = scope.spawn(|| {
+                    let filter = format!("{root}.>");
+                    let refused = |data: &[u8]| data == b"refused";
+                    if batched {
+                        ctx.consume_batches(&filter, Sends::Body, 8, 1 << 20, |taken, _| {
+                            let each = taken.iter().map(|t| match refused(t.data) {
+                                true => Settled::Failed(Failed::Lasting("no".into())),
+                                false => Settled::Sent(None),
+                            });
+                            (each.collect(), Ok(()))
+                        })
+                    } else {
+                        ctx.consume(&filter, |data, _| if refused(data) { Err(Failed::Lasting("no".into())) } else { Ok(None) })
+                    }
+                });
+                assert!(comes(|| seen.0.lock().unwrap().len() == 2));
+                running.store(false, Ordering::SeqCst);
+                consumer.join().unwrap().unwrap();
+            });
+            let subjects: Vec<String> = seen.0.lock().unwrap().iter().map(|(subject, _)| subject.clone()).collect();
+            assert_eq!(subjects, [format!("{root}.a.b"), format!("{root}.c")], "batched: {batched}");
+            assert_eq!(letters(&js), before + 1);
+            let letter = js.get_message(crate::dlq::DLQ_STREAM, before + 1).unwrap();
+            let letter: serde_json::Value = serde_json::from_slice(&letter.data).unwrap();
+            assert_eq!(letter["original_subject"], format!("{root}.a.b"), "batched: {batched}");
+        }
     }
 
     // While its system is down, a sink keeps what it has in hand from every
