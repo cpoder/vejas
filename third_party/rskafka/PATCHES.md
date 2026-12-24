@@ -30,6 +30,7 @@ The numbers are those of ADR-0044, point 1.
 | | A refused batch gives the high watermark and its size | goes with the bound |
 | | No request asks the broker to create a topic; the partitions of one topic | not offered yet |
 | | A partition added after the client was built is found | not offered yet |
+| | A cached leader that no longer holds is dropped | on upstream main: [#303] |
 | | The reading goes on past a batch it cannot read, which keeps no record bytes | not offered yet |
 | | Offsets a log cannot have, set aside | goes with the one above |
 | | A first batch whose length field goes past the response, set aside | goes with the one above |
@@ -542,6 +543,19 @@ caches a topic of one partition, the topic is made again with two, and the
 client reads and writes its partition 1. Without the patch, the test fails
 with the error above.
 
+**A cached leader that no longer holds.** `get_leader` and the partition
+client's `get` in `src/client/partition.rs`, taken from upstream main on
+2026-12-24: [#303], and the part of #282 that it completes. A partition client
+reads its leader from the cached metadata first. A cached entry that names no
+leader for the partition (an error for the topic or for the partition, or
+leader -1) is dropped, and so is one whose leader, once asked, names another
+broker. The next try asks a broker.
+
+Tests. `a_cached_answer_with_no_leader_is_dropped` and
+`a_cached_answer_with_another_leader_is_dropped`, against a broker on a
+socket that holds one partition and answers as told. Without the patch, the
+cached entry answers every try and both run out of time.
+
 **A raw snappy length header.** `carefully_decompress_snappy` in
 `src/protocol/record.rs`. A raw snappy block starts with its length as a
 varint, and the reference decoder, as snap, takes redundant continuation
@@ -698,8 +712,6 @@ Upstream main has changes to take at the next rebase:
 
 - chrono to jiff ([#312]). chrono is flagged unmaintained (RUSTSEC-2026-0543,
   informational). It changes the type of `Record::timestamp`.
-- No leader in cached metadata invalidates it ([#303], after the stuck leader
-  detection of #282).
 - The request timeout covers the send too ([#300]).
 - `ClientBuilder::tcp_nodelay` ([#306]), a choice of rustls crypto provider
   ([#298]), parking_lot 0.13 ([#307]).
