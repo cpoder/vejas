@@ -395,6 +395,13 @@ the demo, of the book and of the e2e suites give the results they gave.
   start, and without it does not start, with why in `/topology`; a
   stateless unit then reads its durable alone, as before, and the log
   says so.
+  An upgraded runtime keeps, in `VEJAS_DETECT_STATE`, the snapshot that
+  the earlier release stored under the unit's name. To go back, stop every
+  upgraded runtime first: a unit whose rule was not edited since goes on
+  from it, and raises again, without ids, what came after it. A unit with
+  state whose rule was edited since reads the stream again from its first
+  message. Once you will not go back, `nats object rm VEJAS_DETECT_STATE
+  detect:<name> -f` removes that snapshot.
 - **A detect unit takes an event's time from its message's record time**
   (ADR-0044, step 6). The order is now: the message's `Vejas-Time` when
   `Vejas-Time-Source: field` says kafka-in read it from the field its

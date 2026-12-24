@@ -484,8 +484,10 @@ can make a start replay events, never skip one. Once a holder stored its
 first snapshot, and a renewal says it still holds its key, it deletes those
 that stand no further, and those of another stream than the one it reads: a
 unit that stands still, a timer's alone or one whose stream is quiet, keeps
-one. An object of the unit's name that holds no snapshot is left aside, and
-the log says so.
+one. It never deletes the one under the unit's name alone that names no
+stream, which a release with no lease stored ([the way
+back](#several-runtimes)). An object of the unit's name that holds no
+snapshot is left aside, and the log says so.
 
 With no snapshot of its version to restore, a holder starts after the
 furthest point the unit reached on the stream as it is now: the furthest a
@@ -520,11 +522,23 @@ To upgrade runtimes from a release before units with state took a lease,
 stop every runtime of the earlier release before the first upgraded one
 starts. An earlier release runs the unit on its durable, with no lease; an
 upgraded runtime deletes that durable as it takes the key, and the earlier
-one then reads the stream again from its start. The way back is the same: a
-runtime put back to such a release finds neither the durable nor the
-snapshot it left, reads the stream again from its first message, and raises
-again, without ids, what its rules find there. Upgraded once more, a unit
-goes on from the snapshot that the earlier release took last.
+one then reads the stream again from its start.
+
+To go back to that release, stop every upgraded runtime first. An upgraded
+runtime keeps the snapshot that the earlier release stored in
+`VEJAS_DETECT_STATE`, under the unit's name alone, `detect:<name>`. A unit
+whose rule was not edited since goes on from it: it reads again what came
+after it, and raises those alerts again, without ids. A unit with state
+whose rule was edited since reads the stream again from its first message,
+and raises again what its rules find there. Upgraded once more, a unit goes
+on from the snapshot that the earlier release took last.
+
+The snapshot stays in the bucket, one for each unit with state. Once you
+will not go back, remove it with
+`nats object rm VEJAS_DETECT_STATE detect:<name> -f`. A runtime that runs a
+unit unleased (`VEJAS_CLUSTER` not set, and the lease bucket does not open:
+its log says `running unleased`) stores its own snapshots under that name,
+over the earlier release's.
 
 A NATS user with a publish allow-list needs these subjects on it for a unit
 with state (`<stream>` is `VEJAS` by default):
