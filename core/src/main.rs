@@ -362,6 +362,10 @@ fn main() {
 mod supervision_tests;
 
 #[cfg(test)]
+#[path = "tests/versions_readers.rs"]
+mod versions_readers_tests;
+
+#[cfg(test)]
 #[path = "tests/reload.rs"]
 mod reload_tests;
 

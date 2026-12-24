@@ -1205,7 +1205,7 @@ pub(crate) fn reload_now(registry: &Registry, root: &Path) -> Counts {
     }
     // a tool name refused serves none of the files that give it, and says so
     // once (ADR-0045)
-    let refused: std::collections::BTreeSet<String> = flow_tools(root).1.into_values().collect();
+    let refused: std::collections::BTreeSet<String> = tools_in(root, versions::on_file).1.into_values().collect();
     for why in refused {
         eprintln!("[vejas] {why}");
     }

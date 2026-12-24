@@ -67,6 +67,13 @@ pub(crate) fn unit_rel(root: &Path, path: &Path) -> Option<String> {
     Some(parts?.join("/"))
 }
 
+/// A file under the root as a reader is shown it: a flow's, the source that
+/// runs (`versions::effective`); any other, the file.
+pub(crate) fn shown_source(root: &Path, path: &Path) -> Result<String, String> {
+    let rel = unit_rel(root, path).ok_or("path not allowed")?;
+    versions::effective(root, &rel).map(|effective| effective.source)
+}
+
 /// A service's file, as the engine reads one: `services/<name>.vjs` or
 /// `packages/<pkg>/services/<name>.vjs`, under the path guard.
 pub(crate) fn service_path(root: &Path, rel: &str) -> Option<PathBuf> {
@@ -347,17 +354,22 @@ pub(crate) fn shown_paths(root: &Path, v: Value) -> Value {
 /// named or shaped as a credential, or a text in its code they would mask? A
 /// public page is not served its code, nor what its page derives from it,
 /// since a source cannot be masked and still read as the code (ADR-0041). A
-/// file that cannot be read or parsed counts as one that does.
+/// file that cannot be read or parsed counts as one that does, and so does a
+/// flow whose version is not read yet. Both what runs and the file are read: a
+/// page can show either.
 pub(crate) fn holds_a_credential(root: &Path, rel: &str) -> bool {
     let Some(path) = guard_path(root, rel) else { return true };
-    let Ok(src) = fs::read_to_string(&path) else { return true };
-    let Ok(prog) = vjs::parse(&src) else { return true };
-    let scrub = record::shown();
-    let literal_hidden = prog.surface.iter().any(|e| {
-        let literal = json!({ e.name.clone(): e.value.clone() });
-        scrub.json(&literal) != literal
-    });
-    literal_hidden || scrub.text(&src, false) != src
+    let holds = |flow: Result<Arc<versions::Running>, String>| {
+        let Ok(flow) = flow else { return true };
+        let (src, Ok(prog)) = (&flow.src, &flow.prog) else { return true };
+        let scrub = record::shown();
+        let literal_hidden = prog.surface.iter().any(|e| {
+            let literal = json!({ e.name.clone(): e.value.clone() });
+            scrub.json(&literal) != literal
+        });
+        literal_hidden || scrub.text(src, false) != *src
+    };
+    holds(versions::running(root, &path)) || holds(versions::on_file(&path))
 }
 
 // ───────────────────────── file access guard ─────────────────────────

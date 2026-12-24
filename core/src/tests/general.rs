@@ -435,10 +435,10 @@ fn an_api_request_reads_its_query_and_its_path_decoded() {
         "# flow: get_order\napi \"GET /orders/{id}\"\nrespond 200, {id: id}\n",
     )
     .unwrap();
-    let (_, params) = match_api_route(&root, "GET", "orders/a%20b%2Fc").unwrap();
+    let (_, params, _) = match_api_route(&root, "GET", "orders/a%20b%2Fc").unwrap().unwrap();
     assert_eq!(params, vec![("id".to_string(), "a b/c".to_string())], "an encoded / stays inside its parameter");
-    assert!(match_api_route(&root, "GET", "%6Frders/1").is_some(), "a literal segment is matched decoded");
-    assert!(match_api_route(&root, "GET", "orders/a/c").is_none(), "a / as sent separates segments");
+    assert!(match_api_route(&root, "GET", "%6Frders/1").unwrap().is_some(), "a literal segment is matched decoded");
+    assert!(match_api_route(&root, "GET", "orders/a/c").unwrap().is_none(), "a / as sent separates segments");
     let _ = fs::remove_dir_all(&root);
 }
 
@@ -726,6 +726,12 @@ fn flow_emits_detects_bus_writers() {
     w("inv_respond.vjs", "api \"GET /thing\"\nrespond 200, invoke notify(m: 1)\n");
     w("inv_nested.vjs", "api \"GET /thing\"\nx = {a: invoke notify(m: 1)}\nrespond 200, {ok: true}\n");
 
+    // what a read-method route is gated on (`serve_http`)
+    let flow_writes_bus = |root: &Path, file: &str| {
+        guard_path(root, file)
+            .and_then(|path| versions::running(root, &path).ok())
+            .is_some_and(|flow| flow.prog.as_ref().is_ok_and(|prog| prog.writes_bus()))
+    };
     assert!(flow_writes_bus(&root, "flows/audit.vjs"), "a literal emit writes the bus");
     assert!(!flow_writes_bus(&root, "flows/read.vjs"), "a respond-only flow is a pure read");
     // the dynamic-subject emitter has an EMPTY emit_subjects yet MUST gate (A')
@@ -754,7 +760,7 @@ fn surface_includes_connector_manifests() {
         "# connector: surf_probe\ndriver \"timer\"\nSUBJECT = \"vx.surf.probe\"\nINTERVAL_SECS = 30\n",
     )
     .unwrap();
-    let v = surface_json(&root);
+    let v = surface_json(&root).unwrap();
     let entries: Vec<&Value> = v
         .as_array()
         .unwrap()

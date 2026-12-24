@@ -259,7 +259,7 @@ fn a_start_returns_at_once_and_its_unit_waits_for_the_run_it_replaces() {
     let second = registry.lock().unwrap().get(&spec.name).cloned().unwrap();
     assert!(!Arc::ptr_eq(&first, &second), "the registry holds the new run");
     until("the new run waits", || status_of(&second) == "waiting");
-    let shown = topology_json(&registry);
+    let shown = topology_json(&registry, Path::new("."));
     let entry = &shown["connectors"][0];
     assert_eq!(entry["status"], "waiting", "{shown}");
     assert_eq!(entry["waiting"]["reason"], "the run it replaces has not ended", "{shown}");
@@ -272,7 +272,7 @@ fn a_start_returns_at_once_and_its_unit_waits_for_the_run_it_replaces() {
     drop(first_ends);
     until("the new run starts once the run before has ended", || status_of(&second) == "restarting");
     assert_eq!(second.state.lock().unwrap().waiting, None);
-    assert_eq!(topology_json(&registry)["connectors"][0]["waiting"], Value::Null);
+    assert_eq!(topology_json(&registry, Path::new("."))["connectors"][0]["waiting"], Value::Null);
     second.stop.store(true, Ordering::SeqCst);
     assert!(second.exited.within(Duration::from_secs(5)));
     until("no thread runs the unit", || threads_named(&spec.name) == 0);
