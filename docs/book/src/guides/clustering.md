@@ -104,6 +104,20 @@ default), then names each unit still running. Give the orchestrator's own
 delay (`docker stop -t`, `terminationGracePeriodSeconds`) at least 5 s more
 than `VEJAS_STOP_SECS`. A second `SIGTERM` or `SIGINT` changes nothing.
 
+**A deploy that changes what a unit reads** (a flow's `source`, a sink's
+`SUBJECT`, the `.from()`s of a detect unit without state). The two versions
+run side by side, and each reads its own subjects: an instance never changes
+what a durable reads, and makes one more for a subject that none reads
+([Durable consumers](https://github.com/cpoder/vejas/blob/master/docs/SUBJECTS.md#durable-consumers)).
+The new one starts after where the unit stands. The durable of the subject
+that is left keeps its place: a version put back goes on from there, and so
+reads what came meanwhile. A unit that comes back to a subject after a month
+reads that month. Once you will not go back, forget the place with
+`nats consumer rm`, as the log says. An earlier release changes a unit's
+durable to its own subjects: an upgraded instance that gets a message it
+does not read gives it back, and starts again with a durable that reads its
+own.
+
 **An upgrade to detect units under a lease.** For this upgrade, stop
 every earlier runtime first, then start the upgraded ones: in a rolling
 restart, an earlier runtime would read a unit's durable, which an

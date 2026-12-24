@@ -41,12 +41,15 @@ machine it connected to: one alert, on `vx.alerts.lateral`.
 - **Source.** Every `.from(<connector>, topic: "...")` names a bus subject
   under the subject root. So does a `.to()` that writes its topic, without
   `*` or `>`: a program that names a topic elsewhere is refused at load, and
-  by `vpl-check`. The unit gets one durable consumer over all of
+  by `vpl-check`. A unit with state gets one durable consumer over all of
   them, like a flow gets one for its `source`: *stopped is not losing*. One
   consumer, not one per subject, so the engine sees the bus in stream
   order: a sequence across two subjects is judged in the order the events
   were published, also when a backlog is replayed after a restart. Several
-  subjects need NATS 2.10 or newer.
+  subjects need NATS 2.10 or newer. A unit without state starts the same
+  way, and a subject that it reads later gets [a durable of its
+  own](https://github.com/cpoder/vejas/blob/master/docs/SUBJECTS.md#durable-consumers):
+  each event is judged alone, so their order says nothing to it.
 - **Time is event time.** An event's time is taken in this order
   ([ADR-0044](../../../adr/0044-the-runtime-speaks-kafka-itself.md), point 4):
 
@@ -152,7 +155,11 @@ machine it connected to: one alert, on `vx.alerts.lateral`.
 - **Types.** A string `event_type` in the payload names the event type;
   without it, the type is the one the `.from()` binding declares for that
   subject. The engine's own decoder does this, the same one every Varpulis
-  connector uses.
+  connector uses. So a subject has one type: two types whose subjects
+  overlap are refused at load and by `vpl-check`; read them as one type, and
+  tell them apart with `.where()`. Of two `.from()`s of one type, one whose
+  subject covers the other's is read alone; two that overlap with neither
+  covering the other are refused too.
 - **Emission before acknowledgement.** An `.emit()` goes to the subject its
   stream's `.to(...)` names, or to `<root>.detect.<unit>.<stream>` without
   one (`<root>.detect.<package>.<unit>.<stream>` for a rule of a package),
@@ -225,7 +232,7 @@ waits as it always did. What a timer emits goes out like any other emit: to
 its stream's `.to()` subject or its default subject, with a
 trace of its own, since no message stands behind it. A unit made of timers
 alone has no `.from()` and no consumer; a unit that drops its last
-`.from()` deletes the consumer it had.
+`.from()` deletes no durable, which another instance may read.
 
 **Beats follow the wall clock, not the data.** The unit fires a timer
 after the batch it has read, but when its consumer lags, the beats are
@@ -309,7 +316,7 @@ that is open at the upgrade waits for its whole `within` again, once.
 On a clean stop each unit settles the messages it has fed, sends their
 alerts and acks them, then takes its last snapshot at what it acked and
 says so on its log: the next start replays none of it. The runtime waits
-for these snapshots 5 s at most, and names on its log each unit it did not
+for these snapshots `VEJAS_STOP_SECS` at most (5 by default), and names on its log each unit it did not
 wait for. A unit takes none while the connection to the bus is down, nor
 while a message waits for its dead letter, and says why: its next start
 replays what it acked since the snapshot before.
@@ -424,7 +431,9 @@ what it acked, goes to `restarting` with `last_error` saying the consumer
 is gone, and starts again on its backoff: it makes its consumer again after
 that snapshot, or reads a stream made again from its first message, as
 above. A stateless unit makes a new consumer from the stream's first
-message: what the stream still holds is read, and alerts, again.
+message when it has no other: what the stream still holds is read, and
+alerts, again. When it has another, of another subject, the new one starts
+after where the unit stands.
 `e2e/detect-lifecycle.sh` deletes the stream and then the consumer alone
 under a running unit, and stops a unit while events arrive.
 
@@ -477,9 +486,11 @@ It happens:
 
 Runtimes on one bus can run the same detect units.
 
-A stateless unit (a filter, a threshold) shares its durable consumer,
-`detect_<name>`, among them, as a flow does: each runtime takes part of
-its events, and the others take the share of one that stops.
+A stateless unit (a filter, a threshold) shares its durable consumers,
+`detect_<name>` the first, among them, as a flow does: each runtime takes
+part of its events, and the others take the share of one that stops. Two
+versions of it that read other subjects run side by side, each on its own
+([Durable consumers](https://github.com/cpoder/vejas/blob/master/docs/SUBJECTS.md#durable-consumers)).
 
 A unit with state (a `->`, a window, a join, a timer) runs on one runtime
 at a time. That runtime holds the unit's key in the lease bucket
@@ -513,7 +524,7 @@ snapshot is left aside, and the log says so.
 With no snapshot of its version to restore, a holder starts after the
 furthest point the unit reached on the stream as it is now: the furthest a
 snapshot of any version stands for, and the furthest a consumer of the
-unit acked. A unit edited to keep no more state starts its durable there
+unit acked. A unit edited to keep no more state starts its durables there
 too. A runtime that runs a unit unleased deletes no consumer and no
 snapshot of a holding.
 
@@ -567,7 +578,9 @@ deployment's buckets):
 
 - `$JS.API.CONSUMER.LIST.<stream>`: the unit lists the consumers of the bus
   stream at each start. A stateless unit reads its durable alone without it,
-  and says so on its log.
+  and says so on its log. It also needs what [every unit that shares a
+  durable](https://github.com/cpoder/vejas/blob/master/docs/SUBJECTS.md#durable-consumers)
+  needs.
 - `$JS.API.STREAM.INFO.<stream>`: the unit asks where the stream starts and
   ends, and which stream it is, at each start and once its connection was
   replaced.
@@ -878,7 +891,7 @@ partition, and the sequences the index cannot file stay within their own
 key.
 
 One process saturates near 44 000 events/s whatever the unit count; beyond
-it, add instances for the stateless units, which share their consumer. A
+it, add instances for the stateless units, which share their consumers. A
 unit with state runs on one runtime at a time, under its lease (see
 [Several runtimes](#several-runtimes)): another runtime gives it a
 stand-by, and no more throughput. The measurements and the method are in

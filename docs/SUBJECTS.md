@@ -94,6 +94,37 @@ letters (`VEJAS_DLQ`, ADR-0015), `vxaudit.>` for the promote audit trail
 (`VEJAS_AUDIT`, ADR-0018) and `vxtrace.<trace id>` for the trace record
 (`VEJAS_TRACES`, ADR-0034), one subject per trace.
 
+## Durable consumers
+
+A flow, a sink, `kafka-out` and a detect unit without state read the bus
+stream through durable consumers that the instances of a deployment share.
+An instance never changes what one of them reads, so two versions of a unit,
+as a rolling deploy runs them, each read their own subjects.
+
+- A unit's own durable is its name with `_` for `:` and `.` (and for `-`, a
+  connector's): `flow_orders`, `detect_shop_pairs`, `connector_crm_out`. It
+  is made at the unit's first start and reads what the unit read then.
+- A subject that none of the unit's durables reads gets one of its own,
+  `<kind>-<name>-<12 hex>`: the kind and name of the durable above, then the
+  low 48 bits of the FNV-1a of the subject (`flow_orders` reading `vx.a`:
+  `flow-orders-b3011a2e0b62`). It starts after where the unit stands: at the
+  stream's end when one of its consumers has nothing left, else after the
+  furthest ack. Its metadata names the unit (`vejas_unit`, NATS 2.10 or
+  newer).
+- A durable whose subject the unit does not read any more keeps its place,
+  and the log says so at a start that no instance pulls on it. A unit that
+  reads that subject again goes on from there. `nats consumer rm <stream>
+  <name>` forgets it.
+
+A NATS user with a publish allow-list needs, for these units (`<stream>` is
+`VEJAS` by default): `$JS.API.CONSUMER.INFO.<stream>.*`,
+`$JS.API.CONSUMER.DURABLE.CREATE.<stream>.*`,
+`$JS.API.CONSUMER.MSG.NEXT.<stream>.*`, `$JS.ACK.<stream>.*.>`,
+`$JS.API.STREAM.INFO.<stream>` and `$JS.API.CONSUMER.NAMES.<stream>`.
+Without the last one a unit reads as if it had no durable of a subject beside
+its own, and says so once. A rule of permissions cannot name the durables of
+one unit alone: their names differ in one token.
+
 ## Sending outside the root
 
 A listener that lives on other subjects reads them from the bus stream. A unit
