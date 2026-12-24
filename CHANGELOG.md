@@ -233,17 +233,6 @@ the demo, of the book and of the e2e suites give the results they gave.
   the detects page says how to stamp every source.
 
 ### Changed
-
-- **A flow that stops gives back at once what it did not run.** On an edit, a
-  promote, a reload or a stop of the runtime, what the flow ran is settled,
-  and the other messages it took go back to the bus, first to last, to be
-  taken without waiting for their ack wait. A promoted version that a flow
-  runs already does not start it again.
-- **The stop of the runtime waits for the runs of flows**, as for the last
-  snapshots of detect units, `VEJAS_STOP_SECS` at most: 5 by default, 1 to
-  600, and any other value stops the start. A unit still running then is
-  named in the log. Give the orchestrator's own delay (`docker stop -t`,
-  `terminationGracePeriodSeconds`) at least 5 s more than `VEJAS_STOP_SECS`.
 - **Breaking: `exec-sink` ends a command after `TIMEOUT_MS`**, 5 minutes by
   default. Past it, the command's whole process group is killed and the
   message is answered an error. Give a command that takes longer a higher
@@ -311,6 +300,16 @@ the demo, of the book and of the e2e suites give the results they gave.
   ends its pull requests on the bus, in three quarters of a second at most.
   The messages behind then go back first to last, for the next that asks, this
   instance or another (ADR-0040).
+- **A flow that stops gives back at once what it did not run.** On an edit, a
+  promote, a reload or a stop of the runtime, what the flow ran is settled,
+  and the other messages it took go back to the bus, first to last, to be
+  taken without waiting for their ack wait. A promoted version that a flow
+  runs already does not start it again.
+- **The stop of the runtime waits for the runs of flows**, as for the last
+  snapshots of detect units, `VEJAS_STOP_SECS` at most: 5 by default, 1 to
+  600, and any other value stops the start. A unit still running then is
+  named in the log. Give the orchestrator's own delay (`docker stop -t`,
+  `terminationGracePeriodSeconds`) at least 5 s more than `VEJAS_STOP_SECS`.
 - **A unit has one request for messages on the bus at a time**, and a flow that
   calls no system a second one, for the round after (ADR-0035, amendment of
   2026-12-24). That holds when the bus stalls too: as it goes on, a sink, a
