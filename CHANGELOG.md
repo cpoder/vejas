@@ -340,6 +340,24 @@ the demo, of the book and of the e2e suites give the results they gave.
   fields, `acts` and `health`, `Taken` has the message's `subject` and
   `stream_seq`, and a batching sink says `Settled::Released` of a message a
   person let go of. `hold` holds a unit; `Host::hold` is told of it.
+- **mqtt-in reads what its broker session kept, and both MQTT ends see a
+  broker that is gone** (ADR-0025, amendment of 2026-12-24). `mqtt-in` takes
+  messages from the first packet on, those sent before the answer to its
+  SUBSCRIBE included. It pings whenever one is due, and a ping or a
+  SUBSCRIBE that nothing answers within 10 s makes it connect again, and
+  after 10 s without a session `/topology` shows why as its last error. A
+  packet that has begun is read to its end. A message of a topic that
+  `TOPIC` does not ask for, which the session still sends after `TOPIC`
+  changed, is acknowledged and not published. A message larger than the bus
+  takes is a dead letter with its topic, its size and its beginning. Each
+  message carries the header `mqtt-topic`, and `mqtt-retained: true` when the
+  broker had kept it for new subscribers. At `QOS = 0`, `mqtt-out` replaces a
+  session idle for `KEEPALIVE_SECS` before it sends on it.
+- **Breaking: in a cluster, each `mqtt-out` instance has its own client id**,
+  `<client id>-<instance>`, a `CLIENT_ID` of the manifest included. A broker
+  whose ACL or quota names the exact id of an `mqtt-out` has to allow the
+  suffix (`VEJAS_INSTANCE` sets the instance's name). `mqtt-in` keeps its id,
+  and without a cluster nothing changes.
 - **Breaking: with an argument, `vejas-runtime` runs the one command it
   names, or says what it did not understand.** With no argument it starts
   the runtime, and no other writing starts one or connects to the bus. An
