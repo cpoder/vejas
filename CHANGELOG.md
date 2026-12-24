@@ -268,6 +268,12 @@ the demo, of the book and of the e2e suites give the results they gave.
   once those not settled, first to last, and a stop waits for no answer. A
   crash gives them back after the ack wait, and the messages that follow them
   go out first.
+- **A flow that holds gives back in order what it took behind the message.**
+  A flow that calls no system takes its messages in rounds. When it holds in
+  one, on a call an edit just gave it or after dead letters in a row, it first
+  ends its pull requests on the bus, in three quarters of a second at most.
+  The messages behind then go back first to last, for the next that asks, this
+  instance or another (ADR-0040).
 - **A unit has one request for messages on the bus at a time**, and a flow that
   calls no system a second one, for the round after (ADR-0035, amendment of
   2026-12-24). That holds when the bus stalls too: as it goes on, a sink, a

@@ -1552,6 +1552,37 @@ pub struct Round<'a> {
     sent: bool,
 }
 
+impl Round<'_> {
+    /// End this round, and the one asked for ahead of its end, if any: the
+    /// messages still to come of both, in the order of the stream, for a
+    /// caller that gives them back to the bus and keeps one in hand. It takes
+    /// three quarters of a second, after which no request of the puller's
+    /// waits at the server: one that waits there would take the messages given
+    /// back, into an inbox nobody reads meanwhile. A round whose request has
+    /// brought all it asked for, with none behind it, has no rest.
+    pub fn rest(&mut self, ahead: Option<Round>) -> Vec<Message> {
+        let mut rest = Vec::new();
+        if ahead.is_none() && self.puller.asked.get().left == 0 {
+            return rest;
+        }
+        self.taken = self.batch;
+        let (puller, over) = (self.puller, Instant::now() + PULL_WAIT);
+        while let Some(message) = puller.receive(over) {
+            match classify(&message) {
+                Pulled::Message => rest.push(Message::new(message, puller.link.clone())),
+                Pulled::Gone(why) => {
+                    *puller.fault.borrow_mut() = Some(why);
+                    break;
+                }
+                Pulled::Nothing | Pulled::NoOne | Pulled::Over => {}
+            }
+        }
+        puller.ended.set(puller.asked.get().number);
+        rest.sort_by_key(|msg| msg.delivery().map(|d| d.stream_seq));
+        rest
+    }
+}
+
 impl Iterator for Round<'_> {
     type Item = Message;
 
@@ -4001,6 +4032,58 @@ pub(crate) mod live {
         // and it stays gone, for every round after
         assert_eq!(puller.gone().as_deref(), Some(error.as_str()));
         assert_eq!(puller.round().err().as_deref(), Some(error.as_str()));
+    }
+
+    /// What a caller took behind the message it keeps, given back, goes to the
+    /// next that asks, in order and once, although a request of the caller's
+    /// own waited at the server for its whole time.
+    #[test]
+    #[ignore]
+    fn the_rest_of_a_round_goes_to_the_next_that_asks() {
+        let server = Server::start();
+        let js = connect(&server.url()).unwrap().jetstream();
+        js.add_stream(&StreamConfig {
+            name: "T".into(),
+            subjects: vec!["t.>".into()],
+            ..Default::default()
+        })
+        .unwrap();
+        let (filter, ack_wait) = (["t.in".to_string()], Duration::from_secs(20));
+        js.create_pull_consumer("T", "d", &filter, ack_wait, None).unwrap();
+        for n in 1..=5 {
+            js.publish("t.in", n.to_string()).unwrap();
+        }
+        let of = |msg: &Message| (String::from_utf8_lossy(&msg.data).into_owned(), msg.delivery().unwrap().delivered);
+        let (puller, other) = (js.pull_durable("T", "d", None).unwrap(), js.pull_durable("T", "d", None).unwrap());
+        let first = other.round_of(1).unwrap().next().unwrap();
+        let mut round = puller.round().unwrap();
+        let mut kept: Vec<_> = round.by_ref().take(2).collect();
+        assert_eq!(kept.iter().map(of).collect::<Vec<_>>(), [("2".into(), 1), ("3".into(), 1)]);
+        // One asked for ahead, which finds nothing: with one message at a time
+        // from now on, the server keeps it until it expires, and gives it what
+        // another gives back.
+        let ahead = puller.ahead().unwrap();
+        js.create_pull_consumer_with("T", "d", &filter, ack_wait, None, Some(1)).unwrap();
+        first.nak().unwrap();
+        let rest = round.rest(Some(ahead));
+        assert_eq!(rest.iter().map(of).collect::<Vec<_>>(), [("1".into(), 2), ("4".into(), 1), ("5".into(), 1)]);
+        for msg in &rest {
+            msg.nak().unwrap();
+        }
+        for wanted in [("1".into(), 3), ("4".into(), 2), ("5".into(), 2)] {
+            let mut one = other.round_of(1).unwrap();
+            let msg = one.next().expect("given back");
+            assert_eq!(of(&msg), wanted);
+            kept.push(msg);
+            // it has the one message it asked for: no rest to wait for
+            let began = Instant::now();
+            assert_eq!(one.rest(None).len(), 0);
+            assert!(began.elapsed() < Duration::from_millis(500), "{:?}", began.elapsed());
+        }
+        assert_eq!(puller.round().unwrap().count(), 0, "none came back to the one that gave them back");
+        kept.iter().for_each(|msg| msg.ack().unwrap());
+        js.publish("t.in", "6").unwrap();
+        assert_eq!(puller.round().unwrap().next().as_ref().map(of), Some(("6".into(), 1)));
     }
 
     /// A consumer deleted while no pull waits on it is said to no one, and the

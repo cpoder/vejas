@@ -152,6 +152,18 @@ pub(crate) fn one_at_a_time_now(
     }
 }
 
+/// Give back the messages a flow took behind the one it holds, first to last:
+/// those left of its round, and those of the round it asked for `ahead`.
+/// `after`: what [`one_at_a_time_now`] says.
+pub(crate) fn give_back_the_rest(round: &mut bus::Round, ahead: Option<bus::Round>, after: Option<Duration>) {
+    for rest in round.rest(ahead) {
+        let _ = match after {
+            Some(delay) => rest.nak_after(delay),
+            None => rest.nak(),
+        };
+    }
+}
+
 /// Hold the message at `seq`, which the flow failed on twice after writing
 /// the [`MessageGuard::IN_A_ROW`] before it as dead letters (ADR-0015,
 /// Amendment E). The caller keeps it in progress. The flow says it holds, as

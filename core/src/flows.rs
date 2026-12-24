@@ -269,22 +269,9 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                         // message a dead letter, and the flow goes on.
                         guard.put_down();
                         kept = Some(in_hand(&msg));
-                        let give_back_after = one_at_a_time_now(&js, &stream, &durable, std::slice::from_ref(&source), &mut one_at_a_time, &handle.spec.name);
-                        let give_back = |rest: bus::Message| {
-                            let _ = match give_back_after {
-                                Some(delay) => rest.nak_after(delay),
-                                None => rest.nak(),
-                            };
-                        };
+                        let after = one_at_a_time_now(&js, &stream, &durable, std::slice::from_ref(&source), &mut one_at_a_time, &handle.spec.name);
                         one_by_one = true;
-                        if let Some(ahead) = next.take() {
-                            for rest in ahead {
-                                give_back(rest);
-                            }
-                        }
-                        for rest in fetch.by_ref() {
-                            give_back(rest);
-                        }
+                        give_back_the_rest(fetch, next.take(), after);
                         let released = hold_in_a_row(&holder, &msg, seq);
                         drop(kept.take());
                         if !released {
@@ -402,13 +389,7 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                         // One at a time from now on, across instances. Should the
                         // update fail, the messages given back below come back
                         // after an ack wait, not at once into a pull.
-                        let give_back_after = one_at_a_time_now(&js, &stream, &durable, std::slice::from_ref(&source), &mut one_at_a_time, &handle.spec.name);
-                        let give_back = |rest: bus::Message| {
-                            let _ = match give_back_after {
-                                Some(delay) => rest.nak_after(delay),
-                                None => rest.nak(),
-                            };
-                        };
+                        let after = one_at_a_time_now(&js, &stream, &durable, std::slice::from_ref(&source), &mut one_at_a_time, &handle.spec.name);
                         // The messages after this one go back, those of the
                         // round asked for ahead too, and what already ran in
                         // the round is settled now, so that none waits on the
@@ -418,16 +399,7 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                         // call too: that round was asked for ahead, in rounds,
                         // before the call. A round of one has neither.
                         one_by_one = true;
-                        // the round asked for ahead first: drained, it asks
-                        // for nothing more, and none given back comes into it
-                        if let Some(ahead) = next.take() {
-                            for rest in ahead {
-                                give_back(rest);
-                            }
-                        }
-                        for rest in fetch.by_ref() {
-                            give_back(rest);
-                        }
+                        give_back_the_rest(fetch, next.take(), after);
                         // the round's runs, not this message's
                         guard.put_down();
                         settle_ran(&nc, &mut batch, std::mem::take(&mut ran), &mut settled, &unit, &mut guard);
