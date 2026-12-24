@@ -1227,6 +1227,13 @@ mod tests {
         for answer in ["HTTP/1.1 400 Bad Request\r\n\r\n", ""] {
             assert!(down(&system(&[answer]).replace("http:", "https:")).starts_with("no connection: "), "{answer:?}");
         }
+        // what listens there takes no connection more: the next one is waited
+        // for, and never made
+        let full = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = full.local_addr().unwrap();
+        let connect = || std::net::TcpStream::connect_timeout(&at, Duration::from_millis(200)).ok();
+        let _taken: Vec<_> = std::iter::from_fn(connect).collect();
+        assert_eq!(down(&format!("http://{at}/")), "no connection within 2 s");
     }
 
     // It was there: the one message may be what it cannot take.
