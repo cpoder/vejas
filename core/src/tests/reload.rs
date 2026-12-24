@@ -166,6 +166,7 @@ fn running(registry: &Registry, spec: Spec) -> (Arc<Handle>, Exits) {
         stop: AtomicBool::new(false),
         acts: Arc::default(),
         exited: Exited::default(),
+        version: Mutex::default(),
     });
     registry.lock().unwrap().insert(handle.spec.name.clone(), handle.clone());
     supervisors().entry(reads(&handle.spec)).or_default().push(handle.clone());
@@ -399,6 +400,44 @@ fn a_refusal_stops_the_run_it_replaces() {
     let _ = fs::remove_dir_all(&root);
 }
 
+/// The watch of the versions starts a unit again for another version than the
+/// one it read, and not for what the bucket held when it read.
+#[test]
+fn a_unit_starts_again_only_for_a_version_it_has_not_read() {
+    let handle = Handle {
+        spec: Spec {
+            name: "flow:rsup4".into(),
+            path: PathBuf::from("flows/rsup4.vjs"),
+            pkg: "default".into(),
+            kind: Kind::Flow,
+            mtime: 0,
+        },
+        state: Mutex::new(state("starting")),
+        stop: AtomicBool::new(false),
+        acts: Arc::default(),
+        exited: Exited::default(),
+        version: Mutex::default(),
+    };
+    // told before the read began: the read sees it
+    assert!(!handle.told_of_version(7));
+    handle.reads_version();
+    assert!(handle.has_read_version(None), "no second read");
+    assert!(!handle.told_of_version(0), "read already");
+    // told of another one during the read: it reads again
+    handle.reads_version();
+    assert!(!handle.told_of_version(4));
+    assert!(!handle.has_read_version(Some(3)));
+    handle.reads_version();
+    assert!(!handle.told_of_version(4), "told during the read: compared as it ends");
+    assert!(handle.has_read_version(Some(4)));
+    assert!(!handle.told_of_version(4), "read already");
+    assert!(handle.told_of_version(5), "a promote or an eviction since");
+    // a bucket made again counts from 1
+    handle.reads_version();
+    assert!(handle.has_read_version(Some(50)));
+    assert!(handle.told_of_version(1));
+}
+
 /// A supervisor's wait on its backoff ends on a stop of its unit.
 #[test]
 fn a_backoff_ends_on_a_stop() {
@@ -414,6 +453,7 @@ fn a_backoff_ends_on_a_stop() {
         stop: AtomicBool::new(false),
         acts: Arc::default(),
         exited: Exited::default(),
+        version: Mutex::default(),
     };
     let began = Instant::now();
     thread::scope(|s| {

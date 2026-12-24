@@ -381,7 +381,7 @@ mod tests {
     fn stream(created: i64, first_seq: u64, last_seq: u64) -> bus::StreamState {
         let messages = if last_seq > 0 { (last_seq + 1).saturating_sub(first_seq) } else { 0 };
         let first_stored = (messages > 0).then_some(created);
-        bus::StreamState { first_seq, last_seq, messages, max_age: Duration::ZERO, created: Some(created), first_stored }
+        bus::StreamState { first_seq, last_seq, messages, consumers: 0, max_age: Duration::ZERO, created: Some(created), first_stored }
     }
 
     /// The same, its first message stored at `first`.

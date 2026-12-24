@@ -430,7 +430,7 @@ pub(crate) fn probe_connector(root: &Path, file: &str) -> Value {
             name,
             nats_url: env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into()),
             stream: String::new(),
-            subj_root: env::var("VEJAS_SUBJECT_ROOT").unwrap_or_else(|_| "vx".into()),
+            subj_root: vejas_connector::names::here().root.clone(),
             config: connectors::Config(config),
             running: Arc::new(AtomicBool::new(true)),
             host: connectors::host(),

@@ -309,7 +309,7 @@ fn place(
         eprintln!(
             "[vejas] {name}: it read {stream} up to seq {acked}, and {} holds no snapshot of it: what it held is gone, \
              and it starts after that without it",
-            connectors::DETECT_STATE_BUCKET
+            vejas_connector::names::here().detect_state
         );
         losses.reset(name, 1, js, subj_root);
     }
@@ -579,8 +579,9 @@ fn kept_from(unit: &Attempt, theirs: &[UnitConsumer]) -> Result<Option<u64>, Str
         // the snapshots a version with state left of the stream as
         // it is now, which a stateless unit reads none of otherwise
         let now = js.stream_state(&stream).ok().and_then(|st| st.created);
-        let kept = js.stream_state_if_any(&format!("OBJ_{}", connectors::DETECT_STATE_BUCKET)).ok().flatten().is_some();
-        let heads = match kept {
+        let kept = js.stream_state_if_any(&format!("OBJ_{}", vejas_connector::names::here().detect_state)).ok().flatten().is_some();
+        // one that a release before left is taken as the store opens
+        let heads = match kept || vejas_connector::carry::ran_before(&js)? {
             true => connectors::snapshot_heads(&connectors::open_state_store(&js)?, &handle.spec.name)?,
             false => Vec::new(),
         };

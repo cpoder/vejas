@@ -163,6 +163,11 @@ fn main() {
         }
     }
 
+    if let Err(why) = vejas_connector::names::here().check() {
+        eprintln!("[vejas] {why}");
+        std::process::exit(1);
+    }
+
     let root = vejas_root();
     let addr = env::var("VEJAS_HTTP_ADDR").unwrap_or_else(|_| DEFAULT_HTTP_ADDR.into());
     let registry: Registry = Arc::new(Mutex::new(HashMap::new()));
@@ -214,6 +219,10 @@ fn main() {
     // the proposal queue's bounds (ADR-0045 point 8): a bucket that could not
     // keep room for the decisions on what it admits is refused here
     if let Err(why) = proposals::Bounds::from(|name| env::var(name).ok()) {
+        eprintln!("[vejas] {why}");
+        std::process::exit(1);
+    }
+    if let Err(why) = stop_wait_set() {
         eprintln!("[vejas] {why}");
         std::process::exit(1);
     }
@@ -329,18 +338,15 @@ fn main() {
         handle.stop.store(true, Ordering::SeqCst);
     }
     drop(reg);
-    // The units end what they do. A detect unit that keeps a snapshot takes
-    // its last one as it stops, at what it acked, so that the next start
-    // replays none of it: the stop waits for those, at most
-    // LAST_SNAPSHOT_WAIT, and says each one it did not wait for.
-    let stopping = Instant::now();
+    // The units end what they do, and the process waits for them: a flow ends
+    // once its run has, and has given back what it did not run; a detect unit
+    // that keeps a snapshot takes its last one as it stops, at what it acked,
+    // so that the next start replays none of it. The wait is VEJAS_STOP_SECS
+    // at most, and each unit not waited for is named.
+    let (stopping, wait) = (Instant::now(), stop_wait());
     thread::sleep(Duration::from_millis(800));
-    for unit in snapshots_owed_by(stopping + LAST_SNAPSHOT_WAIT) {
-        eprintln!(
-            "[vejas] {unit}: not ended {} s after the stop: no last snapshot, the next start replays what it \
-             acked since the snapshot before",
-            LAST_SNAPSHOT_WAIT.as_secs()
-        );
+    for unit in ends_owed_by(stopping + wait) {
+        eprintln!("{}", cut_at_stop(&unit, wait.as_secs()));
     }
     // A command an exec unit still runs goes with the process, one that an
     // exec-source or exec-sink waits on among them: its process group is its

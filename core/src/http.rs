@@ -1,6 +1,7 @@
 //! Requests, limits, routes and the HTTP server.
 
 use super::*;
+use vejas_connector::names::{self, Record};
 
 pub(crate) fn respond(request: tiny_http::Request, code: u16, body: String, ctype: &str) {
     let header = tiny_http::Header::from_bytes(&b"Content-Type"[..], ctype.as_bytes()).unwrap();
@@ -915,9 +916,8 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
 /// other limits stay as they were set.
 pub(crate) fn stream_retention() {
     let url = env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into());
-    let name = env::var("VEJAS_STREAM").unwrap_or_else(|_| "VEJAS".into());
-    let root = env::var("VEJAS_SUBJECT_ROOT").unwrap_or_else(|_| "vx".into());
-    let config = bus::StreamConfig::bus(&name, &root);
+    let here = names::here();
+    let (name, config) = (&here.stream, bus::StreamConfig::bus(&here.stream, &here.root));
     while RUNNING.load(Ordering::SeqCst) {
         match bus::connect(&url).and_then(|nc| nc.jetstream().put_stream_age(&config)) {
             Ok(()) => {
@@ -928,9 +928,16 @@ pub(crate) fn stream_retention() {
                         s => format!("{s} s at most"),
                     }
                 );
-                return;
+                break;
             }
             Err(_) => thread::sleep(Duration::from_secs(1)),
+        }
+    }
+    // which streams this deployment's letters and audit are in, asked once the
+    // bus answers; the record's writer asks for its own
+    if let Ok(nc) = bus::connect(&url) {
+        for record in [Record::Letters, Record::Audit] {
+            let _ = names::stream_of(&nc.jetstream(), record);
         }
     }
 }

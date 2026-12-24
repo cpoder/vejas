@@ -247,8 +247,14 @@ impl Confirmed {
     }
 }
 
+/// What names a detect unit in its default subject: its package and itself,
+/// `<package>.<unit>`, or `<unit>` outside a package.
+pub(crate) fn subject_stem(unit: &str) -> String {
+    unit.split_once(':').map_or(unit, |(_, named)| named).replace(':', ".")
+}
+
 /// Where a detect unit publishes an emit: the subject its `.to()` names, else
-/// `<root>.detect.<unit>.<stream>`.
+/// `<root>.detect.<unit>.<stream>`, `<unit>` as [`subject_stem`] gives it.
 pub(crate) fn emit_subject(emit: &varpulis_engine::Emit, subj_root: &str, stem: &str) -> String {
     emit.sink
         .as_ref()
@@ -434,7 +440,8 @@ pub(crate) fn time_hint(time: Option<&str>, source: Option<&str>) -> varpulis_en
 /// time, over the stream's order. Emits are published before the messages
 /// that caused them are acked (ADR-0002), exactly as a flow's are. An emit
 /// whose stream has a `.to(<connector>, topic: "...")` goes to that subject;
-/// one without goes to `<subject root>.detect.<unit>.<stream>`.
+/// one without goes to `<subject root>.detect.<unit>.<stream>`, a packaged
+/// unit's to `<subject root>.detect.<package>.<unit>.<stream>`.
 ///
 /// Payloads follow the Varpulis connectors' rules: a string `event_type`
 /// names the event type, else the `.from()` binding's. An event's time is
@@ -478,8 +485,8 @@ pub(crate) fn time_hint(time: Option<&str>, source: Option<&str>) -> varpulis_en
 /// ([`PanicGuard`], ADR-0015 Amendment D).
 pub(crate) fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
     let url = env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into());
-    let stream = env::var("VEJAS_STREAM").unwrap_or_else(|_| "VEJAS".into());
-    let subj_root = env::var("VEJAS_SUBJECT_ROOT").unwrap_or_else(|_| "vx".into());
+    let stream = vejas_connector::names::here().stream.clone();
+    let subj_root = vejas_connector::names::here().root.clone();
     // Snapshot cadence (ADR-0031 point 4): whichever comes first, at a batch
     // boundary with nothing left for redelivery.
     let snapshot_every = Duration::from_secs(
@@ -837,4 +844,15 @@ pub(crate) fn unit_consumers(all: &[Value], unit: &str, durable: &str) -> Vec<Un
         .collect();
     owned.sort_by(|a, b| (b.created, &b.name).cmp(&(a.created, &a.name)));
     owned
+}
+
+#[cfg(test)]
+mod subject_tests {
+    use super::subject_stem;
+
+    #[test]
+    fn a_packaged_rule_names_its_package_in_its_subject() {
+        assert_eq!(subject_stem("detect:shop"), "shop");
+        assert_eq!(subject_stem("detect:acme:shop"), "acme.shop");
+    }
 }

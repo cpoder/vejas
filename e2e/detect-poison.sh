@@ -216,9 +216,9 @@ settled() { # unit: every message its consumer delivered is acked, and none wait
   read -r floor waiting pending < <(consumer "$1")
   [ "${waiting:-1}" = 0 ] && [ "${pending:-1}" = 0 ]
 }
-# msg_id SEQ: the Nats-Msg-Id of the message at SEQ in VEJAS_DLQ
+# msg_id SEQ: the Nats-Msg-Id of the message at SEQ in TPOISON_DLQ
 msg_id() {
-  "$NATS" -s "$URL" req "\$JS.API.STREAM.MSG.GET.VEJAS_DLQ" "{\"seq\":$1}" --raw 2>/dev/null | python3 -c "
+  "$NATS" -s "$URL" req "\$JS.API.STREAM.MSG.GET.TPOISON_DLQ" "{\"seq\":$1}" --raw 2>/dev/null | python3 -c "
 import base64, json, sys
 m = json.load(sys.stdin)['message']
 for line in base64.b64decode(m.get('hdrs', '')).decode().split('\r\n'):

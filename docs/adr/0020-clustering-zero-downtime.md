@@ -310,7 +310,7 @@ in `detects/position.rs`, as functions that need no bus.
 A NATS user with a publish allow-list needs `$JS.API.STREAM.MSG.GET.<stream>`,
 `$JS.API.STREAM.INFO.<stream>` and `$JS.API.CONSUMER.INFO.<stream>.*` on it
 too, and the same `STREAM.INFO` of the snapshots' store,
-`OBJ_VEJAS_DETECT_STATE`: a unit with state does not
+`OBJ_<stream>_DETECT_STATE`: a unit with state does not
 start without an answer, and its error names the subject.
 
 This holds for what a unit reads. What it raises can be raised again: when
@@ -334,6 +334,12 @@ hold the durables, so consumption never pauses), its singleton leases are
 released and handed off, and any message it had un-acked redelivers elsewhere.
 Bring the new version up, it rejoins the competing groups and stands by for
 leases. No gap, no loss — the bus is the only shared state.
+
+**Amendment (2026-12-24): a deployment is its stream and its root.** Instances
+that share a lease are those of one deployment: the same `VEJAS_STREAM` and
+`VEJAS_SUBJECT_ROOT`. The two name the lease bucket (`<stream>_LEASES`) and
+everything else the deployment keeps on the bus, so that two deployments on
+one bus do not meet. [SUBJECTS.md](../SUBJECTS.md) has the names.
 
 ## Consequences
 

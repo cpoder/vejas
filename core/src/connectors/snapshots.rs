@@ -4,8 +4,7 @@ use serde_json::Value;
 use vejas_connector::pull::MessageMark;
 
 use crate::bus;
-
-pub const DETECT_STATE_BUCKET: &str = "VEJAS_DETECT_STATE";
+use vejas_connector::{carry, names};
 
 /// A detect unit's snapshot as stored: which program it belongs to (the hash
 /// of its source), the stream sequence it stands for — everything up to it is
@@ -43,7 +42,21 @@ pub struct Snapshot {
 /// under the object of the holding of its lease that took it
 /// ([`snapshot_object`]). Create-or-open, like every bucket in this repo.
 pub fn open_state_store(js: &bus::JetStream) -> Result<bus::Objects, String> {
-    js.object_store(DETECT_STATE_BUCKET)
+    let here = names::here();
+    let store = js.object_store(&here.detect_state)?;
+    // of a store it shared, a deployment takes the snapshots of its own stream,
+    // whose creation time is asked once: without it nothing is copied or marked
+    let created = match carry::ran_before(js)? {
+        true => js.stream_state(&here.stream)?.created,
+        false => None,
+    };
+    let of_this_stream = |object: &bus::ObjectEntry, bytes: &[u8]| {
+        let of = head_in(&object.name, &object.metadata).map(|head| head.at.stream_created);
+        let of = of.or_else(|| decode(bytes).ok().map(|snap| snap.stream_created)).flatten();
+        of.is_some() && of == created
+    };
+    carry::objects(js, &store, &here.detect_state, of_this_stream)?;
+    Ok(store)
 }
 
 /// The object a unit keeps its snapshots under while it holds the lease
@@ -206,8 +219,9 @@ pub fn snapshot_heads(store: &bus::Objects, unit: &str) -> Result<Vec<Head>, Str
                 gone: false,
             }),
             Err(why) => eprintln!(
-                "[vejas] {unit}: the object {} of {DETECT_STATE_BUCKET} holds no snapshot ({why}): left aside",
-                entry.name
+                "[vejas] {unit}: the object {} of {} holds no snapshot ({why}): left aside",
+                entry.name,
+                names::here().detect_state
             ),
         }
     }
