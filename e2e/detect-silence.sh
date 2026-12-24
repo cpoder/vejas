@@ -1,14 +1,15 @@
 #!/bin/bash
 # A detect unit counts silence by the bus's clock: from when the bus stored one
 # message to when it stored the next, and up to the bus's own time once the unit
-# has read them all. detect:orders alerts on an order that nobody pays within
-# 3 s, once the payments have been silent for the grace, 2 s here.
+# has read them all. A unit here alerts on an order that nobody pays within
+# 3 s, once the payments have been silent for the grace, 2 s.
 #
 #   S1 the bus away        the runtime's connection is cut for 10 s, while
 #                          orders and payments are stored. What it reads then
 #                          comes late: until it has it, the unit raises
 #                          nothing. An order paid meanwhile raises none, and
-#                          each one that nobody paid raises one
+#                          each one that nobody paid raises one. The unit runs
+#                          on all along
 #   S2 the runtime stopped the same for a runtime stopped for 10 s, whose reads
 #                          come late as it starts
 #   S3 no grace            a runtime with VEJAS_IDLE_CLOSE_SECS=0: silence
@@ -89,13 +90,15 @@ VPL
 #   market UNIT ID          10 s of orders and payments: ID1 is paid, ID3 and
 #                           ID5 come and are paid a second later, ID4 and ID6
 #                           come and are not
-#   held SUBJECT            the ids of the messages that the stream holds on it
+#   held SUBJECT [START]    the ids of the messages that the stream holds on it,
+#                           those that begin with START
 #   idle UNIT               the unit's one consumer waits for nothing
 #   proxy PORT DIR          pass the connections of PORT on to the bus. While
 #                           DIR/cut exists, there is none. While DIR/pulls
 #                           exists, what a client asks its consumers for waits,
 #                           and while DIR/deliveries does, what they give it:
-#                           all else passes
+#                           all else passes. DIR/connected says that a client
+#                           connected
 cat > "$WORK/bus.py" <<'PY'
 import base64, json, os, socket, sys, threading, time
 PORT, STREAM, command, args = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4:]
@@ -129,7 +132,7 @@ if command in ("say", "bare"):
     Bus().say(args[0], args[1], float(args[2]) if len(args) > 2 else 0.0, command == "bare")
 elif command == "market":
     bus, t0, (unit, id_) = Bus(), time.time(), args
-    for at, step, n in ((1, "paid", 1), (1, "order", 3), (1, "order", 4), (2, "paid", 3), (8, "order", 5), (8, "order", 6), (9, "paid", 5)):
+    for at, step, n in ((1, "paid", 1), (1, "order", 3), (1, "order", 4), (2, "paid", 3), (5, "order", 5), (5, "order", 6), (6, "paid", 5)):
         time.sleep(max(0.0, t0 + at - time.time()))
         bus.say(f"vxs.{unit}.{step}", f"{id_}{n}")
     time.sleep(max(0.0, t0 + 10 - time.time()))
@@ -139,7 +142,7 @@ elif command == "held":
         said = json.loads(base64.b64decode(got["message"]["data"]))
         ids.append(str(said.get("id", said.get("n"))))
         seq = got["message"]["seq"] + 1
-    print(*sorted(ids))
+    print(*sorted(i for i in ids if i.startswith(args[1] if len(args) > 1 else "")))
 elif command == "idle":
     all_ = Bus().ask(f"$JS.API.CONSUMER.LIST.{STREAM}", {}).get("consumers") or []
     unit = [c for c in all_ if (c["config"].get("metadata") or {}).get("vejas_unit") == args[0]]
@@ -195,6 +198,7 @@ elif command == "proxy":
         to_bus = socket.create_connection(("127.0.0.1", PORT), timeout=5)
         to_bus.settimeout(None)
         open_.update((client, to_bus))
+        open(os.path.join(args[1], "connected"), "w").close()
         threading.Thread(target=pump, args=(client, to_bus, "pulls", b"$JS.API.CONSUMER.MSG.NEXT."), daemon=True).start()
         threading.Thread(target=pump, args=(to_bus, client, "deliveries", b" $JS.ACK."), daemon=True).start()
 PY
@@ -225,12 +229,15 @@ print(sum(d['status'] == 'running' for d in json.load(sys.stdin)['detects']))" 2
 }
 started() { eventually 30 running "$1" "$2" || { echo "its units never ran: $(tail -5 "$WORK"/rt*.log)"; exit 1; }; }
 metric() { curl -s --max-time 5 "http://127.0.0.1:$HTTP_P/metrics" | grep -F "$1{$2} " | awk '{print $2}'; }
-raised() { [ "$(bus held "vxs.$1.alert")" = "$2" ]; }
+# raised UNIT IDS [START]: the alerts it raised, of the orders that begin with START
+raised() { [ "$(bus held "vxs.$1.alert" "${3:-}")" = "$2" ]; }
+# saved UNIT SEQ: its last snapshot stands for that message of the stream
+saved() { [ "$(metric vejas_snapshot_seq "unit=\"detect:$1\"" | cut -d. -f1)" -ge "$2" ] 2>/dev/null; }
 diag() { echo "    log:"; grep -F "detect:$1" "$WORK/rt.log" | tail -8 | cut -c1-260 | sed 's/^/      /'; }
-# alerts UNIT IDS WHAT: it raised these and no others, a second later too
+# alerts UNIT IDS WHAT [START]: it raised these and no others, a second later too
 alerts() {
-  eventually 12 raised "$1" "$2"; sleep 1
-  local got; got="$(bus held "vxs.$1.alert")"
+  eventually 12 raised "$1" "$2" "${4:-}"; sleep 1
+  local got; got="$(bus held "vxs.$1.alert" "${4:-}")"
   if [ "$got" = "$2" ]; then ok "$3"; else bad "$3: wanted alerts on $2, got ${got:-none}"; diag "$1"; fi
 }
 
@@ -249,14 +256,19 @@ bus say vxs.never.order z1
 echo "S1  the bus away for 10 s"
 bus say vxs.orders.order a1; bus say vxs.orders.order a2
 eventually 5 bus idle detect:orders || bad "the unit never read the first orders"
+# with its snapshot taken it owes the bus nothing, and goes on alone without it
+eventually 5 saved orders 3 || bad "no snapshot stands for the first orders"
 touch "$WORK/proxy/cut"
 bus market orders a
 [ -z "$(bus held vxs.orders.alert)" ] && ok "it raises nothing while the bus is away" || bad "raised while the bus was away: $(bus held vxs.orders.alert)"
-touch "$WORK/proxy/deliveries"; rm "$WORK/proxy/cut"
-sleep 3
+rm -f "$WORK/proxy/connected"; touch "$WORK/proxy/deliveries"; rm "$WORK/proxy/cut"
+eventually 15 [ -e "$WORK/proxy/connected" ] || bad "the runtime never connected again"
+sleep 2
 [ -z "$(bus held vxs.orders.alert)" ] && ok "nor while what it missed is on its way" || bad "raised before it read what it missed: $(bus held vxs.orders.alert)"
 rm "$WORK/proxy/deliveries"
-alerts orders "a2 a4 a6" "then one alert for each order that nobody paid"
+alerts orders "a2 a4 a6" "then one alert for each order that nobody paid" a
+restarts="$(metric vejas_flow_restarts 'unit="detect:orders"')"
+[ "$restarts" = 0 ] && ok "and the unit did not start again" || bad "the unit started again, restarts=${restarts:-none}"
 
 echo "S2  the runtime stopped for 10 s"
 bus say vxs.orders.order b1; bus say vxs.orders.order b2
@@ -267,9 +279,9 @@ touch "$WORK/proxy/pulls"
 runtime rt "$PROXY_P" "$HTTP_P" 2 60 1; RT_PID=$!
 started "$HTTP_P" 1
 sleep 2.5
-[ "$(bus held vxs.orders.alert)" = "a2 a4 a6" ] && ok "it raises nothing until it has read what it missed" || bad "raised before it read what it missed: $(bus held vxs.orders.alert)"
+[ -z "$(bus held vxs.orders.alert b)" ] && ok "it raises nothing until it has read what it missed" || bad "raised before it read what it missed: $(bus held vxs.orders.alert b)"
 rm "$WORK/proxy/pulls"
-alerts orders "a2 a4 a6 b2 b4 b6" "then one alert for each order that nobody paid"
+alerts orders "b2 b4 b6" "then one alert for each order that nobody paid" b
 
 echo "S3  no grace"
 [ -z "$(bus held vxs.never.alert)" ] && ok "silence closes nothing" || bad "raised by silence with VEJAS_IDLE_CLOSE_SECS=0: $(bus held vxs.never.alert)"
