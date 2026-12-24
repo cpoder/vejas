@@ -152,7 +152,19 @@ pub(crate) fn park_run(
 ) -> Result<(), String> {
     for emit in emits {
         let subject = emit_subject(emit, subj_root, stem);
-        connectors::emit_to_dlq(js, unit, &subject, error, &emit.to_payload(), version, Some(carried), &Default::default())
+        connectors::emit_to_dlq(js, &connectors::Died {
+            unit,
+            subject: &subject,
+            attempts: 1,
+            error,
+            payload: &emit.to_payload(),
+            version,
+            trace: Some(carried),
+            message: None,
+            consumer: "",
+            stored: None,
+            carried: &Default::default(),
+        })
             .map_err(|de| format!("{error}, and its dead letter failed: {de} (the unit starts again)"))?;
         metrics::inc_dead_letter(unit);
     }
@@ -185,7 +197,19 @@ pub(crate) fn confirm_alerts(
     let mut parked = Vec::with_capacity(answered.refused.len());
     for r in answered.refused {
         let error = format!("publish {}: {}", r.subject, r.error);
-        connectors::emit_to_dlq(js, unit, &r.subject, &error, &r.payload, version, trace_of(r.index).as_ref(), &Default::default())
+        connectors::emit_to_dlq(js, &connectors::Died {
+            unit,
+            subject: &r.subject,
+            attempts: 1,
+            error: &error,
+            payload: &r.payload,
+            version,
+            trace: trace_of(r.index).as_ref(),
+            message: None,
+            consumer: "",
+            stored: None,
+            carried: &Default::default(),
+        })
             .map_err(|de| format!("{error}, and its dead letter failed: {de} (the unit starts again)"))?;
         metrics::inc_dead_letter(unit);
         eprintln!("[vejas] {unit}: {error}: the alert is a dead letter");

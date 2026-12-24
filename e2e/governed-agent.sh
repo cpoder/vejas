@@ -117,7 +117,7 @@ echo "── dead letters: the agent reads them, a human acts on them"
 code(){ curl -s -o /dev/null -w "%{http_code}" -m 10 "$@"; }
 dead_letters(){ curl -s -m 10 "$H/dlq"; }
 bury(){ # a dead letter on the bus, as the runtime parks one
-  nats -s $URL pub vxdlq.vx.sdemo.in \
+  nats -s $URL pub vxdlq.flow_sdemo \
     "{\"unit\":\"flow:sdemo\",\"original_subject\":\"vx.sdemo.in\",\"payload\":\"{\\\"id\\\":$1}\",\"error\":\"boom\",\"attempts\":5}" \
     > /dev/null 2>&1
 }

@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::bus;
-use crate::dlq::to_dlq;
+use crate::dlq::{to_dlq, Died};
 use crate::envelope::{Carries, Envelope, Sends};
 use crate::hold::{self, Again, Down, Ended, Held, HoldNote, Holder, InHand, On, Over, Pace, Place, Try, LONGEST};
 use crate::hop::{summarize, trace_preview, HopEvent};
@@ -690,7 +690,19 @@ impl<'a> Hand<'a> {
         let written = loop {
             // each question to a bus that is away lasts its whole wait
             let tried = match self.js.connected() {
-                true => to_dlq(self.js, &ctx.name, &pending.msg.subject, attempts, &error, &pending.msg.data, "", Some(&pending.carried), message, self.durable, &pending.kept),
+                true => to_dlq(self.js, &Died {
+                    unit: &ctx.name,
+                    subject: &pending.msg.subject,
+                    attempts,
+                    error: &error,
+                    payload: &pending.msg.data,
+                    version: "",
+                    trace: Some(&pending.carried),
+                    message,
+                    consumer: self.durable,
+                    stored: pending.delivery.as_ref().and_then(|d| d.stored),
+                    carried: &pending.kept,
+                }),
                 false => Err("the connection to the bus is down".to_string()),
             };
             let Err(e) = tried else { break true };
