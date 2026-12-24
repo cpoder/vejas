@@ -43,11 +43,14 @@ cluster.
   endpoint of a poll has been asked, whatever it answered. A run that ends
   before that, a token endpoint that refuses for one, takes the turn again.
 - A clock set back puts the next turn one interval away at most.
-- When `VEJAS_OFFSETS` does not answer, the turns go on and the log says so
-  once.
+- When `VEJAS_OFFSETS` does not answer, a start waits for it, 30 s at most,
+  as for a bus that starts beside the runtime. Past that, and while the unit
+  runs, the turns go on and the log says so once.
 
 A tick or a page that the bus does not confirm is tried again, 0.5 s to 30 s
-apart. A poll shows what it leaves out as a failure of the unit and a line on
+apart, and the unit's `last_error` says so until it is through. One that the
+bus refuses for good, over the stream's size limit or on a sealed stream, is a
+failure of the unit, and the schedule goes on. A poll shows what it leaves out as a failure of the unit and a line on
 the log: a page over what the bus takes (the next ones follow), a next page
 past `MAX_PAGES`, the missing details of an `EXPAND`, an answer that is not
 JSON. An answer takes 8 MiB at most, or what the bus takes if that is more; a

@@ -319,7 +319,9 @@ the demo, of the book and of the e2e suites give the results they gave.
   first interval from its first start. The schedule is in `VEJAS_OFFSETS`,
   under `schedule.<unit>`. A tick has the id
   `timer:<unit>:<due, in milliseconds>`, its `ts` is the time it was due, and
-  one the bus does not take is tried again until it does.
+  one the bus does not take is tried again until it does, `last_error` saying
+  so meanwhile; one it refuses for good is a failure, and the schedule goes
+  on.
 - **Changed: a poll goes to its end and shows what it leaves out**, as a
   failure of the unit and a line: a page over what the bus takes, a next page
   past `MAX_PAGES`, the `EXPAND` details that are missing (once a page), and a
@@ -328,7 +330,8 @@ the demo, of the book and of the e2e suites give the results they gave.
   The answer of a polled system takes 8 MiB at most, or what the bus takes if
   that is more, a token endpoint's 64 KiB, and any other request of the
   runtime 8 MiB. The connector crate's `Host` has a `manifest` method, a
-  digest that a schedule is tied to.
+  digest that a schedule is tied to, and `publish_answered` says whether a
+  later try may store what the bus refused.
 - **Breaking, the connector crate: `Ctx::consume_batches` gives `deliver`
   whether the messages are still the unit's**, beside them. A driver sends
   none after that says no.

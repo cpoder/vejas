@@ -2,18 +2,21 @@
 //! bus, so that a restart, or another instance, goes on where it was.
 
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 use vejas_connector::envelope::Envelope;
 use vejas_connector::offsets::OFFSET_BUCKET;
-use vejas_connector::publish_with;
+use vejas_connector::publish_answered;
 
 use crate::bus;
 use crate::connectors::drivers::key_token;
 use crate::connectors::Ctx;
 use crate::metrics::Kind;
 
+/// How long a start waits for the bucket of the schedules to answer: a bus
+/// that starts beside the runtime has it a few seconds late.
+const START_WAIT: Duration = Duration::from_secs(30);
 /// How often a wait looks at whether the unit is to stop.
 const LOOK_MS: u64 = 250;
 /// The longest pause between two tries of a message the bus does not take.
@@ -83,8 +86,12 @@ impl<'a> Schedule<'a> {
             next: 0,
             said: false,
         };
+        let until = Instant::now() + START_WAIT;
+        let mut kept = schedule.kept();
+        while kept.is_err() && Instant::now() < until && ctx.pause(Duration::from_secs(1)) {
+            kept = schedule.kept();
+        }
         let now = now_ms();
-        let kept = schedule.kept();
         let unkept = matches!(kept, Ok(None));
         let last = kept.unwrap_or_else(|why| {
             schedule.unanswered(&why);
@@ -155,20 +162,38 @@ impl<'a> Schedule<'a> {
 }
 
 /// Publish what a turn brought, and try again, the same bytes and id, while
-/// the bus does not take it. False when the unit is to stop before it did.
+/// the bus does not take it. What it refuses for good is a failure that is
+/// said, and the turn goes on. False when the unit is to stop before either.
 pub(super) fn publish_through(ctx: &Ctx, js: &bus::JetStream, subject: &str, bytes: &[u8], envelope: &Envelope) -> bool {
     let mut pause = Duration::from_millis(500);
-    let mut said = false;
-    while let (_, Err(why)) = publish_with(&*ctx.host, &ctx.name, js, subject, bytes, None, Kind::Producer, envelope) {
-        if !std::mem::replace(&mut said, true) {
-            eprintln!("[{}] publish to {subject}: {why}; it is tried again until the bus takes it", ctx.name);
+    let mut waits = false;
+    let (through, refused_for_good) = loop {
+        let (_, published) =
+            publish_answered(&*ctx.host, &ctx.name, js, subject, bytes, None, Kind::Producer, envelope);
+        let refusal = match published {
+            Ok(_) => break (true, None),
+            Err(refusal) if refusal.lasting => break (true, Some(refusal.error)),
+            Err(refusal) => refusal,
+        };
+        if !std::mem::replace(&mut waits, true) {
+            let why = format!("publish to {subject}: {}; it is tried again until the bus takes it", refusal.error);
+            eprintln!("[{}] {why}", ctx.name);
+            ctx.host.trouble(&ctx.name, Some(&why));
         }
         if !ctx.pause(pause) {
-            return false;
+            break (false, None);
         }
         pause = (pause * 2).min(MOST_PAUSE);
+    };
+    if waits {
+        ctx.host.trouble(&ctx.name, None);
     }
-    true
+    if let Some(error) = refused_for_good {
+        let why = format!("publish to {subject}: {error}; the bus takes this message at no later try");
+        eprintln!("[{}] {why}", ctx.name);
+        ctx.failed(subject, why);
+    }
+    through
 }
 
 /// Publish a page that was polled. One over the bus's size is that page's
