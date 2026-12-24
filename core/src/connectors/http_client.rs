@@ -419,6 +419,13 @@ pub(crate) enum NoAnswer {
     Broken(String),
 }
 
+/// A request without an answer: whether a connection was made for it, and why
+/// none came.
+struct Unanswered {
+    connected: bool,
+    why: NoAnswer,
+}
+
 /// The most of an answer a call reads.
 const ANSWER_MAX: u64 = 8 << 20;
 
@@ -433,7 +440,7 @@ fn ask(
     body: Option<&[u8]>,
     trace: Option<&trace::Context>,
     reads: fn(u16) -> (bool, u64),
-) -> Result<(Answer, Option<NoAnswer>), NoAnswer> {
+) -> Result<(Answer, Option<NoAnswer>), Unanswered> {
     use std::io::Read as _;
     let timed_out = |e: &std::io::Error| e.kind() == std::io::ErrorKind::TimedOut;
     for (k, v) in traced(headers, trace) {
@@ -446,16 +453,17 @@ fn ask(
     let response = match sent {
         Ok(r) | Err(ureq::Error::Status(_, r)) => r,
         Err(ureq::Error::Transport(t)) => {
+            use ureq::ErrorKind::{BadStatus, ConnectionFailed, Dns, Io, ProxyConnect, ProxyUnauthorized};
             let cause = std::error::Error::source(&t).and_then(|s| s.downcast_ref::<std::io::Error>());
-            return Err(match t.kind() {
+            // `ConnectionFailed` is the TLS handshake's too
+            let connected = !matches!(t.kind(), Dns | ConnectionFailed | ProxyConnect | ProxyUnauthorized);
+            let why = match t.kind() {
                 _ if cause.is_some_and(timed_out) => NoAnswer::TimedOut,
-                ureq::ErrorKind::Dns
-                | ureq::ErrorKind::ConnectionFailed
-                | ureq::ErrorKind::Io
-                | ureq::ErrorKind::BadStatus
-                | ureq::ErrorKind::ProxyConnect => NoAnswer::Network(transport_error(&t, url)),
+                Io | BadStatus => NoAnswer::Network(transport_error(&t, url)),
+                _ if !connected => NoAnswer::Network(transport_error(&t, url)),
                 _ => NoAnswer::Broken(transport_error(&t, url)),
-            });
+            };
+            return Err(Unanswered { connected, why });
         }
     };
     let mut status = response.status();
@@ -471,7 +479,7 @@ fn ask(
     // An interim answer may come before the one that counts (RFC 9110, 15.2):
     // ureq takes the first for the answer, and what follows for its body.
     while matches!(status, 100 | 102..=199) {
-        (status, names, stream) = next_answer(stream).map_err(unread)?;
+        (status, names, stream) = next_answer(stream).map_err(|e| Unanswered { connected: true, why: unread(e) })?;
     }
     let mut body = Vec::new();
     let cut = stream.take(reads(status).1).read_to_end(&mut body).err().map(unread);
@@ -573,7 +581,7 @@ pub(crate) fn http_call(
     trace: Option<&trace::Context>,
 ) -> Result<Answer, NoAnswer> {
     let req = call_agent().request(method, url).timeout(timeout);
-    let (answer, cut) = ask(req, url, headers, body, trace, |_| (true, ANSWER_MAX + 1))?;
+    let (answer, cut) = ask(req, url, headers, body, trace, |_| (true, ANSWER_MAX + 1)).map_err(|no| no.why)?;
     if let Some(cut) = cut {
         return Err(cut);
     }
@@ -621,10 +629,11 @@ impl Outlet {
     /// why it did not take the message.
     ///
     /// - 2xx: it took it, whatever could be read of the answer after that;
-    /// - no connection, no answer within `TIMEOUT_MS`, 408, 425, 429, 503, 504
-    ///   (a gateway that had no answer in time) or a status of `RETRY_ON`: the
+    /// - no connection, 408, 425, 429, 503 or a status of `RETRY_ON`: the
     ///   system is down, for as long as its `Retry-After` says;
-    /// - another 5xx: an error that does not say whose fault it is;
+    /// - another 5xx, a connection it broke once it was made, no answer within
+    ///   `TIMEOUT_MS`: an error that does not say whose fault it is. It was
+    ///   there, and this one message may be what it cannot take;
     /// - anything else, a redirect among them, or a request that cannot be
     ///   made: the message can never pass.
     pub(super) fn post(&self, headers: &[(String, String)], body: &[u8], trace: &trace::Context) -> Result<Vec<u8>, Failed> {
@@ -633,16 +642,23 @@ impl Outlet {
         let req = self.agent.post(&self.url).timeout(self.timeout);
         let answer = match ask(req, &self.url, headers, Some(body), Some(trace), reads) {
             Ok((answer, _)) => answer,
-            Err(NoAnswer::TimedOut) => return Err(Failed::down(format!("timeout after {} ms", self.timeout.as_millis()))),
-            Err(NoAnswer::Network(e)) => return Err(Failed::down(format!("network: {e}"))),
-            Err(NoAnswer::Broken(e)) => return Err(Failed::Lasting(e)),
+            Err(Unanswered { connected, why }) => {
+                let within = self.timeout.as_secs_f64();
+                return Err(match why {
+                    NoAnswer::TimedOut if connected => Failed::answered(format!("no answer within {within} s")),
+                    NoAnswer::TimedOut => Failed::down(format!("no connection within {within} s")),
+                    NoAnswer::Network(e) if connected => Failed::answered(format!("it closed the connection before it took the message: {e}")),
+                    NoAnswer::Network(e) => Failed::down(format!("no connection: {e}")),
+                    NoAnswer::Broken(e) => Failed::Lasting(e),
+                });
+            }
         };
         let status = answer.status;
         if (200..300).contains(&status) {
             return Ok(answer.body);
         }
         let why = refused(status, &self.url, &answer.body, 300, &[]);
-        let down = matches!(status, 408 | 425 | 429 | 503 | 504) || super::answer::listed(&self.config, "RETRY_ON", status) == Some(true);
+        let down = matches!(status, 408 | 425 | 429 | 503) || super::answer::listed(&self.config, "RETRY_ON", status) == Some(true);
         Err(match status {
             _ if down => {
                 let after = answer.headers.get("retry-after").and_then(Value::as_str);
@@ -1181,30 +1197,59 @@ mod tests {
                 Failed::Lasting(why) => ("lasting", why, None, None),
             }
         };
-        for status in [408, 425, 429, 503, 504] {
+        for status in [408, 425, 429, 503] {
             assert_eq!(told(status, json!({})), ("down", format!("HTTP {status}: why"), Some(status), Some(9)));
         }
-        for status in [500, 501, 502, 507] {
+        for status in [500, 501, 502, 504, 507] {
             assert_eq!(told(status, json!({})), ("answered", format!("HTTP {status}: why"), Some(status), None));
         }
         for status in [400, 401, 404, 409, 422, 304] {
             assert_eq!(told(status, json!({})).0, "lasting", "{status}");
         }
         // RETRY_ON adds to those that say the system is down
-        for status in [409, 500, 503] {
-            assert_eq!(told(status, json!({"RETRY_ON": [409, 500]})).0, "down", "{status}");
+        for status in [409, 500, 503, 504] {
+            assert_eq!(told(status, json!({"RETRY_ON": [409, 500, 504]})).0, "down", "{status}");
         }
     }
 
     #[test]
-    fn no_answer_is_a_system_that_is_down_and_no_request_a_message_refused() {
+    fn no_connection_is_a_system_that_is_down() {
+        let down = |url: &str| match post(url, &[], json!({"TIMEOUT_MS": 2000})) {
+            Err(Failed::Down { why, status: None, after: None }) => why,
+            other => panic!("{url}: {other:?}"),
+        };
         // nothing listens there
         let gone = system(&[]);
-        assert!(matches!(post(&gone, &[], json!({})), Err(Failed::Down { why, status: None, after: None }) if why.starts_with("network: 127.0.0.1")));
+        assert!(down(&gone).starts_with("no connection: 127.0.0.1"));
+        assert!(down("http://nobody.invalid/").starts_with("no connection: "));
+        // what listens there speaks no TLS, or hangs up at the first word
+        for answer in ["HTTP/1.1 400 Bad Request\r\n\r\n", ""] {
+            assert!(down(&system(&[answer]).replace("http:", "https:")).starts_with("no connection: "), "{answer:?}");
+        }
+    }
+
+    // It was there: the one message may be what it cannot take.
+    #[test]
+    fn a_connection_that_breaks_and_an_answer_that_does_not_come_say_nothing_of_whose_fault_it_is() {
+        let answered = |url: &str, timeout: u64| match post(url, &[], json!({"TIMEOUT_MS": timeout})) {
+            Err(Failed::Answered { why, status: None }) => why,
+            other => panic!("{url}: {other:?}"),
+        };
+        // it takes the request and hangs up, with no answer or in the middle
+        // of its first line
+        for answer in ["", "HTTP/1.1 4"] {
+            let why = answered(&system(&[answer]), 2000);
+            assert!(why.starts_with("it closed the connection before it took the message: 127.0.0.1"), "{why}");
+        }
         // it takes the request, and says nothing
         let mute = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/", mute.local_addr().unwrap());
-        assert_eq!(post(&url, &[], json!({"TIMEOUT_MS": 150})), Err(Failed::down("timeout after 150 ms")));
+        assert_eq!(answered(&url, 150), "no answer within 0.15 s");
+    }
+
+    #[test]
+    fn a_request_that_cannot_be_made_is_a_message_refused() {
+        let url = system(&[]);
         // what a message sets that HTTP cannot carry
         let outlet = Outlet::of(&url, &[], &Config(Map::new())).unwrap();
         let refused = outlet.post(&[("X-Note".into(), "a\r\nHost: b".into())], b"{}", &trace::Hop::begin(None).context());

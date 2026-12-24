@@ -29,15 +29,16 @@ pub enum Failed {
     /// it for what it is (HTTP 400), or it cannot be put in a request. It is
     /// a dead letter at once.
     Lasting(String),
-    /// The system takes no message now: no connection, no answer in time, or
-    /// an answer that says so (HTTP 503). The message stays first, and the
-    /// sink holds until the system answers. `after`: how long the system asks
-    /// to be left alone (`Retry-After`).
+    /// The system takes no message now: no connection, or an answer that says
+    /// so (HTTP 503). The message stays first, and the sink holds until the
+    /// system takes it. `after`: how long the system asks to be left alone
+    /// (`Retry-After`).
     Down { why: String, status: Option<u16>, after: Option<Duration> },
-    /// The system answered an error that says nothing of whose fault it is
-    /// (HTTP 500, the status of a command). The message is tried again, then
-    /// the message after it says: when that one passes, this one is a dead
-    /// letter; when it fails too, the sink holds.
+    /// The system was there, and nothing says whose fault the failure is: it
+    /// answered an error (HTTP 500, the status of a command), broke the
+    /// connection once it was made, or gave no answer in time. The message is
+    /// tried again, then the message after it says: when that one passes, this
+    /// one is a dead letter; when it fails too, the sink holds.
     Answered { why: String, status: Option<u16> },
 }
 
@@ -780,14 +781,19 @@ trait Messages {
 /// The most messages one probe tries.
 const WIDEST: usize = 10;
 
+/// How long the error of the first message may have taken for the one behind
+/// it to be asked at once. A system that hung, and gave this error or none
+/// after so long, may have come back meanwhile: it would take the second, and
+/// the first would be a dead letter with nothing wrong with it.
+const TO_THE_SECOND: Duration = Duration::from_secs(10);
+
 /// How long a probe goes on past its second message while each is answered an
-/// error. A system slow to answer one may come back in the middle of a longer
-/// probe, and those it refused before would be dead letters with nothing wrong
-/// with them.
+/// error: the longer it lasts, the likelier the system comes back in the
+/// middle of it, for those it refused before.
 const PAST_THE_SECOND: Duration = Duration::from_secs(1);
 
 /// One probe in this many tries [`WIDEST`] messages however long that takes:
-/// it finds several in a row that a system is slow to refuse.
+/// it finds one, or several in a row, that a system is slow to refuse.
 const TAKES_ITS_TIME: u64 = 10;
 
 /// How often a sink that holds on what its system answers looks whether the
@@ -802,8 +808,9 @@ const LOOKS_EVERY: Duration = Duration::from_secs(1);
 /// letters: a message is never sent after one behind it. When all are answered
 /// an error, none is, and the next probe goes one message further, up to
 /// [`WIDEST`], and for a second at most ([`PAST_THE_SECOND`]) but for one in ten
-/// ([`TAKES_ITS_TIME`]). When the system goes down in the middle, nothing is
-/// known, and the first one waits.
+/// ([`TAKES_ITS_TIME`]). That one alone goes on behind a first message whose
+/// error took long to come ([`TO_THE_SECOND`]). When the system goes down in
+/// the middle, nothing is known, and the first one waits.
 struct Tries<'m, M> {
     messages: &'m mut M,
     holder: &'m Holder<'m>,
@@ -811,7 +818,8 @@ struct Tries<'m, M> {
     pace: &'m Pace,
     /// How many messages the next probe tries while each is answered an error.
     width: usize,
-    /// Every message of the last try was answered an error: one more may tell.
+    /// Every message of the last try was answered an error: one more may tell,
+    /// unless the error took too long.
     answered: bool,
     looked: Instant,
     probes: u64,
@@ -845,7 +853,8 @@ impl<M: Messages> Again for Tries<'_, M> {
             if tried > 0 && !self.holder.may_send() {
                 break;
             }
-            if tried > 1 && !at_length && self.messages.now() - began >= PAST_THE_SECOND {
+            let most = if tried == 1 { TO_THE_SECOND } else { PAST_THE_SECOND };
+            if tried > 0 && !at_length && self.messages.now() - began >= most {
                 break;
             }
             if tried == self.messages.len() && !self.messages.more(width - tried) {
@@ -885,7 +894,7 @@ impl<M: Messages> Again for Tries<'_, M> {
         let Some((why, status)) = first else {
             return Ok(Over { end: (), transition: "failed", status: None });
         };
-        self.answered = true;
+        self.answered = tried > 1 || self.messages.now() - began < TO_THE_SECOND;
         if at.last && tried == width {
             self.width = (width + 1).min(WIDEST);
         }
@@ -1737,8 +1746,12 @@ mod tests {
     // The longer a probe lasts, the likelier the system comes back in the
     // middle of it.
     #[test]
-    fn a_probe_goes_past_the_second_message_for_a_second_but_for_one_in_ten() {
+    fn a_probe_goes_behind_a_slow_error_and_past_the_second_message_once_in_ten() {
         for (millis, behind) in [
+            // a system that hung for so long may be back: the last try in hand
+            // asks nobody, nor does a probe but for one in ten
+            (10_000, [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9, 0]),
+            (9_999, [0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 9, 1]),
             (3000, [0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 9, 1]),
             (300, [0, 0, 1, 2, 3, 3, 3, 3, 3, 3, 3, 3, 9, 3]),
             (0, [0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 9, 9, 9]),
@@ -1765,6 +1778,17 @@ mod tests {
         assert_eq!(seen.calls(), [&[1, 1][..], &[1, 2].repeat(10), &[1, 2, 3, 4, 5]].concat());
         let letters = [1, 2, 3].map(|m| (m, "TakesOthers"));
         assert_eq!(seen.became(), became(&[&[(4, SENT)], &letters[..], &[(5, SENT)]].concat()));
+    }
+
+    // One the system hangs on, for ever: it holds the others until the tenth
+    // probe, and no longer.
+    #[test]
+    fn a_message_whose_answer_never_comes_in_time_is_found_by_the_tenth_probe() {
+        let seen = Seen { slow: Duration::from_secs(30), ..Seen::default() };
+        seen.deliver(&pace(), &[1, 2, 3], &[], &|m, _| if m == 1 { Err(Failed::answered("no answer within 30 s")) } else { Ok(None) });
+        assert_eq!(seen.calls(), [&[1; 13][..], &[2, 3]].concat(), "three tries, ten probes, and the next one");
+        assert_eq!(seen.became(), became(&[(2, SENT), (1, "TakesOthers"), (3, SENT)]));
+        assert_eq!(seen.holds(), (1, true));
     }
 
     /// The calls made in two seconds and a half for `hand`, whose system says

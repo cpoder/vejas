@@ -207,7 +207,7 @@ sleep 0.3
 echo "── nothing listens for the system: the same"
 at_once vx.sk.late t1 t2
 held_until late
-state late | matches -F 'held | late | 1 | vx.sk.late | network: 127.0.0.1' && ok "$(state late)" || ko "state: $(state late)"
+state late | matches -F 'held | late | 1 | vx.sk.late | no connection: 127.0.0.1' && ok "$(state late)" || ko "state: $(state late)"
 python3 "$S/system.py" $LP "$S/sys" & LATE=$!
 until_called late t2
 sleep 0.2

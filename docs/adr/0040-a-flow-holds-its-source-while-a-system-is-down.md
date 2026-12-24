@@ -201,14 +201,17 @@ driver says one of four things:
   4xx, a 3xx (no redirect is followed), a header HTTP cannot carry. It is a
   dead letter at once.
 - **`Down`**, with the time the system asked for, if it did. It takes no
-  message now: no connection, no answer in time, 408, 425, 429, 503, 504, a
-  status the manifest lists in `RETRY_ON`. The sink tries again in hand, then
-  holds (point 2). A 504 is "no answer in time" said by a gateway, after a
-  wait of its own. A driver that gives its error as a text means this one: a
-  failure nobody classified never costs a message.
-- **`Answered`**. The system is there and answered an error that does not say
-  whose fault it is: another 5xx, a command that exits with a status. Point 8
-  decides.
+  message now: no connection (a name that does not resolve, a refusal, a TLS
+  handshake that fails), 408, 425, 429, 503, a status the manifest lists in
+  `RETRY_ON`. The sink tries again in hand, then holds (point 2). A driver
+  that gives its error as a text means this one: a failure nobody classified
+  never costs a message.
+- **`Answered`**. The system was there, and nothing says whose fault the
+  failure is: another 5xx, a connection it closed once it was made, no answer
+  within `TIMEOUT_MS`, a command that exits with a status. One message can be
+  what a system chokes on in each of these ways: it is too large for a
+  gateway that hangs up, or takes a system longer to work through than anyone
+  waits. A 504 is the last of them said by a gateway. Point 8 decides.
 
 ### 8. Whose fault an error is: the next message says
 
@@ -232,6 +235,11 @@ tells, so the sink asks it:
   tries ten messages however long that takes: it finds several bad ones in a
   row that the system is slow to refuse, the first time five minutes into the
   hold.
+- Where the error of the first message took ten seconds or more to come, that
+  one probe in ten alone asks the messages behind it, and the last try in
+  hand asks none. The time the error took is the time in which a system that
+  hung can have come back: it would take the second message, and the first
+  would be a dead letter for the outage.
 - As soon as one of a probe finds the system down, the probe ends and nobody
   is a dead letter: nothing says any more what the first answer meant.
 - With no message behind it, the message is held until one comes: both are
@@ -244,12 +252,17 @@ This can be wrong about a message. A system that answers 500 to everything
 while it is down, and comes back in the middle of a probe, takes a message a
 moment after it refused the ones before: they are dead letters, and nothing is
 wrong with them. The window is the time a probe takes. In a model of the
-default settings and of outages of five seconds to an hour, four in a hundred
-leave such a dead letter when an error takes a fifth of a second to come, nine
-when it takes one second, and fifteen when it takes three. The order rules out
-sending them after the one that passed, so a person replays them. `RETRY_ON`
-settles it for a system whose status always means that it is down: the sink
-then asks no message behind the first.
+default settings and of outages of five seconds to an hour, the outages that
+leave such a dead letter are the more numerous the longer an error takes to
+come: four in a hundred at a fifth of a second, nine at one second, fifteen at
+three, twenty-one just short of ten. The rule of the ten seconds brings that
+down to six in a hundred at ten seconds, and eight when no answer comes within
+thirty. Its price is the wait behind a message that the system itself refuses
+that slowly: seven minutes at ten seconds an error, twelve at thirty, half a
+minute at most below ten. The order rules out sending the dead letters after
+the message that passed, so a person replays them. `RETRY_ON` settles it for a
+system whose status always means that it is down: the sink then asks no
+message behind the first.
 
 ### 9. What a sink has in hand
 

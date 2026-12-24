@@ -39,8 +39,8 @@ message depends on what its system said of it:
 |---|---|
 | It took the message: a 2xx, whatever comes of the rest of the answer; a command that exits 0. | The message is acked. |
 | It refuses this message for what it is: a 4xx outside the next line, a 3xx (no redirect is followed), a header HTTP cannot carry. | A [dead letter](../guides/dlq-replay.md) at once. |
-| It takes nothing now: no connection, no answer within `TIMEOUT_MS`, a gateway's 504, a 408, 425, 429 or 503, a status that `RETRY_ON` lists; a broker that is not there; a command that does not start. | The message is tried again, then the sink holds. |
-| An error that does not say whose fault it is: a 500 or another 5xx, a command that exits with another status. | The message is tried again, then the message after it says. |
+| It takes nothing now: no connection, a 408, 425, 429 or 503, a status that `RETRY_ON` lists; a broker that is not there; a command that does not start. | The message is tried again, then the sink holds. |
+| Something that does not say whose fault it is: a 500 or another 5xx, a gateway's 504 among them; a connection closed once it was made; no answer within `TIMEOUT_MS`; a command that exits with another status. | The message is tried again, then the message after it says. |
 
 ```
 driver "http-out"
@@ -55,8 +55,9 @@ HEALTH_URL = "https://crm.example/health"
 ```
 
 - `TIMEOUT_MS` bounds the connection and the answer of `http-out` and
-  `slack-out` (30 s). A message whose answer comes later is sent again: give
-  a system that takes longer a higher value.
+  `slack-out` (30 s). A message whose answer comes later is sent again, and
+  is a dead letter in the end when the messages after it pass: give a system
+  that takes longer a higher value.
 - The message is tried in hand `ATTEMPTS` times (3), `DELAY_MS` apart (1 s),
   or when the system asked to be tried again (`Retry-After`). Nothing is
   announced: a blip costs a delay.
@@ -72,10 +73,14 @@ HEALTH_URL = "https://crm.example/health"
   last, in order, ten at most, until one passes: those before it are then
   dead letters. It goes past the second one for a second at most, so that a
   system slow to answer seldom comes back in the middle of a probe; one probe
-  in ten tries ten messages however long that takes. A message is never sent
-  after one that was behind it. When the system stops answering in the middle
-  of a probe, none is a dead letter. With nothing behind it, the message waits
-  for the next one that comes.
+  in ten tries ten messages however long that takes. That one alone asks the
+  messages behind when the first one's error took ten seconds or more, since
+  a system that hung may be back by then. So a message that a system never
+  answers in time holds the others for about twelve minutes with the defaults,
+  or until a person releases it. A message is never sent after one that was
+  behind it. When the system stops taking messages in the middle of a probe,
+  none is a dead letter. With nothing behind it, the message waits for the
+  next one that comes.
 - **A status that always means that your system is down** belongs in
   `RETRY_ON`: with `RETRY_ON = [500, 502]` the sink holds on them as on a 503,
   sends nothing but the first message, and makes no dead letter. Without it, a
