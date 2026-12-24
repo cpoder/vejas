@@ -369,7 +369,9 @@ fn unmade(brokers: &str, e: &rskafka::client::error::Error) -> (String, bool) {
 
 fn run(ctx: &Ctx) -> Result<(), String> {
     let settings = Settings::read(ctx)?;
-    metrics::kafka(&ctx.name, |k| k.topic = settings.topic.clone());
+    // a run's counts are its own: a unit changed by a reload may have been
+    // of the other kind
+    metrics::kafka(&ctx.name, |k| *k = metrics::Kafka { topic: settings.topic.clone(), ..Default::default() });
     let decode_bytes = decode_bytes()?;
     let frame_bytes = settings.fetch_max_bytes as usize + decode_bytes + (1 << 20);
     let bus = bus::connect(&ctx.nats_url)?;
@@ -745,6 +747,12 @@ fn settle(unit: &Unit, held: Held, exit: Exit) {
     }
 }
 
+/// The first of the unit's buckets that the server says it has no more: a
+/// bus that came back empty lost them. None when it cannot say.
+fn bucket_gone(js: &bus::JetStream) -> Option<&'static str> {
+    [lease::BUCKET, OFFSET_BUCKET].into_iter().find(|bucket| matches!(js.stream_state_if_any(&format!("KV_{bucket}")), Ok(None)))
+}
+
 /// Why a run ends when the broker names another log than the one it reads.
 fn another_log(topic: &str, read: &Log, now: &Log) -> String {
     format!("topic {topic} is another log now: it was {}, and is {}; the unit starts again", read.said(), now.said())
@@ -759,6 +767,12 @@ async fn watch_topic(unit: Arc<Unit>, seen: Arc<AtomicU32>, fatal: Arc<Mutex<Opt
             biased;
             _ = stop.changed() => return,
             _ = tokio::time::sleep(METADATA_EVERY) => {}
+        }
+        let js = unit.js.clone();
+        if let Ok(Some(bucket)) = tokio::task::spawn_blocking(move || bucket_gone(&js)).await {
+            // the next run opens its buckets, which makes them
+            *fatal.lock().unwrap() = Some(format!("the bucket {bucket} is gone from the bus: the unit starts again and makes it"));
+            return;
         }
         match tokio::time::timeout(partition::FETCH_BOUND, unit.client.describe_topic(topic)).await {
             Ok(Ok(Some(t))) if unit.log.other(&Log::of(&t)).is_some() => {

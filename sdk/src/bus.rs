@@ -428,8 +428,16 @@ impl Bus {
             bus: self.clone(),
             held: Vec::new(),
             stored: None,
+            stored_only: false,
             wait: BARRIER_WAIT,
         }
+    }
+
+    /// The same, for a source that counts what a stream stored and nothing
+    /// else: each publish waits for a stream's answer, and one to a subject
+    /// no stream stores is refused, as one that may clear.
+    pub fn batch_of_a_source(&self) -> Batch {
+        Batch { stored_only: true, ..self.batch() }
     }
 
     /// The same, for the emits of units: a publish to a subject a stream
@@ -443,6 +451,7 @@ impl Bus {
             bus: self.clone(),
             held: Vec::new(),
             stored: Some(format!("{root}.>")),
+            stored_only: false,
             wait: BARRIER_WAIT,
         }
     }
@@ -663,6 +672,8 @@ pub struct Batch {
     /// For the emits of units, the root's subjects (see [`Bus::batch_stored`]):
     /// a publish to a subject a stream stores waits for its answer.
     stored: Option<String>,
+    /// Every publish waits for a stream's answer ([`Bus::batch_of_a_source`]).
+    stored_only: bool,
     /// How long the stream has to answer a group of publishes.
     wait: Duration,
 }
@@ -818,6 +829,7 @@ impl Batch {
         };
         let (epoch, group_wait) = (link.epoch(), self.wait);
         let js = &self.bus.0.js;
+        let every = self.stored_only;
         let held = &mut self.held;
         wait(async {
             let mut answered = Answered::default();
@@ -829,7 +841,7 @@ impl Batch {
                 let stored = match known.iter().find(|(s, _)| *s == subject) {
                     Some((_, stored)) => *stored,
                     None => {
-                        let stored = stored_by_a_stream(&subject);
+                        let stored = every || stored_by_a_stream(&subject);
                         if known.len() < 64 {
                             known.push((subject.clone(), stored));
                         }
@@ -850,7 +862,7 @@ impl Batch {
                     };
                     answers.push((index, name, kept, answer));
                     if answers.len() >= ANSWERS_AT_ONCE {
-                        heard(&mut answers, &mut answered, group_wait).await?;
+                        heard(&mut answers, &mut answered, group_wait, every).await?;
                     }
                 } else {
                     plain = true;
@@ -863,7 +875,7 @@ impl Batch {
             if plain {
                 link.barrier_since(epoch).await?;
             }
-            heard(&mut answers, &mut answered, group_wait).await?;
+            heard(&mut answers, &mut answered, group_wait, every).await?;
             Ok(answered)
         })
     }
@@ -888,6 +900,7 @@ async fn heard(
     answers: &mut Vec<(usize, Subject, Bytes, jetstream::context::PublishAckFuture)>,
     answered: &mut Answered,
     within: Duration,
+    stored_only: bool,
 ) -> Result<(), String> {
     let waiting = async {
         for (index, subject, payload, answer) in answers.drain(..) {
@@ -895,7 +908,10 @@ async fn heard(
                 Ok(ack) if ack.duplicate => answered.duplicates.push(index),
                 Ok(_) => {}
                 Err(error) => {
-                    if let Some((error, lasting)) = refusal(error)? {
+                    // None: counted as read, which a source does not take
+                    // for stored
+                    let refused = refusal(error)?.or_else(|| stored_only.then(|| ("no stream stores this subject".into(), false)));
+                    if let Some((error, lasting)) = refused {
                         answered.refused.push(Refused { index, subject: subject.to_string(), error, lasting, payload });
                     }
                 }
@@ -5267,6 +5283,28 @@ pub(crate) mod live {
         // a delete marker is no write of a value
         kv.delete("k").unwrap();
         assert_eq!(last("k"), None);
+    }
+
+    #[test]
+    #[ignore]
+    fn a_batch_of_a_source_takes_nothing_for_stored_that_no_stream_stores() {
+        let server = Server::start();
+        let bus = connect(&server.url()).unwrap();
+        let mut batch = bus.batch_of_a_source();
+        batch.publish("s.one", "1").unwrap();
+        let refused = batch.confirm_each().unwrap();
+        assert_eq!(refused.len(), 1);
+        assert_eq!((refused[0].error.as_str(), refused[0].lasting), ("no stream stores this subject", false));
+        // one that a service answers on the subject is no more stored
+        let mut service = bus.subscribe("s.one").unwrap();
+        let answers = std::thread::spawn(move || service.next_timeout(Duration::from_secs(5)).unwrap().respond("ok").unwrap());
+        batch.publish("s.one", "2").unwrap();
+        assert_eq!(batch.confirm_each().unwrap().len(), 1);
+        answers.join().unwrap();
+        // a stream stores it, known to the bus or not
+        bus.jetstream().add_stream(&StreamConfig::bus("S", "s")).unwrap();
+        batch.publish("s.one", "3").unwrap();
+        assert!(batch.confirm_each().unwrap().is_empty());
     }
 
     #[test]

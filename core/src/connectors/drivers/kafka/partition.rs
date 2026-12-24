@@ -347,8 +347,16 @@ pub(super) async fn run(unit: Arc<Unit>, held: Held, mut stop: watch::Receiver<b
         };
         skips = kept;
         task.count(tally);
-        if !matches!(outcome, Outcome::Failed { .. }) {
-            task.health.was_read();
+        match &outcome {
+            Outcome::Failed { .. } => {}
+            // not read further: said by the unit once it lasts
+            Outcome::Held { next: at, reason } => {
+                if *at > next {
+                    task.health.was_read();
+                }
+                task.health.failed(task.asked, reason);
+            }
+            _ => task.health.was_read(),
         }
         match outcome {
             // nothing moved: batches before the offset only, or one the log
@@ -382,6 +390,7 @@ pub(super) async fn run(unit: Arc<Unit>, held: Held, mut stop: watch::Receiver<b
             Outcome::Held { next: at, reason } => {
                 next = at;
                 task.say(&format!("holds at offset {at}: {reason}"));
+                task.make_stream().await;
                 if pause(&mut stop, hold).await {
                     return Exit::Stopped { next: Some(next), committed: commits.committed };
                 }
@@ -615,12 +624,19 @@ impl Task {
         Ok(Some(said.0))
     }
 
+    /// A stream that is gone holds the partition: the one the runtime makes
+    /// at its start is made again.
+    async fn make_stream(&self) {
+        let unit = self.unit.clone();
+        let _ = blocking(move || crate::connectors::ensure_stream(&unit.bus, &unit.subj_root)).await;
+    }
+
     async fn publish(&self, raw: RawFetch, mut skips: Skips, next: i64) -> (Outcome, Tally, Skips) {
         let unit = self.unit.clone();
         let part = self.held.part;
         blocking(move || {
             let mut out = BusOut {
-                batch: unit.bus.batch_stored(&unit.subj_root),
+                batch: unit.bus.batch_of_a_source(),
                 js: unit.js.clone(),
                 unit: unit.name.clone(),
                 subject: unit.subject.clone(),

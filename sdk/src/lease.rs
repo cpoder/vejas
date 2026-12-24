@@ -87,7 +87,7 @@ use std::time::{Duration, Instant};
 use crate::bus::{self, KvWrite};
 
 /// The bucket, as ADR-0020 named it.
-const BUCKET: &str = "VEJAS_LEASES";
+pub const BUCKET: &str = "VEJAS_LEASES";
 
 /// How often an instance tries again to take what is free: a stand-by's
 /// retry, which ADR-0020 keeps at one second, without a knob.

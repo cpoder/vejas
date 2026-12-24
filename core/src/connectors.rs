@@ -52,6 +52,30 @@ pub use vejas_connector::dlq::{dlq_unit_token, emit_to_dlq, ensure_dlq_stream, t
 pub use vejas_connector::pull::{ack_wait, fetch_round, hydrate_recent_with, subject_matches};
 pub use vejas_connector::trace_preview;
 
+/// Make the stream the runtime makes at its start, if the bus has not seen
+/// it: what publishes outside a unit that subscribes would else meet no
+/// stream. A runtime that only answers HTTP runs no unit on the bus that
+/// makes it, and a source may be the only unit there is. One deleted since is
+/// made again once the bus has read the streams again. A stream that cannot
+/// be made, or streams that cannot be listed, are tried again at that pace,
+/// not at every call.
+pub(crate) fn ensure_stream(nc: &vejas_connector::bus::Bus, root: &str) {
+    use vejas_connector::bus;
+    static TRIED: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    let name = std::env::var("VEJAS_STREAM").unwrap_or_else(|_| "VEJAS".into());
+    if nc.has_stream(&name) {
+        return;
+    }
+    {
+        let mut tried = TRIED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if tried.is_some_and(|at| at.elapsed() < bus::STREAMS_SEEN_FOR) {
+            return;
+        }
+        *tried = Some(std::time::Instant::now());
+    }
+    let _ = nc.jetstream().add_stream(&bus::StreamConfig::bus(&name, root));
+}
+
 /// Plain-words prefix for the errors an admin actually meets.
 pub fn humanize(e: &str) -> String {
     if e.contains("HTTP 401") || e.contains("HTTP 403") {

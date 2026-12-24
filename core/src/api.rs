@@ -192,7 +192,7 @@ pub(crate) fn publish_emits(ctx: &vjs::Ctx, carried: &trace::Context) -> Result<
     let nc = bus::connect(&url).map_err(|e| Unsent::Unconfirmed(format!("NATS unreachable: {e}")))?;
     nc.read_streams();
     let root = env::var("VEJAS_SUBJECT_ROOT").unwrap_or_else(|_| "vx".into());
-    ensure_stream(&nc, &root);
+    crate::connectors::ensure_stream(&nc, &root);
     let mut batch = nc.batch_stored(&root);
     // An api flow's emits have no message, so no id (ADR-0043): their
     // options alone, when they set some.
@@ -222,28 +222,6 @@ pub(crate) fn publish_emits(ctx: &vjs::Ctx, carried: &trace::Context) -> Result<
             emits.len()
         ))),
     }
-}
-
-/// Make the stream an api flow's emits go to, if the bus has not seen it: a
-/// runtime that only answers HTTP runs no unit on the bus that would, and its
-/// emits would be stored by no stream. One deleted since is made again once
-/// the bus has read the streams again. A stream that cannot be made, or
-/// streams that cannot be listed, are tried again at that pace, not at every
-/// request.
-pub(crate) fn ensure_stream(nc: &bus::Bus, root: &str) {
-    static TRIED: Mutex<Option<Instant>> = Mutex::new(None);
-    let name = env::var("VEJAS_STREAM").unwrap_or_else(|_| "VEJAS".into());
-    if nc.has_stream(&name) {
-        return;
-    }
-    {
-        let mut tried = TRIED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if tried.is_some_and(|at| at.elapsed() < bus::STREAMS_SEEN_FOR) {
-            return;
-        }
-        *tried = Some(Instant::now());
-    }
-    let _ = nc.jetstream().add_stream(&bus::StreamConfig::bus(&name, root));
 }
 
 /// Why an api flow's emits did not all leave.
