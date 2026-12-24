@@ -143,9 +143,9 @@ PROBE_MAX_MS = 60000
   probe is a GET that answers 2xx when the system is up, with the service's
   headers; without it, the probe is the held message's run itself, which
   calls again what the run called before the failing call.
-- A held flow reads its secrets again at each run: once a refused credential
-  is changed in the [secret store](secrets.md), the next run has the new one.
-  A 401 or 407 from the `HEALTH_URL` lets the run be tried.
+- A flow held on a 401 or a 407 reads its secrets again at each run: once the
+  credential is changed in the [secret store](secrets.md), the next probe has
+  the new one. A 401 or 407 from the `HEALTH_URL` lets the run be tried.
 - When the system answers, the held message runs first, then the ones
   behind it, in the order they came. No message behind it was called during
   the outage, and none became a dead letter.
