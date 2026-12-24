@@ -692,10 +692,12 @@ echo "── D12 an order replayed after kill -9 comes before the beats that cam
 # A runtime whose snapshots wait an hour: the order is acked after the last one.
 crash_and_restart 3600
 sleep 0.5
-# Just after a beat, so that the order is acked and the runtime killed well
-# before the next one (3 s).
+# Just after a beat fired on its time, so that the order is acked and the
+# runtime killed well before the next one (3 s). That is the second beat from
+# here: the first may have come due while the unit waited for its lease, and be
+# fired late.
 n0=$(grep -c '^{' "$WORK/rpbeats.txt")
-deadline=$((SECONDS+5)); while [ "$SECONDS" -lt "$deadline" ]; do [ "$(grep -c '^{' "$WORK/rpbeats.txt")" -gt "$n0" ] && break; sleep 0.02; done
+deadline=$((SECONDS+10)); while [ "$SECONDS" -lt "$deadline" ]; do [ "$(grep -c '^{' "$WORK/rpbeats.txt")" -gt "$((n0 + 1))" ] && break; sleep 0.02; done
 before=$(processed detect:replayed); before=${before:-0}
 "$NATS" -s "$URL" pub vxt.rp.order "{\"event_type\":\"Order\",\"@timestamp\":\"$(date -u +%Y-%m-%dT%H:%M:%S.%3NZ)\",\"id\":\"r-1\"}" > /dev/null 2>&1
 deadline=$((SECONDS+2)); while [ "$SECONDS" -lt "$deadline" ]; do now=$(processed detect:replayed); [ "${now:-0}" -gt "$before" ] && break; sleep 0.05; done
