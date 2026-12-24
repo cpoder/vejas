@@ -11,7 +11,9 @@ The rule is absolute (ADR-0008): **a credential never appears as a literal**
   and renames it in: the runtime writes in the file's directory. A file
   mounted alone (a single-file bind mount) cannot be renamed over: there a
   set takes the file itself, reads it again and writes it in place, so that
-  containers that each mount the file take turns on it. In one runtime, the
+  containers that each mount the file take turns on it. The room for the new
+  text is reserved first, so a set that a full file system refuses leaves the
+  file as it was. In one runtime, the
   set waits for the gets under way, and the gets that come after it wait
   for its write and its sync: tens of milliseconds on a local disk, longer
   with many gets at once. Between runtimes that mount the same file, a
@@ -21,6 +23,44 @@ The rule is absolute (ADR-0008): **a credential never appears as a literal**
   The store follows no redirect, which would take the token along:
   `VAULT_ADDR` names the active node, or a balancer that reaches it, since a
   standby node answers 307.
+
+## When a value is read
+
+The runtime keeps the value of each reference in use in one table, and every
+reader reads the table: `secret()`, a unit's settings, `/secrets`. The store
+is asked at the first read, then every 30 seconds by one thread, so no run
+waits for it after that first read. Vault gets one request for each path,
+whatever the number of keys and of runs. A secrets file that changes is read
+at the next `secret()`. A set from the panel is in the table at once.
+
+**A value that changes in the store is used within 30 seconds.** A flow reads
+it at its next run. A connector read its settings when it started: it is
+restarted, as a set from the panel restarts it. The messages wait on the bus
+meanwhile. A secret that is removed changes too: a flow that reads it fails,
+and a connector that reads it is restarted and does not start until the
+secret is back.
+
+**A store that gives no answer changes nothing**: the value read last stands.
+No answer is: no connection, a time-out, a 429, a 5xx, a sealed Vault, a 401
+or a 403 (a token that expired), any other status but Vault's own 404, a body
+that is not Vault's, a secrets file that cannot be read or is not JSON.
+`GET /secrets` then says `unreadable` and why, and one line in the log says
+when it begins and one when it ends. A reference never read yet fails its
+`secret()` as a failure that may pass.
+
+**A store that answers that it has no such secret** makes it missing:
+`secret()` fails, and `/secrets` says `missing` and why. An empty value is
+missing. A number or a boolean is read as its text (`5432`, `true`); an
+object, a list or null is an error that says so.
+
+With the environment store, a reference is read from a variable named after
+it, in upper case with every other character as `_`. Two references of the
+workspace that would read one variable (`client-a/key` and `client_a/key`)
+are both an error, which names the other and the variable: write them the
+same way.
+
+A secrets path that is a link is followed: a set writes the file it points
+to, and the link stays.
 
 What keeps the rule real, rather than aspirational:
 
@@ -48,7 +88,8 @@ What keeps the rule real, rather than aspirational:
   secret store, CCDT/TLS keystores) — their recipes are linted the same:
   a credential-shaped env key must be a `${VAR:?}` reference, never a
   value.
-- Secret **paths** are listed (`GET /secrets`); values are never returned.
+- Secret **paths** are listed (`GET /secrets`), each `ok`, `missing` or
+  `unreadable`; values are never returned.
 - **Shadow runs hold no value.** Whatever shows a run instead of performing
   it (preview, `vejas_run_flow`, flow-as-tool, shadow-replay, time-travel,
   canary, golden capture) resolves `secret()` to the placeholder

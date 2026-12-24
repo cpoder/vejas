@@ -372,10 +372,7 @@ pub(crate) fn provision(
             if let Ok(prog) = vjs::parse(body) {
                 for (_, r) in prog.secret_refs {
                     if !secret_refs.iter().any(|e: &Value| e["ref"] == r.as_str()) {
-                        let status = match store.get(&r) {
-                            Ok(_) => "ok",
-                            Err(_) => "missing",
-                        };
+                        let (status, _) = secrets::status(&*store, &r);
                         secret_refs.push(json!({"ref": r, "status": status}));
                     }
                 }
