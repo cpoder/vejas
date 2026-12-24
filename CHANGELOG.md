@@ -373,8 +373,9 @@ the demo, of the book and of the e2e suites give the results they gave.
   quarter of `VEJAS_IDLE_CLOSE_SECS`, 5 s at most. On a NATS server older than
   2.10, which does not say its time, the machine's clock counts while no
   message comes. At the first start after an upgrade from 0.8.0, silence
-  counts from the first message the unit reads. `e2e/detect-silence.sh` takes
-  a unit through these.
+  counts from the first message the unit reads, or from the start when none
+  comes: an absence that is open at the upgrade waits for its whole `within`
+  again, once. `e2e/detect-silence.sh` takes a unit through these.
 - **In a detect unit, an event with no time of its own takes the time the bus
   stored it**, the same at each reading. One stamped later than that is read
   at the time the bus stored it. More than a minute ahead, it counts in the

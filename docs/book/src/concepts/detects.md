@@ -299,7 +299,8 @@ resume from. It takes none while a message waits for its dead letter.
 
 A snapshot says since when each type has been silent. One that 0.8.0 took
 does not: at the first start after the upgrade, silence counts from the first
-message that the unit reads, or from the start when none comes.
+message that the unit reads, or from the start when none comes. An absence
+that is open at the upgrade waits for its whole `within` again, once.
 
 On a clean stop each unit settles the messages it has fed, sends their
 alerts and acks them, then takes its last snapshot at what it acked and

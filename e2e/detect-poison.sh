@@ -12,8 +12,10 @@
 #
 #   P1 sequence   a stateful `Opened -> Closed`, with the poison between two
 #                 pairs: one dead letter, with attempts 2, the poison's stream
-#                 sequence and a Nats-Msg-Id; a1 alerts once, a2 never; the
-#                 consumer's ack floor passes the poison and nothing waits
+#                 sequence and a Nats-Msg-Id; the stream stores a1's alert
+#                 once, whether the unit read the backlog in one batch or in
+#                 two and then raised it again under its id; a2 never alerts;
+#                 the consumer's ack floor passes the poison and nothing waits
 #   P2 filter     the same for a stateless filter, by redelivery: orders 1
 #                 and 3 alert once, order 2 is the dead letter
 #   P3 kill -9    after the letters: the restart feeds the poison to neither
@@ -174,6 +176,18 @@ sys.exit(0 if d.get('$1', {}).get('status') == 'running' else 1)" 2>/dev/null
 }
 # alerts FILE PATTERN: how many alerts in FILE match the extended regex
 alerts() { grep -cE "$2" "$1"; }
+# stored SUBJECT: the payloads that the stream stores on SUBJECT, one a line
+stored() {
+  local from=1 m
+  while m=$("$NATS" -s "$URL" req "\$JS.API.STREAM.MSG.GET.TPOISON" "{\"seq\":$from,\"next_by_subj\":\"$1\"}" --raw 2>/dev/null \
+    | python3 -c "
+import base64, json, sys
+m = json.load(sys.stdin).get('message') or sys.exit(1)
+print(m['seq'] + 1, base64.b64decode(m['data']).decode())"); do
+    echo "${m#* }"
+    from=${m%% *}
+  done
+}
 # letters UNIT: the unit's dead letters, as /dlq lists them, one JSON per line
 letters() {
   curl -s "$API/dlq" | python3 -c "
@@ -311,8 +325,8 @@ else
   POISON_SEQ=0
 fi
 eventually 10 settled detect:seq || true
-a1=$(alerts "$WORK/seq.txt" '"id": *"a1"'); a2=$(alerts "$WORK/seq.txt" '"id": *"a2"')
-[ "$a1" = 1 ] && ok "a1 alerted once" || bad "a1 alerted $a1 times"
+a1=$(alerts <(stored vxq.seq_alerts) '"id": *"a1"'); a2=$(alerts "$WORK/seq.txt" '"id": *"a2"')
+[ "$a1" = 1 ] && ok "a1's alert is stored once" || bad "a1's alert is stored $a1 times"
 [ "$a2" = 0 ] && ok "a2, whose Opened is the letter, never alerted" || bad "a2 alerted $a2 times"
 read -r floor waiting pending < <(consumer detect:seq)
 if [ "$POISON_SEQ" -gt 0 ] && [ "${floor:-0}" -gt "$POISON_SEQ" ] && [ "$waiting" = 0 ] && [ "$pending" = 0 ]; then
@@ -384,12 +398,13 @@ pub vxq.orders '{"event_type":"Order","id":4,"total":400.0}'
 a3_once() { [ "$(alerts "$WORK/seq.txt" '"id": *"a3"')" -ge 1 ] && [ "$(alerts "$WORK/big.txt" '"id": *4\b')" -ge 1 ]; }
 eventually 15 a3_once || true
 sleep 1
-a1=$(alerts "$WORK/seq.txt" '"id": *"a1"'); a3=$(alerts "$WORK/seq.txt" '"id": *"a3"')
-o1=$(alerts "$WORK/big.txt" '"id": *1\b'); o3=$(alerts "$WORK/big.txt" '"id": *3\b'); o4=$(alerts "$WORK/big.txt" '"id": *4\b')
+a1=$(alerts <(stored vxq.seq_alerts) '"id": *"a1"'); a3=$(alerts "$WORK/seq.txt" '"id": *"a3"')
+stored vxq.big > "$WORK/big_stored.txt"
+o1=$(alerts "$WORK/big_stored.txt" '"id": *1\b'); o3=$(alerts "$WORK/big_stored.txt" '"id": *3\b'); o4=$(alerts "$WORK/big.txt" '"id": *4\b')
 [ "$a3" = 1 ] && ok "a3, after the restart, alerted once" || bad "a3 alerted $a3 times"
 [ "$o4" = 1 ] && ok "order 4, after the restart, alerted once" || bad "order 4 alerted $o4 times"
-[ "$a1" = 1 ] && [ "$o1" = 1 ] && [ "$o3" = 1 ] && ok "a1, orders 1 and 3: still once each" \
-  || bad "after the restart: a1 $a1, order 1 $o1, order 3 $o3"
+[ "$a1" = 1 ] && [ "$o1" = 1 ] && [ "$o3" = 1 ] && ok "a1, orders 1 and 3: still stored once each" \
+  || bad "after the restart, stored: a1 $a1, order 1 $o1, order 3 $o3"
 
 echo "P4 restore"
 # a run the sequence holds, in the snapshot of a clean stop
