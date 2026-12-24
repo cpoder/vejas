@@ -96,10 +96,10 @@ impl InOrder {
             return Ok(None);
         }
         let (stream, seq) = (&self.stream, self.last.seq);
-        let now = match self.js.stream_state_if_any(stream) {
+        let now = match stream_now(&self.js, stream) {
             Ok(Some(now)) => now,
             Ok(None) => return Err(format!("the bus stream {stream} is gone")),
-            Err(e) => return Ok(Some(format!("the bus stream {stream} cannot be read: {e}"))),
+            Err(e) => return Ok(Some(e)),
         };
         let found = match stored_at(&self.js, stream, seq) {
             Ok(found) => found,

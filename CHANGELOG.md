@@ -255,18 +255,21 @@ the demo, of the book and of the e2e suites give the results they gave.
   engine's next version refuses it at load, until it is rewritten. The
   detects page says so and no longer lists forecasts among what a snapshot
   leaves out.
-- **Breaking: a detect unit with state looks up the message it stands at**
+- **Breaking: a detect unit with state asks the bus where it stands**
   (ADR-0020, amendment of 2026-12-24), at each start and once its connection
-  to the bus was replaced. A NATS user with a publish allow-list needs
-  `$JS.API.STREAM.MSG.GET.<stream>` on it
-  (`$JS.API.STREAM.MSG.GET.VEJAS` by default). Without it, a unit with state
-  does not start, and `/topology` says why. The detects page lists the
-  subjects such a user needs.
+  to the bus was replaced: what the stream holds, and the message the unit
+  stands at. A NATS user with a publish allow-list needs
+  `$JS.API.STREAM.INFO.<stream>` and `$JS.API.STREAM.MSG.GET.<stream>` on it
+  (`<stream>` is `VEJAS` by default). Without one of them, a unit with state
+  does not start, and `last_error` on `/topology` names the subject. The
+  detects page lists all that such a user needs.
 - **Breaking: a detect unit with state does not run without its snapshot
   store.** While the object store `VEJAS_DETECT_STATE` does not open, the
   unit is `restarting`, with why in `last_error`, and it starts once the
-  store opens. A bus whose account may not make that bucket has to be given
-  it: `nats object add VEJAS_DETECT_STATE`.
+  store opens. It takes `$JS.API.STREAM.INFO.OBJ_VEJAS_DETECT_STATE`, and
+  `$JS.API.STREAM.CREATE.OBJ_VEJAS_DETECT_STATE` where the bucket is not
+  there. A bus whose account may not make that bucket has to be given it:
+  `nats object add VEJAS_DETECT_STATE`.
 - **A detect unit with state reads each event once, in the stream's order**,
   from where its engine stands: the last message the engine took in, by its
   sequence and by when the stream stored it. A delivery that never came, as
@@ -283,23 +286,24 @@ the demo, of the book and of the e2e suites give the results they gave.
   `<stream>:<sequence>:<number>:<unit>:<hash>` goes out as `Nats-Msg-Id`, as a
   flow's emit does; the hash is of what the alert says and of when its message
   was stored, and the number counts the alerts of that message that say the
-  same, whatever the order they are raised in. After a crash, of the runtime or of the bus, a unit raises again
-  the alerts since its last snapshot, and the stream drops those it stored
-  within its duplicate window, two minutes by default. So it does for a
-  stateless unit whose message is delivered again.
+  same, whatever the order they are raised in. After a crash, of the runtime
+  or of the bus, a unit raises again the alerts since its last snapshot, and
+  the stream drops those it stored within its duplicate window, two minutes
+  by default. So it does for a stateless unit whose message is delivered
+  again.
   `vejas_emit_duplicates_total{flow="detect:<name>"}` counts the copies, and
   the trace record shows them. An alert that a timer or silence raises has no
   id, and one made by events with no time of their own differs at each run:
   these can come twice after a crash, as the detects page says. A flow that
   reads alerts finds the id in `envelope.id`. `VEJAS_EMIT_IDS=off` turns
   these ids off too.
+- **A number keeps each of its digits**, in a payload that is read and written
+  again and in a detect unit's snapshot: an average of `61.236000000000004`
+  held over a restart is raised as that.
 - **The furthest snapshot of a detect unit decides of a start, whatever its
   version.** One of the unit's version is restored. One of another version is
   not, and the unit starts after it: a rule edited, then put back as it was,
   reads and raises nothing again. A snapshot of the stream as it is now comes
-- **A number keeps each of its digits**, in a payload that is read and written
-  again and in a detect unit's snapshot: an average of `61.236000000000004`
-  held over a restart is raised as that.
   before those of another stream of its name, so a stream put back from a
   backup is read from its first message by one start, and the next ones go on
   from its snapshot. A snapshot that 0.8.0 took after those of this release,

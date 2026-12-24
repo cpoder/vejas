@@ -275,7 +275,9 @@ in `detects/position.rs`, as functions that need no bus.
   the server says of it, not when nothing comes for a while.
 
 A NATS user with a publish allow-list needs `$JS.API.STREAM.MSG.GET.<stream>`
-on it too: a unit with state does not start without an answer.
+and `$JS.API.STREAM.INFO.<stream>` on it too, and the same `STREAM.INFO` of
+the snapshots' store, `OBJ_VEJAS_DETECT_STATE`: a unit with state does not
+start without an answer, and its error names the subject.
 
 This holds for what a unit reads. What it raises can be raised again: when
 the process ends with no stop, or when the bus does not confirm a batch of

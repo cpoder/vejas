@@ -487,17 +487,23 @@ starts. An earlier release runs the unit on its durable, with no lease; an
 upgraded runtime deletes that durable as it takes the key, and the earlier
 one then reads the stream again from its start.
 
-A NATS user with a publish allow-list needs two subjects on it for a unit
+A NATS user with a publish allow-list needs these subjects on it for a unit
 with state (`<stream>` is `VEJAS` by default):
 
 - `$JS.API.CONSUMER.LIST.<stream>`: the unit lists the consumers of the bus
   stream at each start. A stateless unit reads its durable alone without it,
   and says so on its log.
+- `$JS.API.STREAM.INFO.<stream>`: the unit asks where the stream starts and
+  ends, and which stream it is, at each start and once its connection was
+  replaced.
 - `$JS.API.STREAM.MSG.GET.<stream>`: the unit looks up the message it stands
-  at, at each start and once its connection was replaced.
+  at, at the same times.
+- `$JS.API.STREAM.INFO.OBJ_VEJAS_DETECT_STATE`: it opens the store of its
+  snapshots, and `$JS.API.STREAM.CREATE.OBJ_VEJAS_DETECT_STATE` makes it when
+  the account has none.
 
-Without either, a unit with state does not start, and `/topology` says which
-is missing.
+Without one of them, a unit with state does not start, and `last_error` on
+`/topology` names the subject it waits for.
 
 With `VEJAS_CLUSTER=1`, a unit with state never runs without its key: while
 the bucket cannot be opened, it stands by. Without it, a runtime that

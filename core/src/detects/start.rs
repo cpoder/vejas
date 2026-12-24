@@ -3,6 +3,23 @@
 
 use super::*;
 
+/// What a unit with state says when the bus does not answer one of the
+/// requests it does not run without: a NATS user with a publish allow-list
+/// needs these `subjects` on it.
+pub(super) fn unanswered(what: &str, e: &str, subjects: &str) -> String {
+    format!(
+        "{what} ({e}): a unit with state does not run without this answer, which takes the permission to publish \
+         to {subjects}"
+    )
+}
+
+/// The state of the bus stream; none when the server has no stream of that
+/// name.
+pub(super) fn stream_now(js: &bus::JetStream, stream: &str) -> Result<Option<bus::StreamState>, String> {
+    js.stream_state_if_any(stream)
+        .map_err(|e| unanswered(&format!("the bus stream {stream} cannot be read"), &e, &format!("$JS.API.STREAM.INFO.{stream}")))
+}
+
 /// The bus stream as a start finds it: where it starts and ends, and which
 /// stream it is. Read once, before the snapshot is chosen and so before the
 /// consumer is made: should the stream be made again in between, the
@@ -20,7 +37,7 @@ impl Now {
     fn read(unit: &Attempt) -> Result<Now, String> {
         let Attempt { js, stream, .. } = *unit;
         let connection = js.connections();
-        let state = js.stream_state(stream).map_err(|e| format!("the bus stream {stream} cannot be read: {e}"))?;
+        let state = stream_now(js, stream)?.ok_or_else(|| format!("there is no bus stream {stream}"))?;
         Ok(Now { state, connection })
     }
 }
@@ -34,6 +51,8 @@ pub(super) struct Restored {
     pub(super) stand: Option<Stand>,
     /// The bus stream it is of, when it says.
     pub(super) snapshot_stream: Option<i64>,
+    /// The store holds no snapshot of the unit at all.
+    pub(super) none: bool,
     /// The engine holds its state.
     pub(super) restored: bool,
     pub(super) timers_clock: Option<varpulis_engine::DateTime<varpulis_engine::Utc>>,
@@ -51,14 +70,13 @@ pub(super) fn restore(
     let Attempt { handle, js, subj_root, version, timed, consumes, stateful, store, .. } = *unit;
     let Settings { idle_grace, .. } = *unit.settings;
     let version: &str = version;
-    /// The store holds no snapshot of the unit at all.
-    pub(super) none: bool,
     let mut stand: Option<Stand> = None;
     let mut restored = false;
     let mut snapshot_stream: Option<i64> = None;
     // The timers' clock: never earlier than this, or they stall (see
     // `ClockWatch`). Read off the snapshot restored, else the start.
     let mut timers_clock: Option<varpulis_engine::DateTime<varpulis_engine::Utc>> = None;
+    let none = heads.is_empty();
     let now = if stateful && consumes { Some(Now::read(unit)?) } else { None };
     // The furthest of the unit's snapshots decides, whichever holding and
     // version stored it (`choice`). One of this version is restored. One of
@@ -76,7 +94,6 @@ pub(super) fn restore(
             // another one can stand at the same place, with its bytes
             for listed in heads.iter_mut().filter(|listed| listed.object == head.object) {
                 listed.gone = true;
-    let none = heads.is_empty();
             }
             continue;
         }
@@ -182,13 +199,12 @@ pub(super) struct Place {
 /// before the first message asks for that one, and leaves the answer aside:
 /// a permission that is missing shows as the unit first starts.
 pub(super) fn stored_at(js: &bus::JetStream, stream: &str, seq: u64) -> Result<Option<i64>, String> {
-    let found = js.message_stored(stream, seq.max(1)).map_err(|e| {
-        format!(
-            "the message at seq {seq} of {stream} cannot be looked up ({e}): a unit with state asks where it \
-             stands at each start, which takes the permission to publish to $JS.API.STREAM.MSG.GET.{stream}"
-        )
-    })?;
+    let found = js.message_stored(stream, seq.max(1)).map_err(|e| not_looked_up(&format!("the message at seq {seq}"), stream, &e))?;
     Ok(found.filter(|_| seq > 0))
+}
+
+fn not_looked_up(message: &str, stream: &str, e: &str) -> String {
+    unanswered(&format!("{message} of {stream} cannot be looked up"), e, &format!("$JS.API.STREAM.MSG.GET.{stream}"))
 }
 
 /// The message that comes next to the unit after `after`, as the stream holds
@@ -206,7 +222,7 @@ fn next_message(js: &bus::JetStream, stream: &str, filters: &[String], after: u6
     for subject in filters {
         let held = js
             .next_message(stream, subject, after + 1)
-            .map_err(|e| format!("the message that comes after seq {after} of {stream} cannot be looked up: {e}"))?;
+            .map_err(|e| not_looked_up(&format!("the message that comes after seq {after}"), stream, &e))?;
         next = next.into_iter().chain(held).min_by_key(|held| held.sequence);
     }
     let Some(held) = next else { return Ok(None) };
@@ -284,6 +300,15 @@ fn place(
     // leaves its consumer to tell it, and what was read before it is not
     // read again.
     let floor = theirs.iter().map(|c| c.floor).max().filter(|&floor| floor > 0 && !from.restored);
+    // What a version with state acked is in its snapshot, and there is none.
+    if let (true, Some(acked)) = (from.none, theirs.iter().filter(|c| c.held).map(|c| c.floor).max()) {
+        eprintln!(
+            "[vejas] {name}: it read {stream} up to seq {acked}, and {} holds no snapshot of it: what it held is gone, \
+             and it starts after that without it",
+            connectors::DETECT_STATE_BUCKET
+        );
+        losses.reset(name, 1, js, subj_root);
+    }
     let (stand, created, read_to) = begins(from.stand, from.snapshot_stream, floor, &now);
     let found = stored_at(js, stream, stand.seq)?;
     let stand = match ground(&stand, created, &now, found) {
@@ -300,15 +325,6 @@ fn place(
             }
             // A consumer of the unit can stand further than what went.
             if went > 0 && stand.seq < last { stand.moved_to(last, None) } else { stand.stored_at(found) }
-    // What a version with state acked is in its snapshot, and there is none.
-    if let (true, Some(acked)) = (from.none, theirs.iter().filter(|c| c.held).map(|c| c.floor).max()) {
-        eprintln!(
-            "[vejas] {name}: it read {stream} up to seq {acked}, and {} holds no snapshot of it: what it held is gone, \
-             and it starts after that without it",
-            connectors::DETECT_STATE_BUCKET
-        );
-        losses.reset(name, 1, js, subj_root);
-    }
         }
         // A snapshot names the stream its sequence is of. When another
         // stream of the same name was made since, that sequence says
@@ -507,10 +523,8 @@ fn readers(unit: &Attempt) -> Result<Vec<UnitConsumer>, String> {
     let theirs = match js.consumers(&stream) {
         Ok(all) => unit_consumers(&all, &handle.spec.name, &durable),
         Err(e) if stateful => {
-            return Err(format!(
-                "the consumers of {stream} cannot be listed ({e}): a unit with state lists them at each \
-                 start, which takes the permission to publish to $JS.API.CONSUMER.LIST.{stream}"
-            ))
+            let subject = format!("$JS.API.CONSUMER.LIST.{stream}");
+            return Err(unanswered(&format!("the consumers of {stream} cannot be listed"), &e, &subject));
         }
         Err(e) => {
             eprintln!(
