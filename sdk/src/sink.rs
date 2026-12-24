@@ -1913,6 +1913,41 @@ mod live {
         assert!(sent_at > Some(1), "at its delivery {sent_at:?}");
     }
 
+    // While a call is under way and its unit says so, a stop of the runtime
+    // gives nothing back, and the bus hears that the messages are in progress.
+    #[test]
+    #[ignore]
+    fn a_busy_hand_is_not_given_back_at_a_stop() {
+        static RUNS: AtomicBool = AtomicBool::new(true);
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: the live tests run one at a time, and only they read it
+        unsafe { std::env::set_var("VEJAS_ACK_WAIT_SECS", "1") };
+        let server = Server::start();
+        let ctx = sink(&server, "busy_t", json!({}), &Arc::new(AtomicBool::new(true)), &Arc::default());
+        let js = ctx.jetstream().unwrap();
+        for n in 0..3 {
+            js.publish("vx.b.in", n.to_string()).unwrap();
+        }
+        let (_, _, sub) = ctx.pull("vx.b.in").unwrap();
+        let kept = InHand::while_runs(&RUNS);
+        for msg in sub.round_of(3).unwrap() {
+            kept.keep(msg.keeper(), msg.since());
+        }
+        let busy = kept.busy();
+        RUNS.store(false, Ordering::SeqCst);
+        let began = Instant::now();
+        while began.elapsed() < Duration::from_secs(3) {
+            assert_eq!(sub.round_of(3).unwrap().count(), 0, "after {:?}", began.elapsed());
+        }
+        drop(busy);
+        let mut again: Vec<String> = Vec::new();
+        let dropped = Instant::now();
+        while again.len() < 3 && dropped.elapsed() < Duration::from_secs(5) {
+            again.extend(sub.round_of(3).unwrap().map(|msg| text(&msg.data)));
+        }
+        assert_eq!(again, ["0", "1", "2"]);
+    }
+
     // The bus gives messages again in the order in which it took them back,
     // which is here the last one first: they are sent in the stream's order.
     #[test]
