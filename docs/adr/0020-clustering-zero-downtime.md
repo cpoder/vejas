@@ -301,11 +301,12 @@ in `detects/position.rs`, as functions that need no bus.
   one until the reader found what it read last on the stream, it is told
   nothing, as the messages that would break the silence may be stored
   already. A server of a cluster that stood still answers that nothing is
-  left before it has caught up with the others, and at the next question that
-  something is: there the engine is told the time of the answer before, once
-  another says the same. The snapshot holds since when each type has been
-  silent. So what a unit raises does not depend on when it read its messages,
-  and what silence raises has an id (ADR-0043, point 1).
+  left before it has caught up with the others. As it goes on it can make the
+  stream elect a leader, without which it does not catch up: 0.4 to 0.9 s as
+  measured. There the engine is told the time of the latest answer that is at
+  least 5 s old, once another says the same. The snapshot holds since when
+  each type has been silent. So what a unit raises does not depend on when it
+  read its messages, and what silence raises has an id (ADR-0043, point 1).
 
 A NATS user with a publish allow-list needs `$JS.API.STREAM.MSG.GET.<stream>`,
 `$JS.API.STREAM.INFO.<stream>` and `$JS.API.CONSUMER.INFO.<stream>.*` on it

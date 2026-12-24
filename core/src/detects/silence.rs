@@ -18,6 +18,12 @@ pub(super) fn arrival(mark: MessageMark) -> DateTime<Utc> {
     mark.stored.map_or_else(Utc::now, DateTime::from_timestamp_nanos)
 }
 
+/// What a server of a cluster answers counts once it is this old
+/// ([`Quiet::all_read_by`]). A server that stood still can make the stream
+/// elect a leader as it goes on, and catches up once there is one: 0.4 to
+/// 0.9 s after it went on, measured on three servers (NATS 2.10.24).
+const CAUGHT_UP: Duration = Duration::from_secs(5);
+
 /// How often a unit that has nothing to read asks the bus whether that is so,
 /// and what time it is: a quarter of the grace, between half a second and five.
 fn ask_every(grace: Duration) -> Duration {
@@ -43,25 +49,34 @@ pub(super) struct Quiet {
     alike: std::collections::HashMap<u64, usize>,
     /// When the unit last asked the bus.
     asked: Instant,
-    /// The bus's time as it last said that nothing more is left to read.
-    read_by: Option<DateTime<Utc>>,
+    /// The answers of a cluster that nothing more is left to read, when each
+    /// came and the bus's time in it: the latest that is as old as
+    /// [`CAUGHT_UP`], then those after it.
+    all_read: std::collections::VecDeque<(Instant, DateTime<Utc>)>,
     /// It said that the bus gives no time.
     no_clock: bool,
 }
 
 impl Quiet {
     pub(super) fn new() -> Self {
-        Quiet { alike: Default::default(), asked: Instant::now(), read_by: None, no_clock: false }
+        Quiet { alike: Default::default(), asked: Instant::now(), all_read: Default::default(), no_clock: false }
     }
 
-    /// The bus says at `at` that nothing more is left to read: up to when
-    /// that holds. A server of a cluster that stood still says so before it
-    /// has caught up with what the others stored meanwhile, and says by the
-    /// next question that something is left: there, an answer stands for the
-    /// time of the one before.
-    fn all_read_by(&mut self, at: DateTime<Utc>, in_a_cluster: bool) -> Option<DateTime<Utc>> {
-        let before = self.read_by.replace(at);
-        if in_a_cluster { before } else { Some(at) }
+    /// The bus says at `at`, in an answer that came at `came`, that nothing
+    /// more is left to read: up to when that holds. A server of a cluster that
+    /// stood still says so before it has caught up with what the others stored
+    /// meanwhile, and [`CAUGHT_UP`] later says that something is left: there,
+    /// an answer stands for the time of the latest one that is as old.
+    fn all_read_by(&mut self, at: DateTime<Utc>, came: Instant, in_a_cluster: bool) -> Option<DateTime<Utc>> {
+        if !in_a_cluster {
+            return Some(at);
+        }
+        self.all_read.push_back((came, at));
+        let is_old = |said: &(Instant, DateTime<Utc>)| came.duration_since(said.0) >= CAUGHT_UP;
+        while self.all_read.get(1).is_some_and(is_old) {
+            self.all_read.pop_front();
+        }
+        self.all_read.front().filter(|said| is_old(said)).map(|said| said.1)
     }
 
     /// A message was taken: the silence after it is another one.
@@ -148,7 +163,7 @@ impl Books {
                 }
                 now
             });
-            let Some(by) = self.quiet.all_read_by(at, in_a_cluster(&consumer)) else { return Ok(()) };
+            let Some(by) = self.quiet.all_read_by(at, self.quiet.asked, in_a_cluster(&consumer)) else { return Ok(()) };
             now = by;
         }
         if let Some(raised) = self.silence_until(now, unit, program, outbox)? {
@@ -226,16 +241,30 @@ mod tests {
     }
 
     #[test]
-    fn in_a_cluster_an_answer_stands_for_the_time_of_the_one_before() {
-        let at = |secs: i64| DateTime::from_timestamp_nanos(secs * 1_000_000_000);
+    fn in_a_cluster_an_answer_stands_for_the_time_of_one_that_is_old_enough() {
+        // the bus's clock and the unit's go at the same pace, from other hours
+        let started = Instant::now();
+        let at = |ms: i64| DateTime::from_timestamp_nanos(ms * 1_000_000);
+        let told = |quiet: &mut Quiet, ms: i64, in_a_cluster: bool| {
+            quiet.all_read_by(at(ms), started + Duration::from_millis(ms as u64), in_a_cluster)
+        };
         let mut alone = Quiet::new();
-        assert_eq!([7, 8, 12].map(|t| alone.all_read_by(at(t), false)), [7, 8, 12].map(|t| Some(at(t))));
-        let mut cluster = Quiet::new();
-        assert_eq!([7, 8, 12].map(|t| cluster.all_read_by(at(t), true)), [None, Some(at(7)), Some(at(8))]);
+        assert_eq!([500, 1000, 9000].map(|ms| told(&mut alone, ms, false)), [500, 1000, 9000].map(|ms| Some(at(ms))));
+        // asked every half second, under a short grace: nothing for 5 s, then
+        // the time of the answer that is 5 s old
+        let mut short = Quiet::new();
+        for ms in (500..5500).step_by(500) {
+            assert_eq!(told(&mut short, ms, true), None, "{ms} ms");
+        }
+        assert_eq!([5500, 6000, 6400].map(|ms| told(&mut short, ms, true)), [Some(at(500)), Some(at(1000)), Some(at(1000))]);
         // a message in between, or an answer that something is left, takes
         // nothing back: what was stored by then is read once the next one comes
-        cluster.ends();
-        assert_eq!(cluster.all_read_by(at(20), true), Some(at(12)));
+        short.ends();
+        assert_eq!(told(&mut short, 60_000, true), Some(at(6400)));
+        assert_eq!(short.all_read.len(), 2, "the one that counts, and the one after it");
+        // asked every 5 s, under a grace of 20 s or more: the one before
+        let mut long = Quiet::new();
+        assert_eq!([0, 5000, 10_200].map(|ms| told(&mut long, ms, true)), [None, Some(at(0)), Some(at(5000))]);
     }
 
     /// What nats-server 2.10.24 answers, alone, then in a cluster for a

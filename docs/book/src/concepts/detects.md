@@ -132,14 +132,15 @@ machine it connected to: one alert, on `vx.alerts.lateral`.
   the bus stores more than a grace after its deadline comes too late: set a
   grace longer than your sources take to reach the bus. On a bus of several
   servers, one that stood still can say that all is read before it has caught
-  up with the others: what silence closes comes one question later there, a
-  quarter of the grace, 5 s at most. In a cluster, give a grace of at least
-  ten seconds: replacing a server that stopped answering takes about that
-  long, and what is published meanwhile is stored after it. A unit made of
-  timers alone goes by the machine's clock, as its timers do; so does a unit
-  whose NATS server is older than 2.10 and does not say its time, which its
-  log says once. `e2e/detect-silence.sh` takes a unit through a bus out of
-  reach, a stop, a `kill -9` and a clock a day ahead.
+  up with the others. There, the unit goes by the latest answer that is at
+  least 5 s old, and what silence closes comes 5 to 10 s later than on a
+  server alone. In a cluster, give a grace of at least ten seconds: replacing
+  a server that stopped answering takes about that long, and what is
+  published meanwhile is stored after it. A unit made of timers alone goes by
+  the machine's clock, as its timers do; so does a unit whose NATS server is
+  older than 2.10 and does not say its time, which its log says once.
+  `e2e/detect-silence.sh` takes a unit through a bus out of reach, a stop, a
+  `kill -9` and a clock a day ahead.
 - **A `NOT` can sit between two steps** (engine edee746). In
   `Order as o -> NOT Shipment where id == o.id -> Beat as b within 1m`, the
   next `Beat` closes the absence: it raises the orders no matching
