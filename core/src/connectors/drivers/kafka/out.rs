@@ -459,7 +459,7 @@ async fn until_stopped(alive: &dyn Fn() -> bool, told: &dyn Fn() -> bool, bound:
 fn unanswered_line(messages: usize, bound: Duration) -> Option<String> {
     (messages > 0).then(|| {
         format!(
-            "{messages} messages had no answer from the broker {:.1} s after the stop (VEJAS_STOP_SECS): given back to the bus, they may be written twice",
+            "{messages} message(s) had no answer from the broker {:.1} s after the stop (VEJAS_STOP_SECS): given back to the bus, they may be written twice",
             bound.as_secs_f64()
         )
     })
@@ -1297,9 +1297,6 @@ mod tests {
         assert_eq!((times[0].1, times[1].1), (7, 7), "a message's own time stays");
     }
 
-    // A topic made again with fewer partitions stops the unit; one that grew
-    // is written to from the next batch. A partition the metadata no longer
-    // lists reads the metadata again.
     /// A broker that answers after `after`, or never (None), and a unit that
     /// is told to stop 30 ms after the first request begins.
     struct Stop {
@@ -1357,7 +1354,7 @@ mod tests {
         assert_eq!(batch.settle_round().records, 0);
         assert_eq!(batch.in_flight(), 1, "the request that waits, not the one behind it");
         assert!(matches!(&batch.outcomes("t")[..], [Settled::Left, Settled::Left]));
-        assert!(unanswered_line(1, Duration::from_millis(4700)).unwrap().starts_with("1 messages had no answer"));
+        assert!(unanswered_line(1, Duration::from_millis(4700)).unwrap().starts_with("1 message(s) had no answer"));
         assert_eq!(unanswered_line(0, Duration::from_secs(1)), None);
     }
 
@@ -1368,6 +1365,9 @@ mod tests {
         assert!(given_up && began.elapsed() < Duration::from_secs(5));
     }
 
+    // A topic made again with fewer partitions stops the unit; one that grew
+    // is written to from the next batch. A partition the metadata no longer
+    // lists reads the metadata again.
     #[test]
     fn fewer_partitions_stop_the_unit_and_more_are_taken() {
         assert_eq!(parts_now("t", 3, 6), Ok(Some(6)));
