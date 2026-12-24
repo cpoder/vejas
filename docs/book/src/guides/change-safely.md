@@ -32,7 +32,8 @@ an audit entry — no process restart.
 
 The audit record goes through the masks: a value that reads as a credential
 is not kept in it, and a rollback to such a value writes nothing and asks you
-to set it by hand.
+to set it by hand. The record names in `masked` which of `before` and `after`
+were not kept.
 
 ## Bigger changes: time-travel and canary
 
