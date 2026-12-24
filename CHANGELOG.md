@@ -301,6 +301,33 @@ the demo, of the book and of the e2e suites give the results they gave.
   that reads one: not JSON, cut, too long or too slow. An empty body is no
   body. Time travel and the canary need `candidate`, a golden case `flow`
   and `seq`.
+- **Breaking: an `api` flow answers once.** `respond` does not end a run, and
+  a second `respond` in one run fails it: nothing it emitted leaves. One in a
+  `try` that failed is undone with the `try`. At load, a `respond` that a run
+  may reach after another is a warning, and one that follows another with
+  nothing in between is refused; `vjs-check`, the log, `vejas_write_flow`,
+  `vejas_propose` and `/file/set` give the warnings. What to change: put what
+  follows a guard under an `else`.
+- **Breaking: a `respond` status is a whole number from 200 to 599.** Anything
+  else fails the run, and a literal that is none does not load. What to
+  change: give a status for a value that may be null, as
+  `respond e.status ?? 503, {...}` does.
+- **Breaking: a run that reaches no `respond` is answered `202 {"ok": true}`**,
+  without the run's emits, and `openapi.json` says 202 for a flow that has no
+  `respond`. What to change: a caller that reads `emits` in the answer is
+  given them by a `respond`.
+- **Breaking: the `api` routes are those of the files that run.** A file of a
+  package switched off, a file whose name starts with `_` and a unit that is
+  not loaded serve no route and no tool.
+- **Breaking: a package whose `package.vjs` is not read as meant does not
+  run.** `ENABLED` is `true` or `false`; any other value, a manifest that does
+  not parse or one that cannot be read refuses the package, and its units say
+  why. What to change: write `ENABLED = true` or `ENABLED = false`.
+- **Breaking: one route, one flow.** Of two routes that match a path, a
+  literal segment wins over a parameter, from the left. Of two files with one
+  verb and one shape, the first in the order of the files keeps the route and
+  the other is refused, with the reason in `/topology` and in the log. What to
+  change: give the second file a route of its own.
 - **A dead letter keeps the message as it came.** A payload that is not UTF-8
   text is held whole in `payload_base64` and replayed byte for byte;
   `GET /dlq`, `vejas_dlq` and the panel show its length in `bytes`. A letter
@@ -413,6 +440,20 @@ the demo, of the book and of the e2e suites give the results they gave.
   ends its pull requests on the bus, in three quarters of a second at most.
   The messages behind then go back first to last, for the next that asks, this
   instance or another (ADR-0040).
+- **A flow keeps the message it calls a system for, however long the call
+  takes.** A flow that takes its messages one by one says that the one it runs
+  is in progress, so a call may last longer than `VEJAS_ACK_WAIT_SECS`, and a
+  stop of the runtime gives the message back once its run has ended.
+- **A message that comes back runs alone**, and is settled as soon as it
+  ends. At its fifth delivery, emits that the bus still does not confirm make
+  it a dead letter: `its emits were never confirmed: …`.
+- **Breaking: a call counts wherever a flow writes it**, in an emit's body, a
+  condition, an argument, a text's hole or a list as well as in a statement.
+  Such a flow takes its messages one by one, one at a time across instances
+  when the service holds, and `/graph` and the topology show the call. It does
+  not start when an emit of that service sets a part that a sink does not send
+  (ADR-0043): change the sink's `OPTIONS` as the refusal says. A service that
+  says `WHEN_DOWN = "dead-letter"` holds no flow.
 - **A flow that stops gives back at once what it did not run.** On an edit, a
   promote, a reload or a stop of the runtime, what the flow ran is settled,
   and the other messages it took go back to the bus, first to last, to be

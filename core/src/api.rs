@@ -37,6 +37,16 @@ pub(crate) enum Seg {
     Param(String),
 }
 
+impl Seg {
+    /// A literal before a parameter, whatever the parameter's name.
+    fn shape(&self) -> (bool, &str) {
+        match self {
+            Seg::Lit(l) => (false, l),
+            Seg::Param(_) => (true, ""),
+        }
+    }
+}
+
 pub(crate) struct ApiRoute {
     method: String,
     segs: Vec<Seg>,
@@ -52,6 +62,36 @@ pub(crate) struct ApiRoute {
     headers: Vec<String>,
     /// The source that runs, which declared the route and runs its requests.
     flow: Arc<versions::Running>,
+}
+
+impl ApiRoute {
+    /// By verb, length and shape: of two routes that match a path, the one
+    /// with a literal where the other has a parameter comes first, from the
+    /// left. Equal routes are one route.
+    fn order(&self, other: &ApiRoute) -> std::cmp::Ordering {
+        (&self.method, self.segs.len())
+            .cmp(&(&other.method, other.segs.len()))
+            .then_with(|| self.segs.iter().map(Seg::shape).cmp(other.segs.iter().map(Seg::shape)))
+    }
+
+    fn path(&self) -> String {
+        let segs = self.segs.iter().map(|s| match s {
+            Seg::Lit(l) => l.clone(),
+            Seg::Param(p) => format!("{{{p}}}"),
+        });
+        format!("/{}", segs.collect::<Vec<_>>().join("/"))
+    }
+
+    /// The flow or service of the route, named as a unit is.
+    fn unit(&self) -> String {
+        let path = Path::new(&self.file);
+        let in_services = path.parent().and_then(Path::file_name).is_some_and(|dir| dir == "services");
+        let kind = if in_services { "service" } else { "flow" };
+        match pkg_of_path(path).as_str() {
+            "default" => format!("{kind}:{}", self.op_id),
+            pkg => format!("{kind}:{pkg}:{}", self.op_id),
+        }
+    }
 }
 
 /// Parse an `api` spec ("POST /orders", "GET /orders/{id}") into (method, segs).
@@ -75,18 +115,29 @@ pub(crate) fn parse_api_spec(spec: &str) -> Option<(String, Vec<Seg>)> {
 }
 
 /// Every flow that declares `api "..."`, as routes, read from the source
-/// that runs. A flow not loaded, as it reads the durable consumer of another
-/// (`durable_clashes`), serves none. An error in a cluster whose versions are
-/// not read yet.
+/// that runs, of the files that serve (`serving_files`). An error in a
+/// cluster whose versions are not read yet.
 pub(crate) fn api_routes(root: &Path) -> Result<Vec<ApiRoute>, String> {
     versions::answers()?;
-    let mut out = Vec::new();
-    let refused = not_loaded(root);
-    for (path, _pkg) in vjs_files(root) {
-        if refused.contains(&path) {
-            continue;
-        }
-        let Ok(flow) = versions::running(root, &path) else { continue };
+    Ok(routes_of(&serving_files(root), |path| versions::running(root, path)).0)
+}
+
+/// The files whose route another file keeps, each with why.
+pub(crate) fn route_refusals(root: &Path) -> Result<BTreeMap<PathBuf, String>, String> {
+    versions::answers()?;
+    Ok(routes_of(&serving_files(root), |path| versions::running(root, path)).1)
+}
+
+/// The routes of `files`, sources as `read` gives them, in the order a request
+/// is matched against them (`ApiRoute::order`). Of two files with one route,
+/// the first in the order of the files keeps it: the other is refused.
+pub(crate) fn routes_of(
+    files: &[(PathBuf, String)],
+    read: impl Fn(&Path) -> Result<Arc<versions::Running>, String>,
+) -> (Vec<ApiRoute>, BTreeMap<PathBuf, String>) {
+    let mut out: Vec<ApiRoute> = Vec::new();
+    for (path, _pkg) in files {
+        let Ok(flow) = read(path) else { continue };
         let Ok(prog) = &flow.prog else { continue };
         let Some(spec) = prog.api.clone() else { continue };
         let Some((method, segs)) = parse_api_spec(&spec) else { continue };
@@ -105,7 +156,18 @@ pub(crate) fn api_routes(root: &Path) -> Result<Vec<ApiRoute>, String> {
             flow: flow.clone(),
         });
     }
-    Ok(out)
+    // stable: equal routes stay in the order of their files
+    out.sort_by(ApiRoute::order);
+    let mut refused = BTreeMap::new();
+    out.dedup_by(|next, kept| {
+        let same = next.order(kept).is_eq();
+        if same {
+            let why = format!("its route, {} {}, is that of {}", next.method, next.path(), kept.unit());
+            refused.insert(PathBuf::from(&next.file), why);
+        }
+        same
+    });
+    (out, refused)
 }
 
 /// Turn a `{field: "type"}` literal into a JSON-Schema object. Unknown types → string.
@@ -491,11 +553,8 @@ pub(crate) fn run_api_flow(
             json!({"error": format!("the bus did not confirm this request's events ({e}), so some may be missing: send the request again")}).to_string(),
         ),
         (Ok(ctx), None) => match &ctx.response {
-            Some((status, body)) => (vjs::http_status(status), body.to_string()),
-            None => (
-                200,
-                json!({"ok": true, "emits": ctx.shown_emits()}).to_string(),
-            ),
+            Some((status, body, _)) => (*status, body.to_string()),
+            None => (202, json!({"ok": true}).to_string()),
         },
         (Err(e), _) if not_json => (400, json!({"error": e}).to_string()),
         (Err(e), _) if refused => (503, json!({"error": e}).to_string()),
@@ -567,17 +626,7 @@ pub(crate) fn run_api_flow(
 pub(crate) fn openapi_json(root: &Path) -> Result<Value, String> {
     let mut paths = serde_json::Map::new();
     for r in api_routes(root)? {
-        let path_str = format!(
-            "/{}",
-            r.segs
-                .iter()
-                .map(|s| match s {
-                    Seg::Lit(l) => l.clone(),
-                    Seg::Param(p) => format!("{{{p}}}"),
-                })
-                .collect::<Vec<_>>()
-                .join("/")
-        );
+        let path_str = r.path();
         let mut params: Vec<Value> = r
             .segs
             .iter()
@@ -618,11 +667,12 @@ pub(crate) fn openapi_json(root: &Path) -> Result<Value, String> {
             "summary": r.summary,
             "operationId": r.op_id,
             "tags": [tag],
-            "responses": {
-                "200": {"description": "OK", "content": {"application/json": {"schema": ok_schema}}},
-                "500": {"description": "Flow error"}
-            },
+            "responses": {"500": {"description": "Flow error"}},
         });
+        // a flow with no `respond` at all answers 202
+        let responds = r.flow.prog.as_ref().is_ok_and(|prog| prog.responds());
+        let (status, description) = if responds { ("200", "OK") } else { ("202", "Accepted") };
+        op["responses"][status] = json!({"description": description, "content": {"application/json": {"schema": ok_schema}}});
         if !params.is_empty() {
             op["parameters"] = Value::Array(params);
         }

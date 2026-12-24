@@ -90,6 +90,11 @@ A stop during a hold gives the message back to the bus at once, without a
 delay, so it is the first one the next holder takes. A crash gives it back
 after `ack_wait`.
 
+*Amendment (2026-12-24):* a flow that takes its messages one by one keeps each
+in progress from before its first call, not from its first failure, so that a
+call may last longer than `ack_wait`; a stop gives it back once its run has
+ended.
+
 ### 3. Order across instances
 
 A flow that calls a holding service takes one message at a time across all

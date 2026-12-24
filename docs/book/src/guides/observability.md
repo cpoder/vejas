@@ -239,7 +239,8 @@ no room for:
   steps.
 - A `respond` in a service answers no one and shows as a plain line. The
   status the caller got is the hop's `http.response.status_code`: that of the
-  last `respond` when the run succeeded, 500 when it failed.
+  run's `respond`, or 202 when it reached none, and 500, 502, 503 or 504 when
+  it failed.
 - Steps carry no payload, only line numbers, names, subjects (scrubbed, like
   `emits`) and status codes: they stay when payloads are off. Every hop
   records them while the record is on, so a run that fails has them whatever
