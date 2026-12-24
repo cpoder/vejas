@@ -1356,7 +1356,8 @@ async function pageFlow(view, r, hooks) {
   const ctx = makeCtx(f.file, 'flow', {pipeline: (preview && preview.pipeline) || {}, input: preview && preview.fixture ? preview.input : undefined});
   hooks.ctx = ctx;
   const st = stateOf(f.file);
-  let html = `<div class="head"><h1>${esc(shortName(f.name))}</h1>${stateHtml(st)}${f.pkg && f.pkg !== 'default' ? `<span class="tag">package ${esc(f.pkg)}</span>` : ''}
+  const promoted = (unitStatus(f.file) || {}).version ? '<span class="tag">promoted</span>' : '';
+  let html = `<div class="head"><h1>${esc(shortName(f.name))}</h1>${promoted}${stateHtml(st)}${f.pkg && f.pkg !== 'default' ? `<span class="tag">package ${esc(f.pkg)}</span>` : ''}
     <div class="actions"><button class="btn" type="button" data-act="open-code">${icon('code')}Open the code</button></div></div>
     <p class="lede" id="flow-lede">${flowLede(f)}</p>`;
   html += errorHtml(st) + waitHtml(st);
@@ -2289,7 +2290,7 @@ function markGone(card, status) {
 const dlRow = e => `<div class="it dl" data-key="dl-${Number(e.seq)}"><span class="gone-as"></span><div>
         <div>${unitLink(e.unit)} could not handle an event on <span class="subject">${esc(e.original_subject || '')}</span></div>
         <div class="dl-err bad">${esc(e.last_error || '')}</div>
-        <details class="more"><summary>The event</summary><pre class="json">${esc(pretty(masked(e.payload || '')))}</pre></details></div>
+        <details class="more"><summary>The event</summary>${e.bytes ? `<p class="muted">not text, ${Number(e.bytes)} bytes, kept whole</p>` : ''}<pre class="json">${esc(pretty(masked(e.payload || '')))}</pre></details></div>
       <div class="acts"><button class="btn small" type="button" data-act="dlq" data-path="/dlq/replay" data-seq="${Number(e.seq)}">${icon('replay')}Replay</button><button class="btn small quiet" type="button" data-act="dlq" data-path="/dlq/purge" data-seq="${Number(e.seq)}">${icon('trash')}Discard</button></div></div>`;
 // The review page: the changes proposed, then the dead letters, then what
 // arrived since the page opened, then the changes decided recently. Drawn
@@ -2384,7 +2385,7 @@ function dlqAsk(b, ev) {
   if (!clickActs(ev.detail, Date.now(), [DRAWN_AT])) return;
   const seq = b.dataset.seq, purge = b.dataset.path.endsWith('purge');
   if (purge && !confirm(seq ? 'Discard this event for good?' : 'Discard every dead letter for good?')) return;
-  dlqAction(b.dataset.path, seq ? {seq: Number(seq)} : {});
+  dlqAction(b.dataset.path, seq ? {seq: Number(seq)} : {all: true});
 }
 async function dlqAction(path, body) {
   try {

@@ -1711,6 +1711,7 @@ mod tests {
     #[test]
     fn a_partition_missing_from_metadata_is_seen_missing() {
         let topic = |name: &str, parts: i32| MetadataResponseTopic {
+            topic_id: None,
             name: String_(name.to_string()),
             error: None,
             is_internal: None,

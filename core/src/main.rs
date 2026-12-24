@@ -341,8 +341,9 @@ fn main() {
     // The units end what they do, and the process waits for them: a flow ends
     // once its run has, and has given back what it did not run; a detect unit
     // that keeps a snapshot takes its last one as it stops, at what it acked,
-    // so that the next start replays none of it. The wait is VEJAS_STOP_SECS
-    // at most, and each unit not waited for is named.
+    // so that the next start replays none of it; a sink with requests in
+    // flight (kafka-out) ends once it has their answers. The wait is
+    // VEJAS_STOP_SECS at most, and each unit not waited for is named.
     let (stopping, wait) = (Instant::now(), stop_wait());
     thread::sleep(Duration::from_millis(800));
     for unit in ends_owed_by(stopping + wait) {
@@ -360,6 +361,10 @@ fn main() {
 #[cfg(test)]
 #[path = "tests/supervision.rs"]
 mod supervision_tests;
+
+#[cfg(test)]
+#[path = "tests/versions_readers.rs"]
+mod versions_readers_tests;
 
 #[cfg(test)]
 #[path = "tests/reload.rs"]

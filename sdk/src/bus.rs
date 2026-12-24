@@ -439,8 +439,16 @@ impl Bus {
             bus: self.clone(),
             held: Vec::new(),
             stored: None,
+            stored_only: false,
             wait: BARRIER_WAIT,
         }
+    }
+
+    /// The same, for a source that counts what a stream stored and nothing
+    /// else: each publish waits for a stream's answer, and one to a subject
+    /// no stream stores is refused, as one that may clear.
+    pub fn batch_of_a_source(&self) -> Batch {
+        Batch { stored_only: true, ..self.batch() }
     }
 
     /// The same, for the emits of units: a publish to a subject a stream
@@ -454,6 +462,7 @@ impl Bus {
             bus: self.clone(),
             held: Vec::new(),
             stored: Some(format!("{root}.>")),
+            stored_only: false,
             wait: BARRIER_WAIT,
         }
     }
@@ -674,6 +683,8 @@ pub struct Batch {
     /// For the emits of units, the root's subjects (see [`Bus::batch_stored`]):
     /// a publish to a subject a stream stores waits for its answer.
     stored: Option<String>,
+    /// Every publish waits for a stream's answer ([`Bus::batch_of_a_source`]).
+    stored_only: bool,
     /// How long the stream has to answer a group of publishes.
     wait: Duration,
 }
@@ -829,6 +840,7 @@ impl Batch {
         };
         let (epoch, group_wait) = (link.epoch(), self.wait);
         let js = &self.bus.0.js;
+        let every = self.stored_only;
         let held = &mut self.held;
         wait(async {
             let mut answered = Answered::default();
@@ -840,7 +852,7 @@ impl Batch {
                 let stored = match known.iter().find(|(s, _)| *s == subject) {
                     Some((_, stored)) => *stored,
                     None => {
-                        let stored = stored_by_a_stream(&subject);
+                        let stored = every || stored_by_a_stream(&subject);
                         if known.len() < 64 {
                             known.push((subject.clone(), stored));
                         }
@@ -861,7 +873,7 @@ impl Batch {
                     };
                     answers.push((index, name, kept, answer));
                     if answers.len() >= ANSWERS_AT_ONCE {
-                        heard(&mut answers, &mut answered, group_wait).await?;
+                        heard(&mut answers, &mut answered, group_wait, every).await?;
                     }
                 } else {
                     plain = true;
@@ -874,7 +886,7 @@ impl Batch {
             if plain {
                 link.barrier_since(epoch).await?;
             }
-            heard(&mut answers, &mut answered, group_wait).await?;
+            heard(&mut answers, &mut answered, group_wait, every).await?;
             Ok(answered)
         })
     }
@@ -899,6 +911,7 @@ async fn heard(
     answers: &mut Vec<(usize, Subject, Bytes, jetstream::context::PublishAckFuture)>,
     answered: &mut Answered,
     within: Duration,
+    stored_only: bool,
 ) -> Result<(), String> {
     let waiting = async {
         for (index, subject, payload, answer) in answers.drain(..) {
@@ -906,7 +919,10 @@ async fn heard(
                 Ok(ack) if ack.duplicate => answered.duplicates.push(index),
                 Ok(_) => {}
                 Err(error) => {
-                    if let Some((error, lasting)) = refusal(error)? {
+                    // None: counted as read, which a source does not take
+                    // for stored
+                    let refused = refusal(error)?.or_else(|| stored_only.then(|| ("no stream stores this subject".into(), false)));
+                    if let Some((error, lasting)) = refused {
                         answered.refused.push(Refused { index, subject: subject.to_string(), error, lasting, payload });
                     }
                 }
@@ -1339,14 +1355,41 @@ fn envelope_of(headers: Option<&HeaderMap>) -> Envelope {
     }
     let (time, time_from_field) =
         envelope::time_of(header(headers, envelope::TIME), header(headers, envelope::TIME_SOURCE));
+    let repeats = repeats_of(headers, &own);
     Envelope {
+        repeats,
         key,
         time_from_field,
         time,
-        id: header(headers, envelope::MSG_ID).map(str::to_string),
+        // a dead letter's replay names the message's own id apart
+        id: match header(headers, envelope::ORIGINAL_ID) {
+            Some(id) => Some(id).filter(|id| !id.is_empty()),
+            None => header(headers, envelope::MSG_ID),
+        }
+        .map(str::to_string),
         implicit: !own.is_empty() && header(headers, envelope::IMPLICIT).is_some_and(|v| v.eq_ignore_ascii_case(IMPLICIT_HEADERS)),
         headers: own,
     }
+}
+
+/// Each value of the names among `own` that the message holds more than once,
+/// when `own` joins all of them.
+fn repeats_of(headers: &HeaderMap, own: &[(String, String)]) -> Vec<(String, String)> {
+    let mut repeats = Vec::new();
+    if headers.iter().all(|(_, values)| values.len() < 2) {
+        return repeats;
+    }
+    for (name, joined) in own {
+        let values: Vec<&str> = headers
+            .iter()
+            .filter(|(n, _)| AsRef::<str>::as_ref(*n) == name)
+            .flat_map(|(_, values)| values.iter().map(|v| v.as_str()))
+            .collect();
+        if values.len() > 1 && values.join(", ") == *joined {
+            repeats.extend(values.iter().map(|v| (name.clone(), v.to_string())));
+        }
+    }
+    repeats
 }
 
 /// What headers add to a message on the wire: the `NATS/1.0` line, each
@@ -1887,10 +1930,15 @@ pub struct StreamState {
     pub max_age: Duration,
     /// When the server made the stream, in nanoseconds since 1970: a stream
     /// deleted and made again under the same name has another. An update of
-    /// its config, a purge, a server restart, a change of leader and a backup
-    /// restored keep it (checked on nats-server 2.10.24 and 2.10.29). None
+    /// its config, a purge and a server restart keep it, and so does a backup
+    /// put back on one server (checked on nats-server 2.10.24 and 2.10.29).
+    /// The servers of a cluster can each say another time for one stream:
+    /// asked for by several requests at once, or put back from a backup. None
     /// when the server does not say.
     pub created: Option<i64>,
+    /// When it stored the first message that it holds, as
+    /// [`Delivery::stored`]. None when it holds none.
+    pub first_stored: Option<i64>,
 }
 
 /// A consumer's ack floor, as CONSUMER.INFO answers it: the stream sequence
@@ -1935,13 +1983,15 @@ fn floor_of(info: &Value) -> u64 {
 /// A stream's state, as STREAM.INFO answers it.
 fn state_of(info: &Value) -> StreamState {
     let seq = |field: &str| info["state"][field].as_u64().unwrap_or(0);
+    let time = |at: &Value| at.as_str().and_then(crate::envelope::rfc3339_nanos);
     StreamState {
         first_seq: seq("first_seq"),
         last_seq: seq("last_seq"),
         messages: seq("messages"),
         consumers: seq("consumer_count"),
         max_age: Duration::from_nanos(info["config"]["max_age"].as_u64().unwrap_or(0)),
-        created: info["created"].as_str().and_then(crate::envelope::rfc3339_nanos),
+        created: time(&info["created"]),
+        first_stored: time(&info["state"]["first_ts"]).filter(|_| seq("messages") > 0),
     }
 }
 
@@ -2057,6 +2107,11 @@ impl JetStream {
         self.0.connected()
     }
 
+    /// [`Bus::read_by_the_server`].
+    pub fn read_by_the_server(&self) -> Result<(), String> {
+        self.0.read_by_the_server()
+    }
+
     /// The bus it publishes on: what goes out there waits for no answer of a
     /// stream.
     pub(crate) fn bus(&self) -> &Bus {
@@ -2112,22 +2167,23 @@ impl JetStream {
         trace: &impl TraceContext,
         envelope: &Envelope,
     ) -> Result<u64, String> {
-        self.publish_answered(subject, payload, trace, envelope).map_err(|refusal| refusal.error)
+        self.publish_answered(subject, payload, trace, envelope).map(|stored| stored.sequence).map_err(|refusal| refusal.error)
     }
 
-    /// [`JetStream::publish_with`], saying whether a later try may store the
-    /// message.
+    /// [`JetStream::publish_with`], saying whether the stream took it for a
+    /// copy of one it holds, and, of a refusal, whether a later try may store
+    /// the message.
     pub fn publish_answered(
         &self,
         subject: &str,
         payload: impl AsRef<[u8]>,
         trace: &impl TraceContext,
         envelope: &Envelope,
-    ) -> Result<u64, Refusal> {
+    ) -> Result<Stored, Refusal> {
         let bytes = Bytes::copy_from_slice(payload.as_ref());
         let headers = envelope_headers(envelope, Some(trace), bytes.len(), self.max_payload())
             .map_err(|error| Refusal { error, lasting: true })?;
-        self.store_answered(subject, headers, bytes).map(|stored| stored.sequence).map_err(|e| {
+        self.store_answered(subject, headers, bytes).map_err(|e| {
             // the words of the error itself, as `publish` gives them
             let error = e.to_string();
             Refusal { error, ..Refusal::of(e) }
@@ -2184,13 +2240,16 @@ impl JetStream {
         unit: &str,
         replay_of: Option<u64>,
     ) -> Result<u64, String> {
-        self.publish_replay_with(subject, payload, trace, unit, replay_of, &Envelope::default())
+        self.replay(subject, payload.as_ref(), trace, unit, replay_of, &Envelope::default(), None).map(|stored| stored.sequence)
     }
 
     /// The same, sending back the key, headers and time the message came with
     /// (ADR-0042, point 5): the second chance runs on the message as it came.
     /// The trace and the message that died give way first; the unit, the
-    /// envelope and the payload are the replay.
+    /// envelope and the payload are the replay. It is published under
+    /// `letter_id`, so that the stream keeps one copy of two replays, and the
+    /// message's own id goes beside, under [`envelope::ORIGINAL_ID`].
+    #[allow(clippy::too_many_arguments)]
     pub fn publish_replay_with(
         &self,
         subject: &str,
@@ -2199,15 +2258,36 @@ impl JetStream {
         unit: &str,
         replay_of: Option<u64>,
         envelope: &Envelope,
-    ) -> Result<u64, String> {
-        let bytes = Bytes::copy_from_slice(payload.as_ref());
+        letter_id: &str,
+    ) -> Result<Stored, String> {
+        self.replay(subject, payload.as_ref(), trace, unit, replay_of, envelope, Some(letter_id))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn replay(
+        &self,
+        subject: &str,
+        payload: &[u8],
+        trace: &dyn TraceContext,
+        unit: &str,
+        replay_of: Option<u64>,
+        envelope: &Envelope,
+        letter_id: Option<&str>,
+    ) -> Result<Stored, String> {
+        let bytes = Bytes::copy_from_slice(payload);
         let limit = self.max_payload();
         let mut headers = trace_headers(trace);
         headers.insert(REPLAY_FOR, unit);
         if let Some(seq) = replay_of {
             headers.insert(REPLAY_OF, seq.to_string().as_str());
         }
-        let own = envelope_headers(envelope, None, 0, usize::MAX)?.unwrap_or_default();
+        let mut sent = Envelope { headers: envelope.each_header(), ..envelope.clone() };
+        let original = letter_id.map(|letter| sent.id.replace(letter.to_string()));
+        let mut own = envelope_headers(&sent, None, 0, usize::MAX)?.unwrap_or_default();
+        if let Some(id) = original {
+            const ORIGINAL_ID: HeaderName = HeaderName::from_static(envelope::ORIGINAL_ID);
+            own.insert(ORIGINAL_ID, id.unwrap_or_default().as_str());
+        }
         // appended: each value of a name set twice goes back
         let merge = |headers: &mut HeaderMap| {
             for (name, values) in own.iter() {
@@ -2225,7 +2305,7 @@ impl JetStream {
                 return Err(format!("a replay for {unit} would pass the server's limit"));
             }
         }
-        self.store(subject, Some(headers), bytes)
+        self.store_answered(subject, Some(headers), bytes).map_err(|e| e.to_string())
     }
 
     fn store(&self, subject: &str, headers: Option<HeaderMap>, bytes: Bytes) -> Result<u64, String> {
@@ -2887,12 +2967,66 @@ impl Kv {
         })
     }
 
+    /// When the bucket's stream was made, in nanoseconds since the epoch: a
+    /// bucket deleted and made again counts its revisions from 1, and this
+    /// tells it from the former.
+    pub fn made(&self) -> Result<i128, String> {
+        Ok(self.info_now()?.created.unix_timestamp_nanos())
+    }
+
+    /// Whether the bucket holds no write at all, asked now.
+    pub fn empty(&self) -> Result<bool, String> {
+        Ok(self.info_now()?.state.bytes == 0)
+    }
+
+    /// The stream's info from the server: `status` gives what it was as the
+    /// bucket was opened.
+    fn info_now(&self) -> Result<jetstream::stream::Info, String> {
+        let mut stream = self.store.stream.clone();
+        wait(async move { stream.info().await.map(Clone::clone) }).map_err(|e| e.to_string())
+    }
+
     pub fn put(&self, key: &str, value: impl AsRef<[u8]>) -> Result<u64, String> {
         self.put_bytes(key, Bytes::copy_from_slice(value.as_ref()))
     }
 
     fn put_bytes(&self, key: &str, value: Bytes) -> Result<u64, String> {
         wait(self.store.put(key, value)).map_err(|e| e.to_string())
+    }
+
+    /// [`Kv::put`], with `headers` on the same write, which
+    /// [`Kv::last_with`] reads back.
+    pub fn put_with(&self, key: &str, value: impl AsRef<[u8]>, headers: &[(&str, &str)]) -> Result<u64, String> {
+        let mut sent = HeaderMap::new();
+        for (name, value) in headers {
+            sent.insert(*name, *value);
+        }
+        let payload = Bytes::copy_from_slice(value.as_ref());
+        let written = async { self.js.publish_with_headers(self.write_subject(key), sent, payload).await?.await };
+        wait(written).map(|ack| ack.sequence).map_err(|e| e.to_string())
+    }
+
+    /// The value of the key's last write, with its header `name` when it
+    /// carries one, as the stream's leader holds it: a direct get may be
+    /// answered by a replica that is behind. None when nothing was written
+    /// under the key, or its last write is a delete or a purge.
+    pub fn last_with(&self, key: &str, name: &str) -> Result<Option<(Bytes, Option<String>)>, String> {
+        let subject = format!("{}{key}", self.store.prefix);
+        match wait(self.store.stream.get_last_raw_message_by_subject(&subject)) {
+            Ok(write) if write.headers.get("KV-Operation").is_some() => Ok(None),
+            Ok(write) => {
+                let header = write.headers.get(name).map(|value| value.as_str().to_string());
+                Ok(Some((write.payload, header)))
+            }
+            Err(e) if e.kind() == jetstream::stream::LastRawMessageErrorKind::NoMessageFound => Ok(None),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    /// The subject async-nats writes a key on: the runtime's buckets are
+    /// under the default API prefix, with no domain.
+    fn write_subject(&self, key: &str) -> String {
+        format!("{}{key}", self.store.put_prefix.as_deref().unwrap_or(&self.store.prefix))
     }
 
     /// Atomic create-if-absent: a deleted key counts as absent. The revision
@@ -2951,9 +3085,7 @@ impl Kv {
     /// [`Kv::delete_answered`] write them. Its revision comes back; when it
     /// was not written, whether the bus answered ([`KvUnwritten`]).
     pub fn write_with(&self, key: &str, value: Option<&[u8]>, expected: u64, headers: &[(&str, &str)]) -> Result<u64, KvUnwritten> {
-        // the subject async-nats writes the key on: the runtime's buckets are
-        // under the default API prefix, with no domain
-        let subject = format!("{}{key}", self.store.put_prefix.as_deref().unwrap_or(&self.store.prefix));
+        let subject = self.write_subject(key);
         let mut sent = HeaderMap::new();
         sent.insert("Nats-Expected-Last-Subject-Sequence", expected.to_string().as_str());
         if value.is_none() {
@@ -3376,12 +3508,20 @@ async fn in_time<F: Future>(next: F) -> Result<F::Output, String> {
 /// Base64 with the URL alphabet, padded: how a bucket writes an object's
 /// name in the subject of its description.
 fn base64_url(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    base64_with(b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_", bytes)
+}
+
+/// Base64, padded: how a dead letter holds bytes that are not text.
+pub(crate) fn base64(bytes: &[u8]) -> String {
+    base64_with(b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/", bytes)
+}
+
+fn base64_with(alphabet: &[u8; 64], bytes: &[u8]) -> String {
     let mut text = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for three in bytes.chunks(3) {
         let bits = (0..3).fold(0u32, |bits, i| bits << 8 | u32::from(three.get(i).copied().unwrap_or(0)));
         for i in 0..4 {
-            text.push(if i <= three.len() { ALPHABET[(bits >> (18 - 6 * i) & 63) as usize] as char } else { '=' });
+            text.push(if i <= three.len() { alphabet[(bits >> (18 - 6 * i) & 63) as usize] as char } else { '=' });
         }
     }
     text
@@ -3450,11 +3590,17 @@ mod tests {
         let st = state_of(&info);
         assert_eq!((st.first_seq, st.last_seq, st.messages), (1, 4, 4));
         assert_eq!(st.created, Some(1_796_871_108_037_928_507));
+        assert_eq!(st.first_stored, Some(1_796_871_109_100_000_000));
         // made again a millisecond later, still empty: another stream
         let again = state_of(&json!({"created": "2026-12-10T02:51:48.038928507Z", "state": {"first_seq": 0, "last_seq": 0}}));
         assert_ne!(again.created, st.created);
         assert_eq!((again.first_seq, again.last_seq), (0, 0));
         assert_eq!(state_of(&json!({"state": {}})).created, None, "a server that does not say");
+        // purged: what it says of a first message is of none that it holds
+        for first_ts in ["0001-01-01T00:00:00Z", "2026-12-10T02:51:49.1Z"] {
+            let purged = json!({"state": {"messages": 0, "first_seq": 5, "first_ts": first_ts, "last_seq": 4}});
+            assert_eq!(state_of(&purged).first_stored, None, "{first_ts}");
+        }
     }
 
     #[test]
@@ -4267,6 +4413,7 @@ pub(crate) mod live {
         let puller = js.pull_durable("T", "e", Some("t.e")).unwrap();
         let tp = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
         let sent = Envelope {
+            repeats: Vec::new(),
             key: Some("customer-7".into()),
             headers: vec![("eventType".into(), "order.accepted".into()), ("x-correlation-id".into(), "c-1".into())],
             time: Some(1_795_774_500_123),
@@ -4335,6 +4482,7 @@ pub(crate) mod live {
         let tp = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
         // headers a source let in stay its own on the replay (`implicit`)
         let carried = Envelope {
+            repeats: Vec::new(),
             key: Some("k".into()),
             headers: vec![("h".into(), "v".into()), ("h".into(), "w".into())],
             time: Some(5),
@@ -4342,16 +4490,46 @@ pub(crate) mod live {
             implicit: true,
             time_from_field: true,
         };
-        js.publish_replay_with("t.in", "event", &Carried(tp, None), "flow:r", Some(3), &carried).unwrap();
+        js.publish_replay_with("t.in", "event", &Carried(tp, None), "flow:r", Some(3), &carried, "dlq:T:1:0").unwrap();
         let mut got: Vec<Message> = Vec::new();
         let start = Instant::now();
         while got.is_empty() && start.elapsed() < Duration::from_secs(5) {
             got.extend(puller.round().unwrap());
         }
         // both values of the name set twice went back, and read joined
-        assert_eq!(got[0].envelope(), Envelope { headers: vec![("h".into(), "v, w".into())], ..carried });
+        let joined = vec![("h".into(), "v, w".into())];
+        assert_eq!(got[0].envelope(), Envelope { headers: joined, repeats: carried.headers.clone(), ..carried });
         assert_eq!(got[0].replay_for(), Some("flow:r"));
         assert_eq!(got[0].delivery().unwrap().replay_of, Some(3));
+    }
+
+    #[test]
+    #[ignore]
+    fn a_replay_keeps_the_id_and_the_stream_keeps_one_of_two() {
+        let server = Server::start();
+        let js = connect(&server.url()).unwrap().jetstream();
+        js.add_stream(&StreamConfig { name: "T".into(), subjects: vec!["t.>".into()], ..Default::default() }).unwrap();
+        js.create_pull_consumer("T", "r", &["t.in".to_string()], Duration::ZERO, None).unwrap();
+        let puller = js.pull_durable("T", "r", Some("t.in")).unwrap();
+        let trace = Carried("00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01", None);
+        // one that came with an id, one that came with none
+        let came = Envelope { id: Some("ext-2".into()), ..Envelope::default() };
+        let send = |envelope: &Envelope, letter: &str| {
+            js.publish_replay_with("t.in", "event", &trace, "flow:r", Some(1), envelope, letter).unwrap()
+        };
+        assert!(!send(&came, "dlq:T:1:0").duplicate);
+        assert!(send(&came, "dlq:T:1:0").duplicate, "a second replay of the letter");
+        assert!(!send(&Envelope::default(), "dlq:T:2:0").duplicate);
+        let mut got: Vec<Message> = Vec::new();
+        let start = Instant::now();
+        while got.len() < 2 && start.elapsed() < Duration::from_secs(5) {
+            got.extend(puller.round().unwrap());
+        }
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].envelope().id.as_deref(), Some("ext-2"));
+        assert_eq!(got[0].header(envelope::MSG_ID), Some("dlq:T:1:0"));
+        assert_eq!(got[1].envelope().id, None);
+        assert!(got[0].envelope().headers.is_empty(), "the runtime's header is no header of the message");
     }
 
     #[test]
@@ -5301,6 +5479,49 @@ pub(crate) mod live {
         // not the key's last
         assert!(kv.write_with("k", None, value, &named("m2")).unwrap_err().answered);
         assert_eq!(kv.last("k").unwrap().unwrap().revision, plain);
+    }
+
+    #[test]
+    #[ignore]
+    fn the_last_write_of_a_key_gives_its_value_and_its_header() {
+        let server = Server::start();
+        let js = connect(&server.url()).unwrap().jetstream();
+        let kv = js.key_value(&KvConfig { bucket: "P".into(), history: 1, ..Default::default() }).unwrap();
+        let last = |key| kv.last_with(key, "Vejas-Log").unwrap().map(|(value, name)| (value.to_vec(), name));
+        assert_eq!(last("k"), None);
+        kv.put_with("k", "5", &[("Vejas-Log", "c/1")]).unwrap();
+        assert_eq!(last("k"), Some((b"5".to_vec(), Some("c/1".into()))));
+        // the value is the value, to one that reads no header
+        assert_eq!(kv.get("k").unwrap().as_deref(), Some(&b"5"[..]));
+        // a write without the header, and another key's with it
+        kv.put("k", "6").unwrap();
+        kv.put_with("other", "1", &[("Vejas-Log", "c/2")]).unwrap();
+        assert_eq!(last("k"), Some((b"6".to_vec(), None)));
+        // a delete marker is no write of a value
+        kv.delete("k").unwrap();
+        assert_eq!(last("k"), None);
+    }
+
+    #[test]
+    #[ignore]
+    fn a_batch_of_a_source_takes_nothing_for_stored_that_no_stream_stores() {
+        let server = Server::start();
+        let bus = connect(&server.url()).unwrap();
+        let mut batch = bus.batch_of_a_source();
+        batch.publish("s.one", "1").unwrap();
+        let refused = batch.confirm_each().unwrap();
+        assert_eq!(refused.len(), 1);
+        assert_eq!((refused[0].error.as_str(), refused[0].lasting), ("no stream stores this subject", false));
+        // one that a service answers on the subject is no more stored
+        let mut service = bus.subscribe("s.one").unwrap();
+        let answers = std::thread::spawn(move || service.next_timeout(Duration::from_secs(5)).unwrap().respond("ok").unwrap());
+        batch.publish("s.one", "2").unwrap();
+        assert_eq!(batch.confirm_each().unwrap().len(), 1);
+        answers.join().unwrap();
+        // a stream stores it, known to the bus or not
+        bus.jetstream().add_stream(&StreamConfig::bus("S", "s")).unwrap();
+        batch.publish("s.one", "3").unwrap();
+        assert!(batch.confirm_each().unwrap().is_empty());
     }
 
     #[test]

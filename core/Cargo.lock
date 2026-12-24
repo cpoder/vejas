@@ -93,15 +93,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b588b76d00fde79687d7646a9b5bdf3cc0f655e0bbd080335a95d7e96f3587da"
 
 [[package]]
-name = "block-buffer"
-version = "0.12.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d2f6c7dbe95a6ed67ad9f18e57daf93a2f034c524b99fd2b76d18fdfeb6660aa"
-dependencies = [
- "hybrid-array",
-]
-
-[[package]]
 name = "block2"
 version = "0.6.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -179,12 +170,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6e4de3bc4ea267985becf712dc6d9eed8b04c953b3fcfb339ebc87acd9804901"
 
 [[package]]
-name = "const-oid"
-version = "0.10.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a6ef517f0926dd24a1582492c791b6a4818a4d94e789a334894aa15b0d12f55c"
-
-[[package]]
 name = "core-foundation"
 version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -228,15 +213,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "crypto-common"
-version = "0.2.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ce6e4c961d6cd6c9a86db418387425e8bdeaf05b3c8bc1411e6dca4c252f1453"
-dependencies = [
- "hybrid-array",
-]
-
-[[package]]
 name = "ctrlc"
 version = "3.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -254,17 +230,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7cd812cc2bc1d69d4764bd80df88b4317eaef9e773c75226407d9bc0876b211c"
 dependencies = [
  "serde_core",
-]
-
-[[package]]
-name = "digest"
-version = "0.11.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f1dd6dbb5841937940781866fa1281a1ff7bd3bf827091440879f9994983d5c2"
-dependencies = [
- "block-buffer",
- "const-oid",
- "crypto-common",
 ]
 
 [[package]]
@@ -289,12 +254,6 @@ dependencies = [
  "quote",
  "syn 3.0.3",
 ]
-
-[[package]]
-name = "dyn-clone"
-version = "1.0.20"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d0881ea181b1df73ff77ffaaf9c7544ecc11e82fba9b5f27b262a3c73a332555"
 
 [[package]]
 name = "equivalent"
@@ -475,25 +434,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "hex"
-version = "0.4.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
-
-[[package]]
 name = "httpdate"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "df3b46402a9d5adb4c86a0cf463f42e19994e3ee891101b1841f30a545cb49a9"
-
-[[package]]
-name = "hybrid-array"
-version = "0.4.15"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "27f864f10dfb56725ce5ce5472bc52252c8f93a4ab86327122cebf62c5f59a17"
-dependencies = [
- "typenum",
-]
 
 [[package]]
 name = "iana-time-zone"
@@ -663,6 +607,12 @@ name = "libc"
 version = "0.2.189"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3eaf3ede3fee6db1a4c2ee091bf8a8b4dccdc6d17f656fb07896ee72867612f2"
+
+[[package]]
+name = "libm"
+version = "0.2.16"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 
 [[package]]
 name = "litemap"
@@ -1017,26 +967,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ref-cast"
-version = "1.0.27"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7e440fb4e4b4147295338efb76001ab9e4efc0e5839df2c47fc5ac2381d365c3"
-dependencies = [
- "ref-cast-impl",
-]
-
-[[package]]
-name = "ref-cast-impl"
-version = "1.0.27"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "92ecd8964f8453721699a1ed72037b0db49ce2f5a5138486ee89bed6f67cdf3a"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 3.0.3",
-]
-
-[[package]]
 name = "regex"
 version = "1.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1190,32 +1120,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "schemars"
-version = "1.2.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "687274d293b6cdc6e73e0fee520bf2049650090d7164f87672d212a3c530cf4a"
-dependencies = [
- "dyn-clone",
- "indexmap",
- "ref-cast",
- "schemars_derive",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "schemars_derive"
-version = "1.2.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d98c67716b46af2f0b8cf752abc930f6f9aecfbf671ecfb531db8a31dbe4e2ba"
-dependencies = [
- "proc-macro2",
- "quote",
- "serde_derive_internals",
- "syn 3.0.3",
-]
-
-[[package]]
 name = "scopeguard"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1281,17 +1185,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "serde_derive_internals"
-version = "0.30.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f852137cce035d6a4df67ccce505ff6b3e9fd3a10e3e52b24dc71e650bb1a9bd"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 3.0.3",
-]
-
-[[package]]
 name = "serde_json"
 version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1322,17 +1215,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.3",
-]
-
-[[package]]
-name = "sha2"
-version = "0.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "446ba717509524cb3f22f17ecc096f10f4822d76ab5c0b9822c5f9c284e825f4"
-dependencies = [
- "cfg-if",
- "cpufeatures",
- "digest",
 ]
 
 [[package]]
@@ -1612,12 +1494,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "86a801b3cea342a06d468c8710662aa29e5e05e4f5c0d62f00bbb7f2ad7941c2"
 
 [[package]]
-name = "typenum"
-version = "1.20.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
-
-[[package]]
 name = "ucd-trie"
 version = "0.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1678,36 +1554,25 @@ checksum = "b6c140620e7ffbb22c2dee59cafe6084a59b5ffc27a8859a5f0d494b5d52b6be"
 [[package]]
 name = "varpulis-core"
 version = "0.11.0"
-source = "git+https://github.com/varpulis/varpulis?rev=c7d234450b93839bec31038b653e74d22d3747c0#c7d234450b93839bec31038b653e74d22d3747c0"
+source = "git+https://github.com/varpulis/varpulis?rev=7a59f22a0b96cd38827af69797570b5d4d8f1e48#7a59f22a0b96cd38827af69797570b5d4d8f1e48"
 dependencies = [
  "chrono",
  "indexmap",
+ "libm",
  "miette",
- "regex",
+ "regex-automata",
+ "regex-syntax",
  "rustc-hash",
- "schemars",
  "serde",
  "serde_json",
+ "smallvec",
  "tracing",
- "zeroize",
-]
-
-[[package]]
-name = "varpulis-dead-letter"
-version = "0.11.0"
-source = "git+https://github.com/varpulis/varpulis?rev=c7d234450b93839bec31038b653e74d22d3747c0#c7d234450b93839bec31038b653e74d22d3747c0"
-dependencies = [
- "chrono",
- "serde",
- "serde_json",
- "tracing",
- "varpulis-core",
 ]
 
 [[package]]
 name = "varpulis-engine"
 version = "0.11.0"
-source = "git+https://github.com/varpulis/varpulis?rev=c7d234450b93839bec31038b653e74d22d3747c0#c7d234450b93839bec31038b653e74d22d3747c0"
+source = "git+https://github.com/varpulis/varpulis?rev=7a59f22a0b96cd38827af69797570b5d4d8f1e48#7a59f22a0b96cd38827af69797570b5d4d8f1e48"
 dependencies = [
  "chrono",
  "serde_json",
@@ -1720,7 +1585,7 @@ dependencies = [
 [[package]]
 name = "varpulis-hamlet"
 version = "0.11.0"
-source = "git+https://github.com/varpulis/varpulis?rev=c7d234450b93839bec31038b653e74d22d3747c0#c7d234450b93839bec31038b653e74d22d3747c0"
+source = "git+https://github.com/varpulis/varpulis?rev=7a59f22a0b96cd38827af69797570b5d4d8f1e48#7a59f22a0b96cd38827af69797570b5d4d8f1e48"
 dependencies = [
  "rustc-hash",
  "smallvec",
@@ -1731,7 +1596,7 @@ dependencies = [
 [[package]]
 name = "varpulis-parser"
 version = "0.11.0"
-source = "git+https://github.com/varpulis/varpulis?rev=c7d234450b93839bec31038b653e74d22d3747c0#c7d234450b93839bec31038b653e74d22d3747c0"
+source = "git+https://github.com/varpulis/varpulis?rev=7a59f22a0b96cd38827af69797570b5d4d8f1e48#7a59f22a0b96cd38827af69797570b5d4d8f1e48"
 dependencies = [
  "logos",
  "miette",
@@ -1742,39 +1607,25 @@ dependencies = [
 ]
 
 [[package]]
-name = "varpulis-pst"
-version = "0.11.0"
-source = "git+https://github.com/varpulis/varpulis?rev=c7d234450b93839bec31038b653e74d22d3747c0#c7d234450b93839bec31038b653e74d22d3747c0"
-dependencies = [
- "hashlink",
- "rustc-hash",
- "smallvec",
-]
-
-[[package]]
 name = "varpulis-runtime"
 version = "0.11.0"
-source = "git+https://github.com/varpulis/varpulis?rev=c7d234450b93839bec31038b653e74d22d3747c0#c7d234450b93839bec31038b653e74d22d3747c0"
+source = "git+https://github.com/varpulis/varpulis?rev=7a59f22a0b96cd38827af69797570b5d4d8f1e48#7a59f22a0b96cd38827af69797570b5d4d8f1e48"
 dependencies = [
  "chrono",
  "hashlink",
- "hex",
  "indexmap",
- "rand",
- "regex",
+ "regex-automata",
+ "regex-syntax",
  "rustc-hash",
  "serde",
  "serde_json",
- "sha2",
  "smallvec",
  "stacker",
  "thiserror",
  "tracing",
  "varpulis-core",
- "varpulis-dead-letter",
  "varpulis-hamlet",
  "varpulis-parser",
- "varpulis-pst",
  "varpulis-sase",
  "varpulis-simd",
  "varpulis-zdd",
@@ -1783,27 +1634,23 @@ dependencies = [
 [[package]]
 name = "varpulis-sase"
 version = "0.11.0"
-source = "git+https://github.com/varpulis/varpulis?rev=c7d234450b93839bec31038b653e74d22d3747c0#c7d234450b93839bec31038b653e74d22d3747c0"
+source = "git+https://github.com/varpulis/varpulis?rev=7a59f22a0b96cd38827af69797570b5d4d8f1e48#7a59f22a0b96cd38827af69797570b5d4d8f1e48"
 dependencies = [
  "chrono",
  "rustc-hash",
  "tracing",
  "varpulis-core",
- "varpulis-zdd",
 ]
 
 [[package]]
 name = "varpulis-simd"
 version = "0.11.0"
-source = "git+https://github.com/varpulis/varpulis?rev=c7d234450b93839bec31038b653e74d22d3747c0#c7d234450b93839bec31038b653e74d22d3747c0"
-dependencies = [
- "varpulis-core",
-]
+source = "git+https://github.com/varpulis/varpulis?rev=7a59f22a0b96cd38827af69797570b5d4d8f1e48#7a59f22a0b96cd38827af69797570b5d4d8f1e48"
 
 [[package]]
 name = "varpulis-zdd"
 version = "0.11.0"
-source = "git+https://github.com/varpulis/varpulis?rev=c7d234450b93839bec31038b653e74d22d3747c0#c7d234450b93839bec31038b653e74d22d3747c0"
+source = "git+https://github.com/varpulis/varpulis?rev=7a59f22a0b96cd38827af69797570b5d4d8f1e48#7a59f22a0b96cd38827af69797570b5d4d8f1e48"
 dependencies = [
  "rustc-hash",
 ]
@@ -2113,20 +1960,6 @@ name = "zeroize"
 version = "1.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e13c156562582aa81c60cb29407084cdb54c4164760106ab78e6c5b0858cf64e"
-dependencies = [
- "zeroize_derive",
-]
-
-[[package]]
-name = "zeroize_derive"
-version = "1.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3c50655cbb0fe3fc43170059e702f1ce5e19b84cec58dc87b037a09935c2f328"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.119",
-]
 
 [[package]]
 name = "zerotrie"

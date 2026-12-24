@@ -89,6 +89,11 @@ impl Handle {
         }
     }
 
+    /// Whether the unit's last read gave an entry.
+    pub(crate) fn read_an_entry(&self) -> bool {
+        self.version_seen().read.is_some_and(|read| read != 0)
+    }
+
     /// A read of the entry begins: what the watch told before it is what it
     /// reads, or older.
     pub(crate) fn reads_version(&self) {
@@ -547,12 +552,13 @@ pub(crate) fn stop_wait() -> Duration {
     stop_wait_set().unwrap_or(Duration::from_secs(STOP_SECS))
 }
 
-/// The attempts under way that a clean stop waits for: of the flows that read
-/// the bus, which end once their run has, and of the detect units that keep a
-/// snapshot, which may owe a last one as they stop.
+/// What a clean stop waits for: the attempts of the flows that read the bus,
+/// which end once their run has, those of the detect units that keep a
+/// snapshot, which may owe a last one as they stop, and the sinks whose
+/// requests wait for an answer.
 pub(crate) static ENDS_OWED: Mutex<Vec<(u64, String)>> = Mutex::new(Vec::new());
 
-/// An attempt that the stop of the process waits for, for as long as it runs.
+/// What the stop of the process waits for, for as long as it lives.
 /// On every way out of it, a panic included, it owes nothing.
 pub(crate) struct Owing(u64);
 
@@ -571,7 +577,7 @@ impl Drop for Owing {
     }
 }
 
-/// Wait until no attempt that owes its end is under way, or until `until`:
+/// Wait until nothing that owes its end is under way, or until `until`:
 /// the units of those that still are then.
 pub(crate) fn ends_owed_by(until: Instant) -> Vec<String> {
     loop {
@@ -592,6 +598,8 @@ pub(crate) fn ends_owed_by(until: Instant) -> Vec<String> {
 pub(crate) fn cut_at_stop(unit: &str, secs: u64) -> String {
     let lost = if unit.starts_with("flow:") {
         "(VEJAS_STOP_SECS): the message it runs is run again at the next start"
+    } else if unit.starts_with("connector:") {
+        "(VEJAS_STOP_SECS): the messages it has in hand come again after the ack wait, and may be written twice"
     } else {
         "(VEJAS_STOP_SECS): no last snapshot, the next start replays what it acked since the snapshot before"
     };
@@ -896,33 +904,72 @@ pub(crate) fn supervise_connector(handle: Arc<Handle>, root: PathBuf) {
     set_state(&handle, |st| st.status = "stopped".into());
 }
 
-/// Watch VEJAS_VERSIONS for promotes/evictions and hot-reload the affected flow
-/// on every instance (ADR-0021). The watch opens with what the bucket holds: an
-/// entry a flow has read already starts nothing ([`Handle::told_of_version`]).
-/// The KV value is the authority; this watch is the
-/// notification — a missed event self-heals because the restarted flow re-reads
-/// the current value via `resolve_source`. Reconnects on a dropped watch.
+/// Watch VEJAS_VERSIONS for promotes/evictions, keep the table of what it
+/// holds (`versions::effective`), and hot-reload the affected flow on every
+/// instance (ADR-0021). The watch opens with what the bucket holds: an entry a
+/// flow has read already starts nothing ([`Handle::told_of_version`]). A unit
+/// reads the bucket itself as it starts, so a missed event self-heals. While
+/// the bus is away the table stays as it was, and the watch that comes back
+/// fills it again. The watch is opened again too when the bucket was deleted
+/// and made again, which it does not see by itself for a while, or ever.
 pub(crate) fn version_watch(registry: Registry, root: PathBuf) {
     let url = env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into());
+    let mut former = None;
     while RUNNING.load(Ordering::SeqCst) {
         let js = bus::connect(&url).ok().map(|bus| bus.jetstream());
-        let Some((js, store)) = js.and_then(|js| versions::open_store(&js).map(|store| (js, store))) else {
+        let Some((js, store)) = js.and_then(|js| versions::open_store(&js).ok().map(|store| (js, store))) else {
             thread::sleep(Duration::from_secs(2));
             continue;
         };
-        let mut watch = match store.watch_all() {
-            Ok(w) => w,
-            Err(_) => {
-                thread::sleep(Duration::from_secs(2));
-                continue;
-            }
+        let (Ok(made), Ok(mut watch)) = (store.made(), store.watch_all()) else {
+            thread::sleep(Duration::from_secs(2));
+            continue;
         };
+        // what the bucket held as the watch opened, until all of it came
+        let mut filling = Some(versions::Entries::new());
+        // a bucket made again holds nothing of what a flow read in the former
+        let mut made_again = former.replace(made).is_some_and(|former| former != made);
+        let mut looked = Instant::now();
         while RUNNING.load(Ordering::SeqCst) {
-            let (key, revision) = match watch.next_change(Duration::from_millis(500)) {
-                Ok(Some(change)) => (change.key, change.revision),
-                Ok(None) => continue,
+            if looked.elapsed() >= Duration::from_secs(1) {
+                looked = Instant::now();
+                // another bucket under the name: not an answer that failed,
+                // which the watch itself ends on
+                if store.made().is_ok_and(|now| now != made) {
+                    break;
+                }
+            }
+            let change = match watch.next_change(Duration::from_millis(500)) {
+                Ok(change) => change,
                 Err(_) => break,
             };
+            // all of it came with its last write, or with none when it holds
+            // no write
+            let all = match &change {
+                Some(change) => change.pending == 0,
+                None => filling.is_some() && store.empty() == Ok(true),
+            };
+            if let Some(change) = &change {
+                let held = versions::held(change.put.then_some(change.value.as_slice()), change.revision);
+                match &mut filling {
+                    Some(entries) => {
+                        entries.insert(change.key.clone(), held);
+                    }
+                    None => versions::saw(&change.key, held),
+                }
+            }
+            if all {
+                if let Some(entries) = filling.take() {
+                    versions::filled(entries);
+                }
+            }
+            // once the table holds the new bucket: its flows start again on it
+            if made_again && filling.is_none() {
+                made_again = false;
+                restart_versioned(&registry, &root);
+            }
+            let Some(changed) = change else { continue };
+            let (key, revision) = (changed.key, changed.revision);
             // An entry stored under a key of an earlier release, which came from
             // the flow's name: no flow reads it, so it is evicted once and
             // audited. The watch opens with what the bucket holds, so this
@@ -955,6 +1002,18 @@ pub(crate) fn version_watch(registry: Registry, root: PathBuf) {
             }
         }
         thread::sleep(Duration::from_secs(1)); // watch ended: reconnect
+    }
+}
+
+/// Start again each flow that read an entry of a bucket that is gone.
+fn restart_versioned(registry: &Registry, root: &Path) {
+    let names: Vec<String> = {
+        let reg = registry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        reg.values().filter(|handle| handle.read_an_entry()).map(|handle| handle.spec.name.clone()).collect()
+    };
+    for name in names {
+        eprintln!("[vejas] the versions' bucket was made again → hot-reloading {name}");
+        restart_unit(registry, root, &name);
     }
 }
 
@@ -1157,7 +1216,7 @@ pub(crate) fn reload_now(registry: &Registry, root: &Path) -> Counts {
     }
     // a tool name refused serves none of the files that give it, and says so
     // once (ADR-0045)
-    let refused: std::collections::BTreeSet<String> = flow_tools(root).1.into_values().collect();
+    let refused: std::collections::BTreeSet<String> = tools_in(root, versions::on_file).1.into_values().collect();
     for why in refused {
         eprintln!("[vejas] {why}");
     }

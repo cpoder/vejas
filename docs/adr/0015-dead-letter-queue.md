@@ -168,10 +168,11 @@ open run.
 Until a snapshot stands for a letter, the supervisor of a unit with state
 also keeps its stream sequence and stored time in memory, for the version
 that wrote it. A restart of the unit from an earlier snapshot, after
-another message failed, then acks a message the engine never took in (one
-it failed on twice, or a payload that is not an event) without feeding it,
-feeds again one the engine took in before an error, so that the state is
-rebuilt as it was, and writes none of the letters again. A letter's ack
+another message failed, then acks a message the engine failed on twice
+without feeding it, feeds again one the engine took in before an error and,
+since 2026-12-24, a payload that is not an event, as either moved the
+engine's clocks as it came, so that the state is rebuilt as it was, and
+writes none of the letters again. A letter's ack
 counts among the acks the next snapshot stands for. Without that memory,
 when the snapshot after a letter was refused and a second message then
 failed, the restart restored a snapshot from before the letter, and the
@@ -294,6 +295,15 @@ before the failure may be done again: its calls (`invoke`) and what they
 wrote, and its emits when the failure came after they were stored, as its
 run was settled. An emit sent again as it was carries the same id
 (ADR-0043). The delivery stays at least once (ADR-0002).
+
+**Amendment F (2026-12-24, normative):** a letter is the message. A payload
+that is not UTF-8 is held whole in `payload_base64` while it fits, and the
+replay sends those bytes. A replay is published under
+`Nats-Msg-Id` `dlq:<stream>:<sequence>:<stored at, ms>` of the letter, so the
+stream keeps one of two replays within its duplicate window; the message's
+own id goes in `Vejas-Id`, which is read first. A refused emit keeps its id.
+A request on letters names them: `seq`, `unit` or `all: true`. The audit of
+a replay holds `died_under`, the letters for each version.
 
 ## Alternatives considered
 

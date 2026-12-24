@@ -234,13 +234,24 @@ in `detects/position.rs`, as functions that need no bus.
   sequences it lost. When the answer is another time, or the stream ends
   before, the unit reads what was stored after the time it knows. It keeps
   its state, says so, and counts 1 in `streams_reset`.
+- *Which stream it is.* A server tells a stream from another of its name by
+  when it made it, and two servers of a cluster can give one stream two
+  times: the stream was asked for by several requests at once, or put back
+  from a backup. The message that the unit took last decides: a stream made
+  before it was stored, or that holds one stored no later, is the stream that
+  stored it. The snapshots of one stream keep one name, whichever server
+  answers. Only where nothing says when that message was stored do two times
+  say two streams.
 - *A snapshot's place* is the stream it is of, by when the server made it,
   then an era, then its sequence. The era grows by one each time the unit
   goes back to a lower sequence of the same stream, so that the snapshots
   taken before do not stand further than those after. Stored times do not
   order them: the server's clock can step back. The header gains the stored
-  time and, once it is not 0, the era. A header without them, of a release
-  before, is read as it was: it resumes after its sequence.
+  time, the era once it is not 0, and the last message that the engine was fed
+  when the unit stands past it, at a dead letter or after what the stream let
+  go: silence is named after that message (ADR-0043, point 1). A header
+  without them, of a release before, is read as it was: it resumes after its
+  sequence.
 - *What the stream let go unread* is counted in sequences, from how far the
   unit read to the stream's first message, and said. The header says how far
   that is, past the unit's last message: as it ends and once a minute, a unit
@@ -280,17 +291,34 @@ in `detects/position.rs`, as functions that need no bus.
   answer fails the attempt, which tries again.
 - *The start's backlog* ends when the consumer holds nothing more, by what
   the server says of it, not when nothing comes for a while.
+- *Silence* is counted by the bus's clock. The engine is given each message
+  with the time the stream stored it, and first told that nothing came
+  before: what silence closed by then goes out ahead of what the message
+  raises, in the same batch. While nothing comes, the unit asks for its
+  consumer every quarter of the grace, between half a second and 5 s. Once
+  that holds nothing more, the engine is told the time at which the server
+  answered. While messages wait, while the connection is down, and on a new
+  one until the reader found what it read last on the stream, it is told
+  nothing, as the messages that would break the silence may be stored
+  already. A server of a cluster that stood still answers that nothing is
+  left before it has caught up with the others. As it goes on it can make the
+  stream elect a leader, without which it does not catch up: 0.4 to 0.9 s as
+  measured. There the engine is told the time of the latest answer that is at
+  least 5 s old, once another says the same. The snapshot holds since when
+  each type has been silent. So what a unit raises does not depend on when it
+  read its messages, and what silence raises has an id (ADR-0043, point 1).
 
-A NATS user with a publish allow-list needs `$JS.API.STREAM.MSG.GET.<stream>`
-and `$JS.API.STREAM.INFO.<stream>` on it too, and the same `STREAM.INFO` of
-the snapshots' store, `OBJ_VEJAS_DETECT_STATE`: a unit with state does not
+A NATS user with a publish allow-list needs `$JS.API.STREAM.MSG.GET.<stream>`,
+`$JS.API.STREAM.INFO.<stream>` and `$JS.API.CONSUMER.INFO.<stream>.*` on it
+too, and the same `STREAM.INFO` of the snapshots' store,
+`OBJ_<stream>_DETECT_STATE`: a unit with state does not
 start without an answer, and its error names the subject.
 
 This holds for what a unit reads. What it raises can be raised again: when
 the process ends with no stop, or when the bus does not confirm a batch of
 alerts, the unit replays what came since its last snapshot (ADR-0002). An
-alert that a message raised then has the id it had, and the stream drops the
-copy (ADR-0043, point 1, amended the same day).
+alert that a message or silence raised then has the id it had, and the stream
+drops the copy (ADR-0043, point 1, amended the same day).
 
 Three losses are not seen, and the detects page says so. A stream of one
 replica whose server came back without its last writes, while the runtime

@@ -301,6 +301,8 @@ jobs:
         run: e2e/approval-faults.sh
       - name: An emit subject cannot carry protocol
         run: e2e/emit-subject.sh
+      - name: A dead letter keeps its message and goes back once (e2e/letters.sh)
+        run: e2e/letters.sh
       - name: http-in survives a burst and a thread limit
         run: e2e/http-in-bound.sh
       - name: The panel and api server bounds every client (body, time, connections)
@@ -347,6 +349,8 @@ jobs:
         run: e2e/detect-remade.sh
       - name: A detect unit whose consumer is deleted starts again, and takes its last snapshot as it stops
         run: e2e/detect-lifecycle.sh
+      - name: A detect unit counts silence by the bus's clock, over a bus out of reach, a stop, a kill -9 and a clock that is ahead
+        run: e2e/detect-silence.sh
       - name: A detect unit reads each event once and raises each alert once, over lost deliveries, kills, a rule put back, a stream cut back and a purge
         run: e2e/detect-position.sh
       - name: Two runtimes run one detect unit with state under its lease, through a stop, a kill -9 and a frozen holder, and lose no match (ADR-0020)
