@@ -205,6 +205,76 @@ are not loaded when both make it, a flow with a `source` or a detect unit
 with a `.from()`: a holder deletes the consumers its durable names. A
 unit not loaded serves no api route and no tool.
 
+**Amendment (2026-12-24): where a detect unit with state stands.** A detect
+unit with state reads its stream in order, once, from where its engine
+stands: at the last message the engine took in, or that is a dead letter,
+by its sequence and by when the stream stored it. Neither the server's
+count of deliveries nor the consumer's acks say it. What follows from it is
+in `detects/position.rs`, as functions that need no bus.
+
+- *A delivery that never came.* A consumer numbers its deliveries, and the
+  unit makes its consumer at each start, so it knows the next number. With
+  another one the attempt ends: it takes a snapshot of what it holds, and the
+  next one makes a consumer after it. To wait for the redelivery instead
+  would feed the message behind those stored after it.
+- *A copy* is a message at or before where the unit stands, stored no later
+  than the last it took. It is acked and not fed.
+- *A stream that lost its last messages* gives their sequences to others.
+  Each start asks the stream when it stored the message at the unit's
+  sequence, and so does the reader once its connection was replaced: a server
+  that kept its consumers' state and lost the stream's last writes numbers
+  what it delivers without a gap, and never delivers what it stores under the
+  sequences it lost. When the answer is another time, or the stream ends
+  before, the unit reads what was stored after the time it knows. It keeps
+  its state, says so, and counts 1 in `streams_reset`.
+- *A snapshot's place* is the stream it is of, by when the server made it,
+  then an era, then its sequence. The era grows by one each time the unit
+  goes back to a lower sequence of the same stream, so that the snapshots
+  taken before do not stand further than those after. Stored times do not
+  order them: the server's clock can step back. The header gains the stored
+  time and, once it is not 0, the era. A header without them, of a release
+  before, is read as it was: it resumes after its sequence.
+- *What the stream let go unread* is counted in sequences, from how far the
+  unit read to the stream's first message, and said. The header says how far
+  that is, past the unit's last message: the unit asks its consumer, as it
+  ends and once a minute, whether it holds anything more. The numbers of the
+  last consumer do not say it at the next start: an ack moves its floor past
+  what others published, and a purge moves it past what was not read. A
+  quiet unit takes a snapshot for it only once more than half of what the
+  stream holds came after. A unit that is behind says what went while it
+  runs.
+- *Which snapshot decides.* The furthest, of any version and any holding;
+  at one place, one of the unit's version, then the one taken last. When it
+  is of the unit's version it is restored, and otherwise the unit starts
+  after it. It replaces "the furthest of its version" above, by which a rule
+  put back as it was restored a snapshot from before the edit when one was
+  still there. A holder deletes every other snapshot that stands no further
+  than its first, whenever it was taken, bytes and description.
+- *When one is taken.* One place decides, at the end of each turn: whatever
+  moved the state since the last one, a message, a timer or an alert that
+  silence raised, is owed one, at the cadence and at each way out. None is
+  taken while a message waits for its dead letter.
+- *The store.* A unit with state does not run without it: it would set aside
+  what its snapshots hold, then find them at a later start and raise it all
+  again. A snapshot whose bytes are gone (the description counts more parts
+  than the store holds) is dropped, counted and said; a store that does not
+  answer fails the attempt, which tries again.
+- *The start's backlog* ends when the consumer holds nothing more, by what
+  the server says of it, not when nothing comes for a while.
+
+A NATS user with a publish allow-list needs `$JS.API.STREAM.MSG.GET.<stream>`
+on it too: a unit with state does not start without an answer.
+
+This holds for what a unit reads. What it raises can be raised again: when
+the process ends with no stop, or when the bus does not confirm a batch of
+alerts, the unit replays what came since its last snapshot (ADR-0002). An
+alert that a message raised then has the id it had, and the stream drops the
+copy (ADR-0043, point 1, amended the same day).
+
+One loss is not seen, and the detects page says so: the messages that take
+the sequences lost by a stream of one replica whose server came back without
+its last writes, while the runtime stayed connected to another server.
+
 ### Zero-downtime rolling restart
 
 Draining one instance at a time: its flows/sinks stop pulling (survivors already

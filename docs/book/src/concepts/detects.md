@@ -201,7 +201,9 @@ still ahead of the events it has yet to process: an event published before
 a beat can reach the engine after it. The exception is the backlog the
 consumer holds when the unit starts: the timers wait until it is replayed,
 so an event acked after the last snapshot comes back before the beats that
-came due while the unit was down.
+came due while the unit was down. The consumer says when the backlog is
+read, and not a pause in what it delivers: a slow bus pauses too. A window
+that silence closes waits the same way.
 
 ```vpl
 stream Beat = timer(1s)
@@ -256,15 +258,16 @@ snapshot of it in the JetStream object store `VEJAS_DETECT_STATE`, the
 latest of each holding of its lease, under the unit's name and that
 holding (`detect:seq/41-9f3a2c1b0e7d6a54`, see
 [Several runtimes](#several-runtimes)): the state as the engine serialises
-it, under a header
-naming the program it belongs to, the **stream sequence it stands for**
-and the bus stream that sequence is of. It is taken at a batch boundary
-every `VEJAS_SNAPSHOT_SECS` (5) or `VEJAS_SNAPSHOT_ACKS` (10 000),
-whichever comes first, never while a message is waiting for redelivery,
-once more as the unit stops, and once at start, so that a crash before the
-first cadence still has a sequence to resume from. A unit with a timer also
-takes one after its timers fire, on the same cadence, so that a quiet unit
-keeps its schedule current.
+it, under a header naming the program it belongs to and where it stands:
+the **stream sequence** of the last message the engine took in, when the
+stream stored that message, and the bus stream it is of. A unit whose state
+moved takes one every `VEJAS_SNAPSHOT_SECS` (5) or `VEJAS_SNAPSHOT_ACKS`
+(10 000 messages), whichever comes first, whatever moved it: a message, a
+timer that fired, or a window that silence closed. A unit that goes quiet
+after a burst takes its snapshot too, and a restart then raises none of it
+again. It takes one more as it stops, and one as it starts where none
+stands, so that a crash before the first cadence still has a sequence to
+resume from. It takes none while a message waits for its dead letter.
 
 On a clean stop each unit settles the messages it has fed, sends their
 alerts and acks them, then takes its last snapshot at what it acked and
@@ -274,19 +277,57 @@ wait for. A unit takes none while the connection to the bus is down, nor
 while a message waits for its dead letter, and says why: its next start
 replays what it acked since the snapshot before.
 
+When the store refuses a snapshot, the unit goes on, says it on its log and
+tries again after `VEJAS_SNAPSHOT_SECS`. From the second refusal in a row
+on, `last_error` says it too: a restart would replay everything since the
+last snapshot taken. A unit with state does not run without its store:
+while `VEJAS_DETECT_STATE` does not open, `last_error` says why, and the
+unit starts once the store opens.
+
 On restart the unit restores its snapshot and re-creates its consumer at
 the sequence after it. Everything acked since the snapshot replays from
 the bus into the restored state: the engine is deterministic in event
 time, so a sequence that was open at the snapshot closes on the event that
-was to close it, and one that closed inside the replay window emits again —
-at least once, like every unit
-([ADR-0002](../../../adr/0002-nats-only-infrastructure.md)). A snapshot of
-another version of the program is ignored (the state of one program is not
-the state of another) and the unit starts empty at its ack floor: each
-stream that both versions keep state for starts again without what it
-held, counted in `streams_reset` (below). A
-**stateless** detection (a threshold, a filter) keeps no snapshot and
+was to close it. One that closed inside the replay window alerts again,
+under the id it had, and the stream drops that copy ([below](#each-alert-once)).
+
+The furthest of the unit's snapshots decides, whichever version of the
+program took it. One of another version is not restored, as the state of one
+program is not the state of another: the unit starts empty after it, and
+each stream that both versions keep state for starts again without what it
+held, counted in `streams_reset` (below). So a rule that is edited, then put
+back as it was, reads nothing again that the edited one read, and raises
+nothing again that it raised. A snapshot whose bytes are gone from the store
+is dropped the same way: said on the log, counted, and the unit starts after
+it. A **stateless** detection (a threshold, a filter) keeps no snapshot and
 resumes at its ack floor, as a flow does.
+
+**Each event once, in the stream's order.** A unit with state makes its
+consumer again at each start, and the server numbers what it delivers. A
+number that is missing is a message that was sent and never came: the
+connection ended with it, or something else reads the unit's consumer. The
+unit then takes a snapshot of what it holds and starts again after it, so
+that the message is read before those that follow it. `last_error` says
+which deliveries never came, and `restarts` counts it. A message delivered
+twice, because its ack was lost or late, is acked and not fed again.
+
+**What went before the unit read it.** The bus stream lets messages go by
+age, by size, or by a purge. A unit that was down for longer than that finds
+at its start that the stream no longer holds what follows what it read. It
+goes on from the stream's first message, says on its log which sequences
+went, and counts them in `vejas_detect_aged_out_total{unit}`. A unit that is
+too slow for its traffic loses messages the same way while it runs: it looks
+once every twelve snapshot cadences, a minute by default, and says and
+counts it then. Sequences are those of every subject on the stream: how many
+were the unit's is not known any more. A snapshot says how far the unit had
+read, so what others publish while a unit is quiet is not counted; after a
+crash, some of it can be. Keep the stream (`VEJAS_STREAM_MAX_AGE_SECS`)
+longer than a runtime may be down.
+
+One loss goes unsaid. In a cluster, when a stream has one replica and its
+server comes back without its last writes while the runtime is connected to
+another server, the unit does not read the messages that take the lost
+sequences. Give the stream three replicas.
 
 A bus stream deleted and made again under the same name is another stream,
 which the server tells by the time it made it, and a snapshot's sequence
@@ -297,10 +338,23 @@ its log, and counts it in `streams_reset` (below). What the old stream
 held after the snapshot, if anything, was never read. A snapshot taken by
 0.8.0 or earlier does not name its stream and cannot tell: when the stream
 ends before the snapshot's sequence, the consumer starts at the stream's
-end and the unit takes a snapshot there at once; otherwise the consumer
-resumes after the sequence. The next snapshot names the stream.
-`e2e/detect-remade.sh` makes the stream again under a unit and restarts
-it on the stream untouched.
+end, the unit says so, counts it in `streams_reset`, and takes a snapshot
+there at once; otherwise the consumer resumes after the sequence. The next
+snapshot names the stream. `e2e/detect-remade.sh` makes the stream again
+under a unit and restarts it on the stream untouched.
+
+A bus server that comes back without its last writes, after a power cut or
+with its files put back from a copy, gives the sequences of the messages it
+lost to others. A unit knows it by the time its last message was stored: it
+asks the stream for the message at that sequence as it starts, and each time
+its connection to the bus was replaced. When another message has the
+sequence, or the stream ends before it, the unit keeps what it holds, reads
+what the stream stored since, says so on its log, and counts it in
+`streams_reset`. When the snapshots went back with the stream, as when all
+the server's files are put back from one copy, the unit goes back too: it
+starts from the copy's snapshot. `e2e/detect-position.sh` takes a unit
+through this, through deliveries that are lost, a server killed under load,
+and a rule edited and put back.
 
 A consumer deleted while the unit runs, alone or with its stream, delivers
 nothing again. The unit learns it from the server: a pull that waits on the
@@ -315,16 +369,44 @@ message: what the stream still holds is read, and alerts, again.
 `e2e/detect-lifecycle.sh` deletes the stream and then the consumer alone
 under a running unit, and stops a unit while events arrive.
 
-What this costs, said plainly: after a crash a unit replays everything
-acked since its last snapshot — up to `VEJAS_SNAPSHOT_SECS` of traffic — so
-an alert raised inside that window is raised again. Alerts are at least
-once, like everything else on this bus; downstream must tolerate a repeat,
-by its own key or by the alert's fields. Lower the cadence to shrink the
-window; the snapshot costs a write to the object store at a batch boundary.
+After a crash a unit replays everything acked since its last snapshot, up
+to `VEJAS_SNAPSHOT_SECS` of traffic. A lower cadence replays less; a
+snapshot costs a write to the object store at a batch boundary.
 
 `vejas_snapshots_total`, `vejas_snapshot_seq`, `vejas_snapshot_bytes`,
 `vejas_restores_total` and `vejas_restore_seq` on `/metrics` say what a
 unit is doing about it.
+
+### Each alert once
+
+An alert that a message raises has an id, which the runtime sends as
+`Nats-Msg-Id` ([ADR-0043](../../../adr/0043-an-emit-has-an-id-and-its-options-are-never-dropped-in-silence.md)):
+`<stream>:<sequence>:<place>:<unit>:<hash>`. It names the message, the
+alert's place among those that message raised, and the unit; the hash is of
+what the alert says and of when the message was stored. A unit that starts
+again after a crash, the runtime's or the bus's, reads its last messages
+again and raises the same alerts under the same ids. The stream drops each
+copy of an alert that it stored within its duplicate window, two minutes
+unless the stream says otherwise.
+`vejas_emit_duplicates_total{flow="detect:<name>"}` counts the copies, and
+the trace record shows `duplicate: true` on each. An alert of a stateless
+unit, raised again by a message delivered again, is dropped the same way.
+Two alerts that say the same, raised by one message or by two, are both
+kept.
+
+An alert can still come twice after a crash. What reads it tells the copy by
+its own key or by the alert's fields. It happens:
+
+- **past the duplicate window**: the runtime or the bus was down for longer
+  than that, or the stream could not be reached.
+  `nats stream edit VEJAS --dupe-window 10m` widens it;
+- **to an alert that a timer or silence raised**: no message names it, so it
+  has no id;
+- **when the events carry no time of their own**, neither a time field nor a
+  `Vejas-Time`: each run gives them the time it reads them at, so the alert
+  says another time, and is another alert;
+- **when no stream stores the alert's subject**, or with
+  `VEJAS_EMIT_IDS=off`.
 
 ## Several runtimes
 
@@ -350,16 +432,15 @@ from one. `/topology` names it under `consumer`. A new holder notes where
 each consumer of the unit acked, then deletes all but its own. A runtime
 that stalled past its lease (a pause, a frozen process) wakes to a
 consumer that is gone: it can pull or ack none of the new holder's
-messages. Each holding keeps its snapshot under its own object too, and a
-start restores the snapshot of its version that stands furthest on the
-stream, whichever holding stored it, and of those at one place, the one
-taken last: a late snapshot from such a runtime can make a start replay
-events, never skip one. Once a holder stored its first snapshot, and a
-renewal says it still holds its key, it deletes those that stand behind
-it, and those at its place taken before it: a unit that stands still, a
-timer's alone or one whose stream is quiet, keeps one or two. An object
-of the unit's name that holds no snapshot is left aside, and the log says
-so.
+messages. Each holding keeps its snapshot under its own object too, and the
+one that stands furthest on the stream decides of a start, whichever holding
+and version stored it. Of those at one place, one of the unit's own version
+comes first, then the one taken last. A late snapshot from such a runtime
+can make a start replay events, never skip one. Once a holder stored its
+first snapshot, and a renewal says it still holds its key, it deletes those
+that stand no further: a unit that stands still, a timer's alone or one
+whose stream is quiet, keeps one. An object of the unit's name that holds no
+snapshot is left aside, and the log says so.
 
 With no snapshot of its version to restore, a holder starts after the
 furthest point the unit reached on the stream as it is now: the furthest a
@@ -375,9 +456,10 @@ runtime: the new version starts from the snapshot the old one took as it
 stopped. When the holder's process ends with no stop (a `kill -9`, a
 lost machine), its key ages out a TTL after its last renewal
 (`VEJAS_LEASE_TTL_SECS`, 10 s): another runtime takes the unit and replays
-what came after the last snapshot, so alerts of that stretch may go out
-twice. A lone runtime started again waits as long: to the lease, it is
-another instance.
+what came after the last snapshot. It raises the alerts of that stretch
+again, and the stream drops the copies ([Each alert once](#each-alert-once)).
+A lone runtime started again waits as long: to the lease, it is another
+instance.
 
 When the holder loses its lease while it runs, it feeds nothing more,
 settles what it fed (its alerts and acks), takes its last snapshot, and
@@ -394,11 +476,17 @@ starts. An earlier release runs the unit on its durable, with no lease; an
 upgraded runtime deletes that durable as it takes the key, and the earlier
 one then reads the stream again from its start.
 
-A unit with state lists the consumers of the bus stream at each start. A
-NATS user with a publish allow-list needs `$JS.API.CONSUMER.LIST.<stream>`
-on it (`$JS.API.CONSUMER.LIST.VEJAS` by default). Without it, the unit
-does not start, and `/topology` says why; a stateless unit reads its
-durable alone, as before, and says so on its log.
+A NATS user with a publish allow-list needs two subjects on it for a unit
+with state (`<stream>` is `VEJAS` by default):
+
+- `$JS.API.CONSUMER.LIST.<stream>`: the unit lists the consumers of the bus
+  stream at each start. A stateless unit reads its durable alone without it,
+  and says so on its log.
+- `$JS.API.STREAM.MSG.GET.<stream>`: the unit looks up the message it stands
+  at, at each start and once its connection was replaced.
+
+Without either, a unit with state does not start, and `/topology` says which
+is missing.
 
 With `VEJAS_CLUSTER=1`, a unit with state never runs without its key: while
 the bucket cannot be opened, it stands by. Without it, a runtime that
@@ -462,7 +550,8 @@ each message fed without failure, and at a new version or a reload.
 
 The message is the only one left out of the unit's state. The restart after
 the first failure can raise again the alerts of the messages acked since the
-last snapshot, as any restart can. The wait raises none, and the restart
+last snapshot, as any restart after a crash can
+([Each alert once](#each-alert-once)). The wait raises none, and the restart
 after the second failure feeds none of them again.
 
 Each dead letter a detect unit writes for a message carries a fixed
@@ -492,7 +581,7 @@ only inside the duplicate window of `VEJAS_DLQ`, 2 minutes by default.
   noise to the queue and loses nothing.
 
 A snapshot the engine fails on twice as the unit restores it is dropped, as
-one of another version is: the unit starts at its ack floor, and each stream
+one of another version is: the unit starts empty after it, and each stream
 it held the state of is counted in `streams_reset` (below). A failure with
 no message and no snapshot in hand, in a timer for one, starts the unit
 again after the same backoff, and is said on the log.
@@ -501,6 +590,14 @@ restart. `e2e/detect-poison.sh` takes a sequence, a filter, a restore, a
 store that refuses snapshots, a dead letter queue that refuses letters,
 two failing messages in a row and four through these cases, on a build with
 test faults that no release build has.
+
+A dead letter the queue refuses, of a payload that is not an event or of an
+engine error, does not stop a unit with state. It keeps the letter with its
+message, un-acked, and tries again after 1 s, then 2, 4, and so on up to
+30 s. `last_error` says what the queue answered and when the next try is.
+Until the letter is written the unit takes no snapshot, so that a restart
+reads the message again. A stateless unit gives the message back to its
+consumer for the same time.
 
 ## What the engine loses, counted
 
@@ -541,10 +638,11 @@ as `vejas_detect_losses_total{unit, kind}` and under `losses` in
   belong to gave its result, or behind a stream's `.allowed_lateness()`.
 - `streams_reset`: streams that started again without what they held,
   because the unit dropped a snapshot of another version of its program,
-  or one the engine failed on twice as the unit restored it. Also 1 each
-  time a unit finds, at its start, that the bus stream was made again
-  since its snapshot: its streams keep what they held, and what the old
-  bus stream held after the snapshot, if anything, was never read.
+  or one the engine failed on twice as the unit restored it. 1 for a
+  snapshot whose bytes are gone. Also 1 each time a unit finds that the bus
+  stream was made again since its snapshot, or lost the last message the
+  unit read: its streams keep what they held, and what the bus stream held
+  after that message, if anything, was never read.
 - `sequence_steps_out_of_order`: events a sequence's open run did not take
   because they were stamped before the latest event the run had taken,
   when the run could have taken them in a step: a `Payment` stamped before

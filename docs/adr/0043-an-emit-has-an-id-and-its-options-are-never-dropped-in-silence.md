@@ -1,6 +1,6 @@
 # 0043 — An emit has an id that drops its duplicates, and its options are never dropped in silence
 
-- Status: Accepted (partial). Amends ADR-0042: it decides its point 6's id, and replaces the line that let three sinks send the body alone in silence. Built: the emit id, the bounds, the check at load and the run-time note. Not built: IBM MQ message properties; the IBM MQ bridge puts the body alone and says so. Revised the same day after review: the id ends with a hash of what the emit publishes, a dropped duplicate is counted and recorded, a message from outside is read within the bounds, `exec-sink` sends what its manifest names, and the AMQP source keeps `message_id` out of the bus's dedupe unless asked.
+- Status: Accepted (partial). Amended on 2026-12-24: an alert that a message raises in a detect unit has an id too (point 1). Amends ADR-0042: it decides its point 6's id, and replaces the line that let three sinks send the body alone in silence. Built: the emit id, the bounds, the check at load and the run-time note. Not built: IBM MQ message properties; the IBM MQ bridge puts the body alone and says so. Revised the same day after review: the id ends with a hash of what the emit publishes, a dropped duplicate is counted and recorded, a message from outside is read within the bounds, `exec-sink` sends what its manifest names, and the AMQP source keeps `message_id` out of the bus's dedupe unless asked.
 - Date: 2026-11-29
 
 ## Context
@@ -64,8 +64,21 @@ the same message runs.
 - A flow reads the id of its own message as `envelope.id`: null when the
   message has none. A flow downstream can `remember` it to dedupe past the
   window (ADR-0039).
-- What has no source message has no id: an `api` flow's emits, a detect
-  unit's, a timer's. A source connector does not pass a protocol's message
+- An alert that a message raises in a detect unit has an id of the same form
+  (amendment of 2026-12-24). `position` is its place among the alerts that
+  the message raised, and `unit` is the detect unit. Its hash also covers
+  when the stream stored the message: a server that comes back without its
+  last writes gives their sequences to other messages, and an alert of one
+  of those is no copy. A unit with state that starts again from its last
+  snapshot reads the messages since again. The engine raises what one
+  message raises in a fixed order, so the alerts come out the same, under
+  the same ids, and the stream drops the copies. An alert whose content
+  differs at the replay has another id and is stored: a copy is dropped,
+  never an alert. That is so of an event with no time of its own, which each
+  run stamps as it reads it. A copy counts and shows as an emit's does.
+- What has no source message has no id: an `api` flow's emits, a timer's, and
+  an alert that a detect unit raises by a timer or on silence. A source
+  connector does not pass a protocol's message
   id on as the bus's by default: a producer may reuse one, and a message
   that goes out and comes back through the same stream would be dropped.
   The AMQP source does so only when its settings ask for it, under its own
