@@ -226,10 +226,16 @@ tells, so the sink asks it:
   that passes. Those before it were each refused in this same probe: they are
   dead letters. So several bad messages in a row do not hold the sink for
   ever.
+- A probe goes past its second message for one second at most. A system that
+  takes three seconds to answer an error would keep a probe of ten for half a
+  minute, and would often come back in the middle of one. One probe in ten
+  tries ten messages however long that takes: it finds several bad ones in a
+  row that the system is slow to refuse, the first time five minutes into the
+  hold.
 - As soon as one of a probe finds the system down, the probe ends and nobody
   is a dead letter: nothing says any more what the first answer meant.
-- With no message behind it, the message is held until one comes, which is
-  tried at once.
+- With no message behind it, the message is held until one comes: both are
+  tried at once, first to last.
 
 A message is never sent after one that was behind it and passed. That is why
 a dead letter is written then, and not after a last try.
@@ -238,11 +244,12 @@ This can be wrong about a message. A system that answers 500 to everything
 while it is down, and comes back in the middle of a probe, takes a message a
 moment after it refused the ones before: they are dead letters, and nothing is
 wrong with them. The window is the time a probe takes. In a model of the
-default settings, a few such outages in a hundred leave a dead letter when an
-error takes a tenth of a second to come, and up to half of them when it takes
-five seconds. The order rules out sending them after the one that passed, so a
-person replays them. `RETRY_ON` settles it for a system whose status always
-means that it is down: the sink then asks no message behind the first.
+default settings and of outages of five seconds to an hour, four in a hundred
+leave such a dead letter when an error takes a fifth of a second to come, nine
+when it takes one second, and fifteen when it takes three. The order rules out
+sending them after the one that passed, so a person replays them. `RETRY_ON`
+settles it for a system whose status always means that it is down: the sink
+then asks no message behind the first.
 
 ### 9. What a sink has in hand
 

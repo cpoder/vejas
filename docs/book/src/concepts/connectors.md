@@ -70,10 +70,12 @@ HEALTH_URL = "https://crm.example/health"
   with "the system takes the messages after it", and the sink goes on. If it
   fails too, the sink holds, and each probe tries one message more than the
   last, in order, ten at most, until one passes: those before it are then
-  dead letters. A message is never sent after one that was behind it. When
-  the system stops answering in the middle of a probe, none is a dead
-  letter. With nothing behind it, the message waits for the next one that
-  comes.
+  dead letters. It goes past the second one for a second at most, so that a
+  system slow to answer seldom comes back in the middle of a probe; one probe
+  in ten tries ten messages however long that takes. A message is never sent
+  after one that was behind it. When the system stops answering in the middle
+  of a probe, none is a dead letter. With nothing behind it, the message waits
+  for the next one that comes.
 - **A status that always means that your system is down** belongs in
   `RETRY_ON`: with `RETRY_ON = [500, 502]` the sink holds on them as on a 503,
   sends nothing but the first message, and makes no dead letter. Without it, a

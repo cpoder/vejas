@@ -731,10 +731,24 @@ trait Messages {
     /// The first one.
     fn on(&self) -> On;
     fn held(&mut self, hold: &Held);
+    /// The time: a test has a clock of its own.
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
 }
 
 /// The most messages one probe tries.
 const WIDEST: usize = 10;
+
+/// How long a probe goes on past its second message while each is answered an
+/// error. A system slow to answer one may come back in the middle of a longer
+/// probe, and those it refused before would be dead letters with nothing wrong
+/// with them.
+const PAST_THE_SECOND: Duration = Duration::from_secs(1);
+
+/// One probe in this many tries [`WIDEST`] messages however long that takes:
+/// it finds several in a row that a system is slow to refuse.
+const TAKES_ITS_TIME: u64 = 10;
 
 /// How often a sink that holds on what its system answers looks whether the
 /// message that would tell whose fault it is has come.
@@ -747,8 +761,9 @@ const LOOKS_EVERY: Duration = Duration::from_secs(1);
 /// well, and those before it, each answered an error a moment ago, are dead
 /// letters: a message is never sent after one behind it. When all are answered
 /// an error, none is, and the next probe goes one message further, up to
-/// [`WIDEST`]. When the system goes down in the middle, nothing is known, and
-/// the first one waits.
+/// [`WIDEST`], and for a second at most ([`PAST_THE_SECOND`]) but for one in ten
+/// ([`TAKES_ITS_TIME`]). When the system goes down in the middle, nothing is
+/// known, and the first one waits.
 struct Tries<'m, M> {
     messages: &'m mut M,
     holder: &'m Holder<'m>,
@@ -774,7 +789,13 @@ impl<M: Messages> Again for Tries<'_, M> {
     fn again(&mut self, at: Try) -> Result<Over<()>, Down> {
         self.probes = at.probes;
         self.answered = false;
-        let width = if at.last { self.width } else { 1 };
+        let at_length = at.probes > 0 && at.probes % TAKES_ITS_TIME == 0;
+        let width = match at.last {
+            false => 1,
+            true if at_length => WIDEST,
+            true => self.width,
+        };
+        let began = self.messages.now();
         // those before `tried` were each answered an error, and are in hand
         let mut tried = 0;
         let mut first: Option<(String, Option<u16>)> = None;
@@ -782,6 +803,9 @@ impl<M: Messages> Again for Tries<'_, M> {
         while tried < width {
             // a stop ends the probe where it is
             if tried > 0 && !(self.holder.alive)() {
+                break;
+            }
+            if tried > 1 && !at_length && self.messages.now() - began >= PAST_THE_SECOND {
                 break;
             }
             if tried == self.messages.len() && !self.messages.more(width - tried) {
@@ -845,15 +869,14 @@ impl<M: Messages> Again for Tries<'_, M> {
         self.messages.held(hold);
     }
 
-    /// The first message that comes behind those answered an error is the
-    /// next one to try: it does not wait for the next probe.
+    /// The first message that comes behind one that is alone, answered an
+    /// error, is the next one to try: it does not wait for the next probe.
     fn woken(&mut self) -> bool {
-        let short = self.width.saturating_sub(self.messages.len());
-        if !self.answered || short == 0 || self.looked.elapsed() < LOOKS_EVERY {
+        if !self.answered || self.messages.len() > 1 || self.looked.elapsed() < LOOKS_EVERY {
             return false;
         }
         self.looked = Instant::now();
-        self.messages.more(short)
+        self.messages.more(1)
     }
 
     fn behind(&self) -> u64 {
@@ -1310,6 +1333,8 @@ mod tests {
         /// The act a person asked then.
         asked: AtomicU64,
         stopped: AtomicBool,
+        /// How long the system takes to answer, by the test's clock.
+        slow: Duration,
     }
 
     impl Host for Seen {
@@ -1338,7 +1363,8 @@ mod tests {
         fn deliver(&self, pace: &Pace, hand: &[u32], stream: &[u32], system: &dyn Fn(u32, usize) -> Answer) -> Vec<u32> {
             let alive = || !self.stopped.load(Ordering::SeqCst);
             let holder = Holder { name: "connector:t", says: "[connector:t]", host: self, acts: &self.acts, alive: &alive, place: None };
-            let mut hand = Hand { hand: hand.to_vec(), stream: stream.iter().copied().collect(), looked: 0, system, seen: self };
+            let (hand, stream) = (hand.to_vec(), stream.iter().copied().collect());
+            let mut hand = Hand { hand, stream, looked: 0, system, seen: self, began: Instant::now() };
             in_order(&mut hand, &holder, "t", pace, &mut None);
             hand.hand
         }
@@ -1369,6 +1395,7 @@ mod tests {
         looked: usize,
         system: &'t dyn Fn(u32, usize) -> Answer,
         seen: &'t Seen,
+        began: Instant,
     }
 
     impl Messages for Hand<'_> {
@@ -1401,6 +1428,9 @@ mod tests {
             On { subject: "vx.t".into(), stream_seq: Some(self.hand[0].into()), trace: crate::trace::Hop::begin(None).context() }
         }
         fn held(&mut self, _: &Held) {}
+        fn now(&self) -> Instant {
+            self.began + self.seen.slow * self.seen.calls.lock().unwrap().len() as u32
+        }
     }
 
     /// Three tries in hand, and probes up to 8 ms apart.
@@ -1498,6 +1528,53 @@ mod tests {
         });
         assert_eq!((left, seen.became()), (hand, vec![]), "a stop settles nothing");
         assert_eq!((seen.calls().len(), seen.calls().into_iter().max()), (100, Some(10)), "and ends a probe where it is");
+    }
+
+    // The longer a probe lasts, the likelier the system comes back in the
+    // middle of it.
+    #[test]
+    fn a_probe_goes_past_the_second_message_for_a_second_but_for_one_in_ten() {
+        for (millis, behind) in [
+            (3000, [0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 9, 1]),
+            (300, [0, 0, 1, 2, 3, 3, 3, 3, 3, 3, 3, 3, 9, 3]),
+            (0, [0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 9, 9, 9]),
+        ] {
+            let seen = Seen { slow: Duration::from_millis(millis), ..Seen::default() };
+            let hand: Vec<u32> = (1..=20).collect();
+            seen.deliver(&pace(), &hand, &[], &|_, n| {
+                if n == behind.iter().sum::<usize>() + behind.len() {
+                    seen.stopped.store(true, Ordering::SeqCst);
+                }
+                Err(Failed::answered("HTTP 500"))
+            });
+            // how many messages each try went on to, after the first one
+            let calls = seen.calls();
+            let tries: Vec<usize> = calls.split(|message| *message == 1).skip(1).map(|behind| behind.len()).collect();
+            assert_eq!(tries, behind, "{millis} ms an answer: two tries of the first, the last in hand, then the probes");
+        }
+    }
+
+    #[test]
+    fn messages_in_a_row_that_are_slowly_refused_are_found_by_the_tenth_probe() {
+        let seen = Seen { slow: Duration::from_secs(3), ..Seen::default() };
+        seen.deliver(&pace(), &[1, 2, 3, 4, 5], &[], &|m, _| if m <= 3 { Err(Failed::answered("HTTP 500")) } else { Ok(None) });
+        assert_eq!(seen.calls(), [&[1, 1][..], &[1, 2].repeat(10), &[1, 2, 3, 4, 5]].concat());
+        let letters = [1, 2, 3].map(|m| (m, "TakesOthers"));
+        assert_eq!(seen.became(), became(&[&[(4, SENT)], &letters[..], &[(5, SENT)]].concat()));
+    }
+
+    // Tried at once, each message that comes would make a probe of its own.
+    #[test]
+    fn a_message_that_comes_behind_two_waits_for_the_next_probe() {
+        let seen = Seen::default();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(2500));
+                seen.stopped.store(true, Ordering::SeqCst);
+            });
+            let left = seen.deliver(&a_minute_apart(), &[1, 2], &[3], &|_, _| Err(Failed::answered("HTTP 500")));
+            assert_eq!((seen.calls(), left), (vec![1, 2], vec![1, 2]));
+        });
     }
 
     // The first is answered an error, then nobody answers: nothing says
