@@ -4,9 +4,7 @@ use super::*;
 
 /// The tools that flows and services declare (`tool "..."`), as (name, file,
 /// description), and the names refused, with why (ADR-0045 point 7). A tool
-/// lives in a file the runtime runs: under flows/ or services/, of the root
-/// or of an enabled package, with a name that does not start with `_`, of a
-/// flow that is loaded (`not_loaded`). Its
+/// lives in a file that serves (`serving_files`). Its
 /// name comes from its file, `flow_<file>` or `flow_<package>_<file>`. It is
 /// what clients take, `[A-Za-z0-9_-]` and 64 characters at most, and unique
 /// even to a client that ignores case: a name two files give is no tool.
@@ -20,21 +18,14 @@ pub(crate) type Tools = (Vec<(String, String, String)>, BTreeMap<String, String>
 
 /// `flow_tools` of the sources `read` gives.
 pub(crate) fn tools_in(root: &Path, read: impl Fn(&Path) -> Result<Arc<versions::Running>, String>) -> Tools {
-    let mut enabled: HashMap<PathBuf, bool> = HashMap::new();
     let mut refused = BTreeMap::new();
     // by the name as a client that ignores case reads it
     let mut by_name: BTreeMap<String, Vec<(String, String, String)>> = BTreeMap::new();
-    // a flow not loaded, as it reads the durable consumer of another, serves no tool
-    let not_run = not_loaded(root);
-    for (path, pkg) in vjs_files(root) {
-        if path.file_name().is_some_and(|f| f.to_string_lossy().starts_with('_')) || not_run.contains(&path) {
-            continue;
-        }
-        // flows/ or services/, of the root or of packages/<pkg>/
-        let unit_root = path.parent().and_then(Path::parent).unwrap_or(root).to_path_buf();
-        if unit_root != root && !*enabled.entry(unit_root.clone()).or_insert_with(|| package_enabled(&unit_root)) {
-            continue;
-        }
+    let mut files = serving_files(root);
+    // a file whose route another keeps is refused, and serves no tool
+    let not_routed = routes_of(&files, &read).1;
+    files.retain(|(path, _)| !not_routed.contains_key(path));
+    for (path, pkg) in files {
         let Ok(flow) = read(&path) else { continue };
         let Ok(prog) = &flow.prog else { continue };
         let Some(desc) = prog.tool.clone() else { continue };
@@ -63,6 +54,15 @@ pub(crate) fn tools_in(root: &Path, read: impl Fn(&Path) -> Result<Arc<versions:
         }
     }
     (tools, refused)
+}
+
+/// `answer`, with the warnings the script `src` loads with, when it has some.
+pub(crate) fn warned(mut answer: Value, src: &str) -> Value {
+    match vjs::parse(src) {
+        Ok(prog) if !prog.warnings.is_empty() => answer["warnings"] = json!(prog.warnings),
+        _ => {}
+    }
+    answer
 }
 
 /// A file named from the root, for a refusal.
@@ -160,14 +160,14 @@ pub(crate) fn builtin_tools(with_agent: bool) -> Vec<Value> {
         json!({"name": "vejas_language", "description": "The VejasScript reference: grammar, builtins, and the rules for flow files and connector manifests. Read this before writing any .vjs.", "inputSchema": obj(json!({}), vec![])}),
         json!({"name": "vejas_vpl_check", "description": "Check a detect unit (a VPL program in detects/ or in a package's detects/, run by the embedded Varpulis engine — ADR-0031): the engine's own verdict, the same refusal a running unit would give. Reads a .vpl file of 1 MiB at most in those directories, and no other file. Returns {ok, warnings}, the engine's warnings as it writes them, or {ok:false, error}.", "inputSchema": obj(json!({"file": {"type": "string", "description": "path of the .vpl file, as detects/<name>.vpl or packages/<pkg>/detects/<name>.vpl"}}), vec!["file"])}),
         json!({"name": "vejas_read", "description": "Read a script file (.vjs) or fixture (.json).", "inputSchema": obj(json!({"path": {"type": "string"}}), vec!["path"])}),
-        json!({"name": "vejas_write_flow", "description": "Create or overwrite a .vjs script (parse-validated, hot-reloaded, 1 MiB at most) or a .json fixture. path under flows/, connectors/, or packages/<pkg>/flows|services|fixtures.", "inputSchema": obj(json!({"path": {"type": "string"}, "content": {"type": "string"}}), vec!["path", "content"])}),
+        json!({"name": "vejas_write_flow", "description": "Create or overwrite a .vjs script (parse-validated, hot-reloaded, 1 MiB at most) or a .json fixture. path under flows/, connectors/, or packages/<pkg>/flows|services|fixtures. The answer holds the script's `warnings`, when it has some.", "inputSchema": obj(json!({"path": {"type": "string"}, "content": {"type": "string"}}), vec!["path", "content"])}),
         json!({"name": "vejas_set_literal", "description": "Rewrite one literal of the business surface in place (constant, or a table/mapping entry via key).", "inputSchema": obj(json!({"file": {"type": "string"}, "name": {"type": "string"}, "key": {"type": "string", "description": "entry key, or '-' for a whole constant"}, "value": {}}), vec!["file", "name", "value"])}),
         json!({"name": "vejas_rollback_literal", "description": "Roll a business-surface literal back to the value it held before its most recent promote (from the VEJAS_AUDIT trail). Rollback is itself an audited promote to the recorded previous value — forward-only, hot-reloaded, previewable first with vejas_replay_literal. Returns {restored, was, rolled_back_promote_ts}.", "inputSchema": obj(json!({"file": {"type": "string"}, "name": {"type": "string"}, "key": {"type": "string", "description": "entry key, or '-' for a whole constant"}}), vec!["file", "name"])}),
         json!({"name": "vejas_time_travel", "description": "Time-travel (ADR-0021): replay a window of REAL persisted traffic through a whole CANDIDATE version of a flow and diff its emissions against the current effective version, joined by stream sequence. Read-only, the bus untouched, a candidate's emits never reach a real subject. Use to preview an arbitrary rewrite (not just one literal) before promoting it. Returns {events, changed, not_recorded, results:[{seq, before, after, changed, hidden?}]}: `not_recorded` counts the events left out of the comparison because a run called a system whose answer is not recorded, named in that run's `not_recorded`. The replayed events are masked as the record masks them, flags and nulls kept: `hidden` names a field the code reads that the run did not see, and a rule on it may go another way live. Each run has the budget any run has (vejas_language), and the runs of one call share 10000000 steps: once they took them, the call runs no more events, and `stopped` says how many it left. The results show 64 MiB of JSON at most: a result past it keeps its seq and whether it changed, and `cut` says why. The candidate takes at most 1 MiB. `file` is a flow's file, flows/<name>.vjs or packages/<pkg>/flows/<name>.vjs: any other is refused.", "inputSchema": obj(json!({"file": {"type": "string"}, "candidate": {"type": "string", "description": "the whole candidate VejasScript source"}, "n": {"type": "integer", "description": "how many recent events to replay (default 20)"}}), vec!["file", "candidate"])}),
         json!({"name": "vejas_canary_start", "description": "Start a canary (ADR-0021): shadow-follow a flow's LIVE traffic and diff a candidate version against the current effective version as events arrive, accumulating a diff. Read-only (shadow — no real emit). Refuses if a canary is already running for the flow. At most VEJAS_CANARIES canaries run at once, 2 by default: past that a start is refused with the reason, and nothing waits; a stopped canary gives its place back once its current run ends. Auto-stops if the live version changes under it (reason in status). Each run has the budget any run has (vejas_language), and the canary keeps its last 500 results. The canaries keep 64 MiB of results' JSON at most between them: when room is needed, a stopped canary's results go first, oldest first, then a running one's. The candidate takes at most 1 MiB. `file` is a flow's file, flows/<name>.vjs or packages/<pkg>/flows/<name>.vjs: any other is refused.", "inputSchema": obj(json!({"file": {"type": "string"}, "candidate": {"type": "string", "description": "the whole candidate VejasScript source"}}), vec!["file", "candidate"])}),
         json!({"name": "vejas_canary_status", "description": "Read a canary's accumulating diff: {running, events, changed, not_recorded, dropped, stop_reason, results:[{seq, before, after, changed, hidden?}]}. `not_recorded` counts the events left out of the comparison because a run called a system whose answer is not recorded. `dropped` counts its results let go to keep the canaries' results within 64 MiB. The replayed events are masked as the record masks them, flags and nulls kept: `hidden` names a field the code reads that the run did not see, and a rule on it may go another way live.", "inputSchema": obj(json!({"file": {"type": "string"}}), vec!["file"])}),
         json!({"name": "vejas_canary_stop", "description": "Stop a running canary for a flow (its shadow consumer exits; the last diff stays readable).", "inputSchema": obj(json!({"file": {"type": "string"}}), vec!["file"])}),
-        json!({"name": "vejas_propose", "description": "Submit a governed change PROPOSAL for a human to approve in the panel (ADR-0024) — you can propose but never approve. kind='set_literal' (payload {file, name, key, value}) or kind='version' (payload {file, candidate: whole source}). `file` is a flow's file, flows/<name>.vjs or packages/<pkg>/flows/<name>.vjs, or outside a cluster a service's file, services/<name>.vjs or packages/<pkg>/services/<name>.vjs: any other is refused, and so is a file that declares a driver, or a version whose candidate declares one. The proposal is kept under the file's path from the root, as the runtime names it (flows//x.vjs is kept as flows/x.vjs). A version's candidate must parse. A proposal takes at most 512 KiB of JSON, its candidate and its evidence included, and at most VEJAS_PROPOSALS_PENDING_MAX proposals (20 by default) wait at once: past either, or when the queue's bucket is full, it is refused with the reason. The proposal carries the change a person reads before approving it: a line diff of what approving writes against the source the flow runs (its version when one runs, otherwise its file), every line, a credential masked at its own value; approving writes where that source comes from. A change past 500 lines or 64 KiB is refused, so propose it in smaller parts. A proposal never changes a value the panel masks, a credential, nor which of two definitions of one runs: it is refused, and a person changes one in the secret store or in the repository. Attach `evidence` you gathered (vejas_time_travel results, vejas_canary stats) — the panel shows it below the change, marked as yours, and flags 'no evidence' loudly. The proposal is pinned to the current baseline and auto-expires if a deploy/promote moves it, or once it waited half the age the queue keeps a record (3.5 days by default). Returns the stored proposal (id, status:pending, change, created_at).", "inputSchema": obj(json!({"kind": {"type": "string"}, "payload": {"type": "object"}, "evidence": {"type": "object"}}), vec!["kind", "payload"])}),
+        json!({"name": "vejas_propose", "description": "Submit a governed change PROPOSAL for a human to approve in the panel (ADR-0024) — you can propose but never approve. kind='set_literal' (payload {file, name, key, value}) or kind='version' (payload {file, candidate: whole source}). `file` is a flow's file, flows/<name>.vjs or packages/<pkg>/flows/<name>.vjs, or outside a cluster a service's file, services/<name>.vjs or packages/<pkg>/services/<name>.vjs: any other is refused, and so is a file that declares a driver, or a version whose candidate declares one. The proposal is kept under the file's path from the root, as the runtime names it (flows//x.vjs is kept as flows/x.vjs). A version's candidate must parse. A proposal takes at most 512 KiB of JSON, its candidate and its evidence included, and at most VEJAS_PROPOSALS_PENDING_MAX proposals (20 by default) wait at once: past either, or when the queue's bucket is full, it is refused with the reason. The proposal carries the change a person reads before approving it: a line diff of what approving writes against the source the flow runs (its version when one runs, otherwise its file), every line, a credential masked at its own value; approving writes where that source comes from. A change past 500 lines or 64 KiB is refused, so propose it in smaller parts. A proposal never changes a value the panel masks, a credential, nor which of two definitions of one runs: it is refused, and a person changes one in the secret store or in the repository. Attach `evidence` you gathered (vejas_time_travel results, vejas_canary stats) — the panel shows it below the change, marked as yours, and flags 'no evidence' loudly. The proposal is pinned to the current baseline and auto-expires if a deploy/promote moves it, or once it waited half the age the queue keeps a record (3.5 days by default). Returns the stored proposal (id, status:pending, change, created_at), with the candidate's `warnings` when it has some.", "inputSchema": obj(json!({"kind": {"type": "string"}, "payload": {"type": "object"}, "evidence": {"type": "object"}}), vec!["kind", "payload"])}),
         json!({"name": "vejas_proposals", "description": "List the proposal queue with status (pending/approving/approved/failed/rejected/expired) and evidence; an expired or failed one says why in `reason`. Read-only. Approve/reject are human panel actions, not tools.", "inputSchema": obj(json!({}), vec![])}),
         json!({"name": "vejas_replay_literal", "description": "Shadow-replay a proposed literal change against REAL persisted traffic: hydrate the flow's recent events from JetStream (read-only, the bus untouched — falls back to the in-memory trace ring when the stream is empty or the flow has no bus source), rerun them against the current AND the patched script, and return the before/after emit diff (with `source`: jetstream|trace-ring). `not_recorded` counts the events left out of the comparison because a run called a system whose answer is not recorded. The replayed events are masked as the record masks them, flags and nulls kept: `hidden` names a field the code reads that the run did not see, and a rule on it may go another way live. Each run has the budget any run has (vejas_language), and the runs of one call share 10000000 steps: once they took them, the call runs no more events, and `stopped` says how many it left. The results show 64 MiB of JSON at most: a result past it keeps its ts, its subject and whether it changed, and `cut` says why. Nothing is written — promote with vejas_set_literal.", "inputSchema": obj(json!({"file": {"type": "string"}, "name": {"type": "string"}, "key": {"type": "string", "description": "entry key, or '-' for a whole constant"}, "value": {}, "n": {"type": "integer", "description": "how many recent events to replay (default 20)"}}), vec!["file", "name", "value"])}),
         json!({"name": "vejas_preview", "description": "Run a flow on its fixture and return the emitted messages plus the final pipeline.", "inputSchema": obj(json!({"file": {"type": "string"}}), vec!["file"])}),
@@ -255,7 +255,8 @@ pub(crate) fn mcp_call(root: &Path, registry: &Registry, name: &str, args: &Valu
             }
             fs::write(&path, content).map_err(|e| e.to_string())?;
             let (_, started, stopped) = reload(registry, root);
-            text(json!({"ok": true, "started": started, "stopped": stopped}).to_string())
+            let answer = json!({"ok": true, "started": started, "stopped": stopped});
+            text(if p.ends_with(".vjs") { warned(answer, content) } else { answer }.to_string())
         }
         "vejas_set_literal" => {
             approval_gate()?;
@@ -305,7 +306,8 @@ pub(crate) fn mcp_call(root: &Path, registry: &Registry, name: &str, args: &Valu
             let kind = args["kind"].as_str().ok_or("kind required")?;
             let payload = args["payload"].clone();
             let evidence = args.get("evidence").cloned().unwrap_or(Value::Null);
-            text(submit_proposal(root, kind, payload, "mcp", evidence)?.to_string())
+            let candidate = payload["candidate"].as_str().unwrap_or_default().to_string();
+            text(warned(submit_proposal(root, kind, payload, "mcp", evidence)?, &candidate).to_string())
         }
         "vejas_proposals" => text(json!({"proposals": proposals_shown(reconcile_and_list(root)?)}).to_string()),
         "vejas_preview" => {

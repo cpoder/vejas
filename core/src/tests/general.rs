@@ -739,8 +739,8 @@ fn flow_emits_detects_bus_writers() {
     // A': a DYNAMIC subject (lowercase local, invisible to emit_subjects).
     w("dyn.vjs", "api \"GET /thing\"\ns = \"vx.leak\"\nemit s, {x: 1}\nrespond 200, {ok: true}\n");
     // A'': invoke of a service (which may emit) — statement-level, in a respond
-    // arg, and nested in a dict value. All are invisible to emit_subjects and
-    // (for the nested one) to prog.invokes, yet all can write the bus.
+    // arg, and nested in a dict value. All are invisible to emit_subjects, yet
+    // all can write the bus.
     w("inv_stmt.vjs", "api \"GET /thing\"\ninvoke notify(m: 1)\nrespond 200, {ok: true}\n");
     w("inv_respond.vjs", "api \"GET /thing\"\nrespond 200, invoke notify(m: 1)\n");
     w("inv_nested.vjs", "api \"GET /thing\"\nx = {a: invoke notify(m: 1)}\nrespond 200, {ok: true}\n");
@@ -757,12 +757,11 @@ fn flow_emits_detects_bus_writers() {
     let dyn_prog = vjs::parse(&std::fs::read_to_string(root.join("flows").join("dyn.vjs")).unwrap()).unwrap();
     assert!(dyn_prog.emit_subjects.is_empty(), "dynamic subject is invisible to emit_subjects");
     assert!(flow_writes_bus(&root, "flows/dyn.vjs"), "a dynamic-subject emit still writes the bus (A')");
-    // invoke in any position writes the bus (A''); the nested case is invisible
-    // even to prog.invokes (statement-level static list).
+    // invoke in any position writes the bus (A''), and prog.invokes names it.
     assert!(flow_writes_bus(&root, "flows/inv_stmt.vjs"), "a statement invoke can emit (A'')");
     assert!(flow_writes_bus(&root, "flows/inv_respond.vjs"), "an invoke in a respond arg can emit (A'')");
     let nested = vjs::parse(&std::fs::read_to_string(root.join("flows").join("inv_nested.vjs")).unwrap()).unwrap();
-    assert!(nested.invokes.is_empty(), "a nested invoke is invisible to prog.invokes");
+    assert_eq!(nested.invokes, ["notify"], "a nested invoke is listed");
     assert!(flow_writes_bus(&root, "flows/inv_nested.vjs"), "an invoke nested in a value can emit (A'')");
     // a path escaping root resolves to no flow → treated as non-emitting (the
     // top-level method gate and guard_path already bar it from running).

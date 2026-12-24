@@ -26,7 +26,8 @@ respond <status>, { ...json body... }
 ```
 
 `respond` is the synchronous HTTP response. A flow may still `emit "subject", {…}`
-for asynchronous side effects on the bus — both happen.
+for asynchronous side effects on the bus — both happen. A run answers once:
+`respond` does not end it, so write a guard with an `else`.
 
 ## Served under `/api`
 
