@@ -742,8 +742,7 @@ fn begins_alone(bytes: &[u8], start: usize) -> bool {
     let before = &bytes[..start];
     match before {
         [.., digit, b'.' | b','] if digit.is_ascii_digit() => !bytes[start].is_ascii_digit(),
-        [.., last] => !in_a_word(*last) || before.ends_with(CUT_MARK.as_bytes()),
-        [] => true,
+        _ => !ends_in_word(before) || ends_in_colour_code(before) || ends_in_option_letter(before),
     }
 }
 
@@ -753,15 +752,45 @@ fn ends_alone(bytes: &[u8], start: usize, end: usize) -> bool {
     let after = &bytes[end..];
     match after {
         [b'.' | b',', digit, ..] if digit.is_ascii_digit() => !bytes[start].is_ascii_digit(),
-        [first, ..] => !in_a_word(*first) || after.starts_with(CUT_MARK.as_bytes()),
-        [] => true,
+        _ => !begins_in_word(after),
     }
 }
 
-/// A letter or a digit; a byte of a character past ASCII counts as a letter.
-/// The mark of a cut is no part of a word: the text ends there.
-fn in_a_word(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || !b.is_ascii()
+/// Is the character that ends `bytes` a letter or a digit, of any alphabet?
+/// Bytes that are no character are neither, and the mark of a cut is neither.
+fn ends_in_word(bytes: &[u8]) -> bool {
+    match bytes.last() {
+        Some(last) if last.is_ascii() => last.is_ascii_alphanumeric(),
+        Some(_) => (2..=4.min(bytes.len()))
+            .find_map(|n| std::str::from_utf8(&bytes[bytes.len() - n..]).ok())
+            .is_some_and(|c| c.chars().all(char::is_alphanumeric)),
+        None => false,
+    }
+}
+
+/// The same for the character that begins them.
+fn begins_in_word(bytes: &[u8]) -> bool {
+    match bytes.first() {
+        Some(first) if first.is_ascii() => first.is_ascii_alphanumeric(),
+        Some(_) => (2..=4.min(bytes.len()))
+            .find_map(|n| std::str::from_utf8(&bytes[..n]).ok())
+            .is_some_and(|c| c.chars().all(char::is_alphanumeric)),
+        None => false,
+    }
+}
+
+/// Do `bytes` end in a terminal's colour code (`[33m`)? The `m` is no letter
+/// of the word that follows.
+fn ends_in_colour_code(bytes: &[u8]) -> bool {
+    let Some(code) = bytes.strip_suffix(b"m") else { return false };
+    let digits = code.iter().rev().take_while(|&&b| b.is_ascii_digit() || b == b';').count();
+    code[..code.len() - digits].ends_with(b"[")
+}
+
+/// Do `bytes` end in an option of one letter (`-p`), its value glued to it?
+fn ends_in_option_letter(bytes: &[u8]) -> bool {
+    let [before @ .., b'-', letter] = bytes else { return false };
+    letter.is_ascii_alphabetic() && before.last().is_none_or(|&b| b.is_ascii_whitespace() || matches!(b, b'"' | b'\''))
 }
 
 /// How a longer value holds another, as bits: what masks took out of the
@@ -5239,6 +5268,100 @@ mod tests {
         shown_by_each_path("user\n", "user of users", "<secret> of users", false);
         // and one with none at its ends learns nothing more
         assert!(read_forms(token.as_bytes()).is_empty());
+    }
+
+    #[test]
+    fn what_a_plain_value_may_stand_beside() {
+        // a reader sees the value there as a word of its own
+        let alone = [
+            "the password is \"hunter\"",
+            "the password is “hunter”",
+            "password ‘hunter’ refused",
+            "mot de passe «hunter» refusé",
+            "mot de passe « hunter » refusé",
+            "mot de passe «\u{a0}hunter\u{a0}» refusé",
+            "mot de passe :\u{a0}hunter",
+            "Kennwort „hunter“ abgelehnt",
+            "密码：hunter",
+            "hunter，错误",
+            "密码是 hunter。",
+            "login failed—hunter",
+            "login–hunter",
+            "app→hunter",
+            "•hunter",
+            "app·hunter",
+            "…hunter",
+            "hunter…",
+            "✗hunter",
+            "pw\u{200b}hunter",
+            "\u{feff}hunter",
+            "\u{fffd}hunter\u{fffd}",
+            "€54321",
+            "54321°",
+            "§54321",
+            "password \\u201chunter\\u201d",
+            "password&nbsp;hunter",
+            "password&#160;hunter",
+            "password%C2%A0hunter",
+            "&laquo;hunter&raquo;",
+            "\u{1b}[33mhunter\u{1b}[0m",
+            "\\u001b[33mhunter\\u001b[0m",
+            "\\x1b[33mhunter\\x1b[0m",
+            "\\e[33mhunter\\e[0m",
+            "mysql -uapp -phunter -h db",
+            "--pass=hunter",
+            "pw=\\'hunter\\'",
+            "app\\thunter\\tx",
+            "app\\nhunter\\nx",
+            "b'hunter'",
+            "app_hunter_db",
+            "postgres://hunter@db/x",
+            "postgres://app:hunter@db/x",
+            "app:hunter",
+            "connect db.internal:54321: refused",
+            "#54321",
+            "-54321",
+            "+54321",
+            "port 54321.",
+            "port 54321, then",
+            "hunter\u{301}",
+            "🔑hunter",
+        ];
+        for given in alone {
+            let shown = Shown(Arc::new(scrub(&["hunter", "54321"]))).text(given, false);
+            assert!(!shown.contains("hunter") && !shown.contains("54321"), "{given:?} is shown as {shown:?}");
+        }
+        // it is part of another word or number there, or of an escape that
+        // no reading knows
+        let part = [
+            "app\\0hunter\\0",
+            "app\\x00hunter\\x00",
+            "app\\000hunter\\000",
+            "app\\vhunter",
+            "app\\ahunter",
+            "password=3Dhunter=0A",
+            "app^Mhunter^M",
+            "(pw=\\2ahunter)",
+            "password HUNTER",
+            "port54321",
+            "54321ms",
+            "54,321 and 54.321",
+            "54321.5",
+            "54321,5",
+            "54321e3",
+            "154321",
+            "٣54321",
+            "1,54321,2",
+            "1.54321.2",
+            "hunters",
+            "éhunter",
+            "密hunter",
+            "54321ᵉ",
+        ];
+        for given in part {
+            let shown = Shown(Arc::new(scrub(&["hunter", "54321"]))).text(given, false);
+            assert!(!shown.contains("<secret>"), "{given:?} is shown as {shown:?}");
+        }
     }
 
     #[test]
