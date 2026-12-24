@@ -233,24 +233,22 @@ the demo, of the book and of the e2e suites give the results they gave.
   the detects page says how to stamp every source.
 
 ### Changed
-- **mqtt-in reads what its broker session kept, and both MQTT ends see a
-  broker that is gone** (ADR-0025, amendment of 2026-12-24). `mqtt-in` takes
-  messages from the first packet on, those sent before the answer to its
-  SUBSCRIBE included. It pings whenever one is due, and a ping or a
-  SUBSCRIBE that nothing answers within 10 s makes it connect again, and
-  after 10 s without a session `/topology` shows why as its last error. A
-  packet that has begun is read to its end. A message of a topic that
-  `TOPIC` does not ask for, which the session still sends after `TOPIC`
-  changed, is acknowledged and not published. A message larger than the bus
-  takes is a dead letter with its topic, its size and its beginning. Each
-  message carries the header `mqtt-topic`, and `mqtt-retained: true` when the
-  broker had kept it for new subscribers. At `QOS = 0`, `mqtt-out` replaces a
-  session idle for `KEEPALIVE_SECS` before it sends on it.
-- **Breaking: in a cluster, each `mqtt-out` instance has its own client id**,
-  `<client id>-<instance>`, a `CLIENT_ID` of the manifest included. A broker
-  whose ACL or quota names the exact id of an `mqtt-out` has to allow the
-  suffix (`VEJAS_INSTANCE` sets the instance's name). `mqtt-in` keeps its id,
-  and without a cluster nothing changes.
+- **Breaking: `exec-sink` ends a command after `TIMEOUT_MS`**, 5 minutes by
+  default. Past it, the command's whole process group is killed and the
+  message is answered an error. Give a command that takes longer a higher
+  `TIMEOUT_MS`. A command may write its output while it reads its input.
+- **Breaking: a sink does not start with a setting that cannot be.**
+  `ATTEMPTS` and `DELAY_MS` are whole numbers, 0 or more; `PROBE_MAX_MS` and
+  `TIMEOUT_MS` are whole numbers, 1 or more; `HEALTH_URL`, once filled, is
+  an http or https URL; an `exec-sink`'s `CMD` and `ENV` hold no NUL byte.
+  The unit's state names the setting: correct it in the manifest. A number
+  written as a text, `"9"`, is read as that number, by every connector and
+  service, and `RETRY_ON` and `ANSWERS` take texts too.
+- A sink's dead letter and hops name the subject the message came on, also
+  when the sink's `SUBJECT` has a wildcard. A replay publishes on it.
+- A large batch of publishes waits for the stream's answers group by group.
+- A sink whose `SUBJECT` changed says in the log what it leaves of the old
+  one.
 - **Breaking: a sink holds while its system is down, as a flow does**
   (ADR-0040, amendment of 2026-12-24). `http-out`, `slack-out`, `exec-sink`
   and `mqtt-out` keep the message their system does not take. They try it
@@ -322,6 +320,24 @@ the demo, of the book and of the e2e suites give the results they gave.
   fields, `acts` and `health`, `Taken` has the message's `subject` and
   `stream_seq`, and a batching sink says `Settled::Released` of a message a
   person let go of. `hold` holds a unit; `Host::hold` is told of it.
+- **mqtt-in reads what its broker session kept, and both MQTT ends see a
+  broker that is gone** (ADR-0025, amendment of 2026-12-24). `mqtt-in` takes
+  messages from the first packet on, those sent before the answer to its
+  SUBSCRIBE included. It pings whenever one is due, and a ping or a
+  SUBSCRIBE that nothing answers within 10 s makes it connect again, and
+  after 10 s without a session `/topology` shows why as its last error. A
+  packet that has begun is read to its end. A message of a topic that
+  `TOPIC` does not ask for, which the session still sends after `TOPIC`
+  changed, is acknowledged and not published. A message larger than the bus
+  takes is a dead letter with its topic, its size and its beginning. Each
+  message carries the header `mqtt-topic`, and `mqtt-retained: true` when the
+  broker had kept it for new subscribers. At `QOS = 0`, `mqtt-out` replaces a
+  session idle for `KEEPALIVE_SECS` before it sends on it.
+- **Breaking: in a cluster, each `mqtt-out` instance has its own client id**,
+  `<client id>-<instance>`, a `CLIENT_ID` of the manifest included. A broker
+  whose ACL or quota names the exact id of an `mqtt-out` has to allow the
+  suffix (`VEJAS_INSTANCE` sets the instance's name). `mqtt-in` keeps its id,
+  and without a cluster nothing changes.
 - **Breaking: with an argument, `vejas-runtime` runs the one command it
   names, or says what it did not understand.** With no argument it starts
   the runtime, and no other writing starts one or connects to the bus. An

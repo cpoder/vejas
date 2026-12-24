@@ -428,6 +428,7 @@ impl Bus {
             bus: self.clone(),
             held: Vec::new(),
             stored: None,
+            wait: BARRIER_WAIT,
         }
     }
 
@@ -442,6 +443,7 @@ impl Bus {
             bus: self.clone(),
             held: Vec::new(),
             stored: Some(format!("{root}.>")),
+            wait: BARRIER_WAIT,
         }
     }
 
@@ -661,6 +663,8 @@ pub struct Batch {
     /// For the emits of units, the root's subjects (see [`Bus::batch_stored`]):
     /// a publish to a subject a stream stores waits for its answer.
     stored: Option<String>,
+    /// How long the stream has to answer a group of publishes.
+    wait: Duration,
 }
 
 /// A publish of a batch that the stream refused to store: its place in the
@@ -812,11 +816,10 @@ impl Batch {
             // the streams could not be read: the root's are the runtime's stream's
             Some((root, None)) => crate::pull::subject_matches(root, subject),
         };
-        let epoch = link.epoch();
+        let (epoch, group_wait) = (link.epoch(), self.wait);
         let js = &self.bus.0.js;
         let held = &mut self.held;
         wait(async {
-            let deadline = tokio::time::Instant::now() + BARRIER_WAIT;
             let mut answered = Answered::default();
             let mut answers = Vec::new();
             // the subjects of this batch already looked up: a batch has few
@@ -847,7 +850,7 @@ impl Batch {
                     };
                     answers.push((index, name, kept, answer));
                     if answers.len() >= ANSWERS_AT_ONCE {
-                        heard(&mut answers, &mut answered, deadline).await?;
+                        heard(&mut answers, &mut answered, group_wait).await?;
                     }
                 } else {
                     plain = true;
@@ -860,7 +863,7 @@ impl Batch {
             if plain {
                 link.barrier_since(epoch).await?;
             }
-            heard(&mut answers, &mut answered, deadline).await?;
+            heard(&mut answers, &mut answered, group_wait).await?;
             Ok(answered)
         })
     }
@@ -878,13 +881,13 @@ pub struct Answered {
     pub duplicates: Vec<usize>,
 }
 
-/// Await the answers of the publishes sent so far, by `deadline`, and note
-/// which ones the stream refused, and which it took for a duplicate.
+/// Await the answers of the publishes sent so far, for `within` at most, and
+/// note which ones the stream refused, and which it took for a duplicate.
 /// Awaited, an answer gives its permit back.
 async fn heard(
     answers: &mut Vec<(usize, Subject, Bytes, jetstream::context::PublishAckFuture)>,
     answered: &mut Answered,
-    deadline: tokio::time::Instant,
+    within: Duration,
 ) -> Result<(), String> {
     let waiting = async {
         for (index, subject, payload, answer) in answers.drain(..) {
@@ -900,7 +903,7 @@ async fn heard(
         }
         Ok(())
     };
-    match tokio::time::timeout_at(deadline, waiting).await {
+    match tokio::time::timeout(within, waiting).await {
         Ok(done) => done,
         Err(_) => Err("timed out waiting for the stream to store the batch".into()),
     }
@@ -2724,7 +2727,7 @@ fn unlimited(n: i64) -> i64 {
 }
 
 /// The subject filters of a consumer's config, however it holds them.
-fn filters_of(config: &Value) -> Vec<String> {
+pub(crate) fn filters_of(config: &Value) -> Vec<String> {
     match config.get("filter_subjects").and_then(Value::as_array) {
         Some(all) => all
             .iter()
@@ -3668,8 +3671,20 @@ pub(crate) mod live {
                 std::process::id(),
                 STARTED.fetch_add(1, Ordering::Relaxed)
             ));
-            let (child, port) = Server::spawn(None, &store, args);
-            Server { child, port, store }
+            // `connect` keeps one connection for each address as long as the
+            // process lives: on a port that an earlier test's server had, a
+            // test would be given that one's connection, which is down
+            static HAD: Mutex<Vec<u16>> = Mutex::new(Vec::new());
+            loop {
+                let (mut child, port) = Server::spawn(None, &store, args);
+                let mut had = HAD.lock().unwrap_or_else(|e| e.into_inner());
+                if !had.contains(&port) {
+                    had.push(port);
+                    return Server { child, port, store };
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+            }
         }
 
         /// The server chooses its port the first time, and says it: a port
@@ -3865,6 +3880,61 @@ pub(crate) mod live {
             seen.push(String::from_utf8_lossy(&message.data).into_owned());
         }
         assert_eq!(seen, ["kept", "after"]);
+    }
+
+    /// A relay to the server on `port` that holds each thing the server says
+    /// for `late`.
+    fn slow(port: u16, late: Duration) -> String {
+        use std::io::{Read, Write};
+        let relay = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("nats://127.0.0.1:{}", relay.local_addr().unwrap().port());
+        std::thread::spawn(move || {
+            for mut client in relay.incoming().map_while(Result::ok) {
+                let mut server = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+                let (mut asks, mut asked) = (client.try_clone().unwrap(), server.try_clone().unwrap());
+                std::thread::spawn(move || std::io::copy(&mut asks, &mut asked));
+                let (said, kept) = std::sync::mpsc::channel::<(Instant, Vec<u8>)>();
+                std::thread::spawn(move || {
+                    let mut read = [0; 65536];
+                    while let Ok(n @ 1..) = server.read(&mut read) {
+                        if said.send((Instant::now() + late, read[..n].to_vec())).is_err() {
+                            break;
+                        }
+                    }
+                });
+                std::thread::spawn(move || {
+                    for (due, bytes) in kept {
+                        std::thread::sleep(due.saturating_duration_since(Instant::now()));
+                        if client.write_all(&bytes).is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        url
+    }
+
+    // A large batch leaves in groups, and the stream has the whole wait to
+    // answer each of them: the batch may take longer than that.
+    #[test]
+    #[ignore]
+    fn a_batch_waits_for_each_group_of_answers() {
+        let server = Server::start();
+        let direct = connect(&server.url()).unwrap().jetstream();
+        direct.add_stream(&StreamConfig { name: "MANY".into(), subjects: vec!["t.>".into()], ..Default::default() }).unwrap();
+        let bus = connect_own(&slow(server.port(), Duration::from_millis(300))).unwrap();
+        bus.read_streams();
+        let mut batch = bus.batch_stored("t");
+        batch.wait = Duration::from_secs(1);
+        let count = 5 * ANSWERS_AT_ONCE + 1;
+        for n in 0..count {
+            batch.publish("t.many", n.to_string()).unwrap();
+        }
+        let began = Instant::now();
+        batch.confirm_answered().unwrap();
+        assert!(began.elapsed() > batch.wait, "{:?}", began.elapsed());
+        assert_eq!(direct.stream_state("MANY").unwrap().messages, count as u64);
     }
 
     #[test]

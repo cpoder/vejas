@@ -66,6 +66,12 @@ pub static RUNNING: AtomicBool = AtomicBool::new(true);
 /// the retry mechanism, not an infinite loop for poison messages.
 pub const MAX_DELIVERIES: i64 = 5;
 
+/// The whole number a setting writes: a number, or a text of one, as
+/// `secret()` and an f-string give it, with spaces around or not.
+pub fn number(value: &Value) -> Option<u64> {
+    value.as_u64().or_else(|| value.as_str()?.trim().parse().ok())
+}
+
 /// A connector instance's config: the UPPERCASE literals of its manifest.
 #[derive(Clone, Default)]
 pub struct Config(pub Map<String, Value>);
@@ -78,7 +84,17 @@ impl Config {
         self.str(key).unwrap_or_else(|| default.to_string())
     }
     pub fn u64_or(&self, key: &str, default: u64) -> u64 {
-        self.0.get(key).and_then(|v| v.as_u64()).unwrap_or(default)
+        self.0.get(key).and_then(number).unwrap_or(default)
+    }
+    /// A whole number, `least` or more: `default` when the setting is absent
+    /// or null, an error for anything else.
+    pub fn whole(&self, key: &str, default: u64, least: u64) -> Result<u64, String> {
+        match self.0.get(key) {
+            None | Some(Value::Null) => Ok(default),
+            Some(value) => number(value)
+                .filter(|n| *n >= least)
+                .ok_or_else(|| format!("{key} is a whole number, {least} or more, not {value}")),
+        }
     }
     pub fn value(&self, key: &str) -> Option<Value> {
         self.0.get(key).cloned()
@@ -219,6 +235,17 @@ mod tests {
         // non-string values are ignored, string ones pass through
         assert_eq!(cfg.headers(), vec![("Authorization".to_string(), "Bearer x".to_string())]);
         assert!(Config::default().headers().is_empty());
+    }
+
+    #[test]
+    fn a_number_may_be_written_as_a_text_and_nothing_else_is_one() {
+        let cfg = |v: Value| Config(v.as_object().cloned().unwrap());
+        let c = cfg(json!({"A": " 9 ", "B": "ten", "C": 0, "D": null, "E": -1, "F": 1.5, "G": 7}));
+        assert_eq!(["A", "B", "G", "H"].map(|key| c.u64_or(key, 3)), [9, 3, 7, 3]);
+        assert_eq!(["A", "C", "D", "H"].map(|key| c.whole(key, 3, 0)), [Ok(9), Ok(0), Ok(3), Ok(3)]);
+        assert_eq!(c.whole("C", 3, 1), Err("C is a whole number, 1 or more, not 0".into()));
+        assert_eq!(c.whole("B", 3, 0), Err("B is a whole number, 0 or more, not \"ten\"".into()));
+        assert!(c.whole("E", 3, 0).is_err() && c.whole("F", 3, 0).is_err());
     }
 
     /// A number that was computed, an average for one, has up to 17 digits:
