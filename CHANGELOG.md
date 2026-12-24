@@ -866,6 +866,8 @@ the demo, of the book and of the e2e suites give the results they gave.
   cached is dropped when the entry names none, or when the broker it names
   leads no more, so that `kafka-in` reads and `kafka-out` writes once the
   partition has a leader, without a restart.
+- **A `kafka-in` unit says which partition it cannot read**: after 10 s, its
+  `last_error` names the partition and the client's reason, until it is read.
 - **Secrets set at once on the file store are all kept, and the file stays
   whole.** A set on the file store (`VEJAS_SECRETS_FILE`), from the panel,
   `POST /secrets/set` or `vejas_set_secret`, holds a lock beside the file,
