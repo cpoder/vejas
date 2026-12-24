@@ -694,9 +694,9 @@ const AROUND: [(&str, &str, &[u8]); 8] = [
 /// that hold no part of the value: found in them, it would take that byte
 /// out. What it leaves shown is no more than the start the masks leave of a
 /// value before a cut.
-fn shows_enough(form: &str) -> bool {
-    let marks = form.matches(MASKED).count() * MASKED.len() + form.matches(TAKEN_OUT).count() * TAKEN_OUT.len();
-    form.len().saturating_sub(marks) >= PREFIX_MIN
+fn shows_enough(form: &[u8]) -> bool {
+    let marks = |mark: &str| form.windows(mark.len()).filter(|w| *w == mark.as_bytes()).count() * mark.len();
+    form.len().saturating_sub(marks(MASKED) + marks(TAKEN_OUT)) >= PREFIX_MIN
 }
 
 /// A word or a number of fewer characters than this is plain (`is_plain`).
@@ -708,8 +708,7 @@ const PLAIN_BELOW: usize = 12;
 /// a one is taken out where it stands alone (`stands_alone`), and stays in a
 /// longer word or number, and in a key. Any other value is taken out wherever
 /// it is found.
-fn is_plain(value: &str) -> bool {
-    let bytes = value.as_bytes();
+fn is_plain(bytes: &[u8]) -> bool {
     let Some((first, rest)) = bytes.split_first() else { return false };
     bytes.len() < PLAIN_BELOW
         && (first.is_ascii_alphabetic() && rest.iter().all(u8::is_ascii_lowercase)
@@ -751,19 +750,35 @@ fn in_a_word(b: u8) -> bool {
     b.is_ascii_alphanumeric() || !b.is_ascii()
 }
 
-/// Where a plain value stands in a longer one that holds it, as bits: at an
-/// end, it stands alone or not by what the text has beside the longer one.
-const AT_THE_START: u8 = 1;
-const AT_THE_END: u8 = 2;
-const IN_A_WORD: u8 = 4;
+/// How a longer value holds another, as bits: what masks took out of the
+/// longer one depends on it (`TAKEN`). A plain one, and where it stands:
+const PLAIN: u8 = 1;
+const AT_THE_START: u8 = 2;
+const AT_THE_END: u8 = 4;
+const IN_A_WORD: u8 = 8;
+/// in a reading of the longer one, not in the longer one as it is;
+const READ: u8 = 16;
+/// and by a form learned of it (`read_forms`), not as it is.
+const LEARNED: u8 = 32;
 
 fn place_in(longer: &[u8], start: usize, end: usize) -> u8 {
-    if !stands_alone(longer, start, end) {
-        return IN_A_WORD;
-    }
-    let (first, last) = (start == 0, end == longer.len());
-    u8::from(first) * AT_THE_START | u8::from(last) * AT_THE_END
+    let place = PLAIN | u8::from(start == 0) * AT_THE_START | u8::from(end == longer.len()) * AT_THE_END;
+    if stands_alone(longer, start, end) { place } else { PLAIN | IN_A_WORD }
 }
+
+/// What masks took out of a longer value: no plain one in a key; the plain
+/// ones where a word of the text ran into the longer one at both ends, at one
+/// or at none; and each value wherever it is, by masks that knew neither a
+/// plain value nor a learned form, in a reading or only as it is.
+const TAKEN: [u8; 7] = [
+    READ | LEARNED,
+    READ | LEARNED | PLAIN,
+    READ | LEARNED | PLAIN | AT_THE_START,
+    READ | LEARNED | PLAIN | AT_THE_END,
+    READ | LEARNED | PLAIN | AT_THE_START | AT_THE_END,
+    READ | PLAIN | AT_THE_START | AT_THE_END | IN_A_WORD,
+    PLAIN | AT_THE_START | AT_THE_END | IN_A_WORD,
+];
 
 #[cfg(test)]
 thread_local! {
@@ -944,29 +959,62 @@ enum Vault {
     Empty,
     Values {
         finder: AhoCorasick,
-        /// The finder's patterns, by index.
-        values: Vec<String>,
+        /// The finder's patterns, by index: the values, then what each of
+        /// them reads as (`read_forms`).
+        patterns: Vec<Pattern>,
         longest: usize,
-        /// The values by their first bytes: does a text end with the start of one?
+        /// The patterns by their first bytes: does a text end with the start of one?
         starts: HashMap<[u8; PREFIX_MIN], Vec<usize>>,
-        /// The values that read as numbers, by the bits of the float JSON reads
-        /// them as: a number too long for an integer arrives as one.
+        /// The patterns that read as numbers, by the bits of the float JSON
+        /// reads them as: a number too long for an integer arrives as one.
         numbers: HashSet<u64>,
-        /// Which of them are JSON documents themselves (an object or an array),
-        /// by index: a record must not keep one forwarded as JSON.
-        documents: Vec<bool>,
-        /// Which of them are found as a credential's value is, masked, by
-        /// index: a value as older masks left it, its credential pairs
-        /// masked (`Scrub::learn_older_forms`).
-        masked: Vec<bool>,
-        /// Which of them are plain, by index (`is_plain`).
-        plain: Vec<bool>,
+        /// Whether one of them is a JSON document (`Pattern::document`).
+        documents: bool,
         /// Whether one of them holds `CUT_MARK`: the start of one before a
         /// mark may then run across the marks before it.
         holds_mark: bool,
     },
     /// They could not be indexed: every string is kept out, whole.
     Unusable,
+}
+
+/// What the finder looks for: a value, or a form learned of one.
+struct Pattern {
+    bytes: Vec<u8>,
+    /// The value it is or comes from, by index.
+    of: usize,
+    /// Whether the value, or this form of it, is a JSON document itself (an
+    /// object or an array): a record must not keep one forwarded as JSON.
+    document: bool,
+    /// Whether it is found as a credential's value is, masked: a value as
+    /// older masks left it, its credential pairs masked
+    /// (`Scrub::learn_older_forms`).
+    masked: bool,
+    /// See `is_plain`: by its own characters, whatever the value.
+    plain: bool,
+}
+
+/// Where `start..end` of a reading is in the text it is read in, by its
+/// `spans`; the text itself has none.
+fn in_text(spans: Option<&[(usize, usize)]>, start: usize, end: usize) -> (usize, usize) {
+    spans.map_or((start, end), |s| (s[start].0, s[end - 1].1))
+}
+
+/// What a value that holds escapes of its own reads as: each of its
+/// `readings`, and a `+` for each space, as a form writes one, in the value
+/// and in each. A text gives a value so once its own escapes are read, since
+/// those of the value are read with them. A value with neither an escape nor
+/// a space has none.
+fn read_forms(value: &[u8]) -> Vec<Vec<u8>> {
+    if !value.iter().any(|b| matches!(b, b'%' | b'\\' | b'&' | b' ')) {
+        return Vec::new();
+    }
+    let mut forms: Vec<Vec<u8>> = readings(value).into_iter().map(|view| view.bytes).collect();
+    let spaced = std::iter::once(value).chain(forms.iter().map(Vec::as_slice)).filter(|form| form.contains(&b' '));
+    let plus: Vec<Vec<u8>> = spaced.map(|form| form.iter().map(|&b| if b == b' ' { b'+' } else { b }).collect()).collect();
+    forms.extend(plus);
+    forms.retain(|form| shows_enough(form));
+    forms
 }
 
 impl Vault {
@@ -979,31 +1027,50 @@ impl Vault {
         if values.is_empty() {
             return Vault::Empty;
         }
-        let mut seen = HashSet::new();
-        let values: Vec<String> = values.iter().filter(|v| seen.insert(v.as_str())).cloned().collect();
+        let mut seen: HashSet<Cow<[u8]>> = HashSet::new();
+        let mut patterns: Vec<Pattern> = values
+            .iter()
+            .filter(|v| seen.insert(Cow::Borrowed(v.as_bytes())))
+            .enumerate()
+            .map(|(of, v)| Pattern {
+                bytes: v.as_bytes().to_vec(),
+                of,
+                document: is_document(v),
+                masked: masked.contains(v),
+                plain: is_plain(v.as_bytes()),
+            })
+            .collect();
+        for of in 0..patterns.len() {
+            let (document, masked) = (patterns[of].document, patterns[of].masked);
+            for bytes in read_forms(&patterns[of].bytes) {
+                if seen.insert(Cow::Owned(bytes.clone())) {
+                    let (document, plain) = (document || is_document(&String::from_utf8_lossy(&bytes)), is_plain(&bytes));
+                    patterns.push(Pattern { bytes, of, document, masked, plain });
+                }
+            }
+        }
         let mut starts: HashMap<[u8; PREFIX_MIN], Vec<usize>> = HashMap::new();
-        for (i, value) in values.iter().enumerate() {
-            if let Some(head) = value.as_bytes().first_chunk::<PREFIX_MIN>() {
+        for (i, pattern) in patterns.iter().enumerate() {
+            if let Some(head) = pattern.bytes.first_chunk::<PREFIX_MIN>() {
                 starts.entry(*head).or_default().push(i);
             }
         }
         // read as JSON reads it: its float parsing is not Rust's, to the last bit
-        let numbers = values
+        let numbers = patterns
             .iter()
-            .filter(|v| v.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'-' | b'+' | b'.' | b'e' | b'E')))
+            .filter(|p| p.bytes.iter().all(|b| b.is_ascii_digit() || matches!(b, b'-' | b'+' | b'.' | b'e' | b'E')))
+            .filter_map(|p| std::str::from_utf8(&p.bytes).ok())
             .flat_map(|v| [serde_json::from_str::<f64>(v).ok(), v.parse::<f64>().ok()])
             .flatten()
             .map(f64::to_bits)
             .collect();
-        match AhoCorasick::new(&values) {
+        match AhoCorasick::new(patterns.iter().map(|p| &p.bytes)) {
             Ok(finder) => Vault::Values {
                 finder,
-                longest: values.iter().map(String::len).max().unwrap_or(0),
-                documents: values.iter().map(|v| is_document(v)).collect(),
-                masked: values.iter().map(|v| masked.contains(v)).collect(),
-                plain: values.iter().map(|v| is_plain(v)).collect(),
-                holds_mark: values.iter().any(|v| v.contains(CUT_MARK)),
-                values,
+                longest: patterns.iter().map(|p| p.bytes.len()).max().unwrap_or(0),
+                documents: patterns.iter().any(|p| p.document),
+                holds_mark: patterns.iter().any(|p| String::from_utf8_lossy(&p.bytes).contains(CUT_MARK)),
+                patterns,
                 starts,
                 numbers,
             },
@@ -1022,7 +1089,7 @@ impl Vault {
     /// (see `Scrub::vault_cuts`). A plain one is found where it stands alone
     /// in what it is read in, and nowhere in a `key`.
     fn cuts(&self, text: &str, views: &[View], key: bool, with: With, cuts: &mut Vec<Cut>) {
-        let Vault::Values { finder, masked, plain, .. } = self else { return };
+        let Vault::Values { finder, patterns, .. } = self else { return };
         let whole = Cut { start: 0, end: text.len(), with };
         let before = cuts.len();
         let read = std::iter::once((text.as_bytes(), None)).chain(views.iter().map(|v| (&v.bytes[..], Some(&v.spans[..]))));
@@ -1034,8 +1101,8 @@ impl Vault {
             };
             let (mark, most) = (cuts.len(), 4 * bytes.len() + 64);
             for m in found {
-                let value = m.pattern().as_usize();
-                if plain[value] && (key || !stands_alone(bytes, m.start(), m.end())) {
+                let pattern = &patterns[m.pattern().as_usize()];
+                if pattern.plain && (key || !stands_alone(bytes, m.start(), m.end())) {
                     continue;
                 }
                 if cuts.len() - mark >= most {
@@ -1043,11 +1110,8 @@ impl Vault {
                     cuts.push(whole);
                     return;
                 }
-                let (start, end) = match spans {
-                    None => (m.start(), m.end()),
-                    Some(s) => (s[m.start()].0, s[m.end() - 1].1),
-                };
-                let with = if masked[value] { With::Masked } else { with };
+                let (start, end) = in_text(spans, m.start(), m.end());
+                let with = if pattern.masked { With::Masked } else { with };
                 cuts.push(Cut { start, end, with });
             }
         }
@@ -1493,13 +1557,10 @@ impl Scrub {
     /// document itself? Read as JSON, the text would give it in pieces, none of
     /// them a value handed out: it is scrubbed as a text instead.
     fn spans_json(&self, json: &[u8]) -> bool {
-        let Vault::Values { finder, documents, .. } = &*self.vault else { return false };
-        if !documents.contains(&true) {
-            return false;
-        }
+        let Vault::Values { finder, patterns, documents: true, .. } = &*self.vault else { return false };
         finder
             .try_find_overlapping_iter(json)
-            .map_or(true, |mut found| found.any(|m| documents[m.pattern().as_usize()]))
+            .map_or(true, |mut found| found.any(|m| patterns[m.pattern().as_usize()].document))
     }
 
     /// Whether `text`, the JSON these masks wrote before they knew all
@@ -1509,22 +1570,22 @@ impl Scrub {
     /// says so, or as a float a value reads as. Masked again, a text that
     /// may not would come out as it is.
     fn may_hold(&self, text: &str) -> bool {
-        let Vault::Values { values, numbers, .. } = &*self.vault else {
+        let Vault::Values { patterns, numbers, .. } = &*self.vault else {
             return matches!(*self.vault, Vault::Unusable);
         };
         // a value starts as it does, or, in a string, as JSON writes it; a
         // form older masks left of one (`learn_older_forms`) is found by what
         // follows what they wrote first, which any masked text may hold
         let heads = self.heads.get_or_init(|| {
-            let heads = values.iter().flat_map(|v| {
-                let mut after = v.as_str();
-                while let Some(rest) = after.strip_prefix(MASKED).or_else(|| after.strip_prefix(TAKEN_OUT)) {
+            let heads = patterns.iter().flat_map(|p| {
+                let mut after = &p.bytes[..];
+                while let Some(rest) = after.strip_prefix(MASKED.as_bytes()).or_else(|| after.strip_prefix(TAKEN_OUT.as_bytes())) {
                     after = rest;
                 }
-                let v = if after.is_empty() { v.as_str() } else { after };
-                let written = serde_json::to_string(v).unwrap_or_default();
+                let v = if after.is_empty() { &p.bytes[..] } else { after };
+                let written = serde_json::to_string(&String::from_utf8_lossy(v)).unwrap_or_default();
                 let written = written.get(1..written.len().saturating_sub(1)).unwrap_or_default();
-                [v, written].map(|v| v.as_bytes()[..v.len().min(PREFIX_MIN)].to_vec())
+                [v, written.as_bytes()].map(|v| v[..v.len().min(PREFIX_MIN)].to_vec())
             });
             AhoCorasick::new(heads).ok()
         });
@@ -1544,31 +1605,42 @@ impl Scrub {
     /// a rule masked it or its credential pairs. A form that shows less of
     /// the value than `PREFIX_MIN` bytes is not learned (`shows_enough`).
     fn learn_older_forms(&mut self) {
-        let Vault::Values { finder, values, plain, .. } = &*self.vault else { return };
-        let (mut forms, mut masked) = (Vec::new(), HashSet::new());
-        for (i, value) in values.iter().enumerate() {
-            let Ok(found) = finder.try_find_overlapping_iter(value.as_bytes()) else { continue };
-            let inner: Vec<(usize, u8, Cut)> = found
-                .filter(|m| m.pattern().as_usize() != i)
-                .map(|m| {
-                    let (held, start, end) = (m.pattern().as_usize(), m.start(), m.end());
-                    let place = if plain[held] { place_in(value.as_bytes(), start, end) } else { 0 };
-                    (held, place, Cut { start, end, with: With::Secret })
-                })
-                .collect();
+        let Vault::Values { finder, patterns, .. } = &*self.vault else { return };
+        let (mut values, mut forms, mut masked) = (Vec::new(), Vec::new(), HashSet::new());
+        for (i, pattern) in patterns.iter().enumerate().take_while(|&(i, p)| p.of == i) {
+            let Ok(value) = std::str::from_utf8(&pattern.bytes) else { continue };
+            values.push(value.to_string());
+            let views = readings(value.as_bytes());
+            let read = std::iter::once((value.as_bytes(), None)).chain(views.iter().map(|v| (&v.bytes[..], Some(&v.spans[..]))));
+            let mut inner: Vec<(usize, u8, Cut)> = Vec::new();
+            for (bytes, spans) in read {
+                for m in finder.try_find_overlapping_iter(bytes).into_iter().flatten() {
+                    let found = m.pattern().as_usize();
+                    let held = &patterns[found];
+                    if held.of == i {
+                        continue;
+                    }
+                    let place = if held.plain { place_in(bytes, m.start(), m.end()) } else { 0 };
+                    let how = u8::from(spans.is_some()) * READ | u8::from(held.of != found) * LEARNED;
+                    let (start, end) = in_text(spans, m.start(), m.end());
+                    inner.push((held.of, place | how, Cut { start, end, with: With::Secret }));
+                }
+            }
             let mut held: Vec<usize> = inner.iter().map(|&(held, ..)| held).collect();
             held.sort_unstable();
             held.dedup();
-            // the values of a set, the plain ones only where `places` says
+            // the values of a set, held in one of these ways
             let taken = |set: &[usize], places: u8| -> Vec<Cut> {
                 inner.iter().filter(|(v, place, _)| set.contains(v) && place & !places == 0).map(|&(.., cut)| cut).collect()
             };
-            // a word of the text ran into the value at one end, at both, or
-            // at none; or the masks took a plain value out of a word too
-            let places: Vec<u8> = [0, AT_THE_START, AT_THE_END, AT_THE_START | AT_THE_END]
+            // masks that took the same of it left it the same
+            let mut ways: Vec<u8> = inner.iter().map(|&(_, place, _)| place).collect();
+            ways.sort_unstable();
+            ways.dedup();
+            let mut left = HashSet::new();
+            let places: Vec<u8> = TAKEN
                 .into_iter()
-                .filter(|places| inner.iter().any(|(_, place, _)| place & !places != 0))
-                .chain([AT_THE_START | AT_THE_END | IN_A_WORD])
+                .filter(|places| left.insert(ways.iter().map(|way| way & !places == 0).collect::<Vec<bool>>()))
                 .collect();
             let mut around = self.forms_around(value, &[]);
             if !inner.is_empty() {
@@ -1590,8 +1662,7 @@ impl Scrub {
                     .map(|bits| held.iter().enumerate().filter(|&(j, _)| bits >> j & 1 == 1).map(|(_, &p)| p).collect())
                     .collect()
             } else {
-                // a key keeps the plain ones
-                vec![held.iter().copied().filter(|&v| !plain[v]).collect(), held]
+                vec![held]
             };
             for (set, &places) in sets.iter().flat_map(|set| places.iter().map(move |places| (set, places))) {
                 let taken = taken(set, places);
@@ -1605,10 +1676,10 @@ impl Scrub {
                 }
             }
         }
-        forms.retain(|form| shows_enough(form));
+        forms.retain(|form| shows_enough(form.as_bytes()));
         if !forms.is_empty() {
-            let all: Vec<String> = values.iter().cloned().chain(forms).collect();
-            self.vault = Arc::new(Vault::with_masked(&all, &masked));
+            values.extend(forms);
+            self.vault = Arc::new(Vault::with_masked(&values, &masked));
         }
     }
 
@@ -1670,16 +1741,14 @@ impl Scrub {
     /// the longest start goes. A plain value starts where a word or a number
     /// does (`begins_alone`), and nowhere in a `key`.
     fn start_at_end(&self, bytes: &[u8], from: usize, key: bool) -> Option<usize> {
-        let Vault::Values { values, plain, starts, longest, .. } = &*self.vault else { return None };
+        let Vault::Values { patterns, starts, longest, .. } = &*self.vault else { return None };
         (from.max(bytes.len().saturating_sub(longest.saturating_sub(1)))..bytes.len()).find(|&i| {
             #[cfg(test)]
             PLACES_READ.with(|n| n.set(n.get() + 1));
             let Some(ids) = bytes.get(i..i + PREFIX_MIN).and_then(|head| starts.get(head)) else { return false };
             let tail = &bytes[i..];
-            ids.iter().any(|&id| {
-                values[id].len() > tail.len()
-                    && values[id].as_bytes().starts_with(tail)
-                    && (!plain[id] || !key && begins_alone(bytes, i))
+            ids.iter().map(|&id| &patterns[id]).any(|p| {
+                p.bytes.len() > tail.len() && p.bytes.starts_with(tail) && (!p.plain || !key && begins_alone(bytes, i))
             })
         })
     }
@@ -5558,6 +5627,101 @@ mod tests {
         // a text with nothing to read stays as it is
         let plain = r"C:\Users\new\table AT&T 100% R&D a\";
         assert_eq!(text(plain, &["nothing-here"], false), plain);
+    }
+
+    #[test]
+    fn a_value_that_holds_escapes_is_found_however_a_text_writes_it() {
+        // JSON, with its `/` as PHP writes them, and with the signs .NET and
+        // Go escape; a query, a form; XML
+        fn json(s: &str) -> String {
+            let text = serde_json::to_string(s).unwrap();
+            text[1..text.len() - 1].to_string()
+        }
+        fn signs(s: &str) -> String {
+            ["<", ">", "&", "'", "+"].iter().fold(json(s), |t, c| t.replace(c, &esc(&format!("{:04X}", c.as_bytes()[0]))))
+        }
+        fn query(s: &str) -> String {
+            let kept = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~');
+            s.bytes().map(|b| if kept(b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
+        }
+        fn xml(s: &str) -> String {
+            s.replace('&', "&amp;").replace('<', "&lt;").replace('"', "&quot;").replace('\'', "&#39;").replace('\n', "&#xA;")
+        }
+        let writers: [fn(&str) -> String; 7] =
+            [str::to_string, json, |s| json(s).replace('/', "\\/"), signs, query, |s| query(s).replace("%20", "+"), xml];
+        for value in [
+            "postgres://app:p%40ss-K15@db.internal:5432/app?sslmode=require",
+            "https://files.example/in?sv=2024&sig=Zm9v%2BbarK16%3D&se=2027",
+            "-----BEGIN KEY-----\nMIIEv/AIB+DANBK17==\n-----END KEY-----\n",
+            r"-----BEGIN KEY-----\nMIIEv/AIB+DANBK18==\n-----END KEY-----\n",
+            r#"{"type":"account","key":"-----BEGIN-----\nMIIE/K19\n-----END-----\n","id": 7}"#,
+            "correct horse battery K20",
+            r"DOMAIN\svc_account+K21",
+            "aB3$&amp;kL9&lt;K22 é",
+        ] {
+            for first in &writers {
+                for second in &writers {
+                    let given = format!("see: {} (end)", second(&first(value)));
+                    // masked when a rule on names masks some of it too: the password of a URL
+                    let shown = text(&given, &[value], false).replace(MASKED, TAKEN_OUT);
+                    assert_eq!(shown, "see: <secret> (end)", "{value} in {given}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_value_reads_as_each_text_that_its_escapes_give() {
+        let forms = |value: &str| -> Vec<String> {
+            read_forms(value.as_bytes()).iter().map(|form| String::from_utf8_lossy(form).into_owned()).collect()
+        };
+        // one with neither an escape nor a space reads as it is
+        for value in ["Xk9fQ2pL", "a+b/c=d", "user", "mot-de-passé"] {
+            assert!(forms(value).is_empty(), "{value}");
+        }
+        assert_eq!(forms("a%2Fb%252Fc"), ["a/b%2Fc", "a/b/c"]);
+        assert_eq!(forms("horse battery"), ["horse+battery"]);
+        assert_eq!(forms(r"a%20b\nc d"), ["a b\nc d", r"a%20b\nc+d", "a+b\nc+d"]);
+        // too little of it to be looked for
+        assert!(forms("%41%42%43").is_empty());
+        // what a value reads as is plain by its own characters
+        assert_eq!(text("%75ser, username and user", &["%75ser"], false), "<secret>, username and <secret>");
+        assert_eq!(text("xhunter2", &["hunter%32"], false), "x<secret>");
+        // and the start of it goes from the end of a cut text
+        assert_eq!(text("got p@ss-K2", &["p%40ss-K23"], true), "got ");
+        assert_eq!(text("got p@ss-K2…", &["p%40ss-K23"], false), "got <secret>…");
+        // a JSON document that a text reads differently is found as one
+        let (document, read) = (r#"{"k":"a%2Fb-K24"}"#, r#"{"k":"a/b-K24"}"#);
+        assert_eq!(input_of(read.as_bytes(), &[document]), "<secret>");
+        // and so is one that is a document only once it is read
+        let escaped = read.replace('"', "\\\"");
+        assert_eq!(input_of(read.as_bytes(), &[&escaped]), "<secret>");
+        // the fast path tells of it, as it does of the value
+        for (value, given) in [("p%40ss-K23", "p@ss-K23"), ("horse battery", "horse+battery"), (r"q\\\/ss-K25", r"q\/ss-K25")] {
+            shown_by_each_path(value, given, "<secret>", false);
+        }
+    }
+
+    #[test]
+    fn a_value_that_holds_escapes_is_found_as_older_masks_left_it() {
+        // masks that knew the first one left the second one so, in a text
+        // that writes the second as it reads
+        let (first, second) = ("Kc3-first-value-0091", "a%2Fb;Kc3-first-value-0091;c d");
+        for given in ["a%2Fb;<secret>;c d", "a/b;<secret>;c d", "a/b;<secret>;c+d"] {
+            assert_eq!(masked_again(&[first, second], given, false), "<secret>", "{given}");
+        }
+        // one that holds another where it writes an escape: as these masks
+        // leave it, and as masks that look for the value alone do
+        let (inner, longer) = (r#""tail-K28\n"#, r#"Dq-first\"tail-K28\n"#);
+        assert_eq!(text(longer, &[inner], false), "Dq-first<secret>");
+        for given in ["Dq-first<secret>", r"Dq-first\<secret>", r"Dq-first\\<secret>"] {
+            assert_eq!(masked_again(&[longer, inner], given, false), "<secret>", "{given}");
+        }
+        let (inner, longer) = ("/inner-K29", "first%2Finner-K29;last");
+        assert_eq!(text(longer, &[inner], false), "first<secret>;last");
+        assert_eq!(masked_again(&[longer, inner], "first<secret>;last", false), "<secret>");
+        // a value is not one of those that it holds as they read
+        assert_eq!(masked_again(&["a%2Fb%252Fc-K26", first], "a/b%2Fc-K26", false), "<secret>");
     }
 
     #[test]
