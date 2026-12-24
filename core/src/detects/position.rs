@@ -342,7 +342,7 @@ mod tests {
     }
 
     fn stream(created: i64, first_seq: u64, last_seq: u64) -> bus::StreamState {
-        bus::StreamState { first_seq, last_seq, messages: (last_seq + 1).saturating_sub(first_seq), max_age: Duration::ZERO, created: Some(created) }
+        bus::StreamState { first_seq, last_seq, messages: (last_seq + 1).saturating_sub(first_seq), consumers: 0, max_age: Duration::ZERO, created: Some(created) }
     }
 
     #[test]

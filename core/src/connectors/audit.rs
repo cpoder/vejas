@@ -1,12 +1,11 @@
 //! The promote audit trail (ADR-0018).
 
 use vejas_connector::dlq::dlq_unit_token;
+use vejas_connector::names::{self, Record};
 use vejas_connector::pull::hydrate_recent;
 
 use crate::bus;
 
-pub const AUDIT_STREAM: &str = "VEJAS_AUDIT";
-pub const AUDIT_ROOT: &str = "vxaudit";
 // Generous: the audit trail must not evict on churn. The oldest-discard cap is a
 // last-resort safety bound (a full audit stream is itself an operator signal),
 // never a routine truncation — like the DLQ, on its own sibling root so no
@@ -14,9 +13,10 @@ pub const AUDIT_ROOT: &str = "vxaudit";
 pub const AUDIT_MAX_MSGS: i64 = 1_000_000;
 
 pub fn ensure_audit_stream(js: &bus::JetStream) {
+    let Ok(name) = names::stream_of(js, Record::Audit) else { return };
     let _ = js.add_stream(&bus::StreamConfig {
-        name: AUDIT_STREAM.to_string(),
-        subjects: vec![format!("{AUDIT_ROOT}.>")],
+        name: name.to_string(),
+        subjects: vec![format!("{}.>", names::here().audit_root)],
         max_msgs: AUDIT_MAX_MSGS,
         discard: bus::Discard::Old,
         ..Default::default()
@@ -34,7 +34,7 @@ pub fn to_audit(
 ) -> Result<(), String> {
     ensure_audit_stream(js);
     let body = serde_json::to_vec(record).map_err(|e| e.to_string())?;
-    let subject = format!("{AUDIT_ROOT}.{}", dlq_unit_token(unit));
+    let subject = format!("{}.{}", names::here().audit_root, dlq_unit_token(unit));
     js.publish(&subject, body).map(|_| ()).map_err(|e| e.to_string())
 }
 
@@ -44,9 +44,13 @@ pub fn audit_recent(
     unit: &str,
     n: usize,
 ) -> Result<Vec<serde_json::Value>, String> {
-    let subject = format!("{AUDIT_ROOT}.{}", dlq_unit_token(unit));
-    Ok(hydrate_recent(js, AUDIT_STREAM, &subject, n)?
-        .into_iter()
-        .map(|(_, _, v)| v)
-        .collect())
+    let stream = names::stream_of(js, Record::Audit)?;
+    let mut records = Vec::new();
+    for filter in names::here().filters(Record::Audit) {
+        let subject = filter.replace('>', &dlq_unit_token(unit));
+        records.extend(hydrate_recent(js, stream, &subject, n)?);
+    }
+    records.sort_by_key(|(seq, ..)| *seq);
+    let older = records.len().saturating_sub(n);
+    Ok(records.into_iter().skip(older).map(|(_, _, v)| v).collect())
 }

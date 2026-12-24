@@ -34,11 +34,13 @@
 //! messages to the dead-letter queue. A handler bounds every call it makes.
 
 pub mod bus;
+pub mod carry;
 pub mod clock;
 pub mod dlq;
 pub mod envelope;
 pub mod hold;
 pub mod lease;
+pub mod names;
 pub mod offsets;
 pub mod pull;
 pub mod span;

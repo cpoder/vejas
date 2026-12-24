@@ -372,10 +372,7 @@ pub(crate) fn provision(
             if let Ok(prog) = vjs::parse(body) {
                 for (_, r) in prog.secret_refs {
                     if !secret_refs.iter().any(|e: &Value| e["ref"] == r.as_str()) {
-                        let status = match store.get(&r) {
-                            Ok(_) => "ok",
-                            Err(_) => "missing",
-                        };
+                        let (status, _) = secrets::status(&*store, &r);
                         secret_refs.push(json!({"ref": r, "status": status}));
                     }
                 }
@@ -433,7 +430,7 @@ pub(crate) fn probe_connector(root: &Path, file: &str) -> Value {
             name,
             nats_url: env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into()),
             stream: String::new(),
-            subj_root: env::var("VEJAS_SUBJECT_ROOT").unwrap_or_else(|_| "vx".into()),
+            subj_root: vejas_connector::names::here().root.clone(),
             config: connectors::Config(config),
             running: Arc::new(AtomicBool::new(true)),
             host: connectors::host(),

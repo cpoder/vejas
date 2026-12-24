@@ -233,6 +233,26 @@ the demo, of the book and of the e2e suites give the results they gave.
   the detects page says how to stamp every source.
 
 ### Changed
+- **A secret that changes is used within 30 seconds** (ADR-0008, amendment of
+  2026-12-24). The runtime keeps the value of each reference in use in one
+  table, and reads the store again every 30 s, Vault with one request for
+  each path. A flow reads the new value at its next run; a connector whose
+  settings name the reference is restarted, as after a set from the panel. A
+  secrets file that changes is read at once. A store that gives no answer (no
+  connection, 401, 403, 429, 5xx, a sealed Vault, a file that is not JSON)
+  changes nothing: the value read last stands, and `GET /secrets` says
+  `unreadable` with why. `status` there is `ok`, `missing` or `unreadable`,
+  with `error` for the last two.
+- **Breaking: an empty secret is missing**, in the environment, the file and
+  Vault. Set a value, or remove the `secret()` that reads it.
+- **Breaking: two references that read one environment variable are both an
+  error** (`client-a/key` and `client_a/key` read
+  `VEJAS_SECRET_CLIENT_A_KEY`). Write them the same way, or name them so that
+  they differ by a letter or a digit.
+- A number or a boolean in Vault or in the secrets file is read as its text.
+  A set into a secrets file mounted alone reserves its room first, so a full
+  file system leaves the file as it was. A set through a link writes the file
+  the link points to.
 - **Breaking: `exec-sink` ends a command after `TIMEOUT_MS`**, 5 minutes by
   default. Past it, the command's whole process group is killed and the
   message is answered an error. Give a command that takes longer a higher
@@ -300,6 +320,16 @@ the demo, of the book and of the e2e suites give the results they gave.
   ends its pull requests on the bus, in three quarters of a second at most.
   The messages behind then go back first to last, for the next that asks, this
   instance or another (ADR-0040).
+- **A flow that stops gives back at once what it did not run.** On an edit, a
+  promote, a reload or a stop of the runtime, what the flow ran is settled,
+  and the other messages it took go back to the bus, first to last, to be
+  taken without waiting for their ack wait. A promoted version that a flow
+  runs already does not start it again.
+- **The stop of the runtime waits for the runs of flows**, as for the last
+  snapshots of detect units, `VEJAS_STOP_SECS` at most: 5 by default, 1 to
+  600, and any other value stops the start. A unit still running then is
+  named in the log. Give the orchestrator's own delay (`docker stop -t`,
+  `terminationGracePeriodSeconds`) at least 5 s more than `VEJAS_STOP_SECS`.
 - **A unit has one request for messages on the bus at a time**, and a flow that
   calls no system a second one, for the round after (ADR-0035, amendment of
   2026-12-24). That holds when the bus stalls too: as it goes on, a sink, a
@@ -342,6 +372,24 @@ the demo, of the book and of the e2e suites give the results they gave.
   fields, `acts` and `health`, `Taken` has the message's `subject` and
   `stream_seq`, and a batching sink says `Settled::Released` of a message a
   person let go of. `hold` holds a unit; `Host::hold` is told of it.
+- **mqtt-in reads what its broker session kept, and both MQTT ends see a
+  broker that is gone** (ADR-0025, amendment of 2026-12-24). `mqtt-in` takes
+  messages from the first packet on, those sent before the answer to its
+  SUBSCRIBE included. It pings whenever one is due, and a ping or a
+  SUBSCRIBE that nothing answers within 10 s makes it connect again, and
+  after 10 s without a session `/topology` shows why as its last error. A
+  packet that has begun is read to its end. A message of a topic that
+  `TOPIC` does not ask for, which the session still sends after `TOPIC`
+  changed, is acknowledged and not published. A message larger than the bus
+  takes is a dead letter with its topic, its size and its beginning. Each
+  message carries the header `mqtt-topic`, and `mqtt-retained: true` when the
+  broker had kept it for new subscribers. At `QOS = 0`, `mqtt-out` replaces a
+  session idle for `KEEPALIVE_SECS` before it sends on it.
+- **Breaking: in a cluster, each `mqtt-out` instance has its own client id**,
+  `<client id>-<instance>`, a `CLIENT_ID` of the manifest included. A broker
+  whose ACL or quota names the exact id of an `mqtt-out` has to allow the
+  suffix (`VEJAS_INSTANCE` sets the instance's name). `mqtt-in` keeps its id,
+  and without a cluster nothing changes.
 - **Breaking: with an argument, `vejas-runtime` runs the one command it
   names, or says what it did not understand.** With no argument it starts
   the runtime, and no other writing starts one or connects to the bus. An
@@ -442,6 +490,46 @@ the demo, of the book and of the e2e suites give the results they gave.
 - **A detect unit's timers, and the windows that silence closes, wait until
   its consumer says that the backlog of its start is read.** A pause in what
   the bus delivers does not end it.
+- **Breaking: a deployment is its stream and its subject root.**
+  `VEJAS_STREAM` and `VEJAS_SUBJECT_ROOT` name everything a deployment keeps
+  on the bus, so that two deployments on one bus keep their own leases,
+  state and letters. With the defaults no name changes. With another stream
+  name, the buckets are `<stream>_LEASES`, `<stream>_OFFSETS`,
+  `<stream>_DETECT_STATE`, `<stream>_VERSIONS`, `<stream>_PROPOSALS` and
+  `<stream>_SEEN_…`. Dead letters, the audit and the traces are in
+  `<stream>_DLQ`, `<stream>_AUDIT` and `<stream>_TRACES`, on `<root>dlq.>`,
+  `<root>audit.>` and `<root>trace.>`. What a deployment with another stream
+  name or another root has to do:
+  - Stop its instances before the first one of this version starts. Those of
+    an earlier version hold their leases elsewhere, and two instances would
+    read one Kafka partition or one source.
+  - At its first start with this version, a deployment with another stream
+    name copies the current value of every key of the offsets, versions,
+    proposals and remembered keys it kept under the `VEJAS_` names, and the
+    detect snapshots of its own stream. It does so when its own stream holds a
+    message or a consumer. Leases are not copied. A deployment that shared its
+    buckets with another one takes the versions, proposals and remembered keys
+    of both with it; the ones of units it does not have change nothing.
+  - A `VEJAS_DLQ`, `VEJAS_AUDIT` or `VEJAS_TRACES` stream that holds the
+    subjects of the deployment's root stays its letters', audit's or traces'
+    stream. A deployment of the stream `VEJAS` with another root adds its
+    subjects to them. A deployment that changed both reads what it left there
+    with `nats stream view VEJAS_DLQ` (`VEJAS_AUDIT`, `VEJAS_TRACES`).
+  - A NATS user with restricted permissions: a `*` does not stand inside a
+    token of a subject, so each name is written out. What the list grants on a
+    name that begins with `VEJAS_` (`$KV.VEJAS_LEASES.>`,
+    `$JS.API.STREAM.INFO.KV_VEJAS_LEASES`) has to be granted on the
+    deployment's own name too (`$KV.<stream>_LEASES.>`,
+    `$JS.API.STREAM.INFO.KV_<stream>_LEASES`, …), with `<root>dlq.>`,
+    `<root>audit.>` and `<root>trace.>`. Those on the `VEJAS_` names stay: the
+    copy reads them, and the runtime asks which stream holds its records.
+  - A stream name that holds anything but letters, digits, `-` and `_` stops
+    the runtime at its start.
+- **Breaking: the default subject of a packaged rule names its package.** It
+  is `<root>.detect.<package>.<unit>.<stream>`; a rule outside a package keeps
+  `<root>.detect.<unit>.<stream>`. To keep a subject, name it with `.to()`.
+- `/topology` gives `held_by`, the instance that holds the lease, for a unit
+  that stands by, and the panel shows it beside the status.
 - **A detect unit with state runs under a lease** (ADR-0020, amendment of
   2026-12-10). Runtimes on one bus can run the same detect units: one runs
   each unit with state, and the others stand by (`standby` in

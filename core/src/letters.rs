@@ -1,21 +1,39 @@
 //! The dead letters' doors.
 
 use super::*;
+use vejas_connector::names::{self, Record};
 
 // ───────────────────────── dead-letter queue (ADR-0015) ─────────────────────────
 /// Is there a dead-letter stream yet? Asked without making one.
 pub(crate) fn dlq_exists() -> bool {
     let url = env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into());
     bus::connect(&url)
-        .and_then(|nc| nc.jetstream().stream_state_if_any(connectors::DLQ_STREAM))
+        .map(|nc| nc.jetstream())
+        .and_then(|js| js.stream_state_if_any(names::stream_of(&js, Record::Letters)?))
         .is_ok_and(|state| state.is_some())
 }
 
-pub(crate) fn dlq_js() -> Result<bus::JetStream, String> {
+/// A connection, and the name of the stream the letters are in.
+pub(crate) fn dlq_js() -> Result<(bus::JetStream, &'static str), String> {
     let url = env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into());
     let js = bus::connect(&url)?.jetstream();
-    connectors::ensure_dlq_stream(&js);
-    Ok(js)
+    let stream = connectors::ensure_dlq_stream(&js)?;
+    Ok((js, stream))
+}
+
+/// A message of the letters' stream is a letter of this deployment's: a
+/// stream may hold those of another root beside them.
+fn ours(m: &bus::StoredMessage) -> bool {
+    names::here().filters(Record::Letters).iter().any(|filter| connectors::subject_matches(filter, &m.subject))
+}
+
+/// This deployment's letter at `seq`.
+fn letter_at(js: &bus::JetStream, stream: &str, seq: u64) -> Result<bus::StoredMessage, String> {
+    let m = js.get_message(stream, seq)?;
+    match ours(&m) {
+        true => Ok(m),
+        false => Err(format!("no letter at seq {seq}")),
+    }
 }
 
 /// The trace record's stream, read on the runtime's shared connection: an
@@ -33,8 +51,8 @@ pub(crate) fn record_absent(e: &str) -> bool {
 
 /// List dead letters, newest first (each carries its stream `seq` for replay/purge).
 pub(crate) fn dlq_list(limit: usize) -> Result<Vec<Value>, String> {
-    let js = dlq_js()?;
-    let state = js.stream_state(connectors::DLQ_STREAM)?;
+    let (js, stream) = dlq_js()?;
+    let state = js.stream_state(stream)?;
     let (first, last) = (state.first_seq, state.last_seq);
     let mut out = Vec::new();
     if last == 0 || state.messages == 0 {
@@ -42,7 +60,7 @@ pub(crate) fn dlq_list(limit: usize) -> Result<Vec<Value>, String> {
     }
     let mut seq = last;
     loop {
-        if let Ok(m) = js.get_message(connectors::DLQ_STREAM, seq) {
+        if let Ok(m) = letter_at(&js, stream, seq) {
             if let Ok(mut env) = serde_json::from_slice::<Value>(&m.data) {
                 if let Some(o) = env.as_object_mut() {
                     o.insert("seq".into(), json!(m.sequence));
@@ -97,7 +115,7 @@ pub(crate) fn in_bus_order(mut letters: Vec<Value>) -> Vec<Value> {
 /// other consumer of the subject (ADR-0015 Amendment C): a letter whose unit
 /// is no longer declared stays, as nothing would take its replay.
 pub(crate) fn dlq_replay(root: &Path, registry: &Registry, seq: Option<u64>, unit: Option<&str>, actor: &str) -> Result<Value, String> {
-    let js = dlq_js()?;
+    let (js, letters) = dlq_js()?;
     struct Letter {
         seq: u64,
         subject: String,
@@ -131,7 +149,7 @@ pub(crate) fn dlq_replay(root: &Path, registry: &Registry, seq: Option<u64>, uni
         carried: vejas_connector::Envelope::from_kept(&env["carried"]),
     };
     if let Some(s) = seq {
-        let m = js.get_message(connectors::DLQ_STREAM, s)?;
+        let m = letter_at(&js, letters, s)?;
         let mut env: Value = serde_json::from_slice(&m.data).map_err(|e| e.to_string())?;
         if let Some(o) = env.as_object_mut() {
             o.insert("seq".into(), json!(m.sequence));
@@ -147,7 +165,7 @@ pub(crate) fn dlq_replay(root: &Path, registry: &Registry, seq: Option<u64>, uni
     let (mut n, mut errs) = (0u64, Vec::new());
     // the units declared now: a removed one stays in the registry, stopped
     let units: HashSet<String> = scan_all(root).into_iter().map(|spec| spec.name).collect();
-    let stream = env::var("VEJAS_STREAM").unwrap_or_else(|_| "VEJAS".into());
+    let stream = names::here().stream.as_str();
     // the filters of the consumer each unit's server made last, read once
     let mut last_made: HashMap<String, Result<Vec<String>, String>> = HashMap::new();
     for letter in targets {
@@ -197,16 +215,16 @@ pub(crate) fn dlq_replay(root: &Path, registry: &Registry, seq: Option<u64>, uni
             let durable = of_unit.replace([':', '.'], "_");
             let reading = registry.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&of_unit).and_then(|unit| unit.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).consumer.clone());
             let filters = match reading {
-                Some(reading) => js.consumer_filters(&stream, &reading),
-                None => match (consumer == durable).then(|| js.consumer_filters(&stream, &durable)) {
+                Some(reading) => js.consumer_filters(stream, &reading),
+                None => match (consumer == durable).then(|| js.consumer_filters(stream, &durable)) {
                     Some(Ok(filters)) => Ok(filters),
                     _ => last_made
                         .entry(of_unit.clone())
                         .or_insert_with(|| {
-                            let now = js.consumers(&stream).map(|all| unit_consumers(&all, &of_unit, &durable))?;
+                            let now = js.consumers(stream).map(|all| unit_consumers(&all, &of_unit, &durable))?;
                             match now.first() {
-                                Some(last) => js.consumer_filters(&stream, &last.name),
-                                None => js.consumer_filters(&stream, &consumer),
+                                Some(last) => js.consumer_filters(stream, &last.name),
+                                None => js.consumer_filters(stream, &consumer),
                             }
                         })
                         .clone(),
@@ -252,7 +270,7 @@ pub(crate) fn dlq_replay(root: &Path, registry: &Registry, seq: Option<u64>, uni
         }
         match published {
             Ok(_) => {
-                let _ = js.delete_message(connectors::DLQ_STREAM, s);
+                let _ = js.delete_message(letters, s);
                 n += 1;
             }
             Err(e) => errs.push(format!("seq {s}: {e}")),
@@ -264,21 +282,25 @@ pub(crate) fn dlq_replay(root: &Path, registry: &Registry, seq: Option<u64>, uni
 
 /// Discard dead letters without replaying — by `seq`, by `unit`, or all.
 pub(crate) fn dlq_purge(seq: Option<u64>, unit: Option<&str>, actor: &str) -> Result<Value, String> {
-    let js = dlq_js()?;
+    let (js, stream) = dlq_js()?;
     if seq.is_none() && unit.is_none() {
-        let purged = js.purge_stream(connectors::DLQ_STREAM)?;
+        let mut purged = 0;
+        for filter in names::here().filters(Record::Letters) {
+            purged += js.purge_subjects(stream, &filter)?;
+        }
         dlq_audit(&js, "dlq-purge", actor, None, None, purged);
         return Ok(json!({"purged": purged}));
     }
     let mut n = 0u64;
     if let Some(s) = seq {
-        js.delete_message(connectors::DLQ_STREAM, s)?;
+        letter_at(&js, stream, s)?;
+        js.delete_message(stream, s)?;
         n = 1;
     } else if let Some(u) = unit {
         for env in dlq_list(100_000)? {
             if env["unit"].as_str() == Some(u) {
                 if let Some(s) = env["seq"].as_u64() {
-                    if js.delete_message(connectors::DLQ_STREAM, s).is_ok() {
+                    if js.delete_message(stream, s).is_ok() {
                         n += 1;
                     }
                 }
