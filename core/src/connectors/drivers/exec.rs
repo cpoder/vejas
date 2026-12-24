@@ -5,14 +5,15 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
-use vejas_connector::{answer_text, Carries, Envelope, Failed};
+use vejas_connector::dlq::beginning_to_dlq;
+use vejas_connector::{answer_text, Carries, Envelope, Failed, HopEvent};
 use vejas_connector::offsets::{offset_get, offset_put, open_offset_store};
 
 use crate::bus;
 use crate::connectors::drivers::lines::{self, Line};
 use crate::connectors::process::{shell, Group};
+use crate::connectors::schedule::{publish_waiting, Through};
 use crate::connectors::{Ctx, Driver};
-use crate::metrics::Kind;
 
 //
 // The hot-add extension path for NEW connector types without recompiling the
@@ -81,6 +82,59 @@ fn longest_line(js: &bus::JetStream) -> usize {
     js.max_payload().max(8 << 20)
 }
 
+/// Put one record of a source on the bus. While the bus does not take it and
+/// may later, it is tried again, and the source reads nothing more. One that
+/// the bus takes at no later try is a dead letter.
+///
+/// True when the source may go past the record: it is stored, or it is a dead
+/// letter. False when the unit is to stop before either. `comes_again` says
+/// that the command prints it again at its next start; without that, a record
+/// that a stop finds waiting is a dead letter if the bus takes one.
+fn kept(
+    ctx: &Ctx,
+    js: &bus::JetStream,
+    subject: &str,
+    record: &[u8],
+    offset: Option<&str>,
+    comes_again: bool,
+) -> bool {
+    let envelope = Envelope::default();
+    let (why, waiting) = match publish_waiting(ctx, js, subject, record, &envelope, Duration::from_secs(1)) {
+        Through::Stored => return true,
+        Through::Refused(error) => (format!("publish to {subject}: {error}; the bus takes this record at no later try"), false),
+        Through::Stopped(_) if comes_again => return false,
+        Through::Stopped(error) => (format!("publish to {subject}: {error}; the source was stopped while the record waited"), true),
+    };
+    let from: Vec<(&str, &str)> = offset.map(|offset| ("offset", offset)).into_iter().collect();
+    let mut pause = Duration::from_secs(1);
+    let mut troubled = false;
+    let lettered = loop {
+        let letter = beginning_to_dlq(js, &ctx.name, subject, &why, record.len(), &from, record);
+        let Err(error) = letter else { break true };
+        if waiting {
+            eprintln!("[{}] a record is lost, the bus takes no dead letter ({error}): {}", ctx.name, excerpt(record, false));
+            break false;
+        }
+        if !std::mem::replace(&mut troubled, true) {
+            let why = format!("{why}; its dead letter is refused ({error}) and is tried again");
+            eprintln!("[{}] {why}", ctx.name);
+            ctx.host.trouble(&ctx.name, Some(&why));
+        }
+        if !ctx.pause(pause) {
+            break false;
+        }
+        pause = (pause * 2).min(Duration::from_secs(30));
+    };
+    if troubled {
+        ctx.host.trouble(&ctx.name, None);
+    }
+    if lettered {
+        eprintln!("[{}] {why}: it is a dead letter", ctx.name);
+        ctx.host.hop(HopEvent { unit: &ctx.name, subject, error: Some(why), dead_lettered: true, ..HopEvent::default() });
+    }
+    lettered
+}
+
 pub(super) struct ExecSource;
 impl Driver for ExecSource {
     fn kind(&self) -> &'static str {
@@ -122,7 +176,9 @@ impl Driver for ExecSource {
                 let mut printed = &out.stdout[..];
                 while let Some(line) = lines::next(&mut printed, most).map_err(|e| e.to_string())? {
                     if let Some((line, _)) = skipped.record(ctx, &subject, &line) {
-                        let _ = ctx.publish(&js, &subject, line, None, Kind::Producer);
+                        if !kept(ctx, &js, &subject, line, None, false) {
+                            return Ok(());
+                        }
                     }
                 }
             }
@@ -292,8 +348,11 @@ impl Driver for ExecStreamSource {
         while ctx.alive() {
             // resume from the last committed offset (or OFFSET_START on first run)
             let mut run_env = env.clone();
+            let mut resumed = false;
             if let (Some(store), Some(key)) = (&offset_store, &offset_kv) {
-                let start = offset_get(store, key).unwrap_or_else(|| offset_start.clone());
+                let stored = offset_get(store, key);
+                resumed = stored.is_some();
+                let start = stored.unwrap_or_else(|| offset_start.clone());
                 eprintln!("[{}] resuming at OFFSET={start}", ctx.name);
                 run_env.push(("OFFSET".to_string(), start));
             }
@@ -335,22 +394,18 @@ impl Driver for ExecStreamSource {
                 match rx.recv_timeout(Duration::from_millis(250)) {
                     Ok(line) => {
                         if let Some((line, rec)) = skipped.record(ctx, &subject, &line) {
-                            match ctx.publish(&js, &subject, line, None, Kind::Producer).1 {
-                                Ok(_) => {
-                                    // publish-before-commit: advance the offset in
-                                    // MEMORY only after the record is on the bus; the
-                                    // cadence loop (above) writes it to KV. No KV put
-                                    // in the per-record path.
-                                    if offset_store.is_some() {
-                                        if let Some(off) =
-                                            rec.get(&offset_field).and_then(|x| x.as_i64())
-                                        {
-                                            pending = Some((off + 1).to_string());
-                                        }
-                                    }
-                                }
-                                // ctx.publish recorded the failure
-                                Err(_) => {}
+                            let offset = offset_store.as_ref().and_then(|_| rec.get(&offset_field).and_then(|x| x.as_i64()));
+                            let comes_again = resumed || committed.is_some();
+                            if !kept(ctx, &js, &subject, line, offset.map(|o| o.to_string()).as_deref(), comes_again) {
+                                child.stop();
+                                break;
+                            }
+                            // publish-before-commit: advance the offset in
+                            // MEMORY only once the record is on the bus or a
+                            // dead letter; the cadence loop (above) writes it
+                            // to KV. No KV put in the per-record path.
+                            if let Some(offset) = offset {
+                                pending = Some((offset + 1).to_string());
                             }
                         }
                     }
