@@ -398,13 +398,19 @@ fn place(
     })
 }
 
-/// Where the readers of a unit got to. A unit without state reads its
-/// subjects through several consumers, each with a floor of its own: one that
-/// still holds messages of the unit's subjects says where to go on, the lowest
-/// such floor, and the furthest floor when none does.
+/// Where the readers of a unit got to. A subject that a consumer of the unit
+/// has read to the end says nothing; another is read up to the furthest floor
+/// of the consumers that read it. The lowest of those, and the furthest floor
+/// of all when no subject says anything.
 fn got_to(theirs: &[UnitConsumer], wanted: &[String]) -> Option<u64> {
-    let holds = |c: &&UnitConsumer| c.behind && c.filters.iter().any(|f| wanted.contains(f));
-    let lowest = theirs.iter().filter(holds).map(|c| c.floor).min();
+    let of_subject = |subject: &String| {
+        let readers = || theirs.iter().filter(|c| c.filters.contains(subject));
+        match readers().any(|c| !c.behind) {
+            true => None,
+            false => readers().map(|c| c.floor).max(),
+        }
+    };
+    let lowest = wanted.iter().filter_map(of_subject).min();
     lowest.or_else(|| theirs.iter().map(|c| c.floor).max())
 }
 
@@ -616,6 +622,49 @@ fn kept_from(unit: &Attempt, theirs: &[UnitConsumer]) -> Result<Option<u64>, Str
         true => connectors::snapshot_heads(&connectors::open_state_store(&js)?, &handle.spec.name)?,
         false => Vec::new(),
     };
-    let acked = theirs.iter().map(|c| c.floor).filter(|&floor| floor > 0);
+    // what the durables without a holding have read is for the choice of
+    // the consumers to say, subject by subject
+    let acked = theirs.iter().filter(|c| c.holding.is_some()).map(|c| c.floor).filter(|&floor| floor > 0);
     Ok(connectors::furthest_seq(&heads, now).into_iter().chain(acked).max().map(|seq| seq + 1))
+}
+
+#[cfg(test)]
+mod got_to_tests {
+    use super::{got_to, UnitConsumer};
+
+    fn consumer(holding: Option<&str>, filters: &[&str], floor: u64, behind: bool) -> UnitConsumer {
+        UnitConsumer {
+            name: String::new(),
+            holding: holding.map(str::to_string),
+            floor,
+            filters: filters.iter().map(|f| f.to_string()).collect(),
+            behind,
+            held: false,
+            created: None,
+        }
+    }
+
+    #[test]
+    fn a_unit_goes_on_after_the_furthest_reader_of_each_subject() {
+        let wanted = ["vx.a".to_string(), "vx.b".to_string()];
+        let both: &[&str] = &["vx.a", "vx.b"];
+        let rows = [
+            ("two former holdings", vec![consumer(Some("1"), both, 100, true), consumer(Some("2"), both, 500, true)], Some(500)),
+            (
+                "one subject read to the end",
+                vec![consumer(None, &["vx.a"], 300, true), consumer(None, &["vx.b"], 700, false)],
+                Some(300),
+            ),
+            (
+                "a shared durable and a holding's",
+                vec![consumer(None, &["vx.a"], 300, true), consumer(Some("1"), &["vx.a"], 500, true)],
+                Some(500),
+            ),
+            ("all read to the end", vec![consumer(None, &["vx.a"], 12, false), consumer(None, &["vx.b"], 700, false)], Some(700)),
+            ("no consumer", vec![], None),
+        ];
+        for (what, theirs, floor) in rows {
+            assert_eq!(got_to(&theirs, &wanted), floor, "{what}");
+        }
+    }
 }

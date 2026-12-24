@@ -927,7 +927,8 @@ pub(crate) struct UnitConsumer {
     /// It has messages to give out, or gave some that are not acked.
     behind: bool,
     /// A version with state read it, and acked some of what it was given:
-    /// a snapshot of the unit holds what that left in its engine.
+    /// a snapshot of the unit holds what that left in its engine. Never a
+    /// durable of a subject, which a unit without state reads.
     pub(crate) held: bool,
     /// When the server made it.
     created: Option<std::time::SystemTime>,
@@ -950,7 +951,9 @@ pub(crate) fn unit_consumers(all: &[Value], unit: &str, durable: &str) -> Vec<Un
                 floor: bus::consumer_floor(c),
                 filters: bus::filters_of(&c["config"]),
                 behind: c["num_pending"].as_u64().unwrap_or(0) + c["num_ack_pending"].as_u64().unwrap_or(0) > 0,
-                held: of.is_some() && c["ack_floor"]["consumer_seq"].as_u64().is_some_and(|acked| acked > 0),
+                held: of.is_some()
+                    && !vejas_connector::durable::is_of_subject(durable, name)
+                    && c["ack_floor"]["consumer_seq"].as_u64().is_some_and(|acked| acked > 0),
                 created: bus::consumer_created(c),
             })
         })

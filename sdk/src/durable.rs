@@ -88,17 +88,24 @@ struct Choice {
 /// Which consumers read the subjects `wanted`, given those of the unit that
 /// are `there`: its own durable and those of a subject.
 ///
-/// A new one starts after where the unit stands: at the stream's end,
-/// `last_seq`, when one of its consumers has nothing left, else after the
+/// A new one starts after where the unit stands on its subject, by the
+/// consumers that read it, or by all of them when none does: at the stream's
+/// end, `last_seq`, when one of those has nothing left, else after their
 /// furthest ack floor; and no earlier than `start`. A unit that has none
 /// starts at `start`, and its first is its own durable.
 fn choose(durable: &str, wanted: &[String], there: &BTreeMap<String, There>, last_seq: u64, start: Option<u64>) -> Choice {
     let own = there.get(durable).filter(|own| !own.filters.is_empty() && own.filters.iter().all(|f| wanted.contains(f)));
-    let stands = match there.values().any(|c| c.left == 0) {
-        true => Some(last_seq),
-        false => there.values().map(|c| c.floor).max(),
+    let from = |subject: &String| {
+        let mut of: Vec<&There> = there.values().filter(|c| c.filters.contains(subject)).collect();
+        if of.is_empty() {
+            of = there.values().collect();
+        }
+        let stands = match of.iter().any(|c| c.left == 0) {
+            true => Some(last_seq),
+            false => of.iter().map(|c| c.floor).max(),
+        };
+        stands.map(|seq| seq + 1).max(start)
     };
-    let from = stands.map(|seq| seq + 1).max(start);
     let mut choice = Choice::default();
     for subject in wanted {
         let name = if own.is_some_and(|own| own.filters.contains(subject)) {
@@ -109,7 +116,7 @@ fn choose(durable: &str, wanted: &[String], there: &BTreeMap<String, There>, las
                 name
             } else {
                 let name = if there.is_empty() && choice.make.is_empty() { durable.to_string() } else { name };
-                choice.make.push(Make { name: name.clone(), subject: subject.clone(), from });
+                choice.make.push(Make { name: name.clone(), subject: subject.clone(), from: from(subject) });
                 name
             }
         };
@@ -323,6 +330,10 @@ mod tests {
     fn a_unit_reads_what_is_there_and_makes_what_is_not() {
         let (d, a, b) = ("flow_u", of_subject("flow_u", "vx.a"), of_subject("flow_u", "vx.b"));
         let (a, b) = (a.as_str(), b.as_str());
+        let c = of_subject(d, "vx.c");
+        let c = c.as_str();
+        let z = of_subject(d, "vx.z");
+        let z = z.as_str();
         // (there, wanted, start) -> (read, made); the stream ends at 90
         type Row<'a> = (&'a str, Vec<(&'a str, &'a [&'a str], u64, u64)>, &'a [&'a str], Option<u64>, Vec<&'a str>, Vec<Make>);
         let rows: Vec<Row> = vec![
@@ -357,6 +368,30 @@ mod tests {
             ),
             ("no earlier than a rule's snapshot", vec![(d, &["vx.a"], 3, 9)], &["vx.b"], Some(60), vec![b], vec![make(b, "vx.b", Some(60))]),
             ("a durable that reads more is left", vec![(d, &["vx.a", "vx.b"], 3, 9)], &["vx.a"], None, vec![a], vec![make(a, "vx.a", Some(4))]),
+            (
+                "a neighbour that is caught up says nothing of a subject another consumer reads",
+                vec![(d, &["vx.a", "vx.b"], 3, 9), (c, &["vx.c"], 80, 0)],
+                &["vx.a"],
+                None,
+                vec![a],
+                vec![make(a, "vx.a", Some(4))],
+            ),
+            (
+                "a neighbour with some left says nothing of it either",
+                vec![(d, &["vx.a", "vx.b"], 3, 9), (c, &["vx.c"], 80, 1)],
+                &["vx.a"],
+                None,
+                vec![a],
+                vec![make(a, "vx.a", Some(4))],
+            ),
+            (
+                "a subject that none reads goes by all of them",
+                vec![(d, &["vx.a", "vx.b"], 3, 9), (c, &["vx.c"], 80, 0)],
+                &["vx.z"],
+                None,
+                vec![z],
+                vec![make(z, "vx.z", Some(91))],
+            ),
             ("the subject's durable is there", vec![(d, &["vx.a"], 3, 9), (b, &["vx.b"], 7, 9)], &["vx.b"], None, vec![b], vec![]),
             ("back to the first subject", vec![(d, &["vx.a"], 3, 9), (b, &["vx.b"], 7, 9)], &["vx.a"], None, vec![d], vec![]),
             ("its durable removed by hand", vec![(b, &["vx.b"], 7, 9)], &["vx.a", "vx.b"], None, vec![a, b], vec![make(a, "vx.a", Some(8))]),
