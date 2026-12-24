@@ -400,8 +400,8 @@ fn a_refusal_stops_the_run_it_replaces() {
     let _ = fs::remove_dir_all(&root);
 }
 
-/// The watch of the versions starts a unit again for a version newer than the
-/// one it read, and not for what the bucket held before it read.
+/// The watch of the versions starts a unit again for another version than the
+/// one it read, and not for what the bucket held when it read.
 #[test]
 fn a_unit_starts_again_only_for_a_version_it_has_not_read() {
     let handle = Handle {
@@ -418,12 +418,24 @@ fn a_unit_starts_again_only_for_a_version_it_has_not_read() {
         exited: Exited::default(),
         version: Mutex::default(),
     };
-    assert!(!handle.told_of_version(4), "told before it read: it compares as it reads");
-    assert!(!handle.has_read_version(Some(3)), "a newer one was told of: it reads again");
+    // told before the read began: the read sees it
+    assert!(!handle.told_of_version(7));
+    handle.reads_version();
+    assert!(handle.has_read_version(None), "no second read");
+    assert!(!handle.told_of_version(0), "read already");
+    // told of another one during the read: it reads again
+    handle.reads_version();
+    assert!(!handle.told_of_version(4));
+    assert!(!handle.has_read_version(Some(3)));
+    handle.reads_version();
+    assert!(!handle.told_of_version(4), "told during the read: compared as it ends");
     assert!(handle.has_read_version(Some(4)));
-    assert!(!handle.told_of_version(2) && !handle.told_of_version(4), "read already");
+    assert!(!handle.told_of_version(4), "read already");
     assert!(handle.told_of_version(5), "a promote or an eviction since");
-    assert!(handle.has_read_version(Some(5)) && !handle.told_of_version(5));
+    // a bucket made again counts from 1
+    handle.reads_version();
+    assert!(handle.has_read_version(Some(50)));
+    assert!(handle.told_of_version(1));
 }
 
 /// A supervisor's wait on its backoff ends on a stop of its unit.

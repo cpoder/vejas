@@ -58,33 +58,55 @@ pub(crate) struct Handle {
 }
 
 /// The entry of its flow's file in VEJAS_VERSIONS, as a unit and the watch
-/// of the versions know it.
+/// of the versions know it. Two revisions are the same or other, never older
+/// or newer: a bucket made again counts from 1.
 #[derive(Default)]
 pub(crate) struct VersionSeen {
-    /// The revision the unit's last attempt read, 0 where the bucket holds
-    /// none; None until it has read.
+    /// The revision the unit's last read gave, 0 where the bucket holds
+    /// none; None before its first read and during one.
     read: Option<u64>,
-    /// The newest revision the watch told of.
-    told: u64,
+    /// The last revision the watch told of since that read began, while it
+    /// had not ended.
+    told: Option<u64>,
 }
 
 impl Handle {
-    /// The watch of the versions saw the entry at `revision`: true when the
-    /// unit read an older one, and starts again. One that has not read yet
-    /// does not: it compares as it reads ([`Handle::has_read_version`]).
-    pub(crate) fn told_of_version(&self, revision: u64) -> bool {
-        let mut seen = self.version.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        seen.told = seen.told.max(revision);
-        seen.read.is_some_and(|read| revision > read)
+    fn version_seen(&self) -> std::sync::MutexGuard<'_, VersionSeen> {
+        self.version.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// The unit read the entry at `revision`, None where there is none. False
-    /// when the watch has told of a newer one meanwhile: the unit reads again.
+    /// The watch of the versions saw the entry at `revision`: true when the
+    /// unit read another one, and starts again. A unit that reads now, or has
+    /// not yet, compares as its read ends ([`Handle::has_read_version`]).
+    pub(crate) fn told_of_version(&self, revision: u64) -> bool {
+        let mut seen = self.version_seen();
+        match seen.read {
+            Some(read) => revision != read,
+            None => {
+                seen.told = Some(revision);
+                false
+            }
+        }
+    }
+
+    /// A read of the entry begins: what the watch told before it is what it
+    /// reads, or older.
+    pub(crate) fn reads_version(&self) {
+        *self.version_seen() = VersionSeen::default();
+    }
+
+    /// The read gave the entry at `revision`, None where there is none. False
+    /// when the watch told of another one meanwhile: the unit reads again.
+    /// Two changes within one read's time can cost a start that finds nothing
+    /// new.
     pub(crate) fn has_read_version(&self, revision: Option<u64>) -> bool {
-        let mut seen = self.version.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut seen = self.version_seen();
         let read = revision.unwrap_or(0);
+        if seen.told.is_some_and(|told| told != read) {
+            return false;
+        }
         seen.read = Some(read);
-        read >= seen.told
+        true
     }
 }
 
