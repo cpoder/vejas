@@ -7,7 +7,7 @@ pub struct Record {
     pub value: Option<Vec<u8>>,
     /// Vejas patch (ADR-0044): an ordered list in place of a map. Kafka
     /// allows a header name twice, and a map kept the last value only.
-    pub headers: Vec<(String, Vec<u8>)>,
+    pub headers: Vec<(Vec<u8>, Option<Vec<u8>>)>,
     pub timestamp: DateTime<Utc>,
 }
 
@@ -19,7 +19,7 @@ impl Record {
             + self
                 .headers
                 .iter()
-                .map(|(k, v)| k.len() + v.len())
+                .map(|(k, v)| k.len() + v.as_ref().map_or(0, Vec::len))
                 .sum::<usize>()
     }
 }
@@ -42,9 +42,10 @@ mod tests {
         let record = Record {
             key: Some(vec![0; 23]),
             value: Some(vec![0; 45]),
-            headers: vec![("a".to_string(), vec![0; 5]), ("b".to_string(), vec![0; 7])]
-                .into_iter()
-                .collect(),
+            headers: vec![
+                (b"a".to_vec(), Some(vec![0; 5])),
+                (b"b".to_vec(), Some(vec![0; 7])),
+            ],
             timestamp: Utc.timestamp_millis_opt(1337).unwrap(),
         };
 

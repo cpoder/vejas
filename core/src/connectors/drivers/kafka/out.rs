@@ -25,7 +25,10 @@
 //! the partition: its request is tried again, with a pause that doubles from
 //! 200 ms up to 5 s, before the requests after it, and the sink takes no more
 //! messages meanwhile; the sink loop keeps the batch's messages in progress
-//! on the bus. A key's records keep their order within an instance while
+//! on the bus. Past two seconds the hold is seen as any sink's is, and a
+//! person can end it (ADR-0040): a release makes a dead letter of the first
+//! message held, and the batch's others go back to the bus, to come first.
+//! A key's records keep their order within an instance while
 //! it runs: after a crash, what was not written comes back after the ack
 //! wait, behind newer records. Two instances share the subject's messages,
 //! so a key's records may interleave between them.
@@ -66,6 +69,7 @@ use rskafka::client::partition::{Compression, PartitionClient, UnknownTopicHandl
 use rskafka::client::Client;
 use rskafka::record::Record;
 use vejas_connector::envelope::{Carries, Envelope};
+use vejas_connector::hold::{self, Hold, Holder, On, Woken};
 use vejas_connector::trace;
 use vejas_connector::{Failed, Settled, Taken};
 
@@ -96,6 +100,10 @@ const PAUSE_FIRST: Duration = Duration::from_millis(200);
 const PAUSE_MOST: Duration = Duration::from_secs(5);
 /// A hold is said in the log once a minute at most.
 const SAY_EVERY: Duration = Duration::from_secs(60);
+/// How long after its first sending a batch that fails is said to be held, in
+/// the sink's state and on the bus: what the tries in hand of another sink
+/// last. A partition's new leader takes less, most often.
+const HELD_AFTER: Duration = Duration::from_secs(2);
 /// The largest response the client reads: produce and metadata answers.
 const FRAME_BYTES: usize = 8 << 20;
 /// The header that carries the emit's id (point 5).
@@ -118,6 +126,9 @@ impl OutSettings {
         let subject = config.str("SUBJECT").ok_or("SUBJECT required: the subject whose messages go to the topic")?;
         if subject.is_empty() || subject.contains([' ', '\t', '\r', '\n']) || subject.split('.').any(str::is_empty) {
             return Err(format!("SUBJECT {subject:?} is no subject to consume"));
+        }
+        if !hold::holds(config)? {
+            return Err("kafka-out holds its batch while the cluster does not take it, and has no WHEN_DOWN = \"dead-letter\"".into());
         }
         let (compression, compression_name) = match config.str_or("COMPRESSION", "lz4").to_ascii_lowercase().as_str() {
             "none" => (Compression::NoCompression, "none"),
@@ -188,7 +199,10 @@ pub(super) fn run(ctx: &Ctx) -> Result<(), String> {
         metadata_at: Instant::now(),
         said: None,
     };
-    let ran = ctx.consume_batches(&settings.subject, sends, settings.batch, BATCH_BYTES, |taken| writer.deliver(&rt, &alive, taken));
+    let (js, durable, says) = (ctx.jetstream()?, ctx.durable(), format!("[{}]", ctx.name));
+    let ran = ctx.consume_batches(&settings.subject, sends, settings.batch, BATCH_BYTES, |taken, alive| {
+        writer.deliver(&rt, &ctx.holder(&js, &durable, &says, alive), ctx.service(), taken)
+    });
     drop(writer);
     rt.shutdown_timeout(Duration::from_secs(1));
     metrics::kafka(&ctx.name, |k| k.parts = 0);
@@ -288,7 +302,8 @@ impl Writer {
 
     /// One batch to the topic: each message's outcome, in order, and an
     /// error when the unit cannot go on.
-    fn deliver(&mut self, rt: &tokio::runtime::Runtime, alive: &dyn Fn() -> bool, taken: &[Taken]) -> (Vec<Settled>, Result<(), String>) {
+    fn deliver(&mut self, rt: &tokio::runtime::Runtime, holder: &Holder, service: &str, taken: &[Taken]) -> (Vec<Settled>, Result<(), String>) {
+        let alive = holder.alive;
         let left = |n: usize| (0..n).map(|_| Settled::Left).collect::<Vec<_>>();
         if self.metadata_at.elapsed() >= METADATA_EVERY {
             if let Err(e) = self.read_parts(rt, alive) {
@@ -299,7 +314,10 @@ impl Writer {
         if batch.keyless {
             self.turn = self.turn.wrapping_add(1);
         }
+        let began = Instant::now();
         let mut pause = PAUSE_FIRST;
+        let mut hold: Option<Hold> = None;
+        let mut transition = "stopped";
         let ended = loop {
             let producer = Partitions { client: &self.client, topic: &self.topic, compression: self.compression, clients: &self.clients };
             let stopped = rt.block_on(until_stopped(alive, send(&producer, &mut batch.lanes, &batch.records, &batch.untimed)));
@@ -314,26 +332,57 @@ impl Writer {
                 metrics::kafka(&self.name, |k| k.auth_errors += 1);
                 break Err(format!("{} refused the login: {reason}", self.brokers));
             }
-            if stopped || round.held.is_empty() {
+            if stopped {
                 break Ok(());
             }
+            let Some(first) = batch.held() else {
+                transition = "resumed";
+                break Ok(());
+            };
             let held: Vec<String> = round.held.iter().map(|(part, why)| format!("partition {part}: {why}")).collect();
+            let held = held.join("; ");
             self.say(&format!(
-                "holds {} messages, tried again in {} ms, before any other is taken: {}",
+                "holds {} messages, tried again in {} ms, before any other is taken: {held}",
                 batch.unsent(),
-                pause.as_millis(),
-                held.join("; ")
+                pause.as_millis()
             ));
             if round.unknown {
                 if let Err(e) = self.read_parts(rt, alive) {
                     break Err(e);
                 }
             }
-            if !wait(alive, pause) {
-                break Ok(());
+            let on = On { subject: taken[first].subject.to_string(), stream_seq: taken[first].stream_seq, trace: taken[first].trace.clone() };
+            let hold = match &mut hold {
+                None => hold.insert(Hold::of(holder, Some(service), &held, None, on)),
+                Some(hold) => {
+                    hold.state.tries += 1;
+                    hold.state.probes += u64::from(hold.said());
+                    hold.state.last_error = held.clone();
+                    hold.state.on = on;
+                    hold
+                }
+            };
+            if !hold.said() && began.elapsed() >= HELD_AFTER {
+                hold.say();
+            }
+            if hold.said() {
+                hold.show(pause, batch.unsent().saturating_sub(1) as u64);
+            }
+            match hold.wait(pause, &mut |_| false) {
+                Woken::Stop => break Ok(()),
+                Woken::Release => {
+                    // the others go back to the bus, to come first
+                    batch.released = Some((first, held));
+                    transition = "released";
+                    break Ok(());
+                }
+                Woken::Due | Woken::ProbeNow => {}
             }
             pause = (pause * 2).min(PAUSE_MOST);
         };
+        if let Some(mut hold) = hold {
+            hold.over(transition);
+        }
         (batch.outcomes(&self.topic), ended)
     }
 }
@@ -352,18 +401,6 @@ async fn until_stopped(alive: &dyn Fn() -> bool, work: impl Future<Output = ()>)
             }
         }
     }
-}
-
-/// Wait `pause`, looking at the unit every 50 ms: false when it stopped.
-fn wait(alive: &dyn Fn() -> bool, pause: Duration) -> bool {
-    let until = Instant::now() + pause;
-    while Instant::now() < until {
-        if !alive() {
-            return false;
-        }
-        std::thread::sleep(Duration::from_millis(50).min(until - Instant::now()));
-    }
-    alive()
 }
 
 // ───────────────────────── the mapping ─────────────────────────
@@ -404,6 +441,11 @@ pub(super) fn partition_for_key(key: &[u8], parts: u32) -> i32 {
     ((murmur2(key) & 0x7fff_ffff) as u32 % parts.max(1)) as i32
 }
 
+/// A header as a record carries it: the sink writes none with a null value.
+fn header(name: &str, value: &str) -> (Vec<u8>, Option<Vec<u8>>) {
+    (name.as_bytes().to_vec(), Some(value.as_bytes().to_vec()))
+}
+
 /// A message as a Kafka record (point 5): the payload as the value, the key
 /// as the key, the headers in order, the time as the timestamp, or the time
 /// of the produce when it has none (true then), the emit's id in
@@ -425,14 +467,14 @@ pub(super) fn record_of(
         }
         Some(ms) => (DateTime::from_timestamp_millis(ms).ok_or_else(|| format!("the message's time {ms} is no time a Kafka record can carry"))?, false),
     };
-    let mut headers: Vec<(String, Vec<u8>)> = Vec::with_capacity(own.len() + 3);
-    headers.extend(own.iter().map(|(name, value)| (name.clone(), value.as_bytes().to_vec())));
+    let mut headers: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec::with_capacity(own.len() + 3);
+    headers.extend(own.iter().map(|(name, value)| header(name, value)));
     if let Some(id) = &envelope.id {
-        headers.push((EMIT_ID.to_string(), id.as_bytes().to_vec()));
+        headers.push(header(EMIT_ID, id));
     }
-    headers.push(("traceparent".to_string(), trace.traceparent().into_bytes()));
+    headers.push(header("traceparent", &trace.traceparent()));
     if let Some(state) = &trace.state {
-        headers.push(("tracestate".to_string(), state.as_bytes().to_vec()));
+        headers.push(header("tracestate", state));
     }
     let record = Record { key: envelope.key.as_ref().map(|k| k.as_bytes().to_vec()), value: Some(data.to_vec()), headers, timestamp };
     Ok((record, untimed))
@@ -642,6 +684,8 @@ pub(super) struct Batch {
     sizes: Vec<usize>,
     /// The batch has keyless messages, put on the turn's partition.
     pub keyless: bool,
+    /// The message a person let go of, and why it was held.
+    pub released: Option<(usize, String)>,
 }
 
 /// What one sending of a batch's lanes came to.
@@ -671,6 +715,7 @@ impl Batch {
             untimed: vec![false; n],
             sizes: vec![0; n],
             keyless: false,
+            released: None,
         };
         let keyless_part = (turn % u64::from(parts.max(1))) as i32;
         let mut lanes: BTreeMap<i32, (Lane, usize)> = BTreeMap::new();
@@ -742,18 +787,26 @@ impl Batch {
         round
     }
 
+    /// The message the batch holds on: the first of those a partition holds.
+    pub fn held(&self) -> Option<usize> {
+        self.lanes.iter().filter(|lane| lane.held.is_some()).filter_map(|lane| lane.queue.front()?.first().copied()).min()
+    }
+
     /// The messages not settled yet.
     pub fn unsent(&self) -> usize {
         self.done.iter().filter(|d| d.is_none()).count()
     }
 
     /// Each message's outcome: written, with its partition and offset for
-    /// its hop; refused for good, a dead letter; else left to the bus.
-    pub fn outcomes(self, topic: &str) -> Vec<Settled> {
+    /// its hop; refused for good, or released, a dead letter; else left to
+    /// the bus.
+    pub fn outcomes(mut self, topic: &str) -> Vec<Settled> {
+        let released = self.released.take();
         self.done
             .into_iter()
             .zip(self.untimed)
-            .map(|(done, untimed)| match done {
+            .enumerate()
+            .map(|(i, (done, untimed))| match done {
                 Some(Ok((part, offset))) => {
                     let mut answer = format!("{topic}/{part}@{offset}");
                     if untimed {
@@ -762,7 +815,10 @@ impl Batch {
                     Settled::Sent(Some(answer))
                 }
                 Some(Err(why)) => Settled::Failed(Failed::Lasting(why)),
-                None => Settled::Left,
+                None => match &released {
+                    Some((held, why)) if *held == i => Settled::Released(why.clone()),
+                    _ => Settled::Left,
+                },
             })
             .collect()
     }
@@ -793,6 +849,8 @@ mod tests {
             config: Config(m),
             running: Default::default(),
             host: crate::connectors::host(),
+            acts: Default::default(),
+            health: None,
         }
     }
 
@@ -864,7 +922,7 @@ mod tests {
         assert_eq!(record.value.as_deref(), Some(&b"{\"n\":1}"[..]));
         assert_eq!(record.key.as_deref(), Some(&b"k-1"[..]));
         assert_eq!(record.timestamp.timestamp_millis(), 1_764_000_000_123);
-        let headers: Vec<(&str, &str)> = record.headers.iter().map(|(n, v)| (n.as_str(), std::str::from_utf8(v).unwrap())).collect();
+        let headers: Vec<(&str, &str)> = record.headers.iter().map(|(n, v)| (std::str::from_utf8(n).unwrap(), std::str::from_utf8(v.as_deref().unwrap()).unwrap())).collect();
         assert_eq!(
             headers,
             [
@@ -882,7 +940,7 @@ mod tests {
         let (record, untimed) = record_of(b"", &Envelope::default(), &[], &bare, now).unwrap();
         assert!(untimed);
         assert_eq!((record.key, record.value.as_deref(), record.timestamp), (None, Some(&b""[..]), now));
-        let names: Vec<&str> = record.headers.iter().map(|(n, _)| n.as_str()).collect();
+        let names: Vec<&str> = record.headers.iter().map(|(n, _)| std::str::from_utf8(n).unwrap()).collect();
         assert_eq!(names, ["traceparent"]);
         // a time no record can carry
         let before = Envelope { time: Some(-5), ..Envelope::default() };
@@ -1003,7 +1061,7 @@ mod tests {
     }
 
     fn batch_of(envelopes: &[Envelope], data: &[Vec<u8>], trace: &trace::Context, parts: u32, turn: u64) -> Batch {
-        let taken: Vec<Taken> = envelopes.iter().zip(data).map(|(e, d)| Taken { data: d, envelope: e, headers: &e.headers, trace }).collect();
+        let taken: Vec<Taken> = envelopes.iter().zip(data).map(|(e, d)| Taken { data: d, subject: "vx.orders.out", stream_seq: None, envelope: e, headers: &e.headers, trace }).collect();
         Batch::of(&taken, DateTime::from_timestamp_millis(5_000).unwrap(), parts, turn)
     }
 

@@ -1,6 +1,7 @@
 //! Pull rounds: how long a consumer waits and fetches, and subject matching for
 //! pull consumers over several subjects.
 
+use std::collections::{HashSet, VecDeque};
 use std::time::Duration;
 
 use crate::bus;
@@ -19,6 +20,69 @@ pub fn ack_wait() -> Duration {
         .filter(|&s| s > 0.0)
         .map(|s| Duration::from_secs_f64(s.max(1.0)))
         .unwrap_or_default()
+}
+
+/// A message as a loop tells one from another: its stream sequence, and when
+/// the stream stored it, as its delivery says. A stream deleted and made
+/// again under the same name gives its sequences to other messages, stored at
+/// other times (ADR-0015, Amendment E).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct MessageMark {
+    pub seq: u64,
+    pub stored: Option<i64>,
+}
+
+impl MessageMark {
+    pub fn of(msg: &bus::Message) -> Self {
+        MessageMark::in_delivery(msg.delivery().as_ref())
+    }
+
+    pub fn in_delivery(delivery: Option<&bus::Delivery>) -> Self {
+        delivery.map_or_else(MessageMark::default, |d| MessageMark { seq: d.stream_seq, stored: d.stored })
+    }
+}
+
+/// The messages a flow's or a sink's loop settled last, acked after a run, a
+/// delivery or a dead letter, by stream sequence and the time the stream
+/// stored them ([`MessageMark`]). A message whose `ack_wait` ran out before
+/// its ack was taken is delivered again although it is done; the loop acks
+/// that copy instead of working on it a second time. The copy comes in the
+/// next round or the one after: the last [`Settled::KEPT`] are remembered.
+///
+/// The stored time tells those copies from the messages of a stream deleted
+/// and made again under the same name, with the unit's durable, which take
+/// the same sequences. The attempt hears of the deletion only from a pull
+/// that waits as the consumer goes, and a unit whose work takes long has none
+/// waiting then: it reads the new stream in the same attempt.
+#[derive(Default)]
+pub struct Settled {
+    marks: HashSet<MessageMark>,
+    order: VecDeque<MessageMark>,
+}
+
+impl Settled {
+    pub const KEPT: usize = 4 * bus::PULL_BATCH;
+
+    pub fn add(&mut self, msg: &bus::Message) {
+        if msg.delivery().is_some() {
+            self.keep(MessageMark::of(msg));
+        }
+    }
+
+    pub fn keep(&mut self, mark: MessageMark) {
+        if self.marks.insert(mark) {
+            self.order.push_back(mark);
+        }
+        if self.order.len() > Self::KEPT {
+            if let Some(oldest) = self.order.pop_front() {
+                self.marks.remove(&oldest);
+            }
+        }
+    }
+
+    pub fn holds(&self, mark: MessageMark) -> bool {
+        self.marks.contains(&mark)
+    }
 }
 
 /// One whole pull round, collected: for one-off scans (replay hydration, the

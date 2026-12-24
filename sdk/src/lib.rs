@@ -10,15 +10,34 @@
 //! What a driver does on the bus goes through the services here, so that
 //! every connector behaves alike: [`Ctx::publish`] opens the trace of what a
 //! source lets in, or continues the caller's; [`Ctx::consume`] is the sink
-//! loop (ack, retries, the dead-letter queue, one hop per delivery);
-//! [`offsets`] keeps where a source stopped; [`dlq`] parks what cannot be
-//! delivered; [`lease`] decides which instance runs a unit, or which part of
-//! it.
+//! loop (ack, tries, the hold while a system is down, the dead-letter queue,
+//! one hop per message); [`offsets`] keeps where a source stopped; [`dlq`]
+//! parks what cannot be delivered; [`lease`] decides which instance runs a
+//! unit, or which part of it.
+//!
+//! # What a sink says of a message
+//!
+//! A sink's handler does the side effect for one message, and returns `Ok`
+//! or a [`Failed`], which says whose fault it is as far as the driver can
+//! tell. The loop does the rest ([`Ctx::consume`]):
+//!
+//! - `Ok`: the system took the message, whatever could be read of its answer.
+//! - [`Failed::Down`]: the system takes no message now: no connection, no
+//!   answer in time, an answer that says so. The sink holds. An error given
+//!   as a text is this one.
+//! - [`Failed::Answered`]: the system answered an error that does not say
+//!   whose fault it is. The message after it tells.
+//! - [`Failed::Lasting`]: the message can never pass. It is a dead letter.
+//!
+//! A driver that cannot tell says `Down`: nothing is lost, and a person sees
+//! the hold. One that says `Lasting` of a system's trouble sends good
+//! messages to the dead-letter queue. A handler bounds every call it makes.
 
 pub mod bus;
 pub mod clock;
 pub mod dlq;
 pub mod envelope;
+pub mod hold;
 pub mod lease;
 pub mod offsets;
 pub mod pull;
@@ -30,6 +49,7 @@ mod sink;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value};
 
@@ -46,6 +66,12 @@ pub static RUNNING: AtomicBool = AtomicBool::new(true);
 /// the retry mechanism, not an infinite loop for poison messages.
 pub const MAX_DELIVERIES: i64 = 5;
 
+/// The whole number a setting writes: a number, or a text of one, as
+/// `secret()` and an f-string give it, with spaces around or not.
+pub fn number(value: &Value) -> Option<u64> {
+    value.as_u64().or_else(|| value.as_str()?.trim().parse().ok())
+}
+
 /// A connector instance's config: the UPPERCASE literals of its manifest.
 #[derive(Clone, Default)]
 pub struct Config(pub Map<String, Value>);
@@ -58,7 +84,17 @@ impl Config {
         self.str(key).unwrap_or_else(|| default.to_string())
     }
     pub fn u64_or(&self, key: &str, default: u64) -> u64 {
-        self.0.get(key).and_then(|v| v.as_u64()).unwrap_or(default)
+        self.0.get(key).and_then(number).unwrap_or(default)
+    }
+    /// A whole number, `least` or more: `default` when the setting is absent
+    /// or null, an error for anything else.
+    pub fn whole(&self, key: &str, default: u64, least: u64) -> Result<u64, String> {
+        match self.0.get(key) {
+            None | Some(Value::Null) => Ok(default),
+            Some(value) => number(value)
+                .filter(|n| *n >= least)
+                .ok_or_else(|| format!("{key} is a whole number, {least} or more, not {value}")),
+        }
     }
     pub fn value(&self, key: &str) -> Option<Value> {
         self.0.get(key).cloned()
@@ -107,12 +143,29 @@ pub struct Ctx {
     pub config: Config,
     pub running: Arc<AtomicBool>,
     pub host: Arc<dyn Host>,
+    /// What a person asks of a sink that holds ([`hold::Acts`]).
+    pub acts: Arc<hold::Acts>,
+    /// What a sink that holds asks before it tries again (`HEALTH_URL`).
+    pub health: Option<hold::Health>,
 }
 
 impl Ctx {
-    /// Should the driver keep running? It returns once this is false.
+    /// Should the driver keep running? It returns once this is false: its
+    /// unit is to stop, or the process, which its unit hears a moment later.
     pub fn alive(&self) -> bool {
-        self.running.load(Ordering::SeqCst)
+        self.running.load(Ordering::SeqCst) && RUNNING.load(Ordering::SeqCst)
+    }
+    /// Wait `pause`: false when the driver is to stop meanwhile.
+    pub fn pause(&self, pause: Duration) -> bool {
+        let until = Instant::now() + pause;
+        while self.alive() {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return true;
+            }
+            std::thread::sleep(left.min(Duration::from_millis(100)));
+        }
+        false
     }
     /// The bus, with the stream that holds this instance's subjects.
     pub fn jetstream(&self) -> Result<bus::JetStream, String> {
@@ -182,6 +235,17 @@ mod tests {
         // non-string values are ignored, string ones pass through
         assert_eq!(cfg.headers(), vec![("Authorization".to_string(), "Bearer x".to_string())]);
         assert!(Config::default().headers().is_empty());
+    }
+
+    #[test]
+    fn a_number_may_be_written_as_a_text_and_nothing_else_is_one() {
+        let cfg = |v: Value| Config(v.as_object().cloned().unwrap());
+        let c = cfg(json!({"A": " 9 ", "B": "ten", "C": 0, "D": null, "E": -1, "F": 1.5, "G": 7}));
+        assert_eq!(["A", "B", "G", "H"].map(|key| c.u64_or(key, 3)), [9, 3, 7, 3]);
+        assert_eq!(["A", "C", "D", "H"].map(|key| c.whole(key, 3, 0)), [Ok(9), Ok(0), Ok(3), Ok(3)]);
+        assert_eq!(c.whole("C", 3, 1), Err("C is a whole number, 1 or more, not 0".into()));
+        assert_eq!(c.whole("B", 3, 0), Err("B is a whole number, 0 or more, not \"ten\"".into()));
+        assert!(c.whole("E", 3, 0).is_err() && c.whole("F", 3, 0).is_err());
     }
 
     /// A number that was computed, an average for one, has up to 17 digits:

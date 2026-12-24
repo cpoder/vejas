@@ -374,7 +374,7 @@
   a.it.link b { font-weight: 600; }
   a.it.link > svg.sep { margin-left: auto; color: var(--ink3); width: 16px; height: 16px; }
   a.it.link .dot, .sec-row .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--ok); flex: none; }
-  a.it.link .dot.off { background: var(--ink3); } a.it.link .dot.bad, .sec-row .dot.bad { background: var(--err); }
+  a.it.link .dot.off, .sec-row .dot.off { background: var(--ink3); } a.it.link .dot.bad, .sec-row .dot.bad { background: var(--err); }
   .sec-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 6px 18px; padding: 12px 18px; align-items: center; }
   .sec-row .ref { display: flex; align-items: center; gap: 8px; }
   .sec-row .acts { display: flex; gap: 6px; align-items: center; }
@@ -855,12 +855,31 @@ function stateOf(file) {
   const s = String(st.status || '');
   // a running unit keeps the last error it met since it started (a message it failed on)
   if (s.startsWith('running')) return {cls: 'ok', label: 'Running', since: st.last_error};
-  return {cls: st.last_error ? 'bad' : 'off', label: s ? s[0].toUpperCase() + s.slice(1) : 'Not running', error: st.last_error, wait: st.waiting};
+  return {cls: st.last_error ? 'bad' : 'off', label: s ? s[0].toUpperCase() + s.slice(1) : 'Not running', error: st.last_error, wait: st.waiting, hold: st.hold, name: st.name};
 }
 const stateHtml = st => `<span class="state ${st.cls}"><span class="dot"></span>${esc(st.label)}</span>`;
 // a unit started takes nothing until the run it replaces has ended
 const waitHtml = st => st.wait ? `<p class="note">Waiting since <b class="num">${clock(st.wait.since)}</b>: ${esc(st.wait.reason)}.</p>` : '';
+// how a secret reads in /secrets: a store that gives no answer is not a
+// missing value, since the value read last stands
+const secretState = s => !s || s.status === 'missing' ? {dot: 'bad', cls: 'bad', word: 'missing', why: (s && s.error) || ''}
+  : s.status === 'unreadable' ? {dot: 'off', cls: 'bad', word: 'store not answering', why: s.error || ''}
+  : {dot: '', cls: 'muted', word: 'resolves', why: ''};
 const callout = msg => `<div class="callout">${icon('alert')}<p>${esc(msg)}</p></div>`;
+// what stopped a unit, or what it holds a message for: a system that is down, or a person (ADR-0040)
+function errorHtml(st) {
+  const h = st.hold;
+  // a unit that waits says why, whatever it holds
+  const waits = st.label === 'Waiting' && st.error ? callout(`It waits: ${st.error}`) : '';
+  if (!h) return waits || (st.error ? callout(`It stopped on an error: ${st.error}`) : '');
+  const on = `${h.stream_seq ? `message <b class="num">${esc(h.stream_seq)}</b> of ` : 'a message of '}<span class="subject">${esc(h.subject)}</span>`;
+  const behind = h.behind ? `, with ${plural(h.behind, 'message')} behind it` : '';
+  const next = h.next_probe_at ? `It tries again at <b class="num">${clock(h.next_probe_at)}</b>` : 'It waits for a person';
+  // a sink's system has no name but the sink's
+  const system = st.name === 'connector:' + h.service ? 'its system' : h.service;
+  return waits + callout(`Held since ${clock(h.since)}${system ? `, while ${system} is down` : ''}: ${h.last_error}`)
+    + `<p class="note">It keeps ${on}${behind}. ${next}.</p>`;
+}
 
 // NATS subject patterns: `*` is one token, `>` the rest.
 function matches(pattern, subject) {
@@ -966,7 +985,7 @@ function renderRail() {
   }).join('') || '<p class="none">No flow yet.</p>');
   $('#n-connectors').textContent = (S.graph.connectors || []).length || '';
   $('#n-services').textContent = (S.graph.services || []).length || '';
-  const missing = ((S.secrets && S.secrets.secrets) || []).filter(s => s.status !== 'ok').length;
+  const missing = ((S.secrets && S.secrets.secrets) || []).filter(s => s.status === 'missing').length;
   const ns = $('#n-secrets');
   ns.textContent = missing ? `${missing} missing` : '';
   ns.className = missing ? 'pill' : 'meta';
@@ -1339,8 +1358,7 @@ async function pageFlow(view, r, hooks) {
   let html = `<div class="head"><h1>${esc(shortName(f.name))}</h1>${stateHtml(st)}${f.pkg && f.pkg !== 'default' ? `<span class="tag">package ${esc(f.pkg)}</span>` : ''}
     <div class="actions"><button class="btn" type="button" data-act="open-code">${icon('code')}Open the code</button></div></div>
     <p class="lede" id="flow-lede">${flowLede(f)}</p>`;
-  if (st.error) html += callout(`It stopped on an error: ${st.error}`);
-  html += waitHtml(st);
+  html += errorHtml(st) + waitHtml(st);
   if (preview && preview.error) html += callout(`With the sample event, it fails: ${preview.error}`);
   if (f.lang !== 'vjs') {
     html += `<p class="lede">This flow is not written in VejasScript: the panel shows its values, not its path.</p>`;
@@ -1900,17 +1918,16 @@ async function pageConnector(view, r, hooks) {
   let html = `<div class="head"><h1>${esc(c.name)}</h1>${stateHtml(st)}<span class="tag">${esc(driverWord(c))}</span>
     <div class="actions"><button class="btn" type="button" data-act="open-code">${icon('code')}Open the code</button></div></div>
     <p class="lede">It uses the driver <code>${esc(c.driver)}</code>${dir ? ` and ${dir}` : ''}.${ties}${evs.length ? ` Latest event at <b class="num">${clock(Math.max(...evs.map(e => e.ts || 0)))}</b>.` : ''}</p>`;
-  if (st.error) html += callout(`It stopped on an error: ${st.error}`);
-  else if (st.since) html += `<p class="note">The last error it met since it started: ${esc(trunc(st.since, 300))}</p>`;
-  html += waitHtml(st);
+  html += errorHtml(st) + waitHtml(st);
+  if (st.since) html += `<p class="note">The last error it met since it started: ${esc(trunc(st.since, 300))}</p>`;
   html += valuesSections(ctx, {});
   if (!Object.keys(ctx.entries).length) html += `<section class="section"><h2>Settings</h2><p>It has no setting.</p></section>`;
   const refs = c.secret_refs || [];
   if (refs.length) {
     const status = ref => ((S.secrets && S.secrets.secrets) || []).find(s => s.ref === ref);
     html += `<section class="section"><h2>Secrets it uses</h2><p>Values are write-only. <a href="#/secrets">Set or rotate them in Secrets.</a></p><div class="list">${refs.map(x => {
-      const s = status(x.ref), ok = s && s.status === 'ok';
-      return `<div class="it sec-row"><div class="ref"><span class="dot ${ok ? '' : 'bad'}"></span><code>${esc(x.ref)}</code><span class="muted">as ${esc(x.var)}</span></div><span class="${ok ? 'muted' : 'bad'}">${ok ? 'resolves' : 'missing'}</span></div>`;
+      const st = secretState(status(x.ref));
+      return `<div class="it sec-row"><div class="ref"><span class="dot ${st.dot}"></span><code>${esc(x.ref)}</code><span class="muted">as ${esc(x.var)}</span></div><span class="${st.cls}" title="${esc(st.why)}">${st.word}</span></div>`;
     }).join('')}</div></section>`;
   }
   html += `<section class="section"><h2>Test</h2><p>Checks that the connector can reach the other system with its current settings.</p>
@@ -2446,11 +2463,12 @@ async function pageSecrets(view) {
     <p class="lede">The credentials flows and connectors use, by reference. A value is write-only: it is never shown, here or anywhere.</p>
     ${d.error ? callout(d.error) : ''}
     ${list.length ? `<div class="list">${list.map(s => {
-      const ok = s.status === 'ok', users = s.used_by || [];
+      const st = secretState(s), ok = s.status !== 'missing', users = s.used_by || [];
       const act = d.writable
         ? `<input type="password" autocomplete="new-password" aria-label="New value for ${esc(s.ref)}" placeholder="${ok ? 'New value, to rotate' : 'Paste the value'}" data-ref="${esc(s.ref)}"><button class="btn small" type="button" data-act="secret-set">Set</button>`
         : '<span class="muted">Read-only store</span>';
-      return `<div class="it sec-row"><div><div class="ref"><span class="dot ${ok ? '' : 'bad'}"></span><code>${esc(s.ref)}</code><span class="${ok ? 'muted' : 'bad'}">${ok ? 'resolves' : 'missing'}</span>${s.rotation_requested ? '<span class="tag" title="The operator asked for a rotation: paste the new value.">rotation requested</span>' : ''}</div>
+      return `<div class="it sec-row"><div><div class="ref"><span class="dot ${st.dot}"></span><code>${esc(s.ref)}</code><span class="${st.cls}">${st.word}</span>${s.rotation_requested ? '<span class="tag" title="The operator asked for a rotation: paste the new value.">rotation requested</span>' : ''}</div>
+        ${st.why ? `<div class="muted">${esc(st.why)}</div>` : ''}
         <div class="muted" title="${esc(users.join('\n'))}">Used by ${users.length ? esc(users.map(baseName).join(', ')) : 'nothing'}</div></div><div class="acts">${act}</div></div>`;
     }).join('')}</div><p class="muted">Stored in ${esc(d.backend || 'the default store')}. Setting a value restarts the units that use it.</p>`
       : '<div class="empty"><p>No flow or connector references a secret.</p></div>'}`;

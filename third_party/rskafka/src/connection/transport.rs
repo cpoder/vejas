@@ -156,12 +156,8 @@ impl Transport {
     async fn wrap_tls(tcp_stream: TcpStream, broker: &str, tls_config: TlsConfig) -> Result<Self> {
         match tls_config {
             Some(config) => {
-                // Strip port if any
-                let host = broker
-                    .split(':')
-                    .next()
-                    .ok_or_else(|| Error::InvalidHostPort(broker.to_owned()))?
-                    .to_owned();
+                // Vejas patch (ADR-0044): the address may be an IPv6 one
+                let host = server_host(broker).to_owned();
                 let server_name = rustls::pki_types::ServerName::try_from(host)?;
 
                 let connector = TlsConnector::from(config);
@@ -181,5 +177,35 @@ impl Transport {
         _tls_config: TlsConfig,
     ) -> Result<Self> {
         Ok(Self::Plain { inner: tcp_stream })
+    }
+}
+
+/// Vejas patch (ADR-0044): the server's name in a broker's `host:port`: what
+/// comes before the last colon, without the brackets of an IPv6 address. A
+/// broker given by the cluster's metadata has none: `::1:9093`.
+#[cfg(feature = "transport-tls")]
+fn server_host(broker: &str) -> &str {
+    let host = broker.rsplit_once(':').map_or(broker, |(host, _port)| host);
+    host.strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host)
+}
+
+#[cfg(all(test, feature = "transport-tls"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_server_name_is_the_address_without_its_port_and_brackets() {
+        for (broker, host) in [
+            ("broker:9092", "broker"),
+            ("10.0.0.1:9092", "10.0.0.1"),
+            ("[::1]:9093", "::1"),
+            ("::1:9093", "::1"),
+            ("broker", "broker"),
+        ] {
+            assert_eq!(server_host(broker), host, "{broker}");
+            assert!(rustls::pki_types::ServerName::try_from(host).is_ok());
+        }
     }
 }

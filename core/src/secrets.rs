@@ -20,6 +20,8 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
 
 use serde_json::Value;
 
+mod table;
+
 /// The single definition of "credential-shaped key name" (case-insensitive
 /// regex source). It has two enforcement points that MUST agree: the panel masks
 /// any input whose key matches (so a secret is never shown in the clear), and the
@@ -159,6 +161,9 @@ pub struct Missing {
 /// the value was in place, the set standing all the same.
 pub type SetNote = Option<String>;
 
+/// The secrets file as the kernel gives it: when it moves, it is read at once.
+pub type Stamp = (i64, i64, u64, u64);
+
 pub trait SecretStore: Send + Sync {
     fn kind(&self) -> &'static str;
     fn get(&self, reference: &str) -> Result<String, String>;
@@ -174,6 +179,43 @@ pub trait SecretStore: Send + Sync {
     /// synced), comes with a note that says so.
     fn set(&self, _reference: &str, _value: &str) -> Result<SetNote, String> {
         Err(format!("the {} secret backend is read-only", self.kind()))
+    }
+    /// The secrets file as it stands, for the store that is one.
+    fn stamp(&self) -> Option<Stamp> {
+        None
+    }
+    /// The environment variable a reference is read from, for the store that
+    /// reads them.
+    fn variable(&self, _reference: &str) -> Option<String> {
+        None
+    }
+    /// What one read of the store answers for this reference and its
+    /// neighbours: the reference itself, or the path for Vault.
+    fn shared<'a>(&self, reference: &'a str) -> &'a str {
+        reference
+    }
+    fn read_many(&self, references: &[&str]) -> Vec<Result<String, Missing>> {
+        references.iter().map(|reference| self.read(reference)).collect()
+    }
+    /// Why the last value of a reference stands: its store gives no answer.
+    fn standing(&self, _reference: &str) -> Option<String> {
+        None
+    }
+}
+
+/// `ok`, `missing` or `unreadable`, and why for the last two: what `/secrets`
+/// says of a reference. Never the value.
+pub fn status(store: &dyn SecretStore, reference: &str) -> (&'static str, Option<String>) {
+    // a store known not to answer is not asked again by a look at the list
+    if let Some(why) = store.standing(reference) {
+        return ("unreadable", Some(why));
+    }
+    let read = store.read(reference);
+    match (store.standing(reference), read) {
+        (Some(why), _) => ("unreadable", Some(why)),
+        (None, Ok(_)) => ("ok", None),
+        (None, Err(missing)) if missing.later => ("unreadable", Some(missing.error)),
+        (None, Err(missing)) => ("missing", Some(missing.error)),
     }
 }
 
@@ -205,23 +247,64 @@ impl SecretStore for RedactedStore {
 }
 
 /// The store the runtime uses, selected at startup: Vault if configured, else
-/// the writable file backend if configured, else the dev env backend. Every
-/// value it hands out or takes in is remembered, so the trace record can take
-/// it back out of what it writes (ADR-0034).
+/// the writable file backend if configured, else the dev env backend. There is
+/// one for the process, behind the table of its values (`table`), and one
+/// thread that reads them again. Every value the table takes is remembered, so
+/// the trace record can take it back out of what it writes (ADR-0034).
 pub fn default_store() -> Arc<dyn SecretStore> {
-    let store: Arc<dyn SecretStore> =
-        if std::env::var("VAULT_ADDR").map(|v| !v.is_empty()).unwrap_or(false) {
-            Arc::new(VaultStore::from_env())
-        } else if let Ok(path) = std::env::var("VEJAS_SECRETS_FILE") {
-            if !path.is_empty() {
-                Arc::new(FileStore::new(path.into()))
+    table().clone()
+}
+
+fn table() -> &'static Arc<table::Table> {
+    static TABLE: OnceLock<Arc<table::Table>> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        let store: Arc<dyn SecretStore> =
+            if std::env::var("VAULT_ADDR").map(|v| !v.is_empty()).unwrap_or(false) {
+                Arc::new(VaultStore::from_env())
+            } else if let Ok(path) = std::env::var("VEJAS_SECRETS_FILE") {
+                if !path.is_empty() {
+                    Arc::new(FileStore::new(path.into()))
+                } else {
+                    Arc::new(EnvStore)
+                }
             } else {
                 Arc::new(EnvStore)
-            }
-        } else {
-            Arc::new(EnvStore)
-        };
-    Arc::new(Remembered(store))
+            };
+        let table = Arc::new(table::Table::new(store));
+        let read_again = table.clone();
+        // one thread for the process, so that no run waits for a refresh
+        std::thread::Builder::new()
+            .name("secrets".into())
+            .spawn(move || loop {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                let turn = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let on_change = ON_CHANGE.get();
+                    let changed = read_again.turn(std::time::Instant::now(), on_change.is_some());
+                    if let Some(on_change) = on_change.filter(|_| !changed.is_empty()) {
+                        on_change(&changed);
+                    }
+                }));
+                if turn.is_err() {
+                    eprintln!("[vejas] secrets: a read of the store failed; the next turn tries again");
+                }
+            })
+            .expect("the secrets thread starts");
+        table
+    })
+}
+
+type OnChange = Box<dyn Fn(&[String]) + Send + Sync>;
+static ON_CHANGE: OnceLock<OnChange> = OnceLock::new();
+
+/// What to do when values changed in the store: the runtime restarts the units
+/// that read them at their start.
+pub fn on_change(act: impl Fn(&[String]) + Send + Sync + 'static) {
+    let _ = ON_CHANGE.set(Box::new(act));
+}
+
+/// The references the workspace's files name, at load and at each reload.
+pub fn declare(references: impl Iterator<Item = String>) {
+    table().declare(references.collect());
 }
 
 /// The values the stores of this process have handed out, each with the last
@@ -438,27 +521,19 @@ pub fn handed_out_generation() -> u64 {
     HANDED_OUT_GENERATION.load(Ordering::Relaxed)
 }
 
-/// A store whose values are remembered on their way through.
-struct Remembered(Arc<dyn SecretStore>);
-
-impl SecretStore for Remembered {
-    fn kind(&self) -> &'static str {
-        self.0.kind()
-    }
-    fn get(&self, reference: &str) -> Result<String, String> {
-        let value = self.0.get(reference)?;
-        remember(&value);
-        Ok(value)
-    }
-    fn read(&self, reference: &str) -> Result<String, Missing> {
-        let value = self.0.read(reference)?;
-        remember(&value);
-        Ok(value)
-    }
-    fn set(&self, reference: &str, value: &str) -> Result<SetNote, String> {
-        let note = self.0.set(reference, value)?;
-        remember(value);
-        Ok(note)
+/// What a store that keeps JSON holds at a key: a text as it is, a number or
+/// a boolean as its text. Empty is missing (`absent`); an object, a list or
+/// null is an error that names what holds it.
+fn held_text(held: Option<&Value>, at: impl Fn() -> String, absent: impl Fn() -> String) -> Result<String, Missing> {
+    let not_a_text = |what: &str| Err(Missing { error: format!("{} is {what}, not a text", at()), later: false });
+    match held {
+        Some(Value::String(text)) if !text.is_empty() => Ok(text.clone()),
+        Some(Value::Number(number)) => Ok(number.to_string()),
+        Some(Value::Bool(boolean)) => Ok(boolean.to_string()),
+        Some(Value::Object(_)) => not_a_text("an object"),
+        Some(Value::Array(_)) => not_a_text("a list"),
+        Some(Value::Null) => not_a_text("null"),
+        Some(Value::String(_)) | None => Err(Missing { error: absent(), later: false }),
     }
 }
 
@@ -519,6 +594,18 @@ impl FileStore {
     pub fn new(path: std::path::PathBuf) -> Self {
         let turn = turn_of(&path);
         FileStore { path, turn }
+    }
+
+    /// The file a set writes: what the path points to when it is a link, so
+    /// that the link stays and its file holds the new value.
+    fn target(&self) -> std::path::PathBuf {
+        let mut path = self.path.clone();
+        // as many links as the kernel follows
+        for _ in 0..40 {
+            let Ok(to) = std::fs::read_link(&path) else { break };
+            path = path.parent().map_or_else(|| to.clone(), |dir| dir.join(&to));
+        }
+        path
     }
 
     /// `<file>.lock`, never the file itself: a set puts a new file in its
@@ -743,18 +830,40 @@ impl FileStore {
         unbroken(|| opened.lock()).map_err(|e| untouched("locked", e))?;
         let mut text = String::new();
         opened.read_to_string(&mut text).map_err(|e| untouched("read", e))?;
+        let held = text.len() as u64;
         let mut map = self.parse(&text).map_err(|e| format!("{e}, so nothing was written"))?;
         map.insert(reference.to_string(), Value::String(value.to_string()));
         let text = serde_json::to_string_pretty(&Value::Object(map)).map_err(|e| e.to_string())?;
+        // room for the new text first, so that a full file system refuses the
+        // set before a byte of the file changes
+        if let Err(e) = reserve(&opened, text.len() as u64) {
+            let _ = opened.set_len(held);
+            return Err(untouched("given room for the new text", e));
+        }
         opened
             .rewind()
-            .and_then(|()| opened.set_len(0))
             .and_then(|()| opened.write_all(text.as_bytes()))
+            .and_then(|()| opened.set_len(text.len() as u64))
             .map_err(|e| format!("secrets file {file} could not be written in place ({e})"))?;
         // the set stands from here on
         Ok(opened.sync_all().err().map(|e| {
             format!("secrets file {file} is written in place, but it could not be synced ({e}): the set may not stand after a power loss")
         }))
+    }
+}
+
+/// Blocks for the first `length` bytes of a file, past its end too. A file
+/// system that cannot reserve any is written as it is.
+fn reserve(file: &std::fs::File, length: u64) -> std::io::Result<()> {
+    use nix::errno::Errno;
+    loop {
+        match nix::fcntl::posix_fallocate(file, 0, length as libc::off_t) {
+            // EINVAL too, which is what a file system without the call gives
+            // for a length that is not 0
+            Ok(()) | Err(Errno::EOPNOTSUPP | Errno::EINVAL) => return Ok(()),
+            Err(Errno::EINTR) => continue,
+            Err(error) => return Err(error.into()),
+        }
     }
 }
 
@@ -776,19 +885,36 @@ impl SecretStore for FileStore {
         self.read(reference).map_err(|missing| missing.error)
     }
     fn read(&self, reference: &str) -> Result<String, Missing> {
+        self.read_many(&[reference]).remove(0)
+    }
+    /// One read of the file for all of them.
+    fn read_many(&self, references: &[&str]) -> Vec<Result<String, Missing>> {
         // a file that could not be read may be read later; one without the
         // secret will not give it until someone sets it
-        self.load()
-            .map_err(|error| Missing { error, later: true })?
-            .get(reference)
-            .and_then(|v| v.as_str().map(|s| s.to_string()))
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| Missing {
-                error: format!("secret {reference:?} not set (panel Secrets card, or {})", self.path.display()),
-                later: false,
+        let file = self.load();
+        references
+            .iter()
+            .map(|reference| {
+                let map = file.as_ref().map_err(|error| Missing { error: error.clone(), later: true })?;
+                held_text(
+                    map.get(*reference),
+                    || format!("secret {reference:?} in {}", self.path.display()),
+                    || format!("secret {reference:?} not set (panel Secrets card, or {})", self.path.display()),
+                )
             })
+            .collect()
+    }
+    fn stamp(&self) -> Option<Stamp> {
+        use std::os::unix::fs::MetadataExt as _;
+        // a file that is not there stands at nothing
+        Some(std::fs::metadata(&self.path).map_or((0, 0, 0, 0), |m| (m.mtime(), m.mtime_nsec(), m.size(), m.ino())))
     }
     fn set(&self, reference: &str, value: &str) -> Result<SetNote, String> {
+        let target = self.target();
+        if target != self.path {
+            // by the rename beside the file, under the lock beside it
+            return FileStore { path: target, turn: self.turn.clone() }.set(reference, value);
+        }
         // held until the file is whole and synced
         let _lock = self.lock()?;
         self.remove_left_over();
@@ -818,7 +944,12 @@ impl SecretStore for EnvStore {
     fn get(&self, reference: &str) -> Result<String, String> {
         let key = env_key(reference);
         std::env::var(&key)
-            .map_err(|_| format!("secret {reference:?} not found (set env {key})"))
+            .ok()
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| format!("secret {reference:?} not found (set env {key})"))
+    }
+    fn variable(&self, reference: &str) -> Option<String> {
+        Some(env_key(reference))
     }
 }
 
@@ -841,6 +972,38 @@ impl VaultStore {
     }
 }
 
+impl VaultStore {
+    /// What Vault holds at a path, null when it says it has none. An error is
+    /// no answer (a sealed or busy Vault, a refused token, a body that is not
+    /// Vault's), with whether Vault was not reached at all.
+    fn path(&self, path: &str) -> Result<Value, (String, bool)> {
+        let url = format!("{}/v1/{}/data/{}", self.addr, self.mount, path);
+        // argv-safe: the token rides in an in-memory ureq header, never on argv
+        let headers = [("X-Vault-Token".to_string(), self.token.clone())];
+        let (code, body) = crate::connectors::http_request("GET", &url, &headers, None)
+            .map_err(|e| (format!("vault: {e}"), true))?;
+        match code {
+            200..=299 => {
+                let mut read: Value = serde_json::from_slice(&body).map_err(|e| (format!("vault: bad response: {e}"), false))?;
+                match read["data"]["data"].take() {
+                    data @ Value::Object(_) => Ok(data),
+                    _ => Err((format!("vault: bad response reading {path:?}"), false)),
+                }
+            }
+            404 if vaults_own_404(&body).is_some() => Ok(Value::Null),
+            _ => Err((vault_refused(code, "reading", path), false)),
+        }
+    }
+}
+
+/// A 404 as Vault says it: nothing at the path, or its last version deleted.
+/// Another server's 404, a proxy's, says nothing of the path.
+fn vaults_own_404(body: &[u8]) -> Option<Value> {
+    serde_json::from_slice::<Value>(body)
+        .ok()
+        .filter(|v| v.get("errors").is_some_and(Value::is_array) || v["data"]["metadata"].is_object())
+}
+
 impl SecretStore for VaultStore {
     fn kind(&self) -> &'static str {
         "vault"
@@ -849,26 +1012,39 @@ impl SecretStore for VaultStore {
         self.read(reference).map_err(|missing| missing.error)
     }
     fn read(&self, reference: &str) -> Result<String, Missing> {
-        let answered = |error: String| Missing { error, later: false };
-        let (path, key) = reference
-            .rsplit_once('/')
-            .ok_or_else(|| answered(format!("secret ref {reference:?} must be path/key")))?;
-        let url = format!("{}/v1/{}/data/{}", self.addr, self.mount, path);
-        // argv-safe: the token rides in an in-memory ureq header, never on argv
-        let headers = [("X-Vault-Token".to_string(), self.token.clone())];
-        let (code, body) = crate::connectors::http_request("GET", &url, &headers, None)
-            .map_err(|e| Missing { error: format!("vault: {e}"), later: true })?;
-        if !(200..300).contains(&code) {
-            // a Vault that is sealed, busy or down may answer later; a
-            // refusal or a path it has not will not
-            return Err(Missing { error: vault_refused(code, "reading", path), later: code == 429 || code >= 500 });
-        }
-        let v: Value = serde_json::from_slice(&body)
-            .map_err(|e| Missing { error: format!("vault: bad response: {e}"), later: true })?;
-        v["data"]["data"][key]
-            .as_str()
-            .map(|s| s.to_string())
-            .ok_or_else(|| answered(format!("secret key {key:?} not found at {path:?}")))
+        self.read_many(&[reference]).remove(0)
+    }
+    fn shared<'a>(&self, reference: &'a str) -> &'a str {
+        reference.rsplit_once('/').map_or(reference, |(path, _)| path)
+    }
+    /// One request for each path, whatever the keys read at it.
+    fn read_many(&self, references: &[&str]) -> Vec<Result<String, Missing>> {
+        let mut paths: HashMap<&str, Result<Value, String>> = HashMap::new();
+        // why Vault was not reached: its other paths are not asked for
+        let mut unreached: Option<String> = None;
+        references
+            .iter()
+            .map(|reference| {
+                let (path, key) = reference
+                    .rsplit_once('/')
+                    .ok_or_else(|| Missing { error: format!("secret ref {reference:?} must be path/key"), later: false })?;
+                let held = paths.entry(path).or_insert_with(|| match &unreached {
+                    Some(why) => Err(why.clone()),
+                    None => self.path(path).map_err(|(why, not_reached)| {
+                        if not_reached {
+                            unreached = Some(why.clone());
+                        }
+                        why
+                    }),
+                });
+                let data = held.as_ref().map_err(|why| Missing { error: why.clone(), later: true })?;
+                held_text(
+                    data.get(key),
+                    || format!("secret key {key:?} at {path:?}"),
+                    || format!("secret key {key:?} not found at {path:?}"),
+                )
+            })
+            .collect()
     }
     fn set(&self, reference: &str, value: &str) -> Result<SetNote, String> {
         let (path, key) = reference
@@ -889,13 +1065,10 @@ impl SecretStore for VaultStore {
                     _ => return Err(format!("vault: bad response reading {path:?}, so nothing was written")),
                 }
             }
-            // nothing at the path yet, or its last version deleted, as Vault
-            // says it: another server's 404, a proxy's, says nothing of the path
-            Ok((404, body)) => match serde_json::from_slice::<Value>(&body) {
-                Ok(v) if v.get("errors").is_some_and(Value::is_array) || v["data"]["metadata"].is_object() => {
-                    (Default::default(), v["data"]["metadata"]["version"].as_u64().unwrap_or(0))
-                }
-                _ => {
+            // nothing at the path yet, or its last version deleted
+            Ok((404, body)) => match vaults_own_404(&body) {
+                Some(v) => (Default::default(), v["data"]["metadata"]["version"].as_u64().unwrap_or(0)),
+                None => {
                     return Err(format!(
                         "vault: HTTP 404 reading {path:?} that is no answer of Vault's, so nothing was written"
                     ))
@@ -1063,7 +1236,7 @@ mod tests {
 
     #[test]
     fn a_value_made_from_one_handed_out_is_masked_as_it_is() {
-        let store = Remembered(Arc::new(Fixed("derived-secret-value-1")));
+        let store = table::Table::new(Arc::new(Fixed("derived-secret-value-1")));
         store.get("crm/pw").unwrap();
         derived("user:derived-secret-value-1", "dXNlcjpkZXJpdmVkLXNlY3JldC12YWx1ZS0x");
         derived("nothing handed out in it", "bm90aGluZyBoYW5kZWQgb3V0IGluIGl0");
@@ -1086,8 +1259,17 @@ mod tests {
 
     #[test]
     fn a_vault_that_does_not_answer_may_later_and_one_that_refuses_will_not() {
-        for (status, later) in [("503 Service Unavailable", true), ("429 Too Many Requests", true), ("404 Not Found", false), ("403 Forbidden", false)] {
-            let (vault, served) = fake_vault(vec![answer(status, "{}")]);
+        for (status, body, later) in [
+            ("503 Service Unavailable", "{}", true),
+            ("429 Too Many Requests", "{}", true),
+            ("403 Forbidden", r#"{"errors":["permission denied"]}"#, true),
+            ("401 Unauthorized", "{}", true),
+            ("200 OK", "<html></html>", true),
+            ("200 OK", "{}", true),
+            ("404 Not Found", "404 page not found", true),
+            ("404 Not Found", r#"{"errors":[]}"#, false),
+        ] {
+            let (vault, served) = fake_vault(vec![answer(status, body)]);
             let missing = vault.read("kv/app/token").err().expect("no secret");
             assert_eq!(missing.later, later, "{status}: {}", missing.error);
             served.join().unwrap();
@@ -1099,11 +1281,11 @@ mod tests {
 
     #[test]
     fn what_a_store_hands_out_or_takes_in_is_remembered_longest_first() {
-        let store = Remembered(Arc::new(Fixed("remembered-value-one")));
+        let store = table::Table::new(Arc::new(Fixed("remembered-value-one")));
         assert_eq!(store.get("a/b").unwrap(), "remembered-value-one");
         store.set("a/b", "remembered-rotation-two-longer").unwrap();
         // too short to be a credential: not taken out of anything
-        Remembered(Arc::new(Fixed("abc"))).get("c/d").unwrap();
+        table::Table::new(Arc::new(Fixed("abc"))).get("c/d").unwrap();
         let values = handed_out();
         let one = values.iter().position(|v| v == "remembered-value-one").unwrap();
         let two = values.iter().position(|v| v == "remembered-rotation-two-longer").unwrap();
@@ -1417,6 +1599,41 @@ mod tests {
             failed.len(),
             missing.len()
         );
+    }
+
+    #[test]
+    fn a_set_through_a_link_writes_the_file_it_points_to() {
+        let dir = scratch("link");
+        std::fs::create_dir(dir.join("held")).unwrap();
+        let (file, between, link) = (dir.join("held/secrets.json"), dir.join("held/between"), dir.join("secrets.json"));
+        std::fs::write(&file, r#"{"app/a":"v1"}"#).unwrap();
+        std::os::unix::fs::symlink("secrets.json", &between).unwrap();
+        std::os::unix::fs::symlink("held/between", &link).unwrap();
+        let store = FileStore::new(link.clone());
+        store.set("app/b", "v2").unwrap();
+        assert_eq!(std::fs::read_link(&link).unwrap().to_str(), Some("held/between"), "the link stays");
+        let held = std::fs::read_to_string(&file).unwrap();
+        assert!(held.contains("v1") && held.contains("v2"), "{held}");
+        assert_eq!((store.get("app/a").unwrap(), store.get("app/b").unwrap()), ("v1".into(), "v2".into()));
+        // a link to a file that is not there yet
+        std::fs::remove_file(&file).unwrap();
+        store.set("app/c", "v3").unwrap();
+        assert_eq!(std::fs::read_link(&link).unwrap().to_str(), Some("held/between"));
+        assert_eq!(store.get("app/c").unwrap(), "v3");
+    }
+
+    #[test]
+    fn a_set_in_place_leaves_no_byte_of_a_longer_text() {
+        let dir = scratch("shorter");
+        let path = dir.join("secrets.json");
+        std::fs::write(&path, format!(r#"{{"app/a":"{}"}}"#, "x".repeat(9000))).unwrap();
+        let store = FileStore::new(path.clone());
+        for value in ["short", &"y".repeat(20_000), "short"] {
+            let _lock = store.lock().unwrap();
+            store.write_in_place("app/a", value).unwrap();
+            assert_eq!(store.get("app/a").unwrap(), value);
+            assert_eq!(std::fs::metadata(&path).unwrap().len(), value.len() as u64 + 17);
+        }
     }
 
     #[test]

@@ -42,8 +42,12 @@ use super::{
 #[derive(Debug, PartialEq, Eq)]
 #[cfg_attr(test, derive(proptest_derive::Arbitrary))]
 pub struct RecordHeader {
-    pub key: String,
-    pub value: Vec<u8>,
+    /// Vejas patch (ADR-0044): the name as its bytes on the wire, which
+    /// clients in other languages need not write as UTF-8.
+    pub key: Vec<u8>,
+    /// Vejas patch (ADR-0044): the value, or `None` for a null one, written
+    /// with the length -1.
+    pub value: Option<Vec<u8>>,
 }
 
 impl<R> ReadType<R> for RecordHeader
@@ -65,11 +69,14 @@ impl RecordHeader {
         // key
         let len = Varint::read(reader)?.0;
         let key = read_bytes(reader, len, budget)?;
-        let key = String::from_utf8(key).map_err(|e| ReadError::Malformed(Box::new(e)))?;
 
         // value
-        let len = Varint::read(reader)?.0;
-        let value = read_bytes(reader, len, budget)?;
+        // Vejas patch (ADR-0044): -1 is a null value; below it, the length
+        // is refused as for any field
+        let value = match Varint::read(reader)?.0 {
+            -1 => None,
+            len => Some(read_bytes(reader, len, budget)?),
+        };
 
         Ok(Self { key, value })
     }
@@ -108,12 +115,17 @@ where
         // key
         let l = i32::try_from(self.key.len()).map_err(|e| WriteError::Malformed(Box::new(e)))?;
         Varint(l).write(writer)?;
-        writer.write_all(self.key.as_bytes())?;
+        writer.write_all(&self.key)?;
 
         // value
-        let l = i32::try_from(self.value.len()).map_err(|e| WriteError::Malformed(Box::new(e)))?;
-        Varint(l).write(writer)?;
-        writer.write_all(&self.value)?;
+        match &self.value {
+            Some(value) => {
+                let l = i32::try_from(value.len()).map_err(|e| WriteError::Malformed(Box::new(e)))?;
+                Varint(l).write(writer)?;
+                writer.write_all(value)?;
+            }
+            None => Varint(-1).write(writer)?,
+        }
 
         Ok(())
     }
@@ -2426,6 +2438,31 @@ mod tests {
 
     test_roundtrip!(RecordHeader, test_record_header_roundtrip);
 
+    /// Vejas patch (ADR-0044): a header with a null value, and one whose name
+    /// is no UTF-8, read and written as they are on the wire.
+    #[test]
+    fn a_null_value_and_a_name_of_any_bytes_are_kept() {
+        for (wire, key, value) in [
+            // the name's length (zigzag), the name, then the value's
+            (&[2, b'n', 1][..], &b"n"[..], None),
+            (&[2, b'n', 0][..], &b"n"[..], Some(vec![])),
+            (&[2, 0xe9, 2, b'v'][..], &[0xe9][..], Some(b"v".to_vec())),
+        ] {
+            let header = RecordHeader::read(&mut Cursor::new(wire)).unwrap();
+            assert_eq!(header, RecordHeader { key: key.to_vec(), value });
+            let mut written = vec![];
+            header.write(&mut written).unwrap();
+            assert_eq!(written, wire);
+        }
+        // a value's length below -1, and a name's below 0: -2 and -1
+        for wire in [&[2, b'n', 3][..], &[1, 0][..]] {
+            assert_matches!(
+                RecordHeader::read(&mut Cursor::new(wire)),
+                Err(ReadError::Malformed(_))
+            );
+        }
+    }
+
     test_roundtrip!(Record, test_record_roundtrip);
 
     test_roundtrip!(ControlBatchRecord, test_control_batch_record_roundtrip);
@@ -2563,8 +2600,8 @@ mod tests {
                 key: Some(vec![]),
                 value: Some(b"hello kafka".to_vec()),
                 headers: vec![RecordHeader {
-                    key: "foo".to_owned(),
-                    value: b"bar".to_vec(),
+                    key: b"foo".to_vec(),
+                    value: Some(b"bar".to_vec()),
                 }],
             }]),
             compression: RecordBatchCompression::NoCompression,
@@ -2609,8 +2646,8 @@ mod tests {
                 key: Some(vec![b'x'; 100]),
                 value: Some(b"hello kafka".to_vec()),
                 headers: vec![RecordHeader {
-                    key: "foo".to_owned(),
-                    value: b"bar".to_vec(),
+                    key: b"foo".to_vec(),
+                    value: Some(b"bar".to_vec()),
                 }],
             }]),
             compression: RecordBatchCompression::Gzip,
@@ -2659,8 +2696,8 @@ mod tests {
                 key: Some(vec![b'x'; 100]),
                 value: Some(b"hello kafka".to_vec()),
                 headers: vec![RecordHeader {
-                    key: "foo".to_owned(),
-                    value: b"bar".to_vec(),
+                    key: b"foo".to_vec(),
+                    value: Some(b"bar".to_vec()),
                 }],
             }]),
             compression: RecordBatchCompression::Lz4,
@@ -2712,8 +2749,8 @@ mod tests {
                     key: Some(vec![b'x'; 100]),
                     value: Some(b"hello kafka".to_vec()),
                     headers: vec![RecordHeader {
-                        key: "foo".to_owned(),
-                        value: b"bar".to_vec(),
+                        key: b"foo".to_vec(),
+                        value: Some(b"bar".to_vec()),
                     }],
                 }]),
                 compression: RecordBatchCompression::Snappy,
@@ -2766,8 +2803,8 @@ mod tests {
                         key: Some(vec![b'x'; 100]),
                         value: Some(b"hello kafka".to_vec()),
                         headers: vec![RecordHeader {
-                            key: "foo".to_owned(),
-                            value: b"bar".to_vec(),
+                            key: b"foo".to_vec(),
+                            value: Some(b"bar".to_vec()),
                         }],
                     },
                     Record {
@@ -2776,8 +2813,8 @@ mod tests {
                         key: Some(vec![b'x'; 100]),
                         value: Some(b"some value".to_vec()),
                         headers: vec![RecordHeader {
-                            key: "foo".to_owned(),
-                            value: b"bar".to_vec(),
+                            key: b"foo".to_vec(),
+                            value: Some(b"bar".to_vec()),
                         }],
                     },
                 ]),
@@ -3035,8 +3072,8 @@ mod tests {
                 key: Some(vec![b'x'; 100]),
                 value: Some(b"hello kafka".to_vec()),
                 headers: vec![RecordHeader {
-                    key: "foo".to_owned(),
-                    value: b"bar".to_vec(),
+                    key: b"foo".to_vec(),
+                    value: Some(b"bar".to_vec()),
                 }],
             }]),
             compression: RecordBatchCompression::Zstd,
@@ -3104,12 +3141,12 @@ mod tests {
                 ]),
                 headers: vec![
                     RecordHeader {
-                        key: "content-type".to_owned(),
-                        value: br#"application/x-protobuf; schema="influxdata.iox.write_buffer.v1.WriteBufferPayload""#.to_vec(),
+                        key: b"content-type".to_vec(),
+                        value: Some(br#"application/x-protobuf; schema="influxdata.iox.write_buffer.v1.WriteBufferPayload""#.to_vec()),
                     },
                     RecordHeader {
-                        key: "iox-namespace".to_owned(),
-                        value: b"namespace".to_vec(),
+                        key: b"iox-namespace".to_vec(),
+                        value: Some(b"namespace".to_vec()),
                     },
                 ],
             }]),
@@ -3169,17 +3206,17 @@ mod tests {
             assert_eq!(record.offset_delta, n as i32);
             assert_eq!(record.key, Some(format!("srv-{n}").into_bytes()));
             assert_eq!(record.value, Some(format!(r#"{{"n":{n}}}"#).into_bytes()));
-            let headers: Vec<(&str, Vec<u8>)> = record
+            let headers: Vec<(&[u8], Option<Vec<u8>>)> = record
                 .headers
                 .iter()
-                .map(|h| (h.key.as_str(), h.value.clone()))
+                .map(|h| (h.key.as_slice(), h.value.clone()))
                 .collect();
             assert_eq!(
                 headers,
                 vec![
-                    ("eventType", b"login".to_vec()),
-                    ("eventType", b"audit".to_vec()),
-                    ("x-correlation-id", format!("c{n}").into_bytes()),
+                    (&b"eventType"[..], Some(b"login".to_vec())),
+                    (&b"eventType"[..], Some(b"audit".to_vec())),
+                    (&b"x-correlation-id"[..], Some(format!("c{n}").into_bytes())),
                 ]
             );
         }
@@ -3503,8 +3540,8 @@ mod tests {
             value: None,
             headers: (0..headers)
                 .map(|_| RecordHeader {
-                    key: String::new(),
-                    value: vec![],
+                    key: vec![],
+                    value: Some(vec![]),
                 })
                 .collect(),
         };
@@ -3931,8 +3968,8 @@ mod tests {
             value: None,
             headers: (0..headers)
                 .map(|_| RecordHeader {
-                    key: String::new(),
-                    value: vec![],
+                    key: vec![],
+                    value: Some(vec![]),
                 })
                 .collect(),
         };

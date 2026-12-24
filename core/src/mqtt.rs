@@ -67,6 +67,10 @@ fn frame(packet_type: u8, flags: u8, body: &[u8]) -> Vec<u8> {
     out
 }
 
+/// How long a broker has to take a connection, or to answer a CONNECT or a
+/// SUBSCRIBE.
+pub const ANSWERS_WITHIN: Duration = Duration::from_secs(10);
+
 /// A synchronous MQTT client over any `Read + Write` stream (TCP or TLS).
 pub struct Client<S: Read + Write> {
     stream: S,
@@ -214,11 +218,13 @@ impl<S: Read + Write> Client<S> {
 
     fn read_packet_blocking(&mut self) -> Result<Packet, String> {
         // used for CONNACK/SUBACK where we always expect a reply promptly
-        loop {
+        let until = Instant::now() + ANSWERS_WITHIN;
+        while Instant::now() < until {
             if let Some(p) = self.read_packet()? {
                 return Ok(p);
             }
         }
+        Err(format!("no answer from the broker within {} s", ANSWERS_WITHIN.as_secs()))
     }
 
     fn read_remaining_len(&mut self) -> Result<usize, String> {

@@ -282,3 +282,25 @@ copies within its duplicate window.
 
 The answers come back on `_INBOX.>`, which a runtime with a publish allow-list
 already needed.
+
+## Amendment, 2026-12-24: one request at a time, and each has its name
+
+Point 6's requests are each answered on a subject of their own: the puller's
+inbox, then the request's number. The messages come under the subject they were
+published on, as before. A status comes under the request's, so a round tells
+the end of its own request, or of the one sent behind it, from that of an older
+one, which a server that stalled says late.
+
+A round that hears nothing until its backstop does not know whether the server
+has its request. It asks for the consumer's state, which also says when the
+consumer is gone. Until an answer comes, the rounds that follow go on with the
+request that is out, and send none. An answer means that the server has read the
+request, which is then over within the time a pull waits. A connection made
+again has none of the requests of the one before. With no answer at all, as for
+a user without the right to `$JS.API.CONSUMER.INFO`, a request is taken for lost
+after 30 s and sent again.
+
+So a sink, a detect unit or a bridge has one request at the server at a time,
+through a stall too. The messages it has not asked for stay with the server,
+which gives them to the instance that asks next. A flow that calls no system
+keeps its second request, for the round after the one it works through.

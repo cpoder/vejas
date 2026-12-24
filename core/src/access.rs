@@ -473,55 +473,54 @@ pub(crate) fn human_http_gate(request: &tiny_http::Request, why: &str) -> Result
     Err((409, why.into()))
 }
 
-/// Release the message a flow holds, or have it probe now (ADR-0040, point 5),
-/// recorded in the audit with who asked. The act is answered once the flow
-/// took it: a hold that ended meanwhile, or a flow that holds nothing here,
-/// answers 409 (in a cluster another instance may hold it), and nothing is
-/// recorded. An act the audit could not record is answered 500, as taken.
-pub(crate) fn hold_act(registry: &Registry, flow: Option<&str>, release: bool, actor: &str) -> Result<Value, (u16, String)> {
-    let flow = flow.ok_or((400, "give the flow: {\"flow\": \"name\"}".to_string()))?;
-    let handle = registry.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(flow).cloned().ok_or((404, format!("no flow {flow}")))?;
-    let holds_nothing = || (409, format!("{flow} holds no message on this instance"));
+/// Release the message a flow or a sink holds, or have it probe now (ADR-0040,
+/// point 5), recorded in the audit with who asked. The act is answered once
+/// the unit took it: a hold that ended meanwhile, or a unit that holds nothing
+/// here, answers 409 (in a cluster another instance may hold it), and nothing
+/// is recorded. An act the audit could not record is answered 500, as taken.
+pub(crate) fn hold_act(registry: &Registry, unit: Option<&str>, release: bool, actor: &str) -> Result<Value, (u16, String)> {
+    let unit = unit.ok_or((400, "give the unit: {\"unit\": \"name\"}".to_string()))?;
+    let handle = registry.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(unit).cloned().ok_or((404, format!("no unit {unit}")))?;
+    let holds_nothing = || (409, format!("{unit} holds no message on this instance"));
     let generation_now = || handle.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).hold.as_ref().and_then(|h| h["generation"].as_u64());
     let Some(hold) = handle.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).hold.clone() else {
         return Err(holds_nothing());
     };
     let generation = hold["generation"].as_u64().unwrap_or(0);
     let kind = if release { "hold-release" } else { "hold-probe" };
-    let ask = if release { &handle.release } else { &handle.probe_now };
-    let word = (generation << 32) | ((ACTS.fetch_add(1, Ordering::SeqCst) + 1) & 0xffff_ffff);
-    if ask.asked.compare_exchange(0, word, Ordering::SeqCst, Ordering::SeqCst).is_err() {
-        return Err((409, format!("a {kind} of {flow} is asked already, and not taken yet")));
-    }
-    // The flow takes it between two probes: a run or a probe under way
-    // finishes first, a call each within its TIMEOUT_MS.
+    let ask = if release { &handle.acts.release } else { &handle.acts.probe_now };
+    let Some(word) = ask.of(generation) else {
+        return Err((409, format!("a {kind} of {unit} is asked already, and not taken yet")));
+    };
+    // The unit takes it between two probes: a run, a delivery or a probe
+    // under way finishes first, a call each within its TIMEOUT_MS.
     let until = Instant::now() + Duration::from_secs(60);
-    while ask.taken.load(Ordering::SeqCst) != word {
+    while !ask.took(word) {
         let ended = generation_now() != Some(generation);
         if ended || Instant::now() >= until {
-            if ask.asked.compare_exchange(word, 0, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+            if ask.withdraw(word) {
                 return Err(if ended {
                     holds_nothing()
                 } else {
-                    (503, format!("{flow} did not take the {kind} within a minute; ask again"))
+                    (503, format!("{unit} did not take the {kind} within a minute; ask again"))
                 });
             }
-            // taken as we gave up: `taken` says so next
+            // taken as we gave up: `took` says so next
             continue;
         }
         thread::sleep(Duration::from_millis(20));
     }
     let record = json!({
-        "ts": now_secs(), "actor": actor, "kind": kind, "unit": flow,
+        "ts": now_secs(), "actor": actor, "kind": kind, "unit": unit,
         "service": hold["service"], "subject": hold["subject"],
     });
     let url = env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into());
-    let audited = bus::connect(&url).and_then(|nc| connectors::to_audit(&nc.jetstream(), flow, &record));
+    let audited = bus::connect(&url).and_then(|nc| connectors::to_audit(&nc.jetstream(), unit, &record));
     if let Err(e) = audited {
         eprintln!("[vejas] {kind}: audit not written: {e}");
-        return Err((500, format!("{kind} of {flow} taken, but the audit did not record it: {e}")));
+        return Err((500, format!("{kind} of {unit} taken, but the audit did not record it: {e}")));
     }
-    Ok(json!({"ok": true, "flow": flow, "action": if release { "release" } else { "probe" }, "hold": hold}))
+    Ok(json!({"ok": true, "unit": unit, "flow": unit, "action": if release { "release" } else { "probe" }, "hold": hold}))
 }
 
 /// Governed-change mode (ADR-0024): when `VEJAS_REQUIRE_APPROVAL=1`, a direct

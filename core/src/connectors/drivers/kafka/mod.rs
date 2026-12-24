@@ -103,7 +103,7 @@ mod publish;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rskafka::client::partition::{OffsetAt, UnknownTopicHandling};
 use rskafka::client::Client;
@@ -575,6 +575,8 @@ fn steps(ctx: &Ctx, rt: &tokio::runtime::Runtime, unit: &Arc<Unit>, mut parts: u
     let fatal: Arc<Mutex<Option<String>>> = Arc::default();
     let (metadata_stop, stopped) = watch::channel(false);
     rt.spawn(watch_topic(unit.clone(), seen.clone(), fatal.clone(), stopped));
+    // what the unit says of the partitions it cannot read
+    let mut said = None;
     let ran = loop {
         if !ctx.alive() {
             break Ok(());
@@ -620,13 +622,20 @@ fn steps(ctx: &Ctx, rt: &tokio::runtime::Runtime, unit: &Arc<Unit>, mut parts: u
             metrics::kafka(&unit.name, |k| k.auth_errors += 1);
             break Err(format!("{} refused the login: {reason}", unit.settings.connection.shown()));
         }
-        for held in running {
+        for held in running.iter().copied() {
             if !tasks.contains_key(&held.part) {
                 let (stop, told) = watch::channel(false);
                 let health = Arc::new(Health::default());
                 let join = rt.spawn(partition::run(unit.clone(), held, told, health.clone()));
                 tasks.insert(held.part, Running { held, stop, join, health });
             }
+        }
+        // of the partitions whose lease it keeps
+        let kept = tasks.iter().filter(|(_, task)| running.contains(&task.held));
+        let unread = partition::not_read(kept.map(|(part, task)| (*part, &*task.health)), Instant::now());
+        if unread != said {
+            unit.host.trouble(&unit.name, unread.as_deref());
+            said = unread;
         }
         let holders = unit.share.holders();
         metrics::kafka(&unit.name, |k| {
@@ -637,6 +646,9 @@ fn steps(ctx: &Ctx, rt: &tokio::runtime::Runtime, unit: &Arc<Unit>, mut parts: u
         // the sleep is made inside the runtime, whose timer it needs
         rt.block_on(async { tokio::time::sleep(STEP).await });
     };
+    if said.is_some() {
+        unit.host.trouble(&unit.name, None);
+    }
     // stop: every task, each committed behind its fence
     let _ = metadata_stop.send(true);
     for task in tasks.values() {
@@ -730,6 +742,8 @@ mod tests {
             config: Config(m),
             running: Default::default(),
             host: crate::connectors::host(),
+            acts: Default::default(),
+            health: None,
         }
     }
 

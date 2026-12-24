@@ -233,6 +233,113 @@ the demo, of the book and of the e2e suites give the results they gave.
   the detects page says how to stamp every source.
 
 ### Changed
+- **A secret that changes is used within 30 seconds** (ADR-0008, amendment of
+  2026-12-24). The runtime keeps the value of each reference in use in one
+  table, and reads the store again every 30 s, Vault with one request for
+  each path. A flow reads the new value at its next run; a connector whose
+  settings name the reference is restarted, as after a set from the panel. A
+  secrets file that changes is read at once. A store that gives no answer (no
+  connection, 401, 403, 429, 5xx, a sealed Vault, a file that is not JSON)
+  changes nothing: the value read last stands, and `GET /secrets` says
+  `unreadable` with why. `status` there is `ok`, `missing` or `unreadable`,
+  with `error` for the last two.
+- **Breaking: an empty secret is missing**, in the environment, the file and
+  Vault. Set a value, or remove the `secret()` that reads it.
+- **Breaking: two references that read one environment variable are both an
+  error** (`client-a/key` and `client_a/key` read
+  `VEJAS_SECRET_CLIENT_A_KEY`). Write them the same way, or name them so that
+  they differ by a letter or a digit.
+- A number or a boolean in Vault or in the secrets file is read as its text.
+  A set into a secrets file mounted alone reserves its room first, so a full
+  file system leaves the file as it was. A set through a link writes the file
+  the link points to.
+- **Breaking: `exec-sink` ends a command after `TIMEOUT_MS`**, 5 minutes by
+  default. Past it, the command's whole process group is killed and the
+  message is answered an error. Give a command that takes longer a higher
+  `TIMEOUT_MS`. A command may write its output while it reads its input.
+- **Breaking: a sink does not start with a setting that cannot be.**
+  `ATTEMPTS` and `DELAY_MS` are whole numbers, 0 or more; `PROBE_MAX_MS` and
+  `TIMEOUT_MS` are whole numbers, 1 or more; `HEALTH_URL`, once filled, is
+  an http or https URL; an `exec-sink`'s `CMD` and `ENV` hold no NUL byte.
+  The unit's state names the setting: correct it in the manifest. A number
+  written as a text, `"9"`, is read as that number, by every connector and
+  service, and `RETRY_ON` and `ANSWERS` take texts too.
+- A sink's dead letter and hops name the subject the message came on, also
+  when the sink's `SUBJECT` has a wildcard. A replay publishes on it.
+- A large batch of publishes waits for the stream's answers group by group.
+- A sink whose `SUBJECT` changed says in the log what it leaves of the old
+  one.
+- **Breaking: a sink holds while its system is down, as a flow does**
+  (ADR-0040, amendment of 2026-12-24). `http-out`, `slack-out`, `exec-sink`
+  and `mqtt-out` keep the message their system does not take. They try it
+  `ATTEMPTS` times (3), `DELAY_MS` apart (1 s) or when the system's
+  `Retry-After` says, then hold and probe, up to `PROBE_MAX_MS` apart
+  (60 s), with `HEALTH_URL` first when the manifest has one. The messages
+  behind it wait on the bus and go out in order once the system answers. No
+  connection, a 408, 425, 429 or 503, and the statuses `RETRY_ON` lists hold
+  the sink, and make no dead letter. A 2xx is a message sent, whatever comes
+  of the rest of the answer. Another 4xx is a dead letter at once, and so is
+  a message whose key no command can take, for its NUL byte. After
+  another 5xx, a connection closed once it was made, no answer within
+  `TIMEOUT_MS`, or a command that fails, the message behind says whose fault
+  it is: when it passes, the first is a dead letter; when it fails too, the
+  sink holds. For a system whose 500 always means that it is down,
+  `RETRY_ON = [500]` holds on it as on a 503. A message that a system refuses
+  with a 500 stops the ones behind for its tries in hand, `(ATTEMPTS - 1) x
+  DELAY_MS`, 2 s by default: `ATTEMPTS = 1` is for a system that does so
+  often. Ten or more in a row hold the sink until a person comes: the
+  connectors page says what to do. A sink whose messages must not
+  wait for one another says `WHEN_DOWN = "dead-letter"`: a message that
+  failed comes back `DELAY_MS`, 5, 15 and 30 s later while the others pass it,
+  and is a dead letter at its fifth delivery. A rule that wakes someone on
+  `vx.dlq.events` when a system is down has to read the `held` events of
+  `vx.flow.events` too.
+- **A sink's hold is seen, and a person can end it.** The sink is `held` in
+  `/topology`, with the last error, the probes and the messages behind, and on
+  its page of the panel, as a held flow is on its own. `held` and `resumed`,
+  `failed`, `released` or `stopped` are published once each on
+  `vx.flow.events`, and `vejas_flow_held` and `vejas_hold_probes_total` count
+  sinks. `POST /hold/release` and `POST /hold/probe` take
+  `{"unit": "connector:crm_out"}`; `{"flow": …}` says the same. `kafka-out`
+  says its hold the same way after two seconds, and a release makes a dead
+  letter of the first message it holds. `e2e/sink-holds.sh` runs all this
+  against systems that are down, slow or wrong.
+- **What a sink has in hand is its own until it is settled.** Its messages
+  are kept in progress on the bus however long its system takes, and no other
+  instance is given one meanwhile. A stop, a reload or a failure gives back at
+  once those not settled, first to last, and a stop waits for no answer. A
+  crash gives them back after the ack wait, and the messages that follow them
+  go out first. While its connection to the bus is down, a sink sends
+  nothing: it is `waiting`, and `last_error` says why. When the bus has not
+  answered for two thirds of the ack wait, a sink drops what it has in hand
+  and takes it again from the bus, in order: another instance may have some of
+  it. A flow that holds does the same with its message.
+- **A flow that holds gives back in order what it took behind the message.**
+  A flow that calls no system takes its messages in rounds. When it holds in
+  one, on a call an edit just gave it or after dead letters in a row, it first
+  ends its pull requests on the bus, in three quarters of a second at most.
+  The messages behind then go back first to last, for the next that asks, this
+  instance or another (ADR-0040).
+- **A unit has one request for messages on the bus at a time**, and a flow that
+  calls no system a second one, for the round after (ADR-0035, amendment of
+  2026-12-24). That holds when the bus stalls too: as it goes on, a sink, a
+  detect unit or a bridge is given the messages of one round, and the others
+  stay on the bus for the instance that asks next.
+- **Breaking: `http-out` and `slack-out` wait `TIMEOUT_MS` for an answer**,
+  30 s by default, the connection included. A system that takes longer needs
+  a higher value in the manifest: past it, the message is sent again. A `URL`
+  that is no http or https one, and a header of `HEADERS` that HTTP cannot
+  carry, are refused as the sink starts.
+- **Breaking, the connector crate: `Ctx::consume_batches` gives `deliver`
+  whether the messages are still the unit's**, beside them. A driver sends
+  none after that says no.
+- **Breaking, the connector crate: a handler of `Ctx::consume` says whose
+  fault a failure is.** `Failed` is `Lasting`, `Down` or `Answered`, and an
+  error given as a text is `Down`: the sink holds. A driver whose messages can
+  fail for what they are says `Lasting` or `Answered`. `Ctx` has two more
+  fields, `acts` and `health`, `Taken` has the message's `subject` and
+  `stream_seq`, and a batching sink says `Settled::Released` of a message a
+  person let go of. `hold` holds a unit; `Host::hold` is told of it.
 - **Breaking: with an argument, `vejas-runtime` runs the one command it
   names, or says what it did not understand.** With no argument it starts
   the runtime, and no other writing starts one or connects to the bus. An
@@ -808,6 +915,17 @@ the demo, of the book and of the e2e suites give the results they gave.
   event completes are now emitted in the order their sequences opened.
 
 ### Fixed
+- **`kafka-in` takes a record with a null header** and one with a header name
+  that is not UTF-8 text. The null header goes on the bus with an empty value,
+  the name that is no text stays in Kafka, and the record's hop names either.
+- **A Kafka broker given by an IPv6 address is reached over TLS**: the
+  server's name is the address without its port and its brackets.
+- **The Kafka client finds a partition's leader again.** A leader it has
+  cached is dropped when the entry names none, or when the broker it names
+  leads no more, so that `kafka-in` reads and `kafka-out` writes once the
+  partition has a leader, without a restart.
+- **A `kafka-in` unit says which partition it cannot read**: after 10 s, its
+  `last_error` names the partition and the client's reason, until it is read.
 - **Secrets set at once on the file store are all kept, and the file stays
   whole.** A set on the file store (`VEJAS_SECRETS_FILE`), from the panel,
   `POST /secrets/set` or `vejas_set_secret`, holds a lock beside the file,

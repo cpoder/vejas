@@ -69,6 +69,8 @@
 #     found and written to; a topic deleted under the sink is said, and the
 #     messages it held are written once the topic is back; a topic made
 #     again with fewer partitions is said, and the unit starts again on them;
+#     while a topic takes no write, the sink is seen to hold, and a person
+#     may release the message it holds on;
 #   - the kcat sink of the same route, its command as the example writes it,
 #     puts each key on the partition the Java producer gives it, with its
 #     headers, and its guard refuses an empty body and a body of two lines,
@@ -289,7 +291,7 @@ for c in $CODECS; do
   ci=$((ci + 1))
 done
 topic tomb 1
-printf 'src:e2e\tk-live|{"v":1}\nsrc:e2e\tk-gone|NULL\n' | produce tomb none null.marker=NULL
+printf 'src:e2e\tk-live|{"v":1}\nsrc:e2e,trace:NULL\tk-gone|NULL\n' | produce tomb none null.marker=NULL
 topic create-time 1
 many create-time 3 none --message-create-time 1600000000000
 topic log-append-time 1 message.timestamp.type=LogAppendTime
@@ -439,9 +441,12 @@ rows = [json.loads(l) for l in sys.stdin]
 assert [r["size"] for r in rows] == [7, 0], rows
 assert dict(rows[1]["headers"])["Vejas-Key"] == "k-gone"
 assert dict(rows[1]["headers"]).get("Kafka-Tombstone") == "true", rows[1]
-assert "Kafka-Tombstone" not in dict(rows[0]["headers"]), rows[0]'
+assert "Kafka-Tombstone" not in dict(rows[0]["headers"]), rows[0]
+assert dict(rows[1]["headers"]).get("trace") == "", rows[1]'
 events A tomb_in | matches "$P-tomb/0@1 · null value" && ok "the tombstone's hop says null" \
   || ko "no hop says null: $(events A tomb_in | head -c 400)"
+events A tomb_in | matches -F "header trace (null: sent empty)" && ok "its null header is named by the hop" \
+  || ko "no hop names the null header: $(events A tomb_in | head -c 400)"
 
 check "a CreateTime topic gives the producer's time" ctime '
 import json, sys
@@ -1531,6 +1536,47 @@ for k, v in seen.items():
     && ok "a topic made again with fewer partitions: said, the unit starts again on them, and the 30 messages are written, each key in order" \
     || ko "a topic made again with fewer partitions: $(cat "$S/fewer.out"); $(grep -m1 "partitions" "$S/F.log")"
   stop F
+
+  # a topic that takes no write for now, as the sink's user has no right to:
+  # the sink holds, and is seen to (ADR-0040); a person lets go of the first
+  # message, and the others are written once the right is given
+  topic ruled 1
+  may() { k kafka-acls.sh $BS --add --allow-principal User:alice --operation "$1" --topic "$P-ruled" 2>&1 | quiet > /dev/null; }
+  may Describe
+  RI=$S/i
+  DRIVER=kafka-out unit "$RI" out_ruled <<V
+BROKERS = "$KAFKA_SASL_PLAINTEXT"
+SECURITY = "SASL_PLAINTEXT"
+SASL_MECHANISM = "SCRAM-SHA-256"
+USERNAME = "alice"
+PASSWORD = secret("kafka/password")
+TOPIC = "$P-ruled"
+SUBJECT = "kafka.out.ruled"
+V
+  start I "$RI" || exit 1
+  series out.ruled ruled 3 0
+  # its status, what it waits for, the messages behind the one it holds on
+  hold_of() { curl -sf --max-time 5 "http://127.0.0.1:${PORT[I]}/topology" | python3 -c 'import json, sys
+c = next(c for c in json.load(sys.stdin)["connectors"] if c["name"] == "connector:out_ruled")
+h = c.get("hold") or {}
+print(c["status"], h.get("service"), h.get("behind"), h.get("last_error"))'; }
+  for _ in $(seq 120); do hold_of | matches '^held' && break; sleep 0.5; done
+  HELD=$(hold_of)
+  case "$HELD" in "held out_ruled 2 "*TopicAuthorizationFailed*) ok "a topic that takes no write: the sink says it holds: $HELD" ;; *) ko "the hold of out_ruled: $HELD" ;; esac
+  RELEASED=$(curl -s --max-time 65 -X POST -H 'Content-Type: application/json' -d '{"unit":"connector:out_ruled"}' "http://127.0.0.1:${PORT[I]}/hold/release")
+  may Write
+  await_written ruled 2 60 && await_settled out_ruled 30 || ko "$P-ruled once it takes writes"
+  curl -sf "http://127.0.0.1:${PORT[I]}/dlq" > "$S/dlq-ruled.json"
+  if [ "$(kread ruled | python3 -c 'import json, sys; print([json.loads(json.loads(l)["payload"])["n"] for l in sys.stdin])')" = "[1, 2]" ] \
+    && python3 -c 'import json, sys
+letters = [l for l in json.load(open(sys.argv[1]))["dead_letters"] if l.get("unit") == "connector:out_ruled"]
+assert len(letters) == 1 and json.loads(letters[0]["payload"]) == {"n": 0} and "released by a person" in letters[0]["last_error"], letters' "$S/dlq-ruled.json" \
+    && hold_of | matches '^running'; then
+    ok "released by a person, the first message is a dead letter; the two others are written, in order, once the topic takes them"
+  else
+    ko "after the release ($RELEASED): $(kread ruled | head -c 300), $(hold_of), $(head -c 600 "$S/dlq-ruled.json")"
+  fi
+  stop I
 fi
 
 # ------------------------- phase 11: the kcat sink of the Kerberos route

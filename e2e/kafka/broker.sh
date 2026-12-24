@@ -113,6 +113,11 @@ start() {
     # lets it create. The client never lets it (ADR-0044), and
     # a_missing_topic_is_never_created checks that against this broker.
     echo "auto.create.topics.enable=true"
+    # rights: everyone may do everything, but on a topic that a test gives an
+    # ACL. The plaintext listeners, which carry no name, are the administrator's
+    echo "authorizer.class.name=org.apache.kafka.metadata.authorizer.StandardAuthorizer"
+    echo "super.users=User:ANONYMOUS"
+    echo "allow.everyone.if.no.acl.found=true"
   } > "$dir/server.properties"
 
   cat > "$dir/start.sh" <<START

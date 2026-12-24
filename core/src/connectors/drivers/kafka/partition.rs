@@ -6,7 +6,7 @@
 //! (`publish.rs`, rule 4).
 
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use rskafka::client::error::{Error as KafkaError, ProtocolError};
@@ -36,6 +36,9 @@ const PAUSE_FIRST: Duration = Duration::from_millis(200);
 const PAUSE_MOST: Duration = Duration::from_secs(5);
 /// A failure is said in the log once a minute at most, per partition.
 const SAY_EVERY: Duration = Duration::from_secs(60);
+/// A partition that has not been read for this long is said by the unit, in
+/// `last_error`.
+const NOT_READ_AFTER: Duration = Duration::from_secs(10);
 
 // ───────────────────────── the rules ─────────────────────────
 
@@ -143,21 +146,58 @@ pub(super) fn fence_then_put(renew: impl FnOnce() -> bool, put: impl FnOnce() ->
 /// How a partition's work goes, read by the unit's step, which tells the
 /// share: `failed` after a fetch failed, `worked` after one came back.
 #[derive(Default)]
-pub(super) struct Health(AtomicU8);
+pub(super) struct Health {
+    share: AtomicU8,
+    /// Since when the partition is not read, and the latest words why. A
+    /// lock: the partition's task writes it, the unit's steps read it.
+    unread: Mutex<Option<(Instant, String)>>,
+}
 
 impl Health {
+    /// A request made at `asked` failed: `why`.
+    fn failed(&self, asked: Instant, why: &str) {
+        let mut unread = self.unread.lock().unwrap_or_else(PoisonError::into_inner);
+        let since = unread.as_ref().map_or(asked, |(since, _)| *since);
+        *unread = Some((since, why.to_string()));
+    }
+
+    /// A fetch brought what the partition has.
+    fn was_read(&self) {
+        *self.unread.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
+    /// Why it is not read, once that has lasted `NOT_READ_AFTER` at `now`.
+    fn unread(&self, now: Instant) -> Option<String> {
+        let unread = self.unread.lock().unwrap_or_else(PoisonError::into_inner);
+        unread.as_ref().filter(|(since, _)| now.duration_since(*since) >= NOT_READ_AFTER).map(|(_, why)| why.clone())
+    }
+
     fn set(&self, failing: bool) {
-        self.0.store(if failing { 2 } else { 1 }, Ordering::Relaxed);
+        self.share.store(if failing { 2 } else { 1 }, Ordering::Relaxed);
     }
 
     /// Some(true) failing, Some(false) working, None before any fetch.
     pub fn read(&self) -> Option<bool> {
-        match self.0.load(Ordering::Relaxed) {
+        match self.share.load(Ordering::Relaxed) {
             1 => Some(false),
             2 => Some(true),
             _ => None,
         }
     }
+}
+
+/// What the unit says of the partitions it holds at `now`: the lowest of
+/// those not read, with its words, and how many more. None when all are
+/// read, or have not been for less than `NOT_READ_AFTER`.
+pub(super) fn not_read<'a>(parts: impl Iterator<Item = (u32, &'a Health)>, now: Instant) -> Option<String> {
+    let mut unread: Vec<(u32, String)> = parts.filter_map(|(part, health)| Some((part, health.unread(now)?))).collect();
+    unread.sort_unstable_by_key(|(part, _)| *part);
+    let (part, why) = unread.first()?;
+    let more = match unread.len() - 1 {
+        0 => String::new(),
+        n => format!(" (and {n} more)"),
+    };
+    Some(format!("partition {part} is not read: {why}{more}"))
 }
 
 /// How a partition's task ended.
@@ -182,7 +222,7 @@ pub(super) fn refused_login(e: &KafkaError) -> Option<String> {
 
 /// A partition's task: its lease is `held`, and `stop` tells it to stop.
 pub(super) async fn run(unit: Arc<Unit>, held: Held, mut stop: watch::Receiver<bool>, health: Arc<Health>) -> Exit {
-    let mut task = Task { unit, held, health, said: None, pause: PAUSE_FIRST };
+    let mut task = Task { unit, held, health, said: None, pause: PAUSE_FIRST, asked: Instant::now() };
     let stopped = |next| Exit::Stopped { next, committed: None };
     let committed = loop {
         match task.read_commit().await {
@@ -228,6 +268,7 @@ pub(super) async fn run(unit: Arc<Unit>, held: Held, mut stop: watch::Receiver<b
         // rule 4: a batch it cannot read, with nothing it can read after it,
         // is fetched again with the most a response may bring
         let fetch_max = if skips.at_cap { task.unit.cap_bytes() } else { task.unit.settings.fetch_max_bytes };
+        task.asked = Instant::now();
         let fetched = tokio::select! {
             biased;
             _ = stop.changed() => return Exit::Stopped { next: Some(next), committed: commits.committed },
@@ -271,6 +312,7 @@ pub(super) async fn run(unit: Arc<Unit>, held: Held, mut stop: watch::Receiver<b
             k.lag.insert(held.part, lag.max(0));
         });
         if raw.is_empty() {
+            task.health.was_read();
             continue;
         }
         let published = under_permit(super::decodes(), &mut stop, task.publish(raw, skips, next)).await;
@@ -279,6 +321,9 @@ pub(super) async fn run(unit: Arc<Unit>, held: Held, mut stop: watch::Receiver<b
         };
         skips = kept;
         task.count(tally);
+        if !matches!(outcome, Outcome::Failed { .. }) {
+            task.health.was_read();
+        }
         match outcome {
             // nothing moved: batches before the offset only, or one the log
             // took while the broker read. The broker answered at once: a
@@ -384,6 +429,8 @@ struct Task {
     health: Arc<Health>,
     said: Option<Instant>,
     pause: Duration,
+    /// When the request in hand, or the last one, was made.
+    asked: Instant,
 }
 
 impl Task {
@@ -400,6 +447,7 @@ impl Task {
     /// of nothing else (rule 6).
     fn fetch_failed(&mut self, what: &str) {
         self.health.set(true);
+        self.health.failed(self.asked, what);
         metrics::kafka(&self.unit.name, |k| k.fetch_errors += 1);
         self.say(what);
     }
@@ -429,6 +477,7 @@ impl Task {
     /// stops it.
     async fn client(&mut self, stop: &mut watch::Receiver<bool>) -> Result<PartitionClient, Exit> {
         loop {
+            self.asked = Instant::now();
             let unit = &self.unit;
             let made = tokio::select! {
                 biased;
@@ -457,6 +506,7 @@ impl Task {
     /// The partition's earliest or latest offset; None when told to stop.
     async fn offset(&mut self, client: &PartitionClient, at: OffsetAt, stop: &mut watch::Receiver<bool>) -> Result<Option<i64>, Exit> {
         loop {
+            self.asked = Instant::now();
             let read = tokio::select! {
                 biased;
                 _ = stop.changed() => return Ok(None),
@@ -549,6 +599,28 @@ impl Task {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_partition_not_read_for_10_s_is_said_until_it_is_read() {
+        let start = Instant::now();
+        let at = |secs| start + Duration::from_secs(secs);
+        let parts = [Health::default(), Health::default(), Health::default()];
+        let said = |now| not_read(parts.iter().enumerate().rev().map(|(n, h)| (n as u32, h)), now);
+        parts[1].failed(at(0), "no leader");
+        assert_eq!(said(at(9)), None);
+        assert_eq!(said(at(10)), Some("partition 1 is not read: no leader".into()));
+        // the latest words, since the first failure
+        parts[1].failed(at(11), "no connection");
+        assert_eq!(said(at(11)), Some("partition 1 is not read: no connection".into()));
+        parts[0].failed(at(2), "refused");
+        parts[2].failed(at(2), "refused");
+        assert_eq!(said(at(12)), Some("partition 0 is not read: refused (and 2 more)".into()));
+        parts[0].was_read();
+        parts[2].was_read();
+        assert_eq!(said(at(12)), Some("partition 1 is not read: no connection".into()));
+        parts[1].was_read();
+        assert_eq!(said(at(60)), None);
+    }
 
     #[test]
     fn an_offset_out_of_range_restarts_at_the_earliest() {

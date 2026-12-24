@@ -283,7 +283,7 @@ pub struct FetchedRecord {
     /// `None` for a null value: a tombstone, on a compacted topic.
     pub value: Option<Vec<u8>>,
     /// In the producer's order, a name sent twice kept twice (patch 3).
-    pub headers: Vec<(String, Vec<u8>)>,
+    pub headers: Vec<(Vec<u8>, Option<Vec<u8>>)>,
     /// Milliseconds since 1970-01-01 UTC: the broker's time in a batch it
     /// timed (LogAppendTime, patch 2), or else the batch's first time plus
     /// the record's delta, `None` when that sum overflows. Upstream failed
@@ -712,6 +712,34 @@ impl PartitionClient {
             _ => (metadata, r#gen),
         };
 
+        // Vejas patch (ADR-0044): a cached entry that names no leader for the
+        // partition is dropped, so that the next try asks a broker
+        // (upstream's #303).
+        let leader = match self.leader_from_metadata(metadata) {
+            Ok(leader) => leader,
+            Err(e) => {
+                if let Some(r#gen) = r#gen {
+                    self.brokers.invalidate_metadata_cache(
+                        "partition client: cached metadata has no leader for this partition",
+                        r#gen,
+                    );
+                }
+                return Err(e);
+            }
+        };
+
+        info!(
+            topic=%self.topic,
+            partition=%self.partition,
+            leader,
+            %metadata_mode,
+            "Detected leader",
+        );
+        Ok((leader, r#gen))
+    }
+
+    /// The leader of this partition, as a metadata response names it.
+    fn leader_from_metadata(&self, metadata: MetadataResponse) -> Result<i32> {
         let topic = metadata
             .topics
             .exactly_one()
@@ -767,14 +795,7 @@ impl PartitionClient {
             });
         }
 
-        info!(
-            topic=%self.topic,
-            partition=%self.partition,
-            leader=partition.leader_id.0,
-            %metadata_mode,
-            "Detected leader",
-        );
-        Ok((partition.leader_id.0, r#gen))
+        Ok(partition.leader_id.0)
     }
 }
 
@@ -846,7 +867,10 @@ impl BrokerCache for &PartitionClient {
             .get_leader(MetadataLookupMode::SpecificBroker(Arc::clone(&broker)))
             .await?;
         if leader != leader_self {
-            if let Some(r#gen) = gen_leader_from_self {
+            // Vejas patch (ADR-0044): the generation dropped is the one the
+            // cache gave. The request above never takes the cache, so it gives
+            // none (the part of upstream's #282 that #303 completes).
+            if let Some(r#gen) = gen_leader_from_arbitrary {
                 // The cached metadata identified an incorrect leader - it is stale and should be refreshed.
                 self.brokers.invalidate_metadata_cache(
                     "partition client: broker that should be leader does treat itself as a leader",
@@ -1716,8 +1740,8 @@ mod tests {
 
     fn batch(timestamp_type: RecordBatchTimestampType) -> RecordBatch {
         let header = |key: &str, value: &[u8]| RecordHeader {
-            key: key.to_string(),
-            value: value.to_vec(),
+            key: key.as_bytes().to_vec(),
+            value: Some(value.to_vec()),
         };
         RecordBatch {
             base_offset: 10,
@@ -1779,18 +1803,18 @@ mod tests {
     fn a_header_name_sent_twice_keeps_both_values_in_order() {
         let records =
             extract_records(vec![batch(RecordBatchTimestampType::CreateTime)], 0, &[]).unwrap();
-        let headers: Vec<(&str, &[u8])> = records[0]
+        let headers: Vec<(&[u8], Option<&[u8]>)> = records[0]
             .record
             .headers
             .iter()
-            .map(|(k, v)| (k.as_str(), v.as_slice()))
+            .map(|(k, v)| (k.as_slice(), v.as_deref()))
             .collect();
         assert_eq!(
             headers,
             vec![
-                ("eventType", &b"login"[..]),
-                ("x-correlation-id", &b"c1"[..]),
-                ("eventType", &b"audit"[..]),
+                (&b"eventType"[..], Some(&b"login"[..])),
+                (&b"x-correlation-id"[..], Some(&b"c1"[..])),
+                (&b"eventType"[..], Some(&b"audit"[..])),
             ]
         );
         assert_eq!(
@@ -2704,5 +2728,143 @@ mod tests {
         .expect("the refused login was retried");
         assert!(matches!(result, Err(Error::Connection(e)) if e.is_login_refused()));
         assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    }
+
+    /// Vejas patch (ADR-0044): a broker of the tests, on a socket. It holds
+    /// topic `t` of one partition, and is every broker of `ids` at once. Its
+    /// first Metadata answer names `first` as the leader, each later one
+    /// `later`.
+    async fn broker_naming(ids: &'static [i32], first: i32, later: i32) -> String {
+        use crate::protocol::{
+            api_key::ApiKey,
+            api_version::{ApiVersion, ApiVersionRange},
+            messages::{ApiVersionsRequest, ApiVersionsResponse, ApiVersionsResponseApiKey,
+                       RequestBody, ResponseHeader, WriteVersionedType},
+            traits::WriteType,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let answered = Arc::new(AtomicUsize::new(0));
+        tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let answered = Arc::clone(&answered);
+                tokio::spawn(async move {
+                    while let Ok(size) = socket.read_i32().await {
+                        let mut request = vec![0; size as usize];
+                        socket.read_exact(&mut request).await.unwrap();
+                        let api_key = i16::from_be_bytes([request[0], request[1]]);
+                        let mut body = vec![];
+                        ResponseHeader {
+                            correlation_id: Int32(i32::from_be_bytes(
+                                request[4..8].try_into().unwrap(),
+                            )),
+                            tagged_fields: Default::default(),
+                        }
+                        .write_versioned(&mut body, ApiVersion(Int16(0)))
+                        .unwrap();
+                        if api_key == 18 {
+                            // ApiVersions
+                            let metadata = ApiVersionRange::new(
+                                ApiVersion(Int16(4)),
+                                ApiVersion(Int16(4)),
+                            );
+                            ApiVersionsResponse {
+                                error_code: None,
+                                api_keys: vec![ApiVersionsResponseApiKey {
+                                    api_key: ApiKey::Metadata,
+                                    min_version: metadata.min(),
+                                    max_version: metadata.max(),
+                                    tagged_fields: Default::default(),
+                                }],
+                                throttle_time_ms: None,
+                                tagged_fields: None,
+                            }
+                            .write_versioned(
+                                &mut body,
+                                ApiVersionsRequest::API_VERSION_RANGE.max(),
+                            )
+                            .unwrap();
+                        } else {
+                            let leader = match answered.fetch_add(1, Ordering::SeqCst) {
+                                0 => first,
+                                _ => later,
+                            };
+                            let mut int = |v: i32| Int32(v).write(&mut body).unwrap();
+                            int(0); // throttle
+                            int(ids.len() as i32);
+                            for id in ids {
+                                Int32(*id).write(&mut body).unwrap();
+                                String_(addr.ip().to_string()).write(&mut body).unwrap();
+                                Int32(addr.port().into()).write(&mut body).unwrap();
+                                Int16(-1).write(&mut body).unwrap(); // no rack
+                            }
+                            Int16(-1).write(&mut body).unwrap(); // no cluster id
+                            Int32(ids[0]).write(&mut body).unwrap(); // controller
+                            Int32(1).write(&mut body).unwrap(); // topics
+                            Int16(0).write(&mut body).unwrap();
+                            String_("t".to_string()).write(&mut body).unwrap();
+                            body.push(0); // not internal
+                            Int32(1).write(&mut body).unwrap(); // partitions
+                            Int16(0).write(&mut body).unwrap();
+                            Int32(0).write(&mut body).unwrap();
+                            Int32(leader).write(&mut body).unwrap();
+                            Int32(0).write(&mut body).unwrap(); // replicas
+                            Int32(0).write(&mut body).unwrap(); // in sync
+                        }
+                        socket.write_i32(body.len() as i32).await.unwrap();
+                        socket.write_all(&body).await.unwrap();
+                    }
+                });
+            }
+        });
+        addr.to_string()
+    }
+
+    /// A partition client of `t`/0, made on a client that cached the first
+    /// Metadata answer of `broker`.
+    async fn client_of_a_cached_answer(broker: String) {
+        let brokers = Arc::new(BrokerConnector::new(
+            vec![broker],
+            Arc::from("test"),
+            Default::default(),
+            None,
+            None,
+            1_000_000,
+            Arc::new(BackoffConfig::default()),
+            None,
+        ));
+        brokers.refresh_metadata().await.unwrap();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            PartitionClient::new(
+                "t".to_string(),
+                0,
+                brokers,
+                UnknownTopicHandling::Retry,
+                Arc::new(BackoffConfig::default()),
+                usize::MAX,
+            ),
+        )
+        .await
+        .expect("no leader found within 10 s")
+        .unwrap();
+    }
+
+    /// Vejas patch (ADR-0044): a cached entry with no leader for the
+    /// partition is dropped, and the next try asks a broker.
+    #[tokio::test]
+    async fn a_cached_answer_with_no_leader_is_dropped() {
+        client_of_a_cached_answer(broker_naming(&[1], -1, 1).await).await;
+    }
+
+    /// Vejas patch (ADR-0044): a cached entry is dropped when the broker it
+    /// names as the leader names another one.
+    #[tokio::test]
+    async fn a_cached_answer_with_another_leader_is_dropped() {
+        client_of_a_cached_answer(broker_naming(&[1, 2], 1, 2).await).await;
     }
 }

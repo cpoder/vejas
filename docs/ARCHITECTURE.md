@@ -10,7 +10,8 @@ sdk/                      the connector crate, vejas-connector (ADR-0038): what 
                           written against, the runtime's and the standalone ones alike
   src/lib.rs              Config, Ctx, the Driver trait
   src/hop.rs              the Host and the hop event: what a connector reports of each hop
-  src/sink.rs             the sink loop (ack, retries, dead-letter queue)
+  src/sink.rs             the sink loop: what a sink has in hand, whose fault a failure is, dead letters
+  src/hold.rs             the hold of a flow or a sink while a system is down (ADR-0040)
   src/bus.rs              the bus (ADR-0035)
   src/trace.rs            the trace context (ADR-0034)
   src/span.rs             a hop's span

@@ -143,6 +143,9 @@ drawing the route.
   the flow version that killed it, never dropped. Replay is explicit, and each
   dead letter is announced on `vx.dlq.events`, so a flow can wake someone.
   (ADR-0015)
+- **Outages** — while a system is down, the flow that calls it and the sink that
+  delivers to it hold their message, say so, and go on in order once it answers.
+  (ADR-0040)
 - **Governed mode** — with `VEJAS_REQUIRE_APPROVAL=1`, agents propose and a
   human approves. A change to a flow, a connector or a secret, through MCP or
   HTTP, must be proposed; the MCP tools that reach a system are refused; and

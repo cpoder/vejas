@@ -164,9 +164,7 @@ fn running(registry: &Registry, spec: Spec) -> (Arc<Handle>, Exits) {
         spec,
         state: Mutex::new(state("running")),
         stop: AtomicBool::new(false),
-        release: Ask::default(),
-        probe_now: Ask::default(),
-        holds: AtomicU64::new(0),
+        acts: Arc::default(),
         exited: Exited::default(),
     });
     registry.lock().unwrap().insert(handle.spec.name.clone(), handle.clone());
@@ -184,6 +182,63 @@ fn temp_root(what: &str) -> PathBuf {
     fs::create_dir_all(root.join("connectors")).unwrap();
     fs::create_dir_all(root.join("flows")).unwrap();
     root
+}
+
+/// A unit that waits for the bus says why, whatever it says first, and is
+/// shown as it was once it waits no more: running, or held.
+#[test]
+fn a_unit_that_waits_for_the_bus_says_why_and_then_is_as_it_was() {
+    use vejas_connector::Host as _;
+    let root = temp_root("waits");
+    let registry: Registry = Arc::new(Mutex::new(HashMap::new()));
+    let (handle, _ends) = running(&registry, missing(&root, "connector:waits1", Kind::Connector));
+    let host = UnitHost::of(&handle, "running (sink)");
+    let shown = || {
+        let st = handle.state.lock().unwrap();
+        (st.status.clone(), st.last_error.clone().unwrap_or_default())
+    };
+    let is = |status: &str, last_error: &str| assert_eq!(shown(), (status.to_string(), last_error.to_string()));
+    for (status, last_error) in [("running (sink)", ""), ("held", "HTTP 503")] {
+        set_state(&handle, |st| {
+            st.status = status.into();
+            st.last_error = (!last_error.is_empty()).then(|| last_error.to_string());
+        });
+        for why in ["the bus is away", "still"] {
+            host.waits("connector:waits1", Some(why));
+            is("waiting", why);
+        }
+        for _ in 0..2 {
+            host.waits("connector:waits1", None);
+            is(status, last_error);
+        }
+    }
+}
+
+/// A trouble is the unit's last error, its status as it was; once over, that
+/// error is cleared, and no other one.
+#[test]
+fn a_units_trouble_is_its_last_error_and_clears_only_itself() {
+    use vejas_connector::Host as _;
+    let root = temp_root("trouble");
+    let registry: Registry = Arc::new(Mutex::new(HashMap::new()));
+    let (handle, _ends) = running(&registry, missing(&root, "connector:trouble1", Kind::Connector));
+    let host = UnitHost::of(&handle, "running");
+    set_state(&handle, |st| st.status = "running".into());
+    let shown = || {
+        let st = handle.state.lock().unwrap();
+        (st.status.clone(), st.last_error.clone())
+    };
+    let is = |last_error: Option<&str>| assert_eq!(shown(), ("running".to_string(), last_error.map(String::from)));
+    for why in ["partition 1 is not read: no leader", "partition 0 is not read: refused"] {
+        host.trouble("connector:trouble1", Some(why));
+        is(Some(why));
+    }
+    host.trouble("connector:trouble1", None);
+    is(None);
+    host.trouble("connector:trouble1", Some("partition 1 is not read: no leader"));
+    set_state(&handle, |st| st.last_error = Some("something else".into()));
+    host.trouble("connector:trouble1", None);
+    is(Some("something else"));
 }
 
 /// A start returns at once and stops the run it replaces. Its unit takes
@@ -357,9 +412,7 @@ fn a_backoff_ends_on_a_stop() {
         },
         state: Mutex::new(state("restarting")),
         stop: AtomicBool::new(false),
-        release: Ask::default(),
-        probe_now: Ask::default(),
-        holds: AtomicU64::new(0),
+        acts: Arc::default(),
         exited: Exited::default(),
     };
     let began = Instant::now();

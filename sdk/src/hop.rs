@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use crate::bus;
 use crate::envelope::Envelope;
+use crate::hold::Held;
 use crate::span::{now_nanos, Kind, Span};
 use crate::trace;
 use crate::Ctx;
@@ -24,6 +25,18 @@ pub trait Host: Send + Sync {
     }
     /// Record one hop.
     fn hop(&self, hop: HopEvent<'_>);
+    /// Show that `unit` holds while a system is down (ADR-0040): called when
+    /// the hold starts, before each of its waits, and once as it ends
+    /// ([`Held::over`]). Default: nothing is shown.
+    fn hold(&self, _unit: &str, _held: &Held) {}
+    /// Show why `unit` waits for the bus, with messages in hand or none; None
+    /// once it does no more: it is shown as it was before. Default: nothing
+    /// is shown.
+    fn waits(&self, _unit: &str, _why: Option<&str>) {}
+    /// Say what `unit` cannot do while it goes on with the rest, as its last
+    /// error; None once it can: that error is cleared if it is still the one
+    /// said here. Default: nothing is shown.
+    fn trouble(&self, _unit: &str, _why: Option<&str>) {}
 }
 
 /// One hop a connector made: what is recorded of it.

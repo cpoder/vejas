@@ -50,6 +50,19 @@ Operational notes that matter:
   declares its queue without arguments, and RabbitMQ refuses a declare
   whose arguments differ (406 PRECONDITION_FAILED). Bind the exchange to
   another queue than the one the source reads.
+- **A record's headers in `kafka-in`** (ADR-0044, point 4) go on the bus in
+  order. A header with a null value goes with an empty value, and the hop
+  says `header trace (null: sent empty)`. A header whose name is not UTF-8
+  text stays in Kafka, the record goes on without it, and the hop names it.
+  A null `traceparent` or `tracestate` gives no trace context. A reserved
+  name (`Nats-*`, `Vejas-*`) and a binary value stay in Kafka too, named by
+  the hop.
+- **A `kafka-in` partition that cannot be read**, for want of a leader for
+  one, is tried again until it can. After 10 s of that the unit's
+  `last_error` in `/topology` says `partition 1 is not read:` with the
+  client's words (and `(and 2 more)` with three such partitions), its status
+  still `running`, since the others are read; it is cleared once they are
+  read again.
 - **A `kafka-in` partition that stopped** (ADR-0044, amendment B). The
   runtime's own Kafka source reads past a batch it cannot read, with a dead
   letter. One case stops the partition: a batch whose header claims offsets
@@ -100,7 +113,11 @@ Operational notes that matter:
   subject do not order their records between them. A refusal that may clear, such as a timeout or no
   leader, holds the batch: the partition tries again, with a pause that
   grows to 5 s, before any other message is taken, and the bus is told the
-  messages are still in progress. A record the broker refuses for good,
+  messages are still in progress. After two seconds the hold is seen and ended
+  as any sink's ([a sink holds](../concepts/connectors.md#while-its-system-is-down-a-sink-holds)):
+  `held` in `/topology`, on `vx.flow.events` and in `/metrics`, and
+  `POST /hold/release` makes a dead letter of the first message held, the
+  others going back to the bus to come first. A record the broker refuses for good,
   such as one too large, is a dead letter with the broker's reason, and
   the records around it are written. A message keeps its headers, a name
   set twice as two headers in the order they came, and gains
