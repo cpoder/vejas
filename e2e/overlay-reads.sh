@@ -17,7 +17,8 @@
 #     evicts it when the flow starts on another file, and audits it;
 #   - an overlay's key is its file's path, hashed: two files never share one;
 #   - at the changeover, an overlay under an old key is evicted once, audited;
-#   - the trace view finds the code of the promoted version that ran.
+#   - the trace view finds the code of the promoted version that ran;
+#   - an api flow answers with its promoted version, and /surface says it.
 #   e2e/overlay-reads.sh         (needs nats-server and the nats CLI)
 #   BIN=path/to/vejas-runtime e2e/overlay-reads.sh
 set -uo pipefail
@@ -50,6 +51,7 @@ echo '{"x": 1}' > "$R/flows/fixtures/route.json"
 # not test: versions::tests holds that its key is its own.)
 flow flows/a_b.vjs a_b vx.ov.ab.in vx.ov.ab.out 1
 flow flows/a-b.vjs a-b vx.ov.adb.in vx.ov.adb.out 1
+printf '# flow: ask\napi "GET /ask"\nLEVEL = 1\nrespond 200, {level: LEVEL}\n' > "$R/flows/ask.vjs"
 
 nats-server -js -sd "$S/n" -a 127.0.0.1 -p -1 > "$S/nats.out" 2>&1 & NP=$!
 NATS_PORT=""
@@ -216,6 +218,23 @@ if await_level vx.ov.ab.in vx.ov.ab.out 2 && await_level vx.ov.adb.in vx.ov.adb.
 else
   ko "flow:a_b holds '$(overlay_level flow:a_b | tr '\n' ' ')' and emits '$(level vx.ov.ab.in vx.ov.ab.out)', flow:a-b holds '$(overlay_level flow:a-b | tr '\n' ' ')' and emits '$(level vx.ov.adb.in vx.ov.adb.out)'"
 fi
+
+echo "── an api flow answers with its promoted version, and /surface says it"
+asked(){ curl -s "$H/api/ask" | python3 -c 'import json, sys; print(json.load(sys.stdin)["level"])' 2>/dev/null; }
+# of flows/ask.vjs's LEVEL: the value, and the version's revision or "file"
+surfaced(){
+  curl -s "$H/surface" | python3 -c 'import json, sys
+e = next(e for e in json.load(sys.stdin) if e["file"].endswith("flows/ask.vjs") and e["name"] == "LEVEL")
+v = e["version"]
+print(e["value"], v["by"] if v else "file", e["waits"])' 2>/dev/null
+}
+[ "$(asked)" = 1 ] && [ "$(surfaced)" = "1 file None" ] && ok "before a promote: the file" \
+  || ko "before a promote: the api answers '$(asked)', the surface '$(surfaced)'"
+promote flows/ask.vjs 2 || ko "the promote of flow:ask failed: $(head -c 200 "$S/body")"
+sleep 1
+[ "$(asked)" = 2 ] && ok "a promoted literal is what the api answers" || ko "the api answers '$(asked)'"
+[ "$(surfaced)" = "2 panel None" ] && ok "the surface shows it, and by whom" || ko "the surface shows '$(surfaced)'"
+grep -q 'LEVEL = 1' "$R/flows/ask.vjs" && ok "the file is as it was" || ko "the file was written"
 
 echo "── a reader leaves a stale overlay; the flow's supervisor evicts it, audited"
 route_promoted || ko "flow:route never ran its promoted version"
