@@ -242,6 +242,37 @@ fn kept(
     lettered
 }
 
+/// The longest text that is taken for an offset: it goes back to the command
+/// in its environment.
+const LONGEST_OFFSET: usize = 4096;
+
+/// A record's offset as it is, and the one to resume from once the record is
+/// stored: the number after a whole number, a text as it is. None when the
+/// record's field holds neither, or is not there.
+fn offsets_of(field: Option<&Value>) -> Option<(String, String)> {
+    match field? {
+        Value::Number(n) => match n.as_i64() {
+            // none comes after the last one: it is kept as it is
+            Some(at) => Some((at.to_string(), at.checked_add(1).unwrap_or(at).to_string())),
+            None => n.as_u64().map(|at| (at.to_string(), at.to_string())),
+        },
+        Value::String(at) if !at.trim().is_empty() && !at.contains('\0') && at.len() <= LONGEST_OFFSET => {
+            Some((at.clone(), at.clone()))
+        }
+        _ => None,
+    }
+}
+
+/// Commit `pending` if the bus does not hold it yet. One that is not stored
+/// is tried again at the next commit.
+fn commit(store: &bus::Kv, key: &str, pending: &Option<String>, committed: &mut Option<String>) {
+    if let Some(offset) = pending.as_ref().filter(|_| pending != committed) {
+        if offset_put(store, key, offset).is_ok() {
+            *committed = pending.clone();
+        }
+    }
+}
+
 pub(super) struct ExecSource;
 impl Driver for ExecSource {
     fn kind(&self) -> &'static str {
@@ -447,13 +478,16 @@ impl Driver for ExecStreamSource {
         eprintln!("[{}] exec-stream-source: `{cmd}` -> {subject} (streaming)", ctx.name);
         let most = longest_line(&js);
         let mut skipped = Skipped::default();
+        let mut no_offset_said = false;
 
         while ctx.alive() {
             // resume from the last committed offset (or OFFSET_START on first run)
             let mut run_env = env.clone();
             let mut resumed = false;
             if let (Some(store), Some(key)) = (&offset_store, &offset_kv) {
-                let stored = offset_get(store, key);
+                // a read that fails ends this attempt: the source is started
+                // again, and never at OFFSET_START for it
+                let stored = offset_get(store, key)?;
                 resumed = stored.is_some();
                 let start = stored.unwrap_or_else(|| offset_start.clone());
                 eprintln!("[{}] resuming at OFFSET={start}", ctx.name);
@@ -477,34 +511,37 @@ impl Driver for ExecStreamSource {
                 // cadence-based offset commit — keeps the KV put out of the per-record path
                 if last_commit.elapsed() >= commit_every {
                     if let (Some(store), Some(key)) = (&offset_store, &offset_kv) {
-                        if pending.is_some() && pending != committed {
-                            offset_put(store, key, pending.as_ref().unwrap());
-                            committed = pending.clone();
-                        }
+                        commit(store, key, &pending, &mut committed);
                     }
                     last_commit = Instant::now();
                 }
                 let Some((line, rec)) = line.as_ref().and_then(|line| skipped.record(ctx, &subject, line)) else {
                     return true;
                 };
-                let offset = offset_store.as_ref().and_then(|_| rec.get(&offset_field).and_then(|x| x.as_i64()));
+                let offset = offset_store.as_ref().and_then(|_| offsets_of(rec.get(&offset_field)));
+                if offset_store.is_some() && offset.is_none() && !std::mem::replace(&mut no_offset_said, true) {
+                    let why = format!(
+                        "a record has no offset in its field {offset_field}, a whole number or a text: the offset does not move with it"
+                    );
+                    eprintln!("[{}] {why}", ctx.name);
+                    ctx.host.trouble(&ctx.name, Some(&why));
+                }
                 let comes_again = resumed || committed.is_some();
-                if !kept(ctx, &js, &subject, line, offset.map(|o| o.to_string()).as_deref(), comes_again) {
+                let at = offset.as_ref().map(|(at, _)| at.as_str());
+                if !kept(ctx, &js, &subject, line, at, comes_again) {
                     return false;
                 }
                 // publish-before-commit: advance the offset in MEMORY only once
                 // the record is on the bus or a dead letter
-                if let Some(offset) = offset {
-                    pending = Some((offset + 1).to_string());
+                if let Some((_, next)) = offset {
+                    pending = Some(next);
                 }
                 true
             })?;
             // drain/exit: flush the last published offset so a restart resumes
             // correctly — never lose acked progress.
             if let (Some(store), Some(key)) = (&offset_store, &offset_kv) {
-                if pending.is_some() && pending != committed {
-                    offset_put(store, key, pending.as_ref().unwrap());
-                }
+                commit(store, key, &pending, &mut committed);
             }
 
             let Ran::Ended(status, _) = ran else { return Ok(()) };
@@ -722,6 +759,23 @@ mod tests {
         }
         let said = excerpt("é".repeat(5_000).as_bytes(), false);
         assert_eq!(said, format!("{}…", "é".repeat(100)));
+    }
+
+    #[test]
+    fn an_offset_is_the_number_after_a_whole_one_or_the_text_itself() {
+        let of = |field: Value| offsets_of(Some(&field)).map(|(_, next)| next);
+        let text = |s: &str| Some(s.to_string());
+        assert_eq!(of(serde_json::json!(105)), text("106"));
+        assert_eq!(of(serde_json::json!(-1)), text("0"));
+        assert_eq!(of(serde_json::json!(i64::MAX)), text(&i64::MAX.to_string()));
+        assert_eq!(of(serde_json::json!(u64::MAX)), text(&u64::MAX.to_string()));
+        assert_eq!(of(serde_json::json!("105")), text("105"));
+        assert_eq!(of(serde_json::json!("2026-12-24T10:00:00Z")), text("2026-12-24T10:00:00Z"));
+        for none in [serde_json::json!(1.5), serde_json::json!(null), serde_json::json!(true), serde_json::json!(""), serde_json::json!("a\u{0}b"), serde_json::json!([1])] {
+            assert_eq!(of(none.clone()), None, "{none}");
+        }
+        assert_eq!(of(Value::String("x".repeat(LONGEST_OFFSET + 1))), None);
+        assert_eq!(offsets_of(None), None);
     }
 
     #[test]
