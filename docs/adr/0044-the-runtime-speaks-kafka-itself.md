@@ -326,6 +326,7 @@ The copy lives in `third_party/rskafka`, and the runtime takes it through
 | value | payload, byte for byte |
 | key, UTF-8 text | key (`Vejas-Key`) |
 | key, binary | not carried; the hop says so |
+| a key or a header value with a line break, or with white space at an end | not carried, or stays in Kafka; the hop says so (ADR-0042) |
 | headers whose name and value the bus accepts | headers, in order, a repeated name kept (a flow reads it joined, ADR-0042) |
 | a header with a null value | a header with an empty value; the hop names it |
 | a header with a reserved name (`Nats-*`, `Vejas-*`), a binary value or a name that is not UTF-8 text | stays in Kafka; the hop names it |

@@ -29,7 +29,8 @@ flows ([the certified catalog](../connectors/catalog.md)).
 
 ## The schedule of a poll and of a timer
 
-`timer`, `http-poll` and `oauth-poll` take turns, one every `INTERVAL_SECS`.
+`timer`, `http-poll`, `oauth-poll` and `exec-source` take turns, one every
+`INTERVAL_SECS`.
 The schedule is kept on the bus, in `VEJAS_OFFSETS` under `schedule.<unit>`,
 so it holds over a restart, and for the instance that takes over in a
 cluster.
@@ -37,10 +38,12 @@ cluster.
 - A turn is due one interval after the last one was.
 - A turn that fell due while nothing ran goes at once: one, however many were
   missed. The next ones keep the beat of the first.
-- With no record, or with an edited manifest (a comment counts), a poll goes
+- With no record, or with an edited manifest (a comment counts), a poll or an
+  `exec-source` goes
   at once and a timer waits one interval, counted from that start.
 - A turn counts once it went through: a timer's event is stored, or each
-  endpoint of a poll has been asked, whatever it answered. A run that ends
+  endpoint of a poll has been asked, whatever it answered, or the command of
+  an `exec-source` has ended. A run that ends
   before that, a token endpoint that refuses for one, takes the turn again.
 - A clock set back puts the next turn one interval away at most.
 - When `VEJAS_OFFSETS` does not answer, a start waits for it, 30 s at most,

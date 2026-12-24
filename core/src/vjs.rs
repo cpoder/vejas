@@ -3547,8 +3547,8 @@ fn check_literal_options(options: &Expr) -> Result<(), String> {
                 return Err("an emit's time is milliseconds or an RFC 3339 text with its offset".into())
             }
             ("key", Expr::Lit(Value::String(key))) => {
-                if key.contains(['\r', '\n', '\0']) {
-                    return Err("a key holds no line break".into());
+                if let Some(why) = vejas_connector::envelope::uncarried(key) {
+                    return Err(format!("a key with {why} cannot be carried"));
                 }
                 size += key.len();
             }

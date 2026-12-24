@@ -266,6 +266,23 @@ the demo, of the book and of the e2e suites give the results they gave.
   default. Past it, the command's whole process group is killed and the
   message is answered an error. Give a command that takes longer a higher
   `TIMEOUT_MS`. A command may write its output while it reads its input.
+- **Changed: an exec source loses no record.** `exec-source` and
+  `exec-stream-source` publish each line as their command prints it. A record
+  the bus does not take is tried again, the command waiting meanwhile, and one
+  it takes at no later try is a dead letter. A line that is not UTF-8, not
+  JSON or too long is skipped, and is a failure of the unit with its start,
+  masked. A command that closed its output and runs on is stopped after 5 s.
+  An offset that is a text is committed as it is: such a command is given the
+  last record's own offset and must start after it. An offset that cannot be
+  read is an error of the unit, which is started again.
+- **Breaking: `exec-source` ends a command after `TIMEOUT_SECS`**, 1 hour by
+  default, its whole process group. Give a command that takes longer a higher
+  value.
+- **Changed: `exec-source` keeps its schedule on the bus**, as a poll does: a
+  restart waits for the unit's turn. Edit its manifest, a comment is enough,
+  to have it run at once.
+- **Breaking, the connector crate: `offsets::offset_get` and
+  `offsets::offset_put` give a `Result`.**
 - **Breaking: a sink does not start with a setting that cannot be.**
   `ATTEMPTS` and `DELAY_MS` are whole numbers, 0 or more; `PROBE_MAX_MS` and
   `TIMEOUT_MS` are whole numbers, 1 or more; `HEALTH_URL`, once filled, is
@@ -355,6 +372,22 @@ the demo, of the book and of the e2e suites give the results they gave.
 - **Breaking: a run fails on a field set in a value that has none**
   (`customer.email = x` where `customer` is a text, a number, a boolean or a
   list), and on an index that is a boolean, a list or a doc (`orders[x]`).
+- **Breaking: `http-in` answers 411 to a `POST /ingest/…` without a
+  `Content-Length`** (RFC 9112 reads such a request as one with no body).
+  A client that sends a body sends its length.
+- **`http-in` takes a request whole, and a connection ends with its unit.**
+  A body that stops before its `Content-Length` is 408, and nothing is
+  published or checked. A query is cut from the path. On a connection that
+  was open before, a request read after the connector stopped or started
+  again is 503 with `Retry-After`. Every answer to a request is JSON. A
+  connection that cannot be accepted is counted and logged as a refused one
+  is.
+- **Breaking: a key or a header value with white space at an end does not
+  go on the bus**, whose headers are trimmed when they are read. An `emit`
+  that sets one is refused, at load when it is written in the flow, else its
+  run fails. `kafka-in` leaves it out of the message and the hop names it;
+  `mqtt-in` and the AMQP bridge leave such a header out. To carry such a
+  code, put it in the body, or `trim()` it in the flow before the emit.
 - **Breaking, the connector crate: `Ctx::subject` gives a `Result`**, and
   `Ctx::filter` is its twin for what a sink reads. `vejas_connector::subject`
   holds the check.

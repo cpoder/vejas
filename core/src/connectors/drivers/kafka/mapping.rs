@@ -6,6 +6,7 @@
 //! | a null value (a tombstone) | an empty payload with the header `Kafka-Tombstone: true`, which a flow reads in `envelope.headers` to tell a deleted key from an empty value; the hop says null. The header is the driver's: a producer's of that name stays in Kafka |
 //! | key, UTF-8 text | key (`Vejas-Key`) |
 //! | key, binary | not carried; the hop says so |
+//! | a key with a line break, or with white space at an end ([`envelope::uncarried`]); a header value with one | not carried, or stays in Kafka; the hop says so |
 //! | headers the bus takes | headers, in order, a repeated name kept |
 //! | a header with a null value | a header with an empty value; the hop names it |
 //! | a reserved name (`Nats-*`, `Vejas-*`), a binary value, a name that is not UTF-8 | stays in Kafka; the hop names it |
@@ -76,15 +77,17 @@ impl Mapping<'_> {
                 not_sent.push(|| "key (binary)".to_string());
                 None
             }
-            Some(Ok(key)) if key.contains(['\r', '\n', '\0']) => {
-                not_sent.push(|| "key (a line break)".to_string());
-                None
-            }
-            Some(Ok(key)) if key.len() > MAX_BYTES => {
-                not_sent.push(|| format!("key ({} bytes, past {MAX_BYTES})", key.len()));
-                None
-            }
-            Some(Ok(key)) => Some(key),
+            Some(Ok(key)) => match envelope::uncarried(&key) {
+                Some(why) => {
+                    not_sent.push(|| format!("key ({why})"));
+                    None
+                }
+                None if key.len() > MAX_BYTES => {
+                    not_sent.push(|| format!("key ({} bytes, past {MAX_BYTES})", key.len()));
+                    None
+                }
+                None => Some(key),
+            },
         };
         let (mut traceparent, mut tracestate) = (None, None);
         let mut carried: Vec<(String, String)> = Vec::new();
@@ -549,6 +552,21 @@ mod tests {
                 "header ok (not a header the bus takes)",
             ]
         );
+    }
+
+    #[test]
+    fn a_key_with_a_space_at_an_end_stays_in_kafka_and_the_hop_names_it() {
+        for key in [" 0012", "0012 ", "0012\t", "0012\u{a0}"] {
+            let mut r = record(1);
+            r.key = Some(key.into());
+            r.headers = vec![header("code", Some(key.as_bytes()))];
+            let m = mapping(None).map(r);
+            assert_eq!((m.envelope.key, m.envelope.headers.len()), (None, 0), "{key:?}");
+            assert_eq!(m.not_sent, vec!["key (a space at one of its ends)", "header code (not a header the bus takes)"]);
+        }
+        let mut r = record(1);
+        r.key = Some("00 12".into());
+        assert_eq!(mapping(None).map(r).envelope.key.as_deref(), Some("00 12"));
     }
 
     #[test]
