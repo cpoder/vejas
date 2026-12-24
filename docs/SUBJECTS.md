@@ -3,6 +3,14 @@
 Everything on the bus lives under one subject root: `vx.` (configurable via
 `VEJAS_SUBJECT_ROOT`). One JetStream stream named `VEJAS` binds `vx.>`.
 
+What a unit reads and what it sends is under `<root>.`, and nowhere else. A
+subject that is published on begins with the root and holds one token or more
+after it: none empty, none `*` or `>`, no white space nor control character,
+1,024 bytes at most. A subject that is read may hold `*` for a token and `>`
+for the last one. A flow's `source` and `emit`, a detect's `.from()` and
+`.to()`, a connector's `SUBJECT` and the path under http-in's `/ingest/` all
+follow this rule.
+
 Bundled connectors are **native Rust drivers** run from a declarative manifest
 (`connectors/<name>.vjs`: `driver "..."` + literal config, editable in the panel,
 hot-addable). No Python, and no subprocess outside the exec drivers, whose job
@@ -61,6 +69,39 @@ supervisor are irrelevant.
 Flows (VejasScript) follow the same contract; the runtime does the boring parts
 and guarantees every `emit` is published before the incoming message is acked,
 so a crash means redelivery, never a lost emit.
+
+## Sending outside the root
+
+A listener that lives on other subjects reads them from the bus stream. A unit
+publishes under the root, `vx.ext.` here, and the server takes it from there.
+
+With a stream of your own that sources the bus stream and renames the
+subjects. Put this in `ext.json`:
+
+```json
+{"name": "EXT", "storage": "file", "retention": "limits", "num_replicas": 1,
+ "sources": [{"name": "VEJAS",
+              "subject_transforms": [{"src": "vx.ext.>", "dest": "partner.>"}]}]}
+```
+
+```sh
+nats stream add EXT --config ext.json
+```
+
+What a unit emits on `vx.ext.orders` is then in `EXT` on `partner.orders`.
+
+For a listener that reads no stream, republish from the bus stream:
+
+```sh
+nats stream edit VEJAS --republish-source='vx.ext.>' --republish-destination='ext.>' -f
+```
+
+A subscriber of `ext.>` then receives what is emitted on `vx.ext.>`. A stream
+has one republish rule.
+
+`vejas-runtime vjs-check` and `vpl-check` take the root from
+`VEJAS_SUBJECT_ROOT`. Where the deployment has another root than `vx`, set it
+for the check too.
 
 One sibling root is reserved: `vxc.<tenant>.>` — the remote-collector
 control channel (leaf-node uplink, closed command allowlist, local approval
