@@ -100,9 +100,9 @@ const PAUSE_FIRST: Duration = Duration::from_millis(200);
 const PAUSE_MOST: Duration = Duration::from_secs(5);
 /// A hold is said in the log once a minute at most.
 const SAY_EVERY: Duration = Duration::from_secs(60);
-/// How long a batch has failed when the sink says that it holds, in its state
-/// and on the bus: what the tries in hand of another sink last. A partition's
-/// new leader takes less, most often.
+/// How long after its first sending a batch that fails is said to be held, in
+/// the sink's state and on the bus: what the tries in hand of another sink
+/// last. A partition's new leader takes less, most often.
 const HELD_AFTER: Duration = Duration::from_secs(2);
 /// The largest response the client reads: produce and metadata answers.
 const FRAME_BYTES: usize = 8 << 20;
@@ -313,6 +313,7 @@ impl Writer {
         if batch.keyless {
             self.turn = self.turn.wrapping_add(1);
         }
+        let began = Instant::now();
         let mut pause = PAUSE_FIRST;
         let mut hold: Option<Hold> = None;
         let mut transition = "stopped";
@@ -360,7 +361,7 @@ impl Writer {
                     hold
                 }
             };
-            if !hold.said() && hold.elapsed() >= HELD_AFTER {
+            if !hold.said() && began.elapsed() >= HELD_AFTER {
                 hold.say();
             }
             if hold.said() {

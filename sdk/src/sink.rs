@@ -1054,7 +1054,13 @@ mod live {
         let full = crate::bus::PULL_BATCH;
         assert_eq!(delivered, [full], "the first round, in hand, is delivered");
         assert_eq!(hops.0.lock().unwrap().len(), full, "and settled");
-        let info = js.consumer_info("VEJAS", "connector_round_t").unwrap();
+        // the server counts an ack a moment after it is sent
+        let info = || js.consumer_info("VEJAS", "connector_round_t").unwrap();
+        let until = Instant::now() + Duration::from_secs(5);
+        while info()["num_ack_pending"].as_u64() != Some(0) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let info = info();
         assert_eq!((info["num_ack_pending"].as_u64(), info["num_pending"].as_u64()), (Some(0), Some(70 - full as u64)), "{info}");
     }
 

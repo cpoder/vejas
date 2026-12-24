@@ -6,7 +6,7 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -314,11 +314,6 @@ impl<'a> Hold<'a> {
         self.state.generation != 0
     }
 
-    /// How long ago its first try failed.
-    pub fn elapsed(&self) -> Duration {
-        self.began.elapsed()
-    }
-
     /// The unit is held from now on: said in the log, on the bus and in its
     /// state, with a number of its own for a person's acts.
     pub fn say(&mut self) {
@@ -562,12 +557,12 @@ const STOP_GRACE: Duration = Duration::from_millis(450);
 /// The messages a unit has in hand, kept in progress until each is settled,
 /// so that no other instance is given one however long its tries and its
 /// waits last. One thread for them all tells the bus every third of the ack
-/// wait. When the runtime stops while a call is under way, the thread gives
-/// them back, first to last: a stop waits for no system, and they are the
-/// first the next holder takes, in order.
+/// wait, and sleeps while there is none. When the runtime stops while a call
+/// is under way, the thread gives them back, first to last: a stop waits for
+/// no system, and they are the first the next holder takes, in order.
 pub struct InHand {
-    kept: Arc<Mutex<Kept>>,
-    stop: Arc<AtomicBool>,
+    /// What is kept, and the bell that says it is some again, or over.
+    kept: Arc<(Mutex<Kept>, Condvar)>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -577,6 +572,7 @@ struct Kept {
     next: u64,
     /// When the bus was last told, or the first message taken.
     last: Option<Instant>,
+    over: bool,
 }
 
 impl Kept {
@@ -613,33 +609,41 @@ impl InHand {
         // zero is the server's default, 30 s
         let wait = if wait.is_zero() { Duration::from_secs(30) } else { wait };
         let every = (wait / 3).max(Duration::from_millis(200));
-        let kept: Arc<Mutex<Kept>> = Arc::default();
-        let stop = Arc::new(AtomicBool::new(false));
+        let shared: Arc<(Mutex<Kept>, Condvar)> = Arc::default();
         let thread = {
-            let (kept, stop) = (kept.clone(), stop.clone());
+            let shared = shared.clone();
             std::thread::spawn(move || {
+                let (kept, bell) = &*shared;
                 let mut stopping: Option<Instant> = None;
-                while !stop.load(Ordering::SeqCst) {
-                    // told and given back under the lock: once a message is
-                    // out of the list, nothing more is said of it
+                // told and given back under the lock: once a message is out
+                // of the list, nothing more is said of it
+                let mut kept = locked(kept);
+                while !kept.over {
+                    if kept.keepers.is_empty() {
+                        kept = bell.wait(kept).unwrap_or_else(PoisonError::into_inner);
+                        continue;
+                    }
                     if running.load(Ordering::SeqCst) {
-                        locked(&kept).tell(every);
+                        kept.tell(every);
                     } else if stopping.get_or_insert_with(Instant::now).elapsed() >= STOP_GRACE {
-                        locked(&kept).give_back();
+                        kept.give_back();
                         return;
                     }
-                    std::thread::sleep(Duration::from_millis(50));
+                    kept = bell.wait_timeout(kept, Duration::from_millis(50)).unwrap_or_else(PoisonError::into_inner).0;
                 }
             })
         };
-        InHand { kept, stop, thread: Some(thread) }
+        InHand { kept: shared, thread: Some(thread) }
     }
 
     /// Keep a message in progress, behind those in hand, until [`InHand::done`]
     /// is told the number this gives.
     pub fn keep(&self, keeper: bus::Keeper) -> u64 {
-        let mut kept = locked(&self.kept);
-        kept.last.get_or_insert_with(Instant::now);
+        let mut kept = locked(&self.kept.0);
+        if kept.keepers.is_empty() {
+            kept.last = Some(Instant::now());
+            self.kept.1.notify_one();
+        }
         kept.next += 1;
         let number = kept.next;
         kept.keepers.push_back((number, keeper));
@@ -648,19 +652,16 @@ impl InHand {
 
     /// A message is settled next: it is kept no longer.
     pub fn done(&self, number: u64) {
-        let mut kept = locked(&self.kept);
+        let mut kept = locked(&self.kept.0);
         if let Some(at) = kept.keepers.iter().position(|(n, _)| *n == number) {
             kept.keepers.remove(at);
-        }
-        if kept.keepers.is_empty() {
-            kept.last = None;
         }
     }
 
     /// Give the messages still in hand back to the bus at once, first to
     /// last, to come before those after them.
     pub fn give_back(&self) {
-        locked(&self.kept).give_back();
+        locked(&self.kept.0).give_back();
     }
 }
 
@@ -670,9 +671,29 @@ fn locked(kept: &Mutex<Kept>) -> MutexGuard<'_, Kept> {
 
 impl Drop for InHand {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
+        locked(&self.kept.0).over = true;
+        self.kept.1.notify_one();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_act_is_taken_once_by_the_hold_it_was_asked_of() {
+        let acts = Acts::default();
+        let (first, second) = (acts.next_generation(), acts.next_generation());
+        let word = acts.release.of(first).unwrap();
+        assert!(!acts.release.take(second) && !acts.release.took(word), "not by another hold");
+        assert_eq!(acts.release.of(second), None, "one act at a time");
+        assert!(acts.release.take(first) && acts.release.took(word));
+        assert!(!acts.release.take(first) && !acts.release.withdraw(word), "once");
+        // nobody took it in time: it is asked no longer
+        let word = acts.release.of(second).unwrap();
+        assert!(acts.release.withdraw(word) && !acts.release.take(second) && !acts.release.took(word));
     }
 }
