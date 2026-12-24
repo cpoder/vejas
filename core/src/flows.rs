@@ -6,7 +6,7 @@ mod hold;
 mod settle;
 pub(crate) use hold::*;
 pub(crate) use settle::*;
-use vejas_connector::hold::{self as holds, Ended, Holder, HoldNote, InHand, Place};
+use vejas_connector::hold::{self as holds, Ended, Holder, HoldNote, Place};
 pub(crate) use vejas_connector::pull::Settled;
 
 /// Native VejasScript flow: NATS pull consumer + in-process interpreter.
@@ -222,6 +222,8 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
             if !alive() {
                 return Ok(());
             }
+            // What the flow keeps in progress (`Keeping`).
+            let mut keeping = Keeping::default();
             let mut round = sub.round_of(if one_by_one { 1 } else { bus::PULL_BATCH })?;
             'rounds: loop {
                 if !alive() {
@@ -244,8 +246,6 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                 // then: acked and recorded, or failed if the stream refused one
                 // of its emits.
                 let mut ran: Vec<Ran> = Vec::new();
-                // A held message is kept in progress until it is settled (ADR-0040).
-                let mut kept: Option<InHand> = None;
                 loop {
                     // nothing in hand while the next message comes
                     guard.put_down();
@@ -271,10 +271,8 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                         continue;
                     }
                     if !alive() {
-                        // no in-progress after the acks
-                        drop(kept.take());
                         guard.put_down();
-                        settle_ran(&nc, &mut batch, std::mem::take(&mut ran), &mut settled, &unit, &mut guard);
+                        settle_ran(&nc, &mut batch, std::mem::take(&mut ran), &mut settled, &unit, &mut guard, &mut keeping);
                         give_back_at_a_stop(Some(&msg), fetch, next.take());
                         break 'rounds;
                     }
@@ -287,7 +285,7 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                         // run that passes there starts the count again, and
                         // the message is a dead letter as any other.
                         guard.put_down();
-                        settle_ran(&nc, &mut batch, std::mem::take(&mut ran), &mut settled, &unit, &mut guard);
+                        settle_ran(&nc, &mut batch, std::mem::take(&mut ran), &mut settled, &unit, &mut guard, &mut keeping);
                         guard.take(mark, Some(msg.keeper()));
                     }
                     if panics >= MessageGuard::LIMIT && guard.trips() {
@@ -302,33 +300,35 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                         // guard of its own; a person's release makes the
                         // message a dead letter, and the flow goes on.
                         guard.put_down();
-                        let hand = in_hand(&msg);
+                        keeping.hold(&msg);
                         let after = one_at_a_time_now(&js, &stream, &durable, std::slice::from_ref(&source), &mut one_at_a_time, &handle.spec.name);
                         one_by_one = true;
                         give_back_the_rest(fetch, next.take(), after);
-                        let ours = || alive() && hand.ours();
+                        let ours = || alive() && keeping.ours();
                         if !hold_in_a_row(&Holder { alive: &ours, ..holder }, &msg, seq) {
-                            if given_back(&says, hand, &msg) {
+                            if given_back(&says, &mut keeping, &msg) {
                                 break 'rounds;
                             }
                             continue;
                         }
-                        drop(hand);
                         guard.ran();
                         guard.take(mark, Some(msg.keeper()));
                     }
                     if panics >= MessageGuard::LIMIT {
                         letter_after_panics(&unit, &stream, &msg, mark, panics, &mut guard, &mut settled);
+                        keeping.done();
                         continue;
                     }
-                    // The flow panicked on it once: it runs once more, alone.
-                    // What ran before it in the round is settled and acked
-                    // first, so that a second panic takes nothing else with it,
-                    // and its own run is settled as soon as it ends.
-                    let alone = panics > 0;
+                    // The flow panicked on it once, or it comes back: it runs
+                    // alone. What ran before it in the round is settled and
+                    // acked first, and its own run is settled as soon as it
+                    // ends, so that neither a second panic nor an emit the bus
+                    // does not confirm takes anything else with it.
+                    let delivered = msg.delivery().map(|i| i.delivered).unwrap_or(1);
+                    let alone = panics > 0 || delivered > 1;
                     if alone {
                         guard.put_down();
-                        settle_ran(&nc, &mut batch, std::mem::take(&mut ran), &mut settled, &unit, &mut guard);
+                        settle_ran(&nc, &mut batch, std::mem::take(&mut ran), &mut settled, &unit, &mut guard, &mut keeping);
                         guard.take(mark, Some(msg.keeper()));
                     }
                     // The hop continues the trace the message carries, or starts
@@ -394,6 +394,11 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                             continue;
                         }
                     };
+                    // In progress from before its first call until it is
+                    // settled (ADR-0040).
+                    if one_by_one {
+                        keeping.run(&msg);
+                    }
                     let t0 = Instant::now();
                     // Each `invoke` leaves a span under the hop, while spans are exported.
                     engine.trace_under(traced.then_some(&hop));
@@ -402,7 +407,7 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                     // The record says which statements the event went through.
                     engine.record_steps(record::on());
                     // A `catch` waits for the delivery that spends a call's attempts.
-                    engine.delivered(Some(msg.delivery().map(|d| d.delivered).unwrap_or(1)));
+                    engine.delivered(Some(delivered));
                     // Holding an emit is local, so a refusal is final for this message:
                     // it can never leave, however often it redelivers. That makes it
                     // a failed run, capped by MAX_DELIVERIES and dead-lettered, and
@@ -432,7 +437,7 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                         _ => None,
                     };
                     if let Some((down, last)) = down {
-                        let hand = in_hand(&msg);
+                        keeping.hold(&msg);
                         // One at a time from now on, across instances. Should the
                         // update fail, the messages given back below come back
                         // after an ack wait, not at once into a pull.
@@ -449,8 +454,9 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                         give_back_the_rest(fetch, next.take(), after);
                         // the round's runs, not this message's
                         guard.put_down();
-                        settle_ran(&nc, &mut batch, std::mem::take(&mut ran), &mut settled, &unit, &mut guard);
+                        settle_ran(&nc, &mut batch, std::mem::take(&mut ran), &mut settled, &unit, &mut guard, &mut keeping);
                         held = batch.held();
+                        let Some(hand) = keeping.hand() else { unreachable!("a held message is kept") };
                         let mut holding = Holding {
                             unit: &handle.spec.name,
                             prog: &prog,
@@ -463,6 +469,7 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                             traced,
                             guard: &mut guard,
                             mark,
+                            hand,
                             last,
                         };
                         let ours = || alive() && hand.ours();
@@ -476,10 +483,10 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                                 failure = ran.failure;
                                 hold_ended = ran.ended;
                                 held_note = Some(note);
-                                kept = Some(hand);
+                                keeping.held_ran(ran.busy);
                             }
                             Ended::Stopped => {
-                                if given_back(&says, hand, &msg) {
+                                if given_back(&says, &mut keeping, &msg) {
                                     break 'rounds;
                                 }
                                 continue;
@@ -506,25 +513,26 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                                 observing,
                                 held: held_note,
                                 mark,
+                                alone,
                                 msg,
                             });
+                            keeping.ran();
                             // settled with its round: until then, what
                             // answers for its message waits with the others
                             guard.done();
                         }
                         Err(e) => {
                             eprintln!("[vejas] {}: {e}", handle.spec.name);
-                            // settled here, no longer kept in progress; or
-                            // not here, once it is the flow's no more
-                            if kept.take().is_some_and(|kept| !kept.ours()) {
+                            // settled here; or not here, when it was held and
+                            // is the flow's no more
+                            if held_note.is_some() && !keeping.ours() {
+                                keeping.forget();
                                 continue;
                             }
                             metrics::observe(&handle.spec.name, false, 0, t0.elapsed().as_secs_f64());
                             // poison guard: past MAX_DELIVERIES the message is
                             // dead-lettered (ADR-0015) rather than dropped; publish
                             // before ack, nak if the DLQ write fails.
-                            let delivered =
-                                msg.delivery().map(|i| i.delivered).unwrap_or(1);
                             // A call that got no answer (ADR-0032): the message tries
                             // again at its next delivery, after the service's delay,
                             // while the service allows it; a call no later try can
@@ -573,6 +581,7 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                                     let _ = msg.nak_after(failure.delay);
                                 }
                             }
+                            keeping.done();
                             if observing {
                                 let span = hop_span(&hop, &handle.spec.name, &code_file, &msg, &flow_version, overlay_of.as_ref(), start_nanos);
                                 let span = if dead_lettered { span.attr("vejas.dlq", true) } else { span };
@@ -590,9 +599,8 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                     // the acks are the round's, with no message in hand; the
                     // run is settled under its own slot (`settle`).
                     if alone {
-                        drop(kept.take());
                         guard.put_down();
-                        settle_ran(&nc, &mut batch, std::mem::take(&mut ran), &mut settled, &unit, &mut guard);
+                        settle_ran(&nc, &mut batch, std::mem::take(&mut ran), &mut settled, &unit, &mut guard, &mut keeping);
                         guard.passed(mark);
                     }
                 }
@@ -616,11 +624,10 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                 for msg in &acked {
                     settled.add(msg);
                 }
-                // no in-progress after the ack
-                drop(kept);
                 if let Err(e) = nc.ack_all(&acked) {
                     eprintln!("[vejas] {}: ack: {e} (redelivers)", handle.spec.name);
                 }
+                keeping.settled();
                 if !one_by_one && engine.made_a_call() {
                     one_by_one = true;
                 }
@@ -785,9 +792,8 @@ pub(crate) fn sinks_read(root: &Path) -> Vec<SinkSends> {
 /// project reads and does not send (ADR-0043, point 3): what the flow says
 /// would not reach the system behind the sink, and nothing would tell. The
 /// emits of the services it invokes by name are its own here, as they are
-/// when it runs. A subject computed at run time escapes this, and so does a
-/// service reached from inside an expression; the sink names what it did
-/// not send on its hop instead.
+/// when it runs. A subject computed at run time escapes this; the sink names
+/// what it did not send on its hop instead.
 pub(crate) fn refuse_what_no_sink_carries(prog: &vjs::Program, root: &Path, pkg: &str) -> Result<(), String> {
     let sinks = sinks_that_drop(root);
     if sinks.is_empty() {
@@ -968,6 +974,8 @@ pub(crate) struct Ran {
     observing: bool,
     /// The hold the run ended, when the flow held its message (ADR-0040).
     held: Option<HoldNote>,
+    /// It ran alone, what was before it in its round settled already.
+    alone: bool,
 }
 
 /// Run a flow over one event, holding its emits in `batch` for the round's

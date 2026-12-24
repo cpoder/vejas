@@ -28,6 +28,12 @@ messages, a full disk, no leader in a cluster) fails its run the same way. A
 refusal no delivery changes, a message over the stream's own size limit, is a
 dead letter at the first delivery.
 
+Some emits get no answer at all, as on a subject that the runtime's bus user
+may not publish on. Their message comes back, runs alone from then on, and at
+its fifth delivery it is a dead letter: `its emits were never confirmed: …`.
+When that letter is not stored either, the bus is what does not answer, and
+the message comes back.
+
 A run that fails without returning an error starts the flow again a second
 later (ADR-0015, Amendment E), and the message comes back at once, behind
 the runs of its round that were not settled. The flow then runs that

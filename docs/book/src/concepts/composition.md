@@ -91,10 +91,17 @@ emit "vx.orders.ready", {id: data.orderId, state: o.body.status}
   masks one, so a credential reaches no log, span, answer or dead letter.
 - A flow that calls a system takes its messages one by one: it asks for the
   next once it has acked the last. Its messages then wait in no queue while
-  calls run. Keep a run's calls, `TIMEOUT_MS` each, under the consumer's
-  `ack_wait` (30 s): a message whose run outlives it is delivered again. Its
-  own loop acks that copy without running it; another instance runs it. A
-  flow that only computes takes them 64 at a time.
+  calls run. It keeps the one it runs in progress on the bus, from before its
+  first call until it is settled, so a call may last longer than the
+  consumer's `ack_wait` (30 s) and no other instance is given the message. A
+  stop of the runtime gives it back only once its run has ended, within
+  `VEJAS_STOP_SECS`. A call counts wherever the flow writes it: a statement,
+  an emit's body, a condition, a text's hole. A flow that only computes takes
+  them 64 at a time.
+- A message that comes back, on a second delivery or later, runs alone: what
+  ran before it is settled first, and it is settled as soon as it ends. Emits
+  the bus does not confirm then hold no other message, and at its fifth
+  delivery they make it a [dead letter](../guides/dlq-replay.md).
 - A flow on the bus reads the declaration again at most once a second: an
   edit of it is picked up within that time, and a secret changed in its store
   within 30 seconds ([Secrets](secrets.md)). An `api` flow reads it at each
@@ -187,7 +194,8 @@ PROBE_MAX_MS = 60000
   stop announces `stopped`. While held, the flow probes the service that
   failed last.
 - The message stays in progress for the bus (`+WPI`, every third of the
-  `ack_wait`) from its first failure until it is settled, through the runs
+  `ack_wait`) from its first failure, or from before its first call when the
+  flow takes its messages one by one, until it is settled, through the runs
   and the probes. A flow that took its messages in rounds settles the runs
   before the held message in its round and gives the others back, first to
   last, in the round after its first call too. While the connection to the

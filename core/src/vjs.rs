@@ -2101,46 +2101,96 @@ impl<'a> Parser<'a> {
     }
 }
 
+/// A statement or an expression of a program, as `walk` meets it.
+enum Node<'a> {
+    Stmt(&'a Stmt),
+    Expr(&'a Expr),
+}
+
+/// Every statement of `stmts` and every expression in them, wherever it is
+/// written, each before its own parts, in the order of the source.
+fn walk<'a>(stmts: &'a [Stmt], see: &mut impl FnMut(Node<'a>)) {
+    for stmt in stmts {
+        see(Node::Stmt(stmt));
+        match stmt {
+            Stmt::Assign(_, e) => walk_expr(e, see),
+            Stmt::If(arms, otherwise) => {
+                for (cond, _, body) in arms {
+                    walk_expr(cond, see);
+                    walk(body, see);
+                }
+                if let Some(body) = otherwise {
+                    walk(body, see);
+                }
+            }
+            Stmt::For(_, iter, body) => {
+                walk_expr(iter, see);
+                walk(body, see);
+            }
+            Stmt::Emit(subject, payload, options) => {
+                walk_expr(subject, see);
+                walk_expr(payload, see);
+                if let Some(options) = options {
+                    walk_expr(options, see);
+                }
+            }
+            Stmt::Respond(a, b) | Stmt::Remember(a, b) => {
+                walk_expr(a, see);
+                walk_expr(b, see);
+            }
+            Stmt::InvokeMerge(_, args) => args.iter().for_each(|(_, v)| walk_expr(v, see)),
+            Stmt::Try(body, _, handler) => {
+                walk(body, see);
+                walk(handler, see);
+            }
+        }
+    }
+}
+
+fn walk_expr<'a>(e: &'a Expr, see: &mut impl FnMut(Node<'a>)) {
+    see(Node::Expr(e));
+    match e {
+        Expr::Lit(_) | Expr::Var(_) => {}
+        Expr::FString(parts) => parts.iter().for_each(|part| match part {
+            FStringPart::Expr(e) => walk_expr(e, see),
+            FStringPart::Lit(_) => {}
+        }),
+        Expr::Doc(pairs) | Expr::Invoke(_, pairs) => pairs.iter().for_each(|(_, v)| walk_expr(v, see)),
+        Expr::Array(es) | Expr::Call(_, es) => es.iter().for_each(|e| walk_expr(e, see)),
+        Expr::Field(base, _, _) | Expr::Projection(base) | Expr::Unary(_, base) => walk_expr(base, see),
+        Expr::Index(a, b) | Expr::Filter(a, b) | Expr::Bin(_, a, b) => {
+            walk_expr(a, see);
+            walk_expr(b, see);
+        }
+    }
+}
+
+/// The subjects the emits name as a literal or a constant, and the services
+/// the program calls, each once.
 fn collect_static(
     stmts: &[Stmt],
     consts: &[(String, String)],
     emits: &mut Vec<String>,
     invokes: &mut Vec<String>,
 ) {
-    fn push(v: &mut Vec<String>, s: String) {
-        if !v.contains(&s) {
-            v.push(s);
+    fn push(v: &mut Vec<String>, s: &str) {
+        if !v.iter().any(|known| known == s) {
+            v.push(s.to_string());
         }
     }
-    for s in stmts {
-        match s {
-            Stmt::Emit(subj, _, _) => match subj {
-                Expr::Lit(Value::String(s)) => push(emits, s.clone()),
-                Expr::Var(name) => {
-                    if let Some((_, v)) = consts.iter().find(|(n, _)| n == name) {
-                        push(emits, v.clone());
-                    }
+    walk(stmts, &mut |node| match node {
+        Node::Stmt(Stmt::Emit(subj, _, _)) => match subj {
+            Expr::Lit(Value::String(s)) => push(emits, s),
+            Expr::Var(name) => {
+                if let Some((_, v)) = consts.iter().find(|(n, _)| n == name) {
+                    push(emits, v);
                 }
-                _ => {}
-            },
-            Stmt::InvokeMerge(name, _) => push(invokes, name.clone()),
-            Stmt::Assign(_, Expr::Invoke(name, _)) => push(invokes, name.clone()),
-            Stmt::If(arms, otherwise) => {
-                for (_, _, b) in arms {
-                    collect_static(b, consts, emits, invokes);
-                }
-                if let Some(b) = otherwise {
-                    collect_static(b, consts, emits, invokes);
-                }
-            }
-            Stmt::For(_, _, b) => collect_static(b, consts, emits, invokes),
-            Stmt::Try(body, _, handler) => {
-                collect_static(body, consts, emits, invokes);
-                collect_static(handler, consts, emits, invokes);
             }
             _ => {}
-        }
-    }
+        },
+        Node::Stmt(Stmt::InvokeMerge(name, _)) | Node::Expr(Expr::Invoke(name, _)) => push(invokes, name),
+        _ => {}
+    });
 }
 
 impl Program {
@@ -2150,92 +2200,64 @@ impl Program {
     /// needs: a read-method /api route may run unauthenticated ONLY if it neither
     /// emits nor invokes ANYWHERE.
     ///
-    /// It must be a full AST visitor, not `emit_subjects`/`invokes`: both are
-    /// static-resolution lists (for the panel/graph) and UNDER-approximate — a
-    /// dynamic emit subject (Finding A') and an `invoke` nested in a subexpression
-    /// (Finding A'') are invisible to them. Conservative over-approximation: ANY
-    /// emit or ANY invoke, wherever it sits, counts. A read flow that invokes a
-    /// pure-formatting service is gated too (fail-closed — the operator adds the
-    /// token); resolving invoked services transitively to un-gate those is a later
-    /// refinement. Exhaustive matches (no `_`) so a new Stmt/Expr variant fails to
-    /// compile here rather than silently escaping the gate.
+    /// Not `emit_subjects`: it lists the subjects known before a run, so a
+    /// dynamic emit subject is not in it (Finding A'). Conservative
+    /// over-approximation: ANY emit or ANY invoke, wherever it sits, counts. A
+    /// read flow that invokes a pure-formatting service is gated too
+    /// (fail-closed — the operator adds the token); resolving invoked services
+    /// transitively to un-gate those is a later refinement. Exhaustive matches
+    /// (no `_`) so a new Stmt/Expr variant fails to compile here rather than
+    /// silently escaping the gate.
     pub fn writes_bus(&self) -> bool {
-        stmts_write_bus(&self.stmts)
+        let mut writes = false;
+        walk(&self.stmts, &mut |node| {
+            writes |= match node {
+                Node::Stmt(s) => match s {
+                    Stmt::Emit(..) | Stmt::InvokeMerge(..) => true,
+                    // a mark that later runs read: a write (ADR-0039, point 4)
+                    Stmt::Remember(..) => true,
+                    Stmt::Assign(..) | Stmt::If(..) | Stmt::For(..) | Stmt::Respond(..) | Stmt::Try(..) => false,
+                },
+                Node::Expr(e) => match e {
+                    Expr::Invoke(..) => true,
+                    Expr::Lit(_)
+                    | Expr::FString(_)
+                    | Expr::Var(_)
+                    | Expr::Doc(_)
+                    | Expr::Array(_)
+                    | Expr::Field(..)
+                    | Expr::Index(..)
+                    | Expr::Projection(_)
+                    | Expr::Filter(..)
+                    | Expr::Call(..)
+                    | Expr::Unary(..)
+                    | Expr::Bin(..) => false,
+                },
+            }
+        });
+        writes
     }
 
     /// Whether the code reads the variable `name` anywhere. A flow that reads
     /// `unreadable` takes the messages that are not JSON (ADR-0039).
     pub fn reads_var(&self, name: &str) -> bool {
-        stmts_read_var(&self.stmts, name)
+        let mut reads = false;
+        walk(&self.stmts, &mut |node| reads |= matches!(node, Node::Expr(Expr::Var(n)) if n == name));
+        reads
     }
-}
 
-fn stmts_read_var(stmts: &[Stmt], name: &str) -> bool {
-    stmts.iter().any(|s| match s {
-        Stmt::Assign(_, e) => expr_reads_var(e, name),
-        Stmt::For(_, iter, body) => expr_reads_var(iter, name) || stmts_read_var(body, name),
-        Stmt::If(arms, otherwise) => {
-            arms.iter().any(|(cond, _, body)| expr_reads_var(cond, name) || stmts_read_var(body, name))
-                || otherwise.as_deref().is_some_and(|body| stmts_read_var(body, name))
-        }
-        Stmt::Emit(a, b, o) => {
-            expr_reads_var(a, name) || expr_reads_var(b, name) || o.as_ref().is_some_and(|o| expr_reads_var(o, name))
-        }
-        Stmt::Respond(a, b) | Stmt::Remember(a, b) => expr_reads_var(a, name) || expr_reads_var(b, name),
-        Stmt::InvokeMerge(_, args) => args.iter().any(|(_, v)| expr_reads_var(v, name)),
-        Stmt::Try(body, _, handler) => stmts_read_var(body, name) || stmts_read_var(handler, name),
-    })
-}
-
-fn expr_reads_var(e: &Expr, name: &str) -> bool {
-    match e {
-        Expr::Var(n) => n == name,
-        Expr::Lit(_) => false,
-        Expr::FString(parts) => parts.iter().any(|p| matches!(p, FStringPart::Expr(e) if expr_reads_var(e, name))),
-        Expr::Doc(pairs) | Expr::Invoke(_, pairs) => pairs.iter().any(|(_, e)| expr_reads_var(e, name)),
-        Expr::Array(es) | Expr::Call(_, es) => es.iter().any(|e| expr_reads_var(e, name)),
-        Expr::Field(base, _, _) => expr_reads_var(base, name),
-        Expr::Index(a, b) | Expr::Filter(a, b) | Expr::Bin(_, a, b) => expr_reads_var(a, name) || expr_reads_var(b, name),
-        Expr::Projection(b) | Expr::Unary(_, b) => expr_reads_var(b, name),
-    }
-}
-
-fn stmts_write_bus(stmts: &[Stmt]) -> bool {
-    stmts.iter().any(|s| match s {
-        Stmt::Emit(..) => true,                 // a direct bus write
-        Stmt::InvokeMerge(_, _) => true,        // a service invoke — the service may emit
-        Stmt::Assign(_, e) => expr_writes_bus(e),
-        Stmt::Respond(status, body) => expr_writes_bus(status) || expr_writes_bus(body),
-        Stmt::If(arms, otherwise) => {
-            arms.iter().any(|(cond, _, body)| expr_writes_bus(cond) || stmts_write_bus(body))
-                || otherwise.as_deref().map(stmts_write_bus).unwrap_or(false)
-        }
-        Stmt::For(_, iter, body) => expr_writes_bus(iter) || stmts_write_bus(body),
-        Stmt::Try(body, _, handler) => stmts_write_bus(body) || stmts_write_bus(handler),
-        // a mark that later runs read: a write (ADR-0039, point 4)
-        Stmt::Remember(_, _) => true,
-    })
-}
-
-/// True if evaluating `e` could invoke a service (which may emit). `Invoke` in any
-/// position — an arg, a dict value, an f-string hole, a condition — counts.
-fn expr_writes_bus(e: &Expr) -> bool {
-    match e {
-        Expr::Invoke(_, _) => true,
-        Expr::Lit(_) | Expr::Var(_) => false,
-        Expr::FString(parts) => parts.iter().any(|p| match p {
-            FStringPart::Expr(e) => expr_writes_bus(e),
-            FStringPart::Lit(_) => false,
-        }),
-        Expr::Doc(pairs) => pairs.iter().any(|(_, e)| expr_writes_bus(e)),
-        Expr::Array(es) => es.iter().any(expr_writes_bus),
-        Expr::Field(b, _, _) => expr_writes_bus(b),
-        Expr::Index(a, b) => expr_writes_bus(a) || expr_writes_bus(b),
-        Expr::Projection(b) => expr_writes_bus(b),
-        Expr::Filter(a, b) => expr_writes_bus(a) || expr_writes_bus(b),
-        Expr::Call(_, args) => args.iter().any(expr_writes_bus),
-        Expr::Unary(_, b) => expr_writes_bus(b),
-        Expr::Bin(_, a, b) => expr_writes_bus(a) || expr_writes_bus(b),
+    /// The services whose call is a whole statement: what they give back can
+    /// land in the pipeline by their names.
+    pub fn statement_invokes(&self) -> Vec<&str> {
+        let mut names = Vec::new();
+        walk(&self.stmts, &mut |node| {
+            if let Node::Stmt(Stmt::InvokeMerge(name, _) | Stmt::Assign(_, Expr::Invoke(name, _))) = node {
+                if !names.contains(&name.as_str()) {
+                    names.push(name.as_str());
+                }
+            }
+        });
+        names
     }
 }
 
@@ -2512,66 +2534,11 @@ fn declared_shape(prog: &Program) -> (Vec<String>, Option<String>) {
 
 /// Each invoke of `stmts`, with the names of its arguments.
 fn invoke_sites(stmts: &[Stmt], out: &mut Vec<(String, Vec<String>)>) {
-    fn site(name: &str, args: &[(String, Expr)], out: &mut Vec<(String, Vec<String>)>) {
-        out.push((name.to_string(), args.iter().map(|(k, _)| k.clone()).collect()));
-        args.iter().for_each(|(_, v)| expr(v, out));
-    }
-    fn expr(e: &Expr, out: &mut Vec<(String, Vec<String>)>) {
-        match e {
-            Expr::Invoke(name, args) => site(name, args, out),
-            Expr::FString(parts) => parts.iter().for_each(|part| {
-                if let FStringPart::Expr(e) = part {
-                    expr(e, out)
-                }
-            }),
-            Expr::Doc(pairs) => pairs.iter().for_each(|(_, v)| expr(v, out)),
-            Expr::Array(items) | Expr::Call(_, items) => items.iter().for_each(|v| expr(v, out)),
-            Expr::Field(b, _, _) | Expr::Projection(b) | Expr::Unary(_, b) => expr(b, out),
-            Expr::Index(a, b) | Expr::Filter(a, b) | Expr::Bin(_, a, b) => {
-                expr(a, out);
-                expr(b, out);
-            }
-            Expr::Lit(_) | Expr::Var(_) => {}
+    walk(stmts, &mut |node| {
+        if let Node::Stmt(Stmt::InvokeMerge(name, args)) | Node::Expr(Expr::Invoke(name, args)) = node {
+            out.push((name.clone(), args.iter().map(|(k, _)| k.clone()).collect()));
         }
-    }
-    for stmt in stmts {
-        match stmt {
-            Stmt::Assign(_, e) => expr(e, out),
-            Stmt::Emit(a, b, o) => {
-                expr(a, out);
-                expr(b, out);
-                if let Some(o) = o {
-                    expr(o, out);
-                }
-            }
-            Stmt::Respond(a, b) => {
-                expr(a, out);
-                expr(b, out);
-            }
-            Stmt::InvokeMerge(name, args) => site(name, args, out),
-            Stmt::If(arms, otherwise) => {
-                for (cond, _, body) in arms {
-                    expr(cond, out);
-                    invoke_sites(body, out);
-                }
-                if let Some(body) = otherwise {
-                    invoke_sites(body, out);
-                }
-            }
-            Stmt::For(_, iter, body) => {
-                expr(iter, out);
-                invoke_sites(body, out);
-            }
-            Stmt::Try(body, _, handler) => {
-                invoke_sites(body, out);
-                invoke_sites(handler, out);
-            }
-            Stmt::Remember(key, window) => {
-                expr(key, out);
-                expr(window, out);
-            }
-        }
-    }
+    });
 }
 
 impl Service {
@@ -6798,5 +6765,16 @@ mod budget_tests {
         // of 4 MiB hold 160 MiB, and their JSON 320 MiB more
         let many = format!("{}for i in [{}]:\n  emit \"vx.out\", {{s: s}}\nend\n", doubled("s", "\\\"", 22), vec!["1"; 40].join(","));
         assert!(refused(&many).ends_with(&memory_error()), "emits: {}", refused(&many));
+    }
+
+    #[test]
+    fn a_call_is_listed_wherever_it_is_written() {
+        let src = "emit \"vx.a\", {r: invoke a(x: 1)}\nif invoke b() == 1:\n  y = 1\nend\n\
+                   for i in invoke c():\n  y = f\"{invoke d(v: invoke e())}\"\nend\n\
+                   try:\n  z = [invoke g()]\ncatch err:\n  respond 200, invoke h()\nend\n\
+                   remember str(invoke i()) for \"1d\"\ninvoke j()\nk = invoke a()\n";
+        let prog = parse(src).unwrap();
+        assert_eq!(prog.invokes, ["a", "b", "c", "d", "e", "g", "h", "i", "j"]);
+        assert_eq!(prog.statement_invokes(), ["j", "a"]);
     }
 }
