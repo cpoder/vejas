@@ -2129,6 +2129,7 @@ impl<'a> Parser<'a> {
             }
             Tok::Ident(name) => {
                 if *self.peek() == Tok::LParen {
+                    let at = self.toks[self.i - 1].pos;
                     self.next();
                     let mut args = Vec::new();
                     let mut deepest = 0;
@@ -2139,6 +2140,9 @@ impl<'a> Parser<'a> {
                         self.separator(Tok::RParen, false)?;
                     }
                     self.next();
+                    if let Some(why) = arity_refusal(&name, args.len()) {
+                        return Err(err_at(at, self.src, &why));
+                    }
                     (Expr::Call(name, args), deepest + 1)
                 } else {
                     (Expr::Var(name), 1)
@@ -2210,7 +2214,7 @@ impl<'a> Parser<'a> {
                 break;
             }
             if comparison && bp == COMPARE {
-                return Err(self.err("two comparisons in a row: write `0 < x and x < 10`"));
+                return Err(self.err("two comparisons in a row: write `0 < x and x < 10`, or put the first in parentheses, `(x in LIST) == false`"));
             }
             if comparison && bp == COALESCE {
                 return Err(self.err("a comparison on the left of `??` needs parentheses: write `(total > limit) ?? false` or `total > (limit ?? 100)`"));
@@ -4667,6 +4671,38 @@ fn text_ref<'v>(v: &'v Value, meter: &mut crate::budget::Meter) -> Result<std::b
 /// A function of the language, on its arguments where they are. What it
 /// builds is checked against the budget of one value before it is built,
 /// from what it is given (`budget::VALUE`).
+/// The arguments each function takes: its name, the fewest, the most. `seen`
+/// and `secret` are read in `eval`, the others in `builtin`.
+const ARITY: [(&str, usize, usize); 14] = [
+    ("upper", 1, 1),
+    ("lower", 1, 1),
+    ("trim", 1, 1),
+    ("len", 1, 1),
+    ("str", 1, 1),
+    ("num", 1, 1),
+    ("split", 2, 2),
+    ("join", 2, 2),
+    ("replace", 3, 3),
+    ("round", 1, 2),
+    ("abs", 1, 1),
+    ("base64", 1, 1),
+    ("seen", 1, 1),
+    ("secret", 1, 1),
+];
+
+/// Why a call of `name` with `given` arguments does not load. A name that is
+/// no function's is left to the run.
+fn arity_refusal(name: &str, given: usize) -> Option<String> {
+    let &(_, least, most) = ARITY.iter().find(|(known, ..)| *known == name)?;
+    let takes = match (least, most) {
+        _ if (least..=most).contains(&given) => return None,
+        (1, 1) => "1 argument".to_string(),
+        _ if least == most => format!("{most} arguments"),
+        _ => format!("{least} or {most} arguments"),
+    };
+    Some(format!("`{name}` takes {takes}, and has {given}"))
+}
+
 fn builtin(name: &str, args: &[&Value], meter: &mut crate::budget::Meter) -> Result<Value, String> {
     let arg = |i: usize| args.get(i).copied().unwrap_or(&NULL);
     Ok(match name {
@@ -4899,6 +4935,26 @@ mod tests {
 
     /// Each text that is not read to its end, or has two readings, with the
     /// line of its error and words of it.
+    /// Each function says how many arguments it takes, and takes that many:
+    /// none of them is unknown to the run.
+    #[test]
+    fn a_call_has_the_arguments_its_function_takes() {
+        let call = |name: &str, n: usize| parse(&format!("x = 1\ny = {name}({})", vec!["x"; n].join(", ")));
+        for (name, least, most) in ARITY {
+            for n in 0..=most + 1 {
+                assert_eq!(call(name, n).is_ok(), (least..=most).contains(&n), "{name} with {n}");
+            }
+            if !["seen", "secret"].contains(&name) {
+                let mut meter = crate::budget::Meter::start(u64::MAX);
+                assert!(builtin(name, &vec![&NULL; most], &mut meter).is_ok(), "{name}");
+            }
+        }
+        assert_eq!(call("upper", 2).err().unwrap(), "line 2: `upper` takes 1 argument, and has 2");
+        assert_eq!(call("round", 3).err().unwrap(), "line 2: `round` takes 1 or 2 arguments, and has 3");
+        assert_eq!(call("replace", 1).err().unwrap(), "line 2: `replace` takes 3 arguments, and has 1");
+        assert!(call("unheard_of", 4).is_ok());
+    }
+
     #[test]
     fn what_would_be_read_in_part_is_refused_with_its_line() {
         // a number as JSON writes one, and items parted by a line break
@@ -4911,7 +4967,7 @@ mod tests {
         let hole = "a hole holds one expression";
         let beside = "write `(a ?? 0) > 5` or `a ?? (0 > 5)`";
         let left = "write `(total > limit) ?? false`";
-        let two = "write `0 < x and x < 10`";
+        let two = "write `0 < x and x < 10`, or put the first in parentheses, `(x in LIST) == false`";
         let event = "write `order: event`";
         let rows: &[(&str, &str, &str)] = &[
             ("x = f\"{total:.2f}\"", "line 1", hole),
