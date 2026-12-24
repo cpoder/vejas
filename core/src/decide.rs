@@ -692,7 +692,8 @@ pub(crate) fn apply_approved(
         "version" => None,
         other => return Err(format!("unknown proposal kind {other:?}").into()),
     };
-    let result = if cluster::clustered() || target.runs_version {
+    let versioned = cluster::clustered() || target.runs_version;
+    let result = if versioned {
         let rel = target.rel.as_deref().ok_or("clustered: a proposal takes a flow's file")?;
         let store = versions::open_store(js)?;
         let unit = flow_proc_name(&target.path);
@@ -715,7 +716,9 @@ pub(crate) fn apply_approved(
         }
     };
     if let Some((name, key, before)) = literal {
-        record_promote(root, &Promote { file, name, key, before: before.as_ref(), after: &payload["value"], actor }, None);
+        let parent = versioned.then(|| versions::hash_content(&target.file_src));
+        let promote = Promote { file, name, key, before: before.as_ref(), after: &payload["value"], actor, parent: parent.as_deref() };
+        record_promote(root, &promote, None);
     }
     Ok(result)
 }

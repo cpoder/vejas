@@ -107,7 +107,9 @@ calls below were arbitrated (Cyril, 2026-08-22) and built accordingly.
    put back. In a cluster, and where a flow runs a version, a rollback is a
    promote of a version (ADR-0021); when the file holds all that would be
    left of it, the version is removed. A deploy that evicted a flow's
-   version ends the history before it.
+   version ends the history before it. So does a change made as a version of
+   another file than the one there is now: its record says the file's hash
+   (`parent`), and it and all before it no longer count.
 
 ## Consequences
 

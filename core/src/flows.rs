@@ -63,7 +63,8 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                     // no reader and no start evicts it: the version watch does,
                     // once it has waited (`versions::Waiting`)
                     versions::Outcome::Stale { .. } => eprintln!(
-                        "[vejas] {}: its version waits, made from another file than the one deployed; the file runs",
+                        "[vejas] {}: its version waits, made from another file than the one \
+                         deployed; the file runs",
                         handle.spec.name
                     ),
                     versions::Outcome::Baseline => {}

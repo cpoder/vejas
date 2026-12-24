@@ -42,6 +42,9 @@ A rollback writes what a promote writes: the file, or a version in a cluster
 and where the flow runs one. When the version has nothing else of its own,
 the rollback removes it, and the flow runs its file again. A version that a
 deploy replaced is not rolled back: the promotes before the deploy are over.
+The audit's record of a change made as a version says which file it was made
+from (`parent`), so this holds too when a later promote replaced the version
+before it was evicted.
 An instance whose file is not the one the version was made from refuses the
 rollback (409): ask an instance that runs the version.
 

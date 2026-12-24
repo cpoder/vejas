@@ -157,7 +157,7 @@ pub(crate) fn set_literal_now(
     let new_src = vjs::set_literal(&src, name, key, value)?;
     code_within("the patched flow", &new_src)?;
     fs::write(&path, new_src).map_err(|e| Refused(500, e.to_string()))?;
-    record_promote(root, &Promote { file, name, key, before: before.as_ref(), after: value, actor }, None);
+    record_promote(root, &Promote { file, name, key, before: before.as_ref(), after: value, actor, parent: None }, None);
     let _ = reload(registry, root);
     Ok(json!({"ok": true, "file": file, "name": name, "key": key}))
 }
@@ -192,19 +192,21 @@ fn promote_version(
     let baseline = fs::read_to_string(&path).map_err(|e| e.to_string())?;
     let unit = flow_proc_name(&path);
     let url = env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into());
-    let js = bus::connect(&url).map_err(|e| format!("NATS unreachable: {e}"))?.jetstream();
-    let store = versions::open_store(&js)?;
+    let unwritten = |why: String| Refused(503, format!("the promote wrote nothing: {why}"));
+    let js = bus::connect(&url).map_err(|e| unwritten(format!("NATS unreachable: {e}")))?.jetstream();
+    let store = versions::open_store(&js).map_err(unwritten)?;
     // current effective source: a prior overlay if valid, else the baseline,
     // and the entry read, which the write expects
     let (current, _, at) = versions::resolve_source_at(&store, &rel, &baseline)
-        .map_err(|e| Refused(503, format!("the promote wrote nothing: {e}")))?;
+        .map_err(unwritten)?;
     let before = vjs::get_literal(&current, name, key);
     let new_src = vjs::set_literal(&current, name, key, value)?;
     code_within("the patched flow", &new_src)?;
-    let promote = Promote { file, name, key, before: before.as_ref(), after: value, actor };
+    let parent = versions::hash_content(&baseline);
+    let promote = Promote { file, name, key, before: before.as_ref(), after: value, actor, parent: Some(&parent) };
     write_version(&js, &store, &rel, &unit, &baseline, &new_src, at, &promote)?;
     record_promote(root, &promote, None);
-    Ok(json!({"ok": true, "versioned": true, "flow": unit, "parent": versions::hash_content(&baseline)}))
+    Ok(json!({"ok": true, "versioned": true, "flow": unit, "parent": parent}))
 }
 
 /// One change of a literal, as the audit is told of it.
@@ -216,6 +218,9 @@ pub(crate) struct Promote<'a> {
     pub(crate) before: Option<&'a Value>,
     pub(crate) after: &'a Value,
     pub(crate) actor: &'a str,
+    /// The hash of the file a change made as a version was made from, None
+    /// for a change of the file.
+    pub(crate) parent: Option<&'a str>,
 }
 
 impl Promote<'_> {
@@ -227,6 +232,9 @@ impl Promote<'_> {
         });
         if self.before.is_none() {
             record["absent"] = json!(true);
+        }
+        if let Some(parent) = self.parent {
+            record["parent"] = json!(parent);
         }
         record
     }
@@ -395,14 +403,14 @@ pub(crate) fn rollback_literal(
     let lock = decision_lock(root, file);
     let _held = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let url = env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into());
-    let js = bus::connect(&url).map_err(|e| format!("NATS unreachable: {e}"))?.jetstream();
+    let unwritten = |why: String| Refused(503, format!("the rollback wrote nothing: {why}"));
+    let js = bus::connect(&url).map_err(|e| unwritten(format!("NATS unreachable: {e}")))?.jetstream();
     let on_file = fs::read_to_string(&path).map_err(|e| e.to_string())?;
     // the version is read before the audit: a rollback made since is then
     // either in the records, or refuses this write
     let (store, runs, overlay, at) = if versioned {
-        let store = versions::open_store(&js)?;
-        let (runs, outcome, at) = versions::resolve_source_at(&store, &rel, &on_file)
-            .map_err(|e| Refused(503, format!("the rollback wrote nothing: {e}")))?;
+        let store = versions::open_store(&js).map_err(unwritten)?;
+        let (runs, outcome, at) = versions::resolve_source_at(&store, &rel, &on_file).map_err(unwritten)?;
         if matches!(outcome, versions::Outcome::Stale { .. }) {
             return Err(Refused(409, format!(
                 "{rel}: its version was made from another file than this instance's, and does not run here: \
@@ -413,7 +421,7 @@ pub(crate) fn rollback_literal(
     } else {
         (None, on_file.clone(), false, None)
     };
-    let records = connectors::audit_recent(&js, &unit, 500)?;
+    let records = connectors::audit_recent(&js, &unit, 500).map_err(unwritten)?;
     let alone = !name_shared(root, &path);
     let of_file = |named: Option<&str>| match named {
         Some(named) => guard_path(root, named).and_then(|path| unit_rel(root, &path)).as_deref() == Some(rel.as_str()),
@@ -423,12 +431,14 @@ pub(crate) fn rollback_literal(
     let back = rollback::rolled_back(&records, &asked)?;
     code_within("the patched flow", &back.source)?;
     let after = back.restored.clone().unwrap_or(Value::Null);
-    let promote = Promote { file, name, key, before: back.was.as_ref(), after: &after, actor };
+    // a rollback of a version is a change made as one, one of the file is not
+    let parent = store.is_some().then(|| versions::hash_content(&on_file));
+    let promote = Promote { file, name, key, before: back.was.as_ref(), after: &after, actor, parent: parent.as_deref() };
     match &store {
         Some(store) if back.gives_file => {
-            intend(&js, &unit, &promote, &versions::hash_content(&on_file), at)?;
+            intend(&js, &unit, &promote, parent.as_deref().unwrap_or_default(), at)?;
             versions::withdraw(store, &rel, at.unwrap_or(0))
-                .map_err(|e| Refused(409, format!("the rollback wrote nothing: {e}")))?;
+                .map_err(|e| Refused(503, format!("the rollback is not known to be done: {e}")))?;
         }
         Some(store) => write_version(&js, store, &rel, &unit, &on_file, &back.source, at, &promote)?,
         None => write_whole(&path, &back.source)?,

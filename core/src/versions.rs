@@ -17,9 +17,9 @@
 //! forked from the file it is handed, and the file otherwise; it deletes
 //! nothing. The version watch evicts a stale one once an instance has seen it
 //! wait for `EVICT_AFTER` (`evict`), on the revision it read, and audits it. It
-//! evicts
-//! an entry that is not the overlay of the file its key names (`evict_foreign`):
-//! the keys of an earlier release, once, at the changeover.
+//! evicts an entry that is not the overlay of the file its key names
+//! (`evict_foreign`): the keys of an earlier release, once, at the
+//! changeover.
 //!
 //! Whoever shows or runs a flow asks `effective` or `running`, which read one
 //! table for the process: what the version watch saw the bucket hold. A

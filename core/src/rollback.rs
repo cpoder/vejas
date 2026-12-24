@@ -4,7 +4,7 @@
 use serde_json::Value;
 
 use crate::files::{restorable, PROMOTE_INTENT};
-use crate::vjs;
+use crate::{versions, vjs};
 
 /// The kind of the audit record a rollback writes.
 pub(crate) const ROLLED_BACK: &str = "rolled-back";
@@ -36,16 +36,23 @@ pub(crate) struct Asked<'a> {
 }
 
 /// The promotes of the literal that still stand, oldest first. A rollback's
-/// record takes back the newest, and a deploy that superseded the flow's
-/// version ends them all.
+/// record takes back the newest. A deploy ends them all: the record of a
+/// version's eviction says so, and so does any change of the file's flow made
+/// as a version of another file than this one (`parent`).
 fn standing<'a>(records: &'a [Value], asked: &Asked) -> Vec<&'a Value> {
     let mut standing: Vec<&Value> = Vec::new();
+    let now = versions::hash_content(asked.on_file);
     for record in records {
         let file = record["file"].as_str();
         if record["kind"] == "overlay-evicted" {
             if record["reason"] == "superseded" && file.is_some() && (asked.of_file)(file) {
                 standing.clear();
             }
+            continue;
+        }
+        // of whatever literal: a version of another file, itself included
+        if record["parent"].as_str().is_some_and(|parent| parent != now) && (asked.of_file)(file) {
+            standing.clear();
             continue;
         }
         let ours = record["name"] == asked.name && record["key"] == asked.key && (asked.of_file)(file);
@@ -180,6 +187,28 @@ mod tests {
         // a record without a file, where another file has the flow's name
         let unnamed = [with(promote(1, 2), "file", Value::Null)];
         assert!(back(&unnamed, &price(2), &price(2), false, false).is_err());
+    }
+
+    #[test]
+    fn what_came_before_a_version_of_another_file_is_over() {
+        let on = |record: Value, file: u32| with(record, "parent", json!(versions::hash_content(&price(file))));
+        let evicted = json!({"kind": "overlay-evicted", "reason": "superseded", "file": FILE});
+        // the file held 10, then a deploy brought 12 under a promoted 25
+        let promotes = [on(promote(10, 25), 10), on(promote(12, 30), 12)];
+        let after = [promotes[0].clone(), promotes[1].clone(), on(rollback(30, 12), 12)];
+        for records in [after.to_vec(), vec![after[0].clone(), evicted, after[1].clone(), after[2].clone()]] {
+            let why = back(&records, &price(12), &price(12), false, true).unwrap_err();
+            assert!(why.starts_with("nothing to roll back"), "{why}");
+        }
+        assert_eq!(back(&promotes, &price(12), &price(30), true, true).unwrap().restored, Some(json!(12)));
+        // a change of the file, then a version on it: both steps are taken back
+        let both = [promote(1, 2), on(promote(2, 3), 2)];
+        assert_eq!(back(&both, &price(2), &price(3), true, true).unwrap().restored, Some(json!(2)));
+        let once = [both[0].clone(), both[1].clone(), on(rollback(3, 2), 2)];
+        assert_eq!(back(&once, &price(2), &price(2), false, true).unwrap().restored, Some(json!(1)));
+        // a change of another literal, made from another file, ends it too
+        let other = on(with(promote(5, 6), "name", json!("LIMIT")), 11);
+        assert!(back(&[promote(1, 12), other], &price(12), &price(12), false, true).is_err());
     }
 
     #[test]
