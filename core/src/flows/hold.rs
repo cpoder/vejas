@@ -3,7 +3,7 @@
 //! (`vejas_connector::hold`).
 
 use vejas_connector::clock::Moment;
-use vejas_connector::hold::{Again, Down, Held, Hold, Holder, InHand, On, Over, Try, Woken};
+use vejas_connector::hold::{Again, Busy, Down, Held, Hold, Holder, InHand, On, Over, Try, Woken};
 
 use super::*;
 
@@ -25,6 +25,8 @@ pub(crate) struct Holding<'a> {
     /// a panic there is put down to none.
     pub(crate) guard: &'a mut MessageGuard,
     pub(crate) mark: MessageMark,
+    /// What keeps the held message: each rerun is busy.
+    pub(crate) hand: &'a InHand,
     /// The failure it holds on: what the held service answers with once a
     /// person releases the message.
     pub(crate) last: connectors::answer::Failure,
@@ -39,6 +41,8 @@ pub(crate) struct Rerun {
     /// letter now. Otherwise the failure takes the path of deliveries (a
     /// secret store that did not answer keeps their pace).
     pub(crate) ended: bool,
+    /// Taken before the run: a stop gives nothing back while this lives.
+    pub(crate) busy: Busy,
 }
 
 impl Holding<'_> {
@@ -51,6 +55,7 @@ impl Holding<'_> {
         if matches!(self.last.status, Some(401 | 407)) {
             self.engine.refresh(SERVICES_FRESH);
         }
+        let busy = self.hand.busy();
         self.guard.take(self.mark, Some(self.msg.keeper()));
         self.engine.record_steps(record::on());
         self.engine.delivered(Some(self.msg.delivery().map(|d| d.delivered).unwrap_or(1)));
@@ -64,7 +69,7 @@ impl Holding<'_> {
         let failure = if outcome.is_err() { self.engine.take_failure() } else { None };
         self.guard.put_down();
         let ended = failure.as_ref().is_none_or(|f| !f.retry);
-        Rerun { outcome, steps, failure, ended }
+        Rerun { outcome, steps, failure, ended, busy }
     }
 }
 
@@ -116,35 +121,151 @@ fn held_on(msg: &bus::Message, carried: &trace::Context) -> On {
     On { subject: msg.subject.clone(), stream_seq: msg.delivery().map(|d| d.stream_seq), trace: carried.clone() }
 }
 
-/// Keep a message in progress for as long as the flow holds it in hand
-/// (ADR-0040): from its first failure until it is settled, through its runs,
-/// its probes and their calls, each up to `TIMEOUT_MS`. Told once now, as the
-/// run that failed took some of its ack wait. Dropped, it stops, before the
-/// message is acked or given back.
-pub(crate) fn in_hand(msg: &bus::Message) -> InHand {
-    let _ = msg.in_progress();
-    let kept = InHand::start();
-    let number = kept.keep(msg.keeper(), msg.since());
-    // the run that failed lasted as long as the ack wait, or it came behind
-    // others that did: its hold begins now all the same
-    if !kept.ours() {
-        kept.done(number);
-        kept.keep(msg.keeper(), Moment::now());
+/// What a flow keeps in progress on the bus: for one that takes its messages
+/// one by one, the message it runs, from before its first call until it is
+/// settled; for any flow, the message it holds while a system is down
+/// (ADR-0040), and those it had taken behind it. One [`InHand`] for the loop,
+/// so one thread, made when the first message is kept: a flow that keeps none
+/// has none.
+#[derive(Default)]
+pub(crate) struct Keeping {
+    hand: Option<InHand>,
+    /// The message the flow runs or holds, by the number `keep` gave.
+    now: Option<u64>,
+    /// Those whose runs are done and wait to be settled.
+    ran: Vec<u64>,
+    /// Those behind a held message, each with its number.
+    behind: Vec<(u64, bus::Message)>,
+    /// From a run until what it kept is settled: a stop of the runtime gives
+    /// nothing back meanwhile, the call may be on its way. None while a hold
+    /// waits: a stop gives back at once.
+    busy: Option<Busy>,
+}
+
+impl Keeping {
+    /// Keep `msg` as the one in hand, if it is not kept yet. The bus has
+    /// waited for word of it since it was asked for, so a call that ends
+    /// within a third of the ack wait costs no word.
+    fn keep(&mut self, msg: &bus::Message) -> &InHand {
+        let hand = self.hand.get_or_insert_with(InHand::start);
+        if self.now.is_none() {
+            let number = hand.keep(msg.keeper(), msg.since());
+            self.now = Some(number);
+        }
+        // it came behind others that took as long as the ack wait, or the run
+        // that failed did: it is kept from now on all the same
+        if !hand.ours() {
+            if let Some(number) = self.now.take() {
+                hand.done(number);
+            }
+            let _ = msg.in_progress();
+            self.now = Some(hand.keep(msg.keeper(), Moment::now()));
+        }
+        hand
     }
-    kept
+
+    /// Keep the message the flow is about to run.
+    pub(crate) fn run(&mut self, msg: &bus::Message) {
+        let busy = self.keep(msg).busy();
+        self.busy.get_or_insert(busy);
+    }
+
+    /// Keep a message the flow holds. Told once now, as the run that failed
+    /// took some of its ack wait.
+    pub(crate) fn hold(&mut self, msg: &bus::Message) {
+        let _ = msg.in_progress();
+        self.keep(msg);
+        self.busy = None;
+    }
+
+    /// Keep the messages taken behind the held one, in their order: they are
+    /// given back after it, at a stop or once it is settled.
+    pub(crate) fn hold_behind(&mut self, rest: Vec<bus::Message>) {
+        let Some(hand) = &self.hand else { return };
+        for msg in rest {
+            let _ = msg.in_progress();
+            self.behind.push((hand.keep(msg.keeper(), Moment::now()), msg));
+        }
+    }
+
+    /// The hold's last run is under way no more, and is settled next.
+    pub(crate) fn held_ran(&mut self, busy: Busy) {
+        self.busy = Some(busy);
+    }
+
+    /// The keeper, of a flow that keeps a message.
+    pub(crate) fn hand(&self) -> Option<&InHand> {
+        self.hand.as_ref()
+    }
+
+    /// Whether what is kept is still the flow's ([`InHand::ours`]).
+    pub(crate) fn ours(&self) -> bool {
+        self.hand.as_ref().is_none_or(InHand::ours)
+    }
+
+    /// The run of the message in hand is done: it waits to be settled.
+    pub(crate) fn ran(&mut self) {
+        self.ran.extend(self.now.take());
+    }
+
+    /// The message in hand is settled: acked, given back or a letter.
+    pub(crate) fn done(&mut self) {
+        let number = self.now.take();
+        self.let_go(number);
+    }
+
+    /// The runs that waited are settled.
+    pub(crate) fn settled(&mut self) {
+        let ran = std::mem::take(&mut self.ran);
+        self.let_go(ran);
+    }
+
+    /// Once the held message is settled, those behind it go back to the bus,
+    /// first to last.
+    pub(crate) fn give_back_behind(&mut self) {
+        for (number, msg) in std::mem::take(&mut self.behind) {
+            let _ = msg.nak();
+            self.let_go(Some(number));
+        }
+    }
+
+    fn let_go(&mut self, numbers: impl IntoIterator<Item = u64>) {
+        if let Some(hand) = &self.hand {
+            numbers.into_iter().for_each(|number| hand.done(number));
+        }
+        if self.now.is_none() && self.ran.is_empty() {
+            self.busy = None;
+        }
+    }
+
+    /// Give back all that is kept, the message in hand before those behind it.
+    fn give_back(&mut self) {
+        if let Some(hand) = &self.hand {
+            hand.give_back();
+        }
+        self.forget();
+    }
+
+    /// Say nothing more of what is kept: it is the flow's no more.
+    pub(crate) fn forget(&mut self) {
+        self.now = None;
+        let behind = std::mem::take(&mut self.behind).into_iter().map(|(number, _)| number);
+        let numbers: Vec<u64> = std::mem::take(&mut self.ran).into_iter().chain(behind).collect();
+        self.let_go(numbers);
+    }
 }
 
 /// A hold ended with its message neither run through nor released. A stop
-/// gives it back to the bus, first in line for the next holder: true. False
-/// when it was the flow's no more ([`InHand::ours`]): nothing is said of it to
-/// the bus, which gives it again, to this instance or another.
-pub(crate) fn given_back(says: &str, kept: InHand, msg: &bus::Message) -> bool {
-    let ours = kept.ours();
-    // no in-progress after the bus is told
-    drop(kept);
+/// gives it back to the bus, first in line for the next holder, and those
+/// behind it after it: true. False when it was the flow's no more
+/// ([`InHand::ours`]): nothing is said of it to the bus, which gives it again,
+/// to this instance or another.
+pub(crate) fn given_back(says: &str, keeping: &mut Keeping, msg: &bus::Message) -> bool {
+    let ours = keeping.ours();
     if ours {
-        let _ = msg.nak();
+        keeping.give_back();
     } else {
+        keeping.forget();
         let seq = msg.delivery().map_or(0, |d| d.stream_seq);
         eprintln!("{says} the bus was not reached for most of an ack wait: the message it held, stream seq {seq}, is not run again here before the bus gives it again");
     }
@@ -181,8 +302,9 @@ pub(crate) fn one_at_a_time_now(
     }
 }
 
-/// Give back the messages a flow took behind the one it holds, first to last:
-/// those left of its round, and those of the round it asked for `ahead`.
+/// Give back the messages a flow took behind the one it holds after dead
+/// letters in a row, first to last: those left of its round, and those of the
+/// round it asked for `ahead`.
 /// `after`: what [`one_at_a_time_now`] says.
 pub(crate) fn give_back_the_rest(round: &mut bus::Round, ahead: Option<bus::Round>, after: Option<Duration>) {
     for rest in round.rest(ahead) {
