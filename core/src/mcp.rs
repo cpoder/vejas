@@ -175,9 +175,9 @@ pub(crate) fn builtin_tools(with_agent: bool) -> Vec<Value> {
         json!({"name": "sap_call", "description": "Call a SAP function module (BAPI/RFC) on the live system and return its outputs. `import` values may be scalars, structures (a JSON object) or tables (an array of row objects); every EXPORT/CHANGING scalar & structure and every TABLES parameter comes back auto-marshalled from metadata. `max_rows` caps table output. E.g. func=\"RFC_READ_TABLE\", import={\"QUERY_TABLE\":\"T000\"}. Refused in governed mode: a function can change the system, and no human approved the call.", "inputSchema": obj(json!({"func": {"type": "string"}, "import": {"type": "object"}, "max_rows": {"type": "integer"}}), vec!["func"])}),
         json!({"name": "sap_send_idoc", "description": "Send an IDoc INTO SAP via transactional RFC (exactly-once). `control` is the EDI_DC40 control record (e.g. {TABNAM:\"EDI_DC40\", IDOCTYP:\"MATMAS05\", MESTYP:\"MATMAS\", SNDPRN, SNDPRT:\"LS\", RCVPRN, RCVPRT:\"LS\", DIRECT:\"2\"}); `data` is the array of EDI_DD40 segments ({SEGNAM, SDATA}). Pass a stable `tid` (24 chars) derived from an idempotency key for dedup across retries; omit for a fresh one. Returns the transaction id. Refused in governed mode: no human approved the send.", "inputSchema": obj(json!({"control": {"type": "object"}, "data": {"type": "array"}, "tid": {"type": "string"}}), vec!["control", "data"])}),
         json!({"name": "vejas_trace", "description": "What happened to one business event, end to end, from the trace record (ADR-0034). With `trace_id` (32 hex digits, as /events, vejas_events and every dead letter give it): every hop the event went through, in the order they started: unit, subject, delivery attempt, flow version, the subjects it emitted, the payload it received (credential-named keys masked, vault values taken out), the statements each flow ran with their line of code, a sink's downstream answer, the error and whether it was dead-lettered. With `search` instead (an order number, a customer id, any text): the latest traces whose payloads, subjects, units or errors mention it, newest first; read one of them by its trace_id. Answer from the record, not from a guess.", "inputSchema": obj(json!({"trace_id": {"type": "string"}, "search": {"type": "string"}, "limit": {"type": "integer"}}), vec![])}),
-        json!({"name": "vejas_dlq", "description": "List dead letters — poison messages parked in the DLQ (ADR-0015) instead of dropped: unit, original subject, attempts, last error, payload, each with a `seq` for replay/purge. Newest first, at most 200; a payload past 16 KB is cut there.", "inputSchema": obj(json!({"limit": {"type": "integer"}}), vec![])}),
-        json!({"name": "vejas_dlq_replay", "description": "Replay dead letters — re-inject each to its ORIGINAL subject, for the unit it died in alone (no other consumer of the subject runs it), so the (now corrected) flow reprocesses it, then remove it from the DLQ. The letter of an alert a stream refused (`emit`) goes to its subject for every reader. A letter that no unit would take (its unit removed, or reading another subject now) stays, and `errors` says why, as does one whose payload was cut to fit (`cut`). Target one by `seq`, a whole `unit`, or all (omit both); several go back in the order their events came on the bus. Do this AFTER fixing the cause (vejas_set_literal, previewed with vejas_replay_literal). Refused in governed mode: a human replays them in the panel, after approving the fix.", "inputSchema": obj(json!({"seq": {"type": "integer"}, "unit": {"type": "string"}}), vec![])}),
-        json!({"name": "vejas_dlq_purge", "description": "Discard dead letters without replaying — by `seq`, by `unit`, or all (omit both). Refused in governed mode: a human discards them in the panel.", "inputSchema": obj(json!({"seq": {"type": "integer"}, "unit": {"type": "string"}}), vec![])}),
+        json!({"name": "vejas_dlq", "description": "List dead letters — poison messages parked in the DLQ (ADR-0015) instead of dropped: unit, original subject, attempts, last error, payload, each with a `seq` for replay/purge. Newest first, at most 200; a payload past 16 KB is cut there, and one that is not text shows its length in `bytes`.", "inputSchema": obj(json!({"limit": {"type": "integer"}}), vec![])}),
+        json!({"name": "vejas_dlq_replay", "description": "Replay dead letters — re-inject each to its ORIGINAL subject, for the unit it died in alone (no other consumer of the subject runs it), so the (now corrected) flow reprocesses it, then remove it from the DLQ. The letter of an alert a stream refused (`emit`) goes to its subject for every reader. A letter that no unit would take (its unit removed, or reading another subject now) stays, and `errors` says why, as does one whose payload was cut to fit (`cut`). Name them with exactly one of `seq` (one letter), `unit` (a unit's) or `all: true`; several go back in the order their events came on the bus. Do this AFTER fixing the cause (vejas_set_literal, previewed with vejas_replay_literal). Refused in governed mode: a human replays them in the panel, after approving the fix.", "inputSchema": obj(json!({"seq": {"type": "integer", "minimum": 1}, "unit": {"type": "string"}, "all": {"type": "boolean", "enum": [true]}}), vec![])}),
+        json!({"name": "vejas_dlq_purge", "description": "Discard dead letters without replaying. Name them with exactly one of `seq` (one letter), `unit` (a unit's) or `all: true`. Refused in governed mode: a human discards them in the panel.", "inputSchema": obj(json!({"seq": {"type": "integer", "minimum": 1}, "unit": {"type": "string"}, "all": {"type": "boolean", "enum": [true]}}), vec![])}),
     ];
     // generation-by-prompt shells out to the agent CLI: only advertised where
     // one exists (the stock container has none — external agents write .vjs)
@@ -406,7 +406,7 @@ pub(crate) fn mcp_call(root: &Path, registry: &Registry, name: &str, args: &Valu
         }
         "vejas_dlq" => {
             let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(100).min(200) as usize;
-            text(as_shown(json!({"dead_letters": dlq_list(limit)?})).to_string())
+            text(json!({"dead_letters": dlq_list(limit)?}).to_string())
         }
         "vejas_trace" => {
             let found = match (args["trace_id"].as_str(), args["search"].as_str()) {
@@ -420,15 +420,11 @@ pub(crate) fn mcp_call(root: &Path, registry: &Registry, name: &str, args: &Valu
         }
         "vejas_dlq_replay" => {
             dlq_agent_gate()?;
-            let seq = args.get("seq").and_then(|v| v.as_u64());
-            let unit = args.get("unit").and_then(|v| v.as_str());
-            text(dlq_replay(root, registry, seq, unit, "mcp")?.to_string())
+            text(dlq_replay(root, registry, &Asked::read(args)?, "mcp")?.to_string())
         }
         "vejas_dlq_purge" => {
             dlq_agent_gate()?;
-            let seq = args.get("seq").and_then(|v| v.as_u64());
-            let unit = args.get("unit").and_then(|v| v.as_str());
-            text(dlq_purge(seq, unit, "mcp")?.to_string())
+            text(dlq_purge(root, &Asked::read(args)?, "mcp")?.to_string())
         }
         other => {
             // flow-as-tool: run the declaring flow on the arguments
@@ -527,7 +523,10 @@ pub(crate) fn serve_mcp(mut request: tiny_http::Request, registry: &Registry, ro
         Ok(caller) => caller,
         Err((code, why)) => return respond(request, code, why, "text/plain"),
     };
-    let body = read_body(&mut request);
+    let body = match read_body(&mut request) {
+        Ok(body) => body,
+        Err(why) => return respond(request, 400, why, "text/plain"),
+    };
     let (batch, calls) = match body {
         Value::Array(calls) => (true, calls),
         one => (false, vec![one]),

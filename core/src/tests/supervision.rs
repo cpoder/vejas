@@ -113,15 +113,17 @@ fn units_that_read_the_same_durable_are_not_loaded() {
 #[test]
 fn a_stop_waits_for_what_owes_its_end_and_no_longer_than_its_bound() {
     let slow = Owing::new("detect:slow");
+    let sink = Owing::new("connector:slow_out");
     let quick = Owing::new("detect:quick");
     thread::spawn(move || {
         thread::sleep(Duration::from_millis(100));
         drop(quick);
     });
     let t0 = Instant::now();
-    assert_eq!(ends_owed_by(t0 + Duration::from_millis(400)), vec!["detect:slow".to_string()]);
-    assert!(t0.elapsed() >= Duration::from_millis(400));
-    drop(slow);
+    // two kinds that are owed share one bound
+    assert_eq!(ends_owed_by(t0 + Duration::from_millis(400)), ["detect:slow", "connector:slow_out"]);
+    assert!(t0.elapsed() >= Duration::from_millis(400) && t0.elapsed() < Duration::from_millis(700));
+    drop((slow, sink));
     let t0 = Instant::now();
     assert!(ends_owed_by(t0 + Duration::from_secs(5)).is_empty());
     assert!(t0.elapsed() < Duration::from_millis(100));
@@ -141,6 +143,7 @@ fn a_stop_waits_as_long_as_vejas_stop_secs_says() {
         "[vejas] flow:pay: not ended 5 s after the stop (VEJAS_STOP_SECS): the message it runs is run again at the next start"
     );
     assert!(cut_at_stop("detect:fraud", 5).contains("no last snapshot"));
+    assert!(cut_at_stop("connector:orders_out", 5).contains("may be written twice"));
 }
 
 #[test]

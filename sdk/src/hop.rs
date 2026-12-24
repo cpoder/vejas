@@ -158,7 +158,7 @@ pub fn publish_answered(
 ) -> (trace::Hop, Result<u64, bus::Refusal>) {
     let hop = trace::Hop::begin(incoming);
     let start_nanos = now_nanos();
-    let published = js.publish_answered(subject, bytes, &hop.context(), envelope);
+    let published = js.publish_answered(subject, bytes, &hop.context(), envelope).map(|stored| stored.sequence);
     let error = published.as_ref().err().map(|refusal| format!("publish: {}", refusal.error));
     let span = host.wants(hop.sampled, error.is_some()).then(|| {
         let mut span = Span::hop(&hop, kind, unit, start_nanos).messaging("send", subject);

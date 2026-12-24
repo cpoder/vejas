@@ -419,22 +419,8 @@ pub(crate) fn letter_id(unit: &str, version: &str, stream: &str, mark: MessageMa
 /// A dead letter whose id is [`letter_id`], written once
 /// (`connectors::to_dlq_once`): a detect unit's, and a flow's for a message
 /// it panicked on twice.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn letter_once(
-    js: &bus::JetStream,
-    unit: &str,
-    subject: &str,
-    attempts: i64,
-    err: &str,
-    payload: &[u8],
-    version: &str,
-    carried: Option<&trace::Context>,
-    message: Option<u64>,
-    consumer: &str,
-    envelope: &vejas_connector::envelope::Envelope,
-    id: &str,
-) -> Result<bool, String> {
+pub(crate) fn letter_once(js: &bus::JetStream, died: &connectors::Died, id: &str) -> Result<bool, String> {
     #[cfg(feature = "test-faults")]
     faults::letter()?;
-    connectors::to_dlq_once(js, unit, subject, attempts, err, payload, version, carried, message, consumer, envelope, id)
+    connectors::to_dlq_once(js, died, id)
 }

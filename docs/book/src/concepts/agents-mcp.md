@@ -26,4 +26,5 @@ And the self-healing loop closes the circle: a dead letter → the agent
 reads `vejas_dlq`, drafts a candidate, proves it on real traffic
 (`vejas_time_travel`, `vejas_canary_start`), proposes with evidence → human
 approves → cluster-wide promote in 20 ms → replay, from the panel in governed
-mode, `vejas_dlq_replay` otherwise.
+mode, `vejas_dlq_replay` otherwise. A replay or a purge names its letters:
+one by `seq`, a unit's by `unit`, or `all: true`.
