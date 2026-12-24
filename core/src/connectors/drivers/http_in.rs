@@ -4,13 +4,13 @@
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use vejas_connector::clock::epoch_secs;
-use vejas_connector::{publish_with, subject, Host};
+use vejas_connector::{publish_with, subject, Host, RUNNING};
 
 use crate::bus;
 use crate::connectors::slot::Slot;
@@ -96,6 +96,7 @@ impl Driver for HttpIn {
                     let signature = signature.clone();
                     let wanted = wanted.clone();
                     let host = ctx.host.clone();
+                    let running = ctx.running.clone();
                     // `thread::spawn` panics when the OS has no thread to give (a
                     // pids limit, memory), which here killed the connector and left
                     // it reported as running. The closure drops with the error,
@@ -103,7 +104,9 @@ impl Driver for HttpIn {
                     let spawned = thread::Builder::new().name(format!("{name}:conn")).spawn(
                         move || {
                             let _slot = slot;
-                            handle_http_in(&*host, &name, &mut sock, &js, &root, &allow, signature.as_deref(), &wanted)
+                            // `Ctx::alive`, for a thread that may outlive the run
+                            let alive = || running.load(Ordering::SeqCst) && RUNNING.load(Ordering::SeqCst);
+                            handle_http_in(&*host, &name, &mut sock, &js, &root, &allow, signature.as_deref(), &wanted, &alive)
                         },
                     );
                     if let Err(e) = spawned {
@@ -163,6 +166,7 @@ fn handle_http_in(
     allow: &[String],
     signature: Option<&crate::signature::Verifier>,
     wanted: &[String],
+    alive: &dyn Fn() -> bool,
 ) {
     // TCP_NODELAY: without it, the small response write + the client's delayed
     // ACK collide with Nagle for a ~40ms stall on every keep-alive request.
@@ -241,9 +245,13 @@ fn handle_http_in(
         // A query is no part of the subject, and nothing here reads one.
         let path = parts.next().unwrap_or("").split('?').next().unwrap_or("");
         let ingest = method == "POST" && path.starts_with("/ingest/");
+        // The run that opened this connection is over: its ALLOW and SIGNATURE
+        // may not be the ones of now, so nothing more is taken with them.
+        let stopped = !alive();
         // Where this request ends on the wire is not known, or not all of it was
         // read: what follows is not a next request, and the connection closes.
-        let close = too_big
+        let close = stopped
+            || too_big
             || short
             || matches!(framing, Framing::Chunked | Framing::BadLength)
             || (ingest && framing == Framing::Unframed);
@@ -254,6 +262,8 @@ fn handle_http_in(
             if short {
                 let why = format!("the body stopped at {} of {} bytes", buf.len() - he, end - he);
                 ("408 Request Timeout", error(why))
+            } else if stopped {
+                ("503 Service Unavailable", error("http-in is stopping: send it again"))
             } else if method == "GET" && path == "/healthz" {
                 ("200 OK", json!({ "ok": true }).to_string())
             } else if !ingest {
@@ -317,7 +327,7 @@ fn handle_http_in(
                                 // and the log says so once. One that does not fit alone
                                 // is refused for good: no later try changes it.
                                 if !envelope.is_empty() && !js.fits(body.len(), &envelope) {
-                                    if !HEADERS_GAVE_WAY.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                                    if !HEADERS_GAVE_WAY.swap(true, Ordering::Relaxed) {
                                         eprintln!(
                                             "[{name}] a request's headers did not fit on the bus with its body ({} bytes at most): its body went without them, here and on such requests from now on",
                                             js.max_payload()
@@ -357,7 +367,8 @@ fn handle_http_in(
         // One buffer, one write: with TCP_NODELAY `write!` puts each piece of the
         // format string in a segment of its own.
         let response = format!(
-            "HTTP/1.1 {code}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: {}\r\n\r\n{json}",
+            "HTTP/1.1 {code}\r\n{}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: {}\r\n\r\n{json}",
+            if stopped && !short { "Retry-After: 1\r\n" } else { "" },
             json.len(),
             if close { "close" } else { "keep-alive" }
         );
@@ -485,6 +496,7 @@ mod tests {
     use super::*;
     use std::io::{BufRead, BufReader};
     use std::process::{Child, Command, Stdio};
+    use std::sync::atomic::AtomicBool;
 
     #[test]
     fn the_request_headers_a_flow_reads_go_on_the_bus() {
@@ -569,7 +581,7 @@ mod tests {
     impl Server {
         fn start() -> Server {
             static STARTED: AtomicUsize = AtomicUsize::new(0);
-            let nth = STARTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let nth = STARTED.fetch_add(1, Ordering::Relaxed);
             let store = std::env::temp_dir().join(format!("vejas-http-in-{}-{nth}", std::process::id()));
             let mut child = Command::new("nats-server")
                 .args(["-js", "-a", "127.0.0.1", "-p", "-1", "-sd"])
@@ -597,6 +609,16 @@ mod tests {
 
         /// The client's end of a connection that `handle_http_in` serves.
         fn connection(&self, allow: &[&str], signature: Option<crate::signature::Verifier>) -> TcpStream {
+            self.connection_of(allow, signature, Arc::new(AtomicBool::new(true)))
+        }
+
+        /// The same, for a run that goes on while `running` says so.
+        fn connection_of(
+            &self,
+            allow: &[&str],
+            signature: Option<crate::signature::Verifier>,
+            running: Arc<AtomicBool>,
+        ) -> TcpStream {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
             client.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
@@ -604,7 +626,8 @@ mod tests {
             let js = self.js.clone();
             let allow: Vec<String> = allow.iter().map(|a| a.to_string()).collect();
             thread::spawn(move || {
-                handle_http_in(&Quiet, "connector:t", &mut served, &js, "vx", &allow, signature.as_ref(), &[])
+                let alive = || running.load(Ordering::SeqCst);
+                handle_http_in(&Quiet, "connector:t", &mut served, &js, "vx", &allow, signature.as_ref(), &[], &alive)
             });
             client
         }
@@ -652,6 +675,35 @@ mod tests {
 
     fn closed(client: &mut TcpStream) -> bool {
         matches!(client.read(&mut [0u8]), Ok(0))
+    }
+
+    #[test]
+    #[ignore = "starts a nats-server"]
+    fn once_its_run_stops_a_connection_takes_nothing_more() {
+        let server = Server::start();
+        let stopping = json!({ "error": "http-in is stopping: send it again" });
+        let is_503 = |head: &str| {
+            head.starts_with("HTTP/1.1 503 ") && head.contains("Retry-After: 1\r\n") && head.contains("Connection: close")
+        };
+        // a second request, on a connection that served one
+        let running = Arc::new(AtomicBool::new(true));
+        let mut client = server.connection_of(&[], None, running.clone());
+        let (head, _) = ask(&mut client, &post("/ingest/a", "{}"));
+        assert!(head.starts_with("HTTP/1.1 202 "), "{head}");
+        running.store(false, Ordering::SeqCst);
+        let (head, body) = ask(&mut client, &post("/ingest/a", "{}"));
+        assert!(is_503(&head), "{head}");
+        assert_eq!(body, stopping);
+        assert!(closed(&mut client));
+        // a request that was being read when the stop came
+        let running = Arc::new(AtomicBool::new(true));
+        let mut client = server.connection_of(&[], None, running.clone());
+        client.write_all(b"POST /ingest/a HTTP/1.1\r\nContent-Length: 2\r\n\r\n{").unwrap();
+        running.store(false, Ordering::SeqCst);
+        let (head, body) = ask(&mut client, "}");
+        assert!(is_503(&head), "{head}");
+        assert_eq!(body, stopping);
+        assert_eq!(server.published(), 1);
     }
 
     #[test]
