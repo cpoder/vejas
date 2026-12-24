@@ -55,11 +55,18 @@ impl Books {
         }
     }
 
-    /// The engine took this message in, or it is a dead letter.
+    /// The engine was fed this message.
     pub(super) fn take(&mut self, mark: MessageMark) {
         self.stand.take(mark);
         self.messages += 1;
         self.quiet.ends();
+    }
+
+    /// The message is a dead letter that the engine never took: the silence
+    /// goes on, after the same message.
+    pub(super) fn pass(&mut self, mark: MessageMark) {
+        self.stand.pass(mark);
+        self.messages += 1;
     }
 
     /// A snapshot is owed: the state moved since the last one.

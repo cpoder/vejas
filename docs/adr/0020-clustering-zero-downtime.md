@@ -247,8 +247,11 @@ in `detects/position.rs`, as functions that need no bus.
   goes back to a lower sequence of the same stream, so that the snapshots
   taken before do not stand further than those after. Stored times do not
   order them: the server's clock can step back. The header gains the stored
-  time and, once it is not 0, the era. A header without them, of a release
-  before, is read as it was: it resumes after its sequence.
+  time, the era once it is not 0, and the last message that the engine was fed
+  when the unit stands past it, at a dead letter or after what the stream let
+  go: silence is named after that message (ADR-0043, point 1). A header
+  without them, of a release before, is read as it was: it resumes after its
+  sequence.
 - *What the stream let go unread* is counted in sequences, from how far the
   unit read to the stream's first message, and said. The header says how far
   that is, past the unit's last message: as it ends and once a minute, a unit

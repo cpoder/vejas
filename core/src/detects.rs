@@ -77,8 +77,8 @@ impl<'a> AlertIds<'a> {
         AlertIds { message: format!("{stream}:{seq}"), stored, unit, alike: Default::default() }
     }
 
-    /// Of what silence raises after the last message the unit took, the one at
-    /// `seq`, stored at `stored`, with the alerts it raised since then in
+    /// Of what silence raises after the last message the engine was fed, the one
+    /// at `seq`, stored at `stored`, with the alerts it raised since then in
     /// `alike`. As it runs, the unit raises them while nothing comes; as it
     /// reads its messages again, with the next one: after the same message
     /// both times. (Two alerts alike in every byte, raised one after the other
@@ -774,6 +774,7 @@ fn snapshot_unit(
         stored: stand.stored,
         era: stand.era,
         looked: stand.read_to(),
+        fed: stand.fed_before(),
         state,
     };
     connectors::snapshot_put(&store.objects, &store.object, &snap)?;

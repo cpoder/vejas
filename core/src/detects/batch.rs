@@ -50,7 +50,7 @@ pub(super) fn feed(
         // after a restart: acked, and not fed again, however
         // many messages panicked since (ADR-0015, Amendment D).
         if guard.skips(mark) {
-            at.take(mark);
+            at.pass(mark);
             to_ack.push(msg);
             continue;
         }
@@ -243,7 +243,7 @@ fn letter_of_a_panic(
         vec![], connectors::trace_preview(&msg.data), None, Some(&hop), msg.delivery());
     set_state(&handle, |st| st.last_error = Some(err));
     // its ack, below, is one a snapshot has to stand for
-    at.take(mark);
+    at.pass(mark);
     if store.is_some() {
         guard.lettered(mark, false);
     }

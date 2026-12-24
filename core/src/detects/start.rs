@@ -106,7 +106,10 @@ pub(super) fn restore(
         // The snapshot's own header, when it is read: its holder may have
         // stored it again since it was listed.
         (stand, snapshot_stream) = match &read {
-            Ok(Some(snap)) => (stand_of(snap.at(), snap.stored, &heads).map(|stand| stand.looked_to(snap.looked)), snap.stream_created),
+            Ok(Some(snap)) => {
+                let stand = stand_of(snap.at(), snap.stored, &heads);
+                (stand.map(|stand| stand.looked_to(snap.looked).with_fed(snap.fed)), snap.stream_created)
+            }
             _ => (stand_of(head.at, head.stored, &heads), head.at.stream_created),
         };
         match read {
@@ -272,7 +275,7 @@ fn pass_unreadable(unit: &Attempt, consumer: &str, stand: &mut Stand, guard: &mu
             guard.lettered(next.mark, false);
             eprintln!("[vejas] {name}: stream seq {seq}: {err}: a dead letter, and the unit reads on after it");
         }
-        stand.take(next.mark);
+        stand.pass(next.mark);
         guard.got_past = true;
     }
     guard.looks = false;

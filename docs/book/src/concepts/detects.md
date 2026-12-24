@@ -436,7 +436,7 @@ unit; the hash is of what the alert says and of when the message was stored,
 and the number counts the alerts of that message that say the same, from 0,
 whatever the order they are raised in. An alert that silence raises, for an
 absence or a window that no message closed, has one too. It names the last
-message that the unit took before the silence, with a `t` after it:
+message that the engine was fed before the silence, with a `t` after it:
 `<stream>:<sequence>:t:<number>:<unit>:<hash>`.
 
 A unit that starts again after a crash, the runtime's or the bus's, reads its

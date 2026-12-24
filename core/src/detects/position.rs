@@ -55,11 +55,26 @@ pub(super) struct Stand {
     /// past `seq`: what is there was others'. It only says what the stream
     /// let go unread ([`aged_out`]); the unit reads from `seq` on.
     looked: u64,
+    /// The last message its engine was fed: what silence raises is named
+    /// after that one. A dead letter that the engine never took, or what the
+    /// stream let go, moves the unit past it.
+    pub(super) fed: MessageMark,
 }
 
 impl Stand {
     pub(super) fn at(era: u64, seq: u64, stored: Option<i64>) -> Self {
-        Stand { era, seq, stored, latest: stored, looked: 0 }
+        Stand { era, seq, stored, latest: stored, looked: 0, fed: MessageMark { seq, stored } }
+    }
+
+    /// The last message its engine was fed, when the unit stands past it: a
+    /// snapshot says it then.
+    pub(super) fn fed_before(&self) -> Option<MessageMark> {
+        Some(self.fed).filter(|fed| *fed != MessageMark { seq: self.seq, stored: self.stored })
+    }
+
+    /// The same place, with what a snapshot says of the last message fed.
+    pub(super) fn with_fed(self, before: Option<MessageMark>) -> Self {
+        Stand { fed: before.unwrap_or(self.fed), ..self }
     }
 
     /// The same place, with all that was for the unit read up to `seq`.
@@ -75,7 +90,8 @@ impl Stand {
     /// The same place, once the stream said when it stored the message there.
     pub(super) fn stored_at(self, found: Option<i64>) -> Self {
         let stored = self.stored.or(found);
-        Stand { stored, latest: self.latest.max(stored), ..self }
+        let fed = self.fed_before().unwrap_or(MessageMark { seq: self.seq, stored });
+        Stand { stored, latest: self.latest.max(stored), fed, ..self }
     }
 
     /// Further on the same stream, with nothing left to read between.
@@ -83,9 +99,10 @@ impl Stand {
         Stand { seq, stored, ..self }
     }
 
-    /// Back at `seq`, on a stream that gives the sequences after it again.
+    /// Back at `seq`, on a stream that gives the sequences after it again: the
+    /// one of the last message fed too.
     pub(super) fn back_to(self, seq: u64, stored: Option<i64>) -> Self {
-        Stand { era: self.era + 1, seq, stored, looked: 0, ..self }
+        Stand { era: self.era + 1, seq, stored, looked: 0, fed: MessageMark { seq, stored }, ..self }
     }
 
     /// The unit took this message already: it is a copy. A message at or
@@ -101,9 +118,16 @@ impl Stand {
 
     /// The unit takes this message, and stands at it.
     pub(super) fn take(&mut self, mark: MessageMark) {
+        self.pass(mark);
+        self.fed = mark;
+    }
+
+    /// The unit goes past this message, which its engine does not take.
+    pub(super) fn pass(&mut self, mark: MessageMark) {
         if mark.seq <= self.seq {
             self.era += 1;
             self.looked = 0;
+            self.fed = mark;
         }
         self.seq = mark.seq;
         self.stored = mark.stored;
@@ -413,6 +437,29 @@ mod tests {
         let cut = Stand::at(0, 28, Some(1_000)).back_to(20, Some(900));
         assert!(position(&cut, 7) > before, "a start on a stream cut back stands past the snapshots of before");
         assert!(position(&Stand::at(0, 1, None), 8) > position(&stand, 7), "a stream made later is further than any era of one before");
+    }
+
+    #[test]
+    fn a_unit_stands_past_the_last_message_its_engine_was_fed() {
+        let mut stand = Stand::at(0, 10, Some(1_000));
+        assert_eq!((stand.fed, stand.fed_before()), (mark(10, 1_000), None), "where it stands");
+        stand.pass(mark(11, 1_100));
+        assert_eq!((stand.seq, stand.fed_before()), (11, Some(mark(10, 1_000))), "a dead letter that the engine never took");
+        assert_eq!(stand.moved_to(40, None).fed_before(), Some(mark(10, 1_000)), "nor what the stream let go");
+        assert_eq!(stand.stored_at(Some(7)).fed_before(), Some(mark(10, 1_000)));
+        // its snapshot says it, and a start goes on from there
+        assert_eq!(Stand::at(0, 11, Some(1_100)).with_fed(stand.fed_before()), stand);
+        stand.take(mark(12, 1_200));
+        assert_eq!((stand.fed, stand.fed_before()), (mark(12, 1_200), None), "the next message fed");
+        assert_eq!(Stand::at(0, 12, Some(1_200)).with_fed(None), stand, "a snapshot that says none: where it stands");
+        let old = Stand::at(0, 12, None).stored_at(Some(1_200));
+        assert_eq!((old.fed, old.fed_before()), (mark(12, 1_200), None), "one that did not say when, once the stream said it");
+        // a stream that gives its sequences again, or another one: the message
+        // fed last is of the one before
+        stand.pass(mark(13, 1_300));
+        assert_eq!(stand.back_to(9, Some(900)).fed, mark(9, 900));
+        stand.pass(mark(5, 2_000));
+        assert_eq!((stand.era, stand.fed), (1, mark(5, 2_000)));
     }
 
     #[test]

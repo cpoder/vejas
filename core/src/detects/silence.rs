@@ -51,10 +51,10 @@ impl Quiet {
         self.alike.clear();
     }
 
-    /// Give `hold` the ids of what silence raises now after the message where
-    /// the unit stands: their numbers go on from the last time.
-    fn named<R>(&mut self, stream: &str, stand: &Stand, unit: &str, hold: impl FnOnce(&mut AlertIds) -> R) -> R {
-        let mut ids = AlertIds::after(stream, stand.seq, stand.stored, unit, std::mem::take(&mut self.alike));
+    /// Give `hold` the ids of what silence raises now after `last`, the last
+    /// message fed: their numbers go on from the last time.
+    fn named<R>(&mut self, stream: &str, last: MessageMark, unit: &str, hold: impl FnOnce(&mut AlertIds) -> R) -> R {
+        let mut ids = AlertIds::after(stream, last.seq, last.stored, unit, std::mem::take(&mut self.alike));
         let held = hold(&mut ids);
         self.alike = ids.alike;
         held
@@ -64,7 +64,7 @@ impl Quiet {
 impl Books {
     /// Tell the engine of a unit with state that nothing more came by `now`,
     /// and hold in the batch the alerts that this raises, under ids that name
-    /// the last message the unit took. None when it raises none.
+    /// the last message it was fed. None when it raises none.
     pub(super) fn silence_until(
         &mut self,
         now: DateTime<Utc>,
@@ -86,8 +86,7 @@ impl Books {
         }
         // A program of timers alone takes no message to name them after.
         let raised = if consumes && emit_ids_on() {
-            let stand = self.stand;
-            self.quiet.named(stream, &stand, name, |ids| Unprompted::hold(outbox, unit, &emits, Some(ids), false))
+            self.quiet.named(stream, self.stand.fed, name, |ids| Unprompted::hold(outbox, unit, &emits, Some(ids), false))
         } else {
             Unprompted::hold(outbox, unit, &emits, None, false)
         };
@@ -163,7 +162,7 @@ mod tests {
     fn what_silence_raises_is_numbered_from_one_message_to_the_next() {
         let (alert, other) = (br#"{"order":"o1"}"#.as_slice(), br#"{"order":"o2"}"#.as_slice());
         let id = |quiet: &mut Quiet, stand: &Stand, payload: &[u8]| {
-            quiet.named("VEJAS", stand, "detect:x", |ids| ids.next("vx.unpaid", payload)).0
+            quiet.named("VEJAS", stand.fed, "detect:x", |ids| ids.next("vx.unpaid", payload)).0
         };
         let stand = Stand::at(0, 41, Some(1_793_984_542_000_000_000));
         // as it runs: two alerts alike in every byte, raised by two ticks
@@ -174,8 +173,17 @@ mod tests {
         assert!(second.starts_with("VEJAS:41:t:1:detect:x:"), "both are kept: {second}");
         assert!(id(&mut live, &stand, other).starts_with("VEJAS:41:t:0:"), "another alert has a number of its own");
         // read again: one tick raises both, before the message that follows
-        let again = Quiet::new().named("VEJAS", &stand, "detect:x", |ids| [ids.next("vx.unpaid", alert).0, ids.next("vx.unpaid", alert).0]);
+        let again = Quiet::new().named("VEJAS", stand.fed, "detect:x", |ids| [ids.next("vx.unpaid", alert).0, ids.next("vx.unpaid", alert).0]);
         assert_eq!(again, [first.clone(), second], "the same ids");
+        // past a dead letter that the engine never took, and past what the
+        // stream let go: the same silence, and so the same id, from a snapshot
+        // taken there too
+        let mut past = stand;
+        past.pass(MessageMark { seq: 42, stored: Some(1_793_984_542_500_000_000) });
+        let there = Stand::at(0, past.seq, past.stored).with_fed(past.fed_before());
+        for stand in [past, there, stand.moved_to(60, None)] {
+            assert_eq!(id(&mut Quiet::new(), &stand, alert), first, "{stand:?}");
+        }
         // the next message starts another silence
         live.ends();
         let next = Stand::at(0, 42, Some(1_793_984_543_000_000_000));

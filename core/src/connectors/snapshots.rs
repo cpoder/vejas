@@ -1,6 +1,7 @@
 //! Detect snapshots: a detect unit's state, kept in an object store.
 
 use serde_json::Value;
+use vejas_connector::pull::MessageMark;
 
 use crate::bus;
 
@@ -31,6 +32,10 @@ pub struct Snapshot {
     /// what is there was others'. A start counts from here what the stream
     /// let go before the unit read it. 0 when it says no more than `seq`.
     pub looked: u64,
+    /// The last message the engine was fed, when that is not the one at `seq`:
+    /// what silence raises is named after it. A runtime of an earlier release
+    /// leaves it aside.
+    pub fed: Option<MessageMark>,
     pub state: Vec<u8>,
 }
 
@@ -292,6 +297,9 @@ fn encode(snap: &Snapshot) -> Vec<u8> {
     if snap.looked > snap.seq {
         header["looked"] = snap.looked.into();
     }
+    if let Some(fed) = snap.fed {
+        header["fed"] = serde_json::json!({ "seq": fed.seq, "stored": fed.stored });
+    }
     let mut bytes = header.to_string().into_bytes();
     bytes.push(b'\n');
     bytes.extend_from_slice(&snap.state);
@@ -300,7 +308,8 @@ fn encode(snap: &Snapshot) -> Vec<u8> {
 
 /// A snapshot from what is stored. A header without `stream_created`, or
 /// without `stored`, of a snapshot taken before snapshots said it, reads as
-/// None, one without `era` as the first, and one without `looked` as 0.
+/// None, one without `era` as the first, one without `looked` as 0, and one
+/// without `fed` as one whose engine was fed the message at `seq`.
 fn decode(bytes: &[u8]) -> Result<Snapshot, String> {
     let nl = bytes
         .iter()
@@ -316,6 +325,7 @@ fn decode(bytes: &[u8]) -> Result<Snapshot, String> {
         stored: header["stored"].as_i64(),
         era: header["era"].as_u64().unwrap_or(0),
         looked: header["looked"].as_u64().unwrap_or(0),
+        fed: header["fed"]["seq"].as_u64().map(|seq| MessageMark { seq, stored: header["fed"]["stored"].as_i64() }),
         state: bytes[nl + 1..].to_vec(),
     })
 }
@@ -334,6 +344,7 @@ mod tests {
             stored: Some(1_796_871_200_000_000_001),
             era: 2,
             looked: 57,
+            fed: None,
             state: b"{\"sase_states\":{}}\nwith a newline".to_vec(),
         };
         let back = decode(&encode(&snap)).unwrap();
@@ -344,6 +355,40 @@ mod tests {
         assert_eq!((back.stored, back.era, back.looked), (Some(1_796_871_200_000_000_001), 2, 57));
         let none = Snapshot { stream_created: None, ..snap };
         assert_eq!(decode(&encode(&none)).unwrap().stream_created, None);
+    }
+
+    /// The header says the last message fed when the unit stands past it, and
+    /// changes nothing else: a runtime that does not know the field reads the
+    /// same place, off the header as off the metadata.
+    #[test]
+    fn a_snapshot_says_the_last_message_its_engine_was_fed_when_it_stands_past_it() {
+        let snap = |fed: Option<MessageMark>| Snapshot {
+            version: "v1".into(),
+            seq: 31,
+            taken_at: 1_796_871_108,
+            stream_created: Some(1_796_871_108_037_928_507),
+            stored: Some(1_796_871_200_000_000_001),
+            era: 2,
+            looked: 57,
+            fed,
+            state: b"{}".to_vec(),
+        };
+        let header = |snap: &Snapshot| -> serde_json::Map<String, Value> {
+            let bytes = encode(snap);
+            serde_json::from_slice(bytes.split(|b| *b == b'\n').next().unwrap()).unwrap()
+        };
+        let there = snap(None);
+        assert!(!header(&there).contains_key("fed"));
+        assert_eq!(decode(&encode(&there)).unwrap().fed, None, "written without the field: at its sequence");
+        for stored in [Some(1_796_871_150_000_000_009), None] {
+            let past = snap(Some(MessageMark { seq: 28, stored }));
+            let back = decode(&encode(&past)).unwrap();
+            assert_eq!((back.fed, back.at(), back.stored), (past.fed, there.at(), there.stored));
+            let mut unknown = header(&past);
+            unknown.remove("fed");
+            assert_eq!(unknown, header(&there), "the field left aside");
+            assert_eq!(metadata_of(&past), metadata_of(&there));
+        }
     }
 
     fn head(object: &str, version: &str, stream_created: Option<i64>, seq: u64) -> Head {
@@ -378,6 +423,7 @@ mod tests {
             stored: None,
             era: 0,
             looked: 0,
+            fed: None,
             state: b"{}".to_vec(),
         };
         let metadata: std::collections::HashMap<String, String> =

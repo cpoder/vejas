@@ -79,12 +79,14 @@ the same message runs.
   never an alert. A copy counts and shows as an emit's does.
 - An alert that silence raises in a detect unit, for an absence or a window
   that no message closed, has the id `<stream>:<sequence>:t:<position>:<unit>:
-  <hash>`. The sequence is that of the last message the unit took, and the
-  hash covers when that one was stored. Silence is counted by the bus's clock
-  (ADR-0020, amendment of 2026-12-24): what it closes between two messages is
-  the same at each reading, raised while nothing comes the first time, and as
-  the second message comes the next. `position` counts the alerts alike from
-  one message to the next, so two that say the same are both kept.
+  <hash>`. The sequence is that of the last message fed to the engine, and the
+  hash covers when that one was stored: a dead letter that the engine never
+  took, or messages that the stream let go, change no id. Silence is counted
+  by the bus's clock (ADR-0020, amendment of 2026-12-24): what it closes
+  between two messages is the same at each reading, raised while nothing comes
+  the first time, and as the second message comes the next. `position` counts
+  the alerts alike from one message to the next, so two that say the same are
+  both kept.
 - What has no source message has no id: an `api` flow's emits, a timer's, and
   an alert that a detect unit raises by a timer. A source
   connector does not pass a protocol's message
