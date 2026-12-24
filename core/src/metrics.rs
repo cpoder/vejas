@@ -539,7 +539,7 @@ pub fn render(gauges: &[(String, String, u64)]) -> String {
         ));
     }
 
-    out.push_str("# HELP vejas_emits_published_total Messages a unit published to the bus.\n");
+    out.push_str("# HELP vejas_emits_published_total Messages a unit published to the bus, copies that the stream dropped included: vejas_emit_duplicates_total counts those.\n");
     out.push_str("# TYPE vejas_emits_published_total counter\n");
     for (unit, u) in map.iter() {
         out.push_str(&format!(

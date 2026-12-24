@@ -109,7 +109,7 @@ impl Letters {
     pub(super) fn say(&self, unit: &Attempt, refusal: &str) {
         let Some((mark, kept)) = self.kept.first_key_value() else { return };
         let said = format!(
-            "{}, and its dead letter failed: {refusal}; it is tried again in {} s",
+            "{}, and its dead letter failed: {refusal}; it is tried again in {} s, with no snapshot until then",
             kept.err,
             refusal_pause(self.tries).as_secs()
         );
