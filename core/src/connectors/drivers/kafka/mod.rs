@@ -369,9 +369,7 @@ fn unmade(brokers: &str, e: &rskafka::client::error::Error) -> (String, bool) {
 
 fn run(ctx: &Ctx) -> Result<(), String> {
     let settings = Settings::read(ctx)?;
-    // a run's counts are its own: a unit changed by a reload may have been
-    // of the other kind
-    metrics::kafka(&ctx.name, |k| *k = metrics::Kafka { topic: settings.topic.clone(), ..Default::default() });
+    metrics::kafka_run(&ctx.name, false, &settings.topic);
     let decode_bytes = decode_bytes()?;
     let frame_bytes = settings.fetch_max_bytes as usize + decode_bytes + (1 << 20);
     let bus = bus::connect(&ctx.nats_url)?;

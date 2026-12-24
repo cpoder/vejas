@@ -891,7 +891,7 @@ the demo, of the book and of the e2e suites give the results they gave.
 - **A record that fits the bus only without its headers** goes without them,
   and its hop names them.
 - **The `vejas_kafka_*` counts of a unit are those of its run**: they start
-  from 0 when the unit starts again.
+  from 0 when the unit starts again, the refused logins apart.
 - **`kafka-in` takes a record with a null header** and one with a header name
   that is not UTF-8 text. The null header goes on the bus with an empty value,
   the name that is no text stays in Kafka, and the record's hop names either.

@@ -158,9 +158,7 @@ impl OutSettings {
 pub(super) fn run(ctx: &Ctx) -> Result<(), String> {
     let settings = OutSettings::read(ctx)?;
     let sends = ctx.sends(Carries::ALL, Carries::ALL)?;
-    // a run's counts are its own: a unit changed by a reload may have been
-    // of the other kind
-    metrics::kafka(&ctx.name, |k| *k = metrics::Kafka { out: true, topic: settings.topic.clone(), ..Default::default() });
+    metrics::kafka_run(&ctx.name, true, &settings.topic);
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string())?;
     let alive = || ctx.alive();
     let brokers = settings.connection.shown();
