@@ -22,6 +22,10 @@ pub(super) struct Books {
     pub(super) refused: u32,
     /// When the unit last asked how far it read the stream ([`Books::look`]).
     last_look: Instant,
+    /// Its consumer held something for it then, or it was not asked yet.
+    behind: bool,
+    /// How far the last snapshot says that the unit read.
+    saved: u64,
 }
 
 /// How many snapshot cadences pass between two looks at how far the unit read
@@ -38,6 +42,8 @@ impl Books {
             last_try: Instant::now(),
             refused: 0,
             last_look: Instant::now(),
+            behind: true,
+            saved: begun.place.stand.read_to(),
         }
     }
 
@@ -52,13 +58,12 @@ impl Books {
         self.moved || self.messages > 0
     }
 
-    /// Ask how far the unit read the stream, which its snapshots say: a start
-    /// counts from there what the stream let go meanwhile. The stream says
-    /// first where it ends, then the consumer whether it holds anything
-    /// more. While the attempt runs, it is worth a snapshot only once more
-    /// than half of the stream came after what the last look found: a unit
-    /// that is quiet takes few. A unit that is so far behind that the stream
-    /// let go of what it had to read says so then.
+    /// Ask how far the unit read the stream, and say what the stream let go
+    /// before the unit read it ([`looks`]). The stream says first where it
+    /// ends, then the consumer whether it holds anything more. The snapshots
+    /// say it, for the next start to count from. As the attempt ends it is
+    /// worth one; while it runs, only once most of the stream came after what
+    /// the last one says, so that a quiet unit takes few.
     pub(super) fn look(&mut self, unit: &Attempt, begun: &Begun, ends: bool) {
         let Attempt { handle, nc, js, stream, consumes, .. } = *unit;
         self.last_look = Instant::now();
@@ -66,17 +71,14 @@ impl Books {
             return;
         }
         let Ok(now) = js.stream_state(stream) else { return };
-        if !ends && !self.stand.is_old(&now) {
-            return;
-        }
         let Ok(consumer) = js.consumer_info(stream, &begun.consumer) else { return };
-        let read_to = self.stand.read_to();
-        if all_read(&consumer, self.letters.len()) {
-            self.stand = self.stand.looked_to(now.last_seq);
-        } else if say_aged_out(&handle.spec.name, stream, &self.stand, &now) {
-            self.stand = self.stand.looked_to(now.first_seq - 1);
-        }
-        self.moved |= self.stand.read_to() > read_to;
+        let all = all_read(&consumer, self.letters.len());
+        let went;
+        (went, self.stand) = looks(self.stand, &now, self.behind, all);
+        // What it received, and did not feed yet, is among them.
+        say_aged_out(&handle.spec.name, stream, went, now.first_seq, "the unit is behind, and reads there only what it received already");
+        self.behind = !all;
+        self.moved |= self.stand.read_to() > self.saved && (ends || is_old(self.saved, &now));
     }
 
     /// Take a snapshot where the engine stands. The second one in a row that
@@ -106,6 +108,7 @@ impl Books {
                 self.refused = 0;
                 self.messages = 0;
                 self.moved = false;
+                self.saved = self.stand.read_to();
                 guard.snapshot_at(self.stand.seq);
             }
             Err(e) => {
@@ -124,16 +127,20 @@ impl Books {
 /// stands at the stream's end of then, or the consumer says that it holds
 /// nothing more. Silence does not say it, as a slow bus is silent too. A
 /// consumer that cannot be asked says nothing, once on the log.
-fn caught_up(unit: &Attempt, begun: &Begun, at: &Books, said: &mut bool) -> bool {
+fn caught_up(unit: &Attempt, begun: &Begun, at: &mut Books, said: &mut bool) -> bool {
     let Attempt { handle, nc, js, stream, .. } = *unit;
     if at.stand.seq >= begun.place.stream_end {
+        at.behind = false;
         return true;
     }
     if !nc.connected() {
         return false;
     }
     match js.consumer_info(stream, &begun.consumer) {
-        Ok(info) => all_read(&info, at.letters.len()),
+        Ok(info) => {
+            at.behind = !all_read(&info, at.letters.len());
+            !at.behind
+        }
         Err(e) => {
             if !std::mem::replace(said, true) {
                 eprintln!(
@@ -169,7 +176,7 @@ pub(super) fn turns(
     // read, so that a replayed event comes before the beats that came due
     // while the unit was down, and so does what silence closes.
     let mut unasked = false;
-    let mut live = !(stateful && consumes) || caught_up(unit, begun, &at, &mut unasked);
+    let mut live = !(stateful && consumes) || caught_up(unit, begun, &mut at, &mut unasked);
     // The last `fire_due` failed and said so in `last_error`.
     let mut timers_failed = false;
     let mut clock_watch = ClockWatch::default();
@@ -230,7 +237,7 @@ pub(super) fn turns(
         let got = match carry.pop_front().map(Ok).unwrap_or_else(|| rx.recv_timeout(wait)) {
             Ok(m) => Some(m),
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                live = live || caught_up(unit, begun, &at, &mut unasked);
+                live = live || caught_up(unit, begun, &mut at, &mut unasked);
                 // a quiet unit still says the losses it held back
                 losses.report(&handle.spec.name, &program, &js, &subj_root);
                 // Nothing to feed: close what time has closed on

@@ -149,21 +149,18 @@ pub(super) fn stored_at(js: &bus::JetStream, stream: &str, seq: u64) -> Result<O
     Ok(found.filter(|_| seq > 0))
 }
 
-/// Say, and count, what the stream let go before the unit, which stands at
-/// `stand`, read it. False when it let nothing go.
-pub(super) fn say_aged_out(name: &str, stream: &str, stand: &Stand, now: &bus::StreamState) -> bool {
-    let went = aged_out(stand.read_to(), now.first_seq);
+/// Say, and count, that the stream let go of the `went` sequences before its
+/// first message, `first`: `missed` says what the unit has of them.
+pub(super) fn say_aged_out(name: &str, stream: &str, went: u64, first: u64, missed: &str) {
     if went > 0 {
         eprintln!(
             "[vejas] {name}: the bus stream {stream} holds nothing from seq {} to {} any more, by age, by size or by \
-             a purge: what the unit had to read there, if anything, it did not read; it goes on from seq {}",
-            stand.read_to() + 1,
-            now.first_seq - 1,
-            now.first_seq
+             a purge: {missed}",
+            first - went,
+            first - 1
         );
         metrics::add_aged_out(name, went);
     }
-    went > 0
 }
 
 /// Find where the unit stands: at the snapshot that decides, else where its
@@ -200,7 +197,9 @@ fn place(
     let found = stored_at(js, stream, stand.seq)?;
     let stand = match ground(&stand, created, &now, found) {
         Ground::Same => {
-            if say_aged_out(name, stream, &stand, &now) {
+            let went = aged_out(stand.read_to(), now.first_seq);
+            say_aged_out(name, stream, went, now.first_seq, "what the unit had to read there, if anything, it did not read");
+            if went > 0 {
                 stand.moved_to(now.first_seq - 1, None)
             } else {
                 stand.stored_at(found)

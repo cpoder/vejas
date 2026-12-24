@@ -72,12 +72,6 @@ impl Stand {
         self.looked.max(self.seq)
     }
 
-    /// More than half of what the stream holds `now` came after what the
-    /// unit read, or it holds none of that any more.
-    pub(super) fn is_old(&self, now: &bus::StreamState) -> bool {
-        self.read_to() + 1 < now.first_seq + now.last_seq.saturating_sub(now.first_seq) / 2
-    }
-
     /// The same place, once the stream said when it stored the message there.
     pub(super) fn stored_at(self, found: Option<i64>) -> Self {
         let stored = self.stored.or(found);
@@ -180,6 +174,24 @@ pub(super) fn ground(stand: &Stand, created: Option<i64>, now: &bus::StreamState
 /// before the unit read it.
 pub(super) fn aged_out(read_to: u64, first_seq: u64) -> u64 {
     first_seq.saturating_sub(read_to.saturating_add(1))
+}
+
+/// What a unit that stands at `stand` makes of a look at the stream as it is
+/// `now`: how many sequences the stream let go before the unit read them, and
+/// where it stands then. `all`: its consumer holds nothing more for it, asked
+/// after the stream. `behind`: at the look before, it did. What a unit is
+/// behind on can go all at once, and its consumer holds nothing more then
+/// either; one that had read all, and has again, read what went between.
+pub(super) fn looks(stand: Stand, now: &bus::StreamState, behind: bool, all: bool) -> (u64, Stand) {
+    let went = if behind || !all { aged_out(stand.read_to(), now.first_seq) } else { 0 };
+    let stand = if went > 0 { stand.looked_to(now.first_seq - 1) } else { stand };
+    (went, if all { stand.looked_to(now.last_seq) } else { stand })
+}
+
+/// More than half of what the stream holds `now` came after `read_to`, or it
+/// holds nothing from before it any more.
+pub(super) fn is_old(read_to: u64, now: &bus::StreamState) -> bool {
+    read_to + 1 < now.first_seq + now.last_seq.saturating_sub(now.first_seq) / 2
 }
 
 /// Which of a unit's snapshots decides of a start.
@@ -350,19 +362,40 @@ mod tests {
     }
 
     #[test]
-    fn a_quiet_unit_asks_how_far_it_read_once_the_stream_moved_on_by_half() {
-        let stands = |seq: u64| Stand::at(0, seq, None);
+    fn a_look_says_what_went_before_the_unit_read_it() {
+        let at = Stand::at(0, 30, Some(300));
+        // the stream holds 101 to 200, and the unit's last message was 30
+        let now = stream(1, 101, 200);
+        let looked = |behind, all| {
+            let (went, stand) = looks(at, &now, behind, all);
+            (went, stand.seq, stand.read_to())
+        };
+        assert_eq!(looked(false, true), (0, 30, 200), "quiet: what went was others', or purged once it was read");
+        assert_eq!(looked(true, false), (70, 30, 100), "too slow: 31 to 100 went, and it goes on from there");
+        assert_eq!(looked(false, false), (70, 30, 100), "behind since the last look, and by more than the stream keeps");
+        assert_eq!(looked(true, true), (70, 30, 200), "what it was behind on went all at once: nothing is left to read");
+        // the next look says it no more
+        let (_, stand) = looks(at, &now, true, false);
+        assert_eq!(looks(stand, &now, true, false), (0, stand));
+        // behind on what the stream still holds
+        assert_eq!(looks(Stand::at(0, 150, None), &now, true, false), (0, Stand::at(0, 150, None)));
+        // a stream never written to, and a unit that took nothing
+        assert_eq!(looks(Stand::at(0, 0, None), &stream(1, 0, 0), true, true), (0, Stand::at(0, 0, None)));
+    }
+
+    #[test]
+    fn a_quiet_unit_owes_a_snapshot_once_most_of_the_stream_came_after_its_last() {
         // the stream holds 101 to 200
         let now = stream(1, 101, 200);
-        assert!(stands(30).is_old(&now), "it holds nothing of what the unit read");
-        assert!(stands(140).is_old(&now));
-        assert!(!stands(160).is_old(&now), "less than half came after it");
-        assert!(!stands(30).looked_to(200).is_old(&now), "it read all of it");
+        assert!(is_old(30, &now), "it holds nothing of what the unit read");
+        assert!(is_old(140, &now));
+        assert!(!is_old(160, &now), "less than half came after it");
+        assert!(!is_old(200, &now));
         // never written to, purged, and one message
         for now in [stream(1, 0, 0), stream(1, 201, 200), stream(1, 200, 200)] {
-            assert!(!stands(now.last_seq).is_old(&now), "{} to {}", now.first_seq, now.last_seq);
+            assert!(!is_old(now.last_seq, &now), "{} to {}", now.first_seq, now.last_seq);
         }
-        assert!(stands(150).is_old(&stream(1, 201, 200)), "purged past it");
+        assert!(is_old(150, &stream(1, 201, 200)), "purged past it");
     }
 
     #[test]

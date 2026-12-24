@@ -553,7 +553,7 @@ pub fn render(gauges: &[(String, String, u64)]) -> String {
     for (unit, u) in map.iter().filter(|(_, u)| u.detect) {
         out.push_str(&format!("vejas_detect_timer_emits_total{{unit=\"{}\"}} {}\n", esc(unit), u.timer_emits));
     }
-    out.push_str("# HELP vejas_detect_aged_out_total Sequences of the bus stream that went, by age, by size or by a purge, before a detect unit with state read up to them: those of every subject, the unit's own or not.\n");
+    out.push_str("# HELP vejas_detect_aged_out_total Sequences of the bus stream that went, by age, by size or by a purge, before a detect unit with state read up to them, the most it can have missed: those of every subject, the unit's own or not.\n");
     out.push_str("# TYPE vejas_detect_aged_out_total counter\n");
     for (unit, u) in map.iter().filter(|(_, u)| u.detect) {
         out.push_str(&format!("vejas_detect_aged_out_total{{unit=\"{}\"}} {}\n", esc(unit), u.aged_out));

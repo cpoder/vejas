@@ -318,11 +318,12 @@ goes on from the stream's first message, says on its log which sequences
 went, and counts them in `vejas_detect_aged_out_total{unit}`. A unit that is
 too slow for its traffic loses messages the same way while it runs: it looks
 once every twelve snapshot cadences, a minute by default, and says and
-counts it then. Sequences are those of every subject on the stream: how many
-were the unit's is not known any more. A snapshot says how far the unit had
-read, so what others publish while a unit is quiet is not counted; after a
-crash, some of it can be. Keep the stream (`VEJAS_STREAM_MAX_AGE_SECS`)
-longer than a runtime may be down.
+counts it then. The count is the most it can have missed: sequences are
+those of every subject on the stream, and a running unit has received some
+of them already. How many were the unit's is not known any more. A snapshot
+says how far the unit had read, so what others publish while a unit is quiet
+is not counted; after a crash, some of it can be. Keep the stream
+(`VEJAS_STREAM_MAX_AGE_SECS`) longer than a runtime may be down.
 
 One loss goes unsaid. In a cluster, when a stream has one replica and its
 server comes back without its last writes while the runtime is connected to
