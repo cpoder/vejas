@@ -33,8 +33,8 @@ TOK="e2e-holds-$$"
 
 # A system that is down (503) until the file up exists, answers 404 for an id
 # with GONE in it, and has a health URL, and one that never answers 2xx. Down,
-# an id with SLOW in it answers after 6 s; b1, b2, b4, b5, f0, f1, f3 and f4
-# answer anyway.
+# an id with SLOW in it answers after 6 s, one with LATE after 3.2 s; b1, b2,
+# b4, b5, f0, f1, f3 and f4 answer anyway.
 # /dl/ is another system, up once dl.up exists. It writes down each path asked.
 cat > "$S/system.py" <<'PY'
 import http.server, json, os, sys, time
@@ -53,8 +53,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         elif self.path.rsplit("/", 1)[-1] in ("b1", "b2", "b4", "b5", "f0", "f1", "f3", "f4"):
             status = 200
         else:
-            if "SLOW" in self.path and not live:
-                time.sleep(6)
+            if not live:
+                time.sleep(6 if "SLOW" in self.path else 3.2 if "LATE" in self.path else 0)
             status = 404 if "GONE" in self.path else 200 if live else 503
         body = json.dumps({"ok": status == 200}).encode()
         self.send_response(status)
@@ -417,6 +417,15 @@ A=$(msgs vx.fh.mix_rejected | grep m1)
 echo "── held through calls that outlast the ack wait, with another instance reading"
 down
 start 8 $HP2
+# Its first call fails late in the ack wait of 4 s: the bus hears at once that
+# the message is in hand, and gives it to nobody else.
+nats -s $URL pub vx.fh.slow '{"id":"LATE-1"}' > /dev/null 2>&1
+sleep 5.5
+RED=$(nats -s $URL consumer info VEJAS flow_slow -j 2>/dev/null | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["num_ack_pending"], d["num_redelivered"])')
+[ "$RED" = "1 0" ] && ok "a first call that fails late: the message is in hand, and never delivered again" || ko "late: $RED in hand and redelivered"
+up
+until_sent vx.fh.paids LATE-1
+down
 nats -s $URL pub vx.fh.slow '{"id":"SLOW-1"}' > /dev/null 2>&1
 sleep 14   # two runs of 5 s in hand, then held, probes of 5 s
 up

@@ -1491,7 +1491,8 @@ mod live {
     }
 
     // A stream that is full refuses the letter: the sink says so for as long
-    // as it waits, and then goes on.
+    // as it waits, and then goes on. A stop meanwhile settles nothing: the
+    // next start writes the letter.
     #[test]
     #[ignore]
     fn a_dead_letter_that_the_bus_refuses_is_said_until_it_is_written() {
@@ -1514,7 +1515,7 @@ mod live {
             js.publish("vx.f.in", n.to_string()).unwrap();
         }
         let passed: Arc<Mutex<Vec<String>>> = Arc::default();
-        let consumer = {
+        let start = || {
             let (ctx, passed) = (ctx.clone(), passed.clone());
             std::thread::spawn(move || {
                 ctx.consume("vx.f.in", |data, _| {
@@ -1526,11 +1527,16 @@ mod live {
                 })
             })
         };
+        let consumer = start();
         let said = || waits.0.lock().unwrap().clone();
         assert!(comes(|| said().len() >= 2), "tried again");
         assert!(said().iter().all(|why| why.as_ref().is_some_and(|why| why.starts_with("its dead letter cannot be written: "))), "{:?}", said());
         assert_eq!(waits.1.lock().unwrap().iter().filter(|error| error.starts_with("HTTP 400; its dead letter")).count(), 1, "one event");
         assert!(passed.lock().unwrap().is_empty(), "those behind it wait");
+        running.store(false, Ordering::SeqCst);
+        consumer.join().unwrap().unwrap();
+        running.store(true, Ordering::SeqCst);
+        let consumer = start();
         js.delete_stream("FULL").unwrap();
         assert!(comes(|| passed.lock().unwrap().len() == 2));
         assert_eq!((said().last().unwrap(), letters(&js)), (&None, 1));

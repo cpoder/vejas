@@ -36,7 +36,7 @@ jobs:
         run: cargo test --manifest-path sdk/Cargo.toml consumer_ -- --ignored
 
       - name: One request for messages at a time, through a stall of the bus, a cut and a loss, against a real server (ADR-0035)
-        run: cargo test --manifest-path sdk/Cargo.toml -- --ignored of_a_round a_server_that_stalled a_bus_that_was_away end_a_round a_request_that_is_lost
+        run: cargo test --manifest-path sdk/Cargo.toml -- --ignored of_a_round a_server_that_stalled a_bus_that_was_away end_a_round a_request_that_is_lost a_request_that_no_one_took
 
       - name: An object store lists its objects with their metadata and deletes one, against a real server (a detect unit's snapshots, where each stands)
         run: cargo test --manifest-path sdk/Cargo.toml objects_ -- --ignored

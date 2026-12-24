@@ -4367,6 +4367,30 @@ pub(crate) mod live {
         until("the message", || puller.round().unwrap().next().is_some_and(|m| &m.data[..] == b"one"));
     }
 
+    /// A request that no one took is over once the server says so (a 503, as
+    /// for any subject that nobody listens on): the round after it sends one
+    /// of its own, and does not wait on that one.
+    #[test]
+    #[ignore]
+    fn a_request_that_no_one_took_is_over() {
+        let server = Server::start();
+        let js = connect(&server.url()).unwrap().jetstream();
+        js.add_stream(&StreamConfig {
+            name: "T".into(),
+            subjects: vec!["t.>".into()],
+            ..Default::default()
+        })
+        .unwrap();
+        let filter = ["t.in".to_string()];
+        js.create_pull_consumer("T", "d", &filter, Duration::ZERO, None).unwrap();
+        let mut puller = js.pull_durable("T", "d", None).unwrap();
+        js.publish("t.in", "one").unwrap();
+        let next = std::mem::replace(&mut puller.next, "nobody.listens".into());
+        assert_eq!(puller.round().unwrap().count(), 0);
+        puller.next = next;
+        assert!(puller.round().unwrap().next().is_some_and(|m| &m.data[..] == b"one"));
+    }
+
     #[test]
     #[ignore]
     fn a_durable_takes_its_max_ack_pending_and_gives_it_back() {
