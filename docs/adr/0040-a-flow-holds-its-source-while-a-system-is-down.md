@@ -198,8 +198,8 @@ driver says one of four things:
 - **sent**. The system took it: for HTTP a 2xx, whatever comes of the rest of
   the answer. The message is acked.
 - **`Lasting`**. This message cannot pass, however often it is sent: another
-  4xx, a 3xx (no redirect is followed), a header HTTP cannot carry. It is a
-  dead letter at once.
+  4xx, a 3xx (no redirect is followed), a header HTTP cannot carry, a key
+  with a NUL byte, which no command starts with. It is a dead letter at once.
 - **`Down`**, with the time the system asked for, if it did. It takes no
   message now: no connection (a name that does not resolve, a refusal, a TLS
   handshake that fails), 408, 425, 429, 503, a status the manifest lists in

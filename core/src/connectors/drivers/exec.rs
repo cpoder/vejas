@@ -5,7 +5,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
-use vejas_connector::{answer_text, Carries, Failed};
+use vejas_connector::{answer_text, Carries, Envelope, Failed};
 use vejas_connector::offsets::{offset_get, offset_put, open_offset_store};
 
 use crate::bus;
@@ -109,22 +109,10 @@ impl Driver for ExecSink {
                 // traces picks its parent up from here (ADR-0034).
                 .env("TRACEPARENT", trace.traceparent())
                 .env("TRACESTATE", trace.state.as_deref().unwrap_or(""));
-            // What the message carries beside its body (ADR-0043, point 3),
-            // set only when it has it: a recipe tells "no key" from "".
-            let headers = (!envelope.headers.is_empty()).then(|| {
-                let doc: serde_json::Map<String, serde_json::Value> =
-                    envelope.headers.iter().map(|(n, v)| (n.clone(), v.clone().into())).collect();
-                serde_json::Value::Object(doc).to_string()
-            });
-            for (name, value) in [
-                ("VEJAS_KEY", envelope.key.clone()),
-                ("VEJAS_HEADERS", headers),
-                ("VEJAS_TIME", envelope.time.map(|t| t.to_string())),
-                ("VEJAS_EMIT_ID", envelope.id.clone()),
-            ] {
+            for (var, value) in carried(envelope)? {
                 match value {
-                    Some(value) => child.env(name, value),
-                    None => child.env_remove(name),
+                    Some(value) => child.env(var, value),
+                    None => child.env_remove(var),
                 };
             }
             let mut group = Group::spawn(
@@ -156,6 +144,29 @@ impl Driver for ExecSink {
 
 /// The variables an exec sink sets from what a message carries (ADR-0043).
 const CARRIED_VARS: [&str; 4] = ["VEJAS_KEY", "VEJAS_HEADERS", "VEJAS_TIME", "VEJAS_EMIT_ID"];
+
+/// What a message carries beside its body, for its command's environment
+/// (ADR-0043, point 3): only what it has, so that a recipe tells "no key" from
+/// "". No command starts with a NUL byte in it, whatever the state of the
+/// system: a message that has one is refused. The headers' JSON escapes it.
+fn carried(envelope: &Envelope) -> Result<[(&'static str, Option<String>); 4], Failed> {
+    for (part, value) in [("key", &envelope.key), ("id", &envelope.id)] {
+        if value.as_ref().is_some_and(|value| value.contains('\0')) {
+            return Err(Failed::Lasting(format!("its {part} holds a NUL byte, which a command's environment cannot")));
+        }
+    }
+    let headers = (!envelope.headers.is_empty()).then(|| {
+        let doc: serde_json::Map<String, serde_json::Value> =
+            envelope.headers.iter().map(|(n, v)| (n.clone(), v.clone().into())).collect();
+        serde_json::Value::Object(doc).to_string()
+    });
+    Ok([
+        ("VEJAS_KEY", envelope.key.clone()),
+        ("VEJAS_HEADERS", headers),
+        ("VEJAS_TIME", envelope.time.map(|t| t.to_string())),
+        ("VEJAS_EMIT_ID", envelope.id.clone()),
+    ])
+}
 
 // ───────────────────────── source: streaming exec ─────────────────────────
 
@@ -429,5 +440,23 @@ impl Driver for ExecRpc {
         } else {
             Err(format!("ping failed: {}", line.trim()))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_command_gets_what_its_message_carries_and_a_nul_byte_is_refused() {
+        let values = |envelope: &Envelope| carried(envelope).unwrap().map(|(_, value)| value);
+        let key = |key: &str| Envelope { key: Some(key.into()), ..Envelope::default() };
+        let all = Envelope { headers: vec![("a".into(), "1".into())], time: Some(5), id: Some("i".into()), ..key("") };
+        assert_eq!(values(&all), ["", r#"{"a":"1"}"#, "5", "i"].map(|v| Some(v.to_string())));
+        assert_eq!(values(&Envelope::default()), [None, None, None, None]);
+        assert_eq!(carried(&all).unwrap().map(|(var, _)| var), CARRIED_VARS);
+        // taken for a command that is not there, it would hold the sink
+        let refused = carried(&key("a\0b")).unwrap_err();
+        assert!(matches!(&refused, Failed::Lasting(why) if why.starts_with("its key holds a NUL byte")), "{refused:?}");
     }
 }
