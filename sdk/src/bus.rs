@@ -2727,7 +2727,7 @@ fn unlimited(n: i64) -> i64 {
 }
 
 /// The subject filters of a consumer's config, however it holds them.
-fn filters_of(config: &Value) -> Vec<String> {
+pub(crate) fn filters_of(config: &Value) -> Vec<String> {
     match config.get("filter_subjects").and_then(Value::as_array) {
         Some(all) => all
             .iter()
