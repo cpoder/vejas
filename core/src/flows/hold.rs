@@ -27,6 +27,8 @@ pub(crate) struct Holding<'a> {
     pub(crate) mark: MessageMark,
     /// What keeps the held message: each rerun is busy.
     pub(crate) hand: &'a InHand,
+    /// Which run of the message the hold began in (`Runs`): a hold is one.
+    pub(crate) runs: i64,
     /// The failure it holds on: what the held service answers with once a
     /// person releases the message.
     pub(crate) last: connectors::answer::Failure,
@@ -58,7 +60,7 @@ impl Holding<'_> {
         let busy = self.hand.busy();
         self.guard.take(self.mark, Some(self.msg.keeper()));
         self.engine.record_steps(record::on());
-        self.engine.delivered(Some(self.msg.delivery().map(|d| d.delivered).unwrap_or(1)));
+        self.engine.delivered(Some(self.runs));
         let outcome = run_into(self.prog, self.event, self.engine, self.batch, self.carried, self.emitting);
         if self.traced {
             for invoked in self.engine.take_spans() {

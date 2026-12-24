@@ -1933,6 +1933,9 @@ pub struct StreamConfig {
     pub discard: Discard,
     pub allow_rollup: bool,
     pub deny_delete: bool,
+    /// How long the stream drops a copy of a message by its `Nats-Msg-Id`.
+    /// Sent only when set, as `max_bytes` is.
+    pub duplicate_window: Duration,
 }
 
 impl StreamConfig {
@@ -1944,9 +1947,19 @@ impl StreamConfig {
             name: name.to_string(),
             subjects: vec![format!("{subj_root}.>")],
             max_age: bus_max_age().unwrap_or_default(),
+            duplicate_window: duplicate_window(crate::pull::ack_wait()),
             ..Default::default()
         }
     }
+}
+
+/// The duplicate window of a stream the runtime makes for its subjects: six
+/// ack waits, two minutes at least. A message is delivered for the fifth time
+/// four ack waits after the first, and what a run emits again is then still a
+/// copy. `ack_wait`: zero for the server's 30 s.
+fn duplicate_window(ack_wait: Duration) -> Duration {
+    let ack_wait = if ack_wait.is_zero() { Duration::from_secs(30) } else { ack_wait };
+    (ack_wait * 6).max(Duration::from_secs(120))
 }
 
 /// How long the runtime's stream keeps a message, when the operator said so:
@@ -2446,32 +2459,9 @@ impl JetStream {
         if config.name == names::here().stream {
             crate::carry::ran_before(self).map_err(|why| (None, why))?;
         }
-        let discard = match config.discard {
-            Discard::Old => "old",
-            Discard::New => "new",
-        };
-        let mut body = json!({
-            "name": config.name,
-            "subjects": config.subjects,
-            "max_msgs": config.max_msgs,
-            "max_msgs_per_subject": config.max_msgs_per_subject,
-            "max_age": config.max_age.as_nanos() as u64,
-            "discard": discard,
-            "retention": "limits",
-            "storage": "file",
-        });
-        if config.max_bytes != 0 {
-            body["max_bytes"] = json!(config.max_bytes);
-        }
-        if config.allow_rollup {
-            body["allow_rollup_hdrs"] = json!(true);
-        }
-        if config.deny_delete {
-            body["deny_delete"] = json!(true);
-        }
         self.api_coded(
             format!("STREAM.CREATE.{}", config.name),
-            body.to_string().into(),
+            create_body(config).to_string().into(),
         )?;
         self.0.stream_made(&config.name, &config.subjects);
         Ok(())
@@ -2929,6 +2919,82 @@ impl JetStream {
         self.open_key_value(&config.bucket)
     }
 
+    /// One more on the number `key` holds in the bucket of `config`, none
+    /// being 0, unless it has reached `most`: what it held before. The write
+    /// goes on the revision read, and one that loses is read again once. The
+    /// bucket is kept in `kept`; it is made when it is not there, and opened
+    /// once more when the one kept no longer answers. All within `within`.
+    pub fn count_up(&self, kept: &mut Option<Kv>, config: &KvConfig, key: &str, most: u64, within: Duration) -> Result<u64, String> {
+        self.twice_within(kept, config, within, async |store| {
+            let last = store.entry(key).await.map_err(|e| e.to_string())?;
+            let (held, revision) = match &last {
+                Some(entry) if entry.operation == kv::Operation::Put => {
+                    (std::str::from_utf8(&entry.value).ok().and_then(|v| v.parse().ok()).unwrap_or(0), entry.revision)
+                }
+                Some(marker) => (0, marker.revision),
+                None => (0, 0),
+            };
+            if held < most {
+                let more = (held + 1).to_string();
+                store.update(key, more.into(), revision).await.map_err(|e| e.to_string())?;
+            }
+            Ok(held)
+        })
+    }
+
+    /// Write `value` under `key` in the bucket of `config`, opened as
+    /// [`JetStream::count_up`] opens it, within `within`.
+    pub fn put_within(&self, kept: &mut Option<Kv>, config: &KvConfig, key: &str, value: &str, within: Duration) -> Result<(), String> {
+        self.twice_within(kept, config, within, async |store| {
+            store.put(key, value.to_string().into()).await.map(|_| ()).map_err(|e| e.to_string())
+        })
+    }
+
+    /// `op` on the bucket of `config`, a second time on the bucket opened
+    /// again when the first fails.
+    fn twice_within<T>(
+        &self,
+        kept: &mut Option<Kv>,
+        config: &KvConfig,
+        within: Duration,
+        op: impl AsyncFn(&kv::Store) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let shared = self.shared();
+        let (js, client) = (&shared.js, &shared.link.client);
+        let both = async {
+            let mut again = false;
+            loop {
+                let store = match kept.as_ref() {
+                    Some(kv) => kv.store.clone(),
+                    None => {
+                        let store = match js.get_key_value(config.bucket.clone()).await {
+                            Ok(store) => store,
+                            Err(_) => {
+                                let made = kv_stream(config);
+                                let ask = format!("$JS.API.STREAM.CREATE.{}", made.name);
+                                let reply = client.request(ask, create_body(&made).to_string().into()).await;
+                                let refused = reply
+                                    .map_err(|e| e.to_string())
+                                    .and_then(|r| answer_of(&r.payload).map_err(|(_, why)| why));
+                                // another instance may have made it
+                                let opened = js.get_key_value(config.bucket.clone()).await;
+                                opened.map_err(|e| refused.err().unwrap_or_else(|| e.to_string()))?
+                            }
+                        };
+                        *kept = Some(Kv { store: store.clone(), js: js.clone() });
+                        store
+                    }
+                };
+                match op(&store).await {
+                    Ok(done) => return Ok(done),
+                    Err(e) if again => return Err(e),
+                    Err(_) => (*kept, again) = (None, true),
+                }
+            }
+        };
+        wait_for(within, both).unwrap_or_else(|| Err(format!("the bucket {} did not answer in {within:?}", config.bucket)))
+    }
+
     /// Open a bucket, creating it with the limits of `config`, or bringing
     /// those of the one that exists to them: its `max_age` and its
     /// `max_bytes`, and nothing else it has. What the operator sets holds
@@ -2965,6 +3031,42 @@ impl JetStream {
             (Err(_), Err(why)) => Err(why),
         }
     }
+}
+
+/// The body of a request that makes the stream of `config`.
+fn create_body(config: &StreamConfig) -> Value {
+    let discard = match config.discard {
+        Discard::Old => "old",
+        Discard::New => "new",
+    };
+    let mut body = json!({
+        "name": config.name,
+        "subjects": config.subjects,
+        "max_msgs": config.max_msgs,
+        "max_msgs_per_subject": config.max_msgs_per_subject,
+        "max_age": config.max_age.as_nanos() as u64,
+        "discard": discard,
+        "retention": "limits",
+        "storage": "file",
+    });
+    if config.max_bytes != 0 {
+        body["max_bytes"] = json!(config.max_bytes);
+    }
+    if config.allow_rollup {
+        body["allow_rollup_hdrs"] = json!(true);
+    }
+    if config.deny_delete {
+        body["deny_delete"] = json!(true);
+    }
+    // the server refuses a window longer than the age
+    let window = match config.max_age {
+        age if age.is_zero() => config.duplicate_window,
+        age => config.duplicate_window.min(age),
+    };
+    if !window.is_zero() {
+        body["duplicate_window"] = json!(window.as_nanos() as u64);
+    }
+    body
 }
 
 /// The stream behind a bucket, as the sync client made it.
@@ -3980,6 +4082,22 @@ mod tests {
 /// Against a real server: each test starts a `nats-server` of its own, so that
 /// it can also kill it. Excluded from CI like every test that needs one. Run:
 /// `cargo test bus::live -- --ignored`. The lease tests start theirs here too.
+#[cfg(test)]
+mod window {
+    use super::*;
+
+    #[test]
+    fn a_runtimes_stream_drops_copies_for_six_ack_waits_two_minutes_at_least() {
+        let s = Duration::from_secs;
+        assert_eq!(duplicate_window(Duration::ZERO), s(180));
+        assert_eq!(duplicate_window(s(3)), s(120));
+        assert_eq!(duplicate_window(s(60)), s(360));
+        let config = StreamConfig { max_age: s(60), duplicate_window: s(180), ..Default::default() };
+        assert_eq!(create_body(&config)["duplicate_window"], json!(60_000_000_000_u64), "no longer than the age");
+        assert!(create_body(&StreamConfig::default()).get("duplicate_window").is_none());
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod live {
     use super::tests::Carried;

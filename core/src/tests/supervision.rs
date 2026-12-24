@@ -191,6 +191,15 @@ fn what_an_attempt_took_goes_back_within_a_second() {
     assert_eq!(pause_plan(false, s(30)), (s(1), s(29)));
 }
 
+/// A flow or a connector that ran for a minute starts again a second after
+/// it fails, however long it waited before.
+#[test]
+fn a_unit_that_ran_a_minute_starts_again_after_a_second() {
+    let s = Duration::from_secs;
+    assert_eq!(after_a_run(s(30), s(59)), s(30));
+    assert_eq!(after_a_run(s(30), s(60)), s(1));
+}
+
 /// The suspect rule of a detect unit (ADR-0015, Amendment D): a message is
 /// the one the engine panicked on when it has the same stream sequence and
 /// time in the same version of the program, and a reload forgets it.

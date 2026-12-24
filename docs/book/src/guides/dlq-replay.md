@@ -30,9 +30,25 @@ dead letter at the first delivery.
 
 Some emits get no answer at all, as on a subject that the runtime's bus user
 may not publish on. Their message comes back, runs alone from then on, and at
-its fifth delivery it is a dead letter: `its emits were never confirmed: …`.
+its fifth run it is a dead letter: `its emits were never confirmed: …`.
 When that letter is not stored either, the bus is what does not answer, and
 the message comes back.
+
+A flow counts the runs of a message, not its deliveries: a message given back
+by a reload or a stop was delivered and never ran. A message that comes back
+gets a mark before its run, in the bucket `<stream>_RUNS`, kept 7 days at
+most: how many runs of it began. The mark goes once the message is
+acknowledged. The five tries, `ATTEMPTS`, the delivery a `catch` waits for and
+the letter's `attempts` go by that count. After five runs marked, with the
+message still there, the flow writes its letter without running it:
+`run 5 of it began and did not end: the process stopped, or was stopped, during
+it`. This is what becomes of a message whose run ends the process, for want of
+memory for instance. The run of a first delivery is marked only when it fails,
+so such a message is run six times in all. A run that a stop cuts
+(`VEJAS_STOP_SECS`) began, and counts. A message held while a system is down
+counts no run for its hold. When the bucket does not answer, the message waits
+2 s at most for it, runs, and is counted by its deliveries. Sinks count
+deliveries.
 
 A run that fails without returning an error starts the flow again a second
 later (ADR-0015, Amendment E), and the message comes back at once, behind

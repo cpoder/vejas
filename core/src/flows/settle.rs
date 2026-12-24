@@ -14,16 +14,19 @@ use super::*;
 pub(crate) fn settle(ran: Vec<Ran>, confirmed: &Result<bus::Answered, String>, unit: &Unit, guard: &mut MessageGuard) -> Vec<bus::Message> {
     let name = &unit.handle.spec.name;
     let mut acked = Vec::with_capacity(ran.len());
+    // whether the bucket of the runs takes a word: once it does not, the rest
+    // of a round does not wait for it
+    let mut marks = true;
     // each run's message is in hand as it is settled, for the supervisor to
     // read if it panics (`MessageGuard`), what answers for it being with the
     // round's (`MessageGuard::done`); none once they are
     for mut run in ran {
         guard.take(run.mark, None);
         let msg = &run.msg;
-        let delivered = || msg.delivery().map(|i| i.delivered).unwrap_or(1);
-        // Run alone, at its last delivery, and still not confirmed: its letter
-        // says so. A letter the bus does not take says nothing of the message.
-        let never = confirmed.is_err() && run.alone && delivered() >= MAX_DELIVERIES;
+        let delivered = msg.delivery().map(|i| i.delivered).unwrap_or(1);
+        // Run alone, its last run, and still not confirmed: its letter says
+        // so. A letter the bus does not take says nothing of the message.
+        let never = confirmed.is_err() && run.alone && run.runs >= MAX_DELIVERIES;
         let failed = match confirmed {
             Err(e) if never => Some((format!("its emits were never confirmed: {e}"), false)),
             Err(e) => Some((format!("flush before ack failed: {e} (redelivers)"), false)),
@@ -99,20 +102,20 @@ pub(crate) fn settle(ran: Vec<Ran>, confirmed: &Result<bus::Answered, String>, u
         unit.memory.release(&run.marks);
         let mut said = error.clone();
         let mut dead_lettered = false;
-        // An emit the stream refused fails the run, and its deliveries count;
-        // a batch the bus did not confirm only redelivers.
-        let delivered = delivered();
+        // An emit the stream refused fails the run, and its runs count; a
+        // batch the bus did not confirm only redelivers.
+        let mut again = false;
         if confirmed.is_ok() || never {
             eprintln!("[vejas] {name}: {error}");
             set_state(unit.handle, |st| st.last_error = Some(error.clone()));
-            if lasting || delivered >= MAX_DELIVERIES {
+            if lasting || run.runs >= MAX_DELIVERIES {
                 let carried = run.hop.context();
                 let message = msg.delivery().map(|d| d.message());
                 let stored = msg.delivery().and_then(|d| d.stored);
                 match connectors::to_dlq(unit.js, &connectors::Died {
                     unit: name,
                     subject: &msg.subject,
-                    attempts: delivered,
+                    attempts: run.runs,
                     error: &error,
                     payload: &msg.data,
                     version: unit.version,
@@ -133,9 +136,7 @@ pub(crate) fn settle(ran: Vec<Ran>, confirmed: &Result<bus::Answered, String>, u
                     }
                     Err(de) => {
                         said = format!("{error} — DLQ publish failed: {de}");
-                        if !never {
-                            let _ = msg.nak();
-                        }
+                        again = !never;
                     }
                 }
             }
@@ -148,6 +149,11 @@ pub(crate) fn settle(ran: Vec<Ran>, confirmed: &Result<bus::Answered, String>, u
         record_trace(name, &msg.subject, false, Some(said), vec![], String::new(), Some(run.event), Some(&run.hop), msg.delivery());
         if dead_lettered {
             acked.push(run.msg);
+            continue;
+        }
+        marks = marks && unit.runs.ended(&run.msg, run.runs, End::Left);
+        if again {
+            let _ = run.msg.nak();
         }
     }
     guard.round_settled();
@@ -180,18 +186,12 @@ pub(crate) fn settle_ran(
     if let Err(e) = nc.ack_all(&acked) {
         eprintln!("[vejas] {}: ack: {e} (redelivers)", unit.handle.spec.name);
     }
+    unit.runs.acked(&acked);
     keeping.settled();
 }
 
 /// A message a flow panicked on twice, each time in an attempt of its own
-/// (ADR-0015, Amendment E): it is not run a third time. Its dead letter, with
-/// a fixed id (`letter_once`), then its ack. A letter the queue drops for a
-/// copy it holds is this message's own, as its id names the message by its
-/// sequence and the time the stream stored it, and the message is acked too.
-/// A letter the queue refuses leaves the message unacked: it comes back a
-/// second later, then twice as late each time, up to 30 s, and its letter is
-/// tried again. Its run is counted failed once, at the first refusal or at
-/// the letter, and recorded at its first refusal and at its letter.
+/// (ADR-0015, Amendment E): it is not run a third time ([`letter_unrun`]).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn letter_after_panics(
     unit: &Unit,
@@ -202,19 +202,64 @@ pub(crate) fn letter_after_panics(
     guard: &mut MessageGuard,
     settled: &mut Settled,
 ) {
+    let err = format!("the flow panicked on it {panics} times: {}", guard.text_of(mark.seq));
+    let refused = guard.refusals(mark.seq);
+    if letter_unrun(unit, stream, msg, mark, i64::from(panics), err, refused, settled) {
+        // forgotten, and counted in the row (`MessageGuard::trips`)
+        guard.wrote_letter(mark);
+    } else {
+        guard.refused(mark.seq);
+    }
+}
+
+/// A message whose runs began and that is still there (`Runs`): it is not run
+/// again ([`letter_unrun`]).
+pub(crate) fn letter_unended(
+    unit: &Unit,
+    stream: &str,
+    msg: &bus::Message,
+    mark: MessageMark,
+    runs: i64,
+    settled: &mut Settled,
+) {
+    let err = format!("run {runs} of it began and did not end: the process stopped, or was stopped, during it");
+    let refused = unit.runs.refusals(mark.seq);
+    if !letter_unrun(unit, stream, msg, mark, runs, err, refused, settled) {
+        unit.runs.refused(mark.seq);
+    }
+}
+
+/// The dead letter of a message that is not run again, with a fixed id
+/// (`letter_once`), then its ack: true once the letter is stored. A letter the
+/// queue drops for a copy it holds is this message's own, as its id names the
+/// message by its sequence and the time the stream stored it, and the message
+/// is acked too. A letter the queue refuses leaves the message unacked: it
+/// comes back a second later, then twice as late each time, up to 30 s, and
+/// its letter is tried again. Its run is counted failed once, at the first
+/// refusal or at the letter, and recorded at its first refusal and at its
+/// letter. `refused_before`: the refusals so far.
+#[allow(clippy::too_many_arguments)]
+fn letter_unrun(
+    unit: &Unit,
+    stream: &str,
+    msg: &bus::Message,
+    mark: MessageMark,
+    attempts: i64,
+    err: String,
+    refused_before: u32,
+    settled: &mut Settled,
+) -> bool {
     let name = &unit.handle.spec.name;
     let seq = mark.seq;
-    let err = format!("the flow panicked on it {panics} times: {}", guard.text_of(seq));
     let hop = trace::Hop::begin(trace::of(msg));
     let start_nanos = metrics::now_nanos();
     let id = letter_id(name, unit.version, stream, mark);
-    let refused_before = guard.refusals(seq);
     let written = letter_once(
         unit.js,
         &connectors::Died {
             unit: name,
             subject: &msg.subject,
-            attempts: i64::from(panics),
+            attempts,
             error: &err,
             payload: &msg.data,
             version: unit.version,
@@ -238,12 +283,11 @@ pub(crate) fn letter_after_panics(
             set_state(unit.handle, |st| st.last_error = Some(err.clone()));
             let _ = msg.ack();
             settled.add(msg);
-            // forgotten, and counted in the row (`MessageGuard::trips`)
-            guard.wrote_letter(mark);
+            unit.runs.acked(std::slice::from_ref(msg));
             (format!("{err} — dead-lettered"), true)
         }
         Err(de) => {
-            let tries = guard.refused(seq);
+            let tries = refused_before.saturating_add(1);
             let pause = Duration::from_secs(1u64 << (tries - 1).min(5)).min(Duration::from_secs(30));
             let said = format!("{err}, and its dead letter failed: {de}; it is tried again in {} s", pause.as_secs());
             eprintln!("[vejas] {name}: stream seq {seq}: {said}");
@@ -256,7 +300,7 @@ pub(crate) fn letter_after_panics(
         }
     };
     if !recorded {
-        return;
+        return written.is_ok();
     }
     if metrics::observing() {
         let span = hop_span(&hop, name, unit.file, msg, unit.version, unit.overlay_of, start_nanos);
@@ -264,6 +308,7 @@ pub(crate) fn letter_after_panics(
         record::end(span.failed(err), record::Extras::new().input(&msg.data));
     }
     record_trace(name, &msg.subject, false, Some(said), vec![], connectors::trace_preview(&msg.data), None, Some(&hop), msg.delivery());
+    written.is_ok()
 }
 
 /// The span of one hop of a flow or detect unit on the bus (ADR-0034): kind

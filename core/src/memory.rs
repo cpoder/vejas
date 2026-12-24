@@ -201,12 +201,24 @@ impl Bucket {
         let Some(longest) = marks.iter().map(|(_, window)| *window).max() else {
             return Ok(());
         };
-        let kv = self.open(Some(longest))?.ok_or("no bucket")?;
         for (key, window) in marks {
-            kv.put(&hashed(key), until(*window).to_string())
+            let (key, until) = (hashed(key), until(*window).to_string());
+            self.on_the_bucket(Some(longest), |kv| kv.map(|kv| kv.put(&key, &until)).unwrap_or(Err("no bucket".into())))
                 .map_err(|e| format!("the bucket {} did not store a mark: {e}", self.name))?;
         }
         Ok(())
+    }
+
+    /// `op` on the bucket [`Bucket::open`] gives, and once more on the bucket
+    /// opened again when it fails: one removed under the flow is made again
+    /// by a mark, and holds nothing for `seen`.
+    fn on_the_bucket<T>(&self, window: Option<Duration>, op: impl Fn(Option<bus::Kv>) -> Result<T, String>) -> Result<T, String> {
+        op(self.open(window)?).or_else(|_| {
+            let mut state = self.state();
+            (state.kv, state.absent_until) = (None, None);
+            drop(state);
+            op(self.open(window)?)
+        })
     }
 }
 
@@ -216,10 +228,11 @@ impl crate::vjs::Memory for Bucket {
         if self.state().held.get(key).is_some_and(|&until| until > now) {
             return Ok(true);
         }
-        let Some(kv) = self.open(None)? else {
-            return Ok(false);
-        };
-        let value = kv.get(&hashed(key)).map_err(|e| format!("the bucket {} did not answer: {e}", self.name))?;
+        let key = hashed(key);
+        let value = self.on_the_bucket(None, |kv| {
+            let value = kv.map(|kv| kv.get(&key)).transpose();
+            value.map(Option::flatten).map_err(|e| format!("the bucket {} did not answer: {e}", self.name))
+        })?;
         Ok(value
             .as_deref()
             .and_then(|v| std::str::from_utf8(v).ok())

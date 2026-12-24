@@ -445,8 +445,31 @@ the demo, of the book and of the e2e suites give the results they gave.
   is in progress, so a call may last longer than `VEJAS_ACK_WAIT_SECS`, and a
   stop of the runtime gives the message back once its run has ended.
 - **A message that comes back runs alone**, and is settled as soon as it
-  ends. At its fifth delivery, emits that the bus still does not confirm make
-  it a dead letter: `its emits were never confirmed: …`.
+  ends. At its fifth run, emits that the bus still does not confirm make it
+  a dead letter: `its emits were never confirmed: …`.
+- **A message whose run ends the process becomes a dead letter.** A flow
+  counts the runs of a message, not its deliveries: a message that comes back
+  gets a mark before its run, in the bucket `<stream>_RUNS`, and after five
+  runs marked, with the message still there, it is a dead letter and is not
+  run again: `run 5 of it began and did not end: …`. The run of a first
+  delivery is marked when it fails, not when it ends the process. A delivery
+  that never ran (given back by a reload or a stop) counts for nothing:
+  `ATTEMPTS`, the delivery a `catch` waits for, the fifth that makes a dead
+  letter and the letter's `attempts` go by runs. A message held for a system
+  that is down counts no run for its hold. A message that passes at its first
+  delivery costs no read and no write. A bus user with limited permissions
+  needs the bucket `<stream>_RUNS`; without it, or while it does not answer
+  (2 s at most for a message), deliveries are counted.
+- **The stream that the runtime makes drops copies for longer**: its duplicate
+  window is six ack waits, two minutes at least, three with the default 30 s,
+  so that a run repeated up to the fifth stores its emits once. A stream that
+  exists keeps its window: `nats stream edit VEJAS --dupe-window=3m` raises
+  it, for more of the server's memory (`env-vars.md`).
+- **`seen` and `remember` go on when their bucket is removed** under a
+  running flow: it is opened again in the same call, and made again by the
+  next mark.
+- **A connector that ran for a minute starts again after a second** when it
+  fails, as a flow does.
 - **Breaking: a call counts wherever a flow writes it**, in an emit's body, a
   condition, an argument, a text's hole or a list as well as in a statement.
   Such a flow takes its messages one by one, one at a time across instances
@@ -1348,8 +1371,10 @@ the demo, of the book and of the e2e suites give the results they gave.
 - **On a bus of several servers, an emit or an alert whose stream has no
   leader for a moment is tried again until the stream has stored it.** A
   publish that no one answers, on a subject that a stream takes, leaves its
-  batch unconfirmed: a flow and a detect take their messages again, and no
-  delivery counts against them. It is refused when the server, asked for that
+  batch unconfirmed: a flow and a detect take their messages again. For a
+  detect no delivery counts against them. For a flow each such run counts, and
+  a message whose fifth run is not confirmed is a dead letter, `its emits were
+  never confirmed: …`, when the letter is stored. It is refused when the server, asked for that
   stream (`$JS.API.STREAM.INFO`), says that there is none or that it does not
   take the subject. A list of the streams that names one as missing keeps
   what was known of it; one never known, other than the runtime's own, is

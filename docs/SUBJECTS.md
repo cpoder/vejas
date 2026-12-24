@@ -146,8 +146,8 @@ again.
 A deployment is its stream (`VEJAS_STREAM`) and its subject root
 (`VEJAS_SUBJECT_ROOT`): give each one its own of both. They name everything it
 keeps: the buckets `<stream>_LEASES`, `<stream>_OFFSETS`,
-`<stream>_DETECT_STATE`, `<stream>_VERSIONS`, `<stream>_PROPOSALS` and
-`<stream>_SEEN_…`, and the streams `<stream>_DLQ` on `<root>dlq.>`,
+`<stream>_DETECT_STATE`, `<stream>_VERSIONS`, `<stream>_PROPOSALS`,
+`<stream>_RUNS` and `<stream>_SEEN_…`, and the streams `<stream>_DLQ` on `<root>dlq.>`,
 `<stream>_AUDIT` on `<root>audit.>` and `<stream>_TRACES` on `<root>trace.>`.
 A `VEJAS_` stream of records that already holds a deployment's subjects stays
 the one it uses.

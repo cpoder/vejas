@@ -31,6 +31,7 @@ pub(crate) struct Unit<'a> {
     pub(crate) js: &'a bus::JetStream,
     pub(crate) durable: &'a str,
     pub(crate) memory: &'a memory::Bucket,
+    pub(crate) runs: &'a Runs<'a>,
 }
 
 /// A message a detect unit's engine took in, and its alerts, held until the
