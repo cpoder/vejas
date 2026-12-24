@@ -168,9 +168,14 @@ pub(crate) fn supervisors() -> std::sync::MutexGuard<'static, BTreeMap<String, V
 /// reads none is known by it all the same: its supervisors run one at a
 /// time, as a reader's do.
 pub(crate) fn reads(spec: &Spec) -> String {
-    match spec.kind {
-        Kind::Flow | Kind::Detect => spec.name.replace([':', '.'], "_"),
-        Kind::Connector => spec.name.replace([':', '.', '-'], "_"),
+    durable_of(&spec.kind, &spec.name)
+}
+
+/// The durable of its own that the unit `name` of this kind has.
+pub(crate) fn durable_of(kind: &Kind, name: &str) -> String {
+    match kind {
+        Kind::Flow | Kind::Detect => name.replace([':', '.'], "_"),
+        Kind::Connector => name.replace([':', '.', '-'], "_"),
     }
 }
 

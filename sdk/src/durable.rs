@@ -40,7 +40,7 @@ fn stem(durable: &str) -> String {
 }
 
 /// Whether `name` is one that [`of_subject`] gives for `durable`.
-fn is_of_subject(durable: &str, name: &str) -> bool {
+pub fn is_of_subject(durable: &str, name: &str) -> bool {
     name.strip_prefix(&stem(durable)).is_some_and(|hex| hex.len() == 12 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
 }
 

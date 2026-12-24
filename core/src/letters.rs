@@ -326,6 +326,34 @@ fn not_replayable(letter: &Parked, seq: u64, units: &HashSet<String>) -> Option<
     None
 }
 
+/// The subjects that the consumers of `unit` read, `read_with` being the one a
+/// dead letter names, asked when it has none of them.
+fn subjects_read(js: &bus::JetStream, stream: &str, unit: &str, read_with: &str) -> Result<Vec<String>, String> {
+    let kind = if unit.starts_with("connector:") { Kind::Connector } else { Kind::Flow };
+    let durable = durable_of(&kind, unit);
+    let all = js.consumers(stream)?;
+    let mut names: Vec<String> = unit_consumers(&all, unit, &durable)
+        .into_iter()
+        .map(|consumer| consumer.name)
+        .chain(all.iter().filter_map(|c| c["name"].as_str()).filter(|name| vejas_connector::durable::is_of_subject(&durable, name)).map(str::to_string))
+        .collect();
+    names.sort();
+    names.dedup();
+    if names.is_empty() {
+        names.push(read_with.to_string());
+    }
+    let mut subjects = Vec::new();
+    for name in names {
+        let filters = js.consumer_filters(stream, &name)?;
+        // one with no filter reads all
+        if filters.is_empty() {
+            subjects.push(">".to_string());
+        }
+        subjects.extend(filters);
+    }
+    Ok(subjects)
+}
+
 /// Replay dead letters: re-publish each to its ORIGINAL subject (where the
 /// corrected flow reprocesses it), then remove it from the DLQ. Publish-before-
 /// delete, so a failed re-inject keeps the dead letter. One, a unit's or all
@@ -357,8 +385,8 @@ pub(crate) fn dlq_replay(root: &Path, registry: &Registry, asked: &Asked, actor:
     // the units declared now: a removed one stays in the registry, stopped
     let units: HashSet<String> = scan_all(root).into_iter().map(|spec| spec.name).collect();
     let stream = names::here().stream.as_str();
-    // the filters of the consumer each unit's server made last, read once
-    let mut last_made: HashMap<String, Result<Vec<String>, String>> = HashMap::new();
+    // the subjects of each unit's consumers, read once
+    let mut theirs: HashMap<String, Result<Vec<String>, String>> = HashMap::new();
     for s in order {
         let found = match letter_at(&js, letters, &filters, s) {
             Ok(Some(found)) => found,
@@ -385,35 +413,17 @@ pub(crate) fn dlq_replay(root: &Path, registry: &Registry, asked: &Asked, actor:
         }
         let Parked { subject: subj, payload, died_in, original, unit: of_unit, version, consumer, emit, mut carried, .. } = letter;
         // A fix that moved the unit to another subject would leave the replay to
-        // no one: the other consumers of this one ack it unread.
+        // no one: the other consumers of this one ack it unread. The subjects
+        // it reads now are those of the unit this runtime runs, else those of
+        // all the unit's consumers.
         if let Some(consumer) = consumer.filter(|_| !emit) {
-            // A detect unit under a lease reads its holding's consumer: a
-            // letter of a holding before names one that a later holder
-            // deleted, or one that a holder that lost its lease left for the
-            // next to read. The consumer that reads now takes the replay:
-            // this runtime's own when it runs the unit, under its lease or
-            // unleased, else the unit's durable, else the unit's consumer
-            // the server made last.
-            let durable = of_unit.replace([':', '.'], "_");
-            let reading = registry.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&of_unit).and_then(|unit| unit.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).consumer.clone());
-            let filters = match reading {
-                Some(reading) => js.consumer_filters(stream, &reading),
-                None => match (consumer == durable).then(|| js.consumer_filters(stream, &durable)) {
-                    Some(Ok(filters)) => Ok(filters),
-                    _ => last_made
-                        .entry(of_unit.clone())
-                        .or_insert_with(|| {
-                            let now = js.consumers(stream).map(|all| unit_consumers(&all, &of_unit, &durable))?;
-                            match now.first() {
-                                Some(last) => js.consumer_filters(stream, &last.name),
-                                None => js.consumer_filters(stream, &consumer),
-                            }
-                        })
-                        .clone(),
-                },
+            let running = registry.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&of_unit).map(|unit| unit.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).reads.clone());
+            let filters = match running.filter(|reads| !reads.is_empty()) {
+                Some(reads) => Ok(reads),
+                None => theirs.entry(of_unit.clone()).or_insert_with(|| subjects_read(&js, stream, &of_unit, &consumer)).clone(),
             };
             match filters {
-                Ok(f) if f.is_empty() || f.iter().any(|p| connectors::subject_matches(p, &subj)) => {}
+                Ok(f) if f.iter().any(|p| connectors::subject_matches(p, &subj)) => {}
                 Ok(_) => {
                     errs.push(format!("seq {s}: {of_unit} no longer reads {subj}. Discard the letter, or publish its payload where it reads now."));
                     continue;
