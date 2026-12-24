@@ -3258,6 +3258,24 @@ impl Engine {
         }
         problems
     }
+    /// A warning for each name that a service called as a statement gives and
+    /// that is a constant of the calling file, which keeps its own.
+    pub fn kept_constants(&mut self, prog: &Program) -> Vec<String> {
+        let mut said = Vec::new();
+        walk(&prog.stmts, &mut |node| {
+            let Node::Stmt(Stmt::InvokeMerge(name, _)) = node else { return };
+            for given in self.service_makes(name).unwrap_or_default() {
+                let warning = format!(
+                    "`{name}` gives {given}, a constant of this file: the flow keeps its own; take the service's \
+                     with `o = invoke {name}(…)`, or write the default in lower case"
+                );
+                if prog.constants.contains(&given) && !said.contains(&warning) {
+                    said.push(warning);
+                }
+            }
+        });
+        said
+    }
     /// Why a call of the last run got no answer, if one did not (ADR-0032).
     pub fn take_failure(&mut self) -> Option<crate::connectors::answer::Failure> {
         self.failure.take()
@@ -4937,6 +4955,22 @@ mod tests {
     /// line of its error and words of it.
     /// Each function says how many arguments it takes, and takes that many:
     /// none of them is unknown to the run.
+    #[test]
+    fn a_service_that_gives_a_constant_of_the_flow_is_a_warning() {
+        let dir = std::env::temp_dir().join(format!("vejas-kept-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("services")).unwrap();
+        std::fs::write(dir.join("services/prioritize.vjs"), "PRIORITY = TABLE[subject] ?? \"P4\"\nother = 1\n").unwrap();
+        let mut engine = Engine::shadow(dir.clone(), "default".into());
+        let kept = |engine: &mut Engine, src: &str| engine.kept_constants(&parse(src).unwrap());
+        let said = kept(&mut engine, "PRIORITY = \"P3\"\ninvoke prioritize()\nif other:\n  invoke prioritize()\nend");
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].starts_with("`prioritize` gives PRIORITY, a constant of this file"), "{said:?}");
+        for src in ["PRIORITY = \"P3\"\no = invoke prioritize()", "priority = \"P3\"\ninvoke prioritize()", "PRIORITY = \"P3\""] {
+            assert!(kept(&mut engine, src).is_empty(), "{src}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_call_has_the_arguments_its_function_takes() {
         let call = |name: &str, n: usize| parse(&format!("x = 1\ny = {name}({})", vec!["x"; n].join(", ")));
