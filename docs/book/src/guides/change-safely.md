@@ -55,7 +55,9 @@ other.
 With `VEJAS_CLUSTER=1`, a local file write is refused — a promote instead
 publishes a **version** into a shared JetStream KV overlay that every
 instance converges on ([benchmarks](../reference/benchmarks.md): 20 ms
-convergence, lossless mid-burst). If a later git deploy moves the baseline
+convergence, lossless mid-burst): the run under way ends on the version it
+started with, and the messages behind it run on the new one, in their order.
+If a later git deploy moves the baseline
 the promote was made against, the overlay is **evicted loudly** (git wins;
 the promoted content is kept in version history to re-promote) — visible at
 `GET /evictions`. You never get a half-cluster running two meanings.

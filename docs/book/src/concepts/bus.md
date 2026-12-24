@@ -43,3 +43,8 @@ a dead letter of its own instead, since its engine has taken the message in.
 Consumers must be idempotent or
 carry a dedup key; the transport invariants are CI-tested on a live bus
 (FIFO, redelivery→cap→DLQ, kill -9 no-loss, reconnection).
+
+A flow that stops, for an edit, a promote, a reload or the end of the runtime,
+settles what it ran and gives the other messages it took back to the bus at
+once, first to last. The flow as it starts again, or another instance, takes
+them without waiting for their ack wait.

@@ -268,6 +268,7 @@ mod tests {
             stop: std::sync::atomic::AtomicBool::new(false),
             acts: Arc::default(),
             exited: crate::Exited::already(),
+            version: Default::default(),
         });
         let reg: Registry = Arc::new(Mutex::new(HashMap::from([("connector:ctl_probe".to_string(), handle)])));
         let (reply, _) = dispatch(&reg, &std::env::temp_dir(), &json!({"id": "1", "cmd": "status"}));
