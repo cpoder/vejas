@@ -324,7 +324,8 @@ the demo, of the book and of the e2e suites give the results they gave.
   project before the upgrade.
 - **Breaking: two readings give another value.** `not` takes the whole
   comparison (`not x in LIST` is `not (x in LIST)`, `not a == b` is
-  `not (a == b)`, `not a ?? b` is `not (a ?? b)`). `[]` and a filter on a list
+  `not (a == b)`, `not a ?? b` is `not (a ?? b)`), with the arithmetic in it
+  (`not a + 1` is `not (a + 1)`). `[]` and a filter on a list
   of lists go one level in: `orders[].lines[].sku` is the list of the skus.
   Write `(not x) in LIST` where that was meant.
 - The constants of a file are set before its first line runs, so one used
