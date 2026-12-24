@@ -267,6 +267,15 @@ is cut to 256 bytes once scrubbed.
   of one, where a connector cut a downstream's answer, loses that start. The
   runtime remembers the last 4 096 values, dropping first the one read least
   recently, and skips values shorter than four characters.
+- A plain word or number, fewer than 12 characters of letters of one case (a
+  capital first or not) or of digits alone, such as `user` or `5432`, is
+  taken out where it stands alone, with no letter or digit beside it. In a
+  number of JSON it goes only when the number is that value, and it stays in
+  an object key. Every other value is taken out wherever it appears.
+- A bare `<secret>` with nothing after it that closes it, in a text that was
+  not cut, is the mark itself: what follows it is shown.
+- An `api` request's path is kept as sent, but for a parameter whose name
+  reads as a credential's (`{token}`), which is `<masked>`.
 - A payload nested more than 100 levels deep is kept as scrubbed text, so
   every record reads as JSON. Past 64 credentials in one text, the rest of
   it is masked.

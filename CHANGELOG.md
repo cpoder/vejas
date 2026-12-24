@@ -1083,6 +1083,25 @@ the demo, of the book and of the e2e suites give the results they gave.
   stop while it holds publishes `stopped`. In `vejas-connector`, a bus of
   its own (`bus::connect_own`) closes its connection once nothing holds it,
   so a source that connects again keeps one connection.
+- **The masks take a short word or number out where it stands alone.** A
+  value the store handed out that is fewer than 12 characters of letters of
+  one case (a capital first or not) or of digits alone, such as `user` or
+  `5432`, is taken out where no letter or digit touches it, from a number of
+  JSON only when the number is that value, and never from an object key.
+  Every other value is taken out wherever it appears.
+- **A value that holds escapes is found however a text writes it**: a
+  credential with a `%`, a `\`, an `&` or a space is also looked for as each
+  of its readings, and with `+` for its spaces.
+- **A bare `<secret>` is read as the masks' own mark** when nothing after it
+  closes it and the text was not cut, so a reason that quotes it is shown
+  whole.
+- **An `api` request's path is recorded without the parameters that are
+  credentials**: a parameter named as one (`{token}`, `{api_key}`) is
+  `<masked>` in `request.path`, as it is in `request.params`.
+- **The audit's records go through the masks**: the values a promote and a
+  rollback name, and the texts of a proposal. `masked` says which of
+  `before` and `after` were not kept, and a rollback to a value that was not
+  kept writes nothing and says to set it by hand.
 - **A text past the masks' credential bound is masked to its end**,
   whatever its last value, in the dead letters, a time travel and the
   trace record alike.

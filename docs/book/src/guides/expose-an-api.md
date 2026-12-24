@@ -131,7 +131,9 @@ respond 200, {id: id, status: "shipped"}
   it named and the flow was not given in `request.withheld_headers`. A value
   the flow passes on, in its answer or an emit, shows there as the flow
   wrote it, masked by its key as any value is: name a header for what the
-  flow reads in it, not to forward it.
+  flow reads in it, not to forward it. In the record's `request.path`, a
+  parameter whose name reads as a credential's (`/reset/{token}`) is
+  `<masked>`; the flow reads it as sent.
 - A path parameter named `event` or `request` is read as
   `request.params.event`, and a body field named `request` as
   `event.request`: those two names are the runtime's.
