@@ -97,6 +97,18 @@ calls below were arbitrated (Cyril, 2026-08-22) and built accordingly.
    the history back one more step — verified. Surfaced as `vejas_rollback_literal`
    (MCP) and `POST /surface/rollback`.
 
+   *Amended 2026-12-25:* a rollback walks the history back one promote at a
+   time. It reads the records of the file and the key, not of the unit's
+   name; a record without a file counts only when no other file gives that
+   name. A rollback's record (kind `rolled-back`) and the promote it took
+   back are passed over, so a second rollback goes further back and never
+   forward again. A promote of a key that was not there records `absent`,
+   and its rollback removes the key. A value the audit did not keep is not
+   put back. In a cluster, and where a flow runs a version, a rollback is a
+   promote of a version (ADR-0021); when the file holds all that would be
+   left of it, the version is removed. A deploy that evicted a flow's
+   version ends the history before it.
+
 ## Consequences
 
 - The MANIFESTO's "shadow-replay on real traffic" is now literally true and

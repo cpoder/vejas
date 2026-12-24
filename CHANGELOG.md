@@ -986,6 +986,15 @@ the demo, of the book and of the e2e suites give the results they gave.
   before upgrading: the versions your cluster holds for `api` and `tool`
   flows. To have such a flow answer as its file says, promote the file's
   value again, or change the file through git.
+- **Breaking: a rollback takes back one promote at a time** (ADR-0018,
+  amended). A second rollback goes one step further back, and says when there
+  is nothing before; to go forward again, promote the value. A key that a
+  promote added is removed. In a cluster, `POST /surface/rollback` and
+  `vejas_rollback_literal` now work, and write a version.
+- **A promoted value lives through a deploy** (ADR-0021, amended). A version
+  made from another file than an instance's waits for ten minutes before the
+  instance evicts it, where a flow's start evicted it at once. `GET
+  /evictions` names the instance.
 - **A version promoted in a cluster before this release stops running at
   the upgrade** (ADR-0021, amended). A version's key came from its flow's
   name and is now the flow's file path, hashed. The version watch evicts

@@ -15,8 +15,9 @@
 //!
 //! Reading a source changes nothing. `resolve_source` gives the overlay when it
 //! forked from the file it is handed, and the file otherwise; it deletes
-//! nothing. The supervisor of the overlay's own flow evicts a stale one
-//! (`evict`), on the revision it read, and audits it. The version watch evicts
+//! nothing. The version watch evicts a stale one once an instance has seen it
+//! wait for `EVICT_AFTER` (`evict`), on the revision it read, and audits it. It
+//! evicts
 //! an entry that is not the overlay of the file its key names (`evict_foreign`):
 //! the keys of an earlier release, once, at the changeover.
 //!
@@ -31,7 +32,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 use vejas_connector::carry;
 
 use serde_json::{json, Value};
@@ -307,7 +308,7 @@ pub fn put_version_if<S: Store + ?Sized>(store: &S, record: &Value, expected: Op
              was written ({refused})"
         ),
         Ok(Some((None, _))) if expected.is_some() => format!(
-            "the version of {file} the change was read against is gone: the flow's supervisor \
+            "the version of {file} the change was read against is gone: the runtime \
              evicted it, a version whose file a deploy changed, and the flow runs its file. Nothing \
              was written ({refused})"
         ),
@@ -330,7 +331,7 @@ pub enum Outcome {
     /// The overlay forked from this file: it runs.
     Overlay,
     /// An overlay forked from another version of the file, read at `revision`:
-    /// the file runs, and only the flow's supervisor evicts it (`evict`).
+    /// the file runs, and only the version watch evicts it (`evict`).
     Stale { parent: String, baseline: String, revision: u64 },
 }
 
@@ -359,7 +360,7 @@ pub fn recent_evictions() -> Vec<Value> {
 /// The EFFECTIVE source of a flow's file as the bucket holds it now: its
 /// overlay if it forked from this baseline, else the baseline. A stale overlay
 /// (the baseline moved since the promote) is left where it is: reading changes
-/// nothing, and `Stale` says what the flow's supervisor needs to evict it.
+/// nothing, and `Stale` says what an eviction needs.
 /// With it the revision of the entry under the file's key, which a write that
 /// replaces that source expects (`put_version_if`): None when there was none.
 /// One read gives all. `file` is the flow's path from the root, as `key_for`
@@ -484,15 +485,47 @@ fn resolved(record: &Value, revision: u64, baseline: &str) -> (String, Outcome) 
     match record["source"].as_str() {
         // forked from exactly this baseline: it applies
         Some(source) if parent == base_hash => (source.to_string(), Outcome::Overlay),
-        // the baseline moved under it (a deploy): git wins, once its own
-        // supervisor evicts it
+        // the baseline moved under it (a deploy): git wins, and the
+        // version waits until it is evicted
         _ => (baseline.to_string(), Outcome::Stale { parent, baseline: base_hash, revision }),
     }
 }
 
-/// Evict a flow's stale overlay, which only the flow's own supervisor does: a
-/// delete on the revision it read, so that of the instances that find it stale
-/// one evicts it and writes the audit record, and a version promoted since
+/// How long an instance sees a version wait, without a break, before it
+/// evicts it: in a deploy that replaces the instances one by one, the older
+/// ones are gone by then.
+pub const EVICT_AFTER: Duration = Duration::from_secs(600);
+
+/// Since when this instance has seen each file's version wait. Kept in memory:
+/// a restart counts again.
+#[derive(Default)]
+pub struct Waiting(HashMap<String, (u64, Instant)>);
+
+impl Waiting {
+    /// Of the versions that wait at `now`, each by its file and revision,
+    /// those that have waited for `after`. A file that is not among them, or
+    /// has another version, counts from the start the next time.
+    pub fn due(&mut self, waiting: Vec<(String, u64)>, now: Instant, after: Duration) -> Vec<(String, u64)> {
+        let mut since = HashMap::new();
+        let mut due = Vec::new();
+        for (file, revision) in waiting {
+            let first = match self.0.get(&file) {
+                Some(&(seen, first)) if seen == revision => first,
+                _ => now,
+            };
+            if now.duration_since(first) >= after {
+                due.push((file.clone(), revision));
+            }
+            since.insert(file, (revision, first));
+        }
+        self.0 = since;
+        due
+    }
+}
+
+/// Evict a flow's stale overlay, which the version watch does once it has
+/// waited (`Waiting`): a delete on the revision it read, so that of the
+/// instances that find it stale one evicts it and writes the audit record, and a version promoted since
 /// stays. The content stays in the bucket's history, re-promotable. True when
 /// this call evicted it; the caller then audits it (ADR-0018).
 pub fn evict<S: Store + ?Sized>(
@@ -508,15 +541,16 @@ pub fn evict<S: Store + ?Sized>(
     if store.delete_if(&key, revision).is_err() {
         return false;
     }
+    let instance = vejas_connector::lease::instance_id();
     eprintln!(
-        "[vejas] overlay for {flow} EVICTED — superseded by a deploy \
+        "[vejas] overlay for {flow} EVICTED by instance {instance}: {OTHER_FILE} \
          (overlay parent {parent}, current baseline {baseline}); git wins, \
          content kept in {} history",
         versions_bucket()
     );
     note_eviction(json!({
         "flow": flow, "file": file, "key": key, "reason": "superseded",
-        "parent": parent, "baseline": baseline, "ts": ts,
+        "parent": parent, "baseline": baseline, "ts": ts, "instance": instance, "why": OTHER_FILE,
     }));
     true
 }
@@ -564,6 +598,9 @@ pub fn evict_foreign<S: Store + ?Sized>(store: &S, key: &str, ts: u64) -> Option
 }
 
 // ───────────────────────── what a flow runs ─────────────────────────
+
+/// Why a version waits, and why it is evicted.
+const OTHER_FILE: &str = "made from another file than the one deployed";
 
 /// Why a reader in a cluster is given no version of any flow: the watch of
 /// the versions has not yet given what the bucket holds.
@@ -996,6 +1033,23 @@ mod tests {
     }
 
     #[test]
+    fn a_version_is_due_once_it_has_waited_without_a_break() {
+        let (mut waiting, start, after) = (Waiting::default(), Instant::now(), Duration::from_secs(10));
+        let mut at = |secs, seen: &[(&str, u64)]| {
+            let seen = seen.iter().map(|(file, revision)| (file.to_string(), *revision)).collect();
+            let due = waiting.due(seen, start + Duration::from_secs(secs), after);
+            due.into_iter().map(|(file, _)| file).collect::<Vec<_>>()
+        };
+        assert!(at(0, &[("a", 1), ("b", 2)]).is_empty());
+        assert!(at(9, &[("a", 1), ("b", 2)]).is_empty());
+        // b stopped waiting, and another version of a counts on its own
+        assert_eq!(at(10, &[("a", 1)]), ["a"]);
+        assert!(at(11, &[("a", 3), ("b", 2)]).is_empty());
+        assert!(at(20, &[("a", 3), ("b", 2)]).is_empty());
+        assert_eq!(at(21, &[("a", 3), ("b", 2)]), ["a", "b"]);
+    }
+
+    #[test]
     fn a_version_written_against_a_read_is_refused_once_another_came() {
         let store = Bucket::default();
         // no entry: of two writes made against that read, one is written
@@ -1041,7 +1095,7 @@ mod tests {
         assert!(evict(&store, ROUTE, "flow:route", stale.unwrap(), "p", "b", 3));
         let five = version_record(ROUTE, "flow:route", "source \"vx.in\"\nLEVEL = 6\n", &hash_content(V5), "panel", 3);
         let gone = put_version_if(&store, &five, stale).unwrap_err().to_string();
-        assert!(gone.contains("is gone: the flow's supervisor evicted it"), "{gone}");
+        assert!(gone.contains("is gone: the runtime evicted it"), "{gone}");
         assert!(store.entry(&key_for(ROUTE)).unwrap().is_none(), "nothing was written");
     }
 
@@ -1264,7 +1318,7 @@ mod tests {
     }
 
     #[test]
-    fn the_supervisor_evicts_on_the_revision_it_read() {
+    fn a_version_is_evicted_on_the_revision_read() {
         let store = Bucket::default();
         put_version(&store, ROUTE, "flow:route", PROMOTED, &hash_content(V1), "panel", 1).unwrap();
         let Outcome::Stale { parent, baseline, revision } = resolve_source(Some(&store), ROUTE, V5).1 else {
