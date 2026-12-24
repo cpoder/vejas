@@ -28,6 +28,13 @@
 #                  its own): 50 sets at once, half on each runtime, are each
 #                  answered 200 and the file holds the 50 (skipped where the
 #                  system does not let a user make one, unshare -rm)
+#   S7 a running   a connector sends with a secret of the file, then the file
+#      sink        is changed by another hand, not the panel's: within 35 s the
+#                  connector is restarted and sends with the new value, and
+#                  every message arrives
+#   S8 a full      a file mounted alone on a file system that is full: a set
+#      file        that needs more room is answered 422 and the file is left
+#      system      byte for byte (e2e/secrets/full.sh, skipped as S6 is)
 #
 # Throwaway nats(-js)+runtime on ports the system picks; teardown by PID.
 #   e2e/secrets-file.sh             (needs nats-server and the nats CLI)
@@ -48,11 +55,12 @@ NATS="$(command -v nats || echo "$HOME/.local/bin/nats")"
 N="${N:-20}"
 
 S=$(mktemp -d)
-NP=""; RT=""
+NP=""; RT=""; SINK=""
 cleanup() {
   chmod 700 "$S/secrets" 2>/dev/null
-  # the runtimes of S6, should e2e/secrets/mounts.sh not have stopped them
-  for p in $(cat "$S/mounts/pids" 2>/dev/null); do kill "$p" 2>/dev/null; done
+  # the runtimes of S6 and S8, should their scripts not have stopped them
+  for p in $(cat "$S/mounts/pids" "$S/full/pid" 2>/dev/null); do kill "$p" 2>/dev/null; done
+  [ -n "$SINK" ] && { kill "$SINK" 2>/dev/null; wait "$SINK" 2>/dev/null; }
   [ -n "$RT" ] && { kill "$RT" 2>/dev/null; wait "$RT" 2>/dev/null; }
   [ -n "$NP" ] && { kill "$NP" 2>/dev/null; wait "$NP" 2>/dev/null; }
   rm -rf "$S"
@@ -266,6 +274,79 @@ PY
   BESIDE="$(ls -A "$S/mounts/c1" | tr '\n' ' ')| $(ls -A "$S/mounts/c2" | tr '\n' ' ')"
   [ "$BESIDE" = "secrets.json secrets.json.lock | secrets.json secrets.json.lock " ] \
     && ok "beside each mount: its lock and nothing else" || ko "beside the mounts: $BESIDE"
+fi
+
+echo "== S7: the file changed by another hand under a running sink"
+SPORT=$(free_port)
+: > "$S/sent"
+python3 -I - "$SPORT" "$S/sent" <<'PY' &
+import http.server, sys
+port, sent = int(sys.argv[1]), sys.argv[2]
+class Sink(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers.get("Content-Length") or 0)).decode()
+        open(sent, "a").write(f"{self.headers.get('Authorization')} {body}\n")
+        self.send_response(200)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+    def log_message(self, *a):
+        pass
+http.server.ThreadingHTTPServer(("127.0.0.1", port), Sink).serve_forever()
+PY
+SINK=$!
+for _ in $(seq 100); do
+  (exec 3<>"/dev/tcp/127.0.0.1/$SPORT") 2>/dev/null && break
+  sleep 0.1
+done
+mkdir -p "$S/root/connectors"
+printf '# connector: crm\ndriver "http-out"\nSUBJECT = "vxs.crm"\nURL = "http://127.0.0.1:%s/in"\nHEADERS = {"Authorization": secret("app/token")}\n' \
+  "$SPORT" > "$S/root/connectors/crm.vjs"
+CODE=$(set_one app/token token-of-the-panel)
+[ "$CODE" = 200 ] && ok "app/token is set from the panel" || ko "the set is answered $CODE: $(cat "$S/answer")"
+curl -s --max-time 30 -o /dev/null -X POST "$API/reload"
+# sent ID VALUE: a message, and whether the sink sent it with VALUE within 35 s
+sent() {
+  "$NATS" -s "nats://127.0.0.1:$NPORT" pub vxs.crm "{\"id\": \"$1\"}" > /dev/null 2>&1
+  for _ in $(seq 350); do
+    grep -F "\"$1\"" "$S/sent" | matches -F "$2 {\"id\":" && return 0
+    sleep 0.1
+  done
+  return 1
+}
+sent one token-of-the-panel && ok "the sink sends with it" || ko "the sink sent: $(tail -3 "$S/sent"); $(tail -3 "$S/rt.log")"
+python3 -I - "$FILE" <<'PY'
+import json, os, sys
+path = sys.argv[1]
+held = json.load(open(path))
+held["app/token"] = "token-of-another-hand"
+open(path + ".hand", "w").write(json.dumps(held))
+os.replace(path + ".hand", path)
+PY
+CHANGED=$SECONDS
+# the new run says it consumes once the run it replaces has ended: a message
+# published before that may still be that run's
+for _ in $(seq 350); do
+  [ "$(grep -cF "[connector:crm] consuming vxs.crm" "$S/rt.log")" -ge 2 ] && break
+  sleep 0.1
+done
+sent two token-of-another-hand && ok "the sink sends with the new value, $((SECONDS - CHANGED)) s after the file changed" \
+  || ko "the sink sent: $(tail -3 "$S/sent"); $(tail -3 "$S/rt.log")"
+RESTARTS=$(grep -cF "secret app/token changed: restarted connector:crm" "$S/rt.log")
+[ "$RESTARTS" = 1 ] && ok "the connector is restarted once" || ko "restarted $RESTARTS times"
+[ "$(wc -l < "$S/sent")" = 2 ] && ok "each message arrives once" || ko "the sink received: $(cat "$S/sent")"
+
+echo "== S8: a file mounted alone on a full file system"
+mkdir -p "$S/full"
+if ! (cd "$S/full" && mkdir probe && unshare -rm mount -t tmpfs tmpfs probe) > /dev/null 2>&1; then
+  echo "  skipped: this system does not let a user mount a file system in a namespace of its own (unshare -rm)"
+else
+  rmdir "$S/full/probe"
+  unshare -rm bash e2e/secrets/full.sh "$S/full" "$BIN" "$NPORT" > "$S/full/said" 2> "$S/full/err"
+  CODE=$(sed -n 1p "$S/full/said"); ANSWER=$(sed -n 2p "$S/full/said")
+  [ "$CODE" = 422 ] && ok "the set is answered 422" || ko "the set is answered $CODE: $ANSWER $(tail -3 "$S/full/err")"
+  printf '%s\n' "$ANSWER" | matches -F "could not be given room for the new text (No space left on device" \
+    && ok "the answer says why: $ANSWER" || ko "the answer: $ANSWER"
+  [ "$(sed -n 3p "$S/full/said")" = same ] && ok "the file is left as it was" || ko "the file: $(sed -n 3p "$S/full/said")"
 fi
 
 echo

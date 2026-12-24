@@ -233,6 +233,26 @@ the demo, of the book and of the e2e suites give the results they gave.
   the detects page says how to stamp every source.
 
 ### Changed
+- **A secret that changes is used within 30 seconds** (ADR-0008, amendment of
+  2026-12-24). The runtime keeps the value of each reference in use in one
+  table, and reads the store again every 30 s, Vault with one request for
+  each path. A flow reads the new value at its next run; a connector whose
+  settings name the reference is restarted, as after a set from the panel. A
+  secrets file that changes is read at once. A store that gives no answer (no
+  connection, 401, 403, 429, 5xx, a sealed Vault, a file that is not JSON)
+  changes nothing: the value read last stands, and `GET /secrets` says
+  `unreadable` with why. `status` there is `ok`, `missing` or `unreadable`,
+  with `error` for the last two.
+- **Breaking: an empty secret is missing**, in the environment, the file and
+  Vault. Set a value, or remove the `secret()` that reads it.
+- **Breaking: two references that read one environment variable are both an
+  error** (`client-a/key` and `client_a/key` read
+  `VEJAS_SECRET_CLIENT_A_KEY`). Write them the same way, or name them so that
+  they differ by a letter or a digit.
+- A number or a boolean in Vault or in the secrets file is read as its text.
+  A set into a secrets file mounted alone reserves its room first, so a full
+  file system leaves the file as it was. A set through a link writes the file
+  the link points to.
 - **Breaking: `exec-sink` ends a command after `TIMEOUT_MS`**, 5 minutes by
   default. Past it, the command's whole process group is killed and the
   message is answered an error. Give a command that takes longer a higher

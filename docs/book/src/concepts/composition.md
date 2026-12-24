@@ -94,8 +94,9 @@ emit "vx.orders.ready", {id: data.orderId, state: o.body.status}
   own loop acks that copy without running it; another instance runs it. A
   flow that only computes takes them 64 at a time.
 - A flow on the bus reads the declaration again at most once a second: an
-  edit of it, or a rotated secret, is picked up within that time. An `api`
-  flow reads it at each request.
+  edit of it is picked up within that time, and a secret changed in its store
+  within 30 seconds ([Secrets](secrets.md)). An `api` flow reads it at each
+  request.
 - `TIMEOUT_MS` bounds the connection, TLS and the answer. The name lookup is
   outside it.
 - In an `api` flow, a failed call answers the caller 502, or 504 after a
