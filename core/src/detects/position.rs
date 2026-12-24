@@ -615,6 +615,22 @@ mod tests {
         assert_eq!(stand_of(nowhere.at, None, &heads), None);
     }
 
+    /// What an earlier release left stays beside the holder's own, which a
+    /// start restores.
+    #[test]
+    fn a_holders_snapshot_comes_before_the_one_an_earlier_release_left_and_it_keeps() {
+        let theirs = of(None, head("u", "v1", 0, 90, 80));
+        let heads = [theirs.clone(), head("u/1", "v1", 0, 123, 100)];
+        assert_eq!(choice(&heads, "v1", true, Some(7)), Some(Choice::Restore(&heads[1])));
+        // whatever sequence theirs stands at, and on a stream made again
+        let heads = [of(None, head("u", "v1", 0, 900, 80)), head("u/1", "v1", 0, 4, 100)];
+        assert_eq!(choice(&heads, "v1", true, Some(7)), Some(Choice::Restore(&heads[1])));
+        assert_eq!(choice(&heads, "v1", true, Some(9)), Some(Choice::Restore(&heads[1])));
+        // of a unit of timers alone, whose snapshots all name no stream
+        let heads = [of(None, head("u", "v1", 0, 0, 80)), of(None, head("u/1", "v1", 0, 0, 100))];
+        assert_eq!(choice(&heads, "v1", false, None), Some(Choice::Restore(&heads[1])));
+    }
+
     #[test]
     fn a_unit_that_reads_no_stream_restores_the_last_snapshot_of_its_version() {
         let timer = |object: &str, version: &str, taken_at: u64| of(None, head(object, version, 0, 0, taken_at));

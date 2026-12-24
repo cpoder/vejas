@@ -5,7 +5,7 @@
 # got to. Then what stands beside it: snapshots that all stand at one place,
 # a NATS user that may not list a stream's consumers, an object of the
 # unit's name that holds no snapshot, a start that its lease does not
-# outlast. A lease's TTL of 2 s throughout, and a nats-server of its own for
+# outlast, the snapshot an earlier release left. A lease's TTL of 2 s throughout, and a nats-server of its own for
 # each phase.
 #
 #   B1 made again, then a start   the bucket's revisions are raised past 400,
@@ -57,6 +57,10 @@
 #                                 server once its lease aged out and another
 #                                 runtime runs the unit: it stands by, and
 #                                 deletes the consumer it made
+#   B9 an earlier release's       a snapshot under the unit's name alone, that
+#      snapshot                   names no stream: it is left where it is,
+#                                 however old, through two starts that take
+#                                 snapshots, and the unit restores its own
 #
 #   e2e/detect-lease-bucket.sh        (after cargo build --release --manifest-path core/Cargo.toml)
 #   VEJAS_BIN=path e2e/detect-lease-bucket.sh     another build of the runtime
@@ -606,6 +610,34 @@ is B standby && ok "B stands by" || bad "B is $(status B)"
 pub pair q 20 > /dev/null
 await 20 all_alerted q 20
 alerted q 20 "the pairs after"
+
+echo "B9 the snapshot an earlier release left, under the unit's name alone"
+fresh b9
+start A
+await 30 runs A || bad "A never ran the sequence: $(status A)"
+pub pair p 20 > /dev/null
+await 20 all_alerted p 20
+stop A
+# the unit's snapshot as a release with no lease stores it, taken long ago
+printf '{"version":"earlier","seq":1,"taken_at":1000,"bytes":2}\n{}' > "$WORK/left.bin"
+"$NATS" -s "$URL" object put VEJAS_DETECT_STATE "$WORK/left.bin" --name detect:seq -f > /dev/null 2>&1 \
+  || bad "the object could not be put"
+there() { "$NATS" -s "$URL" object info VEJAS_DETECT_STATE detect:seq > /dev/null 2>&1; }
+# then_runs PREFIX: A starts, takes pairs, and stops with a snapshot of its own
+then_runs() {
+  start A
+  await 30 runs A || bad "A never ran the sequence: $(status A), $(field A last_error)"
+  pub pair "$1" 20 > /dev/null
+  await 20 all_alerted "$1" 20
+  alerted "$1" 20 "the pairs after"
+  stop A
+}
+for prefix in q r; do
+  then_runs "$prefix"
+  there && ok "what the earlier release left is still there" || bad "what the earlier release left is gone"
+done
+alerted p 20 "the pairs before"
+[ "$DUPS" = 0 ] && ok "A goes on from its own: none of those alerted again" || bad "$DUPS of those alerted again"
 
 if [ "$fail" != 0 ]; then
   for f in "$WORK"/b?-?.log; do echo "--- $(basename "$f")"; grep -E 'detect:|lease' "$f" | grep -v 'renewed late' | tail -10; done
