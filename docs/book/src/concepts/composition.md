@@ -66,10 +66,12 @@ emit "vx.orders.ready", {id: data.orderId, state: o.body.status}
   `location`.
 - Any other status, a timeout (`TIMEOUT_MS`, 10 s by default) or a network
   error fails the run, with an error that names the service and the cause:
-  `get_order: HTTP 503`. A failure that may change later (429, a 5xx, a
-  timeout, the network; `RETRY_ON` lists other statuses) means the system is
-  down: a flow on the bus **holds** its message until it answers (below). A
-  failure no later try changes (another 4xx) is a
+  `get_order: HTTP 503`. A failure that may change later (401 or 407, which
+  speak of the credential, 429, a 5xx, a timeout, the network) means the
+  system is down: a flow on the bus **holds** its message until it answers
+  (below). `RETRY_ON`, when a service has it, lists the statuses that may
+  change in place of these. A failure no later try changes (another 4xx, 403
+  among them: a service may refuse one resource) is a
   [dead letter](../guides/dlq-replay.md) at once, replayed once the cause is
   fixed. A run's emits leave only when it succeeds, so a message tried again
   emits once.
@@ -141,6 +143,9 @@ PROBE_MAX_MS = 60000
   probe is a GET that answers 2xx when the system is up, with the service's
   headers; without it, the probe is the held message's run itself, which
   calls again what the run called before the failing call.
+- A flow held on a 401 or a 407 reads its secrets again at each run: once the
+  credential is changed in the [secret store](secrets.md), the next probe has
+  the new one. A 401 or 407 from the `HEALTH_URL` lets the run be tried.
 - When the system answers, the held message runs first, then the ones
   behind it, in the order they came. No message behind it was called during
   the outage, and none became a dead letter.

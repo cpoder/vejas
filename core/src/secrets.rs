@@ -255,8 +255,18 @@ pub fn default_store() -> Arc<dyn SecretStore> {
     table().clone()
 }
 
+static TABLE: OnceLock<Arc<table::Table>> = OnceLock::new();
+
+/// A system refused a credential (401, 403, 407): the store is read again now
+/// rather than at its time, at most once every few seconds. It rings and
+/// returns; with no secret in use there is nothing to read.
+pub(crate) fn soon() {
+    if let Some(table) = TABLE.get() {
+        table.soon(std::time::Instant::now());
+    }
+}
+
 fn table() -> &'static Arc<table::Table> {
-    static TABLE: OnceLock<Arc<table::Table>> = OnceLock::new();
     TABLE.get_or_init(|| {
         let store: Arc<dyn SecretStore> =
             if std::env::var("VAULT_ADDR").map(|v| !v.is_empty()).unwrap_or(false) {
@@ -276,7 +286,7 @@ fn table() -> &'static Arc<table::Table> {
         std::thread::Builder::new()
             .name("secrets".into())
             .spawn(move || loop {
-                std::thread::sleep(std::time::Duration::from_secs(1));
+                read_again.nap(std::time::Duration::from_secs(1));
                 let turn = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let on_change = ON_CHANGE.get();
                     let changed = read_again.turn(std::time::Instant::now(), on_change.is_some());

@@ -29,8 +29,8 @@ pub struct Failure {
     pub service: String,
     /// The status the system answered with, when it answered.
     pub status: Option<u16>,
-    /// A later delivery may get an answer: by default after a 429, a 5xx, a
-    /// timeout or a network error. The message is then delivered again after
+    /// A later delivery may get an answer: by default after a 401, a 407, a
+    /// 429, a 5xx, a timeout or a network error. The message is then delivered again after
     /// `delay`, while it has had fewer deliveries than `attempts`; otherwise it
     /// is a dead letter at once.
     pub retry: bool,
@@ -52,12 +52,17 @@ pub struct Failure {
 /// declaration does not have, or when no request can be made to it.
 /// `timeout_ms`: its `TIMEOUT_MS`, when it has none.
 pub fn health(config: &Config, timeout_ms: u64) -> Result<Option<Health>, String> {
+    probe(config, timeout_ms, |status| (200..300).contains(&status))
+}
+
+/// [`health`], `up` saying which statuses let the try be made.
+fn probe(config: &Config, timeout_ms: u64, up: fn(u16) -> bool) -> Result<Option<Health>, String> {
     let Some(template) = config.str("HEALTH_URL") else { return Ok(None) };
     let url = filled(&template, &Map::new(), config).map_err(|e| format!("HEALTH_URL: {e}"))?;
     requestable(&url).map_err(|_| "HEALTH_URL is not an http or https URL".to_string())?;
     let (headers, timeout) = (config.headers(), Duration::from_millis(config.u64_or("TIMEOUT_MS", timeout_ms)));
     Ok(Some(Arc::new(move || match http_call("GET", &url, &headers, None, timeout, None) {
-        Ok(answer) if (200..300).contains(&answer.status) => Ok(()),
+        Ok(answer) if up(answer.status) => Ok(()),
         Ok(answer) => Err(format!("HEALTH_URL answered {}", answer.status)),
         Err(NoAnswer::TimedOut) => Err(format!("HEALTH_URL: timeout after {} ms", timeout.as_millis())),
         Err(NoAnswer::Network(e)) => Err(shown(format!("HEALTH_URL: network: {e}"))),
@@ -68,9 +73,15 @@ pub fn health(config: &Config, timeout_ms: u64) -> Result<Option<Health>, String
 /// How a flow holds while the system of this declaration is down, or None
 /// when it says `"dead-letter"` (`WHEN_DOWN`, `HEALTH_URL`, `PROBE_MAX_MS`).
 /// A `HEALTH_URL` that cannot be filled is no probe: the run itself is.
+///
+/// A `HEALTH_URL` that refuses the credential (401, 407) lets the run be tried:
+/// the probe has the headers of the run that failed, and the next run reads the
+/// secrets as they stand. A sink needs none of this: it starts again when one
+/// of its secrets changes.
 fn held(config: &Config) -> Option<Pace> {
+    let up = |status| matches!(status, 200..300 | 401 | 407);
     (config.str("WHEN_DOWN").as_deref() != Some("dead-letter"))
-        .then(|| Pace::of(config, health(config, TIMEOUT_MS).unwrap_or_default()))
+        .then(|| Pace::of(config, probe(config, TIMEOUT_MS, up).unwrap_or_default()))
 }
 
 impl Failure {
@@ -210,7 +221,7 @@ fn http_rpc(
     if !listed(config, "ANSWERS", status).unwrap_or((200..300).contains(&status)) {
         return Err(Why {
             error: format!("HTTP {status}{}", refusal(&url, &answer.body)),
-            retry: listed(config, "RETRY_ON", status).unwrap_or(status == 429 || status >= 500),
+            retry: listed(config, "RETRY_ON", status).unwrap_or(retried(status)),
             timed_out: false,
             status: Some(status),
         });
@@ -220,6 +231,13 @@ fn http_rpc(
     out.insert("body".into(), read(&answer.body));
     out.insert("headers".into(), Value::Object(answer.headers));
     Ok(out)
+}
+
+/// Whether a later try may get another answer than `status`, when the service
+/// lists none. A 401 and a 407 speak of the credential, which may change. A
+/// 403 may be about the one resource asked for.
+fn retried(status: u16) -> bool {
+    matches!(status, 401 | 407 | 429 | 500..)
 }
 
 /// A URL as its declaration writes it: text, and the `{name}`s to fill.
@@ -435,6 +453,16 @@ mod tests {
         assert!(fits("{BASE_URL}/orders/{id}", &["id", "body"], &["BASE_URL"]).is_ok());
         assert!(fits("{BASE_URL}/orders/{id}", &["idd"], &["BASE_URL"]).unwrap_err().contains("idd appears nowhere"));
         assert!(fits("{BASE_URL}/orders/{id}", &[], &["BASE_URL"]).unwrap_err().contains("{id}"));
+    }
+
+    #[test]
+    fn a_refused_credential_is_tried_again_and_a_refused_resource_is_not() {
+        for status in [401, 407, 429, 500, 503] {
+            assert!(retried(status), "{status}");
+        }
+        for status in [301, 400, 403, 404, 409, 422] {
+            assert!(!retried(status), "{status}");
+        }
     }
 
     #[test]
