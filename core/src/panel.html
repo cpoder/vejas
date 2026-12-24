@@ -2384,7 +2384,7 @@ function dlqAsk(b, ev) {
   if (!clickActs(ev.detail, Date.now(), [DRAWN_AT])) return;
   const seq = b.dataset.seq, purge = b.dataset.path.endsWith('purge');
   if (purge && !confirm(seq ? 'Discard this event for good?' : 'Discard every dead letter for good?')) return;
-  dlqAction(b.dataset.path, seq ? {seq: Number(seq)} : {});
+  dlqAction(b.dataset.path, seq ? {seq: Number(seq)} : {all: true});
 }
 async function dlqAction(path, body) {
   try {

@@ -76,6 +76,65 @@ pub(crate) fn dlq_list(limit: usize) -> Result<Vec<Value>, String> {
     Ok(out)
 }
 
+/// What a request on the letters names, by the route or by the tool: one
+/// letter, one unit's, or all of them.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Asked {
+    One(u64),
+    Unit(String),
+    All,
+}
+
+/// The three forms of a request on the letters, as a refusal says them.
+const FORMS: &str = r#"name the letters with exactly one of {"seq": 5}, {"unit": "flow:orders"} or {"all": true}"#;
+
+impl Asked {
+    /// The request's object, read strictly: nothing but `{"all": true}` is
+    /// read as every letter.
+    pub(crate) fn read(request: &Value) -> Result<Asked, String> {
+        let refused = |why: String| format!("{why}: {FORMS}");
+        let Some(fields) = request.as_object() else {
+            return Err(refused("the request is not an object".into()));
+        };
+        if let Some(other) = fields.keys().find(|name| !["seq", "unit", "all"].contains(&name.as_str())) {
+            let other = vejas_connector::envelope::quoted(other, vejas_connector::envelope::SHOWN_MAX);
+            return Err(refused(format!("{other} is no field of this request")));
+        }
+        let mut fields = fields.iter();
+        let (Some((name, value)), None) = (fields.next(), fields.next()) else {
+            return Err(refused("`seq`, `unit` and `all`: one of them, and one only".into()));
+        };
+        match name.as_str() {
+            // a whole number as a manifest's numbers are read, `5.0` too
+            "seq" => vejas_connector::number(value)
+                .or_else(|| value.as_f64().filter(|n| n.fract() == 0.0 && *n < 9e15).map(|n| n as u64))
+                .filter(|seq| *seq >= 1)
+                .map(Asked::One)
+                .ok_or_else(|| refused("`seq` is a whole number from 1".into())),
+            "unit" => value
+                .as_str()
+                .filter(|unit| !unit.is_empty())
+                .map(|unit| Asked::Unit(unit.to_string()))
+                .ok_or_else(|| refused("`unit` is a unit's name".into())),
+            _ => (value == &Value::Bool(true)).then_some(Asked::All).ok_or_else(|| refused("`all` is true".into())),
+        }
+    }
+
+    fn seq(&self) -> Option<u64> {
+        match self {
+            Asked::One(seq) => Some(*seq),
+            _ => None,
+        }
+    }
+
+    fn unit(&self) -> Option<&str> {
+        match self {
+            Asked::Unit(unit) => Some(unit),
+            _ => None,
+        }
+    }
+}
+
 /// Record a replay or a purge: one summary per call, best-effort like the
 /// live-promote path. A purge in particular leaves no other trace.
 pub(crate) fn dlq_audit(
@@ -110,11 +169,12 @@ pub(crate) fn in_bus_order(mut letters: Vec<Value>) -> Vec<Value> {
 /// Replay dead letters: re-publish each to its ORIGINAL subject (where the
 /// corrected flow reprocesses it), then remove it from the DLQ. Publish-before-
 /// delete, so a failed re-inject keeps the dead letter. By `seq`, by `unit`, or
-/// all (both None), in the order their events came ([`in_bus_order`]). A
+/// all ([`Asked`]), in the order their events came ([`in_bus_order`]). A
 /// replay goes to the unit whose letter it is, and to no
 /// other consumer of the subject (ADR-0015 Amendment C): a letter whose unit
 /// is no longer declared stays, as nothing would take its replay.
-pub(crate) fn dlq_replay(root: &Path, registry: &Registry, seq: Option<u64>, unit: Option<&str>, actor: &str) -> Result<Value, String> {
+pub(crate) fn dlq_replay(root: &Path, registry: &Registry, asked: &Asked, actor: &str) -> Result<Value, String> {
+    let (seq, unit) = (asked.seq(), asked.unit());
     let (js, letters) = dlq_js()?;
     struct Letter {
         seq: u64,
@@ -281,9 +341,10 @@ pub(crate) fn dlq_replay(root: &Path, registry: &Registry, seq: Option<u64>, uni
 }
 
 /// Discard dead letters without replaying — by `seq`, by `unit`, or all.
-pub(crate) fn dlq_purge(seq: Option<u64>, unit: Option<&str>, actor: &str) -> Result<Value, String> {
+pub(crate) fn dlq_purge(asked: &Asked, actor: &str) -> Result<Value, String> {
     let (js, stream) = dlq_js()?;
-    if seq.is_none() && unit.is_none() {
+    let (seq, unit) = (asked.seq(), asked.unit());
+    if *asked == Asked::All {
         let mut purged = 0;
         for filter in names::here().filters(Record::Letters) {
             purged += js.purge_subjects(stream, &filter)?;
@@ -370,4 +431,46 @@ pub(crate) fn golden_from_event(root: &Path, flow_unit: &str, seq: u64) -> Resul
     )
     .map_err(|e| e.to_string())?;
     Ok(with_hidden(json!({"ok": true, "case": name, "flow": rel, "expect_emits": expect_emits.len()}), hidden))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_request_on_letters_names_which_ones() {
+        let read = |text: &str| Asked::read(&serde_json::from_str(text).unwrap());
+        for (request, named) in [
+            (r#"{"seq": 5}"#, Asked::One(5)),
+            (r#"{"seq": 5.0}"#, Asked::One(5)),
+            (r#"{"seq": "5"}"#, Asked::One(5)),
+            (r#"{"unit": "flow:orders"}"#, Asked::Unit("flow:orders".into())),
+            (r#"{"all": true}"#, Asked::All),
+        ] {
+            assert_eq!(read(request), Ok(named), "{request}");
+        }
+        for (request, said) in [
+            ("null", "not an object"),
+            ("[]", "not an object"),
+            (r#""all""#, "not an object"),
+            ("{}", "one of them"),
+            (r#"{"seq": 5, "unit": "flow:orders"}"#, "one of them"),
+            (r#"{"seq": 5, "all": true}"#, "one of them"),
+            (r#"{"flow": "flow:orders"}"#, "\"flow\" is no field"),
+            (r#"{"sequence": 5}"#, "\"sequence\" is no field"),
+            (r#"{"seq": 5, "flow": "flow:orders"}"#, "\"flow\" is no field"),
+            (r#"{"seq": 0}"#, "`seq`"),
+            (r#"{"seq": -1}"#, "`seq`"),
+            (r#"{"seq": 5.5}"#, "`seq`"),
+            (r#"{"seq": "five"}"#, "`seq`"),
+            (r#"{"seq": null}"#, "`seq`"),
+            (r#"{"unit": ""}"#, "`unit`"),
+            (r#"{"unit": 5}"#, "`unit`"),
+            (r#"{"all": false}"#, "`all`"),
+            (r#"{"all": "true"}"#, "`all`"),
+        ] {
+            let why = read(request).expect_err(request);
+            assert!(why.contains(said) && why.contains(r#"{"all": true}"#), "{request}: {why}");
+        }
+    }
 }

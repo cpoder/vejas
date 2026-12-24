@@ -205,14 +205,27 @@ pub(crate) fn api_headers_wanted(prog: &vjs::Program) -> Vec<String> {
         .unwrap_or_default()
 }
 
-pub(crate) fn read_body(request: &mut tiny_http::Request) -> Value {
-    // A body past the server's bound, or too slow, reads as no body (Null),
-    // as a body that is not JSON does.
-    let mut body = String::new();
-    match request.as_reader().read_to_string(&mut body) {
-        Ok(_) => serde_json::from_str(&body).unwrap_or(Value::Null),
-        Err(_) => Value::Null,
+/// A request's JSON body, Null when it has none. One that is not JSON, is
+/// cut, too long or too slow is not read: the route says why.
+pub(crate) fn read_body(request: &mut tiny_http::Request) -> Result<Value, String> {
+    let mut body = Vec::new();
+    if let Err(e) = request.as_reader().read_to_end(&mut body) {
+        return Err(format!("the request body could not be read: {e}"));
     }
+    if body.iter().all(u8::is_ascii_whitespace) {
+        return Ok(Value::Null);
+    }
+    serde_json::from_slice(&body).map_err(|e| format!("the request body is not JSON: {e}"))
+}
+
+/// The request's body, or the 400 that says why it is not read.
+macro_rules! body_of {
+    ($request:ident) => {
+        match read_body(&mut $request) {
+            Ok(body) => body,
+            Err(why) => return respond($request, 400, why, "text/plain"),
+        }
+    };
 }
 
 pub(crate) fn qparam<'a>(url: &'a str, key: &str) -> Option<String> {
@@ -390,7 +403,7 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
                 Some(_) => {}
             }
             // what the person read: the SHA-256 of the change shown (ADR-0024)
-            let shown = if approve { read_body(&mut request)["diff_sha256"].as_str().map(str::to_string) } else { None };
+            let shown = if approve { body_of!(request)["diff_sha256"].as_str().map(str::to_string) } else { None };
             return match decide_proposal(&registry, &root, id, approve, &actor, shown.as_deref()) {
                 Ok(v) => respond(request, 200, proposal_shown(v, &record::shown()).to_string(), "application/json"),
                 Err(Refused(code, e)) => respond(request, code, e, "text/plain"),
@@ -498,9 +511,10 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
             if let Err(e) = cluster_write_guard() {
                 return respond(request, 409, e, "text/plain");
             }
-            let body = read_body(&mut request);
-            let flow = body["flow"].as_str().unwrap_or("");
-            let seq = body["seq"].as_u64().unwrap_or(u64::MAX);
+            let body = body_of!(request);
+            let (Some(flow), Some(seq)) = (body["flow"].as_str(), body["seq"].as_u64()) else {
+                return respond(request, 400, "need flow+seq".into(), "text/plain");
+            };
             match golden_from_event(&root, flow, seq) {
                 Ok(out) => respond(request, 200, out.to_string(), "application/json"),
                 Err(e) => respond(request, 422, e, "text/plain"),
@@ -518,9 +532,11 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
             if let Err((code, e)) = dlq_http_gate(&request) {
                 return respond(request, code, e, "text/plain");
             }
-            let body = read_body(&mut request);
-            let r = dlq_replay(&root, &registry, body.get("seq").and_then(|v| v.as_u64()), body.get("unit").and_then(|v| v.as_str()), &actor);
-            match r {
+            let asked = match Asked::read(&body_of!(request)) {
+                Ok(asked) => asked,
+                Err(why) => return respond(request, 400, why, "text/plain"),
+            };
+            match dlq_replay(&root, &registry, &asked, &actor) {
                 Ok(v) => respond(request, 200, v.to_string(), "application/json"),
                 Err(e) => respond(request, 422, e, "text/plain"),
             }
@@ -529,7 +545,7 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
             if let Err((code, e)) = hold_http_gate(&request) {
                 return respond(request, code, e, "text/plain");
             }
-            let body = read_body(&mut request);
+            let body = body_of!(request);
             let release = path_only == "/hold/release";
             // `flow` says the same, from when only flows held
             let unit = body.get("unit").or_else(|| body.get("flow")).and_then(|v| v.as_str());
@@ -542,9 +558,11 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
             if let Err((code, e)) = dlq_http_gate(&request) {
                 return respond(request, code, e, "text/plain");
             }
-            let body = read_body(&mut request);
-            let r = dlq_purge(body.get("seq").and_then(|v| v.as_u64()), body.get("unit").and_then(|v| v.as_str()), &actor);
-            match r {
+            let asked = match Asked::read(&body_of!(request)) {
+                Ok(asked) => asked,
+                Err(why) => return respond(request, 400, why, "text/plain"),
+            };
+            match dlq_purge(&asked, &actor) {
                 Ok(v) => respond(request, 200, v.to_string(), "application/json"),
                 Err(e) => respond(request, 422, e, "text/plain"),
             }
@@ -574,7 +592,7 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
                     "text/plain",
                 );
             }
-            let body = read_body(&mut request);
+            let body = body_of!(request);
             let (Some(r), Some(v)) = (body["ref"].as_str(), body["value"].as_str()) else {
                 return respond(request, 400, "need ref+value".into(), "text/plain");
             };
@@ -590,7 +608,7 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
             if let Err((code, e)) = probe_http_gate(&request) {
                 return respond(request, code, e, "text/plain");
             }
-            let body = read_body(&mut request);
+            let body = body_of!(request);
             let Some(file) = body["file"].as_str() else {
                 return respond(request, 400, "need file".into(), "text/plain");
             };
@@ -603,7 +621,7 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
             if let Err(e) = cluster_write_guard() {
                 return respond(request, 409, e, "text/plain");
             }
-            let body = read_body(&mut request);
+            let body = body_of!(request);
             let (Some(template), Some(slug)) =
                 (body["template"].as_str(), body["tenant_slug"].as_str())
             else {
@@ -664,7 +682,7 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
             if let Err(e) = cluster_write_guard() {
                 return respond(request, 409, e, "text/plain");
             }
-            let body = read_body(&mut request);
+            let body = body_of!(request);
             let (Some(pstr), Some(content)) =
                 (body["path"].as_str(), body["content"].as_str())
             else {
@@ -713,7 +731,7 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
             if let Err(e) = cluster_write_guard() {
                 return respond(request, 409, e, "text/plain");
             }
-            let body = read_body(&mut request);
+            let body = body_of!(request);
             let (Some(file), Some(content)) = (body["file"].as_str(), body["content"].as_str())
             else {
                 return respond(request, 400, "need file+content".into(), "text/plain");
@@ -734,7 +752,7 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
             }
         }
         (tiny_http::Method::Post, "/surface/replay") => {
-            let body = read_body(&mut request);
+            let body = body_of!(request);
             let file = body["file"].as_str().unwrap_or("").to_string();
             let name = body["name"].as_str().unwrap_or("").to_string();
             let key = body["key"].as_str().unwrap_or("-").to_string();
@@ -747,9 +765,11 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
         (tiny_http::Method::Post, "/surface/timetravel") => {
             // ADR-0021: replay a window of real traffic through a whole candidate
             // version and diff it against the current effective version.
-            let body = read_body(&mut request);
+            let body = body_of!(request);
             let file = body["file"].as_str().unwrap_or("").to_string();
-            let candidate = body["candidate"].as_str().unwrap_or("").to_string();
+            let Some(candidate) = body["candidate"].as_str().map(str::to_string) else {
+                return respond(request, 400, "candidate: the source to try".into(), "text/plain");
+            };
             let n = body["n"].as_u64().unwrap_or(20) as usize;
             match time_travel(&root, &file, &candidate, n) {
                 Ok(diff) => respond(request, 200, diff, "application/json"),
@@ -757,9 +777,11 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
             }
         }
         (tiny_http::Method::Post, "/surface/canary/start") => {
-            let body = read_body(&mut request);
+            let body = body_of!(request);
             let file = body["file"].as_str().unwrap_or("").to_string();
-            let candidate = body["candidate"].as_str().unwrap_or("").to_string();
+            let Some(candidate) = body["candidate"].as_str().map(str::to_string) else {
+                return respond(request, 400, "candidate: the source to try".into(), "text/plain");
+            };
             match canary_start(&root, &file, &candidate) {
                 Ok(out) => respond(request, 200, as_shown(out).to_string(), "application/json"),
                 // a double-start is refused, not silently replaced
@@ -779,7 +801,7 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
             }
         }
         (tiny_http::Method::Post, "/surface/canary/stop") => {
-            let body = read_body(&mut request);
+            let body = body_of!(request);
             let file = body["file"].as_str().unwrap_or("").to_string();
             match canary_stop(&root, &file) {
                 Ok(out) => respond(request, 200, as_shown(out).to_string(), "application/json"),
@@ -790,7 +812,7 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
             if let Err(e) = approval_gate() {
                 return respond(request, 409, e, "text/plain");
             }
-            let body = read_body(&mut request);
+            let body = body_of!(request);
             let file = body["file"].as_str().unwrap_or("").to_string();
             let name = body["name"].as_str().unwrap_or("").to_string();
             let key = body["key"].as_str().unwrap_or("-").to_string();
@@ -837,7 +859,7 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
             if let Err(e) = cluster_write_guard() {
                 return respond(request, 409, e, "text/plain");
             }
-            let body = read_body(&mut request);
+            let body = body_of!(request);
             let file = body["file"].as_str().unwrap_or("").to_string();
             let name = body["name"].as_str().unwrap_or("").to_string();
             let key = body["key"].as_str().unwrap_or("-").to_string();
@@ -856,7 +878,7 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
             if let Err(e) = cluster_write_guard() {
                 return respond(request, 409, e, "text/plain");
             }
-            let body = read_body(&mut request);
+            let body = body_of!(request);
             let prompt = body["prompt"].as_str().unwrap_or("").to_string();
             if prompt.trim().is_empty() {
                 return respond(request, 400, "missing prompt".into(), "text/plain");
@@ -883,7 +905,7 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
             if let Err(e) = cluster_write_guard() {
                 return respond(request, 409, e, "text/plain");
             }
-            let body = read_body(&mut request);
+            let body = body_of!(request);
             let prompt = body["prompt"].as_str().unwrap_or("").to_string();
             if prompt.trim().is_empty() {
                 return respond(request, 400, "missing prompt".into(), "text/plain");
