@@ -173,7 +173,7 @@ and by 2.6 MB with the exporter and its queue. The details are on the
 
 The runtime also keeps the traces itself, with no backend to run. Each hop the
 sampler keeps, and every hop that fails, is written to the JetStream stream
-`VEJAS_TRACES` under the subject `vxtrace.<trace id>`, so one read returns a
+`<stream>_TRACES` under the subject `vxtrace.<trace id>`, so one read returns a
 whole trace. NATS stays the only infrastructure (ADR-0002).
 
 - Panel: the **Trace** card. Open it from a row of **Recent events**

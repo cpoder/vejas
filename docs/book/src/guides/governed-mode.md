@@ -234,13 +234,13 @@ proxy in front that lets the agent's network reach `/mcp` alone.
 ## Three safeguards
 
 - **Audit outlives the queue.** The live queue is a JetStream KV
-  (`VEJAS_PROPOSALS`), bounded: it keeps a record
+  (`<stream>_PROPOSALS`), bounded: it keeps a record
   `VEJAS_PROPOSALS_MAX_AGE_SECS` after its last change (7 days by default)
   and holds at most `VEJAS_PROPOSALS_MAX_BYTES` (128 MiB by default), with
   room kept for the decisions on every proposal that waits. A pending
   proposal expires, audited, once it waited half that age, before the queue
   drops it. The durable proof of who approved what is a separate audit
-  stream (`VEJAS_AUDIT`), and an approval writes there what it will apply
+  stream (`<stream>_AUDIT`), and an approval writes there what it will apply
   before anything moves: when the audit refuses that record, the approval
   writes nothing and the proposal stays pending (503). A proposal aging
   out of the queue never takes its approval record with it.

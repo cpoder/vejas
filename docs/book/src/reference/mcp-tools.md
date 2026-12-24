@@ -86,7 +86,7 @@ Rewrite one literal of the business surface in place (constant, or a table/mappi
 
 ## `vejas_rollback_literal`
 
-Roll a business-surface literal back to the value it held before its most recent promote (from the VEJAS_AUDIT trail). Rollback is itself an audited promote to the recorded previous value — forward-only, hot-reloaded, previewable first with vejas_replay_literal. Returns {restored, was, rolled_back_promote_ts}.
+Roll a business-surface literal back to the value it held before its most recent promote (from the audit trail). Rollback is itself an audited promote to the recorded previous value — forward-only, hot-reloaded, previewable first with vejas_replay_literal. Returns {restored, was, rolled_back_promote_ts}.
 
 ## `vejas_time_travel`
 

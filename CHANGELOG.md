@@ -671,7 +671,9 @@ the demo, of the book and of the e2e suites give the results they gave.
     name copies the current value of every key of the offsets, versions,
     proposals and remembered keys it kept under the `VEJAS_` names, and the
     detect snapshots of its own stream. It does so when its own stream holds a
-    message or a consumer. Leases are not copied. A deployment that shared its
+    message or a consumer. A detect snapshot that 0.8.0 took names no stream,
+    so it is not copied: a sequence open at the upgrade is not finished there.
+    Leases are not copied. A deployment that shared its
     buckets with another one takes the versions, proposals and remembered keys
     of both with it; the ones of units it does not have change nothing.
   - A `VEJAS_DLQ`, `VEJAS_AUDIT` or `VEJAS_TRACES` stream that holds the
@@ -687,13 +689,23 @@ the demo, of the book and of the e2e suites give the results they gave.
     `$JS.API.STREAM.INFO.KV_<stream>_LEASES`, …), with `<root>dlq.>`,
     `<root>audit.>` and `<root>trace.>`. Those on the `VEJAS_` names stay: the
     copy reads them, and the runtime asks which stream holds its records.
+  - A stream keeps the subjects of a root it had before. To remove them, list
+    every subject it has to keep:
+    `nats stream edit <stream> --subjects <subject>,<subject>`.
   - A stream name that holds anything but letters, digits, `-` and `_` stops
-    the runtime at its start.
+    the runtime, and the AMQP and IBM MQ bridges, at their start.
 - **Breaking: the default subject of a packaged rule names its package.** It
   is `<root>.detect.<package>.<unit>.<stream>`; a rule outside a package keeps
   `<root>.detect.<unit>.<stream>`. To keep a subject, name it with `.to()`.
 - `/topology` gives `held_by`, the instance that holds the lease, for a unit
   that stands by, and the panel shows it beside the status.
+- **The AMQP and IBM MQ sources take a lease of their own each.** Its key
+  names the queue, the bridge's name on the bus (`connector:<subject>`, or
+  `VEJAS_AMQP_UNIT`) and the vhost or the queue manager, so bridges whose
+  queues have the same name each read theirs. A bridge stands by while an
+  instance of an earlier version holds its queue, and says so: upgrade or
+  stop every instance of the earlier version. To go back, stop every instance
+  of this version first.
 - **A detect unit with state runs under a lease** (ADR-0020, amendment of
   2026-12-10). Runtimes on one bus can run the same detect units: one runs
   each unit with state, and the others stand by (`standby` in

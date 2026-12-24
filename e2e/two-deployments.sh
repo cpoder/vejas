@@ -10,7 +10,8 @@
 #       takes nothing
 #   T3  a copy stopped by kill -9 half way is made again, whole
 #   T4  with OLD_BIN, the release before: what a runtime of VEJAS_STREAM=OLD
-#       left, this one goes on with
+#       left, this one goes on with. For a release before whose detect snapshots
+#       name their stream: those of 0.8.0 do not, and are not copied
 #
 #   e2e/two-deployments.sh     (after cargo build --release --manifest-path core/Cargo.toml)
 #   VEJAS_BIN=path e2e/two-deployments.sh      another build of the runtime

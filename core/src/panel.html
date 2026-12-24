@@ -2617,7 +2617,7 @@ async function pollEvictions() {
     const el = $('#banner');
     if (!evs.length) { el.hidden = true; return; }
     const flows = uniq(evs.map(e => e.flow));
-    el.innerHTML = `${icon('alert')}<p><b>A change made live here was replaced by a deploy.</b> ${flows.map(f => `<code>${esc(f)}</code>`).join(', ')} now ${flows.length > 1 ? 'run' : 'runs'} the version from git. The replaced change is kept in the version history (VEJAS_VERSIONS) and can be made live again on the new version.</p>`;
+    el.innerHTML = `${icon('alert')}<p><b>A change made live here was replaced by a deploy.</b> ${flows.map(f => `<code>${esc(f)}</code>`).join(', ')} now ${flows.length > 1 ? 'run' : 'runs'} the version from git. The replaced change is kept in the version history ({{VERSIONS}}) and can be made live again on the new version.</p>`;
     el.hidden = false;
   } catch {}
 }

@@ -41,6 +41,8 @@ pub(crate) fn panel_html() -> String {
         .replace("{{ESCAPED}}", &review::escaped_class())
         // the panel shows no action on a public runtime (ADR-0041)
         .replace("{{PUBLIC}}", if public::on() { "true" } else { "false" })
+        // a stream's name is letters, digits, '-' and '_' (names::check)
+        .replace("{{VERSIONS}}", &vejas_connector::names::here().versions)
 }
 
 /// Every secret reference declared anywhere, aggregated: ref -> using files.
