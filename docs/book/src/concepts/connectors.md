@@ -124,6 +124,10 @@ request more, and the sink goes on with the next one. `POST /hold/probe` has
 the sink try now. Both take the write token, are human acts in governed
 mode, and are in the audit.
 
+A dead letter that the bus does not take, because its stream is full or the
+bus is away, is tried again, and the messages behind wait for it: the sink's
+`status` is `waiting`, and `last_error` says why until the letter is written.
+
 **Without the hold.** `WHEN_DOWN = "dead-letter"` lets no message wait for
 another: one that failed goes back to the bus and comes again after
 `DELAY_MS`, then after 5, 15 and 30 s, while the others pass it, and it is a

@@ -295,6 +295,11 @@ says so (`waiting`): what it would deliver then could not be acked, and would
 be delivered again. A flow that holds makes no probe then. The message under
 way as the connection goes may be sent twice (at least once).
 
+A dead letter that the bus does not take is tried again, 1 s to 30 s apart,
+with the message in hand and the others behind it. The sink is `waiting`
+meanwhile, its last error says why, and one event says it at the first
+refusal.
+
 Unlike a flow's (point 3), a sink's consumer is not cut to one message
 across instances: that would make every sink wait for the slowest answer of
 the whole cluster. Each instance holds what it has in hand and says so. The

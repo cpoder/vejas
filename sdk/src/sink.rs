@@ -618,9 +618,9 @@ impl<'a> Hand<'a> {
 
     /// Write the message at `at` as a dead letter, then settle it: published
     /// before the ack, so that it is never lost (ADR-0015). A letter the bus
-    /// does not take is tried again, with the message in hand, until it does,
-    /// the unit stops or the message is its own no more: false then, and the
-    /// message is still in hand.
+    /// does not take is tried again, with the message in hand and the state
+    /// that says so, until it does, the unit stops or the message is its own
+    /// no more: false then, and the message is still in hand.
     fn letter(&mut self, at: usize, because: Because, latency: Duration, note: Option<HoldNote>) -> bool {
         let ctx = self.ctx;
         if !self.kept.ours() {
@@ -632,12 +632,37 @@ impl<'a> Hand<'a> {
         let error = because.letter(&pending.failed);
         let message = pending.delivery.as_ref().map(bus::Delivery::message);
         let mut pause = Duration::from_secs(1);
-        while let Err(e) = to_dlq(self.js, &ctx.name, self.subject, attempts, &error, &pending.msg.data, "", Some(&pending.carried), message, self.durable, &pending.kept) {
-            eprintln!("[{}] {error} -> DLQ publish failed ({e}): the message stays in hand, its letter is tried again in {} s", ctx.name, pause.as_secs());
+        let mut waits = false;
+        let written = loop {
+            // each question to a bus that is away lasts its whole wait
+            let tried = match self.js.connected() {
+                true => to_dlq(self.js, &ctx.name, self.subject, attempts, &error, &pending.msg.data, "", Some(&pending.carried), message, self.durable, &pending.kept),
+                false => Err("the connection to the bus is down".to_string()),
+            };
+            let Err(e) = tried else { break true };
+            let why = format!("its dead letter cannot be written: {e}; tried again, the messages behind wait");
+            eprintln!("[{}] {error}: {why} (next in {} s)", ctx.name, pause.as_secs());
+            ctx.host.waits(&ctx.name, Some(&why));
+            if !std::mem::replace(&mut waits, true) {
+                ctx.host.hop(HopEvent {
+                    unit: &ctx.name,
+                    subject: &pending.msg.subject,
+                    error: Some(format!("{error}; {why}")),
+                    preview: pending.preview.clone(),
+                    delivery: pending.msg.delivery(),
+                    ..HopEvent::default()
+                });
+            }
             if !ctx.pause(pause) || !self.kept.ours() {
-                return false;
+                break false;
             }
             pause = (pause * 2).min(Duration::from_secs(30));
+        };
+        if waits {
+            ctx.host.waits(&ctx.name, None);
+        }
+        if !written {
+            return false;
         }
         self.settle_with(at, Became::Letter(because), latency, note);
         true
@@ -1064,6 +1089,7 @@ mod live {
 
     use super::{Became, Failed, Hand, Settled};
     use crate::bus::live::Server;
+    use crate::bus::{Discard, StreamConfig};
     use crate::clock::Moment;
     use crate::envelope::{Carries, Sends};
     use crate::hold::InHand;
@@ -1344,15 +1370,17 @@ mod live {
         assert_eq!(info["num_ack_pending"].as_u64(), Some(0), "{info}");
     }
 
-    /// What the state says a sink waits for.
+    /// What the state says a sink waits for, and the errors of its events.
     #[derive(Default)]
-    struct Waits(Mutex<Vec<Option<String>>>);
+    struct Waits(Mutex<Vec<Option<String>>>, Mutex<Vec<String>>);
 
     impl Host for Waits {
         fn observing(&self) -> bool {
             false
         }
-        fn hop(&self, _: HopEvent<'_>) {}
+        fn hop(&self, hop: HopEvent<'_>) {
+            self.1.lock().unwrap().extend(hop.error);
+        }
         fn waits(&self, _: &str, why: Option<&str>) {
             self.0.lock().unwrap().push(why.map(str::to_string));
         }
@@ -1422,6 +1450,54 @@ mod live {
             std::thread::sleep(Duration::from_millis(20));
         }
         what()
+    }
+
+    // A stream that is full refuses the letter: the sink says so for as long
+    // as it waits, and then goes on.
+    #[test]
+    #[ignore]
+    fn a_dead_letter_that_the_bus_refuses_is_said_until_it_is_written() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let server = Server::start();
+        let (waits, running) = (Arc::new(Waits::default()), Arc::new(AtomicBool::new(true)));
+        let ctx = Arc::new(Ctx { host: waits.clone(), ..sink(&server, "full_t", json!({}), &running, &Arc::default()) });
+        let js = ctx.jetstream().unwrap();
+        let _ = js.delete_stream(crate::dlq::DLQ_STREAM);
+        let full = StreamConfig {
+            name: "FULL".into(),
+            subjects: vec!["vxdlq.>".into()],
+            max_msgs: 1,
+            discard: Discard::New,
+            ..Default::default()
+        };
+        js.add_stream(&full).unwrap();
+        js.publish("vxdlq.first", "x").unwrap();
+        for n in 0..3 {
+            js.publish("vx.f.in", n.to_string()).unwrap();
+        }
+        let passed: Arc<Mutex<Vec<String>>> = Arc::default();
+        let consumer = {
+            let (ctx, passed) = (ctx.clone(), passed.clone());
+            std::thread::spawn(move || {
+                ctx.consume("vx.f.in", |data, _| {
+                    if data == b"0" {
+                        return Err(Failed::Lasting("HTTP 400".into()));
+                    }
+                    passed.lock().unwrap().push(text(data));
+                    Ok(None)
+                })
+            })
+        };
+        let said = || waits.0.lock().unwrap().clone();
+        assert!(comes(|| said().len() >= 2), "tried again");
+        assert!(said().iter().all(|why| why.as_ref().is_some_and(|why| why.starts_with("its dead letter cannot be written: "))), "{:?}", said());
+        assert_eq!(waits.1.lock().unwrap().iter().filter(|error| error.starts_with("HTTP 400; its dead letter")).count(), 1, "one event");
+        assert!(passed.lock().unwrap().is_empty(), "those behind it wait");
+        js.delete_stream("FULL").unwrap();
+        assert!(comes(|| passed.lock().unwrap().len() == 2));
+        assert_eq!((said().last().unwrap(), letters(&js)), (&None, 1));
+        running.store(false, Ordering::SeqCst);
+        consumer.join().unwrap().unwrap();
     }
 
     // The message that tells whose fault an error is comes to the instance
