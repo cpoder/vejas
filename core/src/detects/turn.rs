@@ -27,6 +27,10 @@ pub(super) struct Books {
     /// The last turn found nothing to feed: the engine has all that the
     /// reader handed over.
     idle: bool,
+    /// The silence since the last message taken.
+    pub(super) quiet: Quiet,
+    /// It said that its consumer cannot be asked ([`Books::all_is_read`]).
+    unasked: bool,
 }
 
 /// How many snapshot cadences pass between two looks at how far the unit read
@@ -46,6 +50,8 @@ impl Books {
             last_look: Instant::now(),
             saved: begun.place.stand.read_to(),
             idle: false,
+            quiet: Quiet::new(),
+            unasked: false,
         }
     }
 
@@ -53,6 +59,7 @@ impl Books {
     pub(super) fn take(&mut self, mark: MessageMark) {
         self.stand.take(mark);
         self.messages += 1;
+        self.quiet.ends();
     }
 
     /// A snapshot is owed: the state moved since the last one.
@@ -123,29 +130,35 @@ impl Books {
     }
 }
 
-/// Whether what the stream held as the attempt began is read: the engine
-/// stands at the stream's end of then, or the consumer says that it holds
-/// nothing more. Silence does not say it, as a slow bus is silent too. A
-/// consumer that cannot be asked says nothing, once on the log.
-fn caught_up(unit: &Attempt, begun: &Begun, at: &Books, said: &mut bool) -> bool {
-    let Attempt { handle, nc, js, stream, .. } = *unit;
-    if at.stand.seq >= begun.place.stream_end {
-        return true;
+impl Books {
+    /// Whether what the stream held as the attempt began is read: the engine
+    /// stands at the stream's end of then, or the consumer says that it holds
+    /// nothing more.
+    fn caught_up(&mut self, unit: &Attempt, begun: &Begun) -> bool {
+        self.stand.seq >= begun.place.stream_end || self.all_is_read(unit, begun).is_some()
     }
-    if !nc.connected() {
-        return false;
-    }
-    match js.consumer_info(stream, &begun.consumer) {
-        Ok(info) => all_read(&info, at.letters.len()),
-        Err(e) => {
-            if !std::mem::replace(said, true) {
-                eprintln!(
-                    "[vejas] {}: its consumer does not say what it still holds ({e}): its timers, and what silence \
-                     closes, wait until it does",
-                    handle.spec.name
-                );
+
+    /// What the bus says of the unit's consumer, once it holds nothing more
+    /// for the unit. Silence does not say it, as a slow bus is silent too, and
+    /// so is one that is away. A consumer that cannot be asked says nothing,
+    /// once on the log.
+    pub(super) fn all_is_read(&mut self, unit: &Attempt, begun: &Begun) -> Option<Value> {
+        let Attempt { handle, nc, js, stream, .. } = *unit;
+        if !nc.connected() {
+            return None;
+        }
+        match js.consumer_info(stream, &begun.consumer) {
+            Ok(consumer) => all_read(&consumer, self.letters.len()).then_some(consumer),
+            Err(e) => {
+                if !std::mem::replace(&mut self.unasked, true) {
+                    eprintln!(
+                        "[vejas] {}: its consumer does not say what it still holds ({e}): its timers, and what silence \
+                         closes, wait until it does",
+                        handle.spec.name
+                    );
+                }
+                None
             }
-            false
         }
     }
 }
@@ -162,17 +175,16 @@ pub(super) fn turns(
     losses: &mut LossWatch,
     guard: &mut PanicGuard,
 ) -> Result<Ended, String> {
-    let Attempt { handle, nc, js, subj_root, stem, version, timed, consumes, stateful, lease, store, .. } = *unit;
-    let Settings { snapshot_every, snapshot_every_acks, idle_grace, .. } = *unit.settings;
+    let Attempt { handle, nc, js, subj_root, timed, consumes, stateful, lease, store, .. } = *unit;
+    let Settings { snapshot_every, snapshot_every_acks, .. } = *unit.settings;
     // Once the lease is lost, the unit feeds nothing more: another
     // instance may hold it, and feed the same messages.
     let lease_lost = || lease.as_ref().is_some_and(|held| held.lost());
     let mut at = Books::new(begun);
     // The backlog the consumer holds at the start: a timer waits until it is
     // read, so that a replayed event comes before the beats that came due
-    // while the unit was down, and so does what silence closes.
-    let mut unasked = false;
-    let mut live = !(stateful && consumes) || caught_up(unit, begun, &at, &mut unasked);
+    // while the unit was down.
+    let mut live = !(stateful && consumes) || at.caught_up(unit, begun);
     // The last `fire_due` failed and said so in `last_error`.
     let mut timers_failed = false;
     let mut clock_watch = ClockWatch::default();
@@ -233,23 +245,12 @@ pub(super) fn turns(
         let got = match carry.pop_front().map(Ok).unwrap_or_else(|| rx.recv_timeout(wait)) {
             Ok(m) => Some(m),
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                live = live || caught_up(unit, begun, &at, &mut unasked);
+                live = live || at.caught_up(unit, begun);
+                if live && !lease_lost() {
+                    at.nothing_came(unit, begun, program, &mut outbox)?;
+                }
                 // a quiet unit still says the losses it held back
                 losses.report(&handle.spec.name, &program, &js, &subj_root);
-                // Nothing to feed: close what time has closed on
-                // quiet sources. Those emits stand for no message,
-                // so there is nothing to ack; a crash before the
-                // next snapshot replays and closes them again.
-                if idle_grace.is_some() && live && !lease_lost() {
-                    match program.tick() {
-                        Ok(emits) if !emits.is_empty() => {
-                            publish_unprompted(&mut outbox, &js, &handle.spec.name, &emits, &subj_root, &stem, &version, false)?;
-                            at.moved = true;
-                        }
-                        Ok(_) => {}
-                        Err(e) => eprintln!("[vejas] {}: tick: {e}", handle.spec.name),
-                    }
-                }
                 None
             }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
@@ -320,7 +321,7 @@ pub(super) fn turns(
                 match program.fire_due(now) {
                     Ok(emits) => {
                         if !emits.is_empty() {
-                            publish_unprompted(&mut outbox, &js, &handle.spec.name, &emits, &subj_root, &stem, &version, true)?;
+                            Unprompted::hold(&mut outbox, unit, &emits, None, true)?.publish(&mut outbox, unit)?;
                         }
                         if timers_failed {
                             timers_failed = false;

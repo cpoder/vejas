@@ -77,6 +77,10 @@ pub(super) fn restore(
     // `ClockWatch`). Read off the snapshot restored, else the start.
     let mut timers_clock: Option<varpulis_engine::DateTime<varpulis_engine::Utc>> = None;
     let none = heads.is_empty();
+    // Before the restore: each type goes on being silent since its last
+    // message came. A snapshot that does not say when that was, as those of
+    // v0.8.0, has the silence count from the first message or tick.
+    program.set_idle_grace(idle_grace);
     let now = if stateful && consumes { Some(Now::read(unit)?) } else { None };
     // The furthest of the unit's snapshots decides, whichever holding and
     // version stored it (`choice`). One of this version is restored. One of
@@ -159,9 +163,6 @@ pub(super) fn restore(
             }
         }
     }
-    // After the restore: a restored window's sources start counting
-    // their silence from now.
-    program.set_idle_grace(idle_grace);
     // Timers run on the wall clock, which the host owns (TimerClock::Host).
     // The first `fire_due` starts their schedules and fires nothing; a
     // restored schedule needs none, and the loop fires what came due
