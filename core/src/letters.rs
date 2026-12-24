@@ -464,16 +464,28 @@ pub(crate) fn dlq_replay(root: &Path, registry: &Registry, asked: &Asked, actor:
     Ok(json!({"replayed": n, "errors": errs}))
 }
 
+/// Whether `unit` is one of the units `declared`, and none of the others has
+/// its letters on the same subject. Two flows or detects never do
+/// (`durable_clashes`); two connectors can, `a.b` and `a_b`.
+fn subject_is_its_own<'a>(unit: &str, declared: impl Iterator<Item = &'a str>) -> bool {
+    let token = connectors::dlq_unit_token(unit);
+    let mut found = false;
+    let alone = declared.into_iter().filter(|name| connectors::dlq_unit_token(name) == token).all(|name| {
+        found = true;
+        name == unit
+    });
+    found && alone
+}
+
 /// Discard dead letters without replaying: one, a unit's or all of them
-/// ([`Asked`]). A unit that the workspace declares has its subject to itself
-/// (`durable_clashes`), which the stream purges at once; any other unit's
-/// letters are told apart one by one.
+/// ([`Asked`]). A declared unit with a subject of its own has it purged by
+/// the stream at once; any other unit's letters are told apart one by one.
 pub(crate) fn dlq_purge(root: &Path, asked: &Asked, actor: &str) -> Result<Value, String> {
     let (js, stream) = dlq_js()?;
     let filters = letter_filters(asked.unit());
     let by_subject = match asked {
         Asked::All => true,
-        Asked::Unit(unit) => scan_all(root).iter().any(|spec| &spec.name == unit),
+        Asked::Unit(unit) => subject_is_its_own(unit, scan_all(root).iter().map(|spec| spec.name.as_str())),
         Asked::One(_) => false,
     };
     let mut n = 0u64;
@@ -561,6 +573,20 @@ pub(crate) fn golden_from_event(root: &Path, flow_unit: &str, seq: u64) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_unit_is_purged_by_its_subject_only_when_it_has_it_to_itself() {
+        let declared = ["flow:orders", "connector:crm.out", "connector:crm_out"];
+        for (unit, own) in [
+            ("flow:orders", true),
+            ("flow:gone", false),
+            ("connector:crm.out", false),
+            ("connector:crm_out", false),
+            ("flow_orders", false),
+        ] {
+            assert_eq!(subject_is_its_own(unit, declared.into_iter()), own, "{unit}");
+        }
+    }
 
     #[test]
     fn a_letter_is_shown_without_its_bytes() {
