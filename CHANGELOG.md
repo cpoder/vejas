@@ -266,6 +266,23 @@ the demo, of the book and of the e2e suites give the results they gave.
   default. Past it, the command's whole process group is killed and the
   message is answered an error. Give a command that takes longer a higher
   `TIMEOUT_MS`. A command may write its output while it reads its input.
+- **Changed: an exec source loses no record.** `exec-source` and
+  `exec-stream-source` publish each line as their command prints it. A record
+  the bus does not take is tried again, the command waiting meanwhile, and one
+  it takes at no later try is a dead letter. A line that is not UTF-8, not
+  JSON or too long is skipped, and is a failure of the unit with its start,
+  masked. A command that closed its output and runs on is stopped after 5 s.
+  An offset that is a text is committed as it is: such a command is given the
+  last record's own offset and must start after it. An offset that cannot be
+  read is an error of the unit, which is started again.
+- **Breaking: `exec-source` ends a command after `TIMEOUT_SECS`**, 1 hour by
+  default, its whole process group. Give a command that takes longer a higher
+  value.
+- **Changed: `exec-source` keeps its schedule on the bus**, as a poll does: a
+  restart waits for the unit's turn. Edit its manifest, a comment is enough,
+  to have it run at once.
+- **Breaking, the connector crate: `offsets::offset_get` and
+  `offsets::offset_put` give a `Result`.**
 - **Breaking: a sink does not start with a setting that cannot be.**
   `ATTEMPTS` and `DELAY_MS` are whole numbers, 0 or more; `PROBE_MAX_MS` and
   `TIMEOUT_MS` are whole numbers, 1 or more; `HEALTH_URL`, once filled, is
