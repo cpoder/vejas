@@ -639,7 +639,8 @@ const STOP_GRACE: Duration = Duration::from_millis(bus::PULL_EXPIRES_MS + 50);
 /// waits last. One thread for them all tells the bus every third of the ack
 /// wait, and sleeps while there is none. When the runtime stops while a call
 /// is under way, the thread gives them back, first to last: a stop waits for
-/// no system, and they are the first the next holder takes, in order.
+/// no system, and they are the first the next holder takes, in order. A unit
+/// that waits for such a call to be answered says so ([`InHand::busy`]).
 ///
 /// They are the unit's ([`InHand::ours`]) while the bus takes its word for
 /// them. A bus that was not reached for an ack wait gives them to another
@@ -668,7 +669,20 @@ struct Kept {
     told: Option<Instant>,
     /// It took no word in time: they are the unit's no more, whatever comes.
     lost: bool,
+    /// How many [`Busy`] live.
+    busy: usize,
     over: bool,
+}
+
+/// While one lives, a stop of the runtime gives nothing in hand back: it stays
+/// in progress on the bus. It has no bound of its own, so whoever takes one
+/// drops it once its call is answered, or once the stop has waited long enough.
+pub struct Busy(Arc<(Mutex<Kept>, Condvar)>);
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        locked(&self.0 .0).busy -= 1;
+    }
 }
 
 /// How long after an ack wait the bus has surely taken a message back.
@@ -685,6 +699,7 @@ impl Kept {
             asked: Vec::new(),
             told: None,
             lost: false,
+            busy: 0,
             over: false,
         }
     }
@@ -773,11 +788,13 @@ impl InHand {
                         kept = bell.wait(kept).unwrap_or_else(PoisonError::into_inner);
                         continue;
                     }
-                    if running.load(Ordering::SeqCst) {
-                        kept.tell();
-                    } else if stopping.get_or_insert_with(Instant::now).elapsed() >= STOP_GRACE {
+                    let stopped = !running.load(Ordering::SeqCst);
+                    if stopped && stopping.get_or_insert_with(Instant::now).elapsed() >= STOP_GRACE && kept.busy == 0 {
                         kept.give_back();
                         return;
+                    }
+                    if !stopped || kept.busy > 0 {
+                        kept.tell();
                     }
                     kept = bell.wait_timeout(kept, Duration::from_millis(50)).unwrap_or_else(PoisonError::into_inner).0;
                 }
@@ -803,6 +820,12 @@ impl InHand {
         let number = kept.next;
         kept.keepers.push_back((number, keeper));
         number
+    }
+
+    /// Wait for a call under way when the runtime stops: see [`Busy`].
+    pub fn busy(&self) -> Busy {
+        locked(&self.kept.0).busy += 1;
+        Busy(self.kept.clone())
     }
 
     /// Whether the messages in hand are still the unit's: the bus took its

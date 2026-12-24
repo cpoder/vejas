@@ -128,6 +128,9 @@ emit "vx.orders.priority", order, {key: customerId, headers: {eventType: "order.
   its replay sends them back: the second chance runs on the message as it
   came. A page or an agent is shown them masked the same way; a public page
   is shown none of its headers (ADR-0041).
+  Amended 2026-12-24 (ADR-0015, Amendment F): the letter also keeps the
+  id, each value of a header given several times (`carried.repeats`) and
+  `tracestate`, and the replay sends them.
 - A shown run (a preview, `vejas_run_flow`, a golden test, time travel, the
   canary) lists each emit's options. A recorded event replays with its
   envelope. A run on an event given by hand reads the envelope given with

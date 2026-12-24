@@ -308,6 +308,8 @@ jobs:
         run: e2e/approval-faults.sh
       - name: An emit subject cannot carry protocol
         run: e2e/emit-subject.sh
+      - name: A dead letter keeps its message and goes back once (e2e/letters.sh)
+        run: e2e/letters.sh
       - name: http-in survives a burst and a thread limit
         run: e2e/http-in-bound.sh
       - name: The panel and api server bounds every client (body, time, connections)

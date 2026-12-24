@@ -689,6 +689,11 @@ there from ADR-0043 point 4 and says it in the hop.
     NATS's default of 1 MiB. Its records are copied once more for each
     request in flight while it is held.
 
+**Amendment D (2026-12-24), a stop of `kafka-out`:** a stop or a reload of
+the sink begins no produce request more, and waits for the answers to those
+in flight, `VEJAS_STOP_SECS` at most, before it gives back what was not
+written. A request with no answer by then is one more source of copies.
+
 ## Building it
 
 Each step is its own pull request and leaves `master` green.

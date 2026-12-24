@@ -547,12 +547,13 @@ pub(crate) fn stop_wait() -> Duration {
     stop_wait_set().unwrap_or(Duration::from_secs(STOP_SECS))
 }
 
-/// The attempts under way that a clean stop waits for: of the flows that read
-/// the bus, which end once their run has, and of the detect units that keep a
-/// snapshot, which may owe a last one as they stop.
+/// What a clean stop waits for: the attempts of the flows that read the bus,
+/// which end once their run has, those of the detect units that keep a
+/// snapshot, which may owe a last one as they stop, and the sinks whose
+/// requests wait for an answer.
 pub(crate) static ENDS_OWED: Mutex<Vec<(u64, String)>> = Mutex::new(Vec::new());
 
-/// An attempt that the stop of the process waits for, for as long as it runs.
+/// What the stop of the process waits for, for as long as it lives.
 /// On every way out of it, a panic included, it owes nothing.
 pub(crate) struct Owing(u64);
 
@@ -571,7 +572,7 @@ impl Drop for Owing {
     }
 }
 
-/// Wait until no attempt that owes its end is under way, or until `until`:
+/// Wait until nothing that owes its end is under way, or until `until`:
 /// the units of those that still are then.
 pub(crate) fn ends_owed_by(until: Instant) -> Vec<String> {
     loop {
@@ -592,6 +593,8 @@ pub(crate) fn ends_owed_by(until: Instant) -> Vec<String> {
 pub(crate) fn cut_at_stop(unit: &str, secs: u64) -> String {
     let lost = if unit.starts_with("flow:") {
         "(VEJAS_STOP_SECS): the message it runs is run again at the next start"
+    } else if unit.starts_with("connector:") {
+        "(VEJAS_STOP_SECS): the messages it has in hand come again after the ack wait, and may be written twice"
     } else {
         "(VEJAS_STOP_SECS): no last snapshot, the next start replays what it acked since the snapshot before"
     };
