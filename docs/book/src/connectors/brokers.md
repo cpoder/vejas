@@ -109,7 +109,11 @@ Operational notes that matter:
   subject no stream stores holds its partition, and its offset is not
   committed. The runtime's stream is made again when it is gone, and a unit
   whose buckets are gone from the bus starts again, which makes them. A bus
-  that came back empty has lost the offsets: the unit takes a first start.
+  that came back empty has lost the offsets. A unit that was running goes on
+  where it was under `START=latest`, and reads the topic again from its
+  earliest record under `START=earliest`; either is the event `offsets_lost`,
+  and several instances may each read a few records again. A unit that starts
+  afterwards takes a first start.
 - **A record that fits the bus only without its headers** goes without them,
   and its hop names each.
 - **A `kafka-in` partition that cannot be read**, for want of a leader for

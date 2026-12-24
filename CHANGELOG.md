@@ -1038,7 +1038,8 @@ the demo, of the book and of the e2e suites give the results they gave.
 - **`kafka-in` commits what a stream stored, and nothing else.** A
   unit whose `SUBJECT` no stream stores holds its partitions and says why:
   give the subject to a stream. The runtime's stream and the unit's buckets
-  are made again when they are gone.
+  are made again when they are gone. A unit that was running when its offsets
+  were lost goes on where it was under `START=latest`.
 - **A record that fits the bus only without its headers** goes without them,
   and its hop names them.
 - **The `vejas_kafka_*` counts of a unit are those of its run**: they start

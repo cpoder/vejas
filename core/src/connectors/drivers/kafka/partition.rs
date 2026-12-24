@@ -152,6 +152,8 @@ pub(super) struct Health {
     /// Since when the partition is not read, and the latest words why. A
     /// lock: the partition's task writes it, the unit's steps read it.
     unread: Mutex<Option<(Instant, String)>>,
+    /// Where the task is: the offset after what a stream stored.
+    next: Mutex<Option<i64>>,
 }
 
 impl Health {
@@ -160,6 +162,15 @@ impl Health {
         let mut unread = self.unread.lock().unwrap_or_else(PoisonError::into_inner);
         let since = unread.as_ref().map_or(asked, |(since, _)| *since);
         *unread = Some((since, why.to_string()));
+    }
+
+    fn at(&self, next: i64) {
+        *self.next.lock().unwrap_or_else(PoisonError::into_inner) = Some(next);
+    }
+
+    /// The last offset [`Health::at`] was told; None before the task had one.
+    pub fn position(&self) -> Option<i64> {
+        *self.next.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// A fetch brought what the partition has.
@@ -271,6 +282,7 @@ pub(super) async fn run(unit: Arc<Unit>, held: Held, mut stop: watch::Receiver<b
     let mut skips = Skips::default();
     let mut hold = PAUSE_FIRST;
     loop {
+        task.health.at(next);
         if commits.due(next, Instant::now()) {
             match task.commit(next).await {
                 Fenced::Committed => commits.tried(Instant::now(), Some(next)),

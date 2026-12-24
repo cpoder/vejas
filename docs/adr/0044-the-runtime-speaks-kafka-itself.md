@@ -230,6 +230,12 @@ The copy lives in `third_party/rskafka`, and the runtime takes it through
   a topic made again, the offsets of that moment for another cluster under
   `START=latest`. The instance whose write wins says the event
   `log_changed`.
+- **Offsets lost under a unit that runs** (the bucket gone). Under
+  `START=latest` the run writes where each partition was, where no commit is,
+  before it ends, and the next run goes on there. Under `earliest` it writes
+  nothing, and the topic is read again. Either is the event `offsets_lost`. A
+  record of the first start that only lacks the name stands as it is while
+  the bucket takes no write.
 - **While a unit runs**, its reading of the metadata every 30 s compares the
   name, and a partition asks for it again when the broker says its offset is
   out of range or that it does not know the topic. Another name ends the
