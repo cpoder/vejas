@@ -15,7 +15,7 @@ directory is a complete system.
 | `VEJAS_SUBJECT_ROOT` | `vx` | Bus subject prefix. With the stream, it names the deployment: its dead letters, audit and traces are on `<root>dlq.>`, `<root>audit.>` and `<root>trace.>`. |
 | `VEJAS_STREAM` | `VEJAS` | JetStream stream name the runtime creates/uses. It starts the name of every bucket and stream the deployment keeps (`<stream>_LEASES`, `<stream>_DLQ`, …): letters, digits, `-` and `_` only. |
 | `VEJAS_ACK_WAIT_SECS` | `30` | Redelivery window per consumer. Floor is 1s — JetStream silently rejects less. Cluster guidance: 3–5s. |
-| `VEJAS_STOP_SECS` | `5` | How long a stop of the runtime (`SIGTERM`, `SIGINT`) waits for the runs of flows and the last snapshots of detect units to end: a whole number from 1 to 600, anything else stops the start. A unit still running then is named in the log, and a flow's message is run again at the next start. Give the orchestrator's own delay (`docker stop -t`, `terminationGracePeriodSeconds`) at least 5 s more than this. |
+| `VEJAS_STOP_SECS` | `5` | How long a stop of the runtime (`SIGTERM`, `SIGINT`) waits for the runs of flows, the last snapshots of detect units and the answers to `kafka-out`'s requests: a whole number from 1 to 600, anything else stops the start. A unit still running then is named in the log, and a flow's message is run again at the next start. A reload of `kafka-out` waits as long for its answers. Give the orchestrator's own delay (`docker stop -t`, `terminationGracePeriodSeconds`) at least 5 s more than this. |
 | `VEJAS_STATUS_SECS` | `10` | Status heartbeat cadence. |
 | `VEJAS_TENANT` | *(unset)* | Tenant label for provisioned packages. |
 | `VEJAS_BUNDLE` | *(unset)* | Bundle path for provisioning (`vejas_provision`). |
@@ -32,6 +32,8 @@ directory is a complete system.
 | `VEJAS_PUBLIC` | *(unset)* | `1`: the public mode (ADR-0041). The console's reads only, 404 for every write, `/mcp`, the `api` flows and the secrets, whatever the credential; no agent, no control channel; capped reads. See [A public demo](../guides/public-demo.md). |
 | `VEJAS_STREAM_MAX_AGE_SECS` | *(unset)* | How long the stream keeps a message, in seconds. Unset or `0`: for ever. Applied to an existing stream at start. |
 | `VEJAS_EMIT_IDS` | `on` | `off`: the emits of bus flows, and the alerts that a message raises in a detect unit, carry no id (`Nats-Msg-Id`, ADR-0043), and a redelivery or a restart stores them again. On, the server holds each id for the stream's duplicate window, two minutes unless the stream says otherwise: about 300 bytes an id, so 36 MB at 1 000 emits a second. `nats stream edit VEJAS --dupe-window …` changes it, and the runtime keeps that setting. Keep the window at least twice `VEJAS_ACK_WAIT_SECS` plus the time a restart takes: a message that runs again after the window has passed stores its emits again. An outage longer than the window, of the runtime or of the bus, replays without dedupe. |
+| `VEJAS_KAFKA_DECODE_BYTES` | `33554432` | The most one fetch of `kafka-in` takes once decoded: a power of two, 1 MiB or more. A batch past it is a dead letter. The runtime refuses to start on any other value. |
+| `VEJAS_KAFKA_DECODES` | `2` | Fetches of `kafka-in` that decode at once in the instance, from 1 to 64. The runtime refuses to start on any other value. |
 
 ## Secrets (ADR-0008)
 

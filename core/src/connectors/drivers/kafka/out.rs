@@ -49,12 +49,19 @@
 //! is created: a missing one stops the unit with the reason, and its
 //! supervisor starts it again after 1 s, then 2, up to 30, as kafka-in.
 //!
+//! **A stop.** Once the unit is told to stop, no request is begun, and those
+//! in flight are waited for until the broker answers: each message is settled
+//! by its answer, and the others go back to the bus, first to last. The wait is
+//! VEJAS_STOP_SECS, less what the process takes to leave; past it the messages
+//! with no answer go back too, and may be written twice.
+//!
 //! **Memory, per unit.** A batch is BATCH messages at most, and its rounds
 //! stop taking more once its payloads reach 16 MiB: the batch holds at most
 //! 16 MiB plus one round, 64 messages of the bus's largest. Its records are
 //! a copy of it, and each request in flight copies its records once more,
 //! 1 MB of them at most unless one record is larger alone.
 
+use std::any::Any;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::future::Future;
@@ -69,15 +76,16 @@ use rskafka::client::partition::{Compression, PartitionClient, UnknownTopicHandl
 use rskafka::client::Client;
 use rskafka::record::Record;
 use vejas_connector::envelope::{Carries, Envelope};
-use vejas_connector::hold::{self, Hold, Holder, On, Woken};
+use vejas_connector::hold::{self, Hold, Holder, InHand, On, Woken};
 use vejas_connector::trace;
-use vejas_connector::{Failed, Settled, Taken};
+use vejas_connector::{Failed, Settled, Taken, UntilTold};
 
 use super::connection::Connection;
 use super::partition::refused_login;
 use super::{bounded, parts_of, topic_of, topic_parts, unanswered, unmade, START_BOUND};
 use crate::connectors::Ctx;
 use crate::metrics;
+use crate::units::{stop_wait, Owing};
 
 /// The messages of a batch, unless BATCH says.
 const BATCH: usize = 500;
@@ -96,6 +104,9 @@ const PRODUCE_BOUND: Duration = Duration::from_secs(45);
 /// long a reading may take.
 const METADATA_EVERY: Duration = Duration::from_secs(30);
 const METADATA_BOUND: Duration = Duration::from_secs(10);
+/// What is left of VEJAS_STOP_SECS for the unit to give back and say what had
+/// no answer, before the process leaves.
+const LEFT_AFTER_ANSWERS: Duration = Duration::from_millis(300);
 const PAUSE_FIRST: Duration = Duration::from_millis(200);
 const PAUSE_MOST: Duration = Duration::from_secs(5);
 /// A hold is said in the log once a minute at most.
@@ -200,8 +211,10 @@ pub(super) fn run(ctx: &Ctx) -> Result<(), String> {
         said: None,
     };
     let (js, durable, says) = (ctx.jetstream()?, ctx.durable(), format!("[{}]", ctx.name));
-    let ran = ctx.consume_batches(&settings.subject, sends, settings.batch, BATCH_BYTES, |taken, alive| {
-        writer.deliver(&rt, &ctx.holder(&js, &durable, &says, alive), ctx.service(), taken)
+    let stops = || !ctx.alive();
+    let ran = ctx.consume_batches(&settings.subject, sends, settings.batch, BATCH_BYTES, |taken, alive, kept, until_told| {
+        let holder = ctx.holder(&js, &durable, &says, alive);
+        writer.deliver(&rt, &holder, ctx.service(), taken, &Stopping { told: &stops, kept, until_told: RefCell::new(until_told) })
     });
     drop(writer);
     rt.shutdown_timeout(Duration::from_secs(1));
@@ -233,6 +246,22 @@ pub(super) fn probe(ctx: &Ctx) -> Result<String, String> {
         "{brokers}: topic {}, {counted}. kafka-out writes with acks=all and {} compression; the probe wrote nothing",
         settings.topic, settings.compression_name
     ))
+}
+
+/// What a delivery needs to end well when the unit is told to stop.
+struct Stopping<'a> {
+    told: &'a dyn Fn() -> bool,
+    kept: &'a InHand,
+    until_told: RefCell<&'a mut UntilTold>,
+}
+
+impl Stopping<'_> {
+    /// Requests are about to go out: from now until the bus is told what
+    /// became of them, a stop gives nothing back under them, and the process
+    /// waits for the unit.
+    fn requests_go_out(&self, unit: &str) {
+        self.until_told.borrow_mut().get_or_insert_with(|| Box::new((self.kept.busy(), Owing::new(unit))) as Box<dyn Any>);
+    }
 }
 
 /// A unit's state between batches.
@@ -302,7 +331,14 @@ impl Writer {
 
     /// One batch to the topic: each message's outcome, in order, and an
     /// error when the unit cannot go on.
-    fn deliver(&mut self, rt: &tokio::runtime::Runtime, holder: &Holder, service: &str, taken: &[Taken]) -> (Vec<Settled>, Result<(), String>) {
+    fn deliver(
+        &mut self,
+        rt: &tokio::runtime::Runtime,
+        holder: &Holder,
+        service: &str,
+        taken: &[Taken],
+        stopping: &Stopping,
+    ) -> (Vec<Settled>, Result<(), String>) {
         let alive = holder.alive;
         let left = |n: usize| (0..n).map(|_| Settled::Left).collect::<Vec<_>>();
         if self.metadata_at.elapsed() >= METADATA_EVERY {
@@ -320,7 +356,15 @@ impl Writer {
         let mut transition = "stopped";
         let ended = loop {
             let producer = Partitions { client: &self.client, topic: &self.topic, compression: self.compression, clients: &self.clients };
-            let stopped = rt.block_on(until_stopped(alive, send(&producer, &mut batch.lanes, &batch.records, &batch.untimed)));
+            stopping.requests_go_out(&self.name);
+            let bound = stop_wait().saturating_sub(LEFT_AFTER_ANSWERS);
+            let sending = send(&producer, alive, &mut batch.lanes, &batch.records, &batch.untimed);
+            let given_up = rt.block_on(until_stopped(alive, stopping.told, bound, sending));
+            if given_up && (stopping.told)() {
+                if let Some(said) = unanswered_line(batch.in_flight(), bound) {
+                    eprintln!("[{}] kafka-out {}: {said}", self.name, self.topic);
+                }
+            }
             let round = batch.settle_round();
             metrics::kafka(&self.name, |k| {
                 k.records_out += round.records;
@@ -332,7 +376,8 @@ impl Writer {
                 metrics::kafka(&self.name, |k| k.auth_errors += 1);
                 break Err(format!("{} refused the login: {reason}", self.brokers));
             }
-            if stopped {
+            // a batch a stop cut short holds nothing
+            if given_up || !alive() {
                 break Ok(());
             }
             let Some(first) = batch.held() else {
@@ -387,20 +432,37 @@ impl Writer {
     }
 }
 
-/// `work`, until it is done or the unit stops, looked at every 100 ms: true
-/// when it stopped first. What `work` did before stays done.
-async fn until_stopped(alive: &dyn Fn() -> bool, work: impl Future<Output = ()>) -> bool {
+/// `work`, the requests of a batch, looked at every 100 ms: false once it is
+/// done. It is given up `bound` after the unit is `told` to stop, and at once
+/// when what it has in hand is its own no more (`alive`). What `work` did
+/// before stays done.
+async fn until_stopped(alive: &dyn Fn() -> bool, told: &dyn Fn() -> bool, bound: Duration, work: impl Future<Output = ()>) -> bool {
     tokio::pin!(work);
+    let mut since: Option<Instant> = None;
     loop {
         tokio::select! {
             _ = &mut work => return false,
             _ = tokio::time::sleep(Duration::from_millis(100)) => {
-                if !alive() {
+                let given_up = match told() {
+                    true => since.get_or_insert_with(Instant::now).elapsed() >= bound,
+                    false => !alive(),
+                };
+                if given_up {
                     return true;
                 }
             }
         }
     }
+}
+
+/// What the log says of the messages a stop left with no answer.
+fn unanswered_line(messages: usize, bound: Duration) -> Option<String> {
+    (messages > 0).then(|| {
+        format!(
+            "{messages} message(s) had no answer from the broker {:.1} s after the stop (VEJAS_STOP_SECS): given back to the bus, they may be written twice",
+            bound.as_secs_f64()
+        )
+    })
 }
 
 // ───────────────────────── the mapping ─────────────────────────
@@ -605,22 +667,25 @@ pub(super) struct Lane {
     pub errors: u64,
     /// Why it holds: its first request failed in a way that may clear.
     pub held: Option<Refused>,
+    /// The messages of the request that waits for its answer.
+    pub in_flight: usize,
 }
 
 /// Each lane's requests, the lanes at once, one request at a time in each.
-/// A lane stops at a refusal that may clear, or at a refused login.
-pub(super) async fn send<P: Produce>(producer: &P, lanes: &mut [Lane], records: &[Record], untimed: &[bool]) {
+/// A lane stops at a refusal that may clear, or at a refused login, and begins
+/// no request once `alive` says no.
+pub(super) async fn send<P: Produce>(producer: &P, alive: &dyn Fn() -> bool, lanes: &mut [Lane], records: &[Record], untimed: &[bool]) {
     let running: Vec<Pin<Box<dyn Future<Output = ()> + '_>>> = lanes
         .iter_mut()
         .filter(|lane| !lane.queue.is_empty())
-        .map(|lane| Box::pin(run_lane(producer, lane, records, untimed)) as Pin<Box<dyn Future<Output = ()> + '_>>)
+        .map(|lane| Box::pin(run_lane(producer, alive, lane, records, untimed)) as Pin<Box<dyn Future<Output = ()> + '_>>)
         .collect();
     all(running).await
 }
 
-async fn run_lane<P: Produce>(producer: &P, lane: &mut Lane, records: &[Record], untimed: &[bool]) {
+async fn run_lane<P: Produce>(producer: &P, alive: &dyn Fn() -> bool, lane: &mut Lane, records: &[Record], untimed: &[bool]) {
     lane.held = None;
-    while let Some(request) = lane.queue.front() {
+    while let Some(request) = lane.queue.front().filter(|_| alive()) {
         // a record with no time takes the time of this try (point 5), so a
         // hold does not age it
         let now = Utc::now();
@@ -634,7 +699,9 @@ async fn run_lane<P: Produce>(producer: &P, lane: &mut Lane, records: &[Record],
                 record
             })
             .collect();
+        lane.in_flight = request.len();
         let answer = producer.produce(lane.part, chosen).await;
+        lane.in_flight = 0;
         match answer {
             Ok(offsets) => {
                 let request = lane.queue.pop_front().expect("the request answered");
@@ -790,6 +857,11 @@ impl Batch {
     /// The message the batch holds on: the first of those a partition holds.
     pub fn held(&self) -> Option<usize> {
         self.lanes.iter().filter(|lane| lane.held.is_some()).filter_map(|lane| lane.queue.front()?.first().copied()).min()
+    }
+
+    /// The messages of the requests that have no answer.
+    pub fn in_flight(&self) -> usize {
+        self.lanes.iter().map(|lane| lane.in_flight).sum()
     }
 
     /// The messages not settled yet.
@@ -1100,14 +1172,14 @@ mod tests {
         // partition 0's second request of three fails once, as a leader that moved
         let fake = Fake::new(|part, _, try_| if part == 0 && try_ == 2 { Err(Refused::Again("NotLeaderOrFollower".into())) } else { Ok(()) });
         let rt = rt();
-        rt.block_on(send(&fake, &mut batch.lanes, &batch.records, &batch.untimed));
+        rt.block_on(send(&fake, &|| true, &mut batch.lanes, &batch.records, &batch.untimed));
         let round = batch.settle_round();
         assert_eq!(round.held, [(0, "NotLeaderOrFollower".to_string())]);
         assert_eq!((round.records, round.errors), (4, 1), "the first request of each partition is written");
         assert_eq!(batch.unsent(), 3);
         // the hold: nothing after the request held went out
         assert_eq!(*fake.requests.borrow(), [(0, values(&["0", "1"])), (1, values(&["5", "6"])), (0, values(&["2", "3"]))]);
-        rt.block_on(send(&fake, &mut batch.lanes, &batch.records, &batch.untimed));
+        rt.block_on(send(&fake, &|| true, &mut batch.lanes, &batch.records, &batch.untimed));
         let round = batch.settle_round();
         assert!(round.held.is_empty() && round.records == 3, "{round:?}");
         let requests = fake.requests.borrow().clone();
@@ -1136,7 +1208,7 @@ mod tests {
                 Ok(())
             }
         });
-        rt().block_on(send(&fake, &mut batch.lanes, &batch.records, &batch.untimed));
+        rt().block_on(send(&fake, &|| true, &mut batch.lanes, &batch.records, &batch.untimed));
         let round = batch.settle_round();
         assert_eq!((round.records, round.refused, round.held.len()), (5, 1, 0));
         let written: Vec<Vec<String>> =
@@ -1166,7 +1238,7 @@ mod tests {
                 Err(Refused::Unknown("UnknownTopicOrPartition".into()))
             }
         });
-        rt().block_on(send(&fake, &mut batch.lanes, &batch.records, &batch.untimed));
+        rt().block_on(send(&fake, &|| true, &mut batch.lanes, &batch.records, &batch.untimed));
         let round = batch.settle_round();
         assert_eq!(round.login.as_deref(), Some("Sasl handshake failed"));
         assert!(round.unknown && round.held == [(1, "UnknownTopicOrPartition".to_string())], "{round:?}");
@@ -1186,7 +1258,7 @@ mod tests {
         let trace = context();
         let mut batch = batch_of(&envelopes, &data, &trace, 1, 0);
         let fake = Fake::new(|_, _, _| Ok(()));
-        rt().block_on(send(&fake, &mut batch.lanes, &batch.records, &batch.untimed));
+        rt().block_on(send(&fake, &|| true, &mut batch.lanes, &batch.records, &batch.untimed));
         batch.settle_round();
         let outcomes = batch.outcomes("t");
         assert_eq!(outcomes[0], Settled::Sent(Some("t/0@0 · no time: the time of the produce".into())));
@@ -1214,15 +1286,83 @@ mod tests {
         });
         let rt = rt();
         let before = Utc::now().timestamp_millis();
-        rt.block_on(send(&fake, &mut batch.lanes, &batch.records, &batch.untimed));
+        rt.block_on(send(&fake, &|| true, &mut batch.lanes, &batch.records, &batch.untimed));
         batch.settle_round();
         std::thread::sleep(Duration::from_millis(5));
-        rt.block_on(send(&fake, &mut batch.lanes, &batch.records, &batch.untimed));
+        rt.block_on(send(&fake, &|| true, &mut batch.lanes, &batch.records, &batch.untimed));
         batch.settle_round();
         let times = times.borrow().clone();
         assert_eq!(times.len(), 2, "{times:?}");
         assert!(times[0].0 >= before && times[1].0 >= times[0].0 + 5, "each try its own time: {times:?}");
         assert_eq!((times[0].1, times[1].1), (7, 7), "a message's own time stays");
+    }
+
+    /// A broker that answers after `after`, or never (None), and a unit that
+    /// is told to stop 30 ms after the first request begins.
+    struct Stop {
+        after: Option<Duration>,
+        told: Cell<bool>,
+        begun: Cell<u32>,
+    }
+
+    impl Produce for Stop {
+        async fn produce(&self, _: i32, records: Vec<Record>) -> Result<Vec<i64>, Refused> {
+            self.begun.set(self.begun.get() + 1);
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            self.told.set(true);
+            match self.after {
+                Some(after) => tokio::time::sleep(after).await,
+                None => std::future::pending().await,
+            }
+            Ok((0..records.len() as i64).collect())
+        }
+    }
+
+    /// Two requests of one partition, sent to `broker` with 500 ms for the
+    /// answers: whether they were given up, the batch and the time it took.
+    fn stopped(broker: &Stop) -> (bool, Batch, Duration) {
+        let (envelopes, data, trace) = taken_of(&[Some("k"), Some("k")], &[REQUEST_BYTES, REQUEST_BYTES]);
+        let mut batch = batch_of(&envelopes, &data, &trace, 1, 0);
+        let alive = || !broker.told.get();
+        let began = Instant::now();
+        let given_up = rt().block_on(until_stopped(
+            &alive,
+            &|| broker.told.get(),
+            Duration::from_millis(500),
+            send(broker, &alive, &mut batch.lanes, &batch.records, &batch.untimed),
+        ));
+        (given_up, batch, began.elapsed())
+    }
+
+    #[test]
+    fn a_stop_waits_for_the_request_in_flight_and_begins_no_other() {
+        let broker = Stop { after: Some(Duration::from_millis(200)), told: Cell::new(false), begun: Cell::new(0) };
+        let (given_up, mut batch, _) = stopped(&broker);
+        assert!(!given_up);
+        assert_eq!(broker.begun.get(), 1);
+        assert_eq!(batch.settle_round().records, 1);
+        assert_eq!((batch.in_flight(), batch.unsent(), batch.held()), (0, 1, None));
+        assert!(matches!(&batch.outcomes("t")[..], [Settled::Sent(_), Settled::Left]));
+    }
+
+    #[test]
+    fn a_stop_gives_up_a_request_with_no_answer_at_its_bound() {
+        let broker = Stop { after: None, told: Cell::new(false), begun: Cell::new(0) };
+        let (given_up, mut batch, took) = stopped(&broker);
+        assert!(given_up && took >= Duration::from_millis(500) && took < Duration::from_secs(3), "{took:?}");
+        assert_eq!(broker.begun.get(), 1);
+        assert_eq!(batch.settle_round().records, 0);
+        assert_eq!(batch.in_flight(), 1, "the request that waits, not the one behind it");
+        assert!(matches!(&batch.outcomes("t")[..], [Settled::Left, Settled::Left]));
+        assert!(unanswered_line(1, Duration::from_millis(4700)).unwrap().starts_with("1 message(s) had no answer"));
+        assert_eq!(unanswered_line(0, Duration::from_secs(1)), None);
+    }
+
+    #[test]
+    fn what_is_in_hand_and_no_longer_the_units_is_not_waited_for() {
+        let began = Instant::now();
+        let given_up = rt().block_on(until_stopped(&|| false, &|| false, Duration::from_secs(60), std::future::pending()));
+        assert!(given_up && began.elapsed() < Duration::from_secs(5));
     }
 
     // A topic made again with fewer partitions stops the unit; one that grew

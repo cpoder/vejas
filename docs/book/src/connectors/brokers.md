@@ -163,3 +163,41 @@ Operational notes that matter:
   logs in and reads the topic's partitions, and writes nothing; the topic
   is in `/topology`.
 - Recipes: [`mqtt_source`… `mq_sink`](https://github.com/cpoder/vejas/tree/master/docs/examples/connectors) — env families in each `.env.example`.
+
+## Kafka: the settings of `kafka-in`
+
+| Setting | Default | What it says |
+|---|---|---|
+| `BROKERS` | required | `host:port` of one broker or more, comma-separated. |
+| `TOPIC` | required | The topic read. |
+| `SUBJECT` | required | The subject its records go to on the bus, with no wildcard. |
+| `SECURITY` | `PLAINTEXT` | `PLAINTEXT`, `SSL`, `SASL_PLAINTEXT` or `SASL_SSL`. |
+| `SASL_MECHANISM` | required with SASL | `PLAIN`, `SCRAM-SHA-256`, `SCRAM-SHA-512` or `OAUTHBEARER`. |
+| `USERNAME`, `PASSWORD` | | The login of `PLAIN` and SCRAM; the password is a `secret()`. |
+| `TOKEN_URL`, `CLIENT_ID`, `CLIENT_SECRET`, `SCOPE` | | The token of `OAUTHBEARER`; the client's secret is a `secret()`. |
+| `CA` | the public roots | A PEM file of the authorities that sign the brokers' certificates. |
+| `CLIENT_CERT`, `CLIENT_KEY` | | A client certificate, for mutual TLS; each a `secret()`. |
+| `START` | `earliest` | `earliest` or `latest`: where the unit's first start reads from. |
+| `TIME_FIELD` | | A top-level field of the records' JSON values that gives the message's time, an RFC 3339 text or milliseconds since 1970, in place of the record's. A number below 100000000000 is read as milliseconds too, and the hop says so. |
+| `FETCH_MAX_BYTES` | `1048576` | The bytes a fetch asks for, from 1024 to 67108864. |
+
+## Kafka: what one answer holds
+
+A fetch reads an answer of `FETCH_MAX_BYTES`, the decode budget
+(`VEJAS_KAFKA_DECODE_BYTES`) and 1 MiB at most, 34 MiB by default. A broker
+answers with at least one whole batch. A batch larger than that bound on the
+wire holds its partition, and the log names the two settings. A batch larger
+than the decode budget once decoded is a dead letter.
+
+## Kafka: tombstones and copies
+
+- A tombstone that `kafka-in` reads and `kafka-out` writes arrives in the
+  other topic as an empty value with the header `Kafka-Tombstone: true`.
+- **A stop or a reload of `kafka-out`** begins no request more and waits for
+  the answers to those in flight, 5 s at most (`VEJAS_STOP_SECS`). Each
+  message is settled by its answer, and those never sent go back to the bus,
+  first to last. A batch that waits between two tries stops at once.
+- A record of `kafka-out` can be written twice in three cases: a crash, a try
+  given up or refused after the broker appended it, and a stop whose answer
+  does not come within 5 s. The log then says how many messages had no answer.
+  Each copy carries its message's `Vejas-Emit-Id`.

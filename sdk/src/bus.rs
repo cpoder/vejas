@@ -2057,6 +2057,11 @@ impl JetStream {
         self.0.connected()
     }
 
+    /// [`Bus::read_by_the_server`].
+    pub fn read_by_the_server(&self) -> Result<(), String> {
+        self.0.read_by_the_server()
+    }
+
     /// The bus it publishes on: what goes out there waits for no answer of a
     /// stream.
     pub(crate) fn bus(&self) -> &Bus {
