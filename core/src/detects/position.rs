@@ -125,7 +125,10 @@ pub(super) fn begins(stand: Option<Stand>, created: Option<i64>, floor: Option<u
     let of_now = created.is_none() || now.created.is_none() || created == now.created;
     match (stand, floor) {
         (Some(stand), floor) if floor.is_none_or(|floor| of_now && floor <= stand.seq) => (stand, created),
-        (stand, Some(floor)) => (Stand::at(stand.filter(|_| of_now).map_or(0, |stand| stand.era), floor, None), now.created),
+        (stand, Some(floor)) => {
+            let before = stand.filter(|_| of_now).unwrap_or_default();
+            (Stand::at(before.era, floor, None).looked_to(before.looked), now.created)
+        }
         (_, None) => (Stand::at(0, now.first_seq.saturating_sub(1), None), now.created),
     }
 }
@@ -315,7 +318,8 @@ mod tests {
             (Some(at), Some(7), None, (at, Some(7)), "at its snapshot"),
             (Some(at), Some(7), Some(28), (at, Some(7)), "its readers acked no further"),
             (Some(at), Some(7), Some(33), (Stand::at(2, 33, None), Some(7)), "they acked further, in the same era"),
-            (Some(at), Some(5), Some(12), (Stand::at(0, 12, None), Some(7)), "its snapshot is of a stream before this one"),
+            (Some(at.looked_to(90)), Some(7), Some(33), (Stand::at(2, 33, None).looked_to(90), Some(7)), "and it had read all that was for it, further on"),
+            (Some(at.looked_to(90)), Some(5), Some(12), (Stand::at(0, 12, None), Some(7)), "its snapshot is of a stream before this one"),
             (Some(at), Some(5), None, (at, Some(5)), "the same, with no reader: `ground` says that the stream was made again"),
             (None, None, Some(12), (Stand::at(0, 12, None), Some(7)), "it has no snapshot"),
         ] {

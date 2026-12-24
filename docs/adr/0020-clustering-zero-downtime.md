@@ -271,9 +271,12 @@ alerts, the unit replays what came since its last snapshot (ADR-0002). An
 alert that a message raised then has the id it had, and the stream drops the
 copy (ADR-0043, point 1, amended the same day).
 
-One loss is not seen, and the detects page says so: the messages that take
-the sequences lost by a stream of one replica whose server came back without
-its last writes, while the runtime stayed connected to another server.
+Two losses are not seen, and the detects page says so: the messages that
+take the sequences lost by a stream of one replica whose server came back
+without its last writes, while the runtime stayed connected to another
+server; and a purge of messages the unit had not read, when the unit runs
+and has read the rest by its next look, or was edited before it starts
+again.
 
 ### Zero-downtime rolling restart
 

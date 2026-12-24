@@ -325,10 +325,15 @@ says how far the unit had read, so what others publish while a unit is quiet
 is not counted; after a crash, some of it can be. Keep the stream
 (`VEJAS_STREAM_MAX_AGE_SECS`) longer than a runtime may be down.
 
-One loss goes unsaid. In a cluster, when a stream has one replica and its
-server comes back without its last writes while the runtime is connected to
-another server, the unit does not read the messages that take the lost
-sequences. Give the stream three replicas.
+Two losses can go unsaid:
+
+- **In a cluster, a stream with one replica whose server comes back without
+  its last writes**, while the runtime is connected to another server: the
+  unit does not read the messages that take the lost sequences. Give the
+  stream three replicas.
+- **A purge of messages that the unit had not read yet**, when the unit runs
+  and has read what is left by its next look, or when its rule was edited
+  before it starts again.
 
 A bus stream deleted and made again under the same name is another stream,
 which the server tells by the time it made it, and a snapshot's sequence
