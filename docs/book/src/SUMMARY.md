@@ -41,6 +41,7 @@
 # Reference
 
 - [VejasScript](reference/vejascript.md)
+- [The command line](reference/command-line.md)
 - [Environment variables](reference/env-vars.md)
 - [HTTP API](reference/http-api.md)
 - [MCP tools](reference/mcp-tools.md)

@@ -17,7 +17,8 @@ sdk/                      the connector crate, vejas-connector (ADR-0038): what 
   src/dlq.rs, offsets.rs, pull.rs, clock.rs
 core/                     the runtime (Rust, one binary)
   Cargo.toml
-  src/main.rs             the start of the process, and the CLI
+  src/main.rs             the start of the process
+  src/command_line.rs     the commands: their table, the usage, what each does
   src/units.rs            what runs: the scan, start, replace, reload, connectors' supervisor
   src/flows.rs, flows/    a flow's loop, the hold, what becomes of a run
   src/detects.rs          the rules' units

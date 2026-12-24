@@ -233,6 +233,23 @@ the demo, of the book and of the e2e suites give the results they gave.
   the detects page says how to stamp every source.
 
 ### Changed
+- **Breaking: with an argument, `vejas-runtime` runs the one command it
+  names, or says what it did not understand.** With no argument it starts
+  the runtime, and no other writing starts one or connects to the bus. An
+  unknown command or option, or an argument missing, empty or one too many,
+  gets one line that says so, with the closest command when one is within two
+  letters. The usage follows it, on stderr, and the status is 2. `--help`,
+  `-h` and `help` print the usage, and `version` the version. `vjs-check` and
+  `vpl-check` take several files: each line they print then begins with the
+  file's name, and the status is 1 if one file is refused or cannot be read.
+  `vjs-test` runs the cases of `tests/vjs` when no folder is given. A case
+  that is no JSON, names no `flow` or has an `input_file` that cannot be read
+  fails under its own name, and the others run. A folder with no case is an
+  error, status 1. `vjs-run` says which file it cannot read or take, status 1.
+  A script that passed an argument the runtime did not know, and counted on
+  its starting all the same, has to drop it. A script that runs `vjs-test` on
+  a folder with no case has to drop that too. The book's new page, The command
+  line, gives the commands, and `e2e/command-line.sh` runs each writing in CI.
 - **Do not use `.forecast()` in a detect.** The probability it gives counts
   the types of the events and not the conditions of the pattern's steps. The
   engine's next version refuses it at load, until it is rewritten. The

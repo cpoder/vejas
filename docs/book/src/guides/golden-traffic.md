@@ -7,7 +7,7 @@ curation turns **one real event into a permanent test** in one click:
   on a flow's hop (or `POST /events/golden`).
 - The runtime re-runs the flow on that event **now** and captures the
   actual emits as the expectation.
-- What lands is a file: `tests/vjs/curated_<flow>_<n>.vjs` — input event +
+- What lands is a file: `tests/vjs/curated_<flow>_<n>.json` — input event +
   expected emits — which `vejas-runtime vjs-test` (and CI) runs forever.
 
 That closes the expert→CI loop: the domain expert who *recognizes* a
