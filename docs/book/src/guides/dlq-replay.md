@@ -25,8 +25,8 @@ or when a person releases it.
 
 An emit the stream refuses to store (a stream full that discards new
 messages, a full disk, no leader in a cluster) fails its run the same way. A
-refusal no delivery changes, a message over the stream's own size limit, is a
-dead letter at the first delivery.
+refusal no delivery changes, a message over the stream's own size limit or
+over the server's `max_payload`, is a dead letter at the first delivery.
 
 Some emits get no answer at all, as on a subject that the runtime's bus user
 may not publish on. Their message comes back, runs alone from then on, and at

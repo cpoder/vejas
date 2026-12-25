@@ -3,8 +3,8 @@
 # to reach the NATS wire as it was: a line break in the field became protocol
 # commands, and through http-in that needed no credential. A refused subject fails
 # the run like any other error, so the message reaches the DLQ. So does an emit
-# over the server's limit in a flow, and the emits its run made before it never
-# leave. In a detect unit none of the run's alerts leave either: each is a dead
+# over the server's limit in a flow: a dead letter at once, and the emits its run
+# made before it never leave. In a detect unit none of the run's alerts leave either: each is a dead
 # letter at once, the large one cut, since its message delivered again would
 # feed the engine twice.
 #   e2e/emit-subject.sh                      (needs the nats CLI)
@@ -117,9 +117,9 @@ curl -s -m 5 -o /dev/null -X POST -H 'Content-Type: application/json' \
   -d '{"items":[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17]}' "http://127.0.0.1:$IN/ingest/big.in"
 big_letters(){ curl -s -m 5 "$H/dlq" | python3 -c '
 import json, sys
-print(len([d for d in json.load(sys.stdin)["dead_letters"] if d.get("unit") == "flow:big"]))'; }
+print(" ".join(str(d.get("attempts")) for d in json.load(sys.stdin)["dead_letters"] if d.get("unit") == "flow:big"))'; }
 for _ in $(seq 1 150); do [ "$(big_letters)" = "1" ] && break; sleep 0.1; done
-[ "$(big_letters)" = "1" ] && ok "an oversized emit reached the DLQ" || ko "the oversized emit never reached the DLQ"
+[ "$(big_letters)" = "1" ] && ok "an oversized emit is a dead letter at the first delivery" || ko "the oversized emit's letters, by attempts: '$(big_letters)'"
 
 echo "── what the refused run emitted before the refusal never leaves"
 nats -s $URL sub vx.pair.first --raw > "$S/first" 2>/dev/null & FIRST=$!
@@ -128,9 +128,9 @@ curl -s -m 5 -o /dev/null -X POST -H 'Content-Type: application/json' \
   -d '{"items":[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17]}' "http://127.0.0.1:$IN/ingest/pair.in"
 pair_letters(){ curl -s -m 5 "$H/dlq" | python3 -c '
 import json, sys
-print(len([d for d in json.load(sys.stdin)["dead_letters"] if d.get("unit") == "flow:pair"]))'; }
+print(" ".join(str(d.get("attempts")) for d in json.load(sys.stdin)["dead_letters"] if d.get("unit") == "flow:pair"))'; }
 for _ in $(seq 1 150); do [ "$(pair_letters)" = "1" ] && break; sleep 0.1; done
-[ "$(pair_letters)" = "1" ] && ok "the run reached the DLQ after its deliveries" || ko "the run never reached the DLQ"
+[ "$(pair_letters)" = "1" ] && ok "the run is a dead letter at the first delivery" || ko "the run's letters, by attempts: '$(pair_letters)'"
 [ -s "$S/first" ] && ko "the first emit left $(wc -l < "$S/first") times" || ok "the first emit never left"
 
 echo "── an api flow says that sending its request again changes nothing"

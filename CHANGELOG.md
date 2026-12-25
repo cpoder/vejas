@@ -1155,6 +1155,8 @@ e2e suites give the results they gave.
   `$JS.API.CONSUMER.CREATE.<stream>`: add it to the publish allow-list of a
   NATS user that has one. `e2e/detect-lease-bucket.sh` and
   `e2e/detect-poison.sh` take a unit through it.
+- **An emit over the server's `max_payload` is a dead letter at the first
+  delivery**, since no delivery can make it smaller.
 - **A dead letter that the queue refuses is tried again after 1 s, then 2, 4,
   and so on up to 30 s**, for a payload that is not an event and for an
   engine error. `last_error` says what the queue answered. A detect unit with

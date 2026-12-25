@@ -949,7 +949,7 @@ impl Batch {
         let size = payload.len() + headers.as_ref().map(headers_len).unwrap_or(0);
         let limit = self.bus.0.link.client.max_payload();
         if size > limit {
-            return Err(format!("{size} bytes is over the server's limit of {limit}"));
+            return Err(format!("{size} bytes is {OVER_LIMIT} {limit}"));
         }
         self.held.push((subject.to_string().into(), headers, payload));
         Ok(())
@@ -1556,7 +1556,7 @@ fn envelope_headers(
     let time = envelope.time.map(|t| t.to_string());
     let size = payload_len + 12 + envelope_len(envelope);
     if size > limit {
-        return Err(format!("{size} bytes with its key and headers is over the server's limit of {limit}"));
+        return Err(format!("{size} bytes with its key and headers is {OVER_LIMIT} {limit}"));
     }
     // the trace first, when it still fits: one map, nothing copied
     let mut headers = trace
@@ -2492,6 +2492,14 @@ pub struct Refusal {
     /// message can carry. A full stream or account, no stream, no leader or
     /// no answer may clear.
     pub lasting: bool,
+}
+
+const OVER_LIMIT: &str = "over the server's limit of";
+
+/// Whether `why`, what a batch says of a publish it does not hold, is its
+/// size: no later run of what made it can make it smaller.
+pub fn over_the_limit(why: &str) -> bool {
+    why.contains(OVER_LIMIT)
 }
 
 /// The last net under `subject::own`: no publish that waits for its stream is
