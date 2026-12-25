@@ -4413,6 +4413,7 @@ mod tests {
             Pulled::Message => "message",
             Pulled::Nothing => "nothing",
             Pulled::Over => "over",
+            Pulled::Larger => "larger",
             Pulled::NoOne => "no one",
             Pulled::Gone(_) => "gone",
         };
@@ -4431,6 +4432,7 @@ mod tests {
             )),
             "over"
         );
+        assert_eq!(verdict(status(StatusCode::REQUEST_TERMINATED, "Message Size Exceeds MaxBytes")), "larger");
         assert_eq!(
             verdict(status(StatusCode::REQUEST_TERMINATED, "Consumer Deleted")),
             "gone"
