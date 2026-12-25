@@ -2855,7 +2855,7 @@ fn text_alone(e: &Expr) -> Option<String> {
                 FStringPart::Expr(_) => None,
             })
             .collect(),
-        Expr::Bin(BinOp::Add, a, b) => Some(text_alone(a)? + &text_alone(b)?),
+        Expr::Bin(BinOp::Add, a, b, _) => Some(text_alone(a)? + &text_alone(b)?),
         _ => None,
     }
 }
