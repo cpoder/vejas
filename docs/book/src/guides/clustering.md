@@ -118,7 +118,14 @@ reads that month. Once you will not go back, forget the place with
 `nats consumer rm`, as the log says. A durable that an earlier release made
 for several `.from()`s is read only by a version that reads them all. A version
 that reads fewer has a durable of its own for each, and what both versions read
-is judged by both while they run side by side. An earlier release changes a
+is judged by both while they run side by side. The same holds for a subject
+and a wildcard: while a version that reads `vx.in.a` and one that reads
+`vx.in.*` run side by side, a message of `vx.in.a` is run by each. Their
+emits have the same ids, so the stream keeps one when both come within its
+duplicate window (two minutes by default, with `VEJAS_EMIT_IDS` on); a
+sink's system gets the message twice, and a service is called by each. A new
+durable starts after the part of its subject that is read the least, so
+messages of a part read further are read again. An earlier release changes a
 unit's durable to its own subjects: an upgraded instance that gets a message
 it does not read gives it back, and starts again with a durable that reads its
 own.

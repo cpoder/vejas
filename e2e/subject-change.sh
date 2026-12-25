@@ -10,6 +10,9 @@
 #   4  A goes back to the first, then B: each goes on from its place
 #   5  both run the second again, the durable of a unit is removed by hand,
 #      and it goes on without reading history again
+#   6  the flow reads vx.in.a, then vx.in.*, with messages of vx.in.a stored
+#      while both are down: none is lost, though another of its durables is
+#      read to the end
 #
 # Throwaway nats(-js)+runtimes on their own ports; teardown by captured PID.
 #   VEJAS_BIN=core/target/debug/vejas-runtime e2e/subject-change.sh
@@ -39,14 +42,19 @@ cleanup() {
 trap cleanup EXIT
 n() { "$NATS" -s "$URL" "$@" 2>/dev/null; }
 
-# version INSTANCE 1|2: the files of the instance's workspace
+# version INSTANCE 1|2|3|4: the files of the instance's workspace. 3 and 4 are
+# 2 with the flow on vx.in.a, then on vx.in.*.
 version() {
-  local ws="$WORK/$1" a=vx.a sink=vx.s1
-  [ "$2" = 2 ] && { a=vx.b; sink=vx.s2; }
+  local ws="$WORK/$1" a=vx.a sink=vx.s1 from
+  [ "$2" != 1 ] && { a=vx.b; sink=vx.s2; }
+  [ "$2" = 3 ] && a=vx.in.a
+  [ "$2" = 4 ] && a='vx.in.*'
+  from=$a
+  [ "$2" = 4 ] && from=vx.in.a
   mkdir -p "$ws/flows" "$ws/connectors" "$ws/detects"
   cat > "$ws/flows/route.vjs" <<VJS
 source "$a"
-emit "vx.out", {from: "$a", n: event.n}
+emit "vx.out", {from: "$from", n: event.n}
 VJS
   cat > "$ws/connectors/out.vjs" <<VJS
 # connector: out
@@ -69,7 +77,7 @@ stream SeenFw = Fw
     .emit(src: "fw", n: n)
     .to(Bus, topic: "vx.seen")
 VPL
-    [ "$2" = 2 ] && cat <<VPL
+    [ "$2" != 1 ] && cat <<VPL
 
 event Dns:
     n: int
@@ -227,7 +235,18 @@ delivered "$(reads_fw)" 10
 n consumer ls VEJAS --names | matches -x -E 'flow_route|connector_out|detect_seen' \
   && bad "a removed durable is there again: $(n consumer ls VEJAS --names)" || ok "none of the three is made again"
 
-echo "6 two event types on one subject are refused, with both"
+echo "6 the flow reads vx.in.a, then vx.in.*"
+restart A 3; restart B 3
+publish 1 5 vx.in.a
+check 30 vx.in.a 1-5
+stop A; stop B
+publish 6 25 vx.in.a
+version A 4; version B 4
+start A; start B
+publish 26 30 vx.in.a
+check 30 vx.in.a 1-30
+
+echo "7 two event types on one subject are refused, with both"
 cat > "$WORK/twice.vpl" <<'VPL'
 connector Bus = nats (url: "ignored")
 event Login:

@@ -1,7 +1,7 @@
 //! The rules' units.
 
 use super::*;
-use vejas_connector::subject;
+use vejas_connector::subject::{self, covers, meet};
 
 mod attempt;
 mod batch;
@@ -761,7 +761,7 @@ pub(crate) fn compile_detect(src: &str) -> Result<varpulis_engine::Program, Stri
 pub(crate) fn filters(sources: &[(String, String)]) -> Result<Vec<String>, String> {
     let mut read: Vec<String> = Vec::new();
     for (at, (subject, event_type)) in sources.iter().enumerate() {
-        for (other, other_type) in sources[..at].iter().filter(|(other, _)| overlaps(subject, other)) {
+        for (other, other_type) in sources[..at].iter().filter(|(other, _)| meet(subject, other).is_some()) {
             if other_type != event_type {
                 return Err(format!(
                     "events {other_type} reads {other} and events {event_type} reads {subject}, which overlap, and a \
@@ -781,34 +781,6 @@ pub(crate) fn filters(sources: &[(String, String)]) -> Result<Vec<String>, Strin
         }
     }
     Ok(read)
-}
-
-/// Whether every subject that `other` matches is one that `filter` matches.
-fn covers(filter: &str, other: &str) -> bool {
-    let mut other = other.split('.');
-    for token in filter.split('.') {
-        match (token, other.next()) {
-            (_, None) => return false,
-            (">", _) => return true,
-            ("*", Some(theirs)) if theirs != ">" => {}
-            (token, Some(theirs)) if token == theirs => {}
-            _ => return false,
-        }
-    }
-    other.next().is_none()
-}
-
-/// Whether some subject matches both filters.
-fn overlaps(a: &str, b: &str) -> bool {
-    let (mut a, mut b) = (a.split('.'), b.split('.'));
-    loop {
-        match (a.next(), b.next()) {
-            (None, None) => return true,
-            (Some(">"), Some(_)) | (Some(_), Some(">")) => return true,
-            (Some(a), Some(b)) if a == b || a == "*" || b == "*" => {}
-            _ => return false,
-        }
-    }
 }
 
 /// The topics a program names are under the root: those it reads, and those a

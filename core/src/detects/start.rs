@@ -397,20 +397,18 @@ fn place(
     })
 }
 
-/// Where the readers of a unit got to. A subject that a consumer of the unit
-/// has read to the end says nothing; another is read up to the furthest floor
-/// of the consumers that read it. The lowest of those, and the furthest floor
-/// of all when no subject says anything.
+/// Where the readers of a unit got to: how far each subject is read, part by
+/// part ([`durable::read_to`]). A part read to the end says nothing. The
+/// lowest of the others, and the furthest floor of all when none says
+/// anything.
 fn got_to(theirs: &[UnitConsumer], wanted: &[String]) -> Option<u64> {
-    let of_subject = |subject: &String| {
-        let readers = || theirs.iter().filter(|c| c.filters.contains(subject));
-        match readers().any(|c| !c.behind) {
-            true => None,
-            false => readers().map(|c| c.floor).max(),
-        }
-    };
-    let lowest = wanted.iter().filter_map(of_subject).min();
-    lowest.or_else(|| theirs.iter().map(|c| c.floor).max())
+    let read = |c: &UnitConsumer| if c.behind { durable::ReadTo::Seq(c.floor) } else { durable::ReadTo::End };
+    let readers = || theirs.iter().map(|c| (c.filters.as_slice(), read(c)));
+    let lowest = wanted.iter().filter_map(|subject| durable::read_to(subject, readers())).min();
+    match lowest {
+        Some(durable::ReadTo::Seq(floor)) => Some(floor),
+        _ => theirs.iter().map(|c| c.floor).max(),
+    }
 }
 
 /// Where an attempt begins: the consumers it reads, and where it stands.
@@ -664,6 +662,34 @@ mod got_to_tests {
         ];
         for (what, theirs, floor) in rows {
             assert_eq!(got_to(&theirs, &wanted), floor, "{what}");
+        }
+        let old = || consumer(None, &["vx.old"], 800, false);
+        let rows: [(&str, &str, Vec<UnitConsumer>, u64); 7] = [
+            ("widened", "vx.in.*", vec![old(), consumer(None, &["vx.in.a"], 300, true)], 300),
+            ("narrowed", "vx.in.a", vec![old(), consumer(None, &["vx.in.*"], 300, true)], 300),
+            (
+                "widened over two",
+                "vx.in.*",
+                vec![consumer(None, &["vx.in.a"], 300, true), consumer(None, &["vx.in.b"], 700, true)],
+                300,
+            ),
+            (
+                "widened over two, one read to the end",
+                "vx.in.*",
+                vec![consumer(None, &["vx.in.a"], 300, true), consumer(None, &["vx.in.b"], 700, false)],
+                300,
+            ),
+            ("two wildcards that cross", "vx.b.*", vec![old(), consumer(None, &["vx.*.a"], 300, true)], 300),
+            ("all of the root", "vx.>", vec![consumer(None, &["vx.a"], 300, true), consumer(None, &["vx.b"], 700, false)], 300),
+            (
+                "read directly and by a wildcard",
+                "vx.in.a",
+                vec![consumer(None, &["vx.in.a"], 300, true), consumer(None, &["vx.in.*"], 700, true)],
+                700,
+            ),
+        ];
+        for (what, wanted, theirs, floor) in rows {
+            assert_eq!(got_to(&theirs, &[wanted.to_string()]), Some(floor), "{what}");
         }
     }
 }

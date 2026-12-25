@@ -17,6 +17,7 @@ use std::time::Duration;
 use serde_json::Value;
 
 use crate::bus::{self, JetStream};
+use crate::subject;
 
 /// The ack wait and the pending limit a server gives a consumer that asks for
 /// none.
@@ -77,6 +78,29 @@ impl There {
     }
 }
 
+/// How far a consumer read what it reads: all of it, or up to a sequence.
+/// All of it is further than any sequence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ReadTo {
+    Seq(u64),
+    End,
+}
+
+/// How far the subject `wanted` is read by `consumers`, each its filters and
+/// how far it read; None when none reads anything of it.
+///
+/// Part by part, a part being what `wanted` and a filter both match: it is
+/// read as far as the furthest of the consumers that read all of it, and
+/// `wanted` as far as the least of its parts.
+pub fn read_to<'a>(wanted: &str, consumers: impl Iterator<Item = (&'a [String], ReadTo)> + Clone) -> Option<ReadTo> {
+    let parts = consumers.clone().flat_map(|(filters, _)| filters.iter().filter_map(|filter| subject::meet(filter, wanted)));
+    let of_part = |part: String| {
+        let readers = consumers.clone().filter(|(filters, _)| filters.iter().any(|f| subject::covers(f, &part)));
+        readers.map(|(_, read)| read).max()
+    };
+    parts.filter_map(of_part).min()
+}
+
 /// A consumer to make, for one subject.
 #[derive(Debug, PartialEq, Eq)]
 struct Make {
@@ -96,22 +120,21 @@ struct Choice {
 /// Which consumers read the subjects `wanted`, given those of the unit that
 /// are `there`: its own durable and those of a subject.
 ///
-/// A new one starts after where the unit stands on its subject, by the
-/// consumers that read it, or by all of them when none does: at the stream's
-/// end, `last_seq`, when one of those was asked for messages and has nothing
-/// left, else after their furthest ack floor; and no earlier than `start`. A
-/// unit that has none starts at `start`, and its first is its own durable.
+/// A new one starts after where the unit stands on its subject ([`read_to`]),
+/// or by all of its consumers when none reads anything of it: the furthest of
+/// them. One that was asked for messages and has nothing left read to the
+/// stream's end, `last_seq`, another to its ack floor. And no earlier than
+/// `start`. A unit that has none starts at `start`, and its first is its own
+/// durable.
 fn choose(durable: &str, wanted: &[String], there: &BTreeMap<String, There>, last_seq: u64, start: Option<u64>) -> Choice {
     let own = there.get(durable).filter(|own| !own.filters.is_empty() && own.filters.iter().all(|f| wanted.contains(f)));
     let from = |subject: &String| {
-        let mut of: Vec<&There> = there.values().filter(|c| c.filters.contains(subject)).collect();
-        if of.is_empty() {
-            of = there.values().collect();
-        }
-        let stands = match of.iter().any(|c| c.asked && c.left == 0) {
-            true => Some(last_seq),
-            false => of.iter().map(|c| c.floor).max(),
-        };
+        let read = |c: &There| if c.asked && c.left == 0 { ReadTo::End } else { ReadTo::Seq(c.floor) };
+        let of_subject = read_to(subject, there.values().map(|c| (c.filters.as_slice(), read(c))));
+        let stands = of_subject.or_else(|| there.values().map(read).max()).map(|read| match read {
+            ReadTo::End => last_seq,
+            ReadTo::Seq(seq) => seq,
+        });
         stands.map(|seq| seq + 1).max(start)
     };
     let mut choice = Choice::default();
@@ -368,6 +391,10 @@ mod tests {
         let c = c.as_str();
         let z = of_subject(d, "vx.z");
         let z = z.as_str();
+        let (w, x) = (of_subject(d, "vx.in.*"), of_subject(d, "vx.in.a"));
+        let (w, x) = (w.as_str(), x.as_str());
+        let (e, g) = (of_subject(d, "vx.b.*"), of_subject(d, "vx.>"));
+        let (e, g) = (e.as_str(), g.as_str());
         // (there, wanted, start) -> (read, made); the stream ends at 90
         type Row<'a> = (&'a str, Vec<(&'a str, &'a [&'a str], u64, u64)>, &'a [&'a str], Option<u64>, Vec<&'a str>, Vec<Make>);
         let rows: Vec<Row> = vec![
@@ -445,6 +472,70 @@ mod tests {
             ("the subject's durable is there", vec![(d, &["vx.a"], 3, 9), (b, &["vx.b"], 7, 9)], &["vx.b"], None, vec![b], vec![]),
             ("back to the first subject", vec![(d, &["vx.a"], 3, 9), (b, &["vx.b"], 7, 9)], &["vx.a"], None, vec![d], vec![]),
             ("its durable removed by hand", vec![(b, &["vx.b"], 7, 9)], &["vx.a", "vx.b"], None, vec![a, b], vec![make(a, "vx.a", Some(8))]),
+            (
+                "widened: from where the narrower one stands",
+                vec![(d, &["vx.in.a"], 3, 9)],
+                &["vx.in.*"],
+                None,
+                vec![w],
+                vec![make(w, "vx.in.*", Some(4))],
+            ),
+            (
+                "widened, with an idle one beside",
+                vec![(d, &["vx.old"], 80, 0), (x, &["vx.in.a"], 3, 9)],
+                &["vx.in.*"],
+                None,
+                vec![w],
+                vec![make(w, "vx.in.*", Some(4))],
+            ),
+            (
+                "narrowed, with an idle one beside",
+                vec![(d, &["vx.old"], 80, 0), (w, &["vx.in.*"], 3, 9)],
+                &["vx.in.a"],
+                None,
+                vec![x],
+                vec![make(x, "vx.in.a", Some(4))],
+            ),
+            (
+                "widened over two: the lowest part",
+                vec![(d, &["vx.in.a"], 30, 9), (b, &["vx.in.b"], 70, 9)],
+                &["vx.in.*"],
+                None,
+                vec![w],
+                vec![make(w, "vx.in.*", Some(31))],
+            ),
+            (
+                "widened over two, one read to the end",
+                vec![(d, &["vx.in.a"], 30, 9), (b, &["vx.in.b"], 70, 0)],
+                &["vx.in.*"],
+                None,
+                vec![w],
+                vec![make(w, "vx.in.*", Some(31))],
+            ),
+            (
+                "two wildcards that cross",
+                vec![(d, &["vx.old"], 80, 0), (a, &["vx.*.a"], 30, 9)],
+                &["vx.b.*"],
+                None,
+                vec![e],
+                vec![make(e, "vx.b.*", Some(31))],
+            ),
+            (
+                "all of the root",
+                vec![(d, &["vx.a"], 30, 9), (b, &["vx.b"], 70, 0)],
+                &["vx.>"],
+                None,
+                vec![g],
+                vec![make(g, "vx.>", Some(31))],
+            ),
+            (
+                "read directly and by a wildcard: the furthest",
+                vec![(d, &["vx.in.a", "vx.z"], 30, 9), (w, &["vx.in.*"], 70, 9)],
+                &["vx.in.a"],
+                None,
+                vec![x],
+                vec![make(x, "vx.in.a", Some(71))],
+            ),
         ];
         for (what, on_the_bus, wanted, start, read, made) in rows {
             let choice = choose(d, &texts(wanted), &there(&on_the_bus), 90, start);
