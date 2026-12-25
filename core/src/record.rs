@@ -1951,18 +1951,24 @@ impl Scrub {
     /// whole with it. In a text read as JSON it always goes with the cut: the
     /// strings of the JSON may split it, and no part would be found.
     fn vault_start_at_end(&self, text: &str) -> usize {
+        self.vault_start_before(text, false)
+    }
+
+    /// The same for a text that goes on `past` its end with an escape that was
+    /// cut (`start_at_end`).
+    fn vault_start_before(&self, text: &str, past: bool) -> usize {
         if !matches!(*self.vault, Vault::Values { .. }) {
             return text.len();
         }
         let start_in = |bytes: &[u8], past| self.start_at_end(bytes, 0, false, past);
         // a cut inside a character left U+FFFD: what is before it may start a value
         let probe = text.trim_end_matches('\u{FFFD}');
-        let mut at = start_in(probe.as_bytes(), false).unwrap_or(text.len());
+        let mut at = start_in(probe.as_bytes(), past).unwrap_or(text.len());
         let views = readings(probe.as_bytes());
         for view in &views {
             // a reading stops at an escape the end of the text leaves open
-            let past = view.spans.last().is_some_and(|span| span.1 < probe.len());
-            if let Some(i) = start_in(&view.bytes, past) {
+            let short = view.spans.last().is_some_and(|span| span.1 < probe.len());
+            if let Some(i) = start_in(&view.bytes, past || short) {
                 at = at.min(view.spans[i].0);
             }
         }
@@ -2261,6 +2267,10 @@ impl Scrub {
             match &content {
                 Some(content) if base64 && self.hides_in_base64(content, true, nest + 1) => json.push_str(MASKED),
                 Some(content) => {
+                    // the escape it stops in is no part of `content`
+                    let rest = text.as_bytes();
+                    let stops = rest.get(w.keep) == Some(&b'\\') && matches!(escape_at(rest, w.keep), Escape::Cut);
+                    let content = if stops { &content[..self.vault_start_before(content, true)] } else { content };
                     let mut read = String::with_capacity(content.len() + 16);
                     self.write_text_as(&mut read, content, true, drop, usize::MAX, nest + 1);
                     json.push_str(&read[1..read.len() - 1]);
@@ -5717,6 +5727,10 @@ mod tests {
         ] {
             assert_eq!(exported.error(error, 1024), shown, "{error}");
         }
+        // a JSON string that stops inside an escape ends in more than its word
+        let value = [r"DOMAIN\made-up-account"];
+        let shown = text(r#"{"note":"the DOMAIN\"#, &value, false);
+        assert!(!shown.contains("DOMAIN"), "{shown}");
         // and where a text was cut inside it
         for (before, shown) in [("may not write", "may not write"), ("sent write-ma", "sent <secret>")] {
             let cut = |start: &str| format!("{start}{CUT_MARK} and more");
