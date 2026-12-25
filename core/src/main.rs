@@ -411,9 +411,9 @@ fn main() {
     while RUNNING.load(Ordering::SeqCst) {
         // once, as soon as the bus says which server it is
         if !server_judged {
-            if let Ok(bus) = bus::connect(&vejas_connector::bus_url!()) {
+            if let Some(version) = bus::server_version(&vejas_connector::bus_url!()) {
                 server_judged = true;
-                if let Some(line) = bus.server_version().and_then(|version| health::server_too_old(&version)) {
+                if let Some(line) = health::server_too_old(&version) {
                     eprintln!("{line}");
                 }
             }

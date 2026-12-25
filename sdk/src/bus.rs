@@ -453,6 +453,22 @@ struct Registry {
     failed: HashMap<String, (Instant, String)>,
 }
 
+/// The shared connections of this process.
+fn buses() -> &'static Mutex<Registry> {
+    static BUSES: OnceLock<Mutex<Registry>> = OnceLock::new();
+    BUSES.get_or_init(Default::default)
+}
+
+/// The version that the server of the shared connection of `url` says now: one
+/// updated behind a running process says its new one. None when there is no
+/// connection yet, while it is down, and while a connect holds the registry. It
+/// connects nothing and waits for nothing.
+pub fn server_version(url: &str) -> Option<String> {
+    let registry = buses().try_lock().ok()?;
+    let link = &registry.open.get(url)?.0.link;
+    Some(link.client.server_info().version).filter(|version| link.up() && !version.is_empty())
+}
+
 /// The `Bus` of `url`, connecting on first use. `url` is what `NATS_URL` holds:
 /// one server or a comma-separated list, with or without a scheme. Once it has
 /// connected, a `Bus` reconnects on its own for as long as the process lives,
@@ -460,9 +476,7 @@ struct Registry {
 /// this answers an error: a unit that starts now backs off and comes back,
 /// as it did when every start dialled its own connection.
 pub fn connect(url: &str) -> Result<Bus, String> {
-    static BUSES: OnceLock<Mutex<Registry>> = OnceLock::new();
-    let mut registry = BUSES
-        .get_or_init(Default::default)
+    let mut registry = buses()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     if let Some(bus) = registry.open.get(url) {
@@ -550,11 +564,6 @@ impl Bus {
             return Ok(());
         }
         wait(self.0.link.barrier())
-    }
-
-    /// The server's version, as it said when the connection opened.
-    pub fn server_version(&self) -> Option<String> {
-        Some(self.0.link.client.server_info().version).filter(|version| !version.is_empty())
     }
 
     /// The connection is up now. A write while it is down waits for it, as
@@ -4223,6 +4232,14 @@ fn base64_with(alphabet: &[u8; 64], bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn asking_which_server_it_is_connects_to_nothing() {
+        // nobody tried this address: a connect would have noted it down
+        let url = "nats://127.0.0.1:9";
+        assert_eq!(server_version(url), None);
+        assert_eq!(away_since(url), None);
+    }
 
     #[test]
     fn a_consumer_made_at_a_start_has_its_floor_below_that_start() {

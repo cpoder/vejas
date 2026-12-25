@@ -214,7 +214,7 @@ pub(crate) fn bus_away() -> Option<u64> {
 pub(crate) fn bus_state() -> Value {
     let url = vejas_connector::bus_url!();
     let away = bus::away_since(&url);
-    let server = bus::connect(&url).ok().and_then(|bus| bus.server_version());
+    let server = bus::server_version(&url);
     json!({"connected": away.is_none(), "since": away, "error": bus::away_because(&url), "server": server})
 }
 
