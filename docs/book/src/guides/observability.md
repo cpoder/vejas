@@ -314,6 +314,14 @@ name: a key worded for people (`Invalid API key: …`), a SQL statement
 (`WITH PASSWORD '…'`), a multipart form field. Keep secrets in
 credential-named fields.
 
+The runtime's log is masked the same way, line by line, and so are the
+`last_error` a dead letter keeps (4 KB at most; its payload stays whole, for
+the replay) and an answer that says an error. What an `api` flow answers with
+`respond` is the flow's and is left as it is. One thing on the log is not the
+runtime's line: what the command of an `exec-stream-source` or an `exec-rpc`
+writes on its standard error goes there as the command writes it. So
+does the message of a panic.
+
 The runtime's other answers about the bus are masked the same way before
 they leave it: the events of Activity and `/events`, dead letters, a unit's
 last error in `/topology`, the events a shadow replay, a time travel or a

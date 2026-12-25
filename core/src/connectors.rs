@@ -37,6 +37,7 @@ pub use vejas_connector::{Config, Ctx, Driver};
 
 // What the rest of the runtime uses.
 pub use audit::{audit_recent, to_audit};
+pub(crate) use audit::masked;
 pub use drivers::{catalog, driver_for, kafka_check_instance};
 pub(crate) use drivers::HttpOutHeaders;
 pub use host::host;
@@ -49,7 +50,7 @@ pub use snapshots::{
     Snapshot,
 };
 pub use vejas_connector::clock::iso8601_utc;
-pub use vejas_connector::dlq::{dlq_unit_token, emit_to_dlq, ensure_dlq_stream, to_dlq, to_dlq_once, Died};
+pub use vejas_connector::dlq::{dlq_unit_token, emit_to_dlq, ensure_dlq_stream, to_dlq_once, Died};
 pub use vejas_connector::pull::{ack_wait, fetch_round, hydrate_recent_with, subject_matches};
 pub use vejas_connector::trace_preview;
 

@@ -4,12 +4,16 @@
 //! An instance never changes what a durable reads. It reads its subjects
 //! through the unit's durables that read them already, and makes one more for
 //! a subject that none reads. So two versions of a unit, which a rolling
-//! deploy runs side by side, each read their own subjects.
+//! deploy runs side by side, each read their own subjects. A durable of
+//! several subjects that another of the unit's consumers passed, and that no
+//! instance reads, is read no more: a version put back reads on.
 //!
 //! A unit's durable is named by the unit (`flow_orders`) and reads what the
 //! unit read when it was made. One more for a subject is named after both:
 //! `flow-orders-<12 hex>`, the hex from the subject ([`of_subject`]).
 
+#[cfg(test)]
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -31,6 +35,10 @@ const MADE_LATELY: Duration = Duration::from_secs(30);
 /// Nothing delivered nor acked for this long, and no pull waiting: no instance
 /// is taken to read the durable.
 const QUIET: Duration = Duration::from_secs(60);
+
+// a test cannot wait a minute
+#[cfg(test)]
+thread_local!(static QUIET_HERE: Cell<Duration> = const { Cell::new(QUIET) });
 
 /// The durable that reads `subject` alone for the unit whose own durable is
 /// `durable`: `flow_orders` gives `flow-orders-` and the low 48 bits of the
@@ -60,8 +68,9 @@ struct There {
     /// The messages it has still to give out, and those it gave and has no
     /// ack of.
     left: u64,
-    /// Whether a pull waits on it.
-    pulled: bool,
+    /// Whether no instance is taken to read it: no pull waits, and it is
+    /// [`quiet`].
+    quiet: bool,
     /// Whether a message was ever asked of it, or it was made long enough ago
     /// for one to have been: one that an instance has just made has nothing
     /// left of a quiet subject, and has read none of it.
@@ -82,7 +91,7 @@ impl There {
             filters: bus::filters_of(&info["config"]),
             floor,
             left: count("num_pending") + count("num_ack_pending"),
-            pulled,
+            quiet: !pulled && quiet(info),
             // an empty pull moves what it delivered to the stream's end, on
             // one server; on a replicated consumer only its age tells
             asked: pulled
@@ -97,7 +106,11 @@ impl There {
 /// Whether nothing was delivered nor acked by the consumer `info` describes
 /// for [`QUIET`].
 fn quiet(info: &Value) -> bool {
-    ["delivered", "ack_floor"].iter().all(|of| bus::age(info, &info[of]["last_active"]).is_none_or(|age| age >= QUIET))
+    #[cfg(test)]
+    let after = QUIET_HERE.get();
+    #[cfg(not(test))]
+    let after = QUIET;
+    ["delivered", "ack_floor"].iter().all(|of| bus::age(info, &info[of]["last_active"]).is_none_or(|age| age >= after))
 }
 
 /// How far a consumer read what it reads: all of it, or up to a sequence.
@@ -149,10 +162,22 @@ struct Choice {
 /// stream's end, `last_seq`, another to its ack floor. And no earlier than
 /// `start`. A unit that has none gets one, its own durable, which reads all of
 /// `wanted` from `start`.
+///
+/// Its own durable is read for the subjects it has when the version wants them
+/// all, unless both hold: another consumer of the unit read one of them further,
+/// and no instance reads it. Then each of them has a consumer of its own.
 fn choose(durable: &str, wanted: &[String], there: &BTreeMap<String, There>, last_seq: u64, start: Option<u64>) -> Choice {
-    let own = there.get(durable).filter(|own| !own.filters.is_empty() && own.filters.iter().all(|f| wanted.contains(f)));
+    let read = |c: &There| if c.asked && c.left == 0 { ReadTo::End } else { ReadTo::Seq(c.floor) };
+    let passed = |own: &There| {
+        let further = |subject: &String| {
+            let others = there.iter().filter(|(name, _)| *name != durable).map(|(_, c)| c);
+            // a consumer of a part of a wildcard cannot take its place
+            others.filter(|c| c.filters.iter().any(|f| subject::covers(f, subject))).any(|c| read(c) > read(own))
+        };
+        own.quiet && own.filters.len() > 1 && own.filters.iter().any(further)
+    };
+    let own = there.get(durable).filter(|own| !own.filters.is_empty() && own.filters.iter().all(|f| wanted.contains(f)) && !passed(own));
     let from = |subject: &String| {
-        let read = |c: &There| if c.asked && c.left == 0 { ReadTo::End } else { ReadTo::Seq(c.floor) };
         let of_subject = read_to(subject, there.values().map(|c| (c.filters.as_slice(), read(c))));
         let stands = of_subject.or_else(|| there.values().map(read).max()).map(|read| match read {
             ReadTo::End => last_seq,
@@ -215,13 +240,30 @@ pub fn shared(
         };
         Ok(())
     };
+    // the unit's own durable and those of a subject, as far as they can be listed
+    let names = || -> Result<BTreeSet<String>, String> {
+        Ok(match js.consumer_names(stream)? {
+            Some(all) => all.into_iter().filter(|name| name == durable || is_of_subject(durable, name)).collect(),
+            None => {
+                say_refused(unit, stream);
+                wanted.iter().map(|subject| of_subject(durable, subject)).chain([durable.to_string()]).collect()
+            }
+        })
+    };
     // another instance can make a consumer between the question and the answer
     let mut refused = String::new();
     for _ in 0..3 {
         let mut there = BTreeMap::new();
         ask(&mut there, durable)?;
+        // whether a durable of several subjects is read depends on the others
+        let several = there.get(durable).is_some_and(|own| own.filters.len() > 1);
+        if several {
+            for name in names()?.iter().filter(|name| *name != durable) {
+                ask(&mut there, name)?;
+            }
+        }
         let mut choice = choose(durable, wanted, &there, 0, None);
-        if !choice.make.is_empty() {
+        if !several && !choice.make.is_empty() {
             for subject in choice.make.iter().flat_map(|make| &make.subjects) {
                 ask(&mut there, &of_subject(durable, subject))?;
             }
@@ -230,12 +272,8 @@ pub fn shared(
         if !choice.make.is_empty() {
             // the stream first: what comes after it is still to be read
             let last_seq = js.stream_state(stream)?.last_seq;
-            let mut names: BTreeSet<String> = [durable.to_string()].into();
-            names.extend(wanted.iter().map(|subject| of_subject(durable, subject)));
-            match js.consumer_names(stream)? {
-                Some(all) => names.extend(all.into_iter().filter(|name| is_of_subject(durable, name))),
-                None => say_refused(unit, stream),
-            }
+            let names = names()?;
+            there.clear();
             for name in &names {
                 ask(&mut there, name)?;
             }
@@ -336,8 +374,9 @@ fn say_left(js: &JetStream, stream: &str, unit: &str, durable: &str, wanted: &[S
     for name in all.iter().filter(|name| (*name == durable || is_of_subject(durable, name)) && !read.contains(name)) {
         let Ok(Some(info)) = js.consumer_info_if_any(stream, name) else { continue };
         let there = There::of(&info);
-        let not_read: Vec<&str> = there.filters.iter().filter(|f| !wanted.contains(f)).map(String::as_str).collect();
-        if there.pulled || not_read.is_empty() || !quiet(&info) {
+        // the unit's own durable, when it is left, is left for all its subjects
+        let not_read: Vec<&str> = there.filters.iter().filter(|f| name == durable || !wanted.contains(f)).map(String::as_str).collect();
+        if not_read.is_empty() || !there.quiet {
             continue;
         }
         let left = match there.left {
@@ -366,7 +405,7 @@ mod tests {
                 let filters = filters.iter().map(|f| f.to_string()).collect();
                 let asked = *left != NEVER_ASKED;
                 let left = if asked { *left } else { 0 };
-                (name.to_string(), There { filters, floor: *floor, left, pulled: false, asked, config: Value::Null })
+                (name.to_string(), There { filters, floor: *floor, left, quiet: true, asked, config: Value::Null })
             })
             .collect()
     }
@@ -596,5 +635,87 @@ mod tests {
             let choice = choose(d, &texts(wanted), &there(&on_the_bus), 90, start);
             assert_eq!(choice, Choice { read: texts(&read), make: made }, "{what}");
         }
+    }
+
+    #[test]
+    fn a_durable_of_several_subjects_that_was_passed_and_is_not_read_is_read_no_more() {
+        let d = "flow_u";
+        let (a, b) = (of_subject(d, "vx.a"), of_subject(d, "vx.b"));
+        let (a, b) = (a.as_str(), b.as_str());
+        let both: &[&str] = &["vx.a", "vx.b"];
+        let own = (d, both, 100, 9);
+        let ahead = (a, &both[..1], 500, 9);
+        let switched = || (vec![a, b], vec![make(b, "vx.b", Some(101))]);
+        let kept = || (vec![d], vec![]);
+        type Row<'a> = (&'a str, Vec<(&'a str, &'a [&'a str], u64, u64)>, bool, (Vec<&'a str>, Vec<Make>));
+        let rows: Vec<Row> = vec![
+            ("another read a subject further", vec![own, ahead], true, switched()),
+            ("an instance reads it", vec![own, ahead], false, kept()),
+            ("as far is not further", vec![own, (a, &both[..1], 100, 9)], true, kept()),
+            ("nor is less far", vec![own, (a, &both[..1], 50, 9)], true, kept()),
+            ("both at the end", vec![(d, both, 100, 0), (a, &both[..1], 500, 0)], true, kept()),
+            ("it is at the end", vec![(d, both, 100, 0), ahead], true, kept()),
+            ("another at the end, it is not", vec![own, (a, &both[..1], 100, 0)], true, switched()),
+            ("a consumer just made read nothing", vec![own, (a, &both[..1], 0, NEVER_ASKED)], true, kept()),
+            ("once it was left", vec![own, ahead, (b, &both[1..], 100, 9)], true, (vec![a, b], vec![])),
+        ];
+        for (what, on_the_bus, quiet, (read, made)) in rows {
+            let mut there = there(&on_the_bus);
+            there.get_mut(d).unwrap().quiet = quiet;
+            let choice = choose(d, &texts(both), &there, 600, None);
+            assert_eq!(choice, Choice { read: texts(&read), make: made }, "{what}");
+        }
+        let one = there(&[(d, &both[..1], 100, 9), (a, &both[..1], 500, 9)]);
+        let as_one = Choice { read: texts(&[d, b]), make: vec![make(b, "vx.b", Some(501))] };
+        assert_eq!(choose(d, &texts(both), &one, 600, None), as_one, "a durable of one subject");
+        let wide = there(&[(d, &["vx.*", "vy"], 100, 9), (a, &["vx.a"], 500, 9)]);
+        let as_wide = Choice { read: texts(&[d]), make: vec![] };
+        assert_eq!(choose(d, &texts(&["vx.*", "vy"]), &wide, 600, None), as_wide, "a part of a wildcard was read further");
+    }
+
+    #[test]
+    #[ignore]
+    fn consumer_of_a_version_put_back_reads_on_where_the_other_one_stopped() {
+        let server = bus::live::Server::start();
+        let js = bus::connect(&server.url()).unwrap().jetstream();
+        js.add_stream(&bus::StreamConfig { name: "T".into(), subjects: vec!["t.>".into()], ..Default::default() }).unwrap();
+        let (d, ab, a) = ("flow_u", texts(&["t.a", "t.b"]), texts(&["t.a"]));
+        let reads = |wanted: &[String]| shared(&js, "T", "u", d, wanted, Duration::ZERO, None, &|| Ok(None)).unwrap();
+        let publish = |n: &str| {
+            for subject in ["t.a", "t.b"] {
+                js.publish(subject, format!("{subject} {n}")).unwrap();
+            }
+        };
+        let take = |names: &[String]| {
+            let mut taken = Vec::new();
+            for name in names {
+                let puller = js.pull_durable("T", name, None).unwrap();
+                loop {
+                    let round: Vec<_> = puller.round_within(10, Duration::from_millis(300)).unwrap().collect();
+                    if round.is_empty() {
+                        break;
+                    }
+                    for message in round {
+                        message.ack().unwrap();
+                        taken.push(String::from_utf8_lossy(&message.data).into_owned());
+                    }
+                }
+            }
+            taken
+        };
+        publish("1");
+        assert_eq!(take(&reads(&ab)), ["t.a 1", "t.b 1"]);
+        let alone = reads(&a);
+        publish("2");
+        assert_eq!(take(&alone), ["t.a 2"]);
+        assert_eq!(reads(&ab), [d], "as long as an instance may read it");
+        QUIET_HERE.set(Duration::from_secs(1));
+        std::thread::sleep(Duration::from_millis(1500));
+        let back = reads(&ab);
+        assert_eq!(back, [of_subject(d, "t.a"), of_subject(d, "t.b")]);
+        assert_eq!(take(&back), ["t.b 2"]);
+        publish("3");
+        assert_eq!(reads(&ab), back);
+        assert_eq!(take(&back), ["t.a 3", "t.b 3"]);
     }
 }

@@ -201,15 +201,6 @@ fn unkept_letter(
     })
 }
 
-/// What a letter keeps of its error, in bytes.
-const LAST_ERROR: usize = 4096;
-
-fn cut_error(letter: &mut Value) {
-    let Some(error) = letter["last_error"].as_str().filter(|error| error.len() > LAST_ERROR) else { return };
-    let cut = format!("{}…", &error[..floor(error, LAST_ERROR - '…'.len_utf8())]);
-    letter["last_error"] = cut.into();
-}
-
 /// The text a letter keeps beside its bytes when both do not fit.
 const BEGINNING: usize = 1024;
 
@@ -219,6 +210,20 @@ fn floor(text: &str, mut at: usize) -> usize {
         at -= 1;
     }
     at
+}
+
+/// What a letter keeps of its error, in bytes.
+const LAST_ERROR: usize = 4096;
+
+/// An error as a letter keeps it: masked as the log is, and bounded. The
+/// payload beside it stays whole, for the replay.
+fn kept_error(error: &str) -> String {
+    let mut error = crate::said::masked(error).into_owned();
+    if error.len() > LAST_ERROR {
+        error.truncate(floor(&error, LAST_ERROR - '…'.len_utf8()));
+        error.push('…');
+    }
+    error
 }
 
 /// A letter and its JSON within `limit` bytes. Bytes that are no text are
@@ -267,7 +272,7 @@ fn fitted(mut letter: Value, limit: usize) -> Result<(Value, Vec<u8>), String> {
 #[allow(clippy::too_many_arguments)]
 fn park(
     js: &bus::JetStream,
-    letter: Value,
+    mut letter: Value,
     unit: &str,
     subject: &str,
     attempts: i64,
@@ -275,10 +280,11 @@ fn park(
     trace: Option<&trace::Context>,
     id: Option<&str>,
 ) -> Result<bool, String> {
+    if let Some(Value::String(error)) = letter.get_mut("last_error") {
+        *error = kept_error(error);
+    }
     let headers = Envelope { id: id.map(str::to_string), ..Envelope::default() };
     let limit = js.room(&headers);
-    let mut letter = letter;
-    cut_error(&mut letter);
     let (mut letter, mut body) = fitted(letter, limit)?;
     if let Some(t) = trace {
         for (name, value) in [("traceparent", Some(t.traceparent())), ("tracestate", t.state.clone())] {
@@ -453,17 +459,6 @@ mod tests {
     }
 
     #[test]
-    fn a_letter_keeps_the_start_of_a_long_error() {
-        let mut letter = serde_json::json!({"last_error": "é".repeat(4000)});
-        cut_error(&mut letter);
-        let kept = letter["last_error"].as_str().unwrap();
-        assert!(kept.len() <= LAST_ERROR && kept.ends_with("é…"), "{}", kept.len());
-        let mut letter = serde_json::json!({"last_error": "short"});
-        cut_error(&mut letter);
-        assert_eq!(letter["last_error"], "short");
-    }
-
-    #[test]
     fn a_payload_that_is_no_text_is_kept_whole_while_it_fits() {
         let bytes = [b'M', 0xfc, b'l', b'l'].repeat(1000);
         let none = Envelope::default();
@@ -561,6 +556,13 @@ mod tests {
         assert_eq!(due.len(), 1);
         assert_eq!(due[0].0["unit"], "flow:b");
         assert_eq!(take_due_dlq_events(&mut pending, 1001, 0).len(), 1, "gap 0 lets flow:a through");
+    }
+
+    #[test]
+    fn a_letters_error_is_bounded() {
+        assert_eq!(kept_error("boom"), "boom");
+        let kept = kept_error(&"é".repeat(LAST_ERROR));
+        assert!(kept.len() <= LAST_ERROR && kept.ends_with("é…"), "{}", kept.len());
     }
 
     #[test]

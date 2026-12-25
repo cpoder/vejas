@@ -99,9 +99,9 @@ pub fn fetch_round(sub: &bus::Puller) -> Result<Vec<bus::Message>, String> {
 /// is untouched and the bus is not consumed. Returns (subject, event) newest
 /// last, at most `n`.
 ///
-/// To bound work on a large stream, it starts a window before the stream's last
-/// sequence rather than from the beginning: at most `window` messages are
-/// scanned, of which the last `n` matching `subject` are kept.
+/// They are found however many messages of other subjects came after them:
+/// the server says how many of `subject` there are from a start ([`Back`]),
+/// and those are read.
 pub fn hydrate_recent(
     js: &bus::JetStream,
     stream: &str,
@@ -122,32 +122,35 @@ pub fn hydrate_recent_with<T>(
     read: impl Fn(&[u8], &crate::envelope::Envelope) -> Option<T>,
 ) -> Result<Vec<(u64, String, T)>, String> {
     let n = n.clamp(1, 5000);
-    let last = js.stream_state(stream).map(|state| state.last_seq).unwrap_or(0);
-    if last == 0 {
+    // a stream that is not there holds nothing; a bus that does not answer is
+    // an error, not nothing
+    let Some(state) = js.stream_state_if_any(stream)? else { return Ok(Vec::new()) };
+    if state.last_seq == 0 {
         return Ok(Vec::new()); // empty stream: nothing persisted yet
     }
-    // Over-scan so we still find n matching events when other subjects interleave,
-    // but keep it bounded (an operator action, not the hot path).
-    let window = (n as u64).saturating_mul(8).clamp(256, 200_000);
-    let start = last.saturating_sub(window).max(1);
-    // A cursor that takes no acks: the consumer is ephemeral and discarded, so
-    // nothing redelivers to the flow and nothing is consumed off the stream.
-    let cfg = bus::EphemeralConfig {
-        filter: subject,
-        start_seq: Some(start),
-        // auto-reap the ephemeral consumer shortly after we stop pulling
-        inactive_threshold: Duration::from_secs(30),
-    };
-    let sub = js.pull_ephemeral(stream, &cfg)?;
-    let mut ring: std::collections::VecDeque<(u64, String, T)> = std::collections::VecDeque::with_capacity(n);
-    let mut scanned = 0u64;
-    loop {
-        let batch = fetch_round(&sub)?;
-        if batch.is_empty() {
-            break; // no_wait + fully-persisted stream: empty means exhausted
+    let mut back = Back::new(n as u64, state.first_seq, state.last_seq);
+    let mut start = back.start();
+    let sub = loop {
+        // A cursor that takes no acks: the consumer is ephemeral and discarded,
+        // so nothing redelivers to the flow and nothing is consumed off the stream.
+        let cfg = bus::EphemeralConfig {
+            filter: subject,
+            start_seq: Some(start),
+            // auto-reap the ephemeral consumer shortly after we stop pulling
+            inactive_threshold: Duration::from_secs(30),
+        };
+        let sub = js.pull_ephemeral(stream, &cfg)?;
+        match back.next(start, sub.pending()) {
+            Some(other) => start = other,
+            None => break sub,
         }
-        for m in &batch {
-            scanned += 1;
+    };
+    let mut ring: std::collections::VecDeque<(u64, String, T)> = std::collections::VecDeque::with_capacity(n);
+    let mut left = sub.pending();
+    while left > 0 {
+        let mut got = 0;
+        for m in sub.round_of(left.min(bus::PULL_BATCH as u64) as usize)? {
+            got += 1;
             // a dead letter's replay: a copy of an event the stream holds already
             if m.replay_for().is_some() {
                 continue;
@@ -162,11 +165,65 @@ pub fn hydrate_recent_with<T>(
                 }
             }
         }
-        if scanned >= window {
-            break; // safety bound hit
+        if got == 0 {
+            break; // the stream no longer holds what it counted
         }
+        left = left.saturating_sub(got);
     }
     Ok(ring.into_iter().collect())
+}
+
+/// The search for the sequence from which the last `n` messages of a filter
+/// are read. It starts a short way before the stream's end, goes back eight
+/// times as far while fewer than `n` are counted from there, then halves the
+/// way while more than `4 n` are, so that what is read stays small.
+struct Back {
+    n: u64,
+    first: u64,
+    last: u64,
+    /// The nearest start tried that had too few, and that had too many.
+    short: Option<u64>,
+    long: Option<u64>,
+    halved: u8,
+}
+
+impl Back {
+    const HALVINGS: u8 = 20;
+
+    fn new(n: u64, first: u64, last: u64) -> Self {
+        Back { n, first: first.max(1), last, short: None, long: None, halved: 0 }
+    }
+
+    fn start(&self) -> u64 {
+        self.last.saturating_sub((self.n * 8).max(256)).max(self.first)
+    }
+
+    /// The start to count from after `start`, where `count` messages were;
+    /// None to read from `start`.
+    fn next(&mut self, start: u64, count: u64) -> Option<u64> {
+        if count < self.n {
+            if start <= self.first {
+                return None;
+            }
+            self.short = Some(start);
+            match self.long {
+                None => Some(self.last.saturating_sub((self.last - start).max(1).saturating_mul(8)).max(self.first)),
+                // back to the one with too many when nothing is between
+                Some(long) => self.halfway(long, start).or((long != start).then_some(long)),
+            }
+        } else {
+            let short = self.short.filter(|_| count > 4 * self.n)?;
+            self.long = Some(start);
+            self.halfway(start, short)
+        }
+    }
+
+    fn halfway(&mut self, long: u64, short: u64) -> Option<u64> {
+        (self.halved < Self::HALVINGS && short.saturating_sub(long) > 1).then(|| {
+            self.halved += 1;
+            long + (short - long) / 2
+        })
+    }
 }
 
 /// NATS subject matching: `*` stands for one token, `>` for the rest (at least one).
@@ -301,6 +358,72 @@ mod tests {
             lat
         );
         let _ = js.delete_stream(&stream);
+    }
+
+    /// Where the search ends over a stream that holds the filter's messages
+    /// at `at`, and how many starts it counted from.
+    fn read_from(n: u64, first: u64, last: u64, at: &dyn Fn(u64) -> bool) -> (u64, u64, usize) {
+        let mut back = Back::new(n, first, last);
+        let mut start = back.start();
+        for tried in 1..100 {
+            let count = (start..=last).filter(|seq| at(*seq)).count() as u64;
+            match back.next(start, count) {
+                Some(other) => start = other,
+                None => return (start, count, tried),
+            }
+        }
+        panic!("the search does not end");
+    }
+
+    #[test]
+    fn the_start_of_the_last_messages_of_a_filter() {
+        // all of them near the end: the first start
+        assert_eq!(read_from(5, 1, 10_000, &|_| true), (9_744, 257, 1));
+        // three at the start, behind 20,000 of another: back to the first
+        assert_eq!(read_from(500, 1, 20_003, &|seq| seq <= 3), (1, 3, 2));
+        // none at all
+        assert_eq!(read_from(5, 1, 100_000, &|_| false).1, 0);
+        // far behind, and many: halved until no more than 4 n are read
+        let (start, count, tried) = read_from(5, 1, 100_000, &|seq| seq <= 3_000);
+        assert!((5..=20).contains(&count) && start > 2_900 && tried < 25, "{start} {count} {tried}");
+        // the whole of them in a few sequences: one with too many, one with none
+        let (_, count, _) = read_from(5, 1, 100_000, &|seq| (3_000..3_100).contains(&seq));
+        assert!((5..=20).contains(&count), "{count}");
+        // what the stream dropped is not looked for
+        assert_eq!(read_from(5, 90_000, 100_000, &|seq| seq == 90_001), (90_000, 1, 3));
+    }
+
+    /// Needs `nats-server`.
+    #[test]
+    #[ignore]
+    fn the_last_records_are_found_behind_any_number_of_others() {
+        let server = bus::live::Server::start();
+        let js = bus::connect(&server.url()).expect("connect").jetstream();
+        js.add_stream(&bus::StreamConfig {
+            name: "BEHIND".into(),
+            subjects: vec!["behind.>".into()],
+            ..Default::default()
+        })
+        .expect("add_stream");
+        let publish = |subject: &str, value: u32| js.publish(subject, value.to_string().as_bytes()).expect("publish");
+        for value in 0..3 {
+            publish("behind.few", value);
+        }
+        for value in 0..300 {
+            publish("behind.many", value);
+        }
+        for value in 0..20_000 {
+            publish("behind.other", value);
+        }
+        let values = |subject: &str, n: usize| {
+            let t = Instant::now();
+            let got = hydrate_recent(&js, "BEHIND", subject, n).expect("hydrate");
+            assert!(t.elapsed() < Duration::from_secs(1), "{subject}: {:?}", t.elapsed());
+            got.into_iter().map(|(_, _, value)| value.as_u64().unwrap()).collect::<Vec<_>>()
+        };
+        assert_eq!(values("behind.few", 500), [0, 1, 2]);
+        assert_eq!(values("behind.many", 5), [295, 296, 297, 298, 299]);
+        assert!(values("behind.none", 5).is_empty());
     }
 
     #[test]

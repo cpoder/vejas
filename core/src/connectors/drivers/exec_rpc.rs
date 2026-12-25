@@ -17,7 +17,7 @@ use serde::de::IgnoredAny;
 use serde_json::{json, Value};
 
 use crate::bus;
-use crate::connectors::drivers::exec::excerpt;
+use crate::connectors::drivers::exec::{excerpt, named};
 use crate::connectors::drivers::lines::{Cutter, Line};
 use crate::connectors::process::{shell, Group};
 use crate::connectors::{Ctx, Driver};
@@ -514,7 +514,7 @@ impl Driver for ExecRpc {
         let most = nc.jetstream().max_payload();
 
         let Some(program) = started(ctx, &settings, settings.ready, most)? else { return Ok(()) };
-        eprintln!("[{}] exec-rpc: `{}` serving {subject}", ctx.name, settings.cmd);
+        eprintln!("[{}] exec-rpc: {} serving {subject}", ctx.name, named(&settings.cmd));
 
         // Queue group (not a plain subscribe) so N clustered instances share the
         // requests — exactly one answers each, load-balanced (ADR-0020). Each
