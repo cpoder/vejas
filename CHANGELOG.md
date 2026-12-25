@@ -736,6 +736,11 @@ the demo, of the book and of the e2e suites give the results they gave.
 - **A `TIME_FIELD` number below 100000000000 is named on the hop**, which
   says the date it gives read as milliseconds: a time written in seconds
   reads as January 1970.
+- **A request for messages brings 64 messages or 4 MiB at most**, a larger
+  message by itself, so that units that read large messages at once stay
+  within what the bus server may have on the way to a connection
+  (`max_pending`). A shadow replay and a time travel compare every event they
+  counted, also when the connection closes meanwhile, or end with an error.
 - **A unit has one request for messages on the bus at a time**, and a flow that
   calls no system a second one, for the round after (ADR-0035, amendment of
   2026-12-24). That holds when the bus stalls too: as it goes on, a sink, a

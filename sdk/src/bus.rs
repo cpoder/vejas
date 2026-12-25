@@ -1718,6 +1718,13 @@ fn parse_ack_subject(reply: &str) -> Option<Delivery> {
 /// Messages asked for in one pull request.
 pub const PULL_BATCH: usize = 64;
 
+/// Bytes that a pull request for several messages brings at most: what the
+/// server has on the way to a connection is bounded too (`max_pending`, 64 MiB
+/// unless it is set), and past it the server closes the connection, which
+/// every unit shares. So it also bounds what a unit holds of large messages.
+/// A message larger than this is asked for by itself.
+pub(crate) const PULL_BYTES: usize = 4 << 20;
+
 /// The idle poll window (`expires`). One outstanding pull covers this whole span,
 /// so a message arriving any time inside it is delivered at once: there is NO gap
 /// between rounds where a message would sit unpolled. It is therefore two things
@@ -1737,7 +1744,7 @@ pub(crate) const PULL_EXPIRES_MS: u64 = 500;
 /// stopped flow's thread stayed in `recv()`, reported "running", and processed
 /// one more message before dying, the zombie-consumer trap caught while
 /// rehearsing the demo.)
-const PULL_REQUEST: &[u8] = b"{\"batch\":64,\"expires\":500000000,\"no_wait\":true}";
+const PULL_REQUEST: &[u8] = b"{\"batch\":64,\"expires\":500000000,\"no_wait\":true,\"max_bytes\":4194304}";
 
 /// The pull request for `batch` messages, the window and the wait of
 /// [`PULL_REQUEST`].
@@ -1746,9 +1753,10 @@ fn pull_request(batch: usize) -> String {
 }
 
 /// The pull request for `batch` messages that the server holds `expires` at
-/// most while it has none.
+/// most while it has none. One for a single message takes it whatever its size.
 fn pull_request_within(batch: usize, expires: Duration) -> String {
-    format!("{{\"batch\":{batch},\"expires\":{},\"no_wait\":true}}", expires.as_nanos())
+    let most = if batch > 1 { format!(",\"max_bytes\":{PULL_BYTES}") } else { String::new() };
+    format!("{{\"batch\":{batch},\"expires\":{},\"no_wait\":true{most}}}", expires.as_nanos())
 }
 
 /// Client-side backstop, comfortably past the server's `expires`, so that the
@@ -1890,10 +1898,18 @@ impl Puller {
             let batch = batch.min(last.left);
             return Ok(Round { puller: self, number: last.number, at: last.at, taken: 0, batch, wait_most, sent: true });
         }
-        let number = last.number + 1;
         // the last one was taken for lost, on a connection that stands
         let late = last.left > 0 && last.number > self.ended.get() && on == Some(last.epoch);
         let at = if late { last.at } else { Moment::now() };
+        let number = self.ask(batch, body, on, at)?;
+        Ok(Round { puller: self, number, at, taken: 0, batch, wait_most, sent: on.is_some() })
+    }
+
+    /// Send a pull request for `batch` messages behind the last one, on the
+    /// connection `on` when there is one: its number, now the last.
+    fn ask(&self, batch: usize, body: Bytes, on: Option<u64>, at: Moment) -> Result<u64, String> {
+        let last = self.asked.get();
+        let number = last.number + 1;
         if on.is_some() {
             let answers = Subject::from(format!("{}.{number}", self.inbox));
             let request = self.link.client.publish_with_reply(self.next.clone(), answers, body);
@@ -1906,7 +1922,7 @@ impl Puller {
             epoch: on.unwrap_or(last.epoch),
             over: Instant::now() + PULL_LOST,
         });
-        Ok(Round { puller: self, number, at, taken: 0, batch, wait_most, sent: on.is_some() })
+        Ok(number)
     }
 
     /// Why no message comes, when the server refuses this user the pulls:
@@ -2011,8 +2027,8 @@ impl Round<'_> {
                 }
                 // the last request is over: the ones before it are too, and
                 // nothing comes behind the server's word
-                Pulled::Over if number_of(&message.subject) == Some(puller.asked.get().number) => break,
-                Pulled::Nothing | Pulled::NoOne | Pulled::Over => {}
+                Pulled::Over | Pulled::Larger if number_of(&message.subject) == Some(puller.asked.get().number) => break,
+                Pulled::Nothing | Pulled::NoOne | Pulled::Over | Pulled::Larger => {}
             }
         }
         puller.ended.set(puller.asked.get().number);
@@ -2026,7 +2042,7 @@ impl Iterator for Round<'_> {
 
     fn next(&mut self) -> Option<Message> {
         let puller = self.puller;
-        let deadline = Instant::now() + self.wait_most;
+        let mut deadline = Instant::now() + self.wait_most;
         while self.taken < self.batch && puller.ended.get() < self.number {
             let Some(message) = puller.receive(deadline) else {
                 if self.sent {
@@ -2035,7 +2051,8 @@ impl Iterator for Round<'_> {
                 return None;
             };
             let asked = puller.asked.get();
-            match classify(&message) {
+            let pulled = classify(&message);
+            match pulled {
                 Pulled::Message => {
                     puller.answered.set(true);
                     // a pull the server took: a refusal of before is over
@@ -2051,10 +2068,18 @@ impl Iterator for Round<'_> {
                 }
                 Pulled::Nothing => puller.answered.set(true),
                 Pulled::NoOne => puller.asked.set(Asked { left: 0, ..asked }),
-                Pulled::Over => {
+                Pulled::Over | Pulled::Larger => {
                     puller.answered.set(true);
                     let ends = number_of(&message.subject).unwrap_or(self.number);
                     puller.ended.set(puller.ended.get().max(ends));
+                    // nothing came before it: the message at hand is this round
+                    if matches!(pulled, Pulled::Larger) && ends == self.number && self.taken == 0 {
+                        let on = puller.link.up().then(|| puller.link.epoch());
+                        self.at = Moment::now();
+                        self.number = puller.ask(1, pull_request(1).into(), on, self.at).ok()?;
+                        (self.batch, self.sent) = (1, on.is_some());
+                        deadline = Instant::now() + PULL_WAIT;
+                    }
                 }
                 Pulled::Gone(why) => {
                     *puller.fault.borrow_mut() = Some(why);
@@ -2072,6 +2097,9 @@ enum Pulled {
     Nothing,
     /// 408, or a 409 that leaves the consumer standing: this round is over.
     Over,
+    /// A 409: over too, before a message that is larger than what the request
+    /// may still bring ([`PULL_BYTES`]).
+    Larger,
     /// 503: no one took the pull. The consumer may be gone, or not there yet:
     /// the round waits as for no answer, and then the server is asked.
     NoOne,
@@ -2104,6 +2132,7 @@ fn classify(message: &async_nats::Message) -> Pulled {
         None | Some(StatusCode::OK) => Pulled::Message,
         Some(StatusCode::NOT_FOUND) => Pulled::Nothing,
         Some(StatusCode::TIMEOUT) => Pulled::Over,
+        Some(StatusCode::REQUEST_TERMINATED) if description.contains("MaxBytes") => Pulled::Larger,
         Some(StatusCode::REQUEST_TERMINATED) if !description.contains("Deleted") => Pulled::Over,
         Some(StatusCode::NO_RESPONDERS) => Pulled::NoOne,
         Some(status) => Pulled::Gone(format!("consumer gone: {status} {description}")),
@@ -4682,6 +4711,40 @@ pub(crate) mod live {
             seen.push(String::from_utf8_lossy(&message.data).into_owned());
         }
         assert_eq!(seen, ["kept", "after"]);
+    }
+
+    // A round brings no more bytes than the connection can carry beside what
+    // the other units ask for, and a message larger than that comes by itself,
+    // in its place, also when the next round is asked for ahead.
+    #[test]
+    #[ignore]
+    fn a_round_is_bounded_in_bytes_and_a_larger_message_comes_alone() {
+        let conf = std::env::temp_dir().join(format!("vejas-large-{}.conf", std::process::id()));
+        std::fs::write(&conf, "max_payload: 8MB\n").unwrap();
+        let server = Server::start_with(&["-c", conf.to_str().unwrap()]);
+        let js = connect(&server.url()).unwrap().jetstream();
+        js.add_stream(&StreamConfig { name: "LARGE".into(), subjects: vec!["t.>".into()], ..Default::default() }).unwrap();
+        let sizes = [900_000, 900_000, 6 << 20, 7 << 20, 10, 900_000, 900_000, 900_000, 900_000, 900_000, 5 << 20, 20, 30];
+        for size in sizes {
+            js.publish("t.in", vec![b'x'; size]).unwrap();
+        }
+        js.create_pull_consumer("LARGE", "reads", &["t.in".to_string()], Duration::from_secs(30), None).unwrap();
+        let sub = js.pull_durable("LARGE", "reads", Some("t.in")).unwrap();
+        let (mut rounds, mut round) = (Vec::new(), sub.round().unwrap());
+        while rounds.iter().map(Vec::len).sum::<usize>() < sizes.len() && rounds.len() < 30 {
+            let ahead = sub.ahead().unwrap();
+            let read: Vec<usize> = round.map(|msg| {
+                msg.ack().unwrap();
+                msg.data.len()
+            }).collect();
+            rounds.push(read);
+            round = ahead;
+        }
+        assert_eq!(rounds.concat(), sizes, "each once, in order: {rounds:?}");
+        for read in &rounds {
+            assert!(read.len() < 2 || read.iter().sum::<usize>() <= PULL_BYTES, "{rounds:?}");
+        }
+        let _ = std::fs::remove_file(&conf);
     }
 
     /// A relay to the server on `port` that holds each thing the server says
