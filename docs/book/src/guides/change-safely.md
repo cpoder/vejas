@@ -30,6 +30,11 @@ an audit entry — no process restart.
   forward-only, audited promote back to the value the literal held before
   its last change. History is never rewritten.
 
+The audit record goes through the masks: a value that reads as a credential
+is not kept in it, and a rollback to such a value writes nothing and asks you
+to set it by hand. The record names in `masked` which of `before` and `after`
+were not kept.
+
 ## Bigger changes: time-travel and canary
 
 For a change that touches a whole *version* of a flow (not one literal),

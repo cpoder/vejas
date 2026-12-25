@@ -113,7 +113,7 @@ pub(crate) fn as_shown_with(mut v: Value, scrub: &record::Shown) -> Value {
                         // the call a shown run could not make, with its arguments
                         ("error" | "last_error" | "detail" | "not_recorded", Value::String(s)) => *s = scrub.error(s),
                         // where it went: a subject can carry a value of the event
-                        ("subject" | "original_subject", Value::String(s)) => *s = scrub.text(s, false),
+                        ("subject" | "original_subject", Value::String(s)) => *s = scrub.name(s),
                         // the caller's own words about its trace, a header
                         ("tracestate", Value::String(s)) => *s = if public::on() { String::new() } else { scrub.text(s, false) },
                         // what went through: a dead letter's payload, as the
@@ -137,7 +137,7 @@ pub(crate) fn as_shown_with(mut v: Value, scrub: &record::Shown) -> Value {
                         ("emits", Value::Array(emits)) => {
                             for e in emits {
                                 match e {
-                                    Value::String(subject) => *subject = scrub.text(subject, false),
+                                    Value::String(subject) => *subject = scrub.name(subject),
                                     e => walk(e, scrub),
                                 }
                             }

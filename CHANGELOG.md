@@ -390,6 +390,53 @@ the demo, of the book and of the e2e suites give the results they gave.
   another root sets `VEJAS_SUBJECT_ROOT` for `vjs-check` and `vpl-check`.
 - `vjs-check` and the unit's log warn of an `emit` that the flow's own
   `source` matches.
+- **Breaking: VejasScript refuses what it would read in part.** A flow, a
+  service or a connector manifest with one of these does not load, and the
+  error names the line and what to write:
+  - something after the value of an f-string's hole: `{total:.2f}`,
+    `{first last}`, `{a if b else c}`;
+  - a letter or `_` that touches a number: `1_000` is written `1000`, and
+    `5m` or `10ms` as a text (`"5m"`);
+  - two items of a list, a document or the arguments of a function or of an
+    `invoke` with no comma between them (in a list and a document a line break
+    does);
+  - a function given more or fewer arguments than it takes: `upper(a, b)`;
+  - an argument given twice to an `invoke`, or one named `event`: write
+    `order: event`;
+  - `??` with a comparison or arithmetic on its right, or a comparison on its
+    left, without parentheses: write `(a ?? 0) > 5` or `a ?? (0 > 5)`;
+  - two comparisons in a row: write `0 < x and x < 10`, or put the first in
+    parentheses, `(x in LIST) == false`;
+  - a second `else:`, or an `elif` after the `else:`;
+  - a second `source`, `api`, `tool` or `driver` line;
+  - a constant written twice or given a value above its line, or a key
+    written twice in one document.
+
+  To find them, run the new runtime's `vjs-check <file>` (its image, or its
+  binary beside the one that runs) on each `.vjs` of the project before the
+  upgrade. In a cluster a promoted version is a text too: promote it again, or
+  look at `/topology` after the upgrade.
+- **Breaking: five readings give another value.**
+  - `not` takes the whole comparison (`not x in LIST` is `not (x in LIST)`,
+    `not a == b` is `not (a == b)`, `not a ?? b` is `not (a ?? b)`), with the
+    arithmetic in it (`not a + 1` is `not (a + 1)`). Write `(not x) in LIST`
+    where that was meant.
+  - `[]` and a filter on a list of lists go one level in:
+    `orders[].lines[].sku` is the list of the skus.
+  - `[1 -1]` is a subtraction wherever it stands, so `[0]`, also where a
+    constant was written so: write `[1, -1]`.
+  - The constants of a file are set before its first line runs, so one used
+    above its line has its value, and an event's field of that name does not
+    take its place.
+  - An `invoke` never writes over a constant of the file that calls it. A flow
+    that gives a default as a constant and takes the value from a service
+    writes `o = invoke prioritize(…)` and reads `o.PRIORITY`, or writes the
+    default in lower case (`priority = "P3"`, the service giving `priority`).
+    `vjs-check`, the load of the flow and `vejas_write_flow` name each such
+    flow, service and constant.
+- **Breaking: a run fails on a field set in a value that has none**
+  (`customer.email = x` where `customer` is a text, a number, a boolean or a
+  list), and on an index that is a boolean, a list or a doc (`orders[x]`).
 - **Breaking: `http-in` answers 411 to a `POST /ingest/…` without a
   `Content-Length`** (RFC 9112 reads such a request as one with no body).
   A client that sends a body sends its length.
@@ -1294,6 +1341,33 @@ the demo, of the book and of the e2e suites give the results they gave.
   stop while it holds publishes `stopped`. In `vejas-connector`, a bus of
   its own (`bus::connect_own`) closes its connection once nothing holds it,
   so a source that connects again keeps one connection.
+- **The masks take a short word or number out where it stands alone.** A
+  value the store handed out that is fewer than 12 characters of letters of
+  one case (a capital first or not) or of digits alone, such as `user` or
+  `5432`, is taken out where no letter or digit of any alphabet touches it (a
+  terminal's colour code and an option's letter, `-p`, are no part of it),
+  from a number of JSON only when the number is that value, and never from an
+  object key, a subject or a unit's name. Every other value is taken out
+  wherever it appears.
+- **A value that holds escapes is also looked for with them read**: a
+  credential with a `%`, a `\`, an `&` or a space is found with its escapes of
+  JSON, of a URL and of XML read, and with `+` for its spaces.
+- **A value with white space at its ends is found without it**, as `trim()`
+  leaves it, in a `base64()` of it too.
+- **A bare `<secret>` is read as the masks' own mark** when nothing closes it,
+  the text was not cut, no element stands in the text, and what follows the
+  tag does not read as the rest of a value. A reason that quotes the mark is
+  then shown whole.
+- **An `api` request's path is recorded without the parameters that are
+  credentials**: a parameter named as one (`{token}`, `{api_key}`) is
+  `<masked>` in `request.path`, as it is in `request.params`, and so is one
+  that the masks take out of the parameters.
+- **The audit's records go through the masks**: the values a promote and a
+  rollback name, and the texts of a proposal. `masked` says which of
+  `before` and `after` were not kept, and a rollback to a value that was not
+  kept writes nothing and says to set it by hand. The version before does
+  not read `masked`: after going back to it, set such a literal by hand, do
+  not roll it back.
 - **A text past the masks' credential bound is masked to its end**,
   whatever its last value, in the dead letters, a time travel and the
   trace record alike.

@@ -27,7 +27,7 @@
 // service starts with exactly its named arguments as pipeline and returns
 // its whole final pipeline.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -43,6 +43,9 @@ pub enum Tok {
     Str(String),
     FStr(Vec<FPart>),
     Num(f64),
+    /// A number that something touches, and what to write: the parser refuses
+    /// it where it meets it, and a reader of tokens takes it for a number.
+    BadNum(String),
     True,
     False,
     Null,
@@ -158,14 +161,9 @@ fn lex_from(src: &str, from: usize, within: usize) -> Result<Vec<Spanned>, Strin
                 i = ni;
             }
             '0'..='9' => {
-                let start = i;
-                while i < b.len() && (b[i].is_ascii_digit() || b[i] == b'.') {
-                    i += 1;
-                }
-                let n: f64 = src[start..i]
-                    .parse()
-                    .map_err(|_| err_at(start, src, "bad number"))?;
-                out.push(Spanned { tok: Tok::Num(n), pos: start });
+                let (tok, end) = lex_number(src, i)?;
+                out.push(Spanned { tok, pos: i });
+                i = end;
             }
             'a'..='z' | 'A'..='Z' | '_' => {
                 let start = i;
@@ -237,6 +235,37 @@ fn lex_from(src: &str, from: usize, within: usize) -> Result<Vec<Spanned>, Strin
     }
     out.push(Spanned { tok: Tok::Newline, pos: b.len() });
     Ok(out)
+}
+
+/// The number that starts at `start`, as JSON writes one, its exponent
+/// included (`set_literal` may write one), and where it ends. A letter or `_`
+/// that touches it is taken with it, for the parser to refuse.
+fn lex_number(src: &str, start: usize) -> Result<(Tok, usize), String> {
+    let b = src.as_bytes();
+    let run = |mut i: usize, more: fn(u8) -> bool| {
+        while b.get(i).is_some_and(|&c| more(c)) {
+            i += 1;
+        }
+        i
+    };
+    let mut end = run(start, |c| c.is_ascii_digit() || c == b'.');
+    if matches!(b.get(end), Some(b'e' | b'E')) {
+        let digits = end + 1 + usize::from(matches!(b.get(end + 1), Some(b'+' | b'-')));
+        if b.get(digits).is_some_and(u8::is_ascii_digit) {
+            end = run(digits, |c| c.is_ascii_digit());
+        }
+    }
+    let n = src[start..end].parse::<f64>().ok().filter(|n| n.is_finite()).ok_or_else(|| err_at(start, src, "bad number"))?;
+    let touched = run(end, |c| c.is_ascii_alphanumeric() || c == b'_');
+    let why = match b.get(end) {
+        _ if touched == end => return Ok((Tok::Num(n), end)),
+        Some(b'_') => {
+            let whole = src[start..run(end, |c| c.is_ascii_digit() || c == b'_' || c == b'.')].replace('_', "");
+            format!("a number holds no `_`: write `{whole}`")
+        }
+        _ => format!("a number ends before `{}`: write a text, or a space", &src[end..touched]),
+    };
+    Ok((Tok::BadNum(why), touched))
 }
 
 /// One escape in a string, the backslash at `at`: what it stands for goes to
@@ -482,6 +511,12 @@ impl Block {
         self.stmts.push(stmt);
         self.lines.push(line);
     }
+
+    fn followed_by(mut self, rest: Block) -> Block {
+        self.stmts.extend(rest.stmts);
+        self.lines.extend(rest.lines);
+        self
+    }
 }
 
 impl std::ops::Deref for Block {
@@ -530,6 +565,8 @@ pub struct Program {
     /// Top-level `NAME = secret("path/key")` references (name, reference).
     /// Lets the panel show which secrets a flow/connector uses, never values.
     pub secret_refs: Vec<(String, String)>,
+    /// The names of `surface`, sorted: an `invoke` never writes over them.
+    constants: Arc<[String]>,
 }
 
 impl Program {
@@ -540,7 +577,7 @@ impl Program {
 
     /// How many statements set the variable `name`.
     pub fn sets(&self, name: &str) -> usize {
-        assignments(&self.stmts, name)
+        assignments(&self.stmts).get(name).copied().unwrap_or(0)
     }
 }
 
@@ -871,25 +908,18 @@ fn collect_own(stmts: &[Stmt], out: &mut Vec<String>) {
     }
 }
 
-/// How many statements give `name` a value, at any depth: an assignment, a
+/// How many statements give each name a value, at any depth: an assignment, a
 /// loop's variable, a catch's name.
-fn assignments(block: &Block, name: &str) -> usize {
-    block
-        .stmts
-        .iter()
-        .map(|st| match st {
-            Stmt::Assign(path, _) => usize::from(path.first().is_some_and(|first| first == name)),
-            Stmt::For(var, _, body) => usize::from(var == name) + assignments(body, name),
-            Stmt::If(arms, otherwise) => {
-                arms.iter().map(|(_, _, body)| assignments(body, name)).sum::<usize>()
-                    + otherwise.as_ref().map_or(0, |body| assignments(body, name))
-            }
-            Stmt::Try(body, caught, handler) => {
-                assignments(body, name) + usize::from(caught.as_deref() == Some(name)) + assignments(handler, name)
-            }
-            Stmt::Emit(..) | Stmt::Respond(..) | Stmt::InvokeMerge(..) | Stmt::Remember(..) => 0,
-        })
-        .sum()
+fn assignments(block: &Block) -> HashMap<&str, usize> {
+    let mut counts = HashMap::new();
+    let mut count = |name| *counts.entry(name).or_insert(0) += 1;
+    walk(&block.stmts, &mut |node| match node {
+        Node::Stmt(Stmt::Assign(path, _)) => path.first().into_iter().for_each(|first| count(first.as_str())),
+        Node::Stmt(Stmt::For(var, ..)) => count(var.as_str()),
+        Node::Stmt(Stmt::Try(_, Some(name), _)) => count(name.as_str()),
+        _ => {}
+    });
+    counts
 }
 
 /// Each `remember` whose window names a constant gets the constant's literal
@@ -1303,6 +1333,9 @@ struct Parser<'a> {
     /// Each `remember` window a constant holds, with where it is named: the
     /// constant is checked once the file is read, wherever it is written.
     windows: Vec<(String, usize)>,
+    /// The first line that gives each UPPERCASE name a value, a constant or a
+    /// statement: no constant is written below it.
+    assigned: HashMap<String, u32>,
     /// The levels the code being read is in: blocks, and the expressions an
     /// expression is part of (`CODE_DEPTH`).
     depth: usize,
@@ -1358,10 +1391,49 @@ impl<'a> Parser<'a> {
     fn err(&self, msg: &str) -> String {
         err_at(self.pos(), self.src, msg)
     }
+    /// An error on the line of the token just read.
+    fn err_before(&self, msg: &str) -> String {
+        err_at(self.toks[self.i - 1].pos, self.src, msg)
+    }
+    /// After an item of a list, a document or a call: a comma, the closing
+    /// bracket or, where `lines` part the items, a line break.
+    fn separator(&mut self, close: Tok, lines: bool) -> Result<(), String> {
+        let broke = lines && *self.peek() == Tok::Newline;
+        if lines {
+            self.skip_newlines();
+        }
+        if *self.peek() == Tok::Comma {
+            self.next();
+            if lines {
+                self.skip_newlines();
+            }
+        } else if !broke && *self.peek() != close && *self.peek() != Tok::Newline {
+            // what follows, as it is written
+            let from = self.pos();
+            let rest = &self.src[from..];
+            let end = match lex_string(self.src, from) {
+                Ok((_, end)) if rest.starts_with('"') => end - from,
+                _ => rest.find(|c: char| c.is_whitespace() || ",)]}".contains(c)).unwrap_or(rest.len()).max(1),
+            };
+            let next: String = rest[..end].chars().take(40).collect();
+            return Err(self.err(&format!("a comma is missing before `{next}`")));
+        }
+        Ok(())
+    }
     /// The line the next token is on, from 1.
     fn line(&self) -> u32 {
-        let pos = self.pos();
+        self.line_of(self.pos())
+    }
+    fn line_of(&self, pos: usize) -> u32 {
         (self.newlines.partition_point(|&nl| nl < pos) + 1) as u32
+    }
+    /// A line a file holds once, as `source` or `api`: `first` is where it
+    /// was read.
+    fn once(&self, first: &mut Option<u32>, word: &str) -> Result<(), String> {
+        match first.replace(self.line()) {
+            Some(first) => Err(self.err(&format!("a second `{word}` line, the first is on line {first}: a file holds one"))),
+            None => Ok(()),
+        }
     }
     fn eat(&mut self, t: Tok, what: &str) -> Result<(), String> {
         if *self.peek() == t {
@@ -1409,8 +1481,11 @@ impl<'a> Parser<'a> {
         let mut tool = None;
         let mut driver = None;
         let mut api = None;
+        // the constants go before every other statement
+        let mut constants = Block::default();
         let mut stmts = Block::default();
-        let mut surface = Vec::new();
+        let mut surface: Vec<SurfaceEntry> = Vec::new();
+        let [mut source_at, mut tool_at, mut driver_at, mut api_at] = [None; 4];
         loop {
             self.skip_newlines();
             if self.at_end() {
@@ -1418,6 +1493,7 @@ impl<'a> Parser<'a> {
             }
             if *self.peek() == Tok::Source {
                 let at = self.pos();
+                self.once(&mut source_at, "source")?;
                 self.next();
                 match self.next() {
                     Tok::Str(s) => {
@@ -1429,6 +1505,7 @@ impl<'a> Parser<'a> {
                 continue;
             }
             if *self.peek() == Tok::Tool {
+                self.once(&mut tool_at, "tool")?;
                 self.next();
                 match self.next() {
                     Tok::Str(s) => tool = Some(s),
@@ -1437,6 +1514,7 @@ impl<'a> Parser<'a> {
                 continue;
             }
             if *self.peek() == Tok::Driver {
+                self.once(&mut driver_at, "driver")?;
                 self.next();
                 match self.next() {
                     Tok::Str(s) => driver = Some(s),
@@ -1445,6 +1523,7 @@ impl<'a> Parser<'a> {
                 continue;
             }
             if *self.peek() == Tok::Api {
+                self.once(&mut api_at, "api")?;
                 let at = self.pos();
                 self.next();
                 match self.next() {
@@ -1459,10 +1538,14 @@ impl<'a> Parser<'a> {
             if let Tok::Ident(name) = self.peek().clone() {
                 if is_upper_name(&name) && self.peek2() == Some(&Tok::Eq) {
                     let save = self.i;
+                    let line = self.line();
                     self.i += 2;
                     let start = self.pos();
                     if let Some((value, entry_spans, end)) = self.try_literal()? {
-                        stmts.push(0, Stmt::Assign(vec![name.clone()], Expr::Lit(value.clone())));
+                        if let Some(first) = self.assigned.insert(name.clone(), line) {
+                            return Err(format!("line {line}: the constant {name} is written twice, first on line {first}"));
+                        }
+                        constants.push(0, Stmt::Assign(vec![name.clone()], Expr::Lit(value.clone())));
                         surface.push(SurfaceEntry {
                             name,
                             value,
@@ -1478,6 +1561,8 @@ impl<'a> Parser<'a> {
             let stmt = self.stmt()?;
             stmts.push(line, stmt);
         }
+        let mut stmts = constants.followed_by(stmts);
+        let counts = assignments(&stmts);
         for (name, at) in &self.windows {
             let held = surface.iter().find(|e| &e.name == name).map(|e| &e.value);
             match held {
@@ -1485,7 +1570,7 @@ impl<'a> Parser<'a> {
                     window_of(text).map_err(|e| err_at(*at, self.src, &format!("{name}: {e}")))?;
                     // the window is the constant's literal: another value
                     // the flow gives it would not be the window
-                    if assignments(&stmts, name) > 1 {
+                    if counts.get(name.as_str()).is_some_and(|&n| n > 1) {
                         return Err(err_at(*at, self.src, &format!("the window of `remember` is the literal of {name}, and the flow sets {name} elsewhere too: give that window a constant of its own")));
                     }
                 }
@@ -1494,9 +1579,8 @@ impl<'a> Parser<'a> {
                 }
             }
         }
-        // A window a constant holds is the constant's literal: read at run
-        // time, the variable could be an event's field of the same name,
-        // since the constant is assigned where it is written.
+        // A window a constant holds is the constant's literal, whatever the
+        // flow reads at run time.
         let windows: HashMap<&str, &Value> = self
             .windows
             .iter()
@@ -1506,9 +1590,10 @@ impl<'a> Parser<'a> {
             windows_from_constants(&mut stmts, &windows);
         }
         let mut warnings = Vec::new();
+        let counts = assignments(&stmts);
         let constants: HashMap<&str, &str> = surface
             .iter()
-            .filter(|e| assignments(&stmts, &e.name) == 1)
+            .filter(|e| counts.get(e.name.as_str()) == Some(&1))
             .filter_map(|e| e.value.as_str().map(|s| (e.name.as_str(), s)))
             .collect();
         check_emits(&stmts, &constants, source.as_deref(), &mut warnings)?;
@@ -1524,7 +1609,11 @@ impl<'a> Parser<'a> {
             invokes: Vec::new(),
             warnings,
             secret_refs: Vec::new(),
+            constants: Arc::default(),
         };
+        let mut names: Vec<String> = prog.surface.iter().map(|e| e.name.clone()).collect();
+        names.sort_unstable();
+        prog.constants = names.into();
         let consts: Vec<(String, String)> = prog
             .surface
             .iter()
@@ -1672,7 +1761,9 @@ impl<'a> Parser<'a> {
                 };
                 Ok((v, vec![], self.pos()))
             }
+            Tok::BadNum(why) => Err(self.err_before(&why)),
             Tok::Minus => match self.next() {
+                Tok::BadNum(why) => Err(self.err_before(&why)),
                 Tok::Num(n) => Ok((num(-n), vec![], self.pos())),
                 _ => Err(self.err("expected number")),
             },
@@ -1682,11 +1773,7 @@ impl<'a> Parser<'a> {
                 while *self.peek() != Tok::RBrack {
                     let (v, _, _) = self.literal_value()?;
                     items.push(v);
-                    self.skip_newlines();
-                    if *self.peek() == Tok::Comma {
-                        self.next();
-                        self.skip_newlines();
-                    }
+                    self.separator(Tok::RBrack, true)?;
                 }
                 self.next();
                 Ok((Value::Array(items), vec![], self.pos()))
@@ -1697,6 +1784,10 @@ impl<'a> Parser<'a> {
                 self.skip_newlines();
                 while *self.peek() != Tok::RBrace {
                     let key = self.word("key")?;
+                    // no literal: the expression's parser says where
+                    if map.contains_key(&key) {
+                        return Err(self.err("a key written twice"));
+                    }
                     self.eat(Tok::Colon, ":")?;
                     let vstart = self.pos();
                     let (v, _, _) = self.literal_value()?;
@@ -1705,11 +1796,7 @@ impl<'a> Parser<'a> {
                     let vend = self.pos();
                     spans.push((key.clone(), (vstart, vend)));
                     map.insert(key, v);
-                    self.skip_newlines();
-                    if *self.peek() == Tok::Comma {
-                        self.next();
-                        self.skip_newlines();
-                    }
+                    self.separator(Tok::RBrace, true)?;
                 }
                 self.next();
                 Ok((Value::Object(map), spans, self.pos()))
@@ -1760,15 +1847,20 @@ impl<'a> Parser<'a> {
         self.eat(Tok::LParen, "(")?;
         let mut args = Vec::new();
         let mut deepest = 0;
+        let mut given = HashSet::new();
         while *self.peek() != Tok::RParen {
+            if word_of(self.peek()).as_deref() == Some("event") {
+                return Err(self.err("an argument is not named `event`: in a service, `event` is all its arguments, so write `order: event`"));
+            }
             let key = self.word("argument name")?;
+            if !given.insert(key.clone()) {
+                return Err(self.err_before(&format!("the argument {key:?} is given twice to this invoke")));
+            }
             self.eat(Tok::Colon, ":")?;
             let (arg, depth) = self.expr_deep(0)?;
             deepest = deepest.max(depth);
             args.push((key, arg));
-            if *self.peek() == Tok::Comma {
-                self.next();
-            }
+            self.separator(Tok::RParen, false)?;
         }
         self.next();
         Ok((name, args, deepest))
@@ -1812,8 +1904,15 @@ impl<'a> Parser<'a> {
                 self.eat(Tok::Colon, ":")?;
                 arms.push((cond, (cstart, cend), self.block()?));
                 let mut otherwise = None;
+                let mut else_at = 0;
                 loop {
                     match self.peek() {
+                        Tok::Elif if otherwise.is_some() => {
+                            return Err(self.err(&format!("`elif` after the `else:` of line {else_at}: an `else:` comes last")))
+                        }
+                        Tok::Else if otherwise.is_some() => {
+                            return Err(self.err(&format!("a second `else:`, the first is on line {else_at}: an `if` holds one")))
+                        }
                         Tok::Elif => {
                             self.next();
                             let cstart = self.pos();
@@ -1823,6 +1922,7 @@ impl<'a> Parser<'a> {
                             arms.push((c, (cstart, cend), self.block()?));
                         }
                         Tok::Else => {
+                            else_at = self.line();
                             self.next();
                             self.eat(Tok::Colon, ":")?;
                             otherwise = Some(self.block()?);
@@ -1888,6 +1988,7 @@ impl<'a> Parser<'a> {
                 Ok(Stmt::Remember(key, window))
             }
             Tok::Ident(first) => {
+                let line = self.line();
                 self.next();
                 let mut path = vec![first];
                 while *self.peek() == Tok::Dot {
@@ -1897,6 +1998,9 @@ impl<'a> Parser<'a> {
                     self.fits(path.len())?;
                 }
                 self.eat(Tok::Eq, "=")?;
+                if path.len() == 1 && is_upper_name(&path[0]) {
+                    self.assigned.entry(path[0].clone()).or_insert(line);
+                }
                 if *self.peek() == Tok::Invoke {
                     self.next();
                     let (name, args, _) = self.deeper(Self::invoke_args)?;
@@ -1922,6 +2026,7 @@ impl<'a> Parser<'a> {
     fn expr_here(&mut self, min_bp: u8) -> Result<(Expr, usize), String> {
         let (mut lhs, mut depth) = match self.next() {
             Tok::Num(n) => (Expr::Lit(num(n)), 1),
+            Tok::BadNum(why) => return Err(self.err_before(&why)),
             Tok::Str(s) => (Expr::Lit(Value::String(s)), 1),
             Tok::True => (Expr::Lit(Value::Bool(true)), 1),
             Tok::False => (Expr::Lit(Value::Bool(false)), 1),
@@ -1939,9 +2044,14 @@ impl<'a> Parser<'a> {
                                 src: self.src,
                                 newlines: self.newlines,
                                 windows: Vec::new(),
+                                assigned: HashMap::new(),
                                 depth: self.depth,
                             };
                             let (expr, depth) = sub.expr_deep(0)?;
+                            sub.skip_newlines();
+                            if sub.i < sub.toks.len() {
+                                return Err(sub.err("a hole holds one expression: nothing follows it before the `}`"));
+                            }
                             deepest = deepest.max(depth);
                             out.push(FStringPart::Expr(expr));
                         }
@@ -1949,12 +2059,14 @@ impl<'a> Parser<'a> {
                 }
                 (Expr::FString(out), deepest + 1)
             }
+            // `not` takes a whole comparison, but as the operand of a tighter
+            // operator it takes what follows it alone
             Tok::Not => {
-                let (expr, depth) = self.expr_deep(9)?;
+                let (expr, depth) = self.expr_deep(if min_bp < COMPARE { AND } else { UNARY })?;
                 (Expr::Unary(UnOp::Not, Box::new(expr)), depth + 1)
             }
             Tok::Minus => {
-                let (expr, depth) = self.expr_deep(9)?;
+                let (expr, depth) = self.expr_deep(UNARY)?;
                 (Expr::Unary(UnOp::Neg, Box::new(expr)), depth + 1)
             }
             // source/tool/driver are contextual directives (line-start only):
@@ -1982,36 +2094,36 @@ impl<'a> Parser<'a> {
                     let (item, depth) = self.expr_deep(0)?;
                     deepest = deepest.max(depth);
                     items.push(item);
-                    self.skip_newlines();
-                    if *self.peek() == Tok::Comma {
-                        self.next();
-                        self.skip_newlines();
-                    }
+                    self.separator(Tok::RBrack, true)?;
                 }
                 self.next();
                 (Expr::Array(items), deepest + 1)
             }
             Tok::LBrace => {
                 let mut fields = Vec::new();
+                let mut keys = HashMap::new();
                 let mut deepest = 0;
                 self.skip_newlines();
                 while *self.peek() != Tok::RBrace {
+                    let line = self.line();
+                    let at = self.pos();
                     let key = self.word("key")?;
+                    if let Some(first) = keys.insert(key.clone(), line) {
+                        let twice = format!("the key {key:?} is written twice in this document, first on line {first}");
+                        return Err(err_at(at, self.src, &twice));
+                    }
                     self.eat(Tok::Colon, ":")?;
                     let (value, depth) = self.expr_deep(0)?;
                     deepest = deepest.max(depth);
                     fields.push((key, value));
-                    self.skip_newlines();
-                    if *self.peek() == Tok::Comma {
-                        self.next();
-                        self.skip_newlines();
-                    }
+                    self.separator(Tok::RBrace, true)?;
                 }
                 self.next();
                 (Expr::Doc(fields), deepest + 1)
             }
             Tok::Ident(name) => {
                 if *self.peek() == Tok::LParen {
+                    let at = self.toks[self.i - 1].pos;
                     self.next();
                     let mut args = Vec::new();
                     let mut deepest = 0;
@@ -2019,11 +2131,12 @@ impl<'a> Parser<'a> {
                         let (arg, depth) = self.expr_deep(0)?;
                         deepest = deepest.max(depth);
                         args.push(arg);
-                        if *self.peek() == Tok::Comma {
-                            self.next();
-                        }
+                        self.separator(Tok::RParen, false)?;
                     }
                     self.next();
+                    if let Some(why) = arity_refusal(&name, args.len()) {
+                        return Err(err_at(at, self.src, &why));
+                    }
                     (Expr::Call(name, args), deepest + 1)
                 } else {
                     (Expr::Var(name), 1)
@@ -2084,34 +2197,65 @@ impl<'a> Parser<'a> {
             }
         }
 
+        // whether `lhs` is a comparison written with no parentheses
+        let mut comparison = false;
         loop {
-            let (op, bp) = match self.peek() {
-                Tok::Or => (BinOp::Or, 1),
-                Tok::And => (BinOp::And, 2),
-                Tok::QQ => (BinOp::Coalesce, 3),
-                Tok::EqEq => (BinOp::Eq, 4),
-                Tok::Ne => (BinOp::Ne, 4),
-                Tok::Lt => (BinOp::Lt, 4),
-                Tok::Le => (BinOp::Le, 4),
-                Tok::Gt => (BinOp::Gt, 4),
-                Tok::Ge => (BinOp::Ge, 4),
-                Tok::In => (BinOp::In, 4),
-                Tok::Plus => (BinOp::Add, 5),
-                Tok::Minus => (BinOp::Sub, 5),
-                Tok::Star => (BinOp::Mul, 6),
-                Tok::Slash => (BinOp::Div, 6),
-                _ => break,
-            };
+            if *self.peek() == Tok::Not && self.peek2() == Some(&Tok::In) {
+                return Err(self.err("`x not in L` is not read: write `not x in L`"));
+            }
+            let Some((op, bp)) = binary(self.peek()) else { break };
             if bp <= min_bp {
                 break;
             }
+            if comparison && bp == COMPARE {
+                return Err(self.err("two comparisons in a row: write `0 < x and x < 10`, or put the first in parentheses, `(x in LIST) == false`"));
+            }
+            if comparison && bp == COALESCE {
+                return Err(self.err("a comparison on the left of `??` needs parentheses: write `(total > limit) ?? false` or `total > (limit ?? 100)`"));
+            }
             self.next();
-            let (rhs, rhs_depth) = self.expr_deep(bp)?;
+            // the right side of `??` is one operand: what follows it binds
+            // neither to it nor, without parentheses, to the whole
+            let (rhs, rhs_depth) = self.expr_deep(if bp == COALESCE { UNARY } else { bp })?;
+            if bp == COALESCE && binary(self.peek()).is_some_and(|(_, next)| next >= COMPARE) {
+                return Err(self.err("`??` beside a comparison or arithmetic needs parentheses: write `(a ?? 0) > 5` or `a ?? (0 > 5)`"));
+            }
+            comparison = bp == COMPARE;
             lhs = Expr::Bin(op, Box::new(lhs), Box::new(rhs));
             depth = self.fits(depth.max(rhs_depth) + 1)?;
         }
         Ok((lhs, depth))
     }
+}
+
+/// How tightly an operator binds its operands, the loosest first; `UNARY` is
+/// that of `-`, tighter than every binary one.
+const OR: u8 = 1;
+const AND: u8 = 2;
+const COALESCE: u8 = 3;
+const COMPARE: u8 = 4;
+const SUM: u8 = 5;
+const PRODUCT: u8 = 6;
+const UNARY: u8 = 9;
+
+fn binary(tok: &Tok) -> Option<(BinOp, u8)> {
+    Some(match tok {
+        Tok::Or => (BinOp::Or, OR),
+        Tok::And => (BinOp::And, AND),
+        Tok::QQ => (BinOp::Coalesce, COALESCE),
+        Tok::EqEq => (BinOp::Eq, COMPARE),
+        Tok::Ne => (BinOp::Ne, COMPARE),
+        Tok::Lt => (BinOp::Lt, COMPARE),
+        Tok::Le => (BinOp::Le, COMPARE),
+        Tok::Gt => (BinOp::Gt, COMPARE),
+        Tok::Ge => (BinOp::Ge, COMPARE),
+        Tok::In => (BinOp::In, COMPARE),
+        Tok::Plus => (BinOp::Add, SUM),
+        Tok::Minus => (BinOp::Sub, SUM),
+        Tok::Star => (BinOp::Mul, PRODUCT),
+        Tok::Slash => (BinOp::Div, PRODUCT),
+        _ => return None,
+    })
 }
 
 /// A statement or an expression of a program, as `walk` meets it.
@@ -2387,8 +2531,8 @@ fn check_responds(block: &Block, mut answered: Option<u32>, warnings: &mut Vec<S
                 just = Some(line);
                 continue;
             }
-            // a value or a variable set cannot fail
-            Stmt::Assign(_, Expr::Lit(_) | Expr::Var(_)) => continue,
+            // a value or a variable set under a name of its own cannot fail
+            Stmt::Assign(path, Expr::Lit(_) | Expr::Var(_)) if path.len() == 1 => continue,
             Stmt::If(arms, otherwise) => {
                 let mut after = if otherwise.is_none() { answered } else { None };
                 for body in arms.iter().map(|(_, _, body)| body).chain(otherwise) {
@@ -2417,7 +2561,7 @@ fn check_responds(block: &Block, mut answered: Option<u32>, warnings: &mut Vec<S
 pub fn parse(src: &str) -> Result<Program, String> {
     let toks = lex(src)?;
     let newlines: Vec<usize> = src.bytes().enumerate().filter(|(_, b)| *b == b'\n').map(|(i, _)| i).collect();
-    let mut p = Parser { toks: &toks, i: 0, src, newlines: &newlines, windows: Vec::new(), depth: 0 };
+    let mut p = Parser { toks: &toks, i: 0, src, newlines: &newlines, windows: Vec::new(), assigned: HashMap::new(), depth: 0 };
     p.program()
 }
 
@@ -2583,6 +2727,7 @@ enum Calls {
 /// source they came from, which the trace record joins the code with.
 struct Service {
     stmts: Block,
+    constants: Arc<[String]>,
     /// A service that answers from a system instead of running statements.
     answers: Option<Declared>,
     /// `package:service`, as its steps name it.
@@ -3107,6 +3252,24 @@ impl Engine {
         }
         problems
     }
+    /// A warning for each name that a service called as a statement gives and
+    /// that is a constant of the calling file, which keeps its own.
+    pub fn kept_constants(&mut self, prog: &Program) -> Vec<String> {
+        let mut said = Vec::new();
+        walk(&prog.stmts, &mut |node| {
+            let Node::Stmt(Stmt::InvokeMerge(name, _)) = node else { return };
+            for given in self.service_makes(name).unwrap_or_default() {
+                let warning = format!(
+                    "`{name}` gives {given}, a constant of this file: the flow keeps its own; take the service's \
+                     with `o = invoke {name}(…)`, or write the default in lower case"
+                );
+                if prog.constants.contains(&given) && !said.contains(&warning) {
+                    said.push(warning);
+                }
+            }
+        });
+        said
+    }
     /// Why a call of the last run got no answer, if one did not (ADR-0032).
     pub fn take_failure(&mut self) -> Option<crate::connectors::answer::Failure> {
         self.failure.take()
@@ -3310,6 +3473,7 @@ impl Engine {
         let service = Arc::new(Service {
             answers,
             stmts: prog.stmts,
+            constants: prog.constants,
             name: Arc::from(key.as_str()),
             src: src.into_boxed_str(),
             version: std::sync::OnceLock::new(),
@@ -3592,6 +3756,8 @@ pub struct Ctx {
     /// adds. Kept in order of their paths, so that a write finds the lists
     /// it changes without looking at the others.
     grown: std::collections::BTreeMap<Vec<String>, (usize, usize)>,
+    /// The constants of the file that runs (`Program::constants`).
+    constants: Arc<[String]>,
 }
 
 impl Ctx {
@@ -3603,6 +3769,7 @@ impl Ctx {
             response: None,
             marks: Vec::new(),
             grown: std::collections::BTreeMap::new(),
+            constants: Arc::default(),
         }
     }
 
@@ -3620,11 +3787,27 @@ impl Ctx {
     }
 
     /// Set what is at `path`, as `x.a.b = v` does: a doc is made where the
-    /// path finds none.
-    fn set_at(&mut self, path: &[String], v: Value) {
+    /// path finds no value, or null, and a value of another kind is an error.
+    fn set_at(&mut self, path: &[String], v: Value) -> Result<(), String> {
+        let mut at = self.vars.get(&path[0]);
+        for (i, key) in path.iter().enumerate().skip(1) {
+            let kind = match at {
+                None | Some(Value::Null) => break,
+                Some(Value::Object(o)) => {
+                    at = o.get(key);
+                    continue;
+                }
+                Some(Value::String(_)) => "a text",
+                Some(Value::Number(_)) => "a number",
+                Some(Value::Bool(_)) => "a boolean",
+                Some(Value::Array(_)) => "a list",
+            };
+            return Err(format!("{} is {kind}: {} cannot be set", path[..i].join("."), path.join(".")));
+        }
         self.forget(path);
         let root = self.vars.entry(path[0].clone()).or_insert_with(|| Value::Object(Map::new()));
         set_path(root, &path[1..], v);
+        Ok(())
     }
 
     /// Forget what is known of the lists that a write at `path` changes:
@@ -3669,6 +3852,7 @@ pub fn run_with(prog: &Program, event: &Value, given: Map<String, Value>, engine
     vars.extend(given);
     vars.insert("event".into(), event.clone());
     let mut ctx = Ctx::new(vars);
+    ctx.constants = prog.constants.clone();
     exec_block(&prog.stmts, &mut ctx, engine)?;
     Ok(ctx)
 }
@@ -3722,6 +3906,7 @@ fn run_service(name: &str, args: Map<String, Value>, engine: &mut Engine, caller
         None => {
             ctx.vars = args.clone();
             ctx.vars.insert("event".into(), Value::Object(args));
+            ctx.constants = service.constants.clone();
             exec_block(&service.stmts, &mut ctx, engine)
         }
     };
@@ -3798,7 +3983,7 @@ fn exec_stmt(stmt: &Stmt, line: u32, step: Option<u64>, ctx: &mut Ctx, engine: &
             } else {
                 // set at a path, it is as deep in the variable as the path
                 engine.meter.nests(path.len() - 1, &v)?;
-                ctx.set_at(path, v);
+                ctx.set_at(path, v)?;
             }
         }
         Stmt::InvokeMerge(name, args) => {
@@ -3809,7 +3994,10 @@ fn exec_stmt(stmt: &Stmt, line: u32, step: Option<u64>, ctx: &mut Ctx, engine: &
             let out = run_service(name, arg_map, engine, ctx)?;
             if let Value::Object(o) = out {
                 for (k, v) in o {
-                    ctx.set(k, v);
+                    // a constant of this file stays its own
+                    if ctx.constants.binary_search(&k).is_err() {
+                        ctx.set(k, v);
+                    }
                 }
             }
         }
@@ -3989,9 +4177,12 @@ fn eval_here(e: &Expr, ctx: &mut Ctx, engine: &mut Engine) -> Result<Value, Stri
         Expr::Field(..) | Expr::Index(..) | Expr::Projection(_) => read_here(e, ctx, engine)?.value(&ctx.vars),
         Expr::Filter(base, cond) => {
             let b = eval(base, ctx, engine)?;
-            let Value::Array(items) = b else {
+            let Value::Array(mut items) = b else {
                 return Ok(Value::Array(vec![]));
             };
+            if holds_lists(&items, &mut engine.meter)? {
+                items = one_level_in(&items);
+            }
             let mut out = Vec::new();
             for item in items {
                 // the item's fields are variables while its condition runs,
@@ -4239,7 +4430,17 @@ fn read(e: &Expr, ctx: &mut Ctx, engine: &mut Engine) -> Result<Read, String> {
 fn read_here(e: &Expr, ctx: &mut Ctx, engine: &mut Engine) -> Result<Read, String> {
     Ok(match e {
         Expr::Var(name) => Read::At(name.clone(), Vec::new()),
-        Expr::Projection(base) => read(base, ctx, engine)?,
+        Expr::Projection(base) => {
+            let b = read(base, ctx, engine)?;
+            match b.get(&ctx.vars) {
+                Value::Array(items) if holds_lists(items, &mut engine.meter)? => {
+                    let list = Value::Array(one_level_in(items));
+                    engine.meter.built(&list)?;
+                    Read::Got(list)
+                }
+                _ => b,
+            }
+        }
         Expr::Field(base, f, safe) => match read(base, ctx, engine)? {
             Read::At(name, mut path) => match walk_to(&name, &path, ctx, engine)? {
                 Some(Value::Object(_)) => {
@@ -4273,6 +4474,9 @@ fn read_here(e: &Expr, ctx: &mut Ctx, engine: &mut Engine) -> Result<Read, Strin
         Expr::Index(base, key) => {
             let b = read(base, ctx, engine)?;
             let k = eval(key, ctx, engine)?;
+            if matches!(k, Value::Bool(_) | Value::Array(_) | Value::Object(_)) {
+                return Err(format!("an index is a number or a text, this one is {}; to filter, write a comparison", brief(&k)));
+            }
             let item = |n: &Number| usize::try_from(n.as_i64().unwrap_or(-1)).ok();
             match b {
                 Read::At(name, mut path) => {
@@ -4301,6 +4505,17 @@ fn read_here(e: &Expr, ctx: &mut Ctx, engine: &mut Engine) -> Result<Read, Strin
         }
         _ => Read::Got(eval_here(e, ctx, engine)?),
     })
+}
+
+fn holds_lists(items: &[Value], meter: &mut crate::budget::Meter) -> Result<bool, String> {
+    meter.walk(items.len().saturating_mul(SLOT))?;
+    Ok(items.iter().any(Value::is_array))
+}
+
+/// What `[]` and a filter read in a list of lists: the items of each item that
+/// is a list, and each other item as it is.
+fn one_level_in(items: &[Value]) -> Vec<Value> {
+    items.iter().flat_map(|item| item.as_array().map_or(std::slice::from_ref(item), Vec::as_slice)).cloned().collect()
 }
 
 /// The value at `path` in the variable `name`, where a read finds it: each
@@ -4468,6 +4683,38 @@ fn text_ref<'v>(v: &'v Value, meter: &mut crate::budget::Meter) -> Result<std::b
 /// A function of the language, on its arguments where they are. What it
 /// builds is checked against the budget of one value before it is built,
 /// from what it is given (`budget::VALUE`).
+/// The arguments each function takes: its name, the fewest, the most. `seen`
+/// and `secret` are read in `eval`, the others in `builtin`.
+const ARITY: [(&str, usize, usize); 14] = [
+    ("upper", 1, 1),
+    ("lower", 1, 1),
+    ("trim", 1, 1),
+    ("len", 1, 1),
+    ("str", 1, 1),
+    ("num", 1, 1),
+    ("split", 2, 2),
+    ("join", 2, 2),
+    ("replace", 3, 3),
+    ("round", 1, 2),
+    ("abs", 1, 1),
+    ("base64", 1, 1),
+    ("seen", 1, 1),
+    ("secret", 1, 1),
+];
+
+/// Why a call of `name` with `given` arguments does not load. A name that is
+/// no function's is left to the run.
+fn arity_refusal(name: &str, given: usize) -> Option<String> {
+    let &(_, least, most) = ARITY.iter().find(|(known, ..)| *known == name)?;
+    let takes = match (least, most) {
+        _ if (least..=most).contains(&given) => return None,
+        (1, 1) => "1 argument".to_string(),
+        _ if least == most => format!("{most} arguments"),
+        _ => format!("{least} or {most} arguments"),
+    };
+    Some(format!("`{name}` takes {takes}, and has {given}"))
+}
+
 fn builtin(name: &str, args: &[&Value], meter: &mut crate::budget::Meter) -> Result<Value, String> {
     let arg = |i: usize| args.get(i).copied().unwrap_or(&NULL);
     Ok(match name {
@@ -4696,6 +4943,231 @@ mod tests {
         let prog = parse(src)?;
         let mut engine = Engine::live(std::env::temp_dir(), "default".into());
         run(&prog, &event, &mut engine).map(|c| c.emits)
+    }
+
+    /// Each text that is not read to its end, or has two readings, with the
+    /// line of its error and words of it.
+    /// Each function says how many arguments it takes, and takes that many:
+    /// none of them is unknown to the run.
+    #[test]
+    fn a_service_that_gives_a_constant_of_the_flow_is_a_warning() {
+        let dir = std::env::temp_dir().join(format!("vejas-kept-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("services")).unwrap();
+        std::fs::write(dir.join("services/prioritize.vjs"), "PRIORITY = TABLE[subject] ?? \"P4\"\nother = 1\n").unwrap();
+        let mut engine = Engine::shadow(dir.clone(), "default".into());
+        let kept = |engine: &mut Engine, src: &str| engine.kept_constants(&parse(src).unwrap());
+        let said = kept(&mut engine, "PRIORITY = \"P3\"\ninvoke prioritize()\nif other:\n  invoke prioritize()\nend");
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].starts_with("`prioritize` gives PRIORITY, a constant of this file"), "{said:?}");
+        for src in ["PRIORITY = \"P3\"\no = invoke prioritize()", "priority = \"P3\"\ninvoke prioritize()", "PRIORITY = \"P3\""] {
+            assert!(kept(&mut engine, src).is_empty(), "{src}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_call_has_the_arguments_its_function_takes() {
+        let call = |name: &str, n: usize| parse(&format!("x = 1\ny = {name}({})", vec!["x"; n].join(", ")));
+        for (name, least, most) in ARITY {
+            for n in 0..=most + 1 {
+                assert_eq!(call(name, n).is_ok(), (least..=most).contains(&n), "{name} with {n}");
+            }
+            if !["seen", "secret"].contains(&name) {
+                let mut meter = crate::budget::Meter::start(u64::MAX);
+                assert!(builtin(name, &vec![&NULL; most], &mut meter).is_ok(), "{name}");
+            }
+        }
+        assert_eq!(call("upper", 2).err().unwrap(), "line 2: `upper` takes 1 argument, and has 2");
+        assert_eq!(call("round", 3).err().unwrap(), "line 2: `round` takes 1 or 2 arguments, and has 3");
+        assert_eq!(call("replace", 1).err().unwrap(), "line 2: `replace` takes 3 arguments, and has 1");
+        assert!(call("unheard_of", 4).is_ok());
+    }
+
+    #[test]
+    fn what_would_be_read_in_part_is_refused_with_its_line() {
+        // a number as JSON writes one, and items parted by a line break
+        let read = parse("A = 1e3\nB = [2.5E-7, -1e+2]\nT = {\n  a: 1\n  b: [\n 1\n 2,\n ]\n}\n").unwrap();
+        let values: Vec<String> = read.surface.iter().map(|e| e.value.to_string()).collect();
+        assert_eq!(values, ["1000", "[2.5e-7,-100]", r#"{"a":1,"b":[1,2]}"#]);
+        // `1 -1` is a subtraction wherever it stands: no list of two
+        let both = eval_flow("L = [1 -1]\nemit \"vx.o\", [L, [1 -1]]", json!({})).unwrap();
+        assert_eq!(both[0].1, json!([[0], [0]]));
+        let hole = "a hole holds one expression";
+        let beside = "write `(a ?? 0) > 5` or `a ?? (0 > 5)`";
+        let left = "write `(total > limit) ?? false`";
+        let two = "write `0 < x and x < 10`, or put the first in parentheses, `(x in LIST) == false`";
+        let event = "write `order: event`";
+        let rows: &[(&str, &str, &str)] = &[
+            ("x = f\"{total:.2f}\"", "line 1", hole),
+            ("x = 1\ny = f\"{first last}\"", "line 2", hole),
+            ("x = f\"{a if b else c}\"", "line 1", hole),
+            ("x = f\"{n:05d}\"", "line 1", hole),
+            ("x = f\"{total,}\"", "line 1", hole),
+            ("x = f\"{f\"{a b}\"}\"", "line 1", hole),
+            ("x = a ?? 0 > 5", "line 1", beside),
+            ("x = a ?? 0 + 10", "line 1", beside),
+            ("x = a ?? 0 - 1", "line 1", beside),
+            ("x = a ?? 0 * 2", "line 1", beside),
+            ("x = a ?? 0 / 2", "line 1", beside),
+            ("x = a ?? 0 == 0", "line 1", beside),
+            ("x = a ?? 0 in L", "line 1", beside),
+            ("x = a ?? -b + 1", "line 1", beside),
+            ("x = a ?? b ?? c > 1", "line 1", beside),
+            ("x = a ?? not b > 1", "line 1", beside),
+            ("x = not a ?? 0 > 5", "line 1", beside),
+            ("x = f\"{a ?? 0 > 5}\"", "line 1", beside),
+            ("x = L[qty ?? 0 > 5]", "line 1", beside),
+            ("x = total > limit ?? 100", "line 1", left),
+            ("x = a == b ?? c", "line 1", left),
+            ("x = a in b ?? c", "line 1", left),
+            ("x = a and b < c ?? d", "line 1", left),
+            ("x = a + b > c ?? d", "line 1", left),
+            ("x = a == not b ?? c", "line 1", left),
+            ("x = 0 < x < 10", "line 1", two),
+            ("x = 1_000", "line 1", "a number holds no `_`: write `1000`"),
+            ("x = 1\ny = total / 1_000.5", "line 2", "write `1000.5`"),
+            ("L = [1_000, 5_000]", "line 1", "write `1000`"),
+            ("x = 5m", "line 1", "a number ends before `m`: write a text, or a space"),
+            ("x = -10ms", "line 1", "before `ms`"),
+            ("x = 1e", "line 1", "before `e`"),
+            ("x = f\"{n + 1_0}\"", "line 1", "write `10`"),
+            ("T = {a: 2days}", "line 1", "before `days`"),
+            ("x = [\"a\" \"b\"]", "line 1", "before `\"b\"`"),
+            ("x = 1\nL = [\"a b\" \"c d\"]", "line 2", "before `\"c d\"`"),
+            ("T = {a: 1 b: 2}", "line 1", "before `b:`"),
+            ("x = {a: c d: 2}", "line 1", "before `d:`"),
+            ("x = upper(first last)", "line 1", "before `last`"),
+            ("x = f\"{upper(a b)}\"", "line 1", "before `b`"),
+            ("x = invoke s(a: b c: d)", "line 1", "before `c:`"),
+            ("invoke s(a: 1, a: 2)", "line 1", "the argument \"a\" is given twice"),
+            ("x = a == b == c", "line 1", two),
+            ("x = a != b in c", "line 1", two),
+            ("x = a < b + 1 >= c", "line 1", two),
+            ("x = not a == b == c", "line 1", two),
+            ("x = a == not b == c", "line 1", two),
+            ("if x not in L:\nend", "line 1", "write `not x in L`"),
+            ("if a:\nelse:\nelse:\nend", "line 3", "the first is on line 2"),
+            ("if a:\nelse:\nelif b:\nend", "line 3", "`else:` of line 2"),
+            ("source \"vx.a\"\nsource \"vx.b\"", "line 2", "the first is on line 1"),
+            ("api \"GET /a\"\n\napi \"GET /b\"", "line 3", "the first is on line 1"),
+            ("tool \"a\"\ntool \"b\"", "line 2", "a second `tool` line"),
+            ("driver \"a\"\ndriver \"b\"", "line 2", "a second `driver` line"),
+            ("LIMIT = 1\n\nLIMIT = 2", "line 3", "LIMIT is written twice, first on line 1"),
+            ("T = {\"a\": 1,\n  \"a\": 2}", "line 2", "\"a\" is written twice in this document, first on line 1"),
+            ("x = {a: y, b: 1, a: z}", "line 1", "\"a\" is written twice"),
+            ("x = [{\"a\": 1, \"a\": 1}]", "line 1", "\"a\" is written twice"),
+            ("emit \"vx.o\", {a: 1}, {key: a, key: b}", "line 1", "\"key\" is written twice"),
+            ("LIMIT = num(x)\nLIMIT = 100", "line 2", "LIMIT is written twice, first on line 1"),
+            ("if x:\n  LIMIT = 5\nend\nLIMIT = 100", "line 4", "LIMIT is written twice, first on line 2"),
+            ("invoke check(event: event)", "line 1", event),
+            ("x = 1\no = invoke check(id: x, event: x)", "line 2", event),
+        ];
+        for (src, line, words) in rows {
+            let error = parse(src).map(|_| ()).expect_err(src);
+            assert!(error.starts_with(&format!("{line}: ")) && error.contains(words), "{src:?}: {error}");
+        }
+    }
+
+    /// The value `out` has once the lines of `src` ran on `event`.
+    fn value_of(src: &str, event: &Value) -> Result<Value, String> {
+        let prog = parse(src)?;
+        let mut engine = Engine::live(std::env::temp_dir(), "default".into());
+        run(&prog, event, &mut engine).map(|c| c.vars.get("out").cloned().unwrap_or(Value::Null))
+    }
+
+    #[test]
+    fn what_loads_is_read_one_way() {
+        let event = json!({
+            "a": null, "b": 3, "country": "US", "status": "new", "total": 1234.5,
+            "orders": [{"lines": [{"sku": "A", "qty": 1}, {"sku": "B", "qty": 2}]}, {"lines": [{"sku": "C", "qty": 3}]}, {}],
+            "mixed": [[1, [2]], 3],
+        });
+        let rows: &[(&str, Value)] = &[
+            // `??` with what it always bound to
+            ("out = a + b ?? 7", json!("3")),
+            ("out = a.b ?? c.d ?? 0", json!(0)),
+            ("out = num(a) ?? -1", json!(-1)),
+            ("out = a ?? -b", json!(-3)),
+            ("out = a ?? b ?? 9", json!(3)),
+            ("out = a ?? not b", json!(false)),
+            ("out = (a ?? 0) > 5", json!(false)),
+            ("out = a ?? (0 > 5)", json!(false)),
+            ("out = (b > 1) ?? false", json!(true)),
+            ("out = (b == 3) == true", json!(true)),
+            ("out = f\"{ round(total, 2) }\"", json!("1234.5")),
+            // `not` takes the whole comparison
+            ("ALLOWED = [\"FR\", \"BE\"]\nout = not country in ALLOWED", json!(true)),
+            ("out = not status == \"paid\"", json!(true)),
+            ("out = not b > 5", json!(true)),
+            ("out = not a and false", json!(false)),
+            ("out = not b == 3 or b == 3", json!(true)),
+            ("out = not not b == 3", json!(true)),
+            ("out = not a ?? b", json!(false)),
+            ("out = [1, 2][not b == 3]", json!([])),
+            ("out = 1 + not a + 2", json!("1true2")),
+            // the constants are there before the first line
+            ("out = b > LIMIT\nLIMIT = 100", json!(false)),
+            ("if total > LIMIT:\n  out = LIMIT\nend\nLIMIT = 100", json!(100)),
+            ("out = LIMIT\nLIMIT = 100\nLATER = upper(\"x\")", json!(100)),
+            ("out = LATER\nLATER = upper(\"x\")", json!(null)),
+            // a statement below a constant gives it another value
+            ("LIMIT = 100\nLIMIT = LIMIT + b\nout = LIMIT", json!(103)),
+            ("LIMIT = 100\nif b:\n  LIMIT = 5\nend\nout = LIMIT", json!(5)),
+            // `[]` goes one level in
+            // an order with no lines is one null item
+            ("out = orders[].lines[].sku", json!(["A", "B", "C", null])),
+            ("out = orders[].lines[qty > 1].sku", json!(["B", "C"])),
+            ("out = orders[].lines[]", json!([{"sku": "A", "qty": 1}, {"sku": "B", "qty": 2}, {"sku": "C", "qty": 3}, null])),
+            ("out = orders[].lines.sku", json!([null, null, null])),
+            ("out = mixed[]", json!([1, [2], 3])),
+            ("x = mixed\nx = x[] + [4]\nout = x", json!([1, [2], 3, 4])),
+            // an index of no value finds nothing
+            ("T = {\"x\": 1}\nout = T[a] ?? \"none\"", json!("none")),
+            // a doc is made where there is no value, or null
+            ("c.email = 1\nout = c", json!({"email": 1})),
+            ("a.x.y = 1\nout = a", json!({"x": {"y": 1}})),
+        ];
+        for (src, value) in rows {
+            assert_eq!(value_of(src, &event).as_ref(), Ok(value), "{src:?}");
+        }
+        // an event's field never takes a constant's place
+        assert_eq!(value_of("out = LIMIT\nLIMIT = 100", &json!({"LIMIT": 1})), Ok(json!(100)));
+    }
+
+    #[test]
+    fn what_cannot_be_read_or_set_is_an_error_of_the_run() {
+        let event = json!({"name": "Ann", "n": 2, "ok": true, "list": [1], "doc": {"email": "a@b"}});
+        let rows: &[(&str, &str)] = &[
+            ("name.email = 1", "name is a text: name.email cannot be set"),
+            ("n.email = 1", "n is a number: n.email cannot be set"),
+            ("ok.email = 1", "ok is a boolean: ok.email cannot be set"),
+            ("list.email = 1", "list is a list: list.email cannot be set"),
+            ("doc.email.domain = 1", "doc.email is a text: doc.email.domain cannot be set"),
+            ("out = list[ok]", "an index is a number or a text, this one is true; to filter, write a comparison"),
+            ("out = list[list]", "this one is [1]"),
+            ("out = doc[doc]", "an index is a number or a text"),
+            ("out = missing[ok]", "this one is true"),
+        ];
+        for (src, words) in rows {
+            let error = value_of(src, &event).expect_err(src);
+            assert!(error.contains(words), "{src:?}: {error}");
+        }
+    }
+
+    #[test]
+    fn an_invoke_leaves_the_constants_of_the_flow() {
+        let root = std::env::temp_dir().join(format!("vjs-merge-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("services")).unwrap();
+        std::fs::write(root.join("services/scale.vjs"), "LIMIT = 5\nRATE = 2\nstatus = \"scaled\"\ntotal = n * RATE\n").unwrap();
+        std::fs::write(root.join("services/outer.vjs"), "RATE = 7\ninvoke scale(n: n)\nseen_rate = RATE\n").unwrap();
+        let prog = parse(
+            "LIMIT = 100\nstatus = \"open\"\ninvoke scale(n: 3)\nd = invoke outer(n: 1)\nemit \"vx.o\", [LIMIT, status, total, RATE, d.seen_rate, d.RATE]\n",
+        )
+        .unwrap();
+        let mut engine = Engine::live(root.clone(), "default".into());
+        let emits = run(&prog, &json!({}), &mut engine).map(|c| c.emits);
+        std::fs::remove_dir_all(&root).ok();
+        assert_eq!(emits.unwrap()[0].1, json!([100, "scaled", 6, 2, 7, 7]));
     }
 
     #[test]
@@ -5794,7 +6266,7 @@ HEADERS = {Authorization: f"Bearer {secret("orders/token")}"}
     #[test]
     fn a_run_answers_once() {
         // a flow, and the lines that a warning names: (again, first)
-        let loads: [(&str, &[(u32, u32)]); 12] = [
+        let loads: [(&str, &[(u32, u32)]); 13] = [
             ("if event.a:\n respond 400, {}\nelse:\n respond 200, {}\nend\n", &[]),
             ("if event.a:\n respond 400, {}\nend\nrespond 200, {}\n", &[(4, 2)]),
             ("if event.a:\n respond 400, {}\nelif event.b:\n x = 1\nend\nrespond 200, {}\n", &[(6, 2)]),
@@ -5806,6 +6278,8 @@ HEADERS = {Authorization: f"Bearer {secret("orders/token")}"}
             ("try:\n x = 1\ncatch:\n respond 500, {}\nend\nrespond 201, {}\n", &[(6, 4)]),
             ("try:\n respond 200, {}\ncatch:\n respond 500, {}\nend\nrespond 201, {}\n", &[(6, 4)]),
             ("respond 200, {}\nemit \"vx.a\", {}\nrespond 201, {}\n", &[(3, 1)]),
+            // a field set in a value may fail the run
+            ("respond 200, {}\nevent.a = 1\nrespond 201, {}\n", &[(3, 1)]),
             ("if event.a:\n respond 400, {}\nelse:\n respond 200, {}\nend\nx = len(event.l)\nrespond 201, {}\n", &[(7, 4)]),
         ];
         for (src, again) in loads {

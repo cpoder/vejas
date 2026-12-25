@@ -11,7 +11,7 @@ fn source(level: u32) -> String {
 
 /// What each reader makes of the flow: the level it was given, or why none.
 fn read(root: &Path) -> Vec<(&'static str, Result<String, String>)> {
-    let api = match_api_route(root, "GET", "level").map(|found| found.expect("the route").2.src.clone());
+    let api = match_api_route(root, "GET", "level").map(|found| found.expect("the route").3.src.clone());
     let level_of = |surface: Value| {
         let entries = surface.as_array().cloned().unwrap_or_default();
         entries.iter().find(|e| e["name"] == "LEVEL").expect("LEVEL")["value"].to_string()
