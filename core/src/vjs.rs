@@ -458,24 +458,39 @@ pub enum Expr {
 /// Where the source writes an operation, for the error it may end a run with.
 #[derive(Clone, Debug)]
 pub struct At {
-    src: Arc<str>,
+    src: Arc<Source>,
     start: usize,
     end: usize,
+}
+
+/// A file as a program keeps it: its text, and the service that it is.
+#[derive(Debug)]
+struct Source {
+    text: Box<str>,
+    service: Option<Box<str>>,
 }
 
 /// The characters of an operation that an error quotes, at most.
 const CODE_QUOTED: usize = 80;
 
 impl At {
-    /// `what`, on the line of the operation.
+    /// The line of the operation.
+    fn line(&self) -> usize {
+        1 + self.src.text[..self.start].matches('\n').count()
+    }
+
+    /// `what`, on the line of the operation, and in the service that it is.
     fn say(&self, what: impl std::fmt::Display) -> String {
-        let line = 1 + self.src[..self.start].matches('\n').count();
-        format!("line {line}: {what}")
+        // a comma after the name: the log reads a word before `: ` as a name
+        match &self.src.service {
+            Some(service) => format!("service {service}, line {}: {what}", self.line()),
+            None => format!("line {}: {what}", self.line()),
+        }
     }
 
     /// The operation as the source has it, on one line, masked and then cut.
     fn code(&self) -> String {
-        let written: Vec<&str> = self.src[self.start..self.end].lines().map(str::trim).collect();
+        let written: Vec<&str> = self.src.text[self.start..self.end].lines().map(str::trim).collect();
         let shown = crate::record::shown().text(&written.join(" "), false);
         if shown.chars().count() <= CODE_QUOTED {
             return shown.to_string();
@@ -1487,7 +1502,7 @@ struct Parser<'a> {
     /// What is read is only tried: its errors have no message.
     quiet: bool,
     /// The source, for what a program keeps of it.
-    text: Arc<str>,
+    text: Arc<Source>,
     /// The names that the flow sets, on the second reading of a file that
     /// has a filter.
     flows: Option<Arc<HashSet<String>>>,
@@ -2858,9 +2873,14 @@ fn check_responds(block: &Block, mut answered: Option<u32>, warnings: &mut Vec<S
 }
 
 pub fn parse(src: &str) -> Result<Program, String> {
+    parse_as(src, None)
+}
+
+/// [`parse`], for the service `service`: an error of its run names it.
+fn parse_as(src: &str, service: Option<&str>) -> Result<Program, String> {
     let toks = lex(src)?;
     let newlines: Vec<usize> = src.bytes().enumerate().filter(|(_, b)| *b == b'\n').map(|(i, _)| i).collect();
-    let text: Arc<str> = src.into();
+    let text = Arc::new(Source { text: src.into(), service: service.map(Into::into) });
     let read = |flows| {
         let mut p = Parser {
             toks: &toks,
@@ -3034,10 +3054,40 @@ fn text_of(v: Value, meter: &mut crate::budget::Meter) -> Result<String, String>
 const QUOTED: usize = 40;
 
 /// A value as an error tells it, `expr` being what gave it: a number, a
-/// boolean and null as they are; a text quoted when it was read by a path
-/// none of whose names reads as a credential's; else its size alone.
+/// boolean and null as they are; a text quoted when it reads as an amount or
+/// a date and was read by a path; else its size alone. Under a credential's
+/// name, a number is not told either.
 fn told(expr: Option<&Expr>, v: &Value) -> String {
-    told_as(expr.is_some_and(open_path), v)
+    match v {
+        Value::Number(_) if expr.is_some_and(hides) => "a number".to_string(),
+        Value::String(s) => told_as(reads_as_amount(s) && expr.is_some_and(open_path), v),
+        _ => told_as(false, v),
+    }
+}
+
+/// Whether `text` reads as an amount, a date or a time: a few characters,
+/// digits and what stands between them.
+fn reads_as_amount(text: &str) -> bool {
+    text.len() <= AMOUNT && text.bytes().all(|b| b.is_ascii_digit() || b" +-.,:/%".contains(&b))
+}
+
+const AMOUNT: usize = 12;
+
+/// Whether `expr` reads a value under a name that reads as a credential's.
+fn hides(expr: &Expr) -> bool {
+    let mut hidden = false;
+    walk_expr(expr, &mut |node| {
+        let name = match node {
+            Node::Expr(Expr::Var(name) | Expr::Field(_, name, _)) => name,
+            Node::Expr(Expr::Index(_, key, _)) => match &**key {
+                Expr::Lit(Value::String(name)) => name,
+                _ => return,
+            },
+            _ => return,
+        };
+        hidden |= crate::record::key_hides(name);
+    });
+    hidden
 }
 
 fn told_as(open: bool, v: &Value) -> String {
@@ -3860,7 +3910,7 @@ impl Engine {
         let path = self.pkg_dir(pkg).join("services").join(format!("{svc}.vjs"));
         let src = std::fs::read_to_string(&path)
             .map_err(|_| format!("unknown service {key:?} (no {})", path.display()))?;
-        let prog = parse(&src).map_err(|e| format!("service {key}: {e}"))?;
+        let prog = parse_as(&src, Some(svc)).map_err(|e| format!("service {key}: {e}"))?;
         let answers = match &prog.driver {
             None => None,
             Some(driver) if crate::connectors::answer::DRIVERS.contains(&driver.as_str()) => {
@@ -4901,6 +4951,11 @@ fn unfit(name: &str, args: &[Expr], values: &[&Value]) -> Option<String> {
     })?;
     let value = values[at];
     let told = told(args.get(at), value);
+    // a number that is not told goes by its name
+    let told = match value {
+        Value::Number(_) if args.get(at).is_some_and(hides) => args.get(at).and_then(render_atom).unwrap_or_else(|| "it".to_string()),
+        _ => told,
+    };
     Some(match value {
         Value::Number(_) | Value::Bool(_) => {
             let kind = if value.is_number() { "number" } else { "boolean" };
@@ -5084,6 +5139,10 @@ fn place(key: &Expr, value: &Value, written: &Keyed) -> Result<usize, String> {
 #[inline(never)]
 fn no_place(key: &Expr, value: &Value, written: &Keyed) -> String {
     let (whole, name) = (written.whole.code(), written.key.code());
+    // a literal says itself in the code
+    if let Expr::Lit(_) = key {
+        return written.whole.say(format_args!("{whole}: a list takes a whole number or a condition"));
+    }
     let example = match (key, whole.strip_suffix(&format!("[{name}]"))) {
         (Expr::Var(_), Some(list)) => format!(" ({list}[{name} == true])"),
         _ => String::new(),
@@ -5354,7 +5413,8 @@ fn builtin(name: &str, args: &[&Value], meter: &mut crate::budget::Meter) -> Res
             _ => num(0.0),
         },
         "str" => match arg(0) {
-            Value::Null => Value::Null,
+            // a text: a missing value is nothing in it, as in an f-string
+            Value::Null => Value::String(String::new()),
             v => Value::String(text_ref(v, meter)?.into_owned()),
         },
         "num" => match arg(0) {
@@ -5519,7 +5579,7 @@ pub fn audit_key(src: &str, name: &str, key: Option<&str>) -> Value {
 /// The entries of the table written at `at`, each with where its value stands.
 fn entries_at(src: &str, toks: &[Spanned], at: usize) -> Result<Vec<(String, (usize, usize))>, String> {
     let i = toks.binary_search_by_key(&at, |t| t.pos).map_err(|_| "malformed table literal")?;
-    let mut p = Parser { toks, i, src, newlines: &[], windows: Vec::new(), assigned: HashMap::new(), depth: 0, quiet: false, text: "".into(), flows: None, filters: false };
+    let mut p = Parser { toks, i, src, newlines: &[], windows: Vec::new(), assigned: HashMap::new(), depth: 0, quiet: false, text: Arc::new(Source { text: "".into(), service: None }), flows: None, filters: false };
     Ok(p.literal_value()?.1)
 }
 
@@ -6343,6 +6403,34 @@ end\n";
         }
     }
 
+    /// What an error says of a value: a text that reads as an amount or a
+    /// date as it is, any other by its size, and nothing of what a
+    /// credential's name holds.
+    #[test]
+    fn an_error_quotes_amounts_and_dates_alone() {
+        let event = json!({
+            "api_key": "1234", "password_n": 86421.5, "secret_n": 86421.5, "key": "Zq9SECRETvalue",
+            "amount": "1 234,50 %", "day": "2026-12-25", "none": "", "long": "1234567890123", "list": [1],
+        });
+        let rows: &[(&str, &str)] = &[
+            ("out = amount > 1", "line 1: cannot compare \"1 234,50 %\" with 1: amount > 1"),
+            ("out = day > 1", "line 1: cannot compare \"2026-12-25\" with 1: day > 1"),
+            ("out = none > 1", "line 1: cannot compare \"\" with 1: none > 1"),
+            ("out = long > 1", "line 1: cannot compare a text of 13 characters with 1: long > 1"),
+            ("k = key\nout = k > 5", "line 2: cannot compare a text of 14 characters with 5: k > 5"),
+            ("out = api_key > 5", "line 1: cannot compare a text of 4 characters with 5: api_key > 5"),
+            ("out = password_n > \"x\"", "line 1: cannot compare a number with a text of 1 character: password_n > \"x\""),
+            ("out = replace(password_n, \"a\", \"b\")", "line 1: replace: password_n is a number, not a text: str(…) makes one"),
+            ("out = list[secret_n]", "line 1: list[secret_n]: secret_n is a number, and a list takes a whole number or a condition (list[secret_n == true])"),
+            ("out = list[1.5]", "line 1: list[1.5]: a list takes a whole number or a condition"),
+            ("out = list[\"first\"]", "line 1: list[\"first\"]: a list takes a whole number or a condition"),
+        ];
+        for (src, words) in rows {
+            assert_eq!(value_of(src, &event).expect_err(src), *words, "{src:?}");
+        }
+        assert_eq!(value_of("out = str(nothing)", &event), Ok(json!("")));
+    }
+
     #[test]
     fn a_name_in_a_filter_is_the_items_field() {
         let event = json!({
@@ -6927,22 +7015,22 @@ HEADERS = {Authorization: f"Bearer {secret("orders/token")}"}
     }
 
     #[test]
-    fn an_error_quotes_a_text_read_by_a_path_that_names_no_credential() {
+    fn an_error_quotes_an_amount_read_by_a_path_that_names_no_credential() {
         let event = json!({
-            "status": "pending",
+            "status": "12.50",
             "password": "Kr41-told-0041-abcdefgh",
             "note": "x".repeat(60),
             "rows": [1, 2],
             "doc": {"a": 1},
         });
         for (flow, told) in [
-            ("x = event.status.value", "\"pending\""),
-            ("x = event[\"status\"].value", "\"pending\""),
+            ("x = event.status.value", "\"12.50\""),
+            ("x = event[\"status\"].value", "\"12.50\""),
             ("x = password.value", "a text of 23 characters"),
             ("x = event[\"password\"].value", "a text of 23 characters"),
-            ("p = \"status\"\nx = event[p].value", "a text of 7 characters"),
-            ("x = lower(status).value", "a text of 7 characters"),
-            ("x = note.value", "\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx…\""),
+            ("p = \"status\"\nx = event[p].value", "a text of 5 characters"),
+            ("x = lower(status).value", "a text of 5 characters"),
+            ("x = note.value", "a text of 60 characters"),
             ("emit rows, {}", "a list of 2"),
             ("emit doc, {}", "a document of 1 field"),
             ("emit event.doc.a, {}", "1"),
@@ -7427,10 +7515,14 @@ HEADERS = {Authorization: f"Bearer {secret("orders/token")}"}
         for status in [json!(null), json!(199), json!(600), json!(200.5), json!(-200), json!(65736), json!("ok"), json!(true), json!([200])] {
             assert_eq!(
                 run_with_status(status.clone()),
-                // a list is told by its size, not by what it holds
+                // a list, and a text that is no amount, are told by their size
                 Err(format!(
                     "line 3: respond: the status is {}: it is a whole number from 200 to 599",
-                    if status.is_array() { "a list of 1".into() } else { status.to_string() },
+                    match &status {
+                        Value::Array(_) => "a list of 1".into(),
+                        Value::String(_) => "a text of 2 characters".into(),
+                        other => other.to_string(),
+                    },
                 )),
             );
         }
@@ -8317,7 +8409,7 @@ mod read_tests {
         let prog = parse("source \"vx.in\"\ns = \"t\"\nx = s.f\n").unwrap();
         let mut engine = Engine::live(std::env::temp_dir(), "default".into());
         let e = run(&prog, &json!({}), &mut engine).err().unwrap();
-        assert!(e.contains("cannot read field \"f\" of \"t\""), "{e}");
+        assert!(e.contains("cannot read field \"f\" of a text of 1 character"), "{e}");
     }
 }
 
