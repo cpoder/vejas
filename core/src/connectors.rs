@@ -44,6 +44,7 @@ pub(crate) use drivers::HttpOutHeaders;
 pub use host::host;
 pub use http_client::{http_request, SINK_TIMEOUT_MS};
 pub(crate) use http_client::host_of;
+pub(crate) use process::RUNTIME_CREDENTIALS;
 pub use process::{started_with_open_files, stop_commands, with_started_limits, without_runtime_credentials};
 pub use slot::Slot;
 pub use snapshots::{

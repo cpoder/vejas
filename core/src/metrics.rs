@@ -895,15 +895,21 @@ fn export_config(env: impl Fn(&str) -> Option<String>) -> Option<ExportConfig> {
 /// the value: header values are credentials.
 fn key_values(list: &str, variable: &str) -> Vec<(String, String)> {
     let mut out = Vec::new();
-    for entry in list.split(',').map(str::trim).filter(|e| !e.is_empty()) {
-        match entry.split_once('=') {
-            Some((k, v)) if !k.trim().is_empty() => {
-                out.push((percent_decode(k.trim()), percent_decode(v.trim())))
-            }
-            _ => eprintln!("[vejas] {variable}: an entry without `key=` is skipped"),
+    for pair in header_pairs(list) {
+        match pair {
+            Some(pair) => out.push(pair),
+            None => eprintln!("[vejas] {variable}: an entry without `key=` is skipped"),
         }
     }
     out
+}
+
+/// The entries of such a list, None for one without `key=`.
+pub(crate) fn header_pairs(list: &str) -> impl Iterator<Item = Option<(String, String)>> + '_ {
+    list.split(',').map(str::trim).filter(|e| !e.is_empty()).map(|entry| {
+        let (k, v) = entry.split_once('=').filter(|(k, _)| !k.trim().is_empty())?;
+        Some((percent_decode(k.trim()), percent_decode(v.trim())))
+    })
 }
 
 /// The headers an HTTP request can carry (a token for a name, visible ASCII
@@ -967,6 +973,9 @@ pub(crate) fn percent_decode(s: &str) -> String {
 pub fn otlp_init() {
     TX.get_or_init(|| {
         let config = export_config(|k| std::env::var(k).ok())?;
+        for (name, value) in &config.headers {
+            crate::secrets::hold_exporter_key(name, value);
+        }
         // Bounded queue: if the collector stalls, spans are dropped (and
         // counted), never buffered without bound, and the hot loop never waits.
         let (tx, rx) = sync_channel::<Span>(config.queue);
