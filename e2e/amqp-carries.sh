@@ -574,18 +574,20 @@ docker exec $RMQ rabbitmqctl eval 'application:set_env(rabbit, max_message_size,
 
 echo "── n) a broker that blocks its publishers: said, waited for, and a stop does not wait for it"
 alarm(){ docker exec $RMQ rabbitmqctl set_vm_memory_high_watermark "$1" > /dev/null 2>&1; }
+# how often the sink said it, without the lines that say it is over
+blocked(){ grep -c '^\[connector:e2e_keep\] the broker is blocked: ' "$S/keep.log"; }
 alarm 0.00001; sleep 2
 nats -s $URL pub vx.e2e.keep '{"c":3}' > /dev/null 2>&1
-for _ in $(seq 1 100); do grep -q "the broker is blocked: " "$S/keep.log" && break; sleep 0.1; done
+for _ in $(seq 1 100); do [ "$(blocked)" = 1 ] && break; sleep 0.1; done
 sleep 3
 alarm 0.4
-waitqueued e2e.keep 3 && [ "$(grep -c 'the broker is blocked: ' "$S/keep.log")" = 1 ] \
+waitqueued e2e.keep 3 && [ "$(blocked)" = 1 ] \
   && ! grep -q 'opening the connection again' "$S/keep.log" \
   && ok "the message sent meanwhile arrived once the alarm was over, on the same connection" \
   || ko "e2e.keep holds $(queued e2e.keep); keep: $(tail -4 "$S/keep.log")"
 alarm 0.00001; sleep 2
 nats -s $URL pub vx.e2e.keep '{"c":4}' > /dev/null 2>&1
-for _ in $(seq 1 100); do [ "$(grep -c 'the broker is blocked: ' "$S/keep.log")" = 2 ] && break; sleep 0.1; done
+for _ in $(seq 1 100); do [ "$(blocked)" = 2 ] && break; sleep 0.1; done
 began=$(date +%s%N)
 kill -TERM "${PID[keep]}"
 wait "${PID[keep]}" 2>/dev/null

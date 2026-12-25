@@ -73,8 +73,8 @@
 //! `basic.reject` and no requeue, to the queue's dead-letter exchange if it has
 //! one, and is a dead letter of the bridge's unit without its body: its queue,
 //! `message_id`, size and the reason. One the bus may take later (a full
-//! stream, no leader) goes back to the queue, and comes again after a pause
-//! that doubles from half a second up to 30 s.
+//! stream, no leader) stays in hand and is tried again after a pause that
+//! doubles from half a second up to 30 s; nothing behind it goes before it.
 //!
 //! When the broker closes the connection or the channel, or they are lost, the
 //! bridge opens them again, after half a second, then twice as long each time
