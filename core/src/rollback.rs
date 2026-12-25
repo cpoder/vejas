@@ -56,7 +56,8 @@ pub(crate) fn named_file(named: &str, here: impl Fn(&str) -> bool) -> Option<Str
 }
 
 /// The promotes of the literal that still stand, oldest first. A rollback's
-/// record takes back the newest. The eviction of the flow's version ends them
+/// record takes back the promote it names (`rolled_back_promote_ts`) and each
+/// one after it, or the newest. The eviction of the flow's version ends them
 /// all, whatever its reason, and so does any change of the file's flow made as
 /// a version of another file than this one (`parent`).
 fn standing<'a>(records: &'a [Value], asked: &Asked) -> Vec<&'a Value> {
@@ -84,7 +85,14 @@ fn standing<'a>(records: &'a [Value], asked: &Asked) -> Vec<&'a Value> {
             continue;
         }
         if record["kind"] == ROLLED_BACK {
-            standing.pop();
+            let ts = &record["rolled_back_promote_ts"];
+            let dated = |promote: &&Value| !ts.is_null() && promote["ts"] == *ts;
+            // of two promotes of one second, the one whose value it put back
+            let named = standing.iter().rposition(|p| dated(p) && p["before"] == record["after"]);
+            match named.or_else(|| standing.iter().rposition(dated)) {
+                Some(at) => standing.truncate(at),
+                None => drop(standing.pop()),
+            }
         } else if record["actor"].as_str().is_some_and(|actor| actor.starts_with("rollback:"))
             // an earlier release's rollback has no kind, and could itself be
             // rolled back: it takes back the promote whose value it puts back
@@ -104,23 +112,30 @@ pub(crate) fn rolled_back(records: &[Value], asked: &Asked) -> Result<Back, Stri
     let whole = key.is_empty() || key == "-";
     let what = if whole { name.to_string() } else { format!("{name}[{key}]") };
     let mut standing = standing(records, asked);
-    let target = standing
-        .pop()
-        .ok_or_else(|| format!("nothing to roll back: the audit holds no earlier promote of {what} that still stands"))?;
-    let was = vjs::get_literal(runs, name, key);
-    let restored = if target["absent"] == true && !whole {
-        None
-    } else {
-        Some(restorable(target, name, key).or_else(|why| {
-            // a value the audit did not keep is the file's where a version
-            // has no older step and the file's reads the same to the audit
-            let kept = |value: &Value| masked(&json!({"name": name, "key": key, "before": value}))["before"] == target["before"];
-            vjs::get_literal(on_file, name, key).filter(|value| versioned && standing.is_empty() && kept(value)).ok_or(why)
-        })?)
-    };
-    if was == restored {
-        return Err(format!("{what} already holds the value of before its last promote: nothing was written"));
+    if standing.is_empty() {
+        return Err(format!("nothing to roll back: the audit holds no earlier promote of {what} that still stands"));
     }
+    let was = vjs::get_literal(runs, name, key);
+    // a promote whose value of before the flow holds is undone already: the
+    // one before it is taken back. A value the audit did not keep is no guess.
+    let (target, restored) = loop {
+        let Some(target) = standing.pop() else {
+            return Err(format!("{what} already holds the value of before its last promote: nothing was written"));
+        };
+        let restored = if target["absent"] == true && !whole {
+            None
+        } else {
+            Some(restorable(target, name, key).or_else(|why| {
+                // a value the audit did not keep is the file's where a version
+                // has no older step and the file's reads the same to the audit
+                let kept = |value: &Value| masked(&json!({"name": name, "key": key, "before": value}))["before"] == target["before"];
+                vjs::get_literal(on_file, name, key).filter(|value| versioned && standing.is_empty() && kept(value)).ok_or(why)
+            })?)
+        };
+        if was != restored {
+            break (target, restored);
+        }
+    };
     let mut source = match &restored {
         Some(value) => vjs::set_literal(runs, name, key, value)?,
         None if whole => return Err(format!("{what} is not in the file any more: change the flow itself")),
@@ -285,11 +300,40 @@ mod tests {
     }
 
     #[test]
+    fn a_step_that_is_undone_already_is_passed_over() {
+        // 1, 2, 3, then 2 put back by hand: 1, then nothing left
+        let records = [promote(1, 2), promote(2, 3)];
+        let got = back(&records, &price(2), &price(2), false, true).unwrap();
+        assert_eq!((got.restored, got.promote_ts), (Some(json!(1)), json!(2)));
+        let named = |before, after, ts: u32| with(rollback(before, after), "rolled_back_promote_ts", json!(ts));
+        let after = [records[0].clone(), records[1].clone(), named(2, 1, 2)];
+        let why = back(&after, &price(1), &price(1), false, true).unwrap_err();
+        assert!(why.starts_with("nothing to roll back"), "{why}");
+        // a rollback to 25 landed and its last record is missing
+        assert_eq!(back(&[promote(10, 25), promote(25, 30)], &price(10), &price(25), true, true).unwrap().restored, Some(json!(10)));
+        // 10 to 25, 25 to 10, 10 to 25: three rollbacks
+        let mut records = vec![promote(10, 25), promote(25, 10), with(promote(10, 25), "ts", json!(26))];
+        let mut holds = 25;
+        for gives in [10, 25, 10] {
+            let got = back(&records, &price(holds), &price(holds), false, true).unwrap();
+            assert_eq!(got.restored, Some(json!(gives)));
+            records.push(with(rollback(holds, gives), "rolled_back_promote_ts", got.promote_ts));
+            holds = gives;
+        }
+        assert!(back(&records, &price(10), &price(10), false, true).is_err());
+        // two promotes of one second: the one taken back is the one passed
+        let second = |record: Value| with(record, "ts", json!(7));
+        let records = [second(promote(1, 2)), second(promote(2, 3)), named(2, 1, 7)];
+        assert!(back(&records, &price(1), &price(1), false, true).unwrap_err().starts_with("nothing to roll back"));
+        // every step is undone
+        let why = back(&[promote(1, 2)], &price(1), &price(1), false, true).unwrap_err();
+        assert!(why.contains("already holds"), "{why}");
+    }
+
+    #[test]
     fn a_value_edited_by_hand_since_is_what_was() {
         let got = back(&[promote(1, 2)], &price(40), &price(40), false, true).unwrap();
         assert_eq!((got.restored, got.was, got.source), (Some(json!(1)), Some(json!(40)), price(1)));
-        let same = back(&[promote(1, 2)], &price(1), &price(1), false, true).unwrap_err();
-        assert!(same.contains("already holds"), "{same}");
     }
 
     #[test]

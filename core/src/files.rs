@@ -172,7 +172,7 @@ pub(crate) fn set_literal_now(
     code_within("the patched flow", &new_src)?;
     fs::write(&path, new_src).map_err(|e| Refused(500, e.to_string()))?;
     let rel = unit_rel(root, &path).ok_or("path not allowed")?;
-    record_promote(root, &Promote { file: &rel, name, key, before: before.as_ref(), after: value, actor, parent: None }, None);
+    record_promote(root, &Promote { file: &rel, name, key, before: before.as_ref(), after: value, actor, parent: None, takes_back: None }, None);
     let _ = reload(registry, root);
     Ok(json!({"ok": true, "file": file, "name": name, "key": key}))
 }
@@ -218,7 +218,7 @@ fn promote_version(
     let new_src = vjs::set_literal(&current, name, key, value)?;
     code_within("the patched flow", &new_src)?;
     let parent = versions::hash_content(&baseline);
-    let promote = Promote { file: &rel, name, key, before: before.as_ref(), after: value, actor, parent: Some(&parent) };
+    let promote = Promote { file: &rel, name, key, before: before.as_ref(), after: value, actor, parent: Some(&parent), takes_back: None };
     write_version(&js, &store, &rel, &unit, &baseline, &new_src, at, &promote)?;
     record_promote(root, &promote, None);
     Ok(json!({"ok": true, "versioned": true, "flow": unit, "parent": parent}))
@@ -238,6 +238,8 @@ pub(crate) struct Promote<'a> {
     /// The hash of the file a change made as a version was made from, None
     /// for a change of the file.
     pub(crate) parent: Option<&'a str>,
+    /// For a rollback, the time of the promote it takes back.
+    pub(crate) takes_back: Option<&'a Value>,
 }
 
 impl Promote<'_> {
@@ -252,6 +254,9 @@ impl Promote<'_> {
         }
         if let Some(parent) = self.parent {
             record["parent"] = json!(parent);
+        }
+        if let Some(ts) = self.takes_back {
+            record["rolled_back_promote_ts"] = ts.clone();
         }
         record
     }
@@ -453,7 +458,10 @@ pub(crate) fn rollback_literal(
     let after = back.restored.clone().unwrap_or(Value::Null);
     // a rollback of a version is a change made as one, one of the file is not
     let parent = store.is_some().then(|| versions::hash_content(&on_file));
-    let promote = Promote { file: &rel, name, key, before: back.was.as_ref(), after: &after, actor, parent: parent.as_deref() };
+    let promote = Promote {
+        file: &rel, name, key, before: back.was.as_ref(), after: &after, actor,
+        parent: parent.as_deref(), takes_back: Some(&back.promote_ts),
+    };
     match &store {
         Some(store) if back.gives_file => {
             intend(&js, &unit, &promote, parent.as_deref().unwrap_or_default(), at)?;
