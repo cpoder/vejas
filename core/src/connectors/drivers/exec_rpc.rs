@@ -10,7 +10,7 @@ use std::os::fd::AsFd;
 use std::process::{ChildStdout, Stdio};
 use std::sync::mpsc::{channel, Sender};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
 use serde::de::IgnoredAny;
@@ -419,6 +419,17 @@ fn one_line(request: &[u8]) -> Result<Vec<u8>, String> {
     Ok(line.into_bytes())
 }
 
+/// How far the clocks of two machines may be apart: a request is late past it.
+const CLOCKS: Duration = Duration::from_secs(1);
+
+/// How long ago the caller of a request stopped waiting, when that is past
+/// [`CLOCKS`]: `until` is its header [`bus::Bus::EXPIRES`]. None for a request
+/// that says nothing of it.
+fn late_by(until: Option<&str>, now: SystemTime) -> Option<Duration> {
+    let until = Duration::from_millis(until?.trim().parse().ok()?);
+    now.duration_since(UNIX_EPOCH).ok()?.checked_sub(until).filter(|late| *late > CLOCKS)
+}
+
 /// Answer a request that the program did not answer, and record the failure.
 fn refuse(ctx: &Ctx, subject: &str, msg: &bus::Message, why: String) {
     eprintln!("[{}] exec-rpc: {why}", ctx.name);
@@ -451,6 +462,11 @@ fn serve(
         // A dead letter's replay is for the JetStream consumer the letter
         // died in, never a request (ADR-0015 Amendment C).
         if msg.replay_for().is_some() {
+            continue;
+        }
+        if let Some(late) = late_by(msg.header(bus::Bus::EXPIRES), SystemTime::now()) {
+            let why = format!("the request came {} s after its caller stopped waiting: it is not run", late.as_secs());
+            refuse(ctx, &subject, &msg, why);
             continue;
         }
         let request = match one_line(&msg.data) {
@@ -776,4 +792,17 @@ mod tests {
         assert!(why.starts_with("ping failed: no answer within 0.2 s, and the command had said nothing"), "{why}");
         assert!(began.elapsed() < Duration::from_secs(5));
     }
+
+    #[test]
+    fn a_request_is_late_once_its_caller_stopped_waiting_more_than_a_second_ago() {
+        let at = |ms: u64| UNIX_EPOCH + Duration::from_millis(ms);
+        assert_eq!(late_by(Some("10000"), at(22_500)), Some(Duration::from_millis(12_500)));
+        for now in [0, 10_000, 11_000] {
+            assert_eq!(late_by(Some("10000"), at(now)), None, "{now}");
+        }
+        for unsaid in [None, Some(""), Some("soon"), Some("-1"), Some("99999999999999999999999")] {
+            assert_eq!(late_by(unsaid, at(22_500)), None, "{unsaid:?}");
+        }
+    }
+
 }
