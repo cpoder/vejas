@@ -78,7 +78,7 @@ tokens: a route added later is refused until it is listed.
 |---|---|
 | the units, their state, how they connect | the secrets, even their names; which secret a connector reads |
 | the messages on the bus and the dead letters, masked (ADR-0017) | in the trace record: the payloads, the answers, the text of an error, a subject computed from the data |
-| the code of a flow, a service or a connector, unless it holds a credential | the samples, the packages, any file outside `flows/`, `services/`, `connectors/` |
+| the code of a flow, a service or a connector, unless it holds a credential, a `secret("…")` in it naming nothing | the samples, the packages, any file outside `flows/`, `services/`, `connectors/` |
 | the business values, masked | the metrics, the proposals, the previews and shown runs |
 | paths relative to the root | the host's paths, the environment, `/mcp` |
 

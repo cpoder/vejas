@@ -175,6 +175,11 @@ respond 200, {id: id, status: "shipped"}
   confirm them, the answer is 503 and the caller sends the request again;
   an emit the bus can never take (a payload over its limit, say) answers
   500.
+- A run whose own code fails answers
+  `500 {"error": "the flow failed", "trace_id": "…"}`. The caller is not told
+  why: the error is on the runtime's log, in the flow's `last_error` in
+  `/topology` and in the trace of that id. A service that failed the run
+  answers 502 or 504 with its error, masked.
 - The whole API self-describes at `GET /api/openapi.json`
   (`API_REQUEST`/`API_RESPONSE` literals type it; `VEJAS_API_TITLE` and
   friends fill the metadata).

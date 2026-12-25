@@ -258,7 +258,7 @@ fn two_references_that_read_one_variable_are_both_an_error() {
     declare(&["table-a/key", "table_a/key", "table/empty"]);
     for (reference, other) in [("table-a/key", "table_a/key"), ("table_a/key", "table-a/key")] {
         let why = format!(
-            "secret {reference:?} and {other:?} read one environment variable, VEJAS_SECRET_TABLE_A_KEY: write them the same way"
+            "secret {reference:?} and {other:?} read one environment variable, VEJAS_SECRET_TABLE_A_KEY, and must be written the same way"
         );
         assert_eq!(table.read(reference).err().map(|m| (m.error, m.later)), Some((why.clone(), false)));
         assert_eq!(status(&table, reference), ("missing", Some(why)));

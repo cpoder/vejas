@@ -295,7 +295,7 @@ fn table() -> &'static Arc<table::Table> {
                     }
                 }));
                 if turn.is_err() {
-                    eprintln!("[vejas] secrets: a read of the store failed; the next turn tries again");
+                    eprintln!("[vejas] a read of the secret store failed; the next turn tries again");
                 }
             })
             .expect("the secrets thread starts");

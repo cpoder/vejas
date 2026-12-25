@@ -86,6 +86,9 @@ PROBE_MAX_MS = 60000
 HEALTH_URL = "https://crm.example/health"
 ```
 
+- **A `SUBJECT` that changes** is read through [another durable
+  consumer](https://github.com/cpoder/vejas/blob/master/docs/SUBJECTS.md#durable-consumers);
+  the first keeps its place, and a manifest put back goes on from there.
 - **A refused credential** costs no message. On a 401, 403 or 407 the runtime
   reads its [secret store](secrets.md) at once, at most once every 5 seconds,
   and a sink whose secret changed starts again with it: what it had in hand

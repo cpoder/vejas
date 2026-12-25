@@ -432,6 +432,7 @@ impl Drop for HeldMarks<'_> {
 /// Run an API flow on the request event; map its `respond` to (status, body).
 /// `flow` is the source its route was read from (`match_api_route`).
 pub(crate) fn run_api_flow(
+    registry: &Registry,
     root: &Path,
     file: &str,
     flow: &versions::Running,
@@ -546,25 +547,44 @@ pub(crate) fn run_api_flow(
         _ => 0,
     };
     metrics::observe(&unit, !failed, emits, t0.elapsed().as_secs_f64());
+    // what failed is said to who runs the flow: on the log and in its state
+    let error = match (&result, &unsent) {
+        (Err(e), _) if !not_json && !refused => Some(e.as_str()),
+        (_, Some(u)) => Some(u.error()),
+        _ => None,
+    };
+    if let Some(e) = error {
+        eprintln!("[vejas] {unit}: {e}");
+        if let Some(handle) = registry.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&unit) {
+            set_state(handle, |st| {
+                // a unit that is parked keeps why
+                if st.status != "failed" {
+                    st.last_error = Some(e.to_string());
+                }
+            });
+        }
+    }
+    let told = |e: &str| json!({"error": record::shown().error(e)}).to_string();
     let (code, body) = match (&result, &unsent) {
-        (Ok(_), Some(Unsent::Refused(e))) => (500, json!({"error": e}).to_string()),
+        (Ok(_), Some(Unsent::Refused(e))) => (500, told(e)),
         (Ok(_), Some(Unsent::Unconfirmed(e))) => (
             503,
-            json!({"error": format!("the bus did not confirm this request's events ({e}), so some may be missing: send the request again")}).to_string(),
+            told(&format!("the bus did not confirm this request's events ({e}), so some may be missing: send the request again")),
         ),
         (Ok(ctx), None) => match &ctx.response {
             Some((status, body, _)) => (*status, body.to_string()),
             None => (202, json!({"ok": true}).to_string()),
         },
-        (Err(e), _) if not_json => (400, json!({"error": e}).to_string()),
-        (Err(e), _) if refused => (503, json!({"error": e}).to_string()),
+        (Err(e), _) if not_json => (400, told(e)),
+        (Err(e), _) if refused => (503, told(e)),
         // A service that answered nothing (ADR-0032): the caller may try again.
         (Err(e), _) => match &failure {
-            Some(f) if f.timed_out => (504, json!({"error": e}).to_string()),
+            Some(f) if f.timed_out => (504, told(e)),
             // the flow's memory, which is the runtime's: the bus did not answer
-            Some(f) if f.service.is_empty() => (503, json!({"error": e}).to_string()),
-            Some(_) => (502, json!({"error": e}).to_string()),
-            None => (500, json!({"error": e}).to_string()),
+            Some(f) if f.service.is_empty() => (503, told(e)),
+            Some(_) => (502, told(e)),
+            // the run's own error may quote what its caller is not to read
+            None => (500, json!({"error": "the flow failed", "trace_id": format!("{:032x}", hop.context().trace_id)}).to_string()),
         },
     };
     if traced || (metrics::tracing() && failed) {

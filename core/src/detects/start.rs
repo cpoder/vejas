@@ -2,6 +2,7 @@
 //! and the consumer it makes.
 
 use super::*;
+use vejas_connector::durable;
 
 /// What a unit with state says when the bus does not answer one of the
 /// requests it does not run without: a NATS user with a publish allow-list
@@ -310,12 +311,11 @@ fn place(
     let Attempt { handle, js, stream, subj_root, .. } = *unit;
     let name = &handle.spec.name;
     let state = if from.restored { "keeps its state and " } else { "" };
-    // Where the unit's readers got to: the furthest that a consumer of the
-    // unit acked, of any holding. A start that restores nothing begins after
-    // it when it is further than the snapshot: a holder that lost its lease
-    // leaves its consumer to tell it, and what was read before it is not
-    // read again.
-    let floor = theirs.iter().map(|c| c.floor).max().filter(|&floor| floor > 0 && !from.restored);
+    // Where the unit's readers got to, by what its consumers acked, of any
+    // holding ([`got_to`]). A start that restores nothing begins after it when
+    // it is further than the snapshot: a holder that lost its lease leaves its
+    // consumer to tell it, and what was read before it is not read again.
+    let floor = got_to(theirs, unit.filters).filter(|&floor| floor > 0 && !from.restored);
     // What a version with state acked is in its snapshot, and there is none.
     if let (true, Some(acked)) = (from.none, theirs.iter().filter(|c| c.held).map(|c| c.floor).max()) {
         eprintln!(
@@ -397,9 +397,28 @@ fn place(
     })
 }
 
-/// Where an attempt begins: the consumer it made, and where it stands.
+/// Where the readers of a unit got to: how far each subject is read, part by
+/// part ([`durable::read_to`]). A part read to the end says nothing. The
+/// lowest of the others, and the furthest floor of all when none says
+/// anything.
+fn got_to(theirs: &[UnitConsumer], wanted: &[String]) -> Option<u64> {
+    let read = |c: &UnitConsumer| if c.behind { durable::ReadTo::Seq(c.floor) } else { durable::ReadTo::End };
+    let readers = || theirs.iter().map(|c| (c.filters.as_slice(), read(c)));
+    let lowest = wanted.iter().filter_map(|subject| durable::read_to(subject, readers())).min();
+    match lowest {
+        Some(durable::ReadTo::Seq(floor)) => Some(floor),
+        _ => theirs.iter().map(|c| c.floor).max(),
+    }
+}
+
+/// Where an attempt begins: the consumers it reads, and where it stands.
 pub(super) struct Begun {
+    /// The consumer of the unit: the one a unit with state made, the first of
+    /// those a unit without reads.
     pub(super) consumer: String,
+    /// All it reads: one, but for a unit without state whose subjects are read
+    /// through several ([`durable::shared`]).
+    pub(super) read: Vec<String>,
     pub(super) place: Place,
     /// The last connection on which the stream was found to hold what the
     /// unit read last (`bus::JetStream::connections`): by the start, then by
@@ -409,8 +428,9 @@ pub(super) struct Begun {
     pub(super) owes: bool,
 }
 
-/// Make the unit's consumer where its engine stands, delete the others it
-/// read, and take a first snapshot when it restored none. None: its lease was
+/// Make the consumer of a unit with state where its engine stands and delete
+/// the others it read, or bind a unit without state to those that read its
+/// subjects, and take a first snapshot when it restored none. None: its lease was
 /// lost meanwhile.
 pub(super) fn begin(
     unit: &Attempt,
@@ -424,8 +444,9 @@ pub(super) fn begin(
     // after where it stands (`place`). A message at or before that is
     // then one this engine took in, and it is not fed again (`Stand`),
     // and the consumer numbers its deliveries from 1 (`Order`). A
-    // stateless program keeps its consumer, which other instances may
-    // share: a message delivered again alerts again.
+    // stateless program reads through the consumers it shares with other
+    // instances, and changes none of them ([`durable::shared`]): a message
+    // delivered again alerts again.
     //
     // Under a lease, the consumer is its holding's own
     // (`holding_consumer`), and the unit deletes every other one it
@@ -434,7 +455,7 @@ pub(super) fn begin(
     // is gone: never on this one, whose messages it would take from
     // this holder. Without a lease it is the durable, as before
     // leases.
-    let consumer = match &holding {
+    let mut consumer = match &holding {
         Some(holding) => holding_consumer(&durable, holding),
         None => durable.clone(),
     };
@@ -460,18 +481,21 @@ pub(super) fn begin(
     let create = |start: Option<u64>| {
         js.create_pull_consumer_as(&stream, &consumer, &filters, connectors::ack_wait(), start, None, &metadata)
     };
-    // The unit's other consumers, which go once this attempt's is
-    // made (below). Unleased, none that a holding made: it may be
-    // the consumer of a holder that runs now, beside this one.
-    let others: Vec<&str> = theirs
+    // The consumers of a unit with state that go once this attempt's is made
+    // (below). Unleased, none that a holding made: it may be the consumer of
+    // a holder that runs now, beside this one. A unit without state deletes
+    // none, and one that dropped its `.from()`s no durable: another instance
+    // may read it.
+    let others: Vec<String> = theirs
         .iter()
-        .filter(|c| c.name != consumer && (holding.is_some() || c.holding.is_none()))
-        .map(|c| c.name.as_str())
+        .filter(|c| stateful && c.name != consumer && match consumes {
+            true => holding.is_some() || c.holding.is_none(),
+            false => holding.is_some() && c.holding.is_some(),
+        })
+        .map(|c| c.name.clone())
         .collect();
+    let mut read = Vec::new();
     if !consumes {
-        // A unit that dropped its `.from()`s leaves no consumer
-        // behind to hold the stream's messages for it.
-        let _ = js.delete_consumer(&stream, &durable);
         if from.restored {
             metrics::observe_restore(&handle.spec.name, 0);
         }
@@ -489,7 +513,10 @@ pub(super) fn begin(
             metrics::observe_restore(&handle.spec.name, start);
         }
     } else {
-        create(kept_from(unit, &theirs)?)?;
+        let start = || kept_from(unit, &theirs);
+        let name = &handle.spec.name;
+        read = durable::shared(js, stream, name, durable, filters, connectors::ack_wait(), None, &start)?;
+        consumer = read.first().cloned().ok_or("no subject to read")?;
     }
     // The unit's other consumers go, now that this attempt's holds
     // where it starts: under a lease, once a renewal says this holder
@@ -518,8 +545,12 @@ pub(super) fn begin(
     let floor = match (consumes, stateful) {
         (false, _) => None,
         (true, true) => Some(place.stand.seq),
-        (true, false) => js.ack_floor(&stream, &consumer).ok(),
+        // the lowest of them: what is past it can still come
+        (true, false) => read.iter().filter_map(|name| js.ack_floor(stream, name).ok()).min(),
     };
+    if stateful && consumes {
+        read = vec![consumer.clone()];
+    }
     if let Some(floor) = floor {
         guard.message.acked_to(floor);
     }
@@ -538,7 +569,7 @@ pub(super) fn begin(
             Err(e) => eprintln!("[vejas] {}: first snapshot: {e}", handle.spec.name),
         }
     }
-    Ok(Some(Begun { consumer, checked_on: Arc::new(AtomicU64::new(place.connection)), place, owes }))
+    Ok(Some(Begun { consumer, read, checked_on: Arc::new(AtomicU64::new(place.connection)), place, owes }))
 }
 
 /// Every consumer the unit read, with where each acked: those its
@@ -572,33 +603,93 @@ fn readers(unit: &Attempt) -> Result<Vec<UnitConsumer>, String> {
     Ok(theirs)
 }
 
-/// A stateless unit's durable is made again with the start it has,
-/// which the server cannot change: it keeps its place, and takes
-/// the unit's subjects as they are now. Where there is none yet,
-/// and a version with state read the stream, it starts after where
-/// the unit's readers got to, not from the stream's first message:
-/// the unit alerts on what came since, as the version before would
-/// have. Another runtime that still runs that version stands by,
-/// or has its consumer made again.
+/// Where a consumer of a unit without state starts, asked when one is to be
+/// made: after where a version with state read the stream to, not from the
+/// stream's first message, so that the unit alerts on what came since, as
+/// that version would have. Another runtime that still runs it stands by, or
+/// has its consumer made again.
 fn kept_from(unit: &Attempt, theirs: &[UnitConsumer]) -> Result<Option<u64>, String> {
-    let Attempt { handle, js, stream, durable, .. } = *unit;
-    let kept_from = if theirs.iter().any(|c| c.name == *durable) {
-        js.consumer_info(&stream, &durable)
-            .ok()
-            .filter(|info| info["config"]["deliver_policy"] == "by_start_sequence")
-            .and_then(|info| info["config"]["opt_start_seq"].as_u64())
-    } else {
-        // the snapshots a version with state left of the stream as
-        // it is now, which a stateless unit reads none of otherwise
-        let now = js.stream_state(&stream).ok().and_then(|st| st.created);
-        let kept = js.stream_state_if_any(&format!("OBJ_{}", vejas_connector::names::here().detect_state)).ok().flatten().is_some();
-        // one that a release before left is taken as the store opens
-        let heads = match kept || vejas_connector::carry::ran_before(&js)? {
-            true => connectors::snapshot_heads(&connectors::open_state_store(&js)?, &handle.spec.name)?,
-            false => Vec::new(),
-        };
-        let acked = theirs.iter().map(|c| c.floor);
-        connectors::furthest_seq(&heads, now).into_iter().chain(acked).max().map(|seq| seq + 1)
+    let Attempt { handle, js, stream, .. } = *unit;
+    // the snapshots a version with state left of the stream as
+    // it is now, which a stateless unit reads none of otherwise
+    let now = js.stream_state(&stream).ok().and_then(|st| st.created);
+    let kept = js.stream_state_if_any(&format!("OBJ_{}", vejas_connector::names::here().detect_state)).ok().flatten().is_some();
+    // one that a release before left is taken as the store opens
+    let heads = match kept || vejas_connector::carry::ran_before(&js)? {
+        true => connectors::snapshot_heads(&connectors::open_state_store(&js)?, &handle.spec.name)?,
+        false => Vec::new(),
     };
-    Ok(kept_from)
+    // what the durables without a holding have read is for the choice of
+    // the consumers to say, subject by subject
+    let acked = theirs.iter().filter(|c| c.holding.is_some()).map(|c| c.floor).filter(|&floor| floor > 0);
+    Ok(connectors::furthest_seq(&heads, now).into_iter().chain(acked).max().map(|seq| seq + 1))
+}
+
+#[cfg(test)]
+mod got_to_tests {
+    use super::{got_to, UnitConsumer};
+
+    fn consumer(holding: Option<&str>, filters: &[&str], floor: u64, behind: bool) -> UnitConsumer {
+        UnitConsumer {
+            name: String::new(),
+            holding: holding.map(str::to_string),
+            floor,
+            filters: filters.iter().map(|f| f.to_string()).collect(),
+            behind,
+            held: false,
+            created: None,
+        }
+    }
+
+    #[test]
+    fn a_unit_goes_on_after_the_furthest_reader_of_each_subject() {
+        let wanted = ["vx.a".to_string(), "vx.b".to_string()];
+        let both: &[&str] = &["vx.a", "vx.b"];
+        let rows = [
+            ("two former holdings", vec![consumer(Some("1"), both, 100, true), consumer(Some("2"), both, 500, true)], Some(500)),
+            (
+                "one subject read to the end",
+                vec![consumer(None, &["vx.a"], 300, true), consumer(None, &["vx.b"], 700, false)],
+                Some(300),
+            ),
+            (
+                "a shared durable and a holding's",
+                vec![consumer(None, &["vx.a"], 300, true), consumer(Some("1"), &["vx.a"], 500, true)],
+                Some(500),
+            ),
+            ("all read to the end", vec![consumer(None, &["vx.a"], 12, false), consumer(None, &["vx.b"], 700, false)], Some(700)),
+            ("no consumer", vec![], None),
+        ];
+        for (what, theirs, floor) in rows {
+            assert_eq!(got_to(&theirs, &wanted), floor, "{what}");
+        }
+        let old = || consumer(None, &["vx.old"], 800, false);
+        let rows: [(&str, &str, Vec<UnitConsumer>, u64); 7] = [
+            ("widened", "vx.in.*", vec![old(), consumer(None, &["vx.in.a"], 300, true)], 300),
+            ("narrowed", "vx.in.a", vec![old(), consumer(None, &["vx.in.*"], 300, true)], 300),
+            (
+                "widened over two",
+                "vx.in.*",
+                vec![consumer(None, &["vx.in.a"], 300, true), consumer(None, &["vx.in.b"], 700, true)],
+                300,
+            ),
+            (
+                "widened over two, one read to the end",
+                "vx.in.*",
+                vec![consumer(None, &["vx.in.a"], 300, true), consumer(None, &["vx.in.b"], 700, false)],
+                300,
+            ),
+            ("two wildcards that cross", "vx.b.*", vec![old(), consumer(None, &["vx.*.a"], 300, true)], 300),
+            ("all of the root", "vx.>", vec![consumer(None, &["vx.a"], 300, true), consumer(None, &["vx.b"], 700, false)], 300),
+            (
+                "read directly and by a wildcard",
+                "vx.in.a",
+                vec![consumer(None, &["vx.in.a"], 300, true), consumer(None, &["vx.in.*"], 700, true)],
+                700,
+            ),
+        ];
+        for (what, wanted, theirs, floor) in rows {
+            assert_eq!(got_to(&theirs, &[wanted.to_string()]), Some(floor), "{what}");
+        }
+    }
 }

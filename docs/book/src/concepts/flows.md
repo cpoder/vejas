@@ -32,7 +32,10 @@ EXPORTS), `secret("path/key")` for credentials — never a literal.
 The supervisor watches `VEJAS_ROOT`: a new or changed file becomes a
 running unit; a broken one fails loudly without taking the rest down. Each
 flow gets a durable consumer on its `source` subject, so **stopped is not
-losing**: events accumulate on the stream and drain on restart. A flow that
+losing**: events accumulate on the stream and drain on restart. A flow whose
+`source` changes reads the new one through [another
+durable](https://github.com/cpoder/vejas/blob/master/docs/SUBJECTS.md#durable-consumers),
+and the first keeps its place. A flow that
 stops ends the run it is in and settles it, and gives back at once the
 messages it took and did not run, so the next run takes them first. A run that
 outlives the [stop of the process](../reference/env-vars.md) is run again at

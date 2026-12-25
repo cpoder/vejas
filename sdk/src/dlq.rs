@@ -212,6 +212,20 @@ fn floor(text: &str, mut at: usize) -> usize {
     at
 }
 
+/// What a letter keeps of its error, in bytes.
+const LAST_ERROR: usize = 4096;
+
+/// An error as a letter keeps it: masked as the log is, and bounded. The
+/// payload beside it stays whole, for the replay.
+fn kept_error(error: &str) -> String {
+    let mut error = crate::said::masked(error).into_owned();
+    if error.len() > LAST_ERROR {
+        error.truncate(floor(&error, LAST_ERROR - '…'.len_utf8()));
+        error.push('…');
+    }
+    error
+}
+
 /// A letter and its JSON within `limit` bytes. Bytes that are no text are
 /// kept whole for as long as they fit, beside the beginning of the text when
 /// the whole text does not. Past that the letter is `cut`: the text is what
@@ -258,7 +272,7 @@ fn fitted(mut letter: Value, limit: usize) -> Result<(Value, Vec<u8>), String> {
 #[allow(clippy::too_many_arguments)]
 fn park(
     js: &bus::JetStream,
-    letter: Value,
+    mut letter: Value,
     unit: &str,
     subject: &str,
     attempts: i64,
@@ -266,6 +280,9 @@ fn park(
     trace: Option<&trace::Context>,
     id: Option<&str>,
 ) -> Result<bool, String> {
+    if let Some(Value::String(error)) = letter.get_mut("last_error") {
+        *error = kept_error(error);
+    }
     let headers = Envelope { id: id.map(str::to_string), ..Envelope::default() };
     let limit = js.room(&headers);
     let (mut letter, mut body) = fitted(letter, limit)?;
@@ -539,6 +556,13 @@ mod tests {
         assert_eq!(due.len(), 1);
         assert_eq!(due[0].0["unit"], "flow:b");
         assert_eq!(take_due_dlq_events(&mut pending, 1001, 0).len(), 1, "gap 0 lets flow:a through");
+    }
+
+    #[test]
+    fn a_letters_error_is_bounded() {
+        assert_eq!(kept_error("boom"), "boom");
+        let kept = kept_error(&"é".repeat(LAST_ERROR));
+        assert!(kept.len() <= LAST_ERROR && kept.ends_with("é…"), "{}", kept.len());
     }
 
     #[test]

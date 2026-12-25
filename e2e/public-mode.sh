@@ -41,6 +41,9 @@ printf '# flow: bearer\nsource "vx.bearer.in"\nh = {Authorization: "Bearer xyz-t
 printf '# flow: leaky\nsource "vx.leaky.in"\nemit "vx.out." + event.email, {ok: true}\nemit event.card, {x: 1}\n' > "$R/flows/leaky.vjs"
 # a connector that reads a secret: which one is not a public page's
 printf '# connector: vaulted\ndriver "timer"\nSUBJECT = "vx.demo.vault"\nINTERVAL_SECS = 3600\nKEY = secret("vault/partner-key")\n' > "$R/connectors/vaulted.vjs"
+# a flow and a connector that read secrets nobody set
+printf '# flow: signing\nsource "vx.signing.in"\nk = secret("partnerbank/signing")\nemit "vx.signing.out", {id: event.id}\n' > "$R/flows/signing.vjs"
+printf '# connector: crm\ndriver "http-out"\nSUBJECT = "vx.crm"\nURL = "http://127.0.0.1:8794/crm"\nHEADERS = {"Authorization": f"Bearer {secret("partnerbank/crm")}"}\n' > "$R/connectors/crm.vjs"
 # an http-in connector would open a port of its own: it must not start
 printf '# connector: inbound\ndriver "http-in"\nPORT = 8794\nSUBJECT = "vx.demo.inbound"\n' > "$R/connectors/inbound.vjs"
 
@@ -194,6 +197,23 @@ nats -s $URL stream info VEJAS_DLQ > /dev/null 2>&1 && ko "reading /dlq made the
 (exec 3<>/dev/tcp/127.0.0.1/8794) 2>/dev/null && ko "the http-in connector opened port 8794" || ok "the http-in connector opened no port"
 grep -q 'http-in does not start on a public runtime' "$S/rt.log" && ok "the log says why it did not start" || ko "no log line for http-in"
 
+echo "── no name of a secret, nor the variable or path that would hold it, on any read"
+for _ in $(seq 1 100); do curl -s "$H/topology" | matches '"flow:signing"' && break; sleep 0.1; done
+nats -s $URL pub vx.signing.in '{"id":"ord-55"}' > /dev/null 2>&1
+for _ in $(seq 1 100); do curl -s "$H/traces?search=flow:signing" | matches 'trace_id' && break; sleep 0.1; done
+for _ in $(seq 1 100); do curl -s "$H/topology" | matches 'a secret is not set' && break; sleep 0.1; done
+sid=$(curl -s "$H/traces?search=flow:signing" | python3 -c 'import json,sys; t=json.load(sys.stdin).get("traces") or [{}]; print(t[0].get("trace_id",""))' 2>/dev/null)
+: > "$S/pages"
+for q in /topology /graph /surface /events "/events?flow=flow:signing" /dlq "/traces?search=flow:signing" "/traces/$sid" /drivers /evictions \
+         "/file?path=flows/signing.vjs" "/shape?file=flows/signing.vjs" "/rules?file=flows/signing.vjs" "/file?path=connectors/crm.vjs" \
+         "/shape?file=connectors/crm.vjs"; do
+  echo "$q $(curl -s "$H$q")" >> "$S/pages"
+done
+matches -F 'a secret is not set' < "$S/pages" && matches -F 'secret(\"…\")' < "$S/pages" \
+  && ok "the pages say that a secret is not set, and where the code reads one" || ko "no page says it: $(head -c 300 "$S/pages")"
+named=$(grep -i 'partnerbank' "$S/pages" | head -3 | cut -c1-300)
+[ -z "$named" ] && ok "no read names a secret" || ko "a secret is named: $named"
+
 echo "── a trace keeps no text the event made: not in a subject, not in an error"
 for _ in $(seq 1 100); do curl -s "$H/topology" | matches '"flow:leaky"' && break; sleep 0.1; done
 nats -s $URL pub vx.leaky.in '{"email":"alice-SECRETDATA","card":{"pan":"4111111111111111"}}' > /dev/null 2>&1
@@ -240,6 +260,14 @@ lim=$(nats -s $URL stream info VEJAS --json 2>/dev/null | python3 -c 'import jso
 [ "$lim" = "7200000000000 12345" ] && ok "a new age changes the age only: 2 h, max_msgs still 12345" || ko "VEJAS max_age and max_msgs are $lim"
 c=$(call "http://127.0.0.1:8793/metrics"); [ "$c" = "200" ] && ok "GET /metrics: 200" || ko "GET /metrics answered $c"
 c=$(call "http://127.0.0.1:8793/"); grep -q "const PUBLIC = 'false' === 'true'" "$S/body" && ok "the page carries no read-only flag" || ko "the flag is wrong ($c)"
+kill $RT2; wait $RT2 2>/dev/null; RT2=
+
+echo "── a mode that is neither on nor off: on, and the log says why"
+NATS_URL=$URL VEJAS_ROOT="$R" VEJAS_HTTP_ADDR=127.0.0.1:8793 VEJAS_PUBLIC=maybe "$BIN" > "$S/rt2.log" 2>&1 & RT2=$!
+for _ in $(seq 1 100); do curl -sf -o /dev/null "http://127.0.0.1:8793/healthz" && break; sleep 0.1; done
+c=$(call "http://127.0.0.1:8793/healthz"); [ "$c" = "200" ] && ok "it serves: GET /healthz 200" || ko "GET /healthz answered $c: $(tail -3 "$S/rt2.log")"
+c=$(call "http://127.0.0.1:8793/metrics"); refused "$c" && ok "the mode is on: GET /metrics 404" || ko "GET /metrics answered $c"
+grep -qF 'VEJAS_PUBLIC="maybe" is neither on nor off; on' "$S/rt2.log" && ok "the log says why" || ko "no line about the value: $(head -5 "$S/rt2.log")"
 
 echo
 [ $fail = 0 ] && echo "PUBLIC MODE HOLDS" || { echo "PUBLIC MODE BROKEN"; tail -20 "$S/rt.log"; }

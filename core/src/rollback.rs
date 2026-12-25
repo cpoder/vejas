@@ -6,7 +6,7 @@ use std::path::Path;
 use serde_json::{json, Value};
 
 use crate::connectors::masked;
-use crate::files::{restorable, PROMOTE_INTENT};
+use crate::files::{paired, restorable, PROMOTE_INTENT};
 use crate::{versions, vjs};
 
 /// The kind of the audit record a rollback writes.
@@ -138,7 +138,10 @@ pub(crate) fn rolled_back(records: &[Value], asked: &Asked) -> Result<Back, Stri
             Some(restorable(target, name, key).or_else(|why| {
                 // a value the audit did not keep is the file's where a version
                 // has no older step and the file's reads the same to the audit
-                let kept = |value: &Value| masked(&json!({"name": name, "key": key, "before": value}))["before"] == target["before"];
+                let kept = |value: &Value| {
+                    let pair = paired(runs, name, key) || paired(on_file, name, key);
+                    masked(&json!({"name": name, "key": key, "before": value, "pair": pair}))["before"] == target["before"]
+                };
                 vjs::get_literal(on_file, name, key).filter(|value| versioned && standing.is_empty() && kept(value)).ok_or(why)
             })?)
         };
@@ -166,6 +169,7 @@ pub(crate) fn rolled_back(records: &[Value], asked: &Asked) -> Result<Back, Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::files::Promote;
 
     const FILE: &str = "flows/price.vjs";
 
@@ -358,6 +362,23 @@ mod tests {
     }
 
     #[test]
+    fn the_value_of_a_pair_that_names_a_credential_comes_back_from_the_file() {
+        let row = |value: &str| format!("ROW = {{\"name\": \"password\", \"value\": \"{value}\"}}\n");
+        let (on_file, runs) = (row("kv-file"), row("kv-new"));
+        let (before, after) = (json!("kv-file"), json!("kv-new"));
+        let promote = Promote {
+            file: FILE, name: "ROW", key: "value", before: Some(&before), after: &after, actor: "panel",
+            parent: None, takes_back: None, pair: paired(&runs, "ROW", "value"),
+        };
+        let record = masked(&promote.record("flow:price"));
+        assert!(!record.to_string().contains("kv-"), "{record}");
+        let of_file = |_: Option<&str>| true;
+        let asked = Asked { name: "ROW", key: "value", of_file: &of_file, on_file: &on_file, runs: &runs, versioned: true };
+        let got = rolled_back(&[record], &asked).unwrap();
+        assert_eq!((got.restored, got.source, got.gives_file), (Some(before), on_file.clone(), true));
+    }
+
+    #[test]
     fn a_value_edited_by_hand_since_is_what_was() {
         let got = back(&[promote(1, 2)], &price(40), &price(40), false, true).unwrap();
         assert_eq!((got.restored, got.was, got.source), (Some(json!(1)), Some(json!(40)), price(1)));
@@ -417,11 +438,11 @@ mod tests {
     fn a_value_the_audit_did_not_keep_is_not_put_back() {
         let masked = json!({"file": FILE, "name": "PRICE", "key": "-", "before": "<masked>", "after": "<masked>", "masked": ["before", "after"]});
         let why = back(&[masked.clone()], &price(2), &price(2), false, true).unwrap_err();
-        assert!(why.contains("PRICE: its former value was not kept"), "{why}");
+        assert!(why.contains("the former value of PRICE was not kept"), "{why}");
         // the newest that stands, once the one after it was taken back
         let after = [masked.clone(), promote(5, 2), rollback(2, 5)];
         let why = back(&after, &price(2), &price(2), false, true).unwrap_err();
-        assert!(why.contains("PRICE: its former value was not kept"), "{why}");
+        assert!(why.contains("the former value of PRICE was not kept"), "{why}");
         // a version's last step takes the file's value, when it reads the same
         let runs = "PRICE = 2\n";
         let at = |user: &str| format!("PRICE = \"postgres://{user}:pw@db/x\"\n");
@@ -429,7 +450,7 @@ mod tests {
         assert!(back(&[kept.clone()], &at("ann"), runs, true, true).unwrap().gives_file);
         for (file, versioned) in [(at("bob"), true), (at("ann"), false), ("PRICE = 1\n".to_string(), true)] {
             let why = back(&[kept.clone()], &file, runs, versioned, true).unwrap_err();
-            assert!(why.contains("its former value was not kept"), "{why}");
+            assert!(why.contains("the former value of PRICE was not kept"), "{why}");
         }
         // and not when an older step stands
         assert!(back(&[promote(1, 2), kept], &at("ann"), runs, true, true).is_err());

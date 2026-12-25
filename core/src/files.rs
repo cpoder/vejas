@@ -171,8 +171,10 @@ pub(crate) fn set_literal_now(
     let new_src = vjs::set_literal(&src, name, key, value)?;
     code_within("the patched flow", &new_src)?;
     let rel = unit_rel(root, &path).ok_or("path not allowed")?;
-    fs::write(&path, new_src).map_err(|e| Refused(500, e.to_string()))?;
-    record_promote(root, &Promote { file: &rel, name, key, before: before.as_ref(), after: value, actor, parent: None, takes_back: None }, None);
+    fs::write(&path, &new_src).map_err(|e| Refused(500, e.to_string()))?;
+    let pair = paired(&new_src, name, key);
+    let promote = Promote { file: &rel, name, key, before: before.as_ref(), after: value, actor, parent: None, takes_back: None, pair };
+    record_promote(root, &promote, None);
     let _ = reload(registry, root);
     Ok(json!({"ok": true, "file": file, "name": name, "key": key}))
 }
@@ -218,7 +220,7 @@ fn promote_version(
     let new_src = vjs::set_literal(&current, name, key, value)?;
     code_within("the patched flow", &new_src)?;
     let parent = versions::hash_content(&baseline);
-    let promote = Promote { file: &rel, name, key, before: before.as_ref(), after: value, actor, parent: Some(&parent), takes_back: None };
+    let promote = Promote { file: &rel, name, key, before: before.as_ref(), after: value, actor, parent: Some(&parent), takes_back: None, pair: paired(&new_src, name, key) };
     write_version(&js, &store, &rel, &unit, &baseline, &new_src, at, &promote)?;
     record_promote(root, &promote, None);
     Ok(json!({"ok": true, "versioned": true, "flow": unit, "parent": parent}))
@@ -240,14 +242,16 @@ pub(crate) struct Promote<'a> {
     pub(crate) parent: Option<&'a str>,
     /// For a rollback, the time of the promote it takes back.
     pub(crate) takes_back: Option<&'a Value>,
+    /// `paired`, in the source written: the audit's masks then keep neither value.
+    pub(crate) pair: bool,
 }
 
 impl Promote<'_> {
-    fn record(&self, unit: &str) -> Value {
+    pub(crate) fn record(&self, unit: &str) -> Value {
         let mut record = json!({
             "ts": now_secs(), "actor": self.actor, "unit": unit,
             "file": self.file, "name": self.name, "key": self.key,
-            "before": self.before, "after": self.after,
+            "before": self.before, "after": self.after, "pair": self.pair,
         });
         if self.before.is_none() {
             record["absent"] = json!(true);
@@ -372,6 +376,13 @@ pub(crate) fn effective_source_hash(
 /// source. A proposal's change is computed from no larger a source.
 pub(crate) const CODE_MAX: usize = review::MAX_SOURCE;
 
+/// Whether the entry `key` of the table `name` in `src` is the value of a pair
+/// that names a credential, `{name: "DB_PASSWORD", value: …}`: the entry's own
+/// name says nothing of it.
+pub(crate) fn paired(src: &str, name: &str, key: &str) -> bool {
+    record::pair_value(key) && matches!(vjs::get_literal(src, name, "-"), Some(Value::Object(table)) if record::pair_named(&table))
+}
+
 /// Append a promote that was written to the audit trail (ADR-0018): file,
 /// name, key, before → after, actor, ts. Best effort: a record VEJAS_AUDIT
 /// does not take here is logged, and the promote stands. On one instance a
@@ -435,7 +446,7 @@ pub(crate) fn rollback_literal(
         let (runs, outcome, at) = versions::resolve_source_at(&store, &rel, &on_file).map_err(unwritten)?;
         if matches!(outcome, versions::Outcome::Stale { .. }) {
             return Err(Refused(409, format!(
-                "{rel}: its version was made from another file than this instance's, and does not run here: \
+                "the version of {rel} was made from another file than this instance's, and does not run here: \
                  nothing was written. An instance that still has that file can roll it back; if none does, no \
                  instance runs this version, as its file changed: promote the value"
             )));
@@ -463,6 +474,8 @@ pub(crate) fn rollback_literal(
     let promote = Promote {
         file: &rel, name, key, before: back.was.as_ref(), after: &after, actor,
         parent: parent.as_deref(), takes_back: Some(&back.promote_ts),
+        // of the value taken out or of the one put back
+        pair: paired(&runs, name, key) || paired(&back.source, name, key),
     };
     match &store {
         Some(store) if back.gives_file => {
@@ -507,7 +520,7 @@ fn name_shared(root: &Path, path: &Path) -> bool {
 pub(crate) fn restorable(target: &Value, name: &str, key: &str) -> Result<Value, String> {
     if target["masked"].as_array().is_some_and(|fields| fields.iter().any(|f| f == "before")) {
         let what = if key.is_empty() || key == "-" { name } else { key };
-        return Err(format!("{what}: its former value was not kept, as it reads as a credential; set it by hand"));
+        return Err(format!("the former value of {what} was not kept, as it reads as a credential; set it by hand"));
     }
     Ok(target["before"].clone())
 }

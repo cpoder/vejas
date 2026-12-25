@@ -190,7 +190,11 @@ proxy in front that lets the agent's network reach `/mcp` alone.
    every line it makes, raw, the characters that print nothing or move text
    shown as escapes, a character outside ASCII on a changed line marked, a
    credential masked at its own value. A credential is masked when it is a
-   string. A number is never masked, even under a name such as
+   string: a constant, or what the code gives a name that reads as a
+   credential's (`apiToken = "…"`, `TOKEN = "…" + ""`, an f-string,
+   `{password: "…"}`). No proposal changes one, and `GET /proposals` and
+   `vejas_proposals` give `payload.candidate` with the same values masked;
+   the queue keeps it whole, since an approval writes it. A number is never masked, even under a name such as
    `DB_PASSWORD`: `DB_PASSWORD = 87654321` shows as it is in every change to
    its file, so keep a credential as a string, or better in the secret
    store. Below the change comes the evidence, marked

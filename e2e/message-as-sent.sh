@@ -149,7 +149,8 @@ A=$(post "$H/api/ping")
 
 echo "── a run answers once, and a package switched off serves nothing"
 A=$(post -X POST -d '{}' "$H/api/guard")
-echo "$A" | matches 'this run has answered at line 4 already' && echo "$A" | matches ' 500$' \
+# the caller is told that the flow failed, and why is on the log
+echo "$A" | matches -F '"error":"the flow failed"' && echo "$A" | matches ' 500$' && grep -q 'this run has answered at line 4 already' "$S/rt.log" \
   && ok "a guard without else: $A" || ko "guard: $A"
 # one that passes the guard is stored, and it alone
 A=$(post -X POST -d '{"customer":"acme"}' "$H/api/guard")

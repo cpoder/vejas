@@ -24,6 +24,13 @@
 //   POST /flows/new                agent CLI writes a VejasScript flow
 //   POST /reload                   rescan; restart changed files (mtime)
 
+// A line of the log goes through the masks (`vejas_connector::said`): this
+// takes the place of the standard macro in every module below, which stays
+// written as it is.
+macro_rules! eprintln {
+    ($($line:tt)*) => { vejas_connector::said::line(format_args!($($line)*)) };
+}
+
 mod budget;
 mod cluster;
 mod command_line;
@@ -149,7 +156,26 @@ fn not_dumpable() {
     }
 }
 
+/// A line of the log, masked as the trace record masks an error. The unit a
+/// line begins with is a name and not a key: what follows `flow:auth: ` is
+/// read as the error it is, the same text its letter and `/topology` show.
+fn log_line(line: &str) -> String {
+    let shown = record::shown();
+    let unit = line.strip_prefix("[vejas] ").and_then(|rest| rest.split_once(": ")).filter(|(name, _)| {
+        !name.contains(char::is_whitespace) && ["flow:", "connector:", "detect:", "service:"].iter().any(|kind| name.starts_with(kind))
+    });
+    match unit {
+        Some((name, said)) => format!("[vejas] {}: {}", shown.name(name), shown.error(said)),
+        None => shown.error(line),
+    }
+}
+
 fn main() {
+    // before the first line: the log is masked as the trace record is
+    vejas_connector::said::mask_with(log_line);
+    // read before anything else writes a line: a line written by the masks'
+    // own first reading of it would be withheld
+    public::on();
     // before anything starts: no child yet, and no credential read
     #[cfg(target_os = "linux")]
     not_dumpable();
@@ -414,3 +440,7 @@ mod agent_door_tests;
 #[cfg(test)]
 #[path = "tests/queue.rs"]
 mod queue_tests;
+
+#[cfg(test)]
+#[path = "tests/log_door.rs"]
+mod log_door_tests;

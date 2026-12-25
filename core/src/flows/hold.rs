@@ -260,14 +260,13 @@ pub(crate) fn one_at_a_time_now(
     js: &bus::JetStream,
     stream: &str,
     durable: &str,
-    source: &[String],
     one_at_a_time: &mut bool,
     name: &str,
 ) -> Option<Duration> {
     if *one_at_a_time {
         return None;
     }
-    match js.create_pull_consumer_with(stream, durable, source, connectors::ack_wait(), None, Some(1)) {
+    match vejas_connector::durable::one_at_a_time(js, stream, durable, connectors::ack_wait()) {
         Ok(_) => {
             *one_at_a_time = true;
             None

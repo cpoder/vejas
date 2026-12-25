@@ -719,7 +719,7 @@ pub(crate) fn apply_approved(
     };
     if let Some((name, key, before)) = literal {
         let parent = versioned.then(|| versions::hash_content(&target.file_src));
-        let promote = Promote { file: &recorded, name, key, before: before.as_ref(), after: &payload["value"], actor, parent: parent.as_deref(), takes_back: None };
+        let promote = Promote { file: &recorded, name, key, before: before.as_ref(), after: &payload["value"], actor, parent: parent.as_deref(), takes_back: None, pair: paired(after, name, key) };
         record_promote(root, &promote, None);
     }
     Ok(result)
