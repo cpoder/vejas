@@ -1152,7 +1152,32 @@ pub fn event_reads(prog: &Program) -> Vec<String> {
     for r in &reads.list {
         top.add(r.split('.').next().unwrap_or(r));
     }
+    // a name that is compared with an item's and that no item has fails the
+    // run that has it
+    walk(&prog.stmts, &mut |node| {
+        let Node::Expr(Expr::Filter(_, _, scope)) = node else { return };
+        for looked in scope.whose.get().iter().flat_map(|whose| &whose.looked) {
+            if looked.look == Look::Lacked {
+                top.add(&looked.name);
+            }
+        }
+    });
     top.list
+}
+
+/// Every name that a condition of a filter of `stmts` writes: a name of a
+/// filter is read, whoever's it is.
+fn filter_names(stmts: &[Stmt]) -> HashSet<&str> {
+    let mut names = HashSet::new();
+    walk(stmts, &mut |node| {
+        let Node::Expr(Expr::Filter(_, cond, _)) = node else { return };
+        walk_expr(cond, &mut |node| {
+            if let Node::Expr(Expr::Var(name)) = node {
+                names.insert(name.as_str());
+            }
+        });
+    });
+    names
 }
 
 fn stmts_read_whole_event(stmts: &[Stmt]) -> bool {
@@ -3796,8 +3821,10 @@ impl Engine {
                 continue;
             };
             if service.driver.is_none() {
-                let read = event_reads(&service);
-                let unread = args.iter().filter(|arg| read != ["event"] && !read.contains(*arg));
+                let (read, filtered) = (event_reads(&service), filter_names(&service.stmts));
+                let unread = args
+                    .iter()
+                    .filter(|arg| read != ["event"] && !read.contains(*arg) && !filtered.contains(arg.as_str()));
                 problems.extend(unread.map(|arg| format!("invoke {name}: the service never reads the argument {arg}")));
                 continue;
             }
@@ -6671,6 +6698,19 @@ end\n";
     /// In a filter a name is the item's own field, and a value of the flow is
     /// a path or an UPPERCASE name: each row is an event, a program, and what
     /// it gives in `out`, or a part of the error of its run or of its load.
+    #[test]
+    fn a_filter_reads_the_names_it_compares() {
+        let prog = parse("x = lines[sku == wanted]\ny = orders[status == \"paid\" and opts.on]\n").unwrap();
+        assert_eq!(super::event_reads(&prog), ["lines", "orders", "sku", "wanted"]);
+        let root = std::env::temp_dir().join(format!("vejas-filter-args-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("services")).unwrap();
+        std::fs::write(root.join("services/pick.vjs"), "r = lines[sku == wanted and on == opts.on]\n").unwrap();
+        let flow = parse("o = invoke pick(lines: [], wanted: \"a\", opts: {}, other: 1)\n").unwrap();
+        let problems = Engine::live(root.clone(), "default".into()).check_invokes(&flow);
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(problems, ["invoke pick: the service never reads the argument other"]);
+    }
+
     #[test]
     fn whose_a_name_in_a_filter_is() {
         use Then::{Fails, Gives, Refused};
