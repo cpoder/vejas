@@ -18,6 +18,9 @@ futures-util = { version = "0.3", default-features = false, features = ["std"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 # Seeds the trace and span ids (ADR-0034).
 getrandom = "0.2"
+# The passwords of a URL as a log could show them, for a bridge; in the tree
+# already, under async-nats.
+percent-encoding = "2"
 
 [features]
 # What a connector's own tests need of the bus and nothing in a build that runs
