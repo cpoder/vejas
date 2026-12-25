@@ -37,6 +37,9 @@ pub trait Host: Send + Sync {
     /// error; None once it can: that error is cleared if it is still the one
     /// said here. Default: nothing is shown.
     fn trouble(&self, _unit: &str, _why: Option<&str>) {}
+    /// The subjects that `unit` reads, as it starts to. Default: nothing is
+    /// kept.
+    fn reads(&self, _unit: &str, _subjects: &[String]) {}
     /// A digest of the manifest the unit runs, which a schedule it keeps is
     /// tied to. Default: none.
     fn manifest(&self) -> &str {

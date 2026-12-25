@@ -171,6 +171,10 @@ pub fn hydrate_recent_with<T>(
 
 /// NATS subject matching: `*` stands for one token, `>` for the rest (at least one).
 pub fn subject_matches(pattern: &str, subject: &str) -> bool {
+    // most often the very subject a unit reads: one comparison
+    if pattern == subject {
+        return true;
+    }
     let mut p = pattern.split('.');
     let mut s = subject.split('.');
     loop {

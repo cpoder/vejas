@@ -145,22 +145,25 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
             nc.read_streams();
             let js = nc.jetstream();
             let _ = js.add_stream(&bus::StreamConfig::bus(&stream, &subj_root));
-            let durable = reads(&handle.spec);
             let mut engine = vjs::Engine::live(root.clone(), handle.spec.pkg.clone());
             // A flow that calls a service that holds its source takes one
             // message at a time across instances: while one instance holds a
             // message, the others wait (ADR-0040, point 3). Any other flow
             // gives the server's default back to a durable that had it.
             let mut one_at_a_time = engine.holds_its_source(&prog);
-            // create the durable pull consumer (idempotent-ish), then bind
-            let _ = js.create_pull_consumer_with(
+            // the durable that reads its source, made if none does, then bound
+            let wanted = std::slice::from_ref(&source);
+            let durable = vejas_connector::durable::shared(
+                &js,
                 &stream,
-                &durable,
-                std::slice::from_ref(&source),
+                &handle.spec.name,
+                &reads(&handle.spec),
+                wanted,
                 connectors::ack_wait(),
-                None,
                 one_at_a_time.then_some(1),
-            );
+                &|| Ok(None),
+            )?
+            .remove(0);
             let sub = js.pull_durable(&stream, &durable, Some(&source))?;
             // A clean stop of the process waits for this attempt to end.
             let _owing = Owing::new(&handle.spec.name);
@@ -174,6 +177,7 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                 st.status = "running".into();
                 st.started_at = Some(now_secs());
                 st.last_error = None;
+                st.reads = vec![source.clone()];
             });
             eprintln!(
                 "[vejas] {} (vjs, native) consuming {source}",
@@ -288,6 +292,20 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                         let _ = msg.ack();
                         continue;
                     }
+                    // Not the flow's: its durable was given another subject.
+                    // Back to the bus, for an instance that reads it, and the
+                    // flow starts again with a durable that reads its own.
+                    if !connectors::subject_matches(&source, &msg.subject) {
+                        let _ = msg.nak_after(Duration::from_secs(1));
+                        guard.put_down();
+                        settle_ran(&nc, &mut batch, std::mem::take(&mut ran), &mut settled, &unit, &mut guard, &mut keeping);
+                        give_back_the_rest(fetch, next.take(), Some(Duration::from_secs(1)));
+                        return Err(format!(
+                            "received {}, which this flow does not read ({source}): {durable} was given other \
+                             subjects; it starts again",
+                            msg.subject
+                        ));
+                    }
                     // a message this loop settled, delivered again (`Settled`)
                     if settled.holds(mark) {
                         let _ = msg.ack();
@@ -324,7 +342,7 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                         // message a dead letter, and the flow goes on.
                         guard.put_down();
                         keeping.hold(&msg);
-                        let after = one_at_a_time_now(&js, &stream, &durable, std::slice::from_ref(&source), &mut one_at_a_time, &handle.spec.name);
+                        let after = one_at_a_time_now(&js, &stream, &durable, &mut one_at_a_time, &handle.spec.name);
                         one_by_one = true;
                         give_back_the_rest(fetch, next.take(), after);
                         let ours = || alive() && keeping.ours();
@@ -462,7 +480,7 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                         // One at a time from now on, across instances. Should the
                         // update fail, the messages given back below come back
                         // after an ack wait, not at once into a pull.
-                        let after = one_at_a_time_now(&js, &stream, &durable, std::slice::from_ref(&source), &mut one_at_a_time, &handle.spec.name);
+                        let after = one_at_a_time_now(&js, &stream, &durable, &mut one_at_a_time, &handle.spec.name);
                         // The messages after this one go back, those of the
                         // round asked for ahead too, and what already ran in
                         // the round is settled now, so that none waits on the

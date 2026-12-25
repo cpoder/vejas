@@ -275,6 +275,8 @@ jobs:
         run: e2e/offset-resume.sh
       - name: An exec unit's stop reaches its whole command, on a reload, a SIGTERM and a SIGINT
         run: e2e/exec-stop.sh
+      - name: An exec source loses no record, and each caller of exec-rpc has its own answer (e2e/exec-drivers.sh)
+        run: e2e/exec-drivers.sh
       - name: One reload runs at a time, and one supervisor reads a durable consumer at a time
         run: e2e/reload-serial.sh
       - name: One of two runtimes runs a singleton, and hands it over on a kill -9 and on a stop (ADR-0020, ADR-0044 point 2)
@@ -354,6 +356,8 @@ jobs:
         run: e2e/flow-runs.sh
       - name: A sink holds its messages while its system is down (ADR-0040)
         run: e2e/sink-holds.sh
+      - name: Two versions of a unit each read their own subjects, and lose none (ADR-0020)
+        run: VEJAS_BIN=core/target/release/vejas-runtime e2e/subject-change.sh
       - name: mqtt-in reads what its session kept, and each instance's mqtt-out has its own session (ADR-0025)
         run: e2e/mqtt.sh
       - name: A detect unit's engine losses are counted and said

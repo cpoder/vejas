@@ -56,7 +56,9 @@
 #                 the program starts at the ack floor, and the pairs
 #                 published while the runtime was down alert
 #   P9 in a row   four poison orders: the filter writes three dead letters,
-#                 then waits at the fourth (status waiting, its last_error,
+#                 then waits at the one that is left, whichever it is: a filter
+#                 has no state and nothing gives its messages back in their
+#                 order (status waiting, its last_error,
 #                 vejas_breaker_trips_total, vejas_flow_held, and `held` on
 #                 vxq.flow.events). Two orders published then wait behind
 #                 it. A reload resumes it (`stopped`): the fourth poison is a
@@ -745,8 +747,11 @@ echo "P9 four poisons in a row"
 stop_rt
 ( timeout 600 "$NATS" -s "$URL" sub vxq.flow.events --raw > "$WORK/flowev.txt" 2>/dev/null ) & EV_PID=$!
 sleep 0.3
-for id in 91 92 93 94; do pub vxq.orders "{\"event_type\":\"Order\",\"id\":$id,\"total\":500.0,\"note\":\"POISON\"}"; done
-P94_SEQ=$(last_seq vxq.orders)
+declare -A SEQ_OF=()
+for id in 91 92 93 94; do
+  pub vxq.orders "{\"event_type\":\"Order\",\"id\":$id,\"total\":500.0,\"note\":\"POISON\"}"
+  SEQ_OF[$id]=$(last_seq vxq.orders)
+done
 # transitions UNIT: the unit's hold transitions on vxq.flow.events, in order
 transitions() {
   python3 -c "
@@ -783,8 +788,14 @@ waits() { [ "$(status_of detect:big)" = waiting ]; }
 start_rt VEJAS_TEST_PANIC_FEED=POISON
 if eventually 90 waits; then
   ids=$(big_letters)
-  [ "$ids" = "91 92 93" ] && ok "three dead letters, then the unit waits" || bad "the letters as it waits: '$ids'"
+  # the one of the four that is not a letter is the one it waits at
+  left=""; for id in 91 92 93 94; do [[ " $ids " == *" $id "* ]] || left="$left $id"; done
+  left=${left# }
+  W_SEQ=${SEQ_OF[${left:-91}]:-}
+  [ "$(wc -w <<< "$ids")" = 3 ] && [ "$(wc -w <<< "$left")" = 1 ] && ok "three dead letters, then the unit waits at order $left" \
+    || bad "the letters as it waits: '$ids'"
   e=$(error_of detect:big)
+  echo "$e" | matches -F "stream seq $W_SEQ:" && ok "its last_error names stream seq $W_SEQ" || bad "its last_error names no stream seq $W_SEQ: $e"
   echo "$e" | matches -F 'the last 3 messages the engine took in failed in a row' && ok "its last_error says why: ${e:0:150}..." \
     || bad "its last_error: $e"
   t=$(metric vejas_breaker_trips_total 'unit="detect:big"')
@@ -800,8 +811,8 @@ for line in open(sys.argv[1]):
         continue
     if isinstance(e, dict) and e.get('unit') == 'detect:big' and e.get('transition') == 'held':
         assert e['service'] is None and e['in_a_row'] == 3 and e['stream_seq'] == int(sys.argv[2]), e
-        break" "$WORK/flowev.txt" "$P94_SEQ" \
-      && ok "on vxq.flow.events: held, at stream seq $P94_SEQ, after 3 in a row, no service" \
+        break" "$WORK/flowev.txt" "$W_SEQ" \
+      && ok "on vxq.flow.events: held, at stream seq $W_SEQ, after 3 in a row, no service" \
       || bad "the held event: $(grep -F detect:big "$WORK/flowev.txt" | head -2)"
   else
     bad "vxq.flow.events for detect:big: '$(transitions detect:big)'"
@@ -810,7 +821,7 @@ for line in open(sys.argv[1]):
   pub vxq.orders '{"event_type":"Order","id":95,"total":500.0}'
   pub vxq.orders '{"event_type":"Order","id":96,"total":500.0}'
   sleep 3
-  if [ "$(alerted 95)$(alerted 96)" = 00 ] && [ "$(big_letters)" = "91 92 93" ] && waits; then
+  if [ "$(alerted 95)$(alerted 96)" = 00 ] && [ "$(big_letters)" = "$ids" ] && waits; then
     ok "3 s later, it still waits: orders 95 and 96 wait, and no letter more"
   else
     bad "3 s later: order 95 alerted $(alerted 95) times, 96 $(alerted 96), letters '$(big_letters)', status $(status_of detect:big)"

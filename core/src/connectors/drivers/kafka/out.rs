@@ -207,10 +207,10 @@ pub(super) fn run(ctx: &Ctx) -> Result<(), String> {
         metadata_at: Instant::now(),
         said: None,
     };
-    let (js, durable, says) = (ctx.jetstream()?, ctx.durable(), format!("[{}]", ctx.name));
+    let (js, says) = (ctx.jetstream()?, format!("[{}]", ctx.name));
     let stops = || !ctx.alive();
-    let ran = ctx.consume_batches(&settings.subject, sends, settings.batch, BATCH_BYTES, |taken, alive, kept, until_told| {
-        let holder = ctx.holder(&js, &durable, &says, alive);
+    let ran = ctx.consume_batches(&settings.subject, sends, settings.batch, BATCH_BYTES, |taken, alive, kept, until_told, read| {
+        let holder = ctx.holder(&js, read, &says, alive);
         writer.deliver(&rt, &holder, ctx.service(), taken, &Stopping { told: &stops, kept, until_told: RefCell::new(until_told) })
     });
     drop(writer);
