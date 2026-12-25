@@ -30,7 +30,7 @@ The full contract: [Subjects reference](../reference/subjects.md).
 ## Delivery contract
 
 At-least-once, per-subject FIFO, redelivery after `VEJAS_ACK_WAIT_SECS`
-(default 30s; floor 1s), 5 attempts then the dead-letter queue with an
+(default 30s; floor 1s), 5 attempts (for a flow, 5 runs) then the dead-letter queue with an
 explicit envelope — never a silent drop
 ([DLQ & replay](../guides/dlq-replay.md)). While the system a flow calls or a
 sink delivers to is down, the message counts no attempt: it is

@@ -384,16 +384,18 @@ the demo, of the book and of the e2e suites give the results they gave.
   in a rolling deploy: a flow whose `source` changes, a sink whose `SUBJECT`
   does, a detect unit without state whose `.from()`s do. An instance never
   changes what a durable reads. It reads its subjects through the unit's
-  durables that read them already, and makes one more for a subject that none
-  reads, `<kind>-<name>-<12 hex>` (`flow-orders-b3011a2e0b62`), which starts
-  after where the unit stands. A durable whose subject a version does not read
-  keeps its place, the log says so at a start of the version that reads a
-  durable of a subject once nothing was read there for a minute, and a version
-  put back goes on from there;
-  `nats consumer rm` forgets it. So a unit that comes back to a subject after
-  a month reads that month. A unit whose subjects do not change reads what it
-  read, through the same durable. A replay of a dead letter asks which
-  subjects the unit reads now. `e2e/subject-change.sh` runs it.
+  durables that read them already, and makes one more for a subject that
+  none reads, `<kind>-<name>-<12 hex>` (`flow-orders-b3011a2e0b62`), which
+  starts after where the unit stands. A durable whose subject a version does
+  not read keeps its place, the log says so at a start of the version that
+  reads a durable of a subject once nothing was read there for a minute, and
+  a version put back goes on from there; `nats consumer rm` forgets it. On a
+  subject that the other version read too, a version put back reads on where
+  that one stopped, once no instance has read its own durable for a minute.
+  So a unit that comes back to a subject after a month reads that month. A
+  unit whose subjects do not change reads what it read, through the same
+  durable. A replay of a dead letter asks which subjects the unit reads now.
+  `e2e/subject-change.sh` runs it.
 - **Breaking, for a NATS user with a list of permissions**: a new flow or
   sink, and a unit whose subjects change, ask where the stream ends
   (`$JS.API.STREAM.INFO.<stream>`). A unit whose subjects change makes a
@@ -565,13 +567,47 @@ the demo, of the book and of the e2e suites give the results they gave.
   ends its pull requests on the bus, in three quarters of a second at most.
   The messages behind then go back first to last, for the next that asks, this
   instance or another (ADR-0040).
+- **A flow holds again after the bus was out of reach.** A hold that the bus
+  is away from for most of an ack wait ends, and the bus gives its message
+  again. The flow keeps that message and those after it in progress, and holds
+  them while their system is down (ADR-0040).
 - **A flow keeps the message it calls a system for, however long the call
   takes.** A flow that takes its messages one by one says that the one it runs
   is in progress, so a call may last longer than `VEJAS_ACK_WAIT_SECS`, and a
   stop of the runtime gives the message back once its run has ended.
 - **A message that comes back runs alone**, and is settled as soon as it
-  ends. At its fifth delivery, emits that the bus still does not confirm make
-  it a dead letter: `its emits were never confirmed: …`.
+  ends. At its fifth run, emits that the bus still does not confirm make it
+  a dead letter: `its emits were never confirmed: …`.
+- **A message whose run ends the process becomes a dead letter.** A flow
+  counts the runs of a message, not its deliveries: a message that comes back
+  gets a mark before its run, in the bucket `<stream>_RUNS`, and after five
+  runs marked, with the message still there, it is a dead letter and is not
+  run again: `at least 5 runs of it began, and the last did not end: …`. The
+  run of a first delivery is marked when it fails, not when it ends the
+  process. A delivery
+  that never ran (given back by a reload or a stop) counts for nothing:
+  `ATTEMPTS`, the delivery a `catch` waits for, the fifth that makes a dead
+  letter and the letter's `attempts` go by runs. A message held for a system
+  that is down counts no run for its hold. A message that passes at its first
+  delivery costs no read and no write.
+- **Every dead letter of a flow has its message's id** (`Nats-Msg-Id`), as
+  the letter of a message the flow panicked on has: a letter whose ack is lost
+  is not written again within the queue's duplicate window (ADR-0015).
+- **Breaking, for a NATS user with a list of permissions**: the runs of a
+  flow's message are in the bucket `<stream>_RUNS`. The user needs
+  `$KV.<stream>_RUNS.>` and `$JS.API.*` on `KV_<stream>_RUNS`. Without them
+  deliveries are counted, as 0.8.0 does. The same holds while the bucket does
+  not answer: it is then left alone for 30 s, which the log says once.
+- **The stream that the runtime makes drops copies for longer**: its duplicate
+  window is six ack waits, two minutes at least, three with the default 30 s,
+  so that a run repeated up to the fifth stores its emits once. A stream that
+  exists keeps its window: `nats stream edit VEJAS --dupe-window=3m` raises
+  it, for more of the server's memory (`env-vars.md`).
+- **`seen` and `remember` go on when their bucket is removed** under a
+  running flow: it is opened again in the same call, and made again by the
+  next mark.
+- **A connector that ran for a minute starts again after a second** when it
+  fails, as a flow does.
 - **Breaking: a call counts wherever a flow writes it**, in an emit's body, a
   condition, an argument, a text's hole or a list as well as in a statement.
   Such a flow takes its messages one by one, one at a time across instances
@@ -1529,8 +1565,10 @@ the demo, of the book and of the e2e suites give the results they gave.
 - **On a bus of several servers, an emit or an alert whose stream has no
   leader for a moment is tried again until the stream has stored it.** A
   publish that no one answers, on a subject that a stream takes, leaves its
-  batch unconfirmed: a flow and a detect take their messages again, and no
-  delivery counts against them. It is refused when the server, asked for that
+  batch unconfirmed: a flow and a detect take their messages again. For a
+  detect no delivery counts against them. For a flow each such run counts, and
+  a message whose fifth run is not confirmed is a dead letter, `its emits were
+  never confirmed: …`, when the letter is stored. It is refused when the server, asked for that
   stream (`$JS.API.STREAM.INFO`), says that there is none or that it does not
   take the subject. A list of the streams that names one as missing keeps
   what was known of it; one never known, other than the runtime's own, is

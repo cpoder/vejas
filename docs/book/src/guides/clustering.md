@@ -113,12 +113,14 @@ what a durable reads, and makes one more for a subject that none reads
 ([Durable consumers](https://github.com/cpoder/vejas/blob/master/docs/SUBJECTS.md#durable-consumers)).
 The new one starts after where the unit stands. The durable of the subject
 that is left keeps its place: a version put back goes on from there, and so
-reads what came meanwhile. A unit that comes back to a subject after a month
-reads that month. Once you will not go back, forget the place with
-`nats consumer rm`, as the log says, once no instance runs the version that
-reads it. A detect unit with state deletes the durables of the version
-without, and the places kept with them. A durable removed by hand is made
-again, at the stream's end when another of the unit is read to the end
+reads what came meanwhile. On a subject that the other version read too, a
+version put back reads on where that one stopped, once no instance has read
+its own durable for a minute. A unit that comes back to a subject after a
+month reads that month. Once you will not go back, forget the place with
+`nats consumer rm`, as the log says, once no instance runs the version that reads
+it. A detect unit with state deletes the durables of the version without, and
+the places kept with them. A durable removed by hand is made again, at the
+stream's end when another of the unit is read to the end
 ([Durable consumers](https://github.com/cpoder/vejas/blob/master/docs/SUBJECTS.md#durable-consumers)).
 A durable made for several `.from()`s, at a unit's first start or by an earlier
 release, is read only by a version that reads them all. A version

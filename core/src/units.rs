@@ -444,6 +444,16 @@ pub(crate) fn pause_after(handle: &Handle, on_message: bool, delay: &mut Duratio
     }
 }
 
+/// The pause after an attempt that lasted `ran`, when `delay` is the next one
+/// of its backoff: one that ran a while starts again soon.
+pub(crate) fn after_a_run(delay: Duration, ran: Duration) -> Duration {
+    if ran >= Duration::from_secs(60) {
+        Duration::from_secs(1)
+    } else {
+        delay
+    }
+}
+
 /// Sleep `pause`, or until the unit or the process stops.
 pub(crate) fn sleep_unless_stopped(handle: &Handle, pause: Duration) {
     let until = Instant::now() + pause;
@@ -818,6 +828,7 @@ pub(crate) fn supervise_connector(handle: Arc<Handle>, root: PathBuf) {
             break;
         }
         health::run_starts(&handle.spec.name);
+        let began = Instant::now();
         let attempt = contained(|| -> Result<(), String> {
             let src = fs::read_to_string(&handle.spec.path).map_err(|e| e.to_string())?;
             let prog = vjs::parse(&src)?;
@@ -939,6 +950,7 @@ pub(crate) fn supervise_connector(handle: Arc<Handle>, root: PathBuf) {
                 if !RUNNING.load(Ordering::SeqCst) || handle.stop.load(Ordering::SeqCst) {
                     break;
                 }
+                delay = after_a_run(delay, began.elapsed());
                 sleep_unless_stopped(&handle, delay);
                 delay = (delay * 2).min(Duration::from_secs(30));
             }
