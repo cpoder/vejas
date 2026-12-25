@@ -11,6 +11,7 @@ directory is a complete system.
 | `NATS_URL` | `nats://127.0.0.1:4222` | The bus. The only infrastructure dependency (ADR-0002). |
 | `VEJAS_ROOT` | `.` | Root directory: `flows/`, `connectors/`, `services/`, `packages/`, `tests/vjs/`. |
 | `VEJAS_HTTP_ADDR` | `127.0.0.1:8686` (the image sets `0.0.0.0:8686`) | Panel + HTTP API + `/mcp` listen address. Past loopback with no `VEJAS_TOKEN`, the runtime warns at boot. |
+| `VEJAS_HOSTS` | *(unset)* | Names the panel, the API and `/mcp` are asked by, separated by commas: `vejas.example,vejas.internal`. No scheme, port or path; an IPv6 address in brackets. A runtime that listens on the loopback answers to loopback names and to these; one that listens beyond it answers to any name until this is set. The pages of these names write. See [Names and pages](http-api.md#names-and-pages). |
 | `VEJAS_TOKEN` | *(unset)* | When set, the whole mutating surface (including `/mcp`) requires `Authorization: Bearer`. In governed mode `/mcp` refuses it and takes `VEJAS_AGENT_TOKEN` alone. |
 | `VEJAS_SUBJECT_ROOT` | `vx` | Bus subject prefix. With the stream, it names the deployment: its dead letters, audit and traces are on `<root>dlq.>`, `<root>audit.>` and `<root>trace.>`. |
 | `VEJAS_STREAM` | `VEJAS` | JetStream stream name the runtime creates/uses. It starts the name of every bucket and stream the deployment keeps (`<stream>_LEASES`, `<stream>_DLQ`, …): letters, digits, `-` and `_` only. |

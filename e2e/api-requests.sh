@@ -63,7 +63,7 @@ def send(data, half=True):
     return out
 
 def request(method, path, body=b"", head=(), auth=b"Bearer op-token", length=None):
-    lines = [method.encode() + b" " + path + b" HTTP/1.1", b"Host: x", b"Connection: close"]
+    lines = [method.encode() + b" " + path + b" HTTP/1.1", b"Host: localhost", b"Connection: close"]
     lines += [b"Authorization: " + auth] if auth else []
     lines += list(head)
     lines.append(b"Content-Length: %d" % (len(body) if length is None else length))
@@ -90,7 +90,7 @@ time.sleep(0.5)
 check("neither ran the flow", ran > 0 and runs() == ran, (ran, runs()))
 
 start = time.time()
-upgrade = [b"Connection: Upgrade, HTTP2-Settings", b"Upgrade: h2c", b"HTTP2-Settings: AAMAAABk", b"Host: x",
+upgrade = [b"Connection: Upgrade, HTTP2-Settings", b"Upgrade: h2c", b"HTTP2-Settings: AAMAAABk", b"Host: localhost",
            b"Authorization: Bearer op-token"]
 one = lambda extra: b"\r\n".join([b"POST /api/import HTTP/1.1"] + extra + [b"Content-Length: 3", b"", b"a,b"])
 got = send(one(upgrade) + one(upgrade[3:] + [b"Connection: close"]), half=False)
@@ -99,9 +99,9 @@ check("and at once", time.time() - start < 5, time.time() - start)
 
 got = send(request("GET", b"/api/agent", head=[b"User-Agent: Zo\xe9"]))
 check("a header past ASCII is read as Latin-1", status(got) == 200 and json.loads(body(got))["agent"] == "Zoé", got)
-for what, sent in (("a raw byte in the request line", b"GET /api/Zo\xc3\xa9 HTTP/1.1\r\nHost: x\r\n\r\n"),
-                   ("a space before the request line", b" GET /healthz HTTP/1.1\r\nHost: x\r\n\r\n"),
-                   ("a folded header", b"GET /healthz HTTP/1.1\r\nHost: x\r\nX-Note: a\r\n b\r\n\r\n")):
+for what, sent in (("a raw byte in the request line", b"GET /api/Zo\xc3\xa9 HTTP/1.1\r\nHost: localhost\r\n\r\n"),
+                   ("a space before the request line", b" GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n"),
+                   ("a folded header", b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nX-Note: a\r\n b\r\n\r\n")):
     got = send(sent)
     check(f"{what}: 400", status(got) == 400, got)
 time.sleep(0.2)

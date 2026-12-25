@@ -23,7 +23,9 @@ invariant is wrong, that is the finding we want.
 Default posture: the write API binds **`127.0.0.1:8686` in the raw binary**. The
 image binds `0.0.0.0:8686` inside the container, and the shipped bundle publishes
 it on `127.0.0.1` only; the runtime warns at boot past loopback with no
-`VEJAS_TOKEN`. `http-in` binds `0.0.0.0` on its own port by design. The invariants
+`VEJAS_TOKEN`. On that port a loopback-only runtime answers to loopback names and
+`VEJAS_HOSTS`, and a browser's write is taken from the runtime's own pages
+(`core/src/pages.rs`). `http-in` binds `0.0.0.0` on its own port by design. The invariants
 below assume the write API is not exposed
 unauthenticated to a hostile network — an assumption the audit should
 pressure-test.

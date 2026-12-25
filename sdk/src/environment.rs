@@ -149,6 +149,7 @@ pub const TEXTS: &[&str] = &[
     "VEJAS_EMIT_ID",
     "VEJAS_EMIT_IDS",
     "VEJAS_HEADERS",
+    "VEJAS_HOSTS",
     "VEJAS_HTTP_ADDR",
     "VEJAS_INSTANCE",
     "VEJAS_KEY",

@@ -42,6 +42,7 @@ mod mqtt;
 mod owed;
 mod proposals;
 mod public;
+mod pages;
 mod dlq_gauge;
 mod record;
 mod review;
@@ -225,6 +226,23 @@ fn main() {
     // files while its peers ran promoted versions.
     for name in ["VEJAS_REQUIRE_APPROVAL", "VEJAS_CLUSTER"] {
         if let Err(why) = vejas_connector::lease::flag(name) {
+            eprintln!("[vejas] {why}");
+            std::process::exit(1);
+        }
+    }
+
+    // a token that is set protects: one that holds nothing would be read as unset
+    if env::var_os("VEJAS_TOKEN").is_some_and(|t| t.to_str().map_or(true, |t| t.trim().is_empty())) {
+        eprintln!(
+            "[vejas] VEJAS_TOKEN is set and holds nothing, which would leave every write open: \
+             give it a value, or leave it out"
+        );
+        std::process::exit(1);
+    }
+    let hosts = env::var_os("VEJAS_HOSTS").unwrap_or_default();
+    match pages::hosts_of(&hosts.to_string_lossy()) {
+        Ok(hosts) => pages::listens(&addr, hosts),
+        Err(why) => {
             eprintln!("[vejas] {why}");
             std::process::exit(1);
         }

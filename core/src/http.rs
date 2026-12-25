@@ -328,6 +328,22 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
     if public::on() && !public::allows(method == tiny_http::Method::Get, &path_only) {
         return respond(request, 404, "not found".into(), "text/plain");
     }
+    // The name the request asks for, then the page a write comes from; an
+    // `api` flow's page is looked at once its route is known. A public runtime
+    // serves its reads to all.
+    if !public::on() {
+        // what an orchestrator asks by address
+        if path_only != "/healthz" {
+            if let Some(why) = pages::strange_name(&request) {
+                return respond(request, 403, why, "text/plain");
+            }
+        }
+        if path_only == "/mcp" || (!is_read_method(&method) && !path_only.starts_with("/api/")) {
+            if let Some(why) = pages::strange_page(&request) {
+                return respond(request, 403, why, "text/plain");
+            }
+        }
+    }
     // `/mcp` has a door of its own (ADR-0045 point 7): in governed mode it takes
     // the agent's credential only. The agent's credential opens nothing else:
     // every other route refuses it, a read, an `api` flow and a human's route
@@ -381,9 +397,15 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
                 // bus — via emit OR a service invoke — is a mutation; gate it. A
                 // pure read-only flow (no emit, no invoke) stays open, as does a
                 // writing read once authorized.
+                let emitting_read =
+                    is_read_method(&method) && flow.prog.as_ref().is_ok_and(|prog| prog.writes_bus());
+                if !public::on() && (!is_read_method(&method) || emitting_read) {
+                    if let Some(why) = pages::strange_api_page(&request) {
+                        return respond(request, 403, why, "text/plain");
+                    }
+                }
                 if let Some(tok) = &wtoken {
-                    if is_read_method(&method)
-                        && flow.prog.as_ref().is_ok_and(|prog| prog.writes_bus())
+                    if emitting_read
                         && !bearer_authorized(&request, tok)
                     {
                         return respond(
