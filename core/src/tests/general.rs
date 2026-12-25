@@ -454,10 +454,28 @@ fn an_api_request_reads_its_query_and_its_path_decoded() {
         "# flow: get_order\napi \"GET /orders/{id}\"\nrespond 200, {id: id}\n",
     )
     .unwrap();
-    let (_, params, _) = match_api_route(&root, "GET", "orders/a%20b%2Fc").unwrap().unwrap();
+    let (_, params, path, _) = match_api_route(&root, "GET", "orders/a%20b%2Fc").unwrap().unwrap();
+    assert_eq!(path, "/orders/a%20b%2Fc", "a parameter is recorded as it came");
     assert_eq!(params, vec![("id".to_string(), "a b/c".to_string())], "an encoded / stays inside its parameter");
     assert!(match_api_route(&root, "GET", "%6Frders/1").unwrap().is_some(), "a literal segment is matched decoded");
     assert!(match_api_route(&root, "GET", "orders/a/c").unwrap().is_none(), "a / as sent separates segments");
+    fs::write(
+        root.join("flows").join("reset.vjs"),
+        "# flow: reset\napi \"GET /reset/{token}/{user}/{apiKey}\"\nrespond 200, {user: user}\n",
+    )
+    .unwrap();
+    let (_, params, path, _) = match_api_route(&root, "GET", "reset//t%2F1/a%40b/k-2/").unwrap().unwrap();
+    assert_eq!(params[0], ("token".to_string(), "t/1".to_string()), "the flow reads the parameter as sent");
+    assert_eq!(path, "/reset//<masked>/a%40b/<masked>/", "the record keeps no credential's parameter");
+    fs::write(
+        root.join("flows").join("config.vjs"),
+        "# flow: config\napi \"PUT /config/{name}/{value}\"\nrespond 200, {}\n",
+    )
+    .unwrap();
+    let (_, params, path, _) = match_api_route(&root, "PUT", "config/DB_PASSWORD/tok-made-up-77").unwrap().unwrap();
+    assert_eq!((params[1].1.as_str(), path.as_str()), ("tok-made-up-77", "/config/DB_PASSWORD/<masked>"));
+    let (_, _, path, _) = match_api_route(&root, "PUT", "config/colour/blue").unwrap().unwrap();
+    assert_eq!(path, "/config/colour/blue");
     let _ = fs::remove_dir_all(&root);
 }
 

@@ -1285,6 +1285,33 @@ the demo, of the book and of the e2e suites give the results they gave.
   stop while it holds publishes `stopped`. In `vejas-connector`, a bus of
   its own (`bus::connect_own`) closes its connection once nothing holds it,
   so a source that connects again keeps one connection.
+- **The masks take a short word or number out where it stands alone.** A
+  value the store handed out that is fewer than 12 characters of letters of
+  one case (a capital first or not) or of digits alone, such as `user` or
+  `5432`, is taken out where no letter or digit of any alphabet touches it (a
+  terminal's colour code and an option's letter, `-p`, are no part of it),
+  from a number of JSON only when the number is that value, and never from an
+  object key, a subject or a unit's name. Every other value is taken out
+  wherever it appears.
+- **A value that holds escapes is also looked for with them read**: a
+  credential with a `%`, a `\`, an `&` or a space is found with its escapes of
+  JSON, of a URL and of XML read, and with `+` for its spaces.
+- **A value with white space at its ends is found without it**, as `trim()`
+  leaves it, in a `base64()` of it too.
+- **A bare `<secret>` is read as the masks' own mark** when nothing closes it,
+  the text was not cut, no element stands in the text, and what follows the
+  tag does not read as the rest of a value. A reason that quotes the mark is
+  then shown whole.
+- **An `api` request's path is recorded without the parameters that are
+  credentials**: a parameter named as one (`{token}`, `{api_key}`) is
+  `<masked>` in `request.path`, as it is in `request.params`, and so is one
+  that the masks take out of the parameters.
+- **The audit's records go through the masks**: the values a promote and a
+  rollback name, and the texts of a proposal. `masked` says which of
+  `before` and `after` were not kept, and a rollback to a value that was not
+  kept writes nothing and says to set it by hand. The version before does
+  not read `masked`: after going back to it, set such a literal by hand, do
+  not roll it back.
 - **A text past the masks' credential bound is masked to its end**,
   whatever its last value, in the dead letters, a time travel and the
   trace record alike.
