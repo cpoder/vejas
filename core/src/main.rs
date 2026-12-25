@@ -231,6 +231,23 @@ fn main() {
         }
     }
 
+    // a token that is set protects: one that holds nothing would be read as unset
+    if env::var_os("VEJAS_TOKEN").is_some_and(|t| t.to_str().map_or(true, |t| t.trim().is_empty())) {
+        eprintln!(
+            "[vejas] VEJAS_TOKEN is set and holds nothing, which would leave every write open: \
+             give it a value, or leave it out"
+        );
+        std::process::exit(1);
+    }
+    let hosts = env::var_os("VEJAS_HOSTS").unwrap_or_default();
+    match pages::hosts_of(&hosts.to_string_lossy()) {
+        Ok(hosts) => pages::listens(&addr, hosts),
+        Err(why) => {
+            eprintln!("[vejas] {why}");
+            std::process::exit(1);
+        }
+    }
+
     // Governed-change mode (ADR-0024): refuse to boot without both credentials, or
     // with one value for both. A governance mode whose approve door shares
     // VEJAS_TOKEN is a governance mode in name only (whoever deploys could also
