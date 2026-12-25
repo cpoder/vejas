@@ -34,6 +34,15 @@ fn float(n: &Number) -> f64 {
     n.as_f64().unwrap_or(0.0)
 }
 
+/// The integer that `n` is, written with a point or not; one past every
+/// integer is the last.
+pub fn whole(n: &Number) -> Option<i64> {
+    n.as_i64().or_else(|| {
+        let f = n.as_f64()?;
+        (f.fract() == 0.0).then_some(f as i64)
+    })
+}
+
 /// The integer that a text of digits writes, a sign before them or not, when a
 /// number keeps them all.
 pub fn integer(text: &str) -> Option<Number> {

@@ -56,6 +56,11 @@ agent's report said the rest: an order of exactly 1,000 € is not flagged, the
 order number is read from `id` or `order_id`, and the Slack channel will now
 see customer emails.
 
+An order whose `total_cents` is missing, or is a text, is not passed over: the
+run fails with `cannot divide null by 100: total_cents / 100`, and the order
+ends as a dead letter that a replay can run again. A flow that means to skip it
+says what a missing amount is worth, `(total_cents ?? 0)`.
+
 Check it:
 
 ```bash

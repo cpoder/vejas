@@ -15,7 +15,7 @@ pub(crate) const LANGUAGE_VJS: &str = r#"VejasScript in 20 lines:
   code = SEVERITY_CODES[priority] ?? "P3"
   email = lower(requester?.email)    <- builtins: upper lower trim len str num split join replace round abs base64; ?. is null-safe
   ids = orders[].id                  <- array projection
-  big = orders[total > 100]          <- array filtering
+  big = orders[total > 100]          <- filtering: a name here is the item's field
   out = out + [{sku: l.sku}]         <- array concatenation builds lists inside a for
   fact = {source: "graph", in: 2}    <- doc keys and .field names may be ANY word, keywords included
   invoke format_alert(sev: code)     <- compose a service from services/<name>.vjs; its outputs MERGE into this pipeline
@@ -52,6 +52,10 @@ Rules:
 - A comma parts two items of a list, a document or a call; in a list and a document a line break does too.
 - `not` takes a whole comparison: `not x in LIST` is `not (x in LIST)`. Two comparisons do not follow each other: write `0 < x and x < 10`.
 - `??` beside a comparison or arithmetic takes parentheses: `(a ?? 0) > 5`.
+- `<`, `<=`, `>`, `>=` compare two numbers or two texts; `-`, `*`, `/`, `round`, `abs` take numbers, and a division by zero fails; `+` adds two numbers, joins two lists and, with a text, makes a text, where a missing value is nothing. Anything else fails the run and names the operation and its values: `??` says what a missing value is worth, `(total ?? 0) > LIMIT`. `==`, `!=` and `in` never fail: ask `x == null`.
+- `for` and a filter take a list, or null (no turn, an empty list). In a filter a name is the item's own field, null when the item has none: a value of the flow is a path (`event.status`, `line.sku`) or an UPPERCASE name.
+- A list takes a whole number between its brackets, or a condition: `lines[1]`, `orders[paid == true]`. A document read by a key it lacks, or by null, gives null: `LABELS[status] ?? "?"`.
+- A function given a value of another kind fails (`str(…)` makes a text); null in gives null out (`str(null)` is `""`), and `len(null)` is 0. An `emit` of a name or a path that is null fails: write `v ?? null` where null is meant.
 - A number is computed as on paper: `0.1 + 0.2` is `0.3`, `round(1.005, 2)` is `1.01`, and `0.0` and `0` are one number. An integer keeps all its digits, from -9223372036854775808 to 18446744073709551615, and a table is read by a number as by its text: `LABELS[404]`, `404 in LABELS`. A float of 16 digits or more is rounded to binary, and so is an integer beyond those bounds that an event brings: send a longer one as a text.
 - A flow file's first line is `# flow: <snake_case_name>`; it lives under flows/ (or packages/<pkg>/flows/).
 - Its sample input lives at flows/fixtures/<flow>.json (or packages/<pkg>/fixtures/) — one JSON event.
