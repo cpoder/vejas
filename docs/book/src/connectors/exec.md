@@ -46,7 +46,9 @@ What a stop does not reach:
 
 - A `kill -9` of the runtime stops no command. They run on, as they did
   before process groups, until they end or write to a pipe the runtime no
-  longer reads. Stop the runtime with SIGTERM or SIGINT.
+  longer reads. A command of `exec-sink` that runs on has its whole message,
+  and the message comes again at the next start. Stop the runtime with
+  SIGTERM or SIGINT.
 - A process that leaves the group, with `setsid` as a daemon does, is out
   of reach.
 - A terminal's Ctrl-C reaches the runtime alone, since the group is not the
@@ -224,6 +226,8 @@ import json, sys
 
 print(json.dumps({"ready": True}), flush=True)   # optional
 for line in sys.stdin:
+    if not line.endswith("\n"):
+        break                      # a cut line is no request
     request = json.loads(line)
     print(json.dumps({"ok": True, "got": request}), flush=True)
 ```
@@ -241,6 +245,8 @@ for line in sys.stdin:
   values become spaces. One that is not JSON, an empty one among them, is
   answered `{"error": "the request is not JSON: …"}` and the program does not
   see it.
+- **A last line with no line break** is no request: the runtime died while it
+  wrote it. The program ends there.
 - **A request whose caller gave up** is not run. A request says in its
   `Vejas-Expires` header until when its caller waits, in milliseconds since
   1970; the requests of the runtime's own tools carry it. One whose time has
@@ -308,8 +314,15 @@ The sink waits for its command, and keeps its messages meanwhile, for
 `TIMEOUT_MS` at most (300000, 5 minutes). Past that, the whole group is
 killed and the message is answered an error, `no end within 300 s: the
 command is stopped`, which is taken as an exit status other than 0 is. A
-command that takes longer needs a higher value. The command reads its body
-while its output is read, so it may write what it reads, as `tee` does. A
+command that takes longer needs a higher value.
+
+The standard input of the command is a file that holds the body, written
+whole before the command starts and read from its beginning: the command has
+all of it from its start, whatever happens to the runtime. The file has no
+name. On Linux it is in memory (`memfd_create`), elsewhere it is a file of
+the temporary folder that is removed as soon as it is open. A body that
+cannot be put in it holds the sink, as a command that does not start does.
+The command may write what it reads, as `tee` does. A
 command that has exited and left a child holding its output or its errors
 keeps the sink until then too: the child is killed, and the command's own
 status says whether it took the message.
