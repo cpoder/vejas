@@ -180,16 +180,16 @@ impl Past<'_> {
         self.js.pull_ephemeral(self.stream, &bus::EphemeralConfig { filters: self.filters, start, inactive_threshold: self.kept })
     }
 
-    /// The messages from `start` up to the sequence `to`, each once and in the
+    /// The messages from the sequence `start` up to the sequence `to`, each once and in the
     /// order of the stream, given to `take` until it answers false or fails,
     /// or the read does not go on.
     pub fn up_to(
         &self,
-        start: bus::Start,
+        start: u64,
         to: u64,
         mut take: impl FnMut(u64, &bus::Message) -> Result<bool, String>,
     ) -> Result<(), String> {
-        let sub = self.from(start)?;
+        let sub = self.from(bus::Start::Seq(start))?;
         let first = sub.starts_at();
         self.read(sub, first, bus::PULL_BATCH, |seq, m| Ok(seq <= to && take(seq, m)? && seq < to))
     }
@@ -550,12 +550,12 @@ mod tests {
         assert_eq!(held.iter().map(|(seq, _, _)| *seq).collect::<Vec<_>>(), [1, 2, 3]);
     }
 
-    // Several subjects, from a time up to a sequence, through connections that
+    // Several subjects, from a sequence up to another, through connections that
     // close: each message once, in the stream's order, and nothing past the
     // end. One that no delivery brings is passed, where the reader says so.
     #[test]
     #[ignore]
-    fn a_read_of_the_past_goes_from_a_time_up_to_a_sequence() {
+    fn a_read_of_the_past_goes_from_a_sequence_up_to_another() {
         let server = bus::live::Server::start();
         let direct = bus::connect(&server.url()).unwrap().jetstream();
         direct.add_stream(&bus::StreamConfig { name: "SPAN".into(), subjects: vec!["t.>".into()], ..Default::default() }).unwrap();
@@ -565,11 +565,10 @@ mod tests {
             direct.publish(subject, format!("{{\"n\":{n},\"pad\":\"{pad}\"}}")).unwrap();
         }
         let ours = |from: u64, to: u64| (from..=to).filter(|seq| seq % 3 != 0).collect::<Vec<u64>>();
-        let since = direct.message_stored("SPAN", 61).unwrap().unwrap();
         let read = |js: &bus::JetStream, start, to, most: usize| {
             let seen = std::cell::RefCell::new(Vec::new());
             let goes_on = || seen.borrow().len() < most;
-            let past = Past { js, stream: "SPAN", filters: &["t.a", "t.b"], kept: Duration::from_secs(60), goes_on: &goes_on, behind: &Ok };
+            let past = Past { js, stream: "SPAN", filters: &["t.a", "t.b"], kept: Duration::from_secs(2), goes_on: &goes_on, behind: &Ok };
             past.up_to(start, to, |seq, m| {
                 assert_eq!(serde_json::from_slice::<serde_json::Value>(&m.data).unwrap()["n"], seq);
                 seen.borrow_mut().push(seq);
@@ -579,12 +578,19 @@ mod tests {
             seen.into_inner()
         };
         let cut = bus::connect_own(&cuts(server.port(), 300_000, 3)).unwrap().jetstream();
-        assert_eq!(read(&cut, bus::Start::Stored(since), 170, 1_000), ours(61, 170));
-        assert_eq!(read(&direct, bus::Start::Stored(0), 9, 1_000), ours(1, 9), "a time before all of them");
-        assert_eq!(read(&direct, bus::Start::Seq(198), 1_000, 1_000), [199, 200], "an end past the stream's");
-        assert!(read(&direct, bus::Start::Seq(171), 170, 1_000).is_empty());
-        assert_eq!(read(&direct, bus::Start::Seq(1), 200, 70).len() / bus::PULL_BATCH, 2, "a round at a time once it does not go on");
-        assert_eq!(direct.stream_state("SPAN").unwrap().consumers, 0, "each reader is gone");
+        assert_eq!(read(&cut, 61, 170, 1_000), ours(61, 170));
+        assert_eq!(read(&direct, 1, 9, 1_000), ours(1, 9), "from the first sequence");
+        assert_eq!(read(&direct, 198, 1_000, 1_000), [199, 200], "an end past the stream's");
+        assert!(read(&direct, 171, 170, 1_000).is_empty());
+        assert_eq!(read(&direct, 1, 200, 70).len() / bus::PULL_BATCH, 2, "a round at a time once it does not go on");
+        // a deletion can be on its way, or lost with its connection: the server
+        // then drops the reader once it was not read for as long as it is kept
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let readers = || direct.stream_state("SPAN").unwrap().consumers;
+        while readers() > 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(readers(), 0, "each reader is gone");
 
         let mut out = std::net::TcpStream::connect(("127.0.0.1", server.port())).unwrap();
         let odd = b"NATS/1.0\r\nno colon\r\n\r\n";
@@ -597,7 +603,7 @@ mod tests {
         let mut seen = Vec::new();
         let behind = |seq: u64| Ok(if seq == 201 { 202 } else { seq });
         let past = Past { js: &direct, stream: "SPAN", filters: &["t.a", "t.b"], kept: Duration::from_secs(60), goes_on: &|| true, behind: &behind };
-        past.up_to(bus::Start::Seq(200), 202, |seq, _| {
+        past.up_to(200, 202, |seq, _| {
             seen.push(seq);
             Ok(true)
         })
