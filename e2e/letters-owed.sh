@@ -169,7 +169,8 @@ import json,sys
 ls=[l for l in json.load(sys.stdin)['dead_letters'] if str(l.get('payload')).startswith('$1')]
 sys.exit(0 if len(ls)==1 and ls[0].get('cut') is True and len(ls[0]['payload']) $2 else 1)"; }
 is_cut "five large xxx" "in range(100, 900)" && ok "the large message's holds its beginning, and says that it is cut" || bad "$(letters plain 'five large')"
-is_cut "five with headers" "== 17" && ok "the one with large headers holds its payload" || bad "$(letters plain 'five with')"
+# as it is shown, a cut letter's payload may end with the mark of a cut
+is_cut "five with headers" "in (17, 18)" && ok "the one with large headers holds its payload" || bad "$(letters plain 'five with')"
 n stream edit TOWE_DLQ --max-msg-size=-1 -f > /dev/null 2>&1
 
 echo "O6 a flow that holds writes them"
