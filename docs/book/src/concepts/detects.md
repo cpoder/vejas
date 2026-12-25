@@ -981,18 +981,62 @@ duration literal, or whose period is zero (E102). The load runs the
 engine's validator too, so a unit refuses what `vpl-check` refuses: an
 operator after `.emit()` that would act on nothing it outputs (E023), a
 closure that nothing ends (E045), an operator the engine does not run as
-documented (E090), a join (E105), `x == null` or `x != null` (E064: write
+documented (E090), `x == null` or `x != null` (E064: write
 `x is null` or `x is not null`), an operation on literals that has no
 value, `sum(x) / 0` among them (E062), an output field named `timestamp`,
 where an output carries the event's time (E048), two output fields with one
 name (E049), and the others the engine lists.
 
-A detect unit runs no join. To correlate two event types, write a
-sequence: `A as a -> B where k == a.k as b .within(5m)` matches an `A`
-followed by a `B` with the same `k` within five minutes. It matches nothing
-in the other order, of arrival or of time: a `B` stamped before its `A`
-does not follow it, even when it arrives after. When either may come
-first, write a second sequence with `B` first.
+### Joins
+
+A `join()` pairs events of two or more types that have the same key and lie
+close in time, whichever comes first. A sequence, `A as a -> B as b`, matches
+a `B` that follows its `A` only.
+
+```vpl
+connector Bus = nats (
+    url: "ignored-by-vejas: the bus is NATS_URL"
+)
+
+event Order:
+    order_id: str
+    total: float
+event Payment:
+    order_id: str
+    amount: float
+
+stream Orders = Order
+    .from(Bus, topic: "vx.shop.order")
+
+stream Payments = Payment
+    .from(Bus, topic: "vx.shop.payment")
+
+stream Settled = join(Order, Payment)
+    .on(Order.order_id == Payment.order_id)
+    .window(5m, lag: 10m)
+    .emit(order: Order.order_id, total: Order.total, paid: Payment.amount)
+    .to(Bus, topic: "vx.shop.settled")
+```
+
+`.on()` names one key field for each source, and `.window()` says how far
+apart in time the events of a match can be. An event that finds its key on
+every other source gives one result, with the latest event the join took from
+each. The result is dated at the latest of its events, and its fields are read
+by source.
+
+Two subjects are not read in the order of time when one source is late, a
+payment system that sends what it has every few minutes. `lag:` says how far a
+source can run behind the newest one, and the join keeps the events of the
+others that long, plus the window. It is one window when not set.
+
+What a join holds is part of the unit's state: its snapshot keeps it across a
+restart. It holds 1 000 events of one key at most for each source, and the
+earliest leave first, counted in `join_events_evicted`. `left_join`,
+`right_join` and `full_join` also give an event that found no match, once none
+can come ([the engine's reference](https://github.com/varpulis/varpulis/blob/59a5104ded604aad7c0097ddf718ffe793559079/docs/reference/joins.md#outer-joins)).
+
+Write a sequence instead when the order of the two events matters, or when
+each `A` that waits must give its own result.
 
 A detect unit takes no `.forecast()`. The probability it gave counted
 the types of the events and not the conditions of the pattern's steps, so
