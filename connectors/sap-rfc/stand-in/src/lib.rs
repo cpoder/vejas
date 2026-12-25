@@ -7,7 +7,7 @@
 //! is kept once for one transaction id, until the id is confirmed. The gateway
 //! plays the calls of `$STANDIN_DIR/calls`, one `{"id","tid","tables",…}` a line,
 //! and notes what each was answered: a call answered anything but 0 is given
-//! again to the next server.
+//! again to the next server, after those that were not tried yet.
 //!
 //! Faults, all from the environment:
 //!   STANDIN_LOGON=refused   STANDIN_GONE=1        no connection
@@ -23,7 +23,7 @@
 #![allow(non_snake_case, clippy::missing_safety_doc)]
 
 use serde_json::{json, Map, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
@@ -801,18 +801,32 @@ fn fill(data: &mut Data, value: &Value) {
 
 #[no_mangle]
 pub unsafe extern "C" fn RfcListenAndDispatch(_: usize, _: i32, e: *mut ErrorInfo) -> Rc {
-    let answered: HashSet<String> = noted().iter().filter(|l| l["rc"] == 0).filter_map(|l| l["answered"].as_str().map(str::to_string)).collect();
+    // how often each call was answered, and whether one answer was 0
+    let mut answered: HashMap<String, (usize, bool)> = HashMap::new();
+    for l in noted() {
+        if let Some(id) = l["answered"].as_str() {
+            let (tries, passed) = answered.entry(id.to_string()).or_default();
+            *tries += 1;
+            *passed |= l["rc"] == 0;
+        }
+    }
     let calls = std::fs::read_to_string(dir_path("calls")).unwrap_or_default();
     let next = {
         let mut given = GIVEN.lock().unwrap();
         let given = given.get_or_insert_with(HashSet::new);
-        calls
+        let id = |c: &Value| c["id"].as_str().unwrap_or("").to_string();
+        // one that failed comes after those that were not tried yet
+        let next = calls
             .lines()
             .filter_map(|l| serde_json::from_str::<Value>(l).ok())
-            .find(|c| {
-                let id = c["id"].as_str().unwrap_or("").to_string();
-                !answered.contains(&id) && given.insert(id)
-            })
+            .filter(|c| !given.contains(&id(c)))
+            .map(|c| (answered.get(&id(&c)).copied().unwrap_or_default(), c))
+            .filter(|((_, passed), _)| !passed)
+            .min_by_key(|((tries, _), _)| *tries)
+            .map(|(_, c)| c);
+        next.inspect(|c| {
+            given.insert(id(c));
+        })
     };
     let Some(call) = next else {
         if let Some(rc) = env_n("STANDIN_LISTEN") {

@@ -677,7 +677,7 @@ fn func_desc(sdk: &Sdk, conn: RfcHandle, func: &str) -> Result<RfcHandle, Value>
 
 fn op_describe(sdk: &Sdk, conn: RfcHandle, req: &Value) -> Value {
     let Some(func) = req.get("func").and_then(|v| v.as_str()) else {
-        return json!({"ok": false, "error": "missing 'func'"});
+        return refused("missing 'func'");
     };
     let desc = match func_desc(sdk, conn, func) {
         Ok(d) => d,
@@ -1488,8 +1488,10 @@ mod tests {
     fn a_tid_is_24_characters() {
         // the first 24 digits of the SHA-256 of "abc" (FIPS 180-2, B.1)
         assert_eq!(hashed_tid("abc"), "BA7816BF8F01CFEA414140DE");
-        let long = "a".repeat(200);
-        assert_eq!(hashed_tid(&long).len(), 24);
+        // a text that fills its block, with and without its length, and one past it
+        for (length, digits) in [(55, "EB2C86E932179F4BA13FE871"), (56, "A5FC6E203A4C2B657D0D1538"), (64, "A0FAB1377F49A759B57F6331"), (200, "AAEBC35C4C4E2CC7AC7C6581")] {
+            assert_eq!(hashed_tid(&"b".repeat(length)), digits);
+        }
         assert_eq!(named_tid(&json!({"tid": "0123456789ABCDEF01234567"})).unwrap(), "0123456789ABCDEF01234567");
         let (a, b) = (named_tid(&json!({"tid": "VEJAS:1042:0:sf_to_sap_idoc:9a"})), named_tid(&json!({"tid": "VEJAS:1042:0:sf_to_sap_idoc:7b"})));
         assert_ne!(a, b);

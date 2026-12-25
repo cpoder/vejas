@@ -37,9 +37,9 @@ twice; `tid` tells the second one.
 `CONFIRM = true` is required: without it the program says so and does not
 register.
 
-A record larger than the largest message the bus takes (1 MB by default) is a
-dead letter that keeps only its beginning, and SAP is told the call passed. If
-your IDocs are large, raise the server's `max_payload`.
+A call larger than the largest message the bus takes (1 MB by default) is not
+taken: SAP keeps it, with the reason and the size, and it passes when it is made
+again after the server's `max_payload` is raised.
 
 ## Requests
 

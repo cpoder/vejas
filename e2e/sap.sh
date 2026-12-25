@@ -267,9 +267,11 @@ def calls_from_sap():
     with Case("one large IDoc among small ones") as c:
         server(c, [idoc(i, 2000 if i == 3 else 3) for i in range(1, 6)])
         c.start()
-        until(lambda: len(ok_ids(c)) >= 5, 40)
+        until(lambda: len(ok_ids(c)) >= 4, 40)
         there, letters = set(on_bus(c)), c.letters()
-        check(len(there) == 4 and len(letters) == 1 and len(ok_ids(c)) == 5, "large: four on the bus, the one over the bus's size a dead letter", f"{len(there)} on the bus, {len(letters)} letters, {len(ok_ids(c))} confirmed")
+        check(len(there) == 4 and ok_ids(c) == there and not letters, "large: the four others are on the bus", f"{sorted(there)} on the bus, {len(letters)} letters, {sorted(ok_ids(c))} confirmed")
+        kept = [l for l in c.seen("answered") if l["answered"] not in there]
+        check(kept and all(l["rc"] == 15 and "bytes" in l["message"] for l in kept), "and SAP keeps the one over the bus's size, with the reason", kept)
     with Case("a kill -9 of the runtime in a burst") as c:
         server(c, [idoc(i) for i in range(1, n + 1)])
         c.start()
@@ -453,7 +455,8 @@ def tools():
         rpc(c, STANDIN_STALE_AT=2)
         c.tool("sap_call", func=ORDER, **{"import": {"PO": "A"}})
         b = c.tool("sap_call", func=ORDER, **{"import": {"PO": "B"}, "commit": True})
-        check(b.get("ok") and committed(c) == ["order:B"] and len(c.seen("call")) == 2, "a new connection, and the call made once", (b, c.seen()))
+        orders = [l["given"]["PO"] for l in c.seen("call") if l["call"] == ORDER]
+        check(b.get("ok") and committed(c) == ["order:B"] and orders == ["A", "B"] and len(c.seen("logon")) == 2, "a new connection, and the call made once", (orders, b, c.seen("logon")))
     with Case("a connection lost during a call") as c:
         rpc(c, STANDIN_LOSE_AT=1)
         a = c.tool("sap_call", func=ORDER, **{"import": {"PO": "A"}, "commit": True})

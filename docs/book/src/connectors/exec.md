@@ -83,7 +83,9 @@ that empties a queue for instance.
 - A record that the bus takes at no later try, over its size limit or on a
   sealed stream, is a dead letter with the reason, and its offset when it has
   one. The letter keeps what fits of the record, to be read; it cannot be
-  replayed. The source goes on.
+  replayed. The source goes on. A command that is
+  [told of its records](#a-source-that-is-told) is told that this one was not
+  taken, and there is no letter.
 - A stop while a record waits ends the run, and the stop of the runtime
   waits for it, `VEJAS_STOP_SECS` at most. With offsets, once one is stored,
   the record is not committed and the command prints it again. Otherwise the
@@ -132,9 +134,12 @@ bus has. With `CONFIRM = true`, the command's standard input is a pipe, and for
 each line the command prints, blank ones left out, in their order, the source
 writes one line there:
 
-- `{"ok":true}` once the record is on the bus, or is a dead letter;
-- `{"ok":false,"error":"…"}` for a line that is skipped (not UTF-8, not JSON,
-  too long), the error masked as the log's is.
+- `{"ok":true}` once the record is on the bus;
+- `{"ok":false,"error":"…"}` for a record that the bus takes at no later try,
+  one larger than its largest message for instance, and for a line that is
+  skipped (not UTF-8, not JSON, too long), the error masked as the log's is.
+  Vejas keeps nothing of either, with no dead letter: the program has it still,
+  and says so to its client.
 
 While the bus does not take a record there is no answer: the program waits,
 and whoever it serves with it. With `OFFSET_KV` too, the answer comes once the
