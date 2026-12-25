@@ -339,7 +339,7 @@ fn place(
     // a unit that is new on the bus stands after what was stored before it
     // was loaded
     let floor = match new_on_bus(from, theirs) {
-        true => Some(durable::starts_at(js, stream, handle.loaded())? - 1),
+        true => Some(durable::starts_at(js, stream, unit.load.at)? - 1),
         false => floor,
     };
     // What a version with state read is in its snapshot, and there is none. A
@@ -570,7 +570,7 @@ pub(super) fn begin(
     } else {
         let start = || kept_from(unit, &theirs);
         let name = &handle.spec.name;
-        read = durable::shared(js, stream, name, durable, filters, connectors::ack_wait(), None, &start, handle.loaded())?;
+        read = durable::shared(js, stream, name, durable, filters, connectors::ack_wait(), None, &start, unit.load)?;
         consumer = read.first().cloned().ok_or("no subject to read")?;
     }
     // The unit's other consumers go, now that this attempt's holds
@@ -625,7 +625,7 @@ pub(super) fn begin(
         }
     }
     if new && stateful && consumes {
-        durable::say_new(js, stream, &handle.spec.name, &consumer, filters, place.stand.seq + 1, "");
+        durable::say_new(js, stream, &handle.spec.name, &consumer, filters, place.stand.seq + 1);
     }
     Ok(Some(Begun { consumer, read, checked_on: Arc::new(AtomicU64::new(place.connection)), place, owes }))
 }

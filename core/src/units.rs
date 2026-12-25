@@ -1080,7 +1080,7 @@ pub(crate) fn supervise_connector(handle: Arc<Handle>, root: PathBuf) {
                 acts: handle.acts.clone(),
                 health,
                 durable_as: None,
-                loaded: handle.loaded(),
+                load: vejas_connector::durable::Load::of(handle.loaded(), &src),
             };
             // Singleton sources run on exactly one instance (ADR-0020): stand by
             // until this instance holds the lease, then run. The lease is
@@ -1644,6 +1644,9 @@ pub(crate) fn reload_now(registry: &Registry, root: &Path) -> Counts {
     let not_running = packages_not_running(root);
     let all = scan_packages(root, &not_running);
     let not_loaded = unloaded(&all, &not_running);
+    // the files of a package that is switched off still give their units
+    let given = scan_packages(root, &HashMap::new()).into_iter().map(|spec| spec.name).collect();
+    vejas_connector::durable::units_given(given);
     for why in not_running.values().filter_map(|state| state.as_ref().err()) {
         eprintln!("[vejas] {why}");
     }
