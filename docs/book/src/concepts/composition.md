@@ -256,6 +256,11 @@ the file is corrected, they start at the next reload (`POST /reload`, or a
 restart). Another name is left alone. With no `package.vjs`, or no `ENABLED` in
 it, the package runs.
 
+No package is called `default`: it is the name of the root, and its units would
+have the names of the root's. Such a folder is refused, and the root's units run
+as if it were not there. Likewise, two files that give one unit name are not
+loaded, and the reason names both.
+
 Then, from another package:
 
 ```

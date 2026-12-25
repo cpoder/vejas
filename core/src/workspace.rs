@@ -250,6 +250,18 @@ mod tests {
     }
 
     #[test]
+    fn a_package_with_the_roots_name_is_refused_and_the_roots_units_stand() {
+        let flow = "source \"vx.a\"\nemit \"vx.b\", {n: 1}\n";
+        let root = workspace("root-name", &[("flows/route.vjs", flow), ("packages/default/flows/route.vjs", flow)]);
+        let report = read(&root).unwrap();
+        assert_eq!(
+            report.problems,
+            ["packages/default/flows/route.vjs: packages/default: its units would have the names of the root's; rename the folder"]
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn a_folder_that_cannot_be_read_is_no_workspace() {
         let root = workspace("unread", &[("flows", "a file where the flows are")]);
         assert!(read(&root).unwrap_err().contains("flows cannot be read: "));

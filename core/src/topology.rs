@@ -150,57 +150,45 @@ pub(crate) fn kafka_topology(k: &metrics::Kafka, me: &str, public: bool) -> Valu
 pub(crate) fn connector_graph(root: &Path) -> Vec<Value> {
     let mut out = Vec::new();
     let subj_root = vejas_connector::names::here().root.clone();
-    let scan = |dir: PathBuf, list: &mut Vec<Value>| {
-        let Ok(entries) = fs::read_dir(&dir) else { return };
-        for e in entries.flatten() {
-            let p = e.path();
-            if !p.extension().map(|x| x == "vjs").unwrap_or(false) {
-                continue;
-            }
-            let Ok(prog) = fs::read_to_string(&p).ok().map(|s| vjs::parse(&s)).unwrap_or(Err("".into()))
-            else { continue };
-            let Some(driver) = prog.driver.clone() else { continue };
-            let cfg: std::collections::HashMap<String, Value> =
-                prog.surface.iter().map(|s| (s.name.clone(), s.value.clone())).collect();
-            let kind = connectors::driver_for(&driver).map(|d| d.kind()).unwrap_or("unknown");
-            let name = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-            let mut entry = json!({"name": name, "driver": driver, "kind": kind});
-            if kind.starts_with("source") {
-                // NATS patterns: `*` is one token, `>` the rest. A webhook
-                // publishes on <root>.<what the caller asked for>, within its
-                // ALLOW list when it has one (an entry allows itself and below).
-                let allow: Vec<&str> = cfg
-                    .get("ALLOW")
-                    .and_then(|v| v.as_array())
-                    .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
-                    .unwrap_or_default();
-                let subjects: Vec<String> = match cfg.get("SUBJECT").and_then(|v| v.as_str()) {
-                    Some(s) => vec![s.to_string()],
-                    None if driver == "http-in" && !allow.is_empty() => {
-                        allow.iter().flat_map(|a| [format!("{subj_root}.{a}"), format!("{subj_root}.{a}.>")]).collect()
-                    }
-                    None => vec![format!("{subj_root}.>")],
-                };
-                entry["subjects_out"] = json!(subjects);
-            } else if let Some(s) = cfg.get("SUBJECT").and_then(|v| v.as_str()) {
-                entry["subjects_in"] = json!([s]);
-            }
-            // which secrets a connector reads is not a public page's (ADR-0041)
-            if !prog.secret_refs.is_empty() && !public::on() {
-                entry["secret_refs"] = json!(prog
-                    .secret_refs
-                    .iter()
-                    .map(|(n, r)| json!({"var": n, "ref": r}))
-                    .collect::<Vec<_>>());
-            }
-            list.push(entry);
+    for (p, pkg) in connector_files(root) {
+        let Ok(prog) = fs::read_to_string(&p).ok().map(|s| vjs::parse(&s)).unwrap_or(Err("".into()))
+        else { continue };
+        let Some(driver) = prog.driver.clone() else { continue };
+        let cfg: std::collections::HashMap<String, Value> =
+            prog.surface.iter().map(|s| (s.name.clone(), s.value.clone())).collect();
+        let kind = connectors::driver_for(&driver).map(|d| d.kind()).unwrap_or("unknown");
+        let name = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+        let unit = if pkg == ROOT_PACKAGE { name } else { format!("{pkg}:{name}") };
+        let mut entry = json!({"name": unit, "file": relative_to(root, &p), "driver": driver, "kind": kind});
+        if kind.starts_with("source") {
+            // NATS patterns: `*` is one token, `>` the rest. A webhook
+            // publishes on <root>.<what the caller asked for>, within its
+            // ALLOW list when it has one (an entry allows itself and below).
+            let allow: Vec<&str> = cfg
+                .get("ALLOW")
+                .and_then(|v| v.as_array())
+                .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
+                .unwrap_or_default();
+            let subjects: Vec<String> = match cfg.get("SUBJECT").and_then(|v| v.as_str()) {
+                Some(s) => vec![s.to_string()],
+                None if driver == "http-in" && !allow.is_empty() => {
+                    allow.iter().flat_map(|a| [format!("{subj_root}.{a}"), format!("{subj_root}.{a}.>")]).collect()
+                }
+                None => vec![format!("{subj_root}.>")],
+            };
+            entry["subjects_out"] = json!(subjects);
+        } else if let Some(s) = cfg.get("SUBJECT").and_then(|v| v.as_str()) {
+            entry["subjects_in"] = json!([s]);
         }
-    };
-    scan(root.join("connectors"), &mut out);
-    if let Ok(pkgs) = fs::read_dir(root.join("packages")) {
-        for p in pkgs.flatten() {
-            scan(p.path().join("connectors"), &mut out);
+        // which secrets a connector reads is not a public page's (ADR-0041)
+        if !prog.secret_refs.is_empty() && !public::on() {
+            entry["secret_refs"] = json!(prog
+                .secret_refs
+                .iter()
+                .map(|(n, r)| json!({"var": n, "ref": r}))
+                .collect::<Vec<_>>());
         }
+        out.push(entry);
     }
     out
 }
@@ -259,7 +247,10 @@ pub(crate) fn connector_files(root: &Path) -> Vec<(PathBuf, String)> {
     if let Ok(pkgs) = fs::read_dir(root.join("packages")) {
         for p in pkgs.flatten() {
             let pkg = p.file_name().to_string_lossy().to_string();
-            push_dir(p.path().join("connectors"), &pkg, &mut out);
+            // a package of the root's name is refused, and has no connector
+            if pkg != ROOT_PACKAGE {
+                push_dir(p.path().join("connectors"), &pkg, &mut out);
+            }
         }
     }
     out.sort();

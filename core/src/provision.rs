@@ -173,6 +173,7 @@ fn write_new(root: &Path, dir: &Path, name: &str, code: &str, actor: &str) -> Re
     let _held = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let target = unique_target(dir, name);
     checked(root, &target, code)?;
+    no_credential(code)?;
     write_whole(&target, code)?;
     record_write(root, FILE_GENERATED, &target, actor, None, code);
     Ok(target)
@@ -274,11 +275,15 @@ pub(crate) fn generate_connector(root: &Path, prompt: &str, actor: &str) -> Resu
 // declarative (files on disk), the operator's app calls one operation.
 
 pub(crate) fn valid_slug(s: &str) -> bool {
-    !s.is_empty()
+    s != ROOT_PACKAGE
+        && !s.is_empty()
         && s.len() <= 64
         && s.chars().next().map(|c| c.is_ascii_lowercase()).unwrap_or(false)
         && s.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
 }
+
+/// The package of the root's units: no tenant takes its name.
+pub(crate) const ROOT_PACKAGE: &str = "default";
 
 pub(crate) fn valid_template_name(s: &str) -> bool {
     !s.is_empty()
@@ -294,6 +299,38 @@ pub(crate) fn valid_param_value(s: &str) -> bool {
         && s.chars().all(|c| {
             c.is_ascii_alphanumeric() || "-_./:?=&%$@#+, ".contains(c)
         })
+}
+
+/// What a param that a `CMD` holds takes: a shell reads it as one word, and as
+/// no option.
+fn valid_command_value(s: &str) -> bool {
+    !s.starts_with('-') && s.chars().all(|c| c.is_ascii_alphanumeric() || "_./:=@%+,-".contains(c))
+}
+
+/// Refuse a param that a `CMD` of `body`, a file rendered from `template`,
+/// holds and a shell would read as more than a word. Which params it holds is
+/// read from the file rendered with a marker in the place of each: those whose
+/// marker stands in a text of `CMD`, or of a constant that it names.
+fn params_in_command(template: &str, body: &str, slug: &str, params: &serde_json::Map<String, Value>) -> Result<(), String> {
+    let Some(driver) = vjs::parse(body)?.driver else { return Ok(()) };
+    let table = connectors::driver_for(&driver).map(|d| d.settings()).or_else(|| connectors::answer::settings_of(&driver));
+    if !table.is_some_and(|table| table.iter().any(|setting| setting.name == "CMD")) {
+        return Ok(());
+    }
+    let markers: serde_json::Map<String, Value> =
+        params.keys().enumerate().map(|(n, name)| (name.clone(), format!("vxparam{n}_").into())).collect();
+    let prog = vjs::parse(&render_template(template, slug, &markers)?)?;
+    let command = prog.texts_of("CMD");
+    for (name, value) in params {
+        let held = markers[name].as_str().is_some_and(|marker| command.iter().any(|text| text.contains(marker)));
+        if held && !value.as_str().is_some_and(valid_command_value) {
+            return Err(format!(
+                "param {name:?} is in CMD, which a shell reads: it takes letters, digits and _./:=@%+,- there, \
+                 and does not begin with -; give any other value in ENV, and write \"$NAME\" in the CMD"
+            ));
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn render_template(src: &str, slug: &str, params: &serde_json::Map<String, Value>) -> Result<String, String> {
@@ -366,7 +403,8 @@ pub(crate) fn rendered(
 ) -> Result<Vec<(PathBuf, String)>, String> {
     let there = pkg_dir.exists();
     let render = |rel: &Path| {
-        let body = render_template(&fs::read_to_string(tdir.join(rel)).map_err(|e| e.to_string())?, slug, params)?;
+        let template = fs::read_to_string(tdir.join(rel)).map_err(|e| e.to_string())?;
+        let body = render_template(&template, slug, params)?;
         // a file of another kind (a note, say) is copied as it is
         if rel.extension().is_some_and(|ext| ["vjs", "vpl", "json"].iter().any(|kind| ext == *kind)) {
             let path = pkg_dir.join(rel);
@@ -375,6 +413,10 @@ pub(crate) fn rendered(
             } else {
                 checked(root, &path, &body)?;
             }
+        }
+        if rel.extension().is_some_and(|ext| ext == "vjs") {
+            params_in_command(&template, &body, slug, params)?;
+            no_credential(&body)?;
         }
         Ok(body)
     };
@@ -397,6 +439,9 @@ pub(crate) fn provision(
 ) -> Result<Value, String> {
     if !valid_template_name(template) {
         return Err("invalid template name".into());
+    }
+    if slug == ROOT_PACKAGE {
+        return Err("invalid tenant_slug: default is the root's".into());
     }
     if !valid_slug(slug) {
         return Err("invalid tenant_slug (lowercase [a-z0-9_], starts with a letter)".into());
@@ -450,9 +495,11 @@ pub(crate) fn provision(
     // the provisioner's next step is writing these — hand it the exact list
     let store = secrets::default_store();
     let mut secret_refs = Vec::new();
+    let mut warnings = Vec::new();
     for (rel, body) in &rendered {
         if rel.to_string_lossy().ends_with(".vjs") {
             if let Ok(prog) = vjs::parse(body) {
+                warnings.extend(credential_warnings(&prog).into_iter().map(|w| format!("{}: {w}", rel.display())));
                 for (_, r) in prog.secret_refs {
                     if !secret_refs.iter().any(|e: &Value| e["ref"] == r.as_str()) {
                         let (status, _) = secrets::status(&*store, &r);
@@ -468,6 +515,9 @@ pub(crate) fn provision(
     });
     if !starting.is_empty() {
         answer["starting"] = json!(starting);
+    }
+    if !warnings.is_empty() {
+        answer["warnings"] = json!(warnings);
     }
     Ok(answer)
 }
@@ -668,5 +718,110 @@ mod agent_tests {
         // one that ended well has answered, though something it left holds its output
         let left = answer_of(sh("sleep 30 & echo '# flow: b'"), Duration::from_secs(1));
         assert_eq!(left.as_deref(), Ok("# flow: b\n"));
+    }
+}
+
+#[cfg(test)]
+mod template_tests {
+    use super::*;
+
+    /// A project with one template, of one file.
+    fn project(name: &str, file: &str, src: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("vejas-template-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let path = root.join("templates/t").join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, src).unwrap();
+        root
+    }
+
+    fn made(root: &Path, params: Value) -> Result<String, String> {
+        let params = params.as_object().unwrap().clone();
+        let files = rendered(root, &root.join("templates/t"), &root.join("packages/acme"), "acme", &params)?;
+        Ok(files.into_iter().map(|(_, body)| body).collect())
+    }
+
+    #[test]
+    fn a_param_that_a_command_holds_is_one_word_and_no_option() {
+        let root = project(
+            "command",
+            "connectors/pull.vjs",
+            "driver \"exec-source\"\nSUBJECT = \"vx.${tenant_slug}.in\"\nCMD = \"pull.sh ${account}\"\nENV = {ACCOUNT_NAME: \"${label}\"}\n",
+        );
+        for value in ["a b", "a&b", "$HOME", "a#b", "-rf", "a?b"] {
+            let why = made(&root, json!({"account": value, "label": "x"})).unwrap_err();
+            assert_eq!(
+                why,
+                "connectors/pull.vjs: param \"account\" is in CMD, which a shell reads: it takes letters, digits and \
+                 _./:=@%+,- there, and does not begin with -; give any other value in ENV, and write \"$NAME\" in the CMD",
+                "{value}"
+            );
+            // elsewhere in the same file the value is taken
+            assert!(made(&root, json!({"account": "x", "label": value})).is_ok(), "{value}");
+        }
+        for value in ["", "eu-1", "a_b.c/d:e=f@g%h+i,j"] {
+            let body = made(&root, json!({"account": value, "label": "A B"})).unwrap();
+            assert!(body.contains(&format!("pull.sh {value}\"")), "{body}");
+            assert!(!body.contains("vxparam"), "{body}");
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_command_put_together_holds_the_params_of_its_texts_and_of_the_constants_it_names() {
+        // (the settings after the driver, whether the command holds the param)
+        let rows = [
+            ("BIN = \"true\"\nCMD = f\"{BIN} x\"\nENV = {A: \"${label}\"}\n", false),
+            ("BIN = \"true\"\nCMD = BIN + \" x\"\n# for ${label}\n", false),
+            ("HOST = \"${label}\"\nCMD = \"pull.sh \" + HOST\n", true),
+            ("HOST = \"${label}\"\nCMD = f\"pull.sh {HOST}\"\n", true),
+            ("A = \"${label}\"\nB = \"-h \" + A\nCMD = \"pull.sh \" + B\n", true),
+            ("T = {host: \"${label}\"}\nCMD = \"pull.sh \" + T.host\n", true),
+            ("B = \"x\"\nA = B + \"${label}\"\nENV = {V: A}\nCMD = \"pull.sh\"\n", false),
+            ("CMD = \"pull.sh \" + lower(\"${label}\")\n", true),
+        ];
+        for (n, (settings, held)) in rows.into_iter().enumerate() {
+            let src = format!("driver \"exec-source\"\nSUBJECT = \"vx.in\"\n{settings}");
+            let root = project(&format!("composed-{n}"), "connectors/pull.vjs", &src);
+            let answer = made(&root, json!({"label": "a b"}));
+            assert_eq!(answer.as_ref().is_err_and(|why| why.contains("param \"label\" is in CMD")), held, "{src} {answer:?}");
+            assert_eq!(answer.is_ok(), !held, "{src} {answer:?}");
+            assert!(made(&root, json!({"label": "a.b"})).is_ok(), "{src}");
+            let _ = fs::remove_dir_all(&root);
+        }
+    }
+
+    #[test]
+    fn a_template_gives_a_credential_by_secret() {
+        let src = |token: &str| format!("source \"vx.in\"\nTOKEN = {token}\nemit \"vx.out\", {{n: 1}}\n");
+        let root = project("credential", "flows/a.vjs", &src("\"${token}\""));
+        let why = made(&root, json!({"token": "made-up-plain-1"})).unwrap_err();
+        assert_eq!(
+            why,
+            "flows/a.vjs: TOKEN reads as a credential, and a file never holds one: store it (POST /secrets/set, \
+             vejas_set_secret) and give secret(\"path/key\") in its place"
+        );
+        fs::write(root.join("templates/t/flows/a.vjs"), src("secret(\"${tenant_slug}/token\")")).unwrap();
+        assert!(made(&root, json!({})).unwrap().contains("secret(\"acme/token\")"));
+        let _ = fs::remove_dir_all(&root);
+        for (file, src) in [
+            ("services/s.vjs", "out.h = {Authorization: \"Bearer ${token}\"}\n"),
+            ("connectors/c.vjs", "driver \"http-out\"\nURL = \"http://x\"\nSUBJECT = \"vx.out\"\nHEADERS = {Authorization: \"Bearer ${token}\", E: secret(\"a/b\")}\n"),
+            ("package.vjs", "API_TOKEN = \"${token}\"\n"),
+        ] {
+            let root = project("credential-kind", file, src);
+            let why = made(&root, json!({"token": "made-up-plain-1"})).unwrap_err();
+            assert!(why.starts_with(&format!("{file}: ")) && why.contains("reads as a credential"), "{why}");
+            let _ = fs::remove_dir_all(&root);
+        }
+    }
+
+    #[test]
+    fn no_tenant_has_the_name_of_the_roots_package() {
+        assert!(!valid_slug("default"));
+        let registry: Registry = Arc::default();
+        let none = serde_json::Map::new();
+        let why = provision(&registry, Path::new("/nowhere"), "t", "default", &none, false, "test").unwrap_err();
+        assert_eq!(why, "invalid tenant_slug: default is the root's");
     }
 }

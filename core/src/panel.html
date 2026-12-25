@@ -1060,12 +1060,10 @@ function whoHtml(p) {
   if (p.kind === 'flow') return `the flow <a href="${hrefFlow(p.name)}">${esc(shortName(p.name))}</a>`;
   return `the service <a href="${hrefSvc(p.name)}">${esc(shortName(p.name))}</a>`;
 }
-function conFile(name) {
-  const t = (S.topo.connectors || []).find(t => t.name === 'connector:' + name);
-  if (t) return t.file;
-  const e = S.surface.find(e => e.connector && baseName(e.file) === name + '.vjs');
-  return e ? e.file : null;
-}
+// A connector of /graph has its unit's name, `out` or `acme:out`: its state is
+// that unit's, and /surface's settings are its own by package and file.
+const conState = name => unitState(unitsRun().find(u => u.name === 'connector:' + name));
+const conName = e => (e.pkg === 'default' ? '' : e.pkg + ':') + baseName(e.file).replace(/\.vjs$/, '');
 
 /* ---------- the rail ---------- */
 // A unit that does not work is one of these, the worst first.
@@ -1253,7 +1251,7 @@ function drawMap(svg, bar, focus) {
   const dot = (unit, st, x, yy) => `<circle class="st ${st.cls}" data-unit="${esc(unit)}" cx="${x}" cy="${yy}" r="4.5"/>`;
   const con = (c, k, col, yy) => {
     pos[k] = {x: col[0], y: yy, w: col[1]};
-    const file = conFile(c.name), st = file ? stateOf(file) : unitState(null);
+    const st = conState(c.name);
     return `<a class="node con" href="${hrefCon(c.name)}" data-k="${esc(k)}" aria-label="Connector ${esc(c.name)}, ${esc(st.label)}"><title>${esc(c.name)}, ${esc(driverWord(c))}: ${esc(st.label)}</title><rect x="${col[0]}" y="${yy - 17}" width="${col[1]}" height="34" rx="8"/><use href="#i-plug" x="${col[0] + 9}" y="${yy - 8}" width="16" height="16"/><text x="${col[0] + 32}" y="${yy + 4.5}" data-w="${col[1] - 54}">${esc(c.name)}</text>${dot('connector:' + c.name, st, col[0] + col[1] - 12, yy)}</a>`;
   };
   const subj = (s, k, col, yy, side) => {
@@ -1375,9 +1373,9 @@ function markMap() {
 }
 
 /* ---------- a flow's page: what it receives, computes, checks and sends ---------- */
-function makeCtx(file, kind, extra = {}) {
+function makeCtx(file, kind, extra = {}, own = e => e.file === file) {
   const entries = {};
-  for (const e of S.surface) if (e.file === file && e.name) entries[e.name] = e;
+  for (const e of S.surface) if (own(e) && e.name) entries[e.name] = e;
   return {file, kind, entries, shown: new Set(), direct: kind === 'connector', pipeline: {}, input: undefined,
           fields: new Set(['event']), ...extra};
 }
@@ -2154,7 +2152,7 @@ async function pageConnectors(view) {
   view.innerHTML = `<div class="head"><h1>Connectors</h1><div class="actions"><a class="btn" href="#/new?type=connector">${icon('plus')}New connector</a></div></div>
     <p class="lede">How events come in from other systems and go out to them. Each connector is a short file of settings next to the flows.</p>
     ${cons.length ? `<div class="list">${cons.map(c => {
-      const file = conFile(c.name), st = file ? stateOf(file) : {cls: 'off', label: 'Not running'};
+      const st = conState(c.name);
       return `<a class="it link" href="${hrefCon(c.name)}" title="${esc(st.label)}"><span class="dot ${st.cls === 'ok' ? '' : st.cls}"></span><b>${esc(c.name)}</b><span class="tag">${esc(driverWord(c))}</span><span class="muted">${connectorDir(c)}</span>${icon('chev', 'sep')}</a>`;
     }).join('')}</div>` : `<div class="empty"><p>No connector yet.</p></div>`}
     <details class="section"><summary><h2>Drivers in this runtime</h2></summary><p>A connector uses one driver, the protocol it speaks.</p><div id="drivers" class="muted">Loading…</div></details>`;
@@ -2164,11 +2162,10 @@ async function pageConnector(view, r, hooks) {
   const c = (S.graph.connectors || []).find(x => x.name === r.arg);
   if (!c) return pageUnit(view, r, hooks, 'connector', 'connector');
   document.title = `${c.name} · Vejas`;
-  const file = conFile(c.name);
   await loadEvents(r);
-  const ctx = makeCtx(file, 'connector');
+  const ctx = makeCtx(c.file, 'connector', {}, e => e.connector && conName(e) === c.name);
   hooks.ctx = ctx;
-  const state = () => file ? stateOf(file) : {cls: 'off', label: 'Not running'}, st = state();
+  const state = () => conState(c.name), st = state();
   hooks.state = state;
   const evs = S.events.filter(e => e.flow === 'connector:' + c.name);
   const dir = connectorDir(c);

@@ -383,6 +383,9 @@ pub(crate) fn manifest_of(prog: &vjs::Program) -> Result<Manifest, String> {
 /// error says why it is refused.
 pub(crate) fn package_state(pkg_dir: &Path) -> Result<bool, String> {
     let pkg = pkg_dir.file_name().unwrap_or_default().to_string_lossy();
+    if pkg == ROOT_PACKAGE {
+        return Err(format!("packages/{pkg}: its units would have the names of the root's; rename the folder"));
+    }
     let manifest = package_manifest(pkg_dir, &format!("packages/{pkg}/package.vjs"))?;
     Ok(manifest.is_none_or(|m| m.enabled))
 }
@@ -453,9 +456,13 @@ pub(crate) fn scan_packages(root: &Path, not_running: &HashMap<PathBuf, Result<b
             if !dir.is_dir() {
                 continue;
             }
-            let pkg = p.file_name().to_string_lossy().to_string();
+            let mut pkg = p.file_name().to_string_lossy().to_string();
             if not_running.get(&dir) == Some(&Ok(false)) {
                 continue;
+            }
+            // listed to be said refused, under names that the root's do not have
+            if pkg == ROOT_PACKAGE {
+                pkg = format!("packages/{pkg}");
             }
             scan_units(&dir.join("flows"), &pkg, Kind::Flow, &mut out);
             scan_units(&dir.join("connectors"), &pkg, Kind::Connector, &mut out);
@@ -999,6 +1006,9 @@ pub(crate) fn supervise_connector(handle: Arc<Handle>, root: PathBuf) {
             let src = fs::read_to_string(&handle.spec.path).map_err(|e| e.to_string())?;
             let prog = vjs::parse(&src)?;
             let driver_name = prog.driver.clone().ok_or("no `driver` declaration")?;
+            for warning in credential_warnings(&prog) {
+                eprintln!("[{}] {warning}", handle.spec.name);
+            }
             // A public runtime opens no port but the console's (ADR-0041).
             if public::on() && driver_name == "http-in" {
                 return Err("http-in does not start on a public runtime (VEJAS_PUBLIC): it would open a port of its own".into());
@@ -1383,6 +1393,7 @@ pub(crate) fn unloaded(specs: &[Spec], not_running: &HashMap<PathBuf, Result<boo
         others = specs.iter().filter(|spec| !out.contains_key(&spec.name)).cloned().collect();
         &others
     };
+    let twice = names_given_twice(specs);
     for (name, other) in durable_clashes(specs) {
         let Some(spec) = specs.iter().find(|spec| spec.name == name) else { continue };
         let why = format!(
@@ -1391,7 +1402,37 @@ pub(crate) fn unloaded(specs: &[Spec], not_running: &HashMap<PathBuf, Result<boo
         );
         out.insert(name, why);
     }
+    out.extend(twice);
     out
+}
+
+/// Of the units `specs`, those whose name two files give (a `:` in a file's
+/// name does it), each with why: neither is loaded.
+fn names_given_twice(specs: &[Spec]) -> Vec<(String, String)> {
+    let mut by_name: HashMap<&str, Vec<String>> = HashMap::new();
+    for spec in specs {
+        by_name.entry(&spec.name).or_default().push(unit_path(spec));
+    }
+    by_name
+        .into_iter()
+        .filter(|(_, paths)| paths.len() > 1)
+        .map(|(name, mut paths)| {
+            paths.sort();
+            let why = format!("not loaded: {} both give this name; rename one of the files", paths.join(" and "));
+            (name.to_string(), why)
+        })
+        .collect()
+}
+
+/// A unit's file from the root, as its package and its folder say it.
+fn unit_path(spec: &Spec) -> String {
+    let part = |path: Option<&Path>| path.and_then(Path::file_name).unwrap_or_default().to_string_lossy().into_owned();
+    let (dir, file) = (part(spec.path.parent()), part(Some(&spec.path)));
+    if spec.pkg == ROOT_PACKAGE {
+        format!("{dir}/{file}")
+    } else {
+        format!("packages/{}/{dir}/{file}", spec.pkg)
+    }
 }
 
 /// The files that serve an api route or a tool: those of `vjs_files`, without
