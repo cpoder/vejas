@@ -15,6 +15,8 @@ services:
     build: .
     environment:
       NATS_URL: nats://nats:4222
+      # the names the panel and /mcp are asked by; add yours when you publish the port further
+      VEJAS_HOSTS: localhost,vejas
       # SLACK_WEBHOOK_URL: https://hooks.slack.com/services/...   # optional; DRY-RUN without it
       # VEJAS_TOKEN: change-me   # when set, every write (POST, /mcp included) needs Authorization: Bearer
       # VEJAS_AGENT_TOKEN: change-me-too   # the agent's own: opens /mcp and nothing else (ADR-0045)

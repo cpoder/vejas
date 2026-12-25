@@ -78,5 +78,7 @@ deliberately. Set `VEJAS_TOKEN` and every write (`/mcp` included) requires
 `Authorization: Bearer`. An agent can hold its own credential,
 `VEJAS_AGENT_TOKEN`, which opens `/mcp` and nothing else. The webhook port
 (8787) only publishes events.
+On localhost the runtime answers to loopback names and takes a browser's writes
+from its own pages: [names and pages](../reference/http-api.md#names-and-pages).
 For a "no agent lands anything alone" posture, see
 [governed mode](../guides/governed-mode.md).
