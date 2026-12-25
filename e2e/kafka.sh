@@ -1435,6 +1435,10 @@ PY
   topic kill 3
   RX=$S/x
   { out_plain kill out.kill; echo 'BATCH = 200'; } | DRIVER=kafka-out unit "$RX" out_kill
+  # the sink ran before: it reads what was published since, where a sink that
+  # is new on the bus reads what comes from its start on
+  nats -s "$URL" consumer add VEJAS connector_out_kill --filter vx.kafka.out.kill --pull --deliver all --ack explicit --defaults > /dev/null \
+    || ko "no durable connector_out_kill"
   series out.kill kill 20000 16
   VEJAS_ACK_WAIT_SECS=2 start X "$RX" || exit 1
   for _ in $(seq 240); do
