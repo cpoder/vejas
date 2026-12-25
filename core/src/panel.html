@@ -1074,7 +1074,8 @@ function healthHtml(units) {
   const bus = S.topo.bus, away = bus && !bus.connected;
   const since = away && new Date(bus.since * 1000).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit', hourCycle: 'h23'});
   return `<p class="sum"><span class="dot ${broken.length ? 'bad' : ''}"></span>${works} of ${plural(units.length, 'unit')} ${works === 1 ? 'works' : 'work'}</p>`
-    + (away ? `<div class="broken" data-key="bus-away"><p>The bus does not answer since <span class="num">${since}</span></p></div>` : '')
+    + (away ? `<div class="broken" data-key="bus-away"><p>No connection to the bus since <span class="num">${since}</span></p>${
+      bus.error ? `<p class="why" title="${esc(bus.error)}">${esc(bus.error)}</p>` : ''}</div>` : '')
     + broken.filter(u => !(away && u.last_error === BUS_AWAY)).map(u => {
       const p = unitParts(u), since = brokenSince(u);
       const why = String(u.last_error || (u.waiting && u.waiting.reason) || '').split('\n')[0];

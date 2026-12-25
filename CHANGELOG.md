@@ -638,11 +638,13 @@ the demo, of the book and of the e2e suites give the results they gave.
   gives the number of proposals that wait, and gives back the request's id, a
   text or a number. While the bus is away a unit that needs it is `waiting`,
   since the bus went away, and `/topology` and the status push say
-  `bus: {connected, since}`, with the gauge `vejas_bus_connected`. A connector
+  `bus: {connected, since, error}`, with the gauge `vejas_bus_connected`; a
+  unit that failed meanwhile starts again as soon as the bus is back. A connector
   whose run ended with an error stays `failing` until a run works, and a
   trouble of one message or record ends by itself after a minute. A unit whose
   file is gone, or whose package is switched off, is in no list once its run
-  has ended. The panel says once that the bus does not answer.
+  has ended. The panel says once that the connection to the bus is down, and
+  why.
 - **The panel says which unit does not work, and when it hears nothing.** The
   rail counts flows, connectors and rules that work and names the others,
   worst first, each a link to its page; rules are listed and drawn on the map.

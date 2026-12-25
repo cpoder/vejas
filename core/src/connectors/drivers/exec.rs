@@ -392,6 +392,10 @@ fn kept(
 /// in its environment.
 const LONGEST_OFFSET: usize = 4096;
 
+/// A record without its offset is said at most this often, and is no trouble
+/// any more once the records of that long had theirs.
+const OFFSET_SAID_EVERY: Duration = Duration::from_secs(1);
+
 /// A record's offset as it is, and the one to resume from once the record is
 /// stored: the number after a whole number, a text as it is. None when the
 /// record's field holds neither, or is not there.
@@ -703,9 +707,9 @@ impl Driver for ExecStreamSource {
         let most = longest_line(&js);
         let mut skipped = Skipped::default();
         let mut no_offset_said = false;
-        // whether the unit says that a record has no offset, and when it last
+        // when a record without its offset last came, and when the unit last
         // said so
-        let mut no_offset = (false, None::<Instant>);
+        let mut no_offset: Option<(Instant, Instant)> = None;
         let mut shared_offset_said = false;
         let mut unstored = 0;
 
@@ -757,7 +761,10 @@ impl Driver for ExecStreamSource {
                 let offset = offset_store.as_ref().and_then(|_| offsets_of(rec.get(&offset_field)));
                 if offset_store.is_some() && offset.is_none() {
                     // at most once a second: this is on each record's path
-                    if no_offset.1.is_none_or(|at| at.elapsed() >= Duration::from_secs(1)) {
+                    let now = Instant::now();
+                    let said = no_offset.map(|(_, said)| said).filter(|said| now - *said < OFFSET_SAID_EVERY);
+                    no_offset = Some((now, said.unwrap_or(now)));
+                    if said.is_none() {
                         let why = format!(
                             "a record has no offset in its field {offset_field}, a whole number or a text: the offset does not move with it"
                         );
@@ -765,9 +772,9 @@ impl Driver for ExecStreamSource {
                             eprintln!("[{}] {why}", ctx.name);
                         }
                         health::passing(&ctx.name, "offset_field", &why);
-                        no_offset = (true, Some(Instant::now()));
                     }
-                } else if std::mem::take(&mut no_offset.0) {
+                } else if no_offset.is_some_and(|(seen, _)| seen.elapsed() >= OFFSET_SAID_EVERY) {
+                    no_offset = None;
                     ctx.host.trouble(&ctx.name, "offset_field", None);
                 }
                 if let Some((at, _)) = &offset {

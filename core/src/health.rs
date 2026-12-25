@@ -75,6 +75,15 @@ struct Unit {
     runs: Option<Instant>,
 }
 
+impl Unit {
+    /// The failed run is over once the run that goes on has lasted long enough.
+    fn has_worked(&mut self, now: Instant) {
+        if self.runs.is_some_and(|began| now.saturating_duration_since(began) >= WORKS_AFTER) {
+            self.attempt = None;
+        }
+    }
+}
+
 static UNITS: OnceLock<Mutex<HashMap<String, Unit>>> = OnceLock::new();
 
 fn with<R>(name: &str, change: impl FnOnce(&mut Unit) -> R) -> R {
@@ -178,6 +187,7 @@ pub(crate) fn driver_runs(name: &str) {
 pub(crate) fn attempt_failed(name: &str, why: &str) {
     let now = now_secs();
     with(name, |unit| {
+        unit.has_worked(Instant::now());
         let since = unit.attempt.as_ref().map_or(now, |a| a.since);
         unit.attempt = Some(Attempt { text: why.to_string(), since, at: now });
         unit.runs = None;
@@ -197,6 +207,14 @@ pub(crate) fn forget(name: &str) {
 /// Since when the bus is away. It waits for nothing.
 pub(crate) fn bus_away() -> Option<u64> {
     bus::away_since(&vejas_connector::bus_url!())
+}
+
+/// The bus as `/topology` gives it: since when it is away, and why the last
+/// try to connect to it failed.
+pub(crate) fn bus_state() -> Value {
+    let url = vejas_connector::bus_url!();
+    let away = bus::away_since(&url);
+    json!({"connected": away.is_none(), "since": away, "error": bus::away_because(&url)})
 }
 
 /// A unit's health as `/topology` and `/metrics` give it.
@@ -220,9 +238,7 @@ pub(crate) fn view(name: &str, status: &str, supervision: &Supervision) -> View 
 pub(crate) fn view_at(name: &str, status: &str, supervision: &Supervision, away: Option<u64>, now: Instant) -> View {
     with(name, |unit| {
         unit.troubles.retain(|t| t.until.is_none_or(|until| now < until));
-        if unit.runs.is_some_and(|began| now.saturating_duration_since(began) >= WORKS_AFTER) {
-            unit.attempt = None;
-        }
+        unit.has_worked(now);
         // a sink that holds its message stays held while it waits for the bus
         let held = away.is_some() && status == "waiting" && unit.troubles.iter().any(|t| t.key == "hold");
         let status = if held { "held" } else { status };
@@ -401,7 +417,14 @@ mod tests {
         fails();
         event(name, true, None);
         assert_eq!(shown(name, "running", None, 0).0, "ok");
+        // since the first that failed in a row, one that ran a while ends it
         fails();
+        with(name, |unit| unit.attempt.as_mut().unwrap().since = 7);
+        fails();
+        assert_eq!(shown(name, "running", None, 0).2, Some(7));
+        with(name, |unit| unit.runs = Instant::now().checked_sub(WORKS_AFTER));
+        attempt_failed(name, "no broker");
+        assert!(shown(name, "running", None, 0).2 > Some(7));
         forget(name);
         assert_eq!(shown(name, "running", None, 0), ("ok", None, None, None));
     }

@@ -58,8 +58,10 @@ pub(crate) fn topology_json(registry: &Registry, root: &Path) -> Value {
             Err(_) => {}
         }
     }
-    let bus = json!({"connected": away.is_none(), "since": away});
-    json!({ "flows": flows, "connectors": connectors, "detects": detects, "dead_letters": dead_letter_queue(), "bus": bus })
+    json!({
+        "flows": flows, "connectors": connectors, "detects": detects,
+        "dead_letters": dead_letter_queue(), "bus": health::bus_state(),
+    })
 }
 
 /// The unit's health beside its status (`health`).

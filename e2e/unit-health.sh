@@ -207,7 +207,11 @@ done
 bus() { curl -sf -m 2 "$H/topology" | jq -r .bus.connected; }
 [ "$(bus)" = false ] && [ "$(curl -sf -m 2 "$H/metrics" | grep '^vejas_bus_connected ')" = "vejas_bus_connected 0" ] &&
   [ "$(field flow:answer health)" = ok ] && ok "the runtime says that the bus is away" || ko "the bus is away: $(bus)"
-sleep 2
+nats-server -a 127.0.0.1 -p "$NATS_PORT" --user someone --pass else >> "$S/nats-server.log" 2>&1 & NP=$!
+why() { curl -sf -m 2 "$H/topology" | jq -r .bus.error; }
+until_is 8 "authorization violation" why && [ "$(field flow:copy health)" = waiting ] &&
+  ok "and why, when it refuses the connection" || ko "why the bus is away: $(why)"
+kill "$NP"; wait "$NP" 2>/dev/null
 nats-server -js -sd "$S/nats" -a 127.0.0.1 -p "$NATS_PORT" >> "$S/nats-server.log" 2>&1 & NP=$!
 back=$SECONDS
 for unit in $waiting; do

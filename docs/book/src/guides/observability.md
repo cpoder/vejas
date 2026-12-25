@@ -459,14 +459,16 @@ many more.
   said again for a minute, or as soon as what it could not do is done. A
   connector's failed run is over at the first event or turn that goes well,
   when the driver reaches its system, or once a run has lasted a minute without
-  an error. A run that ends while the bus is away is not kept.
+  an error. A run that ends while the bus is away is not kept, and the unit
+  starts again as soon as the bus is back.
 
   A unit whose file is gone, or whose package is switched off, is listed until
   its run has ended, then nowhere. Put back under the same name, it starts with
   no past.
 
-- `/topology` also says `bus`: `{"connected": true, "since": null}`, or `false`
-  with the time the connection was lost, in seconds since the epoch.
+- `/topology` also says `bus`: `{"connected": true, "since": null, "error": null}`,
+  or `false` with the time the connection was lost, in seconds since the epoch,
+  and why the last try to connect failed (`authorization violation`, say).
   `vejas_bus_connected` is 1 or 0. A server that stands still without closing
   its connections is seen away once the client's pings get no answer.
 - `vejas_unit_failing{unit,kind}` is 1 while a unit is `failing`, `held` or

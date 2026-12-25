@@ -34,7 +34,7 @@ use async_nats::client::{Request, Statistics};
 use async_nats::connection::State;
 use async_nats::jetstream::{self, kv, object_store};
 use async_nats::{
-    Client, ConnectOptions, Event, HeaderMap, HeaderName, ServerAddr, StatusCode, Subject, Subscriber,
+    Client, ClientError, ConnectOptions, Event, HeaderMap, HeaderName, ServerAddr, StatusCode, Subject, Subscriber,
 };
 use bytes::Bytes;
 use futures_util::{FutureExt, StreamExt};
@@ -142,32 +142,50 @@ struct Link {
 
 type Refusals = Mutex<Vec<(String, Instant)>>;
 
-/// Since when the shared connection to a server list is down, in seconds of the
-/// epoch: by the list, those that are.
-static AWAY: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
+/// A shared connection that is down.
+struct Away {
+    url: String,
+    /// In seconds of the epoch.
+    since: u64,
+    /// Why the last try to connect failed.
+    why: Option<String>,
+}
+
+static AWAY: Mutex<Vec<Away>> = Mutex::new(Vec::new());
+
+fn away<R>(url: &str, read: impl FnOnce(&Away) -> R) -> Option<R> {
+    let all = AWAY.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    all.iter().find(|away| away.url == url).map(read)
+}
 
 /// Since when the shared connection of `url` ([`connect`]) is down, as its own
 /// events said, or its first connection that failed. None while it is up, and
 /// before it is first tried. It sends nothing and waits for nothing.
 pub fn away_since(url: &str) -> Option<u64> {
-    let all = AWAY.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    all.iter().find(|(of, _)| of == url).map(|(_, since)| *since)
+    away(url, |away| away.since)
 }
 
-/// What became of the shared connection of `url`: the first word of its loss
-/// keeps its time.
-fn note_up(url: &str, up: bool) {
+/// Why it is still down: the client's words for the last try to connect. None
+/// while it is up, and before a try has failed.
+pub fn away_because(url: &str) -> Option<String> {
+    away(url, |away| away.why.clone()).flatten()
+}
+
+/// The shared connection of `url` is up.
+fn note_up(url: &str) {
+    AWAY.lock().unwrap_or_else(std::sync::PoisonError::into_inner).retain(|away| away.url != url);
+}
+
+/// It is down: the first word of it keeps its time, the last its reason.
+fn note_down(url: &str, why: Option<&str>) {
     let mut all = AWAY.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let at = all.iter().position(|(of, _)| of == url);
-    match (at, up) {
-        (Some(at), true) => {
-            all.remove(at);
+    let why = why.map(str::to_string);
+    match all.iter_mut().find(|away| away.url == url) {
+        Some(away) => away.why = why.or(away.why.take()),
+        None => {
+            let since = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+            all.push(Away { url: url.to_string(), since, why });
         }
-        (None, false) => {
-            let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
-            all.push((url.to_string(), now));
-        }
-        _ => {}
     }
 }
 
@@ -198,8 +216,14 @@ impl Link {
                 let refusals = heard_refused.clone();
                 let shared_as = shared_as.clone();
                 async move {
-                    if let (Some(url), Event::Connected | Event::Disconnected) = (&shared_as, &event) {
-                        note_up(url, matches!(event, Event::Connected));
+                    match (&shared_as, &event) {
+                        (Some(url), Event::Connected) => note_up(url),
+                        (Some(url), Event::Disconnected) => note_down(url, None),
+                        // a try to connect again that failed
+                        (Some(url), Event::ClientError(ClientError::Other(why))) if away_since(url).is_some() => {
+                            note_down(url, Some(why))
+                        }
+                        _ => {}
                     }
                     match event {
                         Event::Connected | Event::Closed => {}
@@ -423,12 +447,12 @@ pub fn connect(url: &str) -> Result<Bus, String> {
     }
     match open(url, Some(url.to_string())) {
         Ok(bus) => {
-            note_up(url, true);
+            note_up(url);
             registry.open.insert(url.to_string(), bus.clone());
             Ok(bus)
         }
         Err(error) => {
-            note_up(url, false);
+            note_down(url, Some(&error));
             registry
                 .failed
                 .insert(url.to_string(), (Instant::now(), error.clone()));
@@ -4274,6 +4298,20 @@ mod tests {
         foreign.insert("TraceParent", tp);
         assert_eq!(header(&foreign, "traceparent"), Some(tp));
         assert_eq!(header(&foreign, "tracestate"), None);
+    }
+
+    #[test]
+    fn a_connection_that_is_down_says_since_when_and_why() {
+        let url = "nats://down.test:1";
+        assert_eq!((away_since(url), away_because(url)), (None, None));
+        note_down(url, None);
+        let since = away_since(url);
+        assert!(since.is_some());
+        note_down(url, Some("authorization violation"));
+        note_down(url, None);
+        assert_eq!((away_since(url), away_because(url).as_deref()), (since, Some("authorization violation")));
+        note_up(url);
+        assert_eq!((away_since(url), away_because(url)), (None, None));
     }
 
     #[test]

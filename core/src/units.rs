@@ -482,16 +482,17 @@ pub(crate) fn pause_plan(on_message: bool, delay: Duration) -> (Duration, Durati
 
 /// Wait as [`pause_plan`] says, giving back in between what the attempt took
 /// and did not settle, in the order it took them; a backoff doubles, up to
-/// 30 s. A stop of the unit ends the wait after the give-back.
+/// 30 s. A stop of the unit ends the wait after the give-back, and so does the
+/// bus that is back.
 pub(crate) fn pause_after(handle: &Handle, on_message: bool, delay: &mut Duration, give_back: Vec<bus::Keeper>) {
     let (first, rest) = pause_plan(on_message, *delay);
     thread::sleep(first);
     for keeper in give_back {
         let _ = keeper.nak();
     }
-    sleep_unless_stopped(handle, rest);
-    if !on_message {
-        *delay = (*delay * 2).min(Duration::from_secs(30));
+    let bus_back = sleep_unless_stopped(handle, rest);
+    if bus_back || !on_message {
+        *delay = next_delay(*delay, bus_back);
     }
 }
 
@@ -505,16 +506,28 @@ pub(crate) fn after_a_run(delay: Duration, ran: Duration) -> Duration {
     }
 }
 
-/// Sleep `pause`, or until the unit or the process stops.
-pub(crate) fn sleep_unless_stopped(handle: &Handle, pause: Duration) {
+/// Sleep `pause`, or until the unit or the process stops. Begun while the bus
+/// is away, it also ends when the bus is back, which it says.
+pub(crate) fn sleep_unless_stopped(handle: &Handle, pause: Duration) -> bool {
     let until = Instant::now() + pause;
+    let away = health::bus_away().is_some();
     while RUNNING.load(Ordering::SeqCst) && !handle.stop.load(Ordering::SeqCst) {
         let now = Instant::now();
         if now >= until {
-            return;
+            break;
+        }
+        if away && health::bus_away().is_none() {
+            return true;
         }
         thread::sleep((until - now).min(Duration::from_millis(100)));
     }
+    false
+}
+
+/// The next pause of a backoff: twice this one, up to 30 s, or a second again
+/// once the bus is back.
+fn next_delay(delay: Duration, bus_back: bool) -> Duration {
+    if bus_back { Duration::from_secs(1) } else { (delay * 2).min(Duration::from_secs(30)) }
 }
 
 /// The root of the project the process works on: VEJAS_ROOT, else the current
@@ -816,6 +829,9 @@ pub(crate) fn start_proc(registry: &Registry, spec: Spec, root: &Path) {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .get(&spec.name)
         .is_some_and(|before| before.removed.load(Ordering::SeqCst));
+    if put_back {
+        health::forget(&spec.name);
+    }
     let handle = Arc::new(Handle {
         spec: spec.clone(),
         state: Mutex::new(ProcState {
@@ -851,7 +867,7 @@ pub(crate) fn start_proc(registry: &Registry, spec: Spec, root: &Path) {
     let spawned = thread::Builder::new().name(spec.name.clone()).spawn(move || {
         let _exits = exits;
         after_the_runs_it_replaces(&handle, &before);
-        // the removed run it was put back after has said its last
+        // the removed run it was put back after has now said its last
         if put_back {
             health::forget(&handle.spec.name);
         }
@@ -1091,8 +1107,7 @@ pub(crate) fn supervise_connector(handle: Arc<Handle>, root: PathBuf) {
                     break;
                 }
                 delay = after_a_run(delay, began.elapsed());
-                sleep_unless_stopped(&handle, delay);
-                delay = (delay * 2).min(Duration::from_secs(30));
+                delay = next_delay(delay, sleep_unless_stopped(&handle, delay));
             }
         }
     }
