@@ -1,6 +1,7 @@
 //! The exec drivers: exec-source, exec-sink and exec-stream-source (`exec-rpc`
 //! is in `exec_rpc`).
 
+use std::collections::BTreeMap;
 use std::sync::LazyLock;
 use std::io::{BufRead, BufReader, Read};
 use std::process::{Command, ExitStatus, Stdio};
@@ -9,6 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use serde_json::value::RawValue;
 use serde_json::Value;
 use vejas_connector::dlq::beginning_to_dlq;
 use vejas_connector::{answer_text, Carries, Envelope, Failed, HopEvent};
@@ -574,7 +576,8 @@ impl Driver for ExecSink {
         }
         let sends = ctx.sends(self.carries(), self.carries_by_default())?;
         let within = Duration::from_millis(ctx.config.whole("TIMEOUT_MS").unwrap_or(TIMEOUT_MS));
-        ctx.consume_carrying(&subject, sends, move |data, envelope, trace| -> Result<Option<String>, Failed> {
+        let stream = ctx.stream.clone();
+        ctx.consume_numbered(&subject, sends, move |data, envelope, trace, seq| -> Result<Option<String>, Failed> {
             let mut child = shell(&cmd);
             child
                 .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
@@ -582,7 +585,8 @@ impl Driver for ExecSink {
                 // traces picks its parent up from here (ADR-0034).
                 .env("TRACEPARENT", trace.traceparent())
                 .env("TRACESTATE", trace.state.as_deref().unwrap_or(""));
-            for (var, value) in carried(envelope)? {
+            let message = seq.map(|seq| format!("{stream}:{seq}"));
+            for (var, value) in carried(envelope)?.into_iter().chain([("VEJAS_MESSAGE", message)]) {
                 match value {
                     Some(value) => child.env(var, value),
                     None => child.env_remove(var),
@@ -622,7 +626,7 @@ fn handed(name: &str, command: &mut Command, data: &[u8], within: Duration) -> R
     // From here on its status says whether it took the message, and
     // nothing says whose fault a failure is. A command may end before
     // it read all of its input.
-    let (out, written, late) = group.fed(data, within, KEPT).map_err(|e| Failed::answered(e.to_string()))?;
+    let (mut out, written, late) = group.fed(data, within, KEPT_REST).map_err(|e| Failed::answered(e.to_string()))?;
     // one that had ended on its own, a child of it left behind, has a status
     if late && out.status.code().is_none() {
         let within = within.as_secs_f64();
@@ -634,14 +638,50 @@ fn handed(name: &str, command: &mut Command, data: &[u8], within: Duration) -> R
         }
     }
     if out.status.success() {
+        out.stdout.truncate(KEPT);
         Ok(answer_text(out.stdout))
     } else {
-        Err(Failed::answered(format!("{name}: exit {:?}: {}", out.status.code(), said(&out.stderr))))
+        let why = format!("{name}: exit {:?}: {}", out.status.code(), said(&out.stderr));
+        Err(not_taken(out.status.code(), &out.stdout, why))
     }
 }
 
+/// What is read of a sink command's standard output, for the `rest` it says.
+const KEPT_REST: usize = 8 << 20;
+
+/// The statuses of a sink's command that say more than "not taken", after
+/// sysexits.h: EX_DATAERR, EX_TEMPFAIL, EX_NOPERM.
+const DATAERR: i32 = 65;
+const TEMPFAIL: i32 = 75;
+const NOPERM: i32 = 77;
+
+/// How long a system that refuses a credential is left alone: many lock an
+/// account after a few refused logons.
+pub(super) const REFUSED: Duration = Duration::from_secs(600);
+
+/// What a command that did not take its message says by its status.
+fn not_taken(status: Option<i32>, stdout: &[u8], why: String) -> Failed {
+    match status {
+        Some(DATAERR) => match rest_of(stdout) {
+            Some(rest) => Failed::Part { why, rest },
+            None => Failed::Lasting(why),
+        },
+        Some(TEMPFAIL) => Failed::down(why),
+        Some(NOPERM) => Failed::Down { why, status: None, after: Some(REFUSED) },
+        _ => Failed::answered(why),
+    }
+}
+
+/// The value of `rest`, as it is written, when `stdout` is a JSON object with
+/// that one key.
+fn rest_of(stdout: &[u8]) -> Option<Vec<u8>> {
+    let mut said: BTreeMap<String, Box<RawValue>> = serde_json::from_slice(stdout).ok()?;
+    let rest = said.remove("rest").filter(|_| said.is_empty())?;
+    Some(rest.get().as_bytes().to_vec())
+}
+
 /// The variables an exec sink sets from what a message carries (ADR-0043).
-const CARRIED_VARS: [&str; 4] = ["VEJAS_KEY", "VEJAS_HEADERS", "VEJAS_TIME", "VEJAS_EMIT_ID"];
+const CARRIED_VARS: [&str; 5] = ["VEJAS_KEY", "VEJAS_HEADERS", "VEJAS_TIME", "VEJAS_EMIT_ID", "VEJAS_MESSAGE"];
 
 /// What a message carries beside its body, for its command's environment
 /// (ADR-0043, point 3): only what it has, so that a recipe tells "no key" from
@@ -837,7 +877,8 @@ mod tests {
         let all = Envelope { headers: vec![("a".into(), "1".into())], time: Some(5), id: Some("i".into()), ..key("") };
         assert_eq!(values(&all), ["", r#"{"a":"1"}"#, "5", "i"].map(|v| Some(v.to_string())));
         assert_eq!(values(&Envelope::default()), [None, None, None, None]);
-        assert_eq!(carried(&all).unwrap().map(|(var, _)| var), CARRIED_VARS);
+        // the fifth, VEJAS_MESSAGE, is the message's place and nothing it carries
+        assert_eq!(carried(&all).unwrap().map(|(var, _)| var), CARRIED_VARS[..4]);
         // taken for a command that is not there, it would hold the sink
         let refused = carried(&key("a\0b")).unwrap_err();
         assert!(matches!(&refused, Failed::Lasting(why) if why.starts_with("its key holds a NUL byte")), "{refused:?}");
@@ -858,6 +899,41 @@ mod tests {
     }
 
     const A_MINUTE: Duration = Duration::from_secs(60);
+
+    #[test]
+    fn the_status_of_a_sink_s_command_says_whose_fault_it_is() {
+        let why = || "w".to_string();
+        let said = |status| not_taken(status, b"", why());
+        assert_eq!(said(Some(65)), Failed::Lasting(why()));
+        assert_eq!(said(Some(75)), Failed::down("w"));
+        assert_eq!(said(Some(77)), Failed::Down { why: why(), status: None, after: Some(REFUSED) });
+        for status in [Some(1), Some(64), Some(76), Some(127), None] {
+            assert_eq!(said(status), Failed::answered("w"), "{status:?}");
+        }
+    }
+
+    #[test]
+    fn the_rest_of_a_message_is_the_one_key_of_one_object() {
+        let rest = |stdout: &str| rest_of(stdout.as_bytes()).map(|rest| String::from_utf8(rest).unwrap());
+        // as it is written: no key moves and no number is rounded
+        assert_eq!(rest("{\"rest\": [{\"b\":2,\"a\":123456789012345678901234567890}]}\n").as_deref(), Some("[{\"b\":2,\"a\":123456789012345678901234567890}]"));
+        assert_eq!(rest("{\"rest\":null}").as_deref(), Some("null"));
+        for other in ["", "taken: 3", "[1]", "{}", "{\"left\":1}", "{\"rest\":1,\"of\":2}", "{\"rest\":1} and more", "{\"rest\":1}{\"rest\":2}", "{\"rest\":"] {
+            assert_eq!(rest(other), None, "{other}");
+        }
+    }
+
+    /// A rest is read past what an error keeps of an output; one that is cut
+    /// is no JSON, and the letter is the whole message's.
+    #[test]
+    fn a_rest_is_read_whole_or_not_at_all() {
+        let part = |size: usize| {
+            let command = format!("cat > /dev/null; printf '{{\"rest\":\"'; head -c {size} /dev/zero | tr '\\0' a; printf '\"}}'; exit 65");
+            handed("sink", &mut shell(&command), b"{}", A_MINUTE)
+        };
+        assert!(matches!(part(1 << 20), Err(Failed::Part { rest, .. }) if rest.len() == (1 << 20) + 2));
+        assert!(matches!(part(KEPT_REST), Err(Failed::Lasting(_))));
+    }
 
     /// Why an exec sink of these settings does not start. It has no bus to
     /// reach: the refusal comes first.

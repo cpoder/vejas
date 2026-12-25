@@ -18,7 +18,7 @@ use crate::trace;
 use crate::{Ctx, MAX_DELIVERIES};
 
 /// What a sink does with one message: see [`Ctx::consume`].
-type Handler<'a> = dyn Fn(&[u8], &Envelope, &trace::Context) -> Result<Option<String>, Failed> + 'a;
+type Handler<'a> = dyn Fn(&[u8], &Envelope, &trace::Context, Option<u64>) -> Result<Option<String>, Failed> + 'a;
 /// Why a sink does not send a header a flow set, or None when it does.
 type LeavesOut<'a> = dyn Fn(&str) -> Option<&'static str> + 'a;
 
@@ -43,6 +43,10 @@ pub enum Failed {
     /// tried again, then the message after it says: when that one passes, this
     /// one is a dead letter; when it fails too, the sink holds.
     Answered { why: String, status: Option<u16> },
+    /// The system took a part of the message and can never take what is left.
+    /// It is a dead letter at once, whose payload is `rest` in place of the
+    /// message: a replay sends that alone.
+    Part { why: String, rest: Vec<u8> },
 }
 
 impl Failed {
@@ -58,7 +62,7 @@ impl Failed {
 
     pub fn why(&self) -> &str {
         match self {
-            Failed::Lasting(why) | Failed::Down { why, .. } | Failed::Answered { why, .. } => why,
+            Failed::Lasting(why) | Failed::Down { why, .. } | Failed::Answered { why, .. } | Failed::Part { why, .. } => why,
         }
     }
 }
@@ -101,7 +105,7 @@ impl Ctx {
         handler: impl Fn(&[u8], &trace::Context) -> Result<Option<String>, E>,
     ) -> Result<(), String> {
         let sends = if self.body_alone() { Sends::Body } else { Sends::Parts(Carries::NOTHING) };
-        self.consume_with(subject, sends, None, &|data, _, trace| handler(data, trace).map_err(Into::into))
+        self.consume_with(subject, sends, None, &|data, _, trace, _| handler(data, trace).map_err(Into::into))
     }
 
     /// The same loop for a sink that has a place for some of what a message
@@ -116,6 +120,18 @@ impl Ctx {
         subject: &str,
         sends: Sends,
         handler: impl Fn(&[u8], &Envelope, &trace::Context) -> Result<Option<String>, Failed>,
+    ) -> Result<(), String> {
+        self.consume_with(subject, sends, None, &|data, envelope, trace, _| handler(data, envelope, trace))
+    }
+
+    /// [`Ctx::consume_carrying`] for a sink that tells its system which
+    /// message it sends: `handler` gets, last, the message's sequence in the
+    /// stream, the same at each delivery of it, another for a replay.
+    pub fn consume_numbered(
+        &self,
+        subject: &str,
+        sends: Sends,
+        handler: impl Fn(&[u8], &Envelope, &trace::Context, Option<u64>) -> Result<Option<String>, Failed>,
     ) -> Result<(), String> {
         self.consume_with(subject, sends, None, &handler)
     }
@@ -132,7 +148,7 @@ impl Ctx {
         leaves_out: impl Fn(&str) -> Option<&'static str>,
         handler: impl Fn(&[u8], &Envelope, &trace::Context) -> Result<Option<String>, Failed>,
     ) -> Result<(), String> {
-        self.consume_with(subject, sends, Some(&leaves_out), &handler)
+        self.consume_with(subject, sends, Some(&leaves_out), &|data, envelope, trace, _| handler(data, envelope, trace))
     }
 
     /// Whether this sink's manifest asks for the body alone (`OPTIONS = "body"`).
@@ -412,9 +428,19 @@ struct Pending {
     began: Option<(Instant, u128)>,
     tries: i64,
     failed: String,
+    /// What its letter holds in place of its payload ([`Failed::Part`]).
+    rest: Option<Vec<u8>>,
 }
 
 impl Pending {
+    fn note(&mut self, failed: &Failed) {
+        self.failed = failed.why().to_string();
+        self.rest = match failed {
+            Failed::Part { rest, .. } => Some(rest.clone()),
+            _ => None,
+        };
+    }
+
     fn stream_seq(&self) -> Option<u64> {
         self.delivery.as_ref().map(|d| d.stream_seq)
     }
@@ -653,8 +679,8 @@ impl<'a> Hand<'a> {
                 false
             });
         }
-        let (began, tries, failed) = (None, 0, String::new());
-        Pending { msg, delivery, mark, number, hop, carried, preview, kept, envelope, not_sent, began, tries, failed }
+        let (began, tries, failed, rest) = (None, 0, String::new(), None);
+        Pending { msg, delivery, mark, number, hop, carried, preview, kept, envelope, not_sent, began, tries, failed, rest }
     }
 
     /// The message at `at` failed, and the sink does not hold for it: a dead
@@ -666,10 +692,10 @@ impl<'a> Hand<'a> {
             return false;
         }
         let pending = &mut self.queue[at];
-        pending.failed = failed.why().to_string();
+        pending.note(&failed);
         let delivered = pending.delivery.as_ref().map_or(1, |d| d.delivered);
         let after = match failed {
-            Failed::Lasting(_) => return self.letter(at, Because::Lasting, latency, None),
+            Failed::Lasting(_) | Failed::Part { .. } => return self.letter(at, Because::Lasting, latency, None),
             _ if delivered >= MAX_DELIVERIES => return self.letter(at, Because::Spent(delivered), latency, None),
             Failed::Down { after, .. } => after.unwrap_or_default().min(LONGEST),
             Failed::Answered { .. } => Duration::ZERO,
@@ -703,7 +729,7 @@ impl<'a> Hand<'a> {
                     subject: &pending.msg.subject,
                     attempts,
                     error: &error,
-                    payload: &pending.msg.data,
+                    payload: pending.rest.as_deref().unwrap_or(&pending.msg.data),
                     version: "",
                     trace: Some(&pending.carried),
                     message,
@@ -971,7 +997,7 @@ impl<M: Messages> Again for Tries<'_, M> {
                     }
                     return Ok(Over { end: (), transition: "resumed", status: None });
                 }
-                Err(Failed::Lasting(why)) => {
+                Err(Failed::Lasting(why) | Failed::Part { why, .. }) => {
                     if !self.messages.letter(tried, Because::Lasting, at.probes) {
                         return Err(self.down(why, None, None));
                     }
@@ -1094,9 +1120,10 @@ impl Messages for OneByOne<'_, '_, '_> {
         let pending = &mut self.hand.queue[at];
         pending.tries += 1;
         pending.began.get_or_insert_with(|| (Instant::now(), now_nanos()));
-        let outcome = (self.handler)(&pending.msg.data, &pending.envelope, &pending.carried);
+        let seq = pending.stream_seq();
+        let outcome = (self.handler)(&pending.msg.data, &pending.envelope, &pending.carried, seq);
         if let Err(failed) = &outcome {
-            pending.failed = failed.why().to_string();
+            pending.note(failed);
         }
         outcome
     }

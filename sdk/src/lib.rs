@@ -28,6 +28,8 @@
 //! - [`Failed::Answered`]: the system answered an error that does not say
 //!   whose fault it is. The message after it tells.
 //! - [`Failed::Lasting`]: the message can never pass. It is a dead letter.
+//! - [`Failed::Part`]: the system took a part of the message and can never
+//!   take the rest. It is a dead letter that holds the rest alone.
 //!
 //! A driver that cannot tell says `Down`: nothing is lost, and a person sees
 //! the hold. One that says `Lasting` of a system's trouble sends good

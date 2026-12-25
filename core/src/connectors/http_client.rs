@@ -1255,6 +1255,7 @@ mod tests {
                 Failed::Down { why, status, after } => ("down", why, status, after.map(|a| a.as_secs())),
                 Failed::Answered { why, status } => ("answered", why, status, None),
                 Failed::Lasting(why) => ("lasting", why, None, None),
+                Failed::Part { .. } => unreachable!("an HTTP sink takes a message whole"),
             }
         };
         for status in [408, 425, 429, 503] {
