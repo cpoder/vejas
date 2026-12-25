@@ -198,7 +198,8 @@ each changed line with three unchanged ones around it, a value the panel
 masks (ADR-0017) read as `hidden`. It refuses, with the reason, a `version`
 whose candidate does not parse, a proposal that changes nothing, a proposal
 that changes a value the panel masks, and a change too big to read before
-approving it: more than 500 lines, or more than 64 KiB of text. Such a
+approving it: more than 500 lines, or more than 64 KiB of text, or a source
+whose values have more than 4 MiB of paths, or one path of more than 4 KiB. Such a
 change is proposed in parts, or made in the repository.
 
 **A proposal never changes a value the panel masks.** What is masked cannot

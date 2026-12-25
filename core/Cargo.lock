@@ -1679,6 +1679,7 @@ dependencies = [
  "libc",
  "log",
  "lz4_flex",
+ "memchr",
  "nix",
  "regex",
  "ring",

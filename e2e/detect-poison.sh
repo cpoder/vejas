@@ -854,6 +854,9 @@ d = {u['name']: u for u in json.load(sys.stdin)['detects']}
 print(d.get('$1', {}).get('health'), d.get('$1', {}).get('last_error'))" 2>/dev/null
 }
 healthy() { [ "$(health_of "$1")" = "ok None" ]; }
+# one more order: the bus may have given the fourth poison back after 95 and
+# 96, and a unit whose last event is a dead letter reads `failing`
+pub vxq.orders '{"event_type":"Order","id":97,"total":500.0}'
 eventually 10 healthy detect:big && ok "its health is ok: the row was the run's before" || bad "detect:big: $(health_of detect:big)"
 
 echo "P10 a silence before a payload that is not an event"

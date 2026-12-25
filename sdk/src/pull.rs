@@ -173,6 +173,45 @@ pub fn hydrate_recent_with<T>(
     Ok(ring.into_iter().collect())
 }
 
+/// The messages of `subject` at the sequences `seqs`, which are in the order
+/// of the stream, given to `read` one by one until it answers false or fails:
+/// a few at a time are held, however many there are. One the stream no longer
+/// holds is not given.
+pub fn read_each(
+    js: &bus::JetStream,
+    stream: &str,
+    subject: &str,
+    seqs: &[u64],
+    mut read: impl FnMut(u64, String, &[u8], crate::envelope::Envelope) -> Result<bool, String>,
+) -> Result<(), String> {
+    let (Some(&first), Some(&last)) = (seqs.first(), seqs.last()) else { return Ok(()) };
+    let cfg = bus::EphemeralConfig {
+        filter: subject,
+        start_seq: Some(first),
+        inactive_threshold: Duration::from_secs(300),
+    };
+    let sub = js.pull_ephemeral(stream, &cfg)?;
+    let mut left = sub.pending();
+    while left > 0 {
+        let mut got = 0;
+        for m in sub.round_of(left.min(8) as usize)? {
+            got += 1;
+            let seq = m.delivery().map(|i| i.stream_seq).unwrap_or(0);
+            if seq > last {
+                return Ok(());
+            }
+            if seqs.binary_search(&seq).is_ok() && !read(seq, m.subject.clone(), &m.data, m.envelope())? {
+                return Ok(());
+            }
+        }
+        if got == 0 {
+            break;
+        }
+        left = left.saturating_sub(got);
+    }
+    Ok(())
+}
+
 /// The search for the sequence from which the last `n` messages of a filter
 /// are read. It starts a short way before the stream's end, goes back eight
 /// times as far while fewer than `n` are counted from there, then halves the

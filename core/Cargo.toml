@@ -49,6 +49,8 @@ base64 = "0.22"
 # algorithm with no seed, so an id is the same after a restart and in the next
 # version. In the tree already (under logos-codegen), a few hundred lines.
 fnv = "1"
+# `memmem`, for the search of the trace record; in the tree already
+memchr = "2"
 # The Varpulis CEP engine, embedded as a library (ADR-0031): compile a VPL
 # program, feed it events, publish its emits. No async runtime in its tree —
 # its own CI (scripts/check-engine-deps.py) fails if one ever appears.

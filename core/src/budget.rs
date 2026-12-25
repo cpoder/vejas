@@ -543,7 +543,12 @@ impl Meter {
 #[derive(Default)]
 pub struct Call {
     spent: u64,
+    /// The time its runs took, where its caller says it.
+    ran: Duration,
 }
+
+/// The time the runs of one call have together (a time travel, a replay).
+pub const CALL_TIME: Duration = Duration::from_secs(30);
 
 impl Call {
     /// What a run of the call took.
@@ -551,12 +556,22 @@ impl Call {
         self.spent = self.spent.saturating_add(steps);
     }
 
+    /// The time runs of the call took.
+    pub fn ran(&mut self, time: Duration) {
+        self.ran = self.ran.saturating_add(time);
+    }
+
     /// Why the call runs no more events, if it does not.
     pub fn over(&self) -> Option<String> {
-        (self.spent >= STEPS).then(|| {
-            note();
+        let why = if self.spent >= STEPS {
             format!("the runs of one call share a budget of {STEPS} steps, and those before took it")
-        })
+        } else if self.ran >= CALL_TIME {
+            format!("the runs of one call have {} s together, and those before took them", CALL_TIME.as_secs())
+        } else {
+            return None;
+        };
+        note();
+        Some(why)
     }
 }
 

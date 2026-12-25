@@ -159,6 +159,7 @@ on `/metrics`, and the log says so at most once a minute:
 vejas_spans_exported_total 18342
 vejas_spans_dropped_total{reason="queue_full"} 0
 vejas_spans_dropped_total{reason="export_failed"} 0
+vejas_spans_dropped_total{reason="render_failed"} 0
 ```
 
 **Cost.** Without an exporter no span is built; the context still travels,
@@ -394,6 +395,7 @@ NATS store, is created again on the next batch.
 vejas_trace_records_total 18342
 vejas_trace_records_dropped_total{reason="queue_full"} 0
 vejas_trace_records_dropped_total{reason="publish_failed"} 0
+vejas_trace_records_dropped_total{reason="render_failed"} 0
 ```
 
 Not built yet (ADR-0034, lot B): a flow's variables at each `invoke`, `emit`
@@ -413,6 +415,14 @@ Each entry carries the subject, ok/error, the emitted subjects, a payload
 preview, the `trace_id`, and — for sinks — **what the downstream answered** (a rejected
 fact, a skip), so you see not just that a message was sent but how it
 landed.
+
+The ring is bounded: 50 events a unit, 4 MiB a unit and 32 MiB in all
+(`VEJAS_EVENTS_MAX_BYTES` sets the total, a unit has an eighth). It keeps each
+event's bytes. One of more than 256 KiB is not kept: `/events` shows its
+beginning, and what runs it again (a literal's replay, a golden case) reads it
+on the stream, or says `event 1234 is no longer on the stream`, `1234` being its
+`stream_seq`. A hop that sent very many events lists the first of them, then how
+many more.
 
 ## Health and failures
 

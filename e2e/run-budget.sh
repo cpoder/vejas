@@ -271,13 +271,13 @@ C=$(call vejas_time_travel "$(args "{'file': 'flows/route.vjs', 'candidate': $TU
   && ok "a hundred million turns: the run fails on the step budget ($(( $(date +%s) - T0 )) s)" \
   || ko "the turns candidate: $C $(said | head -c 300)"
 # the first event's run took the call's steps: the call runs no other
-said | matches "share a budget of 10000000 steps, and those before took it: the 2 events after them were not run" \
-  && ok "the call stops there, and says how many events it did not run" \
+said | matches "share a budget of 10000000 steps, and those before took it: 1 of 3 events were compared" \
+  && ok "the call stops there, and says how many events it compared" \
   || ko "the call's budget: $(said | grep -o '"stopped":"[^"]*"' | head -c 300)"
 serving "the runtime serves after it"
 # a literal that makes each run long: the replay stops as time travel does
 C=$(call vejas_replay_literal "$(args "{'file': 'flows/loop.vjs', 'name': 'ITEMS', 'key': '-', 'value': list(range(300)), 'n': 5}")")
-[ "$C" = 200 ] && said | matches "share a budget of 10000000 steps, and those before took it: the 2 events after them were not run" \
+[ "$C" = 200 ] && said | matches "share a budget of 10000000 steps, and those before took it: 1 of 3 events were compared" \
   && ok "a literal's replay stops when its runs took the call's steps" \
   || ko "the replay's budget: $C $(said | head -c 300)"
 serving "the runtime serves after it"

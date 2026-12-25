@@ -63,8 +63,9 @@ The runtime is a single OS process. Inside it:
   server-side expiry so a stopped flow actually stops), run each event through
   the interpreter, publish the emits **before** acking (at-least-once; a crash
   means redelivery, never a lost emit), and record the
-  event in the in-memory trace ring (last 50 per flow, `/events`; the full
-  event is kept internally as shadow-replay fuel). A message that still fails
+  event in the in-memory trace ring (last 50 per flow, `/events`, bounded in
+  bytes too: the event's bytes are kept internally as shadow-replay fuel, and a
+  large one is read back on the stream). A message that still fails
   after 5 deliveries is dropped (acked) and the drop is traced — redelivery is
   the retry mechanism, not an infinite loop for poison messages. Restarts
   with backoff on error; restarts on file change (mtime).
