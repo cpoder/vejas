@@ -672,7 +672,8 @@ the demo, of the book and of the e2e suites give the results they gave.
   **Save over it**. In governed mode the button that changes a value reads
   **Propose this change** and puts the proposal in the queue, through the new
   `POST /proposals`, which takes what `vejas_propose` takes, with the write
-  token.
+  token. On a narrow screen a value stands under its name, and its editor
+  stays in its card.
 - **What a sink has in hand is its own until it is settled.** Its messages
   are kept in progress on the bus however long its system takes, and no other
   instance is given one meanwhile. A stop, a reload or a failure gives back at

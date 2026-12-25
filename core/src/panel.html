@@ -259,13 +259,14 @@
   details.section > summary { cursor: pointer; }
   details.section > p { margin: 6px 0 12px; color: var(--ink2); }
   .count { font-size: 13px; font-weight: 700; color: var(--ink2); background: var(--sunk); border-radius: 999px; padding: 0 9px; }
-  .vals { display: grid; grid-template-columns: max-content max-content minmax(0, 1fr); column-gap: 22px;
+  .vals { display: grid; grid-template-columns: max-content fit-content(55%) minmax(0, 1fr); column-gap: 22px;
           background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 4px 18px;
           box-shadow: var(--shadow); }
   .vrow { display: contents; }
   .vrow > * { padding: 10px 0; border-top: 1px solid var(--line); min-width: 0; }
   .vals > .vrow:first-child > * { border-top: 0; }
   .vrow .k { font: 600 13.5px/22px var(--mono); }
+  .vrow .val { white-space: normal; text-align: left; overflow-wrap: anywhere; }
   .vrow .doc { color: var(--ink2); font-size: 14px; }
   .vals > .slot { grid-column: 1 / -1; padding-bottom: 8px; }
   textarea.code { width: 100%; min-height: 300px; font: 13px/1.6 var(--mono); border: 1px solid var(--line2);
@@ -474,6 +475,15 @@
     main { padding: 20px 16px 56px; }
     .row { grid-template-columns: 70px 20px minmax(0, 1fr); }
     .row .carried { grid-column: 3 / -1; }
+  }
+  @media (max-width: 600px) { /* a value under its name, and what it is for under both */
+    .vals { grid-template-columns: minmax(0, 1fr); }
+    .vrow > * + * { border-top: 0; padding: 0 0 4px; }
+    .vrow > .k { padding-bottom: 4px; overflow-wrap: anywhere; }
+    .vrow > .doc { padding-bottom: 10px; }
+    .pairs { grid-template-columns: fit-content(45%) 16px minmax(0, 1fr); }
+    .pairs.single { grid-template-columns: minmax(0, 1fr); }
+    .pairs .from { overflow-wrap: anywhere; }
   }
   @media (prefers-reduced-motion: reduce) {
     * { transition: none !important; }
