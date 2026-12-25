@@ -48,6 +48,7 @@ pub mod durable;
 pub mod envelope;
 pub mod environment;
 pub mod hold;
+pub mod large;
 pub mod lease;
 pub mod names;
 pub mod offsets;
@@ -68,7 +69,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Map, Value};
 
 pub use envelope::{Carries, Envelope, Sends};
-pub use hop::{answer_text, publish, publish_answered, publish_with, summarize, trace_preview, HopEvent, Host};
+pub use hop::{answer_text, held as held_hop, publish, publish_answered, publish_with, summarize, trace_preview, HopEvent, Host};
 pub use sink::{Failed, Settled, Taken, UntilTold};
 
 /// Set while the process runs; cleared when it shuts down. The background

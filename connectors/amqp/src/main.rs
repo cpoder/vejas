@@ -701,7 +701,7 @@ fn run_sink(
                             error: &why,
                             payload: &m.data,
                             version: "",
-                            trace: trace::of(&m).as_ref(),
+                            trace: Some(&trace::Hop::of(&m).context()),
                             message: m.delivery().map(|d| d.message()),
                             consumer: &settings.durable,
                             stored: m.delivery().and_then(|d| d.stored),

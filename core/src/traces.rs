@@ -2,31 +2,46 @@
 
 use super::*;
 
-/// One trace from the record (ADR-0034): every hop kept, in the order they
-/// started. A 404 says why a trace can be missing.
-pub(crate) fn trace_view(root: &Path, id: &str) -> Result<Value, (u16, String)> {
+/// What a view of a trace gives at most: to a page, and to an agent.
+pub(crate) const PAGE: record::Most = record::Most { hops: 500, bytes: 8 << 20 };
+pub(crate) const TOOL: record::Most = record::Most { hops: 200, bytes: 1 << 20 };
+
+/// One trace from the record (ADR-0034): `most` of its hops at most, those
+/// that failed first, in the order they started, and how many there are. A
+/// 404 says why a trace can be missing.
+pub(crate) fn trace_view(root: &Path, id: &str, most: record::Most) -> Result<Value, (u16, String)> {
     let Some(key) = record::trace_key(id) else {
         return Err((400, "a trace id is 32 hexadecimal digits".into()));
     };
     let js = record_js().map_err(|e| (503, e))?;
-    match record::read(&js, &key) {
-        Ok(hops) if hops.is_empty() => Err((
+    match record::read(&js, &key, most) {
+        Ok(trace) if trace.in_record == 0 => Err((
             404,
             format!("no hop of trace {key} is in the record: sampled out, past the retention limits, or never seen by this cell"),
         )),
-        Ok(mut hops) => {
+        Ok(record::Trace { mut hops, in_record, failed, read }) => {
             let mut sources = Sources::new(Some(js));
             for hop in &mut hops {
                 join_code(root, hop, &mut sources);
             }
-            Ok(json!({"trace_id": key, "hops": hops}))
+            let not_shown = in_record.saturating_sub(hops.len() as u64);
+            let mut view = json!({"trace_id": key, "hops": hops, "hops_in_record": in_record, "not_shown": not_shown, "failed": failed});
+            if let Some(read) = read {
+                view["read"] = read.into();
+            }
+            Ok(view)
         }
-        Err(e) if record_absent(&e) => Err((
+        Err(e) if record_absent(&e) => Err(absent().unwrap_or((
             404,
             "the trace record holds nothing: VEJAS_TRACES is off, or no hop has ended yet".into(),
-        )),
+        ))),
         Err(e) => Err((500, e)),
     }
+}
+
+/// Why there is no record to read, when it is that it cannot be kept.
+fn absent() -> Option<(u16, String)> {
+    record::not_kept().map(|why| (503, why))
 }
 
 /// A file read for a trace view: the version it hashes to, and its lines.
@@ -209,7 +224,10 @@ pub(crate) fn trace_search(text: &str, limit: usize) -> Result<Value, (u16, Stri
     let window = if public::on() { public::SEARCH_WINDOW } else { record::SEARCH_WINDOW };
     let (traces, searched) = match record::search(&js, text, limit.clamp(1, 100), window) {
         Ok(found) => found,
-        Err(e) if record_absent(&e) => (Vec::new(), 0),
+        Err(e) if record_absent(&e) => match absent() {
+            Some(not_kept) => return Err(not_kept),
+            None => (Vec::new(), 0),
+        },
         Err(e) => return Err((500, e)),
     };
     Ok(json!({"search": text.trim(), "searched_hops": searched, "traces": traces}))

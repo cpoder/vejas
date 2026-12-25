@@ -368,7 +368,7 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                         one_by_one = true;
                         give_back_the_rest(fetch, next.take(), after);
                         let ours = || alive() && keeping.ours();
-                        if !hold_in_a_row(&Holder { alive: &ours, ..holder }, &msg, seq, &mut || owed.write_due(&unit, &mut settled)) {
+                        if !hold_in_a_row(&Holder { alive: &ours, ..holder }, &unit, &msg, seq, &mut || owed.write_due(&unit, &mut settled)) {
                             if !alive() {
                                 owed.give_back();
                             }
@@ -399,7 +399,7 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                     }
                     // The hop continues the trace the message carries, or starts
                     // one; its emits and its dead letter carry it on (ADR-0034).
-                    let hop = trace::Hop::begin(trace::of(&msg));
+                    let hop = trace::Hop::of(&msg);
                     let carried = hop.context();
                     // The hop's span goes to the exporter and the record; its
                     // invokes' spans to the exporter alone. A sampled-out hop
@@ -567,6 +567,8 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                             }
                         }
                     }
+                    // the run is over: its hop's time is up to here
+                    let secs = t0.elapsed().as_secs_f64();
                     if no_room && !budget::crowded() {
                         no_room = false;
                         health::trouble(&handle.spec.name, "room", None);
@@ -587,7 +589,7 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                                 hop,
                                 steps,
                                 start_nanos,
-                                secs: t0.elapsed().as_secs_f64(),
+                                secs,
                                 observing,
                                 held: held_note,
                                 mark,
@@ -623,7 +625,7 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                                 keeping.forget();
                                 continue;
                             }
-                            metrics::observe(&handle.spec.name, false, 0, t0.elapsed().as_secs_f64());
+                            metrics::observe(&handle.spec.name, false, 0, secs);
                             // poison guard: past MAX_DELIVERIES the message is
                             // dead-lettered (ADR-0015) rather than dropped; publish
                             // before ack, kept while the DLQ refuses (`Waiting`).
@@ -671,6 +673,8 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                             keeping.done();
                             if observing {
                                 let span = hop_span(&hop, &handle.spec.name, &code_file, &msg, &flow_version, overlay_of.as_ref(), start_nanos);
+                                // a failed run waits for no confirmation; its letter's write is not its time
+                                let span = own_time(span, secs, false);
                                 let span = if dead_lettered { span.attr("vejas.dlq", true) } else { span };
                                 let span = match &held_note {
                                     Some(note) => note.on(span),

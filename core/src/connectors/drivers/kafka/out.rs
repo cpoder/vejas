@@ -79,6 +79,7 @@ use vejas_connector::envelope::{Carries, Envelope};
 use vejas_connector::hold::{self, Hold, Holder, InHand, On, Woken};
 use vejas_connector::trace;
 use vejas_connector::{Failed, Settled, Taken, UntilTold};
+use vejas_connector::span::now_nanos;
 
 use super::connection::Connection;
 use super::partition::refused_login;
@@ -402,6 +403,9 @@ impl Writer {
             };
             if !hold.said() && began.elapsed() >= HELD_AFTER {
                 hold.say();
+                let t = &taken[first];
+                let why = format!("{held}, held while {service} is down");
+                vejas_connector::held_hop(holder.host, holder.name, t.trace, t.subject, t.data, t.delivery.clone(), t.envelope, why);
             }
             if hold.said() {
                 hold.show(pause, batch.unsent().saturating_sub(1) as u64);
@@ -420,6 +424,9 @@ impl Writer {
         };
         if let Some(mut hold) = hold {
             hold.over(transition);
+        }
+        for (message, time) in taken.iter().zip(&batch.times) {
+            message.request.set(*time);
         }
         (batch.outcomes(&self.topic), ended)
     }
@@ -658,6 +665,9 @@ pub(super) struct Lane {
     pub refused: Vec<(usize, String)>,
     /// Requests that failed since the last settling.
     pub errors: u64,
+    /// When the request of each message settled since the last settling went
+    /// out, and how long its answer took.
+    pub timed: Vec<(usize, (u128, Duration))>,
     /// Why it holds: its first request failed in a way that may clear.
     pub held: Option<Refused>,
     /// The messages of the request that waits for its answer.
@@ -693,17 +703,21 @@ async fn run_lane<P: Produce>(producer: &P, alive: &dyn Fn() -> bool, lane: &mut
             })
             .collect();
         lane.in_flight = request.len();
+        let (sent_at, began) = (now_nanos(), Instant::now());
         let answer = producer.produce(lane.part, chosen).await;
+        let request_time = (sent_at, began.elapsed());
         lane.in_flight = 0;
         match answer {
             Ok(offsets) => {
                 let request = lane.queue.pop_front().expect("the request answered");
+                lane.timed.extend(request.iter().map(|&i| (i, request_time)));
                 lane.sent.extend(request.into_iter().zip(offsets));
             }
             Err(Refused::Lasting(why)) => {
                 lane.errors += 1;
                 let request = lane.queue.pop_front().expect("the request refused");
                 if let [one] = request[..] {
+                    lane.timed.push((one, request_time));
                     lane.refused.push((one, why));
                 } else {
                     // split in two, in order, until the record it is about stands alone
@@ -742,6 +756,8 @@ pub(super) struct Batch {
     done: Vec<Option<Result<(i32, i64), String>>>,
     untimed: Vec<bool>,
     sizes: Vec<usize>,
+    /// Each message's request, once one settled it ([`Taken::request`]).
+    times: Vec<Option<(u128, Duration)>>,
     /// The batch has keyless messages, put on the turn's partition.
     pub keyless: bool,
     /// The message a person let go of, and why it was held.
@@ -774,6 +790,7 @@ impl Batch {
             done: (0..n).map(|_| None).collect(),
             untimed: vec![false; n],
             sizes: vec![0; n],
+            times: vec![None; n],
             keyless: false,
             released: None,
         };
@@ -784,6 +801,8 @@ impl Batch {
                 Ok(made) => made,
                 Err(why) => {
                     batch.done[i] = Some(Err(why));
+                    // never sent: its hop took no time
+                    batch.times[i] = Some((now_nanos(), Duration::ZERO));
                     // a placeholder: no request names it
                     batch.records.push(Record { key: None, value: None, headers: Vec::new(), timestamp: now });
                     continue;
@@ -820,6 +839,9 @@ impl Batch {
     pub fn settle_round(&mut self) -> Round {
         let mut round = Round::default();
         for lane in &mut self.lanes {
+            for (i, time) in lane.timed.drain(..) {
+                self.times[i] = Some(time);
+            }
             for (i, offset) in lane.sent.drain(..) {
                 round.records += 1;
                 round.bytes += self.sizes[i] as u64;
@@ -1127,7 +1149,7 @@ mod tests {
     }
 
     fn batch_of(envelopes: &[Envelope], data: &[Vec<u8>], trace: &trace::Context, parts: u32, turn: u64) -> Batch {
-        let taken: Vec<Taken> = envelopes.iter().zip(data).map(|(e, d)| Taken { data: d, subject: "vx.orders.out", stream_seq: None, envelope: e, headers: &e.headers, trace }).collect();
+        let taken: Vec<Taken> = envelopes.iter().zip(data).map(|(e, d)| Taken { data: d, subject: "vx.orders.out", stream_seq: None, envelope: e, headers: &e.headers, trace, delivery: None, request: Default::default() }).collect();
         Batch::of(&taken, DateTime::from_timestamp_millis(5_000).unwrap(), parts, turn)
     }
 
