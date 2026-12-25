@@ -28,6 +28,26 @@ for the bucket `<stream>_RUNS`, which the runtime now makes by itself
 or a root of its own, for
 [the deployment's names](https://github.com/cpoder/vejas/blob/master/docs/SUBJECTS.md#two-deployments-on-one-bus).
 
+## The bus of `docker-compose.yml`
+
+This is for a bus that the repository's `docker-compose.yml` runs. The file of
+0.8.0 keeps its data inside its container, and a container that is made again
+starts with none. The file of this release keeps it in a volume, and makes the
+container again as it starts: take the data out before you take the file.
+
+```sh
+docker compose stop
+docker compose cp nats:/tmp/nats/jetstream ./bus-data
+git pull                                    # brings the new docker-compose.yml
+docker compose up --no-start
+docker compose cp ./bus-data nats:/data/jetstream
+docker compose up -d
+```
+
+`nats stream ls -a` lists what it did before. Then remove `./bus-data`.
+[What the bus keeps](../concepts/bus.md#what-the-bus-keeps) is the rest of the
+subject, a power cut included.
+
 ## Detects
 
 ### Refused at load now
