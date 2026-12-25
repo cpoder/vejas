@@ -81,7 +81,7 @@ case "$(metric vejas_unit_oldest_waiting_seconds connector:pay)" in [1-9]*) ok "
 field connector:pay waits_since | matches -E '^"20' && ok "and since when in /topology" || ko "no waits_since in /topology"
 sleep 8
 log "connector:pay: the stream let go of messages that waited for it" && ok "the sink: what went unread is said" || ko "the sink: nothing said of what went"
-log "flow_orders: the stream let go of messages that waited for it" && ok "the removed flow: said too, by the name of its consumer" || ko "the removed flow: nothing said of what went"
+log "flow_orders: the stream let go of messages that waited for it" && ok "the removed flow: what went is said too" || ko "the removed flow: nothing said of what went"
 for unit in connector:pay flow_orders; do
   case "$(metric vejas_unit_unread_let_go_total $unit)" in [1-9]*) ok "$unit: counted" ;; *) ko "$unit: not counted" ;; esac
   until_true 3 event waiting $unit && until_true 3 event let_go $unit && ok "$unit: both events on vx.dlq.events" || ko "$unit: events missing"
