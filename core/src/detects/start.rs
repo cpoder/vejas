@@ -117,7 +117,7 @@ pub(super) fn restore(
         (stand, snapshot_stream) = match &read {
             Ok(Some(snap)) => {
                 let stand = stand_of(snap.at(), snap.stored, &heads);
-                (stand.map(|stand| stand.looked_to(snap.looked).with_fed(snap.fed)), snap.stream_created)
+                (stand.map(|stand| stand.looked_to(snap.looked).with_fed(snap.fed).told_by(snap.told)), snap.stream_created)
             }
             _ => (stand_of(head.at, head.stored, &heads), head.at.stream_created),
         };
@@ -127,7 +127,7 @@ pub(super) fn restore(
             Err(unread) => {
                 let why = format!("its snapshot {} (stream seq {}): {unread}", head.object, head.at.seq);
                 if ours {
-                    lost = Some(Lost { why, streams: 1, taken_at: Some(head.taken_at) });
+                    lost = Some(Lost { why, streams: 1, taken_at: Some(head.taken_at), told: head.told });
                 } else {
                     eprintln!("[vejas] {}: {why}: dropped, the unit starts after it without what it held", handle.spec.name);
                     losses.reset(&handle.spec.name, 1, js, subj_root);
@@ -166,6 +166,7 @@ pub(super) fn restore(
                             // a program of timers alone loses their schedules
                             streams: reset_streams(&snap.state, program).max(1),
                             taken_at: Some(snap.taken_at),
+                            told: snap.told,
                         });
                     }
                 }
@@ -343,7 +344,11 @@ fn place(
     if let (true, true, Some(floor)) = (from.none, with_state, floor) {
         let store = &vejas_connector::names::here().detect_state;
         let why = format!("it read {stream} up to seq {floor}, and {store} holds no snapshot of it");
-        from.lost = Some(Lost { why, streams: u64::from(theirs.iter().any(|c| c.held)), taken_at: None });
+        let taken_at = match unit.store {
+            Some(store) => connectors::last_unread(&store.objects, name)?,
+            None => None,
+        };
+        from.lost = Some(Lost { why, streams: u64::from(theirs.iter().any(|c| c.held)), taken_at, told: None });
     }
     let (stand, created, read_to) = begins(from.stand, from.snapshot_stream, floor, &now);
     let found = stored_at(js, stream, stand.seq)?;

@@ -4041,6 +4041,9 @@ pub enum KvWrite {
 pub struct ObjectEntry {
     pub name: String,
     pub metadata: HashMap<String, String>,
+    /// When it was stored, in nanoseconds since 1970 on the clock of who
+    /// stored it.
+    pub stored: Option<i64>,
 }
 
 /// A JetStream object bucket.
@@ -4111,7 +4114,8 @@ impl Objects {
             let mut all = Vec::new();
             while let Some(info) = in_time(list.next()).await? {
                 let info = info.map_err(|e| e.to_string())?;
-                all.push(ObjectEntry { name: info.name, metadata: info.metadata });
+                let stored = info.modified.and_then(|at| i64::try_from(at.unix_timestamp_nanos()).ok());
+                all.push(ObjectEntry { name: info.name, metadata: info.metadata, stored });
             }
             Ok(all)
         })

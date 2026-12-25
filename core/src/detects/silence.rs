@@ -110,6 +110,7 @@ impl Books {
             return Ok(None);
         }
         let name = &handle.spec.name;
+        self.stand = self.stand.told_by(now.timestamp_nanos_opt());
         let emits = program.tick_at(now).unwrap_or_else(|e| {
             eprintln!("[vejas] {name}: tick: {e}");
             Vec::new()

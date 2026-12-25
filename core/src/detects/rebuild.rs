@@ -25,8 +25,10 @@ pub(super) struct Lost {
     /// How many streams start again without what they held when it is not
     /// rebuilt; 0 when nothing says that they held anything.
     pub(super) streams: u64,
-    /// When its snapshot was taken, if it had one.
+    /// When its snapshot was taken, if it had one, and what time its engine
+    /// had been told, if that one says it ([`connectors::Snapshot::told`]).
     pub(super) taken_at: Option<u64>,
+    pub(super) told: Option<i64>,
 }
 
 fn nanos(time: Duration) -> i64 {
@@ -139,11 +141,11 @@ impl Again<'_> {
 pub(super) fn rebuild(
     unit: &Attempt,
     from: &mut Restored,
-    place: &Place,
+    place: &mut Place,
     program: &mut varpulis_engine::Program,
     losses: &mut LossWatch,
 ) -> Result<Option<Ended>, String> {
-    let Some(Lost { why, streams, taken_at }) = from.lost.take() else { return Ok(None) };
+    let Some(Lost { why, streams, taken_at, told }) = from.lost.take() else { return Ok(None) };
     let Attempt { handle, js, stream, subj_root, sources, filters, lease, .. } = *unit;
     let name = &handle.spec.name;
     let now = from.now.filter(|_| place.same).map(Now::state);
@@ -175,23 +177,27 @@ pub(super) fn rebuild(
         eprintln!("[vejas] {name}: {stream} let go of what came before seq {}: what the unit held of that is lost", now.first_seq);
         losses.reset(name, streams.max(1), js, subj_root);
     }
-    let (began, mut read) = (Instant::now(), 0u64);
+    let (began, mut read, mut fed) = (Instant::now(), 0u64, place.stand.fed);
     again.state(start, LATE, &mut |msg| {
         read += 1;
         // the replay of another unit's dead letter was not fed (`reader`)
         let Some(event_type) = event_type_of(sources, &msg.subject).filter(|_| !msg.replay_elsewhere(name)) else {
             return false;
         };
+        fed = MessageMark::of(msg);
         // one that the engine refuses was a dead letter then
-        give(program, event_type, msg, arrival(MessageMark::of(msg))).is_ok()
+        give(program, event_type, msg, arrival(fed)).is_ok()
     })?;
     if !goes_on() {
         return Ok(Some(if lost_lease() { Ended::LeaseLost } else { Ended::Stopped }));
     }
-    // The clock as the unit had told it: what silence had closed closes.
-    if let Some(told) = taken_at.map(|taken_at| taken_at.saturating_sub(nanos(UNTOLD))) {
+    // What silence had closed closes, and what it closes next is named after
+    // the last message fed, as it would have been.
+    let told = told.or(taken_at.map(|taken_at| taken_at.saturating_sub(nanos(UNTOLD)))).filter(|_| grace.is_some());
+    if let Some(told) = told {
         program.tick_at(DateTime::from_timestamp_nanos(told)).map_err(|e| format!("tick: {e}"))?;
     }
+    place.stand = place.stand.with_fed(Some(fed)).told_by(told);
     losses.starts_from(program);
     eprintln!("[vejas] {name}: its state is rebuilt: {read} messages read again in {:.1} s", began.elapsed().as_secs_f64());
     Ok(None)

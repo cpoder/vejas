@@ -866,6 +866,7 @@ fn snapshot_unit(
         era: stand.era,
         looked: stand.read_to(),
         fed: stand.fed_before(),
+        told: stand.told,
         state,
     };
     connectors::snapshot_put(&store.objects, &store.object, &snap)?;
