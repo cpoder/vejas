@@ -1,7 +1,7 @@
 //! The dead-letter queue (ADR-0015), and the events that announce a dead letter
 //! (ADR-0015, Amendment A).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
@@ -167,10 +167,11 @@ pub fn beginning_to_dlq(
     from: &[(&str, &str)],
     beginning: &[u8],
 ) -> Result<(), String> {
-    let _ = ensure_dlq_stream(js);
+    let made = ensure_dlq_stream(js);
     let mut letter = unkept_letter(unit, subject, last_error, size, from, epoch_secs());
     letter["payload"] = String::from_utf8_lossy(beginning).into_owned().into();
-    park(js, letter, unit, subject, 1, "", None, None).map(|_| ())
+    // with no stream of letters, the first error says why
+    park(js, letter, unit, subject, 1, "", None, None).map(|_| ()).map_err(|e| made.err().unwrap_or(e))
 }
 
 /// The letter [`unkept_to_dlq`] parks, written at `now`.
@@ -214,22 +215,31 @@ fn floor(text: &str, mut at: usize) -> usize {
 
 /// What a letter keeps of its error, in bytes.
 const LAST_ERROR: usize = 4096;
+/// The same, of a letter that has nothing else left to cut.
+const SHORT_ERROR: usize = 1024;
+
+fn bounded(error: &mut String, most: usize) {
+    if error.len() > most {
+        error.truncate(floor(error, most - '…'.len_utf8()));
+        error.push('…');
+    }
+}
 
 /// An error as a letter keeps it: masked as the log is, and bounded. The
 /// payload beside it stays whole, for the replay.
 fn kept_error(error: &str) -> String {
     let mut error = crate::said::masked(error).into_owned();
-    if error.len() > LAST_ERROR {
-        error.truncate(floor(&error, LAST_ERROR - '…'.len_utf8()));
-        error.push('…');
-    }
+    bounded(&mut error, LAST_ERROR);
     error
 }
 
 /// A letter and its JSON within `limit` bytes. Bytes that are no text are
 /// kept whole for as long as they fit, beside the beginning of the text when
 /// the whole text does not. Past that the letter is `cut`: the text is what
-/// fits of it, to be read and not replayed, and the bytes are not there.
+/// fits of it, to be read and not replayed, and the bytes are not there. With
+/// no text left, what came with the message goes (`carried`), then the error
+/// is cut to [`SHORT_ERROR`]: a letter is refused for its size only under a
+/// limit of a few KB.
 fn fitted(mut letter: Value, limit: usize) -> Result<(Value, Vec<u8>), String> {
     let written = |letter: &Value| serde_json::to_vec(letter).map_err(|e| e.to_string());
     let mut body = written(&letter)?;
@@ -249,7 +259,16 @@ fn fitted(mut letter: Value, limit: usize) -> Result<(Value, Vec<u8>), String> {
     while body.len() > limit {
         let text = letter["payload"].as_str().unwrap_or_default();
         if text.is_empty() {
-            return Err(format!("a letter of {} bytes without its payload is over the server's limit", body.len()));
+            if letter.as_object_mut().and_then(|fields| fields.remove("carried")).is_none() {
+                let Some(mut error) = letter["last_error"].as_str().filter(|e| e.len() > SHORT_ERROR).map(str::to_string) else {
+                    return Err(format!("a letter of {} bytes without its payload is over the server's limit", body.len()));
+                };
+                bounded(&mut error, SHORT_ERROR);
+                letter["last_error"] = error.into();
+            }
+            letter["cut"] = true.into();
+            body = written(&letter)?;
+            continue;
         }
         // escaping may make the text take more room in the letter than its bytes
         let keep = floor(text, text.len() * (limit - limit / 10) / body.len());
@@ -339,13 +358,31 @@ fn park(
         }
     }
     let dlq_subject = format!("{}.{}", names::here().dlq_root, dlq_unit_token(unit));
-    if headers.is_empty() {
-        js.publish(&dlq_subject, body).map_err(|e| e.to_string())?;
-    } else if js.publish_carrying(&dlq_subject, body, &headers).map_err(|r| r.error)?.duplicate {
+    let duplicate = if headers.is_empty() {
+        js.publish(&dlq_subject, body).map(|_| false).map_err(|e| e.to_string())
+    } else {
+        js.publish_carrying(&dlq_subject, body, &headers).map(|stored| stored.duplicate).map_err(|r| r.error)
+    };
+    if duplicate.inspect_err(|_| count_refused(unit))? {
         return Ok(false);
     }
     announce_dead_letter(js, unit, subject, attempts, version, trace);
     Ok(true)
+}
+
+/// The letters the queue did not take, by unit, since this process started:
+/// each try counts.
+static REFUSED: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
+
+fn count_refused(unit: &str) {
+    let mut refused = REFUSED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    *refused.entry(unit.to_string()).or_default() += 1;
+}
+
+/// What [`REFUSED`] holds, for the metrics.
+pub fn refused_letters() -> Vec<(String, u64)> {
+    let refused = REFUSED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    refused.iter().map(|(unit, n)| (unit.clone(), *n)).collect()
 }
 
 //
@@ -368,10 +405,16 @@ struct DlqAnnouncement {
     /// The trace of the last letter: the event continues it, so whatever it
     /// wakes shows up in that trace.
     trace: Option<trace::Context>,
+    /// Not before this: a publish that failed.
+    again_at: u64,
 }
 
 static DLQ_ANNOUNCEMENTS: OnceLock<Mutex<HashMap<String, DlqAnnouncement>>> = OnceLock::new();
 static DLQ_FLUSHER: AtomicBool = AtomicBool::new(false);
+/// The connection of the last letter, for what is published at a stop.
+static DLQ_LAST: Mutex<Option<bus::JetStream>> = Mutex::new(None);
+/// How long after a publish that failed it is tried again.
+const AGAIN_AFTER: u64 = 5;
 
 fn dlq_announcements() -> &'static Mutex<HashMap<String, DlqAnnouncement>> {
     DLQ_ANNOUNCEMENTS.get_or_init(|| Mutex::new(HashMap::new()))
@@ -396,7 +439,7 @@ fn take_due_dlq_events(
 ) -> Vec<(Value, Option<trace::Context>)> {
     pending
         .iter_mut()
-        .filter(|(_, a)| a.count > 0 && now.saturating_sub(a.last_sent) >= gap)
+        .filter(|(_, a)| a.count > 0 && now >= a.again_at && (a.again_at > 0 || now.saturating_sub(a.last_sent) >= gap))
         .map(|(unit, a)| {
             let event = serde_json::json!({
                 "transition": "dead-lettered", "ts": now, "unit": unit,
@@ -406,21 +449,90 @@ fn take_due_dlq_events(
             });
             a.last_sent = now;
             a.count = 0;
+            a.again_at = 0;
             (event, a.trace.take())
         })
         .collect()
 }
 
 /// Best-effort, like the proposal events: the letter is stored and the caller
-/// goes on to ack, whatever happens to its announcement.
-fn publish_dlq_event(js: &bus::JetStream, (event, trace): &(Value, Option<trace::Context>)) {
-    let body = serde_json::to_vec(event).unwrap_or_default();
-    let published = match trace {
-        Some(trace) => js.publish_traced(&dlq_events_subject(), body, trace),
-        None => js.publish(&dlq_events_subject(), body),
+/// goes on to ack, whatever happens to its announcement. One that fails gives
+/// its count back to the window, to be tried again.
+fn publish_dlq_events(js: &bus::JetStream, due: Vec<(Value, Option<trace::Context>)>) {
+    for (event, trace) in due {
+        let body = serde_json::to_vec(&event).unwrap_or_default();
+        let published = match &trace {
+            Some(trace) => js.publish_traced(&dlq_events_subject(), body, trace),
+            None => js.publish(&dlq_events_subject(), body),
+        };
+        if let Err(e) = published {
+            eprintln!("[vejas] dead-letter event not published: {e}");
+            let mut pending = dlq_announcements().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            put_back(&mut pending, &event, trace, epoch_secs());
+            drop(pending);
+            start_flusher(js);
+        }
+    }
+}
+
+/// Count an event that was not published again in its unit's window. Letters
+/// that came since keep their own coordinates.
+fn put_back(pending: &mut HashMap<String, DlqAnnouncement>, event: &Value, trace: Option<trace::Context>, now: u64) {
+    let text = |field: &str| event[field].as_str().unwrap_or_default().to_string();
+    let a = pending.entry(text("unit")).or_default();
+    if a.count == 0 {
+        a.subject = text("subject");
+        a.attempts = event["attempts"].as_i64().unwrap_or(0);
+        a.version = text("version");
+        a.trace = trace;
+    }
+    a.count += event["count"].as_u64().unwrap_or(0);
+    a.again_at = now + AGAIN_AFTER;
+}
+
+/// What the windows hold goes out every second, once it is due: what a window
+/// held back must leave if no letter follows it, and what failed must be
+/// tried again.
+fn start_flusher(js: &bus::JetStream) {
+    if DLQ_FLUSHER.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let js = js.clone();
+    let flusher = thread::Builder::new().name("dlq-events".into()).spawn(move || {
+        while crate::RUNNING.load(Ordering::SeqCst) {
+            thread::sleep(Duration::from_secs(1));
+            let due = {
+                let mut pending = dlq_announcements().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                take_due_dlq_events(&mut pending, epoch_secs(), dlq_event_gap())
+            };
+            publish_dlq_events(&js, due);
+        }
+    });
+    if flusher.is_err() {
+        DLQ_FLUSHER.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Publish what the windows still hold, for `within` at most: at a stop, once
+/// no unit writes a letter any more, and before the connections close.
+pub fn announce_at_stop(within: Duration) {
+    let Some(js) = DLQ_LAST.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone() else { return };
+    let due = {
+        let mut pending = dlq_announcements().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        // every window is due, whatever its time
+        pending.values_mut().for_each(|a| a.again_at = 0);
+        take_due_dlq_events(&mut pending, epoch_secs(), 0)
     };
-    if let Err(e) = published {
-        eprintln!("[vejas] dead-letter event not published: {e}");
+    if due.is_empty() {
+        return;
+    }
+    let (done, told) = std::sync::mpsc::channel();
+    let publisher = thread::Builder::new().name("dlq-events-end".into()).spawn(move || {
+        publish_dlq_events(&js, due);
+        let _ = done.send(());
+    });
+    if publisher.is_ok() {
+        let _ = told.recv_timeout(within);
     }
 }
 
@@ -445,8 +557,9 @@ fn announce_dead_letter(
         return;
     }
     let gap = dlq_event_gap();
+    *DLQ_LAST.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(js.clone());
     let due = {
-        let mut pending = dlq_announcements().lock().unwrap();
+        let mut pending = dlq_announcements().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let a = pending.entry(unit.to_string()).or_default();
         a.count += 1;
         a.subject = subject.to_string();
@@ -455,27 +568,10 @@ fn announce_dead_letter(
         a.trace = announced_trace(trace);
         take_due_dlq_events(&mut pending, epoch_secs(), gap)
     };
-    for event in &due {
-        publish_dlq_event(js, event);
-    }
+    publish_dlq_events(js, due);
     // What the window held back must still go out if no letter follows it.
-    if gap > 0 && !DLQ_FLUSHER.swap(true, Ordering::SeqCst) {
-        let js = js.clone();
-        let flusher = thread::Builder::new().name("dlq-events".into()).spawn(move || {
-            while crate::RUNNING.load(Ordering::SeqCst) {
-                thread::sleep(Duration::from_secs(1));
-                let due = {
-                    let mut pending = dlq_announcements().lock().unwrap();
-                    take_due_dlq_events(&mut pending, epoch_secs(), gap)
-                };
-                for event in &due {
-                    publish_dlq_event(&js, event);
-                }
-            }
-        });
-        if flusher.is_err() {
-            DLQ_FLUSHER.store(false, Ordering::SeqCst);
-        }
+    if gap > 0 {
+        start_flusher(js);
     }
 }
 
@@ -606,6 +702,32 @@ mod tests {
         assert_eq!(due.len(), 1);
         assert_eq!(due[0].0["unit"], "flow:b");
         assert_eq!(take_due_dlq_events(&mut pending, 1001, 0).len(), 1, "gap 0 lets flow:a through");
+    }
+
+    #[test]
+    fn a_letter_with_no_text_left_to_cut_drops_what_came_with_the_message_then_most_of_its_error() {
+        let carried = Envelope { headers: vec![("h".into(), "v".repeat(5000))], ..Envelope::default() };
+        let mut letter = letter_of(&died(b"", &carried), 1000);
+        let (kept, body) = fitted(letter.clone(), 2000).unwrap();
+        assert!(body.len() <= 2000 && kept["cut"] == true && kept.get("carried").is_none());
+        assert_eq!(kept["last_error"], "boom");
+        letter["last_error"] = "e".repeat(4000).into();
+        let (kept, body) = fitted(letter, 2000).unwrap();
+        assert!(body.len() <= 2000 && kept.get("carried").is_none());
+        assert_eq!(kept["last_error"].as_str().unwrap().len(), SHORT_ERROR);
+    }
+
+    #[test]
+    fn an_event_that_was_not_published_counts_again_and_is_due_five_seconds_later() {
+        let mut pending = HashMap::new();
+        letter(&mut pending, "flow:a");
+        letter(&mut pending, "flow:a");
+        let (event, trace) = take_due_dlq_events(&mut pending, 1000, 60).remove(0);
+        put_back(&mut pending, &event, trace, 1000);
+        letter(&mut pending, "flow:a");
+        assert!(take_due_dlq_events(&mut pending, 1004, 60).is_empty());
+        let due = take_due_dlq_events(&mut pending, 1005, 60);
+        assert_eq!((due.len(), due[0].0["count"].as_u64()), (1, Some(3)));
     }
 
     #[test]

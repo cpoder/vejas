@@ -5,9 +5,11 @@ use super::*;
 pub(crate) mod hold;
 mod runs;
 mod settle;
+mod waiting;
 pub(crate) use hold::*;
 pub(crate) use runs::*;
 pub(crate) use settle::*;
+pub(crate) use waiting::*;
 use vejas_connector::hold::{self as holds, Ended, Holder, HoldNote, Place};
 use vejas_connector::Host as _;
 pub(crate) use vejas_connector::pull::Settled;
@@ -21,6 +23,8 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
     // Which message the flow has in hand, and the one it panicked on: kept
     // across its attempts, which a panic ends (ADR-0015, Amendment E).
     let mut guard = MessageGuard::default();
+    // The dead letters the queue refused, their messages in hand.
+    let mut owed = Waiting::default();
     'outer: loop {
         if !RUNNING.load(Ordering::SeqCst) || handle.stop.load(Ordering::SeqCst) {
             break;
@@ -244,19 +248,25 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
             let mut keeping = Keeping::default();
             // whether the runs had no room for its last message
             let mut no_room = false;
-            let mut round = sub.round_of(if one_by_one { 1 } else { bus::PULL_BATCH })?;
+            // letters may wait from the attempt before
+            owed.wait_for_room(&unit, &mut settled, &alive);
+            let mut round = sub.round_of(if one_by_one { 1 } else { owed.room() })?;
             'rounds: loop {
                 if !alive() {
                     // no message of this round is read yet
+                    owed.give_back();
                     give_back_at_a_stop(None, &mut round, None);
                     break;
                 }
+                owed.write_due(&unit, &mut settled);
                 if let Some(why) = sub.refusal_news() {
                     shown.trouble(&handle.spec.name, "pulls", why.as_deref());
                 }
                 engine.refresh(SERVICES_FRESH); // pick up live service edits
                 let round_t0 = Instant::now();
-                let mut next = if one_by_one { None } else { Some(sub.ahead()?) };
+                // While letters wait, nothing is asked for ahead: the flow
+                // asks for no more than it has room to keep.
+                let mut next = if one_by_one || !owed.is_empty() { None } else { Some(sub.ahead()?) };
                 // Messages are processed as they arrive, not once the whole batch
                 // has landed, so reading and working overlap instead of taking
                 // turns.
@@ -294,7 +304,7 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                     if !connectors::subject_matches(&source, &msg.subject) {
                         let _ = msg.nak_after(Duration::from_secs(1));
                         guard.put_down();
-                        settle_ran(&nc, &mut batch, std::mem::take(&mut ran), &mut settled, &unit, &mut guard, &mut keeping);
+                        settle_ran(&nc, &mut batch, std::mem::take(&mut ran), &mut settled, &unit, &mut guard, &mut keeping, &mut owed);
                         give_back_the_rest(fetch, next.take(), Some(Duration::from_secs(1)));
                         return Err(format!(
                             "received {}, which this flow does not read ({source}): {durable} was given other \
@@ -309,9 +319,25 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                     }
                     if !alive() {
                         guard.put_down();
-                        settle_ran(&nc, &mut batch, std::mem::take(&mut ran), &mut settled, &unit, &mut guard, &mut keeping);
+                        settle_ran(&nc, &mut batch, std::mem::take(&mut ran), &mut settled, &unit, &mut guard, &mut keeping, &mut owed);
+                        owed.give_back();
                         give_back_at_a_stop(Some(&msg), fetch, next.take());
                         break 'rounds;
+                    }
+                    // one whose letter waits is not run again
+                    if owed.has(mark) {
+                        owed.again(mark, msg);
+                        continue;
+                    }
+                    if owed.full(ran.len()) {
+                        guard.put_down();
+                        settle_ran(&nc, &mut batch, std::mem::take(&mut ran), &mut settled, &unit, &mut guard, &mut keeping, &mut owed);
+                        if owed.full(0) {
+                            let _ = msg.nak();
+                            give_back_the_rest(fetch, next.take(), None);
+                            break;
+                        }
+                        guard.take(mark, Some(msg.keeper()));
                     }
                     // The flow panicked on this message twice, each time in an
                     // attempt of its own: it is not run a third time. A dead
@@ -322,7 +348,7 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                         // run that passes there starts the count again, and
                         // the message is a dead letter as any other.
                         guard.put_down();
-                        settle_ran(&nc, &mut batch, std::mem::take(&mut ran), &mut settled, &unit, &mut guard, &mut keeping);
+                        settle_ran(&nc, &mut batch, std::mem::take(&mut ran), &mut settled, &unit, &mut guard, &mut keeping, &mut owed);
                         guard.take(mark, Some(msg.keeper()));
                     }
                     if panics >= MessageGuard::LIMIT && guard.trips() {
@@ -343,6 +369,9 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                         give_back_the_rest(fetch, next.take(), after);
                         let ours = || alive() && keeping.ours();
                         if !hold_in_a_row(&Holder { alive: &ours, ..holder }, &msg, seq) {
+                            if !alive() {
+                                owed.give_back();
+                            }
                             if given_back(&says, &mut keeping, &msg) {
                                 break 'rounds;
                             }
@@ -352,7 +381,7 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                         guard.take(mark, Some(msg.keeper()));
                     }
                     if panics >= MessageGuard::LIMIT {
-                        letter_after_panics(&unit, &msg, mark, panics, &mut guard, &mut settled);
+                        letter_after_panics(&unit, &mut owed, msg, mark, panics, &mut guard, &mut settled);
                         keeping.done();
                         continue;
                     }
@@ -365,7 +394,7 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                     let alone = panics > 0 || delivered > 1;
                     if alone {
                         guard.put_down();
-                        settle_ran(&nc, &mut batch, std::mem::take(&mut ran), &mut settled, &unit, &mut guard, &mut keeping);
+                        settle_ran(&nc, &mut batch, std::mem::take(&mut ran), &mut settled, &unit, &mut guard, &mut keeping, &mut owed);
                         guard.take(mark, Some(msg.keeper()));
                     }
                     // The hop continues the trace the message carries, or starts
@@ -390,29 +419,32 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                                 String::from_utf8_lossy(&msg.data).chars().take(160).collect();
                             metrics::observe(&handle.spec.name, false, 0, 0.0);
                             // tried this once: no later try can read it
-                            let dead = dead_letter(&unit, &msg, mark, 1, &err, &carried);
-                            match &dead {
-                                Ok(()) => {
-                                    record_trace(&handle.spec.name, &msg.subject, false,
-                                        Some(format!("{err} — dead-lettered")), vec![], prev, None, Some(&hop), msg.delivery());
-                                    let _ = msg.ack();
-                                    settled.add(&msg);
-                                }
-                                Err(de) => {
-                                    record_trace(&handle.spec.name, &msg.subject, false,
-                                        Some(format!("{err} — DLQ publish failed: {de}")), vec![], prev, None, Some(&hop), msg.delivery());
-                                    let _ = msg.nak();
-                                }
-                            }
+                            let dead = dead_letter(&unit, &owed, &msg, mark, 1, &err, &carried);
+                            let said = match &dead {
+                                Ok(()) => format!("{err} — dead-lettered"),
+                                Err(de) => format!("{err}, and its dead letter failed: {de}; it waits in hand"),
+                            };
+                            record_trace(&handle.spec.name, &msg.subject, false,
+                                Some(said), vec![], prev, None, Some(&hop), msg.delivery());
                             if observing {
                                 let span = hop_span(&hop, &handle.spec.name, &code_file, &msg, &flow_version, overlay_of.as_ref(), start_nanos);
                                 record::end(
-                                    if dead.is_ok() { span.attr("vejas.dlq", true) } else { span }.failed(err),
+                                    if dead.is_ok() { span.attr("vejas.dlq", true) } else { span }.failed(err.clone()),
                                     record::Extras::new().input(&msg.data),
                                 );
                             }
                             if alone {
                                 guard.passed(mark);
+                            }
+                            match dead {
+                                Ok(()) => {
+                                    let _ = msg.ack();
+                                    settled.add(&msg);
+                                }
+                                Err(de) => {
+                                    counted.ended(&msg, 1, End::Left);
+                                    owed.keep(&unit, msg, mark, 1, err, carried, de);
+                                }
                             }
                             continue;
                         }
@@ -427,7 +459,7 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                     let runs = match counted.begin(&msg, delivered) {
                         Next::Run(runs) => runs,
                         Next::Unended(runs) => {
-                            letter_unended(&unit, &msg, mark, runs, &mut settled);
+                            letter_unended(&unit, &mut owed, msg, mark, runs, &mut settled);
                             keeping.done();
                             guard.passed(mark);
                             continue;
@@ -489,7 +521,7 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                         give_back_the_rest(fetch, next.take(), after);
                         // the round's runs, not this message's
                         guard.put_down();
-                        settle_ran(&nc, &mut batch, std::mem::take(&mut ran), &mut settled, &unit, &mut guard, &mut keeping);
+                        settle_ran(&nc, &mut batch, std::mem::take(&mut ran), &mut settled, &unit, &mut guard, &mut keeping, &mut owed);
                         held = batch.held();
                         let Some(hand) = keeping.hand() else { unreachable!("a held message is kept") };
                         let mut holding = Holding {
@@ -522,6 +554,9 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                                 keeping.held_ran(ran.busy);
                             }
                             Ended::Stopped => {
+                                if !alive() {
+                                    owed.give_back();
+                                }
                                 if given_back(&says, &mut keeping, &msg) {
                                     break 'rounds;
                                 }
@@ -588,7 +623,7 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                             metrics::observe(&handle.spec.name, false, 0, t0.elapsed().as_secs_f64());
                             // poison guard: past MAX_DELIVERIES the message is
                             // dead-lettered (ADR-0015) rather than dropped; publish
-                            // before ack, nak if the DLQ write fails.
+                            // before ack, kept while the DLQ refuses (`Waiting`).
                             // A call that got no answer (ADR-0032): the message tries
                             // again at its next delivery, after the service's delay,
                             // while the service allows it; a call no later try can
@@ -598,8 +633,11 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                             let spent = hold_ended
                                 || failure.as_ref().is_some_and(|f| !f.retry || runs >= f.attempts);
                             let mut dead_lettered = false;
+                            let mut refused = None;
+                            // how a delivery that left it ends for its count
+                            let left = if held_note.is_some() { End::LeftAfterHold } else { End::Left };
                             if runs >= MAX_DELIVERIES || spent {
-                                match dead_letter(&unit, &msg, mark, runs, &e, &carried) {
+                                match dead_letter(&unit, &owed, &msg, mark, runs, &e, &carried) {
                                     Ok(()) => {
                                         dead_lettered = true;
                                         record_trace(&handle.spec.name, &msg.subject, false,
@@ -611,10 +649,10 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                                     }
                                     Err(de) => {
                                         record_trace(&handle.spec.name, &msg.subject, false,
-                                            Some(format!("{e} — DLQ publish failed: {de}")),
+                                            Some(format!("{e}, and its dead letter failed: {de}; it waits in hand")),
                                             vec![], String::new(), Some((&msg.data, &event)), Some(&hop), msg.delivery());
-                                        counted.ended(&msg, runs, End::Left);
-                                        let _ = msg.nak();
+                                        counted.ended(&msg, runs, left);
+                                        refused = Some(de);
                                     }
                                 }
                             } else {
@@ -622,8 +660,7 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                                     vec![], String::new(), Some((&msg.data, &event)), Some(&hop), msg.delivery());
                                 // no ack -> redelivery after ack_wait; after a call,
                                 // after the service's delay
-                                let end = if held_note.is_some() { End::LeftAfterHold } else { End::Left };
-                                counted.ended(&msg, runs, end);
+                                counted.ended(&msg, runs, left);
                                 if let Some(failure) = &failure {
                                     let _ = msg.nak_after(failure.delay);
                                 }
@@ -638,6 +675,9 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                                 };
                                 record::end(span.failed(e.clone()), record::Extras::new().input(&msg.data).steps(steps));
                             }
+                            if let Some(refusal) = refused {
+                                owed.keep(&unit, msg, mark, runs, e, carried, refusal);
+                            }
                         }
                     }
                     // Run alone: its emits confirmed and its message acked now,
@@ -646,7 +686,7 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                     // run is settled under its own slot (`settle`).
                     if alone {
                         guard.put_down();
-                        settle_ran(&nc, &mut batch, std::mem::take(&mut ran), &mut settled, &unit, &mut guard, &mut keeping);
+                        settle_ran(&nc, &mut batch, std::mem::take(&mut ran), &mut settled, &unit, &mut guard, &mut keeping, &mut owed);
                         guard.passed(mark);
                     }
                 }
@@ -665,7 +705,7 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                 }
                 #[cfg(feature = "test-faults")]
                 faults::confirm(ran.iter().map(|r| &r.msg.data[..]));
-                let acked = settle(ran, &confirmed, &unit, &mut guard);
+                let acked = settle(ran, &confirmed, &unit, &mut guard, &mut owed);
                 // done, whether or not the acks get through
                 for msg in &acked {
                     settled.add(msg);
@@ -680,7 +720,13 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                 round = match next {
                     Some(next) => next,
                     None if !alive() => break,
-                    None => sub.round_of(1)?,
+                    None => {
+                        owed.wait_for_room(&unit, &mut settled, &alive);
+                        if !alive() {
+                            break;
+                        }
+                        sub.round_of(if one_by_one { 1 } else { owed.room() })?
+                    }
                 };
                 let first = first_at.unwrap_or(processed_at);
                 metrics::observe_round(
@@ -690,6 +736,7 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                     processed_at.elapsed().as_secs_f64(),
                 );
             }
+            owed.give_back();
             // The process ends once its flows have: what this one told the
             // server, its acks and what it gave back, gets there first.
             if let Err(e) = nc.read_by_the_server() {

@@ -222,7 +222,9 @@ anything else. They carry metadata the runtime wrote itself.
 - `vx.dlq.events`: a message reached the DLQ (ADR-0015 Amendment A). `{transition,
   ts, unit, subject, attempts, version, count}`, at most one per unit per
   `VEJAS_DLQ_EVENT_SECS`, with `count` for the letters it stands for. Never the
-  payload or the error text.
+  payload or the error text. Two more are the queue's own: `{transition:
+  "filling", ts, letters, limit}` and `{transition: "dropped", ts, count,
+  letters, limit}`.
 - `vx.flow.events`: a flow or a sink holds its message while a system is down, and
   goes on (ADR-0040). `{transition, ts, unit, service, subject, stream_seq,
   since, held_secs, probes, status, trace_id}`, `transition` one of `held`,

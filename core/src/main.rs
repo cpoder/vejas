@@ -39,8 +39,10 @@ mod control;
 mod memory;
 mod metrics;
 mod mqtt;
+mod owed;
 mod proposals;
 mod public;
+mod dlq_gauge;
 mod record;
 mod review;
 mod secrets;
@@ -97,6 +99,8 @@ use detects::*;
 use topology::*;
 use provision::*;
 use letters::*;
+use owed::*;
+use dlq_gauge::*;
 use traces::*;
 use api::*;
 use mcp::*;
@@ -363,6 +367,8 @@ fn main() {
         control::start(registry.clone(), root.clone());
     }
 
+    background("dead-letter-queue", watch_dead_letter_queue);
+
     // the proposal queue's bounds, then its records past their wait (ADR-0045
     // point 8); a public runtime takes no proposal
     if !public::on() {
@@ -399,6 +405,8 @@ fn main() {
     // exec-source or exec-sink waits on among them: its process group is its
     // own, which a terminal's Ctrl-C does not reach.
     connectors::stop_commands();
+    // The dead letters not announced yet, while the connections are open.
+    vejas_connector::dlq::announce_at_stop(Duration::from_secs(2));
     // The units have stopped: what they traced last leaves before the process.
     record::flush(Duration::from_secs(3));
     metrics::otlp_flush(Duration::from_secs(3));

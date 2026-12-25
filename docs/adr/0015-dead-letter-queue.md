@@ -305,6 +305,16 @@ own id goes in `Vejas-Id`, which is read first. A refused emit keeps its id.
 A request on letters names them: `seq`, `unit` or `all: true`. The audit of
 a replay holds `died_under`, the letters for each version.
 
+**Amendment G (2026-12-25, normative):** a letter the queue refuses waits with
+its message. A flow keeps the message in hand, in progress, goes on behind it,
+and keeps 64 messages or 16 MB at most; at that bound it asks for no more. The
+oldest letter is tried again after 1, 2, 4 … 30 s, and once one is taken the
+others follow in the stream's order. A letter that does not fit the server's
+limit drops the carried key and headers, then keeps 1 KB of its error. One
+thread looks at the queue every 30 s: its letters and bound are in `/metrics`
+and the topology, and `<root>.dlq.events` carries `filling` (80 % of the bound,
+said again after 70 %) and `dropped` (a full queue whose first sequence moved).
+
 ## Alternatives considered
 
 - **Keep dropping after the cap** — rejected: the failed work is lost and

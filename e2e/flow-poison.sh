@@ -41,8 +41,9 @@
 #                   (An order published with the poisons can come back
 #                   before one of them, its run passing between two letters,
 #                   and the count starts again: no hold then.)
-#   F6 refused      the dead letter queue refuses letters: the poison's
-#                   letter is tried again after 1, 2, 4, 8 s and so on, and
+#   F6 refused      the dead letter queue refuses letters: the poison is
+#                   kept in hand, its letter tried again after 1, 2, 4, 8 s
+#                   and so on, said once, and
 #                   its failed run is counted and recorded once; the order
 #                   behind it is out meanwhile, and once the queue takes
 #                   letters, the poison is one
@@ -504,13 +505,14 @@ pub vxg.refuse '{"id":1,"note":"POISON"}'
 pub vxg.refuse '{"id":2}'
 touch "$WORK/refuse"
 start_rt VEJAS_TEST_PANIC_RUN=POISON VEJAS_TEST_DLQ_REFUSED="$WORK/refuse"
-tries() { said flow:refuse "its dead letter failed"; }
+tries() { said flow:refuse "refuses its letter"; }
 refused_once() { [ "$(tries)" -ge 1 ]; }
 if eventually 30 refused_once; then
   sleep 14
   n=$(tries)
-  [ "$n" -ge 3 ] && [ "$n" -le 5 ] && ok "in 14 s after the first refusal, $n tries: 1, 2, 4, 8 s apart" \
-    || bad "in 14 s after the first refusal, $n tries"
+  [ "$n" = 1 ] && ok "in 14 s after the first refusal, said once" || bad "in 14 s, said $n times"
+  curl -s "$API/topology" | matches -E 'tried again in (8|16) s, 1 wait' \
+    && ok "its last_error says when it is tried next: 1, 2, 4, 8 s apart" || bad "last_error: $(curl -s "$API/topology")"
   errors=$(metric vejas_events_processed_total 'unit="flow:refuse",result="error"')
   [ "$errors" = 1 ] && ok "its failed run is counted once" || bad "vejas_events_processed_total error=$errors"
   recorded=$(curl -s "$API/events?flow=flow:refuse" | python3 -c "
