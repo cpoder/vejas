@@ -1,9 +1,10 @@
-# flow: sap_idoc_to_sf — a SAP IDoc's account segments -> a Salesforce bulk insert.
+# flow: sap_idoc_to_sf — a SAP IDoc's account segments -> a Salesforce bulk upsert.
 #
 # SAP pushes an inbound IDoc to our registered RFC server (sap_idoc_in), which
 # streams it onto vx.sap.idoc. Each IDOC_DATA_REC_40 segment carries one account
-# name in SDATA; we build the batch and hand it to the Salesforce bulk-insert
-# sink (sf_ingest) in one message.
+# name in SDATA; we build the batch and hand it to the Salesforce bulk sink
+# (sf_ingest) in one message. SAP_Key__c is the external id that the upsert
+# matches on: set it to what names the account in SAP.
 source "vx.sap.idoc"
 
 # The label stamped on accounts that arrive from SAP. A business literal — the
@@ -13,7 +14,7 @@ DEFAULT_INDUSTRY = "From SAP IDoc"
 if func == "IDOC_INBOUND_ASYNCHRONOUS":
     accounts = []
     for seg in tables["IDOC_DATA_REC_40"]["rows"]:
-        accounts = accounts + [{Name: seg["SDATA"], Industry: DEFAULT_INDUSTRY}]
+        accounts = accounts + [{SAP_Key__c: seg["SDATA"], Name: seg["SDATA"], Industry: DEFAULT_INDUSTRY}]
     end
     emit "vx.sf.ingest", {rows: accounts}
 end
