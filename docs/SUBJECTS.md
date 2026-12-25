@@ -128,6 +128,11 @@ subject of the day.)
   `nats consumer rm <stream> <name>` forgets it, once no instance runs the
   version that reads it. A detect unit with state deletes the durables of the
   version without, and the places kept with them.
+- The unit's own durable of several subjects is read by a version that wants
+  them all, unless another durable of the unit read one of them further, and no
+  pull waits on the own one and nothing was delivered nor acked there for a
+  minute. Then each of its subjects has a durable of its own, the one that is
+  there or a new one that starts by the rule above, and the own one is kept.
 - A durable that is removed by hand is made again by the rule above: when
   another durable of the unit is read to the end, at the stream's end, so what
   came on its subject in between is read by nobody. To have a flow or a sink
