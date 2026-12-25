@@ -2491,7 +2491,7 @@ async function pageReview(view, r, hooks) {
   document.title = 'To review · Vejas';
   REVIEW = null; CONFIRM = null;
   view.innerHTML = `<div class="head"><h1>To review</h1></div>
-    <p class="lede">What needs a person: changes an agent proposes, and events that could not be handled.</p>
+    <p class="lede">What needs a person: proposed changes, and events that could not be handled.</p>
     <div id="review-held" role="alert"></div>
     <div id="review-body"></div>
     <div id="review-new" class="review-new" aria-live="polite"></div>
@@ -2592,11 +2592,11 @@ function reviewDraw(body) {
     return;
   }
   // what a person reads before deciding, and the token, where the first card is
-  const intro = `<p>An agent proposes, a person decides. Read the whole change before approving it: approving applies exactly the change shown, at once, and is refused if the file moved since. A proposal never changes a credential: a person changes one in the secret store or in the repository. Approving takes the approval token, which is not the agent's: the agent that proposed cannot approve itself.</p>
+  const intro = `<p>An agent or a person proposes, and a person decides. Read the whole change before approving it: approving applies exactly the change shown, at once, and is refused if the file moved since. A proposal never changes a credential: a person changes one in the secret store or in the repository. Approving takes the approval token, which is not the agent's: the agent that proposed cannot approve itself.</p>
       <div class="token"><label for="approval-token">Approval token</label><input type="password" id="approval-token" autocomplete="off" value="${esc(approvalToken)}"><span class="muted">Kept in this tab only, never stored.</span><span class="bad" id="token-why" role="alert"></span></div>`;
   let html = '';
   if (props) {
-    html += `<section class="section" style="margin-top:0"><h2>Changes proposed by agents <span class="count">${pending.length}</span></h2>
+    html += `<section class="section" style="margin-top:0"><h2>Proposed changes <span class="count">${pending.length}</span></h2>
       ${intro}
       ${QUEUE_LOCKED ? '<p class="bad">In governed mode the queue is read with the approval token: enter it above, then press Enter.</p>' : ''}
       ${cards.length ? `<div class="list">${cards.map(proposalCard).join('')}</div>`

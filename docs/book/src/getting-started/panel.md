@@ -91,7 +91,7 @@ trace id. A hop that went through can be kept as a golden test
 
 ## To review
 
-- **Changes proposed by agents**: in governed mode, each proposal with its
+- **Proposed changes**: in governed mode, each proposal with its
   id, the whole change it makes and its evidence, to approve or reject with
   the approval token. Approve opens a confirmation that names the proposal
   ([governed mode](../guides/governed-mode.md)).
