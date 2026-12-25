@@ -18,7 +18,7 @@ use serde_json::{json, Value};
 use vejas_connector::settings::{needed, setting, whole, Kind, Setting, DAY_MS};
 
 use crate::bus;
-use crate::connectors::drivers::exec::{excerpt, named};
+use crate::connectors::drivers::exec::{excerpt, left_alone, named, NOPERM, STARTED_LATER};
 use crate::connectors::drivers::lines::{Cutter, Line};
 use crate::connectors::process::{shell, Group};
 use crate::connectors::{Ctx, Driver};
@@ -357,17 +357,45 @@ fn longer(ready: Duration) -> Duration {
     (ready.max(Duration::from_millis(READY_MS)) * 2).min(READY_MOST).max(ready)
 }
 
+/// Why a run of the program ended, and whether its system refused the
+/// credential (status 77).
+#[derive(Debug)]
+struct Ends {
+    why: String,
+    refused: bool,
+}
+
+impl From<String> for Ends {
+    fn from(why: String) -> Ends {
+        Ends { why, refused: false }
+    }
+}
+
+/// A run that failed ends the driver with its error. One whose credential was
+/// refused is waited out here: the program is then started again.
+fn failed(ctx: &Ctx, subject: &str, ends: Ends) -> Result<(), String> {
+    if !ends.refused {
+        return Err(ends.why);
+    }
+    let why = format!("{}; {STARTED_LATER}", ends.why);
+    eprintln!("[{}] exec-rpc: {why}", ctx.name);
+    ctx.failed(subject, why);
+    left_alone(ctx);
+    Ok(())
+}
+
 /// A program that is ready, or served without saying so after `within`. None:
 /// the unit is to stop.
-fn started(ctx: &Ctx, settings: &Settings, within: Duration, most: usize) -> Result<Option<Program>, String> {
+fn started(ctx: &Ctx, settings: &Settings, within: Duration, most: usize) -> Result<Option<Program>, Ends> {
     let mut program = Program::start(&ctx.name, settings, most)?;
     match program.ready(ctx, within) {
         Ok(()) => Ok(Some(program)),
         Err(Silent::Stopped) => Ok(None),
         Err(silent) => {
             let why = program.why(&silent, within);
+            let refused = program.group.ended() == Some(Some(NOPERM));
             let said = std::mem::take(&mut program.said);
-            Err(if said.is_empty() { why } else { format!("{why}, after: {said}") })
+            Err(Ends { why: if said.is_empty() { why } else { format!("{why}, after: {said}") }, refused })
         }
     }
 }
@@ -409,14 +437,14 @@ fn serve(
     most: usize,
     sub: &mut bus::Subscription,
     mut program: Program,
-) -> Result<(), String> {
+) -> Result<(), Ends> {
     let mut ready = settings.ready;
     while ctx.alive() {
         let Ok(msg) = sub.next_timeout(Duration::from_millis(300)) else {
             // Idle timeout: notice if the child died so we restart.
             program.drain();
             if let Some(code) = program.group.ended() {
-                return Err(format!("child exited: {code:?}"));
+                return Err(Ends { why: format!("child exited: {code:?}"), refused: code == Some(NOPERM) });
             }
             continue;
         };
@@ -446,7 +474,11 @@ fn serve(
                 refuse(ctx, &subject, &msg, why);
             }
             Err(silent) => {
-                refuse(ctx, &subject, &msg, program.why(&silent, settings.within));
+                let why = program.why(&silent, settings.within);
+                refuse(ctx, &subject, &msg, why.clone());
+                if matches!(silent, Silent::Ended) && program.group.ended() == Some(Some(NOPERM)) {
+                    return Err(Ends { why, refused: true });
+                }
                 match silent {
                     Silent::Stopped => break,
                     // it is as able to answer as before
@@ -522,7 +554,11 @@ impl Driver for ExecRpc {
         // an answer is one message: no longer line is held
         let most = nc.jetstream().max_payload();
 
-        let Some(program) = started(ctx, &settings, settings.ready, most)? else { return Ok(()) };
+        let program = match started(ctx, &settings, settings.ready, most) {
+            Ok(Some(program)) => program,
+            Ok(None) => return Ok(()),
+            Err(ends) => return failed(ctx, &subject, ends),
+        };
         eprintln!("[{}] exec-rpc: {} serving {subject}", ctx.name, named(&settings.cmd));
 
         // Queue group (not a plain subscribe) so N clustered instances share the
@@ -532,20 +568,22 @@ impl Driver for ExecRpc {
         // the program is ready and the requests come to it
         ctx.host.works(&ctx.name);
         // a stop of the process waits for the callers to be told
-        let _owing = Owing::new(&ctx.name);
+        let owing = Owing::new(&ctx.name);
         let ended = serve(ctx, &settings, &subject, most, &mut sub, program);
         let why = match &ended {
             Ok(()) => "the connector was stopped before the command was asked",
-            Err(why) => why,
+            Err(ends) => &ends.why,
         };
         turn_away(ctx, sub, why);
         let _ = nc.read_by_the_server();
-        ended
+        drop(owing);
+        ended.or_else(|ends| failed(ctx, &subject, ends))
     }
     fn probe(&self, ctx: &Ctx) -> Result<String, String> {
         let settings = Settings::of(ctx)?;
         let most = bus::connect(&ctx.nats_url).map_or(PROBE_LINE, |nc| nc.jetstream().max_payload());
-        let mut program = started(ctx, &settings, settings.ready, most)?.ok_or("the connector is stopped")?;
+        let program = started(ctx, &settings, settings.ready, most).map_err(|ends| ends.why)?;
+        let mut program = program.ok_or("the connector is stopped")?;
         let answer = program.ask(ctx, b"{\"op\":\"ping\"}\n".to_vec(), settings.within);
         let line = match answer {
             Ok(Line::Whole(line)) => line,
