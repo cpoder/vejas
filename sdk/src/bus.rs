@@ -225,8 +225,12 @@ impl Link {
 
     /// The server's words for it, and when it last said them.
     fn refusal(&self, subject: &str) -> Option<(String, Instant)> {
-        let quoted = format!("\"{subject}\"");
         let all = self.refusals.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        // asked at each round of pulls: nothing is made while nothing is refused
+        if all.is_empty() {
+            return None;
+        }
+        let quoted = format!("\"{subject}\"");
         all.iter().find(|(said, _)| said.contains("Publish") && said.contains(&quoted)).cloned()
     }
 
