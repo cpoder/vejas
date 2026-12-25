@@ -426,7 +426,7 @@ fn a_shown_run_the_shared_bound_refused_ends_its_call() {
     std::fs::create_dir_all(fixture.parent().unwrap()).unwrap();
     std::fs::write(fixture, "{}").unwrap();
     record_trace("flow:full_probe", "vx.rp.full", true, None, vec![], "{}".into(), Some(json!({})), None, None);
-    let replay = || replay_literal(&root, "flows/full_probe.vjs", "TH", "-", &json!(2), 20);
+    let replay = || replay_literal(&root, "flows/full_probe.vjs", "TH", None, &json!(2), 20);
     let preview = || preview_json(&root, "flows/full_probe.vjs");
     let run = || run_flow_on_input(&root, "flows/full_probe.vjs", &json!({}), None);
     assert!(replay().is_ok() && preview().is_ok() && run().is_ok(), "there is room");

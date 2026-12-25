@@ -251,7 +251,7 @@ pub(crate) fn proposed_source(kind: &str, payload: &Value, before: &str) -> Resu
         }
         "set_literal" => {
             let name = payload["name"].as_str().ok_or("payload.name required")?;
-            let key = payload["key"].as_str().unwrap_or("-");
+            let key = vjs::edit_key(&payload["key"])?;
             vjs::set_literal(before, name, key, &payload["value"])
         }
         other => Err(format!("unknown proposal kind {other:?}")),
@@ -686,8 +686,8 @@ pub(crate) fn apply_approved(
     let literal = match kind {
         "set_literal" => {
             let name = payload["name"].as_str().ok_or("payload.name")?;
-            let key = payload["key"].as_str().unwrap_or("-");
-            Some((name, key, vjs::get_literal(&target.before, name, key)))
+            let key = vjs::edit_key(&payload["key"])?;
+            Some((name, vjs::audit_key(&target.before, name, key), vjs::get_literal(&target.before, name, key)))
         }
         "version" => None,
         other => return Err(format!("unknown proposal kind {other:?}").into()),
@@ -719,7 +719,8 @@ pub(crate) fn apply_approved(
     };
     if let Some((name, key, before)) = literal {
         let parent = versioned.then(|| versions::hash_content(&target.file_src));
-        let promote = Promote { file: &recorded, name, key, before: before.as_ref(), after: &payload["value"], actor, parent: parent.as_deref(), takes_back: None, pair: paired(after, name, key) };
+        let pair = paired(after, name, key.as_str());
+        let promote = Promote { file: &recorded, name, key: &key, before: before.as_ref(), after: &payload["value"], actor, parent: parent.as_deref(), takes_back: None, pair };
         record_promote(root, &promote, None);
     }
     Ok(result)

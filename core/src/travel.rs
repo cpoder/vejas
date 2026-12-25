@@ -35,7 +35,7 @@ pub(crate) fn replay_literal(
     root: &Path,
     file: &str,
     name: &str,
-    key: &str,
+    key: Option<&str>,
     value: &Value,
     n: usize,
 ) -> Result<String, String> {

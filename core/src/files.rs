@@ -158,7 +158,7 @@ pub(crate) fn set_literal_now(
     root: &Path,
     file: &str,
     name: &str,
-    key: &str,
+    key: Option<&str>,
     value: &Value,
     actor: &str,
 ) -> Result<Value, Refused> {
@@ -169,14 +169,23 @@ pub(crate) fn set_literal_now(
     let src = fs::read_to_string(&path).map_err(|e| Refused(500, e.to_string()))?;
     let before = vjs::get_literal(&src, name, key);
     let new_src = vjs::set_literal(&src, name, key, value)?;
+    if new_src == src {
+        return Ok(unchanged());
+    }
+    let key = vjs::audit_key(&src, name, key);
     code_within("the patched flow", &new_src)?;
     let rel = unit_rel(root, &path).ok_or("path not allowed")?;
     fs::write(&path, &new_src).map_err(|e| Refused(500, e.to_string()))?;
-    let pair = paired(&new_src, name, key);
-    let promote = Promote { file: &rel, name, key, before: before.as_ref(), after: value, actor, parent: None, takes_back: None, pair };
+    let pair = paired(&new_src, name, key.as_str());
+    let promote = Promote { file: &rel, name, key: &key, before: before.as_ref(), after: value, actor, parent: None, takes_back: None, pair };
     record_promote(root, &promote, None);
     let _ = reload(registry, root);
     Ok(json!({"ok": true, "file": file, "name": name, "key": key}))
+}
+
+/// The answer to an edit whose value is there already: nothing was written.
+fn unchanged() -> Value {
+    json!({"ok": true, "unchanged": true})
 }
 
 /// `versions::runs_version` for the flow's file as it is.
@@ -199,7 +208,7 @@ fn promote_version(
     root: &Path,
     file: &str,
     name: &str,
-    key: &str,
+    key: Option<&str>,
     value: &Value,
     actor: &str,
 ) -> Result<Value, Refused> {
@@ -218,9 +227,14 @@ fn promote_version(
         .map_err(unwritten)?;
     let before = vjs::get_literal(&current, name, key);
     let new_src = vjs::set_literal(&current, name, key, value)?;
+    if new_src == current {
+        return Ok(unchanged());
+    }
+    let key = vjs::audit_key(&current, name, key);
     code_within("the patched flow", &new_src)?;
     let parent = versions::hash_content(&baseline);
-    let promote = Promote { file: &rel, name, key, before: before.as_ref(), after: value, actor, parent: Some(&parent), takes_back: None, pair: paired(&new_src, name, key) };
+    let pair = paired(&new_src, name, key.as_str());
+    let promote = Promote { file: &rel, name, key: &key, before: before.as_ref(), after: value, actor, parent: Some(&parent), takes_back: None, pair };
     write_version(&js, &store, &rel, &unit, &baseline, &new_src, at, &promote)?;
     record_promote(root, &promote, None);
     Ok(json!({"ok": true, "versioned": true, "flow": unit, "parent": parent}))
@@ -232,7 +246,8 @@ pub(crate) struct Promote<'a> {
     /// every instance of a cluster reads it, whatever its own root.
     pub(crate) file: &'a str,
     pub(crate) name: &'a str,
-    pub(crate) key: &'a str,
+    /// As `vjs::audit_key` gives it: null for the whole constant.
+    pub(crate) key: &'a Value,
     /// None where there was no value: the promote added the key.
     pub(crate) before: Option<&'a Value>,
     pub(crate) after: &'a Value,
@@ -379,8 +394,8 @@ pub(crate) const CODE_MAX: usize = review::MAX_SOURCE;
 /// Whether the entry `key` of the table `name` in `src` is the value of a pair
 /// that names a credential, `{name: "DB_PASSWORD", value: …}`: the entry's own
 /// name says nothing of it.
-pub(crate) fn paired(src: &str, name: &str, key: &str) -> bool {
-    record::pair_value(key) && matches!(vjs::get_literal(src, name, "-"), Some(Value::Object(table)) if record::pair_named(&table))
+pub(crate) fn paired(src: &str, name: &str, key: Option<&str>) -> bool {
+    key.is_some_and(record::pair_value) && matches!(vjs::get_literal(src, name, None), Some(Value::Object(table)) if record::pair_named(&table))
 }
 
 /// Append a promote that was written to the audit trail (ADR-0018): file,
@@ -422,7 +437,7 @@ pub(crate) fn rollback_literal(
     root: &Path,
     file: &str,
     name: &str,
-    key: &str,
+    key: Option<&str>,
     actor: &str,
 ) -> Result<Value, Refused> {
     let path = guard_path(root, file).ok_or("path not allowed")?;
@@ -471,8 +486,9 @@ pub(crate) fn rollback_literal(
     let after = back.restored.clone().unwrap_or(Value::Null);
     // a rollback of a version is a change made as one, one of the file is not
     let parent = store.is_some().then(|| versions::hash_content(&on_file));
+    let audit = vjs::audit_key(&runs, name, key);
     let promote = Promote {
-        file: &rel, name, key, before: back.was.as_ref(), after: &after, actor,
+        file: &rel, name, key: &audit, before: back.was.as_ref(), after: &after, actor,
         parent: parent.as_deref(), takes_back: Some(&back.promote_ts),
         // of the value taken out or of the one put back
         pair: paired(&runs, name, key) || paired(&back.source, name, key),
@@ -491,7 +507,7 @@ pub(crate) fn rollback_literal(
         let _ = reload(registry, root);
     }
     let mut out = json!({
-        "ok": true, "file": file, "name": name, "key": key,
+        "ok": true, "file": file, "name": name, "key": audit,
         "restored": after, "was": back.was,
         "rolled_back_promote_ts": back.promote_ts, "actor": actor,
     });
@@ -516,10 +532,11 @@ fn name_shared(root: &Path, path: &Path) -> bool {
 }
 
 /// The value a rollback of the promote `target` records puts back: its
-/// `before`, unless the audit did not keep it (`masked`).
-pub(crate) fn restorable(target: &Value, name: &str, key: &str) -> Result<Value, String> {
+/// `before`, unless the audit did not keep it (`masked`). `row` is None for
+/// the whole constant.
+pub(crate) fn restorable(target: &Value, name: &str, row: Option<&str>) -> Result<Value, String> {
     if target["masked"].as_array().is_some_and(|fields| fields.iter().any(|f| f == "before")) {
-        let what = if key.is_empty() || key == "-" { name } else { key };
+        let what = row.unwrap_or(name);
         return Err(format!("the former value of {what} was not kept, as it reads as a credential; set it by hand"));
     }
     Ok(target["before"].clone())

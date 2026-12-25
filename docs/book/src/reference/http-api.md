@@ -58,7 +58,7 @@ read the versions yet answers 503 with `Retry-After: 1` and
 | Route | Purpose |
 |---|---|
 | `GET /file` · `POST /file/set` | Read / write a flow or connector file (guarded paths). |
-| `POST /surface/set` | Edit one literal through the product write path (targeted restart). In a cluster it writes the flow's version over the entry it read: 422 when another write came since, 503 when the bus did not answer the write, which can land later (read the flow's version before promoting again). Without a cluster it writes the file, or a version when the flow runs one. |
+| `POST /surface/set` | Edit one literal through the product write path (targeted restart): `{"file", "name", "key", "value"}`, with `key` as below. In a cluster it writes the flow's version over the entry it read: 422 when another write came since, 503 when the bus did not answer the write, which can land later (read the flow's version before promoting again). Without a cluster it writes the file, or a version when the flow runs one. The answer is `{"ok": true, "file", "name", "key"}`, `key` null for the whole constant, or `{"ok": true, "unchanged": true}` when the value is there already and nothing was written. |
 | `GET /fixture` · `POST /fixture/set` | Per-flow test fixtures. |
 | `GET /preview?file=<path>` | Run a flow against its fixture without publishing. |
 | `POST /flows/new` · `POST /connectors/new` | Create from the panel/agent. |
@@ -79,8 +79,16 @@ read the versions yet answers 503 with `Retry-After: 1` and
 |---|---|
 | `POST /surface/timetravel` | Candidate vs live over a window of persisted real traffic. |
 | `POST /surface/canary/start` · `/stop` · `GET /surface/canary` | Shadow canary on live traffic. At most `VEJAS_CANARIES` canaries run at once, 2 by default: past that a start is refused (429) with the reason, and nothing waits. |
-| `POST /surface/replay` | Replay literal history (ADR-0018). |
-| `POST /surface/rollback` | Forward-only rollback of a literal, one promote at a time; in a cluster it writes the flow's version, or removes it. 422 when there is nothing to take back, 409 when this instance's file is not the version's, 503 when the bus did not take a write. |
+| `POST /surface/replay` | Replay literal history (ADR-0018): `{"file", "name", "key", "value", "n"}`, with `key` as below. |
+| `POST /surface/rollback` | Forward-only rollback of a literal: `{"file", "name", "key"}`, with `key` as below, one promote at a time; in a cluster it writes the flow's version, or removes it. 422 when there is nothing to take back, 409 when this instance's file is not the version's, 503 when the bus did not take a write. |
+
+`key` says which value of the constant `name`. Left out or null, it is the
+whole constant. Otherwise it is the row of that name in a table, whatever
+the name; else `<row>/map/<field>`, the rule of the mapping that row holds;
+else `-` or the empty key, the whole constant; else a new row of the table.
+A key with `/map/` that names no rule is refused, and so is a `key` that is
+neither a text nor null. Only the text of that
+value is rewritten.
 
 ## Governance (ADR-0024)
 

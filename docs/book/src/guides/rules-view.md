@@ -35,6 +35,12 @@ branches into plain conditions — `GET /rules?file=<flow>`:
 
 You read *"when severity is in ALERT_SEVERITIES, alert Slack"* — and the
 `literals` tell you exactly which value to edit to change who gets alerted.
+`then` names each statement of the branch that acts: `→ <subject>` for an
+emit, followed by what its options set (`→ vx.big.out (key, headers)`, or
+`(options)` when the code computes them), `invoke <service>` wherever the
+branch calls one, `remember` and `respond`. Assignments that only compute
+are not listed.
+
 A branch that is too dynamic to project cleanly is marked
 `projectable: false` and shown as its raw source rather than a misleading
 sentence.
