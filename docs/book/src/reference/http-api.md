@@ -157,7 +157,7 @@ is not of these, is refused by name: 422, or the tool's error.
 | Route | Purpose |
 |---|---|
 | `POST /events/golden` | Capture a ring event as a curated test case (golden traffic). |
-| `POST /provision` | Instantiate a tenant package from a template. In a file whose driver has a `CMD`, a param that the `CMD`, or a constant it names, holds takes letters, digits and `_./:=@%+,-` and does not begin with `-`; a template gives a credential with `secret()`, and the slug is not `default`. It waits 3 s at most for each unit it made: `started` names those that run, `refused` those that do not, each with its `reason`, and `starting`, when present, those that have not said yet. |
+| `POST /provision` | Instantiate a tenant package from a template. In a file whose driver has a `CMD`, a param that the `CMD`, or a constant it names, holds takes letters, digits and `_./:=@%+,-` and does not begin with `-`; a template gives a credential with `secret()`, and the slug is not `default`. It waits 3 s at most for each unit it made: `started` names those that run, `refused` those that do not, each with its `reason`, and `starting`, when present, those that have not said yet. A new package takes its name once all its files are written, in `packages/.<slug>.new` before. With `force`, a package that is there is written over file by file: the same request with `force` puts right one that a stop cut. |
 | `GET /secrets` · `POST /secrets/set` | Secret paths (values never returned). |
 
 ## Agents
