@@ -16,7 +16,7 @@ pub(crate) fn short_body() -> IoError {
     // the connections' threads share the count of the lines held back
     static QUIET: Mutex<Quiet> = Mutex::new(Quiet::new());
     if let Some(more) = QUIET.lock().unwrap_or_else(|e| e.into_inner()).due() {
-        log::warn!("a request was refused: {}{}", SHORT_BODY, quiet_more(more));
+        log::warn!("a request was cut short: {}{}", SHORT_BODY, quiet_more(more));
     }
     IoError::new(ErrorKind::UnexpectedEof, SHORT_BODY)
 }
