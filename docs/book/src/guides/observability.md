@@ -422,8 +422,8 @@ landed.
   Beside it: `failures` in a row, `failing_since`, `last_error_at`,
   `last_ok_at`, and `last_error`, which is null once the unit works again.
   `status` says what the unit is doing.
-- `vejas_unit_failing{unit,kind}` is 1 while a unit is `failing` or `held`,
-  and `vejas_unit_up{unit,kind}` 0 while it is `stopped`. `kind` is `flow`,
+- `vejas_unit_failing{unit,kind}` is 1 while a unit is `failing`, `held` or
+  `waiting`, and `vejas_unit_up{unit,kind}` 0 while it is `stopped`. `kind` is `flow`,
   `connector` or `detect`. These two rules cover every unit:
 
   ```yaml
@@ -434,7 +434,7 @@ landed.
           expr: vejas_unit_failing == 1
           for: 5m
           annotations:
-            summary: "{{ $labels.unit }} has been failing or held for 5 minutes"
+            summary: "{{ $labels.unit }} does not get on with its messages"
         - alert: VejasUnitStopped
           expr: vejas_unit_up == 0
           for: 2m

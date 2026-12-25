@@ -453,8 +453,6 @@ fn esc(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n")
 }
 
-/// Render the full Prometheus text exposition. `gauges` are process-supervision
-/// facts pulled live from the registry: (unit, kind, restarts).
 /// What `/metrics` says of a unit of the registry.
 pub struct Gauge {
     pub unit: String,
@@ -465,6 +463,8 @@ pub struct Gauge {
     pub health: &'static str,
 }
 
+/// Render the full Prometheus text exposition. `gauges` are process-supervision
+/// facts pulled live from the registry.
 pub fn render(gauges: &[Gauge]) -> String {
     let map = units();
     let mut out = String::with_capacity(4096);
@@ -481,7 +481,7 @@ pub fn render(gauges: &[Gauge]) -> String {
 
     type Said = (&'static str, &'static str, fn(&str) -> bool);
     let said: [Said; 2] = [
-        ("vejas_unit_failing", "1 while the unit is failing or held.", |h| h == "failing" || h == "held"),
+        ("vejas_unit_failing", "1 while the unit is failing, held or waiting.", |h| matches!(h, "failing" | "held" | "waiting")),
         ("vejas_unit_up", "0 while the unit is stopped: refused, restarting or ended.", |h| h != "stopped"),
     ];
     for (name, help, is) in said {
@@ -1440,6 +1440,8 @@ mod tests {
         inc_rejected("flow:t");
         inc_emit_duplicates("flow:t", 2);
         let text = render(&[Gauge { unit: "flow:t".into(), kind: "flow", restarts: 1, health: "ok" }]);
+        let waits = render(&[Gauge { unit: "detect:w".into(), kind: "detect", restarts: 0, health: "waiting" }]);
+        assert!(waits.contains("vejas_unit_failing{unit=\"detect:w\",kind=\"detect\"} 1"), "{waits}");
         assert!(text.contains("vejas_emit_duplicates_total{flow=\"flow:t\"} 2"), "{text}");
         assert!(text.contains("vejas_flow_panics_total{unit=\"flow:t\"} 0"), "a flow shows its panics, none");
         inc_flow_panic("flow:panics_t");

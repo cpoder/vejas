@@ -546,11 +546,12 @@ the demo, of the book and of the e2e suites give the results they gave.
   the alerts of its timers are in `/events`. An `exec-stream-source` command
   that ends with a status other than 0 is a failure of its unit, and what it
   writes on its standard error is masked in the log. `/metrics` gives
-  `vejas_unit_failing`, `vejas_unit_up` and `vejas_requests_refused_total`,
-  counts rules apart from flows in `vejas_units`, and counts a source's events
-  in `vejas_events_processed_total`. The control channel's `status` lists
-  rules, gives the number of proposals that wait, and gives back the request's
-  id, a text or a number.
+  `vejas_unit_failing` (1 while a unit is `failing`, `held` or `waiting`),
+  `vejas_unit_up` and `vejas_requests_refused_total`, counts rules apart from
+  flows in `vejas_units`, and counts a source's events in
+  `vejas_events_processed_total`. The control channel's `status` lists rules,
+  gives the number of proposals that wait, and gives back the request's id, a
+  text or a number.
 - **What a sink has in hand is its own until it is settled.** Its messages
   are kept in progress on the bus however long its system takes, and no other
   instance is given one meanwhile. A stop, a reload or a failure gives back at
