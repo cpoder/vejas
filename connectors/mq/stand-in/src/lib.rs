@@ -494,10 +494,11 @@ pub unsafe extern "C" fn MQPUT(h: Long, o: Long, md: *mut u8, pmo: *const u8, le
         if limit("maxlen", &queue).is_some_and(|max| body.len() > max) {
             return (FAILED, MSG_TOO_BIG, told);
         }
-        take_back(&path);
-        let held = files(&path, |n| n.ends_with(".msg") || n.contains(".msg.")).len();
-        if limit("full", &queue).is_some_and(|max| held >= max) {
-            return (FAILED, Q_FULL, told);
+        if let Some(max) = limit("full", &queue) {
+            take_back(&path);
+            if files(&path, |n| n.ends_with(".msg") || n.contains(".msg.")).len() >= max {
+                return (FAILED, Q_FULL, told);
+            }
         }
         let number = order(m);
         if options & PMO_NEW_MSG_ID != 0 || head[AT_MSG_ID..AT_MSG_ID + 24].iter().all(|b| *b == 0) {
