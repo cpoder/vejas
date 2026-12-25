@@ -17,6 +17,18 @@ fn a_rollback_reads_past_a_promote_s_intent() {
 }
 
 #[test]
+fn a_rollback_puts_back_no_value_the_audit_did_not_keep() {
+    let refused = "api_key: its former value was not kept, as it reads as a credential; set it by hand";
+    let record = |masked: Value| json!({"name": "AUTH", "key": "api_key", "before": "<masked>", "masked": masked});
+    assert_eq!(restorable(&record(json!(["before", "after"])), "AUTH", "api_key"), Err(refused.to_string()));
+    assert!(restorable(&record(json!(["before"])), "API_KEY", "-").unwrap_err().starts_with("API_KEY: "));
+    // what was written may be masked, and the former value kept
+    assert_eq!(restorable(&record(json!(["after"])), "AUTH", "api_key"), Ok(json!("<masked>")));
+    // a record that says nothing of the masks, and a value that reads as a mark
+    assert_eq!(restorable(&json!({"before": "<masked>"}), "LEVEL", "-"), Ok(json!("<masked>")));
+}
+
+#[test]
 fn the_runtime_says_when_a_claim_lives_less_than_a_minute() {
     let age = |secs| proposals::Bounds { max_age_secs: secs, ..Default::default() };
     let said = short_age(&age(119)).expect("under 120");

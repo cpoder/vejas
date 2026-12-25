@@ -599,7 +599,7 @@ fn one_route_has_one_flow() {
     write("services/h.vjs", "api \"POST /quiet\"\nx = 1\n");
     let served = |method: &str, rel: &str| {
         let found = match_api_route(&root, method, rel).unwrap();
-        found.map(|(file, params, _)| (Path::new(&file).file_stem().unwrap().to_string_lossy().into_owned(), params.len()))
+        found.map(|(file, params, _, _)| (Path::new(&file).file_stem().unwrap().to_string_lossy().into_owned(), params.len()))
     };
     assert_eq!(served("GET", "users/search"), Some(("b_search".into(), 0)));
     assert_eq!(served("GET", "users/7"), Some(("a_user".into(), 1)));

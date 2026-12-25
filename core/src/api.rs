@@ -201,13 +201,14 @@ pub(crate) fn json_schema_from_literal(v: &Value) -> Value {
     }
 }
 
-/// A request's route: its flow's file, its path parameters, and the source
-/// that runs it.
-pub(crate) type ApiMatch = (String, Vec<(String, String)>, Arc<versions::Running>);
+/// A request's route: its flow's file, its path parameters, its path as the
+/// record keeps it, and the source that runs it.
+pub(crate) type ApiMatch = (String, Vec<(String, String)>, String, Arc<versions::Running>);
 
 /// Match a request (method, path under /api/) to a route; capture path params.
 /// A segment is percent-decoded once the path is split, so an encoded `/`
 /// stays inside its parameter: `/orders/a%20b%2Fc` gives `id` = `a b/c`.
+/// With them comes the path as the record keeps it (`recorded_path`).
 pub(crate) fn match_api_route(root: &Path, method: &str, rel: &str) -> Result<Option<ApiMatch>, String> {
     let parts: Vec<String> = rel
         .trim_matches('/')
@@ -233,10 +234,32 @@ pub(crate) fn match_api_route(root: &Path, method: &str, rel: &str) -> Result<Op
             }
         }
         if ok {
-            return Ok(Some((r.file, params, r.flow)));
+            let recorded = recorded_path(&r.segs, rel, &params);
+            return Ok(Some((r.file, params, recorded, r.flow)));
         }
     }
     Ok(None)
+}
+
+/// `rel`, which matched `segs`, as it came, but for each parameter whose name
+/// reads as a credential's, or that the masks take out of `params`: it is
+/// masked here as it is there.
+fn recorded_path(segs: &[Seg], rel: &str, params: &[(String, String)]) -> String {
+    // two parameters may be a name and its value, which the masks read together
+    let shown = (params.len() > 1).then(|| {
+        let params: serde_json::Map<_, _> = params.iter().map(|(name, value)| (name.clone(), json!(value))).collect();
+        record::shown().json(&Value::Object(params))
+    });
+    let hidden = |name: &str| record::key_hides(name) || shown.as_ref().is_some_and(|shown| shown[name] == record::MASKED);
+    let mut segs = segs.iter();
+    let kept: Vec<&str> = rel
+        .split('/')
+        .map(|sent| match (!sent.is_empty()).then(|| segs.next()).flatten() {
+            Some(Seg::Param(name)) if hidden(name) => record::MASKED,
+            _ => sent,
+        })
+        .collect();
+    format!("/{}", kept.join("/"))
 }
 
 pub(crate) fn method_str(m: &tiny_http::Method) -> String {
@@ -346,6 +369,8 @@ pub(crate) struct ApiCall {
     pub(crate) params: serde_json::Map<String, Value>,
     pub(crate) headers: Vec<(String, String)>,
     pub(crate) request: Value,
+    /// `request.path` as the record keeps it (`match_api_route`).
+    pub(crate) recorded_path: String,
 }
 
 /// An `api` flow's event: the body as sent, or null when there is none. A
@@ -433,6 +458,7 @@ pub(crate) fn run_api_flow(
     let mut failure = None;
     // what the flow was given, for the record
     let mut input = json!({"request": call.request.clone()});
+    input["request"]["path"] = Value::String(call.recorded_path.clone());
     let mut not_json = false;
     let mut refused = false;
     let result = (|| -> Result<vjs::Ctx, String> {
@@ -456,6 +482,7 @@ pub(crate) fn run_api_flow(
         let (headers, withheld) = request_headers(&call.headers, &api_headers_wanted(&prog));
         request["headers"] = headers;
         input["request"] = request_recorded(&request, &withheld);
+        input["request"]["path"] = Value::String(call.recorded_path);
         let event = api_event(&call.body, prog.reads_var("unreadable")).inspect_err(|_| not_json = true)?;
         // path parameters are variables, over the body's fields of the same name
         let mut given = call.params;
