@@ -147,10 +147,12 @@ fn a_stop_waits_for_what_owes_its_end_and_no_longer_than_its_bound() {
 #[test]
 fn a_stop_waits_as_long_as_vejas_stop_secs_says() {
     let of = |set: &str| stop_wait_from(Some(set.to_string()));
-    assert_eq!(stop_wait_from(None), Ok(Duration::from_secs(5)));
+    for unset in [stop_wait_from(None), of(""), of(" ")] {
+        assert_eq!(unset, Ok(Duration::from_secs(5)));
+    }
     assert_eq!(of("1"), Ok(Duration::from_secs(1)));
     assert_eq!(of(" 600 "), Ok(Duration::from_secs(600)));
-    for bad in ["0", "601", "1.5", "-1", "30s", ""] {
+    for bad in ["0", "601", "1.5", "-1", "30s"] {
         assert!(of(bad).is_err_and(|why| why.contains("VEJAS_STOP_SECS")), "{bad:?}");
     }
     assert_eq!(

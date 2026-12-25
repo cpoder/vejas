@@ -1436,7 +1436,7 @@ fn a_unit_tests_bus_is_a_closed_port() {
 
 #[cfg(unix)]
 #[test]
-fn a_templates_folder_is_listed_once_and_no_link_leaves_it() {
+fn a_templates_folder_is_listed_once_and_no_file_is_left_out() {
     use std::os::unix::fs::symlink;
     let root = std::env::temp_dir().join(format!("vejas-template-links-{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
@@ -1448,12 +1448,22 @@ fn a_templates_folder_is_listed_once_and_no_link_leaves_it() {
     symlink(".", template.join("again")).unwrap();
     symlink("..", template.join("flows/up")).unwrap();
     symlink("flows", template.join("copy")).unwrap();
-    symlink(root.join("outside"), template.join("folder")).unwrap();
-    symlink(root.join("outside/kept.vjs"), template.join("file.vjs")).unwrap();
     symlink("flows/a.vjs", template.join("b.vjs")).unwrap();
-    let mut found = Vec::new();
-    template_files(&template, &mut found);
+    let mut found = template_files(&template).unwrap();
     found.sort();
     assert_eq!(found, [PathBuf::from("b.vjs"), PathBuf::from("flows/a.vjs")]);
+    // what is not followed is refused, by its name
+    let (out, nothing) = ("a link that leads out of the template", "cannot be read");
+    for (target, link, why) in [
+        (root.join("outside"), "folder", out),
+        (root.join("outside/kept.vjs"), "flows/kept.vjs", out),
+        (root.join("gone.vjs"), "gone.vjs", nothing),
+    ] {
+        let link_at = template.join(link);
+        symlink(target, &link_at).unwrap();
+        let said = template_files(&template).unwrap_err();
+        assert!(said.starts_with(&format!("{link}: {why}")), "{said}");
+        fs::remove_file(link_at).unwrap();
+    }
     fs::remove_dir_all(&root).unwrap();
 }

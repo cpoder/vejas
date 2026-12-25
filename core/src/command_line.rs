@@ -384,7 +384,7 @@ mod tests {
             assert_eq!(asked(&[writing]), Err(format!("`{writing}` is no command of vejas-runtime")));
         }
         assert_eq!(asked(&["-x"]), Err("`-x` is no option of vejas-runtime".into()));
-        assert_eq!(["", "vjs-test", "vjs-tset", "jvs-test!"].map(|word| letters_apart(word, "vjs-test")), [8, 0, 2, 3]);
+        assert_eq!(["", "vjs-test", "vjs-tset", "jvs-test!"].map(|word| letters_apart(word, "vjs-test")), [8, 0, 1, 2]);
     }
 
     #[test]

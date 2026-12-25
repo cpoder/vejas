@@ -60,7 +60,7 @@ for. It stops nothing.
 | `VEJAS_ACK_WAIT_SECS` | a number of seconds from 0.1 to 86400 | 30 |
 | `VEJAS_DLQ_EVENT_SECS` | a whole number of seconds from 0 to 31536000 | 60 |
 | `VEJAS_LEASE_TTL_SECS` | a whole number of seconds from 1 to 31536000 | 10 |
-| `VEJAS_STREAM_MAX_AGE_SECS` | a whole number of seconds from 0 to 31536000 | for ever |
+| `VEJAS_STREAM_MAX_AGE_SECS` | a whole number of seconds from 0 to 3153600000 | for ever |
 | `OTEL_TRACES_SAMPLER_ARG` | a fraction from 0 to 1 | 1 |
 | `VEJAS_STATUS_SECS` | a whole number of seconds from 1 to 31536000 | 60 |
 | `VEJAS_SNAPSHOT_SECS` | a whole number of seconds from 1 to 31536000 | 5 |
@@ -80,7 +80,7 @@ for. It stops nothing.
 | `VEJAS_HTTP_MAX_CONNECTIONS_PER_ADDRESS` | a whole number of connections from 0 to 65536 | half of the connections |
 | `VEJAS_TRACES_MAX_HOPS` | a whole number of hops, 1 or more | 100000 |
 | `VEJAS_TRACES_MAX_BYTES` | a whole number of bytes, 1 or more | 268435456 |
-| `VEJAS_TRACES_MAX_AGE_SECS` | a whole number of seconds from 1 to 31536000 | 604800 |
+| `VEJAS_TRACES_MAX_AGE_SECS` | a whole number of seconds from 1 to 3153600000 | 604800 |
 | `OTEL_BSP_SCHEDULE_DELAY` | a whole number of milliseconds from 0 to 86400000 | 1000 |
 | `OTEL_BSP_MAX_QUEUE_SIZE` | a whole number of spans from 1 to 1048576 | 4096 |
 | `OTEL_BSP_MAX_EXPORT_BATCH_SIZE` | a whole number of spans from 1 to 1048576 | 512 |

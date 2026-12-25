@@ -304,20 +304,26 @@ pub(crate) fn render_template(src: &str, slug: &str, params: &serde_json::Map<St
     Ok(out)
 }
 
-/// The files of the template in `base`, by their path in it. A link that leads
-/// out of the template is not followed, and a folder is gone into once,
-/// whatever links lead to it.
-pub(crate) fn template_files(base: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(home) = base.canonicalize() else { return };
+/// The files of the template in `base`, by their path in it. A folder is gone
+/// into once, whatever links lead to it. A link that leads out of the template
+/// and what cannot be read are refused by name: a package made without them
+/// would not say so.
+pub(crate) fn template_files(base: &Path) -> Result<Vec<PathBuf>, String> {
+    let named = |path: &Path, why: String| format!("{}: {why}", path.strip_prefix(base).unwrap_or(path).display());
+    let home = base.canonicalize().map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
     let mut seen = std::collections::HashSet::from([home.clone()]);
     let mut folders = VecDeque::from([base.to_path_buf()]);
     while let Some(folder) = folders.pop_front() {
-        let Ok(entries) = fs::read_dir(&folder) else { continue };
-        let mut entries: Vec<_> = entries.flatten().collect();
+        let entries = fs::read_dir(&folder).and_then(|entries| entries.collect::<Result<Vec<_>, _>>());
+        let mut entries = entries.map_err(|e| named(&folder, format!("cannot be read: {e}")))?;
         // a folder under its own name before the links to it
         entries.sort_by_key(|e| (e.file_type().is_ok_and(|t| t.is_symlink()), e.file_name()));
         for path in entries.iter().map(|e| e.path()) {
-            let Some(real) = path.canonicalize().ok().filter(|real| real.starts_with(&home)) else { continue };
+            let real = path.canonicalize().map_err(|e| named(&path, format!("cannot be read: {e}")))?;
+            if !real.starts_with(&home) {
+                return Err(named(&path, "a link that leads out of the template; copy what it leads to into the template".into()));
+            }
             if real.is_dir() {
                 if seen.insert(real) {
                     folders.push_back(path);
@@ -327,6 +333,7 @@ pub(crate) fn template_files(base: &Path, out: &mut Vec<PathBuf>) {
             }
         }
     }
+    Ok(out)
 }
 
 pub(crate) fn provision(
@@ -364,8 +371,7 @@ pub(crate) fn provision(
         ));
     }
     // two phases: render + validate EVERYTHING in memory, then write
-    let mut rels = Vec::new();
-    template_files(&tdir, &mut rels);
+    let rels = template_files(&tdir).map_err(|why| format!("template {template:?}: {why}"))?;
     if rels.is_empty() {
         return Err(format!("template {template:?} is empty"));
     }

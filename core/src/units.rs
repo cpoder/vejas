@@ -1,6 +1,7 @@
 //! What runs: kinds, specs, handles, the scan, start, replace, reload and the connectors' supervisor.
 
 use vejas_connector::hold::{Acts, Held};
+use vejas_connector::environment;
 use vejas_connector::settings::letters_apart;
 use vejas_connector::{HopEvent, Host};
 
@@ -676,10 +677,10 @@ const STOP_SECS: u64 = 5;
 /// The wait that the value `set` of VEJAS_STOP_SECS gives: a whole number of
 /// seconds from 1 to 600. Anything else is refused at start.
 pub(crate) fn stop_wait_from(set: Option<String>) -> Result<Duration, String> {
-    let Some(set) = set else {
+    let Some(set) = environment::given(set.as_deref()) else {
         return Ok(Duration::from_secs(STOP_SECS));
     };
-    match vejas_connector::number(&Value::from(set.as_str())) {
+    match vejas_connector::number(&Value::from(set)) {
         Some(secs) if (1..=600).contains(&secs) => Ok(Duration::from_secs(secs)),
         _ => Err(format!("VEJAS_STOP_SECS={set:?} is not a whole number from 1 to 600: refusing to start")),
     }
@@ -687,7 +688,7 @@ pub(crate) fn stop_wait_from(set: Option<String>) -> Result<Duration, String> {
 
 /// VEJAS_STOP_SECS, as the environment has it.
 pub(crate) fn stop_wait_set() -> Result<Duration, String> {
-    stop_wait_from(env::var_os("VEJAS_STOP_SECS").map(|set| set.to_string_lossy().into_owned()))
+    stop_wait_from(environment::set_as("VEJAS_STOP_SECS"))
 }
 
 /// The same, once the start has refused what it cannot read.

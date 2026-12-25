@@ -40,6 +40,8 @@ enum Most {
 
 const ANY: u64 = i64::MAX as u64;
 const DAY_SECS: u64 = 86_400;
+/// The longest a stream is asked to keep a message, short of for ever.
+const KEPT_SECS: u64 = 100 * YEAR_SECS;
 
 const fn whole(name: &'static str, unit: &'static str, default: u64, least: u64, most: u64, by: CheckedBy) -> Variable {
     Variable { name, unit, fraction: false, least: least as f64, most: Most::Whole(most), default: Some(default), unset: "", by }
@@ -61,7 +63,7 @@ pub const NUMBERS: &[Variable] = &[
     fraction("VEJAS_ACK_WAIT_SECS", "seconds", "30", 0.1, DAY_SECS as f64, Kit),
     whole("VEJAS_DLQ_EVENT_SECS", "seconds", 60, 0, YEAR_SECS, Kit),
     whole("VEJAS_LEASE_TTL_SECS", "seconds", 10, 1, YEAR_SECS, Kit),
-    unless_set(whole("VEJAS_STREAM_MAX_AGE_SECS", "seconds", 0, 0, YEAR_SECS, Kit), "for ever"),
+    unless_set(whole("VEJAS_STREAM_MAX_AGE_SECS", "seconds", 0, 0, KEPT_SECS, Kit), "for ever"),
     fraction("OTEL_TRACES_SAMPLER_ARG", "fraction", "1", 0.0, 1.0, Kit),
     whole("VEJAS_STATUS_SECS", "seconds", 60, 1, YEAR_SECS, Runtime),
     whole("VEJAS_SNAPSHOT_SECS", "seconds", 5, 1, YEAR_SECS, Runtime),
@@ -84,7 +86,7 @@ pub const NUMBERS: &[Variable] = &[
     ),
     whole("VEJAS_TRACES_MAX_HOPS", "hops", 100_000, 1, ANY, Runtime),
     whole("VEJAS_TRACES_MAX_BYTES", "bytes", 256 << 20, 1, ANY, Runtime),
-    whole("VEJAS_TRACES_MAX_AGE_SECS", "seconds", 7 * DAY_SECS, 1, YEAR_SECS, Runtime),
+    whole("VEJAS_TRACES_MAX_AGE_SECS", "seconds", 7 * DAY_SECS, 1, KEPT_SECS, Runtime),
     whole("OTEL_BSP_SCHEDULE_DELAY", "milliseconds", 1000, 0, DAY_SECS * 1000, Runtime),
     whole("OTEL_BSP_MAX_QUEUE_SIZE", "spans", 4096, 1, 1 << 20, Runtime),
     whole("OTEL_BSP_MAX_EXPORT_BATCH_SIZE", "spans", 512, 1, 1 << 20, Runtime),
@@ -171,8 +173,8 @@ impl Variable {
 
     /// `value` as this variable takes it; no value, or an empty one, is None.
     fn read<T: std::str::FromStr + Copy>(&self, value: Option<&str>, within: impl Fn(T) -> bool) -> Result<Option<T>, String> {
-        match value.map(str::trim) {
-            None | Some("") => Ok(None),
+        match given(value) {
+            None => Ok(None),
             Some(v) => v.parse().ok().filter(|&n| within(n)).map(Some).ok_or_else(|| self.refused()),
         }
     }
@@ -204,9 +206,14 @@ impl Variable {
     }
 }
 
+/// `value` of a variable, no blank around it. An empty one is no value.
+pub fn given(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|v| !v.is_empty())
+}
+
 /// A variable as it is set. One that is no text reads as a text that no number
 /// is.
-fn set_as(name: &str) -> Option<String> {
+pub fn set_as(name: &str) -> Option<String> {
     std::env::var_os(name).map(|v| v.to_string_lossy().into_owned())
 }
 
