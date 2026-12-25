@@ -230,7 +230,8 @@ pub(crate) fn dead_letter(
 ) -> Result<(), String> {
     let name = &unit.handle.spec.name;
     // of the consumer that gave it, as its mark is (`Runs`)
-    let id = letter_id(msg.consumer().unwrap_or(unit.durable), unit.version, unit.stream, mark);
+    let consumer = msg.consumer().unwrap_or(unit.durable);
+    let id = letter_id(consumer, unit.version, unit.stream, mark);
     let stored = letter_once(
         unit.js,
         &connectors::Died {
@@ -242,7 +243,7 @@ pub(crate) fn dead_letter(
             version: unit.version,
             trace: Some(trace),
             message: msg.delivery().map(|d| d.message()),
-            consumer: unit.durable,
+            consumer,
             stored: msg.delivery().and_then(|d| d.stored),
             carried: &msg.envelope(),
         },
@@ -255,11 +256,11 @@ pub(crate) fn dead_letter(
 }
 
 /// The dead letter of a message that is not run again ([`dead_letter`]), then
-/// its ack: true once the letter is stored. A letter the queue refuses leaves the message unacked: it
-/// comes back a second later, then twice as late each time, up to 30 s, and
-/// its letter is tried again. Its run is counted failed once, at the first
-/// refusal or at the letter, and recorded at its first refusal and at its
-/// letter. `refused_before`: the refusals so far.
+/// its ack: true once the letter is stored. A letter the queue refuses leaves
+/// the message unacked: it comes back a second later, then twice as late each
+/// time, up to 30 s, and its letter is tried again. Its run is counted failed
+/// once, at the first refusal or at the letter, and recorded at its first
+/// refusal and at its letter. `refused_before`: the refusals so far.
 #[allow(clippy::too_many_arguments)]
 fn letter_unrun(
     unit: &Unit,

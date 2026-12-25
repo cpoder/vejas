@@ -133,7 +133,7 @@ jobs:
         run: cargo test --manifest-path core/Cargo.toml http_in::tests -- --ignored
 
       - name: What a flow keeps of a message on the bus, against a real server (ADR-0015, ADR-0040)
-        run: cargo test --manifest-path core/Cargo.toml flows:: -- --ignored --test-threads=1
+        run: "cargo test --manifest-path core/Cargo.toml flows:: -- --ignored --test-threads=1"
 
       - name: The vendored tiny_http's own tests (third_party/tiny_http/README.md)
         run: cargo test --lib --manifest-path third_party/tiny_http/Cargo.toml
