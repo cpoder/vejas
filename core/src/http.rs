@@ -683,6 +683,17 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
                 Err(e) => respond(request, 422, e, "text/plain"),
             }
         }
+        (tiny_http::Method::Post, "/units/start") => {
+            if let Err((code, e)) = dlq_http_gate(&request) {
+                return respond(request, code, e, "text/plain");
+            }
+            let body = body_of!(request);
+            fields_of!(request, body, &["unit", "from"]);
+            match start_unit(&body, &actor) {
+                Ok(v) => respond(request, 200, v.to_string(), "application/json"),
+                Err((code, e)) => respond(request, code, e, "text/plain"),
+            }
+        }
         (tiny_http::Method::Post, "/hold/release") | (tiny_http::Method::Post, "/hold/probe") => {
             if let Err((code, e)) = hold_http_gate(&request) {
                 return respond(request, code, e, "text/plain");

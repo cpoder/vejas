@@ -410,19 +410,9 @@ fn took_over(js: &JetStream, stream: &str, unit: &str, GoesOn { from, of, consum
 /// Say that `unit`, new on the bus, reads `subjects` from `from` through
 /// `consumer`, when something older is there.
 pub fn say_new(js: &JetStream, stream: &str, unit: &str, consumer: &str, subjects: &[String], from: u64) {
-    let has = |info: Result<Value, String>| info.ok().and_then(|info| info["num_pending"].as_u64());
-    let mut older = None;
-    // what is published between the two counts is not older: they are taken
-    // again when the unit's own moved
-    for _ in 0..3 {
-        let before = has(js.consumer_info(stream, consumer));
-        let all = js.pending_from_first(stream, subjects);
-        let own = has(js.consumer_info(stream, consumer));
-        older = all.ok().zip(own).map(|(all, own)| all.saturating_sub(own));
-        if before == own {
-            break;
-        }
-    }
+    // what is published between the two counts makes it a little too large
+    let own = js.consumer_info(stream, consumer).ok().and_then(|info| info["num_pending"].as_u64());
+    let older = js.pending_from_first(stream, subjects).ok().zip(own).map(|(all, own)| all.saturating_sub(own));
     let Some(older) = older.filter(|&older| older > 0) else { return };
     self::older().insert(unit.to_string(), older);
     // a file renamed and edited at once: where the former one stopped
@@ -438,6 +428,37 @@ pub fn say_new(js: &JetStream, stream: &str, unit: &str, consumer: &str, subject
          which it does not read: POST /units/start {{\"unit\": \"{unit}\", \"from\": \"first\"}} gives {them}{also}",
         subjects.join(", ")
     );
+}
+
+/// Give the unit whose own durable is `durable` what its subjects hold from
+/// `from` on (None: from the first message): its consumers `theirs`, as the bus
+/// describes them, are deleted, and its own is made there with all their
+/// subjects. What runs finds its consumer gone and binds that one. How many
+/// messages wait for it.
+pub fn start_again(js: &JetStream, stream: &str, unit: &str, durable: &str, theirs: &[Value], from: Option<u64>) -> Result<u64, String> {
+    let names = || theirs.iter().filter_map(|info| info["name"].as_str());
+    let own = theirs.iter().find(|info| info["name"] == durable).or(theirs.first()).map(|info| &info["config"]);
+    let own = own.ok_or("no consumer")?;
+    let subjects: BTreeSet<String> = theirs.iter().flat_map(|info| bus::filters_of(&info["config"])).collect();
+    let subjects: Vec<String> = subjects.into_iter().collect();
+    let mark = theirs.iter().find_map(|info| info["config"]["metadata"]["vejas_text"].as_str());
+    let metadata: Vec<(&str, &str)> = mark.map(|mark| ("vejas_text", mark)).into_iter().collect();
+    let ack_wait = Duration::from_nanos(own["ack_wait"].as_u64().unwrap_or(0));
+    let pending = own["max_ack_pending"].as_i64();
+    // what runs can make its consumer again between the deletion and the making
+    let mut made = Ok(());
+    for _ in 0..3 {
+        for name in names().chain([durable]) {
+            let _ = js.delete_consumer(stream, name);
+        }
+        made = js.create_new_consumer(stream, durable, &subjects, ack_wait, from, pending, &metadata);
+        if made.is_ok() {
+            break;
+        }
+    }
+    made?;
+    forget_older(unit);
+    Ok(js.consumer_info(stream, durable)?["num_pending"].as_u64().unwrap_or(0))
 }
 
 /// What a unit was told once: the permission it lacks.

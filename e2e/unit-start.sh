@@ -1,0 +1,170 @@
+#!/bin/bash
+# Where a unit that is new on the bus starts (ADR-0047).
+#
+#   U1 added    a flow and a sink added by a reload on a subject of 50
+#               messages read none of them, and say 50 in the log and in
+#               /topology; ten messages that a source of the same load
+#               publishes are all read
+#   U2 renamed  the flow and the sink renamed while 20 messages wait and one
+#               is in hand: each message once; renamed back: nothing twice
+#   U4 asked    POST /units/start gives the flow and the sink the past, each
+#               message once
+#   U3 two      two runtimes on one bus, the first with the new name: nothing
+#               is lost
+#
+# Throwaway nats(-js)+runtime on ports the system picks; teardown by PID.
+#   e2e/unit-start.sh                       (needs nats-server and the nats CLI)
+#   BIN=path/to/vejas-runtime e2e/unit-start.sh
+set -uo pipefail
+cd "$(dirname "$0")/.."
+. e2e/lib.sh
+
+BIN="${BIN:-${VEJAS_BIN:-core/target/release/vejas-runtime}}"
+[ -x "$BIN" ] || { echo "build first: cargo build --release --manifest-path core/Cargo.toml" >&2; exit 1; }
+NATSD="$(command -v nats-server || echo "$HOME/.local/bin/nats-server")"
+NATS="$(command -v nats || echo "$HOME/.local/bin/nats")"
+[ -x "$NATSD" ] && [ -x "$NATS" ] || { echo "need nats-server and nats on PATH or in ~/.local/bin" >&2; exit 1; }
+
+S=$(mktemp -d)
+NP=""; RT=""; RT2=""; SUB=""; SUB2=""
+cleanup() {
+  for pid in $RT2 $RT $SUB $SUB2 $NP; do kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; done
+  rm -rf "$S"
+}
+trap cleanup EXIT
+FAILED=0
+ok() { echo "  ok: $*"; }
+ko() { echo "  FAIL: $*"; FAILED=1; }
+free_port() { python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'; }
+
+"$NATSD" -js -sd "$S/nats" -a 127.0.0.1 -p -1 > "$S/nats.out" 2>&1 & NP=$!
+for _ in $(seq 100); do
+  NPORT=$(grep -o 'Listening for client connections on 127.0.0.1:[0-9]*' "$S/nats.out" | grep -o '[0-9]*$')
+  [ -n "$NPORT" ] && break
+  sleep 0.1
+done
+[ -n "${NPORT:-}" ] || { echo "nats-server never said its port"; exit 1; }
+URL="nats://127.0.0.1:$NPORT"
+N() { "$NATS" --server "$URL" "$@"; }
+
+R="$S/root"; R2="$S/root2"
+mkdir -p "$R/flows" "$R/connectors" "$R2/flows"
+PORT=$(free_port); PORT2=$(free_port)
+API="http://127.0.0.1:$PORT"
+# start_runtime ROOT PORT LOG: its pid in $STARTED
+start_runtime() {
+  env NATS_URL="$URL" VEJAS_ROOT="$1" VEJAS_HTTP_ADDR="127.0.0.1:$2" \
+    VEJAS_STREAM=TSTART VEJAS_SUBJECT_ROOT=vxu VEJAS_TRACES=off \
+    "$BIN" > /dev/null 2>> "$3" &
+  STARTED=$!
+  for _ in $(seq 150); do
+    curl -sf --max-time 2 -o /dev/null "http://127.0.0.1:$2/healthz" && return 0
+    sleep 0.1
+  done
+  echo "the runtime does not answer:"; cat "$3"; exit 1
+}
+reload() { curl -sf --max-time 10 -X POST "$API/reload" > /dev/null || ko "reload"; }
+publish() { for i in $(seq "$1" "$2"); do N pub vxu.in "{\"n\":$i}" > /dev/null 2>&1 || ko "publish $i"; done; }
+# wait_lines FILE COUNT: until FILE holds COUNT lines, 40 s at most
+wait_lines() {
+  for _ in $(seq 400); do
+    [ "$(cat "$1" 2>/dev/null | grep -c '"n"')" -ge "$2" ] && return 0
+    sleep 0.1
+  done
+  return 1
+}
+# each FILE FIRST LAST: FILE holds every number from FIRST to LAST once, and no other
+each() {
+  local got want
+  got=$(grep -o '"n": *[0-9]*' "$1" | grep -o '[0-9]*$' | sort -n)
+  want=$(seq "$2" "$3")
+  [ "$got" = "$want" ]
+}
+said_older() { curl -sf --max-time 5 "$API/topology" | python3 -c '
+import json, sys
+units = json.load(sys.stdin)
+for kind in ("flows", "connectors"):
+    for unit in units.get(kind, []):
+        if unit["name"] == sys.argv[1]:
+            print(unit["older_left"])' "$1"; }
+
+flow() { printf 'source "vxu.in"\nemit "vxu.out", event\n' > "$1"; }
+sink() { printf '# connector: rows\ndriver "exec-sink"\nCMD = "sleep 0.3; cat >> %s; echo >> %s"\nSUBJECT = "vxu.in"\n' "$S/sink" "$S/sink" > "$1"; }
+
+# the stream is made by the first flow that reads
+printf 'source "vxu.other"\nemit "vxu.other2", event\n' > "$R/flows/other.vjs"
+start_runtime "$R" "$PORT" "$S/rt.log"; RT=$STARTED
+for _ in $(seq 100); do N stream info TSTART > /dev/null 2>&1 && break; sleep 0.1; done
+publish 1 50
+: > "$S/flow"; : > "$S/sink"
+"$NATS" --server "$URL" sub --raw vxu.out >> "$S/flow" 2>/dev/null & SUB=$!
+sleep 1
+
+echo "U1 a flow and a sink added by a reload"
+printf '%s\n' 'import time' 'for i in range(51, 61):' '    print("{\"n\": %d}" % i, flush=True)' 'time.sleep(600)' > "$S/ten.py"
+printf '# connector: ten\ndriver "exec-stream-source"\nCMD = "exec python3 %s"\nSUBJECT = "vxu.in"\n' "$S/ten.py" > "$R/connectors/ten.vjs"
+flow "$R/flows/a.vjs"
+sink "$R/connectors/rows.vjs"
+reload
+wait_lines "$S/flow" 10 && wait_lines "$S/sink" 10 && sleep 2
+each "$S/flow" 51 60 && ok "the flow ran the source's ten, and none of the 50" || ko "the flow: $(grep -c '"n"' "$S/flow") runs"
+each "$S/sink" 51 60 && ok "the sink sent the source's ten, and none of the 50" || ko "the sink: $(grep -c '"n"' "$S/sink") messages"
+for unit in flow:a connector:rows; do
+  matches -F "$unit is new on the bus" < "$S/rt.log" || ko "$unit is not said new"
+  [ "$(said_older "$unit")" = 50 ] && ok "$unit: older_left is 50" || ko "$unit: older_left is $(said_older "$unit")"
+done
+[ "$(grep -c -F '50 older messages are there' "$S/rt.log")" = 2 ] && ok "the log says 50 for each" || ko "the log: $(grep -F 'older message' "$S/rt.log")"
+rm "$R/connectors/ten.vjs"; reload
+
+start() { curl -s --max-time 10 -w ' %{http_code}' -X POST -d "$1" "$API/units/start"; }
+echo "U4 the past on demand"
+: > "$S/flow"; : > "$S/sink"
+for unit in flow:a connector:rows; do
+  answer=$(start "{\"unit\": \"$unit\", \"from\": \"first\"}")
+  case $answer in *'"messages":60'*' 200') ok "$unit: 60 messages wait" ;; *) ko "$unit: $answer" ;; esac
+done
+wait_lines "$S/flow" 60 && wait_lines "$S/sink" 60 && sleep 3
+each "$S/flow" 1 60 && ok "the flow ran each once" || ko "the flow: $(grep -c '"n"' "$S/flow") runs"
+each "$S/sink" 1 60 && ok "the sink sent each once" || ko "the sink: $(grep -c '"n"' "$S/sink") messages"
+[ "$(said_older flow:a)" = None ] && ok "older_left is gone" || ko "older_left: $(said_older flow:a)"
+case $(start '{"unit": "flow:nobody", "from": "first"}') in *' 404') ok "no consumer: 404" ;; *) ko "flow:nobody is not 404" ;; esac
+for from in '"last"' '{"seq": 0}' '{"seq": 100000}' '{"time": "yesterday"}'; do
+  case $(start "{\"unit\": \"flow:a\", \"from\": $from}") in *' 422') ok "from $from: 422" ;; *) ko "from $from is not 422" ;; esac
+done
+
+echo "U2 renamed while messages wait"
+: > "$S/flow"; : > "$S/sink"
+publish 101 121
+wait_lines "$S/sink" 1 || ko "the sink took none"
+mv "$R/flows/a.vjs" "$R/flows/b.vjs"; mv "$R/connectors/rows.vjs" "$R/connectors/lines.vjs"
+reload
+wait_lines "$S/flow" 21 && wait_lines "$S/sink" 21 && sleep 3
+each "$S/flow" 101 121 && ok "the renamed flow: each message once" || ko "the renamed flow: $(grep -c '"n"' "$S/flow") runs"
+each "$S/sink" 101 121 && ok "the renamed sink: each message once" || ko "the renamed sink: $(grep -c '"n"' "$S/sink") messages"
+for unit in "flow:b goes on where flow:a stopped" "connector:lines goes on where connector:rows stopped"; do
+  matches -F "$unit" < "$S/rt.log" && ok "$unit" || ko "not said: $unit"
+done
+: > "$S/flow"; : > "$S/sink"
+mv "$R/flows/b.vjs" "$R/flows/a.vjs"; mv "$R/connectors/lines.vjs" "$R/connectors/rows.vjs"
+reload
+for _ in $(seq 100); do matches -F "connector:rows goes on where" < "$S/rt.log" && break; sleep 0.1; done
+publish 131 135
+wait_lines "$S/flow" 5 && wait_lines "$S/sink" 5 && sleep 3
+each "$S/flow" 131 135 && ok "the flow renamed back: nothing twice" || ko "the flow renamed back: $(grep -o '"n": *[0-9]*' "$S/flow" | tr '\n' ' ')"
+each "$S/sink" 131 135 && ok "the sink renamed back: nothing twice" || ko "the sink renamed back: $(grep -o '"n": *[0-9]*' "$S/sink" | tr '\n' ' ')"
+
+echo "U3 two runtimes, the first with the new name"
+flow "$R2/flows/a.vjs"
+start_runtime "$R2" "$PORT2" "$S/rt2.log"; RT2=$STARTED
+: > "$S/flow"
+publish 201 210
+mv "$R/flows/a.vjs" "$R/flows/c.vjs"; reload
+publish 211 220
+wait_lines "$S/flow" 20 && sleep 5
+got=$(grep -o '"n": *[0-9]*' "$S/flow" | grep -o '[0-9]*$' | sort -nu)
+[ "$got" = "$(seq 201 220)" ] && ok "no message is lost" || ko "lost: $(comm -23 <(seq 201 220 | sort) <(echo "$got" | sort) | tr '\n' ' ')"
+matches -F "flow:a is still read" < "$S/rt.log" && ok "the log says that both read" || ko "not said that both read"
+N consumer info TSTART flow_a > /dev/null 2>&1 && ok "the other runtime's consumer stays" || ko "the other runtime's consumer is gone"
+
+[ "$FAILED" = 0 ] && echo "unit-start: all hold" || { echo "unit-start: FAILED"; grep -F '[vejas]' "$S/rt.log" | tail -40; }
+exit "$FAILED"
