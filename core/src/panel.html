@@ -1450,7 +1450,9 @@ function thenHtml(then) {
   // an emit's sentence may end with what its options set: "→ vx.out (key)"
   const sent = a => { const [, subject, options = ''] = /^→ (\S*)(.*)$/.exec(a); return `it sends to <span class="subject out">${esc(subject)}</span>${esc(options)}`; };
   const acts = (then || []).map(a => a.startsWith('→ ') ? sent(a)
-    : a.startsWith('respond') ? `it answers ${esc(a.slice(7).trim() || 'the caller')}` : esc(a));
+    : a.startsWith('respond') ? `it answers ${esc(a.slice(7).trim() || 'the caller')}`
+    : a.startsWith('invoke ') ? `it calls <span class="subject">${esc(a.slice(7))}</span>`
+    : a === 'remember' ? 'it remembers a value' : esc(a));
   return orList(acts, 'and') + '.';
 }
 function stopChecks(shape, ctx) {

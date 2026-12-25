@@ -4869,6 +4869,16 @@ fn builtin(name: &str, args: &[&Value], meter: &mut crate::budget::Meter) -> Res
 
 // ───────────────────────────── editing ─────────────────────────────
 
+/// The `key` of an edit as a request gives it: absent or null is none. Any
+/// other value but a text is refused, never read as none.
+pub fn edit_key(key: &Value) -> Result<Option<&str>, String> {
+    match key {
+        Value::Null => Ok(None),
+        Value::String(key) => Ok(Some(key)),
+        _ => Err("`key` is a row's name in quotes, or null for the whole constant".into()),
+    }
+}
+
 /// Which value of a constant an edit is of.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Part<'a> {

@@ -773,7 +773,10 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
             let body = body_of!(request);
             let file = body["file"].as_str().unwrap_or("").to_string();
             let name = body["name"].as_str().unwrap_or("").to_string();
-            let key = body["key"].as_str();
+            let key = match vjs::edit_key(&body["key"]) {
+                Ok(key) => key,
+                Err(e) => return respond(request, 422, e, "text/plain"),
+            };
             let n = body["n"].as_u64().unwrap_or(20) as usize;
             match replay_literal(&root, &file, &name, key, &body["value"], n) {
                 Ok(diff) => respond(request, 200, diff, "application/json"),
@@ -833,7 +836,10 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
             let body = body_of!(request);
             let file = body["file"].as_str().unwrap_or("").to_string();
             let name = body["name"].as_str().unwrap_or("").to_string();
-            let key = body["key"].as_str();
+            let key = match vjs::edit_key(&body["key"]) {
+                Ok(key) => key,
+                Err(e) => return respond(request, 422, e, "text/plain"),
+            };
             let value = body["value"].clone();
             match set_literal_now(&registry, &root, &file, &name, key, &value, &actor) {
                 Ok(out) => respond(request, 200, out.to_string(), "application/json"),
@@ -850,7 +856,10 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
             let body = body_of!(request);
             let file = body["file"].as_str().unwrap_or("").to_string();
             let name = body["name"].as_str().unwrap_or("").to_string();
-            let key = body["key"].as_str();
+            let key = match vjs::edit_key(&body["key"]) {
+                Ok(key) => key,
+                Err(e) => return respond(request, 422, e, "text/plain"),
+            };
             match rollback_literal(&root, &file, &name, key, &format!("rollback:{actor}")) {
                 Ok(out) => {
                     let _ = reload(&registry, &root);

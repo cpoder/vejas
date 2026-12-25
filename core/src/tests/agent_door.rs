@@ -330,3 +330,18 @@ fn the_book_lists_the_tools_agents_see() {
     }
     assert!(sections.next().is_none(), "the book lists a tool the runtime does not serve");
 }
+
+/// A `key` that is neither a text nor null edits nothing, at the tools' door
+/// and in a proposal's payload, where its change is taken, shown and approved.
+#[test]
+fn a_key_that_is_no_text_is_refused() {
+    let refused = "`key` is a row's name in quotes, or null for the whole constant";
+    let root = std::env::temp_dir().join(format!("vejas-key-{}", std::process::id()));
+    let registry: Registry = Default::default();
+    let args = json!({"file": "flows/x.vjs", "name": "T", "key": 5, "value": 1});
+    for tool in ["vejas_set_literal", "vejas_rollback_literal", "vejas_replay_literal"] {
+        assert_eq!(mcp_call(&root, &registry, tool, &args, None), Err(refused.to_string()), "{tool}");
+    }
+    let table = "T = {\"5\": 0}\n";
+    assert_eq!(proposed_source("set_literal", &args, table), Err(refused.to_string()));
+}
