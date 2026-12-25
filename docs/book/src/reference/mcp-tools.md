@@ -82,7 +82,7 @@ Create or overwrite a .vjs script (parse-validated, hot-reloaded, 1 MiB at most)
 
 ## `vejas_set_literal`
 
-Rewrite one literal of the business surface in place. Leave `key` out for a whole constant. A `key` is the row of that name in a table, else `<row>/map/<field>` for a rule of a mapping, else a new row (`-` and the empty key, when no row has that name, are the whole constant). The text of that value alone is rewritten. A value that is there already writes nothing and answers `{"ok": true, "unchanged": true}`.
+Rewrite one literal of the business surface in place. Leave `key` out for a whole constant. A `key` is the row of that name in a table, else `{row}/map/{field}` for a rule of a mapping, else a new row (`-` and the empty key, when no row has that name, are the whole constant). The text of that value alone is rewritten. A value that is there already writes nothing and answers `{"ok": true, "unchanged": true}`.
 
 ## `vejas_rollback_literal`
 
