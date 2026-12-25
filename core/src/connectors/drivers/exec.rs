@@ -1,7 +1,6 @@
 //! The exec drivers: exec-source, exec-sink and exec-stream-source (`exec-rpc`
 //! is in `exec_rpc`).
 
-use std::io::Read;
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError};
 use std::thread;
@@ -14,7 +13,7 @@ use vejas_connector::offsets::{offset_get, offset_put, open_offset_store};
 
 use crate::bus;
 use crate::connectors::drivers::lines::{self, Line};
-use crate::connectors::process::{shell, Group};
+use crate::connectors::process::{last_of, shell, Group};
 use crate::connectors::schedule::{publish_waiting, First, Schedule, Through};
 use crate::connectors::{emit_to_dlq, Ctx, Died, Driver};
 use crate::units::Owing;
@@ -109,6 +108,9 @@ fn longest_line(js: &bus::JetStream) -> usize {
 /// How long a command that closed its output has to end, and how long what
 /// its group left in the pipe is read once the group is killed.
 const CLOSING: Duration = Duration::from_secs(5);
+/// How long the output of a command that ended gives no line before what still
+/// holds it is stopped.
+const LEFT_BEHIND: Duration = Duration::from_secs(1);
 /// How often a source looks at its stop flag while its command says nothing.
 const LOOK: Duration = Duration::from_millis(250);
 
@@ -127,7 +129,9 @@ enum Ran {
 ///
 /// `within` is the command's own time, what `take` uses not counted in it:
 /// past it the group is killed, and what it had printed is still read. A
-/// command that closed its output and runs on is killed `CLOSING` later.
+/// command that closed its output and runs on is killed `CLOSING` later. One
+/// that ended and left something that holds its output is stopped once no line
+/// came for `LEFT_BEHIND`.
 fn follow(
     ctx: &Ctx,
     child: &mut Group,
@@ -141,6 +145,9 @@ fn follow(
     let lines = lines::read_ahead(stdout, ctx.name.clone(), most);
     let mut deadline = within.and_then(|within| Instant::now().checked_add(within));
     let mut late = false;
+    // since when the command has ended and no line came
+    let mut left: Option<Instant> = None;
+    let mut stopped = false;
     loop {
         if !ctx.alive() || !take(None) {
             // the whole command: a pipeline's sides, and what dash runs
@@ -158,12 +165,24 @@ fn follow(
         }
         match lines.recv_timeout(LOOK) {
             Ok(line) => {
+                left = None;
                 let taken = Instant::now();
                 if !take(Some(line)) {
                     child.stop();
                     return Ok(Ran::Stopped);
                 }
                 deadline = deadline.and_then(|deadline| deadline.checked_add(taken.elapsed()));
+            }
+            Err(RecvTimeoutError::Timeout) if child.ended().is_some() => {
+                if left.get_or_insert_with(Instant::now).elapsed() >= LEFT_BEHIND {
+                    if stopped {
+                        // a process that left the group holds the pipe
+                        break;
+                    }
+                    eprintln!("[{}] the command ended and what it started holds its output: it is stopped", ctx.name);
+                    child.stop();
+                    (stopped, left) = (true, None);
+                }
             }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
@@ -188,24 +207,10 @@ fn follow(
 /// The end of what a command writes on its standard error, read while it
 /// runs so that it does not wait on a full pipe.
 fn errors_of(child: &mut Group) -> Receiver<Vec<u8>> {
-    const KEPT: usize = 64 << 10;
     let (send, errors) = sync_channel(1);
-    if let Some(mut pipe) = child.child().stderr.take() {
+    if let Some(pipe) = child.child().stderr.take() {
         thread::spawn(move || {
-            let (mut kept, mut read) = (Vec::new(), [0; 4096]);
-            loop {
-                match pipe.read(&mut read) {
-                    Ok(0) => break,
-                    Ok(n) => kept.extend_from_slice(&read[..n]),
-                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                    Err(_) => break,
-                }
-                if kept.len() > 2 * KEPT {
-                    kept.drain(..kept.len() - KEPT);
-                }
-            }
-            kept.drain(..kept.len().saturating_sub(KEPT));
-            let _ = send.send(kept);
+            let _ = send.send(last_of(pipe, READ_TO_SAY));
         });
     }
     errors
@@ -744,6 +749,15 @@ mod tests {
     }
 
     #[test]
+    fn a_command_that_ended_is_not_held_by_what_it_left() {
+        let began = Instant::now();
+        let (taken, ran) = followed("sleep 30 & echo a; exit 3", None, None);
+        assert!(began.elapsed() < Duration::from_secs(10), "{:?}", began.elapsed());
+        assert_eq!(taken, ["a"]);
+        assert!(matches!(ran, Ran::Ended(Some(status), false) if status.code() == Some(3)));
+    }
+
+    #[test]
     fn a_command_that_closed_its_output_and_runs_on_is_stopped() {
         let began = Instant::now();
         let (taken, ran) = followed("echo a; exec >&-; sleep 30", None, None);
@@ -818,7 +832,7 @@ mod tests {
     fn a_command_may_write_what_it_reads() {
         let body = vec![b'x'; 1 << 20];
         let back = handed("sink", &mut shell("cat"), &body, A_MINUTE).unwrap().unwrap();
-        assert_eq!(back.as_bytes(), body);
+        assert_eq!(back.as_bytes(), &body[..64 << 10]);
     }
 
     #[test]

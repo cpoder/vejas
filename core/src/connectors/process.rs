@@ -247,20 +247,50 @@ impl Group {
     }
 }
 
+/// What `Group::fed` keeps of each output of its command: its callers read no
+/// more, however much the command writes.
+const KEPT: usize = 64 << 10;
+
+/// The last `kept` bytes of what `pipe` gives until its end.
+pub(super) fn last_of(mut pipe: impl Read, kept: usize) -> Vec<u8> {
+    let (mut last, mut read) = (Vec::new(), [0; 4096]);
+    loop {
+        match pipe.read(&mut read) {
+            Ok(0) => break,
+            Ok(n) => last.extend_from_slice(&read[..n]),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => break,
+        }
+        if last.len() > 2 * kept {
+            last.drain(..last.len() - kept);
+        }
+    }
+    last.drain(..last.len().saturating_sub(kept));
+    last
+}
+
+/// The first `kept` bytes of what `pipe` gives, which is read to its end.
+fn first_of(mut pipe: impl Read, kept: usize) -> io::Result<Vec<u8>> {
+    let mut first = Vec::new();
+    pipe.by_ref().take(kept as u64).read_to_end(&mut first)?;
+    io::copy(&mut pipe, &mut io::sink())?;
+    Ok(first)
+}
+
 impl Group {
     /// [`Group::output`] for a command that is fed `input` and must end:
     /// past `within`, its whole group is killed. The input is written while
     /// the output is read, so that a command may write what it reads. Beside
-    /// the output: how the writing went, and whether the time ran out. No
-    /// thread outlives the call.
+    /// the output: how the writing went, and whether the time ran out. Both
+    /// outputs are read to their end; of stdout the first `KEPT` bytes are
+    /// returned, of stderr the last. No thread outlives the call.
     pub(super) fn fed(mut self, input: &[u8], within: Duration) -> io::Result<(Output, io::Result<()>, bool)> {
         let id = self.child.id();
         let stdin = self.child.stdin.take();
         let stderr = self.child.stderr.take();
         let stdout = self.child.stdout.take();
         let (ended, runs) = mpsc::channel::<()>();
-        let (mut out, mut err) = (Vec::new(), Vec::new());
-        let (read, written, late) = std::thread::scope(|scope| {
+        let (out, err, written, late) = std::thread::scope(|scope| {
             // a thread that waits for the time, so that a command that ends
             // at once costs no wait. It is joined before the shell is reaped:
             // the id it kills is still this group's.
@@ -274,15 +304,15 @@ impl Group {
             // a thread to write and one to read the errors: a command may
             // fill any of its three pipes before it goes on with another
             let writer = scope.spawn(move || stdin.map_or(Ok(()), |mut pipe| pipe.write_all(input)));
-            let errors = scope.spawn(|| stderr.map(|mut pipe| pipe.read_to_end(&mut err)));
-            let read = stdout.map_or(Ok(0), |mut pipe| pipe.read_to_end(&mut out));
+            let errors = scope.spawn(move || stderr.map_or_else(Vec::new, |pipe| last_of(pipe, KEPT)));
+            let out = stdout.map_or_else(|| Ok(Vec::new()), |pipe| first_of(pipe, KEPT));
             let written = writer.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-            let _ = errors.join();
+            let err = errors.join().unwrap_or_default();
             self.until_ended();
             drop(ended);
-            (read, written, timer.join().unwrap_or(false))
+            (out, err, written, timer.join().unwrap_or(false))
         });
-        read?;
+        let out = out?;
         let status = self.wait()?;
         Ok((Output { status, stdout: out, stderr: err }, written, late))
     }
@@ -353,6 +383,16 @@ mod tests {
             // the sides the kill orphaned are reaped by init
             assert!(within_5s(|| members(id).is_empty()), "{how}: left {:?}", members(id));
         }
+    }
+
+    #[test]
+    fn of_a_command_that_is_fed_little_is_kept_however_much_it_writes() {
+        let mut command = shell("echo first; head -c 1000000 /dev/zero; { head -c 1000000 /dev/zero; echo last; } >&2");
+        let group = Group::spawn(command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())).unwrap();
+        let (out, written, late) = group.fed(b"", Duration::from_secs(60)).unwrap();
+        assert!(out.status.success() && written.is_ok() && !late);
+        assert_eq!((out.stdout.len(), out.stderr.len()), (KEPT, KEPT));
+        assert!(out.stdout.starts_with(b"first\n") && out.stderr.ends_with(b"last\n"));
     }
 
     #[test]

@@ -265,19 +265,24 @@ the demo, of the book and of the e2e suites give the results they gave.
 - **Breaking: `exec-sink` ends a command after `TIMEOUT_MS`**, 5 minutes by
   default. Past it, the command's whole process group is killed and the
   message is answered an error. Give a command that takes longer a higher
-  `TIMEOUT_MS`. A command may write its output while it reads its input.
+  `TIMEOUT_MS`. A command may write its output while it reads its input. Its
+  outputs are read to their end, and 64 KiB of each are kept: the start of
+  what it answers, the end of its errors.
 - **Changed: an exec source loses no record.** `exec-source` and
   `exec-stream-source` publish each line as their command prints it. A record
   the bus does not take is tried again, the command waiting meanwhile, and one
   it takes at no later try is a dead letter. A line that is not UTF-8, not
   JSON or too long is skipped, and is a failure of the unit with its start,
   masked. A command that closed its output and runs on is stopped after 5 s.
-  An offset that is a text is committed as it is: such a command is given the
-  last record's own offset and must start after it. An offset that cannot be
-  read is an error of the unit, which is started again. Each record needs an
-  offset of its own: two in a row with one are named on the log. A stop of the
-  runtime waits for a record that the bus has not taken, and an offset that is
-  not stored is said.
+  One that ended while something it started holds its output is stopped once
+  no line came for 1 s: a command that leaves a program behind to print the
+  records has to `wait` for it, or `exec` it. An offset that is a text is
+  committed and given back as it is, its spaces included: such a command is
+  given the last record's own offset and must start after it. An offset that
+  cannot be read is an error of the unit, which is started again. Each record
+  needs an offset of its own: two in a row with one are named on the log. A
+  stop of the runtime waits for a record that the bus has not taken, and an
+  offset that is not stored is said.
 - **Breaking: `exec-source` ends a command after `TIMEOUT_SECS`**, 1 hour by
   default, its whole process group. Give a command that takes longer a higher
   value.
@@ -297,9 +302,9 @@ the demo, of the book and of the e2e suites give the results they gave.
   answered `{"error": …}` and not given to the program. When a program is
   late, or ends, its caller is answered an error, and so are the callers that
   wait when the connector stops. The ready line is optional. An answer larger
-  than the bus takes
-  is answered an error. A line that no request is waiting for is dropped; the
-  first one of each start is named on the log. The connector's test has the same bounds.
+  than the bus takes is answered an error. A line that no request is waiting
+  for is dropped; the first one of each start is named on the log. The
+  connector's test has the same bounds.
 - **Breaking: the command of an exec driver no longer inherits `NATS_URL`,
   `SLACK_WEBHOOK_URL`, `OTEL_EXPORTER_OTLP_HEADERS`,
   `OTEL_EXPORTER_OTLP_TRACES_HEADERS`, `VEJAS_AMQP_URL` or

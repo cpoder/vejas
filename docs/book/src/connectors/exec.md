@@ -81,9 +81,11 @@ that empties a queue for instance.
   replayed. The source goes on.
 - A stop while a record waits ends the run, and the stop of the runtime
   waits for it, `VEJAS_STOP_SECS` at most. With offsets, the record is not
-  committed and the command prints it again. Without, the log names it and it is a dead letter,
-  which a replay publishes; if the bus takes no letter either, the log names
-  the record.
+  committed and the command prints it again. Without, the log names it and it
+  is a dead letter, which a replay publishes; if the bus takes no letter
+  either, the log names the record. A run of `exec-source` that was stopped is
+  taken again at the next start: a replay of the letter then gives the record
+  twice.
 
 ## The runs of `exec-source`
 
@@ -99,7 +101,16 @@ its whole group, and the run is a failure of the unit. The records it had
 printed are published. The time the source waits for the bus is not counted.
 
 Both sources stop the group of a command that closed its standard output and
-has not ended 5 s later.
+has not ended 5 s later, and of one that ended while something it started
+still holds its output, once no line came for 1 s: a command that leaves a
+program behind to print the records has to `wait` for it, or `exec` it.
+
+## The command of `exec-stream-source`
+
+A command that ends, or fails, is started again after `RESTART_SECS` (2), and
+resumes at the last committed offset with `OFFSET_KV`. What it writes on its
+standard error goes to the runtime's log as it is, and so does the status it
+ended with.
 
 ## Offsets
 
@@ -118,17 +129,21 @@ with one offset are one place: a stop between them would lose the second, and
 the log says so, once a start, when a record has the offset of the record
 before it. For rows with a date, print the date and the row's key together
 and list what comes after both, or start at the date (`>=`) and take the
-repeats. With `psql -v offset="$OFFSET"` and `OFFSET_START =
-"1970-01-01T00:00:00 0"`:
+repeats. With `OFFSET_START = "1970-01-01T00:00:00 0"` and
+`CMD = "psql -At -v offset=\"$OFFSET\" -f orders.sql"`, this `orders.sql`
+prints a record a line (`psql` reads `:'offset'` in a file, not in `-c`):
 
 ```sql
-SELECT to_char(paid_at, 'YYYY-MM-DD"T"HH24:MI:SS.US') || ' ' || id AS "offset", amount FROM orders
-WHERE (paid_at, id) > (split_part(:'offset', ' ', 1)::timestamp, split_part(:'offset', ' ', 2)::bigint) ORDER BY paid_at, id;
+SELECT row_to_json(r) FROM (
+  SELECT to_char(paid_at, 'YYYY-MM-DD"T"HH24:MI:SS.US') || ' ' || id AS "offset", amount FROM orders
+  WHERE (paid_at, id) > (split_part(:'offset', ' ', 1)::timestamp, split_part(:'offset', ' ', 2)::bigint)
+  ORDER BY paid_at, id
+) r;
 ```
 
 A record with no such field, or with another kind of value in it, moves no
-offset. The first one of a run is said on the log and as the unit's
-`last_error`. Before the first commit the command is given `OFFSET_START`
+offset. The first one since the unit started is said on the log and as the
+unit's `last_error`. Before the first commit the command is given `OFFSET_START`
 (`end`). An offset that cannot be read is an error of the unit, which is
 started again: it never starts at `OFFSET_START` for that. An offset that was
 removed is one that was never committed: the command is given
