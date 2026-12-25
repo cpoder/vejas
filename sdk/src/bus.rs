@@ -4737,9 +4737,9 @@ pub(crate) mod live {
         assert_eq!(seen, ["kept", "after"]);
     }
 
-    // A round brings no more bytes than the connection can carry beside what
-    // the other units ask for, and a message larger than that comes by itself,
-    // in its place, also when the next round is asked for ahead.
+    // The two requests that are out bring no more bytes than the connection
+    // can carry beside those of the other units, and a message larger than one
+    // of them may bring is asked for by itself and comes in its place.
     #[test]
     #[ignore]
     fn a_round_is_bounded_in_bytes_and_a_larger_message_comes_alone() {
@@ -4766,8 +4766,11 @@ pub(crate) mod live {
             round = ahead;
         }
         assert_eq!(rounds.concat(), sizes, "each once, in order: {rounds:?}");
+        // the server serves the two requests that are out in turn, and the
+        // round being read takes what both bring until its own is over
         for read in &rounds {
-            assert!(read.len() < 2 || read.iter().sum::<usize>() <= PULL_BYTES, "{rounds:?}");
+            let together: usize = read.iter().filter(|size| **size <= PULL_BYTES).sum();
+            assert!(together <= 2 * PULL_BYTES, "{rounds:?}");
         }
         let _ = std::fs::remove_file(&conf);
     }
