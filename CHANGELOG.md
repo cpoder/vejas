@@ -307,11 +307,14 @@ e2e suites give the results they gave.
   Vault. Set a value, or remove the `secret()` that reads it.
 - **Breaking: a file that is written gives a credential by `secret()`.**
   `/file/set`, `/surface/set`, `/provision`, the version of a cluster and their
-  MCP tools refuse a constant, or a key of a document, whose name reads as a
-  credential's and whose value is a text that is not empty. A constant whose
-  name holds `BODY` or `PAYLOAD` is left alone. A file read from the disk runs
-  as before, and `check` and the log warn. What to change: store the value
-  (`POST /secrets/set`) and write `secret("path/key")`, in templates too.
+  MCP tools refuse a text written out under a name that ends as a credential's
+  does (`…password`, `…secret`, `…api_key`, `…_token`): in a constant or an
+  assignment, under a key of a document, as a named argument of an `invoke`. A
+  plain word (`guest`, `oauth2`) is taken with a warning. What a file held
+  already does not refuse a save of it. A file read from the disk runs as
+  before, and `check` and the log warn. What to change: store the value
+  (`POST /secrets/set`) and write `secret("path/key")`, in templates too
+  ([secrets](docs/book/src/concepts/secrets.md#at-the-doors-that-write)).
 - **Breaking: two references that read one environment variable are both an
   error** (`client-a/key` and `client_a/key` read
   `VEJAS_SECRET_CLIENT_A_KEY`). Write them the same way, or name them so that
@@ -509,7 +512,8 @@ e2e suites give the results they gave.
   fails with the manifest's name. What to change: write `EXPORTS = ["a", "b"]`,
   and spell the two names as they are.
 - **Breaking: no package is called `default`.** `packages/default/` is refused,
-  with the reason in the log and in `check`, and `/provision` refuses the slug.
+  with the reason in the log, in `check` and for each of its units in
+  `/topology`; `/provision` refuses the slug, and no door writes under it.
   Two files that give one unit name (a `:` in a file's name does it) are not
   loaded, and both are named. What to change: rename the folder or the file.
 - **Breaking: a template is read inside its own folder.** A link in
@@ -517,10 +521,11 @@ e2e suites give the results they gave.
   leads to nothing is, and a folder is gone into once. What to change: copy
   into the template what such a link leads to.
 - **Breaking: a param that a template puts in a `CMD` is one word.** A shell
-  reads a `CMD`: there a param takes letters, digits and `_./:=@%+,-`, and does
+  reads a `CMD`: in its texts, and in those of the constants it names, a param takes letters, digits and `_./:=@%+,-`, and does
   not begin with `-`. Any other value refuses the whole `/provision`, before
   anything is written. Elsewhere in a file the characters are as they were. What
-  to change: give such a param another value, or put what needs more in `ENV`.
+  to change: give such a param another value, or give it in `ENV` and write
+  `"$NAME"` in the `CMD`.
 - **Breaking: one route, one flow.** Of two routes that match a path, a
   literal segment wins over a parameter, from the left. Of two files with one
   verb and one shape, the first in the order of the files keeps the route and

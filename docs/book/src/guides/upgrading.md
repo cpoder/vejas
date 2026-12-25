@@ -111,7 +111,7 @@ Look at these yourself:
 - AMQP and IBM MQ want their queue or durable named, and `mqtt-out` adds the instance to its client id in a cluster: [brokers](../connectors/brokers.md).
 - Numbers compute as they are written, `0.0` is equal to `0`, a number reads a table, and `seen` takes `5.0` as `5`: [expressions](../reference/vejascript.md).
 - An empty secret is missing: [secrets](../concepts/secrets.md).
-- A template that writes a credential as a text is refused at `/provision`, as is any file written through a door: give it with `secret()` ([secrets](../concepts/secrets.md#at-the-doors-that-write)).
+- A credential written out as a text is refused at `/provision` and at every door that writes a file: give it with `secret()` ([secrets](../concepts/secrets.md#at-the-doors-that-write)).
 - A package called `default` is refused: rename its folder ([packages](../concepts/composition.md#across-packages-exports)).
 - `/graph` names a connector of a package `acme:out`, and gives its `file` ([HTTP API](../reference/http-api.md)).
 - A number in the environment that is out of bounds stops the start: [bounds](../reference/env-vars.md#numbers-and-their-bounds). `VEJAS_CLUSTER` and `VEJAS_REQUIRE_APPROVAL` take `1`, `true`, `0` or `false`.

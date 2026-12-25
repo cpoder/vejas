@@ -164,7 +164,7 @@ pressure-test.
   set a secret and confirm `GET /secrets` shows status only, never the value;
   inspect argv and env of every spawned process; attempt to store a credential
   as a plain literal and confirm refusal
-  (`a_door_writes_no_file_that_holds_a_credential`,
+  (`a_door_writes_no_file_that_holds_a_new_credential`,
   `a_template_gives_a_credential_by_secret`); `e2e/governed-agent.sh` checks every
   shadow path, a candidate included, and that a live run still gets the value.
   **Break it:** a surface returning a run's result that does not go through

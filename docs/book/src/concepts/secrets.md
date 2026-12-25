@@ -98,15 +98,6 @@ same way.
 A secrets path that is a link is followed: a set writes the file it points
 to, and the link stays.
 
-## At the doors that write
-
-`/file/set`, `/surface/set`, `/provision`, the version of a cluster and their
-MCP tools refuse a file whose constant, or a key of a document at any depth,
-reads as a credential's and holds a text that is not empty, unless its name
-holds `BODY` or `PAYLOAD`: give it with `secret()`, a template too. A file read
-from the disk runs as it is, and `check` and the log say the same words as a
-warning; an edit of another literal in it is taken.
-
 What keeps the rule real, rather than aspirational:
 
 - **One pattern, three enforcement points.** The credential-shaped-key
@@ -166,3 +157,29 @@ What keeps the rule real, rather than aspirational:
   value never enters the run. One consequence to know when
   reading a diff: a branch that compares with a secret takes the not-equal
   path in shadow.
+
+## At the doors that write
+
+`/file/set`, `/surface/set`, `/provision`, the version of a cluster and their
+MCP tools read each place of a script that gives a text to a name: a constant
+or an assignment (`out.token = …`), a key of a document at any depth, a named
+argument of an `invoke`. The text counts when it is written out alone: a
+string, an f-string without a hole, or a `+` of such. `"Bearer " +
+secret("crm/token")` and `f"Bearer {TOKEN}"` are not.
+
+The name counts when it ends as a credential's does, camelCase read as
+snake_case: with `password`, `passwd`, `secret`, `apikey`, `api_key`,
+`authorization` or `webhook_url`, or with `token` or `auth` as a whole word.
+`AUTH_TYPE`, `PASSWORD_FIELD` and `SECRET_PATH` do not. A constant whose name
+holds `BODY` or `PAYLOAD` is test data and is left alone.
+
+- A text of letters and `_`, with two digits at most at its end and 32
+  characters at most (`guest`, `oauth2`, `nextPageToken`), is taken. The
+  answer, `check` and the log warn: if it is a credential, store it.
+- Any other text is refused: store it (`POST /secrets/set`,
+  `vejas_set_secret`) and write `secret("path/key")`, in templates too.
+- What a file held already does not refuse a save of it, or an edit of another
+  literal in it. The answer warns.
+
+A file read from the disk runs as it is. `check` warns of a flow, a service and
+a connector; the log warns of a flow and a connector when it loads.
