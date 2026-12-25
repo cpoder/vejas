@@ -48,6 +48,10 @@ Exposing a flow (instead of, or besides, `source`):
 Rules:
 - Known sinks: vx.slack.out (payload {text: "..."}). A `source` and an `emit` are under the subject root, "vx." by default (`VEJAS_SUBJECT_ROOT`).
 - Put every business-meaningful value (thresholds, tables, queue names) in UPPERCASE literals.
+- A constant is written once and holds for the whole file.
+- A comma parts two items of a list, a document or a call; in a list and a document a line break does too.
+- `not` takes a whole comparison: `not x in LIST` is `not (x in LIST)`. Two comparisons do not follow each other: write `0 < x and x < 10`.
+- `??` beside a comparison or arithmetic takes parentheses: `(a ?? 0) > 5`.
 - A flow file's first line is `# flow: <snake_case_name>`; it lives under flows/ (or packages/<pkg>/flows/).
 - Its sample input lives at flows/fixtures/<flow>.json (or packages/<pkg>/fixtures/) — one JSON event.
 - A flow is triggered by ONE of: `source "vx…"` (bus), `tool "…"` (MCP), or `api "VERB /path"` (HTTP). An `api` flow answers with `respond <status>, {body}`; `event` is the request's JSON body as sent (an object, an array, or null when there is none), {path params} are variables, and `request` holds {method, path, params, query, headers} (`headers`: accept, content-type, idempotency-key, user-agent, x-correlation-id, x-request-id, and those an `API_HEADERS` list names, in lower case, never one whose name reads as a credential, in any spelling; the trace record masks the value of each header the list names, where the request shows it). A path parameter named `event` or `request` is read as `request.params.<name>`, and a body field named `request` as `event.request`. Path parameters and the query arrive decoded: `%3A` is `:`, and a `+` in the query is a space. A body that is not JSON answers 400. The whole API is described at GET /api/openapi.json.

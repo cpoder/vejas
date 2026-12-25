@@ -403,8 +403,8 @@ const DERIVED_MAX: usize = 64;
 const DERIVED_FROM_MAX: usize = 256;
 
 /// A value made from `from`, as `base64()` makes one: when `from` is short
-/// and holds a value handed out or held, `value` is masked as that value
-/// is, since no mask reads through the encoding (ADR-0039). It gives back
+/// and holds a value handed out or held, as it is or without the white space
+/// at its ends, `value` is masked as that value is, since no mask reads through the encoding (ADR-0039). It gives back
 /// what it walked, as a run's budget counts it: the place of each value it
 /// looked at, and each search for one in `from`.
 pub(crate) fn derived(from: &str, value: &str) -> usize {
@@ -414,11 +414,14 @@ pub(crate) fn derived(from: &str, value: &str) -> usize {
     let mut read = 0usize;
     let mut holds = |held: &String| {
         read = read.saturating_add(std::mem::size_of::<serde_json::Value>());
+        // what `trim()` leaves of a value is in the text whenever the value is
+        let bare = held.trim();
+        let held = if bare.len() >= crate::record::PREFIX_MIN { bare } else { held.as_str() };
         if held.is_empty() || held.len() > from.len() {
             return false;
         }
         read = read.saturating_add(crate::vjs::search_walk(from, held));
-        from.contains(held.as_str())
+        from.contains(held)
     };
     let handed = HANDED_OUT.get().is_some_and(|handed| {
         handed.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).last_use.keys().any(&mut holds)
@@ -1265,6 +1268,14 @@ mod tests {
         assert!(values.iter().any(|v| v == "derived-secret-value-1"));
         assert!(values.iter().any(|v| *v == format!("derived-in-base64-{}", DERIVED_MAX * 2 - 1)));
         assert!(!values.iter().any(|v| v == "derived-in-base64-0"));
+    }
+
+    #[test]
+    fn a_value_made_from_one_without_its_white_space_is_masked_too() {
+        let store = table::Table::new(Arc::new(Fixed("trimmed-secret-value-2\n")));
+        store.get("crm/token").unwrap();
+        derived("app:trimmed-secret-value-2", "YXBwOnRyaW1tZWQtc2VjcmV0LXZhbHVlLTI=");
+        assert!(handed_out().iter().any(|v| v == "YXBwOnRyaW1tZWQtc2VjcmV0LXZhbHVlLTI="));
     }
 
     #[test]

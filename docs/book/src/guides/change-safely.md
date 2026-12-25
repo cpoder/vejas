@@ -30,6 +30,11 @@ an audit entry — no process restart.
   forward-only, audited promote back to the value the literal held before
   its last change. History is never rewritten.
 
+The audit record goes through the masks: a value that reads as a credential
+is not kept in it, and a rollback to such a value writes nothing and asks you
+to set it by hand. The record names in `masked` which of `before` and `after`
+were not kept.
+
 ## Bigger changes: time-travel and canary
 
 For a change that touches a whole *version* of a flow (not one literal),
@@ -91,7 +96,7 @@ A version is kept under its flow's file path, hashed, so two files never
 share one. Reading a flow's version changes nothing: time travel, the canary
 and the proposal queue read it and leave it. Only the flow evicts it, when it
 starts on a file the version did not fork from, and the eviction is written
-to the audit stream (`VEJAS_AUDIT`, kind `overlay-evicted`).
+to the audit stream (`<stream>_AUDIT`, kind `overlay-evicted`).
 
 **Upgrading from a release before 2026-12.** Versions used to be keyed by the
 flow's name. When this release starts, it evicts each version under an old

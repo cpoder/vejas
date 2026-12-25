@@ -539,7 +539,7 @@ fn a_package_that_does_not_run_serves_nothing() {
         ("on", Some("ENABLED = true\n"), None),
         ("off", Some("ENABLED = false\n"), None),
         ("text", Some("ENABLED = \"false\"\n"), Some("ENABLED is true or false, not \"false\"")),
-        ("twice", Some("ENABLED = true\nENABLED = false\n"), Some("ENABLED is true or false, written once as it is")),
+        ("twice", Some("ENABLED = true\nENABLED = false\n"), Some("line 2: the constant ENABLED is written twice, first on line 1")),
         ("broken", Some("ENABLED = \n"), Some("line ")),
     ];
     for (pkg, manifest, _) in packages {
@@ -608,7 +608,7 @@ fn one_route_has_one_flow() {
     write("services/h.vjs", "api \"POST /quiet\"\nx = 1\n");
     let served = |method: &str, rel: &str| {
         let found = match_api_route(&root, method, rel).unwrap();
-        found.map(|(file, params, _)| (Path::new(&file).file_stem().unwrap().to_string_lossy().into_owned(), params.len()))
+        found.map(|(file, params, _, _)| (Path::new(&file).file_stem().unwrap().to_string_lossy().into_owned(), params.len()))
     };
     assert_eq!(served("GET", "users/search"), Some(("b_search".into(), 0)));
     assert_eq!(served("GET", "users/7"), Some(("a_user".into(), 1)));

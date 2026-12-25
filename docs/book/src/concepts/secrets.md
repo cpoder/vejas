@@ -90,6 +90,13 @@ What keeps the rule real, rather than aspirational:
   secret store, CCDT/TLS keystores) — their recipes are linted the same:
   a credential-shaped env key must be a `${VAR:?}` reference, never a
   value.
+- **Keep a user's name or a port out of the vault.** A short word or number
+  the store handed out is taken out wherever it stands alone, so the events
+  that use that word read with it taken out.
+- **Keep each credential as a secret of its own.** The masks know a secret as
+  the store gives it, without the white space at its ends, and as `base64()`
+  makes it. A part that a flow takes of one, with `split` for instance, is
+  not known to them.
 - Secret **paths** are listed (`GET /secrets`), each `ok`, `missing` or
   `unreadable`; values are never returned.
 - **Shadow runs hold no value.** Whatever shows a run instead of performing

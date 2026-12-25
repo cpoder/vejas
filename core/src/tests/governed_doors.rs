@@ -351,3 +351,24 @@ fn a_disabled_package_runs_no_flow() {
     assert!(overlay_refusal(&root, off).is_err());
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn a_file_the_parser_refuses_still_declares_the_driver_it_writes() {
+    const URL: &str = "URL = \"http://127.0.0.1:9\"\n";
+    let ask = format!("driver \"http-rpc\"\n{URL}");
+    let refused = [
+        format!("{ask}TIMEOUT_MS = 500\nTIMEOUT_MS = 900\n"),
+        format!("{ask}driver \"http-rpc\"\n"),
+        format!("{ask}HEADERS = {{\n"),
+        format!("driver \"http-rpc\"\nURL = \"http://127.0.0.1:9\n"),
+        format!("driver \"http-rpc\n{URL}"),
+        format!("x = 1 driver \"http-rpc\"\n{URL}TIMEOUT_MS = 500\nTIMEOUT_MS = 900\n"),
+    ];
+    for src in &refused {
+        assert!(crate::vjs::parse(src).is_err(), "{src:?}");
+        assert!(driver_refusal("services/ask.vjs", src).is_err_and(|why| why.contains("ADR-0024")), "{src:?}");
+    }
+    let flow = "source \"vx.a\"\nmy_driver = \"x\"\nLIM = 1\nLIM = 2\n";
+    assert!(crate::vjs::parse(flow).is_err());
+    assert_eq!(driver_refusal("flows/f.vjs", flow), Ok(()));
+}

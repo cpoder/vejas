@@ -48,6 +48,10 @@ Exposing a flow (instead of, or besides, `source`):
 Rules:
 - Known sinks: vx.slack.out (payload {text: "..."}). A `source` and an `emit` are under the subject root, "vx." by default (`VEJAS_SUBJECT_ROOT`).
 - Put every business-meaningful value (thresholds, tables, queue names) in UPPERCASE literals.
+- A constant is written once and holds for the whole file.
+- A comma parts two items of a list, a document or a call; in a list and a document a line break does too.
+- `not` takes a whole comparison: `not x in LIST` is `not (x in LIST)`. Two comparisons do not follow each other: write `0 < x and x < 10`.
+- `??` beside a comparison or arithmetic takes parentheses: `(a ?? 0) > 5`.
 - A flow file's first line is `# flow: <snake_case_name>`; it lives under flows/ (or packages/<pkg>/flows/).
 - Its sample input lives at flows/fixtures/<flow>.json (or packages/<pkg>/fixtures/) — one JSON event.
 - A flow is triggered by ONE of: `source "vx…"` (bus), `tool "…"` (MCP), or `api "VERB /path"` (HTTP). An `api` flow answers with `respond <status>, {body}`; `event` is the request's JSON body as sent (an object, an array, or null when there is none), {path params} are variables, and `request` holds {method, path, params, query, headers} (`headers`: accept, content-type, idempotency-key, user-agent, x-correlation-id, x-request-id, and those an `API_HEADERS` list names, in lower case, never one whose name reads as a credential, in any spelling; the trace record masks the value of each header the list names, where the request shows it). A path parameter named `event` or `request` is read as `request.params.<name>`, and a body field named `request` as `event.request`. Path parameters and the query arrive decoded: `%3A` is `:`, and a `+` in the query is a space. A body that is not JSON answers 400. The whole API is described at GET /api/openapi.json.
@@ -67,6 +71,51 @@ Rules:
 - A run has a budget, live and shown alike: 10000000 steps (each expression and statement is one, and so is each KiB the run allocates, or walks where it is: a text that `len` or `==` reads, that `in`, `split` or `replace` searches, or that `trim`, `upper`, `lower` or `base64` reads, a list that `in` searches, a value written as JSON; a search and a change of case count what they cost, several KiB for one where it reads back or goes through the tables of Unicode), 256 MiB held at once, the JSON of its emits included, 16 MiB for a text, a list or a doc it builds and for the JSON of an emit or a response, 128 levels for a list or a doc, and 512 KiB of stack for the expressions, blocks and invoked services it is in. A run past one fails with an error that names it, and no `catch` takes that error: a live run fails as one with an error in its code does, and its message reaches the DLQ after its deliveries. A read copies only the value it keeps: `event.currency` in a loop copies the currency, never the event, and `x = x + [..]` or `x = x + ".."` adds to the list or the text in `x` where it is, so a loop over 10000 lines takes steps in proportion to them. Code nests at most 64 levels (a block, a bracket and each operator of an expression is one), and a call takes at most 1 MiB of code.
 - A connector manifest's first line is `# connector: <name>`, then `driver "<name>"` (catalog: vejas_drivers) and UPPERCASE literal config; any credential uses secret("path/key"), never a literal. A sink holds its message while its system is down, as a flow does (`WHEN_DOWN = "hold"`, the default; `ATTEMPTS`, `DELAY_MS`, `PROBE_MAX_MS`, `HEALTH_URL`), or sends it back until it is a dead letter (`WHEN_DOWN = "dead-letter"`) (ADR-0040).
 ```
+
+## How an expression is read
+
+From what binds the tightest to what binds the loosest:
+
+| | |
+|---|---|
+| `a.b`, `a?.b`, `a[..]`, `a[]`, `f(..)` | field, index, filter, projection, call |
+| `-a` | |
+| `*` `/` | |
+| `+` `-` | |
+| `==` `!=` `<` `<=` `>` `>=` `in` | two comparisons do not follow each other: write `0 < x and x < 10`, or put the first in parentheses, `(x in LIST) == false` |
+| `??` | with parentheses beside a comparison or arithmetic on its right, and beside a comparison on its left: `(a ?? 0) > 5` |
+| `not` | |
+| `and` | |
+| `or` | |
+
+A text that the parser does not read to its end, or that has two readings, is
+an error when the file loads, with its line and what to write. A hole of an
+f-string holds one expression.
+
+- `not` takes the whole comparison: `not country in ALLOWED` is
+  `not (country in ALLOWED)`, and `not a ?? b` is `not (a ?? b)`.
+  `not a and b` is `(not a) and b`. After another operator, `not` takes what
+  follows it alone: `a == not b` is `a == (not b)`.
+- The constants of a file (an UPPERCASE name given a literal at the top
+  level) are set before its first line runs, in the order written. An event's
+  field of that name does not take their place; it stays readable as
+  `event.NAME`. An UPPERCASE name whose value is computed is a statement, in
+  its place. A service that gives such a name leaves the constant as it is,
+  and `vjs-check` warns of it.
+- `[]` and a filter on a list of lists go one level in:
+  `orders[].lines[].sku` lists every sku, and `orders[].lines[qty > 1]` the
+  lines that pass. An item that is not a list stays an item. `[]` reads the
+  whole list it stands on.
+- A number is written as JSON writes one (`1000`, `2.5E-7`): no letter and no
+  `_` touches it.
+- A comma parts two items of a list, a document, the arguments of a function
+  or of an `invoke`. In a list and a document a line break does too. `[1 -1]`
+  is a subtraction: `[0]`.
+- A function takes the number of arguments it has (`round` takes one or two),
+  and an argument of `invoke` is given once.
+- `x.a = v` makes a document where `x` has no value or is null, and fails the
+  run where `x` is a text, a number, a boolean or a list. An index is a number
+  or a text; a null index finds nothing.
 
 ## Design notes
 

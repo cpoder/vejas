@@ -155,7 +155,12 @@ pub fn of(kind: &str, file: &str, before: &str, after: &str) -> Result<Change, S
     if before == after {
         return Err(format!("the proposal changes nothing: {file} stays as it is"));
     }
-    let (a_held, b_held) = (hidden(before), hidden(after));
+    // one that the parser refuses has both read from their tokens: two ways of
+    // reading would find a change where there is none
+    let (read_before, read_after) = (crate::vjs::parse(before).ok(), crate::vjs::parse(after).ok());
+    let both = read_before.is_some() && read_after.is_some();
+    let a_held = hidden(before, read_before.as_ref().filter(|_| both));
+    let b_held = hidden(after, read_after.as_ref().filter(|_| both));
     let changed = changed_values(&a_held, &b_held);
     if !changed.is_empty() {
         // the first few paths, so that a large source gives a short answer
@@ -310,27 +315,36 @@ struct Held {
 /// name or by a key on the way to it (`auth.pass` read part by part), or that
 /// is the value of a pair that names one. A flag, a number and null are never
 /// masked, and a table or a list is never masked whole: the rest of it shows.
-/// A source the parser refuses has no literal to mask.
-fn hidden(src: &str) -> Held {
+/// Without `program` (the parser refuses a side of the change, which may be
+/// what a proposal replaces) each literal given to an UPPERCASE name is read
+/// from the tokens, wherever it stands. A source that has no tokens has no
+/// literal to mask.
+fn hidden(src: &str, program: Option<&crate::vjs::Program>) -> Held {
     use crate::record::{key_hides, masks_in};
-    let (Ok(program), Ok(toks)) = (crate::vjs::parse(src), crate::vjs::lex(src)) else { return Held::default() };
+    let Ok(toks) = crate::vjs::lex(src) else { return Held::default() };
     let mut held = Held::default();
     // each line that gives a name its value, a literal or not
     let mut line_start = true;
     for (i, t) in toks.iter().enumerate() {
-        if let (true, Tok::Ident(name)) = (line_start, &t.tok) {
-            if crate::vjs::is_upper_name(name) && toks.get(i + 1).map(|n| &n.tok) == Some(&Tok::Eq) {
+        if let Tok::Ident(name) = &t.tok {
+            let gives = crate::vjs::is_upper_name(name) && toks.get(i + 1).map(|n| &n.tok) == Some(&Tok::Eq);
+            if gives && (line_start || program.is_none()) {
                 held.defs.push((t.pos, name.clone(), None));
+                if program.is_none() {
+                    if let Some(literal) = (Reader { src, toks: &toks, i: i + 2, depth: 0 }).literal() {
+                        walk(src, &literal, key_hides(name), name.clone(), &mut held);
+                    }
+                }
             }
         }
         line_start = t.tok == Tok::Newline;
     }
-    for entry in &program.surface {
+    for entry in program.iter().flat_map(|program| &program.surface) {
         let read = toks.binary_search_by_key(&entry.value_span.0, |t| t.pos).ok().and_then(|at| {
-            Reader { src, toks: &toks, i: at }.literal()
+            Reader { src, toks: &toks, i: at, depth: 0 }.literal()
         });
         match read {
-            Some(literal) => walk(&literal, key_hides(&entry.name), entry.name.clone(), &mut held),
+            Some(literal) => walk(src, &literal, key_hides(&entry.name), entry.name.clone(), &mut held),
             // read as the parser reads it, a literal always is; if one is
             // not, a literal that may hold a credential is masked whole
             None if key_hides(&entry.name) || masks_in(&entry.value) => {
@@ -352,6 +366,9 @@ fn hidden(src: &str) -> Held {
 enum Literal {
     Str((usize, usize), String),
     Scalar,
+    /// Nested past `CODE_DEPTH`, so not read, and holding a string: where it
+    /// stands. One with no string has nothing to mask.
+    Deep((usize, usize)),
     List(Vec<Literal>),
     Table(Vec<(usize, String, Literal)>),
 }
@@ -362,6 +379,8 @@ struct Reader<'a> {
     src: &'a str,
     toks: &'a [Spanned],
     i: usize,
+    /// The brackets the literal being read is in.
+    depth: usize,
 }
 
 impl Reader<'_> {
@@ -384,6 +403,25 @@ impl Reader<'_> {
         }
     }
 
+    /// A list or a table past the levels the parser reads: passed over with
+    /// no recursion, to the bracket that closes it.
+    fn pass_over(&mut self) -> Option<Literal> {
+        let from = self.toks[self.i - 1].pos;
+        let (mut open, mut text) = (1usize, false);
+        while open > 0 {
+            let at = self.toks.get(self.i)?;
+            self.i += 1;
+            match at.tok {
+                Tok::LBrack | Tok::LBrace => open += 1,
+                Tok::RBrack | Tok::RBrace => open -= 1,
+                Tok::Str(_) => text = true,
+                _ => {}
+            }
+        }
+        let to = self.toks[self.i - 1].pos + 1;
+        Some(if text { Literal::Deep((from, to)) } else { Literal::Scalar })
+    }
+
     fn literal(&mut self) -> Option<Literal> {
         let at = self.toks.get(self.i)?;
         self.i += 1;
@@ -392,15 +430,17 @@ impl Reader<'_> {
                 let (_, end) = crate::vjs::lex_string(self.src, at.pos).ok()?;
                 Some(Literal::Str((at.pos, end), text.clone()))
             }
-            Tok::Num(_) | Tok::True | Tok::False | Tok::Null => Some(Literal::Scalar),
+            Tok::Num(_) | Tok::BadNum(_) | Tok::True | Tok::False | Tok::Null => Some(Literal::Scalar),
             Tok::Minus => match self.peek()? {
-                Tok::Num(_) => {
+                Tok::Num(_) | Tok::BadNum(_) => {
                     self.i += 1;
                     Some(Literal::Scalar)
                 }
                 _ => None,
             },
+            Tok::LBrack | Tok::LBrace if self.depth >= crate::vjs::CODE_DEPTH => self.pass_over(),
             Tok::LBrack => {
+                self.depth += 1;
                 let mut items = Vec::new();
                 self.skip_newlines();
                 while self.peek()? != &Tok::RBrack {
@@ -408,9 +448,11 @@ impl Reader<'_> {
                     self.separator();
                 }
                 self.i += 1;
+                self.depth -= 1;
                 Some(Literal::List(items))
             }
             Tok::LBrace => {
+                self.depth += 1;
                 let mut entries = Vec::new();
                 self.skip_newlines();
                 while self.peek()? != &Tok::RBrace {
@@ -425,6 +467,7 @@ impl Reader<'_> {
                     self.separator();
                 }
                 self.i += 1;
+                self.depth -= 1;
                 Some(Literal::Table(entries))
             }
             _ => None,
@@ -434,7 +477,7 @@ impl Reader<'_> {
 
 /// The masked values of a literal at `path`, `under` a credential's name,
 /// and the keys of its tables, each a definition of its path.
-fn walk(literal: &Literal, under: bool, path: String, held: &mut Held) {
+fn walk(src: &str, literal: &Literal, under: bool, path: String, held: &mut Held) {
     use crate::record::{pair_named, pair_value, path_hides};
     match literal {
         Literal::Str(span, value) if under => {
@@ -442,9 +485,13 @@ fn walk(literal: &Literal, under: bool, path: String, held: &mut Held) {
             held.masked.push(Masked { path, span: *span });
         }
         Literal::Str(..) | Literal::Scalar => {}
+        Literal::Deep(span) => {
+            held.defs.push((span.0, path.clone(), Some(src[span.0..span.1].to_string())));
+            held.masked.push(Masked { path, span: *span });
+        }
         Literal::List(items) => {
             for (i, item) in items.iter().enumerate() {
-                walk(item, under, format!("{path}[{i}]"), held);
+                walk(src, item, under, format!("{path}[{i}]"), held);
             }
         }
         Literal::Table(entries) => {
@@ -462,7 +509,7 @@ fn walk(literal: &Literal, under: bool, path: String, held: &mut Held) {
                 let plain = !key.is_empty() && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
                 let path = if plain { format!("{path}.{key}") } else { format!("{path}[{}]", json!(key)) };
                 held.defs.push((*at, path.clone(), None));
-                walk(value, under, path, held);
+                walk(src, value, under, path, held);
             }
         }
     }
@@ -714,7 +761,8 @@ mod tests {
 
     /// A source's lines as a change shows them, a masked value as `<hidden>`.
     fn masked_lines(src: &str) -> Vec<String> {
-        let spans: Vec<(usize, usize)> = hidden(src).masked.iter().map(|m| m.span).collect();
+        let program = crate::vjs::parse(src).ok();
+        let spans: Vec<(usize, usize)> = hidden(src, program.as_ref()).masked.iter().map(|m| m.span).collect();
         lines(src)
             .into_iter()
             .map(|line| {
@@ -887,6 +935,11 @@ mod tests {
         let why = refused("CREDS = {token: \"a\"}\nCREDS = {user: \"b\"}\n", "CREDS = {user: \"b\"}\nCREDS = {token: \"a\"}\n")
             .expect("the two tables swapped");
         assert!(why.contains("(CREDS.token)"), "{why}");
+        // a source the parser refuses is masked as one that loads
+        assert_eq!(
+            masked_lines("TOKEN = \"one-111\"\nTOKEN = \"two-222\"\nC = {token: \"a\", token: \"b\"}\n"),
+            ["TOKEN = <hidden>", "TOKEN = <hidden>", "C = {token: <hidden>, token: <hidden>}"]
+        );
         // two keys deep: a key above the credential written twice
         let why = refused(
             "X = {conn: {token: \"a\"}, conn: {user: \"b\"}}\n",
@@ -902,6 +955,49 @@ mod tests {
         // between the two, and a name written twice that holds no credential
         assert!(of("version", "s.vjs", "TOKEN = \"a\"\nB = 1\nC = 2\nTOKEN = \"b\"\n", "TOKEN = \"a\"\nC = 2\nB = 1\nTOKEN = \"b\"\n").is_ok());
         assert!(of("version", "s.vjs", "LEVEL = 1\nAPI_KEY = \"k\"\nLEVEL = 2\n", "API_KEY = \"k\"\nLEVEL = 1\nLEVEL = 2\n").is_ok());
+    }
+
+    /// A side that the parser refuses has its credentials read wherever they
+    /// stand, and the other side read the same way.
+    #[test]
+    fn a_source_the_parser_refuses_has_its_credentials_read_wherever_they_stand() {
+        const HEAD: &str = "# flow: p\nsource \"vx.in.p\"\n";
+        let refused = "LIM = 1\nLIM = 2\n";
+        let rows = [
+            "x = 1 TOKEN = \"made-up-1\"\n",
+            "if a:\n  x = 1\nend TOKEN = \"made-up-1\"\n",
+            "LIMIT = 1 TOKEN = \"made-up-1\"\n",
+            "driver_x = 1 API_KEY = \"made-up-1\"\n",
+            "x = 1 AUTH = {token: \"made-up-1\"} y = 2\n",
+            "if a:\n  TOKEN = \"made-up-1\"\nend\n",
+        ];
+        for row in rows {
+            let before = format!("{HEAD}{row}{refused}");
+            // the line that names the credential left out: not shown, refused
+            let why = of("version", "flows/p.vjs", &before, &format!("{HEAD}LIM = 2\n")).err();
+            assert!(why.as_deref().is_some_and(|why| why.contains("masks")), "{row}: {why:?}");
+            // the refused form alone corrected: taken, the credential masked
+            let after = format!("{HEAD}{row}LIM = 2\n");
+            let change = of("version", "flows/p.vjs", &before, &after).unwrap_or_else(|why| panic!("{row}: {why}"));
+            assert!(!change.text("version", "flows/p.vjs").contains("made-up"), "{row}");
+        }
+        let source = "source \"vx.in.p\" TOKEN = \"made-up-1\"\nLIM = 1\nLIM = 2\n";
+        assert!(of("version", "flows/p.vjs", source, "source \"vx.in.p\"\nLIM = 2\n").is_err());
+    }
+
+    /// Nested past what the parser reads, a literal is not read: one that
+    /// holds a string is masked whole.
+    #[test]
+    fn a_literal_nested_past_the_bound_is_masked_whole() {
+        let deep = |inner: &str| format!("T = {}{inner}{}\n", "[".repeat(100), "]".repeat(100));
+        let before = format!("A = 1\n{}", deep("{token: \"made-up-1\"}"));
+        let change = of("version", "s.vjs", &before, &before.replace("A = 1", "A = 2")).unwrap();
+        assert!(!change.text("version", "s.vjs").contains("made-up"));
+        assert!(of("version", "s.vjs", &before, "A = 1\n").is_err());
+        let plain = format!("A = 1\n{}", deep("1"));
+        assert!(of("version", "s.vjs", &plain, "A = 1\n").is_ok());
+        let endless = format!("A = 1\nT = {}\n", "[".repeat(20_000));
+        assert!(of("version", "s.vjs", &endless, "A = 1\n").is_ok());
     }
 
     #[test]

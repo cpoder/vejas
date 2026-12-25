@@ -132,7 +132,7 @@ leaves `payload_base64` out and says its length in `bytes`.
 - Replay is **explicit** — `POST /dlq/replay` (`vejas_dlq_replay`), never
   automatic: if the logic was wrong, replaying before fixing just kills the
   message again. Purge (`/dlq/purge`) is equally explicit. Both are recorded
-  in `VEJAS_AUDIT` with the actor and the count; a replay's record says in
+  in `<stream>_AUDIT` with the actor and the count; a replay's record says in
   `died_under` how many of its letters died under each version, for those that
   have one (a sink's letter has none).
 - A request names its letters with exactly one of `{"seq": 5}` (one letter),
