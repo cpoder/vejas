@@ -116,7 +116,12 @@ machine it connected to: one alert, on `vx.alerts.lateral`.
   force on a sparse source (VPN logons) is raised about a minute after its
   window ends even if the source never speaks again. A stream whose events
   arrive late declares `.watermark(out_of_order: 30s)` to hold its windows
-  that much longer.
+  that much longer. The grace also bounds what a sequence
+  keeps for a later step while the source of an earlier one says nothing
+  (`late_runs_cut`, below): it lets go of it at the next event once that
+  source is past the grace, and with 0 keeps it until the source speaks.
+  With ten sequences waiting on one silent source, 100,000 small events of
+  the other took about 25 MB of memory and a snapshot of 2.4 MB.
 - **An absence is raised when its deadline passes**, on the same clocks:
   "an order not acknowledged within 4h" (`-> NOT Ack ... within 4h`) is
   raised by the first event that takes the time of the pattern's types past
