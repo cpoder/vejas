@@ -31,6 +31,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 use vejas_connector::carry;
@@ -218,9 +219,15 @@ pub fn put_version<S: Store + ?Sized>(
     store.put(&key_for(file), &version_record(file, flow, source, parent_hash, actor, ts).to_string())
 }
 
-/// A version's record, as `put_version` writes it.
+/// A version's record, as `put_version` writes it. `write` tells one write
+/// from another of the same source in the same second: a writer whose write is
+/// refused does not take the other's for its own (`put_version_if`).
 pub fn version_record(file: &str, flow: &str, source: &str, parent_hash: &str, actor: &str, ts: u64) -> Value {
+    static WRITES: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |since| since.subsec_nanos());
+    let write = format!("{}-{nanos}-{}", vejas_connector::lease::instance_id(), WRITES.fetch_add(1, Ordering::Relaxed));
     json!({
+        "write": write,
         "file": file,
         "flow": flow,
         "source": source,
@@ -1030,6 +1037,14 @@ mod tests {
 
     fn level_of(source: &str) -> &str {
         source.rsplit("LEVEL = ").next().unwrap().trim()
+    }
+
+    #[test]
+    fn of_two_writes_of_one_source_over_one_read_the_second_is_refused() {
+        let store = Bucket::default();
+        let record = || version_record(ROUTE, "flow:route", PROMOTED, &hash_content(V1), "rollback:panel", 1);
+        assert!(put_version_if(&store, &record(), None).is_ok());
+        assert!(matches!(put_version_if(&store, &record(), None), Err(NotWritten::Refused(_))));
     }
 
     #[test]
