@@ -1,0 +1,152 @@
+#!/bin/bash
+# The panel and api server reads each request whole, and says what it does not
+# read: a body shorter than its Content-Length runs nothing; Connection: Upgrade
+# changes nothing; a header past ASCII is Latin-1, a folded one is refused; a
+# query parameter has its escapes read; and a request that changes a value holds
+# the fields the route reads and no other. The requests are sent as raw bytes,
+# as no HTTP client would write them.
+#   e2e/api-requests.sh            (BIN=path/to/vejas-runtime to test another build)
+set -uo pipefail
+cd "$(dirname "$0")/.."
+. e2e/lib.sh
+BIN="${BIN:-$PWD/core/target/release/vejas-runtime}"
+[ -x "$BIN" ] || { echo "build first" >&2; exit 1; }
+S=$(mktemp -d); R=$(mktemp -d)
+RT=""; NP=""
+cleanup(){ kill $RT $NP 2>/dev/null; wait $RT $NP 2>/dev/null; rm -rf "$S" "$R"; }
+trap cleanup EXIT
+
+NP_PORT=29501; PORT=29502
+ports_free "$NP_PORT" "$PORT" || exit 1
+
+mkdir -p "$R/flows"
+printf '# flow: import\napi "POST /import"\ntext = unreadable.text ?? ""\nemit "vx.import.seen", {bytes: len(text)}\nrespond 201, {bytes: len(text)}\n' > "$R/flows/import.vjs"
+printf '# flow: agent\napi "GET /agent"\nrespond 200, {agent: request.headers["user-agent"]}\n' > "$R/flows/agent.vjs"
+printf '# flow: café au lait\nsource "vx.coffee"\nLIMIT = 3\nemit "vx.none", {l: LIMIT}\n' > "$R/flows/café au lait.vjs"
+printf '# flow: route\nsource "vx.orders"\nLIMIT = 500\nemit "vx.out", {l: LIMIT}\n' > "$R/flows/route.vjs"
+
+nats-server -js -sd "$S/n" -a 127.0.0.1 -p $NP_PORT > /dev/null 2>&1 & NP=$!
+sleep 0.5
+env NATS_URL=nats://127.0.0.1:$NP_PORT VEJAS_ROOT="$R" VEJAS_HTTP_ADDR=127.0.0.1:$PORT VEJAS_TOKEN=op-token \
+  "$BIN" > "$S/rt.log" 2>&1 & RT=$!
+for _ in $(seq 1 100); do curl -sf -o /dev/null "http://127.0.0.1:$PORT/healthz" && break; sleep 0.1; done
+# the port answers, and it is this runtime that answers it
+kill -0 $RT 2>/dev/null && grep -q "panel + monitoring on http://127.0.0.1:$PORT" "$S/rt.log" \
+  || { echo "the runtime did not bind $PORT"; cat "$S/rt.log"; exit 1; }
+
+python3 - "$PORT" "$R" "$S/rt.log" <<'PY'
+import json, socket, sys, time
+port, root, log = int(sys.argv[1]), sys.argv[2], sys.argv[3]
+failed = False
+
+def check(what, held, got=""):
+    global failed
+    failed |= not held
+    print("  ✓" if held else "  ✗", what, "" if held else repr(got)[:300])
+
+def send(data, half=True):
+    """All that is answered to `data`, the client having no more to send."""
+    s = socket.create_connection(("127.0.0.1", port), timeout=20)
+    s.sendall(data)
+    if half:
+        s.shutdown(socket.SHUT_WR)
+    out = b""
+    try:
+        while True:
+            b = s.recv(65536)
+            if not b:
+                break
+            out += b
+    except OSError:
+        pass
+    s.close()
+    return out
+
+def request(method, path, body=b"", head=(), auth=b"Bearer op-token", length=None):
+    lines = [method.encode() + b" " + path + b" HTTP/1.1", b"Host: x", b"Connection: close"]
+    lines += [b"Authorization: " + auth] if auth else []
+    lines += list(head)
+    lines.append(b"Content-Length: %d" % (len(body) if length is None else length))
+    return b"\r\n".join(lines) + b"\r\n\r\n" + body
+
+def status(answer):
+    return int(answer.split(b" ")[1]) if answer.startswith(b"HTTP/") else 0
+
+def body(answer):
+    return answer.partition(b"\r\n\r\n")[2].decode("utf-8", "replace")
+
+def runs():
+    return len(json.loads(body(send(request("GET", b"/events?flow=flow:import")))))
+
+SHORT = "the body ended before its Content-Length"
+whole = send(request("POST", b"/api/import", b"a,b\n" * 1000))
+check("a whole upload runs", status(whole) == 201, whole)
+time.sleep(0.5)
+ran = runs()
+for size, sent in ((4000, 2000), (600, 200)):
+    got = send(request("POST", b"/api/import", b"x" * sent, length=size))
+    check(f"{sent} bytes of {size}: 400", status(got) == 400 and SHORT in body(got), got)
+time.sleep(0.5)
+check("neither ran the flow", ran > 0 and runs() == ran, (ran, runs()))
+
+start = time.time()
+upgrade = [b"Connection: Upgrade, HTTP2-Settings", b"Upgrade: h2c", b"HTTP2-Settings: AAMAAABk", b"Host: x",
+           b"Authorization: Bearer op-token"]
+one = lambda extra: b"\r\n".join([b"POST /api/import HTTP/1.1"] + extra + [b"Content-Length: 3", b"", b"a,b"])
+got = send(one(upgrade) + one(upgrade[3:] + [b"Connection: close"]), half=False)
+check("Connection: Upgrade: both requests of one connection are answered", got.count(b"HTTP/1.1 201") == 2, got)
+check("and at once", time.time() - start < 5, time.time() - start)
+
+got = send(request("GET", b"/api/agent", head=[b"User-Agent: Zo\xe9"]))
+check("a header past ASCII is read as Latin-1", status(got) == 200 and json.loads(body(got))["agent"] == "Zoé", got)
+for what, sent in (("a raw byte in the request line", b"GET /api/Zo\xc3\xa9 HTTP/1.1\r\nHost: x\r\n\r\n"),
+                   ("a space before the request line", b" GET /healthz HTTP/1.1\r\nHost: x\r\n\r\n"),
+                   ("a folded header", b"GET /healthz HTTP/1.1\r\nHost: x\r\nX-Note: a\r\n b\r\n\r\n")):
+    got = send(sent)
+    check(f"{what}: 400", status(got) == 400, got)
+time.sleep(0.2)
+said = open(log, errors="replace").read()
+for line in (SHORT, "a request line that is not one", "a header line that is not"):
+    check(f"the log says: {line}", "[vejas] http server: " in said and line in said, said[-600:])
+
+route = lambda: open(f"{root}/flows/route.vjs").read()
+def change(path, doc, auth=b"Bearer op-token"):
+    return send(request("POST", path, json.dumps(doc).encode(), auth=auth))
+
+at = {"file": "flows/route.vjs", "name": "LIMIT"}
+for path, doc, named in ((b"/surface/set", at, "`value`"),
+                         (b"/surface/set", dict(at, val=9), "`val`"),
+                         (b"/surface/set", dict(at, value=9, actor="x"), "`actor`"),
+                         (b"/surface/replay", dict(at, n=1), "`value`"),
+                         (b"/surface/rollback", dict(at, value=9), "`value`")):
+    got = change(path, doc)
+    check(f"{path.decode()} {sorted(doc)}: 422, {named} named", status(got) == 422 and named in body(got), got)
+check("and nothing was written", "LIMIT = 500" in route(), route())
+got = change(b"/surface/set", dict(at, value=9), auth=b"bearer op-token")
+check("the scheme of Authorization in lower case", status(got) == 200 and "LIMIT = 9" in route(), got)
+
+def tool(name, args):
+    got = change(b"/mcp", {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": args}})
+    return json.loads(body(got))["result"]
+for name, args, named in (("vejas_set_literal", dict(at, new_value=1), "`new_value`"),
+                          ("vejas_replay_literal", at, "`value`"),
+                          ("vejas_rollback_literal", dict(at, value=1), "`value`"),
+                          ("vejas_propose", {"kind": "set_literal", "payload": at}, "`value`")):
+    got = tool(name, args)
+    check(f"{name}: an error that names {named}", got.get("isError") and named in got["content"][0]["text"], got)
+check("and nothing was written", "LIMIT = 9" in route(), route())
+
+for method in ("GET", "DELETE"):
+    got = send(request(method, b"/mcp"))
+    check(f"{method} /mcp: 405, Allow: POST", status(got) == 405 and b"\r\nAllow: POST\r\n" in got, got)
+
+name = b"flows%2Fcaf%C3%A9%20au%20lait.vjs"
+for path in (b"/file?path=", b"/preview?file=", b"/shape?file="):
+    got = send(request("GET", path + name))
+    check(f"{path.decode()}a name with an accent and spaces", status(got) == 200, got)
+for query in (b"/file?path=flows%2", b"/events?flow=%E9", b"/traces?search=%zz"):
+    got = send(request("GET", query))
+    check(f"GET {query.decode()}: 400", status(got) == 400, got)
+
+sys.exit(1 if failed else 0)
+PY

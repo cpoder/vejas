@@ -51,12 +51,25 @@ Upstream 0.12.0 let one request take the runtime down or pin it:
   (or two that differ), for a `Content-Length` with a `Transfer-Encoding`, or for
   a line that ends in a bare LF, 501 for a `Transfer-Encoding` other than
   `chunked` (`identity` before it is allowed), 431 for a line past 8 KiB, more
-  than 100 headers or a head past 64 KiB in all, 408 for a head that does not
+  than 100 headers or a head past 64 KiB in all, 400 for a request line that is
+  not ASCII or begins with a space or a tab, for a header line that begins with
+  one (no folding), and for a body that ends before its `Content-Length`, 408
+  for a head that does not
   arrive within the head timeout from its first byte. A connection that sends
   no byte of a request within the idle timeout, once accepted or after an
   answer, closes with no answer. After a 400, 413, 431 or 501 it reads and throws away
   up to 64 KiB, for at most 2 s and until the client pauses 250 ms, so the
   answer is not lost to a reset while the client is still sending.
+- A body that ends before its `Content-Length` is an error of kind
+  `UnexpectedEof` (`EqualReader`), never a shorter body; a small one, which is
+  read before the request is handed over, is answered 400. Each such 400, and
+  each 400 for a head, has its line on the log, one of a kind every 10 s.
+- `Connection: Upgrade` changes nothing: nothing is upgraded, the length or the
+  chunks frame the body, and the connection goes on. `Request::upgrade` is not
+  used by the runtime.
+- Bytes past ASCII in a header's value are read as Latin-1, so `Header::value`
+  is a `String`; `Header::from_bytes`, which builds a response's, takes ASCII
+  alone, as before.
 - One deadline per request (`Clock`, `src/util/refined_tcp_stream.rs`): the
   timeout from the first byte of its head, for the head and the body together.
   Every read from the socket waits at most until then (the socket timeout is set

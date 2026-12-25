@@ -4,6 +4,7 @@ pub use self::body_guard::BodyTooLarge;
 pub(crate) use self::body_guard::{Abandon, BodyGuard, DRAIN_GRACE};
 pub use self::custom_stream::CustomStream;
 pub use self::equal_reader::EqualReader;
+pub(crate) use self::equal_reader::{short_body, SHORT_BODY};
 pub use self::fused_reader::FusedReader;
 pub use self::messages_queue::MessagesQueue;
 pub use self::refined_tcp_stream::RefinedTcpStream;

@@ -106,7 +106,7 @@ pub(crate) struct Quiet {
 }
 
 impl Quiet {
-    pub(crate) fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Quiet { last: None, since: 0 }
     }
 

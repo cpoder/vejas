@@ -915,4 +915,88 @@ mod tests {
         let (out, _) = read_until_closed(&mut again, Duration::from_secs(4));
         assert!(out.starts_with("HTTP/1.1 200"), "{}", out);
     }
+
+    /// A server that answers with the body it read and the `X-Note` header, or
+    /// with the error of the read.
+    fn echo(limits: Limits) -> SocketAddr {
+        let (server, addr) = server(limits);
+        thread::spawn(move || {
+            for mut rq in server.incoming_requests() {
+                let note = rq.headers().iter().find(|h| h.field.equiv("X-Note")).map(|h| h.value.clone());
+                let mut body = String::new();
+                let said = match rq.as_reader().read_to_string(&mut body) {
+                    Ok(_) => format!("[{}][{}]", body, note.unwrap_or_default()),
+                    Err(e) => e.to_string(),
+                };
+                let _ = rq.respond(Response::from_string(said));
+            }
+        });
+        addr
+    }
+
+    /// What the server answers to `sent`, the client having no more to send.
+    fn answered(addr: SocketAddr, sent: &[u8]) -> String {
+        let mut client = TcpStream::connect(addr).unwrap();
+        client.write_all(sent).unwrap();
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+        read_until_closed(&mut client, Duration::from_secs(5)).0
+    }
+
+    /// A body that stops short of its `Content-Length` is never read as a
+    /// whole one: a small one is answered 400, a larger one fails its read.
+    #[test]
+    fn a_body_that_ends_before_its_length_is_not_a_body() {
+        let addr = echo(timeout(5));
+        let small = answered(addr, b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 100\r\n\r\nhalf");
+        assert!(small.starts_with("HTTP/1.1 400"), "{}", small);
+        assert!(small.ends_with("the body ended before its Content-Length"), "{}", small);
+        let large = answered(addr, b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 4000\r\n\r\nhalf");
+        assert!(large.ends_with("the body ended before its Content-Length"), "{}", large);
+        assert!(!large.contains("[half]"), "{}", large);
+    }
+
+    /// `Connection: Upgrade` changes nothing: the length and the chunks frame
+    /// the body, and the connection serves the next request.
+    #[test]
+    fn a_request_that_asks_for_an_upgrade_is_framed_as_any_other() {
+        let addr = echo(timeout(5));
+        let start = Instant::now();
+        let got = answered(
+            addr,
+            b"POST / HTTP/1.1\r\nHost: x\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\n\
+              Content-Length: 3\r\n\r\none\
+              POST / HTTP/1.1\r\nHost: x\r\nConnection: upgrade\r\nTransfer-Encoding: chunked\r\n\r\n\
+              3\r\ntwo\r\n0\r\n\r\n\
+              GET / HTTP/1.1\r\nHost: x\r\n\r\n",
+        );
+        assert!(start.elapsed() < Duration::from_secs(3), "{:?}", start.elapsed());
+        for body in ["[one][]", "[two][]", "[][]"] {
+            assert!(got.contains(body), "{}", got);
+        }
+    }
+
+    /// Bytes past ASCII in a header's value are read as Latin-1, and only
+    /// ASCII's spaces are trimmed from it.
+    #[test]
+    fn a_header_value_past_ascii_is_read_as_latin_1() {
+        let addr = echo(timeout(5));
+        let got = answered(addr, b"GET / HTTP/1.1\r\nHost: x\r\nX-Note: \tZo\xe9\xa0 \r\n\r\n");
+        assert!(got.ends_with("[][Zo\u{e9}\u{a0}]"), "{}", got);
+    }
+
+    #[test]
+    fn a_head_that_is_not_one_is_400() {
+        let addr = echo(timeout(5));
+        for head in [
+            &b"GET /Zo\xc3\xa9 HTTP/1.1\r\nHost: x\r\n\r\n"[..],
+            b" GET / HTTP/1.1\r\nHost: x\r\n\r\n",
+            b"\tGET / HTTP/1.1\r\nHost: x\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: x\r\nX-Note: a\r\n b\r\n\r\n",
+            b"GET / HTTP/1.1\r\n\tHost: x\r\n\r\n",
+            b"GET / HTTP/1.1\r\nX-N\xe9: a\r\n\r\n",
+        ] {
+            let got = answered(addr, head);
+            assert!(got.starts_with("HTTP/1.1 400"), "{:?}: {}", String::from_utf8_lossy(head), got);
+        }
+    }
 }
