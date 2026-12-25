@@ -190,7 +190,8 @@ impl Ctx {
         let (says, alive) = (format!("[{}]", self.name), || its_own() && !gone.get());
         let holder = self.holder(&js, &durable, &says, &alive);
         let mut said: Option<Instant> = None;
-        hand.rounds(bus::PULL_BATCH, usize::MAX, pulls(self, &sub), |hand| {
+        // its messages go one by one: one round is enough of them in hand
+        hand.rounds(bus::PULL_BATCH, usize::MAX, pulls(self, &sub), &|| false, |hand| {
             let mut one_by_one = OneByOne { hand, handler, sub: &sub, gone: &gone };
             if holds {
                 in_order(&mut one_by_one, &holder, self.service(), &pace, &mut said);
@@ -235,11 +236,12 @@ impl Ctx {
     ) -> Result<(), String> {
         hold::holds(&self.config)?;
         let (js, durable, sub) = self.pull(subject)?;
-        self.batches(subject, sends, most, most_bytes, &js, &durable, pulls(self, &sub), deliver)
+        self.batches(subject, sends, most, most_bytes, &js, &durable, pulls(self, &sub), &|| sub.has_more(), deliver)
     }
 
     /// The loop of [`Ctx::consume_batches`], on the rounds `rounds` gives:
-    /// the pull's, or a test's.
+    /// the pull's, or a test's. `more` says of the last one what
+    /// [`bus::Puller::has_more`] does.
     #[allow(clippy::too_many_arguments)]
     fn batches<R: IntoIterator<Item = bus::Message>>(
         &self,
@@ -250,12 +252,13 @@ impl Ctx {
         js: &bus::JetStream,
         durable: &str,
         rounds: impl FnMut(bool, usize) -> Result<R, String>,
+        more: &dyn Fn() -> bool,
         mut deliver: impl FnMut(&[Taken], &dyn Fn() -> bool, &InHand, &mut UntilTold, &str) -> (Vec<Settled>, Result<(), String>),
     ) -> Result<(), String> {
         let delay = Pace::of(&self.config, None).delay;
         let hand = Hand::new(self, js, durable, subject, sends, None);
         let alive = hand.alive();
-        hand.rounds(most, most_bytes, rounds, |hand| {
+        hand.rounds(most, most_bytes, rounds, more, |hand| {
             let began = (Instant::now(), now_nanos());
             let values: Vec<Vec<(String, String)>> = hand.queue.iter().map(|p| p.msg.header_values(&p.envelope)).collect();
             let taken: Vec<Taken> = hand
@@ -532,13 +535,14 @@ impl<'a> Hand<'a> {
         most: usize,
         most_bytes: usize,
         mut rounds: impl FnMut(bool, usize) -> Result<R, String>,
+        more: &dyn Fn() -> bool,
         mut deliver: impl FnMut(&mut Hand<'a>) -> Result<(), String>,
     ) -> Result<(), String> {
         let (says, alive) = (format!("[{}]", self.ctx.name), self.alive());
         let holder = self.ctx.holder(self.js, self.durable, &says, &alive);
         // while the bus is away its state says so, with nothing in hand too
         while holder.ready() || self.ctx.alive() {
-            let filled = self.fill(most.max(1), most_bytes, &mut rounds);
+            let filled = self.fill(most.max(1), most_bytes, &mut rounds, more);
             // those that come again come as the bus took them back
             self.queue.make_contiguous().sort_unstable_by_key(Pending::stream_seq);
             if !self.queue.is_empty() && holder.ready() {
@@ -569,6 +573,7 @@ impl<'a> Hand<'a> {
         most: usize,
         most_bytes: usize,
         rounds: &mut impl FnMut(bool, usize) -> Result<R, String>,
+        more: &dyn Fn() -> bool,
     ) -> Result<(), String> {
         let (mut bytes, mut first) = (0usize, true);
         loop {
@@ -587,7 +592,10 @@ impl<'a> Hand<'a> {
                 ));
             }
             first = false;
-            if got < want || self.queue.len() >= most || bytes >= most_bytes || !self.ctx.alive() {
+            // a round that brought fewer than it asked for took all there
+            // was, unless their size ended it
+            let all = got == 0 || (got < want && !more());
+            if all || self.queue.len() >= most || bytes >= most_bytes || !self.ctx.alive() {
                 return Ok(());
             }
         }
@@ -1193,6 +1201,31 @@ mod live {
         String::from_utf8_lossy(data).into_owned()
     }
 
+    // A request is bounded in bytes, a batch is not one request: it takes the
+    // next ones while messages are at hand, up to its own bounds.
+    #[test]
+    #[ignore]
+    fn a_batch_of_large_messages_is_filled_past_one_request() {
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let server = Server::start();
+        let running = Arc::new(AtomicBool::new(true));
+        let ctx = sink(&server, "large_t", json!({}), &running, &Arc::default());
+        let js = ctx.jetstream().unwrap();
+        for _ in 0..70 {
+            js.publish("vx.g.in", vec![b'x'; 100_000]).unwrap();
+        }
+        let mut batches = Vec::new();
+        ctx.consume_batches("vx.g.in", Sends::Body, 500, 5_000_000, |taken, _, _, _, _| {
+            batches.push(taken.len());
+            running.store(batches.iter().sum::<usize>() < 70, Ordering::SeqCst);
+            (taken.iter().map(|_| Settled::Sent(None)).collect(), Ok(()))
+        })
+        .unwrap();
+        // 5 MB, and what the round that passes it brings: 2 MiB at most
+        assert!((50..=70).contains(&batches[0]) && batches.len() <= 2, "{batches:?}");
+        assert_eq!(batches.iter().sum::<usize>(), 70, "{batches:?}");
+    }
+
     // A round that fails once messages are in hand ends the batch: they are
     // delivered and settled, then the unit fails. Left unsettled, they would
     // come back after their ack wait, behind newer messages.
@@ -1229,6 +1262,7 @@ mod live {
                     sub.round_within(want, super::MORE_WITHIN)
                 }
             },
+            &|| false,
             |taken, _, _, _, _| {
                 delivered.push(taken.len());
                 (taken.iter().map(|_| Settled::Sent(None)).collect(), Ok(()))
@@ -1922,7 +1956,7 @@ mod live {
             std::thread::sleep(std::mem::take(&mut unread));
             Ok(round)
         };
-        hand.rounds(64, usize::MAX, late, |hand| {
+        hand.rounds(64, usize::MAX, late, &|| false, |hand| {
             sent_at = hand.queue[0].delivery.as_ref().map(|d| d.delivered);
             hand.settle(0, Became::Sent(None), Duration::ZERO);
             running.store(false, Ordering::SeqCst);

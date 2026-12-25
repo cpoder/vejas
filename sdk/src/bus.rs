@@ -1800,6 +1800,9 @@ pub struct Puller {
     refusal: RefCell<Option<String>>,
     /// The server has answered a pull, with a message or with none.
     answered: Cell<bool>,
+    /// The last round was ended by a message that did not fit in what its
+    /// request may bring.
+    cut: Cell<bool>,
     /// The last request, and the number of the last one known to be over.
     asked: Cell<Asked>,
     ended: Cell<u64>,
@@ -1844,6 +1847,13 @@ impl Puller {
     /// Whether the server has answered a pull, with a message or with none.
     pub fn answered(&self) -> bool {
         self.answered.get()
+    }
+
+    /// Whether the last round brought fewer messages than it asked for because
+    /// of their size ([`PULL_BYTES`]), so that more may be at hand. A round
+    /// that brought fewer for another reason took all there was.
+    pub fn has_more(&self) -> bool {
+        self.cut.get()
     }
 
     /// Send one pull request and return its round. The request leaves now, and
@@ -1902,6 +1912,7 @@ impl Puller {
         if let Some(fault) = self.gone() {
             return Err(fault);
         }
+        self.cut.set(false);
         let on = self.link.up().then(|| self.link.epoch());
         let last = self.asked.get();
         if last.open(self.ended.get(), on, Instant::now()) {
@@ -2083,6 +2094,7 @@ impl Iterator for Round<'_> {
                 Pulled::NoOne => puller.asked.set(Asked { left: 0, ..asked }),
                 Pulled::Over | Pulled::Larger => {
                     puller.answered.set(true);
+                    puller.cut.set(puller.cut.get() || matches!(pulled, Pulled::Larger));
                     let ends = number_of(&message.subject).unwrap_or(self.number);
                     puller.ended.set(puller.ended.get().max(ends));
                     // The message at hand is larger than any request may
@@ -3273,6 +3285,7 @@ impl JetStream {
             fault: RefCell::new(None),
             refusal: RefCell::new(None),
             answered: Cell::new(false),
+            cut: Cell::new(false),
             asked: Cell::new(Asked { number: 0, at: Moment::now(), left: 0, alone: false, epoch: 0, over: Instant::now() }),
             ended: Cell::new(0),
             link: shared.link.clone(),
