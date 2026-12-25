@@ -1958,6 +1958,13 @@ impl Puller {
         Some(now)
     }
 
+    /// Whether the last request may still bring something: the server has not
+    /// said that it is over, and the connection it went out on stands.
+    pub fn waits(&self) -> bool {
+        let on = self.link.up().then(|| self.link.epoch());
+        self.asked.get().open(self.ended.get(), on, Instant::now())
+    }
+
     /// Why the consumer is not there any more, once a round learned it: a
     /// consumer deleted, alone or with its stream, is not there again, and
     /// every round from then on fails with this.
@@ -2130,7 +2137,8 @@ enum Pulled {
     /// 503: no one took the pull. The consumer may be gone, or not there yet:
     /// the round waits as for no answer, and then the server is asked.
     NoOne,
-    /// The consumer or JetStream is not there any more.
+    /// The consumer or JetStream is not there any more, or gives this unit
+    /// nothing as it is set.
     Gone(String),
 }
 
@@ -2167,6 +2175,10 @@ fn classify(message: &async_nats::Message) -> Pulled {
         Some(StatusCode::NOT_FOUND) => Pulled::Nothing,
         Some(StatusCode::TIMEOUT) => Pulled::Over,
         Some(StatusCode::REQUEST_TERMINATED) if description.contains("Exceeds MaxBytes") => Pulled::Larger,
+        // someone gave the consumer a limit: each request like this one ends so
+        Some(StatusCode::REQUEST_TERMINATED) if description.starts_with("Exceeded MaxRequest") => {
+            Pulled::Gone(format!("the consumer refuses the requests of this unit, take that limit off it: {description}"))
+        }
         Some(StatusCode::REQUEST_TERMINATED) if !description.contains("Deleted") => Pulled::Over,
         Some(StatusCode::NO_RESPONDERS) => Pulled::NoOne,
         Some(status) => Pulled::Gone(format!("consumer gone: {status} {description}")),
@@ -4468,6 +4480,10 @@ mod tests {
             "over"
         );
         assert_eq!(verdict(status(StatusCode::REQUEST_TERMINATED, "Message Size Exceeds MaxBytes")), "larger");
+        for limit in ["MaxRequestBatch of 10", "MaxRequestExpires of 100ms", "MaxRequestMaxBytes of 1048576"] {
+            let refused = status(StatusCode::REQUEST_TERMINATED, &format!("Exceeded {limit}"));
+            assert!(matches!(classify(&refused), Pulled::Gone(why) if why.contains(limit)), "{limit}");
+        }
         assert_eq!(
             verdict(status(StatusCode::REQUEST_TERMINATED, "Consumer Deleted")),
             "gone"
@@ -4790,7 +4806,7 @@ pub(crate) mod live {
 
     /// A relay to the server on `port` that holds each thing the server says
     /// for `late`.
-    fn slow(port: u16, late: Duration) -> String {
+    pub fn slow(port: u16, late: Duration) -> String {
         use std::io::{Read, Write};
         let relay = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("nats://127.0.0.1:{}", relay.local_addr().unwrap().port());

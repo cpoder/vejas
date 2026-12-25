@@ -218,7 +218,8 @@ impl Past<'_> {
                         return Ok(());
                     }
                 }
-                if left == before {
+                // a large message may be longer on its way than a round lasts
+                if left == before && !sub.waits() {
                     break;
                 }
             }
@@ -507,6 +508,23 @@ mod tests {
         })
         .unwrap();
         assert_eq!(seen, want.iter().map(|&seq| (seq, true)).collect::<Vec<_>>());
+    }
+
+    // A message that takes longer to come than a round waits is waited for
+    // while its connection stands.
+    #[test]
+    #[ignore]
+    fn a_read_of_the_past_waits_for_a_slow_message() {
+        let server = bus::live::Server::start();
+        let direct = bus::connect(&server.url()).unwrap().jetstream();
+        direct.add_stream(&bus::StreamConfig { name: "SLOW".into(), subjects: vec!["t.>".into()], ..Default::default() }).unwrap();
+        for n in 1..4 {
+            direct.publish("t.in", n.to_string()).unwrap();
+        }
+        let late = Duration::from_millis(1200);
+        let js = bus::connect_own(&bus::live::slow(server.port(), late)).unwrap().jetstream();
+        let held = hydrate_recent(&js, "SLOW", "t.in", 3).unwrap();
+        assert_eq!(held.iter().map(|(seq, _, _)| *seq).collect::<Vec<_>>(), [1, 2, 3]);
     }
 
     /// Where the search ends over a stream that holds the filter's messages
