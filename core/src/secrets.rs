@@ -1017,6 +1017,16 @@ fn vaults_own_404(body: &[u8]) -> Option<Value> {
         .filter(|v| v.get("errors").is_some_and(Value::is_array) || v["data"]["metadata"].is_object())
 }
 
+/// A reference as the path and the key it names in Vault. What would read as
+/// another path of Vault's, a query or a header is refused.
+fn vault_ref(reference: &str) -> Result<(&str, &str), String> {
+    let held = ["..", "#", "?", "%"].iter().any(|part| reference.contains(part));
+    if held || reference.chars().any(char::is_control) {
+        return Err(format!("secret ref {reference:?} may hold no \"..\", \"#\", \"?\", \"%\" nor control character"));
+    }
+    reference.rsplit_once('/').ok_or_else(|| format!("secret ref {reference:?} must be path/key"))
+}
+
 impl SecretStore for VaultStore {
     fn kind(&self) -> &'static str {
         "vault"
@@ -1038,9 +1048,7 @@ impl SecretStore for VaultStore {
         references
             .iter()
             .map(|reference| {
-                let (path, key) = reference
-                    .rsplit_once('/')
-                    .ok_or_else(|| Missing { error: format!("secret ref {reference:?} must be path/key"), later: false })?;
+                let (path, key) = vault_ref(reference).map_err(|error| Missing { error, later: false })?;
                 let held = paths.entry(path).or_insert_with(|| match &unreached {
                     Some(why) => Err(why.clone()),
                     None => self.path(path).map_err(|(why, not_reached)| {
@@ -1060,9 +1068,7 @@ impl SecretStore for VaultStore {
             .collect()
     }
     fn set(&self, reference: &str, value: &str) -> Result<SetNote, String> {
-        let (path, key) = reference
-            .rsplit_once('/')
-            .ok_or_else(|| format!("secret ref {reference:?} must be path/key"))?;
+        let (path, key) = vault_ref(reference)?;
         let url = format!("{}/v1/{}/data/{}", self.addr, self.mount, path);
         let headers = [("X-Vault-Token".to_string(), self.token.clone())];
         // KV v2 writes replace the whole path: merge with the existing keys,
@@ -1799,5 +1805,17 @@ mod tests {
         let reads: u64 = gets.into_iter().map(|get| get.join().unwrap()).sum();
         assert!(late.is_empty(), "{} of 50 sets in place took more than 2 s, beside {reads} gets: {late:?}", late.len());
         assert_eq!(store.get("app/key").unwrap(), "v49");
+    }
+}
+
+#[cfg(test)]
+mod vault_refs {
+    #[test]
+    fn a_reference_is_a_path_and_a_key_and_no_more() {
+        assert_eq!(super::vault_ref("crm/eu/token"), Ok(("crm/eu", "token")));
+        for held in ["../sys/x", "crm/../other/token", "a#b/token", "a?version=1/token", "..%2fsys/x", "a\r\nX: y/token"] {
+            let why = super::vault_ref(held).unwrap_err();
+            assert!(why.contains(&format!("{held:?} may hold no")), "{why}");
+        }
     }
 }

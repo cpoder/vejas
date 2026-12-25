@@ -413,7 +413,7 @@ pub(crate) fn probe_connector(root: &Path, file: &str) -> Value {
         let driver_name = prog.driver.clone().ok_or("not a connector manifest (no `driver`)")?;
         let driver = connectors::driver_for(&driver_name)
             .ok_or_else(|| unknown_driver(&driver_name))?;
-        let mut engine = vjs::Engine::live(root.to_path_buf(), pkg_of_path(&path));
+        let mut engine = vjs::Engine::live(root.to_path_buf(), pkg_of_path(root, &path));
         let cfg_ctx = vjs::run(&prog, &Value::Object(serde_json::Map::new()), &mut engine)
             .map_err(|e| connectors::humanize(&e))?;
         let mut config = serde_json::Map::new();
@@ -431,7 +431,7 @@ pub(crate) fn probe_connector(root: &Path, file: &str) -> Value {
             .unwrap_or_default();
         // the unit's own name and bus: a probe reads what its unit keeps
         // there, kafka-in its commits, and writes nothing
-        let pkg = pkg_of_path(&path);
+        let pkg = pkg_of_path(root, &path);
         let name = if pkg == "default" { format!("connector:{stem}") } else { format!("connector:{pkg}:{stem}") };
         let ctx = connectors::Ctx {
             name,

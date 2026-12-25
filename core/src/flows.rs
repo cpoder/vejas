@@ -7,6 +7,7 @@ mod settle;
 pub(crate) use hold::*;
 pub(crate) use settle::*;
 use vejas_connector::hold::{self as holds, Ended, Holder, HoldNote, Place};
+use vejas_connector::Host as _;
 pub(crate) use vejas_connector::pull::Settled;
 
 /// Native VejasScript flow: NATS pull consumer + in-process interpreter.
@@ -112,7 +113,7 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
             let takes_envelope = prog.reads_var("envelope");
             // A flow whose emits set what a sink of this runtime has no place
             // for does not start (ADR-0043, point 3).
-            refuse_what_no_sink_carries(&prog, &root, &pkg_of_path(&handle.spec.path))?;
+            refuse_what_no_sink_carries(&prog, &root, &handle.spec.pkg)?;
             // the version (content hash of the effective source) this flow runs —
             // tags any message it dead-letters (ADR-0021).
             let flow_version: Arc<str> = versions::hash_content(&src).into();
@@ -251,6 +252,9 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                     // no message of this round is read yet
                     give_back_at_a_stop(None, &mut round, None);
                     break;
+                }
+                if let Some(why) = sub.refusal_news() {
+                    shown.trouble(&handle.spec.name, why.as_deref());
                 }
                 engine.refresh(SERVICES_FRESH); // pick up live service edits
                 let round_t0 = Instant::now();
@@ -912,7 +916,7 @@ pub(crate) fn refuse_what_no_sink_carries(prog: &vjs::Program, root: &Path, pkg:
 pub(crate) fn api_flow_refused(prog: &vjs::Program, root: &Path, path: &Path, version: &str) -> Result<(), String> {
     if cfg!(test) {
         // a test writes its project and asks at once
-        return refuse_what_no_sink_carries(prog, root, &pkg_of_path(path));
+        return refuse_what_no_sink_carries(prog, root, &pkg_of_path(root, path));
     }
     type Said = HashMap<(PathBuf, String), (Instant, Result<(), String>)>;
     static SAID: OnceLock<Mutex<Said>> = OnceLock::new();
@@ -923,7 +927,7 @@ pub(crate) fn api_flow_refused(prog: &vjs::Program, root: &Path, path: &Path, ve
             return verdict.clone();
         }
     }
-    let verdict = refuse_what_no_sink_carries(prog, root, &pkg_of_path(path));
+    let verdict = refuse_what_no_sink_carries(prog, root, &pkg_of_path(root, path));
     let mut said = said.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     said.retain(|_, (at, _)| at.elapsed() < Duration::from_secs(1));
     said.insert(key, (Instant::now(), verdict.clone()));

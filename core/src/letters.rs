@@ -562,7 +562,7 @@ pub(crate) fn golden_from_event(root: &Path, flow_unit: &str, seq: u64) -> Resul
     let file = vjs_files(root)
         .into_iter()
         .map(|(p, _)| p)
-        .find(|p| flow_proc_name(p) == flow_unit)
+        .find(|p| flow_proc_name(root, p) == flow_unit)
         .ok_or("flow not found for that unit")?;
     let rel = file
         .strip_prefix(root)

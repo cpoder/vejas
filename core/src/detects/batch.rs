@@ -117,7 +117,10 @@ pub(super) fn feed(
         silences.extend(at.silence_until(arrived, unit, program, outbox)?);
         #[cfg(feature = "test-faults")]
         faults::feed(&msg.data);
-        let fed = program.feed_json_at(event_type, &msg.data, hint, arrived);
+        let fed = match not_one_event(&msg.data) {
+            Some(what) => Err(varpulis_engine::Error::Event(what)),
+            None => program.feed_json_at(event_type, &msg.data, hint, arrived),
+        };
         guard.message.put_down();
         if panics > 0 {
             guard.passed(mark);
@@ -160,6 +163,25 @@ pub(super) fn feed(
     }
     settle(unit, alerted, silences, to_ack, round_t0, outbox)?;
     Ok(None)
+}
+
+/// Why a payload that is JSON and no object is not an event. The engine says
+/// it of a payload that is not JSON.
+fn not_one_event(data: &[u8]) -> Option<String> {
+    use serde_json::Value;
+    // an object, almost always: the engine alone decodes it
+    if data.iter().find(|byte| !byte.is_ascii_whitespace()) == Some(&b'{') {
+        return None;
+    }
+    let what = match serde_json::from_slice(data).ok()? {
+        Value::Array(items) => format!("an array of {}", items.len()),
+        Value::String(_) => "a text".into(),
+        Value::Number(_) => "a number".into(),
+        Value::Bool(_) => "a boolean".into(),
+        Value::Null => "null".into(),
+        Value::Object(_) => return None,
+    };
+    Some(format!("{what}: one message is one event"))
 }
 
 /// The last messages it wrote as dead letters for
@@ -564,4 +586,19 @@ fn settle(
         processed_at.elapsed().as_secs_f64(),
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn one_message_is_one_event() {
+        let said = |data: &str| super::not_one_event(data.as_bytes());
+        for (data, what) in [(r#"[{}, {}, {}]"#, "an array of 3"), ("\"failure\"", "a text"), (" 42", "a number"), ("true", "a boolean"), ("null", "null")] {
+            assert_eq!(said(data), Some(format!("{what}: one message is one event")), "{data}");
+        }
+        // an object, and what is not JSON, are the engine's to read
+        for data in [r#"{"a": 1}"#, "\n {}", "{", "plain words", ""] {
+            assert_eq!(said(data), None, "{data}");
+        }
+    }
 }

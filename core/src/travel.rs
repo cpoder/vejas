@@ -3,12 +3,12 @@
 use super::*;
 
 /// The supervised process name of a flow file (how the trace ring is keyed).
-pub(crate) fn flow_proc_name(path: &Path) -> String {
+pub(crate) fn flow_proc_name(root: &Path, path: &Path) -> String {
     let stem = path
         .file_stem()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_default();
-    let pkg = pkg_of_path(path);
+    let pkg = pkg_of_path(root, path);
     if pkg == "default" {
         format!("flow:{stem}")
     } else {
@@ -35,7 +35,7 @@ pub(crate) fn replay_literal(
     code_within("the patched flow", &patched)?;
     let before = effective.prog.clone()?;
     let after = vjs::parse(&patched)?;
-    let proc = flow_proc_name(&path);
+    let proc = flow_proc_name(root, &path);
     // Shadow-replay fuel (ADR-0018): prefer REAL persisted traffic hydrated from
     // JetStream (read-only, the bus untouched) so replay reflects history that
     // survived restarts and reaches past the 50-entry ring. Fall back to the
@@ -81,7 +81,7 @@ pub(crate) fn replay_literal(
             }
         }
     };
-    let pkg = pkg_of_path(&path);
+    let pkg = pkg_of_path(root, &path);
     let mut results = Vec::new();
     let (mut changed_count, mut not_recorded) = (0, 0);
     let scrub = record::shown();
@@ -171,8 +171,8 @@ pub(crate) fn time_travel(root: &Path, file: &str, candidate_src: &str, n: usize
     let (path, _) = flow_source(root, file, "time travel")?;
     // diff against the CURRENT EFFECTIVE version (the one that runs)
     let effective = versions::running(root, &path)?;
-    let unit = flow_proc_name(&path);
-    let pkg = pkg_of_path(&path);
+    let unit = flow_proc_name(root, &path);
+    let pkg = pkg_of_path(root, &path);
     let url = env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into());
     let stream = vejas_connector::names::here().stream.clone();
     let js = bus::connect(&url).map_err(|e| format!("NATS unreachable: {e}"))?.jetstream();

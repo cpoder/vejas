@@ -42,13 +42,7 @@ pub(crate) fn flow_file(root: &Path, rel: &str) -> Option<PathBuf> {
 /// Whether the package a path from the root lies in runs, as `scan_all`
 /// decides it (`package_enabled`). A path outside `packages/` is in none.
 pub(crate) fn package_runs(root: &Path, inner: &Path) -> bool {
-    let mut parts = inner.components();
-    match (parts.next(), parts.next()) {
-        (Some(first), Some(pkg)) if first.as_os_str() == "packages" => {
-            package_enabled(&root.join("packages").join(pkg.as_os_str()))
-        }
-        _ => true,
-    }
+    package_in(inner).is_none_or(|pkg| package_enabled(&root.join("packages").join(pkg)))
 }
 
 /// A unit's path from the root, `/` between its parts: the name an overlay's
@@ -204,7 +198,7 @@ fn promote_version(
     overlay_refusal(root, file)?;
     let rel = unit_rel(root, &path).ok_or("path not allowed")?;
     let baseline = fs::read_to_string(&path).map_err(|e| e.to_string())?;
-    let unit = flow_proc_name(&path);
+    let unit = flow_proc_name(root, &path);
     let url = env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into());
     let js = bus::connect(&url).map_err(|e| format!("NATS unreachable: {e}"))?.jetstream();
     let store = versions::open_store(&js)?;
@@ -325,7 +319,7 @@ pub(crate) fn record_promote(
     actor: &str,
 ) {
     let Some(path) = guard_path(root, file) else { return };
-    let unit = flow_proc_name(&path);
+    let unit = flow_proc_name(root, &path);
     let url = env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into());
     let Ok(bus) = bus::connect(&url) else {
         eprintln!(
@@ -358,7 +352,7 @@ pub(crate) fn rollback_literal(
     actor: &str,
 ) -> Result<Value, String> {
     let path = guard_path(root, file).ok_or("path not allowed")?;
-    let unit = flow_proc_name(&path);
+    let unit = flow_proc_name(root, &path);
     let url = env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into());
     let js = bus::connect(&url).map_err(|e| format!("NATS unreachable: {e}"))?.jetstream();
     let records = connectors::audit_recent(&js, &unit, 500)?;
@@ -437,15 +431,16 @@ pub(crate) fn holds_a_credential(root: &Path, rel: &str) -> bool {
 // ───────────────────────── file access guard ─────────────────────────
 
 pub(crate) fn guard_path(root: &Path, rel: &str) -> Option<PathBuf> {
-    if rel.contains("..") {
-        return None;
-    }
     let mut rel = rel.trim_start_matches("./");
     // The introspection endpoints emit paths as the runtime sees them, which
     // are absolute when VEJAS_ROOT is (e.g. /app in the container). The panel
     // round-trips those, so accept an absolute path IF it lives under root.
     if let Ok(stripped) = Path::new(rel).strip_prefix(root) {
         rel = stripped.to_str()?;
+    }
+    // of what is read under the root: the root itself may hold a `..`
+    if rel.contains("..") {
+        return None;
     }
     // the first component whole, and a file in it: `flows_old/a.vjs` or a
     // `services.json` at the root is in none of these
@@ -465,19 +460,38 @@ pub(crate) fn guard_path(root: &Path, rel: &str) -> Option<PathBuf> {
     // secrets file). So resolve symlinks and require the real target to stay under
     // the real root; reject anything that escapes. An existing path is
     // canonicalized whole (catches a symlinked FILE); a not-yet-existing path (a
-    // new file being written) has its PARENT canonicalized (catches a symlinked
-    // directory in the chain). We return the original `p` — callers only fs-read/
+    // new file being written) has the nearest folder that exists canonicalized
+    // (catches a symlinked directory in the chain). We return the original `p` — callers only fs-read/
     // write it — so no caller's path form changes; the check is the guard.
     let canon_root = root.canonicalize().ok()?;
-    let resolved = match p.canonicalize() {
-        Ok(c) => c,
-        Err(_) => p.parent()?.canonicalize().ok()?.join(p.file_name()?),
-    };
+    let there = p.ancestors().find(|part| part.symlink_metadata().is_ok())?;
+    let resolved = there.canonicalize().ok()?.join(p.strip_prefix(there).ok()?);
     if resolved.starts_with(&canon_root) {
         Some(p)
     } else {
         None
     }
+}
+
+/// Make the folder a new file goes in, when it is not there: `flows`,
+/// `services`, `connectors` or `detects`, of the root or of a package that is
+/// there, and no other folder. `path` is one `guard_path` gave.
+pub(crate) fn make_unit_dir(root: &Path, path: &Path) -> Result<(), String> {
+    const REFUSED: &str = "path not allowed";
+    let dir = path.parent().ok_or(REFUSED)?;
+    if dir.is_dir() {
+        return Ok(());
+    }
+    let inner = path.strip_prefix(root).map_err(|_| REFUSED)?;
+    if !["flows", "services", "connectors", "detects"].iter().any(|unit| in_unit_dir(inner, unit)) {
+        return Err(REFUSED.into());
+    }
+    // one level: a package that is not there is not made
+    fs::create_dir(dir).or_else(|e| match e.kind() {
+        std::io::ErrorKind::AlreadyExists => Ok(()),
+        std::io::ErrorKind::NotFound => Err(REFUSED.into()),
+        _ => Err(e.to_string()),
+    })
 }
 
 /// The largest detect unit `vejas_vpl_check` reads.

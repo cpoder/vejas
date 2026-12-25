@@ -1238,3 +1238,91 @@ fn a_forged_record_cannot_make_a_trace_view_slow_or_huge() {
     assert!(sources.given <= JOIN_CODE_MAX && given < 100 * JOIN_STEPS_MAX, "{given} {}", sources.given);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn a_projects_folder_may_be_under_a_folder_named_packages() {
+    let root = Path::new("/w/packages/shop");
+    let pkg = |path: &str| pkg_of_path(root, Path::new(path));
+    assert_eq!(pkg("/w/packages/shop/flows/a.vjs"), "default");
+    assert_eq!(pkg("/w/packages/shop/packages/acme/flows/a.vjs"), "acme");
+    assert_eq!(pkg("packages/acme/services/a.vjs"), "acme");
+    assert_eq!(pkg("flows/a.vjs"), "default");
+    assert_eq!(pkg("/elsewhere/packages/acme/flows/a.vjs"), "default");
+}
+
+#[test]
+fn one_function_reads_the_package_in_a_path() {
+    fn sources(dir: &Path, out: &mut Vec<PathBuf>) {
+        for entry in fs::read_dir(dir).unwrap().flatten() {
+            let path = entry.path();
+            match path.is_dir() {
+                true if path.ends_with("tests") => {}
+                true => sources(&path, out),
+                false => out.push(path),
+            }
+        }
+    }
+    let mut files = Vec::new();
+    sources(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut files);
+    for file in files.iter().filter(|file| file.extension().is_some_and(|e| e == "rs")) {
+        let src = fs::read_to_string(file).unwrap();
+        for reader in ["split", "find", "contains", "starts_with", "strip_prefix"] {
+            let call = format!("{reader}(\"packages");
+            assert!(!src.contains(&call), "{} reads a package with {call}", file.display());
+        }
+    }
+}
+
+#[test]
+fn a_path_the_runtime_shows_is_one_it_takes_back() {
+    for (written, clean) in [("./my-root", "my-root"), ("my-root/", "my-root"), ("./a/./b", "a/b"), (".", "."), ("./", "."), ("/app/.", "/app"), ("../p", "../p")] {
+        assert_eq!(clean_root(written), PathBuf::from(clean), "{written}");
+    }
+    // relative roots are read from the folder the test runs in
+    let held = format!("target/roots-{}", std::process::id());
+    fs::create_dir_all(format!("{held}/my-root/flows")).unwrap();
+    let absolute = std::env::current_dir().unwrap().join(&held).join("my-root");
+    let roots = [format!("./{held}/my-root"), format!("{held}/my-root"), absolute.display().to_string(), format!("{held}/../{}/my-root", &held[7..]), ".".into()];
+    for written in roots {
+        let root = clean_root(&written);
+        let shown = root.join("flows/price.vjs");
+        let taken = guard_path(&root, shown.to_str().unwrap());
+        assert_eq!(taken, Some(shown), "{written}");
+        assert!(guard_path(&root, "flows/../secrets.json").is_none(), "{written}");
+    }
+    fs::remove_dir_all(held).unwrap();
+}
+
+#[test]
+fn a_first_file_makes_its_folder_and_no_other() {
+    let root = std::env::temp_dir().join(format!("vejas-unit-dirs-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(root.join("packages/p")).unwrap();
+    let write = |rel: &str| guard_path(&root, rel).ok_or_else(|| "path not allowed".to_string()).and_then(|path| make_unit_dir(&root, &path));
+    for made in ["connectors/beat.vjs", "services/tag.vjs", "packages/p/flows/a.vjs"] {
+        assert_eq!(write(made), Ok(()), "{made}");
+        assert!(root.join(made).parent().unwrap().is_dir(), "{made}");
+    }
+    for refused in ["packages/q/flows/a.vjs", "flows/sub/a.vjs", "packages/p/other/a.vjs", "packages/a.vjs/b.vjs"] {
+        assert!(write(refused).is_err(), "{refused}");
+    }
+    assert!(!root.join("packages/q").exists() && !root.join("flows").exists());
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(std::env::temp_dir(), root.join("flows")).unwrap();
+        assert!(guard_path(&root, "flows/a.vjs").is_none(), "a folder outside the root");
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_stream_with_a_to_and_no_emit_gives_what_it_passes_on_once() {
+    let source = "connector Bus = nats (\n    url: \"x\"\n)\n\nevent Order:\n    id: int\n\n\
+        stream Big = Order\n    .from(Bus, topic: \"vx.orders\")\n    .emit(id: id)\n\n\
+        stream Out = Big\n    .to(Bus, topic: \"vx.two\")\n";
+    let mut program = compile_detect(source).unwrap();
+    let emits = program.feed_json("Order", br#"{"id": 1}"#).unwrap();
+    let mut subjects: Vec<String> = emits.iter().map(|emit| emit_subject(emit, "vx", "two")).collect();
+    subjects.sort();
+    assert_eq!(subjects, ["vx.detect.two.Big", "vx.two"]);
+}

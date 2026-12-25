@@ -718,6 +718,9 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
                     return respond(request, 422, e, "text/plain");
                 }
             }
+            if let Err(e) = make_unit_dir(&root, &p) {
+                return respond(request, 400, e, "text/plain");
+            }
             if let Err(e) = fs::write(&p, content) {
                 return respond(request, 500, e.to_string(), "text/plain");
             }
@@ -754,7 +757,8 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
             else {
                 return respond(request, 400, "need file+content".into(), "text/plain");
             };
-            let Some(p) = guard_path(&root, file) else {
+            // a fixture goes beside a file: no folder of the file's is made
+            let Some(p) = guard_path(&root, file).filter(|p| p.parent().is_some_and(Path::is_dir)) else {
                 return respond(request, 400, "path not allowed".into(), "text/plain");
             };
             if serde_json::from_str::<Value>(content).is_err() {

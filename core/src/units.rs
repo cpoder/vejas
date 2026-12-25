@@ -4,6 +4,7 @@ use vejas_connector::hold::{Acts, Held};
 use vejas_connector::{HopEvent, Host};
 
 use super::*;
+use std::path::Component;
 
 #[derive(Clone, PartialEq)]
 pub(crate) enum Kind {
@@ -465,15 +466,33 @@ pub(crate) fn sleep_unless_stopped(handle: &Handle, pause: Duration) {
 }
 
 /// The root of the project the process works on: VEJAS_ROOT, else the current
-/// folder.
+/// folder. Cleaned, so that each path the runtime shows under it is one that
+/// `guard_path` takes back.
 pub(crate) fn vejas_root() -> PathBuf {
-    PathBuf::from(env::var("VEJAS_ROOT").unwrap_or_else(|_| ".".into()))
+    clean_root(&env::var("VEJAS_ROOT").unwrap_or_else(|_| ".".into()))
 }
 
-/// The project a script is in: the folder that holds its `flows/` or
-/// `services/`, or the `packages/` its package is in; else [`vejas_root`].
+/// `root` without its `.` parts: `./my-root/` is `my-root`, and nothing is `.`.
+pub(crate) fn clean_root(root: &str) -> PathBuf {
+    let root: PathBuf = Path::new(root).components().filter(|part| *part != Component::CurDir).collect();
+    if root.as_os_str().is_empty() {
+        return PathBuf::from(".");
+    }
+    root
+}
+
+/// The project a script is in: [`vejas_root`] when it lies in it as a unit's
+/// file does; else the folder that holds its `flows/` or `services/`, or the
+/// `packages/` its package is in; else [`vejas_root`].
 pub(crate) fn project_of(path: &Path) -> PathBuf {
     let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    // a root may itself be in a folder named `packages`
+    if let Ok(root) = vejas_root().canonicalize() {
+        let in_root = |dir| path.strip_prefix(&root).is_ok_and(|inner| in_unit_dir(inner, dir));
+        if in_root("flows") || in_root("services") {
+            return root;
+        }
+    }
     let scripts = path
         .ancestors()
         .skip(1)
@@ -489,14 +508,30 @@ pub(crate) fn project_of(path: &Path) -> PathBuf {
     }
 }
 
-pub(crate) fn pkg_of_path(path: &Path) -> String {
-    let s = path.display().to_string();
-    if let Some(rest) = s.split("packages/").nth(1) {
-        if let Some(pkg) = rest.split('/').next() {
-            return pkg.to_string();
+/// The package of a file of the project at `root`: `<pkg>` when its path from
+/// the root is `packages/<pkg>/…`, else `default`. A relative path that is not
+/// written under the root is read as one from it.
+pub(crate) fn pkg_of_path(root: &Path, path: &Path) -> String {
+    let resolved;
+    let inner = match path.strip_prefix(root) {
+        Ok(inner) => inner,
+        Err(_) => {
+            let under = path.canonicalize().ok().zip(root.canonicalize().ok());
+            resolved = under.and_then(|(path, root)| path.strip_prefix(root).ok().map(Path::to_path_buf));
+            resolved.as_deref().unwrap_or(path)
         }
+    };
+    package_in(inner).map_or_else(|| "default".to_string(), |pkg| pkg.to_string_lossy().into_owned())
+}
+
+/// The package a path from the project's root lies in: the one reader of
+/// `packages/<pkg>/` in a path.
+pub(crate) fn package_in(inner: &Path) -> Option<&std::ffi::OsStr> {
+    let mut parts = inner.components().filter(|part| *part != Component::CurDir);
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some(Component::Normal(first)), Some(Component::Normal(pkg)), Some(_)) if first == "packages" => Some(pkg),
+        _ => None,
     }
-    "default".to_string()
 }
 
 /// Run one supervised attempt with its panics caught. Each unit's supervisor is

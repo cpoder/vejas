@@ -132,12 +132,19 @@ struct Link {
     inbox: String,
     next_id: AtomicU64,
     waiting: Arc<Waiting>,
-    /// What the server said it refuses this user: its permissions errors.
-    refusals: Arc<Mutex<Vec<String>>>,
+    /// What the server said it refuses this user: its permissions errors,
+    /// each with when it last said so.
+    refusals: Arc<Refusals>,
     /// The task that hears the inbox. Its subscription holds the connection
     /// open: it ends with the link.
     hearing: tokio::task::JoinHandle<()>,
 }
+
+type Refusals = Mutex<Vec<(String, Instant)>>;
+
+/// How long a refused pull is taken to stand with no word of it: a puller
+/// sends its next one at the latest after [`PULL_LOST`].
+const REFUSAL_STANDS: Duration = Duration::from_secs(35);
 
 /// Who waits for which number of a link's inbox.
 type Waiting = Mutex<HashMap<u64, oneshot::Sender<()>>>;
@@ -152,7 +159,7 @@ impl Drop for Link {
 
 impl Link {
     async fn open(servers: Vec<ServerAddr>) -> Result<Arc<Link>, String> {
-        let refusals: Arc<Mutex<Vec<String>>> = Arc::default();
+        let refusals: Arc<Refusals> = Arc::default();
         let heard_refused = refusals.clone();
         let client = with_url_credentials(ConnectOptions::new(), &servers)
             .name("vejas-runtime")
@@ -165,11 +172,13 @@ impl Link {
                         other => {
                             let said = other.to_string();
                             eprintln!("[bus] {said}");
-                            // one of each, and only those `consumer_names` asks about
-                            if said.contains("CONSUMER.NAMES.") {
+                            // one of each, and only those `consumer_names` asks
+                            // about, and the pulls
+                            if said.contains("CONSUMER.NAMES.") || said.contains("CONSUMER.MSG.NEXT.") {
                                 let mut all = refusals.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                                if !all.contains(&said) {
-                                    all.push(said);
+                                match all.iter_mut().find(|(before, _)| *before == said) {
+                                    Some((_, at)) => *at = Instant::now(),
+                                    None => all.push((said, Instant::now())),
                                 }
                             }
                         }
@@ -211,9 +220,20 @@ impl Link {
 
     /// Whether the server said that this user may not publish on `subject`.
     fn refused(&self, subject: &str) -> bool {
+        self.refusal(subject).is_some()
+    }
+
+    /// The server's words for it, and when it last said them.
+    fn refusal(&self, subject: &str) -> Option<(String, Instant)> {
         let quoted = format!("\"{subject}\"");
         let all = self.refusals.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        all.iter().any(|said| said.contains("Publish") && said.contains(&quoted))
+        all.iter().find(|(said, _)| said.contains("Publish") && said.contains(&quoted)).cloned()
+    }
+
+    fn forget_refusal(&self, subject: &str) {
+        let quoted = format!("\"{subject}\"");
+        let mut all = self.refusals.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        all.retain(|(said, _)| !said.contains(&quoted));
     }
 
     fn up(&self) -> bool {
@@ -1651,6 +1671,8 @@ pub struct Puller {
     /// Set when a round learned that the consumer is gone: every round after
     /// it fails, and the supervisor's attempt starts over from the top.
     fault: RefCell<Option<String>>,
+    /// What [`Puller::refusal_news`] said last.
+    refusal: RefCell<Option<String>>,
     /// The last request, and the number of the last one known to be over.
     asked: Cell<Asked>,
     ended: Cell<u64>,
@@ -1762,6 +1784,17 @@ impl Puller {
             over: Instant::now() + PULL_LOST,
         });
         Ok(Round { puller: self, number, at, taken: 0, batch, wait_most, sent: on.is_some() })
+    }
+
+    /// Why no message comes, when the server refuses this user the pulls:
+    /// each time that changes, its words, then None once it takes them again.
+    pub fn refusal_news(&self) -> Option<Option<String>> {
+        let now = self.link.refusal(&self.next).filter(|(_, at)| at.elapsed() < REFUSAL_STANDS).map(|(said, _)| said);
+        if *self.refusal.borrow() == now {
+            return None;
+        }
+        self.refusal.replace(now.clone());
+        Some(now)
     }
 
     /// Why the consumer is not there any more, once a round learned it: a
@@ -1881,6 +1914,10 @@ impl Iterator for Round<'_> {
             let asked = puller.asked.get();
             match classify(&message) {
                 Pulled::Message => {
+                    // a pull the server took: a refusal of before is over
+                    if puller.refusal.borrow().is_some() {
+                        puller.link.forget_refusal(&puller.next);
+                    }
                     self.taken += 1;
                     if asked.number == self.number {
                         puller.asked.set(Asked { left: asked.left.saturating_sub(1), ..asked });
@@ -3043,6 +3080,7 @@ impl JetStream {
             stream: stream.to_string(),
             consumer: consumer.to_string(),
             fault: RefCell::new(None),
+            refusal: RefCell::new(None),
             asked: Cell::new(Asked { number: 0, at: Moment::now(), left: 0, epoch: 0, over: Instant::now() }),
             ended: Cell::new(0),
             link: shared.link.clone(),

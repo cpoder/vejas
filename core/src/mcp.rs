@@ -60,7 +60,7 @@ pub(crate) fn tools_in(root: &Path, read: impl Fn(&Path) -> Result<Arc<versions:
 /// with, when it has some.
 pub(crate) fn warned(mut answer: Value, root: &Path, file: &str, src: &str) -> Value {
     if let Ok(prog) = vjs::parse(src) {
-        let mut engine = vjs::Engine::shadow(root.to_path_buf(), pkg_of_path(Path::new(file)));
+        let mut engine = vjs::Engine::shadow(root.to_path_buf(), pkg_of_path(root, Path::new(file)));
         let warnings = [engine.kept_constants(&prog), prog.warnings].concat();
         if !warnings.is_empty() {
             answer["warnings"] = json!(warnings);
@@ -257,6 +257,7 @@ pub(crate) fn mcp_call(root: &Path, registry: &Registry, name: &str, args: &Valu
             } else {
                 return Err("only .vjs or .json files".into());
             }
+            make_unit_dir(root, &path)?;
             fs::write(&path, content).map_err(|e| e.to_string())?;
             let (_, started, stopped) = reload(registry, root);
             let answer = json!({"ok": true, "started": started, "stopped": stopped});

@@ -160,6 +160,73 @@ machine it connected to: one alert, on `vx.alerts.lateral`.
   tell them apart with `.where()`. Of two `.from()`s of one type, one whose
   subject covers the other's is read alone; two that overlap with neither
   covering the other are refused too.
+- **What an alert holds.** An alert is one JSON object: `event_type`, the
+  name of the stream that raised it, `timestamp`, and the fields of its
+  `.emit()`. Since the payload's `event_type` wins over the type a `.from()`
+  declares, a rule on another rule's alerts declares `event <that stream's
+  name>`:
+
+  ```vpl
+  # detects/failures.vpl
+  connector Bus = nats (
+      url: "ignored: the bus is NATS_URL"
+  )
+
+  event Auth:
+      host: str
+      status: str
+
+  stream Logons = Auth
+      .from(Bus, topic: "vx.auth")
+
+  stream Failed = Auth
+      .where(status == "failure")
+      .emit(rule: "failed", host: host)
+      .to(Bus, topic: "vx.alerts.failed")
+  ```
+
+  ```vpl
+  # detects/pages.vpl
+  connector Bus = nats (
+      url: "ignored: the bus is NATS_URL"
+  )
+
+  event Failed:
+      host: str
+
+  stream Alerts = Failed
+      .from(Bus, topic: "vx.alerts.failed")
+
+  stream Page = Failed as a
+      -> Failed where host == a.host as b
+      .within(10m)
+      .emit(rule: "page", host: a.host)
+      .to(Bus, topic: "vx.pages")
+  ```
+
+  The same holds for a source whose events carry an `event_type` of their
+  own, as Suricata's do (`"alert"`, `"dns"`): the rule declares each by that
+  name.
+
+  ```vpl
+  # detects/ids.vpl
+  connector Bus = nats (
+      url: "ignored: the bus is NATS_URL"
+  )
+
+  event alert:
+      src_ip: str
+
+  stream Eves = alert
+      .from(Bus, topic: "vx.suricata")
+
+  stream Ids = alert
+      .where(src_ip == "10.0.0.9")
+      .emit(rule: "ids", src: src_ip)
+      .to(Bus, topic: "vx.ids")
+  ```
+- **A `.to()` without an `.emit()`** sends to its subject, once, what its
+  stream passes on.
 - **Emission before acknowledgement.** An `.emit()` goes to the subject its
   stream's `.to(...)` names, or to `<root>.detect.<unit>.<stream>` without
   one (`<root>.detect.<package>.<unit>.<stream>` for a rule of a package),
@@ -168,7 +235,20 @@ machine it connected to: one alert, on `vx.alerts.lateral`.
   re-delivers, it never loses an alert. The emits of one event leave together
   or not at all: one the server refuses, over its limit, fails the event, and
   the others go back out with it.
-- **Poison.** A payload that is not JSON, or an event the engine refuses
+- **One message is one event**, a JSON object. An array, a text, a number,
+  a boolean or `null` is a dead letter at once, which says for instance
+  `an array of 3: one message is one event`. For a source that sends its
+  events in batches, a flow takes each batch apart, one `emit` an event, and
+  each emit has an id of its own, so a batch that comes again is stored once:
+
+  ```vjs
+  # flow: one_event_each
+  source "vx.forwarder"
+  for item in event:
+      emit "vx.sysmon.proc", item
+  end
+  ```
+- **Poison.** A payload that is not one event, or an event the engine refuses
   with an error, is parked in the DLQ at once
   ([ADR-0015](../../../adr/0015-dead-letter-queue.md)). So is an event whose
   emit the server refuses. A message the engine fails on without an error
@@ -179,6 +259,10 @@ machine it connected to: one alert, on `vx.alerts.lateral`.
   fields. It cuts the rest, and counts the event in `inputs_cut`: the trace
   shows the event as it came, and an emit that copies a cut field carries the
   cut value.
+- **A bus that refuses the requests.** A NATS user that may not publish
+  `$JS.API.CONSUMER.MSG.NEXT.<stream>.<consumer>` gets no message. The unit
+  stays `running`, and its `last_error` gives the server's words until a
+  message comes. The same is said of a flow and of a sink.
 - **The connector declaration.** VPL binds sources and sinks to a named
   connector; Vejas ignores its `url` — the bus is `NATS_URL`, there is one.
 

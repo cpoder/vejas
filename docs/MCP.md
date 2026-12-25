@@ -90,7 +90,7 @@ driver "http-in"
 PORT = 8787
 ```
 
-Write one with `vejas_write_flow` (any `.vjs` path), tune its config with
+Write one with `vejas_write_flow` (any `.vjs` path: the first file of\n`flows/`, `services/` or `connectors/`, at the root or in a package that is\nthere, makes the folder), tune its config with
 `vejas_set_literal`, and it hot-starts on reload — same tools as flows.
 
 Or describe it: `vejas_new_connector` asks the agent to pick a driver, write the
