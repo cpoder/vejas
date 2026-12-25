@@ -38,7 +38,7 @@ pub(crate) enum End {
 }
 
 /// What the mark says from then on.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Mark {
     Same,
     Gone,
@@ -134,19 +134,35 @@ impl<'a> Runs<'a> {
     }
 
     /// Once its delivery ended: false when the bucket did not take the word.
+    /// Nothing waits for a mark that goes, nor for that of a first run that
+    /// failed, once the bucket is open: the message comes back after its ack
+    /// wait or its service's delay, and a flow that fails on every message
+    /// keeps its pace. The other marks are written before the bus has the
+    /// message back.
     pub(crate) fn ended(&self, msg: &bus::Message, runs: i64, end: End) -> bool {
         let mark = after(delivered(msg), runs, end);
         let Some(key) = (mark != Mark::Same).then(|| self.key_of(msg)).flatten() else { return true };
-        match mark {
-            Mark::Says(runs) => self.number(&key, Number::Set(runs.max(0) as u64)).is_some(),
-            // a mark that stays ends with its age: nothing waits for this one
-            _ => {
-                if let Some(kv) = self.kept.borrow().as_ref() {
+        let first = delivered(msg) < 2;
+        match (mark, self.kept.borrow().as_ref()) {
+            (Mark::Says(runs), Some(kv)) if first => {
+                kv.send(runs.to_string().as_bytes(), KvWrite::Put(key), |written, _| {
+                    if let Err(e) = written {
+                        eprintln!("[vejas] the runs of a message are not counted: {e}");
+                    }
+                });
+                return true;
+            }
+            // a mark that stays ends with its age
+            (Mark::Gone, kept) => {
+                if let Some(kv) = kept {
                     kv.send(b"", KvWrite::Delete(key), |_, _| {});
                 }
-                true
+                return true;
             }
+            _ => {}
         }
+        let Mark::Says(runs) = mark else { return true };
+        self.number(&key, Number::Set(runs.max(0) as u64)).is_some()
     }
 
     /// The marks of messages that were acked go. Only a message that ran
