@@ -179,6 +179,8 @@ jobs:
 
       - name: A whole workspace is checked before it runs, with no bus (e2e/check-workspace.sh)
         run: e2e/check-workspace.sh
+      - name: The panel keeps what a value was (e2e/panel-values.sh)
+        run: e2e/panel-values.sh
 
       - name: Install NATS (CLI)
         env:

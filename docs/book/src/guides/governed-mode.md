@@ -182,7 +182,9 @@ proxy in front that lets the agent's network reach `/mcp` alone.
    lists the queue. A proposal takes at most 512 KiB of JSON, its evidence
    included, and at most `VEJAS_PROPOSALS_PENDING_MAX` proposals (20 by
    default) wait at once: past either, or when the queue keeps too little
-   room for the decisions, it is refused with the reason.
+   room for the decisions, it is refused with the reason. A person proposes
+   too: in the panel, **Propose this change** sends a literal to the same
+   queue (`POST /proposals`, with `VEJAS_TOKEN`), and it waits like any other.
 2. **Human decides** — in the panel's **To review** page, or
    `POST /proposals/{id}/approve|reject` with the `X-Approval-Token`
    header, which is enough on its own even when `VEJAS_TOKEN` is set. The page

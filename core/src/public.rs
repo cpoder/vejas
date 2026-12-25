@@ -178,7 +178,7 @@ mod tests {
         for path in ["/mcp", "/metrics", "/secrets", "/preview", "/fixture", "/proposals", "/api/x", "/api/openapi.json", "/surface/canary", "/panel/", "/x"] {
             assert!(!allows(true, path), "{path}");
         }
-        for path in ["/mcp", "/reload", "/dlq/replay", "/file/set", "/hold/release"] {
+        for path in ["/mcp", "/reload", "/dlq/replay", "/file/set", "/hold/release", "/proposals"] {
             assert!(!allows(false, path), "{path}");
         }
     }
