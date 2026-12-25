@@ -110,7 +110,7 @@ use link::{Address, Link};
 use sink::{Outgoing, Publisher, FIRST_PAUSE, MAX_PAUSE, SHORT};
 
 use amiquip::{
-    AmqpProperties, AmqpValue, Channel, Consumer, ConsumerMessage, ConsumerOptions, FieldTable, QueueDeclareOptions,
+    AmqpProperties, AmqpValue, Channel, Consumer, ConsumerMessage, ConsumerOptions, FieldTable,
 };
 use crossbeam_channel::RecvTimeoutError;
 
@@ -158,6 +158,8 @@ fn env(k: &str) -> Option<String> {
 fn env_or(k: &str, d: &str) -> String {
     env(k).unwrap_or_else(|| d.to_string())
 }
+/// The messages a source takes from its queue before it acks them.
+const PREFETCH: u16 = 64;
 /// A connection that lasted this long is opened again from the first pause.
 const STEADY: Duration = Duration::from_secs(60);
 
@@ -177,13 +179,11 @@ pub struct InMsg {
 /// Source seam — consume with manual ack. The loop acks a message only after the
 /// bus confirms it, so a crash in between redelivers (at-least-once). Abstracted so
 /// the ordering can be tested against a fake without a live broker. An error is a
-/// lost channel or connection: the bridge opens them again, and the broker
-/// delivers again what was not acked.
+/// lost channel or connection: the bridge opens them again, and the broker puts
+/// back what was not acked, where it was.
 pub trait AmqpSource {
     fn recv(&mut self, wait: Duration) -> Result<Option<InMsg>, String>;
     fn ack(&mut self, tag: u64) -> Result<(), String>;
-    /// Back to the queue (`basic.nack`, requeue): it comes again.
-    fn nack(&mut self, tag: u64) -> Result<(), String>;
     /// Back to the broker for good (`basic.reject`, no requeue): to the
     /// queue's dead-letter exchange if it has one, and gone otherwise.
     fn reject(&mut self, tag: u64) -> Result<(), String>;
@@ -532,6 +532,10 @@ struct Tally {
     said: Vec<Note>,
     /// The names of the headers a source left in AMQP.
     left: Vec<String>,
+    /// The messages a source stored or wrote a letter of.
+    done: u64,
+    /// The connections lost in a row with none of them.
+    lost: u32,
     /// The dead letters a source wrote.
     dead: u64,
     /// A source's copies the stream dropped for a duplicate.
@@ -542,7 +546,24 @@ struct Tally {
 /// outside, and could be a new one with each message.
 const NAMES_SAID: usize = 32;
 
+/// After this many connections lost in a row without one message stored, the
+/// line says that the queue may be stuck.
+const STUCK: u32 = 5;
+
 impl Tally {
+    /// The line of a lost connection, which stored something or not: `why`, and
+    /// after [`STUCK`] that stored nothing, what may be in the way.
+    fn lost(&mut self, why: String, stored: bool, queue: &str) -> String {
+        self.lost = if stored { 0 } else { self.lost.saturating_add(1) };
+        if self.lost < STUCK {
+            return why;
+        }
+        format!(
+            "{why}; the connection was lost {} times in a row without one message stored from the queue {queue:?}: its first message may be one that the client cannot read",
+            self.lost
+        )
+    }
+
     /// A header of a message from `queue` that stays in AMQP, said once.
     fn leave(&mut self, name: &str, queue: &str) {
         if self.left.len() < NAMES_SAID && !self.left.iter().any(|said| said == name) {
@@ -583,8 +604,9 @@ struct SourceSettings {
 /// Read messages from AMQP into the bus until asked to stop. A message is acked
 /// once the stream stored it. One the bus can never store is a dead letter
 /// without its body, and goes back to the broker without a requeue. One the
-/// bus may take later goes back to the queue after a pause, which `pause_for`
-/// takes, doubled each time, so that the loop never spins on it.
+/// bus may take later stays in hand, so that nothing behind it goes before it:
+/// it is tried again after a pause, which `pause_for` takes, doubled each time.
+/// At a stop it is not acked, and the broker puts it back where it was.
 fn run_source(
     src: &mut dyn AmqpSource,
     bus: &dyn SourceBus,
@@ -596,60 +618,74 @@ fn run_source(
     let mut pause = FIRST_PAUSE;
     while alive() {
         let Some(msg) = src.recv(source.wait).map_err(Stop::Lost)? else { continue };
-        let why = match store(bus, source, &msg, tally) {
-            Ok(stored) => {
-                pause = FIRST_PAUSE;
-                if stored.duplicate {
-                    tally.duplicates += 1;
-                    eprintln!(
-                        "[vejas-amqp] a copy of {} is not stored: the stream holds that id already ({} duplicate{} so far)",
-                        msg.envelope.id.as_deref().unwrap_or("?"),
-                        tally.duplicates,
-                        if tally.duplicates == 1 { "" } else { "s" }
-                    );
-                }
-                src.ack(msg.tag).map_err(Stop::Lost)?; // bus durable → ack the broker
-                continue;
+        while let Some(why) = hand_over(src, bus, source, &msg, tally)? {
+            eprintln!(
+                "[vejas-amqp] a message from {} is not stored: {why}; it stays in hand, nothing behind it goes before it, and it is tried again in {:.1}s",
+                source.queue,
+                pause.as_secs_f32()
+            );
+            pause_for(pause);
+            pause = (pause * 2).min(MAX_PAUSE);
+            if !alive() {
+                return Ok(());
             }
-            Err(refused) if refused.lasting => {
-                let size = msg.body.len();
-                let mut from = vec![("queue", source.queue.as_str())];
-                if let Some(id) = msg.message_id.as_deref() {
-                    from.push(("message_id", id));
-                }
-                match bus.park(&source.unit, &source.subject, &refused.error, size, &from) {
-                    Ok(()) => {
-                        // the letter first, as a sink acks a message once its letter is stored
-                        src.reject(msg.tag).map_err(Stop::Lost)?;
-                        tally.dead += 1;
-                        // quoted: it comes from outside, and a line break must not forge a log line
-                        let id = msg.message_id.as_deref().map(|id| format!(", message_id {id:?}")).unwrap_or_default();
-                        eprintln!(
-                            "[vejas-amqp] a message from {} ({size} bytes{id}) can never be stored on the bus: {refused}; it went back to the broker without a requeue, to the queue's dead-letter exchange if it has one, and is a dead letter of {} without its body ({} dead letter{} so far)",
-                            source.queue,
-                            source.unit,
-                            tally.dead,
-                            if tally.dead == 1 { "" } else { "s" }
-                        );
-                        continue;
-                    }
-                    Err(e) => {
-                        format!("it can never be stored on the bus ({refused}), and its dead letter failed ({e})")
-                    }
-                }
-            }
-            Err(refused) => format!("the bus did not take it ({refused})"),
-        };
-        eprintln!(
-            "[vejas-amqp] a message from {} is not stored: {why}; it goes back to the queue, and comes again in {:.1}s",
-            source.queue,
-            pause.as_secs_f32()
-        );
-        pause_for(pause);
-        pause = (pause * 2).min(MAX_PAUSE);
-        src.nack(msg.tag).map_err(Stop::Lost)?;
+        }
+        pause = FIRST_PAUSE;
     }
     Ok(())
+}
+
+/// Store `msg` and ack it, or write its dead letter and give it back for good.
+/// Some says why neither could be done for now.
+fn hand_over(
+    src: &mut dyn AmqpSource,
+    bus: &dyn SourceBus,
+    source: &SourceSettings,
+    msg: &InMsg,
+    tally: &mut Tally,
+) -> Result<Option<String>, Stop> {
+    let refused = match store(bus, source, msg, tally) {
+        Ok(stored) => {
+            if stored.duplicate {
+                tally.duplicates += 1;
+                eprintln!(
+                    "[vejas-amqp] a copy of {} is not stored: the stream holds that id already ({} duplicate{} so far)",
+                    msg.envelope.id.as_deref().unwrap_or("?"),
+                    tally.duplicates,
+                    if tally.duplicates == 1 { "" } else { "s" }
+                );
+            }
+            src.ack(msg.tag).map_err(Stop::Lost)?; // bus durable → ack the broker
+            tally.done += 1;
+            return Ok(None);
+        }
+        Err(refused) => refused,
+    };
+    if !refused.lasting {
+        return Ok(Some(format!("the bus did not take it ({refused})")));
+    }
+    let size = msg.body.len();
+    let mut from = vec![("queue", source.queue.as_str())];
+    if let Some(id) = msg.message_id.as_deref() {
+        from.push(("message_id", id));
+    }
+    if let Err(e) = bus.park(&source.unit, &source.subject, &refused.error, size, &from) {
+        return Ok(Some(format!("it can never be stored on the bus ({refused}), and its dead letter failed ({e})")));
+    }
+    // the letter first, as a sink acks a message once its letter is stored
+    src.reject(msg.tag).map_err(Stop::Lost)?;
+    tally.done += 1;
+    tally.dead += 1;
+    // quoted: it comes from outside, and a line break must not forge a log line
+    let id = msg.message_id.as_deref().map(|id| format!(", message_id {id:?}")).unwrap_or_default();
+    eprintln!(
+        "[vejas-amqp] a message from {} ({size} bytes{id}) can never be stored on the bus: {refused}; it went back to the broker without a requeue, to the queue's dead-letter exchange if it has one, and is a dead letter of {} without its body ({} dead letter{} so far)",
+        source.queue,
+        source.unit,
+        tally.dead,
+        if tally.dead == 1 { "" } else { "s" }
+    );
+    Ok(None)
 }
 
 /// Store a message on the bus, with what of its envelope fits
@@ -729,12 +765,6 @@ impl AmqpSource for AmqpConsumer<'_> {
         }
         Ok(())
     }
-    fn nack(&mut self, tag: u64) -> Result<(), String> {
-        if let Some(d) = self.pending.remove(&tag) {
-            self.consumer.nack(d, true).map_err(|e| e.to_string())?; // requeue
-        }
-        Ok(())
-    }
     fn reject(&mut self, tag: u64) -> Result<(), String> {
         if let Some(d) = self.pending.remove(&tag) {
             self.consumer.reject(d, false).map_err(|e| e.to_string())?; // no requeue
@@ -801,6 +831,9 @@ fn main() {
         Some(s) => s,
         None => refuse("VEJAS_AMQP_SUBJECT required"),
     };
+    if !sink && queue.is_empty() {
+        refuse("VEJAS_AMQP_QUEUE is required: the queue the source reads, which its owner makes");
+    }
     let check = if sink { vejas_connector::subject::reads } else { vejas_connector::subject::own };
     if let Err(e) = check(vejas_connector::subject::root(), &subject) {
         refuse(&format!("VEJAS_AMQP_SUBJECT {e}"));
@@ -864,11 +897,24 @@ fn source_mode(
     // cluster (VEJAS_CLUSTER=1) it never does, and stands by until the bucket
     // opens.
     let mut tally = Tally::default();
+    // whether this source has run, or has stood by: a broker that cannot be
+    // reached then does not end it
+    let mut started = false;
+    let queue = source.queue.clone();
+    let ready = move |channel: &Channel| ready_to_read(channel, &queue);
+    let mut session = |channel: &Channel, alive: &dyn Fn() -> bool| {
+        let done = tally.done;
+        run_source_amqp(channel, js, source, &mut tally, alive).map_err(|stop| match stop {
+            Stop::Lost(why) => Stop::Lost(tally.lost(why, tally.done > done, &source.queue)),
+            open => open,
+        })
+    };
     if competing {
-        return keep_open(address, url, &alive, |channel| run_source_amqp(channel, js, source, &mut tally, &alive));
+        return keep_open(address, url, &alive, &mut started, &ready, |channel| session(channel, &alive));
     }
     let (key, former) = lease_keys(&source.queue, &source.unit, url);
     loop {
+        let asked = Instant::now();
         let held = match lease::stand_by_after(js, &key, &former, "vejas-amqp", alive) {
             Some(lease::Singleton::Leased(held)) => Some(held),
             Some(lease::Singleton::Unleased) => None,
@@ -877,14 +923,30 @@ fn source_mode(
                 return Ok(());
             }
         };
+        // another held the lease: this one takes over from a source that ran
+        started |= asked.elapsed() >= STOOD_BY;
         let source_alive = || alive() && held.as_ref().is_none_or(|l| !l.lost());
-        keep_open(address, url, &source_alive, |channel| run_source_amqp(channel, js, source, &mut tally, &source_alive))?;
+        keep_open(address, url, &source_alive, &mut started, &ready, |channel| session(channel, &source_alive))?;
         if !alive() || held.is_none() {
             return Ok(());
         }
         // the lease was lost: the connection is closed, and the lease module
         // said so; this instance stands by again
     }
+}
+
+/// A lease that was not to be had for this long was held by another instance.
+const STOOD_BY: Duration = Duration::from_secs(2);
+
+/// What a source asks of its channel before it reads: a bound on what it holds
+/// unacked, and that the queue is there. The queue is its owner's: the source
+/// makes none and changes none.
+fn ready_to_read(channel: &Channel, queue: &str) -> Result<(), String> {
+    channel.qos(0, PREFETCH, false).map_err(|e| format!("cannot bound what the source takes: {e}"))?;
+    channel
+        .queue_declare_passive(queue)
+        .map_err(|e| format!("cannot read the queue {queue:?}, which its owner makes and the source does not: {e}"))?;
+    Ok(())
 }
 
 fn run_source_amqp(
@@ -895,10 +957,6 @@ fn run_source_amqp(
     alive: &dyn Fn() -> bool,
 ) -> Result<(), Stop> {
     let queue = source.queue.as_str();
-    // passive-ish: declare durable so the queue exists; a real recipe may bind it.
-    channel
-        .queue_declare(queue, QueueDeclareOptions { durable: true, ..Default::default() })
-        .map_err(|e| Stop::Open(format!("cannot declare the queue {queue:?}: {e}")))?;
     let consumer = channel
         .basic_consume(queue, ConsumerOptions::default())
         .map_err(|e| Stop::Open(format!("cannot consume the queue {queue:?}: {e}")))?;
@@ -946,38 +1004,35 @@ fn sink_mode(ctx: &Ctx, address: Address, url: &str, sink: &SinkSettings) -> Res
     ran
 }
 
-/// Open the connection and a channel, run `session` on them, and open them
-/// again when they are lost, after a pause that doubles up to MAX_PAUSE. A
-/// failure to open them ends the bridge at start only, as does a failure of
-/// the bus at any time.
+/// Open the connection and a channel that is `ready`, run `session` on them,
+/// and open them again when they are lost, after a pause that doubles up to
+/// MAX_PAUSE. A failure to open them ends the bridge only if `started` is
+/// false: before anything ran.
 fn keep_open(
     address: &Address,
     url: &str,
     alive: &dyn Fn() -> bool,
+    started: &mut bool,
+    ready: &(impl Fn(&Channel) -> Result<(), String> + Clone + Send + 'static),
     mut session: impl FnMut(&Channel) -> Result<(), Stop>,
 ) -> Result<(), String> {
-    let mut started = false;
     let mut pause = FIRST_PAUSE;
     let cannot = |e: String| Stop::Open(format!("cannot open AMQP at {}: {e}", redact(url)));
     while alive() {
         let began = Instant::now();
         let mut open = None;
-        let ended = match link::connect(address, &|| !alive()) {
+        let ended = match link::open(address, &|| !alive(), ready.clone()) {
             Ok(None) => return Ok(()),
             Err(e) => Err(cannot(e)),
-            Ok(Some(mut connection)) => {
-                let channel = connection.open_channel(None);
-                let ended = match &channel {
-                    Ok(channel) => session(channel),
-                    Err(e) => Err(Stop::Open(format!("cannot open a channel: {e}"))),
-                };
-                open = Some((channel.ok(), connection));
+            Ok(Some((channel, connection))) => {
+                let ended = session(&channel);
+                open = Some((channel, connection));
                 ended
             }
         };
-        let close = |open: Option<(Option<Channel>, amiquip::Connection)>| {
+        let close = |open: Option<(Channel, amiquip::Connection)>| {
             if let Some((channel, connection)) = open {
-                link::close(channel, connection, left_to_stop(link::CLOSE_WAIT));
+                link::close(Some(channel), connection, left_to_stop(link::CLOSE_WAIT));
             }
         };
         let why = match ended {
@@ -985,10 +1040,10 @@ fn keep_open(
                 close(open);
                 return Ok(());
             }
-            Err(Stop::Open(e)) if !started => return Err(e),
+            Err(Stop::Open(e)) if !*started => return Err(e),
             Err(Stop::Open(e)) => e,
             Err(Stop::Lost(e)) => {
-                started = true;
+                *started = true;
                 e
             }
         };
@@ -1023,9 +1078,9 @@ mod tests {
     use std::cell::{Cell, RefCell};
     use std::collections::VecDeque;
 
-    /// Models an AMQP queue's manual-ack semantics: a delivered-but-unacked message
-    /// is redelivered on nack/requeue (or if never acked). Lets the source loop's
-    /// no-loss ordering be tested without a broker.
+    /// Models an AMQP queue's manual-ack semantics: a delivered message is the
+    /// consumer's until it acks or rejects it. Lets the source loop's no-loss
+    /// ordering be tested without a broker.
     #[derive(Default)]
     struct FakeSource {
         queue: VecDeque<Vec<u8>>,
@@ -1063,12 +1118,6 @@ mod tests {
         }
         fn ack(&mut self, tag: u64) -> Result<(), String> {
             self.unacked.remove(&tag); // acked = gone for good
-            Ok(())
-        }
-        fn nack(&mut self, tag: u64) -> Result<(), String> {
-            if let Some(body) = self.unacked.remove(&tag) {
-                self.queue.push_front(body); // requeue
-            }
             Ok(())
         }
         fn reject(&mut self, tag: u64) -> Result<(), String> {
@@ -1234,7 +1283,7 @@ mod tests {
     }
 
     #[test]
-    fn a_refusal_that_may_clear_sends_the_message_back_after_a_pause_that_doubles() {
+    fn a_refusal_that_may_clear_keeps_the_message_in_hand_and_the_next_behind_it() {
         let full = || refused("maximum messages exceeded", false);
         let mut src = FakeSource::with(&["m1", "m2"]);
         let bus = FakeBus::taking(1000).answering(vec![full(), full(), full(), stored(1), full()]);
@@ -1242,19 +1291,20 @@ mod tests {
         let pauses = run(&mut src, &bus, 6, &mut tally);
         let ms = Duration::from_millis;
         assert_eq!(pauses, [ms(500), ms(1000), ms(2000), ms(500)], "from half a second again once one is stored");
-        assert_eq!(src.received, 6, "m1 four times, m2 twice");
-        assert_eq!(bus.stored.borrow().len(), 2);
-        assert!(src.rejected.is_empty() && bus.parked.borrow().is_empty());
-        // and never more than MAX_PAUSE
-        let mut src = FakeSource::with(&["m3"]);
-        let bus = FakeBus::taking(1000).answering((0..8).map(|_| full()).collect());
+        assert_eq!(src.received, 2, "neither went back to the queue");
+        let bodies: Vec<_> = bus.stored.borrow().iter().map(|(body, _)| body.clone()).collect();
+        assert_eq!(bodies, [b"m1".to_vec(), b"m2".to_vec()], "in order");
+        assert!(src.unacked.is_empty() && src.rejected.is_empty() && bus.parked.borrow().is_empty());
+        // never more than MAX_PAUSE, and a stop leaves the message unacked
+        let mut src = FakeSource::with(&["m3", "m4"]);
+        let bus = FakeBus::taking(1000).answering((0..20).map(|_| full()).collect());
         let pauses = run(&mut src, &bus, 8, &mut tally);
         assert_eq!(pauses[5..], [ms(16_000), MAX_PAUSE, MAX_PAUSE]);
-        assert_eq!(src.queue.len(), 1, "still in the queue");
+        assert_eq!((src.received, src.unacked.len(), src.queue.len()), (1, 1, 1));
     }
 
     #[test]
-    fn a_message_whose_letter_fails_goes_back_to_the_queue_after_a_pause() {
+    fn a_message_whose_letter_fails_stays_in_hand() {
         let big = "b".repeat(150);
         let mut src = FakeSource::with(&[&big]);
         let bus = FakeBus { letters_fail: true, ..FakeBus::taking(100) };
@@ -1262,29 +1312,21 @@ mod tests {
         let pauses = run(&mut src, &bus, 2, &mut tally);
         assert_eq!(pauses.len(), 2);
         assert!(src.rejected.is_empty(), "never let go of without its letter");
-        assert_eq!((src.queue.len(), tally.dead), (1, 0));
+        assert_eq!((src.unacked.len(), tally.dead), (1, 0), "in hand");
     }
 
     #[test]
-    fn source_acks_only_after_publish_and_requeues_on_failure() {
-        let mut s = FakeSource::with(&["m1"]);
-        let m = s.recv(Duration::ZERO).unwrap().unwrap();
-        // publish failed → nack/requeue → still available
-        s.nack(m.tag).unwrap();
-        let again = s.recv(Duration::ZERO).unwrap().unwrap();
-        assert_eq!(again.body, b"m1", "nack requeues (no loss)");
-        // now publish succeeds → ack → consumed
-        s.ack(again.tag).unwrap();
-        assert!(s.recv(Duration::ZERO).unwrap().is_none(), "acked message is gone");
-    }
-
-    #[test]
-    fn source_unacked_message_is_not_lost() {
-        let mut s = FakeSource::with(&["a", "b"]);
-        let first = s.recv(Duration::ZERO).unwrap().unwrap();
-        // crash before ack: the message is still unacked → recovery requeues it
-        s.nack(first.tag).unwrap();
-        assert_eq!(s.queue.len(), 2, "unacked message returns to the queue");
+    fn a_queue_that_loses_five_connections_without_a_message_is_said_to_be_stuck() {
+        let mut tally = Tally::default();
+        let mut lose = |stored| tally.lost("gone".into(), stored, "orders");
+        for _ in 0..4 {
+            assert_eq!(lose(false), "gone");
+        }
+        let said = lose(false);
+        assert!(said.contains("lost 5 times in a row") && said.contains("\"orders\""), "{said}");
+        assert!(lose(false).contains("lost 6 times"));
+        assert_eq!(lose(true), "gone", "a message stored: from the start again");
+        assert_eq!(lose(false), "gone");
     }
 
     #[test]

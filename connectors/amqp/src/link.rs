@@ -178,10 +178,21 @@ pub fn bounded<T: Send + 'static>(
     }
 }
 
-/// A connection to `address`, within ten seconds: Ok(None) when `stop` said so.
-pub fn connect(address: &Address, stop: &dyn Fn() -> bool) -> Result<Option<Connection>, String> {
+/// A connection to `address` and a channel on it that `ready` made ready,
+/// within ten seconds in all: Ok(None) when `stop` said so.
+pub fn open(
+    address: &Address,
+    stop: &dyn Fn() -> bool,
+    ready: impl FnOnce(&Channel) -> Result<(), String> + Send + 'static,
+) -> Result<Option<(Channel, Connection)>, String> {
     let address = address.clone();
-    bounded(OPEN_WAIT, stop, move || address.connect())
+    bounded(OPEN_WAIT, stop, move || {
+        let mut connection = address.connect()?;
+        // dropped before its connection when it is not ready
+        let channel = connection.open_channel(None).map_err(|e| format!("cannot open a channel: {e}"))?;
+        ready(&channel)?;
+        Ok((channel, connection))
+    })
 }
 
 /// Close a channel and its connection in a thread of their own, waited for
