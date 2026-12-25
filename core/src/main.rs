@@ -169,12 +169,24 @@ fn log_line(line: &str) -> String {
     }
 }
 
+/// Wait, `most` at the longest, for the watch to have the versions' bucket.
+/// With no bus there is none to wait for.
+fn versions_read(most: Duration) {
+    let url = env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into());
+    let until = Instant::now() + most;
+    while bus::connect(&url).is_ok() && !versions::is_filled() && Instant::now() < until {
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
 fn main() {
     // before the first line: the log is masked as the trace record is
     vejas_connector::said::mask_with(log_line);
     // read before anything else writes a line: a line written by the masks'
     // own first reading of it would be withheld
     public::on();
+    // the runtime's own credentials are masked from the first line on
+    secrets::hold_runtime_credentials();
     // before anything starts: no child yet, and no credential read
     #[cfg(target_os = "linux")]
     not_dumpable();
@@ -303,6 +315,17 @@ fn main() {
     })
     .expect("signal handler");
 
+    // watch VEJAS_VERSIONS: a promote on any instance fans out here (ADR-0021)
+    {
+        let registry = registry.clone();
+        let root = root.clone();
+        background("version-watch", move || version_watch(registry.clone(), root.clone()));
+    }
+
+    // The versions first: one that runs may name a secret no file does, and
+    // every secret is read before a unit starts (`panel::know_secrets`).
+    versions_read(Duration::from_secs(2));
+
     // flows AND declared connector instances start here (reload supervises both)
     let (total, started, _) = reload(&registry, &root);
     eprintln!("[vejas] supervising {total} units ({started} started)");
@@ -334,13 +357,6 @@ fn main() {
         );
     } else {
         control::start(registry.clone(), root.clone());
-    }
-
-    // watch VEJAS_VERSIONS: a promote on any instance fans out here (ADR-0021)
-    {
-        let registry = registry.clone();
-        let root = root.clone();
-        background("version-watch", move || version_watch(registry.clone(), root.clone()));
     }
 
     // the proposal queue's bounds, then its records past their wait (ADR-0045

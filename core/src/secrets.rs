@@ -317,6 +317,54 @@ pub fn declare(references: impl Iterator<Item = String>) {
     table().declare(references.collect());
 }
 
+/// Read each declared reference the store was not asked for yet, and wait
+/// `wait` at most: the masks know what they hold before anything is shown.
+pub(crate) fn read_declared(wait: std::time::Duration) {
+    table().first_round(wait)
+}
+
+/// The text a surface answers in place of messages while a reference of the
+/// workspace has had no answer from the store: a value it holds would be shown
+/// as it is. `public` leaves the store's words, which name its paths, to the log.
+pub(crate) fn withheld(public: bool) -> Option<String> {
+    let why = TABLE.get()?.unanswered()?;
+    let why = match why.as_str() {
+        "" => "its first read is not over",
+        _ if public => "the log says why",
+        why => why,
+    };
+    Some(format!("the secret store has not answered yet ({why}): messages are shown once it has"))
+}
+
+/// Hand the masks the credentials the runtime itself was started with: its
+/// tokens and the bus's password.
+pub(crate) fn hold_runtime_credentials() {
+    let env = |name: &str| std::env::var(name).unwrap_or_default();
+    for name in ["VEJAS_TOKEN", "VEJAS_APPROVAL_TOKEN", "VEJAS_AGENT_TOKEN", "VAULT_TOKEN"] {
+        hold(name, &env(name));
+    }
+    for (at, server) in env("NATS_URL").split(',').enumerate() {
+        let server = server.trim();
+        let server = if server.contains("://") { server.to_string() } else { format!("nats://{server}") };
+        let Ok(url) = url::Url::parse(&server) else { continue };
+        // `user:password@`, or `token@`
+        let secret = url.password().unwrap_or(url.username());
+        hold(&format!("NATS_URL {at}"), secret);
+    }
+}
+
+/// Hand the masks the key the exporter sends in a header. A header that names
+/// none, a dataset or a tenant, is left as it is.
+pub(crate) fn hold_exporter_key(name: &str, value: &str) {
+    if header_carries_credential(name) || name.eq_ignore_ascii_case("x-honeycomb-team") {
+        hold(&format!("exporter {name}"), value);
+        // `Bearer abc`: the key by itself too
+        if let Some((_, key)) = value.rsplit_once(' ') {
+            hold(&format!("exporter {name} key"), key);
+        }
+    }
+}
+
 /// The values the stores of this process have handed out, each with the last
 /// time it was, on a counter. A rotation adds the new value and keeps the old
 /// one. Past the cap, the value handed out least recently goes first, so a

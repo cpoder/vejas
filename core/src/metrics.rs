@@ -913,6 +913,9 @@ pub(crate) fn percent_decode(s: &str) -> String {
 pub fn otlp_init() {
     TX.get_or_init(|| {
         let config = export_config(|k| std::env::var(k).ok())?;
+        for (name, value) in &config.headers {
+            crate::secrets::hold_exporter_key(name, value);
+        }
         // Bounded queue: if the collector stalls, spans are dropped (and
         // counted), never buffered without bound, and the hot loop never waits.
         let (tx, rx) = sync_channel::<Span>(config.queue);

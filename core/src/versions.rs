@@ -618,6 +618,11 @@ pub fn filled(entries: Entries) {
     kept::write(|table| *table = Some(entries));
 }
 
+/// Whether the watch has given the bucket once.
+pub fn is_filled() -> bool {
+    kept::read(Option::is_some)
+}
+
 /// A write of a key since. Before the table is filled there is none to feed.
 /// The later of two writes stays: `wrote` can come after the watch gave that
 /// write and one that followed it.

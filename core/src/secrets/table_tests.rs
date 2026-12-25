@@ -368,3 +368,51 @@ fn what_a_read_costs() {
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+fn named(references: &[&str]) -> BTreeSet<String> {
+    references.iter().map(|reference| reference.to_string()).collect()
+}
+
+#[test]
+fn the_first_round_reads_what_is_declared_and_each_answer_counts_once() {
+    let vault = vault(Duration::ZERO);
+    vault.holds(r#"{"a":"first-value"}"#);
+    let table = Arc::new(vault.table());
+    assert_eq!(table.unanswered(), None, "nothing declared");
+    table.declare(named(&["app/a", "app/absent", "other/a"]));
+    assert_eq!(table.unanswered(), Some(String::new()), "not asked yet");
+    table.first_round(Duration::from_secs(5));
+    assert_eq!(table.unanswered(), None, "a value, or that there is none");
+    assert_eq!(vault.asked(), 2, "one request for each path");
+    table.first_round(Duration::from_secs(5));
+    assert_eq!(vault.asked(), 2);
+}
+
+#[test]
+fn a_store_that_does_not_answer_is_waited_for_no_longer_than_asked() {
+    let vault = vault(Duration::from_millis(600));
+    vault.holds(r#"{"a":"first-value"}"#);
+    let table = Arc::new(vault.table());
+    table.declare(named(&["app/a"]));
+    let start = Instant::now();
+    table.first_round(Duration::from_millis(100));
+    assert!(start.elapsed() < Duration::from_millis(500));
+    assert_eq!(table.unanswered(), Some(String::new()));
+    table.first_round(Duration::from_secs(5));
+    assert_eq!(table.unanswered(), Some(String::new()), "asked for already: not waited for again");
+    assert_eq!(says(&table, "app/a"), "first-value", "a run waits for the read under way");
+    assert_eq!(table.unanswered(), None);
+}
+
+#[test]
+fn a_refusal_is_no_answer() {
+    let vault = vault(Duration::ZERO);
+    vault.answers(503, "");
+    let table = Arc::new(vault.table());
+    table.declare(named(&["app/a"]));
+    table.first_round(Duration::from_secs(5));
+    assert!(table.unanswered().is_some_and(|why| why.contains("503") && !why.contains("app")));
+    vault.holds(r#"{"a":"first-value"}"#);
+    later(&table);
+    assert_eq!(table.unanswered(), None);
+}
