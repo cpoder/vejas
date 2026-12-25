@@ -90,9 +90,9 @@ subject would hijack request/reply with its pub-ack). Specification:
 
 The runtime keeps its own records on three more sibling roots, each in a
 stream of its own, so no flow consumes them by accident: `vxdlq.>` for dead
-letters (`VEJAS_DLQ`, ADR-0015), `vxaudit.>` for the promote audit trail
-(`VEJAS_AUDIT`, ADR-0018) and `vxtrace.<trace id>` for the trace record
-(`VEJAS_TRACES`, ADR-0034), one subject per trace.
+letters (`<stream>_DLQ`, ADR-0015), `vxaudit.>` for the promote audit trail
+(`<stream>_AUDIT`, ADR-0018) and `vxtrace.<trace id>` for the trace record
+(`<stream>_TRACES`, ADR-0034), one subject per trace.
 
 ## Durable consumers
 
@@ -186,6 +186,12 @@ keeps: the buckets `<stream>_LEASES`, `<stream>_OFFSETS`,
 `<stream>_AUDIT` on `<root>audit.>` and `<stream>_TRACES` on `<root>trace.>`.
 A `VEJAS_` stream of records that already holds a deployment's subjects stays
 the one it uses.
+
+A stream whose deployment changed its root gains the subjects of the new one and
+keeps those of the former one. To remove them, list every subject the stream has
+to keep: `nats stream edit <stream> --subjects <subject>,<subject>` (for the
+dead letters of the default stream under the root `a`,
+`nats stream edit VEJAS_DLQ --subjects 'adlq.>'`).
 
 ## Events the platform publishes
 

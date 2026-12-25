@@ -23,7 +23,7 @@ deployments on one bus each have their own of both
 | Detect units with state (`->`, windows, joins, timers) | **Exactly one runs**, under a lease | N instances would each see part of the events and lose matches |
 
 A singleton source takes a **lease** in a JetStream KV bucket
-(`VEJAS_LEASES`) before it runs:
+(`<stream>_LEASES`) before it runs:
 
 - **acquire** = atomic create-if-absent — exactly one instance wins.
 - **renew** = compare-and-set — a paused leader that wakes with a stale
@@ -71,13 +71,13 @@ its lease takes none of the next holder's messages: see
 In a cluster, a singleton never runs without its lease. When the bucket
 cannot be opened (the bus is connected but does not answer, say), the
 instance stands by, tries again every second, and says so once:
-`the bucket VEJAS_LEASES cannot be opened (…); in a cluster a singleton
+`the bucket <stream>_LEASES cannot be opened (…); in a cluster a singleton
 never runs without its lease`. Without `VEJAS_CLUSTER`, a single instance
 runs the unit without a lease, as it always has, and the log says `running
 unleased`. The IBM MQ and AMQP connectors follow the same rule, and after a
 lost lease they stand by again rather than exit. When the bucket is deleted
 while no instance holds a unit's key, the instance that stands by says
-`the bucket VEJAS_LEASES is gone, so no instance can take the lease: it is
+`the bucket <stream>_LEASES is gone, so no instance can take the lease: it is
 made again`, makes it again, and takes the key.
 
 ## Rolling a deploy with no loss

@@ -293,7 +293,7 @@ replay of an event ahead of the catch-up beat (D12).
 
 The engine's state — open sequences, window contents, join buffers — lives
 in memory, and a unit that has any (a `->`, a window, a join) keeps a
-snapshot of it in the JetStream object store `VEJAS_DETECT_STATE`, the
+snapshot of it in the JetStream object store `<stream>_DETECT_STATE`, the
 latest of each holding of its lease, under the unit's name and that
 holding (`detect:seq/41-9f3a2c1b0e7d6a54`, see
 [Several runtimes](#several-runtimes)): the state as the engine serialises
@@ -325,7 +325,7 @@ When the store refuses a snapshot, the unit goes on, says it on its log and
 tries again after `VEJAS_SNAPSHOT_SECS`. From the second refusal in a row
 on, `last_error` says it too: a restart would replay everything since the
 last snapshot taken. A unit with state does not run without its store:
-while `VEJAS_DETECT_STATE` does not open, `last_error` says why, and the
+while `<stream>_DETECT_STATE` does not open, `last_error` says why, and the
 unit starts once the store opens.
 
 On restart the unit restores its snapshot and re-creates its consumer at
@@ -494,7 +494,7 @@ versions of it that read other subjects run side by side, each on its own
 
 A unit with state (a `->`, a window, a join, a timer) runs on one runtime
 at a time. That runtime holds the unit's key in the lease bucket
-`VEJAS_LEASES`, as a singleton source does
+`<stream>_LEASES`, as a singleton source does
 ([ADR-0020](https://github.com/cpoder/vejas/blob/master/docs/adr/0020-clustering-zero-downtime.md),
 amendment of 2026-12-10), and the others stand by: `/topology` says `standby` for the
 unit there, and `held_by` names the holder. Two runtimes that both fed it would each see part of its
@@ -556,9 +556,13 @@ starts. An earlier release runs the unit on its durable, with no lease; an
 upgraded runtime deletes that durable as it takes the key, and the earlier
 one then reads the stream again from its start.
 
+A deployment whose stream has another name than `VEJAS` does not take the
+detect snapshots that 0.8.0 stored: they name no stream. A sequence open at
+the upgrade is not finished there.
+
 To go back to that release, stop every upgraded runtime first. An upgraded
 runtime keeps the snapshot that the earlier release stored in
-`VEJAS_DETECT_STATE`, under the unit's name alone, `detect:<name>`. A unit
+`<stream>_DETECT_STATE`, under the unit's name alone, `detect:<name>`. A unit
 whose rule was not edited since goes on from it: it reads again what came
 after it, and raises those alerts again, without ids. A unit with state
 whose rule was edited since reads the stream again from its first message,
@@ -635,7 +639,7 @@ back to what they were.
 
 If the engine fails on the same message a second time, in the same version
 of the program, the unit does not feed it again. The message becomes a dead
-letter on `vxdlq.<unit>` in `VEJAS_DLQ`, with the failure in `last_error`,
+letter on `vxdlq.<unit>` in `<stream>_DLQ`, with the failure in `last_error`,
 `attempts: 2` and its stream sequence in `original_seq`. A unit with state
 takes a snapshot that stands for it, the message is acked, and the unit goes
 on with the next one. The panel lists the letter with the other dead
@@ -666,7 +670,7 @@ after the second failure feeds none of them again.
 Each dead letter a detect unit writes for a message carries a fixed
 `Nats-Msg-Id`, made of the unit, the version, and the message's stream,
 sequence and stored time. JetStream drops a second letter with the same id
-only inside the duplicate window of `VEJAS_DLQ`, 2 minutes by default.
+only inside the duplicate window of `<stream>_DLQ`, 2 minutes by default.
 
 - After a second failure, a unit with state takes a snapshot right after
   the letter. Until a snapshot stands for the letter, the unit also keeps
