@@ -58,7 +58,9 @@ printf 'api "GET /field"\nk = secret("api/key")\nx = k.value\nrespond 200, {x: x
 printf 'api "GET /status"\nk = secret("api/status")\nrespond k, {}\n' > "$R/flows/status.vjs"
 printf 'driver "http-rpc"\nURL = "http://127.0.0.1:%s/quotes/{id}"\nHEADERS = {"Authorization": f"Bearer {secret("crm/key")}"}\nATTEMPTS = 1\nWHEN_DOWN = "dead-letter"\n' $SP > "$R/services/quote.vjs"
 printf 'driver "http-out"\nSUBJECT = "vx.n.erp"\nURL = "http://127.0.0.1:%s/erp"\nHEADERS = {"Authorization": f"Bearer {secret("erp/key")}"}\n' $SP > "$R/connectors/erp.vjs"
-printf 'driver "exec-sink"\nSUBJECT = "vx.n.sink"\nCMD = f"cat > /dev/null; echo refused {secret("sink/key")} >&2; exit 3"\nWHEN_DOWN = "dead-letter"\nATTEMPTS = 1\n' > "$R/connectors/sink.vjs"
+# the sink's command refuses m3 and takes the message behind it, so m3 is a
+# dead letter at once
+printf 'driver "exec-sink"\nSUBJECT = "vx.n.sink"\nCMD = f"if grep -q m3; then echo refused {secret("sink/key")} >&2; exit 3; fi"\nATTEMPTS = 1\n' > "$R/connectors/sink.vjs"
 printf 'driver "exec-source"\nSUBJECT = "vx.n.pulled"\nINTERVAL_SECS = 3600\nCMD = f"echo {{}} # --password={secret("db/pass")}"\n' > "$R/connectors/pull.vjs"
 printf 'driver "slack-out"\nSUBJECT = "vx.n.slack"\n' > "$R/connectors/alerts.vjs"
 
@@ -70,11 +72,12 @@ env -u SLACK_WEBHOOK_URL NATS_URL=$URL VEJAS_ROOT="$R" VEJAS_HTTP_ADDR=127.0.0.1
   VEJAS_ACK_WAIT_SECS=1 VEJAS_TENANT=said VEJAS_STATUS_SECS=5 "$BIN" > "$S/log" 2>&1 & RT=$!
 for _ in $(seq 1 100); do curl -sf -o /dev/null "$H/healthz" && break; sleep 0.1; done
 kill -0 $RT 2>/dev/null || { echo "the runtime exited"; tail -20 "$S/log"; exit 1; }
-for _ in $(seq 1 100); do [ "$(curl -s "$H/topology" | grep -o '"status":"running"' | wc -l)" -ge 9 ] && break; sleep 0.1; done
+for _ in $(seq 1 100); do [ "$(curl -s "$H/topology" | grep -o '"status":"running' | wc -l)" -ge 9 ] && break; sleep 0.1; done
 
 for subject in field subject time call tell; do nats -s $URL pub vx.n.$subject '{"id":"m1"}' > /dev/null 2>&1; done
 nats -s $URL pub vx.n.erp '{"id":"m2"}' > /dev/null 2>&1
 nats -s $URL pub vx.n.sink '{"id":"m3"}' > /dev/null 2>&1
+nats -s $URL pub vx.n.sink '{"id":"m4"}' > /dev/null 2>&1
 
 letters(){ curl -s "$H/dlq" | python3 -c 'import json,sys; print(len({d["unit"] for d in json.load(sys.stdin)["dead_letters"]}))' 2>/dev/null; }
 for _ in $(seq 1 300); do [ "$(letters)" -ge 6 ] 2>/dev/null && break; sleep 0.1; done
@@ -106,7 +109,7 @@ stored(){
     nats -s $URL stream get "$1" "$seq" --json 2>/dev/null | python3 -c '
 import base64, json, sys
 body = base64.b64decode(json.load(sys.stdin)["data"]).decode("utf-8", "replace")
-print(json.loads(body)["last_error"] if sys.argv[1] == "VEJAS_DLQ" else body)' "$1"
+print(json.loads(body)["last_error"] if sys.argv[1] == "VEJAS_DLQ" else body)' "$1" 2>/dev/null
   done
 }
 stored VEJAS_DLQ > "$S/letters"
