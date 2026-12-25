@@ -319,7 +319,8 @@ The runtime's log is masked the same way, line by line, and so are the
 the replay) and an answer that says an error. What an `api` flow answers with
 `respond` is the flow's and is left as it is. One thing on the log is not the
 runtime's line: what the command of an `exec-stream-source` or an `exec-rpc`
-writes on its standard error goes there as the command writes it.
+writes on its standard error goes there as the command writes it. So
+does the message of a panic.
 
 The runtime's other answers about the bus are masked the same way before
 they leave it: the events of Activity and `/events`, dead letters, a unit's
