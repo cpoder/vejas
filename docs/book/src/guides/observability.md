@@ -412,7 +412,7 @@ landed.
 
   | `health` | The unit |
   |---|---|
-  | `ok` | works |
+  | `ok` | works: an `mqtt-in` as soon as it is subscribed again, an `exec-stream-source` once its command has run for a minute, with or without a message |
   | `failing` | its last event or turn failed, or it has a trouble that lasts |
   | `held` | holds its message while a system is down |
   | `waiting` | waits for the bus, or for what stands before its next message |

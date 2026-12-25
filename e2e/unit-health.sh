@@ -133,7 +133,7 @@ publish vx.h.order '{"id":"a"}'
 publish vx.h.out '{"n":2}'
 e2e/admission/brokers/mosquitto.sh start "$BROKER_PORT" > /dev/null || { echo "no broker" >&2; exit 1; }
 for _ in $(seq 1 100); do [ "$(grep -c "mqtt subscribed" "$S/rt.log")" -ge 2 ] && break; sleep 0.1; done
-docker exec -i "$MOSQ_NAME" mosquitto_pub -p "$BROKER_PORT" -q 1 -t h/a -m '{"n":1}'
+# nothing is published to the sensor: subscribed again, it works
 for unit in flow:copy flow:answer detect:orders connector:deliver connector:poll connector:command connector:sensor; do
   works "$unit"
 done

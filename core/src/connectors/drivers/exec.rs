@@ -117,6 +117,38 @@ const LEFT_BEHIND: Duration = Duration::from_secs(1);
 /// How often a source looks at its stop flag while its command says nothing.
 const LOOK: Duration = Duration::from_millis(250);
 
+/// How long a command of a stream source runs without ending before it is
+/// taken to work, whether it prints or not.
+const WORKS_AFTER: Duration = Duration::from_secs(60);
+
+/// A command of a source that runs on: once it has run `after`, it ends the
+/// row of the unit's failures, unless the unit failed at something since it
+/// was started.
+struct RunsOn {
+    since: Instant,
+    after: Duration,
+    errors: u64,
+    said: bool,
+}
+
+impl RunsOn {
+    fn begin(unit: &str, after: Duration) -> Self {
+        RunsOn { since: Instant::now(), after, errors: health::errors(unit), said: false }
+    }
+
+    fn look(&mut self, unit: &str) {
+        if !self.said && self.since.elapsed() >= self.after {
+            self.said = true;
+            health::turn_ended(unit, self.errors);
+        }
+    }
+
+    /// The command ended well.
+    fn ended_well(&self, unit: &str) {
+        health::turn_ended(unit, self.errors);
+    }
+}
+
 /// How the run of a source's command ended.
 enum Ran {
     /// The unit is to stop: the command's group is killed.
@@ -647,7 +679,7 @@ impl Driver for ExecStreamSource {
             .map_err(|e| e.to_string())?;
 
             let errors = passed_on(&mut child);
-            let before = health::errors(&ctx.name);
+            let mut runs_on = RunsOn::begin(&ctx.name, WORKS_AFTER);
 
             // per-run offset state: advanced in memory per record, flushed to KV on
             // the cadence below and at drain (never per record).
@@ -658,6 +690,7 @@ impl Driver for ExecStreamSource {
             let mut committed: Option<String> = None;
             let mut last_commit = Instant::now();
             let ran = follow(ctx, &mut child, most, None, |line| {
+                runs_on.look(&ctx.name);
                 // cadence-based offset commit — keeps the KV put out of the per-record path
                 if last_commit.elapsed() >= commit_every {
                     if let (Some(store), Some(key)) = (&offset_store, &offset_kv) {
@@ -712,7 +745,7 @@ impl Driver for ExecStreamSource {
                 status.and_then(|s| s.code())
             );
             match status {
-                Some(status) if status.success() => health::turn_ended(&ctx.name, before),
+                Some(status) if status.success() => runs_on.ended_well(&ctx.name),
                 status => ctx.failed(&subject, format!("exec: {}", ended_badly(status, &errors.read()))),
             }
             let mut slept = 0;
@@ -800,6 +833,30 @@ mod tests {
         })
         .unwrap();
         (taken, ran)
+    }
+
+    /// A source whose command was started again and prints nothing: it works
+    /// once it has run long enough, not before.
+    #[test]
+    fn a_command_that_runs_on_ends_the_row_of_failures() {
+        let unit = "connector:runs_on";
+        let health = || health::view(unit, "running", &Default::default()).health;
+        health::event(unit, false, Some("exec: exit Some(3)"));
+        let ctx = ctx(serde_json::json!({}));
+        ctx.running.store(true, std::sync::atomic::Ordering::SeqCst);
+        let run = |after: Duration| {
+            let mut child = Group::spawn(shell("sleep 0.7").stdout(Stdio::piped())).unwrap();
+            let mut runs_on = RunsOn::begin(unit, after);
+            follow(&ctx, &mut child, 64, None, |_| {
+                runs_on.look(unit);
+                true
+            })
+            .unwrap();
+        };
+        run(A_MINUTE);
+        assert_eq!(health(), "failing");
+        run(Duration::from_millis(300));
+        assert_eq!(health(), "ok");
     }
 
     #[test]
