@@ -304,13 +304,25 @@ pub(crate) fn render_template(src: &str, slug: &str, params: &serde_json::Map<St
     Ok(out)
 }
 
-pub(crate) fn template_files(dir: &Path, base: &Path, out: &mut Vec<PathBuf>) {
-    if let Ok(entries) = fs::read_dir(dir) {
-        for e in entries.flatten() {
-            let p = e.path();
-            if p.is_dir() {
-                template_files(&p, base, out);
-            } else if let Ok(rel) = p.strip_prefix(base) {
+/// The files of the template in `base`, by their path in it. A link that leads
+/// out of the template is not followed, and a folder is gone into once,
+/// whatever links lead to it.
+pub(crate) fn template_files(base: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(home) = base.canonicalize() else { return };
+    let mut seen = std::collections::HashSet::from([home.clone()]);
+    let mut folders = VecDeque::from([base.to_path_buf()]);
+    while let Some(folder) = folders.pop_front() {
+        let Ok(entries) = fs::read_dir(&folder) else { continue };
+        let mut entries: Vec<_> = entries.flatten().collect();
+        // a folder under its own name before the links to it
+        entries.sort_by_key(|e| (e.file_type().is_ok_and(|t| t.is_symlink()), e.file_name()));
+        for path in entries.iter().map(|e| e.path()) {
+            let Some(real) = path.canonicalize().ok().filter(|real| real.starts_with(&home)) else { continue };
+            if real.is_dir() {
+                if seen.insert(real) {
+                    folders.push_back(path);
+                }
+            } else if let Ok(rel) = path.strip_prefix(base) {
                 out.push(rel.to_path_buf());
             }
         }
@@ -353,7 +365,7 @@ pub(crate) fn provision(
     }
     // two phases: render + validate EVERYTHING in memory, then write
     let mut rels = Vec::new();
-    template_files(&tdir, &tdir, &mut rels);
+    template_files(&tdir, &mut rels);
     if rels.is_empty() {
         return Err(format!("template {template:?} is empty"));
     }

@@ -1433,3 +1433,27 @@ fn a_unit_tests_bus_is_a_closed_port() {
         assert_eq!(vejas_connector::bus_url!(), "nats://127.0.0.1:1");
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn a_templates_folder_is_listed_once_and_no_link_leaves_it() {
+    use std::os::unix::fs::symlink;
+    let root = std::env::temp_dir().join(format!("vejas-template-links-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let template = root.join("template");
+    fs::create_dir_all(template.join("flows")).unwrap();
+    fs::create_dir_all(root.join("outside")).unwrap();
+    fs::write(template.join("flows/a.vjs"), "").unwrap();
+    fs::write(root.join("outside/kept.vjs"), "").unwrap();
+    symlink(".", template.join("again")).unwrap();
+    symlink("..", template.join("flows/up")).unwrap();
+    symlink("flows", template.join("copy")).unwrap();
+    symlink(root.join("outside"), template.join("folder")).unwrap();
+    symlink(root.join("outside/kept.vjs"), template.join("file.vjs")).unwrap();
+    symlink("flows/a.vjs", template.join("b.vjs")).unwrap();
+    let mut found = Vec::new();
+    template_files(&template, &mut found);
+    found.sort();
+    assert_eq!(found, [PathBuf::from("b.vjs"), PathBuf::from("flows/a.vjs")]);
+    fs::remove_dir_all(&root).unwrap();
+}

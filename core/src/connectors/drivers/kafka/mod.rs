@@ -947,7 +947,7 @@ mod tests {
         keep_positions(true, &known, &mut create).unwrap();
         assert_eq!(kept, BTreeMap::from([(0, 7), (1, 3)]));
         let mut none = BTreeMap::new();
-        keep_positions(false, &known, |part, next| Ok(drop(none.insert(part, next)))).unwrap();
+        keep_positions(false, &known, |part, next| Ok(_ = none.insert(part, next))).unwrap();
         assert!(none.is_empty());
         assert_eq!(keep_positions(true, &known, |part, _| Err(format!("no write for {part}"))), Err("no write for 0".into()));
     }
