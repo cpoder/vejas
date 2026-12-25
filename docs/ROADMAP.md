@@ -84,7 +84,7 @@ What turns "nice project" into "I can run this in production":
    step and the links from each hop to its version, approval and replay
    evidence are not built yet.
 3. **Full shadow-replay** · built (ADR-0018): JetStream-hydrated history,
-   promote audit trail (git + `VEJAS_AUDIT`), forward-only rollback.
+   promote audit trail (git + `<stream>_AUDIT`), forward-only rollback.
 4. **Published, reproducible benchmarks**: throughput, memory, image size,
    cold start — against the incumbents, same scenario. (In progress.)
 5. **Rules-view (N2)** · built (ADR-0019): a read-only projection of a flow's

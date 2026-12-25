@@ -69,6 +69,8 @@ http.server.ThreadingHTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_foreve
 ' $API_PORT > "$S/asked" & API=$!
 nats-server -js -sd "$S/n" -a 127.0.0.1 -p 4288 > /dev/null 2>&1 & NP=$!
 for _ in $(seq 1 50); do nats -s $URL server check connection > /dev/null 2>&1 && break; sleep 0.1; done
+# a first poll that finds nobody waits for its next turn, ten minutes later
+for _ in $(seq 1 100); do (exec 3<>"/dev/tcp/127.0.0.1/$API_PORT") 2>/dev/null && break; sleep 0.1; done
 nats -s $URL sub 'vx.e2e.>' > "$S/bus" 2>&1 & SUB=$!
 
 start(){
@@ -80,7 +82,7 @@ asked(){ grep -cx "$1" "$S/asked"; }
 until_asked(){ for _ in $(seq 1 100); do [ "$(asked "$1")" -ge "$2" ] && return; sleep 0.1; done; return 1; }
 
 start
-until_asked /poll 1 && until_asked /host/42 1 || ko "the polls did not go at their first start"
+until_asked /poll 1 && until_asked /host/42 1 || ko "the polls did not go at their first start: $(grep -aE 'connector:(poll|api)' "$S/rt.log" | tail -3 | cut -c1-200)"
 sleep 4   # a tick
 stop; start; sleep 4; stop
 [ "$(asked /poll)" = 1 ] && [ "$(asked /big)" = 1 ] \
