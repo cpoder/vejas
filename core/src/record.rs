@@ -761,11 +761,15 @@ const PLAIN_BELOW: usize = 12;
 /// longer word or number, and in a key. Any other value is taken out wherever
 /// it is found.
 fn is_plain(bytes: &[u8]) -> bool {
+    is_word(bytes) || (1..PLAIN_BELOW).contains(&bytes.len()) && bytes.iter().all(u8::is_ascii_digit)
+}
+
+/// A plain value of letters.
+fn is_word(bytes: &[u8]) -> bool {
     let Some((first, rest)) = bytes.split_first() else { return false };
     bytes.len() < PLAIN_BELOW
         && (first.is_ascii_alphabetic() && rest.iter().all(u8::is_ascii_lowercase)
-            || bytes.iter().all(u8::is_ascii_uppercase)
-            || bytes.iter().all(u8::is_ascii_digit))
+            || bytes.iter().all(u8::is_ascii_uppercase))
 }
 
 /// Does the plain value at `start..end` of `bytes` stand alone in them?
@@ -1876,16 +1880,26 @@ impl Scrub {
     /// Where `bytes`, from `from` on, end in the start of a value handed out,
     /// `PREFIX_MIN` bytes of it or more: the first place one starts, so that
     /// the longest start goes. A plain value starts where a word or a number
-    /// does (`begins_alone`), and nowhere in a `key`.
-    fn start_at_end(&self, bytes: &[u8], from: usize, key: bool) -> Option<usize> {
+    /// does (`begins_alone`), and nowhere in a `key`. The first word of a
+    /// value is no start of it: letters alone (`is_word`) that begin alone,
+    /// where the value goes on with neither a letter nor a digit (`write` of
+    /// `write-…`, `Bearer` of `Bearer …`), stay, since any text may end so.
+    /// Not when the text goes on `past` these bytes with an escape that was
+    /// cut: that is more of the value than its word.
+    fn start_at_end(&self, bytes: &[u8], from: usize, key: bool, past: bool) -> Option<usize> {
         let Vault::Values { patterns, starts, longest, .. } = &*self.vault else { return None };
         (from.max(bytes.len().saturating_sub(longest.saturating_sub(1)))..bytes.len()).find(|&i| {
             #[cfg(test)]
             PLACES_READ.with(|n| n.set(n.get() + 1));
             let Some(ids) = bytes.get(i..i + PREFIX_MIN).and_then(|head| starts.get(head)) else { return false };
             let tail = &bytes[i..];
+            let word = !past && is_word(tail) && begins_alone(bytes, i);
+            let goes_on = |next: u8| next.is_ascii_alphanumeric() || !next.is_ascii();
             ids.iter().map(|&id| &patterns[id]).any(|p| {
-                p.bytes.len() > tail.len() && p.bytes.starts_with(tail) && (!p.plain || !key && begins_alone(bytes, i))
+                p.bytes.len() > tail.len()
+                    && p.bytes.starts_with(tail)
+                    && (!word || goes_on(p.bytes[tail.len()]))
+                    && (!p.plain || !key && begins_alone(bytes, i))
             })
         })
     }
@@ -1919,7 +1933,7 @@ impl Scrub {
                 let start = [Some(end), escape]
                     .into_iter()
                     .flatten()
-                    .filter_map(|end| self.start_at_end(&bytes[..end], from, key))
+                    .filter_map(|at| self.start_at_end(&bytes[..at], from, key, at < end))
                     .min();
                 if let Some(start) = start {
                     let place = |i: usize| spans.map_or(i, |s: &[(usize, usize)]| s[i].0);
@@ -1940,13 +1954,15 @@ impl Scrub {
         if !matches!(*self.vault, Vault::Values { .. }) {
             return text.len();
         }
-        let start_in = |bytes: &[u8]| self.start_at_end(bytes, 0, false);
+        let start_in = |bytes: &[u8], past| self.start_at_end(bytes, 0, false, past);
         // a cut inside a character left U+FFFD: what is before it may start a value
         let probe = text.trim_end_matches('\u{FFFD}');
-        let mut at = start_in(probe.as_bytes()).unwrap_or(text.len());
+        let mut at = start_in(probe.as_bytes(), false).unwrap_or(text.len());
         let views = readings(probe.as_bytes());
         for view in &views {
-            if let Some(i) = start_in(&view.bytes) {
+            // a reading stops at an escape the end of the text leaves open
+            let past = view.spans.last().is_some_and(|span| span.1 < probe.len());
+            if let Some(i) = start_in(&view.bytes, past) {
                 at = at.min(view.spans[i].0);
             }
         }
@@ -5685,6 +5701,27 @@ mod tests {
         assert!(!cut.contains("sk_live"), "{cut}");
         // whole, the same text keeps its end: no value is there
         assert_eq!(text("the key is sk_live_ab", &["sk_live_abcdef"], false), "the key is sk_live_ab");
+        // the first word of a value is no start of it; more of it, or less
+        // than the word, is one
+        let values = ["write-made-up-operator-token", "Bearer abcdef0123", "PROD_made-up-key-5"];
+        let exported = Exported(scrub(&values));
+        for (error, shown) in [
+            ("a viewer may not write", "a viewer may not write"),
+            ("no PROD", "no PROD"),
+            ("expected Bearer", "expected Bearer"),
+            ("a viewer may not write-", "a viewer may not "),
+            ("sent write-ma", "sent "),
+            ("a viewer may not writ", "a viewer may not "),
+            ("rewrite", "re"),
+            ("expected Bearer ", "expected "),
+        ] {
+            assert_eq!(exported.error(error, 1024), shown, "{error}");
+        }
+        // and where a text was cut inside it
+        for (before, shown) in [("may not write", "may not write"), ("sent write-ma", "sent <secret>")] {
+            let cut = |start: &str| format!("{start}{CUT_MARK} and more");
+            assert_eq!(text(&cut(before), &values, false), cut(shown));
+        }
     }
 
     #[test]
@@ -5787,7 +5824,7 @@ mod tests {
     /// handed out, a shorter start of which is no value yet).
     #[test]
     fn no_credential_is_shown_wherever_its_text_is_cut() {
-        const VAULT: &str = "VAULTQZXJ-3386-handed";
+        const VAULT: &str = "VAULTQZXJ3386-handed";
         let s = scrub(&[VAULT]);
         let docs = [
             (r#"{"id":7,"password":"PWQZXJ7731","user":"bob"}"#, "PWQZXJ7731"),
@@ -5795,7 +5832,7 @@ mod tests {
             (r#"{"accessToken":"ATQZXJ9953","x":[1,2]}"#, "ATQZXJ9953"),
             (r#"{"pin":1,"password":99887766,"z":1}"#, "99887766"),
             (r#"{"headers":[{"name":"X-Id","value":"7"},{"name":"Authorization","value":"Bearer HVQZXJ1164"}],"b":1}"#, "HVQZXJ1164"),
-            (r#"{"note":"VAULTQZXJ-3386-handed","id":9}"#, VAULT),
+            (r#"{"note":"VAULTQZXJ3386-handed","id":9}"#, VAULT),
             (r#"{"body":"{\"password\":\"NJQZXJ4497\",\"a\":1}","id":2}"#, "NJQZXJ4497"),
             (r#"{"body":"{\"headers\":[{\"name\":\"Authorization\",\"value\":\"Bearer NHQZXJ5590\"}]}","id":2}"#, "NHQZXJ5590"),
             (r#"{"log":"connect token=TKQZXJ5508 ok","id":3}"#, "TKQZXJ5508"),
