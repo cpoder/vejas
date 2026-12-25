@@ -5,7 +5,8 @@
 # pipefail the check then fails though the text matched, and a check that
 # something is absent passes though it is there. matches reads its input to
 # the end. The cases run both readers on an input larger than a pipe holds,
-# then hold every script that sets pipefail to matches.
+# then hold every script that sets pipefail to matches, and every script to
+# now_ms for a time in milliseconds.
 #   e2e/reads-all.sh
 set -uo pipefail
 cd "$(dirname "$0")/.."
@@ -76,6 +77,25 @@ LEFT=$(find e2e -name '*.sh' -exec grep -l 'pipefail' {} + \
   | xargs -r grep -nE "$PIPED" \
   | grep -vE '^[^:]+:[0-9]+:[[:space:]]*#')
 [ -z "$LEFT" ] && ok "none does" || ko "these still do:
+$LEFT"
+
+echo "── a time in milliseconds is that of the nanoseconds, zeros first or not"
+# a date that says the time it is given, and drops the zeros that %3N begins with
+date() { [ "$1" = +%s%N ] && echo "$AT" || echo "${AT:0:10}$(sed 's/^0*//' <<<"${AT:10}" | cut -c1-3)"; }
+for AT in 1766665044098765432 1766665044000765432 1766665044500765432; do
+  [ "$(now_ms)" = "${AT:0:13}" ] && [ "$(now_ms 2000)" = $((${AT:0:13} + 2000)) ] \
+    && ok "$AT: ${AT:0:13}" || ko "$AT: $(now_ms), and 2 s later $(now_ms 2000)"
+done
+unset -f date
+
+echo "── no script asks date for a part of the nanoseconds (comments aside)"
+CUT='%[0-9]+N'
+P=%3
+[ "$(grep -cE "$CUT" <<<"date +%s${P}N
+date +%s%N
+date +%s")" = 1 ] && ok "the scan finds the one that does, and not %N" || ko "the scan misreads its samples"
+LEFT=$(find e2e bench scripts -name '*.sh' -exec grep -nE "$CUT" {} + | grep -vE '^[^:]+:[0-9]+:[[:space:]]*#')
+[ -z "$LEFT" ] && ok "none does" || ko "these do:
 $LEFT"
 
 [ $fail -eq 0 ] && echo "EVERY CHECK READS ALL OF ITS INPUT" || echo "A CHECK CAN ANSWER WRONG: do not ship"

@@ -644,7 +644,7 @@ echo "── D11 timers: beats on the wall clock, a timer in a pattern, resumed 
 ( timeout 30 "$NATS" -s "$URL" sub vxt.tm.stale --raw > "$WORK/stale.txt" 2>/dev/null ) & SUB2_PID=$!
 ( timeout 30 "$NATS" -s "$URL" sub vxt.flow.events --raw > "$WORK/events11.txt" 2>/dev/null ) & SUB3_PID=$!
 sleep 0.5
-"$NATS" -s "$URL" pub vxt.tm.order "{\"event_type\":\"Order\",\"@timestamp\":\"$(date -u +%Y-%m-%dT%H:%M:%S.%3NZ)\",\"id\":\"t-1\"}" > /dev/null 2>&1
+"$NATS" -s "$URL" pub vxt.tm.order "{\"event_type\":\"Order\",\"@timestamp\":\"$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)\",\"id\":\"t-1\"}" > /dev/null 2>&1
 sleep 0.8
 [ "$(grep -c '^{' "$WORK/stale.txt")" -eq 0 ] && ok "the order is not raised before its second beat" || bad "raised too soon: $(cat "$WORK/stale.txt")"
 deadline=$((SECONDS+5)); while [ "$SECONDS" -lt "$deadline" ]; do grep -q '"t-1"' "$WORK/stale.txt" && break; sleep 0.2; done
@@ -654,7 +654,7 @@ import json, sys
 alerts=[json.loads(l) for l in open(sys.argv[1]) if l.startswith("{")]
 assert [(a["rule"], a["order"]) for a in alerts]==[("two_beats","t-1")], alerts
 PY
-killed_ms=$(date +%s%3N)
+killed_ms=$(now_ms)
 kill -9 "$RT_PID"; wait "$RT_PID" 2>/dev/null; RT_PID=""
 log_at=$(wc -l < "$WORK/rt.log")
 sleep 2.5
@@ -705,7 +705,7 @@ sleep 0.5
 n0=$(grep -c '^{' "$WORK/rpbeats.txt")
 deadline=$((SECONDS+5)); while [ "$SECONDS" -lt "$deadline" ]; do [ "$(grep -c '^{' "$WORK/rpbeats.txt")" -gt "$n0" ] && break; sleep 0.02; done
 before=$(processed detect:replayed); before=${before:-0}
-"$NATS" -s "$URL" pub vxt.rp.order "{\"event_type\":\"Order\",\"@timestamp\":\"$(date -u +%Y-%m-%dT%H:%M:%S.%3NZ)\",\"id\":\"r-1\"}" > /dev/null 2>&1
+"$NATS" -s "$URL" pub vxt.rp.order "{\"event_type\":\"Order\",\"@timestamp\":\"$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)\",\"id\":\"r-1\"}" > /dev/null 2>&1
 deadline=$((SECONDS+2)); while [ "$SECONDS" -lt "$deadline" ]; do now=$(processed detect:replayed); [ "${now:-0}" -gt "$before" ] && break; sleep 0.05; done
 sleep 0.2
 kill -9 "$RT_PID"; wait "$RT_PID" 2>/dev/null; RT_PID=""
