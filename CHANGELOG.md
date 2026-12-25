@@ -958,6 +958,10 @@ e2e suites give the results they gave.
   a higher value in the manifest: past it, the message is sent again. A `URL`
   that is no http or https one, and a header of `HEADERS` that HTTP cannot
   carry, are refused as the sink starts.
+- **Breaking: a URL's user and password are read without their percent
+  escapes**, and sent as `Authorization`: `p%40ss` is `p@ss`. To send `%40`
+  itself, write `%2540`. A header of that name replaces it. The masks know the
+  `Authorization` that a URL's user and password make.
 - **Changed: `timer`, `http-poll` and `oauth-poll` keep their schedule on the
   bus, over a restart and from one instance to another.** A turn is due one
   interval after the last one was. One that fell due while nothing ran goes

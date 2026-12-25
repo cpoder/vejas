@@ -491,6 +491,10 @@ fn remember(value: &str) {
         .note(value, HANDED_OUT_MAX);
     if new {
         HANDED_OUT_GENERATION.fetch_add(1, Ordering::Relaxed);
+        // a URL's user and password travel in another form
+        if let Some(sent) = crate::connectors::url_authorization(value) {
+            note_derived(&sent);
+        }
     }
 }
 
@@ -529,16 +533,21 @@ pub(crate) fn derived(from: &str, value: &str) -> usize {
     });
     let held = handed
         || HELD.get().is_some_and(|held| held.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).values().any(&mut holds));
-    if !held {
-        return read;
+    if held {
+        note_derived(value);
     }
+    read
+}
+
+/// `value` is masked from now on, as one made from a secret is.
+fn note_derived(value: &str) {
     let mut derived = DERIVED.get_or_init(Default::default).lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     if let Some(at) = derived.iter().position(|known| known == value) {
         // masked already: the last one made again
         if let Some(known) = derived.remove(at) {
             derived.push_back(known);
         }
-        return read;
+        return;
     }
     if derived.len() >= DERIVED_MAX {
         derived.pop_front();
@@ -546,7 +555,6 @@ pub(crate) fn derived(from: &str, value: &str) -> usize {
     derived.push_back(value.to_string());
     drop(derived);
     HANDED_OUT_GENERATION.fetch_add(1, Ordering::Relaxed);
-    read
 }
 
 /// Every value handed out and still remembered, and every value held

@@ -109,6 +109,7 @@ Look at these yourself:
 - `not a in B` is now `not (a in B)`, `[]` goes one level into lists of lists, `[1 -1]` is a subtraction, and a constant has its value everywhere: [expressions](../reference/vejascript.md#how-an-expression-is-read).
 - An `api` flow answers once, and one that reaches no `respond` answers 202 without its emits: [APIs](expose-an-api.md#sync-a-flow-that-is-an-api).
 - A sink now waits while its system is down, and `http-out` and `slack-out` wait 30 s for an answer: [sinks](../concepts/connectors.md#while-its-system-is-down-a-sink-holds).
+- In a URL's user and password, a `%` followed by two hexadecimal digits is an escape: write `%25` for a `%` that is meant.
 - Exec commands have time limits, meaningful exit statuses 65, 75 and 77, a ready line, and no longer inherit `NATS_URL`: [exec bridges](../connectors/exec.md).
 - SAP needs `CONFIRM = true` and another sink command: [SAP](../connectors/sap.md). Salesforce needs `SF_OPERATION` and gives typed values: [Salesforce](../connectors/salesforce.md).
 - AMQP and IBM MQ want their queue or durable named, and `mqtt-out` adds the instance to its client id in a cluster: [brokers](../connectors/brokers.md).
