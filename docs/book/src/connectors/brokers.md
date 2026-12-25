@@ -245,9 +245,10 @@ Operational notes that matter:
 connection to the queue manager again when it is gone, after half a second, then
 twice as long each time up to 30 s; after a refused credential (2035) it waits
 10 minutes, so that a password that changed locks no account. Only a first
-opening that fails ends the process. A call that the client library does not
-answer is not cut short: the calls are made on the thread that connected, since
-a handle belongs to its thread.
+opening that fails ends the process, and not that of a source that takes over a
+lease: it tries again, as a source that ran does. A call that the client library
+does not answer is not cut short: the calls are made on the thread that
+connected, since a handle belongs to its thread.
 
 **The text a source reads.** It asks for UTF-8 (CCSID 1208) and for the message
 without its properties (`MQGMO_CONVERT | MQGMO_NO_PROPERTIES`), so a message of
@@ -294,7 +295,7 @@ emit "vx.mq.replies", {status: "accepted"}, {headers: {"mq-correlation-id": enve
 | The queue never takes the message (2030, 2031, 2048, 2218) | that message is a dead letter, with the reason and its length; the others go |
 | The unit of work takes no more (2024) | commits what was put, and goes on in another |
 | The queue takes nothing now (2051, 2053, 2056, 2102, 2192) | commits what was put, and holds until it takes messages again |
-| Not authorised at the connection (2035) | holds, and tries again after 10 minutes or on a person's word |
+| Not authorised at the connection (2035) | holds, and tries again after 10 minutes, or at a restart |
 | Any other reason, 2035 on a put included | that message fails, comes again, and is a dead letter at its fifth failure |
 
 **What is proved where.** CI runs the program against a stand-in of the client

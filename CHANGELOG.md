@@ -734,8 +734,9 @@ the demo, of the book and of the e2e suites give the results they gave.
   (one that ran without it reads on with `VEJAS_MQ_DURABLE=vejas_mq`); with
   `VEJAS_MQ_DEDUP_FIELD`, a body without the field is a dead letter; a flow that
   converted a code page or cut an `MQRFH2` header off the body itself stops
-  doing so; a user without a password, or names over IBM MQ's lengths, stop the
-  start.
+  doing so; a user without a password, a name over IBM MQ's length, or
+  `VEJAS_MQ_COMPETING` with another value than `1`, `true`, `0` or `false`,
+  stops the start.
 - **A flow that holds gives back in order what it took behind the message.**
   A flow that calls no system takes its messages in rounds. When it holds in
   one, on a call an edit just gave it or after dead letters in a row, it first

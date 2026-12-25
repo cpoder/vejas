@@ -428,27 +428,27 @@ const STEADY: Duration = Duration::from_secs(30);
 /// Open the queue, run `session` on it, and open it again when the connection
 /// is lost, after a pause that doubles up to 30 s, or of 10 minutes after a
 /// refused credential (a reload ends it). A failure to open it ends the bridge
-/// at the start only.
+/// only if `started` is false: before anything ran.
 fn keep_open<Q>(
     open: &mut dyn FnMut() -> Result<Q, MqError>,
     alive: &dyn Fn() -> bool,
     reloaded: &dyn Fn() -> bool,
     pause_for: &mut dyn FnMut(Duration),
+    started: &mut bool,
     mut session: impl FnMut(&mut Q) -> Result<(), MqError>,
 ) -> Result<(), String> {
-    let mut started = false;
     let mut pause = sink::FIRST_PAUSE;
     while alive() {
         let began = Instant::now();
         let (why, barred) = match open() {
             Ok(mut queue) => {
-                started = true;
+                *started = true;
                 match session(&mut queue) {
                     Ok(()) => return Ok(()),
                     Err(e) => (e, false),
                 }
             }
-            Err(e) if !started => return Err(e.to_string()),
+            Err(e) if !*started => return Err(e.to_string()),
             Err(e) => {
                 let barred = e.reason == 2035;
                 (e, barred)
@@ -570,6 +570,9 @@ fn sink_mode(cfg: &Config, mqi: Mqi) -> Result<(), String> {
     })
 }
 
+/// A lease that was not to be had for this long was held by another instance.
+const STOOD_BY: Duration = Duration::from_secs(2);
+
 /// The key of a source's lease, and the one 0.8.0 held for its queue.
 fn lease_keys(queue: &str, unit: &str, qmgr: &str) -> (String, String) {
     (lease::bridge_key("mq", queue, unit, qmgr), lease::queue_key("mq", queue))
@@ -594,16 +597,20 @@ fn source(cfg: &Config, mqi: Mqi, js: &bus::JetStream) -> Result<(), String> {
     };
     let conn = SourceConn::on(&cfg.nats_url, js);
     let mut wait = |pause| std::thread::sleep(pause);
-    let mut serve = |alive: &dyn Fn() -> bool| {
-        keep_open(&mut open, alive, &reloaded, &mut wait, |q| {
+    // whether this source has run, or has stood by: a queue manager that cannot
+    // be reached then does not end it
+    let mut started = false;
+    let mut serve = |alive: &dyn Fn() -> bool, started: &mut bool| {
+        keep_open(&mut open, alive, &reloaded, &mut wait, started, |q| {
             run_source(q, &conn, &settings, &mut tally, alive, reloaded, &mut |pause| std::thread::sleep(pause))
         })
     };
     if cfg.competing {
-        return serve(&alive);
+        return serve(&alive, &mut started);
     }
     let (key, former) = lease_keys(&cfg.queue, &settings.unit, &cfg.qmgr);
     loop {
+        let asked = Instant::now();
         let held = match lease::stand_by_after(js, &key, &former, "vejas-mq", alive) {
             Some(lease::Singleton::Leased(held)) => Some(held),
             Some(lease::Singleton::Unleased) => None,
@@ -612,9 +619,11 @@ fn source(cfg: &Config, mqi: Mqi, js: &bus::JetStream) -> Result<(), String> {
                 return Ok(());
             }
         };
+        // another held the lease: this one takes over from a source that ran
+        started |= asked.elapsed() >= STOOD_BY;
         // stop getting if the lease is lost (fenced / aged out) as well as on signal
         let source_alive = || alive() && held.as_ref().is_none_or(|l| !l.lost());
-        serve(&source_alive)?;
+        serve(&source_alive, &mut started)?;
         if !alive() || held.is_none() {
             return Ok(());
         }
@@ -1054,12 +1063,20 @@ mod tests {
         };
         let mut pause = |p: Duration| paused.borrow_mut().push(p);
         // a session that loses its connection once
-        keep_open(&mut open, &|| true, &|| true, &mut pause, |n| if *n == 1 { Err(failed(2009)) } else { Ok(()) })
+        keep_open(&mut open, &|| true, &|| true, &mut pause, &mut false, |n| if *n == 1 { Err(failed(2009)) } else { Ok(()) })
             .expect("opened again");
         assert_eq!(opened.get(), 3);
         let mut refused = || Err::<u8, _>(failed(2035));
-        let ended = keep_open(&mut refused, &|| true, &|| false, &mut pause, |_| Ok(()));
+        let ended = keep_open(&mut refused, &|| true, &|| false, &mut pause, &mut false, |_| Ok(()));
         assert_eq!(ended, Err("MQ MQGET failed: 2035, not authorised".to_string()));
+        // one that takes over from a source that ran asks again
+        let tries = Cell::new(0);
+        let mut away = || {
+            tries.set(tries.get() + 1);
+            Err::<u8, _>(failed(2538))
+        };
+        let ended = keep_open(&mut away, &|| tries.get() < 3, &|| true, &mut pause, &mut true, |_| Ok(()));
+        assert_eq!((ended, tries.get()), (Ok(()), 3));
     }
 
     #[test]
