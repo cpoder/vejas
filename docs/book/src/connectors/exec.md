@@ -36,6 +36,11 @@ What a stop does not reach:
 - A terminal's Ctrl-C reaches the runtime alone, since the group is not the
   terminal's. The runtime's stop then stops the commands.
 
+At its start the log names a command by its first word and the count of the
+others, since what a command is given may be a credential. The standard error
+of an `exec-stream-source` or an `exec-rpc` command is the runtime's own: what
+it writes there is on the log as it is, unmasked.
+
 ## The lines of a source
 
 A record is a line of standard output that holds JSON, up to its newline.
