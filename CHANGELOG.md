@@ -1080,7 +1080,8 @@ the demo, of the book and of the e2e suites give the results they gave.
   constant. A `key` is the row of that name, whatever the name, `-` and the
   empty one included; else the rule `<row>/map/<field>` of a row's mapping;
   else `-` and the empty key are the whole constant, and any other key is a
-  new row. A key with `/map/` that names no rule is refused. The text of the
+  new row. A key with `/map/` that names no rule is refused, and so is a `key` that
+  is neither a text nor null. The text of the
   value alone is rewritten: comments and commas stay. An edit to the value
   that is there already writes nothing and answers
   `{"ok": true, "unchanged": true}`. The audit names a whole constant with

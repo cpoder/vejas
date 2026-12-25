@@ -86,7 +86,8 @@ read the versions yet answers 503 with `Retry-After: 1` and
 whole constant. Otherwise it is the row of that name in a table, whatever
 the name; else `<row>/map/<field>`, the rule of the mapping that row holds;
 else `-` or the empty key, the whole constant; else a new row of the table.
-A key with `/map/` that names no rule is refused. Only the text of that
+A key with `/map/` that names no rule is refused, and so is a `key` that is
+neither a text nor null. Only the text of that
 value is rewritten.
 
 ## Governance (ADR-0024)
