@@ -459,7 +459,7 @@ many more.
   said again for a minute, or as soon as what it could not do is done. A
   connector's failed run is over at the first event or turn that goes well,
   when the driver reaches its system, or once a run has lasted a minute without
-  an error.
+  an error. A run that ends while the bus is away is not kept.
 
   A unit whose file is gone, or whose package is switched off, is listed until
   its run has ended, then nowhere. Put back under the same name, it starts with
