@@ -1314,8 +1314,9 @@ the demo, of the book and of the e2e suites give the results they gave.
   A file is checked as its unit would load it, as `vjs-check` does, before
   any door writes it, and at both ends of a proposal; an approval that the
   check refuses leaves the proposal pending, with the reason. Changes of one
-  file run one at a time. `GET /file` gives a `hash`; `/file/set` and
-  `vejas_write_flow` take it as `baseline` and answer 409 when the file moved.
+  file run one at a time. `GET /file` and `vejas_read` give a `hash`;
+  `/file/set` and `vejas_write_flow` take it as `baseline` and answer 409 when
+  the file moved.
   Each write of a file or a secret leaves a record in the audit, and a
   rollback puts back no value recorded before a later write of the whole
   file. A test saved from an event takes a free number. `/provision` says
