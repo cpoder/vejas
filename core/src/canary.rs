@@ -337,8 +337,11 @@ pub(crate) fn envelope_given(prog: &vjs::Program, provided: Option<&Value>, from
 /// calls with other arguments, calls another service, or fails before its
 /// call does something else with the event: that is a change.
 pub(crate) fn compared(before: &Value, after: &Value) -> Option<bool> {
+    // a run that fails sends nothing: two that fail tell no change, whatever
+    // their errors quote
+    let failed = |run: &Value| run.get("error").is_some_and(|error| !error.is_null());
     match (before.get("not_recorded"), after.get("not_recorded")) {
-        (None, None) => Some(before != after),
+        (None, None) => Some(before != after && !(failed(before) && failed(after))),
         (Some(b), Some(a)) if b == a => None,
         _ => Some(true),
     }

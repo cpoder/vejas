@@ -99,10 +99,13 @@ has every change of the rules.
 - a `source`, an `emit` or a `SUBJECT` outside the subject root: [subjects](https://github.com/cpoder/vejas/blob/master/docs/SUBJECTS.md);
 - a manifest setting that nothing reads or that is out of bounds: [settings](../concepts/connectors.md#the-settings-of-each-driver);
 - a `respond` that follows another, or a status outside 200 to 599; two files with one route: [APIs](expose-an-api.md#sync-a-flow-that-is-an-api);
-- `ENABLED` or `EXPORTS` written otherwise in a package: [packages](../concepts/composition.md#across-packages-exports).
+- `ENABLED` or `EXPORTS` written otherwise in a package: [packages](../concepts/composition.md#across-packages-exports);
+- `True`, `False`, `None`, a function that does not exist, a name of a filter that could be the item's or the flow's, and an argument of `invoke` that its service never reads: [what an operation takes](../reference/vejascript.md#what-an-operation-takes).
 
 Look at these yourself:
 
+- A comparison or arithmetic on a field that may be missing, or that may hold a text, now fails the run: write what it is worth, `(total ?? 0) > LIMIT`, or `num(total)`. So do `for` and a filter on one item sent alone, and a list read by anything but a whole number.
+- A filter that reads the event, an argument or a path parameter by its short name (`lines[country == "FR"]`, `prices[sku == wanted]`) fails the run, and the error says what to write: `event.country`. Where some items have a field of that name, an item without one reads null. [What an operation takes](../reference/vejascript.md#what-an-operation-takes).
 - `not a in B` is now `not (a in B)`, `[]` goes one level into lists of lists, `[1 -1]` is a subtraction, and a constant has its value everywhere: [expressions](../reference/vejascript.md#how-an-expression-is-read).
 - An `api` flow answers once, and one that reaches no `respond` answers 202 without its emits: [APIs](expose-an-api.md#sync-a-flow-that-is-an-api).
 - A sink now waits while its system is down, and `http-out` and `slack-out` wait 30 s for an answer: [sinks](../concepts/connectors.md#while-its-system-is-down-a-sink-holds).

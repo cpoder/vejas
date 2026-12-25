@@ -240,8 +240,7 @@
 order_ref = split(id, <span class="st">"#"</span>)[1]
 customer_email = lower(email)
 total_eur = num(total_price)
-country = </span><span class="lit">COUNTRY_CODES</span><span class="alg">[shipping_address.country]
-          ?? shipping_address.country
+country = </span><span class="lit">COUNTRY_CODES</span><span class="alg">[shipping_address.country] ?? shipping_address.country
 
 <span class="cm"># project order lines into ERP positions</span>
 positions = []

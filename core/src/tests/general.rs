@@ -646,6 +646,15 @@ fn a_replay_leaves_out_the_events_whose_calls_are_not_recorded() {
 }
 
 #[test]
+fn two_runs_that_fail_tell_no_change() {
+    let failed = |error: &str| json!({"emits": [], "error": error});
+    let ran = json!({"emits": [], "error": null});
+    assert_eq!(compared(&failed("cannot compare null with 50"), &failed("cannot compare null with 60")), Some(false));
+    assert_eq!(compared(&ran, &failed("cannot compare null with 60")), Some(true));
+    assert_eq!(compared(&failed("cannot compare null with 50"), &ran), Some(true));
+}
+
+#[test]
 fn a_script_belongs_to_the_project_that_holds_its_folder() {
     let root = std::env::temp_dir().join(format!("vejas-project-{}", std::process::id()));
     for dir in ["flows", "services", "packages/billing/flows"] {
@@ -1163,7 +1172,10 @@ fn a_replay_reads_flags_and_numbers_and_names_what_it_did_not_see() {
     // a number named as a credential is not read, and the answer says so
     let diff = flow("shadow_level", "auth_level > TH");
     let _ = std::fs::remove_dir_all(&root);
-    assert_eq!((&diff["changed"], &diff["results"][0]["hidden"]), (&json!(0), &json!(["auth_level"])), "{diff}");
+    assert_eq!(diff["results"][0]["hidden"], json!(["auth_level"]), "{diff}");
+    // the run has its mask to compare, which is no number, and says so
+    let error = &diff["results"][0]["after"]["error"];
+    assert_eq!(error, "line 3: cannot compare a text of 8 characters with 50: auth_level > TH", "{diff}");
 }
 
 #[test]
