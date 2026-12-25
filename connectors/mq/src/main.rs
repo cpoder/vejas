@@ -303,7 +303,10 @@ fn envelope_of(message: &MqMessage, source: &Source) -> Envelope {
     if message.unconverted {
         add("mq-ccsid", message.ccsid.to_string());
         add("mq-encoding", message.encoding.to_string());
-        add("mq-format", message.format.trim().to_string());
+    }
+    // a header that stays before the body is named by the format
+    if message.unconverted || !matches!(message.format.as_str(), "" | "MQSTR") {
+        add("mq-format", message.format.clone());
     }
     let id = (source.dedupe && message.msg_id != [0; 24])
         .then(|| format!("mq:{}:{}:{}", source.unit, source.queue, hex(&message.msg_id)));
@@ -1033,6 +1036,9 @@ mod tests {
         assert_eq!((header("mq-correlation-id"), header("mq-ccsid")), (None, None));
         assert!(envelope.implicit && envelope.id.is_none());
         assert_eq!(envelope.time, Some(86_401_500));
+        let dead = envelope_of(&MqMessage { format: "MQDEAD".into(), ..message.clone() }, &source);
+        assert!(dead.headers.contains(&("mq-format".into(), "MQDEAD".into())));
+        assert!(!dead.headers.iter().any(|h| h.0 == "mq-ccsid"));
         source.dedupe = true;
         let id = envelope_of(&message, &source).id;
         assert_eq!(id, Some(format!("mq:connector:vx.mq.in:DEV.QUEUE.1:{}", "ab".repeat(24))));

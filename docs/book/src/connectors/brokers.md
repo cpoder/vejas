@@ -67,8 +67,8 @@ Operational notes that matter:
   `VEJAS_AMQP_DEDUPE_MESSAGE_ID=1` asks for `amqp:<unit>:<queue>:<message_id>`,
   and a sink sends on the headers it let in only when a flow sets them. A
   value past AMQP's 255 bytes never closes the connection, and both ends open
-  theirs again after a loss. The IBM MQ bridge puts the body alone for now and says once which parts it did
-  not put. MQTT 3.1.1 has no headers. `kafka-out` writes the key, each header in
+  theirs again after a loss. The IBM MQ bridge maps a message's descriptor,
+  as [IBM MQ](#ibm-mq) below says. MQTT 3.1.1 has no headers. `kafka-out` writes the key, each header in
   order and the time, and the emit's id as `Vejas-Emit-Id`.
 - **The AMQP sink** runs on the loop of the other sinks. It publishes up to 64
   messages or 1 MiB, each persistent (`delivery_mode` 2), and acks each on the
@@ -238,6 +238,72 @@ Operational notes that matter:
   logs in and reads the topic's partitions, and writes nothing; the topic
   is in `/topology`.
 - Recipes: [`mqtt_source`… `mq_sink`](https://github.com/cpoder/vejas/tree/master/docs/examples/connectors) — env families in each `.env.example`.
+
+## IBM MQ
+
+`connectors/mq` (ADR-0023) is a source or a sink of one queue. It opens its
+connection to the queue manager again when it is gone, after half a second, then
+twice as long each time up to 30 s; after a refused credential (2035) it waits
+10 minutes, so that a password that changed locks no account. Only a first
+opening that fails ends the process. A call that the client library does not
+answer is not cut short: the calls are made on the thread that connected, since
+a handle belongs to its thread.
+
+**The text a source reads.** It asks for UTF-8 (CCSID 1208) and for the message
+without its properties (`MQGMO_CONVERT | MQGMO_NO_PROPERTIES`), so a message of
+a mainframe or of a JMS sender arrives as its text. What the queue manager could
+not convert (a message without a format, for one) goes as it is, with the
+headers `mq-ccsid`, `mq-encoding` and `mq-format`, and the log says so once for
+each format and CCSID. A header that stays before the body (`MQHRF2` with
+folders of its own, `MQDEAD` on a dead-letter queue) stays there, and
+`mq-format` says which.
+
+**What a message says beside its body** goes as headers of the source's own:
+`mq-message-id` and `mq-correlation-id` (48 hexadecimal digits, left out when
+all zeros), `mq-reply-to-queue` (`QUEUE` or `QUEUE@QMGR`) and `mq-user`. The
+put's date and time are the message's time. With
+`VEJAS_MQ_DEDUPE_MESSAGE_ID=1` the message id is the id on the bus, as
+`mq:<unit>:<queue>:<hex>`; off by default, so that two messages that share a
+message id are both stored.
+
+**The sink** runs on the loop of the other sinks. It puts up to 64 messages or
+1 MiB in one unit of work, each persistent, commits them once, and then acks
+them on the bus. `VEJAS_MQ_DURABLE` is required: the name of the sink's place on
+the bus, one for each sink; its dead letters are those of
+`connector:<durable>`. A body that is UTF-8 goes with CCSID 1208 and format
+`MQSTR`, another with no format (`MQFMT_NONE`). The emit's id goes as the
+message id (the first 24 bytes of its SHA-256), so a message sent again has the
+same one; without an id the queue manager makes it. A flow sets
+`mq-correlation-id` (48 hexadecimal digits) and `mq-reply-to-queue`
+(`QUEUE` or `QUEUE@QMGR`); with `VEJAS_MQ_DEDUP_FIELD` the CorrelId is made of
+that field of the body unless the flow set it, and a body without the field is a
+dead letter. Other headers, the key and the time are not put, and the log says
+so once for each. To answer a request that came from MQ:
+
+```
+source "vx.mq.requests"
+
+emit "vx.mq.replies", {status: "accepted"}, {headers: {"mq-correlation-id": envelope.headers["mq-message-id"]}}
+```
+
+| What the queue manager answers | What the sink does |
+|---|---|
+| The connection is gone (2009, 2018, 2059, 2161, 2162, 2202, 2203, 2279, 2537, 2538) | holds, opens it again, sends again what was not committed |
+| The connection is gone at the commit, or its outcome is mixed or not known (2123, 2124) | sends the unit of work again, and says that its messages may be on the queue twice |
+| The unit of work was backed out (2003) | sends it again one message at a time; one that gets it alone fails |
+| The queue never takes the message (2030, 2031, 2048, 2218) | that message is a dead letter, with the reason and its length; the others go |
+| The unit of work takes no more (2024) | commits what was put, and goes on in another |
+| The queue takes nothing now (2051, 2053, 2056, 2102, 2192) | commits what was put, and holds until it takes messages again |
+| Not authorised at the connection (2035) | holds, and tries again after 10 minutes or on a person's word |
+| Any other reason, 2035 on a put included | that message fails, comes again, and is a dead letter at its fifth failure |
+
+**What is proved where.** CI runs the program against a stand-in of the client
+library (`connectors/mq/stand-in`) and a real bus (`e2e/mq.sh`): the reasons
+above, the text of code pages 819 and 500, message properties, persistence, the
+ids and the settings. On 2026-08-23 an earlier build was run against a real queue
+manager: connection with a user and password, a drain, a sink, and an outage of
+the bus. What this page says of conversion, of persistence and of the reason
+codes is not yet seen on a real queue manager.
 
 ## Kafka: the settings of `kafka-in`
 

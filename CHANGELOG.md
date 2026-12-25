@@ -719,6 +719,23 @@ the demo, of the book and of the e2e suites give the results they gave.
   or a `VEJAS_AMQP_COMPETING`, `_KEY_ROUTES` or `_DEDUPE_MESSAGE_ID` other
   than `1`, `true`, `0` or `false`, stops the start; `VEJAS_AMQP_WAIT_SECS`
   and `VEJAS_MQ_WAIT_SECS` take 1 to 3600 and nothing else.
+- **Breaking: the IBM MQ bridge reads and writes text as text, and opens its
+  connection again.** A source asks for UTF-8 without the message's properties,
+  and gives the message id, correlation id, reply queue and user as headers
+  (`mq-message-id`, ...) and the put's time as the message's time; what cannot
+  be converted goes as it is with `mq-ccsid`, `mq-encoding` and `mq-format`.
+  `VEJAS_MQ_DEDUPE_MESSAGE_ID=1` makes the message id the id on the bus. A sink
+  runs on the loop of the other sinks: a batch of 64 messages or 1 MiB is one
+  unit of work of persistent messages, a full queue holds it, and a message the
+  queue never takes is a dead letter of `connector:<durable>`. It writes CCSID
+  1208 (`MQSTR`) for UTF-8 and the emit's id as message id, and takes
+  `mq-correlation-id` and `mq-reply-to-queue` from a flow. No line shows
+  `VEJAS_MQ_PASSWORD`. What changes: `VEJAS_MQ_DURABLE` is required for a sink
+  (one that ran without it reads on with `VEJAS_MQ_DURABLE=vejas_mq`); with
+  `VEJAS_MQ_DEDUP_FIELD`, a body without the field is a dead letter; a flow that
+  converted a code page or cut an `MQRFH2` header off the body itself stops
+  doing so; a user without a password, or names over IBM MQ's lengths, stop the
+  start.
 - **A flow that holds gives back in order what it took behind the message.**
   A flow that calls no system takes its messages in rounds. When it holds in
   one, on a call an edit just gave it or after dead letters in a row, it first
