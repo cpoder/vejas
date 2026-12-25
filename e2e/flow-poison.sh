@@ -101,9 +101,20 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# flow NAME SUBJECT: a flow that sends on each message's id
+# flow NAME SUBJECT: a flow that sends on each message's id, and that ran
+# before
 flow() {
   printf 'source "vxg.%s"\nemit "vxg.%s_out", {id: event.id}\n' "$2" "$2" > "$ROOT/flows/$1.vjs"
+  ran_before "$1" "$2"
+}
+# The durable that the flow NAME of vxg.SUBJECT left when it ran before: it
+# reads what was published since, where a flow that is new on the bus reads
+# what comes from its start on. Before the stream is there, nothing to make.
+ran_before() {
+  "$NATS" -s "$URL" stream info TFLOWP > /dev/null 2>&1 || return 0
+  "$NATS" -s "$URL" consumer info TFLOWP "flow_$1" > /dev/null 2>&1 && return 0
+  "$NATS" -s "$URL" consumer add TFLOWP "flow_$1" --filter "vxg.$2" --pull --deliver all --ack explicit --defaults > /dev/null \
+    || bad "no durable flow_$1"
 }
 flow relay orders
 flow allbad all
@@ -540,6 +551,7 @@ stop_rt
 # the runtime stands still while the messages are published: the n-th published
 # after the stream is made again is at seq n
 printf 'source "vxg.remade"\nemit "vxg.remade_out", {id: event.id}\n' > "$ROOT/flows/remade.vjs"
+ran_before remade remade
 listen vxg.remade_out "$WORK/remade.txt"
 pub vxg.remade '{"id":1,"note":"POISON"}'
 X_SEQ=$(last_seq vxg.remade)
@@ -581,6 +593,7 @@ mkdir -p "$WORK/parked"
 mv "$ROOT"/flows/*.vjs "$WORK/parked/"
 "$NATS" -s "$URL" stream rm TFLOWP -f > /dev/null 2>&1
 printf 'source "vxg.unseen"\nemit "vxg.unseen_out", {id: event.id}\n' > "$ROOT/flows/unseen.vjs"
+ran_before unseen unseen
 listen vxg.unseen_out "$WORK/unseen.txt"
 start_rt
 eventually 20 running flow:unseen || bad "flow:unseen is $(field flow:unseen status)"
@@ -634,6 +647,7 @@ echo "F9 a panic with no message in hand"
 stop_rt
 mv "$ROOT"/flows/*.vjs "$WORK/parked/"
 printf 'source "vxg.stall"\nemit "vxg.stall_out", {id: event.id}\n' > "$ROOT/flows/stall.vjs"
+ran_before stall stall
 pub vxg.stall '{"id":1,"note":"STALL"}'
 # Acks wait 30 s: the message comes back before that only when the flow
 # gives it back.
