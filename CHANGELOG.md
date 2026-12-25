@@ -374,8 +374,32 @@ the demo, of the book and of the e2e suites give the results they gave.
   says under which versions its letters died (`died_under`).
 - A replay or a purge by unit reads that unit's letters, one at a time.
 - A large batch of publishes waits for the stream's answers group by group.
-- A sink whose `SUBJECT` changed says in the log what it leaves of the old
-  one.
+- **Two versions of a unit each read their own subjects, and lose none**, as
+  in a rolling deploy: a flow whose `source` changes, a sink whose `SUBJECT`
+  does, a detect unit without state whose `.from()`s do. An instance never
+  changes what a durable reads. It reads its subjects through the unit's
+  durables that read them already, and makes one more for a subject that none
+  reads, `<kind>-<name>-<12 hex>` (`flow-orders-b3011a2e0b62`), which starts
+  after where the unit stands. A durable whose subject a version does not read
+  keeps its place, the log says so at a start of the version that reads a
+  durable of a subject once nothing was read there for a minute, and a version
+  put back goes on from there;
+  `nats consumer rm` forgets it. So a unit that comes back to a subject after
+  a month reads that month. A unit whose subjects do not change reads what it
+  read, through the same durable. A replay of a dead letter asks which
+  subjects the unit reads now. `e2e/subject-change.sh` runs it.
+- **Breaking, for a NATS user with a list of permissions**: a new flow or
+  sink, and a unit whose subjects change, ask where the stream ends
+  (`$JS.API.STREAM.INFO.<stream>`). A unit whose subjects change makes a
+  consumer of another name and asks for the names of the stream's consumers
+  (`$JS.API.CONSUMER.NAMES.<stream>`). Give it those, and the create, info and
+  pull requests and the acks of any consumer of the bus stream
+  (`docs/SUBJECTS.md`).
+- **Breaking: two event types of a detect unit on overlapping subjects do not
+  load.** `vpl-check` and the start name both types and both subjects. Read
+  them as one type and tell them apart with `.where()`. One type on two
+  `.from()`s of which one subject covers the other reads the wider one; on two
+  that overlap with neither covering the other, it does not load either.
 - **Breaking: what a unit reads and what it sends is under the subject
   root**, `vx` by default (`VEJAS_SUBJECT_ROOT`), and nowhere else
   (`docs/SUBJECTS.md`). A flow with a `source` or an `emit` outside it, a
@@ -644,7 +668,8 @@ the demo, of the book and of the e2e suites give the results they gave.
   read its messages: a backlog raises what the same messages raised live, the
   time a unit was down counts, and nothing closes while the bus is out of
   reach. An absence can take longer to be raised than it did, by up to a
-  quarter of `VEJAS_IDLE_CLOSE_SECS`, 5 s at most. On a NATS server older than
+  quarter of `VEJAS_IDLE_CLOSE_SECS`, 5 s at most; in a cluster, by 5 to
+  10 s. On a NATS server older than
   2.10, which does not say its time, the machine's clock counts while no
   message comes. At the first start after an upgrade from 0.8.0, silence
   counts from the first message the unit reads, or from the start when none
@@ -813,9 +838,9 @@ the demo, of the book and of the e2e suites give the results they gave.
   the furthest snapshot, and the furthest ack of its consumers. A holder
   that loses its lease while it runs leaves its consumer for the next one to
   read. A dead letter replays to the consumer that reads the unit now. A
-  stateless unit shares its consumer, `detect_<name>`, as before; a unit
-  edited to keep no more state starts it after the furthest point the unit
-  reached, and keeps its start when it is made again. A runtime that runs a unit
+  stateless unit shares its consumers, `detect_<name>` the first, as before; a
+  unit edited to keep no more state starts them after the furthest point the
+  unit reached. A runtime that runs a unit
   unleased deletes no consumer and no snapshot of a holding. A script that
   names a unit's consumer reads it from `/topology`. To upgrade, stop
   every runtime of an earlier release before the first upgraded one
@@ -1497,7 +1522,7 @@ the demo, of the book and of the e2e suites give the results they gave.
   since the last snapshot on the cadence, and the alerts raised meanwhile
   were raised again. The unit now settles what it fed of the batch, takes
   the snapshot, and says it on its log, or why it took none. The runtime
-  waits for these snapshots, 5 s at most, and names each unit it did not
+  waits for these snapshots, `VEJAS_STOP_SECS` at most, and names each unit it did not
   wait for. While the connection to the bus is down, a unit takes none, and
   the stop stays prompt.
 - **A message a detect unit's engine fails on twice is a dead letter, and

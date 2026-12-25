@@ -11,6 +11,7 @@ use crate::dlq::{to_dlq, Died};
 use crate::envelope::{Carries, Envelope, Sends};
 use crate::hold::{self, Again, Down, Ended, Held, HoldNote, Holder, InHand, On, Over, Pace, Place, Try, LONGEST};
 use crate::hop::{summarize, trace_preview, HopEvent};
+use crate::durable;
 use crate::pull::{self, ack_wait, MessageMark};
 use crate::span::{now_nanos, Kind, Span};
 use crate::trace;
@@ -146,7 +147,8 @@ impl Ctx {
         Ok(Carries::declared(self.config.str("OPTIONS").as_deref(), can)?.unwrap_or(Sends::Parts(default)))
     }
 
-    /// The durable consumer this sink reads, which its name gives.
+    /// This sink's own durable consumer, which its name gives. It reads
+    /// through it, or through one of its subject's ([`durable::shared`]).
     pub fn durable(&self) -> String {
         self.name.replace([':', '.', '-'], "_")
     }
@@ -220,13 +222,16 @@ impl Ctx {
     /// back to the bus at once ([`Settled::Left`]), to come before the
     /// messages after it. An error beside the outcomes fails the unit once
     /// they are settled.
+    ///
+    /// `deliver` is given the name of the consumer read, last: what a hold
+    /// asks the bus about ([`Ctx::holder`]).
     pub fn consume_batches(
         &self,
         subject: &str,
         sends: Sends,
         most: usize,
         most_bytes: usize,
-        deliver: impl FnMut(&[Taken], &dyn Fn() -> bool, &InHand, &mut UntilTold) -> (Vec<Settled>, Result<(), String>),
+        deliver: impl FnMut(&[Taken], &dyn Fn() -> bool, &InHand, &mut UntilTold, &str) -> (Vec<Settled>, Result<(), String>),
     ) -> Result<(), String> {
         hold::of_a_sink(&self.config)?;
         let (js, durable, sub) = self.pull(subject)?;
@@ -245,7 +250,7 @@ impl Ctx {
         js: &bus::JetStream,
         durable: &str,
         rounds: impl FnMut(bool, usize) -> Result<R, String>,
-        mut deliver: impl FnMut(&[Taken], &dyn Fn() -> bool, &InHand, &mut UntilTold) -> (Vec<Settled>, Result<(), String>),
+        mut deliver: impl FnMut(&[Taken], &dyn Fn() -> bool, &InHand, &mut UntilTold, &str) -> (Vec<Settled>, Result<(), String>),
     ) -> Result<(), String> {
         let delay = Pace::of(&self.config, None).delay;
         let hand = Hand::new(self, js, durable, subject, sends, None);
@@ -267,7 +272,7 @@ impl Ctx {
                 })
                 .collect();
             let mut until_told = None;
-            let (settled, then) = deliver(&taken, &alive, &hand.kept, &mut until_told);
+            let (settled, then) = deliver(&taken, &alive, &hand.kept, &mut until_told, hand.durable);
             drop(taken);
             let latency = began.0.elapsed();
             let mut at = 0;
@@ -300,53 +305,17 @@ impl Ctx {
         })
     }
 
-    /// The durable pull consumer of a sink on `subject`, made if it is not
-    /// there: the bus, the durable's name, and the consumer.
+    /// The consumer through which this sink reads `subject` ([`durable::shared`]):
+    /// the bus, the consumer's name, and the pulls on it.
     fn pull(&self, subject: &str) -> Result<(bus::JetStream, String, bus::Puller), String> {
         let js = self.jetstream()?;
-        let durable = self.durable();
-        let filter = [subject.to_string()];
-        // the server changes the filter of a consumer in place, and it goes on
-        // from where it stood
-        if let Some(line) = self.leaves(&js, &durable, subject) {
-            eprintln!("[{}] {line}", self.name);
-        }
-        let made = js.create_pull_consumer(&self.stream, &durable, &filter, ack_wait(), None);
-        // a server that refuses to create the consumer may have it all the same
-        let sub = js.pull_durable(&self.stream, &durable, Some(subject)).map_err(|e| match made {
-            Err(first) => format!("{first}; {e}"),
-            Ok(()) => e,
-        })?;
+        let wanted = [subject.to_string()];
+        let mut read = durable::shared(&js, &self.stream, &self.name, &self.durable(), &wanted, ack_wait(), None, &|| Ok(None))?;
+        let name = read.remove(0);
+        let sub = js.pull_durable(&self.stream, &name, Some(subject))?;
+        self.host.reads(&self.name, &wanted);
         eprintln!("[{}] consuming {subject}", self.name);
-        Ok((js, durable, sub))
-    }
-
-    /// What to say before this sink's consumer, which reads another filter, is
-    /// given `subject`.
-    fn leaves(&self, js: &bus::JetStream, durable: &str, subject: &str) -> Option<String> {
-        let info = js.consumer_info(&self.stream, durable).ok()?;
-        let had = bus::filters_of(&info["config"]);
-        if had.is_empty() || had == [subject] {
-            return None;
-        }
-        // one that covers each filter it had leaves nothing of them; a last
-        // `*` does not cover a last `>`
-        let widened = had.iter().all(|old| {
-            crate::pull::subject_matches(subject, old) && !(old.ends_with('>') && subject.ends_with('*'))
-        });
-        let had = format!("{:?}", had.join(", "));
-        let line = format!("its consumer read {had}, it reads {subject:?} from here on");
-        if widened {
-            return Some(line);
-        }
-        // those it has not given out, and those it has and were not settled
-        let left = info["num_pending"].as_u64().zip(info["num_ack_pending"].as_u64()).map(|(a, b)| a + b);
-        let left = match left {
-            Some(1) => " (1 message)".to_string(),
-            Some(count) => format!(" ({count} messages)"),
-            None => String::new(),
-        };
-        Some(format!("{line}: what it had not sent of {had} is left{left}"))
+        Ok((js, name, sub))
     }
 }
 
@@ -507,6 +476,9 @@ struct Hand<'a> {
     queue: VecDeque<Pending>,
     kept: Arc<InHand>,
     settled: pull::Settled,
+    /// The subject of a message that came and is not of this sink's: its
+    /// consumer was given another subject, and the unit starts again.
+    foreign: Option<String>,
 }
 
 impl<'a> Hand<'a> {
@@ -519,7 +491,7 @@ impl<'a> Hand<'a> {
         leaves_out: Option<&'a LeavesOut<'a>>,
     ) -> Hand<'a> {
         let (said, queue, kept, settled) = (Said::default(), VecDeque::new(), Arc::new(InHand::start()), pull::Settled::default());
-        Hand { ctx, js, durable, subject, sends, leaves_out, said, queue, kept, settled }
+        Hand { ctx, js, durable, subject, sends, leaves_out, said, queue, kept, settled, foreign: None }
     }
 
     /// Whether the unit runs and what is in hand is its own.
@@ -584,6 +556,13 @@ impl<'a> Hand<'a> {
                 bytes += msg.data.len();
                 self.add(msg);
             }
+            if let Some(other) = &self.foreign {
+                return Err(format!(
+                    "received {other}, which this sink does not read ({}): its consumer was given other subjects; \
+                     it starts again",
+                    self.subject
+                ));
+            }
             first = false;
             if got < want || self.queue.len() >= most || bytes >= most_bytes || !self.ctx.alive() {
                 return Ok(());
@@ -596,6 +575,12 @@ impl<'a> Hand<'a> {
         // the replay of another unit's dead letter (ADR-0015 Amendment C)
         if msg.replay_elsewhere(&self.ctx.name) {
             let _ = msg.ack();
+            return;
+        }
+        // not this sink's: back to the bus, for an instance that reads it
+        if !pull::subject_matches(self.subject, &msg.subject) {
+            let _ = msg.nak_after(Duration::from_secs(1));
+            self.foreign = Some(msg.subject.clone());
             return;
         }
         let delivery = msg.delivery();
@@ -1155,6 +1140,7 @@ mod live {
 
     use super::{Became, Failed, Hand, Settled};
     use crate::bus::live::Server;
+    use crate::durable;
     use crate::bus::{Discard, StreamConfig};
     use crate::clock::Moment;
     use crate::envelope::{Carries, Sends};
@@ -1224,7 +1210,7 @@ mod live {
                     sub.round_within(want, super::MORE_WITHIN)
                 }
             },
-            |taken, _, _, _| {
+            |taken, _, _, _, _| {
                 delivered.push(taken.len());
                 (taken.iter().map(|_| Settled::Sent(None)).collect(), Ok(()))
             },
@@ -1274,7 +1260,7 @@ mod live {
         let payloads = |taken: &[super::Taken]| -> Vec<String> { taken.iter().map(|t| text(t.data)).collect() };
         // the first run: two sent, two left, and the unit fails
         let mut first = Vec::new();
-        let failed = ctx.consume_batches("vx.t.in", Sends::Parts(Carries::ALL), 4, 1 << 20, |taken, _, _, _| {
+        let failed = ctx.consume_batches("vx.t.in", Sends::Parts(Carries::ALL), 4, 1 << 20, |taken, _, _, _, _| {
             first = payloads(taken);
             (vec![Settled::Sent(None), Settled::Sent(None), Settled::Left, Settled::Left], Err("the unit fails".to_string()))
         });
@@ -1285,7 +1271,7 @@ mod live {
         let seen = batches.clone();
         let again = ctx.clone();
         let consumer = std::thread::spawn(move || {
-            again.consume_batches("vx.t.in", Sends::Parts(Carries::ALL), 4, 1 << 20, |taken, _, _, _| {
+            again.consume_batches("vx.t.in", Sends::Parts(Carries::ALL), 4, 1 << 20, |taken, _, _, _, _| {
                 let payloads = payloads(taken);
                 let call = {
                     let mut seen = seen.lock().unwrap();
@@ -1332,11 +1318,11 @@ mod live {
         assert_eq!(info["delivered"]["consumer_seq"].as_u64(), Some(12), "{info}");
     }
 
-    // A sink whose SUBJECT was edited reads the new one with the consumer it
-    // had, and says what it leaves of the old one.
+    // Two versions of a sink, each with its SUBJECT, read each their own: the
+    // consumer of the first is never changed, and the second has one more.
     #[test]
     #[ignore]
-    fn a_sink_whose_subject_changed_says_what_it_leaves() {
+    fn a_sink_whose_subject_changed_reads_it_through_a_consumer_of_its_own() {
         let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
         let server = Server::start();
         let ctx = sink(&server, "edit_t", json!({}), &Arc::new(AtomicBool::new(true)), &Arc::default());
@@ -1344,30 +1330,21 @@ mod live {
         for n in 0..3 {
             js.publish("vx.a", n.to_string()).unwrap();
         }
-        let (bus_js, durable, sub) = ctx.pull("vx.a").unwrap();
-        assert_eq!(ctx.leaves(&bus_js, &durable, "vx.a"), None);
+        let filters = |name: &str| js.consumer_filters("VEJAS", name).unwrap();
+        let (_, first, sub) = ctx.pull("vx.a").unwrap();
+        assert_eq!(first, "connector_edit_t");
         // one of them is in hand
         assert_eq!(sub.round_of(1).unwrap().count(), 1);
-        assert_eq!(
-            ctx.leaves(&bus_js, &durable, "vx.b").as_deref(),
-            Some(r#"its consumer read "vx.a", it reads "vx.b" from here on: what it had not sent of "vx.a" is left (3 messages)"#)
-        );
-        ctx.pull("vx.b").unwrap();
-        assert_eq!(ctx.leaves(&bus_js, &durable, "vx.b"), None);
-        // a filter that covers the one it had leaves nothing
-        ctx.pull("vx.a").unwrap();
-        assert_eq!(
-            ctx.leaves(&bus_js, &durable, "vx.>").as_deref(),
-            Some(r#"its consumer read "vx.a", it reads "vx.>" from here on"#)
-        );
-        // a last `*` takes one token, a last `>` took any number
-        ctx.pull("vx.>").unwrap();
-        let line = ctx.leaves(&bus_js, &durable, "vx.*").unwrap();
-        assert!(line.starts_with(r#"its consumer read "vx.>", it reads "vx.*" from here on: what it had not sent of "vx.>" is left ("#), "{line}");
+        let (_, second, _sub) = ctx.pull("vx.b").unwrap();
+        assert_eq!(second, durable::of_subject("connector_edit_t", "vx.b"));
+        assert_eq!((filters(&first), filters(&second)), (vec!["vx.a".to_string()], vec!["vx.b".to_string()]));
+        // and back: the first goes on where it was
+        let (_, again, _sub) = ctx.pull("vx.a").unwrap();
+        assert_eq!(again, first);
+        assert_eq!(js.consumers("VEJAS").unwrap().len(), 2);
     }
 
-    // A consumer that cannot be made: the error says why, beside what the
-    // sink found when it went to read it.
+    // A consumer that cannot be made: the error says why.
     #[test]
     #[ignore]
     fn a_consumer_that_cannot_be_made_says_why() {
@@ -1377,10 +1354,9 @@ mod live {
         // no server takes this filter
         let why = ctx.pull("vx..a").map(|_| ()).unwrap_err();
         assert!(why.starts_with("consumer connector_unmade_t: "), "{why}");
-        assert!(why.contains("; provided durable consumer doesn't exist: "), "{why}");
         ctx.pull("vx.a").unwrap();
         let why = ctx.pull("vx..a").map(|_| ()).unwrap_err();
-        assert!(why.starts_with("consumer connector_unmade_t: ") && why.ends_with("; subjects do not match"), "{why}");
+        assert!(why.starts_with("consumer connector-unmade_t-"), "{why}");
     }
 
     /// The subject and the error of each hop.
@@ -1417,7 +1393,7 @@ mod live {
                     let filter = format!("{root}.>");
                     let refused = |data: &[u8]| data == b"refused";
                     if batched {
-                        ctx.consume_batches(&filter, Sends::Body, 8, 1 << 20, |taken, _, _, _| {
+                        ctx.consume_batches(&filter, Sends::Body, 8, 1 << 20, |taken, _, _, _, _| {
                             let each = taken.iter().map(|t| match refused(t.data) {
                                 true => Settled::Failed(Failed::Lasting("no".into())),
                                 false => Settled::Sent(None),
@@ -2575,7 +2551,7 @@ mod tests {
             };
             let one_by_one = ctx.consume("vx.a", |_, _| -> Result<Option<String>, Failed> { Ok(None) });
             assert_eq!(one_by_one, Err(why.to_string()));
-            let batched = ctx.consume_batches("vx.a", crate::envelope::Sends::Body, 1, 1, |_, _, _, _| (Vec::new(), Ok(())));
+            let batched = ctx.consume_batches("vx.a", crate::envelope::Sends::Body, 1, 1, |_, _, _, _, _| (Vec::new(), Ok(())));
             assert_eq!(batched, Err(why.to_string()));
         }
     }

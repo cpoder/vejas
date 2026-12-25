@@ -4,7 +4,7 @@ use super::*;
 
 /// What reads for an attempt, for as long as it is kept.
 pub(super) struct Reading {
-    _reader: Option<Joined>,
+    _readers: Vec<Joined>,
     _no_reader: Option<std::sync::mpsc::Sender<bus::Message>>,
 }
 
@@ -160,8 +160,8 @@ impl InOrder {
     }
 }
 
-/// Start the reader of the attempt's consumer, which hands what it pulls to
-/// `tx`.
+/// Start the readers of the attempt's consumers, one each, which hand what
+/// they pull to `tx`. The first that ends says why, and stops the others.
 pub(super) fn read(
     unit: &Attempt,
     begun: &Begun,
@@ -170,19 +170,19 @@ pub(super) fn read(
     gone: &Arc<Mutex<Option<String>>>,
 ) -> Result<Reading, String> {
     let Attempt { handle, js, stream, consumes, stateful, lease, reader_waits, .. } = *unit;
-    let consumer = &begun.consumer;
     // Without a consumer, the channel stays open and empty: the loop
     // only waits for its timers.
     let mut _no_reader = None;
     // The reader is part of the attempt: it stops pulling, and is
     // waited for, before the attempt ends, so that no reader of the
     // unit pulls once its supervisor has exited.
-    let mut _reader: Option<Joined> = None;
+    let mut _readers = Vec::new();
     if !consumes {
-        _no_reader = Some(tx);
-    } else {
+        _no_reader = Some(tx.clone());
+    }
+    for consumer in &begun.read {
         let sub = js
-            .pull_durable(&stream, &consumer, None)
+            .pull_durable(&stream, consumer, None)
             .map_err(|e| format!("{consumer}: {e}"))?;
         // A stateless unit shares its consumer: other instances take some
         // of its deliveries.
@@ -192,6 +192,7 @@ pub(super) fn read(
         let unit = handle.clone();
         let name = handle.spec.name.clone();
         let gone = gone.clone();
+        let tx = tx.clone();
         // a lost lease ends the reader: it pulls nothing more
         let lost = lease.as_ref().map(|held| held.watcher());
         let reader = thread::spawn(move || {
@@ -201,7 +202,10 @@ pub(super) fn read(
                     && !stop.load(Ordering::SeqCst)
                     && !lost.as_ref().is_some_and(|lost| lost())
             };
-            let ends = |why: String| *gone.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(why);
+            let ends = |why: String| {
+                gone.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_or_insert(why);
+                stop.store(true, Ordering::SeqCst);
+            };
             'pulls: while runs() {
                 if waits.load(Ordering::SeqCst) {
                     thread::sleep(Duration::from_millis(100));
@@ -262,7 +266,7 @@ pub(super) fn read(
                 in_order.looks(true);
             }
         });
-        _reader = Some(Joined(attempt_stop.clone(), Some(reader)));
+        _readers.push(Joined(attempt_stop.clone(), Some(reader)));
     }
-    Ok(Reading { _reader, _no_reader })
+    Ok(Reading { _readers, _no_reader })
 }

@@ -37,6 +37,7 @@ pub mod bus;
 pub mod carry;
 pub mod clock;
 pub mod dlq;
+pub mod durable;
 pub mod envelope;
 pub mod hold;
 pub mod lease;

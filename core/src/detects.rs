@@ -1,7 +1,7 @@
 //! The rules' units.
 
 use super::*;
-use vejas_connector::subject;
+use vejas_connector::subject::{self, covers, meet};
 
 mod attempt;
 mod batch;
@@ -745,7 +745,42 @@ pub(crate) fn detect_options() -> varpulis_engine::CompileOptions {
 pub(crate) fn compile_detect(src: &str) -> Result<varpulis_engine::Program, String> {
     let program = varpulis_engine::Program::compile_with(src, &detect_options()).map_err(|e| e.to_string())?;
     under_the_root(&program, subject::root())?;
+    let sources: Vec<(String, String)> =
+        program.sources().iter().filter_map(|from| Some((from.topic_override.clone()?, from.event_type.clone()))).collect();
+    filters(&sources)?;
     Ok(program)
+}
+
+/// The subjects a unit's consumers read, from its `.from()`s, each a subject
+/// and the type of what comes on it: those that no other covers, in their
+/// order.
+///
+/// A message has one type: two types whose subjects overlap are refused. So
+/// is one type on two subjects that overlap with neither covering the other,
+/// which the server refuses in one consumer.
+pub(crate) fn filters(sources: &[(String, String)]) -> Result<Vec<String>, String> {
+    let mut read: Vec<String> = Vec::new();
+    for (at, (subject, event_type)) in sources.iter().enumerate() {
+        for (other, other_type) in sources[..at].iter().filter(|(other, _)| meet(subject, other).is_some()) {
+            if other_type != event_type {
+                return Err(format!(
+                    "events {other_type} reads {other} and events {event_type} reads {subject}, which overlap, and a \
+                     message has one type: read it as one type, and tell them apart with `.where()`"
+                ));
+            }
+            if !covers(subject, other) && !covers(other, subject) {
+                return Err(format!(
+                    "events {event_type} reads {other} and {subject}, which overlap and neither covers the other: \
+                     name one subject that covers both, or two that do not overlap"
+                ));
+            }
+        }
+        if !read.iter().any(|kept| covers(kept, subject)) {
+            read.retain(|kept| !covers(subject, kept));
+            read.push(subject.clone());
+        }
+    }
+    Ok(read)
 }
 
 /// The topics a program names are under the root: those it reads, and those a
@@ -859,8 +894,13 @@ pub(crate) struct UnitConsumer {
     pub(crate) holding: Option<String>,
     /// The stream sequence it acked everything up to (`bus::consumer_floor`).
     pub(crate) floor: u64,
+    /// The subjects it reads.
+    filters: Vec<String>,
+    /// It has messages to give out, or gave some that are not acked.
+    behind: bool,
     /// A version with state read it, and acked some of what it was given:
-    /// a snapshot of the unit holds what that left in its engine.
+    /// a snapshot of the unit holds what that left in its engine. Never a
+    /// durable of a subject, which a unit without state reads.
     pub(crate) held: bool,
     /// When the server made it.
     created: Option<std::time::SystemTime>,
@@ -881,7 +921,11 @@ pub(crate) fn unit_consumers(all: &[Value], unit: &str, durable: &str) -> Vec<Un
                 name: name.to_string(),
                 holding: metadata["vejas_term"].as_str().map(str::to_string),
                 floor: bus::consumer_floor(c),
-                held: of.is_some() && c["ack_floor"]["consumer_seq"].as_u64().is_some_and(|acked| acked > 0),
+                filters: bus::filters_of(&c["config"]),
+                behind: c["num_pending"].as_u64().unwrap_or(0) + c["num_ack_pending"].as_u64().unwrap_or(0) > 0,
+                held: of.is_some()
+                    && !vejas_connector::durable::is_of_subject(durable, name)
+                    && c["ack_floor"]["consumer_seq"].as_u64().is_some_and(|acked| acked > 0),
                 created: bus::consumer_created(c),
             })
         })
@@ -892,7 +936,29 @@ pub(crate) fn unit_consumers(all: &[Value], unit: &str, durable: &str) -> Vec<Un
 
 #[cfg(test)]
 mod subject_tests {
-    use super::subject_stem;
+    use super::{filters, subject_stem};
+
+    #[test]
+    fn a_rules_consumers_read_each_subject_once_and_one_type_each() {
+        let from = |all: &[(&str, &str)]| {
+            filters(&all.iter().map(|(subject, of)| (subject.to_string(), of.to_string())).collect::<Vec<_>>())
+        };
+        let read = |all: &[&str]| Ok(all.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert_eq!(from(&[("vx.a", "A"), ("vx.b", "B"), ("vx.a.c", "C")]), read(&["vx.a", "vx.b", "vx.a.c"]));
+        assert_eq!(from(&[("vx.a", "A"), ("vx.a", "A")]), read(&["vx.a"]));
+        assert_eq!(from(&[("vx.a.x", "A"), ("vx.b", "A"), ("vx.a.*", "A"), ("vx.a.>", "A")]), read(&["vx.b", "vx.a.>"]));
+        assert_eq!(from(&[("vx.>", "A"), ("vx.a", "A")]), read(&["vx.>"]));
+        assert_eq!(from(&[("vx.a.*", "A"), ("vx.a", "A"), ("vx.*", "B"), ("vx.a.b.c", "C")]).map(|_| ()), Err(
+            "events A reads vx.a and events B reads vx.*, which overlap, and a message has one type: read it as one \
+             type, and tell them apart with `.where()`".to_string()
+        ));
+        for (one, other) in [("vx.auth", "vx.auth"), ("vx.auth", "vx.>"), ("vx.*.a", "vx.b.*"), ("vx.a.>", "vx.*.b")] {
+            let why = from(&[(one, "A"), (other, "B")]).unwrap_err();
+            assert!(why.contains(one) && why.contains(other) && why.contains("events A") && why.contains("events B"), "{why}");
+        }
+        let why = from(&[("vx.*.a", "A"), ("vx.b.*", "A")]).unwrap_err();
+        assert!(why.contains("neither covers the other"), "{why}");
+    }
 
     #[test]
     fn a_packaged_rule_names_its_package_in_its_subject() {

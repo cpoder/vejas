@@ -1,0 +1,600 @@
+//! Which durable consumers a unit that shares them reads (ADR-0020): a flow,
+//! a sink, a rule without state.
+//!
+//! An instance never changes what a durable reads. It reads its subjects
+//! through the unit's durables that read them already, and makes one more for
+//! a subject that none reads. So two versions of a unit, which a rolling
+//! deploy runs side by side, each read their own subjects.
+//!
+//! A unit's durable is named by the unit (`flow_orders`) and reads what the
+//! unit read when it was made. One more for a subject is named after both:
+//! `flow-orders-<12 hex>`, the hex from the subject ([`of_subject`]).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Mutex;
+use std::time::Duration;
+
+use serde_json::Value;
+
+use crate::bus::{self, JetStream};
+use crate::subject;
+
+/// The ack wait and the pending limit a server gives a consumer that asks for
+/// none.
+const SERVER_ACK_WAIT: Duration = Duration::from_secs(30);
+const SERVER_MAX_ACK_PENDING: i64 = 1000;
+
+/// A durable made less than this ago may be one that another instance is about
+/// to pull on.
+const MADE_LATELY: Duration = Duration::from_secs(30);
+
+/// Nothing delivered nor acked for this long, and no pull waiting: no instance
+/// is taken to read the durable.
+const QUIET: Duration = Duration::from_secs(60);
+
+/// The durable that reads `subject` alone for the unit whose own durable is
+/// `durable`: `flow_orders` gives `flow-orders-` and the low 48 bits of the
+/// FNV-1a of the subject. No unit's own durable begins so.
+pub fn of_subject(durable: &str, subject: &str) -> String {
+    let hash = subject.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3));
+    format!("{}{:012x}", stem(durable), hash & 0xffff_ffff_ffff)
+}
+
+/// What the names [`of_subject`] gives for `durable` begin with.
+fn stem(durable: &str) -> String {
+    match durable.split_once('_') {
+        Some((kind, name)) => format!("{kind}-{name}-"),
+        None => format!("{durable}-"),
+    }
+}
+
+/// Whether `name` is one that [`of_subject`] gives for `durable`.
+pub fn is_of_subject(durable: &str, name: &str) -> bool {
+    name.strip_prefix(&stem(durable)).is_some_and(|hex| hex.len() == 12 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+}
+
+/// One of the unit's consumers, as the bus describes it.
+struct There {
+    filters: Vec<String>,
+    floor: u64,
+    /// The messages it has still to give out, and those it gave and has no
+    /// ack of.
+    left: u64,
+    /// Whether a pull waits on it.
+    pulled: bool,
+    /// Whether a message was ever asked of it, or it was made long enough ago
+    /// for one to have been: one that an instance has just made has nothing
+    /// left of a quiet subject, and has read none of it.
+    asked: bool,
+    config: Value,
+}
+
+impl There {
+    fn of(info: &Value) -> There {
+        let count = |field: &str| info[field].as_u64().unwrap_or(0);
+        // a replicated consumer says it delivered nothing, not even the
+        // messages before the one it was made at
+        let made_at = info["config"]["opt_start_seq"].as_u64().unwrap_or(0).saturating_sub(1);
+        let floor = bus::consumer_floor(info).max(made_at);
+        let delivered = |field: &str| info["delivered"][field].as_u64().unwrap_or(0);
+        let pulled = count("num_waiting") > 0;
+        There {
+            filters: bus::filters_of(&info["config"]),
+            floor,
+            left: count("num_pending") + count("num_ack_pending"),
+            pulled,
+            // an empty pull moves what it delivered to the stream's end, on
+            // one server; on a replicated consumer only its age tells
+            asked: pulled
+                || delivered("consumer_seq") > 0
+                || delivered("stream_seq") > floor
+                || bus::age(info, &info["created"]).is_some_and(|age| age >= MADE_LATELY),
+            config: info["config"].clone(),
+        }
+    }
+}
+
+/// Whether nothing was delivered nor acked by the consumer `info` describes
+/// for [`QUIET`].
+fn quiet(info: &Value) -> bool {
+    ["delivered", "ack_floor"].iter().all(|of| bus::age(info, &info[of]["last_active"]).is_none_or(|age| age >= QUIET))
+}
+
+/// How far a consumer read what it reads: all of it, or up to a sequence.
+/// All of it is further than any sequence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ReadTo {
+    Seq(u64),
+    End,
+}
+
+/// How far the subject `wanted` is read by `consumers`, each its filters and
+/// how far it read; None when none reads anything of it.
+///
+/// Part by part, a part being what `wanted` and a filter both match: it is
+/// read as far as the furthest of the consumers that read all of it, and
+/// `wanted` as far as the least of its parts.
+pub fn read_to<'a>(wanted: &str, consumers: impl Iterator<Item = (&'a [String], ReadTo)> + Clone) -> Option<ReadTo> {
+    let parts = consumers.clone().flat_map(|(filters, _)| filters.iter().filter_map(|filter| subject::meet(filter, wanted)));
+    let of_part = |part: String| {
+        let readers = consumers.clone().filter(|(filters, _)| filters.iter().any(|f| subject::covers(f, &part)));
+        readers.map(|(_, read)| read).max()
+    };
+    parts.filter_map(of_part).min()
+}
+
+/// A consumer to make.
+#[derive(Debug, PartialEq, Eq)]
+struct Make {
+    name: String,
+    /// One, but for a unit that has nothing on the bus: all it reads.
+    subjects: Vec<String>,
+    /// The first sequence it is given; None, the stream's first message.
+    from: Option<u64>,
+}
+
+/// What a unit reads, and what it has to make of it first.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Choice {
+    read: Vec<String>,
+    make: Vec<Make>,
+}
+
+/// Which consumers read the subjects `wanted`, given those of the unit that
+/// are `there`: its own durable and those of a subject.
+///
+/// A new one starts after where the unit stands on its subject ([`read_to`]),
+/// or by all of its consumers when none reads anything of it: the furthest of
+/// them. One that was asked for messages and has nothing left read to the
+/// stream's end, `last_seq`, another to its ack floor. And no earlier than
+/// `start`. A unit that has none gets one, its own durable, which reads all of
+/// `wanted` from `start`.
+fn choose(durable: &str, wanted: &[String], there: &BTreeMap<String, There>, last_seq: u64, start: Option<u64>) -> Choice {
+    let own = there.get(durable).filter(|own| !own.filters.is_empty() && own.filters.iter().all(|f| wanted.contains(f)));
+    let from = |subject: &String| {
+        let read = |c: &There| if c.asked && c.left == 0 { ReadTo::End } else { ReadTo::Seq(c.floor) };
+        let of_subject = read_to(subject, there.values().map(|c| (c.filters.as_slice(), read(c))));
+        let stands = of_subject.or_else(|| there.values().map(read).max()).map(|read| match read {
+            ReadTo::End => last_seq,
+            ReadTo::Seq(seq) => seq,
+        });
+        stands.map(|seq| seq + 1).max(start)
+    };
+    let mut choice = Choice::default();
+    if there.is_empty() && !wanted.is_empty() {
+        choice.read.push(durable.to_string());
+        choice.make.push(Make { name: durable.to_string(), subjects: wanted.to_vec(), from: start });
+        return choice;
+    }
+    for subject in wanted {
+        let name = if own.is_some_and(|own| own.filters.contains(subject)) {
+            durable.to_string()
+        } else {
+            let name = of_subject(durable, subject);
+            if there.contains_key(&name) {
+                name
+            } else {
+                choice.make.push(Make { name: name.clone(), subjects: vec![subject.clone()], from: from(subject) });
+                name
+            }
+        };
+        if !choice.read.contains(&name) {
+            choice.read.push(name);
+        }
+    }
+    choice
+}
+
+/// What a unit was told once: the permission it lacks.
+static SAID: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
+/// The consumers of `stream` through which `unit`, whose own durable is
+/// `durable`, reads the subjects `wanted`, in their order, each name once.
+/// Those that are not there are made, with `ack_wait` (zero: the server's)
+/// and `max_ack_pending` (None: the server's). `start` is asked only when one
+/// is to be made: the first sequence that the unit has not read by another
+/// account, a rule's snapshots.
+///
+/// A bus that does not answer is an error: nothing is made of a consumer
+/// that was not heard of.
+#[allow(clippy::too_many_arguments)]
+pub fn shared(
+    js: &JetStream,
+    stream: &str,
+    unit: &str,
+    durable: &str,
+    wanted: &[String],
+    ack_wait: Duration,
+    max_ack_pending: Option<i64>,
+    start: &dyn Fn() -> Result<Option<u64>, String>,
+) -> Result<Vec<String>, String> {
+    let ask = |there: &mut BTreeMap<String, There>, name: &str| -> Result<(), String> {
+        match js.consumer_info_if_any(stream, name)? {
+            Some(info) => there.insert(name.to_string(), There::of(&info)),
+            None => there.remove(name),
+        };
+        Ok(())
+    };
+    // another instance can make a consumer between the question and the answer
+    let mut refused = String::new();
+    for _ in 0..3 {
+        let mut there = BTreeMap::new();
+        ask(&mut there, durable)?;
+        let mut choice = choose(durable, wanted, &there, 0, None);
+        if !choice.make.is_empty() {
+            for subject in choice.make.iter().flat_map(|make| &make.subjects) {
+                ask(&mut there, &of_subject(durable, subject))?;
+            }
+            choice = choose(durable, wanted, &there, 0, None);
+        }
+        if !choice.make.is_empty() {
+            // the stream first: what comes after it is still to be read
+            let last_seq = js.stream_state(stream)?.last_seq;
+            let mut names: BTreeSet<String> = [durable.to_string()].into();
+            names.extend(wanted.iter().map(|subject| of_subject(durable, subject)));
+            match js.consumer_names(stream)? {
+                Some(all) => names.extend(all.into_iter().filter(|name| is_of_subject(durable, name))),
+                None => say_refused(unit, stream),
+            }
+            for name in &names {
+                ask(&mut there, name)?;
+            }
+            choice = choose(durable, wanted, &there, last_seq, start()?);
+        }
+        let mut taken = false;
+        for make in &choice.make {
+            let metadata: &[(&str, &str)] = if make.name == durable { &[] } else { &[("vejas_unit", unit)] };
+            if let Err(e) = js.create_new_consumer(stream, &make.name, &make.subjects, ack_wait, make.from, max_ack_pending, metadata) {
+                // a server that refuses one that is there has it; the next
+                // turn finds it
+                if js.consumer_info_if_any(stream, &make.name)?.is_none() {
+                    return Err(e);
+                }
+                (refused, taken) = (e, true);
+                break;
+            }
+            if make.name != durable {
+                let from = make.from.unwrap_or(1);
+                let subjects = make.subjects.join(", ");
+                eprintln!("[vejas] {unit}: reads {subjects} through {}, a consumer of its own, from stream seq {from}", make.name);
+            }
+        }
+        if taken {
+            continue;
+        }
+        for name in &choice.read {
+            let Some(there) = there.get(name) else { continue };
+            // it is read for what it reads all the same
+            if let Some(e) = filters_differ(durable, name, &there.filters, wanted) {
+                return Err(e);
+            }
+            if let Err(e) = tune(js, stream, name, &there.config, ack_wait, max_ack_pending) {
+                eprintln!("[vejas] {unit}: {name} keeps its ack wait and its pending limit: {e}");
+            }
+        }
+        if choice.read != [durable] {
+            say_left(js, stream, unit, durable, wanted, &choice.read);
+        }
+        return Ok(choice.read);
+    }
+    Err(refused)
+}
+
+/// Why the consumer of a subject cannot be read: it reads something else.
+fn filters_differ(durable: &str, name: &str, filters: &[String], wanted: &[String]) -> Option<String> {
+    if name == durable {
+        return None;
+    }
+    let its_own = matches!(filters, [one] if wanted.contains(one) && of_subject(durable, one) == name);
+    (!its_own).then(|| format!("consumer {name} reads {filters:?}, not the subject its name gives: remove it, and it is made again"))
+}
+
+/// Give the consumer `name`, whose config is `config`, the ack wait and the
+/// pending limit asked for, when it has others. Its subjects stay.
+fn tune(js: &JetStream, stream: &str, name: &str, config: &Value, ack_wait: Duration, max_ack_pending: Option<i64>) -> Result<(), String> {
+    let wait = if ack_wait.is_zero() { SERVER_ACK_WAIT } else { ack_wait }.as_nanos() as u64;
+    let pending = max_ack_pending.unwrap_or(SERVER_MAX_ACK_PENDING);
+    if config["ack_wait"].as_u64() == Some(wait) && config["max_ack_pending"].as_i64() == Some(pending) {
+        return Ok(());
+    }
+    let mut config = config.clone();
+    config["ack_wait"] = Value::from(wait);
+    match max_ack_pending {
+        Some(max) => config["max_ack_pending"] = Value::from(max),
+        None => {
+            if let Some(config) = config.as_object_mut() {
+                config.remove("max_ack_pending");
+            }
+        }
+    }
+    js.update_consumer(stream, name, &config)
+}
+
+/// One message at a time across instances on the consumer `name`
+/// (ADR-0040): its subjects stay.
+pub fn one_at_a_time(js: &JetStream, stream: &str, name: &str, ack_wait: Duration) -> Result<(), String> {
+    let info = js.consumer_info(stream, name)?;
+    tune(js, stream, name, &info["config"], ack_wait, Some(1))
+}
+
+fn say_refused(unit: &str, stream: &str) {
+    let mut said = SAID.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if said.insert(unit.to_string()) {
+        eprintln!(
+            "[vejas] {unit}: the names of the consumers of {stream} cannot be asked: it reads as if it had none \
+             of a subject beside its own durable (give the permission to publish to $JS.API.CONSUMER.NAMES.{stream})"
+        );
+    }
+}
+
+/// Say each place that is kept for a subject which this version does not
+/// read, and that no instance reads (no pull waits on it and it is [`quiet`]):
+/// the version that read it goes on from there.
+fn say_left(js: &JetStream, stream: &str, unit: &str, durable: &str, wanted: &[String], read: &[String]) {
+    // what cannot be listed is not said: nothing depends on it
+    let Ok(Some(all)) = js.consumer_names(stream) else { return };
+    for name in all.iter().filter(|name| (*name == durable || is_of_subject(durable, name)) && !read.contains(name)) {
+        let Ok(Some(info)) = js.consumer_info_if_any(stream, name) else { continue };
+        let there = There::of(&info);
+        let not_read: Vec<&str> = there.filters.iter().filter(|f| !wanted.contains(f)).map(String::as_str).collect();
+        if there.pulled || not_read.is_empty() || !quiet(&info) {
+            continue;
+        }
+        let left = match there.left {
+            1 => "1 message".to_string(),
+            count => format!("{count} messages"),
+        };
+        eprintln!(
+            "[vejas] {unit}: its place on {} is kept ({left} after it): the version that read it goes on from there; \
+             nats consumer rm {stream} {name} forgets it, once no instance runs that version",
+            not_read.join(", ")
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// As `left`: nothing left, and no message was ever asked of it.
+    const NEVER_ASKED: u64 = u64::MAX;
+
+    fn there(of: &[(&str, &[&str], u64, u64)]) -> BTreeMap<String, There> {
+        of.iter()
+            .map(|(name, filters, floor, left)| {
+                let filters = filters.iter().map(|f| f.to_string()).collect();
+                let asked = *left != NEVER_ASKED;
+                let left = if asked { *left } else { 0 };
+                (name.to_string(), There { filters, floor: *floor, left, pulled: false, asked, config: Value::Null })
+            })
+            .collect()
+    }
+
+    fn texts(all: &[&str]) -> Vec<String> {
+        all.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn make(name: &str, subject: &str, from: Option<u64>) -> Make {
+        Make { name: name.into(), subjects: subject.split(' ').map(str::to_string).collect(), from }
+    }
+
+    #[test]
+    fn a_subjects_durable_is_named_after_the_unit_and_the_subject() {
+        // pinned: another name is another place in the stream
+        assert_eq!(of_subject("flow_orders", "vx.a"), "flow-orders-b3011a2e0b62");
+        assert_eq!(of_subject("connector_http_out", "vx.a"), "connector-http_out-b3011a2e0b62");
+        assert!(is_of_subject("flow_orders", &of_subject("flow_orders", "vx.b")));
+        for other in ["flow_orders", "flow-orders-x-b3011a2e0b62", "flow-orders-41-9f3a2c1b0e7d6a54", "flow-orders-B3011A2E0B62"] {
+            assert!(!is_of_subject("flow_orders", other), "{other}");
+        }
+    }
+
+    #[test]
+    fn a_consumer_was_asked_once_it_has_delivered_or_has_a_pull() {
+        // as nats-server 2.10.24 describes them
+        let info = |start: u64, delivered: (u64, u64), waiting: u64| {
+            let policy = if start == 0 { "all" } else { "by_start_sequence" };
+            json!({"config": {"deliver_policy": policy, "opt_start_seq": start}, "num_waiting": waiting,
+                   "delivered": {"consumer_seq": delivered.0, "stream_seq": delivered.1}, "ack_floor": {"stream_seq": 0}})
+        };
+        for (what, info, asked) in [
+            ("just made, from the beginning", info(0, (0, 0), 0), false),
+            ("just made, from a sequence", info(3, (0, 2), 0), false),
+            ("after an empty pull", info(0, (0, 3), 0), true),
+            ("after an empty pull, from a sequence", info(3, (0, 3), 0), true),
+            ("a pull waits", info(0, (0, 0), 1), true),
+            ("it delivered", info(0, (1, 1), 0), true),
+        ] {
+            assert_eq!(There::of(&info).asked, asked, "{what}");
+        }
+    }
+
+    /// What nats-server 2.10.24 answered for a durable of a quiet subject,
+    /// made seconds before and pulled on once: on one server, and on three.
+    const ONE_SERVER: &str = r#"{"created": "2026-12-25T01:26:25.332200442Z", "ts": "2026-12-25T01:26:29.52555969Z",
+        "config": {"deliver_policy": "all"}, "delivered": {"consumer_seq": 0, "stream_seq": 3},
+        "ack_floor": {"consumer_seq": 0, "stream_seq": 0}, "num_waiting": 0, "num_pending": 0}"#;
+    const THREE_SERVERS: &str = r#"{"created": "2026-12-25T01:26:32.386872825Z", "ts": "2026-12-25T01:26:37.523687065Z",
+        "config": {"deliver_policy": "all"}, "delivered": {"consumer_seq": 0, "stream_seq": 0},
+        "ack_floor": {"consumer_seq": 0, "stream_seq": 0}, "num_waiting": 0, "num_pending": 0}"#;
+
+    #[test]
+    fn a_consumer_made_a_while_ago_was_asked_and_stands_where_it_was_made() {
+        let answer = |text: &str| serde_json::from_str::<Value>(text).unwrap();
+        assert!(There::of(&answer(ONE_SERVER)).asked);
+        let mut three = answer(THREE_SERVERS);
+        assert!(!There::of(&three).asked, "made 5 s before the answer");
+        three["ts"] = json!("2026-12-25T01:27:02.4Z");
+        assert!(There::of(&three).asked, "30 s after it was made");
+        three["config"] = json!({"deliver_policy": "by_start_sequence", "opt_start_seq": 3});
+        assert_eq!(There::of(&three).floor, 2, "made at 3, nothing delivered");
+    }
+
+    #[test]
+    fn a_consumer_is_quiet_a_minute_after_its_last_delivery_and_ack() {
+        let info = |delivered: &str, acked: &str| {
+            json!({"ts": "2026-12-25T01:30:00Z", "delivered": {"last_active": delivered}, "ack_floor": {"last_active": acked}})
+        };
+        let (long_ago, lately) = ("2026-12-25T01:29:00Z", "2026-12-25T01:29:30.5Z");
+        assert!(quiet(&info(long_ago, long_ago)));
+        assert!(!quiet(&info(lately, long_ago)));
+        assert!(!quiet(&info(long_ago, lately)));
+        assert!(quiet(&json!({"ts": "2026-12-25T01:30:00Z", "delivered": {}, "ack_floor": {}})), "it never delivered");
+    }
+
+    #[test]
+    fn a_unit_reads_what_is_there_and_makes_what_is_not() {
+        let (d, a, b) = ("flow_u", of_subject("flow_u", "vx.a"), of_subject("flow_u", "vx.b"));
+        let (a, b) = (a.as_str(), b.as_str());
+        let c = of_subject(d, "vx.c");
+        let c = c.as_str();
+        let z = of_subject(d, "vx.z");
+        let z = z.as_str();
+        let (w, x) = (of_subject(d, "vx.in.*"), of_subject(d, "vx.in.a"));
+        let (w, x) = (w.as_str(), x.as_str());
+        let (e, g) = (of_subject(d, "vx.b.*"), of_subject(d, "vx.>"));
+        let (e, g) = (e.as_str(), g.as_str());
+        // (there, wanted, start) -> (read, made); the stream ends at 90
+        type Row<'a> = (&'a str, Vec<(&'a str, &'a [&'a str], u64, u64)>, &'a [&'a str], Option<u64>, Vec<&'a str>, Vec<Make>);
+        let rows: Vec<Row> = vec![
+            ("a new unit reads from the beginning", vec![], &["vx.a"], None, vec![d], vec![make(d, "vx.a", None)]),
+            ("a new unit of two subjects reads them through one", vec![], &["vx.a", "vx.b"], None, vec![d], vec![make(d, "vx.a vx.b", None)]),
+            ("the same after a version with state", vec![], &["vx.a", "vx.b"], Some(40), vec![d], vec![make(d, "vx.a vx.b", Some(40))]),
+            ("a unit that reads nothing makes none", vec![], &[], None, vec![], vec![]),
+            ("after what a version with state read", vec![], &["vx.a"], Some(40), vec![d], vec![make(d, "vx.a", Some(40))]),
+            ("its durable, as it is", vec![(d, &["vx.a"], 3, 9)], &["vx.a"], None, vec![d], vec![]),
+            ("its durable of several subjects", vec![(d, &["vx.a", "vx.b"], 3, 9)], &["vx.a", "vx.b"], None, vec![d], vec![]),
+            (
+                "one subject more",
+                vec![(d, &["vx.a"], 30, 9)],
+                &["vx.a", "vx.b"],
+                None,
+                vec![d, b],
+                vec![make(b, "vx.b", Some(31))],
+            ),
+            ("another subject, the old one caught up", vec![(d, &["vx.a"], 3, 0)], &["vx.b"], None, vec![b], vec![make(b, "vx.b", Some(91))]),
+            (
+                "the furthest floor when all have some left",
+                vec![(d, &["vx.a"], 30, 9), (a, &["vx.a"], 50, 1)],
+                &["vx.b"],
+                None,
+                vec![b],
+                vec![make(b, "vx.b", Some(51))],
+            ),
+            ("no earlier than a rule's snapshot", vec![(d, &["vx.a"], 3, 9)], &["vx.b"], Some(60), vec![b], vec![make(b, "vx.b", Some(60))]),
+            ("a durable that reads more is left", vec![(d, &["vx.a", "vx.b"], 3, 9)], &["vx.a"], None, vec![a], vec![make(a, "vx.a", Some(4))]),
+            (
+                "a neighbour that is caught up says nothing of a subject another consumer reads",
+                vec![(d, &["vx.a", "vx.b"], 3, 9), (c, &["vx.c"], 80, 0)],
+                &["vx.a"],
+                None,
+                vec![a],
+                vec![make(a, "vx.a", Some(4))],
+            ),
+            (
+                "a neighbour with some left says nothing of it either",
+                vec![(d, &["vx.a", "vx.b"], 3, 9), (c, &["vx.c"], 80, 1)],
+                &["vx.a"],
+                None,
+                vec![a],
+                vec![make(a, "vx.a", Some(4))],
+            ),
+            (
+                "a subject that none reads goes by all of them",
+                vec![(d, &["vx.a", "vx.b"], 3, 9), (c, &["vx.c"], 80, 0)],
+                &["vx.z"],
+                None,
+                vec![z],
+                vec![make(z, "vx.z", Some(91))],
+            ),
+            (
+                "a durable just made says nothing of where the unit stands",
+                vec![(d, &["vx.a"], 0, NEVER_ASKED)],
+                &["vx.a", "vx.b"],
+                None,
+                vec![d, b],
+                vec![make(b, "vx.b", Some(1))],
+            ),
+            (
+                "once asked, nothing left is the stream's end",
+                vec![(d, &["vx.a"], 0, 0)],
+                &["vx.a", "vx.b"],
+                None,
+                vec![d, b],
+                vec![make(b, "vx.b", Some(91))],
+            ),
+            ("the subject's durable is there", vec![(d, &["vx.a"], 3, 9), (b, &["vx.b"], 7, 9)], &["vx.b"], None, vec![b], vec![]),
+            ("back to the first subject", vec![(d, &["vx.a"], 3, 9), (b, &["vx.b"], 7, 9)], &["vx.a"], None, vec![d], vec![]),
+            ("its durable removed by hand", vec![(b, &["vx.b"], 7, 9)], &["vx.a", "vx.b"], None, vec![a, b], vec![make(a, "vx.a", Some(8))]),
+            (
+                "widened: from where the narrower one stands",
+                vec![(d, &["vx.in.a"], 3, 9)],
+                &["vx.in.*"],
+                None,
+                vec![w],
+                vec![make(w, "vx.in.*", Some(4))],
+            ),
+            (
+                "widened, with an idle one beside",
+                vec![(d, &["vx.old"], 80, 0), (x, &["vx.in.a"], 3, 9)],
+                &["vx.in.*"],
+                None,
+                vec![w],
+                vec![make(w, "vx.in.*", Some(4))],
+            ),
+            (
+                "narrowed, with an idle one beside",
+                vec![(d, &["vx.old"], 80, 0), (w, &["vx.in.*"], 3, 9)],
+                &["vx.in.a"],
+                None,
+                vec![x],
+                vec![make(x, "vx.in.a", Some(4))],
+            ),
+            (
+                "widened over two: the lowest part",
+                vec![(d, &["vx.in.a"], 30, 9), (b, &["vx.in.b"], 70, 9)],
+                &["vx.in.*"],
+                None,
+                vec![w],
+                vec![make(w, "vx.in.*", Some(31))],
+            ),
+            (
+                "widened over two, one read to the end",
+                vec![(d, &["vx.in.a"], 30, 9), (b, &["vx.in.b"], 70, 0)],
+                &["vx.in.*"],
+                None,
+                vec![w],
+                vec![make(w, "vx.in.*", Some(31))],
+            ),
+            (
+                "two wildcards that cross",
+                vec![(d, &["vx.old"], 80, 0), (a, &["vx.*.a"], 30, 9)],
+                &["vx.b.*"],
+                None,
+                vec![e],
+                vec![make(e, "vx.b.*", Some(31))],
+            ),
+            (
+                "all of the root",
+                vec![(d, &["vx.a"], 30, 9), (b, &["vx.b"], 70, 0)],
+                &["vx.>"],
+                None,
+                vec![g],
+                vec![make(g, "vx.>", Some(31))],
+            ),
+            (
+                "read directly and by a wildcard: the furthest",
+                vec![(d, &["vx.in.a", "vx.z"], 30, 9), (w, &["vx.in.*"], 70, 9)],
+                &["vx.in.a"],
+                None,
+                vec![x],
+                vec![make(x, "vx.in.a", Some(71))],
+            ),
+        ];
+        for (what, on_the_bus, wanted, start, read, made) in rows {
+            let choice = choose(d, &texts(wanted), &there(&on_the_bus), 90, start);
+            assert_eq!(choice, Choice { read: texts(&read), make: made }, "{what}");
+        }
+    }
+}
