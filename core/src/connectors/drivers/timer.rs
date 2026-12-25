@@ -1,9 +1,9 @@
 //! timer: emits a payload on a subject every INTERVAL_SECS.
 
-use vejas_connector::settings::{needed, setting, whole, Kind, Setting, YEAR_SECS};
 use serde_json::{Map, Value};
 use vejas_connector::clock::iso8601_utc;
 use vejas_connector::envelope::Envelope;
+use vejas_connector::settings::{needed, setting, whole, Kind, Setting, YEAR_SECS};
 
 use crate::connectors::schedule::{publish_through, First, Schedule};
 use crate::connectors::{Ctx, Driver};

@@ -1,7 +1,7 @@
 //! http-poll: GETs a URL every INTERVAL_SECS and publishes the body.
 
-use vejas_connector::settings::{needed, setting, whole, Kind, Setting, YEAR_SECS};
 use vejas_connector::clock::iso8601_utc;
+use vejas_connector::settings::{needed, setting, whole, Kind, Setting, YEAR_SECS};
 
 use crate::connectors::http_client::{answered_json, host_of, http_get, url_shown, ANSWER_MAX};
 use crate::connectors::schedule::{publish_page, First, Schedule};

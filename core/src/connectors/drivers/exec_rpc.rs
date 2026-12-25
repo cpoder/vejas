@@ -5,7 +5,6 @@
 //! program that is late, or ends, is stopped and started again before it is
 //! given another.
 
-use vejas_connector::settings::{needed, setting, whole, Kind, Setting, DAY_MS};
 use std::io::{Read, Write};
 use std::os::fd::AsFd;
 use std::process::{ChildStdout, Stdio};
@@ -16,6 +15,7 @@ use std::time::{Duration, Instant};
 use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
 use serde::de::IgnoredAny;
 use serde_json::{json, Value};
+use vejas_connector::settings::{needed, setting, whole, Kind, Setting, DAY_MS};
 
 use crate::bus;
 use crate::connectors::drivers::exec::{excerpt, named};
@@ -495,8 +495,8 @@ static EXEC_RPC: &[Setting] = &[
     needed("CMD", "the long-running command: one JSON request a line in, one reply a line out"),
     needed("REQUEST_SUBJECT", "where the requests come by NATS request/reply, outside the runtime's subjects (\"vxrpc.sap\")"),
     setting("ENV", Kind::Fields, "handed to CMD's environment, never to its arguments"),
-    whole("TIMEOUT_MS", 1, DAY_MS, 30_000, "a program that has not answered by then is stopped and started again"),
-    whole("READY_MS", 0, DAY_MS, 5000, "how long its ready line (not JSON, or \"ready\": true) is awaited before requests are served"),
+    whole("TIMEOUT_MS", 1, DAY_MS, TIMEOUT_MS, "a program that has not answered by then is stopped and started again"),
+    whole("READY_MS", 0, DAY_MS, READY_MS, "how long its ready line (not JSON, or \"ready\": true) is awaited before requests are served"),
 ];
 
 impl Driver for ExecRpc {

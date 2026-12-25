@@ -1,11 +1,11 @@
 //! oauth-poll: the OAuth2 client-credentials REST poller.
 
-use vejas_connector::settings::{needed, setting, text, whole, Kind, Setting, YEAR_SECS};
 use std::collections::HashSet;
 use std::time::Instant;
 
 use serde_json::Value;
 use vejas_connector::clock::iso8601_utc;
+use vejas_connector::settings::{needed, setting, text, whole, Kind, Setting, YEAR_SECS};
 
 use crate::bus;
 use crate::connectors::http_client::{

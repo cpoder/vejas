@@ -6,6 +6,7 @@ use serde_json::{Map, Value};
 use vejas_connector::Failed;
 
 use super::Config;
+use vejas_connector::settings::{setting, whole, Kind, Setting, DAY_MS};
 use crate::trace;
 
 // A pure-Rust HTTP client compiled into the runtime — no `curl` shell-out, no
@@ -632,6 +633,12 @@ pub(crate) fn http_call(
 /// How long a sink waits for an answer when its manifest has no `TIMEOUT_MS`.
 pub const SINK_TIMEOUT_MS: u64 = 30_000;
 
+/// What a sink that POSTs to a URL reads of each request.
+pub(super) const OUTLET: &[Setting] = &[
+    whole("TIMEOUT_MS", 1, DAY_MS, SINK_TIMEOUT_MS, "how long a request waits for its answer"),
+    setting("RETRY_ON", Kind::Statuses, "statuses that say the system is down, beside 408, 425, 429 and 503"),
+];
+
 /// Whether a request can be made to `url`: an http or https one, with a host.
 /// Else what is wrong with it.
 pub(super) fn requestable(url: &str) -> Result<(), String> {
@@ -661,7 +668,7 @@ impl Outlet {
         if let Some((name, _)) = headers.iter().find(|(name, value)| !carried(name, value)) {
             return Err(format!("its HEADERS set {name:?} to what an HTTP header cannot carry (a line's end, say)"));
         }
-        let timeout = Duration::from_millis(config.whole("TIMEOUT_MS", SINK_TIMEOUT_MS, 1)?);
+        let timeout = Duration::from_millis(config.whole("TIMEOUT_MS").unwrap_or(SINK_TIMEOUT_MS));
         // a request's own timeout bounds all but its connection
         let agent = ureq::AgentBuilder::new().redirects(0).user_agent("vejas").timeout_connect(timeout).build();
         Ok(Outlet { agent, url: url.to_string(), timeout, config: config.clone() })
@@ -701,7 +708,7 @@ impl Outlet {
             return Ok(answer.body);
         }
         let why = refused(status, &self.url, &answer.body, 300, &[]);
-        let down = matches!(status, 408 | 425 | 429 | 503) || super::answer::listed(&self.config, "RETRY_ON", status) == Some(true);
+        let down = matches!(status, 408 | 425 | 429 | 503) || self.config.lists("RETRY_ON", status) == Some(true);
         Err(match status {
             _ if down => {
                 let after = answer.headers.get("retry-after").and_then(Value::as_str);

@@ -2,8 +2,6 @@
 //! is in `exec_rpc`).
 
 use std::sync::LazyLock;
-use vejas_connector::hold::HOLD;
-use vejas_connector::settings::{joined, needed, setting, text, whole, Kind, Setting, DAY_MS, YEAR_SECS};
 use std::io::{BufRead, BufReader, Read};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError};
@@ -15,6 +13,8 @@ use serde_json::Value;
 use vejas_connector::dlq::beginning_to_dlq;
 use vejas_connector::{answer_text, Carries, Envelope, Failed, HopEvent};
 use vejas_connector::offsets::{offset_get, offset_put, open_offset_store};
+use vejas_connector::hold::HOLD;
+use vejas_connector::settings::{joined, needed, setting, text, whole, Kind, Setting, DAY_MS, YEAR_SECS};
 
 use crate::bus;
 use crate::health;
