@@ -78,6 +78,10 @@ impl Again for Holding<'_> {
 
     fn again(&mut self, _: Try) -> Result<Over<Rerun>, Down> {
         let ran = self.run();
+        // no room for it among the runs: the hold goes on, and tries again
+        if let Some(down) = ran.outcome.as_ref().err().filter(|_| budget::crowded()).and_then(|why| self.last.down(why)) {
+            return Err(down);
+        }
         if let (Err(why), Some(failure)) = (&ran.outcome, &ran.failure) {
             if let Some(down) = failure.down(why) {
                 self.last = failure.clone();

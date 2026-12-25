@@ -145,6 +145,7 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
             let _ = js.add_stream(&bus::StreamConfig::bus(&stream, &subj_root));
             let durable = reads(&handle.spec);
             let mut engine = vjs::Engine::live(root.clone(), handle.spec.pkg.clone());
+            engine.allow(budget::run_time());
             // A flow that calls a service that holds its source takes one
             // message at a time across instances: while one instance holds a
             // message, the others wait (ADR-0040, point 3). Any other flow
@@ -537,6 +538,19 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                             // settled with its round: until then, what
                             // answers for its message waits with the others
                             guard.done();
+                        }
+                        // The runs hold too much together: the message comes
+                        // back in a second, and no run of it is counted.
+                        Err(e) if budget::crowded() => {
+                            eprintln!("[vejas] {}: {e}", handle.spec.name);
+                            // not here when it was held and is the flow's no more
+                            if held_note.is_none() || keeping.ours() {
+                                let _ = msg.nak_after(Duration::from_secs(1));
+                                keeping.done();
+                            } else {
+                                keeping.forget();
+                            }
+                            set_state(&handle, |st| st.last_error = Some(e));
                         }
                         Err(e) => {
                             eprintln!("[vejas] {}: {e}", handle.spec.name);

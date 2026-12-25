@@ -20,6 +20,8 @@ Gauges (up, supervised units by kind, restarts per unit) come live from the
 supervision registry; the flow hot path adds counters and latency
 histograms. Point your Prometheus at the panel port and you have unit
 health, throughput, and error rate with no configuration.
+`vejas_runs_held_bytes` is what the runs hold together, counted a MiB at a
+time, against `VEJAS_RUNS_MAX_BYTES`.
 
 The agent's calls (`VEJAS_AGENT_TOKEN`) are counted by what became of them,
 refusals included, and each leaves a line in the log

@@ -1723,6 +1723,22 @@ the demo, of the book and of the e2e suites give the results they gave.
   set to two, and a person's approval got `503`. A call runs to its end when
   its client goes away. `e2e/run-budget.sh` checks each rule under a memory
   limit.
+- **A run pays for all that it does, and has a time.** A field read on a
+  list and a variable's name count in a run's steps, and so do the settings
+  of a declared service, which run on the budget of the run that invokes it;
+  a declaration that does not load is read once, as one that does. A live
+  run has `VEJAS_RUN_SECS`, 300 by default for a flow on the bus and 60 at
+  most for an `api` route: past it, `invoke`, `seen`, `remember` and
+  `secret` call nothing and the run fails, as a failure that a later try may
+  change. A call that is out is not cut, its own `TIMEOUT_MS` bounds it.
+  What the runs of the process hold together is bounded by
+  `VEJAS_RUNS_MAX_BYTES`, 1 GiB by default: past it, the run that asks for
+  more stops, an `api` route or a tool answers `503` with `Retry-After: 1`,
+  and a flow's message comes back a second later.
+  `vejas_runs_held_bytes` gives what they hold. Checking a file and showing
+  its page (`/shape`, `/graph`) take a time in proportion to its size.
+  **Breaking:** a run that waits longer than its time fails: give a flow
+  that needs more a larger `VEJAS_RUN_SECS`.
 - **At most two canaries run at once** (the review of ADR-0045 point 7). A
   canary runs its candidate on each message of its flow, in a thread of its
   own, after the call that started it has ended: the agent's requests in

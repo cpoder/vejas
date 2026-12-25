@@ -10,9 +10,14 @@ pub(crate) fn failed(request: tiny_http::Request, code: u16, why: String) {
     if why != versions::NOT_READ {
         return respond(request, code, why, "text/plain");
     }
+    again(request, json!({"error": why}).to_string())
+}
+
+/// 503 with `body`, to be asked again in a second.
+pub(crate) fn again(request: tiny_http::Request, body: String) {
     let header = |name: &[u8], value: &[u8]| tiny_http::Header::from_bytes(name, value).unwrap();
     let _ = request.respond(
-        tiny_http::Response::from_string(json!({"error": why}).to_string())
+        tiny_http::Response::from_string(body)
             .with_status_code(503)
             .with_header(header(b"Content-Type", b"application/json"))
             .with_header(header(b"Retry-After", b"1")),
@@ -353,7 +358,11 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
                 };
                 let call = ApiCall { body, params, headers, request: given, recorded_path };
                 let incoming = request_trace(&request);
+                budget::not_crowded();
                 let (code, out) = run_api_flow(&root, &file, &flow, call, &m, incoming);
+                if code == 503 && budget::crowded() {
+                    return again(request, out);
+                }
                 respond(request, code, out, "application/json")
             }
             Ok(None) => respond(

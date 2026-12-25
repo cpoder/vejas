@@ -555,6 +555,7 @@ pub(crate) fn serve_mcp(mut request: tiny_http::Request, registry: &Registry, ro
     }
     let rate = agent_rate_set().unwrap_or(AGENT_RATE_DEFAULT);
     let mut limited = false;
+    budget::not_crowded();
     let replies: Vec<Value> = calls
         .iter()
         .filter_map(|call| {
@@ -590,6 +591,8 @@ pub(crate) fn serve_mcp(mut request: tiny_http::Request, registry: &Registry, ro
         return respond(request, 200, Value::Array(replies).to_string(), "application/json");
     }
     match replies.into_iter().next() {
+        // a tool whose run found no room among the runs
+        Some(reply) if budget::crowded() => again(request, reply.to_string()),
         Some(reply) => respond(request, if limited { 429 } else { 200 }, reply.to_string(), "application/json"),
         None => respond(request, 202, String::new(), "application/json"),
     }

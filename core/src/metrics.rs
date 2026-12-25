@@ -438,6 +438,10 @@ pub fn render(gauges: &[(String, String, u64)]) -> String {
     out.push_str("# HELP vejas_up 1 while the runtime is serving.\n");
     out.push_str("# TYPE vejas_up gauge\nvejas_up 1\n");
 
+    out.push_str("# HELP vejas_runs_held_bytes What the runs hold together, in bytes, counted a MiB at a time.\n");
+    out.push_str("# TYPE vejas_runs_held_bytes gauge\n");
+    out.push_str(&format!("vejas_runs_held_bytes {}\n", crate::budget::runs_held()));
+
     let mut flows = 0u64;
     let mut connectors = 0u64;
     for (_, kind, _) in gauges {
