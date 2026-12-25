@@ -1,7 +1,7 @@
 //! The dead-letter queue (ADR-0015), and the events that announce a dead letter
 //! (ADR-0015, Amendment A).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
@@ -167,10 +167,11 @@ pub fn beginning_to_dlq(
     from: &[(&str, &str)],
     beginning: &[u8],
 ) -> Result<(), String> {
-    let _ = ensure_dlq_stream(js);
+    let made = ensure_dlq_stream(js);
     let mut letter = unkept_letter(unit, subject, last_error, size, from, epoch_secs());
     letter["payload"] = String::from_utf8_lossy(beginning).into_owned().into();
-    park(js, letter, unit, subject, 1, "", None, None).map(|_| ())
+    // with no stream of letters, the first error says why
+    park(js, letter, unit, subject, 1, "", None, None).map(|_| ()).map_err(|e| made.err().unwrap_or(e))
 }
 
 /// The letter [`unkept_to_dlq`] parks, written at `now`.
@@ -214,22 +215,31 @@ fn floor(text: &str, mut at: usize) -> usize {
 
 /// What a letter keeps of its error, in bytes.
 const LAST_ERROR: usize = 4096;
+/// The same, of a letter that has nothing else left to cut.
+const SHORT_ERROR: usize = 1024;
+
+fn bounded(error: &mut String, most: usize) {
+    if error.len() > most {
+        error.truncate(floor(error, most - '…'.len_utf8()));
+        error.push('…');
+    }
+}
 
 /// An error as a letter keeps it: masked as the log is, and bounded. The
 /// payload beside it stays whole, for the replay.
 fn kept_error(error: &str) -> String {
     let mut error = crate::said::masked(error).into_owned();
-    if error.len() > LAST_ERROR {
-        error.truncate(floor(&error, LAST_ERROR - '…'.len_utf8()));
-        error.push('…');
-    }
+    bounded(&mut error, LAST_ERROR);
     error
 }
 
 /// A letter and its JSON within `limit` bytes. Bytes that are no text are
 /// kept whole for as long as they fit, beside the beginning of the text when
 /// the whole text does not. Past that the letter is `cut`: the text is what
-/// fits of it, to be read and not replayed, and the bytes are not there.
+/// fits of it, to be read and not replayed, and the bytes are not there. With
+/// no text left, what came with the message goes (`carried`), then the error
+/// is cut to [`SHORT_ERROR`]: a letter is refused for its size only under a
+/// limit of a few KB.
 fn fitted(mut letter: Value, limit: usize) -> Result<(Value, Vec<u8>), String> {
     let written = |letter: &Value| serde_json::to_vec(letter).map_err(|e| e.to_string());
     let mut body = written(&letter)?;
@@ -249,7 +259,16 @@ fn fitted(mut letter: Value, limit: usize) -> Result<(Value, Vec<u8>), String> {
     while body.len() > limit {
         let text = letter["payload"].as_str().unwrap_or_default();
         if text.is_empty() {
-            return Err(format!("a letter of {} bytes without its payload is over the server's limit", body.len()));
+            if letter.as_object_mut().and_then(|fields| fields.remove("carried")).is_none() {
+                let Some(mut error) = letter["last_error"].as_str().filter(|e| e.len() > SHORT_ERROR).map(str::to_string) else {
+                    return Err(format!("a letter of {} bytes without its payload is over the server's limit", body.len()));
+                };
+                bounded(&mut error, SHORT_ERROR);
+                letter["last_error"] = error.into();
+            }
+            letter["cut"] = true.into();
+            body = written(&letter)?;
+            continue;
         }
         // escaping may make the text take more room in the letter than its bytes
         let keep = floor(text, text.len() * (limit - limit / 10) / body.len());
@@ -298,13 +317,31 @@ fn park(
         }
     }
     let dlq_subject = format!("{}.{}", names::here().dlq_root, dlq_unit_token(unit));
-    if headers.is_empty() {
-        js.publish(&dlq_subject, body).map_err(|e| e.to_string())?;
-    } else if js.publish_carrying(&dlq_subject, body, &headers).map_err(|r| r.error)?.duplicate {
+    let duplicate = if headers.is_empty() {
+        js.publish(&dlq_subject, body).map(|_| false).map_err(|e| e.to_string())
+    } else {
+        js.publish_carrying(&dlq_subject, body, &headers).map(|stored| stored.duplicate).map_err(|r| r.error)
+    };
+    if duplicate.inspect_err(|_| count_refused(unit))? {
         return Ok(false);
     }
     announce_dead_letter(js, unit, subject, attempts, version, trace);
     Ok(true)
+}
+
+/// The letters the queue did not take, by unit, since this process started:
+/// each try counts.
+static REFUSED: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
+
+fn count_refused(unit: &str) {
+    let mut refused = REFUSED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    *refused.entry(unit.to_string()).or_default() += 1;
+}
+
+/// What [`REFUSED`] holds, for the metrics.
+pub fn refused_letters() -> Vec<(String, u64)> {
+    let refused = REFUSED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    refused.iter().map(|(unit, n)| (unit.clone(), *n)).collect()
 }
 
 //
@@ -556,6 +593,19 @@ mod tests {
         assert_eq!(due.len(), 1);
         assert_eq!(due[0].0["unit"], "flow:b");
         assert_eq!(take_due_dlq_events(&mut pending, 1001, 0).len(), 1, "gap 0 lets flow:a through");
+    }
+
+    #[test]
+    fn a_letter_with_no_text_left_to_cut_drops_what_came_with_the_message_then_most_of_its_error() {
+        let carried = Envelope { headers: vec![("h".into(), "v".repeat(5000))], ..Envelope::default() };
+        let mut letter = letter_of(&died(b"", &carried), 1000);
+        let (kept, body) = fitted(letter.clone(), 2000).unwrap();
+        assert!(body.len() <= 2000 && kept["cut"] == true && kept.get("carried").is_none());
+        assert_eq!(kept["last_error"], "boom");
+        letter["last_error"] = "e".repeat(4000).into();
+        let (kept, body) = fitted(letter, 2000).unwrap();
+        assert!(body.len() <= 2000 && kept.get("carried").is_none());
+        assert_eq!(kept["last_error"].as_str().unwrap().len(), SHORT_ERROR);
     }
 
     #[test]
