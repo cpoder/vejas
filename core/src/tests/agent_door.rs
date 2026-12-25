@@ -339,9 +339,12 @@ fn a_key_that_is_no_text_is_refused() {
     let root = std::env::temp_dir().join(format!("vejas-key-{}", std::process::id()));
     let registry: Registry = Default::default();
     let args = json!({"file": "flows/x.vjs", "name": "T", "key": 5, "value": 1});
-    for tool in ["vejas_set_literal", "vejas_rollback_literal", "vejas_replay_literal"] {
+    for tool in ["vejas_set_literal", "vejas_replay_literal"] {
         assert_eq!(mcp_call(&root, &registry, tool, &args, None), Err(refused.to_string()), "{tool}");
     }
+    // a rollback reads no value
+    let unvalued = json!({"file": "flows/x.vjs", "name": "T", "key": 5});
+    assert_eq!(mcp_call(&root, &registry, "vejas_rollback_literal", &unvalued, None), Err(refused.to_string()));
     let table = "T = {\"5\": 0}\n";
     assert_eq!(proposed_source("set_literal", &args, table), Err(refused.to_string()));
 }

@@ -293,16 +293,14 @@ macro_rules! body_of {
     };
 }
 
-pub(crate) fn qparam<'a>(url: &'a str, key: &str) -> Option<String> {
-    let q = url.split_once('?')?.1;
-    for pair in q.split('&') {
-        if let Some((k, v)) = pair.split_once('=') {
-            if k == key {
-                return Some(v.replace("%2F", "/").replace("%2f", "/"));
-            }
-        }
-    }
-    None
+/// A parameter of the query, its percent escapes read.
+pub(crate) fn qparam(url: &str, key: &str) -> Option<String> {
+    query(url).find(|(k, _)| *k == key).and_then(|(_, v)| metrics::percent_decoded(v))
+}
+
+/// The query's parameters as they were sent.
+fn query(url: &str) -> impl Iterator<Item = (&str, &str)> {
+    url.split_once('?').into_iter().flat_map(|(_, q)| q.split('&')).filter_map(|pair| pair.split_once('='))
 }
 
 pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry, root: PathBuf) {
@@ -419,6 +417,12 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
         };
     }
 
+    // A parameter that cannot be read is refused, not looked up as it came.
+    if query(&url).any(|(_, v)| metrics::percent_decoded(v).is_none()) {
+        let why = "the query holds a % that begins no escape, or text that is not UTF-8";
+        return respond(request, 400, why.into(), "text/plain");
+    }
+
     // until every secret had an answer, a message could show one as it is
     if shows_messages(method == tiny_http::Method::Get, &path_only) {
         if let Some(why) = secrets::withheld(public::on()) {
@@ -430,12 +434,13 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
     // search finds. Reads, open like /events and /dlq.
     if method == tiny_http::Method::Get {
         let found = if path_only == "/traces" {
-            Some(match qparam(&url, "search") {
+            // a `+` sent as such is a space, as a form writes it
+            Some(match qparam(&url.replace('+', " "), "search") {
                 Some(text) if public::on() && text.chars().count() > public::SEARCH_MAX_CHARS => {
                     Err((400, format!("a search is {} characters at most here", public::SEARCH_MAX_CHARS)))
                 }
                 Some(text) => trace_search(
-                    &metrics::percent_decode(&text.replace('+', " ")),
+                    &text,
                     qparam(&url, "limit")
                         .and_then(|l| l.parse().ok())
                         .unwrap_or(20)
@@ -578,7 +583,7 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
         }
         (tiny_http::Method::Get, "/events") => {
             // `flow%3Aorder_sync`, as a browser encodes it, is `flow:order_sync`
-            let flow = qparam(&url, "flow").map(|f| metrics::percent_decode(&f));
+            let flow = qparam(&url, "flow");
             let body = match flow.as_deref() {
                 Some(unit) if qparam(&url, "paths").as_deref() == Some("1") => events_with_paths_json(unit),
                 unit => events_json(unit),
@@ -834,14 +839,12 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
         }
         (tiny_http::Method::Post, "/surface/replay") => {
             let body = body_of!(request);
-            let file = body["file"].as_str().unwrap_or("").to_string();
-            let name = body["name"].as_str().unwrap_or("").to_string();
-            let key = match vjs::edit_key(&body["key"]) {
-                Ok(key) => key,
+            let edit = match edit_of(&body, REPLAY_FIELDS) {
+                Ok(edit) => edit,
                 Err(e) => return respond(request, 422, e, "text/plain"),
             };
             let n = body["n"].as_u64().unwrap_or(20) as usize;
-            match replay_literal(&root, &file, &name, key, &body["value"], n) {
+            match replay_literal(&root, edit.file, edit.name, edit.key, edit.value, n) {
                 Ok(diff) => respond(request, 200, diff, "application/json"),
                 Err(e) => not_shown(request, 422, e),
             }
@@ -897,14 +900,11 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
                 return respond(request, 409, e, "text/plain");
             }
             let body = body_of!(request);
-            let file = body["file"].as_str().unwrap_or("").to_string();
-            let name = body["name"].as_str().unwrap_or("").to_string();
-            let key = match vjs::edit_key(&body["key"]) {
-                Ok(key) => key,
+            let edit = match edit_of(&body, SET_FIELDS) {
+                Ok(edit) => edit,
                 Err(e) => return respond(request, 422, e, "text/plain"),
             };
-            let value = body["value"].clone();
-            match set_literal_now(&registry, &root, &file, &name, key, &value, &actor) {
+            match set_literal_now(&registry, &root, edit.file, edit.name, edit.key, edit.value, &actor) {
                 Ok(out) => respond(request, 200, out.to_string(), "application/json"),
                 Err(Refused(code, e)) => respond(request, code, e, "text/plain"),
             }
@@ -914,13 +914,11 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
                 return respond(request, 409, e, "text/plain");
             }
             let body = body_of!(request);
-            let file = body["file"].as_str().unwrap_or("").to_string();
-            let name = body["name"].as_str().unwrap_or("").to_string();
-            let key = match vjs::edit_key(&body["key"]) {
-                Ok(key) => key,
+            let edit = match edit_of(&body, ROLLBACK_FIELDS) {
+                Ok(edit) => edit,
                 Err(e) => return respond(request, 422, e, "text/plain"),
             };
-            match rollback_literal(&registry, &root, &file, &name, key, &format!("rollback:{actor}")) {
+            match rollback_literal(&registry, &root, edit.file, edit.name, edit.key, &format!("rollback:{actor}")) {
                 Ok(out) => respond(request, 200, out.to_string(), "application/json"),
                 Err(Refused(code, e)) => respond(request, code, e, "text/plain"),
             }

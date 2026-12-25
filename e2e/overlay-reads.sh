@@ -170,7 +170,8 @@ start
 
 echo "── a key that is neither a text nor null edits nothing"
 for route in set replay rollback; do
-  C=$(post -d '{"file":"flows/route.vjs","name":"LEVEL","key":5,"value":9}' "$H/surface/$route")
+  value=',"value":9'; [ "$route" = rollback ] && value=""   # a rollback reads none
+  C=$(post -d "{\"file\":\"flows/route.vjs\",\"name\":\"LEVEL\",\"key\":5$value}" "$H/surface/$route")
   [ "$C" = 422 ] && ok "POST /surface/$route with a number for key: refused ($C)" || ko "POST /surface/$route with a number for key: $C"
 done
 

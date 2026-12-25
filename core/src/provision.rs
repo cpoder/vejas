@@ -101,6 +101,12 @@ pub(crate) fn agent_available() -> bool {
 
 pub(crate) const NO_AGENT_CLI: &str = "this deployment has no agent CLI (VEJAS_AGENT_CMD): write the file yourself — vejas_language gives the syntax, vejas_write_flow deploys it";
 
+/// The most the agent program has to answer. Past it, it is stopped with all
+/// that it started.
+const AGENT_WAIT: Duration = Duration::from_secs(5 * 60);
+/// The most that is read of an answer: the code one call takes.
+const AGENT_ANSWER_MAX: usize = 1 << 20;
+
 /// Ask the agent CLI for a file and return its content (markdown fences stripped).
 pub(crate) fn ask_agent(prompt: String) -> Result<String, String> {
     if public::on() {
@@ -110,11 +116,19 @@ pub(crate) fn ask_agent(prompt: String) -> Result<String, String> {
     let mut command = Command::new(agent);
     connectors::without_runtime_credentials(&mut command);
     connectors::with_started_limits(&mut command);
-    let out = command
-        .arg("-p")
-        .arg(prompt)
-        .output()
+    command.arg("-p").arg(prompt);
+    answer_of(command, AGENT_WAIT)
+}
+
+fn answer_of(mut command: Command, within: Duration) -> Result<String, String> {
+    let (out, late) = connectors::output_within(&mut command, within, AGENT_ANSWER_MAX + 1)
         .map_err(|e| format!("agent spawn: {e}"))?;
+    if late {
+        return Err(format!("agent: no answer within {} s, so the program was stopped", within.as_secs()));
+    }
+    if out.stdout.len() > AGENT_ANSWER_MAX {
+        return Err("agent: the answer is larger than 1 MiB".into());
+    }
     if !out.status.success() {
         return Err(format!("agent: {}", String::from_utf8_lossy(&out.stderr)));
     }
@@ -529,4 +543,24 @@ pub(crate) fn sap_rpc_request(root: &Path, op: &Value) -> Result<Value, String> 
         .request(&subject, payload, Duration::from_secs(30))
         .map_err(|e| format!("SAP connector did not answer on {subject}: {e}"))?;
     serde_json::from_slice::<Value>(&msg.data).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod agent_tests {
+    use super::*;
+
+    #[test]
+    fn an_agent_program_that_does_not_answer_is_stopped() {
+        let sh = |script: &str| {
+            let mut command = Command::new("sh");
+            command.args(["-c", script]);
+            command
+        };
+        let start = Instant::now();
+        // what it started holds its output too
+        let why = answer_of(sh("sleep 30 & sleep 30"), Duration::from_millis(300)).unwrap_err();
+        assert!(why.starts_with("agent: no answer within"), "{why}");
+        assert!(start.elapsed() < Duration::from_secs(10), "{:?}", start.elapsed());
+        assert_eq!(answer_of(sh("echo '# flow: a'"), Duration::from_secs(30)).as_deref(), Ok("# flow: a\n"));
+    }
 }

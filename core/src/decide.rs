@@ -251,10 +251,9 @@ pub(crate) fn proposed_source(kind: &str, payload: &Value, before: &str) -> Resu
             Ok(candidate.to_string())
         }
         "set_literal" => {
-            let name = payload["name"].as_str().ok_or("payload.name required")?;
-            let key = vjs::edit_key(&payload["key"])?;
-            let after = vjs::set_literal(before, name, key, &payload["value"])?;
-            crate::connectors::manifest::check_edit(before, &after, name)?;
+            let edit = edit_of(payload, SET_FIELDS)?;
+            let after = vjs::set_literal(before, edit.name, edit.key, edit.value)?;
+            crate::connectors::manifest::check_edit(before, &after, edit.name)?;
             Ok(after)
         }
         other => Err(format!("unknown proposal kind {other:?}")),

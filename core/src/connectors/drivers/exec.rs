@@ -19,7 +19,7 @@ use vejas_connector::settings::{joined, needed, setting, text, whole, Kind, Sett
 use crate::bus;
 use crate::health;
 use crate::connectors::drivers::lines::{self, Line};
-use crate::connectors::process::{last_of, shell, Group};
+use crate::connectors::process::{last_of, shell, Group, KEPT};
 use crate::connectors::schedule::{publish_waiting, First, Schedule, Through};
 use crate::connectors::{emit_to_dlq, Ctx, Died, Driver};
 use crate::units::Owing;
@@ -622,7 +622,7 @@ fn handed(name: &str, command: &mut Command, data: &[u8], within: Duration) -> R
     // From here on its status says whether it took the message, and
     // nothing says whose fault a failure is. A command may end before
     // it read all of its input.
-    let (out, written, late) = group.fed(data, within).map_err(|e| Failed::answered(e.to_string()))?;
+    let (out, written, late) = group.fed(data, within, KEPT).map_err(|e| Failed::answered(e.to_string()))?;
     // one that had ended on its own, a child of it left behind, has a status
     if late && out.status.code().is_none() {
         let within = within.as_secs_f64();

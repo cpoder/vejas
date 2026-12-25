@@ -4,6 +4,14 @@ The runtime **is** the MCP server: JSON-RPC 2.0 over `POST /mcp` (ADR-0006).
 Point any MCP client at `http://<host>:8686/mcp`, with its credential as
 `Authorization: Bearer <token>`.
 
+`/mcp` takes a `POST`: a `GET` or a `DELETE` is answered 405 with
+`Allow: POST`.
+
+`vejas_set_literal`, `vejas_replay_literal`, `vejas_rollback_literal` and a
+`set_literal` proposal read the fields of their schema and no other: a field
+that is wanted and absent, or that is not one of them, is an error that names
+it. A `value` of null is a value.
+
 ## Which credential `/mcp` takes
 
 - **Outside governed mode**, `VEJAS_TOKEN`, or the agent's own credential,
@@ -45,7 +53,8 @@ files give the same name, or two that differ only in case, neither is
 served. The runtime says why at start, and so does a call of the name.
 
 `vejas_new_flow` and `vejas_new_connector` are listed only where an agent CLI
-is installed (`VEJAS_AGENT_CMD`).
+is installed (`VEJAS_AGENT_CMD`). The program has 5 minutes to answer: past
+them it is stopped with all it started, and the tool's error says so.
 
 ## The built-in tools
 
