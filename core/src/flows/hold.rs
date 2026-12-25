@@ -102,12 +102,13 @@ impl Again for Holding<'_> {
 
     /// The held service answers with the failure it gave, and no call is made
     /// to it: the catch takes it now, or the message is a dead letter. Calls
-    /// before it in the flow are made again.
-    fn release(&mut self, _: &Down) -> Rerun {
+    /// before it in the flow are made again. A run that found no room among
+    /// the runs releases nothing yet.
+    fn release(&mut self, _: &Down) -> Option<Rerun> {
         self.engine.releasing(Some(self.last.clone()));
         let ran = self.run();
         self.engine.releasing(None);
-        Rerun { ended: true, ..ran }
+        (!budget::crowded()).then_some(Rerun { ended: true, ..ran })
     }
 
     fn on(&self) -> On {
