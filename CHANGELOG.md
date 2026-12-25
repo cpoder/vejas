@@ -656,7 +656,9 @@ e2e suites give the results they gave.
     of the flow is a path (`event.status`, `line.sku`) or an UPPERCASE name. A
     name that could be both does not load (`lines[qty > min]` after `min = 5`,
     one name on both sides of a comparison) or fails the run (a name that no
-    item has and that the event has), and the error says what to write.
+    item has and that the event has, `lines[country == "FR"]`, unless
+    `(country ?? null)` says that an item may lack it), and the error says what
+    to write.
   - A list takes a whole number between its brackets, or a condition:
     `orders[paid]` with no number in `paid` fails the run, and
     `orders[paid == true]` is the filter.

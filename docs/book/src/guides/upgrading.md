@@ -105,7 +105,7 @@ has every change of the rules.
 Look at these yourself:
 
 - A comparison or arithmetic on a field that may be missing, or that may hold a text, now fails the run: write what it is worth, `(total ?? 0) > LIMIT`, or `num(total)`. So do `for` and a filter on one item sent alone, and a list read by anything but a whole number.
-- A filter that reads the event, an argument or a path parameter by its short name (`prices[sku == wanted]`) fails the run, and the error says what to write: `event.wanted`. Written alone as a condition (`lines[include_all or qty > 1]`), such a name is the item's field: write `event.include_all`. [What an operation takes](../reference/vejascript.md#what-an-operation-takes).
+- A filter that reads the event, an argument or a path parameter by its short name (`lines[country == "FR"]`, `prices[sku == wanted]`) fails the run, and the error says what to write: `event.country`. Where some items have a field of that name, an item without one reads null. [What an operation takes](../reference/vejascript.md#what-an-operation-takes).
 - `not a in B` is now `not (a in B)`, `[]` goes one level into lists of lists, `[1 -1]` is a subtraction, and a constant has its value everywhere: [expressions](../reference/vejascript.md#how-an-expression-is-read).
 - An `api` flow answers once, and one that reaches no `respond` answers 202 without its emits: [APIs](expose-an-api.md#sync-a-flow-that-is-an-api).
 - A sink now waits while its system is down, and `http-out` and `slack-out` wait 30 s for an answer: [sinks](../concepts/connectors.md#while-its-system-is-down-a-sink-holds).

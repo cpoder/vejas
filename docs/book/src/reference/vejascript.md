@@ -159,15 +159,15 @@ that the flow sets, `LIMIT`. A name that could be both is not guessed:
 |---|---|
 | `lines[qty > min]` after `min = 5` | does not load: write `MIN = 5`, or a path (`limits.min`) |
 | `prices[sku == sku]` | does not load: write `prices[sku == line.sku]` |
-| `prices[sku == wanted]`, no price has a field `wanted` and the event has one | fails the run: write `event.wanted`, or `request.params.wanted` for a path parameter |
+| `lines[country == "FR"]`, no line has a `country` and the event has one | fails the run: write `event.country`, or `(country ?? null)` where a line may lack it |
 | `lines[qty > LIMIT]`, `lines[sku == cfg.sku]` after `invoke limits()`, which gives `LIMIT` and `cfg` | read what the service gave |
-| `logs[event == "login"]`, `logs[request.status == 500]`, the logs having those fields | read the item's |
-| `lines[sku == event.sku]`, and a line has a field `event` | fails the run: write `e = event` before the filter, then `e.sku` |
+| `logs[event == "login"]`, `logs[request.status == 500]`, `shops[address.city == "Paris"]`, the items having those fields | read the item's |
+| `lines[sku == event.sku]`, `prices[sku == line.sku]`, an item having an `event.sku`, a `line.sku` of its own | fails the run: write `e = event` before the filter, then `e.sku` |
 
-A name that an `invoke` gave and that the items have too is the item's where
-nothing of the item is compared with it (`ITEMS[WERKS == "1000"]`), and fails
-the run beside an item's field (`lines[qty > LIMIT]`, the lines having a field
-`LIMIT`).
+A name that the flow or a service gave, and that the items have too, is the
+item's where nothing of the item is compared with it, and fails the run beside
+an item's field. For a path, an item has it when its field holds the next step:
+a line whose `event` is `"login"` leaves `event.sku` to the flow.
 
 In a filter written inside another, the fields of the outer item are read with a
 `for`.
