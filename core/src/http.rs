@@ -745,7 +745,7 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
             }
             let (_, started, stopped) = reload(&registry, &root);
             let answer = json!({"ok": true, "started": started, "stopped": stopped});
-            let answer = if pstr.ends_with(".vjs") { warned(answer, content) } else { answer };
+            let answer = if pstr.ends_with(".vjs") { warned(answer, &root, pstr, content) } else { answer };
             respond(request, 200, answer.to_string(), "application/json")
         }
         (tiny_http::Method::Get, "/fixture") => {

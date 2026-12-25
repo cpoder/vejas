@@ -530,7 +530,7 @@ fn a_package_that_does_not_run_serves_nothing() {
         ("on", Some("ENABLED = true\n"), None),
         ("off", Some("ENABLED = false\n"), None),
         ("text", Some("ENABLED = \"false\"\n"), Some("ENABLED is true or false, not \"false\"")),
-        ("twice", Some("ENABLED = true\nENABLED = false\n"), Some("ENABLED is true or false, written once as it is")),
+        ("twice", Some("ENABLED = true\nENABLED = false\n"), Some("line 2: the constant ENABLED is written twice, first on line 1")),
         ("broken", Some("ENABLED = \n"), Some("line ")),
     ];
     for (pkg, manifest, _) in packages {
