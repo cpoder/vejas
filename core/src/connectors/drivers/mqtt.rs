@@ -6,6 +6,9 @@ use std::time::{Duration, Instant};
 
 use vejas_connector::{bus, dlq, lease, publish_with, Envelope, Failed, HopEvent};
 
+use std::sync::LazyLock;
+use vejas_connector::hold::HOLD;
+use vejas_connector::settings::{joined, needed, setting, text, whole, Kind, Setting, DAY_MS};
 use crate::connectors::{Ctx, Driver};
 use crate::health;
 use crate::metrics::Kind;
@@ -184,6 +187,32 @@ fn let_in(
 }
 
 pub(super) struct MqttIn;
+const BROKER_SETTINGS: &[Setting] = &[
+    needed("BROKER", "host:port of the broker"),
+    needed("TOPIC", "the topic"),
+    needed("SUBJECT", "the subject on this side"),
+    whole("QOS", 0, 1, 1, "the quality of service"),
+    text("CLIENT_ID", "vejas-<unit> when unset; in a cluster a sink adds its instance's name"),
+    text("USERNAME", "the user"),
+    text("PASSWORD", "its password, given with secret()"),
+    whole("KEEPALIVE_SECS", 1, 65_535, 30, "the keepalive of the session"),
+    setting("TLS", Kind::Switch { default: false }, "speak TLS"),
+];
+
+static MQTT_IN: &[Setting] = BROKER_SETTINGS;
+
+static MQTT_OUT: LazyLock<Vec<Setting>> = LazyLock::new(|| {
+    let probe = [
+        setting("HEADERS", Kind::Fields, "the headers of the request to HEALTH_URL"),
+        setting(
+            "TIMEOUT_MS",
+            Kind::Whole { least: 1, most: DAY_MS, default: None },
+            "how long the request to HEALTH_URL waits (30000 when unset)",
+        ),
+    ];
+    joined(&[BROKER_SETTINGS, &probe, HOLD])
+});
+
 impl Driver for MqttIn {
     fn kind(&self) -> &'static str {
         // structurally singleton in 3.1.1: shared subscriptions are MQTT5-only, so
@@ -191,15 +220,18 @@ impl Driver for MqttIn {
         "source:mqtt"
     }
     fn about(&self) -> &'static str {
-        "Subscribes to an MQTT topic and publishes each message to SUBJECT (hand-rolled sync client, 3.1.1, QoS 0/1). At-least-once maps onto QoS 1 with no KV: the PUBACK to the broker is sent only AFTER the bus publish is confirmed, so the broker retransmits anything not yet acked — the broker keeps the session, and what it holds, under the client id across reconnects. Headers: mqtt-topic, and mqtt-retained on a retained message. A message larger than the bus takes is a dead letter. Singleton (structural in 3.1.1). Config: BROKER (host:port), TOPIC, SUBJECT, QOS (0/1, default 1), CLIENT_ID (default vejas-<name>), USERNAME/PASSWORD (secret()), KEEPALIVE_SECS (default 30), TLS (bool, default false → rustls). QoS2/MQTT5 → mosquitto exec-bridge."
+        "Subscribes to an MQTT topic (3.1.1, QoS 0/1) and publishes each message to SUBJECT, with the header mqtt-topic. At QoS 1 the broker is answered only once the bus took the message: at least once. One instance reads at a time."
+    }
+    fn settings(&self) -> &'static [Setting] {
+        MQTT_IN
     }
     fn run(&self, ctx: &Ctx) -> Result<(), String> {
-        let broker = ctx.config.str("BROKER").ok_or("BROKER required")?;
-        let topic = ctx.config.str("TOPIC").ok_or("TOPIC required")?;
-        let subject = ctx.subject(&ctx.config.str("SUBJECT").ok_or("SUBJECT required")?)?;
-        let qos = ctx.config.u64_or("QOS", 1).min(1) as u8;
-        let keepalive = ctx.config.u64_or("KEEPALIVE_SECS", 30) as u16;
-        let tls = ctx.config.value("TLS").and_then(|v| v.as_bool()).unwrap_or(false);
+        let broker = ctx.config.need("BROKER")?;
+        let topic = ctx.config.need("TOPIC")?;
+        let subject = ctx.subject(&ctx.config.need("SUBJECT")?)?;
+        let qos = ctx.config.whole("QOS")? as u8;
+        let keepalive = ctx.config.whole("KEEPALIVE_SECS")? as u16;
+        let tls = ctx.config.switch("TLS");
         let client_id = mqtt_client_id(ctx);
         let user = ctx.config.str("USERNAME");
         let pass = ctx.config.str("PASSWORD");
@@ -290,15 +322,18 @@ impl Driver for MqttOut {
         "sink:mqtt"
     }
     fn about(&self) -> &'static str {
-        "Consumes SUBJECT and PUBLISHes each message to an MQTT topic (hand-rolled sync client, 3.1.1, QoS 0/1). QoS 1: PUBLISH → await the broker's PUBACK → THEN ack the bus message (side-effect-before-ack); a crash between them redelivers → duplicate PUBLISH (standard at-least-once). Competing-safe (durable pull). Config: BROKER, TOPIC, SUBJECT, QOS (default 1), CLIENT_ID, USERNAME/PASSWORD (secret()), KEEPALIVE_SECS, TLS (bool, default false → rustls). In a cluster each instance adds its name to CLIENT_ID. While the broker is down the sink holds (WHEN_DOWN, ATTEMPTS, DELAY_MS, PROBE_MAX_MS). QoS2/MQTT5 → mosquitto exec-bridge."
+        "Consumes SUBJECT and publishes each message to an MQTT topic (3.1.1, QoS 0/1). At QoS 1 the bus is told only once the broker answered: at least once. While the broker is down the sink holds."
+    }
+    fn settings(&self) -> &'static [Setting] {
+        &MQTT_OUT
     }
     fn run(&self, ctx: &Ctx) -> Result<(), String> {
-        let broker = ctx.config.str("BROKER").ok_or("BROKER required")?;
-        let topic = ctx.config.str("TOPIC").ok_or("TOPIC required")?;
-        let subject = ctx.filter(&ctx.config.str("SUBJECT").ok_or("SUBJECT required")?)?;
-        let qos = ctx.config.u64_or("QOS", 1).min(1) as u8;
-        let keepalive = ctx.config.u64_or("KEEPALIVE_SECS", 30) as u16;
-        let tls = ctx.config.value("TLS").and_then(|v| v.as_bool()).unwrap_or(false);
+        let broker = ctx.config.need("BROKER")?;
+        let topic = ctx.config.need("TOPIC")?;
+        let subject = ctx.filter(&ctx.config.need("SUBJECT")?)?;
+        let qos = ctx.config.whole("QOS")? as u8;
+        let keepalive = ctx.config.whole("KEEPALIVE_SECS")? as u16;
+        let tls = ctx.config.switch("TLS");
         let mut client_id = mqtt_client_id(ctx);
         // a second connection under an id closes the first: each instance of a
         // cluster has its own. The session is clean, nothing is kept under it.
