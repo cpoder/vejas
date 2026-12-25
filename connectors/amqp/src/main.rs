@@ -354,7 +354,8 @@ impl Note {
 /// seconds as AMQP counts them, its id as `message_id`. With them, what does
 /// not fit AMQP as it is.
 fn properties_of(envelope: &Envelope) -> (AmqpProperties, Vec<Note>) {
-    let mut properties = AmqpProperties::default();
+    // persistent: the broker confirms it once it is on disk, and keeps it
+    let mut properties = AmqpProperties::default().with_delivery_mode(2);
     let mut notes = Vec::new();
     let mut table = FieldTable::new();
     for (name, value) in &envelope.headers {
@@ -1416,6 +1417,11 @@ mod tests {
         let shown = |line: &str| secrets.iter().fold(line.to_string(), |line, s| line.replace(s.as_str(), "***"));
         assert_eq!(shown("a%40b a@b t0ken pw2 broker"), "*** *** *** *** broker");
         assert_eq!(secrets_of(&[("amqp://user@broker", false), ("127.0.0.1:4222", true)]), Vec::<String>::new());
+    }
+
+    #[test]
+    fn every_message_is_persistent() {
+        assert_eq!(*properties_of(&Envelope::default()).0.delivery_mode(), Some(2));
     }
 
     #[test]

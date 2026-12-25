@@ -210,8 +210,9 @@ depend on one another and age badly, and expect dead letters to
 `kafka-out` holds by partition: a request the cluster does not take is tried
 again, 200 ms to 5 s apart, before the ones after it
 ([Brokers](../connectors/brokers.md)). It has no `WHEN_DOWN`; its hold is seen
-and ended as above. The standalone AMQP and IBM MQ connectors have loops of
-their own.
+and ended as above. The standalone AMQP sink runs on the same loop, in
+batches ([Brokers](../connectors/brokers.md)); the IBM MQ connector has a
+loop of its own.
 
 ## What a message carries beside its body
 
