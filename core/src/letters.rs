@@ -513,7 +513,7 @@ pub(crate) fn dlq_replay(root: &Path, registry: &Registry, asked: &Asked, actor:
         match published {
             Ok(stored) if stored.duplicate => {
                 // it was sent: the letter goes, if the other replay left it
-                let _ = js.delete_message(letters, s);
+                let _ = take_away(&js, letters, s);
                 errs.push(format!("seq {s}: another replay has just sent it"));
             }
             Ok(_) => {
@@ -521,7 +521,7 @@ pub(crate) fn dlq_replay(root: &Path, registry: &Registry, asked: &Asked, actor:
                 if !version.is_empty() {
                     *died_under.entry(version).or_default() += 1;
                 }
-                if let Err(e) = js.delete_message(letters, s) {
+                if let Err(e) = take_away(&js, letters, s) {
                     // gone already is as good as removed
                     if !matches!(letter_at(&js, letters, &filters, s), Ok(None)) {
                         errs.push(format!("seq {s}: sent again, but the letter is still there ({e}): discard it, a second replay would run it twice"));
@@ -533,6 +533,13 @@ pub(crate) fn dlq_replay(root: &Path, registry: &Registry, asked: &Asked, actor:
     }
     dlq_audit(&js, "dlq-replay", actor, asked, n, Some(&died_under));
     Ok(json!({"replayed": n, "errors": errs}))
+}
+
+/// Delete a letter that was replayed or discarded: the queue did not drop it.
+fn take_away(js: &bus::JetStream, stream: &str, seq: u64) -> Result<(), String> {
+    js.delete_message(stream, seq)?;
+    dlq_gauge::took(1);
+    Ok(())
 }
 
 /// Whether `unit` is one of the units `declared`, and none of the others has
@@ -562,16 +569,18 @@ pub(crate) fn dlq_purge(root: &Path, asked: &Asked, actor: &str) -> Result<Value
     let mut n = 0u64;
     if by_subject {
         for filter in &filters {
-            n += js.purge_subjects(stream, filter)?;
+            let purged = js.purge_subjects(stream, filter)?;
+            dlq_gauge::took(purged);
+            n += purged;
         }
     } else if let Asked::One(seq) = asked {
         letter_at(&js, stream, &filters, *seq)?.ok_or_else(|| format!("no letter at seq {seq}"))?;
-        js.delete_message(stream, *seq)?;
+        take_away(&js, stream, *seq)?;
         n = 1;
     } else {
         let last = js.stream_state(stream)?.last_seq;
         each_letter(&js, stream, &filters, 1, last, |letter| {
-            if letter.says["unit"].as_str() == asked.unit() && js.delete_message(stream, letter.seq).is_ok() {
+            if letter.says["unit"].as_str() == asked.unit() && take_away(&js, stream, letter.seq).is_ok() {
                 n += 1;
             }
         })?;

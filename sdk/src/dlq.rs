@@ -252,11 +252,11 @@ fn fitted(letter: &Value, limit: usize) -> Result<Vec<u8>, String> {
     let over = |letter: &Value| written(letter).map(|body| body.len().saturating_sub(limit));
     // with its name, quotes, colon and comma
     let taken = |letter: &Value, field: &str| letter.get(field).map_or(0, |value| field.len() + 4 + value.to_string().len());
-    let drop = |letter: &mut Value, field: &str| letter.as_object_mut().and_then(|fields| fields.remove(field));
+    let without = |letter: &mut Value, field: &str| letter.as_object_mut().and_then(|fields| fields.remove(field));
     let text = letter["payload"].as_str().unwrap_or_default().to_string();
     let bytes = letter.get("payload_base64").is_some();
 
-    drop(&mut letter, "tracestate");
+    without(&mut letter, "tracestate");
     if let Some(Value::String(error)) = letter.get_mut("last_error") {
         bounded(error, share.max(SHORT_ERROR));
     }
@@ -267,17 +267,17 @@ fn fitted(letter: &Value, limit: usize) -> Result<Vec<u8>, String> {
         letter["payload"] = text[..floor(&text, BEGINNING)].into();
     }
     if (1..=taken(&letter, "traceparent")).contains(&over(&letter)?) {
-        drop(&mut letter, "traceparent");
+        without(&mut letter, "traceparent");
     }
     if over(&letter)? > 0 {
         letter["cut"] = true.into();
         let carried = taken(&letter, "carried");
         if carried > share || over(&letter)? <= carried {
-            drop(&mut letter, "carried");
+            without(&mut letter, "carried");
         }
     }
     if bytes && over(&letter)? > 0 {
-        drop(&mut letter, "payload_base64");
+        without(&mut letter, "payload_base64");
         letter["payload"] = text.into();
     }
     loop {
@@ -749,10 +749,15 @@ mod tests {
         }
         assert!(kept.get("cut").is_none() && kept.get("tracestate").is_none());
         assert_eq!(kept["last_error"].as_str().unwrap().len(), 1000);
-        // and the trace, when that is enough
-        let whole = letter.to_string().len() - "tracestate".len() - 504 - 3000;
-        let kept = within(&letter, whole - 200 + 125);
-        assert!(kept.get("cut").is_some() || kept.get("traceparent").is_none(), "{kept}");
+        // then the trace, when that is enough
+        let mut letter = with_headers("p", 100, 10);
+        let limit = letter.to_string().len() - 550;
+        let kept = within(&letter, limit);
+        for field in ["tracestate", "traceparent"] {
+            assert!(kept.get(field).is_none(), "{field}");
+            letter.as_object_mut().unwrap().remove(field);
+        }
+        assert_eq!(kept, letter);
     }
 
     #[test]
@@ -775,13 +780,13 @@ mod tests {
 
     #[test]
     fn a_letter_fits_a_small_limit_with_a_part_of_its_payload_and_of_its_error() {
-        let mut letter = with_headers(&"\n\u{1}é".repeat(500), 300, 4000);
+        let mut letter = with_headers(&"\n\u{1}é".repeat(1000), 300, 4000);
         letter["masked"] = serde_json::json!(vec![[1000, 10]; PLACES_MAX]);
-        for limit in [600, 900, 2000, 5000] {
+        for limit in [600, 900, 2000, 8000] {
             let kept = within(&letter, limit);
             assert!(!kept["payload"].as_str().unwrap().is_empty() && kept["cut"] == true, "{limit}: {kept}");
             assert!((SHORT_ERROR - 2..=limit / 8).contains(&kept["last_error"].as_str().unwrap().len()), "{limit}: {kept}");
-            assert_eq!(kept["masked"] == "whole", limit < 5000, "{limit}: a mark that is cut takes the payload whole");
+            assert_eq!(kept["masked"] == "whole", limit < 8000, "{limit}: places that take too much room are the payload whole");
         }
         assert!(fitted(&letter, 200).unwrap_err().contains("over the limit of 200"));
     }

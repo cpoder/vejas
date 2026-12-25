@@ -237,8 +237,8 @@ runtime looks at it every 30 s and says two things on the same subject:
 `filling` comes at 80 % of the bound, in letters or in bytes, and again only
 after the queue went under 70 %. `dropped` counts the letters a full queue
 dropped since it was last said, at most every ten minutes; letters that a purge
-or a replay took away are not counted. Each has a `Nats-Msg-Id`, so that several
-instances leave one `filling` on the stream.
+or a replay of this runtime took away are not counted. Each has a
+`Nats-Msg-Id`, so that several instances leave one `filling` on the stream.
 
 [`dlq_webhook.vjs.example`](https://github.com/cpoder/vejas/blob/master/docs/examples/dlq_webhook.vjs.example)
 posts the event to a URL: a chat channel, or a runner that starts your agent

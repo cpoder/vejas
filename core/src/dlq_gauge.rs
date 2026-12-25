@@ -16,6 +16,12 @@ const FILLED_NO_MORE: u64 = 70;
 /// What the last look saw, and the letters dropped since the process started.
 static SEEN: Mutex<Option<bus::Fill>> = Mutex::new(None);
 static DROPPED: AtomicU64 = AtomicU64::new(0);
+/// The letters this process took away itself since then: a replay's, a purge's.
+static TAKEN: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn took(letters: u64) {
+    TAKEN.fetch_add(letters, Ordering::Relaxed);
+}
 
 fn seen() -> std::sync::MutexGuard<'static, Option<bus::Fill>> {
     SEEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -28,7 +34,7 @@ fn filled(fill: &bus::Fill) -> u64 {
     share(fill.state.messages, fill.max_msgs).max(share(fill.bytes, fill.max_bytes))
 }
 
-/// The letters the queue dropped between two looks: the sequences its first
+/// The letters that went between two looks: the sequences the queue's first
 /// one moved by, when it stands at its bound. A stream made again, or one with
 /// room left, where a purge or a replay took letters away, drops none.
 fn dropped(before: &bus::Fill, now: &bus::Fill) -> u64 {
@@ -36,7 +42,8 @@ fn dropped(before: &bus::Fill, now: &bus::Fill) -> u64 {
     let full = now.max_msgs.is_some_and(|max| now.state.messages >= max)
         || now.max_bytes.is_some_and(|max| now.bytes.saturating_mul(10) >= max.saturating_mul(9));
     match full && before.state.created == now.state.created {
-        true => now.state.first_seq.saturating_sub(before.state.first_seq),
+        // the first letter of all is number 1, and no letter 0 was dropped
+        true => now.state.first_seq.saturating_sub(before.state.first_seq.max(1)),
         false => 0,
     }
 }
@@ -45,6 +52,8 @@ fn dropped(before: &bus::Fill, now: &bus::Fill) -> u64 {
 #[derive(Default)]
 struct Looks {
     last: Option<bus::Fill>,
+    /// What went and was not dropped ([`took`]).
+    taken: u64,
     /// Said to be filling, and not under 70 % since.
     filling: bool,
     /// Dropped and not said yet, and when some were last said.
@@ -63,7 +72,8 @@ enum Event {
 impl Looks {
     /// Take in what the queue holds now, and give what there is to say.
     fn look(&mut self, now: bus::Fill, at: Instant) -> Vec<Event> {
-        let lost = self.last.as_ref().map_or(0, |before| dropped(before, &now));
+        let went = self.last.as_ref().map_or(0, |before| dropped(before, &now));
+        let lost = went.saturating_sub(std::mem::take(&mut self.taken));
         DROPPED.fetch_add(lost, Ordering::Relaxed);
         self.unsaid += lost;
         self.last = Some(now);
@@ -123,6 +133,7 @@ pub(crate) fn watch_dead_letter_queue() {
                 if let Ok(fill) = js.stream_fill(stream) {
                     *seen() = fill;
                     if let Some(fill) = fill {
+                        looks.taken = TAKEN.swap(0, Ordering::Relaxed);
                         for event in looks.look(fill, Instant::now()) {
                             say(js, stream, &fill, event);
                         }
@@ -204,8 +215,14 @@ mod tests {
         assert_eq!(looks.look(fill(100, 6, 0), at), [Event::Dropped(5)]);
         assert_eq!(looks.look(fill(100, 8, 0), at + Duration::from_secs(30)), []);
         assert_eq!(looks.look(fill(100, 9, 0), at + DROPPED_EVERY), [Event::Dropped(3)]);
-        // a purge, or a replay, leaves room: what they took is not counted
+        // a purge, or a replay, leaves room: what they took is not counted,
+        // nor when others have come since
         assert_eq!(dropped(&fill(100, 9, 0), &fill(3, 109, 0)), 0);
+        looks.taken = 10;
+        assert_eq!(looks.look(fill(100, 21, 0), at + DROPPED_EVERY * 2), [Event::Dropped(2)]);
+        assert_eq!(looks.look(fill(100, 24, 0), at + DROPPED_EVERY * 3), [Event::Dropped(3)]);
+        // a queue that was empty, never written, and is full now
+        assert_eq!(dropped(&fill(0, 0, 0), &fill(100, 1, 0)), 0);
         let again = bus::Fill { state: bus::StreamState { created: Some(2), ..fill(100, 50, 0).state }, ..fill(100, 50, 0) };
         assert_eq!(dropped(&fill(100, 9, 0), &again), 0);
     }
