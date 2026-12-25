@@ -42,7 +42,7 @@ mod mqtt;
 mod owed;
 mod proposals;
 mod public;
-mod queue;
+mod dlq_gauge;
 mod record;
 mod review;
 mod secrets;
@@ -100,7 +100,7 @@ use topology::*;
 use provision::*;
 use letters::*;
 use owed::*;
-use queue::*;
+use dlq_gauge::*;
 use traces::*;
 use api::*;
 use mcp::*;
@@ -387,6 +387,8 @@ fn main() {
     // exec-source or exec-sink waits on among them: its process group is its
     // own, which a terminal's Ctrl-C does not reach.
     connectors::stop_commands();
+    // The dead letters not announced yet, while the connections are open.
+    vejas_connector::dlq::announce_at_stop(Duration::from_secs(2));
     // The units have stopped: what they traced last leaves before the process.
     record::flush(Duration::from_secs(3));
     metrics::otlp_flush(Duration::from_secs(3));

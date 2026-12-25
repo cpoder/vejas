@@ -1728,6 +1728,20 @@ the demo, of the book and of the e2e suites give the results they gave.
   failures, two failing messages at once, four in a row, a queue that
   refuses letters and a stream made again, on the build with test faults,
   in the same CI job as `e2e/detect-poison.sh`.
+- **A dead letter that the queue refuses waits in hand, and the queue says
+  how full it is** (ADR-0015, amendment G). A flow keeps the message of a
+  refused letter in progress and goes on: it is not run again nor given to
+  another instance, the oldest letter is tried after 1, 2, 4 … 30 s, and
+  once one is taken the others are written at once, in order. It keeps 64
+  messages or 16 MB, then asks for no more. A stop gives them back. A letter
+  over the server's limit drops the carried key and headers, then keeps 1 KB
+  of its error. `/metrics` has `vejas_dead_letter_queue_letters`, `_limit`,
+  `_dropped_total` and `vejas_dead_letters_refused_total{unit}`, the
+  topology has `dead_letters`, and `<root>.dlq.events` says `filling` at 80 %
+  of the queue's bound and `dropped` when a full queue lost its oldest. A
+  dead-letter event that could not be published is tried again, and a stop
+  publishes those not yet due. `e2e/letters-owed.sh` runs a flow against a
+  queue that refuses.
 - **A flow runs the messages of a bus stream made again during one of its
   runs.** A flow acks without running a copy of a message it settled, one
   delivered again after its ack wait, and it knew those messages by stream

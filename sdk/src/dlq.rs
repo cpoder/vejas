@@ -364,10 +364,16 @@ struct DlqAnnouncement {
     /// The trace of the last letter: the event continues it, so whatever it
     /// wakes shows up in that trace.
     trace: Option<trace::Context>,
+    /// Not before this: a publish that failed.
+    again_at: u64,
 }
 
 static DLQ_ANNOUNCEMENTS: OnceLock<Mutex<HashMap<String, DlqAnnouncement>>> = OnceLock::new();
 static DLQ_FLUSHER: AtomicBool = AtomicBool::new(false);
+/// The connection of the last letter, for what is published at a stop.
+static DLQ_LAST: Mutex<Option<bus::JetStream>> = Mutex::new(None);
+/// How long after a publish that failed it is tried again.
+const AGAIN_AFTER: u64 = 5;
 
 fn dlq_announcements() -> &'static Mutex<HashMap<String, DlqAnnouncement>> {
     DLQ_ANNOUNCEMENTS.get_or_init(|| Mutex::new(HashMap::new()))
@@ -392,7 +398,7 @@ fn take_due_dlq_events(
 ) -> Vec<(Value, Option<trace::Context>)> {
     pending
         .iter_mut()
-        .filter(|(_, a)| a.count > 0 && now.saturating_sub(a.last_sent) >= gap)
+        .filter(|(_, a)| a.count > 0 && now >= a.again_at && (a.again_at > 0 || now.saturating_sub(a.last_sent) >= gap))
         .map(|(unit, a)| {
             let event = serde_json::json!({
                 "transition": "dead-lettered", "ts": now, "unit": unit,
@@ -402,21 +408,90 @@ fn take_due_dlq_events(
             });
             a.last_sent = now;
             a.count = 0;
+            a.again_at = 0;
             (event, a.trace.take())
         })
         .collect()
 }
 
 /// Best-effort, like the proposal events: the letter is stored and the caller
-/// goes on to ack, whatever happens to its announcement.
-fn publish_dlq_event(js: &bus::JetStream, (event, trace): &(Value, Option<trace::Context>)) {
-    let body = serde_json::to_vec(event).unwrap_or_default();
-    let published = match trace {
-        Some(trace) => js.publish_traced(&dlq_events_subject(), body, trace),
-        None => js.publish(&dlq_events_subject(), body),
+/// goes on to ack, whatever happens to its announcement. One that fails gives
+/// its count back to the window, to be tried again.
+fn publish_dlq_events(js: &bus::JetStream, due: Vec<(Value, Option<trace::Context>)>) {
+    for (event, trace) in due {
+        let body = serde_json::to_vec(&event).unwrap_or_default();
+        let published = match &trace {
+            Some(trace) => js.publish_traced(&dlq_events_subject(), body, trace),
+            None => js.publish(&dlq_events_subject(), body),
+        };
+        if let Err(e) = published {
+            eprintln!("[vejas] dead-letter event not published: {e}");
+            let mut pending = dlq_announcements().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            put_back(&mut pending, &event, trace, epoch_secs());
+            drop(pending);
+            start_flusher(js);
+        }
+    }
+}
+
+/// Count an event that was not published again in its unit's window. Letters
+/// that came since keep their own coordinates.
+fn put_back(pending: &mut HashMap<String, DlqAnnouncement>, event: &Value, trace: Option<trace::Context>, now: u64) {
+    let text = |field: &str| event[field].as_str().unwrap_or_default().to_string();
+    let a = pending.entry(text("unit")).or_default();
+    if a.count == 0 {
+        a.subject = text("subject");
+        a.attempts = event["attempts"].as_i64().unwrap_or(0);
+        a.version = text("version");
+        a.trace = trace;
+    }
+    a.count += event["count"].as_u64().unwrap_or(0);
+    a.again_at = now + AGAIN_AFTER;
+}
+
+/// What the windows hold goes out every second, once it is due: what a window
+/// held back must leave if no letter follows it, and what failed must be
+/// tried again.
+fn start_flusher(js: &bus::JetStream) {
+    if DLQ_FLUSHER.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let js = js.clone();
+    let flusher = thread::Builder::new().name("dlq-events".into()).spawn(move || {
+        while crate::RUNNING.load(Ordering::SeqCst) {
+            thread::sleep(Duration::from_secs(1));
+            let due = {
+                let mut pending = dlq_announcements().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                take_due_dlq_events(&mut pending, epoch_secs(), dlq_event_gap())
+            };
+            publish_dlq_events(&js, due);
+        }
+    });
+    if flusher.is_err() {
+        DLQ_FLUSHER.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Publish what the windows still hold, for `within` at most: at a stop, once
+/// no unit writes a letter any more, and before the connections close.
+pub fn announce_at_stop(within: Duration) {
+    let Some(js) = DLQ_LAST.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone() else { return };
+    let due = {
+        let mut pending = dlq_announcements().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        // every window is due, whatever its time
+        pending.values_mut().for_each(|a| a.again_at = 0);
+        take_due_dlq_events(&mut pending, epoch_secs(), 0)
     };
-    if let Err(e) = published {
-        eprintln!("[vejas] dead-letter event not published: {e}");
+    if due.is_empty() {
+        return;
+    }
+    let (done, told) = std::sync::mpsc::channel();
+    let publisher = thread::Builder::new().name("dlq-events-end".into()).spawn(move || {
+        publish_dlq_events(&js, due);
+        let _ = done.send(());
+    });
+    if publisher.is_ok() {
+        let _ = told.recv_timeout(within);
     }
 }
 
@@ -441,8 +516,9 @@ fn announce_dead_letter(
         return;
     }
     let gap = dlq_event_gap();
+    *DLQ_LAST.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(js.clone());
     let due = {
-        let mut pending = dlq_announcements().lock().unwrap();
+        let mut pending = dlq_announcements().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let a = pending.entry(unit.to_string()).or_default();
         a.count += 1;
         a.subject = subject.to_string();
@@ -451,27 +527,10 @@ fn announce_dead_letter(
         a.trace = announced_trace(trace);
         take_due_dlq_events(&mut pending, epoch_secs(), gap)
     };
-    for event in &due {
-        publish_dlq_event(js, event);
-    }
+    publish_dlq_events(js, due);
     // What the window held back must still go out if no letter follows it.
-    if gap > 0 && !DLQ_FLUSHER.swap(true, Ordering::SeqCst) {
-        let js = js.clone();
-        let flusher = thread::Builder::new().name("dlq-events".into()).spawn(move || {
-            while crate::RUNNING.load(Ordering::SeqCst) {
-                thread::sleep(Duration::from_secs(1));
-                let due = {
-                    let mut pending = dlq_announcements().lock().unwrap();
-                    take_due_dlq_events(&mut pending, epoch_secs(), gap)
-                };
-                for event in &due {
-                    publish_dlq_event(&js, event);
-                }
-            }
-        });
-        if flusher.is_err() {
-            DLQ_FLUSHER.store(false, Ordering::SeqCst);
-        }
+    if gap > 0 {
+        start_flusher(js);
     }
 }
 
@@ -606,6 +665,19 @@ mod tests {
         let (kept, body) = fitted(letter, 2000).unwrap();
         assert!(body.len() <= 2000 && kept.get("carried").is_none());
         assert_eq!(kept["last_error"].as_str().unwrap().len(), SHORT_ERROR);
+    }
+
+    #[test]
+    fn an_event_that_was_not_published_counts_again_and_is_due_five_seconds_later() {
+        let mut pending = HashMap::new();
+        letter(&mut pending, "flow:a");
+        letter(&mut pending, "flow:a");
+        let (event, trace) = take_due_dlq_events(&mut pending, 1000, 60).remove(0);
+        put_back(&mut pending, &event, trace, 1000);
+        letter(&mut pending, "flow:a");
+        assert!(take_due_dlq_events(&mut pending, 1004, 60).is_empty());
+        let due = take_due_dlq_events(&mut pending, 1005, 60);
+        assert_eq!((due.len(), due[0].0["count"].as_u64()), (1, Some(3)));
     }
 
     #[test]
