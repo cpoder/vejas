@@ -432,6 +432,19 @@ fn an_approval_writes_a_file_whole_beside_it_then_over_it() {
     assert_eq!(fs::read_to_string(root.join("lib/real.vjs")).unwrap(), "LEVEL = 2\n", "the file it leads to holds the text");
     let beside: Vec<_> = fs::read_dir(root.join("lib")).unwrap().map(|e| e.unwrap().file_name()).collect();
     assert_eq!(beside, vec![std::ffi::OsString::from("real.vjs")], "nothing is left beside the file");
+    // a folder that takes no file: the file itself is written, a shorter text whole
+    let real = root.join("lib/real.vjs");
+    let allow = |path: &Path, mode: u32| fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    allow(&root.join("lib"), 0o555);
+    write_whole(&real, "L = 3\n").unwrap();
+    assert_eq!(fs::read_to_string(&real).unwrap(), "L = 3\n");
+    allow(&root.join("lib"), 0o755);
+    // a file that may not be written is left as it is (root may write any)
+    allow(&real, 0o444);
+    if fs::OpenOptions::new().write(true).open(&real).is_err() {
+        assert!(write_whole(&real, "L = 4\n").is_err());
+        assert_eq!(fs::read_to_string(&real).unwrap(), "L = 3\n");
+    }
     let _ = fs::remove_dir_all(&root);
 }
 

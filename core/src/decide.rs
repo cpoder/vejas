@@ -259,11 +259,10 @@ pub(crate) fn proposed_source(kind: &str, payload: &Value, before: &str) -> Resu
 
 /// Why the file a proposal's change makes would not load (`checked`): asked
 /// at the proposal, and again at the approval, before the write.
-pub(crate) fn change_checked(root: &Path, path: &Path, payload: &Value, before: &str, after: &str) -> Result<(), String> {
-    // a literal set, or a whole candidate
-    match payload["name"].as_str() {
-        Some(name) => checked_edit(root, path, before, after, name),
-        None => checked(root, path, after).map(drop),
+pub(crate) fn change_checked(root: &Path, path: &Path, kind: &str, payload: &Value, before: &str, after: &str) -> Result<(), String> {
+    match (kind, payload["name"].as_str()) {
+        ("set_literal", Some(name)) => checked_edit(root, path, before, after, name),
+        _ => checked(root, path, after).map(drop),
     }
 }
 
@@ -339,7 +338,7 @@ pub(crate) fn submit_proposal(
     // reads before approving it, refused when it is too big to read
     let target = proposal_target(&js, root, &file, clustered)?;
     let after = proposed_source(kind, &payload, &target.before)?;
-    change_checked(root, &target.path, &payload, &target.before, &after)?;
+    change_checked(root, &target.path, kind, &payload, &target.before, &after)?;
     let change = review::of(kind, &file, &target.before, &after)?.json(kind, &file);
     let store = proposals::open_store(&js).ok_or("proposal store unavailable")?;
     let fields = json!({
@@ -916,7 +915,7 @@ pub(crate) fn decide_proposal(
             expired: it has to be proposed again, and read again";
         return Err(refused_expired(&store, &js, &read, refused, why, answer.into()).into());
     }
-    if let Err(why) = change_checked(root, &target.path, &read.record["payload"], &target.before, &after) {
+    if let Err(why) = change_checked(root, &target.path, &kind, &read.record["payload"], &target.before, &after) {
         return Err(left_open(&store, &read, &why));
     }
     // what it writes, audited before anything is written, and named by the

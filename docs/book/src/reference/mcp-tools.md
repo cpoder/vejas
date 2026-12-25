@@ -83,7 +83,7 @@ Check a detect unit (a VPL program in detects/ or in a package's detects/, run b
 
 ## `vejas_read`
 
-Read a script file (.vjs) or fixture (.json).
+Read a script file (.vjs) or fixture (.json), then its SHA-256: the `baseline` that vejas_write_flow takes.
 
 ## `vejas_write_flow`
 

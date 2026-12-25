@@ -47,7 +47,8 @@ last 500 audit records of the flow, and says so when it finds nothing in them.
 A rollback puts back no value recorded before a later write of the whole
 file (the file editor, `vejas_write_flow`, a provisioning, an approved
 version): it says which write came since, and when. The changes of the literal
-made after that write are rolled back as usual.
+made after that write are rolled back as usual. It knows what the audit has: a
+change made while the bus is away leaves no record, only a line in the log.
 
 A rollback writes what a promote writes: the file, or a version in a cluster
 and where the flow runs one. When the version has nothing else of its own,

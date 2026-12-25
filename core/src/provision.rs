@@ -123,7 +123,8 @@ pub(crate) fn ask_agent(prompt: String) -> Result<String, String> {
 fn answer_of(mut command: Command, within: Duration) -> Result<String, String> {
     let (out, late) = connectors::output_within(&mut command, within, AGENT_ANSWER_MAX + 1)
         .map_err(|e| format!("agent spawn: {e}"))?;
-    if late {
+    // one that ended well has answered, whatever it left running
+    if late && !out.status.success() {
         return Err(format!("agent: no answer within {} s, so the program was stopped", within.as_secs()));
     }
     if out.stdout.len() > AGENT_ANSWER_MAX {
@@ -658,5 +659,8 @@ mod agent_tests {
         assert!(why.starts_with("agent: no answer within"), "{why}");
         assert!(start.elapsed() < Duration::from_secs(10), "{:?}", start.elapsed());
         assert_eq!(answer_of(sh("echo '# flow: a'"), Duration::from_secs(30)).as_deref(), Ok("# flow: a\n"));
+        // one that ended well has answered, though something it left holds its output
+        let left = answer_of(sh("sleep 30 & echo '# flow: b'"), Duration::from_secs(1));
+        assert_eq!(left.as_deref(), Ok("# flow: b\n"));
     }
 }

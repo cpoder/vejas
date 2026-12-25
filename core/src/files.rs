@@ -575,25 +575,38 @@ pub(crate) fn decision_lock(root: &Path, file: &str) -> Arc<Mutex<()>> {
 
 /// Write a file whole or not at all: the text to a file beside it, then a
 /// rename over it, so that no reader sees it half written. It keeps the
-/// file's permissions. A link stays a link: the file it leads to is written,
-/// beside itself. The caller has checked the path (`guard_path`), the file a
-/// link leads to included.
+/// file's permissions, and a file that they keep from being written is not.
+/// A link stays a link: the file it leads to is written, beside itself. Where
+/// no file can be put in its place (a folder that takes none, a file that is
+/// a mount of its own), the file itself is written. The caller has checked
+/// the path (`guard_path`), the file a link leads to included.
 pub(crate) fn write_whole(path: &Path, text: &str) -> Result<(), String> {
+    use std::io::{ErrorKind, Write as _};
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let path = &real_file(path);
     let name = path.file_name().ok_or("no file name")?.to_string_lossy();
+    let there = match fs::OpenOptions::new().write(true).open(path) {
+        Ok(file) => Some(file),
+        Err(e) if e.kind() == ErrorKind::NotFound => None,
+        Err(e) => return Err(e.to_string()),
+    };
     // not a `.vjs`: nothing reads it as a unit
     let tmp = path.with_file_name(format!(".{name}.{}-{}.tmp", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
-    let written = fs::write(&tmp, text).and_then(|()| match fs::metadata(path) {
-        Ok(meta) => fs::set_permissions(&tmp, meta.permissions()),
-        Err(_) => Ok(()),
+    let written = fs::write(&tmp, text).and_then(|()| match &there {
+        Some(file) => fs::set_permissions(&tmp, file.metadata()?.permissions()),
+        None => Ok(()),
     });
-    match written.and_then(|()| fs::rename(&tmp, path)) {
-        Ok(()) => Ok(()),
-        Err(e) => {
-            let _ = fs::remove_file(&tmp);
-            Err(e.to_string())
+    let Err(e) = written.and_then(|()| fs::rename(&tmp, path)) else { return Ok(()) };
+    let _ = fs::remove_file(&tmp);
+    let closed = matches!(
+        e.kind(),
+        ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem | ErrorKind::ResourceBusy | ErrorKind::CrossesDevices
+    );
+    match there {
+        Some(mut file) if closed => {
+            file.write_all(text.as_bytes()).and_then(|()| file.set_len(text.len() as u64)).map_err(|e| e.to_string())
         }
+        _ => Err(e.to_string()),
     }
 }
 
