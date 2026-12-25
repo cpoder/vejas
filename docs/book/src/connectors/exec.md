@@ -80,12 +80,12 @@ that empties a queue for instance.
   one. The letter keeps what fits of the record, to be read; it cannot be
   replayed. The source goes on.
 - A stop while a record waits ends the run, and the stop of the runtime
-  waits for it, `VEJAS_STOP_SECS` at most. With offsets, the record is not
-  committed and the command prints it again. Without, the log names it and it
-  is a dead letter, which a replay publishes; if the bus takes no letter
-  either, the log names the record. A run of `exec-source` that was stopped is
-  taken again at the next start: a replay of the letter then gives the record
-  twice.
+  waits for it, `VEJAS_STOP_SECS` at most. With offsets, once one is stored,
+  the record is not committed and the command prints it again. Otherwise the
+  log names it and it is a dead letter, which a replay publishes; if the bus
+  takes no letter either, the log names the record. A run of `exec-source`
+  that was stopped is taken again at the next start: a replay of the letter
+  then gives the record twice.
 
 ## The runs of `exec-source`
 
