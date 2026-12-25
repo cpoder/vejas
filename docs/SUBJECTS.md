@@ -116,8 +116,11 @@ as a rolling deploy runs them, each read their own subjects.
   unit's durables when none reads any of the subject. Its metadata names the
   unit (`vejas_unit`, NATS 2.10 or newer).
 - A durable whose subject the unit does not read any more keeps its place,
-  and the log says so at a start that no instance pulls on it. A unit that
-  reads that subject again goes on from there. `nats consumer rm <stream>
+  and a unit that reads that subject again goes on from there. The log says
+  so at a start of a version that reads a durable of a subject, when no
+  instance pulls on the one that is kept. After going back to the first
+  version, which reads the unit's own durable alone, `nats consumer ls
+  <stream>` shows what is left of the other. `nats consumer rm <stream>
   <name>` forgets it.
 
 A NATS user with a publish allow-list needs, for these units (`<stream>` is

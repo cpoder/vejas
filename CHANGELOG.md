@@ -347,7 +347,8 @@ the demo, of the book and of the e2e suites give the results they gave.
   durables that read them already, and makes one more for a subject that none
   reads, `<kind>-<name>-<12 hex>` (`flow-orders-b3011a2e0b62`), which starts
   after where the unit stands. A durable whose subject a version does not read
-  keeps its place, the log says so, and a version put back goes on from there;
+  keeps its place, the log says so at a start of the version that reads a
+  durable of a subject, and a version put back goes on from there;
   `nats consumer rm` forgets it. So a unit that comes back to a subject after
   a month reads that month. A unit whose subjects do not change reads what it
   read, through the same durable. A replay of a dead letter asks which
