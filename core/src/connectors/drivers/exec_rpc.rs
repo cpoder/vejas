@@ -21,6 +21,7 @@ use crate::connectors::drivers::exec::excerpt;
 use crate::connectors::drivers::lines::{Cutter, Line};
 use crate::connectors::process::{shell, Group};
 use crate::connectors::{Ctx, Driver};
+use crate::units::Owing;
 
 /// `TIMEOUT_MS` and `READY_MS`, when the manifest has none.
 const TIMEOUT_MS: u64 = 30_000;
@@ -42,6 +43,10 @@ const SETTLE: Duration = Duration::from_millis(5);
 
 /// What is read of the program's output at a time.
 const CHUNK: usize = 64 << 10;
+
+/// How long the callers that still wait are given their error, within the time
+/// a stop has.
+const LAST_WORDS: Duration = Duration::from_secs(1);
 
 /// The bound on a line when the bus does not say what it takes: `probe` alone.
 const PROBE_LINE: usize = 8 << 20;
@@ -378,6 +383,91 @@ fn refuse(ctx: &Ctx, subject: &str, msg: &bus::Message, why: String) {
     ctx.failed(subject, why);
 }
 
+/// Give the program the requests of `sub`, one at a time, until the unit is to
+/// stop, or for an error that ends its run.
+fn serve(
+    ctx: &Ctx,
+    settings: &Settings,
+    subject: &str,
+    most: usize,
+    sub: &mut bus::Subscription,
+    mut program: Program,
+) -> Result<(), String> {
+    while ctx.alive() {
+        let Ok(msg) = sub.next_timeout(Duration::from_millis(300)) else {
+            // Idle timeout: notice if the child died so we restart.
+            program.drain();
+            if let Some(code) = program.group.ended() {
+                return Err(format!("child exited: {code:?}"));
+            }
+            continue;
+        };
+        // A dead letter's replay is for the JetStream consumer the letter
+        // died in, never a request (ADR-0015 Amendment C).
+        if msg.replay_for().is_some() {
+            continue;
+        }
+        let request = match one_line(&msg.data) {
+            Ok(request) => request,
+            Err(why) => {
+                refuse(ctx, &subject, &msg, why);
+                continue;
+            }
+        };
+        // a caller that gave up, or asked for no answer, still takes its turn
+        match program.ask(ctx, request, settings.within) {
+            Ok(Line::Whole(answer)) => {
+                let answer = answer.trim_ascii();
+                match msg.respond(answer) {
+                    Ok(()) => ctx.replied(&subject, answer),
+                    Err(e) => refuse(ctx, &subject, &msg, format!("the answer was not sent: {e}")),
+                }
+            }
+            Ok(Line::Long { size, .. }) => {
+                let why = format!("the answer is {size} bytes, more than the bus takes ({most})");
+                refuse(ctx, &subject, &msg, why);
+            }
+            Err(silent) => {
+                refuse(ctx, &subject, &msg, program.why(&silent, settings.within));
+                match silent {
+                    Silent::Stopped => break,
+                    // it is as able to answer as before
+                    Silent::Chatty => continue,
+                    Silent::Late | Silent::Ended => {}
+                }
+                // what it would say next answers the request it left
+                drop(program);
+                let Some(next) = started(ctx, &settings, most)? else { break };
+                program = next;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Answer an error to each request that `sub` still holds: whatever ended the
+/// run, a caller is told.
+fn turn_away(ctx: &Ctx, mut sub: bus::Subscription, why: &str) {
+    if let Err(e) = sub.drain() {
+        eprintln!("[{}] exec-rpc: the subscription did not end: {e}", ctx.name);
+        return;
+    }
+    let answer = json!({ "error": why }).to_string();
+    let until = Instant::now() + LAST_WORDS;
+    let mut told = 0;
+    while let Ok(msg) = sub.next_timeout(until.saturating_duration_since(Instant::now())) {
+        if msg.replay_for().is_none() && msg.respond(&answer).is_ok() {
+            told += 1;
+        }
+        if Instant::now() >= until {
+            break;
+        }
+    }
+    if told > 0 {
+        eprintln!("[{}] exec-rpc: {told} requests that waited their turn were answered: {why}", ctx.name);
+    }
+}
+
 pub(super) struct ExecRpc;
 impl Driver for ExecRpc {
     fn kind(&self) -> &'static str {
@@ -399,63 +489,23 @@ impl Driver for ExecRpc {
         // an answer is one message: no longer line is held
         let most = nc.jetstream().max_payload();
 
-        let Some(mut program) = started(ctx, &settings, most)? else { return Ok(()) };
+        let Some(program) = started(ctx, &settings, most)? else { return Ok(()) };
         eprintln!("[{}] exec-rpc: `{}` serving {subject}", ctx.name, settings.cmd);
 
         // Queue group (not a plain subscribe) so N clustered instances share the
         // requests — exactly one answers each, load-balanced (ADR-0020). Each
         // instance keeps its own child process (e.g. its own SAP logon).
         let mut sub = nc.queue_subscribe(&subject, "vejas")?;
-        while ctx.alive() {
-            let Ok(msg) = sub.next_timeout(Duration::from_millis(300)) else {
-                // Idle timeout: notice if the child died so we restart.
-                program.drain();
-                if let Some(code) = program.group.ended() {
-                    return Err(format!("child exited: {code:?}"));
-                }
-                continue;
-            };
-            // A dead letter's replay is for the JetStream consumer the letter
-            // died in, never a request (ADR-0015 Amendment C).
-            if msg.replay_for().is_some() {
-                continue;
-            }
-            let request = match one_line(&msg.data) {
-                Ok(request) => request,
-                Err(why) => {
-                    refuse(ctx, &subject, &msg, why);
-                    continue;
-                }
-            };
-            // a caller that gave up, or asked for no answer, still takes its turn
-            match program.ask(ctx, request, settings.within) {
-                Ok(Line::Whole(answer)) => {
-                    let answer = answer.trim_ascii();
-                    match msg.respond(answer) {
-                        Ok(()) => ctx.replied(&subject, answer),
-                        Err(e) => refuse(ctx, &subject, &msg, format!("the answer was not sent: {e}")),
-                    }
-                }
-                Ok(Line::Long { size, .. }) => {
-                    let why = format!("the answer is {size} bytes, more than the bus takes ({most})");
-                    refuse(ctx, &subject, &msg, why);
-                }
-                Err(silent) => {
-                    refuse(ctx, &subject, &msg, program.why(&silent, settings.within));
-                    match silent {
-                        Silent::Stopped => break,
-                        // it is as able to answer as before
-                        Silent::Chatty => continue,
-                        Silent::Late | Silent::Ended => {}
-                    }
-                    // what it would say next answers the request it left
-                    drop(program);
-                    let Some(next) = started(ctx, &settings, most)? else { break };
-                    program = next;
-                }
-            }
-        }
-        Ok(())
+        // a stop of the process waits for the callers to be told
+        let _owing = Owing::new(&ctx.name);
+        let ended = serve(ctx, &settings, &subject, most, &mut sub, program);
+        let why = match &ended {
+            Ok(()) => "the connector was stopped before the command was asked",
+            Err(why) => why,
+        };
+        turn_away(ctx, sub, why);
+        let _ = nc.read_by_the_server();
+        ended
     }
     fn probe(&self, ctx: &Ctx) -> Result<String, String> {
         let settings = Settings::of(ctx)?;

@@ -168,7 +168,10 @@ for line in sys.stdin:
   default) is not sent: the caller is answered
   `{"error": "the answer is N bytes, more than the bus takes (M)"}`.
 
-Each of these errors is also a failure of the unit, in the events. The test
+A request that waits its turn when the connector stops, or cannot start its
+program again, is answered an error too: a caller is always told.
+
+Each of the errors above is also a failure of the unit, in the events. The test
 of the connector (`vejas_test_connector`) starts the program, sends
 `{"op":"ping"}` and expects `"ok": true`, within the same bounds.
 
