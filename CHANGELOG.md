@@ -1855,6 +1855,30 @@ the demo, of the book and of the e2e suites give the results they gave.
 - **The trace view shows the code of a version promoted in a cluster.** It
   looked the version up under a key no promote wrote, so the steps of a
   promoted flow kept their line numbers without code.
+- **Breaking: a view of a long trace is bounded.** `GET /traces/{id}` gives
+  500 hops at most and `vejas_trace` 200: those that failed, then the first
+  and the last ones, with `hops_in_record`, `not_shown`, `failed`, and `read`
+  when the reading stopped before the end (50 000 hops, five seconds). A
+  client that needs every hop reads the stream.
+- **A hop's time is its own.** A flow's or a detect unit's hop lasts as long
+  as its run, and `vejas.confirmed_after_ms` says how long it then waited for
+  its round's confirmation. A sink that sends in batches gives each message
+  the time of its own request, in the record, in OTLP and in
+  `vejas_event_duration_seconds`.
+- **One event, one trace.** A message that comes without a `traceparent`
+  takes its trace id from its stream and its sequence, so every reader and
+  every delivery writes to one trace. `http-in` samples a request that its
+  caller did not sample as the runtime's sampler says.
+- **A held message has a hop** from the start of its hold, with
+  `vejas.hold: true`, and its trace id is in the event ring and in the `hold`
+  of `/topology`.
+- **The trace record says what it does not keep.** A hop of more than 256 KB
+  is cut and names what was left out in `cut`; a stream that cannot be made
+  is said, and `/traces` answers 503; a batch whose last acknowledgement does
+  not come counts its other records as kept.
+- **`GET /dlq` and `vejas_dlq` give `trace_id`** beside `traceparent`.
+- **The memory of large messages goes back to the system** on Linux with
+  glibc: blocks of 128 KB or more are given back as they are freed.
 - **In governed mode a tool whose change no proposal makes says who makes
   it.** `vejas_new_flow`, `vejas_new_connector`, `vejas_provision`,
   `vejas_write_flow` and `vejas_set_secret` answered "submit a proposal",

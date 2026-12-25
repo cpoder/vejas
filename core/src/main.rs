@@ -185,7 +185,19 @@ fn versions_read(most: Duration) {
     }
 }
 
+/// Have glibc map each block of 128 KiB or more and give it back when it is
+/// freed. Left alone, its threshold grows with the blocks it has seen, and the
+/// memory of large messages stays with the process once they have passed.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn give_large_blocks_back() {
+    // SAFETY: mallopt takes two numbers and sets one of the allocator's own
+    // settings; it runs before any thread is made.
+    unsafe { libc::mallopt(libc::M_MMAP_THRESHOLD, 128 * 1024) };
+}
+
 fn main() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    give_large_blocks_back();
     // before the first line: the log is masked as the trace record is
     vejas_connector::said::mask_with(log_line);
     // and a dead letter keeps where its payload held a secret
