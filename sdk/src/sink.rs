@@ -182,7 +182,7 @@ impl Ctx {
         leaves_out: Option<&LeavesOut>,
         handler: &Handler,
     ) -> Result<(), String> {
-        let holds = hold::of_a_sink(&self.config)?;
+        let holds = hold::holds(&self.config)?;
         let pace = Pace::of(&self.config, self.health.clone());
         let (js, durable, sub) = self.pull(subject)?;
         let hand = Hand::new(self, &js, &durable, subject, sends, leaves_out);
@@ -233,7 +233,7 @@ impl Ctx {
         most_bytes: usize,
         deliver: impl FnMut(&[Taken], &dyn Fn() -> bool, &InHand, &mut UntilTold, &str) -> (Vec<Settled>, Result<(), String>),
     ) -> Result<(), String> {
-        hold::of_a_sink(&self.config)?;
+        hold::holds(&self.config)?;
         let (js, durable, sub) = self.pull(subject)?;
         self.batches(subject, sends, most, most_bytes, &js, &durable, pulls(self, &sub), deliver)
     }
@@ -2534,40 +2534,5 @@ mod tests {
         );
         assert!(not_sent_line(&["key", "time"], "vx.a").starts_with("the key and the time of the messages on vx.a are not sent"));
         assert!(not_sent_line(&["key", "headers", "time"], "vx.a").starts_with("the key, the headers and the time of"));
-    }
-
-    // with no bus to reach: the refusal comes before anything is asked of it
-    #[test]
-    fn a_sink_does_not_start_with_a_setting_that_cannot_be() {
-        for (key, value, why) in [
-            ("ATTEMPTS", serde_json::json!("ten"), "ATTEMPTS is a whole number, 0 or more, not \"ten\""),
-            ("DELAY_MS", serde_json::json!(-1), "DELAY_MS is a whole number, 0 or more, not -1"),
-            ("PROBE_MAX_MS", serde_json::json!(0), "PROBE_MAX_MS is a whole number, 1 or more, not 0"),
-        ] {
-            let ctx = crate::Ctx {
-                name: "connector:s".into(),
-                nats_url: "nats://127.0.0.1:1".into(),
-                stream: "VEJAS".into(),
-                subj_root: "vx".into(),
-                config: crate::Config([(key.to_string(), value)].into_iter().collect()),
-                running: Default::default(),
-                host: std::sync::Arc::new(Quiet),
-                acts: Default::default(),
-                health: None,
-            };
-            let one_by_one = ctx.consume("vx.a", |_, _| -> Result<Option<String>, Failed> { Ok(None) });
-            assert_eq!(one_by_one, Err(why.to_string()));
-            let batched = ctx.consume_batches("vx.a", crate::envelope::Sends::Body, 1, 1, |_, _, _, _, _| (Vec::new(), Ok(())));
-            assert_eq!(batched, Err(why.to_string()));
-        }
-    }
-
-    struct Quiet;
-
-    impl Host for Quiet {
-        fn observing(&self) -> bool {
-            false
-        }
-        fn hop(&self, _: HopEvent<'_>) {}
     }
 }

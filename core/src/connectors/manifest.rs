@@ -1,0 +1,231 @@
+//! A manifest's settings: read from its program as the unit starts, and
+//! checked on what the file writes out before it runs. Both against the table
+//! of its driver ([`vejas_connector::settings`]).
+
+use std::collections::BTreeSet;
+
+use serde_json::{Map, Value};
+use vejas_connector::settings::{self, Setting};
+
+use super::{answer, driver_for, Config};
+use crate::vjs::{self, is_upper_name, Engine, Program};
+
+/// Run the manifest with `engine` and read what it sets. The outer error is
+/// the run's (a secret that is not there), the inner one the table's.
+pub(crate) fn read(
+    prog: &Program,
+    driver: &str,
+    table: &[Setting],
+    engine: &mut Engine,
+) -> Result<Result<Config, String>, String> {
+    let ran = vjs::run(prog, &Value::Object(Map::new()), engine)?;
+    Ok(of_run(prog, driver, table, ran.vars))
+}
+
+/// [`read`], of a manifest that has run: what a declared service does on the
+/// meter of its caller.
+pub(crate) fn of_run(prog: &Program, driver: &str, table: &[Setting], vars: Map<String, Value>) -> Result<Config, String> {
+    let given: Map<String, Value> = vars.into_iter().filter(|(name, _)| is_upper_name(name)).collect();
+    let mut own = prog.names_read();
+    own.extend(named_by_urls(driver, |name| given.get(name)));
+    settings::read(driver, table, given, &own)
+}
+
+/// The settings that a URL which is filled names, `{name}` by `{name}`.
+fn named_by_urls<'a>(driver: &str, value: impl Fn(&str) -> Option<&'a Value>) -> Vec<String> {
+    let service = answer::settings_of(driver).map(|_| "URL");
+    let urls = service.into_iter().chain(["HEALTH_URL"]);
+    urls.filter_map(|key| value(key)?.as_str()).flat_map(answer::names).collect()
+}
+
+/// What `src` writes out, checked against the table of the driver it declares:
+/// each name, each literal value, what is needed. A file that declares none
+/// passes.
+pub(crate) fn check(prog: &Program) -> Result<(), String> {
+    check_of(prog, None)
+}
+
+/// [`check`], of the names of the file or of `only` one.
+fn check_of(prog: &Program, only: Option<&str>) -> Result<(), String> {
+    let Some(driver) = prog.driver.as_deref() else { return Ok(()) };
+    let own_table = driver_for(driver).map(|d| d.settings());
+    let Some(table) = own_table.or_else(|| answer::settings_of(driver)) else { return Ok(()) };
+    // a name the file sets twice has no one literal
+    let literals: Vec<(&str, &Value)> = prog
+        .surface
+        .iter()
+        .filter(|e| prog.sets(&e.name) <= 1)
+        .map(|e| (e.name.as_str(), &e.value))
+        .collect();
+    let mut own = prog.names_read();
+    own.extend(named_by_urls(driver, |name| literals.iter().find(|(n, _)| *n == name).map(|(_, v)| *v)));
+    let set: BTreeSet<String> = match only {
+        None => prog.names_set().into_iter().filter(|name| is_upper_name(name)).collect(),
+        // what is needed and absent is said of the file, not of the one name
+        Some(one) => table.iter().filter(|s| s.needed).map(|s| s.name).chain([one]).map(String::from).collect(),
+    };
+    let literals = literals.into_iter().filter(|(name, _)| only.is_none_or(|one| one == *name));
+    settings::check_written(driver, table, &set, literals, &own)
+}
+
+/// [`check`], of `after`, which an edit of the literal `name` made of `before`.
+/// What else was wrong in the file already does not refuse the edit: two wrong
+/// values are put right one after the other.
+pub(crate) fn check_edit(before: &str, after: &str, name: &str) -> Result<(), String> {
+    let after = vjs::parse(after)?;
+    check(&after).or_else(|why| match check_source(before) {
+        Ok(()) => Err(why),
+        Err(_) => check_of(&after, Some(name)),
+    })
+}
+
+/// [`check`], of a source not yet parsed.
+pub(crate) fn check_source(src: &str) -> Result<(), String> {
+    check(&vjs::parse(src)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+
+    use vejas_connector::settings::Kind;
+
+    use super::*;
+
+    const DRIVERS: [&str; 15] = [
+        "http-in", "timer", "http-poll", "oauth-poll", "slack-out", "http-out", "exec-source", "exec-sink",
+        "exec-stream-source", "exec-rpc", "mqtt-in", "mqtt-out", "kafka-in", "kafka-out", "http-rpc",
+    ];
+
+    fn table(driver: &str) -> &'static [Setting] {
+        answer::settings_of(driver).unwrap_or_else(|| driver_for(driver).unwrap().settings())
+    }
+
+    /// What a driver asks its `Config` for is in its table, and of the kind
+    /// that the getter reads.
+    #[test]
+    fn a_driver_reads_the_names_of_its_table() {
+        let sources: &[(&str, &[&str])] = &[
+            (include_str!("drivers/exec.rs"), &["exec-source", "exec-sink", "exec-stream-source"]),
+            (include_str!("drivers/exec_rpc.rs"), &["exec-rpc"]),
+            (include_str!("drivers/http_in.rs"), &["http-in"]),
+            (include_str!("../signature.rs"), &["http-in"]),
+            (include_str!("drivers/http_out.rs"), &["http-out"]),
+            (include_str!("http_client.rs"), &["http-out", "slack-out"]),
+            (include_str!("drivers/http_poll.rs"), &["http-poll"]),
+            (include_str!("drivers/timer.rs"), &["timer"]),
+            (include_str!("drivers/oauth_poll.rs"), &["oauth-poll"]),
+            (include_str!("drivers/slack_out.rs"), &["slack-out"]),
+            (include_str!("drivers/mqtt.rs"), &["mqtt-in", "mqtt-out"]),
+            (include_str!("drivers/kafka/mod.rs"), &["kafka-in", "kafka-out"]),
+            (include_str!("drivers/kafka/out.rs"), &["kafka-out"]),
+            (include_str!("drivers/kafka/connection.rs"), &["kafka-in", "kafka-out"]),
+            (include_str!("answer.rs"), &["http-rpc"]),
+        ];
+        let getters = ["need", "str", "whole", "switch", "texts", "fields", "value", "lists"];
+        for (source, drivers) in sources {
+            let code = source.split("mod tests {").next().unwrap();
+            for getter in getters {
+                for asked in code.split(&format!("config.{getter}(\"")).skip(1) {
+                    let name = asked.split('"').next().unwrap();
+                    let found = drivers.iter().flat_map(|d| table(d)).find(|s| s.name == name);
+                    let kind = found.unwrap_or_else(|| panic!("{drivers:?} ask for {name}, which no table of theirs has")).kind;
+                    let fits = match getter {
+                        "whole" => matches!(kind, Kind::Whole { .. }),
+                        "switch" => matches!(kind, Kind::Switch { .. }),
+                        "texts" => matches!(kind, Kind::Texts),
+                        "fields" => matches!(kind, Kind::Fields),
+                        "lists" => matches!(kind, Kind::Statuses),
+                        "need" | "str" => matches!(kind, Kind::Text { .. } | Kind::OneOf { .. }),
+                        _ => true,
+                    };
+                    assert!(fits, "{drivers:?}: {getter}({name:?}) of a setting that is {}", found.unwrap().takes());
+                }
+            }
+        }
+    }
+
+    /// An edit is refused for what it writes, not for what the file held.
+    #[test]
+    fn two_wrong_values_are_put_right_one_after_the_other() {
+        let file = |every: &str, headers: &str| {
+            format!("driver \"http-poll\"\nURL = \"http://a\"\nSUBJECT = \"vx.a\"\nINTERVAL_SECS = {every}\nHEADERS = {headers}\n")
+        };
+        let [both, one, none] = [file("0", "\"x\""), file("5", "\"x\""), file("5", "{\"X\": 1}")];
+        assert!(check_source(&one).unwrap_err().starts_with("HEADERS is a map of texts"));
+        assert_eq!(check_edit(&both, &one, "INTERVAL_SECS"), Ok(()));
+        assert_eq!(check_edit(&one, &none, "HEADERS"), Ok(()));
+        // what it writes is refused, whatever the file held
+        let wrong = "INTERVAL_SECS is a whole number, 1 to 31536000, not -1".to_string();
+        assert_eq!(check_edit(&both, &file("-1", "\"x\""), "INTERVAL_SECS"), Err(wrong.clone()));
+        assert_eq!(check_edit(&none, &file("-1", "{\"X\": 1}"), "INTERVAL_SECS"), Err(wrong));
+        // a name that nothing reads: the edit would change nothing
+        let mistyped = |every: &str| file("5", "{}") + &format!("INTERVAL_SEC = {every}\n");
+        let why = check_edit(&mistyped("7"), &mistyped("8"), "INTERVAL_SEC").unwrap_err();
+        assert_eq!(why, "INTERVAL_SEC is no setting of http-poll; did you mean INTERVAL_SECS?");
+    }
+
+    fn repository() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("..")
+    }
+
+    /// The page of the drivers is a copy of the tables.
+    #[test]
+    fn the_page_of_the_connectors_has_the_table_of_each_driver() {
+        let wanted: String = DRIVERS
+            .iter()
+            .map(|driver| {
+                let rows: Vec<String> = table(driver).iter().map(Setting::row).collect();
+                format!("\n### `{driver}`\n\n| Setting | Value | Unless set | What it does |\n|---|---|---|---|\n{}\n", rows.join("\n"))
+            })
+            .collect();
+        let page = std::fs::read_to_string(repository().join("docs/book/src/concepts/connectors.md")).unwrap();
+        let tables = page.find("\n### `").map(|at| page[at..].split("\n## ").next().unwrap());
+        assert!(tables.is_some_and(|t| t.trim_end() == wanted.trim_end()), "the page's tables are to be:\n{wanted}");
+    }
+
+    fn files(dir: &Path, out: &mut Vec<PathBuf>) {
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                files(&path, out);
+            } else {
+                out.push(path);
+            }
+        }
+    }
+
+    /// Every manifest of the repository, a file's or a page's, passes.
+    #[test]
+    fn the_manifests_of_the_repository_pass() {
+        let mut paths = Vec::new();
+        for dir in ["connectors", "docs", "bench", "packages", "templates", "e2e"] {
+            files(&repository().join(dir), &mut paths);
+        }
+        let mut checked = 0;
+        for path in paths {
+            let name = path.to_string_lossy();
+            let Ok(text) = std::fs::read_to_string(&path) else { continue };
+            let manifests: Vec<&str> = if name.ends_with(".vjs") || name.ends_with(".vjs.example") {
+                vec![&text]
+            } else if name.ends_with(".md") {
+                // the fenced blocks that declare a driver
+                text.split("\n```").skip(1).step_by(2).filter_map(|block| block.split_once('\n').map(|b| b.1)).collect()
+            } else {
+                continue;
+            };
+            for manifest in manifests {
+                if !manifest.lines().any(|line| line.starts_with("driver \"")) {
+                    continue;
+                }
+                match vjs::parse(manifest) {
+                    Ok(prog) => check(&prog).unwrap_or_else(|why| panic!("{name}: {why}")),
+                    // a page's sketch, or a template before it is rendered
+                    Err(why) => assert!(name.ends_with(".md") || manifest.contains("${"), "{name}: {why}"),
+                }
+                checked += 1;
+            }
+        }
+        assert!(checked >= 40, "{checked} manifests found");
+    }
+}

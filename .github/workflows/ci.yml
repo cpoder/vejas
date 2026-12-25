@@ -332,6 +332,8 @@ jobs:
         run: e2e/emit-subject.sh
       - name: A dead letter keeps its message and goes back once (e2e/letters.sh)
         run: e2e/letters.sh
+      - name: A setting that a connector does not read is an error (e2e/settings.sh)
+        run: e2e/settings.sh
       - name: http-in survives a burst and a thread limit
         run: e2e/http-in-bound.sh
       - name: The panel and api server bounds every client (body, time, connections)

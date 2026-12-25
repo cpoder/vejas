@@ -3,6 +3,10 @@
 use serde_json::Value;
 use vejas_connector::{answer_text, Failed};
 
+use std::sync::LazyLock;
+use vejas_connector::hold::HOLD;
+use vejas_connector::settings::{joined, setting, text, Kind, Setting};
+use crate::connectors::http_client::OUTLET;
 use crate::connectors::http_client::Outlet;
 use crate::connectors::{Ctx, Driver};
 
@@ -10,12 +14,24 @@ use crate::connectors::{Ctx, Driver};
 const SUBJECT: &str = "slack.out";
 
 pub(super) struct SlackOut;
+static SLACK_OUT: LazyLock<Vec<Setting>> = LazyLock::new(|| {
+    let own = [
+        setting("SUBJECT", Kind::Text { default: Some(SUBJECT) }, "what it consumes"),
+        text("WEBHOOK_URL", "the Slack webhook, given with secret(); SLACK_WEBHOOK_URL when unset, and with neither a dry run"),
+        setting("HEADERS", Kind::Fields, "the headers of the request to HEALTH_URL"),
+    ];
+    joined(&[&own, OUTLET, HOLD])
+});
+
 impl Driver for SlackOut {
     fn kind(&self) -> &'static str {
         "sink"
     }
     fn about(&self) -> &'static str {
-        "Consumes vx.slack.out and posts {text} to a Slack webhook (DRY-RUN if unset). Config: SUBJECT, WEBHOOK_URL, TIMEOUT_MS (default 30000). While Slack is down, or asks for a pause, the sink holds (WHEN_DOWN, ATTEMPTS, DELAY_MS, PROBE_MAX_MS, RETRY_ON)."
+        "Consumes a subject and posts {text} to a Slack webhook. While Slack is down, or asks for a pause, the sink holds."
+    }
+    fn settings(&self) -> &'static [Setting] {
+        &SLACK_OUT
     }
     /// The subject it reads when its manifest names none: a flow's emit on
     /// it is checked against what it sends (ADR-0043, point 3).
@@ -23,7 +39,7 @@ impl Driver for SlackOut {
         Some(SUBJECT)
     }
     fn run(&self, ctx: &Ctx) -> Result<(), String> {
-        let subject = ctx.filter(&ctx.config.str_or("SUBJECT", SUBJECT))?;
+        let subject = ctx.filter(&ctx.config.need("SUBJECT")?)?;
         let webhook = ctx
             .config
             .str("WEBHOOK_URL")

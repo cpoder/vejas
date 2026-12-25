@@ -776,7 +776,7 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
             };
             // validate (parse) before writing
             if pstr.ends_with(".vjs") {
-                if let Err(e) = code_within("the content", content).and_then(|()| vjs::parse(content).map(|_| ())) {
+                if let Err(e) = code_within("the content", content).and_then(|()| crate::connectors::manifest::check_source(content)) {
                     return respond(request, 422, e, "text/plain");
                 }
             }

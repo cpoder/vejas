@@ -13,6 +13,7 @@ use serde_json::{json, Value};
 
 use crate::bus;
 use crate::clock::{epoch_secs, Moment};
+use crate::settings::{setting, text, whole, Kind, Setting, DAY_MS};
 use crate::hop::Host;
 use crate::pull::ack_wait;
 use crate::span::Span;
@@ -27,6 +28,19 @@ pub const LONGEST: Duration = Duration::from_secs(3600);
 /// The values `WHEN_DOWN` takes, the default first.
 pub const WHEN_DOWN: &[&str] = &["hold", "dead-letter"];
 
+/// What a sink and a declared service read of the hold.
+pub const HOLD: &[Setting] = &[
+    setting(
+        "WHEN_DOWN",
+        Kind::OneOf { among: &WHEN_DOWN, default: Some("hold") },
+        "what becomes of a message while the system is down",
+    ),
+    whole("ATTEMPTS", 1, 1_000_000, 3, "the tries in hand, the first one included, before the unit says that it holds"),
+    whole("DELAY_MS", 1, DAY_MS, 1000, "the wait between two tries in hand, and before the first probe"),
+    whole("PROBE_MAX_MS", 1, DAY_MS, 60_000, "the longest wait between two probes (an hour at most is waited)"),
+    text("HEALTH_URL", "a URL asked before a try while the system is down: 2xx says that it is up"),
+];
+
 /// Whether a unit with this configuration holds while its system is down
 /// (`WHEN_DOWN`), which it does unless it says `"dead-letter"`. An error for
 /// any other value.
@@ -39,15 +53,6 @@ pub fn holds(config: &Config) -> Result<bool, String> {
             _ => Err(format!("WHEN_DOWN is \"hold\" or \"dead-letter\", not {value}")),
         },
     }
-}
-
-/// [`holds`], for a sink as it starts: its settings of the hold are ones that
-/// can be. A flow's service takes its default for one that cannot.
-pub(crate) fn of_a_sink(config: &Config) -> Result<bool, String> {
-    for (key, least) in [("ATTEMPTS", 0), ("DELAY_MS", 0), ("PROBE_MAX_MS", 1)] {
-        config.whole(key, 0, least)?;
-    }
-    holds(config)
 }
 
 /// Asks a system whether it is up (`HEALTH_URL`), or says why it is not.
@@ -83,12 +88,9 @@ impl std::fmt::Debug for Pace {
 impl Pace {
     pub fn of(config: &Config, health: Option<Health>) -> Pace {
         Pace {
-            attempts: (config.0.get("ATTEMPTS"))
-                .and_then(|v| v.as_i64().or_else(|| v.as_str()?.trim().parse().ok()))
-                .unwrap_or(3)
-                .max(1),
-            delay: Duration::from_millis(config.u64_or("DELAY_MS", 1000).max(1)).min(LONGEST),
-            max: Duration::from_millis(config.u64_or("PROBE_MAX_MS", 60_000).max(1)).min(LONGEST),
+            attempts: config.whole("ATTEMPTS").map_or(3, |n| n as i64),
+            delay: Duration::from_millis(config.whole("DELAY_MS").unwrap_or(1000)).min(LONGEST),
+            max: Duration::from_millis(config.whole("PROBE_MAX_MS").unwrap_or(60_000)).min(LONGEST),
             health,
         }
     }
@@ -912,7 +914,8 @@ mod tests {
     #[test]
     fn the_pace_reads_a_number_written_as_a_text() {
         let config = serde_json::json!({"ATTEMPTS": "9", "DELAY_MS": " 20 ", "PROBE_MAX_MS": "500"});
-        let pace = Pace::of(&Config(config.as_object().cloned().unwrap()), None);
+        let read = crate::settings::read("a sink", HOLD, config.as_object().cloned().unwrap(), &Default::default());
+        let pace = Pace::of(&read.ok().unwrap(), None);
         assert_eq!((pace.attempts, pace.delay.as_millis(), pace.max.as_millis()), (9, 20, 500));
     }
 

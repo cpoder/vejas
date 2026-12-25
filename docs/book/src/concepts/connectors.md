@@ -256,3 +256,264 @@ the body alone, knowingly. What the check at load cannot see, a
 subject computed at run time or a sink added later, the sink names on its
 hop: `vejas.not_sent` in the trace record, `not sent: key` in `/events`, and
 once on the log.
+
+## The settings of each driver
+
+A manifest's settings are its names in capitals. Each driver reads the ones of
+its table, and a name in capitals that the file itself reads (`TENANT = "acme"`
+then `URL = f"https://{TENANT}.example.com"`, or a `{TENANT}` of a
+`HEALTH_URL`) is the file's own. A unit whose manifest sets anything else, or
+gives a setting a value of another kind or out of its bounds, does not start:
+it reads `failed`, with the reason in `last_error`.
+
+```
+INTERVAL_SEC is no setting of http-poll; did you mean INTERVAL_SECS?
+INTERVAL_SECS is a whole number, 1 to 31536000, not -1
+TLS is true or false, not a text
+SUBJECT is needed: where it publishes the body
+```
+
+A whole number and `true` or `false` may be written as a text, as `secret()`
+gives them. An error never quotes a text. A setting that is `null` is absent.
+
+The same is checked on what a file writes out, before it runs: by
+`vejas-runtime vjs-check`, for a proposal, a generated connector, a template, a
+file that is written over the API and an edit of a literal.
+
+A service's `RETRY_ON` takes the place of the list it replaces; a sink's adds to
+its own.
+
+`http-rpc` is the driver a service declares (`services/`); the settings that
+its URL names are its own.
+
+### `http-in`
+
+| Setting | Value | Unless set | What it does |
+|---|---|---|---|
+| `PORT` | a whole number, 1 to 65535 | `8787` | the port it listens on |
+| `MAX_CONNECTIONS` | a whole number, 1 to 65535 | `512` | past it, a 503 |
+| `ALLOW` | a list of texts |  | the subject suffixes a request may publish to, each with what is under it; unset, any; [] allows none |
+| `API_HEADERS` | a list of texts |  | request headers that go on the bus beside accept, content-type, idempotency-key, user-agent, x-correlation-id and x-request-id, never one whose name reads as a credential |
+| `SIGNATURE` | github, stripe, slack, shopify, standard-webhooks, svix, gitlab, hmac-sha256 or token |  | each request carries its sender's signature, or gets 401; unset, the port is unauthenticated |
+| `SIGNING_SECRET` | a text |  | the secret the sender signs with, given with secret() |
+| `SIGNATURE_HEADER` | a text |  | the header that holds it, for hmac-sha256 and token |
+| `SIGNATURE_ENCODING` | hex or base64 |  | how hmac-sha256 writes it (hex when unset) |
+| `SIGNATURE_PREFIX` | a text |  | what the header holds before it, for hmac-sha256 |
+| `SIGNATURE_TOLERANCE_SECS` | a whole number, 0 to 31536000 |  | how far a signed timestamp may be from now (300 when unset) |
+
+### `timer`
+
+| Setting | Value | Unless set | What it does |
+|---|---|---|---|
+| `SUBJECT` | a text | needed | where it emits |
+| `INTERVAL_SECS` | a whole number, 1 to 31536000 | `60` | the seconds between two ticks |
+| `PAYLOAD` | any value |  | what a tick carries; an object gains a ts field when it has none |
+
+### `http-poll`
+
+| Setting | Value | Unless set | What it does |
+|---|---|---|---|
+| `URL` | a text | needed | what it GETs |
+| `SUBJECT` | a text | needed | where it publishes the body |
+| `INTERVAL_SECS` | a whole number, 1 to 31536000 | `60` | the seconds between two turns |
+| `HEADERS` | a map of texts, numbers and booleans |  | the headers of the request |
+| `ENVELOPE` | true or false | `false` | publish {endpoint, fetched_at, body} and not the body alone: the language has no clock |
+
+### `oauth-poll`
+
+| Setting | Value | Unless set | What it does |
+|---|---|---|---|
+| `TOKEN_URL` | a text | needed | where the token is asked |
+| `CLIENT_ID` | a text | needed | who asks for it |
+| `CLIENT_SECRET` | a text | needed | its secret, given with secret() |
+| `SCOPE` | a text |  | the scope asked for; left out of the request when unset |
+| `BASE_URL` | a text | needed | what the endpoints are under |
+| `ENDPOINTS` | a list of texts |  | the paths it GETs; ENDPOINTS, EXPAND or both |
+| `EXPAND` | any value |  | [{name, list, detail, key, as, list_field?}]: each item of the list answer's array (list_field, "value" when unset) is given the answer of its detail call, {key} filled in the detail path |
+| `NEXT_LINK_FIELD` | a text | `@odata.nextLink` | the field that links to the next page |
+| `MAX_PAGES` | a whole number, 1 to 1000000 | `10` | the most pages of one endpoint in a turn |
+| `SUBJECT` | a text | needed | where it publishes each page |
+| `INTERVAL_SECS` | a whole number, 1 to 31536000 | `300` | the seconds between two turns |
+
+### `slack-out`
+
+| Setting | Value | Unless set | What it does |
+|---|---|---|---|
+| `SUBJECT` | a text | `slack.out` | what it consumes |
+| `WEBHOOK_URL` | a text |  | the Slack webhook, given with secret(); SLACK_WEBHOOK_URL when unset, and with neither a dry run |
+| `HEADERS` | a map of texts, numbers and booleans |  | the headers of the request to HEALTH_URL |
+| `TIMEOUT_MS` | a whole number, 1 to 86400000 | `30000` | how long a request waits for its answer |
+| `RETRY_ON` | a list of statuses, 100 to 599 |  | statuses that say the system is down, beside 408, 425, 429 and 503 |
+| `WHEN_DOWN` | hold or dead-letter | `hold` | what becomes of a message while the system is down |
+| `ATTEMPTS` | a whole number, 1 to 1000000 | `3` | the tries in hand, the first one included, before the unit says that it holds |
+| `DELAY_MS` | a whole number, 1 to 86400000 | `1000` | the wait between two tries in hand, and before the first probe |
+| `PROBE_MAX_MS` | a whole number, 1 to 86400000 | `60000` | the longest wait between two probes (an hour at most is waited) |
+| `HEALTH_URL` | a text |  | a URL asked before a try while the system is down: 2xx says that it is up |
+
+### `http-out`
+
+| Setting | Value | Unless set | What it does |
+|---|---|---|---|
+| `SUBJECT` | a text | needed | what it consumes |
+| `URL` | a text | needed | where it POSTs each message |
+| `HEADERS` | a map of texts, numbers and booleans |  | the headers of each request: credentials go here, with secret() |
+| `FORWARD_HEADERS` | a text |  | the credential headers a message may set, comma-separated ("Authorization"); none when unset |
+| `OPTIONS` | a text |  | "body" sends the body alone, without the headers a flow set |
+| `TEST_BODY` | any value |  | a harmless payload, which makes the test probe possible |
+| `TIMEOUT_MS` | a whole number, 1 to 86400000 | `30000` | how long a request waits for its answer |
+| `RETRY_ON` | a list of statuses, 100 to 599 |  | statuses that say the system is down, beside 408, 425, 429 and 503 |
+| `WHEN_DOWN` | hold or dead-letter | `hold` | what becomes of a message while the system is down |
+| `ATTEMPTS` | a whole number, 1 to 1000000 | `3` | the tries in hand, the first one included, before the unit says that it holds |
+| `DELAY_MS` | a whole number, 1 to 86400000 | `1000` | the wait between two tries in hand, and before the first probe |
+| `PROBE_MAX_MS` | a whole number, 1 to 86400000 | `60000` | the longest wait between two probes (an hour at most is waited) |
+| `HEALTH_URL` | a text |  | a URL asked before a try while the system is down: 2xx says that it is up |
+
+### `exec-source`
+
+| Setting | Value | Unless set | What it does |
+|---|---|---|---|
+| `CMD` | a text | needed | the command, one JSON object a line on its standard output |
+| `SUBJECT` | a text | needed | where each line is published |
+| `INTERVAL_SECS` | a whole number, 1 to 31536000 | `10` | the seconds between two runs |
+| `TIMEOUT_SECS` | a whole number, 1 to 31536000 | `3600` | a run that has not ended by then is killed, its whole group |
+| `ENV` | a map of texts, numbers and booleans |  | handed to CMD's environment, never to its arguments |
+
+### `exec-sink`
+
+| Setting | Value | Unless set | What it does |
+|---|---|---|---|
+| `CMD` | a text | needed | the command; a message's body is its standard input |
+| `SUBJECT` | a text | needed | what it consumes |
+| `ENV` | a map of texts, numbers and booleans |  | handed to CMD's environment, never to its arguments |
+| `OPTIONS` | a text |  | what CMD reads beside the body, among key, headers, time and id ("key,headers"), in VEJAS_KEY, VEJAS_HEADERS, VEJAS_TIME and VEJAS_EMIT_ID; unset, the body alone |
+| `TIMEOUT_MS` | a whole number, 1 to 86400000 |  | a run that has not ended by then is killed, its whole group (300000, 5 minutes, when unset) |
+| `HEADERS` | a map of texts, numbers and booleans |  | the headers of the request to HEALTH_URL |
+| `WHEN_DOWN` | hold or dead-letter | `hold` | what becomes of a message while the system is down |
+| `ATTEMPTS` | a whole number, 1 to 1000000 | `3` | the tries in hand, the first one included, before the unit says that it holds |
+| `DELAY_MS` | a whole number, 1 to 86400000 | `1000` | the wait between two tries in hand, and before the first probe |
+| `PROBE_MAX_MS` | a whole number, 1 to 86400000 | `60000` | the longest wait between two probes (an hour at most is waited) |
+| `HEALTH_URL` | a text |  | a URL asked before a try while the system is down: 2xx says that it is up |
+
+### `exec-stream-source`
+
+| Setting | Value | Unless set | What it does |
+|---|---|---|---|
+| `CMD` | a text | needed | the long-running command, one JSON object a line on its standard output |
+| `SUBJECT` | a text | needed | where each line is published |
+| `ENV` | a map of texts, numbers and booleans |  | handed to CMD's environment, never to its arguments |
+| `RESTART_SECS` | a whole number, 1 to 31536000 | `2` | the wait before CMD is started again |
+| `OFFSET_KV` | a text |  | the key its offset is kept under: CMD is then given $OFFSET at each start |
+| `OFFSET_FIELD` | a text | `offset` | the field of a record that says its offset |
+| `OFFSET_START` | a text | `end` | $OFFSET at the first start |
+| `OFFSET_COMMIT_MS` | a whole number, 1 to 86400000 | `100` | the wait between two commits of the offset |
+
+### `exec-rpc`
+
+| Setting | Value | Unless set | What it does |
+|---|---|---|---|
+| `CMD` | a text | needed | the long-running command: one JSON request a line in, one reply a line out |
+| `REQUEST_SUBJECT` | a text | needed | where the requests come by NATS request/reply, outside the runtime's subjects ("vxrpc.sap") |
+| `ENV` | a map of texts, numbers and booleans |  | handed to CMD's environment, never to its arguments |
+| `TIMEOUT_MS` | a whole number, 1 to 86400000 | `30000` | a program that has not answered by then is stopped and started again |
+| `READY_MS` | a whole number, 0 to 86400000 | `5000` | how long its ready line (not JSON, or "ready": true) is awaited before requests are served |
+
+### `mqtt-in`
+
+| Setting | Value | Unless set | What it does |
+|---|---|---|---|
+| `BROKER` | a text | needed | host:port of the broker |
+| `TOPIC` | a text | needed | the topic |
+| `SUBJECT` | a text | needed | the subject on this side |
+| `QOS` | a whole number, 0 to 1 | `1` | the quality of service |
+| `CLIENT_ID` | a text |  | vejas-<unit> when unset; in a cluster a sink adds its instance's name |
+| `USERNAME` | a text |  | the user |
+| `PASSWORD` | a text |  | its password, given with secret() |
+| `KEEPALIVE_SECS` | a whole number, 1 to 65535 | `30` | the keepalive of the session |
+| `TLS` | true or false | `false` | speak TLS |
+
+### `mqtt-out`
+
+| Setting | Value | Unless set | What it does |
+|---|---|---|---|
+| `BROKER` | a text | needed | host:port of the broker |
+| `TOPIC` | a text | needed | the topic |
+| `SUBJECT` | a text | needed | the subject on this side |
+| `QOS` | a whole number, 0 to 1 | `1` | the quality of service |
+| `CLIENT_ID` | a text |  | vejas-<unit> when unset; in a cluster a sink adds its instance's name |
+| `USERNAME` | a text |  | the user |
+| `PASSWORD` | a text |  | its password, given with secret() |
+| `KEEPALIVE_SECS` | a whole number, 1 to 65535 | `30` | the keepalive of the session |
+| `TLS` | true or false | `false` | speak TLS |
+| `HEADERS` | a map of texts, numbers and booleans |  | the headers of the request to HEALTH_URL |
+| `TIMEOUT_MS` | a whole number, 1 to 86400000 |  | how long the request to HEALTH_URL waits (30000 when unset) |
+| `WHEN_DOWN` | hold or dead-letter | `hold` | what becomes of a message while the system is down |
+| `ATTEMPTS` | a whole number, 1 to 1000000 | `3` | the tries in hand, the first one included, before the unit says that it holds |
+| `DELAY_MS` | a whole number, 1 to 86400000 | `1000` | the wait between two tries in hand, and before the first probe |
+| `PROBE_MAX_MS` | a whole number, 1 to 86400000 | `60000` | the longest wait between two probes (an hour at most is waited) |
+| `HEALTH_URL` | a text |  | a URL asked before a try while the system is down: 2xx says that it is up |
+
+### `kafka-in`
+
+| Setting | Value | Unless set | What it does |
+|---|---|---|---|
+| `TOPIC` | a text | needed | the topic it reads |
+| `SUBJECT` | a text | needed | where it publishes each record |
+| `START` | earliest or latest | `earliest` | where the unit's first start reads from |
+| `TIME_FIELD` | a text |  | a top-level field of the records' JSON values that gives their time; the record's time when unset |
+| `FETCH_MAX_BYTES` | a whole number, 1024 to 67108864 | `1048576` | the most bytes of batches one fetch takes |
+| `BROKERS` | a text | needed | host:port of one broker or more, comma-separated |
+| `SECURITY` | PLAINTEXT, SSL, SASL_PLAINTEXT or SASL_SSL | `PLAINTEXT` | how the brokers are spoken to |
+| `SASL_MECHANISM` | a text |  | PLAIN, SCRAM-SHA-256, SCRAM-SHA-512 or OAUTHBEARER, with a SASL_… SECURITY |
+| `USERNAME` | a text |  | the user, with PLAIN or SCRAM |
+| `PASSWORD` | a text |  | its password, given with secret() |
+| `TOKEN_URL` | a text |  | where OAUTHBEARER asks its token |
+| `CLIENT_ID` | a text |  | who asks for it |
+| `CLIENT_SECRET` | a text |  | its secret, given with secret() |
+| `SCOPE` | a text |  | the scope asked for |
+| `CA` | a text |  | a PEM file of the authority that signed the brokers'; the public roots when unset |
+| `CLIENT_CERT` | a text |  | the client certificate of mutual TLS, a PEM file or its text |
+| `CLIENT_KEY` | a text |  | its key, the PEM text given with secret() |
+
+### `kafka-out`
+
+| Setting | Value | Unless set | What it does |
+|---|---|---|---|
+| `TOPIC` | a text | needed | the topic it writes |
+| `SUBJECT` | a text | needed | what it consumes |
+| `COMPRESSION` | none, gzip, lz4, snappy or zstd | `lz4` | how the batches are compressed |
+| `BATCH` | a whole number, 1 to 1000 | `500` | the most messages of a batch |
+| `BROKERS` | a text | needed | host:port of one broker or more, comma-separated |
+| `SECURITY` | PLAINTEXT, SSL, SASL_PLAINTEXT or SASL_SSL | `PLAINTEXT` | how the brokers are spoken to |
+| `SASL_MECHANISM` | a text |  | PLAIN, SCRAM-SHA-256, SCRAM-SHA-512 or OAUTHBEARER, with a SASL_… SECURITY |
+| `USERNAME` | a text |  | the user, with PLAIN or SCRAM |
+| `PASSWORD` | a text |  | its password, given with secret() |
+| `TOKEN_URL` | a text |  | where OAUTHBEARER asks its token |
+| `CLIENT_ID` | a text |  | who asks for it |
+| `CLIENT_SECRET` | a text |  | its secret, given with secret() |
+| `SCOPE` | a text |  | the scope asked for |
+| `CA` | a text |  | a PEM file of the authority that signed the brokers'; the public roots when unset |
+| `CLIENT_CERT` | a text |  | the client certificate of mutual TLS, a PEM file or its text |
+| `CLIENT_KEY` | a text |  | its key, the PEM text given with secret() |
+| `HEADERS` | a map of texts, numbers and booleans |  | the headers of the request to HEALTH_URL |
+| `TIMEOUT_MS` | a whole number, 1 to 86400000 |  | how long the request to HEALTH_URL waits (30000 when unset) |
+| `WHEN_DOWN` | hold or dead-letter | `hold` | what becomes of a message while the system is down |
+| `ATTEMPTS` | a whole number, 1 to 1000000 | `3` | the tries in hand, the first one included, before the unit says that it holds |
+| `DELAY_MS` | a whole number, 1 to 86400000 | `1000` | the wait between two tries in hand, and before the first probe |
+| `PROBE_MAX_MS` | a whole number, 1 to 86400000 | `60000` | the longest wait between two probes (an hour at most is waited) |
+| `HEALTH_URL` | a text |  | a URL asked before a try while the system is down: 2xx says that it is up |
+
+### `http-rpc`
+
+| Setting | Value | Unless set | What it does |
+|---|---|---|---|
+| `METHOD` | a text | `GET` | the method of the request |
+| `URL` | a text | needed | the URL, each {name} an argument of the call or a setting |
+| `HEADERS` | a map of texts, numbers and booleans |  | the headers of the request: credentials go here, with secret() |
+| `TIMEOUT_MS` | a whole number, 1 to 86400000 | `10000` | how long a call waits for its answer |
+| `ANSWERS` | a list of statuses, 100 to 599 |  | the statuses that are an answer; 200 to 299 when unset |
+| `RETRY_ON` | a list of statuses, 100 to 599 |  | the statuses a later delivery may pass, in place of 401, 407, 429 and 500 and over |
+| `WHEN_DOWN` | hold or dead-letter | `hold` | what becomes of a message while the system is down |
+| `ATTEMPTS` | a whole number, 1 to 1000000 | `3` | the tries in hand, the first one included, before the unit says that it holds |
+| `DELAY_MS` | a whole number, 1 to 86400000 | `1000` | the wait between two tries in hand, and before the first probe |
+| `PROBE_MAX_MS` | a whole number, 1 to 86400000 | `60000` | the longest wait between two probes (an hour at most is waited) |
+| `HEALTH_URL` | a text |  | a URL asked before a try while the system is down: 2xx says that it is up |

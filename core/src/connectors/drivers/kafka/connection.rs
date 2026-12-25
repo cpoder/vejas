@@ -18,6 +18,7 @@ use rskafka::BackoffConfig;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 
+use vejas_connector::settings::{needed, setting, text, Kind, Setting};
 use crate::connectors::Config;
 
 use super::super::client_credentials;
@@ -57,11 +58,31 @@ pub(crate) struct Connection {
 /// Settings a manifest may give that only some securities read: given with
 /// another, they would be left unread in silence.
 const TLS_ONLY: [&str; 3] = ["CA", "CLIENT_CERT", "CLIENT_KEY"];
+/// What kafka-in and kafka-out read of their cluster.
+pub(super) const CONNECTION: &[Setting] = &[
+    needed("BROKERS", "host:port of one broker or more, comma-separated"),
+    setting(
+        "SECURITY",
+        Kind::OneOf { among: &["PLAINTEXT", "SSL", "SASL_PLAINTEXT", "SASL_SSL"], default: Some("PLAINTEXT") },
+        "how the brokers are spoken to",
+    ),
+    text("SASL_MECHANISM", "PLAIN, SCRAM-SHA-256, SCRAM-SHA-512 or OAUTHBEARER, with a SASL_… SECURITY"),
+    text("USERNAME", "the user, with PLAIN or SCRAM"),
+    text("PASSWORD", "its password, given with secret()"),
+    text("TOKEN_URL", "where OAUTHBEARER asks its token"),
+    text("CLIENT_ID", "who asks for it"),
+    text("CLIENT_SECRET", "its secret, given with secret()"),
+    text("SCOPE", "the scope asked for"),
+    text("CA", "a PEM file of the authority that signed the brokers'; the public roots when unset"),
+    text("CLIENT_CERT", "the client certificate of mutual TLS, a PEM file or its text"),
+    text("CLIENT_KEY", "its key, the PEM text given with secret()"),
+];
+
 const SASL_ONLY: [&str; 7] = ["SASL_MECHANISM", "USERNAME", "PASSWORD", "TOKEN_URL", "CLIENT_ID", "CLIENT_SECRET", "SCOPE"];
 
 impl Connection {
     pub fn read(config: &Config) -> Result<Connection, String> {
-        let brokers = config.str("BROKERS").ok_or("BROKERS required: host:port of one broker or more, comma-separated")?;
+        let brokers = config.need("BROKERS")?;
         let brokers: Vec<String> = brokers.split(',').map(|b| b.trim().to_string()).filter(|b| !b.is_empty()).collect();
         if brokers.is_empty() {
             return Err("BROKERS names no broker".into());
@@ -72,12 +93,11 @@ impl Connection {
                 return Err(format!("BROKERS: {broker:?} is no host:port"));
             }
         }
-        let security = match config.str_or("SECURITY", "PLAINTEXT").to_ascii_uppercase().as_str() {
+        let security = match config.need("SECURITY")?.as_str() {
             "PLAINTEXT" => Security::Plaintext,
             "SSL" => Security::Ssl,
             "SASL_PLAINTEXT" => Security::SaslPlaintext,
-            "SASL_SSL" => Security::SaslSsl,
-            other => return Err(format!("SECURITY is PLAINTEXT, SSL, SASL_PLAINTEXT or SASL_SSL, not {other:?}")),
+            _ => Security::SaslSsl,
         };
         let given = |names: &[&'static str]| names.iter().copied().filter(|n| config.value(n).is_some()).collect::<Vec<_>>();
         if !security.tls() {
@@ -169,7 +189,7 @@ fn sasl(config: &Config) -> Result<Sasl, String> {
                 token_url: required("TOKEN_URL")?,
                 client_id: required("CLIENT_ID")?,
                 client_secret: required("CLIENT_SECRET")?,
-                scope: config.str_or("SCOPE", ""),
+                scope: config.str("SCOPE").unwrap_or_default(),
             });
         }
         "GSSAPI" => {
@@ -274,16 +294,25 @@ mod tests {
     use super::*;
 
     fn config(pairs: &[(&str, Value)]) -> Config {
+        read(given(pairs)).unwrap()
+    }
+
+    fn given(pairs: &[(&str, Value)]) -> Map<String, Value> {
         let mut m = Map::new();
         m.insert("BROKERS".into(), json!("b1:9092, b2:9093"));
         for (k, v) in pairs {
             m.insert(k.to_string(), v.clone());
         }
-        Config(m)
+        m
+    }
+
+    /// The settings of a connection, as its driver's table reads them.
+    fn read(given: Map<String, Value>) -> Result<Config, String> {
+        vejas_connector::settings::read("kafka-in", CONNECTION, given, &Default::default())
     }
 
     fn refused(pairs: &[(&str, Value)]) -> String {
-        match Connection::read(&config(pairs)) {
+        match read(given(pairs)).and_then(|config| Connection::read(&config)) {
             Ok(_) => panic!("{pairs:?} was taken"),
             Err(e) => e,
         }
@@ -300,12 +329,12 @@ mod tests {
     #[test]
     fn the_manifest_is_refused_with_its_reason() {
         let mut m = Map::new();
-        m.insert("TOPIC".into(), json!("t"));
+        m.insert("SECURITY".into(), json!("SSL"));
         // no Debug on a connection, which holds its secrets: `.err()`
-        assert!(Connection::read(&Config(m)).err().unwrap().starts_with("BROKERS required"));
+        assert!(read(m).err().unwrap().starts_with("BROKERS is needed"));
         let mut m = Map::new();
         m.insert("BROKERS".into(), json!("b1"));
-        assert_eq!(Connection::read(&Config(m)).err().unwrap(), "BROKERS: \"b1\" is no host:port");
+        assert_eq!(Connection::read(&read(m).unwrap()).err().unwrap(), "BROKERS: \"b1\" is no host:port");
         assert!(refused(&[("SECURITY", json!("TLS"))]).starts_with("SECURITY is PLAINTEXT"));
         assert!(refused(&[("CA", json!("/x.pem"))]).starts_with("CA goes with SECURITY = SSL"));
         assert!(refused(&[("PASSWORD", json!("p"))]).starts_with("PASSWORD goes with SECURITY = SASL"));
