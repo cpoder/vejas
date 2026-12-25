@@ -645,6 +645,17 @@ the demo, of the book and of the e2e suites give the results they gave.
   so. A token that the runtime refuses is forgotten and asked again, in a
   field that hides it, and what was typed stays. Above the dead letters, one
   line says that their queue is nearly full, once `/topology` gives its size.
+- **The panel keeps what a value was, and saves over what it read.** A list
+  is typed on one line only when its items are all texts or all numbers, none
+  empty, with a comma, a line break or a space at an end; any other list shows
+  one item a line and is changed in the code. A mapping's value keeps its type,
+  and a `|` in a text is a character: a list of paths is typed with commas.
+  **Save the code** says when the file changed since it was read, shows on
+  request what saving over it would change, and writes over it only on
+  **Save over it**. In governed mode the button that changes a value reads
+  **Propose this change** and puts the proposal in the queue, through the new
+  `POST /proposals`, which takes what `vejas_propose` takes, with the write
+  token.
 - **What a sink has in hand is its own until it is settled.** Its messages
   are kept in progress on the bus however long its system takes, and no other
   instance is given one meanwhile. A stop, a reload or a failure gives back at

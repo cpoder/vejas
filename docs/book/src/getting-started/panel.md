@@ -57,14 +57,27 @@ comment written above it in the code. Change one thing, then choose **Check on
 recent events**: the runtime replays the last real events with the new value
 and shows which ones would change, and how. **Make it live** writes the value
 through the same audited path agents use (`/surface/set`) and the flow
-reloads. Credential-shaped names are masked (single-sourced pattern,
+reloads. In [governed mode](../guides/governed-mode.md) the button reads
+**Propose this change**: nothing is written until someone approves the proposal
+it makes. A connector's settings are then changed in the repository.
+
+The field keeps the type of the value: a number stays a number, `true` and
+`false` stay booleans, and a text stays a text, with any `|` in it. A list is
+typed on one line, its items between commas, when they are all texts or all
+numbers and none is empty, holds a comma or a line break, or has a space at an
+end. Any other list is shown one item a line: change it in the code.
+
+Credential-shaped names are masked (single-sourced pattern,
 [ADR-0017](../decisions.md)). With `VEJAS_TOKEN` set, the panel asks for the
 token on the first write and keeps it in the page's memory only. A token that
 the runtime refuses is forgotten and asked again, and what you typed stays.
 
 Values that wire the flow to the bus, such as the subject it sends to, sit
 under **Technical settings**. **Open the code** shows the whole script, and
-**Edit the sample** the event the page computes with.
+**Edit the sample** the event the page computes with. **Save the code** writes
+over the text the editor read. When the file changed since, the editor says so:
+**See the difference** shows what saving over it would change, and only **Save
+over it** then writes.
 
 ## Activity
 

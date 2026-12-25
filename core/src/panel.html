@@ -1807,7 +1807,9 @@ function buildEditor(ctx, e) {
     bar.hidden = false;
   }
   function offerCheck() {
-    if (ctx.direct) setBar([['Save and restart', 'primary', makeLive], ['Undo', 'quiet', undo]], 'The connector restarts with the new value.');
+    // a proposal never changes a file that declares a driver
+    if (ctx.direct && GOVERNED) setBar([['Undo', 'quiet', undo]], 'In governed mode a setting is changed in the repository.');
+    else if (ctx.direct) setBar([['Save and restart', 'primary', makeLive], ['Undo', 'quiet', undo]], 'The connector restarts with the new value.');
     else setBar([['Check on recent events', 'primary', check, 'replay'], ['Undo', 'quiet', undo]]);
   }
   async function check(ev) {
@@ -1828,7 +1830,26 @@ function buildEditor(ctx, e) {
     result.innerHTML = res ? replayHtml(res, hide)
       : `<p><b>It could not be checked on recent events.</b> ${esc(String(error.message).slice(0, 300))}</p>`;
     result.hidden = false;
-    setBar([[res && res.events ? 'Make it live' : 'Make it live anyway', 'primary', makeLive], ['Undo', 'quiet', undo]]);
+    const go = GOVERNED ? ['Propose this change', 'primary', propose]
+      : [res && res.events ? 'Make it live' : 'Make it live anyway', 'primary', makeLive];
+    setBar([go, ['Undo', 'quiet', undo]]);
+  }
+  // governed mode: the change waits for a person's approval (ADR-0024)
+  async function propose(ev) {
+    const field = active;
+    if (!field) return;
+    if (field.input.value !== checked) return offerCheck();
+    let val;
+    try { val = value(field); } catch (err) { return fail(err); }
+    const btn = ev.currentTarget; btn.disabled = true;
+    try {
+      const payload = {file: ctx.file, name: e.name, key: field.key, value: val};
+      const {id} = await (await post('/proposals', {kind: 'set_literal', payload})).json();
+      await pollReview();  // so that the review page holds it
+      undo();              // the field shows what runs
+      result.innerHTML = `<p><b>Proposed.</b> It waits for approval. <a href="#/review?p=${esc(enc(id))}">See the proposal</a></p>`;
+      result.hidden = false;
+    } catch (err) { fail(err); btn.disabled = false; }
   }
   async function makeLive(ev) {
     const field = active;
@@ -2459,6 +2480,9 @@ let REVIEW_READ = false;
 // Whether the runtime refused the queue to this page: in governed mode it is
 // read with the approval token, or VEJAS_TOKEN (ADR-0045 point 8).
 let QUEUE_LOCKED = false;
+// Whether the runtime is governed: it refused the queue once, which no other
+// runtime does. A value is then proposed, not written.
+let GOVERNED = false;
 // The approval the confirmation is bound to, taken at Approve's first click:
 // the id, the SHA-256 of the change the card showed, what it names, when it opened.
 let CONFIRM = null;
@@ -2472,7 +2496,12 @@ async function pageReview(view, r, hooks) {
     <div id="review-body"></div>
     <div id="review-new" class="review-new" aria-live="polite"></div>
     <div id="confirm" class="confirm" role="dialog" aria-labelledby="confirm-title" hidden></div>`;
-  hooks.after = () => reviewRefresh(true);
+  hooks.after = () => {
+    reviewRefresh(true);
+    // a link to one proposal brings its card into view
+    const card = r.q.get('p') && $$('.prop').find(c => c.dataset.key === 'p-' + r.q.get('p'));
+    if (card) card.scrollIntoView({block: 'center'});
+  };
 }
 // A decided proposal in one line, keyed on its kind: what it changed, and how
 // many lines.
@@ -2853,6 +2882,7 @@ async function pollReview() {
   try {
     const [d, q] = await Promise.all([fetch('/dlq'), PUBLIC ? null : fetch('/proposals', {headers: queueHeaders()})]);
     const locked = !!q && q.status === 401;
+    GOVERNED = GOVERNED || locked;
     // 503: the runtime says why it shows no letter yet, and the proposals are read
     const held = d.status === 503 ? said(await d.text()) : '';
     const refused = !d.ok && !held ? d : q && !locked && !q.ok ? q : null;

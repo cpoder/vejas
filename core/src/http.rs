@@ -476,6 +476,26 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
         }
     }
 
+    // A person's proposal, from the panel: what `vejas_propose` takes, into the
+    // same queue (ADR-0024). The write gate above holds it, and no
+    // `approval_gate`: governed mode is what it is for.
+    if method == tiny_http::Method::Post && path_only == "/proposals" {
+        let body = body_of!(request);
+        fields_of!(request, body, &["kind", "payload", "evidence"]);
+        let Some(kind) = body["kind"].as_str() else {
+            return respond(request, 422, "kind required".into(), "text/plain");
+        };
+        let payload = &body["payload"];
+        let text_of = |key: &str| payload[key].as_str().unwrap_or_default();
+        return match submit_proposal(&root, kind, payload.clone(), &actor, body["evidence"].clone()) {
+            Ok(made) => {
+                let made = warned(made, &root, text_of("file"), text_of("candidate"));
+                respond(request, 200, proposal_shown(made, &record::shown()).to_string(), "application/json")
+            }
+            Err(e) => failed(request, 422, e),
+        };
+    }
+
     // Proposal approve/reject (ADR-0024): dynamic /proposals/{id}/{approve|reject},
     // gated by the DISTINCT approval credential the agent does not hold.
     if method == tiny_http::Method::Post {

@@ -513,6 +513,27 @@ cmp -s "$R/flows/route.vjs" "$S/route.vjs" && ok "the file holds the candidate, 
 audit | grep '"proposal-approved"' | grep "\"$ID\"" | matches '"diff_sha256"' \
   && ok "the approval's audit record names the SHA-256" || ko "the approval's audit record: $(audit | grep "\"$ID\"" | head -c 300)"
 
+echo "── the panel proposes over HTTP what vejas_propose takes, and a person approves it"
+printf '# flow: asked\nsource "vx.asked.in"\nLIMIT = 500\nemit "vx.asked.out", {limit: LIMIT}\n' > "$R/flows/asked.vjs"
+# curl's options: the headers, then the body
+ask(){ curl -s -o "$S/body" -w "%{http_code}" -X POST "${J[@]}" "$@" "$H/proposals"; }
+ASKED='{"kind":"set_literal","payload":{"file":"flows/asked.vjs","name":"LIMIT","key":null,"value":700}}'
+C=$(ask -d "$ASKED")
+[ "$C" = 401 ] && ok "without a token: $C" || ko "without a token: $C $(head -c 200 "$S/body")"
+C=$(ask -H "Authorization: Bearer $AGENT" -d "$ASKED")
+[ "$C" = 403 ] && ok "the agent's credential opens /mcp alone: $C" || ko "with the agent's credential: $C $(head -c 200 "$S/body")"
+C=$(ask -H "Authorization: Bearer $OPER" -d '{"kind":"set_literal","payload":{},"author":"mcp"}')
+[ "$C" = 422 ] && grep -q '`author` is not a field here' "$S/body" && ok "an unknown field is refused by name" \
+  || ko "an unknown field: $C $(head -c 200 "$S/body")"
+C=$(ask -H "Authorization: Bearer $OPER" -H "X-Vejas-Actor: alice" -d "$ASKED")
+ID=$(id_of "$(cat "$S/body")")
+[ "$C" = 200 ] && [ "$(fetch "$ID")" = pending ] && grep -q '"author": *"alice"' "$S/p.json" \
+  && ok "proposed, pending, by the actor named ($C)" || ko "proposing: $C $(head -c 300 "$S/body")"
+grep -qx 'LIMIT = 500' "$R/flows/asked.vjs" && ok "nothing is written yet" || ko "flows/asked.vjs changed"
+C=$(approve "$ID" "{\"diff_sha256\":\"$(sha_of "$S/p.json")\"}")
+[ "$C" = 200 ] && grep -qx 'LIMIT = 700' "$R/flows/asked.vjs" && ok "approving it writes it ($C)" \
+  || ko "approving the panel's proposal: $C $(head -c 200 "$S/body")"
+
 echo "── a proposal that changes a value the panel masks is refused when submitted"
 OUT=$(mcp vejas_propose "$(literal services/label.vjs API_TOKEN - '"tok-after-2"')")
 case "$OUT" in
