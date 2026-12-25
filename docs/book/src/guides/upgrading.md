@@ -88,7 +88,7 @@ These rules load, and give other results than with 0.8.0.
   `vx.detect.<package>.<unit>.<stream>`. To keep the old subject, write it in
   `.to()`.
 
-The [engine's CHANGELOG](https://github.com/varpulis/varpulis/blob/59a5104ded604aad7c0097ddf718ffe793559079/CHANGELOG.md)
+The [engine's CHANGELOG](https://github.com/varpulis/varpulis/blob/441a430f4ad144877f251d901990144ace66dc0e/CHANGELOG.md)
 has every change of the rules.
 
 ## Flows and connectors
