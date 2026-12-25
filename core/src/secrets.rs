@@ -53,6 +53,25 @@ mod table;
 pub const SECRET_KEY_PATTERN: &str =
     "pass(wd|word)|secret|(^|[_-])token$|api[_-]?key|^auth$|[_-]auth$|^auth[_-]|authorization|webhook_url";
 
+/// Names, any case and read as [`key_as_read`] does, that end as a
+/// credential's do. A file that a door writes holds no text under one
+/// (ADR-0017): `AUTH_TYPE`, `PASSWORD_FIELD` and `SECRET_PATH` are none, though
+/// the masks, which have [`SECRET_KEY_PATTERN`], take them.
+const CREDENTIAL_NAME_PATTERN: &str =
+    "(pass(wd|word)|secret|api[_-]?key|authorization|webhook_url)$|(^|[_-])(token|auth)$";
+
+/// Whether `name` ends as a credential's does ([`CREDENTIAL_NAME_PATTERN`]).
+pub fn names_a_credential(name: &str) -> bool {
+    static NAME: OnceLock<regex::Regex> = OnceLock::new();
+    NAME.get_or_init(|| {
+        regex::RegexBuilder::new(CREDENTIAL_NAME_PATTERN)
+            .case_insensitive(true)
+            .build()
+            .expect("CREDENTIAL_NAME_PATTERN is a valid pattern")
+    })
+    .is_match(&key_as_read(name))
+}
+
 /// A key as [`SECRET_KEY_PATTERN`] reads it: an underscore where a lowercase
 /// letter or a digit meets an uppercase one, so camelCase reads as snake_case
 /// (`accessToken` as `access_Token`, `apiKey` as `api_Key`) and a name means the

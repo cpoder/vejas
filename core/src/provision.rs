@@ -496,9 +496,11 @@ pub(crate) fn provision(
     // the provisioner's next step is writing these — hand it the exact list
     let store = secrets::default_store();
     let mut secret_refs = Vec::new();
+    let mut warnings = Vec::new();
     for (rel, body) in &rendered {
         if rel.to_string_lossy().ends_with(".vjs") {
             if let Ok(prog) = vjs::parse(body) {
+                warnings.extend(credential_warnings(&prog).into_iter().map(|w| format!("{}: {w}", rel.display())));
                 for (_, r) in prog.secret_refs {
                     if !secret_refs.iter().any(|e: &Value| e["ref"] == r.as_str()) {
                         let (status, _) = secrets::status(&*store, &r);
@@ -514,6 +516,9 @@ pub(crate) fn provision(
     });
     if !starting.is_empty() {
         answer["starting"] = json!(starting);
+    }
+    if !warnings.is_empty() {
+        answer["warnings"] = json!(warnings);
     }
     Ok(answer)
 }

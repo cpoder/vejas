@@ -2437,6 +2437,118 @@ fn walk_expr<'a>(e: &'a Expr, see: &mut impl FnMut(Node<'a>)) {
     }
 }
 
+/// A text written out that a program gives a name.
+pub struct WrittenText {
+    /// `API_TOKEN`, `out.token`, `HEADERS.Authorization`, or the key of a
+    /// document that stands in no assignment.
+    pub at: String,
+    /// The name it is given: the last one of `at`.
+    pub name: String,
+    pub text: String,
+}
+
+/// An expression that is text alone: a string, an f-string without a hole, a
+/// `+` of such.
+fn text_alone(e: &Expr) -> Option<String> {
+    match e {
+        Expr::Lit(Value::String(text)) => Some(text.clone()),
+        Expr::FString(parts) => parts
+            .iter()
+            .map(|part| match part {
+                FStringPart::Lit(text) => Some(text.as_str()),
+                FStringPart::Expr(_) => None,
+            })
+            .collect(),
+        Expr::Bin(BinOp::Add, a, b) => Some(text_alone(a)? + &text_alone(b)?),
+        _ => None,
+    }
+}
+
+/// The texts a literal value gives a name: itself, or those under its keys at
+/// any depth. A text of a list is given none.
+fn literal_texts(at: String, name: Option<&str>, value: &Value, out: &mut Vec<WrittenText>) {
+    match value {
+        Value::String(text) => {
+            out.extend(name.map(|name| WrittenText { at, name: name.to_string(), text: text.clone() }))
+        }
+        Value::Object(table) => {
+            for (key, value) in table {
+                literal_texts(format!("{at}.{key}"), Some(key), value, out);
+            }
+        }
+        Value::Array(items) => {
+            for (n, value) in items.iter().enumerate() {
+                literal_texts(format!("{at}.{n}"), None, value, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+impl Program {
+    /// Each place of the program that gives a text written out to a name: an
+    /// assignment, a key of a document at any depth, a named argument of an
+    /// `invoke`. A constant whose name holds `BODY` or `PAYLOAD` is test data:
+    /// left out.
+    pub fn written_texts(&self) -> Vec<WrittenText> {
+        let mut out = Vec::new();
+        // the place of a document or a list that an outer one gives a name,
+        // which `walk` meets after it: None in test data
+        let mut places: HashMap<*const Expr, Option<String>> = HashMap::new();
+        fn give(
+            at: String,
+            name: &str,
+            e: &Expr,
+            places: &mut HashMap<*const Expr, Option<String>>,
+            out: &mut Vec<WrittenText>,
+        ) {
+            if let Expr::Lit(value) = e {
+                literal_texts(at, Some(name), value, out);
+            } else if let Some(text) = text_alone(e) {
+                out.push(WrittenText { at, name: name.to_string(), text });
+            } else {
+                places.insert(e, Some(at));
+            }
+        }
+        walk(&self.stmts, &mut |node| match node {
+            Node::Stmt(Stmt::Assign(path, e)) => {
+                let (Some(first), Some(last)) = (path.first(), path.last()) else { return };
+                if is_upper_name(first) && (first.contains("BODY") || first.contains("PAYLOAD")) {
+                    places.insert(e, None);
+                } else {
+                    give(path.join("."), last, e, &mut places, &mut out);
+                }
+            }
+            Node::Stmt(Stmt::InvokeMerge(_, args)) | Node::Expr(Expr::Invoke(_, args)) => {
+                for (name, e) in args {
+                    give(name.clone(), name, e, &mut places, &mut out);
+                }
+            }
+            Node::Expr(doc @ Expr::Doc(pairs)) => match places.get(&std::ptr::from_ref(doc)).cloned() {
+                Some(None) => pairs.iter().for_each(|(_, e)| {
+                    places.insert(e, None);
+                }),
+                within => {
+                    let within = within.flatten();
+                    for (key, e) in pairs {
+                        let at = within.as_ref().map_or_else(|| key.clone(), |at| format!("{at}.{key}"));
+                        give(at, key, e, &mut places, &mut out);
+                    }
+                }
+            },
+            Node::Expr(list @ Expr::Array(items)) => {
+                if let Some(within) = places.get(&std::ptr::from_ref(list)).cloned() {
+                    for (n, e) in items.iter().enumerate() {
+                        places.insert(e, within.as_ref().map(|at| format!("{at}.{n}")));
+                    }
+                }
+            }
+            _ => {}
+        });
+        out
+    }
+}
+
 /// The subjects the emits name as a literal or a constant, and the services
 /// the program calls, each once.
 fn collect_static(stmts: &[Stmt], consts: &HashMap<&str, &str>, emits: &mut Names, invokes: &mut Names) {

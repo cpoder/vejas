@@ -194,7 +194,7 @@ pub(crate) fn checked_script(root: &Path, path: &Path, src: &str) -> Result<Vec<
     // what its emits set, against the sinks of its project (ADR-0043)
     refuse_what_no_sink_carries(&prog, root, &pkg)?;
     let kept = engine.kept_constants(&prog);
-    let written = credential_words(&credentials_written(&prog));
+    let written = credential_warnings(&prog);
     Ok([prog.warnings, kept, written].concat())
 }
 
@@ -211,67 +211,60 @@ pub(crate) fn checked_edit(root: &Path, path: &Path, before: &str, after: &str, 
     crate::connectors::manifest::check_edit(before, after, name)
 }
 
-/// A text that a constant of a file holds under a name that reads as a
-/// credential's (ADR-0017).
-struct Written<'a> {
-    /// `API_TOKEN`, or `HEADERS.Authorization`.
-    at: String,
-    value: &'a str,
-}
-
-/// Each credential that the constants of `prog` write out, in the constant
-/// itself or under a key at any depth of one. A constant of test data, a body
-/// or a payload, is left out, as a recipe's admission leaves it out.
-fn credentials_written(prog: &vjs::Program) -> Vec<Written<'_>> {
-    fn walk<'a>(at: String, hides: bool, value: &'a Value, out: &mut Vec<Written<'a>>) {
-        match value {
-            Value::String(text) if hides && !text.is_empty() => out.push(Written { at, value: text }),
-            Value::Object(table) => {
-                for (key, value) in table {
-                    walk(format!("{at}.{key}"), record::key_hides(key), value, out);
-                }
-            }
-            Value::Array(items) => {
-                for (n, value) in items.iter().enumerate() {
-                    walk(format!("{at}.{n}"), false, value, out);
-                }
-            }
-            _ => {}
-        }
-    }
-    let mut out = Vec::new();
-    for entry in &prog.surface {
-        let name = entry.name.as_str();
-        if !name.contains("BODY") && !name.contains("PAYLOAD") {
-            walk(name.to_string(), record::key_hides(name), &entry.value, &mut out);
-        }
-    }
-    out
-}
-
-/// What is said of each, never with its value. No name stands before a `=` or a
-/// `:`, which the masks would read as a pair.
-fn credential_words(written: &[Written]) -> Vec<String> {
+/// Each text that `prog` writes out under a name that ends as a credential's
+/// does (ADR-0017).
+fn credentials_written(prog: &vjs::Program) -> Vec<vjs::WrittenText> {
+    let mut written = prog.written_texts();
+    written.retain(|w| !w.text.is_empty() && secrets::names_a_credential(&w.name));
     written
-        .iter()
-        .map(|Written { at, .. }| {
-            format!(
-                "{at} reads as a credential, and a file never holds one: store it (POST /secrets/set, \
-                 vejas_set_secret) and give secret(\"path/key\") in its place"
-            )
-        })
-        .collect()
+}
+
+/// Letters and `_`, two digits at most at the end, 32 characters at most: a
+/// word of a configuration (`oauth2`, `userPassword`), which is no reason to
+/// refuse a file.
+fn plain_word(text: &str) -> bool {
+    let word = text.trim_end_matches(|c: char| c.is_ascii_digit());
+    text.len() <= 32
+        && !word.is_empty()
+        && text.len() - word.len() <= 2
+        && word.chars().all(|c| c.is_ascii_alphabetic() || c == '_')
+}
+
+/// What is said of one, never with its value. No name stands before a `=` or a
+/// `:`, which the masks would read as a pair.
+fn credential_words(written: &vjs::WrittenText) -> String {
+    let what = if plain_word(&written.text) {
+        "holds a text: if it is a credential,"
+    } else {
+        "reads as a credential, and a file never holds one:"
+    };
+    format!(
+        "{} {what} store it (POST /secrets/set, vejas_set_secret) and give secret(\"path/key\") in its place",
+        written.at
+    )
 }
 
 /// The warnings of a script that is loaded as it is: what runs goes on.
 pub(crate) fn credential_warnings(prog: &vjs::Program) -> Vec<String> {
-    credential_words(&credentials_written(prog))
+    credentials_written(prog).iter().map(credential_words).collect()
 }
 
-fn refused(written: &[Written]) -> Result<(), String> {
-    match written {
-        [] => Ok(()),
-        written => Err(credential_words(written).join("\n")),
+/// [`credential_warnings`], in the answer of a door that took the file.
+fn warned(mut answer: Value, src: &str) -> Value {
+    let warnings = vjs::parse(src).map(|prog| credential_warnings(&prog)).unwrap_or_default();
+    if !warnings.is_empty() {
+        answer["warnings"] = json!(warnings);
+    }
+    answer
+}
+
+/// Refuses what is written out and is no plain word.
+fn refused(written: &[vjs::WrittenText]) -> Result<(), String> {
+    let why: Vec<String> = written.iter().filter(|w| !plain_word(&w.text)).map(credential_words).collect();
+    if why.is_empty() {
+        Ok(())
+    } else {
+        Err(why.join("\n"))
     }
 }
 
@@ -281,13 +274,18 @@ pub(crate) fn no_credential(src: &str) -> Result<(), String> {
     refused(&credentials_written(&vjs::parse(src)?))
 }
 
-/// [`no_credential`], of an edit of one literal: what `before` held already
-/// does not refuse it.
+/// [`no_credential`], of a change of a file that says `before`: what it held
+/// already does not refuse it.
 pub(crate) fn no_new_credential(before: &str, after: &str) -> Result<(), String> {
-    let (before, after) = (vjs::parse(before).ok(), vjs::parse(after)?);
-    let held = before.as_ref().map(credentials_written).unwrap_or_default();
-    let mut new = credentials_written(&after);
-    new.retain(|w| !held.iter().any(|h| h.at == w.at && h.value == w.value));
+    let mut held = vjs::parse(before).map(|prog| credentials_written(&prog)).unwrap_or_default();
+    let mut new = credentials_written(&vjs::parse(after)?);
+    new.retain(|w| match held.iter().position(|h| h.at == w.at && h.text == w.text) {
+        Some(n) => {
+            held.swap_remove(n);
+            false
+        }
+        None => true,
+    });
     refused(&new)
 }
 
@@ -337,7 +335,8 @@ pub(crate) fn write_file(
         still_as_read(root, path, baseline)?;
         let warnings = checked(root, path, text)?;
         if path.extension().is_some_and(|ext| ext == "vjs") {
-            no_credential(text)?;
+            // the file as it is, "" when there is none
+            no_new_credential(&fs::read_to_string(path).unwrap_or_default(), text)?;
         }
         write_recorded(root, path, text, FILE_WRITTEN, actor)?;
         warnings
@@ -477,7 +476,7 @@ pub(crate) fn set_literal_now(
     let promote = Promote { file: &rel, name, key: &key, before: before.as_ref(), after: value, actor, parent: None, takes_back: None, pair };
     record_promote(root, &promote, None);
     let _ = reload(registry, root);
-    Ok(json!({"ok": true, "file": file, "name": name, "key": key}))
+    Ok(warned(json!({"ok": true, "file": file, "name": name, "key": key}), &new_src))
 }
 
 /// The answer to an edit whose value is there already: nothing was written.
@@ -536,7 +535,7 @@ fn promote_version(
     let promote = Promote { file: &rel, name, key: &key, before: before.as_ref(), after: value, actor, parent: Some(&parent), takes_back: None, pair };
     write_version(&js, &store, &rel, &unit, &baseline, &new_src, at, &promote)?;
     record_promote(root, &promote, None);
-    Ok(json!({"ok": true, "versioned": true, "flow": unit, "parent": parent}))
+    Ok(warned(json!({"ok": true, "versioned": true, "flow": unit, "parent": parent}), &new_src))
 }
 
 /// One change of a literal, as the audit is told of it.
@@ -1044,52 +1043,130 @@ pub(crate) fn read_detect(root: &Path, rel: &str) -> Result<String, String> {
 mod tests {
     use super::*;
 
+    /// The places of `src` that a door refuses, and those it warns of.
+    fn said(src: &str) -> (Vec<String>, Vec<String>) {
+        let places = |lines: Vec<String>, before: &str| -> Vec<String> {
+            lines.iter().filter_map(|line| line.split_once(before)).map(|(at, _)| at.to_string()).collect()
+        };
+        let refused = no_credential(src).err().map(|why| why.lines().map(String::from).collect()).unwrap_or_default();
+        let warned = credential_warnings(&vjs::parse(src).unwrap());
+        (places(refused, " reads as a credential, "), places(warned, " holds a text: "))
+    }
+
     #[test]
-    fn a_door_writes_no_file_that_holds_a_credential() {
+    fn a_name_that_ends_as_a_credentials_does_holds_one() {
+        let taken = [
+            "AUTH", "USE_AUTH", "NEXT_PAGE_TOKEN", "PAGE_TOKEN", "SYNC_TOKEN", "CSRF_TOKEN", "API_TOKEN",
+            "DB_PASSWORD", "PASSWD", "CLIENT_SECRET", "SIGNING_SECRET", "WEBHOOK_URL", "API_KEY", "APIKEY",
+            "AUTHORIZATION",
+        ];
+        let not_taken = [
+            "AUTH_TYPE", "AUTH_MODE", "AUTH_METHOD", "AUTH_URL", "AUTH_HEADER", "API_KEY_HEADER", "API_KEY_NAME",
+            "APIKEY_PARAM", "PASSWORD_FIELD", "PASSWORD_POLICY", "PASSWORD_RESET_URL", "PASSWD_FILE",
+            "SECRET_PATH", "SECRET_NAME", "SECRET_REF", "CLIENT_SECRET_FILE", "AUTHORIZATION_URL",
+            "AUTHORIZATION_STATUS", "SECRETARY_EMAIL", "TOKEN_URL", "MAX_TOKENS",
+        ];
+        for (names, counted) in [(&taken[..], true), (&not_taken[..], false)] {
+            for name in names {
+                let at: Vec<String> = counted.then(|| name.to_string()).into_iter().collect();
+                assert_eq!(said(&format!("{name} = \"oauth2\"\n")), (vec![], at.clone()), "{name}");
+                assert_eq!(said(&format!("{name} = \"made-up-Value-1\"\n")), (at, vec![]), "{name}");
+            }
+        }
+        // a key of a table, camelCase read as snake_case
+        assert_eq!(said("JOBS = {Secretary: \"SEC-1\"}\n"), (vec![], vec![]));
+        assert_eq!(said("F = {password: \"userPassword\"}\n"), (vec![], vec!["F.password".into()]));
+        assert_eq!(said("F = {apiKey: \"made-up-Value-1\"}\n"), (vec!["F.apiKey".into()], vec![]));
+        // what a plain word is
+        for (text, plain) in [
+            ("guest", true),
+            ("nextPageToken", true),
+            ("a_b12", true),
+            (&"a".repeat(32), true),
+            (&"a".repeat(33), false),
+            ("abc123", false),
+            ("a1b", false),
+            ("12", false),
+            ("two words", false),
+            ("é", false),
+        ] {
+            assert_eq!(plain_word(text), plain, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_credential_is_read_wherever_a_script_gives_a_name_a_text() {
+        // (the script, the places refused)
+        let rows: [(&str, &[&str]); 16] = [
+            (
+                "HEADERS = {Authorization: \"Bearer made-1\", \"X-Env\": secret(\"a/b\")}\n",
+                &["HEADERS.Authorization"],
+            ),
+            ("A = {user: \"bob\", password: \"made-1\", ca: secret(\"a/b\")}\n", &["A.password"]),
+            ("A = {b: [{client_secret: \"made-1\"}, {c: {token: \"made-1\"}}]}\n", &["A.b.0.client_secret", "A.b.1.c.token"]),
+            ("A = [{token: secret(\"a/b\")}, {token: \"made-1\"}]\n", &["A.1.token"]),
+            ("AUTHORIZATION = \"Bearer \" + \"made-1\"\n", &["AUTHORIZATION"]),
+            ("AUTHORIZATION = \"Bearer \" + secret(\"a/b\")\n", &[]),
+            ("API_TOKEN = f\"made-1\"\n", &["API_TOKEN"]),
+            ("T = secret(\"a/b\")\nAPI_TOKEN = f\"Bearer {T}\"\n", &[]),
+            ("out.token = \"made-1\"\n", &["out.token"]),
+            ("if true:\n  h = {Authorization: \"made-1\"}\nend\n", &["h.Authorization"]),
+            ("source \"vx.in\"\nemit \"vx.out\", {token: \"made-1\", to: [{password: \"made-1\"}]}\n", &["token", "to.0.password"]),
+            ("r = invoke login(password: \"made-1\", user: \"bob\")\n", &["password"]),
+            ("invoke login(options: {token: \"made-1\"})\n", &["options.token"]),
+            ("x = lower(invoke login(api_key: \"made-1\"))\n", &["api_key"]),
+            ("TEST_BODY = {token: \"made-1\"}\nSIGNED_PAYLOAD = {a: [{token: \"made-1\", b: secret(\"a/b\")}]}\n", &[]),
+            ("API_TOKEN = \"\"\nPASSWORD = 7\nSECRET = true\nTOKEN = null\nAUTH = [\"made-1\"]\n", &[]),
+        ];
+        for (src, places) in rows {
+            assert_eq!(said(src), (places.iter().map(|at| at.to_string()).collect(), vec![]), "{src}");
+        }
+    }
+
+    #[test]
+    fn a_door_writes_no_file_that_holds_a_new_credential() {
         let root = std::env::temp_dir().join(format!("vejas-credential-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(root.join("services")).unwrap();
         let path = root.join("services/crm.vjs");
-        let src = |token: &str, auth: &str, label: &str| {
-            format!(
-                "LABEL = \"{label}\"\nAPI_TOKEN = {token}\n\
-                 HEADERS = {{Authorization: {auth}, Accept: \"text/plain\"}}\n"
-            )
+        let src = |token: &str, label: &str| {
+            format!("LABEL = \"{label}\"\nAPI_TOKEN = {token}\nHEADERS = {{Authorization: \"\", Accept: \"text/plain\"}}\n")
         };
         let registry: Registry = Arc::default();
         let write = |text: &str| write_file(&registry, &root, &path, text, None, "test").map_err(|refused| refused.1);
-        // a constant and a key, each said without its value
-        let why = write(&src("\"made-up-plain-1\"", "\"made-up-plain-2\"", "a")).unwrap_err();
+        // said without its value, in words that the masks leave whole
+        let why = write(&src("\"made-up-Value-1\"", "a")).unwrap_err();
         assert!(why.starts_with("API_TOKEN reads as a credential, and a file never holds one: "), "{why}");
-        assert!(why.contains("give secret(\"path/key\") in its place\nHEADERS.Authorization reads as "), "{why}");
-        // the masks of what is said leave the words whole
+        assert!(why.ends_with("give secret(\"path/key\") in its place"), "{why}");
         assert_eq!(record::shown().text(&why, false), why);
         assert!(!why.contains("made-up"), "{why}");
         assert!(!path.exists());
-        // an empty text, a number, a boolean, null, and test data are left
-        for text in ["\"\"", "7", "true", "null"] {
-            assert_eq!(no_credential(&format!("API_TOKEN = {text}\nBODY_SECRET = \"x\"\nTEST_PAYLOAD = {{token: \"x\"}}\n")), Ok(()));
-        }
-        assert!(no_credential("A = {b: [{client_secret: \"x\"}]}\n").unwrap_err().starts_with("A.b.0.client_secret reads"));
+        // a plain word is taken, and said
+        let answer = write(&src("\"guest\"", "a")).unwrap();
+        let warning = answer["warnings"][0].as_str().unwrap();
+        assert!(warning.starts_with("API_TOKEN holds a text: if it is a credential, store it "), "{warning}");
+        assert_eq!(record::shown().text(warning, false), warning);
+        let why = write(&src("\"made-up-Value-1\"", "a")).unwrap_err();
+        assert!(why.starts_with("API_TOKEN reads"), "{why}");
 
-        // a file that holds one already: an edit of another literal is taken,
-        // one that writes a credential is not
-        let held = src("\"made-up-plain-1\"", "\"\"", "a");
-        fs::write(&path, &held).unwrap();
+        // a file that holds one already is saved with it, and said
+        fs::write(&path, src("\"made-up-Value-1\"", "a")).unwrap();
+        let answer = write(&src("\"made-up-Value-1\"", "b")).unwrap();
+        assert!(answer["warnings"][0].as_str().unwrap().starts_with("API_TOKEN reads"), "{answer}");
+        assert!(write(&src("\"made-up-Value-2\"", "b")).unwrap_err().starts_with("API_TOKEN reads"));
+        assert!(fs::read_to_string(&path).unwrap().contains("made-up-Value-1"));
+        // an edit of a literal, likewise
         let file = "services/crm.vjs";
         let set = |name: &str, key: Option<&str>, value: Value| {
             set_literal_now(&registry, &root, file, name, key, &value, "test").map_err(|refused| refused.1)
         };
-        assert!(set("LABEL", None, json!("b")).is_ok());
-        for (name, key, value) in [("API_TOKEN", None, "made-up-plain-3"), ("HEADERS", Some("Authorization"), "made-up-plain-4")] {
-            let why = set(name, key, json!(value)).unwrap_err();
+        let answer = set("LABEL", None, json!("c")).unwrap();
+        assert!(answer["warnings"][0].as_str().unwrap().starts_with("API_TOKEN reads"), "{answer}");
+        for (name, key) in [("API_TOKEN", None), ("HEADERS", Some("Authorization"))] {
+            let why = set(name, key, json!("made-up-Value-3")).unwrap_err();
             assert!(why.contains("reads as a credential"), "{why}");
             assert!(!why.contains("made-up"), "{why}");
         }
-        assert!(fs::read_to_string(&path).unwrap().contains("made-up-plain-1"));
-        // read from the disk it is a warning, and it loads
-        let warnings = checked(&root, &path, &held).unwrap();
-        assert!(warnings.iter().any(|w| w.starts_with("API_TOKEN reads as a credential")), "{warnings:?}");
         let _ = fs::remove_dir_all(&root);
     }
 
