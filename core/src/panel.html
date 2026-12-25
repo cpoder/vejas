@@ -82,8 +82,18 @@
   .rail .add { color: var(--rail-ink2); }
   .rail .none { margin: 2px 8px; font-size: 13.5px; color: var(--rail-ink2); }
   .rail .pkg { margin: 8px 8px 2px 33px; font-size: 12.5px; color: var(--rail-ink2); }
-  .rail .foot { margin-top: auto; padding: 0 8px; font-size: 12.5px; color: var(--rail-ink2);
-                display: flex; align-items: center; gap: 2px; }
+  /* how many units work, and the ones that do not: kept in sight at the foot,
+     where a change moves nothing else */
+  .rail .foot { margin-top: auto; padding: 8px 8px 16px; font-size: 13px; color: var(--rail-ink2); flex: none;
+                position: sticky; bottom: -16px; margin-bottom: -16px; background: var(--rail);
+                max-height: 45vh; overflow-y: auto; }
+  .rail .foot:empty { display: none; }
+  .rail .foot .sum { display: flex; align-items: center; gap: 2px; margin: 0; color: var(--rail-ink); font-weight: 600; }
+  .rail .broken { display: block; margin-top: 10px; padding-left: 16px; }
+  .rail .broken a { color: var(--rail-ink); font-size: 14px; font-weight: 600; overflow-wrap: anywhere; }
+  .rail .broken p { margin: 0; }
+  .rail .broken .why { overflow: hidden; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2;
+                       overflow-wrap: anywhere; }
 
   /* ---------- a page ---------- */
   main { padding: 28px 44px 72px; min-width: 0; }
@@ -408,6 +418,7 @@
   svg.map .con rect { fill: var(--ground); }
   svg.map .svc text { font-weight: 500; fill: var(--ink2); }
   svg.map .st.ok { fill: var(--ok); } svg.map .st.off { fill: var(--ink3); } svg.map .st.bad { fill: var(--err); }
+  svg.map .con .st.ok, svg.map .con .st.off { display: none; }
   svg.map a.node:hover rect, svg.map .node:focus-visible rect, svg.map .subj:hover rect { stroke: var(--in); stroke-width: 2; }
   svg.map .node:focus { outline: none; }
   svg.map .node:focus-visible rect { stroke-width: 2.6; }
@@ -445,7 +456,7 @@
   @media (max-width: 860px) {
     body { grid-template-columns: 1fr; background: var(--ground); }
     .rail { position: static; height: auto; flex-direction: row; flex-wrap: wrap; gap: 6px 18px; }
-    .rail .foot { display: none; }
+    .rail .foot { position: static; flex-basis: 100%; margin: 0; padding: 4px 8px; max-height: 40vh; }
     main { padding: 20px 16px 56px; }
     .row { grid-template-columns: 70px 20px minmax(0, 1fr); }
     .row .carried { grid-column: 3 / -1; }
@@ -493,6 +504,10 @@
     <h2>Flows</h2>
     <div id="rail-flows"></div>
     <a class="item add" href="#/new" data-key="new"><svg class="i" aria-hidden="true"><use href="#i-plus"/></svg><span class="t">New flow</span></a>
+  </div>
+  <div id="rail-rules-sec" hidden>
+    <h2>Rules</h2>
+    <div id="rail-rules"></div>
   </div>
   <div>
     <h2>Watch</h2>
@@ -542,6 +557,7 @@ const smooth = () => matchMedia('(prefers-reduced-motion: reduce)').matches ? 'a
 const hrefFlow = n => '#/flow/' + enc(n);
 const hrefCon = n => '#/connector/' + enc(n);
 const hrefSvc = n => '#/service/' + enc(n);
+const hrefRule = n => '#/rule/' + enc(n);
 
 async function getJSON(url) {
   const r = await fetch(url);
@@ -846,18 +862,23 @@ async function loadCore() {
   renderRail();
 }
 
+// The units the runtime runs, flows, connectors and rules, as /topology gives them.
+const unitsRun = () => ['flows', 'connectors', 'detects'].flatMap(k => S.topo[k] || []);
 function unitStatus(file) {
-  return [...(S.topo.flows || []), ...(S.topo.connectors || [])].find(t => t.file === file) || null;
+  return unitsRun().find(t => t.file === file) || null;
 }
-function stateOf(file) {
-  const st = unitStatus(file);
+// Its `health` says whether a unit works, its `status` what it is doing.
+function unitState(st) {
   if (!st) return {cls: 'off', label: 'Not running'};
-  const s = String(st.status || '');
-  // a running unit keeps the last error it met since it started (a message it failed on)
-  if (s.startsWith('running')) return {cls: 'ok', label: 'Running', since: st.last_error};
+  const s = String(st.status || ''), said = s ? s[0].toUpperCase() + s.slice(1) : 'Not running';
+  const h = st.health;
+  if (h === 'ok') return /^(running|serving)/.test(s) ? {cls: 'ok', label: 'Running'} : {cls: 'off', label: said};
   const by = st.held_by ? `, held by ${st.held_by}` : '';
-  return {cls: st.last_error ? 'bad' : 'off', label: s ? s[0].toUpperCase() + s.slice(1) + by : 'Not running', error: st.last_error, wait: st.waiting, hold: st.hold, name: st.name};
+  const label = h === 'failing' ? 'Failing' : h === 'standby' ? 'Standing by' + by : said;
+  return {cls: h === 'standby' || h === 'disabled' ? 'off' : 'bad', label, health: h, error: st.last_error,
+          wait: st.waiting, hold: st.hold, name: st.name};
 }
+const stateOf = file => unitState(unitStatus(file));
 const stateHtml = st => `<span class="state ${st.cls}"><span class="dot"></span>${esc(st.label)}</span>`;
 // a unit started takes nothing until the run it replaces has ended
 const waitHtml = st => st.wait ? `<p class="note">Waiting since <b class="num">${clock(st.wait.since)}</b>: ${esc(st.wait.reason)}.</p>` : '';
@@ -871,8 +892,9 @@ const callout = msg => `<div class="callout">${icon('alert')}<p>${esc(msg)}</p><
 function errorHtml(st) {
   const h = st.hold;
   // a unit that waits says why, whatever it holds
-  const waits = st.label === 'Waiting' && st.error ? callout(`It waits: ${st.error}`) : '';
-  if (!h) return waits || (st.error ? callout(`It stopped on an error: ${st.error}`) : '');
+  const waits = st.health === 'waiting' && st.error ? callout(`It waits: ${st.error}`) : '';
+  const what = st.health === 'failing' ? 'It is failing' : 'It stopped on an error';
+  if (!h) return waits || (st.error ? callout(`${what}: ${st.error}`) : '');
   const on = `${h.stream_seq ? `message <b class="num">${esc(h.stream_seq)}</b> of ` : 'a message of '}<span class="subject">${esc(h.subject)}</span>`;
   const behind = h.behind ? `, with ${plural(h.behind, 'message')} behind it` : '';
   const next = h.next_probe_at ? `It tries again at <b class="num">${clock(h.next_probe_at)}</b>` : 'It waits for a person';
@@ -974,15 +996,44 @@ function conFile(name) {
 }
 
 /* ---------- the rail ---------- */
+// A unit that does not work is one of these, the worst first.
+const BROKEN = ['stopped', 'held', 'waiting', 'failing'];
+const KINDS = {flow: ['flow', hrefFlow], connector: ['connector', hrefCon], detect: ['rule', hrefRule]};
+// `connector:orders` and `detect:shop:ssh`: the kind, then the name its page takes
+function unitParts(u) {
+  const at = String(u.name).indexOf(':');
+  const [word, href] = KINDS[u.name.slice(0, at)] || KINDS.flow;
+  const name = u.name.slice(at + 1);
+  return {word, name, href: href(name)};
+}
+// Since when a unit has not worked, when the runtime says it.
+const brokenSince = u => (u.health === 'held' && u.hold && u.hold.since) || (u.health === 'waiting' && u.waiting && u.waiting.since)
+  || u.failing_since || u.last_error_at;
+function healthHtml(units) {
+  if (!units.length) return '';
+  const broken = units.filter(u => BROKEN.includes(u.health))
+    .sort((a, b) => BROKEN.indexOf(a.health) - BROKEN.indexOf(b.health) || a.name.localeCompare(b.name));
+  const works = units.length - broken.length;
+  return `<p class="sum"><span class="dot ${broken.length ? 'bad' : ''}"></span>${works} of ${plural(units.length, 'unit')} ${works === 1 ? 'works' : 'work'}</p>`
+    + broken.map(u => {
+      const p = unitParts(u), since = brokenSince(u);
+      const why = String(u.last_error || (u.waiting && u.waiting.reason) || '').split('\n')[0];
+      return `<div class="broken" data-key="broken-${esc(u.name)}"><a href="${p.href}">${esc(shortName(p.name))}</a>
+        <p>${p.word} ${u.health}${since ? ` since ${ago(since)}` : ''}</p>${why ? `<p class="why" title="${esc(why)}">${esc(why)}</p>` : ''}</div>`;
+    }).join('');
+}
+// A rail item of a flow or of a rule, with the dot of its state.
+function railItem(href, key, name, st) {
+  return `<a class="item" href="${href}" data-key="${key}/${esc(name)}" title="${esc(name)}: ${esc(st.label)}"><span class="dot ${st.cls === 'ok' ? '' : st.cls}"></span><span class="t">${esc(shortName(name))}</span></a>`;
+}
 function renderRail() {
   const pkgOf = f => (f.pkg && f.pkg !== 'default' ? f.pkg : '');
   const flows = [...(S.graph.flows || [])].sort((a, b) => pkgOf(a).localeCompare(pkgOf(b)) || a.name.localeCompare(b.name));
   let pkg = '';
   rewrite($('#rail-flows'), flows.map(f => {
-    const st = stateOf(f.file);
     // flows of a package sit under its name, so each name reads in full
     const head = pkgOf(f) !== pkg ? `<p class="pkg">package ${esc(pkg = pkgOf(f))}</p>` : '';
-    return `${head}<a class="item" href="${hrefFlow(f.name)}" data-key="flow/${esc(f.name)}" title="${esc(f.name)}: ${esc(st.label)}"><span class="dot ${st.cls === 'ok' ? '' : st.cls}"></span><span class="t">${esc(shortName(f.name))}</span></a>`;
+    return head + railItem(hrefFlow(f.name), 'flow', f.name, stateOf(f.file));
   }).join('') || '<p class="none">No flow yet.</p>');
   $('#n-connectors').textContent = (S.graph.connectors || []).length || '';
   $('#n-services').textContent = (S.graph.services || []).length || '';
@@ -990,14 +1041,19 @@ function renderRail() {
   const ns = $('#n-secrets');
   ns.textContent = missing ? `${missing} missing` : '';
   ns.className = missing ? 'pill' : 'meta';
-  const running = flows.filter(f => stateOf(f.file).cls === 'ok').length;
-  $('#rail-status').innerHTML = flows.length
-    ? `<span class="dot ${running === flows.length ? '' : 'off'}"></span>${running} of ${plural(flows.length, 'flow')} running`
-    : '';
+  const rules = S.topo.detects || [];
+  $('#rail-rules-sec').hidden = !rules.length;
+  rewrite($('#rail-rules'), rules.map(u => unitParts(u).name).sort().map(name =>
+    railItem(hrefRule(name), 'rule', name, unitState(rules.find(u => u.name === 'detect:' + name)))).join(''));
+  // on a narrow screen the rail sits above the page: a click just after it grew
+  // or shrank does not act, as after a page is drawn
+  const rail = $('.rail'), height = rail.offsetHeight;
+  rewrite($('#rail-status'), healthHtml(unitsRun()));
+  if (rail.offsetHeight !== height) DRAWN_AT = Date.now();
   markRail();
 }
 function markRail() {
-  const key = R.page === 'flow' ? 'flow/' + R.arg : R.page === 'connector' ? 'connectors' : R.page === 'service' ? 'services' : R.page;
+  const key = R.page === 'flow' || R.page === 'rule' ? R.page + '/' + R.arg : R.page === 'connector' ? 'connectors' : R.page === 'service' ? 'services' : R.page;
   for (const a of $$('.rail .item')) {
     if (a.dataset.key === key) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current');
   }
@@ -1069,14 +1125,15 @@ let MAP = null;
 async function pageMap(view, r, hooks) {
   document.title = 'Map · Vejas';
   const flows = S.graph.flows || [], cons = S.graph.connectors || [];
-  if (!flows.length && !cons.length) {
+  const rules = S.topo.detects || [];
+  if (!flows.length && !cons.length && !rules.length) {
     view.innerHTML = `<div class="head"><h1>Map</h1></div><p class="lede">What runs in this runtime, drawn from its code.</p>
       <div class="empty">${icon('flow')}<p><b>Nothing runs here yet.</b> Describe a first flow and an agent writes it.</p><a class="btn primary" href="#/new">${icon('plus')}New flow</a></div>`;
     return;
   }
-  const running = flows.filter(f => stateOf(f.file).cls === 'ok').length;
+  const counted = [plural(flows.length, 'flow'), plural(cons.length, 'connector'), ...(rules.length ? [plural(rules.length, 'rule')] : [])];
   view.innerHTML = `<div class="head"><h1>Map</h1></div>
-    <p class="lede">${plural(flows.length, 'flow')} (${running} running) and ${plural(cons.length, 'connector')}, drawn from the code. Open a flow to read it, or pick a subject to follow its path.</p>
+    <p class="lede">${orList(counted, 'and')}, drawn from the code. Open a flow to read it, or pick a subject to follow its path.</p>
     <div class="mapbar" id="mapbar"></div>
     <div class="mapwrap"><svg class="map" id="map" aria-label="Map of the flows and connectors"></svg></div>
     <div class="legend" style="margin-left:0"><span><i class="ln"></i>Always goes there</span><span><i class="ln may"></i>Can go there (wildcard subject)</span><span><i class="ln call"></i>Calls a service</span></div>`;
@@ -1106,7 +1163,8 @@ function drawMap(svg, bar, focus) {
   const outs = cons.filter(c => (c.subjects_in || []).length);
   const srcs = uniq(flows.flatMap(f => f.sources || []));
   const sinks = uniq([...flows.flatMap(f => f.emits || []), ...services.flatMap(s => s.emits || [])]);
-  const mids = [...flows.map(n => ({t: 'f', n})), ...services.map(n => ({t: 'v', n}))];
+  // the panel does not read a rule's subjects: it stands among the flows, with no line
+  const mids = [...flows.map(n => ({t: 'f', n})), ...services.map(n => ({t: 'v', n})), ...(S.topo.detects || []).map(n => ({t: 'r', n}))];
   const rows = Math.max(ins.length, srcs.length, mids.length, sinks.length, outs.length, 1);
   const rowH = 54, top = 44, W = 1080, H = top + rows * rowH + 8;
   const C = {ins: [4, 184], src: [214, 184], mid: [428, 240], sink: [700, 184], outs: [916, 160]};
@@ -1114,9 +1172,12 @@ function drawMap(svg, bar, focus) {
   const pos = Object.create(null);  // keys come from names and the address bar
   let nodes = '';
   const colh = (c, t) => `<text class="colh" x="${C[c][0]}" y="20">${t}</text>`;
+  // the dot of a unit's state, which each poll of /topology sets again
+  const dot = (unit, st, x, yy) => `<circle class="st ${st.cls}" data-unit="${esc(unit)}" cx="${x}" cy="${yy}" r="4.5"/>`;
   const con = (c, k, col, yy) => {
     pos[k] = {x: col[0], y: yy, w: col[1]};
-    return `<a class="node con" href="${hrefCon(c.name)}" data-k="${esc(k)}" aria-label="Connector ${esc(c.name)}"><title>${esc(c.name)}, ${esc(driverWord(c))}</title><rect x="${col[0]}" y="${yy - 17}" width="${col[1]}" height="34" rx="8"/><use href="#i-plug" x="${col[0] + 9}" y="${yy - 8}" width="16" height="16"/><text x="${col[0] + 32}" y="${yy + 4.5}" data-w="${col[1] - 40}">${esc(c.name)}</text></a>`;
+    const file = conFile(c.name), st = file ? stateOf(file) : unitState(null);
+    return `<a class="node con" href="${hrefCon(c.name)}" data-k="${esc(k)}" aria-label="Connector ${esc(c.name)}, ${esc(st.label)}"><title>${esc(c.name)}, ${esc(driverWord(c))}: ${esc(st.label)}</title><rect x="${col[0]}" y="${yy - 17}" width="${col[1]}" height="34" rx="8"/><use href="#i-plug" x="${col[0] + 9}" y="${yy - 8}" width="16" height="16"/><text x="${col[0] + 32}" y="${yy + 4.5}" data-w="${col[1] - 54}">${esc(c.name)}</text>${dot('connector:' + c.name, st, col[0] + col[1] - 12, yy)}</a>`;
   };
   const subj = (s, k, col, yy, side) => {
     pos[k] = {x: col[0], y: yy, w: col[1]};
@@ -1126,10 +1187,12 @@ function drawMap(svg, bar, focus) {
   srcs.forEach((s, i) => { nodes += subj(s, 's:' + s, C.src, y(i, srcs.length), 'in'); });
   mids.forEach((m, i) => {
     const yy = y(i, mids.length);
-    if (m.t === 'f') {
-      const f = m.n, k = 'f:' + f.name, st = stateOf(f.file);
+    if (m.t === 'f' || m.t === 'r') {
+      const rule = m.t === 'r';
+      const name = rule ? unitParts(m.n).name : m.n.name, k = m.t + ':' + name, st = rule ? unitState(m.n) : stateOf(m.n.file);
+      const word = rule ? 'Rule' : 'Flow';
       pos[k] = {x: C.mid[0], y: yy, w: C.mid[1]};
-      nodes += `<a class="node flow" href="${hrefFlow(f.name)}" data-k="${esc(k)}" aria-label="Flow ${esc(f.name)}, ${esc(st.label)}"><title>${esc(f.name)}: ${esc(st.label)}</title><rect x="${C.mid[0]}" y="${yy - 18}" width="${C.mid[1]}" height="36" rx="9"/><circle class="st ${st.cls}" cx="${C.mid[0] + 16}" cy="${yy}" r="4.5"/><text x="${C.mid[0] + 30}" y="${yy + 4.5}" data-w="${C.mid[1] - 40}">${esc(shortName(f.name))}</text></a>`;
+      nodes += `<a class="node flow" href="${rule ? hrefRule(name) : hrefFlow(name)}" data-k="${esc(k)}" aria-label="${word} ${esc(name)}, ${esc(st.label)}"><title>${esc(name)}: ${esc(st.label)}</title><rect x="${C.mid[0]}" y="${yy - 18}" width="${C.mid[1]}" height="36" rx="9"/>${dot(rule ? m.n.name : 'flow:' + name, st, C.mid[0] + 16, yy)}<text x="${C.mid[0] + 30}" y="${yy + 4.5}" data-w="${C.mid[1] - 40}">${esc(shortName(name))}${rule ? ' (rule)' : ''}</text></a>`;
     } else {
       const s = m.n, k = 'v:' + s.name, x = C.mid[0] + 18, w = C.mid[1] - 36;
       pos[k] = {x, y: yy, w};
@@ -1221,6 +1284,17 @@ function drawMap(svg, bar, focus) {
   svg.addEventListener('focusin', peek); svg.addEventListener('focusout', unpeek);
   MAP = {clear: () => { sel.clear(); commit(); }};
   if (sel.size) commit(); else paint(sel);
+}
+
+// The map is not drawn again by a poll: its dots and their words are set where they are.
+function markMap() {
+  for (const c of $$('#map circle[data-unit]')) {
+    const u = unitsRun().find(u => u.name === c.dataset.unit);
+    const st = unitState(u || null), a = c.closest('a'), title = $('title', a);
+    c.setAttribute('class', 'st ' + st.cls);
+    title.textContent = title.textContent.replace(/: [^:]*$/, ': ' + st.label);
+    a.setAttribute('aria-label', a.getAttribute('aria-label').replace(/, [^,]*(, held by .*)?$/, ', ' + st.label));
+  }
 }
 
 /* ---------- a flow's page: what it receives, computes, checks and sends ---------- */
@@ -1346,7 +1420,7 @@ function flowLede(f) {
 
 async function pageFlow(view, r, hooks) {
   const f = (S.graph.flows || []).find(x => x.name === r.arg);
-  if (!f) return pageMissing(view, r, null, 'flow');
+  if (!f) return pageUnit(view, r, 'flow', 'flow');
   document.title = `${shortName(f.name)} · Vejas`;
   const [shape, preview] = await Promise.all([
     getJSON('/shape?file=' + enc(f.file)).catch(e => ({error: e.message})),
@@ -1870,6 +1944,19 @@ async function pageService(view, r, hooks) {
   view.innerHTML = html;
 }
 
+/* ---------- a unit by its state alone: a rule, or a unit whose code is not drawn ---------- */
+async function pageUnit(view, r, kind, word) {
+  const u = unitsRun().find(u => u.name === kind + ':' + r.arg);
+  if (!u) return pageMissing(view, r, null, word);
+  document.title = `${shortName(r.arg)} · Vejas`;
+  const st = unitState(u);
+  const code = await getJSON('/file?path=' + enc(u.file)).catch(() => null);
+  view.innerHTML = `<div class="head"><h1>${esc(shortName(r.arg))}</h1>${stateHtml(st)}<span class="tag">${word}</span></div>
+    <p class="lede">It is the file <code>${esc(baseName(u.file))}</code>.</p>${errorHtml(st)}${waitHtml(st)}
+    ${code ? `<details class="more"><summary>The code</summary><pre class="json">${esc(code.content)}</pre></details>` : ''}`;
+}
+const pageRule = (view, r) => pageUnit(view, r, 'detect', 'rule');
+
 /* ---------- connectors ---------- */
 function connectorDir(c) {
   if ((c.subjects_out || []).length) return `publishes on ${patternsHtml(c.subjects_out, 'in')}`;
@@ -1899,7 +1986,7 @@ async function pageConnectors(view) {
 }
 async function pageConnector(view, r, hooks) {
   const c = (S.graph.connectors || []).find(x => x.name === r.arg);
-  if (!c) return pageMissing(view, r, null, 'connector');
+  if (!c) return pageUnit(view, r, 'connector', 'connector');
   document.title = `${c.name} · Vejas`;
   const file = conFile(c.name);
   await loadEvents(r);
@@ -1925,7 +2012,6 @@ async function pageConnector(view, r, hooks) {
     <div class="actions"><button class="btn" type="button" data-act="open-code">${icon('code')}Open the code</button></div></div>
     <p class="lede">It uses the driver <code>${esc(c.driver)}</code>${dir ? ` and ${dir}` : ''}.${ties}${evs.length ? ` Latest event at <b class="num">${clock(Math.max(...evs.map(e => e.ts || 0)))}</b>.` : ''}</p>`;
   html += errorHtml(st) + waitHtml(st);
-  if (st.since) html += `<p class="note">The last error it met since it started: ${esc(trunc(st.since, 300))}</p>`;
   html += valuesSections(ctx, {});
   if (!Object.keys(ctx.entries).length) html += `<section class="section"><h2>Settings</h2><p>It has no setting.</p></section>`;
   const refs = c.secret_refs || [];
@@ -2525,7 +2611,7 @@ async function pageNew(view, r) {
   });
 }
 
-const PAGES = {map: pageMap, flow: pageFlow, service: pageService, services: pageServices, connector: pageConnector,
+const PAGES = {map: pageMap, flow: pageFlow, rule: pageRule, service: pageService, services: pageServices, connector: pageConnector,
                connectors: pageConnectors, activity: pageActivity, review: pageReview, secrets: pageSecrets, new: pageNew};
 
 /* ---------- one listener for every action ---------- */
@@ -2626,7 +2712,7 @@ async function pollEvictions() {
   } catch {}
 }
 async function pollTopo() {
-  try { S.topo = await getJSON('/topology'); renderRail(); } catch {}
+  try { S.topo = await getJSON('/topology'); renderRail(); markMap(); } catch {}
 }
 
 (async function start() {
