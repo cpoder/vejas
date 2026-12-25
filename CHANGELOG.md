@@ -230,11 +230,15 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   (`A -> B or C` is `A -> (B or C)`; a `where` takes a following `and`
   unless its step ends with its alias). `e2e/detect/run.sh` D10 checks
   them on the bus.
+- **Detect units run `join()`**, `left_join()`, `right_join()` and
+  `full_join()`: events of several types paired by key within a window, with
+  `lag:` for a source that runs behind. What a join holds is in the unit's
+  snapshot.
 
 ### Changed — detects, from the Varpulis engine (varpulis #343, #345)
 
-The Varpulis engine moves from 534fc96 to c7d2344. A detect that loaded
-still loads. Some judge their events otherwise, as below. The detects of
+The Varpulis engine moves from 534fc96 to c7d2344. With this move alone, a
+detect that loaded still loads. Some judge their events otherwise, as below. The detects of
 the demo, of the book and of the e2e suites give the results they gave.
 
 - **A sequence no longer takes a step stamped before its run's latest
@@ -568,6 +572,10 @@ the demo, of the book and of the e2e suites give the results they gave.
   --transform-source='partner.>' --transform-destination='vx.partner.>' -f`.
   A CI that checks a deployment with
   another root sets `VEJAS_SUBJECT_ROOT` for `vjs-check` and `vpl-check`.
+- **A detect's `.to()` may compute its topic from the event**,
+  `.to(Bus, topic: queue)`. It is published when it is a subject under the
+  root. An alert whose topic is not is, alone, a dead letter with the reason,
+  which a replay does not publish; the other alerts go out.
 - `vjs-check` and the unit's log warn of an `emit` that the flow's own
   `source` matches.
 - **Breaking: VejasScript refuses what it would read in part.** A flow, a
@@ -967,6 +975,16 @@ the demo, of the book and of the e2e suites give the results they gave.
   that the one before took: run `vejas-runtime vpl-check` on each detect
   before upgrading. It counts eight new kinds of loss, which the detects page
   lists with the others.
+- **Breaking: the Varpulis engine moves to 59a5104d: a duration and a date
+  leave a detect as milliseconds.** In an alert's payload a duration is its
+  number of milliseconds, where it was nanoseconds, and a date is its
+  milliseconds since 1970: whatever reads one has to change, a division by
+  1,000,000 first of all. In a rule, a number or a text beside a duration or
+  a date is read as one, and a few such operations are refused at load
+  (E062). A new loss kind, `late_runs_cut`.
+- **A detect unit whose file is refused at load is stopped until the file has
+  other text**, with the status `failed` and the refusal in its `last_error`.
+  It is not started again meanwhile, and keeps its snapshot.
 - **Breaking: a detect unit with state asks the bus where it stands**
   (ADR-0020, amendment of 2026-12-24), at each start and once its connection
   to the bus was replaced: what the stream holds, the message the unit stands

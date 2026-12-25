@@ -855,9 +855,15 @@ kill -9 "$RT_PID"; wait "$RT_PID" 2>/dev/null; RT_PID=""
 sleep 2.5   # the lease of the one killed ages out
 SNAP_SECS=600 start_rt
 sleep 5
-[ "$(stray)" = "$(cat "$WORK/stray.txt")" ] && [ "$(grep -c '^{' "$WORK/routed.txt")" -eq 4 ] \
-  && ok "after a kill -9: the same letters, one each, and no second copy of an alert" \
-  || bad "after kill -9: $(grep -c '^{' "$WORK/routed.txt") alerts, $(stray | wc -l) letters"
+# what the stream holds: a second publish of an alert is dropped there, though a
+# subscriber of the subject hears it
+kept() {
+  "$NATS" -s "$URL" stream subjects TTEST 'vxt.rt.out.>' --json 2>/dev/null \
+    | python3 -c 'import json, sys; print(sum(json.load(sys.stdin).values()))'
+}
+[ "$(stray)" = "$(cat "$WORK/stray.txt")" ] && [ "$(kept)" = 4 ] \
+  && ok "after a kill -9: the same letters, one each, and one copy of each alert on the stream" \
+  || bad "after kill -9: $(kept) alerts on the stream, $(stray | wc -l) letters"
 kill "$SUB_PID" 2>/dev/null
 replay=$(curl -s -X POST "http://127.0.0.1:$HTTP_P/dlq/replay" -d '{"unit":"detect:triage"}')
 printf '%s' "$replay" | python3 -c '
