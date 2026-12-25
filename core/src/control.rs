@@ -185,17 +185,21 @@ fn run(registry: &Registry, root: &std::path::Path, req: &Value, reload: Reload)
             let n = payload["units"].as_array().map(|a| a.len()).unwrap_or(0);
             done(payload, format!("{n} units"))
         }
-        "events" => {
-            let unit = args["unit"].as_str();
-            let n = args["n"].as_u64().unwrap_or(20) as usize;
-            let mut v: Value =
-                serde_json::from_str(&crate::events_json(unit)).unwrap_or(json!({"events": []}));
-            if let Some(list) = v["events"].as_array_mut() {
-                list.truncate(n);
+        // as `/events`: no message before every secret had an answer
+        "events" => match crate::secrets::withheld(false) {
+            Some(why) => fail(why),
+            None => {
+                let unit = args["unit"].as_str();
+                let n = args["n"].as_u64().unwrap_or(20) as usize;
+                let mut v: Value =
+                    serde_json::from_str(&crate::events_json(unit)).unwrap_or(json!({"events": []}));
+                if let Some(list) = v["events"].as_array_mut() {
+                    list.truncate(n);
+                }
+                let n = v["events"].as_array().map(|a| a.len()).unwrap_or(0);
+                done(v, format!("{n} events"))
             }
-            let n = v["events"].as_array().map(|a| a.len()).unwrap_or(0);
-            done(v, format!("{n} events"))
-        }
+        },
         "probe" => match args["file"].as_str() {
             Some(file) => {
                 let verdict = crate::as_shown(crate::probe_connector(root, file));

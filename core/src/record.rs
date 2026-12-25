@@ -6253,6 +6253,8 @@ mod tests {
         for (written, value) in [(r"ab\/cd-Xq9", "ab/cd-Xq9"), (r"ab\u002Bcd-Xq9", "ab+cd-Xq9"), ("ab&#x35;cd-Xq9", "ab5cd-Xq9")] {
             assert_eq!(text(&format!("LIKE '%4{written}'"), &[value], false), "LIKE '%4<secret>'", "{written}");
         }
+        // a form's `%XX` and `&` are one kind of escapes: read once
+        assert_eq!(readings(b"a=%2F&b=%41").len(), 1);
         // too little of it to be looked for
         assert!(forms("%41%42%43").is_empty());
         // what a value reads as is plain by its own characters
