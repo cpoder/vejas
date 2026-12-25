@@ -989,9 +989,9 @@ pub fn event_reads(prog: &Program) -> Vec<String> {
     if stmts_read_whole_event(&prog.stmts) {
         return vec!["event".to_string()];
     }
-    let own: HashSet<String> = prog.surface.iter().map(|e| e.name.clone()).collect();
+    let mut own: HashSet<String> = prog.surface.iter().map(|e| e.name.clone()).collect();
     let mut reads = Names::default();
-    reads_of_stmts(&prog.stmts, &own, &mut reads);
+    reads_of_stmts(&prog.stmts, &mut own, &mut reads);
     let mut top = Names::default();
     for r in &reads.list {
         top.add(r.split('.').next().unwrap_or(r));
@@ -1116,7 +1116,7 @@ fn reads_in_order(stmts: &[Stmt], set: &mut Set, makes: &HashMap<&str, Vec<&str>
     }
 }
 
-fn reads_of_stmts(stmts: &[Stmt], own: &HashSet<String>, out: &mut Names) {
+fn reads_of_stmts(stmts: &[Stmt], own: &mut HashSet<String>, out: &mut Names) {
     for s in stmts {
         match s {
             Stmt::Assign(_, e) => collect_reads(e, own, out),
@@ -1147,13 +1147,11 @@ fn reads_of_stmts(stmts: &[Stmt], own: &HashSet<String>, out: &mut Names) {
             Stmt::InvokeMerge(_, args) => args.iter().for_each(|(_, v)| collect_reads(v, own, out)),
             Stmt::Try(body, name, handler) => {
                 reads_of_stmts(body, own, out);
-                match name.as_ref().filter(|n| !own.contains(n.as_str())) {
-                    Some(name) => {
-                        let mut own = own.clone();
-                        own.insert(name.clone());
-                        reads_of_stmts(handler, &own, out);
-                    }
-                    None => reads_of_stmts(handler, own, out),
+                // the catch's name is the flow's in the catch alone
+                let added = name.as_ref().filter(|n| own.insert(n.to_string()));
+                reads_of_stmts(handler, own, out);
+                if let Some(name) = added {
+                    own.remove(name);
                 }
             }
         }
@@ -1312,7 +1310,7 @@ pub fn flow_shape(prog: &Program, src: &str, services: &[(String, Vec<String>)])
                 builds.list.retain(|n| n != var);
                 let mut read = Names::default();
                 collect_reads(iter, &HashSet::new(), &mut read);
-                reads_of_stmts(body, &HashSet::from([var.clone()]), &mut read);
+                reads_of_stmts(body, &mut HashSet::from([var.clone()]), &mut read);
                 let (used, literals) = split(read);
                 steps.push(json!({"kind": "each", "line": line, "var": var, "over": render_atom(iter),
                                   "builds": builds.list, "code": text, "uses": used.list, "literals": literals.list}));
