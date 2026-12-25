@@ -1597,7 +1597,8 @@ the demo, of the book and of the e2e suites give the results they gave.
   again from the stream's first message, so what the stream still holds is
   read again, and a sink sends again what it sent.
 - **A project under a folder named `packages/`** is read as any other: the
-  package of a file is what its path from the project's root says.
+  package of a file is what its path from the project's root says. For the
+  command line it sets `VEJAS_ROOT`.
 - **A relative `VEJAS_ROOT`** such as `./my-root` works from the panel and the
   API: each path the runtime shows is one it takes back.
 - **The first file of a new folder** is written by `/file/set` and

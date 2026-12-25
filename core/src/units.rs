@@ -491,46 +491,69 @@ pub(crate) fn clean_root(root: &str) -> PathBuf {
     root
 }
 
-/// The project a script is in: [`vejas_root`] when it lies in it as a unit's
-/// file does; else the folder that holds its `flows/` or `services/`, or the
-/// `packages/` its package is in; else [`vejas_root`].
+/// The project a script is in, [`vejas_root`] when nothing says.
 pub(crate) fn project_of(path: &Path) -> PathBuf {
-    let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let set = env::var("VEJAS_ROOT").is_ok_and(|root| !root.is_empty());
+    project_in(set.then(vejas_root).as_deref(), path).unwrap_or_else(vejas_root)
+}
+
+/// The project a script is in, for the root that is set: that root when the
+/// script lies in it as a unit's file does, else the folder that holds its
+/// `flows/` or `services/`, or the `packages/` its package is in. The path is
+/// read as it is written first, as the runtime reads the files of its root,
+/// then with its links followed.
+pub(crate) fn project_in(root: Option<&Path>, path: &Path) -> Option<PathBuf> {
+    let followed = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    // after a link, `..` leads elsewhere than its text says
+    let written = match holds_parent(path) {
+        false => std::path::absolute(path).unwrap_or_else(|_| followed.clone()),
+        true => followed.clone(),
+    };
     // a root may itself be in a folder named `packages`
-    if let Ok(root) = vejas_root().canonicalize() {
-        let in_root = |dir| path.strip_prefix(&root).is_ok_and(|inner| in_unit_dir(inner, dir));
-        if in_root("flows") || in_root("services") {
-            return root;
+    if let Some(root) = root {
+        let holds = |root: &PathBuf, path: &Path| {
+            path.strip_prefix(root).is_ok_and(|inner| in_unit_dir(inner, "flows") || in_unit_dir(inner, "services"))
+        };
+        let as_written = std::path::absolute(root).ok().filter(|root| holds(root, &written));
+        if let Some(root) = as_written.or_else(|| root.canonicalize().ok().filter(|root| holds(root, &followed))) {
+            return Some(root);
         }
     }
+    holder_of(&written).or_else(|| holder_of(&followed))
+}
+
+/// The project the names in a path give.
+fn holder_of(path: &Path) -> Option<PathBuf> {
     let scripts = path
         .ancestors()
         .skip(1)
         .find(|dir| matches!(dir.file_name().and_then(|n| n.to_str()), Some("flows" | "services")));
-    match scripts.and_then(Path::parent) {
-        Some(holder) => match holder.parent() {
-            Some(packages) if packages.file_name().is_some_and(|n| n == "packages") => {
-                packages.parent().unwrap_or(holder).to_path_buf()
-            }
-            _ => holder.to_path_buf(),
-        },
-        None => vejas_root(),
-    }
+    scripts.and_then(Path::parent).map(|holder| match holder.parent() {
+        Some(packages) if packages.file_name().is_some_and(|n| n == "packages") => {
+            packages.parent().unwrap_or(holder).to_path_buf()
+        }
+        _ => holder.to_path_buf(),
+    })
+}
+
+fn holds_parent(path: &Path) -> bool {
+    path.components().any(|part| part == Component::ParentDir)
 }
 
 /// The package of a file of the project at `root`: `<pkg>` when its path from
 /// the root is `packages/<pkg>/…`, else `default`. A relative path that is not
-/// written under the root is read as one from it.
+/// found under the root is read as one from it.
 pub(crate) fn pkg_of_path(root: &Path, path: &Path) -> String {
-    let resolved;
-    let inner = match path.strip_prefix(root) {
-        Ok(inner) => inner,
-        Err(_) => {
-            let under = path.canonicalize().ok().zip(root.canonicalize().ok());
-            resolved = under.and_then(|(path, root)| path.strip_prefix(root).ok().map(Path::to_path_buf));
-            resolved.as_deref().unwrap_or(path)
-        }
+    let under = |root: &Path, path: &Path| {
+        path.strip_prefix(root).ok().filter(|inner| !holds_parent(inner)).map(Path::to_path_buf)
     };
+    let inner = under(root, path)
+        .or_else(|| under(&std::path::absolute(root).ok()?, &std::path::absolute(path).ok()?))
+        .or_else(|| {
+            let follow = path.is_absolute() || holds_parent(path);
+            follow.then(|| under(&root.canonicalize().ok()?, &path.canonicalize().ok()?)).flatten()
+        });
+    let inner = inner.as_deref().unwrap_or(path);
     package_in(inner).map_or_else(|| "default".to_string(), |pkg| pkg.to_string_lossy().into_owned())
 }
 
