@@ -236,6 +236,8 @@ VEJAS_AMQP_QUEUE=orders
 VEJAS_AMQP_SUBJECT=vx.amqp.orders.in
 ```
 
+The queue is its owner's: the source reads it as it is and makes none.
+
 Unlike the brokers CI cannot host, these recipes are certified **against a
 real RabbitMQ container on every CI run** — the message goes through the
 actual broker and back.
