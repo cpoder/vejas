@@ -38,12 +38,16 @@ nothing says so.
 
 A whole version approved in the proposal queue is no step of a rollback: it
 is a change of its own. To undo it, approve the version before it, or edit
-the file. A rollback after it takes back the promotes of the literal, the
-newest first.
+the file.
 
 A step that is undone already, its value of before being what the flow holds,
 is passed over, and the one before it is taken back. A rollback reads the
 last 500 audit records of the flow, and says so when it finds nothing in them.
+
+A rollback puts back no value recorded before a later write of the whole
+file (the file editor, `vejas_write_flow`, a provisioning, an approved
+version): it says which write came since, and when. The changes of the literal
+made after that write are rolled back as usual.
 
 A rollback writes what a promote writes: the file, or a version in a cluster
 and where the flow runs one. When the version has nothing else of its own,
@@ -60,6 +64,20 @@ The audit record goes through the masks: a value that reads as a credential
 is not kept in it, and a rollback to such a value writes nothing and asks you
 to set it by hand. The record names in `masked` which of `before` and `after`
 were not kept.
+
+## What is checked, and when
+
+A change is checked as the file it makes would load: its invokes against the
+services, what its emits set against the sinks, a connector's settings. A
+change that would not load is not written. A proposal is checked when it is
+made and again when it is approved; an approval that the check refuses leaves
+the proposal pending, with the reason beside it, for another try.
+
+While the instances of a cluster run different files, as during a deploy, an
+instance whose file is not the one a proposal was made on writes nothing of
+it: its list shows the proposal pending with that as its reason, and an
+approval there is refused (409). Approve it on an instance that has the file.
+When no instance has it any more, reject it and propose again.
 
 ## Bigger changes: time-travel and canary
 

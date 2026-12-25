@@ -43,7 +43,10 @@
 #     writes a version; in a cluster, the version shown, against the version
 #     the flow runs;
 #   - a change too big to read and a version that does not parse are refused
-#     when submitted.
+#     when submitted;
+#   - outside governed mode: each door that writes a file or a secret leaves
+#     its record in the audit, /file/set writes over what was read, refuses
+#     what would not load, and a rollback says which write came since.
 #   e2e/approval-shows-change.sh      (needs nats-server, the nats CLI and node)
 #   BIN=path/to/vejas-runtime e2e/approval-shows-change.sh
 set -uo pipefail
@@ -134,7 +137,8 @@ PORT=$(free_port); H="http://127.0.0.1:$PORT"
 start(){
   local cluster=(-u VEJAS_CLUSTER)
   [ "${CLUSTER:-}" = 1 ] && cluster=(VEJAS_CLUSTER=1 VEJAS_INSTANCE=a)
-  env "${cluster[@]}" NATS_URL="$NATS" VEJAS_ROOT="$R" VEJAS_REQUIRE_APPROVAL=1 VEJAS_TOKEN="$OPER" \
+  env "${cluster[@]}" NATS_URL="$NATS" VEJAS_ROOT="$R" VEJAS_REQUIRE_APPROVAL="${GOVERNED:-1}" VEJAS_TOKEN="$OPER" \
+    VEJAS_SECRETS_FILE="$S/secrets.json" \
     VEJAS_APPROVAL_TOKEN="$HUMAN" VEJAS_AGENT_TOKEN="$AGENT" VEJAS_AGENT_RATE=10000 \
     VEJAS_HTTP_ADDR="127.0.0.1:$PORT" "$BIN" >> "$S/rt.log" 2>&1 & RT=$!
   for _ in $(seq 300); do
@@ -756,6 +760,25 @@ else
   ko "approving answered $C: $(head -c 200 "$S/body"); the version holds $(overlay flow:over | tr '\n' '|'); the file $(cmp -s "$R/flows/over.vjs" "$S/over.file" && echo stays || echo changed)"
 fi
 
+echo "── an approval of a change that would not load leaves the proposal pending, with why"
+sed 's/{level: LEVEL}/{level: LEVEL}, {key: "k"}/' "$R/flows/over.vjs" > "$S/over.keyed"
+cp "$R/flows/over.vjs" "$S/over.before"
+ID=$(id_of "$(mcp vejas_propose "$(version flows/over.vjs "$S/over.keyed")")")
+fetch "$ID" > /dev/null
+SHA=$(sha_of "$S/p.json")
+mkdir -p "$R/connectors"
+printf '# connector: asc_late\ndriver "http-out"\nURL = "http://127.0.0.1:1/in"\nSUBJECT = "vx.over.out"\n' > "$R/connectors/asc_late.vjs"
+sleep 2 # the sinks of a project are read once a second at most
+C=$(approve "$ID" "{\"diff_sha256\":\"$SHA\"}")
+[ "$C" = 422 ] && grep -q 'sets the key' "$S/body" && cmp -s "$R/flows/over.vjs" "$S/over.before" \
+  && ok "refused ($C) with the check's text, nothing written" || ko "approving what would not load: $C $(head -c 200 "$S/body")"
+[ "$(fetch "$ID")" = pending ] && grep -q 'sets the key' "$S/p.json" && ok "pending, with the reason beside it" \
+  || ko "the proposal is $(fetch "$ID"): $(head -c 300 "$S/p.json")"
+rm "$R/connectors/asc_late.vjs"
+sleep 2
+C=$(approve "$ID" "{\"diff_sha256\":\"$SHA\"}")
+[ "$C" = 200 ] && ok "approved once it loads" || ko "the second try: $C $(head -c 200 "$S/body")"
+
 echo "── in a cluster: the change against the version the flow runs, and approving writes the version shown"
 kill $RT 2>/dev/null; wait $RT 2>/dev/null
 PORT=$(free_port); H="http://127.0.0.1:$PORT"
@@ -783,6 +806,84 @@ print(",".join("".join(x or "" for x in l[1]) for l in lines if l[0] == "-"))' "
 C=$(approve "$ID" "{\"diff_sha256\":\"$(sha_of "$S/p.json")\"}")
 [ "$C" = 200 ] && overlay flow:route | matches -x 'LEVEL = 9' && ok "approving it writes that version ($C)" \
   || ko "the second approval answered $C: $(head -c 200 "$S/body"); the version holds $(overlay flow:route | grep '^LEVEL')"
+
+echo "── in a cluster, an instance whose file is not the one of a proposal writes nothing of it"
+ID=$(propose_level 10)
+SHA=$(sha_of "$S/p.json")
+cp "$R/flows/route.vjs" "$S/route.here"
+echo '# deployed elsewhere' >> "$R/flows/route.vjs"
+[ "$(fetch "$ID")" = pending ] && grep -q 'not the one this change was made on' "$S/p.json" \
+  && ok "listed as pending, with why" || ko "listed on another file: $(fetch "$ID") $(head -c 300 "$S/p.json")"
+C=$(approve "$ID" "{\"diff_sha256\":\"$SHA\"}")
+[ "$C" = 409 ] && grep -q 'not the one this change was made on' "$S/body" && ok "approving there is refused ($C)" \
+  || ko "approving on another file: $C $(head -c 200 "$S/body")"
+cp "$S/route.here" "$R/flows/route.vjs"
+[ "$(fetch "$ID")" = pending ] && ok "nothing expired" || ko "the proposal is $(fetch "$ID")"
+
+echo "── outside governed mode: each door that writes checks first, and leaves a record in the audit"
+kill $RT 2>/dev/null; wait $RT 2>/dev/null
+PORT=$(free_port); H="http://127.0.0.1:$PORT"
+mkdir -p "$R/connectors" "$R/templates/shop/flows"
+printf '# connector: asc_out\ndriver "http-out"\nURL = "http://127.0.0.1:1/in"\nSUBJECT = "vx.over.out"\n' > "$R/connectors/asc_out.vjs"
+printf '# flow: hi\nsource "vx.${tenant_slug}.in"\nemit "vx.${tenant_slug}.out", {at: 1}\n' > "$R/templates/shop/flows/hi.vjs"
+GOVERNED=0 start
+AS=(-H "Authorization: Bearer $OPER" -H "X-Vejas-Actor: alice")
+post(){ curl -s -o "$S/body" -w "%{http_code}" -X POST "${J[@]}" "${AS[@]}" -d "$2" "$H$1"; }
+body(){ python3 -c 'import json, sys; print(json.dumps(dict(zip(sys.argv[1::2], sys.argv[2::2]))))' "$@"; }
+# the last record of a kind about a file or a secret: its actor, then whether it says the text's SHA-256
+record(){
+  audit | python3 -c 'import hashlib, json, sys
+kind, what, text = sys.argv[1:4]
+found = [r for r in map(json.loads, sys.stdin) if r.get("kind") == kind and what in (r.get("file"), r.get("name"))]
+if not found:
+    sys.exit("no record")
+r = found[-1]
+if kind == "secret-set":
+    print(r["actor"], "name alone" if set(r) == {"ts", "actor", "kind", "name"} else sorted(r))
+else:
+    whole = r["sha256_after"] == hashlib.sha256(text.encode()).hexdigest() and r["bytes"] == len(text.encode())
+    print(r["actor"], "hash and size" if whole and text not in json.dumps(r) else r)' "$1" "$2" "$3"
+}
+row(){ # what, the answer's status, the kind, the file or name, the text, the record wanted
+  local got
+  got=$(record "$3" "$4" "$5" 2>&1)
+  [ "$2" = 200 ] && [ "$got" = "$6" ] && ok "$1: $3 of $4, by ${6%% *}" || ko "$1: $2 $(head -c 200 "$S/body"); the audit: $got"
+}
+ONE=$'source "vx.over.in"\nLEVEL = 1\nemit "vx.over.out", {level: LEVEL}\n'
+TWO=$'source "vx.over.in"\nLEVEL = 1\n# as written whole\nemit "vx.over.out", {level: LEVEL}\n'
+printf '%s' "$ONE" > "$R/flows/over.vjs"
+C=$(post /surface/set '{"file": "flows/over.vjs", "name": "LEVEL", "value": 2}')
+[ "$C" = 200 ] || ko "the promote before the whole write: $C $(head -c 200 "$S/body")"
+READ=$(curl -s "$H/file?path=flows/over.vjs" | python3 -c 'import json, sys; print(json.load(sys.stdin)["hash"])')
+C=$(post /file/set "$(body path flows/over.vjs content "$TWO" baseline "$READ")")
+row "POST /file/set over what was read" "$C" file-written flows/over.vjs "$TWO" "alice hash and size"
+C=$(post /file/set "$(body path flows/over.vjs content "$ONE" baseline "$READ")")
+[ "$C" = 409 ] && grep -q 'changed since it was read' "$S/body" && [ "$(cat "$R/flows/over.vjs")" = "${TWO%$'\n'}" ] \
+  && ok "over what has changed since: 409, nothing written" || ko "a stale baseline: $C $(head -c 200 "$S/body")"
+C=$(post /surface/rollback '{"file": "flows/over.vjs", "name": "LEVEL"}')
+[ "$C" = 422 ] && grep -q 'alice wrote the whole file since' "$S/body" \
+  && ok "a rollback says which write came since" || ko "a rollback after a whole write: $C $(head -c 200 "$S/body")"
+C=$(post /file/set "$(body path flows/over.vjs content "${ONE/'{level: LEVEL}'/'{level: LEVEL}, {key: "k"}'}")")
+[ "$C" = 422 ] && grep -q 'sets the key' "$S/body" && [ "$(cat "$R/flows/over.vjs")" = "${TWO%$'\n'}" ] \
+  && ok "what its sink cannot carry is refused, and not written" || ko "a flow its sink cannot carry: $C $(head -c 200 "$S/body")"
+C=$(post /file/set "$(body path flows/over.vjs contents x)")
+[ "$C" = 422 ] && grep -q '`contents` is not a field here' "$S/body" && ok "an unknown field is refused by name" \
+  || ko "an unknown field: $C $(head -c 200 "$S/body")"
+C=$(post /fixture/set "$(body file flows/over.vjs content '{"a": 1}')")
+row "POST /fixture/set" "$C" fixture-written flows/fixtures/over.json '{"a": 1}' "alice hash and size"
+C=$(post /secrets/set '{"ref": "crm/token", "value": "made-up-value-1"}')
+row "POST /secrets/set" "$C" secret-set crm/token - "alice name alone"
+C=$(post /provision '{"template": "shop", "tenant_slug": "acme"}')
+row "POST /provision" "$C" provisioned packages/acme/flows/hi.vjs "$(sed 's/${tenant_slug}/acme/g' "$R/templates/shop/flows/hi.vjs")"$'\n' "alice hash and size"
+grep -q '"started":\["flow:acme:hi"\]' "$S/body" && grep -q '"refused":\[\]' "$S/body" \
+  && ok "it says which of its units started" || ko "the provisioning answered $(head -c 300 "$S/body")"
+OUT=$(mcp vejas_write_flow "$(body path flows/over.vjs content "$ONE")")
+row "vejas_write_flow" "$([ "${OUT%% *}" = OK ] && echo 200)" file-written flows/over.vjs "$ONE" "mcp hash and size"
+OUT=$(mcp vejas_set_secret '{"ref": "crm/other", "value": "made-up-value-2"}')
+row "vejas_set_secret" "$([ "${OUT%% *}" = OK ] && echo 200)" secret-set crm/other - "mcp name alone"
+OUT=$(mcp vejas_provision '{"template": "shop", "tenant_slug": "globex"}')
+row "vejas_provision" "$([ "${OUT%% *}" = OK ] && echo 200)" provisioned packages/globex/flows/hi.vjs "$(sed 's/${tenant_slug}/globex/g' "$R/templates/shop/flows/hi.vjs")"$'\n' "mcp hash and size"
+audit | matches 'made-up-value' && ko "the audit holds a secret's value" || ok "the audit holds no secret's value"
 
 [ $fail -eq 0 ] && echo "AN APPROVAL WRITES THE CHANGE SHOWN" || echo "APPROVAL SCREEN REGRESSION — do not ship"
 exit $fail

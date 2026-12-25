@@ -781,7 +781,7 @@ function proposalCard(p) {
   return `<div class="it prop" data-key="p-${esc(p.id)}"><span class="gone-as"></span>
       <div>${what}</div>
       <div class="muted">Proposal <code>${esc(p.id)}</code> by <code>${esc(p.author || '?')}</code>, ${ago(p.created_at)} ago${lines ? ` · ${plural(count('+'), 'line')} added, ${count('-')} removed` : ''}</div>
-      ${change}${evidenceBlock(p)}
+      ${p.reason ? `<p class="noev">${icon('alert')}${esc(p.reason)}</p>` : ''}${change}${evidenceBlock(p)}
       <div class="acts"><button class="btn small primary" type="button" data-act="approve-ask" data-id="${esc(p.id)}" data-sha="${esc(sha)}" data-file="${esc(pl.file || '')}" data-kind="${esc(p.kind)}" data-added="${count('+')}" data-removed="${count('-')}"${intact ? '' : ' disabled'}>Approve…</button><button class="btn small quiet" type="button" data-act="decide" data-id="${esc(p.id)}" data-do="reject">Reject</button></div></div>`;
 }
 // A decision takes a deliberate click (ADR-0024): never the second click of a

@@ -246,18 +246,55 @@ pub(crate) fn proposed_source(kind: &str, payload: &Value, before: &str) -> Resu
     match kind {
         "version" => {
             let candidate = payload["candidate"].as_str().ok_or("payload.candidate required")?;
-            let prog = vjs::parse(candidate).map_err(|e| format!("the candidate does not parse: {e}"))?;
-            crate::connectors::manifest::check(&prog)?;
+            vjs::parse(candidate).map_err(|e| format!("the candidate does not parse: {e}"))?;
             Ok(candidate.to_string())
         }
         "set_literal" => {
             let edit = edit_of(payload, SET_FIELDS)?;
-            let after = vjs::set_literal(before, edit.name, edit.key, edit.value)?;
-            crate::connectors::manifest::check_edit(before, &after, edit.name)?;
-            Ok(after)
+            Ok(vjs::set_literal(before, edit.name, edit.key, edit.value)?)
         }
         other => Err(format!("unknown proposal kind {other:?}")),
     }
+}
+
+/// Why the file a proposal's change makes would not load (`checked`): asked
+/// at the proposal, and again at the approval, before the write.
+pub(crate) fn change_checked(root: &Path, path: &Path, payload: &Value, before: &str, after: &str) -> Result<(), String> {
+    // a literal set, or a whole candidate
+    match payload["name"].as_str() {
+        Some(name) => checked_edit(root, path, before, after, name),
+        None => checked(root, path, after).map(drop),
+    }
+}
+
+/// What an approval answers, and a listing shows, of a proposal whose file is
+/// not the one here while the instances of a cluster may differ.
+pub(crate) const ELSEWHERE: &str = "the file here is not the one this change was made on";
+
+/// Whether the proposal was made on another file than the one here, while the
+/// instances of a cluster may differ, as during a deploy: this one then neither
+/// expires nor applies it. A record that does not name its file is taken as
+/// made on another one when its source `moved`.
+fn made_elsewhere(root: &Path, record: &Value, clustered: bool, moved: bool) -> bool {
+    if !clustered {
+        return false;
+    }
+    let Some(made_on) = record["file_hash"].as_str() else { return moved };
+    let here = record["payload"]["file"].as_str().and_then(|file| guard_path(root, file));
+    here.and_then(|path| fs::read_to_string(path).ok()).is_none_or(|src| file_hash(&src) != made_on)
+}
+
+/// An approval of a change that would not load: the proposal stays pending,
+/// with the reason beside it, for another try.
+fn left_open(store: &bus::Kv, read: &proposals::Stored, why: &str) -> Refused {
+    let mut fields = serde_json::Map::new();
+    fields.insert("reason".into(), proposals::note(why));
+    // its wait is counted from its submission still, whatever writes it since
+    fields.insert("submitted_at".into(), json!(read.created_at()));
+    if let Err(e) = proposals::transition_as(store, read, "pending", fields, &proposals::write_id()) {
+        eprintln!("[vejas] proposal {}: why it was not applied is not kept beside it: {e}", read.id());
+    }
+    Refused(422, format!("{why}\nnothing was written, and the proposal stays pending"))
 }
 
 /// Announce a proposal's transition on the bus, so that a notification flow
@@ -302,11 +339,12 @@ pub(crate) fn submit_proposal(
     // reads before approving it, refused when it is too big to read
     let target = proposal_target(&js, root, &file, clustered)?;
     let after = proposed_source(kind, &payload, &target.before)?;
+    change_checked(root, &target.path, &payload, &target.before, &after)?;
     let change = review::of(kind, &file, &target.before, &after)?.json(kind, &file);
     let store = proposals::open_store(&js).ok_or("proposal store unavailable")?;
     let fields = json!({
         "kind": kind, "payload": payload, "author": author, "baseline": target.baseline,
-        "evidence": evidence, "change": change,
+        "evidence": evidence, "change": change, "file_hash": file_hash(&target.file_src),
     });
     let fields = fields.as_object().cloned().unwrap_or_default();
     let rec = proposals::submit(&store, &proposals::bounds(), fields, now_secs())?;
@@ -330,7 +368,10 @@ pub(crate) fn reconcile_and_list(root: &Path) -> Result<Vec<Value>, String> {
 /// and announced, when:
 /// - its kind is not one this release knows (ADR-0045 point 8);
 /// - it waited past its wait, half the age the bucket keeps it;
-/// - for a change, `set_literal` or `version`: the rules refuse its file now,
+/// - for a change, `set_literal` or `version`, unless it was made on another
+///   file than the one here while the instances of a cluster may differ
+///   (`made_elsewhere`, shown pending with that as its reason): the rules
+///   refuse its file now,
 ///   the source it was made against moved (a deploy or another promote), or
 ///   it carries no change shown. These are checked under its file's lock,
 ///   the record read again under it: a decision on its file runs to its end
@@ -374,11 +415,19 @@ pub(crate) fn reconcile(
         let why = json!({"waited_secs": now.saturating_sub(read.created_at()), "ttl_secs": bounds.ttl_secs()});
         return expire(&read, &waited(bounds), why);
     }
-    if let Err(why) = proposal_refusal(root, &kind, &read.record["payload"], cluster::clustered()) {
+    let clustered = cluster::clustered();
+    let current = effective_source_hash(js, root, &file).unwrap_or_default();
+    let moved = !current.is_empty() && current != read.record["baseline"].as_str().unwrap_or("");
+    // a listing writes nothing of it: only an approval decides
+    if made_elsewhere(root, &read.record, clustered, moved) {
+        let mut record = read.record.clone();
+        record["reason"] = json!(format!("{ELSEWHERE}: only an approval decides"));
+        return record;
+    }
+    if let Err(why) = proposal_refusal(root, &kind, &read.record["payload"], clustered) {
         return expire(&read, &why, json!({"refused": why}));
     }
-    let current = effective_source_hash(js, root, &file).unwrap_or_default();
-    if !current.is_empty() && current != read.record["baseline"].as_str().unwrap_or("") {
+    if moved {
         let why = json!({"baseline_was": read.record["baseline"], "baseline_now": current});
         return expire(&read, BASELINE_MOVED, why);
     }
@@ -719,6 +768,10 @@ pub(crate) fn apply_approved(
             None => json!({"ok": true, "file": file, "written": true}),
         }
     };
+    // an approved version writes the file whole, as a rollback then knows
+    if literal.is_none() {
+        record_write(root, VERSION_APPLIED, &target.path, actor, Some(&target.before), after);
+    }
     if let Some((name, key, before)) = literal {
         let parent = versioned.then(|| versions::hash_content(&target.file_src));
         let pair = paired(after, name, key.as_str());
@@ -820,6 +873,10 @@ pub(crate) fn decide_proposal(
     // the rules as they stand: a proposal queued before one changed expires
     let kind = read.kind().to_string();
     let clustered = cluster::clustered();
+    let elsewhere = || Refused(409, format!("{ELSEWHERE}: nothing was written, and the proposal stays pending"));
+    if made_elsewhere(root, &read.record, clustered, false) {
+        return Err(elsewhere());
+    }
     if let Err(why) = proposal_refusal(root, &kind, &read.record["payload"], clustered) {
         return Err(refused_expired(&store, &js, &read, &why, json!({"refused": why}), why.clone()).into());
     }
@@ -835,6 +892,9 @@ pub(crate) fn decide_proposal(
     let file = read.record["payload"]["file"].as_str().ok_or("payload.file")?;
     let target = proposal_target(&js, root, file, clustered)?;
     if target.baseline != read.record["baseline"].as_str().unwrap_or("") {
+        if made_elsewhere(root, &read.record, clustered, true) {
+            return Err(elsewhere());
+        }
         let why = json!({"baseline_was": read.record["baseline"], "baseline_now": target.baseline});
         let answer = "baseline changed since the proposal was made — expired, re-propose".to_string();
         return Err(refused_expired(&store, &js, &read, BASELINE_MOVED, why, answer).into());
@@ -855,6 +915,9 @@ pub(crate) fn decide_proposal(
         let answer = "the change approved is not the change approving makes now, so the proposal \
             expired: it has to be proposed again, and read again";
         return Err(refused_expired(&store, &js, &read, refused, why, answer.into()).into());
+    }
+    if let Err(why) = change_checked(root, &target.path, &read.record["payload"], &target.before, &after) {
+        return Err(left_open(&store, &read, &why));
     }
     // what it writes, audited before anything is written, and named by the
     // write that claims the proposal: the audit outlives the queue. When the
@@ -878,6 +941,10 @@ pub(crate) fn decide_proposal(
     // is written and over which write of the flow's version, for the sweep
     // that resolves a claim its approval never finished
     let mut claim = proposals::decided(Some(decided_by), now);
+    // why an earlier approval did not apply it is no longer so
+    if read.record.get("reason").is_some() {
+        claim.insert("reason".into(), Value::Null);
+    }
     claim.insert("applies".into(), json!(applies));
     claim.insert("claimed_on".into(), json!(lease::instance_id()));
     claim.insert("writes".into(), json!(writes));
@@ -997,7 +1064,11 @@ pub(crate) fn reject(
             "nothing was rejected: the audit refused the record of the rejection ({e}). The proposal stays pending"
         )));
     }
-    match proposals::transition_as(store, read, "rejected", proposals::decided(Some(decided_by), now), &write) {
+    let mut fields = proposals::decided(Some(decided_by), now);
+    if read.record.get("reason").is_some() {
+        fields.insert("reason".into(), Value::Null);
+    }
+    match proposals::transition_as(store, read, "rejected", fields, &write) {
         Ok(rejected) => {
             record["kind"] = json!("proposal-rejected");
             audit_proposal(js, &record);
@@ -1068,4 +1139,28 @@ pub(crate) fn applied_now(js: &bus::JetStream, root: &Path, record: &Value) -> O
         None => file_src,
     };
     Some(versions::hash_content(&runs) == applies)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_proposal_made_on_another_file_is_told_apart_in_a_cluster_alone() {
+        let root = std::env::temp_dir().join(format!("vejas-elsewhere-{}", std::process::id()));
+        fs::create_dir_all(root.join("flows")).unwrap();
+        fs::write(root.join("flows/a.vjs"), "here\n").unwrap();
+        let made_on = |file: &str| json!({"payload": {"file": "flows/a.vjs"}, "file_hash": file_hash(file)});
+        for (record, clustered, moved, elsewhere) in [
+            (made_on("here\n"), true, true, false),
+            (made_on("newer\n"), true, false, true),
+            (made_on("newer\n"), false, true, false),
+            // one that does not name its file, as an earlier release made it
+            (json!({"payload": {"file": "flows/a.vjs"}}), true, true, true),
+            (json!({"payload": {"file": "flows/a.vjs"}}), true, false, false),
+        ] {
+            assert_eq!(made_elsewhere(&root, &record, clustered, moved), elsewhere, "{record} {clustered} {moved}");
+        }
+        fs::remove_dir_all(&root).unwrap();
+    }
 }

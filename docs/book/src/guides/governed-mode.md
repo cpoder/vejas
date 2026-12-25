@@ -110,7 +110,7 @@ nothing else:
   (`vejas_set_literal`, `vejas_rollback_literal`) answer:
 
   ```
-  approval required: submit a proposal (vejas_propose, or the panel)
+  approval required: submit a proposal (the vejas_propose tool)
   ```
 
 - **Made by a human:** a proposal sets a literal or replaces the file of a

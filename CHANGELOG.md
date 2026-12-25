@@ -1278,6 +1278,24 @@ the demo, of the book and of the e2e suites give the results they gave.
   whole version approved in the queue is no step: approve the one before it.
   In a cluster, `POST /surface/rollback` and `vejas_rollback_literal` now
   work, and write a version.
+- **A change is checked as it will run, made one at a time, and recorded.**
+  A file is checked as its unit would load it, as `vjs-check` does, before
+  any door writes it, and at both ends of a proposal; an approval that the
+  check refuses leaves the proposal pending, with the reason. Changes of one
+  file run one at a time. `GET /file` gives a `hash`; `/file/set` and
+  `vejas_write_flow` take it as `baseline` and answer 409 when the file moved.
+  Each write of a file or a secret leaves a record in the audit, and a
+  rollback puts back no value recorded before a later write of the whole
+  file. A test saved from an event takes a free number. `/provision` says
+  which units `started` and which were `refused`, detects included. In a
+  cluster, an instance whose file is not the one a proposal was made on
+  neither expires nor applies it.
+- **Breaking: the routes and tools that change something refuse a field they
+  do not know** (`/file/set`, `/fixture/set`, `/provision`, `/secrets/set`,
+  `/flows/new`, `/connectors/new`, the canary, time travel), and `n` must be a
+  whole number above 0. Send only the fields the HTTP API page names. A change
+  that would not load, such as a literal that makes an emit set what its sink
+  cannot carry, is now refused (422) where it was written.
 - **A promoted value lives through a deploy** (ADR-0021, amended). In a
   cluster, a version made from another file than an instance's waits for ten
   minutes before the instance evicts it; without a cluster it is evicted at

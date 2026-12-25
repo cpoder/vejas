@@ -629,18 +629,39 @@ pub(crate) fn golden_from_event(root: &Path, flow_unit: &str, seq: u64) -> Resul
     let case = json!({ "flow": rel, "input": event, "expect_emits": expect_emits });
     let dir = root.join("tests").join("vjs");
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let name = format!("curated_{stem}_{seq}.json");
-    fs::write(
-        dir.join(&name),
-        serde_json::to_string_pretty(&case).unwrap_or_default(),
-    )
-    .map_err(|e| e.to_string())?;
+    let body = serde_json::to_string_pretty(&case).unwrap_or_default();
+    let name = new_case(&dir, &stem, seq, &body)?;
     Ok(with_hidden(json!({"ok": true, "case": name, "flow": rel, "expect_emits": expect_emits.len()}), hidden))
+}
+
+/// A golden case in a file of its own: `curated_<stem>_<n>.json`, the first
+/// number from `from` that no case has, so that none replaces another.
+fn new_case(dir: &Path, stem: &str, from: u64, body: &str) -> Result<String, String> {
+    use std::io::Write;
+    for n in from.. {
+        let name = format!("curated_{stem}_{n}.json");
+        match fs::OpenOptions::new().write(true).create_new(true).open(dir.join(&name)) {
+            Ok(mut file) => return file.write_all(body.as_bytes()).map(|()| name).map_err(|e| e.to_string()),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Err("no number is free for this case".into())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_case_saved_as_a_test_keeps_its_file() {
+        let dir = std::env::temp_dir().join(format!("vejas-cases-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        assert_eq!(new_case(&dir, "route", 0, "one"), Ok("curated_route_0.json".into()));
+        assert_eq!(new_case(&dir, "route", 0, "two"), Ok("curated_route_1.json".into()));
+        assert_eq!(fs::read_to_string(dir.join("curated_route_0.json")).unwrap(), "one");
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     /// The letter of `payload` as it is shown, its places those of `held`,
     /// values that the masks of this process do not know.

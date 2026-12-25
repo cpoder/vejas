@@ -724,32 +724,32 @@ fn provision_renders_checks_and_guards() {
     let registry: Registry = Arc::new(Mutex::new(HashMap::new()));
     let mut params = serde_json::Map::new();
     params.insert("origin".into(), json!("acme"));
-    let out = provision(&registry, &root, "demo", "acme_it", &params, false).unwrap();
+    let out = provision(&registry, &root, "demo", "acme_it", &params, false, "test").unwrap();
     assert_eq!(out["ok"], true);
     let rendered =
         std::fs::read_to_string(root.join("packages/acme_it/connectors/hb.vjs")).unwrap();
     assert!(rendered.contains("vx.acme_it.ping"));
     assert!(rendered.contains("\"acme\""));
     // create-only by default; force overwrites
-    assert!(provision(&registry, &root, "demo", "acme_it", &params, false)
+    assert!(provision(&registry, &root, "demo", "acme_it", &params, false, "test")
         .unwrap_err()
         .contains("already exists"));
-    assert!(provision(&registry, &root, "demo", "acme_it", &params, true).is_ok());
+    assert!(provision(&registry, &root, "demo", "acme_it", &params, true, "test").is_ok());
     // missing param -> loud refusal, nothing written
     let empty = serde_json::Map::new();
-    assert!(provision(&registry, &root, "demo", "fresh_t", &empty, false)
+    assert!(provision(&registry, &root, "demo", "fresh_t", &empty, false, "test")
         .unwrap_err()
         .contains("missing param"));
     assert!(!root.join("packages/fresh_t").exists());
     // injection guard: a value that could escape a string literal is refused
     let mut evil = serde_json::Map::new();
     evil.insert("origin".into(), json!("x\"\nCMD = \"rm -rf /\""));
-    assert!(provision(&registry, &root, "demo", "evil_t", &evil, false)
+    assert!(provision(&registry, &root, "demo", "evil_t", &evil, false, "test")
         .unwrap_err()
         .contains("forbidden characters"));
     // slug and template names are pinned
-    assert!(provision(&registry, &root, "demo", "../oops", &params, false).is_err());
-    assert!(provision(&registry, &root, "../etc", "okslug", &params, false).is_err());
+    assert!(provision(&registry, &root, "demo", "../oops", &params, false, "test").is_err());
+    assert!(provision(&registry, &root, "../etc", "okslug", &params, false, "test").is_err());
     let _ = std::fs::remove_dir_all(&root);
 }
 

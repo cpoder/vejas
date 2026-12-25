@@ -533,7 +533,7 @@ pub(crate) fn hold_act(registry: &Registry, unit: Option<&str>, release: bool, a
 pub(crate) fn require_approval() -> bool {
     vejas_connector::lease::flag("VEJAS_REQUIRE_APPROVAL").unwrap_or(false)
 }
-pub(crate) const APPROVAL_REQUIRED: &str = "approval required: submit a proposal (vejas_propose, or the panel) — \
+pub(crate) const APPROVAL_REQUIRED: &str = "approval required: submit a proposal (the vejas_propose tool) — \
      a human approves it, see ADR-0024";
 
 pub(crate) fn approval_gate() -> Result<(), String> {

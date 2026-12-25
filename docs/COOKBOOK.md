@@ -254,8 +254,8 @@ without `VEJAS_TOKEN` and `VEJAS_APPROVAL_TOKEN`, or with two of the three
 equal, and keeps `/mcp` closed without the agent's. Then, validated live:
 
 1. Any direct write — agent tool or `POST /surface/set` — answers with the
-   didactic refusal: *"approval required: submit a proposal (vejas_propose,
-   or the panel) — a human approves it"*.
+   didactic refusal: *"approval required: submit a proposal (the
+   vejas_propose tool) — a human approves it"*.
 2. The agent calls `vejas_propose` (`kind: set_literal` or `kind: version`),
    attaching the evidence it gathered — time-travel results, canary stats.
    The proposal lands `pending`, pinned to the current baseline hash; if a

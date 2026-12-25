@@ -325,7 +325,7 @@ impl Stored {
 
 /// The record under `id`, named by it. A pending record's `created_at` is the
 /// time the bus stamped on it, whatever the record says, so that its age is
-/// the bus's. A decided one keeps the `created_at` its first transition
+/// the bus's, or the `submitted_at` of one written again while it waits. A decided one keeps the `created_at` its first transition
 /// copied from that stamp. A value that is not a record is none.
 pub fn read<Q: Queue + ?Sized>(q: &Q, id: &str) -> Result<Option<Stored>, String> {
     let Some(entry) = q.entry(id)? else { return Ok(None) };
@@ -334,7 +334,9 @@ pub fn read<Q: Queue + ?Sized>(q: &Q, id: &str) -> Result<Option<Stored>, String
     };
     let pending = record.get("status").and_then(Value::as_str) == Some("pending");
     if pending || !record.get("created_at").is_some_and(Value::is_u64) {
-        record.insert("created_at".into(), json!(entry.stored));
+        // one written again since it was submitted waits from then still
+        let since = record.get("submitted_at").and_then(Value::as_u64).map_or(entry.stored, |at| at.min(entry.stored));
+        record.insert("created_at".into(), json!(since));
     }
     record.insert("id".into(), json!(id));
     Ok(Some(Stored { record: Value::Object(record), revision: entry.revision, stamped: entry.stored }))

@@ -41,6 +41,27 @@ is given as its start.
 | `X-Approval-Token: <token>` | `/proposals/{id}/approve\|reject`; in governed mode `/dlq/replay\|purge`, `/hold/release\|probe`, `/connectors/test` | The human approval credential, distinct from `VEJAS_TOKEN` (ADR-0024). |
 | `X-Vejas-Actor: <id>` | any mutating route | *Optional.* Records **who** made the change in the audit trail, on a request that also carries `Authorization: Bearer <VEJAS_TOKEN>`, the credential the enterprise auth proxy holds; it sets the header after authenticating a user (ADR-0030, ADR-0045 point 6). Without that credential, or without the header, the actor is `panel`. Trimmed, capped at 128 chars. |
 
+## What a write is held to
+
+A file is checked as its unit would load it before it is written, as
+`vjs-check` and `vpl-check` do: by `/file/set`, `/surface/set`,
+`/surface/rollback`, `/provision`, the generated flows and connectors, their
+MCP tools, and a proposal, which is checked when it is made and again when it
+is approved. What the check refuses is not written, and the answer is its
+text. Changes to one file run one at a time on an instance.
+
+`/file/set`, `/fixture/set`, `/provision`, `/secrets/set`, `/flows/new`,
+`/connectors/new`, the canary routes and `/surface/timetravel`, and their
+tools, refuse a field they do not know, by name (422). The `n` of
+`/surface/replay` and `/surface/timetravel` is a whole number above 0.
+
+Each write leaves one record in the audit (`<stream>_AUDIT`) for each file or
+secret written: `kind` (`file-written`, `file-generated`, `provisioned`,
+`version-applied`, `fixture-written`, `secret-set`), `actor`, the `file`,
+`sha256_before` and `sha256_after`, and `bytes`, never the text; a secret's
+record has its `name` alone. As for a literal, the write stands when the audit
+does not take the record, and the log says so.
+
 ## Health & introspection
 
 | Route | Purpose |
@@ -72,7 +93,7 @@ read the versions yet answers 503 with `Retry-After: 1` and
 
 | Route | Purpose |
 |---|---|
-| `GET /file` · `POST /file/set` | Read / write a flow or connector file (guarded paths). |
+| `GET /file` · `POST /file/set` | Read / write a flow or connector file (guarded paths): `{"path", "content", "baseline"}`. `GET /file` gives `hash`, the SHA-256 of the text it answers. Sent back as `baseline`, it makes the write over what was read: 409 `{"error": "the file has changed since it was read", "hash"}` when the file says something else now. Without it the file is written whatever it says. |
 | `POST /surface/set` | Edit one literal through the product write path (targeted restart): `{"file", "name", "key", "value"}`, with `key` as below. In a cluster it writes the flow's version over the entry it read: 422 when another write came since, 503 when the bus did not answer the write, which can land later (read the flow's version before promoting again). Without a cluster it writes the file, or a version when the flow runs one. The answer is `{"ok": true, "file", "name", "key"}`, `key` null for the whole constant, or `{"ok": true, "unchanged": true}` when the value is there already and nothing was written. |
 | `GET /fixture` · `POST /fixture/set` | Per-flow test fixtures. |
 | `GET /preview?file=<path>` | Run a flow against its fixture without publishing. |
@@ -123,7 +144,7 @@ is not of these, is refused by name: 422, or the tool's error.
 | Route | Purpose |
 |---|---|
 | `POST /events/golden` | Capture a ring event as a curated test case (golden traffic). |
-| `POST /provision` | Instantiate a tenant package from a template. |
+| `POST /provision` | Instantiate a tenant package from a template. It waits 3 s at most for each unit it made: `started` names those that run, `refused` those that do not, each with its `reason`, and `starting`, when present, those that have not said yet. |
 | `GET /secrets` · `POST /secrets/set` | Secret paths (values never returned). |
 
 ## Agents
