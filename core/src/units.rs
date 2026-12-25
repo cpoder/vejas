@@ -1043,11 +1043,17 @@ pub(crate) fn version_watch(registry: Registry, root: PathBuf) {
             // is the changeover (ADR-0021).
             if let Some(note) = versions::evict_foreign(&store, &key, now_secs()) {
                 let unit = note["flow"].as_str().unwrap_or("versions").to_string();
-                let _ = connectors::to_audit(&js, &unit, &json!({
+                let mut record = json!({
                     "ts": now_secs(), "actor": "eviction", "unit": unit,
                     "kind": "overlay-evicted", "reason": "changeover",
                     "key": key, "parent": note["parent"],
-                }));
+                });
+                // the entry is under the flow's name: its file is known when
+                // one flow alone has that name
+                if let [file] = flow_files(&registry, &root, &unit).as_slice() {
+                    record["file"] = json!(file);
+                }
+                let _ = connectors::to_audit(&js, &unit, &record);
                 continue;
             }
             // map the key back to the flow whose file it names and restart it
@@ -1070,6 +1076,15 @@ pub(crate) fn version_watch(registry: Registry, root: PathBuf) {
         }
         thread::sleep(Duration::from_secs(1)); // watch ended: reconnect
     }
+}
+
+/// The files, from the root, of the flows named `unit`.
+fn flow_files(registry: &Registry, root: &Path, unit: &str) -> Vec<String> {
+    let reg = registry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    reg.values()
+        .filter(|handle| matches!(handle.spec.kind, Kind::Flow) && handle.spec.name == unit)
+        .filter_map(|handle| unit_rel(root, &handle.spec.path))
+        .collect()
 }
 
 /// Start again each flow that read an entry of a bucket that is gone.

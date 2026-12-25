@@ -37,16 +37,16 @@ pub(crate) struct Asked<'a> {
 }
 
 /// The promotes of the literal that still stand, oldest first. A rollback's
-/// record takes back the newest. A deploy ends them all: the record of a
-/// version's eviction says so, and so does any change of the file's flow made
-/// as a version of another file than this one (`parent`).
+/// record takes back the newest. The eviction of the flow's version ends them
+/// all, whatever its reason, and so does any change of the file's flow made as
+/// a version of another file than this one (`parent`).
 fn standing<'a>(records: &'a [Value], asked: &Asked) -> Vec<&'a Value> {
     let mut standing: Vec<&Value> = Vec::new();
     let now = versions::hash_content(asked.on_file);
     for record in records {
         let file = record["file"].as_str();
         if record["kind"] == "overlay-evicted" {
-            if record["reason"] == "superseded" && file.is_some() && (asked.of_file)(file) {
+            if (asked.of_file)(file) {
                 standing.clear();
             }
             continue;
@@ -211,6 +211,27 @@ mod tests {
         // a change of another literal, made from another file, ends it too
         let other = on(with(promote(5, 6), "name", json!("LIMIT")), 11);
         assert!(back(&[promote(1, 12), other], &price(12), &price(12), false, true).is_err());
+    }
+
+    #[test]
+    fn an_eviction_of_the_version_ends_what_came_before_it() {
+        let unnamed = |record: Value| with(record, "file", Value::Null);
+        let promotes = [unnamed(promote(10, 25)), unnamed(promote(25, 30))];
+        // as v0.8.0 writes one, and as the changeover does
+        for eviction in [
+            json!({"kind": "overlay-evicted", "unit": "flow:price", "parent": "p", "baseline": "b"}),
+            json!({"kind": "overlay-evicted", "reason": "changeover", "key": "flow_price", "parent": "p"}),
+        ] {
+            let mut records = promotes.to_vec();
+            records.push(eviction);
+            let why = back(&records, &price(10), &price(10), false, true).unwrap_err();
+            assert!(why.starts_with("nothing to roll back"), "{why}");
+            records.push(promote(10, 40));
+            assert_eq!(back(&records, &price(10), &price(40), true, true).unwrap().restored, Some(json!(10)));
+            // without a file, where two files give the name: not known to be ours
+            let named = [promote(10, 25), records[2].clone()];
+            assert_eq!(back(&named, &price(10), &price(25), true, false).unwrap().restored, Some(json!(10)));
+        }
     }
 
     #[test]
