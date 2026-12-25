@@ -29,6 +29,38 @@ each line they print. A file whose name begins with `-` is written `./-name`.
 A project that lies in a folder named `packages` sets `VEJAS_ROOT` to its own
 folder for `vjs-check`, `vjs-run` and `vjs-test`.
 
+## Checking a workspace
+
+`vejas-runtime check [<dir>]` reads every file of a workspace as the runtime
+would load it, with no bus and no secret: the flows, services, connector
+manifests, `package.vjs` files, detects and JSON files, those of a disabled
+package too. It also refuses what shows only when they are read together: an
+`invoke` of a service that is not there or that its package does not export,
+two units on one durable consumer, a route written twice.
+
+```
+$ vejas-runtime check my-root
+connectors/poll.vjs: INTERVAL_SECS is a whole number, 1 to 31536000, not 0
+flows/orders.vjs:4: unexpected RParen in expression
+12 units read, 2 refused
+```
+
+Each problem is a line, `<file>:<line>: <reason>`, with no line number when
+the reason has none. The last line counts the files read and those refused.
+Warnings go to stderr. It ends with 0 when nothing is refused, 1 when a file
+is, and 2 when a folder cannot be read.
+
+A secret is not read, so what needs one is not judged: the names of the
+settings are checked, and the values that are written out. Give the command
+the `VEJAS_SUBJECT_ROOT` of the deployment when it is not `vx`.
+
+**Before an upgrade**, run it with the new image on the workspace:
+
+```bash
+docker run --rm --network none -v "$PWD/my-root:/w:ro" \
+    ghcr.io/cpoder/vejas-runtime:<new version> vejas-runtime check /w
+```
+
 ## Golden cases
 
 A case is a `.json` file:

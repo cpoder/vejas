@@ -175,6 +175,15 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   a part it cannot send names it on its hop (`vejas.not_sent`, `not sent: …`
   in `/events`) and once on the log. The IBM MQ bridge puts the body alone
   for now, and says so.
+- **`vejas-runtime check [<dir>]` reads a whole workspace**, `VEJAS_ROOT` or
+  else the current folder, with no bus and no secret: each flow, service,
+  connector manifest, `package.vjs`, detect and JSON file as the runtime
+  would load it, those of a disabled package too, and what shows only when
+  they are read together (an `invoke` of a service that is not there or not
+  exported, two units on one durable consumer, a route written twice). One
+  line a problem, `<file>:<line>: <reason>`, then the count; it ends with 1
+  when a unit is refused and 2 for a folder that cannot be read. Before an
+  upgrade, run it with the new image on the workspace.
 - **The trace record shows them**: `emit_options` lists each emit's id, key,
   headers and time, `envelope` what the message carried, masked as the
   payload is and, by its name, as a request's header is (`Authorization`,

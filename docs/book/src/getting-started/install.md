@@ -10,6 +10,14 @@ docker run --rm -v "$PWD:/w" ghcr.io/cpoder/vejas-runtime:latest \
     vejas-runtime vpl-check /w/detects/my_rule.vpl        # prints ok, or the error
 ```
 
+Before you deploy a workspace, or upgrade one that runs, have the image you
+are about to run [check it whole](../reference/command-line.md#checking-a-workspace):
+
+```bash
+docker run --rm --network none -v "$PWD/my-root:/w:ro" \
+    ghcr.io/cpoder/vejas-runtime:latest vejas-runtime check /w
+```
+
 Beside a NATS with JetStream on, that image is the whole runtime: mount your
 root, point `NATS_URL` at the bus, publish the ports.
 
