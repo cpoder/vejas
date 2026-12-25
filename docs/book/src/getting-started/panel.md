@@ -23,6 +23,22 @@ A menu on the left lists the pages:
   nothing.
 - **Setup**: connectors, services and secrets.
 
+Rules (detects) have their own list in the menu and their place on the map.
+
+## When something does not work
+
+At the top of the menu, the panel counts the units that work: flows,
+connectors and rules, for example "6 of 7 units work". The others are named
+under it, worst first (`stopped`, `held`, `waiting`, `failing`, see
+[observability](../guides/observability.md)), each with the first line of its
+error and its age, and a link to its page.
+
+When the runtime gives no answer twice in a row, a band at the top says since
+when, and what is shown is greyed. The page asks again every 5 seconds, then
+every 15, until it answers. When the bus does not answer, **To review** says so
+in place of the dead letters and the proposals. When the dead-letter queue
+holds 80 % of the letters it can, one line says so above them.
+
 ## A flow's page
 
 A flow reads top to bottom, in the order it runs:
@@ -43,7 +59,8 @@ and shows which ones would change, and how. **Make it live** writes the value
 through the same audited path agents use (`/surface/set`) and the flow
 reloads. Credential-shaped names are masked (single-sourced pattern,
 [ADR-0017](../decisions.md)). With `VEJAS_TOKEN` set, the panel asks for the
-token on the first write and keeps it in the page's memory only.
+token on the first write and keeps it in the page's memory only. A token that
+the runtime refuses is forgotten and asked again, and what you typed stays.
 
 Values that wire the flow to the bus, such as the subject it sends to, sit
 under **Technical settings**. **Open the code** shows the whole script, and
