@@ -458,6 +458,24 @@ fn a_snapshot_whose_restore_panics_twice_is_dropped() {
 }
 
 #[test]
+fn a_message_that_panics_as_the_state_is_rebuilt_is_passed_by_the_next_rebuild_alone() {
+    let mut guard = PanicGuard::default();
+    guard.begin("v1");
+    guard.lettered(m(2), false);
+    guard.lettered(m(3), true);
+    guard.rebuilding = Some(m(7));
+    assert_eq!(guard.panicked("boom"), Blame::Rebuild { seq: 7 });
+    guard.begin("v1");
+    assert!(guard.passes_over(m(7)) && guard.passes_over(m(2)));
+    assert!(!guard.passes_over(m(3)), "the engine took that dead letter in");
+    assert!(!guard.passes_over(MessageMark { stored: Some(1), ..m(7) }), "another message at its sequence");
+    assert!(!guard.skips(m(7)) && guard.panics_on(m(7)) == 0, "no dead letter, and nothing held against it as it comes");
+    assert_eq!(guard.panicked("boom"), Blame::Elsewhere, "the mark went with its attempt");
+    guard.begin("v2");
+    assert!(!guard.passes_over(m(7)), "another version may take it in");
+}
+
+#[test]
 fn a_dead_letter_id_names_the_unit_the_version_and_the_message() {
     let at = MessageMark { seq: 42, stored: Some(1_793_984_542_000_000_000) };
     assert_eq!(letter_id("detect:seq", "abc123", "VEJAS", at), "detect_seq:abc123:VEJAS:42:1793984542000000000");

@@ -21,11 +21,13 @@
 #   P3 kill -9    after the letters: the restart feeds the poison to neither
 #                 unit and writes no second letter; a3 and order 4, published
 #                 after it, alert once
-#   P4 restore    a restore that panics twice drops the snapshot: the unit
-#                 runs on from its ack floor, counts the stream that starts
-#                 again in streams_reset, and the run its snapshot held is gone;
-#                 the snapshot it takes then stands for that floor, so a
-#                 kill -9 before its next one replays nothing below it
+#   P4 restore    a snapshot whose restore panics twice is not restored
+#                 again: the unit reads the stream up to where it stood. The
+#                 poison is still there: it panics once more, and the next
+#                 reading passes it, with no letter. Nothing alerts again, and
+#                 the run its snapshot held closes; the snapshot it takes then
+#                 stands for its ack floor, so a kill -9 before its next one
+#                 replays nothing below it
 #   P5 first      64 messages acked since the last snapshot, then the poison,
 #                 with batches of one message (VEJAS_TEST_BATCH_MAX=1): the
 #                 poison is first in its batch, as it is when it opens a pull
@@ -415,20 +417,24 @@ eventually 10 settled detect:seq || bad "a5's Opened was not acked"
 A5_SEQ=$(last_seq vxq.opened)
 stop_rt
 LOG_AT=$(wc -l < "$WORK/rt.log")
-start_rt VEJAS_TEST_PANIC_RESTORE=detect:seq
-dropped() { tail -n +"$((LOG_AT + 1))" "$WORK/rt.log" | matches -F 'detect:seq: its snapshot (stream seq'; }
-if eventually 30 dropped; then
-  ok "the snapshot is dropped: $(tail -n +"$((LOG_AT + 1))" "$WORK/rt.log" | grep -F 'detect:seq: its snapshot (stream seq' | head -1 | sed 's/^\[vejas\] //')"
+start_rt VEJAS_TEST_PANIC_RESTORE=detect:seq VEJAS_TEST_PANIC_FEED=POISON
+rebuilt() { tail -n +"$((LOG_AT + 1))" "$WORK/rt.log" | matches -F 'detect:seq: its state is rebuilt'; }
+if eventually 30 rebuilt; then
+  ok "the state is rebuilt: $(tail -n +"$((LOG_AT + 1))" "$WORK/rt.log" | grep -F 'detect:seq: its snapshot (stream seq' | head -1 | sed 's/^\[vejas\] //')"
 else
-  bad "the snapshot was not dropped"; diag
+  bad "the state was not rebuilt"; diag
 fi
 n=$(tail -n +"$((LOG_AT + 1))" "$WORK/rt.log" | grep -cF 'detect:seq: panic restoring its snapshot')
 [ "$n" = 2 ] && ok "after two panics restoring it" || bad "$n panics restoring it"
+n=$(tail -n +"$((LOG_AT + 1))" "$WORK/rt.log" | grep -cF "detect:seq: panic on the message at stream seq $POISON_SEQ as its state is rebuilt")
+[ "$n" = 1 ] && ok "and one on the poison, that the next reading passed" || bad "$n panics on the poison as the state was rebuilt"
 eventually 20 running detect:seq && ok "the unit runs" || bad "detect:seq is not running"
 p=$(metric vejas_detect_panics_total 'unit="detect:seq"')
-[ "$p" = 2 ] && ok "vejas_detect_panics_total=2" || bad "vejas_detect_panics_total=$p"
+[ "$p" = 3 ] && ok "vejas_detect_panics_total=3" || bad "vejas_detect_panics_total=$p"
+n=$(letters detect:seq | wc -l)
+[ "$n" = 1 ] && ok "still one dead letter" || bad "$n dead letters after the rebuild"
 r=$(metric vejas_detect_losses_total 'unit="detect:seq",kind="streams_reset"')
-[ "${r:-0}" -ge 1 ] && ok "streams_reset=$r" || bad "streams_reset=${r:-?}"
+[ "${r:-0}" = 0 ] && ok "streams_reset=0" || bad "streams_reset=$r"
 r=$(metric vejas_restores_total 'unit="detect:seq"')
 [ "${r:-0}" = 0 ] && ok "no restore counted" || bad "vejas_restores_total=$r"
 # The unit made its consumer again at its ack floor, and took a snapshot
@@ -437,14 +443,14 @@ consumes() {
   tail -n +"$((LOG_AT + 1))" "$WORK/rt.log" | sed -n '/detect:seq: its snapshot (stream seq/,$p' \
     | matches -F 'detect:seq (vpl, embedded engine) consuming'
 }
-eventually 10 consumes || bad "detect:seq does not consume after the drop"
+eventually 10 consumes || bad "detect:seq does not consume after the rebuild"
 crash_rt
 LOG_AT=$(wc -l < "$WORK/rt.log")
 start_rt
 eventually 20 running detect:seq || bad "detect:seq is not running after the kill -9"
 r=$(restored_since "$LOG_AT" | awk '{print $1}')
 if [ -n "$r" ] && [ "$r" -ge "$A5_SEQ" ]; then
-  ok "after a kill -9, the start restored stream seq $r: the snapshot taken after the drop stands for the ack floor ($A5_SEQ)"
+  ok "after a kill -9, the start restored stream seq $r: the snapshot taken after the rebuild stands for the ack floor ($A5_SEQ)"
 else
   bad "after a kill -9, the start restored stream seq ${r:-none}, below the ack floor $A5_SEQ: the stream replays from there"
 fi
@@ -454,8 +460,10 @@ pub vxq.closed '{"event_type":"Closed","id":"a6"}'
 a6() { [ "$(alerts "$WORK/seq.txt" '"id": *"a6"')" -ge 1 ]; }
 if eventually 15 a6; then
   ok "a6 alerted: the unit runs on from its ack floor"
-  a5=$(alerts "$WORK/seq.txt" '"id": *"a5"')
-  [ "$a5" = 0 ] && ok "a5, whose Opened was in the dropped snapshot, did not alert" || bad "a5 alerted $a5 times"
+  for id in a1 a3 a5; do
+    n=$(alerts <(stored vxq.seq_alerts) "\"id\": *\"$id\"")
+    [ "$n" = 1 ] && ok "$id, whose Opened came before, is stored once" || bad "$id is stored $n times"
+  done
 else
   bad "a6 never alerted"; diag
 fi

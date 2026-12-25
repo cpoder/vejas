@@ -187,7 +187,7 @@ pub(super) fn attempt(handle: &Arc<Handle>, root: &Path, settings: &Settings, gu
     };
     let mut from = restore(&unit, heads, &mut program, &mut losses, guard)?;
     let mut placed = placed(&unit, &mut from, &mut losses, guard)?;
-    if let Some(ended) = rebuild(&unit, &mut from, &mut placed.place, &mut program, &mut losses)? {
+    if let Some(ended) = rebuild(&unit, &mut from, &mut placed.place, &mut program, &mut losses, guard)? {
         return Ok(ended);
     }
     let Some(begun) = begin(&unit, &from, placed, &program, guard)? else {

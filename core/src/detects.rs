@@ -570,10 +570,14 @@ pub(crate) fn supervise_detect(handle: Arc<Handle>, root: PathBuf) {
             Err(text) => {
                 // The guard reads what the engine was taking in: the next
                 // attempt feeds that message once more, or dead-letters it,
-                // or drops the snapshot.
+                // or passes it, or rebuilds the state without the snapshot.
                 metrics::inc_detect_panic(&handle.spec.name);
                 let blame = guard.panicked(&text);
-                on_message = matches!(blame, Blame::Message { panics, .. } if (1..=MessageGuard::LIMIT).contains(&panics));
+                on_message = match blame {
+                    Blame::Message { panics, .. } => (1..=MessageGuard::LIMIT).contains(&panics),
+                    Blame::Rebuild { .. } => true,
+                    Blame::Restore { .. } | Blame::Elsewhere => false,
+                };
                 give_back = guard.message.give_back();
                 eprintln!("[vejas] {}: {}", handle.spec.name, blame.said(&text));
                 format!("panic: {text}")

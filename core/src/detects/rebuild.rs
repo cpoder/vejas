@@ -144,6 +144,7 @@ pub(super) fn rebuild(
     place: &mut Place,
     program: &mut varpulis_engine::Program,
     losses: &mut LossWatch,
+    guard: &mut PanicGuard,
 ) -> Result<Option<Ended>, String> {
     let Some(Lost { why, streams, taken_at, told }) = from.lost.take() else { return Ok(None) };
     let Attempt { handle, js, stream, subj_root, sources, filters, lease, .. } = *unit;
@@ -180,13 +181,16 @@ pub(super) fn rebuild(
     let (began, mut read, mut fed) = (Instant::now(), 0u64, place.stand.fed);
     again.state(start, LATE, &mut |msg| {
         read += 1;
+        let mark = MessageMark::of(msg);
         // the replay of another unit's dead letter was not fed (`reader`)
-        let Some(event_type) = event_type_of(sources, &msg.subject).filter(|_| !msg.replay_elsewhere(name)) else {
-            return false;
-        };
-        fed = MessageMark::of(msg);
+        let fits = !msg.replay_elsewhere(name) && !guard.passes_over(mark);
+        let Some(event_type) = event_type_of(sources, &msg.subject).filter(|_| fits) else { return false };
+        fed = mark;
+        guard.rebuilding = Some(mark);
         // one that the engine refuses was a dead letter then
-        give(program, event_type, msg, arrival(fed)).is_ok()
+        let taken_in = give(program, event_type, msg, arrival(mark)).is_ok();
+        guard.rebuilding = None;
+        taken_in
     })?;
     if !goes_on() {
         return Ok(Some(if lost_lease() { Ended::LeaseLost } else { Ended::Stopped }));
