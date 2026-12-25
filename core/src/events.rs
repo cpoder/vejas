@@ -13,10 +13,6 @@ use super::*;
 /// The entries a unit's ring holds at most.
 const PER_UNIT: usize = 50;
 
-/// What all rings hold at most, unless `VEJAS_EVENTS_MAX_BYTES` says. A unit
-/// holds an eighth of it at most.
-pub(crate) const RING_BYTES: usize = 32 << 20;
-
 /// An event of more than this is not kept: its entry says where the stream
 /// holds it. A smaller bound under a small ring (`whole_under`).
 pub(crate) const EVENT_WHOLE: usize = 256 << 10;
@@ -188,13 +184,11 @@ impl UnitRing {
     }
 }
 
-/// What the rings of the process hold at most.
+/// What the rings of the process hold at most (`VEJAS_EVENTS_MAX_BYTES`). A
+/// unit holds an eighth of it at most.
 fn ring_max() -> usize {
     static MAX: OnceLock<usize> = OnceLock::new();
-    *MAX.get_or_init(|| {
-        let set = env::var("VEJAS_EVENTS_MAX_BYTES").ok().and_then(|v| v.trim().parse().ok());
-        set.filter(|&n| n > 0).unwrap_or(RING_BYTES)
-    })
+    *MAX.get_or_init(|| usize::try_from(vejas_connector::environment::number("VEJAS_EVENTS_MAX_BYTES")).unwrap_or(usize::MAX))
 }
 
 /// The most bytes an entry keeps of its event, and of the subjects it emitted,

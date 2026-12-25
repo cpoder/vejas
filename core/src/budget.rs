@@ -75,7 +75,7 @@ impl Pool {
     }
 
     fn max(&self) -> usize {
-        *self.max.get_or_init(|| from_env("VEJAS_RUNS_MAX_BYTES", 1 << 30))
+        *self.max.get_or_init(|| from_env("VEJAS_RUNS_MAX_BYTES"))
     }
 
     /// `more` bytes for one run, or none of them when they go past the most.
@@ -109,12 +109,12 @@ pub fn crowded_pause(delivered: i64) -> Duration {
 /// The time a live run has (`VEJAS_RUN_SECS`, 300 by default).
 pub fn run_time() -> Duration {
     static SECS: OnceLock<usize> = OnceLock::new();
-    Duration::from_secs(*SECS.get_or_init(|| from_env("VEJAS_RUN_SECS", 300)) as u64)
+    Duration::from_secs(*SECS.get_or_init(|| from_env("VEJAS_RUN_SECS")) as u64)
 }
 
-/// A setting that is a whole number above 0, or `default`.
-fn from_env(name: &str, default: usize) -> usize {
-    std::env::var(name).ok().and_then(|v| v.trim().parse().ok()).filter(|&n| n > 0).unwrap_or(default)
+/// A number of the environment as the runtime counts with it.
+fn from_env(name: &str) -> usize {
+    usize::try_from(vejas_connector::environment::number(name)).unwrap_or(usize::MAX)
 }
 
 thread_local! {

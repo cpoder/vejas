@@ -1402,3 +1402,27 @@ fn a_stream_with_a_to_and_no_emit_gives_what_it_passes_on_once() {
     subjects.sort();
     assert_eq!(subjects, ["vx.detect.two.Big", "vx.two"]);
 }
+
+/// The readers that refuse with a text of their own take the bounds that the
+/// table of the kit shows.
+#[test]
+fn a_reader_with_its_own_refusal_takes_the_bounds_of_the_table() {
+    let proposals = |name: &'static str| {
+        move |value: u64| proposals::Bounds::from(|asked| (asked == name).then(|| value.to_string())).is_ok()
+    };
+    let readers: [(&str, Box<dyn Fn(u64) -> bool>); 6] = [
+        ("VEJAS_STOP_SECS", Box::new(|n| stop_wait_from(Some(n.to_string())).is_ok())),
+        ("VEJAS_AGENT_RATE", Box::new(|n| agent_rate(Some(&n.to_string())).is_ok())),
+        ("VEJAS_AGENT_INFLIGHT", Box::new(|n| agent_inflight(Some(&n.to_string()), 65_536).is_ok())),
+        ("VEJAS_CANARIES", Box::new(|n| canaries_at_once(Some(&n.to_string())).is_ok())),
+        ("VEJAS_PROPOSALS_MAX_AGE_SECS", Box::new(proposals("VEJAS_PROPOSALS_MAX_AGE_SECS"))),
+        ("VEJAS_PROPOSALS_PENDING_MAX", Box::new(proposals("VEJAS_PROPOSALS_PENDING_MAX"))),
+    ];
+    for (name, takes) in readers {
+        let (least, most) = vejas_connector::environment::bounds(name);
+        // a cap of 10 000 needs more room than the bucket has by default
+        let most_taken = name != "VEJAS_PROPOSALS_PENDING_MAX";
+        assert!(takes(least) && (takes(most) || !most_taken), "{name}");
+        assert!(!takes(least - 1) && !takes(most + 1), "{name}");
+    }
+}

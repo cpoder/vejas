@@ -427,7 +427,7 @@ fn dlq_events_subject() -> String {
 /// At most one event per unit per this many seconds, so that a burst of poison
 /// wakes a reader once and not ten thousand times. 0 announces every letter.
 fn dlq_event_gap() -> u64 {
-    std::env::var("VEJAS_DLQ_EVENT_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(60)
+    crate::environment::number("VEJAS_DLQ_EVENT_SECS")
 }
 
 /// The events due now. Each carries `count`, the dead letters it stands for, so

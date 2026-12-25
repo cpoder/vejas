@@ -7,17 +7,14 @@ use std::time::Duration;
 use crate::bus;
 
 /// Consumer ack-wait (redelivery latency): a message not acked within this window
-/// redelivers (at-least-once, ADR-0002). `VEJAS_ACK_WAIT_SECS` tunes it; unset (or
-/// ≤0) keeps `Duration::ZERO`, which JetStream reads as its 30s default — the
+/// redelivers (at-least-once, ADR-0002). `VEJAS_ACK_WAIT_SECS` tunes it; unset
+/// keeps `Duration::ZERO`, which JetStream reads as its 30s default — the
 /// historical behaviour. Lower it to make transient failures retry sooner (and to
 /// let the transport tests exercise redelivery + the poison→DLQ cap at CI speed).
 /// A positive value is floored at 1s: JetStream rejects a sub-second ack-wait
 /// (the consumer would silently fail to create), so we never pass one through.
 pub fn ack_wait() -> Duration {
-    std::env::var("VEJAS_ACK_WAIT_SECS")
-        .ok()
-        .and_then(|s| s.parse::<f64>().ok())
-        .filter(|&s| s > 0.0)
+    crate::environment::decimal("VEJAS_ACK_WAIT_SECS")
         .map(|s| Duration::from_secs_f64(s.max(1.0)))
         .unwrap_or_default()
 }

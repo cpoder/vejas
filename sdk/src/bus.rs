@@ -2054,24 +2054,9 @@ fn duplicate_window(ack_wait: Duration) -> Duration {
 }
 
 /// How long the runtime's stream keeps a message, when the operator said so:
-/// `VEJAS_STREAM_MAX_AGE_SECS`, in seconds, 0 for no limit. None when unset, or
-/// when the value is no number of seconds, which is said once.
+/// `VEJAS_STREAM_MAX_AGE_SECS`, in seconds, 0 for no limit. None when unset.
 pub fn bus_max_age() -> Option<Duration> {
-    max_age_of(std::env::var("VEJAS_STREAM_MAX_AGE_SECS").ok().as_deref())
-}
-
-fn max_age_of(value: Option<&str>) -> Option<Duration> {
-    let value = value?.trim();
-    match value.parse::<u64>() {
-        Ok(secs) => Some(Duration::from_secs(secs)),
-        Err(_) => {
-            static SAID: std::sync::Once = std::sync::Once::new();
-            SAID.call_once(|| {
-                eprintln!("[vejas] VEJAS_STREAM_MAX_AGE_SECS={value:?} is not a number of seconds; the stream keeps its age limit")
-            });
-            None
-        }
-    }
+    crate::environment::set("VEJAS_STREAM_MAX_AGE_SECS").map(Duration::from_secs)
 }
 
 /// A key-value bucket. The stream behind it is the one the sync client made,
@@ -4144,11 +4129,7 @@ mod tests {
     }
 
     #[test]
-    fn the_stream_keeps_its_messages_as_long_as_the_operator_says() {
-        assert_eq!(max_age_of(None), None);
-        assert_eq!(max_age_of(Some("3600")), Some(Duration::from_secs(3600)));
-        assert_eq!(max_age_of(Some(" 0 ")), Some(Duration::ZERO));
-        assert_eq!(max_age_of(Some("1h")), None);
+    fn the_runtime_stream_holds_its_root() {
         let c = StreamConfig::bus("VEJAS", "vx");
         assert_eq!(c.subjects, vec!["vx.>".to_string()]);
     }

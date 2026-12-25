@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, RecvTimeoutError, SyncSender};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
+use vejas_connector::environment;
 
 // A hop's span is the connector contract's type (ADR-0038); the exporter
 // and the trace record take it from there.
@@ -867,10 +868,9 @@ fn export_config(env: impl Fn(&str) -> Option<String>) -> Option<ExportConfig> {
         .into_iter()
         .find_map(|name| var(name).map(|h| sendable_headers(key_values(&h, name), name)))
         .unwrap_or_default();
-    let timeout = var("OTEL_EXPORTER_OTLP_TRACES_TIMEOUT")
-        .or_else(|| var("OTEL_EXPORTER_OTLP_TIMEOUT"))
-        .and_then(|ms| ms.trim().parse::<u64>().ok())
-        .unwrap_or(10_000);
+    let number = |k: &str| environment::number_of(k, var(k).as_deref());
+    let traces = "OTEL_EXPORTER_OTLP_TRACES_TIMEOUT";
+    let timeout = number(if var(traces).is_some() { traces } else { "OTEL_EXPORTER_OTLP_TIMEOUT" });
     let mut resource: Vec<(String, String)> = var("OTEL_RESOURCE_ATTRIBUTES")
         .map(|r| key_values(&r, "OTEL_RESOURCE_ATTRIBUTES"))
         .unwrap_or_default();
@@ -880,16 +880,15 @@ fn export_config(env: impl Fn(&str) -> Option<String>) -> Option<ExportConfig> {
     resource.retain(|(k, _)| k != "service.name" && k != "service.version");
     resource.insert(0, ("service.name".into(), service));
     resource.insert(1, ("service.version".into(), env!("CARGO_PKG_VERSION").into()));
-    let number = |k: &str, default: u64| var(k).and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(default);
     // 1 s rather than the specification's 5 s, so that a trace shows up while
     // its sender still looks; under load a full batch leaves at once anyway.
-    let delay = Duration::from_millis(number("OTEL_BSP_SCHEDULE_DELAY", 1000));
-    let queue = number("OTEL_BSP_MAX_QUEUE_SIZE", 4096).clamp(1, 1 << 20) as usize;
-    let batch = (number("OTEL_BSP_MAX_EXPORT_BATCH_SIZE", 512).max(1) as usize).min(queue);
+    let delay = Duration::from_millis(number("OTEL_BSP_SCHEDULE_DELAY"));
+    let queue = number("OTEL_BSP_MAX_QUEUE_SIZE") as usize;
+    let batch = (number("OTEL_BSP_MAX_EXPORT_BATCH_SIZE") as usize).min(queue);
     Some(ExportConfig {
         url,
         headers,
-        timeout: Duration::from_millis(timeout.max(1)),
+        timeout: Duration::from_millis(timeout),
         resource,
         delay,
         batch,

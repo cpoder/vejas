@@ -42,7 +42,7 @@ fn supervise(registry: Registry, root: PathBuf, tenant: String) {
     let ctl_root =
         env::var("VEJAS_CONTROL_ROOT").unwrap_or_else(|_| format!("{subj_root}c"));
     let status_every = Duration::from_secs(
-        env::var("VEJAS_STATUS_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(60).max(5),
+        vejas_connector::environment::number("VEJAS_STATUS_SECS").max(5),
     );
     let cmd_subj = format!("{ctl_root}.{tenant}.cmd");
     let status_subj = format!("{ctl_root}.{tenant}.status");

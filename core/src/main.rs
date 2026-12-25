@@ -278,6 +278,12 @@ fn main() {
         eprintln!("[vejas] {e}. Refusing to start.");
         std::process::exit(1);
     }
+    // every other number of the environment, within its bounds (the table of
+    // the kit)
+    if let Err(why) = vejas_connector::environment::check_runtime() {
+        eprintln!("[vejas] {why}");
+        std::process::exit(1);
+    }
     if require_approval() {
         eprintln!(
             "[vejas] governed-change mode — direct mutations refused; agents submit \
