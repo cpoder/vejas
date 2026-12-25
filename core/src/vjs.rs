@@ -2639,8 +2639,14 @@ fn settle<'a>(cond: &Expr, scope: &'a Scope, set: &HashMap<&str, usize>) -> Resu
             ));
         }
         if is_run_name(name) || is_upper_name(name) {
-            let look = Look::Flows(n.after.map(String::from));
-            whose.looked.push(Looked { name: name.to_string(), look, mates: mates(n) });
+            // once a name: a run takes it aside once
+            match whose.looked.iter_mut().find(|looked| looked.name == name) {
+                Some(looked) => looked.mates.extend(mates(n)),
+                None => {
+                    let look = Look::Flows(n.after.map(String::from));
+                    whose.looked.push(Looked { name: name.to_string(), look, mates: mates(n) });
+                }
+            }
         }
     }
     for name in &whose.items {
@@ -5122,7 +5128,7 @@ fn kept(
         // the item's fields are its variables while its condition runs: moved
         // there, and back
         swap_fields(&mut item, names, &mut ctx.vars);
-        let shown = if nested.is_empty() { Vec::new() } else { show(&mut item, nested, ctx) };
+        let shown = if nested.is_empty() { Vec::new() } else { show(&mut item, nested, names, ctx) };
         // read while the item's fields are there
         let keep = read(cond, ctx, engine).map(|keep| keep.is_true(&ctx.vars));
         for (name, old) in shown {
@@ -5154,13 +5160,14 @@ fn swap_fields(item: &mut Value, names: &[String], vars: &mut Map<String, Value>
 }
 
 /// The fields of `item` that the filters in its condition read, set as
-/// variables: each name with what its variable held.
-fn show<'n>(item: &mut Value, names: &'n [String], ctx: &mut Ctx) -> Vec<(&'n String, Option<Value>)> {
+/// variables, but for those that `moved` names: each name with what its
+/// variable held.
+fn show<'n>(item: &mut Value, nested: &'n [String], moved: &[String], ctx: &mut Ctx) -> Vec<(&'n String, Option<Value>)> {
     let set = |name: &'n String| {
         let field = item.get_mut(name.as_str())?.take();
         Some((name, ctx.set(name.clone(), field)))
     };
-    names.iter().filter_map(set).collect()
+    nested.iter().filter(|name| !moved.contains(name)).filter_map(set).collect()
 }
 
 /// Why `value`, which `list` writes, is no list to go through.
@@ -6770,6 +6777,11 @@ end\n";
             (logs.clone(), "out = logs[event == \"login\"]", Gives(json!([{"event": "login", "user": "u"}]))),
             (logs.clone(), "out = logs[event == \"login\" and user == event.user]", Refused("line 1: event is the item's field and the flow's in one filter: write e = event before it, then e.user")),
             (requests.clone(), "out = logs[request.status == 500]", Gives(json!([{"request": {"status": 500}}]))),
+            // a name written twice comes back as it was
+            (json!({"kept": 1, "logs": [{"request": {"status": 500}}]}), "a = logs[request.status == 500 or request.status == 200]\nout = event.kept", Gives(json!(1))),
+            (json!({"logs": [{"MAX": 2}]}), "MAX = 7\na = logs[MAX == 2 or MAX == 3]\nout = [a, MAX]", Gives(json!([[{"MAX": 2}], 7]))),
+            // the filter written inside reads what the outer one took from the item
+            (json!({"logs": [{"request": {"ok": true}, "parts": [1]}]}), "out = logs[request.ok == true and len(parts[request.ok == true]) > 0]", Gives(json!([{"request": {"ok": true}, "parts": [1]}]))),
             (with(json!({"kind": "x"})), "out = lines[event.kind == \"x\" and qty > 1]", Gives(json!([b]))),
             (lines(), "ALL = true\nout = lines[ALL == true or qty > 1]", Gives(json!([a, b]))),
             (items.clone(), "out = ITEMS[WERKS == \"1000\"]", Gives(json!([{"WERKS": "1000", "MENGE": 1}]))),
