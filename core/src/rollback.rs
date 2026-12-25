@@ -415,14 +415,15 @@ mod tests {
         let why = back(&after, &price(2), &price(2), false, true).unwrap_err();
         assert!(why.contains("PRICE: its former value was not kept"), "{why}");
         // a version's last step takes the file's value, when it reads the same
+        let runs = "PRICE = 2\n";
         let at = |user: &str| format!("PRICE = \"postgres://{user}:pw@db/x\"\n");
         let kept = json!({"file": FILE, "name": "PRICE", "key": "-", "before": "postgres://ann:<masked>@db/x", "masked": ["before"]});
-        assert!(back(&[kept.clone()], &at("ann"), &price(2), true, true).unwrap().gives_file);
-        for (file, versioned) in [(at("bob"), true), (at("ann"), false), (price(1), true)] {
-            let why = back(&[kept.clone()], &file, &price(2), versioned, true).unwrap_err();
+        assert!(back(&[kept.clone()], &at("ann"), runs, true, true).unwrap().gives_file);
+        for (file, versioned) in [(at("bob"), true), (at("ann"), false), ("PRICE = 1\n".to_string(), true)] {
+            let why = back(&[kept.clone()], &file, runs, versioned, true).unwrap_err();
             assert!(why.contains("its former value was not kept"), "{why}");
         }
         // and not when an older step stands
-        assert!(back(&[promote(1, 2), kept], &at("ann"), &price(2), true, true).is_err());
+        assert!(back(&[promote(1, 2), kept], &at("ann"), runs, true, true).is_err());
     }
 }
