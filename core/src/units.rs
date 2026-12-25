@@ -313,21 +313,25 @@ pub(crate) struct Manifest {
 
 /// The manifest of the package in `pkg_dir`, `shown` naming it, None with no
 /// file. An error is one that cannot be read as meant: its package is refused.
-/// A name the runtime does not know is left alone, unless it is close to one
-/// that it knows.
 pub(crate) fn package_manifest(pkg_dir: &Path, shown: &str) -> Result<Option<Manifest>, String> {
     let src = match fs::read_to_string(pkg_dir.join("package.vjs")) {
         Ok(src) => src,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(format!("{shown}: cannot be read: {e}")),
     };
-    let prog = vjs::parse(&src).map_err(|e| format!("{shown}: {e}"))?;
+    let manifest = vjs::parse(&src).and_then(|prog| manifest_of(&prog));
+    manifest.map(Some).map_err(|why| format!("{shown}: {why}"))
+}
+
+/// What the program of a `package.vjs` says. A name the runtime does not know
+/// is left alone, unless it is close to one that it knows.
+pub(crate) fn manifest_of(prog: &vjs::Program) -> Result<Manifest, String> {
     let mut names = prog.assigned();
     names.sort_unstable();
     for name in names.into_iter().filter(|name| !["ENABLED", "EXPORTS"].contains(name)) {
         let upper = name.to_ascii_uppercase();
         if let Some(meant) = ["ENABLED", "EXPORTS"].into_iter().find(|known| letters_apart(&upper, known) <= 1) {
-            return Err(format!("{shown}: {name} is no name of a manifest; did you mean {meant}?"));
+            return Err(format!("{name} is no name of a manifest; did you mean {meant}?"));
         }
     }
     // a setting is written once, as it is: None with none
@@ -336,13 +340,13 @@ pub(crate) fn package_manifest(pkg_dir: &Path, shown: &str) -> Result<Option<Man
         match (prog.sets(name), value) {
             (0, _) => Ok(None),
             (1, Some(value)) => Ok(Some(value)),
-            _ => Err(format!("{shown}: {name} is {takes}, written once as it is")),
+            _ => Err(format!("{name} is {takes}, written once as it is")),
         }
     };
     let enabled = match written("ENABLED", "true or false")? {
         None => true,
         Some(Value::Bool(on)) => *on,
-        Some(other) => return Err(format!("{shown}: ENABLED is true or false, not {other}")),
+        Some(other) => return Err(format!("ENABLED is true or false, not {other}")),
     };
     let takes = "a list of texts";
     let exports = match written("EXPORTS", takes)? {
@@ -350,9 +354,9 @@ pub(crate) fn package_manifest(pkg_dir: &Path, shown: &str) -> Result<Option<Man
         Some(value) => value
             .as_array()
             .and_then(|list| list.iter().map(|v| v.as_str().map(String::from)).collect())
-            .ok_or_else(|| format!("{shown}: EXPORTS is {takes}, not {value}"))?,
+            .ok_or_else(|| format!("EXPORTS is {takes}, not {value}"))?,
     };
-    Ok(Some(Manifest { enabled, exports }))
+    Ok(Manifest { enabled, exports })
 }
 
 /// Whether the package in `pkg_dir` is switched on; with no manifest it is. An

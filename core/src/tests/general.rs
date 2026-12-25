@@ -753,6 +753,35 @@ fn provision_renders_checks_and_guards() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// A template goes over the package it made before: a file is not checked
+/// against those that it comes to replace.
+#[test]
+fn a_template_that_changes_a_service_goes_over_its_package() {
+    let root = std::env::temp_dir().join(format!("vejas-prov-over-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let (template, package) = (root.join("templates/t"), root.join("packages/acme"));
+    let write = |dir: &Path, asks: &str, args: &str| {
+        for (file, src) in [
+            ("services/quote.vjs", format!("driver \"http-rpc\"\nURL = \"http://quotes/{asks}\"\n")),
+            ("flows/ask.vjs", format!("source \"vx.ask\"\no = invoke quote({args})\nemit \"vx.quoted\", o\n")),
+        ] {
+            let path = dir.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, src).unwrap();
+        }
+    };
+    let made = || rendered(&root, &template, &package, "acme", &serde_json::Map::new()).map(|files| files.len());
+    write(&template, "{id}", "id: 1");
+    assert_eq!(made(), Ok(2));
+    write(&package, "{id}", "id: 1");
+    write(&template, "{id}/{shop}", "id: 1, shop: 2");
+    assert_eq!(made(), Ok(2));
+    // what a file says by itself is looked at all the same
+    write(&template, "{id}", "id: ");
+    assert!(made().unwrap_err().starts_with("flows/ask.vjs: "));
+    fs::remove_dir_all(&root).unwrap();
+}
+
 #[test]
 fn guard_path_accepts_absolute_only_under_root() {
     // Real temp root — the symlink defense resolves paths, so it needs real

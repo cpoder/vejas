@@ -347,6 +347,39 @@ pub(crate) fn template_files(base: &Path) -> Result<Vec<PathBuf>, String> {
     Ok(out)
 }
 
+/// The files of the template in `tdir` as `pkg_dir` is to hold them, each
+/// checked. Over a package that is there a file is checked by itself: what it
+/// asks of its neighbours is not said by those that it comes to replace, and a
+/// unit that does not start is in the answer.
+pub(crate) fn rendered(
+    root: &Path,
+    tdir: &Path,
+    pkg_dir: &Path,
+    slug: &str,
+    params: &serde_json::Map<String, Value>,
+) -> Result<Vec<(PathBuf, String)>, String> {
+    let there = pkg_dir.exists();
+    let render = |rel: &Path| {
+        let body = render_template(&fs::read_to_string(tdir.join(rel)).map_err(|e| e.to_string())?, slug, params)?;
+        // a file of another kind (a note, say) is copied as it is
+        if rel.extension().is_some_and(|ext| ["vjs", "vpl", "json"].iter().any(|kind| ext == *kind)) {
+            let path = pkg_dir.join(rel);
+            if there {
+                checked_alone(&path, &body)?;
+            } else {
+                checked(root, &path, &body)?;
+            }
+        }
+        Ok(body)
+    };
+    let mut files = Vec::new();
+    for rel in template_files(tdir)? {
+        let body = render(&rel).map_err(|why: String| format!("{}: {why}", rel.display()))?;
+        files.push((rel, body));
+    }
+    Ok(files)
+}
+
 pub(crate) fn provision(
     registry: &Registry,
     root: &Path,
@@ -383,20 +416,9 @@ pub(crate) fn provision(
         ));
     }
     // two phases: render + validate EVERYTHING in memory, then write
-    let rels = template_files(&tdir).map_err(|why| format!("template {template:?}: {why}"))?;
-    if rels.is_empty() {
+    let rendered = rendered(root, &tdir, &pkg_dir, slug, params).map_err(|why| format!("template {template:?}: {why}"))?;
+    if rendered.is_empty() {
         return Err(format!("template {template:?} is empty"));
-    }
-    let mut rendered: Vec<(PathBuf, String)> = Vec::new();
-    for rel in &rels {
-        let src = fs::read_to_string(tdir.join(rel)).map_err(|e| e.to_string())?;
-        let body = render_template(&src, slug, params)
-            .map_err(|e| format!("{}: {e}", rel.display()))?;
-        // a file of another kind (a note, say) is copied as it is
-        if rel.extension().is_some_and(|ext| ["vjs", "vpl", "json"].iter().any(|kind| ext == *kind)) {
-            checked(root, &pkg_dir.join(rel), &body).map_err(|e| format!("{}: {e}", rel.display()))?;
-        }
-        rendered.push((rel.clone(), body));
     }
     let mut created = Vec::new();
     for (rel, body) in &rendered {

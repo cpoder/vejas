@@ -149,15 +149,41 @@ pub(crate) fn overlay_refusal(root: &Path, file: &str) -> Result<(), String> {
 pub(crate) fn checked(root: &Path, path: &Path, text: &str) -> Result<Vec<String>, String> {
     match path.extension().and_then(|ext| ext.to_str()) {
         Some("vpl") => check_detect(text),
-        Some("json") => serde_json::from_str::<Value>(text).map(|_| Vec::new()).map_err(|e| format!("invalid JSON: {e}")),
+        Some("json") => checked_alone(path, text).map(|()| Vec::new()),
         _ => checked_script(root, path, text),
     }
 }
 
-/// `checked`, of a script: a flow, a service or a connector.
-pub(crate) fn checked_script(root: &Path, path: &Path, src: &str) -> Result<Vec<String>, String> {
+/// `checked`, short of what the file asks of the others of its project.
+pub(crate) fn checked_alone(path: &Path, text: &str) -> Result<(), String> {
+    match path.extension().and_then(|ext| ext.to_str()) {
+        Some("vpl") => check_detect(text).map(drop),
+        Some("json") => serde_json::from_str::<Value>(text).map(drop).map_err(|e| format!("invalid JSON: {e}")),
+        _ => script_alone(path, text).map(drop),
+    }
+}
+
+/// The program of a script, once it parses and gives what is read of it when
+/// it is a manifest, a connector's or a package's.
+fn script_alone(path: &Path, src: &str) -> Result<vjs::Program, String> {
     let prog = vjs::parse(src)?;
     crate::connectors::manifest::check(&prog)?;
+    if is_package_manifest(path) {
+        manifest_of(&prog)?;
+    }
+    Ok(prog)
+}
+
+/// Whether `path` is the `package.vjs` of a package: a unit may have that name.
+fn is_package_manifest(path: &Path) -> bool {
+    let of_units = |dir: &std::ffi::OsStr| ["flows", "services", "connectors"].iter().any(|units| dir == *units);
+    path.file_name().is_some_and(|name| name == "package.vjs")
+        && !path.parent().and_then(Path::file_name).is_some_and(of_units)
+}
+
+/// `checked`, of a script: a flow, a service, a connector or a `package.vjs`.
+pub(crate) fn checked_script(root: &Path, path: &Path, src: &str) -> Result<Vec<String>, String> {
+    let prog = script_alone(path, src)?;
     let pkg = pkg_of_path(root, path);
     // the arguments of its invokes, against the services of its project
     let mut engine = vjs::Engine::shadow(root.to_path_buf(), pkg.clone());
@@ -174,13 +200,14 @@ pub(crate) fn checked_script(root: &Path, path: &Path, src: &str) -> Result<Vec<
 /// `checked`, of `after`, which an edit of the literal `name` made of
 /// `before`. What was wrong in the file already does not refuse the edit,
 /// unless it is in the manifest's value the edit gives: two wrong values are
-/// put right one after the other.
+/// put right one after the other. A `package.vjs` has two values in all: an
+/// edit leaves it right or is refused.
 pub(crate) fn checked_edit(root: &Path, path: &Path, before: &str, after: &str, name: &str) -> Result<(), String> {
     let Err(why) = checked(root, path, after) else { return Ok(()) };
-    match checked(root, path, before) {
-        Ok(_) => Err(why),
-        Err(_) => crate::connectors::manifest::check_edit(before, after, name),
+    if is_package_manifest(path) || checked(root, path, before).is_ok() {
+        return Err(why);
     }
+    crate::connectors::manifest::check_edit(before, after, name)
 }
 
 /// The hash by which a file is known to the one who read it (`GET /file`), and
@@ -266,8 +293,7 @@ pub(crate) fn record_secret(reference: &str, actor: &str) {
 /// Append the record of what a door wrote. Best effort, as a live promote: the
 /// write stands, and a record the audit does not take is logged.
 fn record_door(unit: &str, record: &Value) {
-    let url = env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into());
-    let written = bus::connect(&url)
+    let written = bus::connect(&vejas_connector::bus_url!())
         .map_err(|e| format!("NATS unreachable: {e}"))
         .and_then(|bus| connectors::to_audit(&bus.jetstream(), unit, record));
     if let Err(e) = written {
@@ -929,6 +955,14 @@ mod tests {
         assert!(checked(&root, &path, &flow(", {key: event.id}")).unwrap_err().contains("this emit sets the key"));
         assert!(checked(&root, &root.join("flows/a.json"), "{").unwrap_err().starts_with("invalid JSON"));
         assert!(checked(&root, &root.join("detects/a.vpl"), "nonsense {").is_err());
+        // a package's manifest, and a flow of that name
+        let manifest = root.join("packages/p/package.vjs");
+        assert_eq!(checked(&root, &manifest, "ENABLED = false\n"), Ok(Vec::new()));
+        let refused = |on: &str| Err(format!("ENABLED is true or false, not {on}"));
+        assert_eq!(checked(&root, &manifest, "ENABLED = 1\n").map(drop), refused("1"));
+        assert_eq!(checked(&root, &root.join("flows/package.vjs"), "ENABLED = 1\n"), Ok(Vec::new()));
+        assert_eq!(checked_edit(&root, &manifest, "ENABLED = 1\n", "ENABLED = 2\n", "ENABLED"), refused("2"));
+        assert_eq!(checked_edit(&root, &manifest, "ENABLED = 1\n", "ENABLED = true\n", "ENABLED"), Ok(()));
 
         fs::write(&path, flow("")).unwrap();
         let read = json!(file_hash(&flow("")));

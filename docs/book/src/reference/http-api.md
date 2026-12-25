@@ -48,7 +48,10 @@ A file is checked as its unit would load it before it is written, as
 `/surface/rollback`, `/provision`, the generated flows and connectors, their
 MCP tools, and a proposal, which is checked when it is made and again when it
 is approved. What the check refuses is not written, and the answer is its
-text. Changes to one file run one at a time on an instance.
+text. A `package.vjs` is held to what its package reads of it. The files of a
+template that goes over a package are each checked by themselves, since they
+replace those they would be checked against; a unit that does not start then
+is in `refused`. Changes to one file run one at a time on an instance.
 
 `/file/set`, `/fixture/set`, `/provision`, `/secrets/set`, `/flows/new`,
 `/connectors/new`, the canary routes and `/surface/timetravel`, and their
