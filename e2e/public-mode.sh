@@ -41,6 +41,9 @@ printf '# flow: bearer\nsource "vx.bearer.in"\nh = {Authorization: "Bearer xyz-t
 printf '# flow: leaky\nsource "vx.leaky.in"\nemit "vx.out." + event.email, {ok: true}\nemit event.card, {x: 1}\n' > "$R/flows/leaky.vjs"
 # a connector that reads a secret: which one is not a public page's
 printf '# connector: vaulted\ndriver "timer"\nSUBJECT = "vx.demo.vault"\nINTERVAL_SECS = 3600\nKEY = secret("vault/partner-key")\n' > "$R/connectors/vaulted.vjs"
+# a flow and a connector that read secrets nobody set
+printf '# flow: signing\nsource "vx.signing.in"\nk = secret("partnerbank/signing")\nemit "vx.signing.out", {id: event.id}\n' > "$R/flows/signing.vjs"
+printf '# connector: crm\ndriver "http-out"\nSUBJECT = "vx.crm"\nURL = "http://127.0.0.1:8794/crm"\nHEADERS = {"Authorization": f"Bearer {secret("partnerbank/crm")}"}\n' > "$R/connectors/crm.vjs"
 # an http-in connector would open a port of its own: it must not start
 printf '# connector: inbound\ndriver "http-in"\nPORT = 8794\nSUBJECT = "vx.demo.inbound"\n' > "$R/connectors/inbound.vjs"
 
@@ -193,6 +196,23 @@ c=$(call "$H/dlq"); [ "$c" = "200" ] && ok "GET /dlq before any dead letter: 200
 nats -s $URL stream info VEJAS_DLQ > /dev/null 2>&1 && ko "reading /dlq made the dead-letter stream" || ok "reading /dlq made no stream"
 (exec 3<>/dev/tcp/127.0.0.1/8794) 2>/dev/null && ko "the http-in connector opened port 8794" || ok "the http-in connector opened no port"
 grep -q 'http-in does not start on a public runtime' "$S/rt.log" && ok "the log says why it did not start" || ko "no log line for http-in"
+
+echo "── no name of a secret, nor the variable or path that would hold it, on any read"
+for _ in $(seq 1 100); do curl -s "$H/topology" | matches '"flow:signing"' && break; sleep 0.1; done
+nats -s $URL pub vx.signing.in '{"id":"ord-55"}' > /dev/null 2>&1
+for _ in $(seq 1 100); do curl -s "$H/traces?search=flow:signing" | matches 'trace_id' && break; sleep 0.1; done
+for _ in $(seq 1 100); do curl -s "$H/topology" | matches 'a secret is not set' && break; sleep 0.1; done
+sid=$(curl -s "$H/traces?search=flow:signing" | python3 -c 'import json,sys; t=json.load(sys.stdin).get("traces") or [{}]; print(t[0].get("trace_id",""))' 2>/dev/null)
+: > "$S/pages"
+for q in /topology /graph /surface /events "/events?flow=flow:signing" /dlq "/traces?search=flow:signing" "/traces/$sid" /drivers /evictions \
+         "/file?path=flows/signing.vjs" "/shape?file=flows/signing.vjs" "/rules?file=flows/signing.vjs" "/file?path=connectors/crm.vjs" \
+         "/shape?file=connectors/crm.vjs"; do
+  echo "$q $(curl -s "$H$q")" >> "$S/pages"
+done
+matches -F 'a secret is not set' < "$S/pages" && matches -F 'secret(\"…\")' < "$S/pages" \
+  && ok "the pages say that a secret is not set, and where the code reads one" || ko "no page says it: $(head -c 300 "$S/pages")"
+named=$(grep -i 'partnerbank' "$S/pages" | head -3 | cut -c1-300)
+[ -z "$named" ] && ok "no read names a secret" || ko "a secret is named: $named"
 
 echo "── a trace keeps no text the event made: not in a subject, not in an error"
 for _ in $(seq 1 100); do curl -s "$H/topology" | matches '"flow:leaky"' && break; sleep 0.1; done

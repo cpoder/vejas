@@ -156,8 +156,8 @@ pub(crate) fn set_literal_now(
     let before = vjs::get_literal(&src, name, key).unwrap_or(Value::Null);
     let new_src = vjs::set_literal(&src, name, key, value)?;
     code_within("the patched flow", &new_src)?;
-    fs::write(&path, new_src).map_err(|e| Refused(500, e.to_string()))?;
-    record_promote(root, file, name, key, &before, value, actor);
+    fs::write(&path, &new_src).map_err(|e| Refused(500, e.to_string()))?;
+    record_promote(root, file, &new_src, name, key, &before, value, actor);
     let _ = reload(registry, root);
     Ok(json!({"ok": true, "file": file, "name": name, "key": key}))
 }
@@ -215,6 +215,7 @@ fn promote_version(
     let intent = json!({
         "ts": now_secs(), "actor": actor, "unit": unit, "kind": PROMOTE_INTENT, "file": file, "name": name,
         "key": key, "before": before, "after": value, "version": record["hash"], "version_at": at,
+        "pair": paired(&new_src, name, key),
     });
     if let Err(e) = connectors::to_audit(&js, &unit, &intent) {
         eprintln!("[vejas] promote of {name} in {file}: the audit refused its record ({e}): nothing was written");
@@ -233,7 +234,7 @@ fn promote_version(
         }
         Err(versions::NotWritten::Refused(e)) => return Err(e.into()),
     }
-    record_promote(root, file, name, key, &before, value, actor);
+    record_promote(root, file, &new_src, name, key, &before, value, actor);
     Ok(json!({"ok": true, "versioned": true, "flow": unit, "parent": parent}))
 }
 
@@ -293,6 +294,13 @@ pub(crate) fn effective_source_hash(
 /// source. A proposal's change is computed from no larger a source.
 pub(crate) const CODE_MAX: usize = review::MAX_SOURCE;
 
+/// Whether the entry `key` of the table `name` in `src` is the value of a pair
+/// that names a credential, `{name: "DB_PASSWORD", value: …}`: the entry's own
+/// name says nothing of it.
+fn paired(src: &str, name: &str, key: &str) -> bool {
+    record::pair_value(key) && matches!(vjs::get_literal(src, name, "-"), Some(Value::Object(table)) if record::pair_named(&table))
+}
+
 /// Append a promote that was written to the audit trail (ADR-0018): file,
 /// name, key, before → after, actor, ts. Best effort: a record VEJAS_AUDIT
 /// does not take here is logged, and the promote stands. On one instance a
@@ -301,9 +309,11 @@ pub(crate) const CODE_MAX: usize = review::MAX_SOURCE;
 /// promote named its version in the audit before writing it
 /// (`promote-intent`, `promote_version`), and wrote nothing when the audit
 /// refused that record (ADR-0018, amended 2026-12-04).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn record_promote(
     root: &Path,
     file: &str,
+    src: &str,
     name: &str,
     key: &str,
     before: &Value,
@@ -325,6 +335,7 @@ pub(crate) fn record_promote(
         "ts": now_secs(), "actor": actor, "unit": unit,
         "file": file, "name": name, "key": key,
         "before": before, "after": after,
+        "pair": paired(src, name, key),
     });
     if let Err(e) = connectors::to_audit(&js, &unit, &record) {
         eprintln!("[vejas] audit: promote of {name} not recorded: {e}");
@@ -354,8 +365,8 @@ pub(crate) fn rollback_literal(
     let current = vjs::get_literal(&src, name, key).unwrap_or(Value::Null);
     let new_src = vjs::set_literal(&src, name, key, &restore)?;
     code_within("the patched flow", &new_src)?;
-    fs::write(&path, new_src).map_err(|e| e.to_string())?;
-    record_promote(root, file, name, key, &current, &restore, actor);
+    fs::write(&path, &new_src).map_err(|e| e.to_string())?;
+    record_promote(root, file, &new_src, name, key, &current, &restore, actor);
     Ok(json!({
         "ok": true, "file": file, "name": name, "key": key,
         "restored": restore, "was": current,

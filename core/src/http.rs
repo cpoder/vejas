@@ -298,7 +298,7 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
         return serve_mcp(request, &registry, &root);
     }
     if agent_token().is_some_and(|t| bearer_authorized(&request, &t)) {
-        agent_trace(&format!("{method} {path_only}"), AgentOutcome::Closed);
+        agent_trace(&agent_request(&root, &method_str(&method), &path_only), AgentOutcome::Closed);
         return respond(request, 403, AGENT_ONLY_MCP.into(), "text/plain");
     }
     // Optional write protection: when VEJAS_TOKEN is set, every MUTATING request
@@ -691,7 +691,7 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
                 return respond(request, 400, "missing file".into(), "text/plain");
             };
             match rules_json(&root, &file) {
-                Ok(json) => respond(request, 200, json, "application/json"),
+                Ok(json) => respond(request, 200, of_the_code(&root, json), "application/json"),
                 Err(err) => failed(request, 500, err),
             }
         }
@@ -700,7 +700,7 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
                 return respond(request, 400, "missing file".into(), "text/plain");
             };
             match shape_json(&root, &file) {
-                Ok(json) => respond(request, 200, json, "application/json"),
+                Ok(json) => respond(request, 200, of_the_code(&root, json), "application/json"),
                 Err(err) => failed(request, 500, err),
             }
         }
@@ -990,10 +990,11 @@ impl Drop for Unanswered {
 /// Answer `request` `status` and `why`, on a thread of its own, and close
 /// its connection rather than read what is left of a body. A request of the
 /// agent's leaves its trace there, `agent` naming it.
-pub(crate) fn refuse_request(request: Unanswered, status: u16, why: String, agent: Option<String>) {
+pub(crate) fn refuse_request(request: Unanswered, status: u16, why: String, agent: Option<(PathBuf, String, String)>) {
     let spawned = thread::Builder::new().name("http-busy".into()).spawn(move || {
-        if let Some(what) = agent {
-            agent_trace(&what, AgentOutcome::Slots);
+        // the routes are read here, not by the thread that dispatches
+        if let Some((root, method, path)) = agent {
+            agent_trace(&agent_request(&root, &method, &path), AgentOutcome::Slots);
         }
         let mut request = request;
         let Some(request) = request.0.take() else { return };
@@ -1044,6 +1045,25 @@ pub(crate) fn agent_inflight_refusal(agent_max: usize, slots: usize) -> String {
              that is not the agent's; nothing waits (ADR-0045)"
         )
     }
+}
+
+/// A request made with the agent's credential, as its line of the log names
+/// it: under `/api/` the path as the record holds it, else the path through the
+/// masks.
+fn agent_request(root: &Path, method: &str, path: &str) -> String {
+    let matched = path.strip_prefix("/api/").and_then(|rel| match_api_route(root, method, rel).ok().flatten());
+    match matched {
+        Some((_, _, recorded, _)) => format!("{method} /api{recorded}"),
+        None => format!("{method} {}", record::shown().text(path, false)),
+    }
+}
+
+/// What a page derives from a file's code, as a public one sees it.
+fn of_the_code(root: &Path, json: String) -> String {
+    if !public::on() {
+        return json;
+    }
+    serde_json::from_str(&json).map(|v| shown_paths(root, v).to_string()).unwrap_or_default()
 }
 
 pub(crate) fn serve_http(registry: Registry, root: PathBuf, addr: String) {
@@ -1101,7 +1121,10 @@ pub(crate) fn serve_http(registry: Registry, root: PathBuf, addr: String) {
         // head before the last response is written), so the 503 threads are
         // at most VEJAS_HTTP_MAX_CONNECTIONS, each held at most the timeout.
         let agent = agent_token().is_some_and(|token| bearer_authorized(&request, &token));
-        let named = agent.then(|| format!("{} {}", request.method(), request.url().split('?').next().unwrap_or("")));
+        let named = agent.then(|| {
+            let path = request.url().split('?').next().unwrap_or("");
+            (root.clone(), request.method().as_str().to_ascii_uppercase(), path.to_string())
+        });
         let from = request.remote_addr().copied();
         let credentialed = agent
             || approval_authorized(&request)

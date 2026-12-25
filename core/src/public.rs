@@ -7,6 +7,7 @@
 //! refused in this mode until it is listed. A proxy in front repeats it: the
 //! mode is the barrier that does not depend on the proxy's configuration.
 
+use std::borrow::Cow;
 use std::path::{Component, Path};
 use std::sync::OnceLock;
 
@@ -107,7 +108,18 @@ pub fn relative(root: &Path, path: &str) -> String {
     path.trim_start_matches("./").to_string()
 }
 
-/// An answer with every path under the root written relative to it.
+/// Code, or what a page derives from it, without the names of the secrets it
+/// reads: `secret("partner/key")` is written `secret("…")`.
+pub fn unnamed(code: &str) -> Cow<'_, str> {
+    static SECRET: OnceLock<regex::Regex> = OnceLock::new();
+    let secret = SECRET.get_or_init(|| {
+        regex::Regex::new(r#"\b(secret\s*\(\s*f?)"(?:[^"\\\n]|\\.)*""#).expect("a valid pattern")
+    });
+    secret.replace_all(code, "${1}\"…\"")
+}
+
+/// An answer with every path under the root written relative to it, and no
+/// name of a secret.
 pub fn relative_paths(root: &Path, mut v: serde_json::Value) -> serde_json::Value {
     let mut prefixes = vec![format!("{}/", root.display())];
     if let Ok(c) = root.canonicalize() {
@@ -119,6 +131,9 @@ pub fn relative_paths(root: &Path, mut v: serde_json::Value) -> serde_json::Valu
             serde_json::Value::String(s) => {
                 if let Some(rest) = prefixes.iter().find_map(|p| s.strip_prefix(p.as_str())) {
                     *s = rest.to_string();
+                }
+                if let Cow::Owned(named) = unnamed(s) {
+                    *s = named;
                 }
             }
             serde_json::Value::Array(a) => a.iter_mut().for_each(|x| walk(x, prefixes)),
@@ -133,6 +148,17 @@ pub fn relative_paths(root: &Path, mut v: serde_json::Value) -> serde_json::Valu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_page_reads_no_name_of_a_secret() {
+        for (code, shown) in [
+            (r#"k = secret("partner/key")"#, r#"k = secret("…")"#),
+            (r#"h = f"Bearer {secret( "a/\"b" )}" + secret(f"x/{y}")"#, r#"h = f"Bearer {secret( "…" )}" + secret(f"…")"#),
+            ("my_secret(\"a\") secret(name)", "my_secret(\"a\") secret(name)"),
+        ] {
+            assert_eq!(unnamed(code), shown);
+        }
+    }
 
     #[test]
     fn only_the_listed_reads_are_served() {

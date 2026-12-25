@@ -29,14 +29,16 @@ pub fn ensure_audit_stream(js: &bus::JetStream) {
 const TEXTS: [&str; 6] = ["why", "refused", "reason", "applied", "error", "resolved"];
 
 /// The record as the stream keeps it, through the masks: `before` and `after`,
-/// by the name of the literal and of its entry, by a table's own keys and by
+/// by the name of the literal and of its entry, by a pair of its table that
+/// names a credential (`pair`, which is not kept), by a table's own keys and by
 /// the values the masks know, and the texts of a proposal. `masked` names
 /// which of `before` and `after` are not kept as they were.
 pub(crate) fn masked(record: &Value) -> Value {
     let mut kept = record.clone();
     let Some(fields) = kept.as_object_mut() else { return kept };
     let shown = record::shown();
-    let named = fields.get("name").and_then(Value::as_str).is_some_and(record::key_hides)
+    let named = fields.remove("pair") == Some(Value::Bool(true))
+        || fields.get("name").and_then(Value::as_str).is_some_and(record::key_hides)
         || fields.get("key").and_then(Value::as_str).is_some_and(record::path_hides);
     let mut masked = Vec::new();
     for field in ["before", "after"] {
@@ -138,6 +140,12 @@ mod tests {
             assert_eq!(shown["masked"], json!(["before", "after"]), "{name} {key}");
         }
         // only what was masked is named
+        // the value of a pair that names a credential, promoted alone
+        let record = json!({"name": "ROW", "key": "value", "before": "kv-7", "after": "kv-8", "pair": true});
+        let shown = masked(&record);
+        assert_eq!((&shown["before"], &shown["after"], shown.get("pair")), (&json!(MASKED), &json!(MASKED), None));
+        let record = json!({"name": "ROW", "key": "value", "before": "kv-7", "after": "kv-8", "pair": false});
+        assert_eq!((&masked(&record)["before"], masked(&record).get("pair")), (&json!("kv-7"), None));
         let record = json!({"name": "LEVEL", "key": "-", "before": 7, "after": {"token": "kv-6"}});
         assert_eq!(masked(&record)["masked"], json!(["after"]));
     }

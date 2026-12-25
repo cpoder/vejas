@@ -168,6 +168,17 @@ jobs:
       - name: With an argument the binary runs that command or says what it did not understand, and ends
         run: e2e/command-line.sh
 
+      - name: Install NATS (CLI)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download -R nats-io/natscli -p '*linux-amd64.zip' -O nc.zip
+          unzip -q nc.zip && sudo mv nats-*-linux-amd64/nats /usr/local/bin/
+          rm -rf nc.zip nats-*-linux-amd64
+
+      - name: No secret is in what the runtime writes of what fails (e2e/no-secret-said.sh)
+        run: e2e/no-secret-said.sh
+
       # Every script in the repo — bundled flows/services/connectors AND every
       # example (.vjs and .vjs.example, nested dirs included) — must parse.
       # Examples are contract, not dead documentation.
