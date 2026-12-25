@@ -78,7 +78,8 @@ These rules load, and give other results than with 0.8.0.
 - **A sliding window gives one result for each slide**, once the event time
   passes its end, not one for each event.
 - **A late event is not added to a window that gave its result.** It is
-  counted in `late_events`. `.watermark(out_of_order: 30s)` waits longer.
+  counted in `late_events`. `.watermark(out_of_order: 30s)` waits longer
+  ([sources that lag](../concepts/detects.md#sources-that-lag-sources-that-catch-up)).
 - **A `join()` gives its results**: check what reads them
   ([Joins](../concepts/detects.md#joins)).
 - **One message is one event.** An array is a dead letter: a flow splits a

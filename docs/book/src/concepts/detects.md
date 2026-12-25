@@ -99,11 +99,13 @@ machine it connected to: one alert, on `vx.alerts.lateral`.
   from an event stamped at or after its run's latest event (engine
   c7d2344): a `B` stamped before its run's `A` does not follow it, whatever
   the order they arrive in. An event with no time field and no record time
-  takes the time the bus stored it. When a detect merges such a source with a
-  stamped source that lags, a backlog or a producer some minutes behind,
-  the lagging events are older than the runs' latest events: the runs
-  ignore them, and `sequence_steps_out_of_order` counts each one. Stamp
-  every source, or give its records a time with `Vejas-Time` (3 above).
+  takes the time the bus stored it, which is later than when it happened by
+  as much as its source lags. Beside a stamped source, a sequence can then
+  see two events in the wrong order and not take the second;
+  `sequence_steps_out_of_order` counts one that is read once the sequence is
+  open. Stamp every source, or give its records a time with `Vejas-Time`
+  (3 above). For stamped events that come late, see
+  [Sources that lag](#sources-that-lag-sources-that-catch-up).
 - **An alert's `timestamp`** is the later of the time its pattern
   completed and the latest event it holds.
 - **A window closes when the event time of the types feeding it passes its
@@ -265,6 +267,50 @@ machine it connected to: one alert, on `vx.alerts.lateral`.
   message comes. The same is said of a flow and of a sink.
 - **The connector declaration.** VPL binds sources and sinks to a named
   connector; Vejas ignores its `url` — the bus is `NATS_URL`, there is one.
+
+## Sources that lag, sources that catch up
+
+An event can reach a unit long after it happened: a site sends every quarter
+of an hour, a forwarder was cut off, a topic is read from its history. The
+event has its own time, and what becomes of it depends on the rule.
+
+| The rule | An event that comes behind the others |
+|---|---|
+| A sequence whose steps each take one event, `A -> B` | counts as if it had come on time, whichever source lags |
+| A sequence with `NOT`, `all`, `and` or `or` | counts in the sequences that are open when it comes; a later step that was read before it is not looked for again, and no counter says so |
+| A window with an `.aggregate()` | counts while its window is open; after that it is dropped, and counted in `late_events` |
+| A `join()` | finds the other side while the window and its `lag:` hold it ([Joins](#joins)) |
+
+A rule that can be written as a sequence of plain steps needs nothing more. A
+rule that counts says how far behind its events may come:
+
+```vpl
+stream Brute = Failed
+    .partition_by(ip)
+    .watermark(out_of_order: 15m)
+    .window(5m)
+    .aggregate(ip: last(ip), n: count())
+    .where(n >= 3)
+    .emit(rule: "brute_force", who: ip, n: n)
+    .to(Bus, topic: "vx.alerts.brute")
+```
+
+Every window then waits fifteen minutes more, for the sources that are on time
+too: its alert comes that much later.
+
+- **A source that is cut off.** After `VEJAS_IDLE_CLOSE_SECS` (60) of silence,
+  the time of its type moves on with the bus's clock, so the windows of the
+  cut close, and what the source sends once it is back is late for them. Set
+  a grace longer than the cuts you expect: it holds for every unit of the
+  runtime, and delays by as much what waits for a silent source. Or give the
+  rule a `.watermark()` as long.
+- **A Kafka topic of several partitions.** `kafka-in` reads them side by side
+  onto one subject. In a backlog, one can be ahead of another by as much time
+  as the backlog holds. `START = "latest"` leaves the history out at the first
+  start ([brokers](../connectors/brokers.md)); for the rest, a
+  `.watermark()` as long as the stops you expect.
+
+A `late_events` that grows says that a margin is too short.
 
 ## Both, either: `and` and `or`
 
@@ -957,9 +1003,8 @@ as `vejas_detect_losses_total{unit, kind}` and under `losses` in
   its run's `Login` does not follow it. Such an event can still start a
   run. An event a run ignores only as an absence it is stamped before, or
   that would have broken its `.strict()` contiguity, is not counted: the
-  run is right to ignore it. A source with no time field merged with a
-  stamped source that lags makes it grow (see "Stamp every source a
-  sequence reads" above).
+  run is right to ignore it. A source with no time field that lags makes it
+  grow (see "Stamp every source a sequence reads" above).
 - `events_read_early`: events a stream read without waiting for what was
   due before them, because 10 000 waited already. A type that stays behind
   holds the others back that long.
