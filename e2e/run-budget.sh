@@ -28,7 +28,12 @@
 #     default, and never take the last request slot: one stays for a request
 #     that is not the agent's, and the agent is answered 429 with the reason.
 #     A call runs to its end after its client goes away. A value outside 1 to
-#     the request slots stops the start.
+#     the request slots stops the start;
+#   - the runs of the process hold VEJAS_RUNS_MAX_BYTES at most together: past
+#     it a request, a time travel included, is answered 503 with Retry-After,
+#     a canary leaves the event out, a flow's message comes back and passes
+#     with no try counted, a release waits for room, and the gauge and the
+#     counter say so.
 # The runtime runs under a memory limit (ulimit -v), as a host may give it
 # one: a Rust process aborts on an allocation that fails, so the budget has
 # to refuse a value before it is allocated.
@@ -551,6 +556,111 @@ C=$(call vejas_topology "$(args '{}')")
   && ok "VEJAS_AGENT_INFLIGHT=1: a second call of the agent, 429" || ko "VEJAS_AGENT_INFLIGHT=1, a second call: $C $(head -c 200 "$S/rpc.out")"
 touch "$S/cli.go"
 wait $SLOW 2>/dev/null; SLOW=""
+
+echo "── what the runs hold together: what is refused comes back, and counts nothing"
+R="$S/full"; mkdir -p "$R/flows" "$R/services"
+# a system that answers /slow once it is told to, refuses /order, and fails
+# /once a single time
+cat > "$S/system.py" <<'PY'
+import http.server, os, sys, time
+base, failed = sys.argv[2], []
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        code = 200
+        if self.path.startswith("/slow"):
+            open(base + "/slow.called", "a").write("x")
+            for _ in range(600):
+                if os.path.exists(base + "/slow.go"):
+                    break
+                time.sleep(0.1)
+        elif self.path.startswith("/order"):
+            code = 503
+        elif not failed:
+            failed.append(1)
+            code = 500
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", "2")
+        self.end_headers()
+        self.wfile.write(b"{}")
+    def log_message(self, *a):
+        pass
+class Server(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+Server(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
+PY
+SP=$(free_port); python3 -I "$S/system.py" "$SP" "$S" 2> "$S/system.err" & SLOW="$!"
+service(){ printf 'driver "http-rpc"\nURL = "http://127.0.0.1:%s/%s/{id}"\n%b' "$SP" "$1" "$2" > "$R/services/$1.vjs"; }
+service slow 'TIMEOUT_MS = 60000\nWHEN_DOWN = "dead-letter"\n'
+service order 'ATTEMPTS = 1\nPROBE_MAX_MS = 600000\nHEALTH_URL = "http://127.0.0.1:'"$SP"'/order/health"\n'
+service once 'WHEN_DOWN = "dead-letter"\nATTEMPTS = 2\nDELAY_MS = 200\n'
+# each of these runs holds 4 MiB and more, under a bound of 6: one at a time
+BIG='s = "xxxxxxxxxxxxxxxx"
+for i in [1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18]:
+  s = s + s
+end'
+flow(){ printf '# flow: %s\n%s\n%s\n%s\n' "$1" "$2" "$BIG" "$3" > "$R/flows/$1.vjs"; }
+flow holder 'source "vx.full.hold"' 'o = invoke slow(id: 1)
+emit "vx.full.held", {n: len(s)}'
+flow victim 'source "vx.full.victim"' 'try:
+  o = invoke order(id: 1)
+catch e:
+  emit "vx.full.caught", {status: e.status}
+end'
+flow plain 'source "vx.full.plain"' 'o = invoke once(id: 1)
+emit "vx.full.passed", {n: len(s)}'
+flow shown 'source "vx.full.shown"' 'emit "vx.full.kept", {n: len(s)}'
+flow page 'api "GET /full"' 'respond 200, {n: len(s)}'
+
+start VEJAS_TOKEN="$OPER" VEJAS_AGENT_TOKEN="$AGENT" VEJAS_RUNS_MAX_BYTES=6291456
+nats -s "$URL" sub 'vx.>' > "$S/heard" 2>&1 & NP="$NP $!"
+heard(){ grep -c "Received on \"$1" "$S/heard"; }
+until_true(){ for _ in $(seq 300); do eval "$1" && return 0; sleep 0.1; done; return 1; }
+topology(){ curl -s -m 10 -H "Authorization: Bearer $OPER" "$H/topology"; }
+metric(){ curl -s -m 10 -H "Authorization: Bearer $OPER" "$H/metrics" | awk -v m="$1" '$1 == m {print $2}'; }
+page(){ curl -s -m 30 -D "$S/page.head" -o "$S/page.out" -w "%{http_code}" "$H/api/full"; }
+until_true '[ "$(topology | grep -o running | wc -l)" -ge 4 ] && grep -q Subscribing "$S/heard"' \
+  || ko "the flows never ran: $(tail -5 "$S/rt.log")"
+pub(){ nats -s "$URL" pub "vx.full.$1" '{"id": 1}' > /dev/null 2>&1; }
+pub shown; until_true '[ "$(heard vx.full.kept)" = 1 ]' || ko "shown never ran"
+SAME='open("'"$R"'/flows/shown.vjs").read().replace("n: len(s)", "n: len(s), m: 1")'
+C=$(call vejas_canary_start "$(args "{'file': 'flows/shown.vjs', 'candidate': $SAME}")")
+[ "$C" = 200 ] || ko "the canary did not start: $C $(said)"
+C=$(page); [ "$C" = 200 ] && ok "with room, the api flow answers 200" || ko "the api flow with room: $C $(head -c 200 "$S/page.out")"
+# the victim's message is held, then the holder takes its 4 MiB and keeps them
+pub victim; until_true 'topology | grep -q "\"hold\":{"' || ko "the victim was never held"
+pub hold; until_true '[ -s "$S/slow.called" ]' || ko "the holder never called"
+C=$(page)
+[ "$C" = 503 ] && grep -qi '^retry-after: 1' "$S/page.head" && grep -q VEJAS_RUNS_MAX_BYTES "$S/page.out" \
+  && ok "the runs full, a request: 503, Retry-After: 1" || ko "a request with the runs full: $C $(head -c 200 "$S/page.out")"
+C=$(call vejas_time_travel "$(args "{'file': 'flows/shown.vjs', 'candidate': $SAME}")")
+[ "$C" = 503 ] && said | matches "^ERR .*VEJAS_RUNS_MAX_BYTES" \
+  && ok "a time travel: 503, the tool's error, nothing compared" || ko "a time travel with the runs full: $C $(said | head -c 200)"
+pub shown
+until_true 'call vejas_canary_status "$(args "{\"file\": \"flows/shown.vjs\"}")" > /dev/null; said | grep -q "\"not_recorded\":1"'
+said | matches '"changed":0.*"not_recorded":1' \
+  && ok "the canary leaves the event out: not_recorded 1, changed 0" || ko "the canary with the runs full: $(said | head -c 300)"
+pub plain; until_true 'grep -q "flow:plain: the runs hold" "$S/rt.log"' || ko "plain was not refused"
+C=$(curl -s -m 30 -o "$S/release.out" -w "%{http_code}" -X POST -H "Authorization: Bearer $OPER" \
+  -d '{"unit": "flow:victim"}' "$H/hold/release")
+sleep 1.5
+[ "$C" = 200 ] && [ "$(heard vx.full.caught)" = 0 ] && topology | matches '"hold":\{' \
+  && ok "a release with the runs full waits: the message is still held" \
+  || ko "a release with the runs full: $C $(cat "$S/release.out"), heard $(heard vx.full.caught)"
+touch "$S/slow.go"
+until_true '[ "$(heard vx.full.caught)" = 1 ]' \
+  && ok "there is room: the release reaches the catch" || ko "the release never reached the catch"
+# its one failed call leaves it one of its two tries only if the refusals
+# counted none
+until_true '[ "$(heard vx.full.passed)" = 1 ]' && [ "$(heard vx.dlq)" = 0 ] \
+  && ok "the message that came back passes, with no try counted" \
+  || ko "plain: passed $(heard vx.full.passed), dead letters $(heard vx.dlq)"
+C=$(page); [ "$C" = 200 ] && ok "the same request a moment later: 200" || ko "the api flow once there is room: $C"
+[ "$(metric vejas_runs_refused_total)" -ge 4 ] 2>/dev/null \
+  && ok "vejas_runs_refused_total counts the refusals" || ko "vejas_runs_refused_total: $(metric vejas_runs_refused_total)"
+until_true '[ "$(metric vejas_runs_held_bytes)" = 0 ]' \
+  && ok "vejas_runs_held_bytes is back at 0" || ko "vejas_runs_held_bytes: $(metric vejas_runs_held_bytes)"
+kill $SLOW 2>/dev/null; wait $SLOW 2>/dev/null; SLOW=""
 
 if [ $fail -ne 0 ]; then
   echo "--- runtime log (tail)"; tail -20 "$S/rt.log"
