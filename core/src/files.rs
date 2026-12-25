@@ -158,7 +158,7 @@ pub(crate) fn set_literal_now(
     root: &Path,
     file: &str,
     name: &str,
-    key: &str,
+    key: Option<&str>,
     value: &Value,
     actor: &str,
 ) -> Result<Value, Refused> {
@@ -169,11 +169,20 @@ pub(crate) fn set_literal_now(
     let src = fs::read_to_string(&path).map_err(|e| Refused(500, e.to_string()))?;
     let before = vjs::get_literal(&src, name, key).unwrap_or(Value::Null);
     let new_src = vjs::set_literal(&src, name, key, value)?;
+    if new_src == src {
+        return Ok(unchanged());
+    }
+    let key = vjs::audit_key(&src, name, key);
     code_within("the patched flow", &new_src)?;
     fs::write(&path, new_src).map_err(|e| Refused(500, e.to_string()))?;
-    record_promote(root, file, name, key, &before, value, actor);
+    record_promote(root, file, name, &key, &before, value, actor);
     let _ = reload(registry, root);
     Ok(json!({"ok": true, "file": file, "name": name, "key": key}))
+}
+
+/// The answer to an edit whose value is there already: nothing was written.
+fn unchanged() -> Value {
+    json!({"ok": true, "unchanged": true})
 }
 
 /// `versions::runs_version` for the flow's file as it is.
@@ -196,7 +205,7 @@ fn promote_version(
     root: &Path,
     file: &str,
     name: &str,
-    key: &str,
+    key: Option<&str>,
     value: &Value,
     actor: &str,
 ) -> Result<Value, Refused> {
@@ -214,6 +223,10 @@ fn promote_version(
         .map_err(|e| Refused(503, format!("the promote wrote nothing: {e}")))?;
     let before = vjs::get_literal(&current, name, key).unwrap_or(Value::Null);
     let new_src = vjs::set_literal(&current, name, key, value)?;
+    if new_src == current {
+        return Ok(unchanged());
+    }
+    let key = vjs::audit_key(&current, name, key);
     code_within("the patched flow", &new_src)?;
     // overlays always fork from the GIT baseline, so a deploy that moves the
     // baseline evicts the whole overlay chain (the flow's supervisor does). A
@@ -247,7 +260,7 @@ fn promote_version(
         }
         Err(versions::NotWritten::Refused(e)) => return Err(e.into()),
     }
-    record_promote(root, file, name, key, &before, value, actor);
+    record_promote(root, file, name, &key, &before, value, actor);
     Ok(json!({"ok": true, "versioned": true, "flow": unit, "parent": parent}))
 }
 
@@ -319,7 +332,7 @@ pub(crate) fn record_promote(
     root: &Path,
     file: &str,
     name: &str,
-    key: &str,
+    key: &Value,
     before: &Value,
     after: &Value,
     actor: &str,
@@ -354,7 +367,7 @@ pub(crate) fn rollback_literal(
     root: &Path,
     file: &str,
     name: &str,
-    key: &str,
+    key: Option<&str>,
     actor: &str,
 ) -> Result<Value, String> {
     let path = guard_path(root, file).ok_or("path not allowed")?;
@@ -362,14 +375,16 @@ pub(crate) fn rollback_literal(
     let url = env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into());
     let js = bus::connect(&url).map_err(|e| format!("NATS unreachable: {e}"))?.jetstream();
     let records = connectors::audit_recent(&js, &unit, 500)?;
-    let target = last_promote(&records, name, key).ok_or("no audit record to roll back for this literal")?;
-    let restore = restorable(target, name, key)?;
     let src = fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    let table = vjs::get_literal(&src, name, None).unwrap_or(Value::Null);
+    let target = last_promote(&records, name, &table, key).ok_or("no audit record to roll back for this literal")?;
+    let restore = restorable(target, name, key.unwrap_or("-"))?;
     let current = vjs::get_literal(&src, name, key).unwrap_or(Value::Null);
     let new_src = vjs::set_literal(&src, name, key, &restore)?;
+    let key = vjs::audit_key(&src, name, key);
     code_within("the patched flow", &new_src)?;
     fs::write(&path, new_src).map_err(|e| e.to_string())?;
-    record_promote(root, file, name, key, &current, &restore, actor);
+    record_promote(root, file, name, &key, &current, &restore, actor);
     Ok(json!({
         "ok": true, "file": file, "name": name, "key": key,
         "restored": restore, "was": current,
@@ -390,8 +405,13 @@ pub(crate) fn restorable(target: &Value, name: &str, key: &str) -> Result<Value,
 /// The most recent promote of exactly this literal among a unit's audit
 /// records, newest last. A promote's intent (`PROMOTE_INTENT`) names a write
 /// that may never have landed: it is not one.
-pub(crate) fn last_promote<'a>(records: &'a [Value], name: &str, key: &str) -> Option<&'a Value> {
-    records.iter().rev().find(|r| r["name"] == name && r["key"] == key && r["kind"] != PROMOTE_INTENT)
+/// `table` is the constant as it is now: each record's key is read against it
+/// as the one asked is (`vjs::Part::of`).
+pub(crate) fn last_promote<'a>(records: &'a [Value], name: &str, table: &Value, key: Option<&str>) -> Option<&'a Value> {
+    let asked = vjs::Part::of(table, key);
+    records.iter().rev().find(|r| {
+        r["name"] == name && r["kind"] != PROMOTE_INTENT && vjs::Part::of(table, r["key"].as_str()) == asked
+    })
 }
 
 pub(crate) fn fixture_path_for(flow_path: &Path) -> PathBuf {

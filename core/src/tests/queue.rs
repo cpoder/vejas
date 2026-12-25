@@ -11,9 +11,9 @@ fn a_rollback_reads_past_a_promote_s_intent() {
     };
     // a promote that landed, then one whose intent alone is in the audit
     let records = [promote(None, 1, 2), promote(Some(PROMOTE_INTENT), 2, 3)];
-    assert_eq!(last_promote(&records, "LEVEL", "-").map(|r| r["before"].clone()), Some(json!(1)));
-    assert!(last_promote(&records[1..], "LEVEL", "-").is_none());
-    assert!(last_promote(&records, "LIMIT", "-").is_none());
+    assert_eq!(last_promote(&records, "LEVEL", &json!(2), None).map(|r| r["before"].clone()), Some(json!(1)));
+    assert!(last_promote(&records[1..], "LEVEL", &json!(2), None).is_none());
+    assert!(last_promote(&records, "LIMIT", &json!(2), None).is_none());
 }
 
 #[test]

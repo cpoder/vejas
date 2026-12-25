@@ -251,7 +251,7 @@ pub(crate) fn proposed_source(kind: &str, payload: &Value, before: &str) -> Resu
         }
         "set_literal" => {
             let name = payload["name"].as_str().ok_or("payload.name required")?;
-            let key = payload["key"].as_str().unwrap_or("-");
+            let key = payload["key"].as_str();
             vjs::set_literal(before, name, key, &payload["value"])
         }
         other => Err(format!("unknown proposal kind {other:?}")),
@@ -686,8 +686,8 @@ pub(crate) fn apply_approved(
     let literal = match kind {
         "set_literal" => {
             let name = payload["name"].as_str().ok_or("payload.name")?;
-            let key = payload["key"].as_str().unwrap_or("-");
-            Some((name, key, vjs::get_literal(&target.before, name, key).unwrap_or(Value::Null)))
+            let key = payload["key"].as_str();
+            Some((name, vjs::audit_key(&target.before, name, key), vjs::get_literal(&target.before, name, key).unwrap_or(Value::Null)))
         }
         "version" => None,
         other => return Err(format!("unknown proposal kind {other:?}").into()),
@@ -715,7 +715,7 @@ pub(crate) fn apply_approved(
         }
     };
     if let Some((name, key, before)) = literal {
-        record_promote(root, file, name, key, &before, &payload["value"], actor);
+        record_promote(root, file, name, &key, &before, &payload["value"], actor);
     }
     Ok(result)
 }

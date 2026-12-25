@@ -773,9 +773,9 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
             let body = body_of!(request);
             let file = body["file"].as_str().unwrap_or("").to_string();
             let name = body["name"].as_str().unwrap_or("").to_string();
-            let key = body["key"].as_str().unwrap_or("-").to_string();
+            let key = body["key"].as_str();
             let n = body["n"].as_u64().unwrap_or(20) as usize;
-            match replay_literal(&root, &file, &name, &key, &body["value"], n) {
+            match replay_literal(&root, &file, &name, key, &body["value"], n) {
                 Ok(diff) => respond(request, 200, diff, "application/json"),
                 Err(e) => respond(request, 422, e, "text/plain"),
             }
@@ -833,9 +833,9 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
             let body = body_of!(request);
             let file = body["file"].as_str().unwrap_or("").to_string();
             let name = body["name"].as_str().unwrap_or("").to_string();
-            let key = body["key"].as_str().unwrap_or("-").to_string();
+            let key = body["key"].as_str();
             let value = body["value"].clone();
-            match set_literal_now(&registry, &root, &file, &name, &key, &value, &actor) {
+            match set_literal_now(&registry, &root, &file, &name, key, &value, &actor) {
                 Ok(out) => respond(request, 200, out.to_string(), "application/json"),
                 Err(Refused(code, e)) => respond(request, code, e, "text/plain"),
             }
@@ -850,8 +850,8 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
             let body = body_of!(request);
             let file = body["file"].as_str().unwrap_or("").to_string();
             let name = body["name"].as_str().unwrap_or("").to_string();
-            let key = body["key"].as_str().unwrap_or("-").to_string();
-            match rollback_literal(&root, &file, &name, &key, &format!("rollback:{actor}")) {
+            let key = body["key"].as_str();
+            match rollback_literal(&root, &file, &name, key, &format!("rollback:{actor}")) {
                 Ok(out) => {
                     let _ = reload(&registry, &root);
                     respond(request, 200, out.to_string(), "application/json")
