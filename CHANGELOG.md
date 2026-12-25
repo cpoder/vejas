@@ -736,7 +736,7 @@ the demo, of the book and of the e2e suites give the results they gave.
 - **A `TIME_FIELD` number below 100000000000 is named on the hop**, which
   says the date it gives read as milliseconds: a time written in seconds
   reads as January 1970.
-- **A request for messages brings 64 messages or 4 MiB at most**, a larger
+- **A request for messages brings 64 messages or 2 MiB at most**, a larger
   message by itself, so that units that read large messages at once stay
   within what the bus server may have on the way to a connection
   (`max_pending`). A shadow replay and a time travel compare every event they

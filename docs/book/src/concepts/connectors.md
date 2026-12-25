@@ -145,7 +145,7 @@ HEALTH_URL = "https://crm.example/health"
   [replay](../guides/dlq-replay.md) them. The longer it takes to answer its
   errors, the likelier that is: list the ones that take a second or more.
 - **What it has in hand is its own.** A sink takes up to 64 messages or
-  4 MiB at a time, a larger message by itself, and keeps them in progress on
+  2 MiB at a time, a larger message by itself, and keeps them in progress on
   the bus until each is settled, so no
   other instance is given one, however long the system takes. An instance
   that dies gives them back after the ack wait (`VEJAS_ACK_WAIT_SECS`): the

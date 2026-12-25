@@ -1722,8 +1722,9 @@ pub const PULL_BATCH: usize = 64;
 /// server has on the way to a connection is bounded too (`max_pending`, 64 MiB
 /// unless it is set), and past it the server closes the connection, which
 /// every unit shares. So it also bounds what a unit holds of large messages.
-/// A message larger than this is asked for by itself.
-pub(crate) const PULL_BYTES: usize = 4 << 20;
+/// A message larger than this, which a server takes only with a `max_payload`
+/// raised above its default, is asked for by itself.
+pub(crate) const PULL_BYTES: usize = 2 << 20;
 
 /// The idle poll window (`expires`). One outstanding pull covers this whole span,
 /// so a message arriving any time inside it is delivered at once: there is NO gap
@@ -1744,7 +1745,7 @@ pub(crate) const PULL_EXPIRES_MS: u64 = 500;
 /// stopped flow's thread stayed in `recv()`, reported "running", and processed
 /// one more message before dying, the zombie-consumer trap caught while
 /// rehearsing the demo.)
-const PULL_REQUEST: &[u8] = b"{\"batch\":64,\"expires\":500000000,\"no_wait\":true,\"max_bytes\":4194304}";
+const PULL_REQUEST: &[u8] = b"{\"batch\":64,\"expires\":500000000,\"no_wait\":true,\"max_bytes\":2097152}";
 
 /// The pull request for `batch` messages, the window and the wait of
 /// [`PULL_REQUEST`].
@@ -1757,6 +1758,13 @@ fn pull_request(batch: usize) -> String {
 fn pull_request_within(batch: usize, expires: Duration) -> String {
     let most = if batch > 1 { format!(",\"max_bytes\":{PULL_BYTES}") } else { String::new() };
     format!("{{\"batch\":{batch},\"expires\":{},\"no_wait\":true{most}}}", expires.as_nanos())
+}
+
+/// The pull request for the message that was larger than the ones before it
+/// could bring. It has no `no_wait`: the server refuses such a request while
+/// others wait, and here it takes its place behind them.
+fn pull_request_alone() -> String {
+    format!("{{\"batch\":1,\"expires\":{}}}", Duration::from_millis(PULL_EXPIRES_MS).as_nanos())
 }
 
 /// Client-side backstop, comfortably past the server's `expires`, so that the
@@ -1812,6 +1820,8 @@ struct Asked {
     at: Moment,
     /// How many messages it may still bring.
     left: usize,
+    /// It is [`pull_request_alone`].
+    alone: bool,
     /// The connection it went out on: another one has none of it.
     epoch: u64,
     /// When it is over, whatever was heard of it.
@@ -1901,13 +1911,13 @@ impl Puller {
         // the last one was taken for lost, on a connection that stands
         let late = last.left > 0 && last.number > self.ended.get() && on == Some(last.epoch);
         let at = if late { last.at } else { Moment::now() };
-        let number = self.ask(batch, body, on, at)?;
+        let number = self.ask(batch, false, body, on, at)?;
         Ok(Round { puller: self, number, at, taken: 0, batch, wait_most, sent: on.is_some() })
     }
 
     /// Send a pull request for `batch` messages behind the last one, on the
     /// connection `on` when there is one: its number, now the last.
-    fn ask(&self, batch: usize, body: Bytes, on: Option<u64>, at: Moment) -> Result<u64, String> {
+    fn ask(&self, batch: usize, alone: bool, body: Bytes, on: Option<u64>, at: Moment) -> Result<u64, String> {
         let last = self.asked.get();
         let number = last.number + 1;
         if on.is_some() {
@@ -1919,6 +1929,7 @@ impl Puller {
             number,
             at,
             left: on.map_or(0, |_| batch),
+            alone,
             epoch: on.unwrap_or(last.epoch),
             over: Instant::now() + PULL_LOST,
         });
@@ -2013,7 +2024,9 @@ impl Round<'_> {
     /// brought all it asked for, with none behind it, has no rest.
     pub fn rest(&mut self, ahead: Option<Round>) -> Vec<Message> {
         let mut rest = Vec::new();
-        if ahead.is_none() && self.puller.asked.get().left == 0 {
+        let last = self.puller.asked.get();
+        // one asked for alone went out beside others, which may still bring some
+        if ahead.is_none() && last.left == 0 && !last.alone {
             return rest;
         }
         self.taken = self.batch;
@@ -2072,12 +2085,14 @@ impl Iterator for Round<'_> {
                     puller.answered.set(true);
                     let ends = number_of(&message.subject).unwrap_or(self.number);
                     puller.ended.set(puller.ended.get().max(ends));
-                    // nothing came before it: the message at hand is this round
-                    if matches!(pulled, Pulled::Larger) && ends == self.number && self.taken == 0 {
-                        let on = puller.link.up().then(|| puller.link.epoch());
-                        self.at = Moment::now();
-                        self.number = puller.ask(1, pull_request(1).into(), on, self.at).ok()?;
-                        (self.batch, self.sent) = (1, on.is_some());
+                    // The message at hand is larger than any request may
+                    // bring, this round's or one sent around it: it is asked
+                    // for once, behind them, and is the last of this round.
+                    let on = puller.link.up().then(|| puller.link.epoch());
+                    let asked_for = asked.alone && asked.open(puller.ended.get(), on, Instant::now());
+                    if matches!(pulled, Pulled::Larger) && brought_nothing(&message) && !asked_for {
+                        self.number = puller.ask(1, true, pull_request_alone().into(), on, self.at).ok()?;
+                        (self.batch, self.sent) = (self.taken + 1, on.is_some());
                         deadline = Instant::now() + PULL_WAIT;
                     }
                 }
@@ -2126,13 +2141,20 @@ fn number_of(subject: &str) -> Option<u64> {
     subject.rsplit('.').next()?.parse().ok()
 }
 
+/// Whether the request that ended before a larger message had all its bytes
+/// left: that message fits in none.
+fn brought_nothing(ends: &async_nats::Message) -> bool {
+    let left = ends.headers.as_ref().and_then(|headers| header(headers, "Nats-Pending-Bytes"));
+    left.is_none_or(|left| left.parse() == Ok(PULL_BYTES))
+}
+
 fn classify(message: &async_nats::Message) -> Pulled {
     let description = message.description.as_deref().unwrap_or("");
     match message.status {
         None | Some(StatusCode::OK) => Pulled::Message,
         Some(StatusCode::NOT_FOUND) => Pulled::Nothing,
         Some(StatusCode::TIMEOUT) => Pulled::Over,
-        Some(StatusCode::REQUEST_TERMINATED) if description.contains("MaxBytes") => Pulled::Larger,
+        Some(StatusCode::REQUEST_TERMINATED) if description.contains("Exceeds MaxBytes") => Pulled::Larger,
         Some(StatusCode::REQUEST_TERMINATED) if !description.contains("Deleted") => Pulled::Over,
         Some(StatusCode::NO_RESPONDERS) => Pulled::NoOne,
         Some(status) => Pulled::Gone(format!("consumer gone: {status} {description}")),
@@ -3251,7 +3273,7 @@ impl JetStream {
             fault: RefCell::new(None),
             refusal: RefCell::new(None),
             answered: Cell::new(false),
-            asked: Cell::new(Asked { number: 0, at: Moment::now(), left: 0, epoch: 0, over: Instant::now() }),
+            asked: Cell::new(Asked { number: 0, at: Moment::now(), left: 0, alone: false, epoch: 0, over: Instant::now() }),
             ended: Cell::new(0),
             link: shared.link.clone(),
             owned,
@@ -4244,7 +4266,7 @@ mod tests {
     #[test]
     fn a_request_is_open_until_it_is_known_to_be_over() {
         let now = Instant::now();
-        let asked = Asked { number: 3, at: Moment::now(), left: 64, epoch: 1, over: now + PULL_LOST };
+        let asked = Asked { number: 3, at: Moment::now(), left: 64, alone: false, epoch: 1, over: now + PULL_LOST };
         assert!(asked.open(2, Some(1), now));
         assert!(!asked.open(3, Some(1), now), "the server said so");
         assert!(!Asked { left: 0, ..asked }.open(2, Some(1), now), "it brought all it was sent for");
@@ -4726,14 +4748,15 @@ pub(crate) mod live {
         let server = Server::start_with(&["-c", conf.to_str().unwrap()]);
         let js = connect(&server.url()).unwrap().jetstream();
         js.add_stream(&StreamConfig { name: "LARGE".into(), subjects: vec!["t.>".into()], ..Default::default() }).unwrap();
-        let sizes = [900_000, 900_000, 6 << 20, 7 << 20, 10, 900_000, 900_000, 900_000, 900_000, 900_000, 5 << 20, 20, 30];
+        let sizes = [900_000, 900_000, 6 << 20, 7 << 20, 10, 900_000, 900_000, 900_000, 900_000, 900_000, 3 << 20, 20, 30];
         for size in sizes {
             js.publish("t.in", vec![b'x'; size]).unwrap();
         }
         js.create_pull_consumer("LARGE", "reads", &["t.in".to_string()], Duration::from_secs(30), None).unwrap();
         let sub = js.pull_durable("LARGE", "reads", Some("t.in")).unwrap();
         let (mut rounds, mut round) = (Vec::new(), sub.round().unwrap());
-        while rounds.iter().map(Vec::len).sum::<usize>() < sizes.len() && rounds.len() < 30 {
+        let until = Instant::now() + Duration::from_secs(20);
+        while rounds.iter().map(Vec::len).sum::<usize>() < sizes.len() && Instant::now() < until {
             let ahead = sub.ahead().unwrap();
             let read: Vec<usize> = round.map(|msg| {
                 msg.ack().unwrap();
