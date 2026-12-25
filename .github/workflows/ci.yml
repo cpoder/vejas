@@ -177,6 +177,9 @@ jobs:
       - name: With an argument the binary runs that command or says what it did not understand, and ends
         run: e2e/command-line.sh
 
+      - name: A whole workspace is checked before it runs, with no bus (e2e/check-workspace.sh)
+        run: e2e/check-workspace.sh
+
       - name: Install NATS (CLI)
         env:
           GH_TOKEN: ${{ github.token }}
@@ -225,6 +228,8 @@ jobs:
         run: |
           n=$(docker run --rm --entrypoint grep vejas:ci -c -a VEJAS_TEST_ /usr/local/bin/vejas-runtime || true)
           [ "$n" = 0 ] || { echo "the image's runtime holds a test fault: '$n'"; exit 1; }
+      - name: The image checks its own workspace, with no bus and no network
+        run: docker run --rm --network none vejas:ci vejas-runtime check
 
   # A detect unit's engine, or a flow's run, panics where the test says, on
   # a build with the test-faults feature, which no release build and no

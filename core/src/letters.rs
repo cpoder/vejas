@@ -549,8 +549,8 @@ fn take_away(js: &bus::JetStream, stream: &str, seq: u64) -> Result<(), String> 
 }
 
 /// Whether `unit` is one of the units `declared`, and none of the others has
-/// its letters on the same subject. Two flows or detects never do
-/// (`durable_clashes`); two connectors can, `a.b` and `a_b`.
+/// its letters on the same subject. Two flows, two detects or two sinks never
+/// do (`durable_clashes`); two sources can, `a.b` and `a_b`.
 fn subject_is_its_own<'a>(unit: &str, declared: impl Iterator<Item = &'a str>) -> bool {
     let token = connectors::dlq_unit_token(unit);
     let mut found = false;

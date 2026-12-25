@@ -209,7 +209,8 @@ stream from its start. A NATS user with a publish allow-list needs
 
 Two units whose names give one durable (`detect:pkg:x` and `detect:pkg_x`)
 are not loaded when both make it, a flow with a `source` or a detect unit
-with a `.from()`: a holder deletes the consumers its durable names. A
+with a `.from()`: a holder deletes the consumers its durable names. Nor are two
+sinks, `to-erp` and `to_erp`: each would send part of the other's messages. A
 unit not loaded serves no api route and no tool.
 
 **Amendment (2026-12-24): where a detect unit with state stands.** A detect

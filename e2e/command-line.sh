@@ -82,7 +82,7 @@ echo "no case" > "$P/empty/readme.txt"
 echo "── the usage and the version, on stdout"
 USAGE=$(at --help 2>/dev/null)
 for words in "With no argument, vejas-runtime starts the runtime." docs/book/src/reference/env-vars.md \
-  "vjs-check <file>..." "vpl-check <file>..." "vjs-run <file> <input.json>" "vjs-test [<dir>]" \
+  "check [<dir>]" "vjs-check <file>..." "vpl-check <file>..." "vjs-run <file> <input.json>" "vjs-test [<dir>]" \
   secret-pattern "--version, -V, version" "--help, -h, help"; do
   [[ "$USAGE" == *"$words"* ]] && ok "the usage says: $words" || ko "the usage does not say: $words"
 done
