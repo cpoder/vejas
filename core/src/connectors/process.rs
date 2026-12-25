@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 use std::io::{self, Read, Write};
 use std::os::unix::process::CommandExt;
-use std::process::{Child, Command, ExitStatus, Output};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -249,7 +249,7 @@ impl Group {
 
 /// What `Group::fed` keeps of each output of its command: its callers read no
 /// more, however much the command writes.
-const KEPT: usize = 64 << 10;
+pub(super) const KEPT: usize = 64 << 10;
 
 /// The last `kept` bytes of what `pipe` gives until its end.
 pub(super) fn last_of(mut pipe: impl Read, kept: usize) -> Vec<u8> {
@@ -282,9 +282,14 @@ impl Group {
     /// past `within`, its whole group is killed. The input is written while
     /// the output is read, so that a command may write what it reads. Beside
     /// the output: how the writing went, and whether the time ran out. Both
-    /// outputs are read to their end; of stdout the first `KEPT` bytes are
-    /// returned, of stderr the last. No thread outlives the call.
-    pub(super) fn fed(mut self, input: &[u8], within: Duration) -> io::Result<(Output, io::Result<()>, bool)> {
+    /// outputs are read to their end; of stdout the first `kept` bytes are
+    /// returned, of stderr the last `KEPT`. No thread outlives the call.
+    pub(super) fn fed(
+        mut self,
+        input: &[u8],
+        within: Duration,
+        kept: usize,
+    ) -> io::Result<(Output, io::Result<()>, bool)> {
         let id = self.child.id();
         let stdin = self.child.stdin.take();
         let stderr = self.child.stderr.take();
@@ -305,7 +310,7 @@ impl Group {
             // fill any of its three pipes before it goes on with another
             let writer = scope.spawn(move || stdin.map_or(Ok(()), |mut pipe| pipe.write_all(input)));
             let errors = scope.spawn(move || stderr.map_or_else(Vec::new, |pipe| last_of(pipe, KEPT)));
-            let out = stdout.map_or_else(|| Ok(Vec::new()), |pipe| first_of(pipe, KEPT));
+            let out = stdout.map_or_else(|| Ok(Vec::new()), |pipe| first_of(pipe, kept));
             let written = writer.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic));
             let err = errors.join().unwrap_or_default();
             self.until_ended();
@@ -316,6 +321,15 @@ impl Group {
         let status = self.wait()?;
         Ok((Output { status, stdout: out, stderr: err }, written, late))
     }
+}
+
+/// A program that is run as it is, with no shell: in a group of its own, with
+/// nothing to read, to its end or for `within`, past which the whole group is
+/// killed. Its output as `Group::fed` returns it, and whether the time ran out.
+pub fn output_within(command: &mut Command, within: Duration, kept: usize) -> io::Result<(Output, bool)> {
+    command.process_group(0).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let (out, _, late) = Group::spawn(command)?.fed(b"", within, kept)?;
+    Ok((out, late))
 }
 
 impl Drop for Group {
@@ -389,7 +403,7 @@ mod tests {
     fn of_a_command_that_is_fed_little_is_kept_however_much_it_writes() {
         let mut command = shell("echo first; head -c 1000000 /dev/zero; { head -c 1000000 /dev/zero; echo last; } >&2");
         let group = Group::spawn(command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())).unwrap();
-        let (out, written, late) = group.fed(b"", Duration::from_secs(60)).unwrap();
+        let (out, written, late) = group.fed(b"", Duration::from_secs(60), KEPT).unwrap();
         assert!(out.status.success() && written.is_ok() && !late);
         assert_eq!((out.stdout.len(), out.stderr.len()), (KEPT, KEPT));
         assert!(out.stdout.starts_with(b"first\n") && out.stderr.ends_with(b"last\n"));
