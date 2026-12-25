@@ -257,7 +257,7 @@ it, the package runs.
 Then, from another package:
 
 ```
-invoke notifications:notify_slack(channel: "#ops", text: alert_text)
+invoke notifications:notify_slack(message: alert_text)
 ```
 
 ## When to compose, and when to use the bus

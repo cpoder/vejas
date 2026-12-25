@@ -642,6 +642,27 @@ e2e suites give the results they gave.
 - **Breaking: a run fails on a field set in a value that has none**
   (`customer.email = x` where `customer` is a text, a number, a boolean or a
   list), and on an index that is a boolean, a list or a doc (`orders[x]`).
+- **Breaking: an operation that VejasScript cannot do is an error that names
+  its values** (`cannot compare null with 0: total_eur >= MIN_TOTAL_EUR`, with
+  its line). `catch` takes it, and a message is otherwise a dead letter.
+  - `<`, `<=`, `>`, `>=` compare two numbers or two texts; `-`, `*`, `/`, a
+    sign, `round` and `abs` take numbers, and a division by zero fails; `+`
+    adds numbers, joins lists and makes a text with a text. `==`, `!=` and `in`
+    never fail. Where a value may be missing, write what it is worth:
+    `(total ?? 0) > LIMIT`, `subtotal + (shipping ?? 0)`, `n = (n ?? 0) + 1`.
+  - `for` and a filter take a list or null. One line sent alone is written as a
+    list by its sender, or wrapped by the flow: `[lines]`.
+  - In a filter a name in lower case is the item's own field, null when it has
+    none: write `event.status` for the event's, and an UPPERCASE name or a path
+    (`line.sku`) for a value of the flow. A name the flow sets, written alone
+    in a filter, one name on both sides of a comparison, and `list[name]` where
+    the flow sets no `name` (a table in capitals apart) do not load.
+  - A function given a value of another kind fails: `replace` of a number is
+    written `replace(str(price), …)`. `str(null)` is null, no longer `""`.
+  - An `emit` of a name or a path that is null fails: write `v ?? null` to
+    publish null.
+  - `True`, `False`, `None` and a function that does not exist do not load, and
+    `check` refuses an argument of `invoke` that the service never reads.
 - **Breaking: `http-in` answers 411 to a `POST /ingest/…` without a
   `Content-Length`** (RFC 9112 reads such a request as one with no body).
   A client that sends a body sends its length.
