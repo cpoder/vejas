@@ -486,6 +486,9 @@ pub fn render(gauges: &[Gauge]) -> String {
         out.push_str(&format!("vejas_units{{kind=\"{kind}\"}} {n}\n"));
     }
 
+    out.push_str("# HELP vejas_bus_connected 0 while the connection to the bus is down.\n# TYPE vejas_bus_connected gauge\n");
+    out.push_str(&format!("vejas_bus_connected {}\n", u8::from(crate::health::bus_away().is_none())));
+
     type Said = (&'static str, &'static str, fn(&str) -> bool);
     let said: [Said; 2] = [
         ("vejas_unit_failing", "1 while the unit is failing, held or waiting.", |h| matches!(h, "failing" | "held" | "waiting")),

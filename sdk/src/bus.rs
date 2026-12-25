@@ -28,7 +28,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_nats::client::{Request, Statistics};
 use async_nats::connection::State;
@@ -142,6 +142,35 @@ struct Link {
 
 type Refusals = Mutex<Vec<(String, Instant)>>;
 
+/// Since when the shared connection to a server list is down, in seconds of the
+/// epoch: by the list, those that are.
+static AWAY: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
+
+/// Since when the shared connection of `url` ([`connect`]) is down, as its own
+/// events said, or its first connection that failed. None while it is up, and
+/// before it is first tried. It sends nothing and waits for nothing.
+pub fn away_since(url: &str) -> Option<u64> {
+    let all = AWAY.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    all.iter().find(|(of, _)| of == url).map(|(_, since)| *since)
+}
+
+/// What became of the shared connection of `url`: the first word of its loss
+/// keeps its time.
+fn note_up(url: &str, up: bool) {
+    let mut all = AWAY.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let at = all.iter().position(|(of, _)| of == url);
+    match (at, up) {
+        (Some(at), true) => {
+            all.remove(at);
+        }
+        (None, false) => {
+            let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+            all.push((url.to_string(), now));
+        }
+        _ => {}
+    }
+}
+
 /// How long a refused pull is taken to stand with no word of it: a puller
 /// sends its next one at the latest after [`PULL_LOST`].
 const REFUSAL_STANDS: Duration = Duration::from_secs(35);
@@ -158,14 +187,20 @@ impl Drop for Link {
 }
 
 impl Link {
-    async fn open(servers: Vec<ServerAddr>) -> Result<Arc<Link>, String> {
+    /// `shared_as` names the server list of the connection that every unit
+    /// shares, whose state [`away_since`] gives.
+    async fn open(servers: Vec<ServerAddr>, shared_as: Option<String>) -> Result<Arc<Link>, String> {
         let refusals: Arc<Refusals> = Arc::default();
         let heard_refused = refusals.clone();
         let client = with_url_credentials(ConnectOptions::new(), &servers)
             .name("vejas-runtime")
             .event_callback(move |event| {
                 let refusals = heard_refused.clone();
+                let shared_as = shared_as.clone();
                 async move {
+                    if let (Some(url), Event::Connected | Event::Disconnected) = (&shared_as, &event) {
+                        note_up(url, matches!(event, Event::Connected));
+                    }
                     match event {
                         Event::Connected | Event::Closed => {}
                         Event::Disconnected => eprintln!("[bus] disconnected, reconnecting"),
@@ -386,12 +421,14 @@ pub fn connect(url: &str) -> Result<Bus, String> {
             return Err(error.clone());
         }
     }
-    match open(url) {
+    match open(url, Some(url.to_string())) {
         Ok(bus) => {
+            note_up(url, true);
             registry.open.insert(url.to_string(), bus.clone());
             Ok(bus)
         }
         Err(error) => {
+            note_up(url, false);
             registry
                 .failed
                 .insert(url.to_string(), (Instant::now(), error.clone()));
@@ -431,13 +468,13 @@ fn servers_of(url: &str) -> Result<Vec<ServerAddr>, String> {
 /// connection closes once nothing holds the bus, nor anything read through
 /// it: a connection opened again for a fresh look at the server replaces it.
 pub fn connect_own(url: &str) -> Result<Bus, String> {
-    open(url)
+    open(url, None)
 }
 
-fn open(url: &str) -> Result<Bus, String> {
+fn open(url: &str, shared_as: Option<String>) -> Result<Bus, String> {
     let servers = servers_of(url)?;
     wait(async move {
-        let link = Link::open(servers).await?;
+        let link = Link::open(servers, shared_as).await?;
         let js = jetstream::ContextBuilder::new()
             .max_ack_inflight(ACKS_IN_FLIGHT)
             .build(link.client.clone());
@@ -1677,6 +1714,8 @@ pub struct Puller {
     fault: RefCell<Option<String>>,
     /// What [`Puller::refusal_news`] said last.
     refusal: RefCell<Option<String>>,
+    /// The server has answered a pull, with a message or with none.
+    answered: Cell<bool>,
     /// The last request, and the number of the last one known to be over.
     asked: Cell<Asked>,
     ended: Cell<u64>,
@@ -1714,6 +1753,11 @@ impl Asked {
 impl Puller {
     pub fn pending(&self) -> u64 {
         self.pending
+    }
+
+    /// Whether the server has answered a pull, with a message or with none.
+    pub fn answered(&self) -> bool {
+        self.answered.get()
     }
 
     /// Send one pull request and return its round. The request leaves now, and
@@ -1925,6 +1969,7 @@ impl Iterator for Round<'_> {
             let asked = puller.asked.get();
             match classify(&message) {
                 Pulled::Message => {
+                    puller.answered.set(true);
                     // a pull the server took: a refusal of before is over
                     if puller.refusal.borrow().is_some() {
                         puller.link.forget_refusal(&puller.next);
@@ -1935,9 +1980,10 @@ impl Iterator for Round<'_> {
                     }
                     return Some(Message { asked: Some(self.at), ..Message::new(message, puller.link.clone()) });
                 }
-                Pulled::Nothing => {}
+                Pulled::Nothing => puller.answered.set(true),
                 Pulled::NoOne => puller.asked.set(Asked { left: 0, ..asked }),
                 Pulled::Over => {
+                    puller.answered.set(true);
                     let ends = number_of(&message.subject).unwrap_or(self.number);
                     puller.ended.set(puller.ended.get().max(ends));
                 }
@@ -3108,6 +3154,7 @@ impl JetStream {
             consumer: consumer.to_string(),
             fault: RefCell::new(None),
             refusal: RefCell::new(None),
+            answered: Cell::new(false),
             asked: Cell::new(Asked { number: 0, at: Moment::now(), left: 0, epoch: 0, over: Instant::now() }),
             ended: Cell::new(0),
             link: shared.link.clone(),

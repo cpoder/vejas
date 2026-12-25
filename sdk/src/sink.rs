@@ -322,7 +322,13 @@ impl Ctx {
 /// The rounds of a sink's consumer: the first of a hand waits for a message,
 /// and those after it take what the bus has at hand.
 fn pulls<'p>(ctx: &'p Ctx, sub: &'p bus::Puller) -> impl FnMut(bool, usize) -> Result<bus::Round<'p>, String> {
+    let mut works = false;
     move |first, want| {
+        // the sink reads: its first pull was answered, with messages or none
+        if !works && sub.answered() {
+            works = true;
+            ctx.host.works(&ctx.name);
+        }
         if let Some(why) = sub.refusal_news() {
             ctx.host.trouble(&ctx.name, "pulls", why.as_deref());
         }

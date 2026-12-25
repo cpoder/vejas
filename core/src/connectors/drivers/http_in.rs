@@ -74,6 +74,7 @@ impl Driver for HttpIn {
         let wanted = Arc::new(ctx.config.texts("API_HEADERS").unwrap_or_default());
         let listener = TcpListener::bind(("0.0.0.0", port)).map_err(|e| e.to_string())?;
         listener.set_nonblocking(true).ok();
+        ctx.host.works(&ctx.name);
         eprintln!(
             "[{}] http-in on :{port}, publishing under {}.*{}{}",
             ctx.name,

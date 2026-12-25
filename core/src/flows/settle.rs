@@ -70,7 +70,7 @@ pub(crate) fn settle(
             unit.memory.release(&run.marks);
             if let Err(e) = &remembered {
                 eprintln!("[vejas] {name}: remember: {e}");
-                health::trouble(name, "memory", Some(&format!("remember: {e}")));
+                health::passing(name, "memory", &format!("remember: {e}"));
             } else if !run.marks.is_empty() {
                 health::trouble(name, "memory", None);
             }

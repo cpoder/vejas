@@ -165,6 +165,7 @@ fn running(registry: &Registry, spec: Spec) -> (Arc<Handle>, Exits) {
         spec,
         state: Mutex::new(state("running")),
         stop: AtomicBool::new(false),
+        removed: Default::default(),
         acts: Arc::default(),
         exited: Exited::default(),
         version: Mutex::default(),
@@ -197,7 +198,7 @@ fn a_unit_that_waits_for_the_bus_says_why_and_then_is_as_it_was() {
     let host = UnitHost::of(&handle, "running (sink)");
     let shown = || {
         let st = handle.state.lock().unwrap();
-        let view = health::view(&handle.spec.name, &st.status, &st.last_error);
+        let view = health::view_at(&handle.spec.name, &st.status, &st.last_error, None, Instant::now());
         (st.status.clone(), view.last_error.unwrap_or_default())
     };
     let is = |status: &str, last_error: &str| assert_eq!(shown(), (status.to_string(), last_error.to_string()));
@@ -225,7 +226,7 @@ fn a_units_troubles_are_each_over_by_themselves() {
     let host = UnitHost::of(&handle, "running");
     let shown = || {
         let st = handle.state.lock().unwrap();
-        let view = health::view(&handle.spec.name, &st.status, &st.last_error);
+        let view = health::view_at(&handle.spec.name, &st.status, &st.last_error, None, Instant::now());
         (view.health, view.last_error)
     };
     let is = |health: &str, last_error: Option<&str>| assert_eq!(shown(), (health, last_error.map(String::from)));
@@ -410,6 +411,7 @@ fn a_unit_starts_again_only_for_a_version_it_has_not_read() {
         },
         state: Mutex::new(state("starting")),
         stop: AtomicBool::new(false),
+        removed: Default::default(),
         acts: Arc::default(),
         exited: Exited::default(),
         version: Mutex::default(),
@@ -447,6 +449,7 @@ fn a_backoff_ends_on_a_stop() {
         },
         state: Mutex::new(state("restarting")),
         stop: AtomicBool::new(false),
+        removed: Default::default(),
         acts: Arc::default(),
         exited: Exited::default(),
         version: Mutex::default(),

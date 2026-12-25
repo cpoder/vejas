@@ -37,6 +37,9 @@ pub trait Host: Send + Sync {
     /// `key` of its own; None once it can. Each lasts until it is said to be
     /// over, or until the unit's run ends. Default: nothing is shown.
     fn trouble(&self, _unit: &str, _key: &str, _why: Option<&str>) {}
+    /// Say that `unit` does its work: it has reached what it reads from or
+    /// writes to. A driver says it once a run. Default: nothing is kept.
+    fn works(&self, _unit: &str) {}
     /// The subjects that `unit` reads, as it starts to. Default: nothing is
     /// kept.
     fn reads(&self, _unit: &str, _subjects: &[String]) {}

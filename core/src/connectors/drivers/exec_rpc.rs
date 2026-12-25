@@ -529,6 +529,8 @@ impl Driver for ExecRpc {
         // requests — exactly one answers each, load-balanced (ADR-0020). Each
         // instance keeps its own child process (e.g. its own SAP logon).
         let mut sub = nc.queue_subscribe(&subject, "vejas")?;
+        // the program is ready and the requests come to it
+        ctx.host.works(&ctx.name);
         // a stop of the process waits for the callers to be told
         let _owing = Owing::new(&ctx.name);
         let ended = serve(ctx, &settings, &subject, most, &mut sub, program);

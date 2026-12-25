@@ -610,7 +610,7 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                                 keeping.forget();
                             }
                             no_room = true;
-                            health::trouble(&handle.spec.name, "room", Some(&e));
+                            health::passing(&handle.spec.name, "room", &e);
                         }
                         Err(e) => {
                             eprintln!("[vejas] {}: {e}", handle.spec.name);

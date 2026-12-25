@@ -52,6 +52,9 @@ pub(crate) struct Handle {
     pub(crate) spec: Spec,
     pub(crate) state: Mutex<ProcState>,
     pub(crate) stop: AtomicBool,
+    /// Its file left, or its package is switched off: once its run has ended it
+    /// is listed nowhere ([`forget_removed`]).
+    pub(crate) removed: AtomicBool,
     /// What a person asks of the unit while it holds: to release its message,
     /// or to probe now (ADR-0040, point 5). Its loop takes them.
     pub(crate) acts: Arc<Acts>,
@@ -272,6 +275,10 @@ impl Host for UnitHost {
 
     fn trouble(&self, unit: &str, key: &str, why: Option<&str>) {
         health::trouble(unit, key, why)
+    }
+
+    fn works(&self, unit: &str) {
+        health::works(unit)
     }
 
     fn manifest(&self) -> &str {
@@ -730,11 +737,24 @@ pub(crate) fn after_the_attempt_stopping(unit: &str) {
 /// replaces to end.
 pub(crate) const STILL_WAITING_EVERY: Duration = Duration::from_secs(300);
 
+/// Take out of the registry each unit that left the files and whose run has
+/// ended, with what its health holds: what lists the units calls it first.
+pub(crate) fn forget_removed(registry: &Registry) {
+    registry.lock().unwrap_or_else(std::sync::PoisonError::into_inner).retain(|name, handle| {
+        let gone = handle.removed.load(Ordering::SeqCst) && handle.exited.within(Duration::ZERO);
+        if gone {
+            health::forget(name);
+        }
+        !gone
+    });
+}
+
 /// Put `handle` in the registry in place of the unit's handle before it,
 /// which is stopped. The registry holds the unit's last handle, which a
 /// stop, a reload and the removal of its file reach. The starts and stops
 /// of units run one at a time ([`RELOADS`]).
 pub(crate) fn replace(registry: &Registry, handle: &Arc<Handle>) {
+    forget_removed(registry);
     let before = registry
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -748,6 +768,11 @@ pub(crate) fn replace(registry: &Registry, handle: &Arc<Handle>) {
 /// its own thread, for the runs it replaces to end
 /// ([`after_the_runs_it_replaces`]).
 pub(crate) fn start_proc(registry: &Registry, spec: Spec, root: &Path) {
+    let put_back = registry
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&spec.name)
+        .is_some_and(|before| before.removed.load(Ordering::SeqCst));
     let handle = Arc::new(Handle {
         spec: spec.clone(),
         state: Mutex::new(ProcState {
@@ -761,6 +786,7 @@ pub(crate) fn start_proc(registry: &Registry, spec: Spec, root: &Path) {
             waiting: None,
         }),
         stop: AtomicBool::new(false),
+        removed: AtomicBool::new(false),
         acts: Arc::default(),
         exited: Exited::default(),
         version: Mutex::default(),
@@ -782,6 +808,10 @@ pub(crate) fn start_proc(registry: &Registry, spec: Spec, root: &Path) {
     let spawned = thread::Builder::new().name(spec.name.clone()).spawn(move || {
         let _exits = exits;
         after_the_runs_it_replaces(&handle, &before);
+        // the removed run it was put back after has said its last
+        if put_back {
+            health::forget(&handle.spec.name);
+        }
         match spec.kind {
             Kind::Flow => supervise_vjs(handle, root),
             Kind::Connector => supervise_connector(handle, root),
@@ -866,6 +896,7 @@ pub(crate) fn refuse_proc(registry: &Registry, spec: Spec, why: String) {
             waiting: None,
         }),
         stop: AtomicBool::new(true),
+        removed: AtomicBool::new(false),
         acts: Arc::default(),
         exited: Exited::already(),
         version: Mutex::default(),
@@ -981,6 +1012,7 @@ pub(crate) fn supervise_connector(handle: Arc<Handle>, root: PathBuf) {
                 }
                 r2.store(false, Ordering::SeqCst);
             });
+            health::driver_runs(&handle.spec.name);
             let ran = driver.run(&ctx);
             drop(held);
             ran
@@ -1001,6 +1033,9 @@ pub(crate) fn supervise_connector(handle: Arc<Handle>, root: PathBuf) {
                 if !refused || said.as_ref() != Some(&e) {
                     eprintln!("[vejas] connector {}: {e}", handle.spec.name);
                     said = refused.then(|| e.clone());
+                }
+                if !refused {
+                    health::attempt_failed(&handle.spec.name, &e);
                 }
                 set_state(&handle, |st| {
                     st.status = if refused { "failed" } else { "restarting" }.into();
@@ -1454,9 +1489,11 @@ pub(crate) fn reload_now(registry: &Registry, root: &Path) -> Counts {
     let current: HashMap<String, (bool, u64, Option<String>)> = {
         let reg = registry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         for (name, handle) in reg.iter() {
-            if !wanted.contains_key(name) && !handle.stop.load(Ordering::SeqCst) {
-                handle.stop.store(true, Ordering::SeqCst);
-                stopped += 1;
+            if !wanted.contains_key(name) {
+                handle.removed.store(true, Ordering::SeqCst);
+                if !handle.stop.swap(true, Ordering::SeqCst) {
+                    stopped += 1;
+                }
             }
         }
         reg.iter()
