@@ -3,8 +3,10 @@
 use super::*;
 
 mod hold;
+mod runs;
 mod settle;
 pub(crate) use hold::*;
+pub(crate) use runs::*;
 pub(crate) use settle::*;
 use vejas_connector::hold::{self as holds, Ended, Holder, HoldNote, Place};
 pub(crate) use vejas_connector::pull::Settled;
@@ -187,6 +189,8 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
             // The flow's file as the record names it: a trace joins each
             // statement it ran with this file's code (ADR-0034, point 8).
             let code_file: Arc<str> = relative_to(&root, &handle.spec.path).into();
+            // How often a message that comes back ran.
+            let counted = Runs::of(&js);
             // What settling a run needs of this flow.
             let unit = Unit {
                 handle: &handle,
@@ -194,8 +198,10 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                 version: &flow_version,
                 overlay_of: overlay_of.as_ref(),
                 js: &js,
+                stream: &stream,
                 durable: &durable,
                 memory: &memory,
+                runs: &counted,
             };
             // A flow that only computes keeps one pull request in flight ahead
             // of the round being processed. Without it every round began with ~2 ms of waiting for
@@ -350,7 +356,7 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                         guard.take(mark, Some(msg.keeper()));
                     }
                     if panics >= MessageGuard::LIMIT {
-                        letter_after_panics(&unit, &stream, &msg, mark, panics, &mut guard, &mut settled);
+                        letter_after_panics(&unit, &msg, mark, panics, &mut guard, &mut settled);
                         keeping.done();
                         continue;
                     }
@@ -384,27 +390,13 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                             // — publish before ack, nak if the DLQ write fails.
                             let err = format!("bad json: {e}");
                             eprintln!("[vejas] {}: {err}", handle.spec.name);
-                            let delivered =
-                                msg.delivery().map(|i| i.delivered).unwrap_or(1);
                             let prev: String =
                                 String::from_utf8_lossy(&msg.data).chars().take(160).collect();
                             metrics::observe(&handle.spec.name, false, 0, 0.0);
-                            let dead = connectors::to_dlq(&js, &connectors::Died {
-                                unit: &handle.spec.name,
-                                subject: &msg.subject,
-                                attempts: delivered,
-                                error: &err,
-                                payload: &msg.data,
-                                version: &flow_version,
-                                trace: Some(&carried),
-                                message: msg.delivery().map(|d| d.message()),
-                                consumer: &durable,
-                                stored: msg.delivery().and_then(|d| d.stored),
-                                carried: &msg.envelope(),
-                            });
+                            // tried this once: no later try can read it
+                            let dead = dead_letter(&unit, &msg, mark, 1, &err, &carried);
                             match &dead {
                                 Ok(()) => {
-                                    metrics::inc_dead_letter(&handle.spec.name);
                                     record_trace(&handle.spec.name, &msg.subject, false,
                                         Some(format!("{err} — dead-lettered")), vec![], prev, None, Some(&hop), msg.delivery());
                                     let _ = msg.ack();
@@ -434,6 +426,17 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                     if one_by_one {
                         keeping.run(&msg);
                     }
+                    // Which run of the message this is. Five that began, with
+                    // the message still there, are all it gets.
+                    let runs = match counted.begin(&msg, delivered) {
+                        Next::Run(runs) => runs,
+                        Next::Unended(runs) => {
+                            letter_unended(&unit, &msg, mark, runs, &mut settled);
+                            keeping.done();
+                            guard.passed(mark);
+                            continue;
+                        }
+                    };
                     let t0 = Instant::now();
                     // Each `invoke` leaves a span under the hop, while spans are exported.
                     engine.trace_under(traced.then_some(&hop));
@@ -442,7 +445,7 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                     // The record says which statements the event went through.
                     engine.record_steps(record::on());
                     // A `catch` waits for the delivery that spends a call's attempts.
-                    engine.delivered(Some(delivered));
+                    engine.delivered(Some(runs));
                     // Holding an emit is local, so a refusal is final for this message:
                     // it can never leave, however often it redelivers. That makes it
                     // a failed run, capped by MAX_DELIVERIES and dead-lettered, and
@@ -473,6 +476,7 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                     };
                     if let Some((down, last)) = down {
                         keeping.hold(&msg);
+                        counted.ended(&msg, runs, End::Held);
                         // One at a time from now on, across instances. Should the
                         // update fail, the messages given back below come back
                         // after an ack wait, not at once into a pull.
@@ -505,6 +509,7 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                             guard: &mut guard,
                             mark,
                             hand,
+                            runs,
                             last,
                         };
                         let ours = || alive() && hand.ours();
@@ -549,6 +554,7 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                                 held: held_note,
                                 mark,
                                 alone,
+                                runs,
                                 msg,
                             });
                             keeping.ran();
@@ -575,35 +581,24 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                             // A hold that ended on a failure no later try changes
                             // leaves it to the catch, which has run, or the DLQ now.
                             let spent = hold_ended
-                                || failure.as_ref().is_some_and(|f| !f.retry || delivered >= f.attempts);
+                                || failure.as_ref().is_some_and(|f| !f.retry || runs >= f.attempts);
                             let mut dead_lettered = false;
-                            if delivered >= MAX_DELIVERIES || spent {
-                                match connectors::to_dlq(&js, &connectors::Died {
-                                    unit: &handle.spec.name,
-                                    subject: &msg.subject,
-                                    attempts: delivered,
-                                    error: &e,
-                                    payload: &msg.data,
-                                    version: &flow_version,
-                                    trace: Some(&carried),
-                                    message: msg.delivery().map(|d| d.message()),
-                                    consumer: &durable,
-                                    stored: msg.delivery().and_then(|d| d.stored),
-                                    carried: &msg.envelope(),
-                                }) {
+                            if runs >= MAX_DELIVERIES || spent {
+                                match dead_letter(&unit, &msg, mark, runs, &e, &carried) {
                                     Ok(()) => {
                                         dead_lettered = true;
-                                        metrics::inc_dead_letter(&handle.spec.name);
                                         record_trace(&handle.spec.name, &msg.subject, false,
                                             Some(format!("{e} — dead-lettered after {delivered} deliveries")),
                                             vec![], String::new(), Some(event.clone()), Some(&hop), msg.delivery());
                                         let _ = msg.ack();
                                         settled.add(&msg);
+                                        counted.ended(&msg, runs, End::Settled);
                                     }
                                     Err(de) => {
                                         record_trace(&handle.spec.name, &msg.subject, false,
                                             Some(format!("{e} — DLQ publish failed: {de}")),
                                             vec![], String::new(), Some(event.clone()), Some(&hop), msg.delivery());
+                                        counted.ended(&msg, runs, End::Left);
                                         let _ = msg.nak();
                                     }
                                 }
@@ -612,6 +607,8 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                                     vec![], String::new(), Some(event.clone()), Some(&hop), msg.delivery());
                                 // no ack -> redelivery after ack_wait; after a call,
                                 // after the service's delay
+                                let end = if held_note.is_some() { End::LeftAfterHold } else { End::Left };
+                                counted.ended(&msg, runs, end);
                                 if let Some(failure) = &failure {
                                     let _ = msg.nak_after(failure.delay);
                                 }
@@ -725,9 +722,7 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
             st.last_error = Some(failure);
         });
         // a flow that ran a while since its last start starts again soon
-        if began.elapsed() >= Duration::from_secs(60) {
-            delay = Duration::from_secs(1);
-        }
+        delay = after_a_run(delay, began.elapsed());
         // A panic put on a message starts the flow again after a second,
         // with no backoff: the guard bounds its restarts, two for each
         // message. The message goes back to the bus a second after the
@@ -1016,6 +1011,8 @@ pub(crate) struct Ran {
     held: Option<HoldNote>,
     /// It ran alone, what was before it in its round settled already.
     alone: bool,
+    /// Which run of its message it is (`Runs`).
+    runs: i64,
 }
 
 /// Run a flow over one event, holding its emits in `batch` for the round's
