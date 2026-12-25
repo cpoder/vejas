@@ -13,6 +13,7 @@ use crate::bus;
 use crate::clock::epoch_secs;
 use crate::envelope::Envelope;
 use crate::names::{self, Record};
+use crate::pull::MessageMark;
 use crate::trace;
 
 // Poison messages are parked, not dropped, in a DEDICATED JetStream stream on a
@@ -69,6 +70,20 @@ pub struct Died<'a> {
     pub carried: &'a Envelope,
 }
 
+/// The id of a unit's dead letter for a message, its `Nats-Msg-Id`
+/// (ADR-0015, Amendments D and E): the unit, the version that wrote the
+/// letter, and the message: its stream, its sequence there, and when the
+/// stream stored it. A letter the queue drops for a copy it holds is then
+/// the letter of this very message, never of another one a stream made
+/// again gave the same sequence.
+pub fn letter_id(unit: &str, version: &str, stream: &str, mark: MessageMark) -> String {
+    let token = dlq_unit_token(unit);
+    match mark.stored {
+        Some(at) => format!("{token}:{version}:{stream}:{}:{at}", mark.seq),
+        None => format!("{token}:{version}:{stream}:{}", mark.seq),
+    }
+}
+
 /// Park one poison message in the DLQ as a death envelope. Returns Ok only when
 /// JetStream has stored it — the caller must ack the original only on Ok.
 pub fn to_dlq(js: &bus::JetStream, died: &Died) -> Result<(), String> {
@@ -80,7 +95,8 @@ pub fn to_dlq(js: &bus::JetStream, died: &Died) -> Result<(), String> {
 /// Amendment D): the stream drops a second letter with the same id, and
 /// keeps the first, only while its duplicate window lasts, 2 minutes on
 /// `VEJAS_DLQ`. Ok(false) when it dropped this one so: the letter is stored
-/// already, and it is not announced again.
+/// already, and it is not announced again. When the copy the stream holds it
+/// for is gone, replayed or discarded, the letter is stored again, with no id.
 pub fn to_dlq_once(js: &bus::JetStream, died: &Died, id: &str) -> Result<bool, String> {
     let _ = ensure_dlq_stream(js);
     park(js, message_letter(died, epoch_secs()), died.unit, died.subject, died.attempts, died.version, died.trace, Some(id))
@@ -381,21 +397,30 @@ fn park(
             letter["tracestate"] = state.clone().into();
         }
     }
-    let headers = Envelope { id: id.map(str::to_string), ..Envelope::default() };
     let dlq_subject = format!("{}.{}", names::here().dlq_root, dlq_unit_token(unit));
-    let store = |limit: usize| {
-        let body = fitted(&letter, limit).map_err(|error| bus::Refusal { error, lasting: false })?;
-        js.publish_carrying(&dlq_subject, body, &headers)
-    };
-    let room = js.room(&headers);
-    let mut stored = store(room);
-    if stored.as_ref().is_err_and(|refused| refused.lasting) {
-        if let Some(own) = message_limit(js) {
-            stored = store(own.saturating_sub(js.max_payload().saturating_sub(room)));
+    let publish = |id: Option<&str>| {
+        let headers = Envelope { id: id.map(str::to_string), ..Envelope::default() };
+        let store = |limit: usize| {
+            let body = fitted(&letter, limit).map_err(|error| bus::Refusal { error, lasting: false })?;
+            js.publish_carrying(&dlq_subject, body, &headers)
+        };
+        let room = js.room(&headers);
+        let mut stored = store(room);
+        if stored.as_ref().is_err_and(|refused| refused.lasting) {
+            if let Some(own) = message_limit(js) {
+                stored = store(own.saturating_sub(js.max_payload().saturating_sub(room)));
+            }
         }
-    }
-    if stored.inspect_err(|_| count_refused(unit)).map_err(|refused| refused.error)?.duplicate {
-        return Ok(false);
+        stored.inspect_err(|_| count_refused(unit)).map_err(|refused| refused.error)
+    };
+    let stored = publish(id)?;
+    if stored.duplicate {
+        // a copy that is gone is no copy; a question that fails counts as held
+        let held = names::stream_of(js, Record::Letters).and_then(|queue| js.message_stored(queue, stored.sequence));
+        if held != Ok(None) {
+            return Ok(false);
+        }
+        publish(None)?;
     }
     announce_dead_letter(js, unit, subject, attempts, version, trace);
     Ok(true)
