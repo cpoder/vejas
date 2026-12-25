@@ -1090,6 +1090,13 @@ impl Subscription {
             None => Err("subscription closed".into()),
         }
     }
+
+    /// Ask for nothing more. What was already on its way is still given by
+    /// [`Subscription::next_timeout`], which then says the subscription is
+    /// closed.
+    pub fn drain(&mut self) -> Result<(), String> {
+        wait(sent(self.sub.drain()))
+    }
 }
 
 /// A message off the bus.

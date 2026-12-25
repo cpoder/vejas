@@ -7,17 +7,31 @@ use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, ExitStatus, Output};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use nix::errno::Errno;
 use nix::sys::signal::{killpg, Signal};
-use nix::sys::wait::{waitid, Id, WaitPidFlag, WaitStatus};
+use nix::sys::wait::{waitid, waitpid, Id, WaitPidFlag, WaitStatus};
 use nix::unistd::Pid;
+
+/// The variables of the runtime's own that hold a credential, or may hold one
+/// in a URL, beside the secrets of the environment store (`VEJAS_SECRET_*`).
+const RUNTIME_CREDENTIALS: [&str; 10] = [
+    "NATS_URL",
+    "VEJAS_TOKEN",
+    "VEJAS_APPROVAL_TOKEN",
+    "VEJAS_AGENT_TOKEN",
+    "VAULT_TOKEN",
+    "SLACK_WEBHOOK_URL",
+    "OTEL_EXPORTER_OTLP_HEADERS",
+    "OTEL_EXPORTER_OTLP_TRACES_HEADERS",
+    "VEJAS_AMQP_URL",
+    "VEJAS_MQ_PASSWORD",
+];
 
 /// Is this variable a credential of the runtime itself?
 fn is_runtime_credential(name: &str) -> bool {
-    matches!(name, "VEJAS_TOKEN" | "VEJAS_APPROVAL_TOKEN" | "VEJAS_AGENT_TOKEN" | "VAULT_TOKEN")
-        || name.starts_with("VEJAS_SECRET_")
+    RUNTIME_CREDENTIALS.contains(&name) || name.starts_with("VEJAS_SECRET_")
 }
 
 /// Keep the runtime's own credentials out of a child's environment. A child gets
@@ -116,6 +130,23 @@ fn kill_group(id: u32) {
     let _ = killpg(Pid::from_raw(id as i32), Signal::SIGKILL);
 }
 
+/// Reap what a killed group left to this process: where the runtime is the
+/// first one of its container, with no init, the processes the shell had
+/// started become its children, and would stay dead and listed. Where an init
+/// has them there is none to wait for. It takes no other group's processes.
+fn reap_orphans(group: u32) {
+    let group = Pid::from_raw(-(group as i32));
+    let until = Instant::now() + Duration::from_millis(200);
+    loop {
+        match waitpid(group, Some(WaitPidFlag::WNOHANG)) {
+            Ok(WaitStatus::StillAlive) if Instant::now() < until => std::thread::sleep(Duration::from_millis(5)),
+            Ok(WaitStatus::StillAlive) => break,
+            Ok(_) | Err(Errno::EINTR) => {}
+            Err(_) => break,
+        }
+    }
+}
+
 /// A command `shell` started. `stop`, or a drop, kills its whole group and
 /// then reaps the shell, and the runtime's stop kills the groups still
 /// there (`stop_commands`).
@@ -182,6 +213,7 @@ impl Group {
         if self.status.is_none() {
             kill_group(self.child.id());
             let _ = self.reap();
+            reap_orphans(self.child.id());
         }
     }
 
@@ -215,20 +247,50 @@ impl Group {
     }
 }
 
+/// What `Group::fed` keeps of each output of its command: its callers read no
+/// more, however much the command writes.
+const KEPT: usize = 64 << 10;
+
+/// The last `kept` bytes of what `pipe` gives until its end.
+pub(super) fn last_of(mut pipe: impl Read, kept: usize) -> Vec<u8> {
+    let (mut last, mut read) = (Vec::new(), [0; 4096]);
+    loop {
+        match pipe.read(&mut read) {
+            Ok(0) => break,
+            Ok(n) => last.extend_from_slice(&read[..n]),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => break,
+        }
+        if last.len() > 2 * kept {
+            last.drain(..last.len() - kept);
+        }
+    }
+    last.drain(..last.len().saturating_sub(kept));
+    last
+}
+
+/// The first `kept` bytes of what `pipe` gives, which is read to its end.
+fn first_of(mut pipe: impl Read, kept: usize) -> io::Result<Vec<u8>> {
+    let mut first = Vec::new();
+    pipe.by_ref().take(kept as u64).read_to_end(&mut first)?;
+    io::copy(&mut pipe, &mut io::sink())?;
+    Ok(first)
+}
+
 impl Group {
     /// [`Group::output`] for a command that is fed `input` and must end:
     /// past `within`, its whole group is killed. The input is written while
     /// the output is read, so that a command may write what it reads. Beside
-    /// the output: how the writing went, and whether the time ran out. No
-    /// thread outlives the call.
+    /// the output: how the writing went, and whether the time ran out. Both
+    /// outputs are read to their end; of stdout the first `KEPT` bytes are
+    /// returned, of stderr the last. No thread outlives the call.
     pub(super) fn fed(mut self, input: &[u8], within: Duration) -> io::Result<(Output, io::Result<()>, bool)> {
         let id = self.child.id();
         let stdin = self.child.stdin.take();
         let stderr = self.child.stderr.take();
         let stdout = self.child.stdout.take();
         let (ended, runs) = mpsc::channel::<()>();
-        let (mut out, mut err) = (Vec::new(), Vec::new());
-        let (read, written, late) = std::thread::scope(|scope| {
+        let (out, err, written, late) = std::thread::scope(|scope| {
             // a thread that waits for the time, so that a command that ends
             // at once costs no wait. It is joined before the shell is reaped:
             // the id it kills is still this group's.
@@ -242,15 +304,15 @@ impl Group {
             // a thread to write and one to read the errors: a command may
             // fill any of its three pipes before it goes on with another
             let writer = scope.spawn(move || stdin.map_or(Ok(()), |mut pipe| pipe.write_all(input)));
-            let errors = scope.spawn(|| stderr.map(|mut pipe| pipe.read_to_end(&mut err)));
-            let read = stdout.map_or(Ok(0), |mut pipe| pipe.read_to_end(&mut out));
+            let errors = scope.spawn(move || stderr.map_or_else(Vec::new, |pipe| last_of(pipe, KEPT)));
+            let out = stdout.map_or_else(|| Ok(Vec::new()), |pipe| first_of(pipe, KEPT));
             let written = writer.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-            let _ = errors.join();
+            let err = errors.join().unwrap_or_default();
             self.until_ended();
             drop(ended);
-            (read, written, timer.join().unwrap_or(false))
+            (out, err, written, timer.join().unwrap_or(false))
         });
-        read?;
+        let out = out?;
         let status = self.wait()?;
         Ok((Output { status, stdout: out, stderr: err }, written, late))
     }
@@ -321,6 +383,16 @@ mod tests {
             // the sides the kill orphaned are reaped by init
             assert!(within_5s(|| members(id).is_empty()), "{how}: left {:?}", members(id));
         }
+    }
+
+    #[test]
+    fn of_a_command_that_is_fed_little_is_kept_however_much_it_writes() {
+        let mut command = shell("echo first; head -c 1000000 /dev/zero; { head -c 1000000 /dev/zero; echo last; } >&2");
+        let group = Group::spawn(command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())).unwrap();
+        let (out, written, late) = group.fed(b"", Duration::from_secs(60)).unwrap();
+        assert!(out.status.success() && written.is_ok() && !late);
+        assert_eq!((out.stdout.len(), out.stderr.len()), (KEPT, KEPT));
+        assert!(out.stdout.starts_with(b"first\n") && out.stderr.ends_with(b"last\n"));
     }
 
     #[test]
@@ -409,6 +481,57 @@ mod tests {
         // the script keeps the command on its first line
         assert_eq!(with_started_soft_limit("echo $0", Some(512)), "ulimit -S -n 512 2>/dev/null; echo $0");
         assert_eq!(with_started_soft_limit("echo $0", None), "echo $0");
+    }
+
+    /// Every variable the runtime and its connectors name is read again here:
+    /// one whose name says it holds a credential is cleared, or is listed
+    /// below as one that holds none.
+    #[test]
+    fn what_the_runtime_reads_as_a_secret_is_cleared() {
+        use crate::secrets::{EnvStore, SecretStore};
+        assert!(is_runtime_credential(&EnvStore.variable("a/b").unwrap()));
+        const HOLDS_NONE: [&str; 9] = [
+            "VEJAS_SECRETS_FILE", // a path
+            "VEJAS_HTTP_ADDR",
+            "VAULT_ADDR",
+            "OTEL_EXPORTER_OTLP_ENDPOINT",
+            "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+            "VEJAS_AMQP_ROUTING_KEY",
+            "VEJAS_AMQP_KEY_ROUTES",
+            // what a message carried, which a sink sets for its command
+            "VEJAS_HEADERS",
+            "VEJAS_KEY",
+        ];
+        let secret = ["TOKEN", "SECRET", "SECRETS", "PASSWORD", "WEBHOOK", "HEADERS", "KEY", "URL", "ENDPOINT", "ADDR"];
+        let core = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut dirs: Vec<_> =
+            ["src", "../sdk/src", "../connectors/amqp/src", "../connectors/mq/src"].map(|d| core.join(d)).into();
+        let mut seen = BTreeSet::new();
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                    continue;
+                }
+                let source = std::fs::read_to_string(&path).unwrap_or_default();
+                // the quoted names of variables, however they are read
+                for name in source.split('"') {
+                    let ours = ["NATS_", "VEJAS_", "VAULT_", "SLACK_", "OTEL_"].iter().any(|p| name.starts_with(p));
+                    let upper = name.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_');
+                    if ours && upper && !name.ends_with('_') {
+                        seen.insert(name.to_string());
+                    }
+                }
+            }
+        }
+        for name in RUNTIME_CREDENTIALS.iter().filter(|name| !name.contains("TRACES_HEADERS")) {
+            assert!(seen.contains(*name), "{name} is read nowhere");
+        }
+        for name in seen.iter().filter(|name| name.split('_').any(|word| secret.contains(&word))) {
+            let holds_none = HOLDS_NONE.contains(&name.as_str());
+            assert!(holds_none || is_runtime_credential(name), "{name}: cleared from a child, or listed as holding none?");
+        }
     }
 
     #[test]

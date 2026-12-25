@@ -212,15 +212,15 @@ fn floor(text: &str, mut at: usize) -> usize {
     at
 }
 
-/// The `last_error` of a letter at most, in bytes.
-const LAST_ERROR_MAX: usize = 4096;
+/// What a letter keeps of its error, in bytes.
+const LAST_ERROR: usize = 4096;
 
 /// An error as a letter keeps it: masked as the log is, and bounded. The
 /// payload beside it stays whole, for the replay.
 fn kept_error(error: &str) -> String {
     let mut error = crate::said::masked(error).into_owned();
-    if error.len() > LAST_ERROR_MAX {
-        error.truncate(floor(&error, LAST_ERROR_MAX - "…".len()));
+    if error.len() > LAST_ERROR {
+        error.truncate(floor(&error, LAST_ERROR - '…'.len_utf8()));
         error.push('…');
     }
     error
@@ -561,8 +561,8 @@ mod tests {
     #[test]
     fn a_letters_error_is_bounded() {
         assert_eq!(kept_error("boom"), "boom");
-        let kept = kept_error(&"é".repeat(LAST_ERROR_MAX));
-        assert!(kept.len() <= LAST_ERROR_MAX && kept.ends_with("é…"), "{}", kept.len());
+        let kept = kept_error(&"é".repeat(LAST_ERROR));
+        assert!(kept.len() <= LAST_ERROR && kept.ends_with("é…"), "{}", kept.len());
     }
 
     #[test]

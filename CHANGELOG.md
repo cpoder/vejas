@@ -271,22 +271,56 @@ the demo, of the book and of the e2e suites give the results they gave.
 - **Breaking: `exec-sink` ends a command after `TIMEOUT_MS`**, 5 minutes by
   default. Past it, the command's whole process group is killed and the
   message is answered an error. Give a command that takes longer a higher
-  `TIMEOUT_MS`. A command may write its output while it reads its input.
+  `TIMEOUT_MS`. A command may write its output while it reads its input. Its
+  outputs are read to their end, and 64 KiB of each are kept: the start of
+  what it answers, the end of its errors.
 - **Changed: an exec source loses no record.** `exec-source` and
   `exec-stream-source` publish each line as their command prints it. A record
   the bus does not take is tried again, the command waiting meanwhile, and one
   it takes at no later try is a dead letter. A line that is not UTF-8, not
   JSON or too long is skipped, and is a failure of the unit with its start,
   masked. A command that closed its output and runs on is stopped after 5 s.
-  An offset that is a text is committed as it is: such a command is given the
-  last record's own offset and must start after it. An offset that cannot be
-  read is an error of the unit, which is started again.
+  One that ended while something it started holds its output is stopped once
+  no line came for 1 s: a command that leaves a program behind to print the
+  records has to `wait` for it, or `exec` it. An offset that is a text is
+  committed and given back as it is, its spaces included: such a command is
+  given the last record's own offset and must start after it. An offset that
+  cannot be read is an error of the unit, which is started again. Each record
+  needs an offset of its own: two in a row with one are named on the log. A
+  stop of the runtime waits for a record that the bus has not taken, and an
+  offset that is not stored is said.
 - **Breaking: `exec-source` ends a command after `TIMEOUT_SECS`**, 1 hour by
   default, its whole process group. Give a command that takes longer a higher
   value.
 - **Changed: `exec-source` keeps its schedule on the bus**, as a poll does: a
   restart waits for the unit's turn. Edit its manifest, a comment is enough,
   to have it run at once.
+- **Breaking: the first line of an `exec-rpc` program is its ready line only
+  if it is not JSON or has `"ready": true`.** A program that says
+  `{"status": "connected"}` when it is ready has to say
+  `{"status": "connected", "ready": true}`, or a line that is not JSON.
+- **Breaking: the start and the answers of an `exec-rpc` program have a time.**
+  Requests are served once the ready line came, or after `READY_MS` (5000),
+  and a program that has not answered after `TIMEOUT_MS` (30000) is stopped
+  and started again.
+- **Changed: each caller of `exec-rpc` gets the answer to its own request.** A
+  request is read as JSON and written on one line; one that is not JSON is
+  answered `{"error": …}` and not given to the program. When a program is
+  late, or ends, its caller is answered an error, and so are the callers that
+  wait when the connector stops. The ready line is optional. An answer larger
+  than the bus takes is answered an error. A line that no request is waiting
+  for is dropped; the first one of each start is named on the log. The
+  connector's test has the same bounds.
+- **Breaking: the command of an exec driver no longer inherits `NATS_URL`,
+  `SLACK_WEBHOOK_URL`, `OTEL_EXPORTER_OTLP_HEADERS`,
+  `OTEL_EXPORTER_OTLP_TRACES_HEADERS`, `VEJAS_AMQP_URL` or
+  `VEJAS_MQ_PASSWORD`**, nor does the agent CLI. A command of an exec driver
+  that needs one is given it in `ENV`, which `exec-source` now takes too.
+- **A stopped command leaves no dead process** where the runtime is the first
+  one of its container, and `docker-compose.yml` runs it with an init.
+- **Changed: what a command wrote on its standard error is masked** in the
+  errors of `exec-sink` and `exec-source`, which quote its end. A dead letter
+  keeps the first 4 KB of its error, whatever unit parked it.
 - **Breaking, the connector crate: `offsets::offset_get` and
   `offsets::offset_put` give a `Result`.**
 - **Breaking: a sink does not start with a setting that cannot be.**
