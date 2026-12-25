@@ -78,7 +78,7 @@ packages/off/flows/old.vjs:2: unexpected RParen in expression (its package is di
 packages/shop/detects/stock.vpl: $clash detect:shop_stock does; rename one of the two files
 packages/wrong/flows/waits.vjs: packages/wrong/package.vjs: $wrong
 packages/wrong/package.vjs: $wrong
-19 units read, 13 refused
+19 files read, 13 refused
 EOF
 says "flows/echo.vjs:2: this emit is read by the flow itself"
 
@@ -97,16 +97,16 @@ mv "$W/detects/shop_stock.vpl" "$W/detects/stock_here.vpl"
 file packages/wrong/package.vjs 'ENABLED = true'
 file packages/off/flows/old.vjs 'source "vx.old.in"' 'x = 1'
 gives 0 "$W" <<EOF
-20 units read, 0 refused
+20 files read, 0 refused
 EOF
 [ -s "$S/err" ] && { ko "stderr is not empty"; cat "$S/err"; } || ok "and nothing on stderr"
 
 echo "── VEJAS_ROOT, else the current folder"
 VEJAS_ROOT="$W" gives 0 <<EOF
-20 units read, 0 refused
+20 files read, 0 refused
 EOF
 got=$(cd "$W" && timeout 60 "$BIN" check 2>&1)
-[ "$got" = "20 units read, 0 refused" ] && ok "in its own folder" || ko "in its own folder: $got"
+[ "$got" = "20 files read, 0 refused" ] && ok "in its own folder" || ko "in its own folder: $got"
 
 echo "── a folder that cannot be read ends with 2"
 gives 2 "$S/none" < /dev/null
@@ -115,7 +115,7 @@ says "$S/none cannot be read: "
 echo "── the repository's own workspaces pass"
 for dir in . docs/examples docs/examples/sap-salesforce-bridge; do
   timeout 60 "$BIN" check "$dir" > "$S/out" 2> "$S/err"; got=$?
-  [ $got -eq 0 ] && grep -qx '[0-9]* units read, 0 refused' "$S/out" \
+  [ $got -eq 0 ] && grep -qx '[0-9]* files read, 0 refused' "$S/out" \
     && ok "check $dir: $(cat "$S/out")" || { ko "check $dir: status $got"; cat "$S/out" "$S/err"; }
 done
 

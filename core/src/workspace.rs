@@ -42,7 +42,7 @@ pub(crate) fn check(root: &Path) -> i32 {
     for problem in &report.problems {
         println!("{}", vejas_connector::said::masked(problem));
     }
-    println!("{} units read, {} refused", report.read, report.refused);
+    println!("{} files read, {} refused", report.read, report.refused);
     i32::from(report.refused > 0)
 }
 

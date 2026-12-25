@@ -182,7 +182,7 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   they are read together (an `invoke` of a service that is not there or not
   exported, two units on one durable consumer, a route written twice). One
   line a problem, `<file>:<line>: <reason>`, then the count; it ends with 1
-  when a unit is refused and 2 for a folder that cannot be read. Before an
+  when a file is refused and 2 for a folder that cannot be read. Before an
   upgrade, run it with the new image on the workspace.
 - **The trace record shows them**: `emit_options` lists each emit's id, key,
   headers and time, `envelope` what the message carried, masked as the
@@ -1680,12 +1680,13 @@ the demo, of the book and of the e2e suites give the results they gave.
   whatever its answer.
 - **Two units whose names give the same durable are not loaded.**
   `detect:pkg:x` and `detect:pkg_x` both read `detect_pkg_x`, as do two
-  flows named so: each took part of the other's messages. Neither is
-  loaded now when both read the bus, a flow with a `source` or a detect
-  unit with a `.from()`; `/topology` lists each as `failed`, with why, and
-  the log says it once. A flow not loaded serves no api route and no
-  tool. A flow that only answers its api, or a detect unit of timers
-  alone, reads no durable, and runs as before.
+  flows named so, and two sinks named `to-erp` and `to_erp`: each took part
+  of the other's messages. Neither is loaded now when both read the bus, a
+  flow with a `source`, a detect unit with a `.from()` or a sink;
+  `/topology` lists each as `failed`, with why, and the log says it once. A
+  flow not loaded serves no api route and no tool. A flow that only answers
+  its api, a detect unit of timers alone, or a source, reads no durable, and
+  runs as before.
 - **A detect unit that starts without a snapshot to restore keeps its
   place in the stream.** A unit with state that has no snapshot of its
   version to restore (on its first start with a new version, or when its

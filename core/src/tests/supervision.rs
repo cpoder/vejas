@@ -100,12 +100,19 @@ fn units_that_read_the_same_durable_are_not_loaded() {
     write("flows/pkg_s.vjs", "source \"vx.s\"\napi \"GET /s/{id}\"\ntool \"answers s\"\nrespond 200, {id: id}\n");
     write("packages/pkg/flows/s.vjs", "source \"vx.t\"\nemit \"vx.u\", {}\n");
     write("flows/seq.vjs", "source \"vx.g\"\nemit \"vx.h\", {}\n");
+    // connectors: two sinks; two sources, and a source beside a sink
+    let (sink, source) = ("driver \"http-out\"\nSUBJECT = \"vx.i\"\nURL = \"http://h\"\n", "driver \"timer\"\nSUBJECT = \"vx.j\"\nINTERVAL_SECS = 5\n");
+    for (path, text) in [("to-erp", sink), ("to_erp", sink), ("t-a", source), ("t_a", source), ("u-a", source), ("u_a", sink)] {
+        write(&format!("connectors/{path}.vjs"), text);
+    }
     let clashes = durable_clashes(&scan_all(&root));
     let mut refused: Vec<(&str, &str)> = clashes.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
     refused.sort_unstable();
     assert_eq!(
         refused,
         [
+            ("connector:to-erp", "connector:to_erp"),
+            ("connector:to_erp", "connector:to-erp"),
             ("detect:a.b", "detect:a_b"),
             ("detect:a_b", "detect:a.b"),
             ("detect:pkg:x", "detect:pkg_x"),

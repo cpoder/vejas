@@ -42,7 +42,7 @@ two units on one durable consumer, a route written twice.
 $ vejas-runtime check my-root
 connectors/poll.vjs: INTERVAL_SECS is a whole number, 1 to 31536000, not 0
 flows/orders.vjs:4: unexpected RParen in expression
-12 units read, 2 refused
+12 files read, 2 refused
 ```
 
 Each problem is a line, `<file>:<line>: <reason>`, with no line number when

@@ -1258,12 +1258,12 @@ pub(crate) fn restart_unit(registry: &Registry, root: &Path, name: &str) -> bool
 /// on one durable would each take part of the other's messages, and a detect
 /// unit with state deletes, at each start, the consumers that its durable
 /// names and it does not read. Only units that read the bus count
-/// ([`makes_consumer`]): a flow that only answers its api, or a detect unit
-/// of timers alone, reads no durable, and runs beside one whose name gives
-/// the same. Their files are read only when two names give one durable.
+/// ([`makes_consumer`]): a flow that only answers its api, a detect unit of
+/// timers alone, or a source, reads no durable, and runs beside one whose name
+/// gives the same. Their files are read only when two names give one durable.
 pub(crate) fn durable_clashes(specs: &[Spec]) -> HashMap<String, String> {
     let mut by_durable: HashMap<String, Vec<&Spec>> = HashMap::new();
-    for spec in specs.iter().filter(|spec| matches!(spec.kind, Kind::Flow | Kind::Detect)) {
+    for spec in specs {
         by_durable.entry(reads(spec)).or_default().push(spec);
     }
     let mut clashes = HashMap::new();
@@ -1279,8 +1279,8 @@ pub(crate) fn durable_clashes(specs: &[Spec]) -> HashMap<String, String> {
 }
 
 /// Whether the unit makes its durable consumer when it runs: a flow with a
-/// `source`, a detect unit with a `.from()`. Read off its file as it is now;
-/// a file that cannot be read, parsed or compiled makes none, as its unit
+/// `source`, a detect unit with a `.from()`, a sink. Read off its file as it is
+/// now; a file that cannot be read, parsed or compiled makes none, as its unit
 /// fails before it would.
 pub(crate) fn makes_consumer(spec: &Spec) -> bool {
     let Ok(src) = fs::read_to_string(&spec.path) else {
@@ -1290,7 +1290,10 @@ pub(crate) fn makes_consumer(spec: &Spec) -> bool {
         Kind::Flow => vjs::parse(&src).is_ok_and(|prog| prog.source.is_some()),
         // compiled where a panic of the engine stops nothing but this answer
         Kind::Detect => matches!(caught(|| compile_detect(&src)), Ok(Ok(program)) if !program.sources().is_empty()),
-        Kind::Connector => false,
+        Kind::Connector => {
+            let driver = vjs::parse(&src).ok().and_then(|prog| connectors::driver_for(prog.driver.as_deref()?));
+            driver.is_some_and(|driver| driver.kind().starts_with("sink"))
+        }
     }
 }
 
