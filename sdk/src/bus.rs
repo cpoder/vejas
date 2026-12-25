@@ -2919,46 +2919,12 @@ impl JetStream {
         self.open_key_value(&config.bucket)
     }
 
-    /// One more on the number `key` holds in the bucket of `config`, none
-    /// being 0, unless it has reached `most`: what it held before. The write
-    /// goes on the revision read, and one that loses is read again once. The
-    /// bucket is kept in `kept`; it is made when it is not there, and opened
-    /// once more when the one kept no longer answers. All within `within`.
-    pub fn count_up(&self, kept: &mut Option<Kv>, config: &KvConfig, key: &str, most: u64, within: Duration) -> Result<u64, String> {
-        self.twice_within(kept, config, within, async |store| {
-            let last = store.entry(key).await.map_err(|e| e.to_string())?;
-            let (held, revision) = match &last {
-                Some(entry) if entry.operation == kv::Operation::Put => {
-                    (std::str::from_utf8(&entry.value).ok().and_then(|v| v.parse().ok()).unwrap_or(0), entry.revision)
-                }
-                Some(marker) => (0, marker.revision),
-                None => (0, 0),
-            };
-            if held < most {
-                let more = (held + 1).to_string();
-                store.update(key, more.into(), revision).await.map_err(|e| e.to_string())?;
-            }
-            Ok(held)
-        })
-    }
-
-    /// Write `value` under `key` in the bucket of `config`, opened as
-    /// [`JetStream::count_up`] opens it, within `within`.
-    pub fn put_within(&self, kept: &mut Option<Kv>, config: &KvConfig, key: &str, value: &str, within: Duration) -> Result<(), String> {
-        self.twice_within(kept, config, within, async |store| {
-            store.put(key, value.to_string().into()).await.map(|_| ()).map_err(|e| e.to_string())
-        })
-    }
-
-    /// `op` on the bucket of `config`, a second time on the bucket opened
-    /// again when the first fails.
-    fn twice_within<T>(
-        &self,
-        kept: &mut Option<Kv>,
-        config: &KvConfig,
-        within: Duration,
-        op: impl AsyncFn(&kv::Store) -> Result<T, String>,
-    ) -> Result<T, String> {
+    /// Change the number `key` holds in the bucket of `config`, none being
+    /// 0: what it held before. A count goes on the revision read, and one
+    /// that loses is read again once. The bucket is kept in `kept`; it is
+    /// made when it is not there, and opened once more when the one kept no
+    /// longer answers. All within `within`.
+    pub fn number(&self, kept: &mut Option<Kv>, config: &KvConfig, key: &str, change: Number, within: Duration) -> Result<u64, String> {
         let shared = self.shared();
         let (js, client) = (&shared.js, &shared.link.client);
         let both = async {
@@ -2985,8 +2951,8 @@ impl JetStream {
                         store
                     }
                 };
-                match op(&store).await {
-                    Ok(done) => return Ok(done),
+                match change_number(&store, key, change).await {
+                    Ok(held) => return Ok(held),
                     Err(e) if again => return Err(e),
                     Err(_) => (*kept, again) = (None, true),
                 }
@@ -3031,6 +2997,35 @@ impl JetStream {
             (Err(_), Err(why)) => Err(why),
         }
     }
+}
+
+/// What [`JetStream::number`] does to the number of a key.
+#[derive(Clone, Copy, Debug)]
+pub enum Number {
+    /// One more, unless it has reached `most`.
+    Up { most: u64 },
+    /// This one, whatever it held; 0 comes back as what it held.
+    Set(u64),
+}
+
+async fn change_number(store: &kv::Store, key: &str, change: Number) -> Result<u64, String> {
+    let most = match change {
+        Number::Set(to) => return store.put(key, to.to_string().into()).await.map(|_| 0).map_err(|e| e.to_string()),
+        Number::Up { most } => most,
+    };
+    let last = store.entry(key).await.map_err(|e| e.to_string())?;
+    // a deleted key holds none, and its marker's revision is written over
+    let (held, revision) = match &last {
+        Some(entry) if entry.operation == kv::Operation::Put => {
+            (std::str::from_utf8(&entry.value).ok().and_then(|v| v.parse().ok()).unwrap_or(0), entry.revision)
+        }
+        Some(marker) => (0, marker.revision),
+        None => (0, 0),
+    };
+    if held < most {
+        store.update(key, (held + 1).to_string().into(), revision).await.map_err(|e| e.to_string())?;
+    }
+    Ok(held)
 }
 
 /// The body of a request that makes the stream of `config`.

@@ -7,7 +7,7 @@
 use std::cell::{Cell, RefCell};
 
 use super::*;
-use bus::KvWrite;
+use bus::{KvWrite, Number};
 
 /// The runs of a message after which it is not run again.
 const MOST: i64 = MAX_DELIVERIES;
@@ -118,13 +118,18 @@ impl<'a> Runs<'a> {
         msg.delivery().map(|d| key(self.durable, d.stream_seq, d.stored))
     }
 
+    /// The bucket's word on the number of a key, or none, which is said.
+    fn number(&self, key: &str, change: Number) -> Option<u64> {
+        let held = self.js.number(&mut self.kept.borrow_mut(), &self.bucket, key, change, WITHIN);
+        held.map_err(|e| eprintln!("[vejas] the runs of a message are not counted: {e}")).ok()
+    }
+
     /// Before the run of a message, at its delivery `delivered`, which the
     /// loop has read: a first one reads nothing more.
     pub(crate) fn begin(&self, msg: &bus::Message, delivered: i64) -> Next {
         next(delivered, || {
             let key = self.key_of(msg)?;
-            let held = self.js.count_up(&mut self.kept.borrow_mut(), &self.bucket, &key, MOST as u64, WITHIN);
-            held.map_err(|e| eprintln!("[vejas] the runs of a message are not counted: {e}")).ok().map(|n| n as i64)
+            self.number(&key, Number::Up { most: MOST as u64 }).map(|held| held as i64)
         })
     }
 
@@ -132,16 +137,11 @@ impl<'a> Runs<'a> {
     pub(crate) fn ended(&self, msg: &bus::Message, runs: i64, end: End) -> bool {
         let mark = after(delivered(msg), runs, end);
         let Some(key) = (mark != Mark::Same).then(|| self.key_of(msg)).flatten() else { return true };
-        let mut kept = self.kept.borrow_mut();
         match mark {
-            Mark::Says(runs) => {
-                let value = runs.max(0).to_string();
-                let written = self.js.put_within(&mut kept, &self.bucket, &key, &value, WITHIN);
-                written.map_err(|e| eprintln!("[vejas] the runs of a message are not counted: {e}")).is_ok()
-            }
+            Mark::Says(runs) => self.number(&key, Number::Set(runs.max(0) as u64)).is_some(),
             // a mark that stays ends with its age: nothing waits for this one
             _ => {
-                if let Some(kv) = kept.as_ref() {
+                if let Some(kv) = self.kept.borrow().as_ref() {
                     kv.send(b"", KvWrite::Delete(key), |_, _| {});
                 }
                 true
