@@ -72,7 +72,8 @@ when a system refuses a credential: on a 401, 403 or 407 the store is read
 again, at most once every 5 seconds, and no request waits for it. A flow reads
 it at its next run. A connector read its settings when it started: it is
 restarted, as a set from the panel restarts it. The messages wait on the bus
-meanwhile. A secret that is removed changes too: a flow that reads it fails,
+meanwhile, as long as the stream keeps them
+([its limits](../guides/observability.md#what-waits-near-the-streams-limits)). A secret that is removed changes too: a flow that reads it fails,
 and a connector that reads it is restarted and does not start until the
 secret is back.
 

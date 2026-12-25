@@ -25,8 +25,8 @@ or when a person releases it.
 
 An emit the stream refuses to store (a stream full that discards new
 messages, a full disk, no leader in a cluster) fails its run the same way. A
-refusal no delivery changes, a message over the stream's own size limit, is a
-dead letter at the first delivery.
+refusal no delivery changes, a message over the stream's own size limit or
+over the server's `max_payload`, is a dead letter at the first delivery.
 
 Some emits get no answer at all, as on a subject that the runtime's bus user
 may not publish on. Their message comes back, runs alone from then on, and at
@@ -255,6 +255,15 @@ dropped since it was last said, at most every ten minutes; letters that a purge
 or a replay of this runtime took away are not counted. Each has a
 `Nats-Msg-Id`, so that several instances leave one `filling` on the stream. An
 instance that starts later says it again while the queue is over 80 %.
+
+A stream with a limit of age or size lets go of messages whether a unit read
+them or not. The runtime [says it](observability.md#what-waits-near-the-streams-limits)
+on the same subject, before and after:
+
+```json
+{"transition": "waiting", "ts": 1794000000, "unit": "flow:orders", "since": "2026-12-18T08:01:00Z", "gone_at": "2026-12-25T08:01:00Z"}
+{"transition": "let_go", "ts": 1794600000, "unit": "flow:orders", "from": "2026-12-18T08:01:00Z", "to": "2026-12-18T09:30:00Z"}
+```
 
 [`dlq_webhook.vjs.example`](https://github.com/cpoder/vejas/blob/master/docs/examples/dlq_webhook.vjs.example)
 posts the event to a URL: a chat channel, or a runner that starts your agent

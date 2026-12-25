@@ -490,6 +490,11 @@ e2e suites give the results they gave.
 - **Breaking: a request whose body ends before its `Content-Length` is a 400**
   (`the body ended before its Content-Length`), and its flow does not run.
   What to change: a client sends the length of what it sends.
+- **Breaking: the runtime takes its HTTP address when it is free.** An
+  address that another process holds at the start, or that is not there yet,
+  is tried again every second. A `VEJAS_HTTP_ADDR` that does not parse, or
+  that the runtime may not take, stops the start with status 1: give it a
+  host and a port that the runtime's user may listen on.
 - **The API reads a request as HTTP writes it.** `Connection: Upgrade` changes
   nothing, so a client that asks for HTTP/2 on a clear connection, as Java's
   `HttpClient` does, is answered in HTTP/1.1. A header value past ASCII is read
@@ -993,6 +998,10 @@ e2e suites give the results they gave.
   a higher value in the manifest: past it, the message is sent again. A `URL`
   that is no http or https one, and a header of `HEADERS` that HTTP cannot
   carry, are refused as the sink starts.
+- **Breaking: a URL's user and password are read without their percent
+  escapes**, and sent as `Authorization`: `p%40ss` is `p@ss`. To send `%40`
+  itself, write `%2540`. A header of that name replaces it. The masks know the
+  `Authorization` that a URL's user and password make.
 - **Changed: `timer`, `http-poll` and `oauth-poll` keep their schedule on the
   bus, over a restart and from one instance to another.** A turn is due one
   interval after the last one was. One that fell due while nothing ran goes
@@ -1181,6 +1190,8 @@ e2e suites give the results they gave.
   `$JS.API.CONSUMER.CREATE.<stream>`: add it to the publish allow-list of a
   NATS user that has one. `e2e/detect-lease-bucket.sh` and
   `e2e/detect-poison.sh` take a unit through it.
+- **An emit over the server's `max_payload` is a dead letter at the first
+  delivery**, since no delivery can make it smaller.
 - **A dead letter that the queue refuses is tried again after 1 s, then 2, 4,
   and so on up to 30 s**, for a payload that is not an event and for an
   engine error. `last_error` says what the queue answered. A detect unit with
@@ -1583,6 +1594,10 @@ e2e suites give the results they gave.
   whole version approved in the queue is no step: approve the one before it.
   In a cluster, `POST /surface/rollback` and `vejas_rollback_literal` now
   work, and write a version.
+- **Breaking: a rollback takes back a promote only while the flow holds what
+  it wrote** (ADR-0018). When a deploy or an edit of the file changed the
+  value since, `POST /surface/rollback` and `vejas_rollback_literal` say so
+  and write nothing. Promote the value you want.
 - **A change is checked as it will run, made one at a time, and recorded.**
   A file is checked as its unit would load it, as `vjs-check` does, before
   any door writes it, and at both ends of a proposal; an approval that the
@@ -2022,6 +2037,9 @@ e2e suites give the results they gave.
 - **The first file of a new folder** is written by `/file/set` and
   `vejas_write_flow`: `flows/`, `services/` or `connectors/`, at the root or
   in a package that is there.
+- **A detect unit without state gives back at once what it did not feed.**
+  At a clean stop, the messages it read and did not run go back to the bus, as
+  a flow's do, and the next reader has them without the ack wait.
 - **A detect unit takes its last snapshot as it stops.** A clean stop was
   to take a snapshot at what the unit acked, so that the next start would
   replay none of it. The unit's reader usually ended first, and the unit
@@ -2115,6 +2133,14 @@ e2e suites give the results they gave.
   failures, two failing messages at once, four in a row, a queue that
   refuses letters and a stream made again, on the build with test faults,
   in the same CI job as `e2e/detect-poison.sh`.
+- **What waits near a limit of the stream is said, and what the stream lets
+  go of before a unit was given it.** With a limit of age, messages or bytes,
+  the runtime looks at the units' durable consumers. A message that has waited
+  more than half of `VEJAS_STREAM_MAX_AGE_SECS` is said once; messages that
+  went unread are said at once, then every ten minutes at most. Both are on
+  the log and on `<root>.dlq.events` (`waiting`, `let_go`), in `/metrics`
+  (`vejas_unit_oldest_waiting_seconds`, `vejas_unit_unread_let_go_total`) and
+  in `/topology` (`waits_since`, `let_go`).
 - **A dead letter that the queue refuses waits in hand, and the queue says
   how full it is** (ADR-0015, amendment G). A flow keeps the message of a
   refused letter in progress and goes on: it is not run again nor given to

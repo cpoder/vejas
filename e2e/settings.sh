@@ -10,9 +10,9 @@ cd "$(dirname "$0")/.."
 BIN="${VEJAS_BIN:-$PWD/core/target/release/vejas-runtime}"
 [ -x "$BIN" ] || { echo "build first" >&2; exit 1; }
 S=$(mktemp -d); R=$(mktemp -d)
-RT=""; NP=""
+RT=""; NP=""; HOLDER=""
 cleanup(){
-  kill $RT $NP 2>/dev/null; wait $RT $NP 2>/dev/null
+  kill $RT $NP $HOLDER 2>/dev/null; wait $RT $NP $HOLDER 2>/dev/null
   rm -rf "$S" "$R"
 }
 trap cleanup EXIT
@@ -23,7 +23,7 @@ ko(){ echo "  ✗ $1"; fail=1; }
 NP_PORT=4361; API=127.0.0.1:8761; H="http://$API"
 ports_free "$NP_PORT" 8761 || exit 1
 
-mkdir -p "$R/connectors"
+mkdir -p "$R/connectors" "$R/flows"
 manifest(){ # name, driver, the other lines
   printf '# connector: %s\ndriver "%s"\n%s\n' "$1" "$2" "$3" > "$R/connectors/$1.vjs"
 }
@@ -45,10 +45,32 @@ INTERVAL_SECS = "3600"
 PREFIX = "a"
 PAYLOAD = {from: PREFIX}'
 
+printf 'source "vx.echo.in"\nemit "vx.echo.out", {ran: true}\n' > "$R/flows/echo.vjs"
+
 nats-server -js -sd "$S/n" -a 127.0.0.1 -p $NP_PORT > /dev/null 2>&1 & NP=$!
 sleep 0.5
+# another process holds the address as the runtime starts
+python3 -c 'import socket, time
+s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("127.0.0.1", 8761)); s.listen(); print("held", flush=True); time.sleep(60)' > "$S/held" & HOLDER=$!
+for _ in $(seq 1 100); do [ -s "$S/held" ] && break; sleep 0.1; done
 NATS_URL=nats://127.0.0.1:$NP_PORT VEJAS_ROOT="$R" VEJAS_HTTP_ADDR=$API "$BIN" > "$S/rt.log" 2>&1 & RT=$!
-for _ in $(seq 1 100); do curl -sf -o /dev/null "$H/healthz" && break; sleep 0.1; done
+
+echo "── an address that is taken is taken when it is free"
+ran=no
+for _ in $(seq 1 100); do
+  nats -s "nats://127.0.0.1:$NP_PORT" pub vx.echo.in '{}' > /dev/null 2>&1
+  nats -s "nats://127.0.0.1:$NP_PORT" stream get VEJAS --last-for vx.echo.out > /dev/null 2>&1 && { ran=yes; break; }
+  sleep 0.1
+done
+[ $ran = yes ] && ok "the flows run meanwhile" || ko "no flow ran while the address was held"
+sleep 2.5
+N=$(grep -c 'cannot listen on 127.0.0.1:8761: .*tried again every second' "$S/rt.log")
+[ "$N" = 1 ] && ok "the log says it once" || ko "the log says it $N times"
+kill $HOLDER; wait $HOLDER 2>/dev/null; HOLDER=""
+served=no
+for _ in $(seq 1 30); do curl -sf -m 1 -o /dev/null "$H/healthz" && { served=yes; break; }; sleep 0.1; done
+[ $served = yes ] && ok "/healthz answers within 3 s" || ko "/healthz does not answer 3 s after the address was freed"
 
 unit(){ # name: its status and last_error, as /topology says them
   curl -s -m 5 "$H/topology" | python3 -c '

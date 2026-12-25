@@ -177,6 +177,10 @@ pub(super) fn turns(
     begun: &Begun,
     mut timers_clock: Option<varpulis_engine::DateTime<varpulis_engine::Utc>>,
     rx: &std::sync::mpsc::Receiver<bus::Message>,
+    // messages read and not fed yet: a batch that holds a message the engine
+    // panicked on ends before it, and the rest waits here, ahead of the
+    // channel, as does what a stop left of a batch
+    carry: &mut std::collections::VecDeque<bus::Message>,
     gone: &Arc<Mutex<Option<String>>>,
     program: &mut varpulis_engine::Program,
     losses: &mut LossWatch,
@@ -199,10 +203,6 @@ pub(super) fn turns(
     // it would count twice: a batch the bus does not confirm starts
     // the unit again (see `confirm_alerts`), and a copy is acked.
     let mut outbox = nc.batch_stored(&subj_root);
-    // Messages read and not fed yet: a batch that holds a message the
-    // engine panicked on ends before it, and the rest waits here, ahead
-    // of the channel.
-    let mut carry: std::collections::VecDeque<bus::Message> = std::collections::VecDeque::new();
     // At most this many messages a batch. A test can make it fewer,
     // to know where a batch ends (`faults`).
     #[cfg(not(feature = "test-faults"))]
@@ -313,7 +313,7 @@ pub(super) fn turns(
                     carry.push_front(m);
                 }
             }
-            if let Some(ended) = feed(unit, begun, batch, round_t0, &mut outbox, &mut at, program, losses, guard)? {
+            if let Some(ended) = feed(unit, begun, batch, carry, round_t0, &mut outbox, &mut at, program, losses, guard)? {
                 return Ok(ended);
             }
             live = live || at.stand.seq >= begun.place.stream_end;

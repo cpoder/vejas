@@ -40,6 +40,7 @@ pub(crate) fn topology_json(registry: &Registry, root: &Path) -> Value {
         if let Some(kafka) = matches!(handle.spec.kind, Kind::Connector).then(|| metrics::kafka_of(&handle.spec.name)).flatten() {
             entry["kafka"] = kafka_topology(&kafka, vejas_connector::lease::instance_id(), public::on());
         }
+        say_what_waits(&mut entry, &handle.spec.name);
         match handle.spec.kind {
             Kind::Flow => flows.push(entry),
             Kind::Connector => connectors.push(entry),

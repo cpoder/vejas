@@ -632,10 +632,12 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                             // A call that got no answer (ADR-0032): the message tries
                             // again at its next delivery, after the service's delay,
                             // while the service allows it; a call no later try can
-                            // change, or whose attempts are spent, is a dead letter now.
+                            // change, or whose attempts are spent, is a dead letter now,
+                            // as is one with an emit over the server's size limit.
                             // A hold that ended on a failure no later try changes
                             // leaves it to the catch, which has run, or the DLQ now.
                             let spent = hold_ended
+                                || emitting.too_large.get()
                                 || failure.as_ref().is_some_and(|f| !f.retry || runs >= f.attempts);
                             let mut dead_lettered = false;
                             let mut refused = None;
@@ -1105,6 +1107,7 @@ pub(crate) fn run_into(
     }
     let mut hashes = emitting.hashes.borrow_mut();
     hashes.clear();
+    emitting.too_large.set(false);
     let outcome = vjs::run_with(prog, event, given, engine).and_then(|ctx| {
         let mut options = ctx.options.iter().peekable();
         for (n, (subj, payload)) in ctx.emits.iter().enumerate() {
@@ -1123,7 +1126,10 @@ pub(crate) fn run_into(
                     batch.publish_with(subj, bytes, carried, &envelope)
                 }
             };
-            held.map_err(|e| format!("publish {subj}: {e}"))?;
+            held.map_err(|e| {
+                emitting.too_large.set(bus::over_the_limit(&e));
+                format!("publish {subj}: {e}")
+            })?;
         }
         Ok(ctx)
     });
@@ -1148,6 +1154,8 @@ pub(crate) struct Emitting<'a> {
     unit: &'a str,
     /// The hash of each emit of the last run, in order, for the record.
     hashes: std::cell::RefCell<Vec<u64>>,
+    /// The last run made an emit over the server's size limit.
+    too_large: std::cell::Cell<bool>,
 }
 
 impl<'a> Emitting<'a> {
@@ -1160,6 +1168,7 @@ impl<'a> Emitting<'a> {
                 .flatten(),
             unit,
             hashes: std::cell::RefCell::new(Vec::new()),
+            too_large: Default::default(),
         }
     }
 

@@ -61,6 +61,58 @@ The Kafka units are counted by unit:
 - `vejas_kafka_out_of_order_total`: records stored out of their order.
 - `vejas_kafka_batches_outside_log_total`: batches whose offsets a log cannot have, where the partition holds.
 
+## What waits near the stream's limits
+
+A limit of the stream, `VEJAS_STREAM_MAX_AGE_SECS`, a number of messages or of
+bytes, counts whether a unit read a message or not: what waits longer for a
+sink that holds, or for a flow that is switched off, is gone. With a limit set,
+the runtime looks at the units' durable consumers every 30 s, or a tenth of the
+age limit when that is less, one second at least.
+
+Before, when the oldest message that waits for a unit has waited more than half
+of the age limit, once until nothing waits that long:
+
+```text
+[vejas] flow:orders: its oldest message waits since 2026-12-18T08:01:00Z; the stream, which keeps a message for 604800 s, lets go of it at 2026-12-25T08:01:00Z
+```
+
+After, when the stream let go of messages that the unit was not given, at once,
+then every ten minutes at most while it goes on:
+
+```text
+[vejas] flow:orders: the stream let go of messages that waited for it, stored from 2026-12-18T08:01:00Z to 2026-12-18T09:30:00Z: they are lost to it
+```
+
+Both are [events on `vx.dlq.events`](dlq-replay.md#being-told) too. In
+`/metrics`:
+
+- `vejas_unit_oldest_waiting_seconds{unit}`: how long the oldest message that
+  waits for the unit has been in the stream, 0 when nothing waits. Alert at
+  half of the age limit: with a limit of a week,
+  `vejas_unit_oldest_waiting_seconds > 302400`.
+- `vejas_unit_unread_let_go_total{unit}`: looks that saw a loss. It counts
+  losses at least, not messages.
+
+In `/topology`, each unit has `waits_since`, null when nothing waits, and
+`let_go`, the last loss seen since the start as `{"from", "to"}`, or null. With
+no limit on the stream, none of this is there.
+
+What to know when you read them:
+
+- A message that a unit has in hand is not lost when the stream lets go of it:
+  the unit has it. Only what it was not given counts. A message in hand is in
+  the runtime's memory: one that the stream let go of meanwhile is lost if the
+  runtime stops before it is sent. The line said at half of the age limit is the
+  warning for it.
+- A consumer that no declared unit has, one of a unit that was removed or
+  switched off, goes by its own name (`flow_orders` for `flow:orders`). A
+  consumer that a unit keeps for a subject that it reads no more is counted with that unit;
+  `nats consumer rm` forgets it.
+- A detect unit with state says what it lost itself
+  (`vejas_detect_aged_out_total`), so only its `waiting` is said here.
+- A loss is seen from one look to the next: what goes while no runtime runs is
+  not said. A purge of the stream counts as letting go.
+
 ## Traces — OTLP
 
 Every event the runtime lets in gets one trace, and every hop it crosses adds

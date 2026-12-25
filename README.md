@@ -91,8 +91,8 @@ Vėjas is the old Baltic god of the wind. Wind moves things without anyone
 drawing the route.
 
 - **Runtime** — one Rust binary. Runs VejasScript flows in-process (a durable
-  NATS consumer + the interpreter per flow), hot-reloads on edit, serves the
-  panel and the MCP server. No Python, no subprocess. (ADR-0001, ADR-0009)
+  NATS consumer + the interpreter per flow), reloads a changed file on
+  `POST /reload`, serves the panel and the MCP server. No Python, no subprocess. (ADR-0001, ADR-0009)
 - **Transport** — NATS with JetStream, the only infrastructure dependency
   (persistence, KV, object store). Two containers, one `docker compose up`.
   (ADR-0002)
