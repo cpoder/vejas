@@ -5725,6 +5725,11 @@ fn grow(path: &[String], l: &Read, more: Value, ctx: &mut Ctx, engine: &mut Engi
 /// The place a value takes in a list or a doc.
 const SLOT: usize = std::mem::size_of::<Value>();
 
+/// `a == b` as the language reads it: two numbers are equal by their value.
+pub(crate) fn same(a: &Value, b: &Value) -> bool {
+    equal(a, b, &mut 0)
+}
+
 /// `a == b`, as `Value`'s `==` gives it, adding to `walked` the bytes it
 /// walks: the place of each item and each field it visits in a list or a
 /// doc, the field's key, and each text it compares byte for byte.

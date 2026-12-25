@@ -1548,6 +1548,10 @@ e2e suites give the results they gave.
   whole version approved in the queue is no step: approve the one before it.
   In a cluster, `POST /surface/rollback` and `vejas_rollback_literal` now
   work, and write a version.
+- **Breaking: a rollback takes back a promote only while the flow holds what
+  it wrote** (ADR-0018). When a deploy or an edit of the file changed the
+  value since, `POST /surface/rollback` and `vejas_rollback_literal` say so
+  and write nothing. Promote the value you want.
 - **A change is checked as it will run, made one at a time, and recorded.**
   A file is checked as its unit would load it, as `vjs-check` does, before
   any door writes it, and at both ends of a proposal; an approval that the
