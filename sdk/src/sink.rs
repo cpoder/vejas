@@ -190,7 +190,7 @@ impl Ctx {
         let (says, alive) = (format!("[{}]", self.name), || its_own() && !gone.get());
         let holder = self.holder(&js, &durable, &says, &alive);
         let mut said: Option<Instant> = None;
-        hand.rounds(bus::PULL_BATCH, usize::MAX, pulls(&sub), |hand| {
+        hand.rounds(bus::PULL_BATCH, usize::MAX, pulls(self, &sub), |hand| {
             let mut one_by_one = OneByOne { hand, handler, sub: &sub, gone: &gone };
             if holds {
                 in_order(&mut one_by_one, &holder, self.service(), &pace, &mut said);
@@ -235,7 +235,7 @@ impl Ctx {
     ) -> Result<(), String> {
         hold::of_a_sink(&self.config)?;
         let (js, durable, sub) = self.pull(subject)?;
-        self.batches(subject, sends, most, most_bytes, &js, &durable, pulls(&sub), deliver)
+        self.batches(subject, sends, most, most_bytes, &js, &durable, pulls(self, &sub), deliver)
     }
 
     /// The loop of [`Ctx::consume_batches`], on the rounds `rounds` gives:
@@ -321,8 +321,13 @@ impl Ctx {
 
 /// The rounds of a sink's consumer: the first of a hand waits for a message,
 /// and those after it take what the bus has at hand.
-fn pulls<'p>(sub: &'p bus::Puller) -> impl FnMut(bool, usize) -> Result<bus::Round<'p>, String> {
-    move |first, want| if first { sub.round_of(want) } else { sub.round_within(want, MORE_WITHIN) }
+fn pulls<'p>(ctx: &'p Ctx, sub: &'p bus::Puller) -> impl FnMut(bool, usize) -> Result<bus::Round<'p>, String> {
+    move |first, want| {
+        if let Some(why) = sub.refusal_news() {
+            ctx.host.trouble(&ctx.name, "pulls", why.as_deref());
+        }
+        if first { sub.round_of(want) } else { sub.round_within(want, MORE_WITHIN) }
+    }
 }
 
 /// How long a round that fills a hand waits for more once the first round

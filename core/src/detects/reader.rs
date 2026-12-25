@@ -1,6 +1,7 @@
 //! The reader of an attempt: the thread that pulls the unit's messages.
 
 use super::*;
+use vejas_connector::Host as _;
 
 /// What reads for an attempt, for as long as it is kept.
 pub(super) struct Reading {
@@ -192,6 +193,7 @@ pub(super) fn read(
         // a lost lease ends the reader: it pulls nothing more
         let lost = lease.as_ref().map(|held| held.watcher());
         let reader = thread::spawn(move || {
+            let shown = UnitHost::of(&unit, "running");
             let runs = || {
                 RUNNING.load(Ordering::SeqCst)
                     && !unit.stop.load(Ordering::SeqCst)
@@ -206,6 +208,9 @@ pub(super) fn read(
                 if waits.load(Ordering::SeqCst) {
                     thread::sleep(Duration::from_millis(100));
                     continue;
+                }
+                if let Some(why) = sub.refusal_news() {
+                    shown.trouble(&name, "pulls", why.as_deref());
                 }
                 match sub.round() {
                     Ok(round) => {

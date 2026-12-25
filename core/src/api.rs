@@ -21,7 +21,7 @@ pub(crate) fn shown_emits(
     envelope: Option<&Value>,
 ) -> Result<Vec<Value>, String> {
     let prog = flow.prog.clone()?;
-    let mut engine = vjs::Engine::shadow(root.to_path_buf(), pkg_of_path(path));
+    let mut engine = vjs::Engine::shadow(root.to_path_buf(), pkg_of_path(root, path));
     let ctx = vjs::run_with(&prog, input, envelope_given(&prog, envelope, true), &mut engine)?;
     Ok(ctx.shown_emits())
 }
@@ -51,6 +51,7 @@ pub(crate) struct ApiRoute {
     method: String,
     segs: Vec<Seg>,
     file: String,
+    pkg: String,
     summary: String,
     op_id: String,
     /// Optional typed schemas (field -> type name) from API_REQUEST / API_RESPONSE.
@@ -87,7 +88,7 @@ impl ApiRoute {
         let path = Path::new(&self.file);
         let in_services = path.parent().and_then(Path::file_name).is_some_and(|dir| dir == "services");
         let kind = if in_services { "service" } else { "flow" };
-        match pkg_of_path(path).as_str() {
+        match self.pkg.as_str() {
             "default" => format!("{kind}:{}", self.op_id),
             pkg => format!("{kind}:{pkg}:{}", self.op_id),
         }
@@ -136,7 +137,7 @@ pub(crate) fn routes_of(
     read: impl Fn(&Path) -> Result<Arc<versions::Running>, String>,
 ) -> (Vec<ApiRoute>, BTreeMap<PathBuf, String>) {
     let mut out: Vec<ApiRoute> = Vec::new();
-    for (path, _pkg) in files {
+    for (path, pkg) in files {
         let Ok(flow) = read(path) else { continue };
         let Ok(prog) = &flow.prog else { continue };
         let Some(spec) = prog.api.clone() else { continue };
@@ -147,6 +148,7 @@ pub(crate) fn routes_of(
             method,
             segs,
             file: path.display().to_string(),
+            pkg: pkg.clone(),
             summary: prog.tool.clone().unwrap_or_else(|| stem.clone()),
             op_id: stem,
             req_schema: literal("API_REQUEST"),
@@ -444,7 +446,7 @@ pub(crate) fn run_api_flow(
     // business outcome, so the flow still counts as processed.
     // resolved once: each resolution canonicalizes twice
     let path = guard_path(root, file);
-    let unit = path.as_deref().map(flow_proc_name).unwrap_or_else(|| file.to_string());
+    let unit = path.as_deref().map(|path| flow_proc_name(root, path)).unwrap_or_else(|| file.to_string());
     // The request's trace, honoured when it carries one (ADR-0034): the flow's
     // span hangs under the caller's, and its emits carry the trace on.
     let hop = trace::Hop::begin(incoming);
@@ -487,7 +489,7 @@ pub(crate) fn run_api_flow(
         // path parameters are variables, over the body's fields of the same name
         let mut given = call.params;
         given.insert("request".into(), request);
-        let mut engine = vjs::Engine::live(root.to_path_buf(), pkg_of_path(path));
+        let mut engine = vjs::Engine::live(root.to_path_buf(), pkg_of_path(root, path));
         engine.trace_under(traced.then_some(&hop));
         engine.carry(Some(hop.context()));
         engine.record_steps(record::on());

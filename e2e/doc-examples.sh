@@ -11,7 +11,7 @@ set -uo pipefail
 cd "$(dirname "$0")/.."
 . e2e/lib.sh
 
-BIN="core/target/release/vejas-runtime"
+BIN="$PWD/core/target/release/vejas-runtime"
 [ -x "$BIN" ] || { echo "build first" >&2; exit 1; }
 ports_free 4270 8740 8742 8787 8789 || exit 1
 S=$(mktemp -d); R=$(mktemp -d)
@@ -21,7 +21,17 @@ say() { echo "── $1"; }
 ko() { echo "  ✗ $1 (docs page: $2)"; fail=1; }
 ok() { echo "  ✓ $1"; }
 
-mkdir -p "$R/flows" "$R/connectors" "$R/tests/vjs"
+mkdir -p "$R/flows" "$R/connectors" "$R/tests/vjs" "$R/detects"
+# the detect examples and the batch flow, taken from concepts/detects.md as they are
+python3 - docs/book/src/concepts/detects.md "$R" <<'PY'
+import re, sys, textwrap
+book = open(sys.argv[1]).read()
+for lang, block in re.findall(r"^  ```(vpl|vjs)\n(.*?)^  ```", book, re.M | re.S):
+    block = textwrap.dedent(block)
+    name = re.match(r"# (?:flow: (\w+)|(detects/\w+\.vpl))", block)
+    path = name.group(2) or f"flows/{name.group(1)}.vjs"
+    open(f"{sys.argv[2]}/{path}", "w").write(block)
+PY
 # the first-flow example, verbatim from getting-started/first-flow.md
 cat > "$R/flows/helpdesk_ticket_alerts.vjs" << 'VJS'
 # flow: helpdesk_ticket_alerts
@@ -61,9 +71,12 @@ VJS
 nats-server -js -sd "$S" -a 127.0.0.1 -p 4270 > /dev/null 2>&1 &
 NP=$!
 sleep 0.5
-NATS_URL=nats://127.0.0.1:4270 VEJAS_ROOT="$R" \
+# a root written from the folder it starts in, as getting-started/install.md does
+cd "$(dirname "$R")" || exit 1
+NATS_URL=nats://127.0.0.1:4270 VEJAS_ROOT="./$(basename "$R")" \
   VEJAS_HTTP_ADDR=127.0.0.1:8740 "$BIN" > "$S/rt.log" 2>&1 &
 RT=$!
+cd "$OLDPWD" || exit 1
 until curl -sf -o /dev/null http://127.0.0.1:8740/healthz; do sleep 0.1; done
 # the http-in connector binds its port AFTER the runtime is healthy — poll the
 # webhook itself, not just healthz (a 202 warmup proves it is listening)
@@ -104,6 +117,41 @@ kill $CAP 2>/dev/null
 grep -q '\[P2\] Printer on fire — bob@acme.com' "$S/alert" \
   && ok "transcoding + lower() + f-string emit as shown" \
   || ko "first-flow emit differs from the docs ($(cat "$S/alert" 2>/dev/null))" "getting-started/first-flow.md"
+
+say "concepts/detects — an alert's event_type, a source's own, and a batch"
+( timeout 10 nats -s nats://127.0.0.1:4270 sub vx.pages --count=1 --raw > "$S/pages" 2>/dev/null ) &
+PCAP=$!
+( timeout 10 nats -s nats://127.0.0.1:4270 sub vx.ids --count=1 --raw > "$S/ids" 2>/dev/null ) &
+ICAP=$!
+( timeout 10 nats -s nats://127.0.0.1:4270 sub vx.sysmon.proc --count=2 --raw > "$S/each" 2>/dev/null ) &
+ECAP=$!
+sleep 0.5
+for _ in 1 2; do nats -s nats://127.0.0.1:4270 pub vx.auth '{"host":"h1","status":"failure"}' > /dev/null 2>&1; done
+nats -s nats://127.0.0.1:4270 pub vx.suricata '{"event_type":"alert","src_ip":"10.0.0.9"}' > /dev/null 2>&1
+nats -s nats://127.0.0.1:4270 pub vx.forwarder '[{"host":"h2"},{"host":"h3"}]' > /dev/null 2>&1
+wait $PCAP $ICAP $ECAP 2>/dev/null
+matches '"rule":"page"' < "$S/pages" \
+  && ok "a rule on another rule's alerts sees them under the stream's name" \
+  || ko "a detect of a detect" "concepts/detects.md"
+matches '"rule":"ids"' < "$S/ids" \
+  && ok "an event that carries its own event_type is read under that name" \
+  || ko "a source's event_type" "concepts/detects.md"
+[ "$(grep -c '"host"' "$S/each")" = "2" ] \
+  && ok "the batch flow emits one message an event" \
+  || ko "the batch flow" "concepts/detects.md"
+
+say "getting-started/install — a relative VEJAS_ROOT"
+SHOWN=$(curl -sf http://127.0.0.1:8740/surface | python3 -c '
+import json,sys
+def walk(v):
+    if isinstance(v, dict): v = list(v.values())
+    if isinstance(v, list): return next(filter(None, map(walk, v)), None)
+    return v if isinstance(v, str) and v.endswith("helpdesk_ticket_alerts.vjs") else None
+print(walk(json.load(sys.stdin)))')
+curl -sf -o /dev/null -X POST http://127.0.0.1:8740/surface/set -H 'content-type: application/json' \
+  -d "{\"file\":\"$SHOWN\",\"name\":\"ALERT_LEVELS\",\"key\":\"-\",\"value\":[\"P1\",\"P2\"]}" \
+  && ok "the path /surface shows is one /surface/set takes ($SHOWN)" \
+  || ko "a shown path is refused ($SHOWN)" "getting-started/install.md"
 
 say "guides/rules-view — /surface and /rules shapes"
 curl -sf "http://127.0.0.1:8740/surface" | python3 -c '

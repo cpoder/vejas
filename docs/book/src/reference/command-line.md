@@ -25,6 +25,9 @@ It ends with one of these statuses:
 Given several files, `vjs-check` and `vpl-check` put the file's name before
 each line they print. A file whose name begins with `-` is written `./-name`.
 
+A project that lies in a folder named `packages` sets `VEJAS_ROOT` to its own
+folder for `vjs-check`, `vjs-run` and `vjs-test`.
+
 ## Golden cases
 
 A case is a `.json` file:

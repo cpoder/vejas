@@ -424,7 +424,7 @@ pub(crate) fn shape_json(root: &Path, file: &str) -> Result<String, String> {
     let (src, prog) = (&flow.src, flow.prog.clone()?);
     // what each service invoked as a statement makes, resolved as a run would
     // resolve it: a call inside an expression merges nothing into the pipeline
-    let mut engine = vjs::Engine::shadow(root.to_path_buf(), pkg_of_path(&path));
+    let mut engine = vjs::Engine::shadow(root.to_path_buf(), pkg_of_path(root, &path));
     let services: Vec<(String, Vec<String>)> = prog
         .statement_invokes()
         .into_iter()
@@ -450,7 +450,7 @@ pub(crate) fn preview_json(root: &Path, file: &str) -> Result<String, String> {
     )
     .map_err(|e| format!("fixture: {e}"))?;
     // package context: services resolve relative to the file's package
-    let mut engine = vjs::Engine::shadow(root.to_path_buf(), pkg_of_path(&path));
+    let mut engine = vjs::Engine::shadow(root.to_path_buf(), pkg_of_path(root, &path));
     // a fixture is an event: the envelope it is given is an empty one
     let (emits, error, pipeline) = match vjs::run_with(&prog, &event, envelope_given(&prog, None, true), &mut engine) {
         Ok(ctx) => {

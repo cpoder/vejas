@@ -42,13 +42,7 @@ pub(crate) fn flow_file(root: &Path, rel: &str) -> Option<PathBuf> {
 /// Whether the package a path from the root lies in runs, as `scan_all`
 /// decides it (`package_enabled`). A path outside `packages/` is in none.
 pub(crate) fn package_runs(root: &Path, inner: &Path) -> bool {
-    let mut parts = inner.components();
-    match (parts.next(), parts.next()) {
-        (Some(first), Some(pkg)) if first.as_os_str() == "packages" => {
-            package_enabled(&root.join("packages").join(pkg.as_os_str()))
-        }
-        _ => true,
-    }
+    package_in(inner).is_none_or(|pkg| package_enabled(&root.join("packages").join(pkg)))
 }
 
 /// A unit's path from the root, `/` between its parts: the name an overlay's
@@ -216,7 +210,7 @@ fn promote_version(
     overlay_refusal(root, file)?;
     let rel = unit_rel(root, &path).ok_or("path not allowed")?;
     let baseline = fs::read_to_string(&path).map_err(|e| e.to_string())?;
-    let unit = flow_proc_name(&path);
+    let unit = flow_proc_name(root, &path);
     let url = env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into());
     let unwritten = |why: String| Refused(503, format!("the promote wrote nothing: {why}"));
     let js = bus::connect(&url).map_err(|e| unwritten(format!("NATS unreachable: {e}")))?.jetstream();
@@ -408,7 +402,7 @@ pub(crate) fn paired(src: &str, name: &str, key: Option<&str>) -> bool {
 /// refused that record (ADR-0018, amended 2026-12-04).
 pub(crate) fn record_promote(root: &Path, promote: &Promote, kind: Option<&str>) {
     let Some(path) = guard_path(root, promote.file) else { return };
-    let unit = flow_proc_name(&path);
+    let unit = flow_proc_name(root, &path);
     let name = promote.name;
     let url = env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into());
     let Ok(bus) = bus::connect(&url) else {
@@ -442,7 +436,7 @@ pub(crate) fn rollback_literal(
 ) -> Result<Value, Refused> {
     let path = guard_path(root, file).ok_or("path not allowed")?;
     let rel = unit_rel(root, &path).ok_or("path not allowed")?;
-    let unit = flow_proc_name(&path);
+    let unit = flow_proc_name(root, &path);
     let versioned = cluster::clustered() || flow_runs_version(root, file);
     if versioned {
         overlay_refusal(root, file)?;
@@ -523,12 +517,12 @@ pub(crate) fn rollback_literal(
 /// Whether another file of the workspace gives the unit name `path` gives: an
 /// audit record that names no file is then not known to be of this one.
 fn name_shared(root: &Path, path: &Path) -> bool {
-    let (unit, Some(stem)) = (flow_proc_name(path), path.file_name()) else { return true };
+    let (unit, Some(stem)) = (flow_proc_name(root, path), path.file_name()) else { return true };
     let packages = fs::read_dir(root.join("packages")).into_iter().flatten().flatten().map(|entry| entry.path());
     std::iter::once(root.to_path_buf())
         .chain(packages)
         .flat_map(|package| ["flows", "services", "connectors"].map(|dir| package.join(dir).join(stem)))
-        .any(|other| other != path && other.is_file() && flow_proc_name(&other) == unit)
+        .any(|other| other != path && other.is_file() && flow_proc_name(root, &other) == unit)
 }
 
 /// The value a rollback of the promote `target` records puts back: its
@@ -585,15 +579,16 @@ pub(crate) fn holds_a_credential(root: &Path, rel: &str) -> bool {
 // ───────────────────────── file access guard ─────────────────────────
 
 pub(crate) fn guard_path(root: &Path, rel: &str) -> Option<PathBuf> {
-    if rel.contains("..") {
-        return None;
-    }
     let mut rel = rel.trim_start_matches("./");
     // The introspection endpoints emit paths as the runtime sees them, which
     // are absolute when VEJAS_ROOT is (e.g. /app in the container). The panel
     // round-trips those, so accept an absolute path IF it lives under root.
     if let Ok(stripped) = Path::new(rel).strip_prefix(root) {
         rel = stripped.to_str()?;
+    }
+    // of what is read under the root: the root itself may hold a `..`
+    if rel.contains("..") {
+        return None;
     }
     // the first component whole, and a file in it: `flows_old/a.vjs` or a
     // `services.json` at the root is in none of these
@@ -613,19 +608,52 @@ pub(crate) fn guard_path(root: &Path, rel: &str) -> Option<PathBuf> {
     // secrets file). So resolve symlinks and require the real target to stay under
     // the real root; reject anything that escapes. An existing path is
     // canonicalized whole (catches a symlinked FILE); a not-yet-existing path (a
-    // new file being written) has its PARENT canonicalized (catches a symlinked
-    // directory in the chain). We return the original `p` — callers only fs-read/
+    // new file being written) has the nearest folder that exists canonicalized
+    // (catches a symlinked directory in the chain). We return the original `p` — callers only fs-read/
     // write it — so no caller's path form changes; the check is the guard.
     let canon_root = root.canonicalize().ok()?;
-    let resolved = match p.canonicalize() {
-        Ok(c) => c,
-        Err(_) => p.parent()?.canonicalize().ok()?.join(p.file_name()?),
-    };
+    let there = p.ancestors().find(|part| part.symlink_metadata().is_ok())?;
+    let resolved = there.canonicalize().ok()?.join(p.strip_prefix(there).ok()?);
     if resolved.starts_with(&canon_root) {
         Some(p)
     } else {
         None
     }
+}
+
+/// Make the folder a new file goes in, when it is not there: `flows`,
+/// `services`, `connectors` or `detects`, of the root or of a package that is
+/// there, and no other folder. `path` is one `guard_path` gave. Says whether it
+/// made the folder.
+pub(crate) fn make_unit_dir(root: &Path, path: &Path) -> Result<bool, String> {
+    const REFUSED: &str = "path not allowed";
+    let dir = path.parent().ok_or(REFUSED)?;
+    if dir.is_dir() {
+        return Ok(false);
+    }
+    let inner = path.strip_prefix(root).map_err(|_| REFUSED)?;
+    if !["flows", "services", "connectors", "detects"].iter().any(|unit| in_unit_dir(inner, unit)) {
+        return Err(REFUSED.into());
+    }
+    // one level: a package that is not there is not made
+    fs::create_dir(dir).map(|()| true).or_else(|e| match e.kind() {
+        std::io::ErrorKind::AlreadyExists => Ok(false),
+        std::io::ErrorKind::NotFound => Err(REFUSED.into()),
+        _ => Err(e.to_string()),
+    })
+}
+
+/// Write a file that `guard_path` gave, making its folder for a first one. A
+/// write that fails leaves no folder that it made.
+pub(crate) fn write_unit(root: &Path, path: &Path, content: &str) -> Result<(), Refused> {
+    let made = make_unit_dir(root, path).map_err(|e| Refused(400, e))?;
+    fs::write(path, content).map_err(|e| {
+        if let Some(dir) = path.parent().filter(|_| made) {
+            // takes an empty folder only
+            let _ = fs::remove_dir(dir);
+        }
+        Refused(500, e.to_string())
+    })
 }
 
 /// The largest detect unit `vejas_vpl_check` reads.
