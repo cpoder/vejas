@@ -2455,10 +2455,10 @@ impl Program {
     /// The services whose call is a whole statement: what they give back can
     /// land in the pipeline by their names.
     pub fn statement_invokes(&self) -> Vec<&str> {
-        let mut names = Vec::new();
+        let (mut names, mut known) = (Vec::new(), HashSet::new());
         walk(&self.stmts, &mut |node| {
             if let Node::Stmt(Stmt::InvokeMerge(name, _) | Stmt::Assign(_, Expr::Invoke(name, _))) = node {
-                if !names.contains(&name.as_str()) {
+                if known.insert(name.as_str()) {
                     names.push(name.as_str());
                 }
             }
@@ -3239,7 +3239,7 @@ impl Engine {
     /// holds its source.
     fn systems(&mut self, prog: &Program) -> (bool, bool) {
         let caller = self.caller_pkg.clone();
-        let mut seen: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
         let mut todo: Vec<(String, String)> = prog.invokes.iter().map(|n| (caller.clone(), n.clone())).collect();
         let mut reaches = false;
         let mut holds = false;
@@ -3247,10 +3247,9 @@ impl Engine {
             self.caller_pkg = pkg;
             let Ok((pkg, svc)) = self.resolve(&name) else { continue };
             let key = format!("{pkg}:{svc}");
-            if seen.contains(&key) {
+            if !seen.insert(key) {
                 continue;
             }
-            seen.push(key);
             let path = self.pkg_dir(&pkg).join("services").join(format!("{svc}.vjs"));
             let Ok(service) = std::fs::read_to_string(&path).map_err(|e| e.to_string()).and_then(|src| parse(&src)) else {
                 continue;
@@ -3276,17 +3275,16 @@ impl Engine {
     /// to the run.
     pub fn services_option_emits(&mut self, prog: &Program) -> Vec<(String, OptionEmit)> {
         let caller = self.caller_pkg.clone();
-        let mut seen: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
         let mut todo: Vec<(String, String)> = prog.invokes.iter().map(|n| (caller.clone(), n.clone())).collect();
         let mut out = Vec::new();
         while let Some((pkg, name)) = todo.pop() {
             self.caller_pkg = pkg;
             let Ok((pkg, svc)) = self.resolve(&name) else { continue };
             let key = format!("{pkg}:{svc}");
-            if seen.contains(&key) {
+            if !seen.insert(key.clone()) {
                 continue;
             }
-            seen.push(key.clone());
             let path = self.pkg_dir(&pkg).join("services").join(format!("{svc}.vjs"));
             let Ok(service) = std::fs::read_to_string(&path).map_err(|e| e.to_string()).and_then(|src| parse(&src)) else {
                 continue;
