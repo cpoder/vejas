@@ -966,6 +966,7 @@ pub(crate) fn holding_consumer(durable: &str, holding: &str) -> String {
 }
 
 /// One of the consumers of the bus stream a detect unit read.
+#[derive(Clone)]
 pub(crate) struct UnitConsumer {
     pub(crate) name: String,
     /// The holding of the lease it was read under (`vejas_term`); none for
@@ -981,6 +982,10 @@ pub(crate) struct UnitConsumer {
     /// a snapshot of the unit holds what that left in its engine. Never a
     /// durable of a subject, which a unit without state reads.
     pub(crate) held: bool,
+    /// A version without state read it, and acked some of what it was given:
+    /// its metadata say a text, or it is a durable of a subject. A durable of
+    /// v0.8.0 says neither.
+    stateless: bool,
     /// When the server made it.
     created: Option<std::time::SystemTime>,
 }
@@ -996,15 +1001,16 @@ pub(crate) fn unit_consumers(all: &[Value], unit: &str, durable: &str) -> Vec<Un
             let metadata = &c["config"]["metadata"];
             let of = metadata["vejas_unit"].as_str();
             let ours = of.map_or(name == durable, |of| of == unit);
+            let of_subject = vejas_connector::durable::is_of_subject(durable, name);
+            let acked = c["ack_floor"]["consumer_seq"].as_u64().is_some_and(|acked| acked > 0);
             ours.then(|| UnitConsumer {
                 name: name.to_string(),
                 holding: metadata["vejas_term"].as_str().map(str::to_string),
                 floor: bus::consumer_floor(c),
                 filters: bus::filters_of(&c["config"]),
                 behind: c["num_pending"].as_u64().unwrap_or(0) + c["num_ack_pending"].as_u64().unwrap_or(0) > 0,
-                held: of.is_some()
-                    && !vejas_connector::durable::is_of_subject(durable, name)
-                    && c["ack_floor"]["consumer_seq"].as_u64().is_some_and(|acked| acked > 0),
+                held: of.is_some() && !of_subject && acked,
+                stateless: (of_subject || !metadata["vejas_text"].is_null()) && acked,
                 created: bus::consumer_created(c),
             })
         })
@@ -1105,12 +1111,19 @@ mod mark_tests {
     /// unit, and is not one of a rule with state.
     #[test]
     fn a_stateless_rules_mark_does_not_say_that_it_held_state() {
-        let consumer = |metadata| {
-            json!({"name": "detect_r", "config": {"filter_subject": "vx.a", "metadata": metadata},
-                   "ack_floor": {"consumer_seq": 3, "stream_seq": 3}})
+        let consumer = |name: &str, metadata, acked| {
+            json!({"name": name, "config": {"filter_subject": "vx.a", "metadata": metadata},
+                   "ack_floor": {"consumer_seq": acked, "stream_seq": 3}})
         };
-        let read = |metadata| unit_consumers(&[consumer(metadata)], "detect:r", "detect_r");
-        let (marked, unmarked) = (read(json!({"vejas_text": "9f2c41d07a3e0000 detect:r"})), read(json!({})));
+        let one = |name, metadata, acked| unit_consumers(&[consumer(name, metadata, acked)], "detect:r", "detect_r");
+        let read = |metadata| one("detect_r", metadata, 3);
+        let mark = json!({"vejas_text": "9f2c41d07a3e0000 detect:r"});
+        let (marked, unmarked) = (read(mark.clone()), read(json!({})));
+        // what says that a version without state read it
+        assert!(marked[0].stateless && !unmarked[0].stateless);
+        assert!(one("detect-r-0123456789ab", json!({"vejas_unit": "detect:r"}), 3)[0].stateless);
+        assert!(!one("detect-r-41-9f3a2c1b0e7d6a54", json!({"vejas_unit": "detect:r"}), 3)[0].stateless);
+        assert!(!one("detect_r", mark, 0)[0].stateless);
         assert!(!marked[0].held);
         assert_eq!((marked[0].floor, &marked[0].filters, &marked[0].holding), (unmarked[0].floor, &unmarked[0].filters, &unmarked[0].holding));
         assert_eq!(marked[0].held, unmarked[0].held);

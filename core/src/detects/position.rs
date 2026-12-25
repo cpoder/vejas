@@ -147,7 +147,7 @@ impl Stand {
 /// servers of a cluster can each give one stream a time of its own. A stream
 /// made before that message was stored, or that holds one stored no later, is
 /// the stream that stored it.
-fn another(stand: &Stand, created: Option<i64>, now: &bus::StreamState) -> bool {
+pub(super) fn another(stand: &Stand, created: Option<i64>, now: &bus::StreamState) -> bool {
     let (Some(before), Some(made)) = (created, now.created) else { return false };
     let since = now.first_stored.map_or(made, |first| first.min(made));
     before != made && stand.stored.is_none_or(|took| took < since)

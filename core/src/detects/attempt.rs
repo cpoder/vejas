@@ -191,8 +191,13 @@ pub(super) fn attempt(handle: &Arc<Handle>, root: &Path, settings: &Settings, gu
         store: &store,
         reader_waits: &reader_waits,
     };
-    let mut from = restore(&unit, heads, &mut program, &mut losses, guard)?;
-    let mut placed = placed(&unit, &mut from, &mut losses, guard)?;
+    // A unit with state says where it starts by what its readers acked too.
+    let theirs = match stateful && consumes {
+        true => Some(readers(&unit)?),
+        false => None,
+    };
+    let mut from = restore(&unit, heads, theirs.as_deref().unwrap_or_default(), &mut program, &mut losses, guard)?;
+    let mut placed = placed(&unit, &mut from, theirs, &mut losses, guard)?;
     if let Some(ended) = rebuild(&unit, &mut from, &mut placed.place, &mut program, &mut losses, guard)? {
         return Ok(ended);
     }
