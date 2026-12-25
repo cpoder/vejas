@@ -554,15 +554,16 @@ unsafe fn faults(conn: usize, what: &str, e: *mut ErrorInfo) -> Result<bool, Rc>
     usable(conn, e)?;
     let n = noted().iter().filter(|l| l.get("op").is_some()).count() + 1;
     note(json!({"op": what}));
-    if let Some(secs) = env_n("STANDIN_SECS") {
-        std::thread::sleep(std::time::Duration::from_secs(secs as u64));
-    }
     if env("STANDIN_REFUSE").is_some() {
         return Err(fail(e, ABAP_EXCEPTION, "NO_AUTHORITY", "no authorization for this"));
     }
     Ok(env_n("STANDIN_LOSE_AT") == Some(n))
 }
+/// The work is done, and SAP takes its time to say so.
 unsafe fn after(conn: usize, lose: bool, e: *mut ErrorInfo) -> Rc {
+    if let Some(secs) = env_n("STANDIN_SECS") {
+        std::thread::sleep(std::time::Duration::from_secs(secs as u64));
+    }
     if !lose {
         return OK;
     }

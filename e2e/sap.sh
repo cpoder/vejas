@@ -33,7 +33,7 @@ ports_free "$NPORT" "$PORT" || exit 1
 
 export BIN="$(realpath "$BIN")" SAP="$(realpath "$SAP")" SAP_LIB="$(realpath "$SAP_LIB")" NPORT PORT
 exec python3 -u - "$@" <<'PY'
-import json, os, shutil, signal, socket, subprocess, sys, tempfile, time, urllib.request
+import json, os, shutil, signal, socket, subprocess, sys, tempfile, threading, time, urllib.request
 
 BIN, SAP, LIB = os.environ["BIN"], os.environ["SAP"], os.environ["SAP_LIB"]
 NPORT, PORT = int(os.environ["NPORT"]), int(os.environ["PORT"])
@@ -265,7 +265,7 @@ def calls_from_sap():
         c.nats()
         accounted(c, "bus away", n)
     with Case("one large IDoc among small ones") as c:
-        server(c, [idoc(i, 1200 if i == 3 else 3) for i in range(1, 6)])
+        server(c, [idoc(i, 2000 if i == 3 else 3) for i in range(1, 6)])
         c.start()
         until(lambda: len(ok_ids(c)) >= 5, 40)
         there, letters = set(on_bus(c)), c.letters()
@@ -351,10 +351,8 @@ def idocs_to_sap():
             sink(c, STANDIN_SECS=3)
             c.start(VEJAS_ACK_WAIT_SECS="10")
             c.publish("vx.sap.idoc.out", SEND)
-            until(lambda: c.seen("op"), 20, 0.02)
-            time.sleep(3.2 if sig == signal.SIGKILL else 1)
-            if sig == signal.SIGKILL:
-                sink(c)
+            until(lambda: c.seen("idoc"), 20, 0.02)
+            time.sleep(1)
             c.stop(sig)
             c.start(VEJAS_ACK_WAIT_SECS="10")
             once(c, how, 60)
@@ -427,8 +425,8 @@ def statuses():
 
 
 # ───────────────────────── the sap_* tools ─────────────────────────
-def rpc(c, **env):
-    c.manifest("sap_rpc", "exec-rpc", "vxrpc.sap", "", **env)
+def rpc(c, options="", **env):
+    c.manifest("sap_rpc", "exec-rpc", "vxrpc.sap", "", options, **env)
     c.start()
 
 
@@ -462,6 +460,16 @@ def tools():
         check(a.get("ok") is False and "it may have been done" in json.dumps(a) and len(c.seen("call")) == 1, "it is not made again", (a, c.seen("call")))
         b = c.tool("sap_call", func="STFC_CONNECTION", **{"import": {"REQUTEXT": "hi"}})
         check(b.get("export", {}).get("ECHOTEXT") == "hi", "and the next one passes", b)
+    with Case("a BAPI that waits behind a slow one, past its caller's wait") as c:
+        rpc(c, "TIMEOUT_MS = 60000", STANDIN_SECS=34)
+        said = {}
+        first = threading.Thread(target=lambda: said.update(a=c.tool("sap_call", func=ORDER, **{"import": {"PO": "A"}})))
+        first.start()
+        time.sleep(1)
+        said["b"] = c.tool("sap_call", func=ORDER, **{"import": {"PO": "B"}, "commit": True})
+        first.join()
+        time.sleep(8)
+        check("look before asking again" in json.dumps(said) and len(c.seen("call")) == 1, "it is not run", (said, c.seen("call")))
     with Case("an IDoc sent by sap_send_idoc") as c:
         rpc(c, STANDIN_LOSE_AT=1)
         a = c.tool("sap_send_idoc", control={}, data=[])
