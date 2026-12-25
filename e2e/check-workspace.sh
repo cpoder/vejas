@@ -62,11 +62,12 @@ file packages/off/package.vjs 'ENABLED = false'
 file packages/off/flows/old.vjs 'source "vx.old.in"' 'x = )'
 
 wrong='ENABLED is true or false, not "yes"'
+vpl='VPL does not parse: Line 8, column 6: unknown stream operation hint: valid operations: .where(), .select(), .emit(), .window(), .aggregate(), .partition_by(), .on(), .within(), .having(), .to(), .not(), .process(), .pattern(), .log(), .print(), .alert(), .watermark(), .allowed_lateness(), .strict(), .stnm(), .stam(), .each(), .longest(), .subsets()'
 clash='not loaded: it reads the durable consumer detect_shop_stock as'
 gives 1 "$W" <<EOF
 connectors/gone.vjs: unknown driver "carrier-pigeon"
 connectors/tick.vjs: INTERVAL_SECS is a whole number, 1 to 31536000, not 0
-detects/rule.vpl:8: VPL
+detects/rule.vpl:8: $vpl
 detects/shop_stock.vpl: $clash detect:shop:stock does; rename one of the two files
 flows/across.vjs: invoke shop:hidden: service shop:hidden is not exported by package "shop" (add "hidden" to EXPORTS in its package.vjs, or talk to it over the bus)
 flows/broken.vjs:2: unexpected RParen in expression

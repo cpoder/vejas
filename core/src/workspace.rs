@@ -124,7 +124,10 @@ fn line_of(root: &Path, file: &Path, why: &str) -> String {
             return format!("{file}:{line}: {why}");
         }
     }
-    match why.split_once("Line ").and_then(|(_, rest)| numbered(rest, ',')) {
+    let named = why.split_once("Line ").and_then(|(_, rest)| numbered(rest, ','));
+    // and serde_json: `.. at line 2 column 0`
+    let json = why.strip_prefix("invalid JSON: ").and_then(|why| numbered(why.rsplit_once(" at line ")?.1, ' '));
+    match named.or(json) {
         Some((line, _)) => format!("{file}:{line}: {why}"),
         None => format!("{file}: {why}"),
     }
@@ -199,7 +202,7 @@ mod tests {
             "connectors/c.vjs: unknown driver \"nope\"",
             "flows/a.vjs: invoke gone: unknown service \"default:gone\"",
             "flows/b.vjs:3: ",
-            "flows/fixtures/a.json: invalid JSON: ",
+            "flows/fixtures/a.json:1: invalid JSON: ",
             "packages/off/flows/d.vjs:2: ",
         ];
         assert_eq!(report.problems.len(), starts.len(), "{report:#?}");
