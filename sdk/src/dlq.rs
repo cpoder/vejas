@@ -201,6 +201,15 @@ fn unkept_letter(
     })
 }
 
+/// What a letter keeps of its error, in bytes.
+const LAST_ERROR: usize = 4096;
+
+fn cut_error(letter: &mut Value) {
+    let Some(error) = letter["last_error"].as_str().filter(|error| error.len() > LAST_ERROR) else { return };
+    let cut = format!("{}…", &error[..floor(error, LAST_ERROR - '…'.len_utf8())]);
+    letter["last_error"] = cut.into();
+}
+
 /// The text a letter keeps beside its bytes when both do not fit.
 const BEGINNING: usize = 1024;
 
@@ -268,6 +277,8 @@ fn park(
 ) -> Result<bool, String> {
     let headers = Envelope { id: id.map(str::to_string), ..Envelope::default() };
     let limit = js.room(&headers);
+    let mut letter = letter;
+    cut_error(&mut letter);
     let (mut letter, mut body) = fitted(letter, limit)?;
     if let Some(t) = trace {
         for (name, value) in [("traceparent", Some(t.traceparent())), ("tracestate", t.state.clone())] {
@@ -439,6 +450,17 @@ mod tests {
             stored: Some(900_000_000_123),
             carried,
         }
+    }
+
+    #[test]
+    fn a_letter_keeps_the_start_of_a_long_error() {
+        let mut letter = serde_json::json!({"last_error": "é".repeat(4000)});
+        cut_error(&mut letter);
+        let kept = letter["last_error"].as_str().unwrap();
+        assert!(kept.len() <= LAST_ERROR && kept.ends_with("é…"), "{}", kept.len());
+        let mut letter = serde_json::json!({"last_error": "short"});
+        cut_error(&mut letter);
+        assert_eq!(letter["last_error"], "short");
     }
 
     #[test]
