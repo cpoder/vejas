@@ -59,6 +59,17 @@ jobs:
       - name: An IBM MQ source reads the limit a reload of the server raised, against a real server of its own
         run: cargo test --manifest-path connectors/mq/Cargo.toml tests::live -- --ignored
 
+      - name: The IBM MQ bridge on a real bus, against a stand-in of the client library (e2e/mq.sh)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download -R nats-io/natscli -p '*linux-amd64.zip' -O nc.zip
+          unzip -q nc.zip && sudo mv nats-*-linux-amd64/nats /usr/local/bin/
+          rm -rf nc.zip nats-*-linux-amd64
+          cargo build --release --manifest-path connectors/mq/Cargo.toml
+          cargo build --release --manifest-path connectors/mq/stand-in/Cargo.toml
+          e2e/mq.sh
+
       - name: AMQP on the crate
         run: cargo test --manifest-path connectors/amqp/Cargo.toml
 
