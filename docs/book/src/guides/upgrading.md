@@ -112,7 +112,7 @@ Look at these yourself:
 - Numbers compute as they are written, `0.0` is equal to `0`, a number reads a table, and `seen` takes `5.0` as `5`: [expressions](../reference/vejascript.md).
 - An empty secret is missing: [secrets](../concepts/secrets.md).
 - A number in the environment that is out of bounds stops the start: [bounds](../reference/env-vars.md#numbers-and-their-bounds). `VEJAS_CLUSTER` and `VEJAS_REQUIRE_APPROVAL` take `1`, `true`, `0` or `false`.
-- A runtime that listens on `127.0.0.1` behind a proxy of the same machine: set `VEJAS_HOSTS` to the name the proxy serves: [names and pages](../reference/http-api.md#names-and-pages).
+- A runtime that listens on `127.0.0.1` behind a proxy of the same machine: add the name the proxy serves to `VEJAS_HOSTS`, and have it pass `Host` on (nginx: `proxy_set_header Host $host;`), which an `api` flow that other sites' pages call needs: [names and pages](../reference/http-api.md#names-and-pages).
 - `VEJAS_TOKEN` set to nothing refuses the start.
 - Governed mode needs two different tokens, the agent has its own, and an approval names the change it read: [governed mode](governed-mode.md).
 - A replay or a purge of dead letters says which: [dead letters](dlq-replay.md#seeing-and-replaying).

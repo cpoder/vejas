@@ -53,14 +53,17 @@ pub(crate) fn hosts_of(value: &str) -> Result<Vec<String>, String> {
     let entries = value.split(',').map(str::trim).filter(|e| !e.is_empty());
     entries
         .map(|entry| {
-            let plain = |c: char| !c.is_whitespace() && !"/:[]".contains(c);
-            let bracketed = entry.strip_prefix('[').and_then(|e| e.strip_suffix(']'));
+            let name = entry.strip_suffix('.').unwrap_or(entry);
+            let bracketed = name.strip_prefix('[').and_then(|n| n.strip_suffix(']'));
             let is_a_name = match bracketed {
                 Some(address) => address.parse::<Ipv6Addr>().is_ok(),
-                None => entry.chars().all(plain),
+                None => {
+                    name.starts_with(|c: char| c.is_ascii_alphanumeric())
+                        && name.chars().all(|c| c.is_ascii_alphanumeric() || "-._".contains(c))
+                }
             };
             if is_a_name {
-                Ok(entry.to_ascii_lowercase())
+                Ok(name.to_ascii_lowercase())
             } else {
                 Err(format!("VEJAS_HOSTS takes names alone, vejas.example,other.example: \"{entry}\" is none"))
             }
@@ -68,12 +71,17 @@ pub(crate) fn hosts_of(value: &str) -> Result<Vec<String>, String> {
         .collect()
 }
 
-/// `host[:port]` without its port.
+/// `name[:port]` apart; a dot at the end of the name is not part of it.
+fn parts(authority: &str) -> (&str, Option<&str>) {
+    let (name, port) = match authority.rsplit_once(':') {
+        Some((name, port)) if !port.contains(']') => (name, Some(port)),
+        _ => (authority, None),
+    };
+    (name.strip_suffix('.').unwrap_or(name), port)
+}
+
 fn name_of(authority: &str) -> &str {
-    match authority.rsplit_once(':') {
-        Some((name, port)) if !port.contains(']') => name,
-        _ => authority,
-    }
+    parts(authority).0
 }
 
 /// `localhost`, a name under it, or a loopback address.
@@ -92,10 +100,9 @@ fn authority_of(origin: &str) -> Option<&str> {
 }
 
 /// An authority as it is compared: lower case, the default ports left out.
-fn compared(authority: &str) -> String {
-    let lower = authority.to_ascii_lowercase();
-    let short = lower.strip_suffix(":80").or_else(|| lower.strip_suffix(":443"));
-    short.unwrap_or(&lower).to_string()
+fn compared(authority: &str) -> (String, Option<&str>) {
+    let (name, port) = parts(authority);
+    (name.to_ascii_lowercase(), port.filter(|p| !matches!(*p, "80" | "443")))
 }
 
 impl Names {
@@ -111,27 +118,35 @@ impl Names {
             return Ok(());
         }
         Err(format!(
-            "this runtime is asked for as {name}, which is none of its names: set \
-             VEJAS_HOSTS={name} when a proxy serves it under that name"
+            "this runtime is asked for as {name}, which is none of its names: add \
+             {name} to VEJAS_HOSTS when a proxy serves it under that name"
         ))
     }
 
-    /// A request that writes: did one of the runtime's own pages send it, or
-    /// no page at all?
-    fn writes_from(&self, host: Option<&str>, origin: Option<&str>, site: Option<&str>) -> Result<(), String> {
-        let own = match (site, origin) {
+    /// Did one of the runtime's own pages send it, or no page at all? The
+    /// browser's word (`Sec-Fetch-Site`) is taken before `Origin`.
+    fn own_page(&self, host: Option<&str>, origin: Option<&str>, site: Option<&str>) -> bool {
+        match (site, origin) {
             (Some(site), _) => matches!(site, "same-origin" | "none"),
             (None, None) => true,
             (None, Some(origin)) => authority_of(origin).is_some_and(|from| {
                 host.is_some_and(|host| compared(from) == compared(host)) || self.listed(name_of(from))
             }),
-        };
-        if own {
+        }
+    }
+
+    /// A request that writes, on a built-in route or on `/mcp`.
+    fn writes_from(&self, host: Option<&str>, origin: Option<&str>, site: Option<&str>) -> Result<(), String> {
+        if self.own_page(host, origin, site) {
             return Ok(());
         }
+        // what the browser says of its page, no setting changes
+        let remedy = match site {
+            Some(_) => "",
+            None => "; behind a proxy that changes the Host header, add the name it serves to VEJAS_HOSTS",
+        };
         Err(format!(
-            "a page of {} sent this, and only the runtime's own pages write here; behind a proxy \
-             that changes the Host header, set VEJAS_HOSTS to the name it serves",
+            "a page of {} sent this, and only the runtime's own pages write here{remedy}",
             origin.unwrap_or("another site")
         ))
     }
@@ -139,12 +154,16 @@ impl Names {
     /// The same for an `api` flow, which is also called by whom its owner lets
     /// under a public name: looked at only when asked by a loopback name.
     fn api_writes_from(&self, host: Option<&str>, origin: Option<&str>, site: Option<&str>) -> Result<(), String> {
-        let asked_here = host.is_some_and(|host| is_loopback_name(name_of(host)));
+        let Some(name) = host.map(name_of).filter(|name| is_loopback_name(name)) else { return Ok(()) };
         let page_here = origin.and_then(authority_of).is_some_and(|from| is_loopback_name(name_of(from)));
-        if !asked_here || page_here {
+        if page_here || self.own_page(host, origin, site) {
             return Ok(());
         }
-        self.writes_from(host, origin, site)
+        Err(format!(
+            "a page of {} sent this to a flow asked for as {name}; a proxy that serves the flow to \
+             other sites' pages passes the Host header on, and that name stands in VEJAS_HOSTS",
+            origin.unwrap_or("another site")
+        ))
     }
 }
 
@@ -190,6 +209,11 @@ mod tests {
             (BEYOND, SET, public, None, None, Y, Y, Y),
             (BEYOND, SET, Some("other.example"), None, None, N, Y, Y),
             (BEYOND, SET, own, None, None, Y, Y, Y),
+            // a dot at the end of a name is not part of it
+            (LOOP, UNSET, Some("localhost.:8686"), None, None, Y, Y, Y),
+            (LOOP, SET, Some("vejas.example."), None, None, Y, Y, Y),
+            (LOOP, UNSET, Some("localhost:8686"), Some("http://localhost.:8686"), None, Y, Y, Y),
+            (LOOP, SET, own, Some("https://vejas.example."), None, Y, Y, Y),
             // the page, by its Origin
             (LOOP, UNSET, own, Some("http://127.0.0.1:8686"), None, Y, Y, Y),
             (LOOP, UNSET, Some("localhost:8686"), Some("http://LocalHost:8686"), None, Y, Y, Y),
@@ -227,18 +251,29 @@ mod tests {
     }
 
     #[test]
-    fn a_refusal_says_what_to_set() {
+    fn a_refusal_says_what_holds_where_it_is_given() {
         let names = Names::default();
+        let here = Some("127.0.0.1:8686");
+        let other = Some("https://other.example");
         assert_eq!(
-            names.answers(Some("vejas.example:8686")).unwrap_err(),
-            "this runtime is asked for as vejas.example, which is none of its names: set \
-             VEJAS_HOSTS=vejas.example when a proxy serves it under that name"
+            names.answers(Some("vejas.example.:8686")).unwrap_err(),
+            "this runtime is asked for as vejas.example, which is none of its names: add \
+             vejas.example to VEJAS_HOSTS when a proxy serves it under that name"
         );
+        let said = "a page of https://other.example sent this, and only the runtime's own pages write here";
+        assert_eq!(names.writes_from(here, other, Some("cross-site")).unwrap_err(), said);
         assert_eq!(
-            names.writes_from(Some("127.0.0.1:8686"), Some("https://other.example"), None).unwrap_err(),
-            "a page of https://other.example sent this, and only the runtime's own pages write here; \
-             behind a proxy that changes the Host header, set VEJAS_HOSTS to the name it serves"
+            names.writes_from(here, other, None).unwrap_err(),
+            format!("{said}; behind a proxy that changes the Host header, add the name it serves to VEJAS_HOSTS")
         );
+        for site in [None, Some("same-site")] {
+            assert_eq!(
+                names.api_writes_from(here, other, site).unwrap_err(),
+                "a page of https://other.example sent this to a flow asked for as 127.0.0.1; a proxy that \
+                 serves the flow to other sites' pages passes the Host header on, and that name stands in \
+                 VEJAS_HOSTS"
+            );
+        }
     }
 
     #[test]
@@ -246,10 +281,10 @@ mod tests {
         assert_eq!(hosts_of("").unwrap(), Vec::<String>::new());
         assert_eq!(hosts_of("  ").unwrap(), Vec::<String>::new());
         assert_eq!(
-            hosts_of(" Vejas.Example ,vejas.internal,192.168.1.10, [fd00::1],").unwrap(),
-            ["vejas.example", "vejas.internal", "192.168.1.10", "[fd00::1]"]
+            hosts_of(" Vejas.Example. ,vejas.internal,my_host-2,192.168.1.10, [fd00::1],").unwrap(),
+            ["vejas.example", "vejas.internal", "my_host-2", "192.168.1.10", "[fd00::1]"]
         );
-        for wrong in ["https://vejas.example", "vejas.example:8686", "vejas.example/", "a b", "fd00::1", "[fd00::1]:80", "[vejas]"] {
+        for wrong in ["https://vejas.example", "vejas.example:8686", "vejas.example/", "a b", "fd00::1", "[fd00::1]:80", "[vejas]", "\"vejas.example\"", "*", "*.example", "a;b", "-x", "."] {
             assert_eq!(
                 hosts_of(&format!("ok.example,{wrong}")).unwrap_err(),
                 format!("VEJAS_HOSTS takes names alone, vejas.example,other.example: \"{wrong}\" is none"),

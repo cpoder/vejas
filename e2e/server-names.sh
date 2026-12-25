@@ -91,7 +91,7 @@ start 127.0.0.1
 says 200 "a read by address" "$H/topology"
 says 200 "a read as localhost" "$H/topology" -H "Host: localhost:$PORT"
 says 403 "a read by another name" "$H/topology" "${as_public[@]}"
-body_has "set VEJAS_HOSTS=vejas.example"
+body_has "add vejas.example to VEJAS_HOSTS"
 says 200 "the health route by another name" "$H/healthz" "${as_public[@]}"
 says 200 "a write with no header of a browser" $(save $H 1)
 limit_is 1
@@ -110,10 +110,12 @@ says 403 "an api write from another site's page" -X POST "$H/api/note" "${from_o
 says 403 "an api GET that writes, from another site's page" "$H/api/ping" "${cross[@]}"
 says 200 "an api GET that writes, with no header of a browser" "$H/api/ping"
 says 200 "an api read from another site's page" "$H/api/read" "${from_other[@]}" "${cross[@]}"
+says 403 "an api write through a proxy that replaces Host" -X POST "$SWAP/api/note" "${as_public[@]}" "${from_other[@]}" "${cross[@]}"
+body_has "sent this to a flow asked for as 127.0.0.1"
 says 403 "through a proxy that passes Host on" "$PASS/topology" "${as_public[@]}"
 says 200 "through a proxy that replaces Host" $(save $SWAP 5) "${as_public[@]}" "${from_public[@]}" "${same[@]}"
 says 403 "the same from a browser that sends Origin alone" $(save $SWAP 6) "${as_public[@]}" "${from_public[@]}"
-body_has "set VEJAS_HOSTS to the name it serves"
+body_has "add the name it serves to VEJAS_HOSTS"
 limit_is 5
 stop
 
@@ -124,6 +126,7 @@ says 200 "a read by address" "$H/topology"
 says 403 "a read by another name" "$H/topology" -H 'Host: other.example'
 says 200 "the panel saves through a proxy that passes Host on" $(save $PASS 7) "${as_public[@]}" "${from_public[@]}" "${same[@]}"
 says 200 "and through one that replaces it" $(save $SWAP 8) "${as_public[@]}" "${from_public[@]}"
+says 201 "an api write from another site's page, through the proxy that passes Host on" -X POST "$PASS/api/note" "${as_public[@]}" "${from_other[@]}" "${cross[@]}"
 says 403 "another site's page through it" $(save $SWAP 9) "${as_public[@]}" "${from_other[@]}"
 limit_is 8
 stop

@@ -477,9 +477,10 @@ e2e suites give the results they gave.
   `VEJAS_HOSTS`; one that listens beyond it answers to any name until
   `VEJAS_HOSTS` is set; another `Host` is a 403, and `GET /healthz` answers by
   any name. A write from a page of another site is a 403; a client that is no
-  browser writes as before, and an `api` flow under a public name is called as
-  before. What to change: behind a proxy, pass `Host` on and set `VEJAS_HOSTS`
-  to the name it serves, or let the proxy send a loopback name; a script that
+  browser writes as before, and an `api` flow asked for by a public name is
+  called as before. What to change: behind a proxy, pass `Host` on (nginx:
+  `proxy_set_header Host $host;`) and add the name it serves to `VEJAS_HOSTS`;
+  for the panel alone a proxy may send a loopback name instead. A script that
   sends a `Host` of its own sends one of these names.
 - **Breaking: a `VEJAS_TOKEN` that is set and holds nothing refuses the
   start.** What to change: give it a value, or leave it out.

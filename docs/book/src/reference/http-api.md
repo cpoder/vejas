@@ -72,7 +72,7 @@ The panel, the API and `/mcp` share one port.
 - A runtime that listens on the loopback alone answers to `localhost`, the names under it, `127.0.0.0/8`, `[::1]` and the names of [`VEJAS_HOSTS`](env-vars.md). One that listens beyond the loopback answers to any name until `VEJAS_HOSTS` is set. Another `Host` is a 403. `GET /healthz` answers by any name.
 - A request that writes, on `/mcp` or by any method but `GET` and `HEAD`, is taken from the runtime's own pages, from the pages of the names in `VEJAS_HOSTS` and from a client that is no browser. A page of another site gets a 403, with a token too. An `api` flow is held to this only when it is asked by a loopback name, and takes the pages of this machine there.
 
-Behind a proxy, pass `Host` on and set `VEJAS_HOSTS` to the name it serves, or let the proxy send a loopback name. A browser on a plain `http` address does not say which site its page is of, so a proxy that replaces `Host` needs `VEJAS_HOSTS` too. The [public mode](../guides/public-demo.md) serves its reads by any name.
+Behind a proxy, pass `Host` on (nginx: `proxy_set_header Host $host;`) and add the name it serves to `VEJAS_HOSTS`. For the panel and the built-in routes a proxy may send a loopback name instead; a browser on a plain `http` address does not say which site its page is of, so the name it serves stands in `VEJAS_HOSTS` then too. An `api` flow that the pages of other sites call needs the `Host` header passed on. The [public mode](../guides/public-demo.md) serves its reads by any name.
 
 ## Health & introspection
 
