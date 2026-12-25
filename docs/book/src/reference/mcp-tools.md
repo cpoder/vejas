@@ -183,15 +183,15 @@ What happened to one business event, end to end, from the trace record (ADR-0034
 
 ## `vejas_dlq`
 
-List dead letters — poison messages parked in the DLQ (ADR-0015) instead of dropped: unit, original subject, attempts, last error, payload, each with a `seq` for replay/purge, and a `trace_id` for `vejas_trace`. Newest first, at most 200; a payload past 16 KB is cut there, and one that is not text shows its length in `bytes`.
+List dead letters — poison messages parked in the DLQ (ADR-0015) instead of dropped: unit, original subject, attempts, last error, payload, each with a `seq` for replay/purge, and a `trace_id` for `vejas_trace`. Newest first, 100 unless `limit` says, at most 200; `letters` is how many the queue holds. A payload past 16 KB is cut there, and one that is not text shows its length in `bytes`.
 
 ## `vejas_dlq_replay`
 
-Replay dead letters — re-inject each to its ORIGINAL subject, for the unit it died in alone (no other consumer of the subject runs it), so the (now corrected) flow reprocesses it, then remove it from the DLQ. The letter of an alert a stream refused (`emit`) goes to its subject for every reader. A letter that no unit would take (its unit removed, or reading another subject now) stays, and `errors` says why, as does one whose payload was cut to fit (`cut`). Name them with exactly one of `seq` (one letter), `unit` (a unit's) or `all: true`; several go back in the order their events came on the bus. Do this AFTER fixing the cause (vejas_set_literal, previewed with vejas_replay_literal). Refused in governed mode: a human replays them in the panel, after approving the fix.
+Replay dead letters — re-inject each to its ORIGINAL subject, for the unit it died in alone (no other consumer of the subject runs it), so the (now corrected) flow reprocesses it, then remove it from the DLQ. The letter of an alert a stream refused (`emit`) goes to its subject for every reader. A letter that no unit would take (its unit removed, or reading another subject now) stays, and `errors` says why, as does one whose payload was cut to fit (`cut`). Name them with exactly one of `seq` (one letter), `unit` (a unit's) or `all: true`; several go back in the order their events came on the bus. `unit` and `all` take `up_to`, the last sequence to touch: a letter after it stays. Do this AFTER fixing the cause (vejas_set_literal, previewed with vejas_replay_literal). Refused in governed mode: a human replays them in the panel, after approving the fix.
 
 ## `vejas_dlq_purge`
 
-Discard dead letters without replaying. Name them with exactly one of `seq` (one letter), `unit` (a unit's) or `all: true`. Refused in governed mode: a human discards them in the panel.
+Discard dead letters without replaying. Name them with exactly one of `seq` (one letter), `unit` (a unit's) or `all: true`. `unit` and `all` take `up_to`, the last sequence to touch: a letter after it stays. Refused in governed mode: a human discards them in the panel.
 
 ## `vejas_new_flow`
 

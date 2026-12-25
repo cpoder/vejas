@@ -108,5 +108,22 @@ post /dlq/purge "{\"seq\":\"$(seq_of five)\"}" | matches '"purged":1' && ok "one
 [ "$(letters five | wc -l)" = "4" ] && ok "the four others stay" || ko "letters: $(letters five)"
 post /dlq/purge '{"unit":"flow:five"}' | matches '"purged":4' && ok "the unit's purged" || ko "unit not purged"
 
+echo "── the queue counts its letters, and a request on several stops where it is told"
+post /dlq/purge '{"all":true}' > /dev/null
+# 250 letters, written to the queue as a flow's are
+printf '# flow: many\nsource "vx.many.in"\nemit "vx.many.out", {n: n}\n' > "$R/flows/many.vjs"; reload
+letter='{"unit":"flow:many","original_subject":"vx.many.in","payload":"{\"n\":1}","last_error":"x"}'
+nats -s $URL pub --count 250 vxdlq.flow_many "$letter" > /dev/null 2>&1
+# what the list says: how many it shows, how many the queue holds
+counts(){ curl -s -m 10 "$H/dlq" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(len(d["dead_letters"]), d.get("letters"))'; }
+seq_at(){ nats -s $URL stream info VEJAS_DLQ --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["state"][sys.argv[1]])' "$1"; }
+[ "$(counts)" = "200 250" ] && ok "200 listed of 250" || ko "listed and held: $(counts)"
+FIRST=$(seq_at first_seq); NEWEST=$(seq_at last_seq)
+post /dlq/replay "{\"all\":true,\"up_to\":$((FIRST + 2))}" | matches '"replayed":3' && ok "a replay up to the third letter sends three" || ko "not three replayed"
+post /dlq/purge "{\"unit\":\"flow:many\",\"up_to\":$((FIRST + 12))}" | matches '"purged":10' && ok "a purge of a unit up to a letter takes those before it and it" || ko "the unit's purge: $(counts)"
+nats -s $URL pub vxdlq.flow_many "$letter" > /dev/null 2>&1
+post /dlq/purge "{\"all\":true,\"up_to\":$NEWEST}" | matches '"purged":237' && ok "a purge of all leaves what came since" || ko "the purge of all: $(counts)"
+[ "$(counts)" = "1 1" ] && ok "the letter that came since stays" || ko "listed and held: $(counts)"
+
 [ $fail -eq 0 ] && echo "PASS" || { echo "FAIL"; tail -20 "$S/rt.log"; }
 exit $fail

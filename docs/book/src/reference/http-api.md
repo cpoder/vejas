@@ -117,8 +117,8 @@ read the versions yet answers 503 with `Retry-After: 1` and
 
 | Route | Purpose |
 |---|---|
-| `GET /dlq` | Dead letters with death envelopes (version-tagged), newest first, each with its `traceparent` and, beside it, the `trace_id` that `/traces` takes. A payload that is not text shows its length in `bytes`. |
-| `POST /dlq/replay` · `POST /dlq/purge` | Explicit replay / purge (ADR-0015), audited. The body is exactly one of `{"seq": 5}`, `{"unit": "flow:orders"}` or `{"all": true}`; anything else is 400. A replay goes to the unit whose letter it is, and no other consumer of its subject runs it; a letter that no unit would take (its unit removed, or reading another subject now) stays, and `errors` says why. In governed mode they want `X-Approval-Token`. |
+| `GET /dlq` | Dead letters with death envelopes (version-tagged), newest first, each with its `traceparent` and, beside it, the `trace_id` that `/traces` takes. A payload that is not text shows its length in `bytes`. The list holds the newest 200 (fewer on a public demo); `letters`, beside `dead_letters`, is how many the queue holds. |
+| `POST /dlq/replay` · `POST /dlq/purge` | Explicit replay / purge (ADR-0015), audited. The body is exactly one of `{"seq": 5}`, `{"unit": "flow:orders"}` or `{"all": true}`; anything else is 400. The last two take `up_to`, a sequence: a letter after it is not touched. A replay goes to the unit whose letter it is, and no other consumer of its subject runs it; a letter that no unit would take (its unit removed, or reading another subject now) stays, and `errors` says why. In governed mode they want `X-Approval-Token`. |
 | `POST /hold/release` · `POST /hold/probe` | On a flow or a sink that holds its message while a system is down (`{"unit": "flow:pay"}`, `{"unit": "connector:crm_out"}`; ADR-0040): let go of the message, which its catch or the dead letters take, or try now. Audited, and answered once the unit took it. 409 when it holds nothing on this instance. In governed mode they want `X-Approval-Token`. |
 
 ## Versions, time-travel, canary (ADR-0021)

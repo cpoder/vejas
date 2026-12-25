@@ -171,7 +171,12 @@ there. A letter written by an earlier version has no `masked`.
 
 ## Seeing and replaying
 
-- Panel: the **To review** page; API: `GET /dlq`; agent: `vejas_dlq`.
+- Panel: the **To review** page; API: `GET /dlq`; agent: `vejas_dlq`. The list
+  holds the newest 200 letters, and `letters` beside it says how many the queue
+  holds; the page says it too, before it acts on all of them.
+- A replay or a purge of a unit's letters, or of all, takes `up_to`, a
+  sequence: a letter after it stays. The panel sends the newest sequence of the
+  list it shows, so a letter that came since waits to be seen.
 - Replay is **explicit** — `POST /dlq/replay` (`vejas_dlq_replay`), never
   automatic: if the logic was wrong, replaying before fixing just kills the
   message again. Purge (`/dlq/purge`) is equally explicit. Both are recorded

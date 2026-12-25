@@ -2996,8 +2996,13 @@ impl JetStream {
 
     /// Remove every message of a stream on the subjects `filter` takes: how
     /// many went.
-    pub fn purge_subjects(&self, stream: &str, filter: &str) -> Result<u64, String> {
-        self.purge(stream, json!({"filter": filter}).to_string().into())
+    pub fn purge_subjects(&self, stream: &str, filter: &str, keep_from: Option<u64>) -> Result<u64, String> {
+        let mut request = json!({"filter": filter});
+        // purged up to this sequence, and not it
+        if let Some(seq) = keep_from {
+            request["seq"] = seq.into();
+        }
+        self.purge(stream, request.to_string().into())
     }
 
     fn purge(&self, stream: &str, body: Bytes) -> Result<u64, String> {
