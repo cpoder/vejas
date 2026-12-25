@@ -1087,7 +1087,10 @@ pub(crate) fn version_watch(registry: Registry, root: PathBuf) {
                 }
                 evict_waiting(&registry, &root, &js, &store, &mut waiting);
             }
-            let change = match watch.next_change(Duration::from_millis(500)) {
+            // until the table is filled, an empty bucket is said at once: a
+            // start waits for it
+            let most = Duration::from_millis(if filling.is_some() { 10 } else { 500 });
+            let change = match watch.next_change(most) {
                 Ok(change) => change,
                 Err(_) => break,
             };
@@ -1109,6 +1112,8 @@ pub(crate) fn version_watch(registry: Registry, root: PathBuf) {
             if all {
                 if let Some(entries) = filling.take() {
                     versions::filled(entries);
+                    // a version may name what no file does
+                    know_secrets(&root);
                 }
             }
             // once the table holds the new bucket: its flows start again on it
@@ -1117,6 +1122,9 @@ pub(crate) fn version_watch(registry: Registry, root: PathBuf) {
                 restart_versioned(&registry, &root);
             }
             let Some(changed) = change else { continue };
+            if changed.put && filling.is_none() {
+                know_secrets(&root);
+            }
             let (key, revision) = (changed.key, changed.revision);
             // An entry stored under a key of an earlier release, which came from
             // the flow's name: no flow reads it, so it is evicted once and
@@ -1414,7 +1422,7 @@ pub(crate) fn reload(registry: &Registry, root: &Path) -> Counts {
 /// ([`after_the_runs_it_replaces`]).
 pub(crate) fn reload_now(registry: &Registry, root: &Path) -> Counts {
     // before any unit starts: a reference that clashes resolves for none
-    secrets::declare(secrets_inventory(root).into_iter().map(|(reference, _)| reference));
+    know_secrets(root);
     let not_running = packages_not_running(root);
     let all = scan_packages(root, &not_running);
     let not_loaded = unloaded(&all, &not_running);

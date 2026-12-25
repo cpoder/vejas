@@ -132,6 +132,13 @@ first kilobyte. When the bytes still do not fit, the letter is cut and holds
 no `payload_base64`. What shows letters (`GET /dlq`, `vejas_dlq`, the panel)
 leaves `payload_base64` out and says its length in `bytes`.
 
+A payload is kept whole, for the replay, a secret it holds included. The
+letter also keeps where: `masked` is `[[start, length], …]`, in characters of
+`payload`, or `"whole"` past 64 places. What shows the letter masks it with
+the values known by then, then takes what those places hold out of its payload
+and of what it carried beside it, so that a secret rotated since stays hidden
+there. A letter written by an earlier version has no `masked`.
+
 ## Seeing and replaying
 
 - Panel: the **To review** page; API: `GET /dlq`; agent: `vejas_dlq`.

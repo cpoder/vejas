@@ -20,6 +20,8 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
 
 use serde_json::Value;
 
+use crate::connectors::RUNTIME_CREDENTIALS;
+
 mod table;
 
 /// The single definition of "credential-shaped key name" (case-insensitive
@@ -155,6 +157,8 @@ fn reads_as_credential(name: &str) -> bool {
 pub struct Missing {
     pub error: String,
     pub later: bool,
+    /// The store answered that the token may not read this path (Vault's 403).
+    pub refused: bool,
 }
 
 /// What a store says of a set it made: nothing, or what it could not do once
@@ -170,7 +174,7 @@ pub trait SecretStore: Send + Sync {
     /// The same, saying whether a later read may give it (ADR-0039): a store
     /// that can tell a read that failed from an answer says so.
     fn read(&self, reference: &str) -> Result<String, Missing> {
-        self.get(reference).map_err(|error| Missing { error, later: false })
+        self.get(reference).map_err(|error| Missing { error, later: false, refused: false })
     }
     /// Write a secret (rotation included). Write-only: a value that enters
     /// here is never rendered back by any surface. Backends that cannot
@@ -315,6 +319,84 @@ pub fn on_change(act: impl Fn(&[String]) + Send + Sync + 'static) {
 /// The references the workspace's files name, at load and at each reload.
 pub fn declare(references: impl Iterator<Item = String>) {
     table().declare(references.collect());
+}
+
+/// Read each declared reference the store was not asked for yet, and wait
+/// `wait` at most: the masks know what they hold before anything is shown.
+pub(crate) fn read_declared(wait: std::time::Duration) {
+    table().first_round(wait)
+}
+
+/// The text a surface answers in place of messages while a reference of the
+/// workspace has had no answer from the store: a value it holds would be shown
+/// as it is. `public` leaves the store's words, which name its paths, to the log.
+pub(crate) fn withheld(public: bool) -> Option<String> {
+    let why = TABLE.get()?.unanswered()?;
+    let why = match why.as_str() {
+        "" => "its first read is not over",
+        _ if public => "the log says why",
+        why => why,
+    };
+    Some(format!("the secret store has not answered yet ({why}): messages are shown once it has"))
+}
+
+/// Hand the masks the credentials the runtime itself was started with: what
+/// each of [`RUNTIME_CREDENTIALS`] holds.
+pub(crate) fn hold_runtime_credentials() {
+    hold_credentials(|name| std::env::var(name).unwrap_or_default());
+}
+
+fn hold_credentials(env: impl Fn(&str) -> String) {
+    for name in RUNTIME_CREDENTIALS {
+        let value = env(name);
+        match name {
+            "NATS_URL" => {
+                for (at, server) in value.split(',').enumerate() {
+                    let server = server.trim();
+                    // a server of NATS may be written without its scheme
+                    let server = if server.contains("://") { server.to_string() } else { format!("nats://{server}") };
+                    let Ok(url) = url::Url::parse(&server) else { continue };
+                    // `user:password@`, or `token@`
+                    let secret = url.password().unwrap_or(url.username());
+                    hold(&format!("{name} {at}"), &crate::metrics::percent_decode(secret));
+                }
+            }
+            // one address, where a user name alone is no credential
+            "VEJAS_AMQP_URL" => {
+                if let Some(password) = url::Url::parse(&value).ok().as_ref().and_then(url::Url::password) {
+                    hold(name, &crate::metrics::percent_decode(password));
+                }
+            }
+            // the webhook's key is what follows its host; a short path, a
+            // relay's `/slack`, is a word that any line may hold
+            "SLACK_WEBHOOK_URL" => {
+                if let Ok(url) = url::Url::parse(&value) {
+                    let path = url[url::Position::BeforePath..].trim_start_matches('/');
+                    if path.len() >= 12 {
+                        hold(name, path);
+                    }
+                }
+            }
+            "OTEL_EXPORTER_OTLP_HEADERS" | "OTEL_EXPORTER_OTLP_TRACES_HEADERS" => {
+                for (header, value) in crate::metrics::header_pairs(&value).flatten() {
+                    hold_exporter_key(&header, &value);
+                }
+            }
+            _ => hold(name, &value),
+        }
+    }
+}
+
+/// Hand the masks the key the exporter sends in a header. A header that names
+/// none, a dataset or a tenant, is left as it is.
+pub(crate) fn hold_exporter_key(name: &str, value: &str) {
+    if header_carries_credential(name) || name.eq_ignore_ascii_case("x-honeycomb-team") {
+        hold(&format!("exporter {name}"), value);
+        // `Bearer abc`: the key by itself too
+        if let Some((_, key)) = value.rsplit_once(' ') {
+            hold(&format!("exporter {name} key"), key);
+        }
+    }
 }
 
 /// The values the stores of this process have handed out, each with the last
@@ -538,7 +620,7 @@ pub fn handed_out_generation() -> u64 {
 /// a boolean as its text. Empty is missing (`absent`); an object, a list or
 /// null is an error that names what holds it.
 fn held_text(held: Option<&Value>, at: impl Fn() -> String, absent: impl Fn() -> String) -> Result<String, Missing> {
-    let not_a_text = |what: &str| Err(Missing { error: format!("{} is {what}, not a text", at()), later: false });
+    let not_a_text = |what: &str| Err(Missing { error: format!("{} is {what}, not a text", at()), later: false, refused: false });
     match held {
         Some(Value::String(text)) if !text.is_empty() => Ok(text.clone()),
         Some(Value::Number(number)) => Ok(number.to_string()),
@@ -546,7 +628,7 @@ fn held_text(held: Option<&Value>, at: impl Fn() -> String, absent: impl Fn() ->
         Some(Value::Object(_)) => not_a_text("an object"),
         Some(Value::Array(_)) => not_a_text("a list"),
         Some(Value::Null) => not_a_text("null"),
-        Some(Value::String(_)) | None => Err(Missing { error: absent(), later: false }),
+        Some(Value::String(_)) | None => Err(Missing { error: absent(), later: false, refused: false }),
     }
 }
 
@@ -908,7 +990,7 @@ impl SecretStore for FileStore {
         references
             .iter()
             .map(|reference| {
-                let map = file.as_ref().map_err(|error| Missing { error: error.clone(), later: true })?;
+                let map = file.as_ref().map_err(|error| Missing { error: error.clone(), later: true, refused: false })?;
                 held_text(
                     map.get(*reference),
                     || format!("secret {reference:?} in {}", self.path.display()),
@@ -988,25 +1070,36 @@ impl VaultStore {
 impl VaultStore {
     /// What Vault holds at a path, null when it says it has none. An error is
     /// no answer (a sealed or busy Vault, a refused token, a body that is not
-    /// Vault's), with whether Vault was not reached at all.
-    fn path(&self, path: &str) -> Result<Value, (String, bool)> {
+    /// Vault's), with how it failed.
+    fn path(&self, path: &str) -> Result<Value, (String, NoAnswer)> {
         let url = format!("{}/v1/{}/data/{}", self.addr, self.mount, path);
         // argv-safe: the token rides in an in-memory ureq header, never on argv
         let headers = [("X-Vault-Token".to_string(), self.token.clone())];
         let (code, body) = crate::connectors::http_request("GET", &url, &headers, None)
-            .map_err(|e| (format!("vault: {e}"), true))?;
+            .map_err(|e| (format!("vault: {e}"), NoAnswer::Unreached))?;
         match code {
             200..=299 => {
-                let mut read: Value = serde_json::from_slice(&body).map_err(|e| (format!("vault: bad response: {e}"), false))?;
+                let mut read: Value = serde_json::from_slice(&body).map_err(|e| (format!("vault: bad response: {e}"), NoAnswer::Other))?;
                 match read["data"]["data"].take() {
                     data @ Value::Object(_) => Ok(data),
-                    _ => Err((format!("vault: bad response reading {path:?}"), false)),
+                    _ => Err((format!("vault: bad response reading {path:?}"), NoAnswer::Other)),
                 }
             }
             404 if vaults_own_404(&body).is_some() => Ok(Value::Null),
-            _ => Err((vault_refused(code, "reading", path), false)),
+            403 => Err((vault_refused(code, "reading", path), NoAnswer::Refused)),
+            _ => Err((vault_refused(code, "reading", path), NoAnswer::Other)),
         }
     }
+}
+
+/// How a read of a path had no answer.
+#[derive(Clone, Copy, PartialEq)]
+enum NoAnswer {
+    /// Vault was not reached.
+    Unreached,
+    /// It says the token may not read the path.
+    Refused,
+    Other,
 }
 
 /// A 404 as Vault says it: nothing at the path, or its last version deleted.
@@ -1042,23 +1135,26 @@ impl SecretStore for VaultStore {
     }
     /// One request for each path, whatever the keys read at it.
     fn read_many(&self, references: &[&str]) -> Vec<Result<String, Missing>> {
-        let mut paths: HashMap<&str, Result<Value, String>> = HashMap::new();
+        let mut paths: HashMap<&str, Result<Value, (String, bool)>> = HashMap::new();
         // why Vault was not reached: its other paths are not asked for
         let mut unreached: Option<String> = None;
         references
             .iter()
             .map(|reference| {
-                let (path, key) = vault_ref(reference).map_err(|error| Missing { error, later: false })?;
+                let (path, key) =
+                    vault_ref(reference).map_err(|error| Missing { error, later: false, refused: false })?;
                 let held = paths.entry(path).or_insert_with(|| match &unreached {
-                    Some(why) => Err(why.clone()),
-                    None => self.path(path).map_err(|(why, not_reached)| {
-                        if not_reached {
+                    Some(why) => Err((why.clone(), false)),
+                    None => self.path(path).map_err(|(why, how)| {
+                        if how == NoAnswer::Unreached {
                             unreached = Some(why.clone());
                         }
-                        why
+                        (why, how == NoAnswer::Refused)
                     }),
                 });
-                let data = held.as_ref().map_err(|why| Missing { error: why.clone(), later: true })?;
+                let data = held.as_ref().map_err(|(why, refused)| {
+                    Missing { error: why.clone(), later: true, refused: *refused }
+                })?;
                 held_text(
                     data.get(key),
                     || format!("secret key {key:?} at {path:?}"),
@@ -1299,11 +1395,60 @@ mod tests {
             let (vault, served) = fake_vault(vec![answer(status, body)]);
             let missing = vault.read("kv/app/token").err().expect("no secret");
             assert_eq!(missing.later, later, "{status}: {}", missing.error);
+            assert_eq!(missing.refused, status.starts_with("403"), "{status}");
             served.join().unwrap();
         }
         let vault = VaultStore { addr: "http://127.0.0.1:9".into(), token: "t".into(), mount: "secret".into() };
         assert!(vault.read("kv/app/token").err().is_some_and(|missing| missing.later));
         assert!(vault.read("no-slash").err().is_some_and(|missing| !missing.later));
+    }
+
+    #[test]
+    fn each_credential_of_the_runtime_is_masked_in_a_line() {
+        let of = |name: &str| -> (String, Vec<String>) {
+            let one = |held: &str| vec![held.to_string()];
+            match name {
+                "NATS_URL" => (
+                    "app:held-nats-password@one:4222, nats://held-nats-token@two:4222".into(),
+                    vec!["held-nats-password".into(), "held-nats-token".into()],
+                ),
+                "VEJAS_AMQP_URL" => ("amqp://app:held-amqp-password@broker/%2f".into(), one("held-amqp-password")),
+                "SLACK_WEBHOOK_URL" => ("https://hooks.example/services/T0/B0/heldHookKey".into(), one("services/T0/B0/heldHookKey")),
+                "OTEL_EXPORTER_OTLP_HEADERS" => ("x-scope=ops,authorization=Bearer%20held-otlp-key".into(), one("held-otlp-key")),
+                "OTEL_EXPORTER_OTLP_TRACES_HEADERS" => ("x-api-key=held-traces-key".into(), one("held-traces-key")),
+                _ => (format!("held-{name}-value"), vec![format!("held-{name}-value")]),
+            }
+        };
+        hold_credentials(|name| of(name).0);
+        for name in RUNTIME_CREDENTIALS {
+            for secret in of(name).1 {
+                let line = crate::record::shown().error(&format!("the answer was {secret}, twice"));
+                assert!(!line.contains(&secret), "{name}: {line}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_password_of_an_address_is_masked_raw_and_encoded() {
+        hold_credentials(|name| match name {
+            "NATS_URL" => "nats://app:held=nats^password@one:4222".into(),
+            "VEJAS_AMQP_URL" => "amqp://app:held%3Damqp%5Epassword@broker".into(),
+            _ => String::new(),
+        });
+        for secret in ["held=nats^password", "held%3Dnats%5Epassword", "held=amqp^password", "held%3Damqp%5Epassword"] {
+            let line = crate::record::shown().error(&format!("the answer was {secret}, twice"));
+            assert!(!line.contains(secret), "{line}");
+        }
+    }
+
+    #[test]
+    fn the_short_path_of_a_relay_stays_in_a_line() {
+        hold_credentials(|name| match name {
+            "SLACK_WEBHOOK_URL" => "https://relay.example/slack".into(),
+            _ => String::new(),
+        });
+        let line = "the message went to slack";
+        assert_eq!(crate::record::shown().error(line), line);
     }
 
     #[test]

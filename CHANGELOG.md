@@ -1486,6 +1486,26 @@ the demo, of the book and of the e2e suites give the results they gave.
   stop while it holds publishes `stopped`. In `vejas-connector`, a bus of
   its own (`bus::connect_own`) closes its connection once nothing holds it,
   so a source that connects again keeps one connection.
+- **The masks know every secret of the workspace before the runtime shows
+  anything.** Each reference a file or a running version names is read at the
+  start and after a reload, waited for 2 s at most. Until each has had an
+  answer (a value, or that there is none), `/dlq`, `/events`, `/traces`, time
+  travel, a preview, a replayed literal, the canary, "save as a test" and
+  their MCP tools answer `503`. A path that the token may not read, while it
+  reads others, holds nothing up: what it holds was given to no run of this
+  process, and the log and the Secrets page name it. The runtime's own
+  credentials are masked too: its tokens, `VAULT_TOKEN`, the passwords of the
+  bus, AMQP and MQ, the key of `SLACK_WEBHOOK_URL` and the exporter's key. A
+  trace is masked again as it is read. A dead letter keeps in `masked` the
+  places of its payload that held a secret, and what is there is taken out of
+  what is shown, after a rotation too. Its headers and key are masked with the
+  values known when they are shown, and a letter replayed after a rotation and
+  a restart runs again as its message was, so its new run, its trace and a
+  letter it may leave show the former value. A runtime credential that is a
+  plain word (`root`, `nats`) is taken out wherever that word stands alone:
+  give it a value of its own. A cut text or an error that ends in the first
+  word of a value (`write` of `write-…`) keeps that word. A text with `%XX`
+  and another kind of escape is also read without its `%XX`.
 - **The masks take a short word or number out where it stands alone.** A
   value the store handed out that is fewer than 12 characters of letters of
   one case (a capital first or not) or of digits alone, such as `user` or
