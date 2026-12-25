@@ -83,11 +83,11 @@ Check a detect unit (a VPL program in detects/ or in a package's detects/, run b
 
 ## `vejas_read`
 
-Read a script file (.vjs) or fixture (.json).
+Read a script file (.vjs) or fixture (.json), then its SHA-256: the `baseline` that vejas_write_flow takes.
 
 ## `vejas_write_flow`
 
-Create or overwrite a .vjs script (parse-validated, hot-reloaded, 1 MiB at most) or a .json fixture. path under flows/, connectors/, or packages/\<pkg>/flows|services|fixtures. The answer holds the script's `warnings`, when it has some.
+Create or overwrite a .vjs script (checked as its unit would load it, hot-reloaded, 1 MiB at most) or a .json fixture. path under flows/, connectors/, or packages/\<pkg>/flows|services|fixtures. `baseline`, when given, is the SHA-256 (hex) of the file as you read it: the write is refused when the file says something else now, with its hash. The answer holds the script's `warnings`, when it has some.
 
 ## `vejas_set_literal`
 
@@ -119,7 +119,7 @@ Submit a governed change PROPOSAL for a human to approve in the panel (ADR-0024)
 
 ## `vejas_proposals`
 
-List the proposal queue with status (pending/approving/approved/failed/rejected/expired) and evidence; an expired or failed one says why in `reason`. Read-only. Approve/reject are human panel actions, not tools.
+List the proposal queue with status (pending/approving/approved/failed/rejected/expired) and evidence; an expired or failed one says why in `reason`, and so does a pending one that an approval did not apply, or that was made on another file than the one here. Read-only. Approve/reject are human panel actions, not tools.
 
 ## `vejas_replay_literal`
 
@@ -159,7 +159,7 @@ Synchronously test one connector instance: evaluate its manifest with the real s
 
 ## `vejas_provision`
 
-Instantiate a tenant package from a template (templates/\<name>/, ${param} substitution, every file parse-checked, hot-started). Returns created files, started units and the secret references left to write. Refuses an existing package unless force (which overwrites template-rendered files).
+Instantiate a tenant package from a template (templates/\<name>/, ${param} substitution, every file checked as its unit would load it, hot-started). Returns created files, the units `started` and those `refused` with the reason, waiting 3 s at most (a unit that has not said by then is in `starting`), and the secret references left to write. Refuses an existing package unless force (which overwrites template-rendered files).
 
 ## `sap_list`
 

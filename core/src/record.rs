@@ -4560,8 +4560,8 @@ mod tests {
     fn a_value_an_error_cuts_short_is_masked_whole() {
         let value = "Kb31-brief-value-0031-abcdefghij";
         // as an error names a value (vjs.rs, `brief`): its JSON, cut at 120 bytes
-        let (head, cut) = crate::budget::json_head(&json!(format!("{}{value}", "A".repeat(100))), 120);
-        assert!(cut && head.ends_with("Kb31-brief-value-00"), "{head}");
+        let head = json!(format!("{}{value}", "A".repeat(100))).to_string()[..120].to_string();
+        assert!(head.ends_with("Kb31-brief-value-00"), "{head}");
         let brief = format!("{head}…");
         // at the end of an error, and inside one, the rest of it after
         for error in [format!("cannot read field \"f\" of {brief}"), format!("svc(q: {brief}, n: 1) answers from a system")] {

@@ -92,6 +92,15 @@ it lands **with the authproxy, in increment 1**:
   is the channel (`panel`). A solo operator names themselves by sending
   `VEJAS_TOKEN` with it.
 
+  *Amended 2026-12-25:* what is recorded is each promote and rollback of a
+  literal, each decision on a proposal, each replay, discard, release and
+  probe of a held message or dead letter, and each write of a file
+  (`/file/set`, `/fixture/set`, `/provision`, `/flows/new`,
+  `/connectors/new`, an approved version, their tools) and of a secret
+  (`/secrets/set`, `vejas_set_secret`): the kind, the file or the secret's
+  name, the actor, the SHA-256 before and after and the size, never the text
+  nor the value.
+
 Every *other* seam is added just-in-time, lands in the **public** core, stays
 useful open, and is never a closed appendage. If a future need cannot be met by
 a public-safe seam, that is the signal to re-examine the boundary in an ADR — not

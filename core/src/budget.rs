@@ -644,34 +644,6 @@ fn written(bytes: usize, pieces: usize) -> usize {
     bytes.saturating_mul(2).saturating_add(pieces.saturating_mul(SLOT))
 }
 
-/// The first `max` bytes at most of `v` as JSON, cut where a character
-/// ends, and whether it was cut: what an error shows of a value.
-pub fn json_head(v: &serde_json::Value, max: usize) -> (String, bool) {
-    struct Head {
-        out: Vec<u8>,
-        max: usize,
-    }
-    impl std::io::Write for Head {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            let room = self.max - self.out.len();
-            if buf.len() > room {
-                self.out.extend_from_slice(&buf[..room]);
-                return Err(std::io::Error::other("past the bound"));
-            }
-            self.out.extend_from_slice(buf);
-            Ok(buf.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut head = Head { out: Vec::new(), max };
-    let cut = serde_json::to_writer(&mut head, v).is_err();
-    let whole = std::str::from_utf8(&head.out).map_or_else(|e| e.valid_up_to(), str::len);
-    head.out.truncate(whole);
-    (String::from_utf8(head.out).unwrap_or_default(), cut)
-}
-
 #[cfg(test)]
 thread_local! {
     static WALKED: Cell<u64> = const { Cell::new(0) };
@@ -879,11 +851,6 @@ mod tests {
         assert_eq!(json_len(&v, usize::MAX), Some(text.len()));
         assert_eq!(json_len(&v, text.len()), Some(text.len()));
         assert_eq!(json_len(&v, text.len() - 1), None);
-        assert_eq!(json_head(&v, usize::MAX), (text.clone(), false));
-        assert_eq!(json_head(&v, 3), (text[..3].to_string(), true));
-        // cut where a character ends, not in its middle
-        let (head, cut) = json_head(&json!("éé"), 2);
-        assert_eq!((head.as_str(), cut), ("\"", true));
         let mut meter = Meter::start(u64::MAX);
         assert_eq!(meter.json_text(&v).unwrap(), text);
     }

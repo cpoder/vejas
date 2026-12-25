@@ -9,6 +9,7 @@ curation turns **one real event into a permanent test** in one click:
   actual emits as the expectation.
 - What lands is a file: `tests/vjs/curated_<flow>_<n>.json` — input event +
   expected emits — which `vejas-runtime vjs-test` (and CI) runs forever.
+  `<n>` is the first free number: a case saved never replaces another.
 
 That closes the expert→CI loop: the domain expert who *recognizes* a
 representative case doesn't write a test — they point at reality, and the

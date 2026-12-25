@@ -6,7 +6,7 @@ use std::path::Path;
 use serde_json::{json, Value};
 
 use crate::connectors::masked;
-use crate::files::{paired, restorable, PROMOTE_INTENT};
+use crate::files::{paired, restorable, PROMOTE_INTENT, WHOLE_WRITES};
 use crate::{versions, vjs};
 
 /// The kind of the audit record a rollback writes.
@@ -66,9 +66,12 @@ pub(crate) fn named_file(named: &str, here: impl Fn(&str) -> bool) -> Option<Str
 /// record takes back the promote it names (`rolled_back_promote_ts`) and each
 /// one after it, or the newest. The eviction of the flow's version ends them
 /// all, whatever its reason, and so does any change of the file's flow made as
-/// a version of another file than this one (`parent`).
-fn standing<'a>(records: &'a [Value], asked: &Asked) -> Vec<&'a Value> {
+/// a version of another file than this one (`parent`). So does a write of the
+/// whole file (`WHOLE_WRITES`) that changed it, and the last one that ended a
+/// promote of the literal is given with them.
+fn standing<'a>(records: &'a [Value], asked: &Asked) -> (Vec<&'a Value>, Option<&'a Value>) {
     let mut standing: Vec<&Value> = Vec::new();
+    let mut written = None;
     let now = versions::hash_content(asked.on_file);
     // a record's key and the one asked, both read against the constant as it is
     let table = vjs::get_literal(asked.runs, asked.name, None).unwrap_or(Value::Null);
@@ -81,6 +84,13 @@ fn standing<'a>(records: &'a [Value], asked: &Asked) -> Vec<&'a Value> {
         let file = record["file"].as_str();
         if record["kind"] == "overlay-evicted" {
             if (asked.of_file)(file) {
+                standing.clear();
+            }
+            continue;
+        }
+        if record["kind"].as_str().is_some_and(|kind| WHOLE_WRITES.contains(&kind)) {
+            if (asked.of_file)(file) && record["sha256_before"] != record["sha256_after"] && !standing.is_empty() {
+                written = Some(record);
                 standing.clear();
             }
             continue;
@@ -115,7 +125,7 @@ fn standing<'a>(records: &'a [Value], asked: &Asked) -> Vec<&'a Value> {
             standing.push(record);
         }
     }
-    standing
+    (standing, written)
 }
 
 /// What a rollback of the literal puts back, or why it has nothing to do.
@@ -127,8 +137,20 @@ pub(crate) fn rolled_back(records: &[Value], asked: &Asked) -> Result<Back, Stri
     let row = audit.as_str();
     let what = row.map_or_else(|| name.to_string(), |row| format!("{name}[{row}]"));
     let older = records.len().saturating_sub(READ);
-    let mut standing = standing(&records[older..], asked);
+    let (mut standing, written) = standing(&records[older..], asked);
+    let since = written.map(|write| {
+        format!(
+            "nothing to roll back: {} wrote the whole file since ({} at {}), and the value of {what} recorded \
+             before that is not put back",
+            write["actor"].as_str().unwrap_or("?"),
+            write["kind"].as_str().unwrap_or("?"),
+            write["ts"]
+        )
+    });
     if standing.is_empty() {
+        if let Some(since) = since {
+            return Err(since);
+        }
         let among = if older > 0 { format!(", among the last {READ} records of this flow") } else { String::new() };
         return Err(format!("nothing to roll back: the audit holds no earlier promote of {what} that still stands{among}"));
     }
@@ -137,6 +159,9 @@ pub(crate) fn rolled_back(records: &[Value], asked: &Asked) -> Result<Back, Stri
     // one before it is taken back. A value the audit did not keep is no guess.
     let (target, restored) = loop {
         let Some(target) = standing.pop() else {
+            if let Some(since) = since {
+                return Err(since);
+            }
             return Err(format!("{what} already holds the value of before its last promote: nothing was written"));
         };
         let restored = if target["absent"] == true && row.is_some() {
@@ -212,6 +237,22 @@ mod tests {
     fn back(records: &[Value], on_file: &str, runs: &str, versioned: bool, alone: bool) -> Result<Back, String> {
         let of_file = move |file: Option<&str>| file.map_or(alone, |file| file == FILE);
         rolled_back(records, &Asked { name: "PRICE", key: None, of_file: &of_file, on_file, runs, versioned })
+    }
+
+    #[test]
+    fn a_value_recorded_before_the_file_was_written_whole_is_not_put_back() {
+        let write = |before: &str, after: &str| {
+            json!({"ts": 7, "actor": "alice", "kind": "file-written", "file": FILE, "sha256_before": before, "sha256_after": after})
+        };
+        let why = back(&[promote(1, 2), write("a", "b")], &price(5), &price(5), false, true).unwrap_err();
+        assert!(why.contains("alice wrote the whole file since (file-written at 7)"), "{why}");
+        // a change made since the write is taken back, and no further
+        let records = [promote(1, 2), write("a", "b"), promote(5, 6)];
+        assert_eq!(back(&records, &price(6), &price(6), false, true).unwrap().restored, Some(json!(5)));
+        let records = [promote(1, 2), write("a", "b"), promote(5, 6), rollback(6, 5)];
+        assert!(back(&records, &price(5), &price(5), false, true).unwrap_err().contains("wrote the whole file since"));
+        // a write that left the file as it was ends nothing
+        assert_eq!(back(&[promote(1, 2), write("a", "a")], &price(2), &price(2), false, true).unwrap().restored, Some(json!(1)));
     }
 
     #[test]
