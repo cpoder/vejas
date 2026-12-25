@@ -464,8 +464,9 @@ that fails and of an `api` call that invokes a service.
   first, as `secret()` already was in shadow: the value never enters the
   run. A flag and a null stay as they are, whatever their name. A number
   stays as the record shows it: masked when named as a credential (a code
-  often is one, `mfa_token: 482913`), taken out when it holds a value handed
-  out, since a candidate is any code and `18443 - 10000` gives `8443` back.
+  often is one, `mfa_token: 482913`), taken out when it is a value handed
+  out, or holds one of 12 digits or more, since a candidate is any code and
+  `1123456789012 - 1000000000000` gives such a value back.
   A branch on a masked field can still go another way than live: a replay
   that branched on `auth_level` reported that nothing would change. So
   each result names in `hidden` the fields its code may read that the run

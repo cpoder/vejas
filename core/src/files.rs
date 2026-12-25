@@ -349,7 +349,7 @@ pub(crate) fn rollback_literal(
     let js = bus::connect(&url).map_err(|e| format!("NATS unreachable: {e}"))?.jetstream();
     let records = connectors::audit_recent(&js, &unit, 500)?;
     let target = last_promote(&records, name, key).ok_or("no audit record to roll back for this literal")?;
-    let restore = target["before"].clone();
+    let restore = restorable(target, name, key)?;
     let src = fs::read_to_string(&path).map_err(|e| e.to_string())?;
     let current = vjs::get_literal(&src, name, key).unwrap_or(Value::Null);
     let new_src = vjs::set_literal(&src, name, key, &restore)?;
@@ -361,6 +361,16 @@ pub(crate) fn rollback_literal(
         "restored": restore, "was": current,
         "rolled_back_promote_ts": target["ts"], "actor": actor,
     }))
+}
+
+/// The value a rollback of the promote `target` records puts back: its
+/// `before`, unless the audit did not keep it (`masked`).
+pub(crate) fn restorable(target: &Value, name: &str, key: &str) -> Result<Value, String> {
+    if target["masked"].as_array().is_some_and(|fields| fields.iter().any(|f| f == "before")) {
+        let what = if key.is_empty() || key == "-" { name } else { key };
+        return Err(format!("{what}: its former value was not kept, as it reads as a credential; set it by hand"));
+    }
+    Ok(target["before"].clone())
 }
 
 /// The most recent promote of exactly this literal among a unit's audit
