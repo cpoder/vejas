@@ -431,7 +431,7 @@ its URL names are its own.
 | `TOPIC` | a text | needed | the topic |
 | `SUBJECT` | a text | needed | the subject on this side |
 | `QOS` | a whole number, 0 to 1 | `1` | the quality of service |
-| `CLIENT_ID` | a text |  | vejas-<unit> when unset; in a cluster a sink adds its instance's name |
+| `CLIENT_ID` | a text |  | `vejas-` and the unit's name when unset; in a cluster a sink adds its instance's name |
 | `USERNAME` | a text |  | the user |
 | `PASSWORD` | a text |  | its password, given with secret() |
 | `KEEPALIVE_SECS` | a whole number, 1 to 65535 | `30` | the keepalive of the session |
@@ -445,7 +445,7 @@ its URL names are its own.
 | `TOPIC` | a text | needed | the topic |
 | `SUBJECT` | a text | needed | the subject on this side |
 | `QOS` | a whole number, 0 to 1 | `1` | the quality of service |
-| `CLIENT_ID` | a text |  | vejas-<unit> when unset; in a cluster a sink adds its instance's name |
+| `CLIENT_ID` | a text |  | `vejas-` and the unit's name when unset; in a cluster a sink adds its instance's name |
 | `USERNAME` | a text |  | the user |
 | `PASSWORD` | a text |  | its password, given with secret() |
 | `KEEPALIVE_SECS` | a whole number, 1 to 65535 | `30` | the keepalive of the session |

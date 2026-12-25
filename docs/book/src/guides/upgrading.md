@@ -144,6 +144,7 @@ Stop every 0.8.0 instance before the first new one starts.
 - A sequence that was open and had taken an event out of the order of time can
   give one match more or one less.
 - An absence that was open waits for its whole `within` again, once.
+- An alert that 0.8.0 raised within the seconds before its stop can be stored a second time by the new version, since 0.8.0 gave its alerts no id.
 - A deployment whose stream is not `VEJAS` does not take over the detect state
   of 0.8.0 ([several runtimes](../concepts/detects.md#several-runtimes)).
 - A poll or a timer waits for its turn

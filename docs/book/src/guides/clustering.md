@@ -106,6 +106,9 @@ default), then names each unit still running. Give the orchestrator's own
 delay (`docker stop -t`, `terminationGracePeriodSeconds`) at least 5 s more
 than `VEJAS_STOP_SECS`. A second `SIGTERM` or `SIGINT` changes nothing.
 
+A reload is for the instance that is asked: a deploy that changes files
+without restarting the instances sends `POST /reload` to each of them.
+
 **A deploy that changes what a unit reads** (a flow's `source`, a sink's
 `SUBJECT`, the `.from()`s of a detect unit without state). The two versions
 run side by side, and each reads its own subjects: an instance never changes
