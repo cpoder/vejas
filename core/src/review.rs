@@ -366,10 +366,23 @@ fn hidden(src: &str, program: Option<&crate::vjs::Program>) -> Held {
 /// not: a name and its value are a pair, as the record masks one.
 fn given(src: &str, toks: &[Spanned], held: &mut Held) {
     use crate::record::path_hides;
+    // whether each token stands inside an open bracket: the `:` of a pair
+    // does, the one that opens a block does not
+    let bracketed: Vec<bool> = toks
+        .iter()
+        .scan(0usize, |depth, t| {
+            match t.tok {
+                Tok::LParen | Tok::LBrack | Tok::LBrace => *depth += 1,
+                Tok::RParen | Tok::RBrack | Tok::RBrace => *depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            Some(*depth > 0)
+        })
+        .collect();
     let mut i = 0;
     while i < toks.len() {
         let assigns = toks[i].tok == Tok::Eq;
-        if !assigns && toks[i].tok != Tok::Colon {
+        if !assigns && (toks[i].tok != Tok::Colon || !bracketed[i]) {
             i += 1;
             continue;
         }
@@ -980,6 +993,22 @@ mod tests {
             without_credentials(src, "<masked>"),
             "API_TOKEN = <masked>\napiKey = <masked> + <masked>\nA = \"kept\"\n"
         );
+    }
+
+    #[test]
+    fn the_colon_that_opens_a_block_is_no_pair() {
+        for src in [
+            "if token:\n    remember \"k\" for \"1d\"\nend\n",
+            "if token:\n    try:\n        x = \"a\"\n    catch e:\n        y = \"b\"\n    end\nend\n",
+            "if event.token:\n    emit \"vx.out\", {n: \"a\"}\nend\n",
+            "if a:\n    x = 1\nelif token:\n    x = 2\nelse:\n    remember \"k\" for \"1d\"\nend\n",
+        ] {
+            assert!(crate::vjs::parse(src).is_ok(), "{src}");
+            assert_eq!(without_credentials(src, "<masked>"), src);
+        }
+        let src = "if event.ok:\n    emit \"vx.out\", {\n        user: \"u\",\n        password:\n            \"p-1\",\n    }\n    \
+                   invoke login(password: \"p-2\")\nend\n";
+        assert_eq!(without_credentials(src, "<masked>"), src.replace("\"p-1\"", "<masked>").replace("\"p-2\"", "<masked>"));
     }
 
     #[test]
