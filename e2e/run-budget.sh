@@ -200,7 +200,9 @@ done
 
 echo "── code that nests deeper than the parser's limit is refused"
 for tool in vejas_time_travel vejas_canary_start; do
-  C=$(call $tool "$(args "{'file': 'flows/route.vjs', 'candidate': $DEEP, 'n': 5}")")
+  # a time travel alone takes the count of events
+  N=""; [ $tool = vejas_time_travel ] && N=", 'n': 5"
+  C=$(call $tool "$(args "{'file': 'flows/route.vjs', 'candidate': $DEEP$N}")")
   [ "$C" = 200 ] && said | matches "^ERR .*nests deeper than 64 levels" \
     && ok "$tool: refused, with the limit" || ko "$tool on 20,000 parentheses: $C $(said | head -c 200)"
   serving "the runtime serves after it"
