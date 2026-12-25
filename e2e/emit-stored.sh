@@ -37,6 +37,10 @@ nats -s $URL req '$JS.API.STREAM.CREATE.VEJAS' \
   > "$S/create" 2>&1
 grep -q '"type":"io.nats.jetstream.api.v1.stream_create_response"' "$S/create" && ! grep -q '"error"' "$S/create" \
   || { echo "stream create failed: $(cat "$S/create")"; exit 1; }
+# The flow ran before: it reads what was published since, where a flow that is
+# new on the bus reads what comes from its start on.
+nats -s $URL consumer add VEJAS flow_fan --filter vx.s6.in --pull --deliver all --ack explicit --defaults > /dev/null \
+  || { echo "no durable flow_fan"; exit 1; }
 # Two events wait for the flow: its first batch takes both. a's emit is the
 # third message; b's would be the fourth.
 for id in ev-a ev-b; do nats -s $URL req vx.s6.in "{\"id\":\"$id\"}" > /dev/null 2>&1; done
