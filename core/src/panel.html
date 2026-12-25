@@ -235,6 +235,7 @@
   .pairs .arrow { color: var(--ink3); display: grid; }
   .pairs .arrow svg.i { width: 15px; height: 15px; }
   .pairs code.ro { color: var(--ink2); }
+  code.ro.items { display: block; white-space: pre-wrap; overflow-wrap: anywhere; }
   .editor input { font: 600 13.5px var(--mono); padding: 4px 8px; border: 1px solid var(--line2); border-radius: 6px;
                   background: var(--surface); width: 100%; }
   .editor input:focus { outline: 2px solid var(--in); outline-offset: 0; }
@@ -1660,8 +1661,8 @@ const vrow = (ctx, e) => `<div class="vrow" data-slot><span class="k">${esc(e.na
 // through the current and the changed code and returns both outputs. The person
 // sees what would change, then makes it live (write + reload) or undoes it. A
 // connector has no event stream to replay: its settings save and it restarts.
-const ruleToText = r => Array.isArray(r) ? r.join(' | ') : String(r);
-const textToRule = t => { const p = t.split('|').map(s => s.trim()).filter(Boolean); return p.length > 1 ? p : p[0] ?? ''; };
+// Values: what a field shows, and what is sent for what is typed there.
+// e2e/panel-values.sh runs from here to the end mark under node.
 const DECIMAL = /^-?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$/;
 const parseConst = t => { const s = t.trim();
   if (s === 'true') return true; if (s === 'false') return false;
@@ -1680,6 +1681,36 @@ function parseLike(original, text) {
   if (typeof original === 'string') return text;
   return parseConst(text);
 }
+// A list goes on one line only when the line says it whole: all numbers, or all
+// texts that the cut at the commas gives back. An empty list says no type.
+const listOnOneLine = v => v.length > 0 && (v.every(x => typeof x === 'number')
+  || v.every(x => typeof x === 'string' && x !== '' && x === x.trim() && !/[,\n\r\p{Zl}\p{Zp}]/u.test(x)));
+const fieldText = v => Array.isArray(v) ? v.join(', ') : show(v);
+// What is typed, read by the type of the value it replaces.
+function typedValue(original, text) {
+  if (!Array.isArray(original)) return parseLike(original, text);
+  return text.split(',').map(s => s.trim()).filter(s => s !== '').map(s => parseLike(original[0], s));
+}
+// The lines of a value's editor, each with a field (`edit`) or read only. A list
+// is typed in as a whole value or as a rule of a mapping, never as a table's row.
+function editorLines(e) {
+  const v = e.value, mapping = e.kind === 'mapping';
+  const line = (label, key, val, list) => ({label, key, val,
+    edit: Array.isArray(val) ? list && listOnOneLine(val) : val === null || typeof val !== 'object'});
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return [line(null, null, v, true)];
+  return Object.entries(v).flatMap(([k, val]) =>
+    // a mapping target built for each element: its own rules
+    mapping && val && typeof val === 'object' && !Array.isArray(val)
+      ? Object.entries(val.map || {}).map(([sub, rule]) => line(`${k}.${sub}`, `${k}/map/${sub}`, rule, true))
+      : [line(k, k, val, mapping)]);
+}
+// A list shown read only: one item a line, each as the code writes it.
+function itemLines(items) {
+  const lines = items.slice(0, 20).map(x => trunc(JSON.stringify(x), 120));
+  if (items.length > 20) lines.push(`and ${items.length - 20} more`);
+  return lines.join('\n') || '[]';
+}
+// (end of values)
 function toggleEditor(btn) {
   const ctx = PAGE;
   if (!ctx) return;
@@ -1711,16 +1742,15 @@ function buildEditor(ctx, e) {
   const grid = document.createElement('div');
   const v = e.value, secret = isSecretKey(e.name);
   // `veiled`: the value of a pair that names a credential, {name: "Authorization", value: …}
-  const addField = (label, key, original, mode, veiled = false) => {
-    const text = mode === 'list' ? original.map(show).join(', ') : mode === 'rule' ? ruleToText(original) : show(original);
-    if (label != null) grid.insertAdjacentHTML('beforeend', `<span class="from">${esc(label)}</span><span class="arrow">${icon('chev')}</span>`);
+  const addField = (label, key, original, veiled) => {
+    const text = fieldText(original);
     const input = document.createElement('input');
     const hidden = secret || veiled || (label != null && secretPath(label));
     input.type = hidden ? 'password' : 'text';
     input.autocomplete = 'off'; input.spellcheck = false; input.value = text;
     input.setAttribute('aria-label', label != null ? `${e.name}, ${label}` : e.name);
     grid.appendChild(input);
-    const field = {key, original, mode, text, input, hidden};
+    const field = {key, original, text, input, hidden};
     fields.push(field);
     input.addEventListener('input', () => changed(field));
     input.addEventListener('keydown', ev => {
@@ -1728,28 +1758,18 @@ function buildEditor(ctx, e) {
       if (ev.key === 'Escape' && !input.readOnly) undo();
     });
   };
-  if (v && typeof v === 'object' && !Array.isArray(v)) {
-    grid.className = 'pairs';
-    for (const [k, val] of Object.entries(v)) {
-      if (e.kind === 'mapping' && val && typeof val === 'object' && !Array.isArray(val)) {
-        // a MAPPING target built for each element: its own rules
-        for (const [sub, rule] of Object.entries(val.map || {})) addField(`${k}.${sub}`, `${k}/map/${sub}`, rule, 'rule');
-      } else if (e.kind === 'mapping') {
-        addField(k, k, val, 'rule');
-      } else if (val !== null && typeof val === 'object') {
-        const ro = secret || isSecretKey(k) || pairValue(v, k) ? 'hidden' : trunc(maskDeep(val), 60);
-        grid.insertAdjacentHTML('beforeend', `<span class="from">${esc(k)}</span><span class="arrow">${icon('chev')}</span><code class="ro" title="A nested value: change it in the code">${esc(ro)}</code>`);
-      } else {
-        addField(k, k, val, 'value', pairValue(v, k));
-      }
-    }
-  } else if (Array.isArray(v) && v.some(x => x !== null && typeof x === 'object')) {
-    // a list of entries: a comma does not split it, and its keys can name a credential
-    grid.className = 'pairs single';
-    grid.innerHTML = `<code class="ro" title="A list of entries: change it in the code">${esc(secret ? 'hidden' : trunc(maskDeep(v), 120))}</code>`;
-  } else {
-    grid.className = 'pairs single';
-    addField(null, null, v, Array.isArray(v) ? 'list' : 'value');
+  // a list says why it takes no typing; a nested value says it on hover
+  const addReadOnly = (label, val, veiled) => {
+    const hidden = secret || veiled || (label != null && isSecretKey(label));
+    grid.insertAdjacentHTML('beforeend', Array.isArray(val)
+      ? `<div><code class="ro items">${esc(hidden ? 'hidden' : itemLines(maskDeep(val)))}</code><div class="muted">Change it in the code.</div></div>`
+      : `<code class="ro" title="A nested value: change it in the code">${esc(hidden ? 'hidden' : trunc(maskDeep(val), 60))}</code>`);
+  };
+  grid.className = v && typeof v === 'object' && !Array.isArray(v) ? 'pairs' : 'pairs single';
+  for (const {label, key, val, edit} of editorLines(e)) {
+    if (label != null) grid.insertAdjacentHTML('beforeend', `<span class="from">${esc(label)}</span><span class="arrow">${icon('chev')}</span>`);
+    const veiled = label != null && pairValue(v, label);
+    if (edit) addField(label, key, val, veiled); else addReadOnly(label, val, veiled);
   }
   box.appendChild(grid);
   const result = document.createElement('div'); result.className = 'result'; result.hidden = true;
@@ -1772,14 +1792,7 @@ function buildEditor(ctx, e) {
     f.input.readOnly = false;
     f.input.value = f.text; changed(f); f.input.focus();
   }
-  function value(f) {
-    if (f.mode === 'rule') return textToRule(f.input.value);
-    if (f.mode === 'list') {
-      const like = f.original.length ? f.original[0] : '';
-      return f.input.value.split(',').map(s => s.trim()).filter(s => s !== '').map(s => parseLike(like, s));
-    }
-    return parseLike(f.original, f.input.value);
-  }
+  const value = f => typedValue(f.original, f.input.value);
   function setBar(buttons, msg = '') {
     bar.innerHTML = '';
     for (const [label, cls, fn, ic] of buttons) {

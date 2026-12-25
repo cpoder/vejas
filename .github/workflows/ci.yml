@@ -177,6 +177,9 @@ jobs:
       - name: With an argument the binary runs that command or says what it did not understand, and ends
         run: e2e/command-line.sh
 
+      - name: The panel keeps what a value was (e2e/panel-values.sh)
+        run: e2e/panel-values.sh
+
       - name: Install NATS (CLI)
         env:
           GH_TOKEN: ${{ github.token }}
