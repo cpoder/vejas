@@ -740,11 +740,8 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
                     return respond(request, 422, e, "text/plain");
                 }
             }
-            if let Err(e) = make_unit_dir(&root, &p) {
-                return respond(request, 400, e, "text/plain");
-            }
-            if let Err(e) = fs::write(&p, content) {
-                return respond(request, 500, e.to_string(), "text/plain");
+            if let Err(Refused(code, e)) = write_unit(&root, &p, content) {
+                return respond(request, code, e, "text/plain");
             }
             let (_, started, stopped) = reload(&registry, &root);
             let answer = json!({"ok": true, "started": started, "stopped": stopped});

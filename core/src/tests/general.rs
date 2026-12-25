@@ -1367,13 +1367,22 @@ fn a_first_file_makes_its_folder_and_no_other() {
     fs::create_dir_all(root.join("packages/p")).unwrap();
     let write = |rel: &str| guard_path(&root, rel).ok_or_else(|| "path not allowed".to_string()).and_then(|path| make_unit_dir(&root, &path));
     for made in ["connectors/beat.vjs", "services/tag.vjs", "packages/p/flows/a.vjs"] {
-        assert_eq!(write(made), Ok(()), "{made}");
+        assert_eq!(write(made), Ok(true), "{made}");
         assert!(root.join(made).parent().unwrap().is_dir(), "{made}");
     }
     for refused in ["packages/q/flows/a.vjs", "flows/sub/a.vjs", "packages/p/other/a.vjs", "packages/a.vjs/b.vjs"] {
         assert!(write(refused).is_err(), "{refused}");
     }
     assert!(!root.join("packages/q").exists() && !root.join("flows").exists());
+    // a write that fails leaves no folder that it made, and keeps one that was there
+    let long = format!("flows/{}.vjs", "n".repeat(300));
+    let path = guard_path(&root, &long).unwrap();
+    assert!(write_unit(&root, &path, "").is_err());
+    assert!(!root.join("flows").exists());
+    fs::create_dir(root.join("flows")).unwrap();
+    assert!(write_unit(&root, &path, "").is_err());
+    assert!(root.join("flows").is_dir());
+    fs::remove_dir(root.join("flows")).unwrap();
     #[cfg(unix)]
     {
         std::os::unix::fs::symlink(std::env::temp_dir(), root.join("flows")).unwrap();

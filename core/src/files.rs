@@ -606,22 +606,36 @@ pub(crate) fn guard_path(root: &Path, rel: &str) -> Option<PathBuf> {
 
 /// Make the folder a new file goes in, when it is not there: `flows`,
 /// `services`, `connectors` or `detects`, of the root or of a package that is
-/// there, and no other folder. `path` is one `guard_path` gave.
-pub(crate) fn make_unit_dir(root: &Path, path: &Path) -> Result<(), String> {
+/// there, and no other folder. `path` is one `guard_path` gave. Says whether it
+/// made the folder.
+pub(crate) fn make_unit_dir(root: &Path, path: &Path) -> Result<bool, String> {
     const REFUSED: &str = "path not allowed";
     let dir = path.parent().ok_or(REFUSED)?;
     if dir.is_dir() {
-        return Ok(());
+        return Ok(false);
     }
     let inner = path.strip_prefix(root).map_err(|_| REFUSED)?;
     if !["flows", "services", "connectors", "detects"].iter().any(|unit| in_unit_dir(inner, unit)) {
         return Err(REFUSED.into());
     }
     // one level: a package that is not there is not made
-    fs::create_dir(dir).or_else(|e| match e.kind() {
-        std::io::ErrorKind::AlreadyExists => Ok(()),
+    fs::create_dir(dir).map(|()| true).or_else(|e| match e.kind() {
+        std::io::ErrorKind::AlreadyExists => Ok(false),
         std::io::ErrorKind::NotFound => Err(REFUSED.into()),
         _ => Err(e.to_string()),
+    })
+}
+
+/// Write a file that `guard_path` gave, making its folder for a first one. A
+/// write that fails leaves no folder that it made.
+pub(crate) fn write_unit(root: &Path, path: &Path, content: &str) -> Result<(), Refused> {
+    let made = make_unit_dir(root, path).map_err(|e| Refused(400, e))?;
+    fs::write(path, content).map_err(|e| {
+        if let Some(dir) = path.parent().filter(|_| made) {
+            // takes an empty folder only
+            let _ = fs::remove_dir(dir);
+        }
+        Refused(500, e.to_string())
     })
 }
 

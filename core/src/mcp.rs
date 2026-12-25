@@ -257,8 +257,7 @@ pub(crate) fn mcp_call(root: &Path, registry: &Registry, name: &str, args: &Valu
             } else {
                 return Err("only .vjs or .json files".into());
             }
-            make_unit_dir(root, &path)?;
-            fs::write(&path, content).map_err(|e| e.to_string())?;
+            write_unit(root, &path, content)?;
             let (_, started, stopped) = reload(registry, root);
             let answer = json!({"ok": true, "started": started, "stopped": stopped});
             text(if p.ends_with(".vjs") { warned(answer, root, p, content) } else { answer }.to_string())

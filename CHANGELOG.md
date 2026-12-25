@@ -1602,8 +1602,8 @@ the demo, of the book and of the e2e suites give the results they gave.
 - **A relative `VEJAS_ROOT`** such as `./my-root` works from the panel and the
   API: each path the runtime shows is one it takes back.
 - **The first file of a new folder** is written by `/file/set` and
-  `vejas_write_flow`: `flows/`, `services/`, `connectors/` or `detects/`, at
-  the root or in a package that is there.
+  `vejas_write_flow`: `flows/`, `services/` or `connectors/`, at the root or
+  in a package that is there.
 - **A detect unit takes its last snapshot as it stops.** A clean stop was
   to take a snapshot at what the unit acked, so that the next start would
   replay none of it. The unit's reader usually ended first, and the unit
