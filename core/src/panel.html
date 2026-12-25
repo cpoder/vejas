@@ -82,13 +82,11 @@
   .rail .add { color: var(--rail-ink2); }
   .rail .none { margin: 2px 8px; font-size: 13.5px; color: var(--rail-ink2); }
   .rail .pkg { margin: 8px 8px 2px 33px; font-size: 12.5px; color: var(--rail-ink2); }
-  /* how many units work, and the ones that do not: kept in sight at the foot,
-     where a change moves nothing else */
-  .rail .foot { margin-top: auto; padding: 8px 8px 16px; font-size: 13px; color: var(--rail-ink2); flex: none;
-                position: sticky; bottom: -16px; margin-bottom: -16px; background: var(--rail);
-                max-height: 45vh; overflow-y: auto; }
-  .rail .foot:empty { display: none; }
-  .rail .foot .sum { display: flex; align-items: center; gap: 2px; margin: 0; color: var(--rail-ink); font-weight: 600; }
+  /* how many units work, and the ones that do not: first in the rail */
+  .rail .health { padding: 0 8px; font-size: 13px; color: var(--rail-ink2); flex: none; max-height: 45vh; overflow-y: auto;
+                  scrollbar-color: var(--rail-hi) transparent; }
+  .rail .health:empty { display: none; }
+  .rail .health .sum { display: flex; align-items: center; gap: 2px; margin: 0; color: var(--rail-ink); font-weight: 600; }
   .rail .broken { display: block; margin-top: 10px; padding-left: 16px; }
   .rail .broken a { color: var(--rail-ink); font-size: 14px; font-weight: 600; overflow-wrap: anywhere; }
   .rail .broken p { margin: 0; }
@@ -116,6 +114,7 @@
              margin: -8px 0 22px; background: var(--err-wash); max-width: 900px; }
   .callout svg { color: var(--err); margin-top: 3px; }
   .callout p { margin: 0; }
+  .section > .callout { margin: 0 0 12px; }
   .empty { color: var(--ink2); background: var(--surface); border: 1px dashed var(--line2); border-radius: 12px;
            padding: 22px 24px; display: flex; gap: 14px; align-items: center; flex-wrap: wrap; }
   .empty p { margin: 0; }
@@ -295,7 +294,7 @@
   .tools { display: flex; gap: 12px 20px; align-items: end; flex-wrap: wrap; margin-bottom: 16px; }
   .find { display: flex; gap: 8px; align-items: end; flex-wrap: wrap; }
   .find label, .flowsel { display: flex; flex-direction: column; gap: 4px; font-size: 13.5px; font-weight: 600; color: var(--ink2); }
-  .find input, .flowsel select, .token input, .gen textarea, .sec-row input {
+  .find input, .flowsel select, .token input, .gen textarea, .sec-row input, #ask input {
     font: 14px var(--sans); padding: 7px 10px; border: 1px solid var(--line2); border-radius: 8px;
     background: var(--surface); color: var(--ink); }
   .find input { width: 340px; max-width: 70vw; }
@@ -399,6 +398,13 @@
   .drivers { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 6px 16px; font-size: 14px; color: var(--ink2); }
   .drivers code { color: var(--ink); font-weight: 600; }
 
+  #ask { width: min(460px, calc(100vw - 32px)); padding: 16px 18px; border-radius: 12px; border: 1px solid var(--line2);
+         background: var(--surface); color: var(--ink); box-shadow: 0 8px 28px rgba(0, 0, 0, .2); }
+  #ask::backdrop { background: rgba(0, 0, 0, .4); }
+  #ask label { display: block; font-weight: 600; margin-bottom: 6px; }
+  #ask input { width: 100%; }
+  #ask p { margin: 6px 0 0; }
+  #ask .bar { display: flex; gap: 6px; margin-top: 14px; }
   /* ---------- the map ---------- */
   .mapbar { min-height: 34px; display: flex; align-items: center; gap: 10px; font-size: 14px; color: var(--ink2); margin: -10px 0 8px; }
   .mapwrap { background: var(--surface); border: 1px solid var(--line); border-radius: 12px; box-shadow: var(--shadow);
@@ -435,6 +441,12 @@
   .banner svg { color: var(--err); margin-top: 2px; }
   .banner p { margin: 0; }
   .banner b { color: var(--err); }
+  /* no answer from the runtime: said at the top, in sight wherever the page is,
+     and what the page shows is greyed */
+  #silent { position: sticky; top: 8px; z-index: 4; background: var(--err-wash); box-shadow: var(--shadow); border: 1px solid var(--err); }
+  body.silent :is(.page, .rail .health, .rail .meta, .rail .pill, .rail .dot) { filter: grayscale(1); }
+  body.silent :is(.page .num, .page .count, .page .state, .page svg.map .st, .rail .meta, .rail .pill, .rail .item .dot) { opacity: .5; }
+  body.silent .rail .health { opacity: .7; }
   /* a public runtime (ADR-0041): said once at the top, and no action shows */
   .demo-note { display: flex; gap: 10px; align-items: center; border-radius: 10px; padding: 10px 14px; margin: 0 0 18px;
                background: var(--in-wash); color: var(--ink); font-size: 14px; max-width: 1060px; }
@@ -456,7 +468,7 @@
   @media (max-width: 860px) {
     body { grid-template-columns: 1fr; background: var(--ground); }
     .rail { position: static; height: auto; flex-direction: row; flex-wrap: wrap; gap: 6px 18px; }
-    .rail .foot { position: static; flex-basis: 100%; margin: 0; padding: 4px 8px; max-height: 40vh; }
+    .rail .health { flex-basis: 100%; }
     main { padding: 20px 16px 56px; }
     .row { grid-template-columns: 70px 20px minmax(0, 1fr); }
     .row .carried { grid-column: 3 / -1; }
@@ -499,6 +511,7 @@
     <svg width="28" height="28" viewBox="0 0 34 34" aria-hidden="true"><path d="M3 11 h17 a4.5 4.5 0 1 0 -4.5 -4.5"/><path d="M3 18 h24 a4.5 4.5 0 1 1 -4.5 4.5"/><path d="M3 25 h13"/></svg>
     Vejas
   </a>
+  <div class="health" id="rail-status"></div>
   <div><a class="item" href="#/" data-key="map"><svg class="i" aria-hidden="true"><use href="#i-map"/></svg><span class="t">Map</span></a></div>
   <div>
     <h2>Flows</h2>
@@ -520,14 +533,22 @@
     <a class="item" href="#/services" data-key="services"><svg class="i" aria-hidden="true"><use href="#i-svc"/></svg><span class="t">Services</span><span class="meta" id="n-services"></span></a>
     <a class="item" href="#/secrets" data-key="secrets"><svg class="i" aria-hidden="true"><use href="#i-key"/></svg><span class="t">Secrets</span><span class="meta" id="n-secrets"></span></a>
   </div>
-  <div class="foot" id="rail-status"></div>
 </nav>
 
 <main>
   <div class="demo-note" id="demo-note" hidden><svg class="i" aria-hidden="true"><use href="#i-pulse"/></svg><p><b>A live demo, read only.</b> These flows run on real events as you watch. You can look at everything; nothing here can be changed.</p></div>
+  <div class="banner" id="silent" role="alert" hidden></div>
   <div class="banner" id="banner" role="alert" hidden></div>
   <div class="page" id="page"><p class="lede">Loading…</p></div>
 </main>
+<dialog id="ask" aria-labelledby="ask-label">
+  <form method="dialog">
+    <label id="ask-label" for="ask-token"></label>
+    <input type="password" id="ask-token" autocomplete="off">
+    <p class="bad" id="ask-why" role="alert">The runtime refused that token.</p>
+    <div class="bar"><button class="btn primary" value="use">Use it</button><button class="btn quiet" value="" formnovalidate>Cancel</button></div>
+  </form>
+</dialog>
 <div id="toast" role="status" aria-live="polite"></div>
 
 <script>
@@ -559,6 +580,11 @@ const hrefCon = n => '#/connector/' + enc(n);
 const hrefSvc = n => '#/service/' + enc(n);
 const hrefRule = n => '#/rule/' + enc(n);
 
+// what an answer that is no success says: its `error`, or its text
+const said = text => { try { return JSON.parse(text).error || text; } catch { return text; } };
+// What stands in place of a list the runtime could not read: a 503 says why
+// itself, and a bus that does not answer is said first.
+const heldText = (status, text) => status !== 503 && /nats|bus/i.test(text) ? `The bus does not answer: ${text}.` : text;
 async function getJSON(url) {
   const r = await fetch(url);
   if (!r.ok) throw new Error((await r.text()) || r.statusText);
@@ -573,21 +599,36 @@ function toast(msg, err) {
 }
 const fail = e => toast(String(e && e.message || e).slice(0, 220), true);
 
-// With VEJAS_TOKEN set every write wants it. The panel asks once and keeps it in
-// this page's memory, never in storage: a reload asks again.
+// With VEJAS_TOKEN set every write wants it. The panel asks and keeps it in
+// this page's memory, never in storage: a reload asks again. A token that the
+// runtime refuses is forgotten, and asked again.
 let writeToken = '';
 const send = (url, payload, headers = {}) => fetch(url, { method: 'POST',
   headers: {'Content-Type': 'application/json',
     ...(writeToken ? {Authorization: `Bearer ${writeToken}`} : {}), ...headers},
   body: JSON.stringify(payload) });
+// A token typed in a field that hides it; '' when the person cancels.
+function askToken(label, refused) {
+  const ask = $('#ask'), field = $('#ask-token');
+  $('#ask-label').textContent = label;
+  $('#ask-why').hidden = !refused;
+  field.value = ''; ask.returnValue = '';
+  return new Promise(done => {
+    ask.addEventListener('close', () => done(ask.returnValue === 'use' ? field.value.trim() : ''), {once: true});
+    ask.showModal();
+  });
+}
 async function post(url, payload) {
   if (PUBLIC) throw new Error('This is a read-only demo: nothing can be changed here.');
   let res = await send(url, payload);
-  if (res.status === 401 && !writeToken) {
-    writeToken = (prompt('Write token (VEJAS_TOKEN)') || '').trim();
-    if (writeToken) res = await send(url, payload);
+  while (res.status === 401) {
+    const refused = !!writeToken;
+    writeToken = '';
+    writeToken = await askToken('Write token (VEJAS_TOKEN)', refused);
+    if (!writeToken) throw new Error('No write token: nothing was changed.');
+    res = await send(url, payload);
   }
-  if (!res.ok) throw new Error(await res.text());
+  if (!res.ok) throw new Error(said(await res.text()));
   return res;
 }
 const setLiteral = (file, name, key, value) => post('/surface/set', {file, name, key, value});
@@ -1950,10 +1991,8 @@ async function pageUnit(view, r, kind, word) {
   if (!u) return pageMissing(view, r, null, word);
   document.title = `${shortName(r.arg)} · Vejas`;
   const st = unitState(u);
-  const code = await getJSON('/file?path=' + enc(u.file)).catch(() => null);
   view.innerHTML = `<div class="head"><h1>${esc(shortName(r.arg))}</h1>${stateHtml(st)}<span class="tag">${word}</span></div>
-    <p class="lede">It is the file <code>${esc(baseName(u.file))}</code>.</p>${errorHtml(st)}${waitHtml(st)}
-    ${code ? `<details class="more"><summary>The code</summary><pre class="json">${esc(code.content)}</pre></details>` : ''}`;
+    <p class="lede">It is the file <code>${esc(baseName(u.file))}</code>.</p>${errorHtml(st)}${waitHtml(st)}`;
 }
 const pageRule = (view, r) => pageUnit(view, r, 'detect', 'rule');
 
@@ -2179,7 +2218,7 @@ function activityRefresh(force) {
   A.sig = sig; A.seen = new Set(groups.map(g => g.id));
   $('#newer').hidden = true;
   if (!groups.length) {
-    list.innerHTML = `<div class="it none"><p>${A.flow ? 'No event for this flow yet.' : 'No event yet.'} Events show here as soon as a connector or a flow handles one.</p></div>`;
+    list.innerHTML = silent() ? '<div class="it none"><p>The runtime does not answer.</p></div>' : `<div class="it none"><p>${A.flow ? 'No event for this flow yet.' : 'No event yet.'} Events show here as soon as a connector or a flow handles one.</p></div>`;
     return;
   }
   const restore = holdPlace(list);
@@ -2330,6 +2369,7 @@ async function pageReview(view, r, hooks) {
   REVIEW = null; CONFIRM = null;
   view.innerHTML = `<div class="head"><h1>To review</h1></div>
     <p class="lede">What needs a person: changes an agent proposes, and events that could not be handled.</p>
+    <div id="review-held" role="alert"></div>
     <div id="review-body"></div>
     <div id="review-new" class="review-new" aria-live="polite"></div>
     <div id="confirm" class="confirm" role="dialog" aria-labelledby="confirm-title" hidden></div>`;
@@ -2352,6 +2392,16 @@ function proposalChange(p) {
 function reviewRefresh(force) {
   const body = $('#review-body');
   if (!body) return;
+  // A queue that cannot be read is said, never shown as an empty one: in place
+  // of a page with no card, above the cards otherwise. The page is drawn whole
+  // once it is read again.
+  if (S.dlqHeld && (!REVIEW || !REVIEW.cards.length && !REVIEW.rows.length && !REVIEW.later.length)) {
+    REVIEW = null;
+    body.innerHTML = `<p>${esc(S.dlqHeld)}</p><p class="muted">What needs a person is not read.</p>`;
+  }
+  const held = $('#review-held');
+  if (held) held.innerHTML = S.dlqHeld && REVIEW ? callout(S.dlqHeld) : '';
+  if (S.dlqHeld && !REVIEW) return;
   if (force || !REVIEW || !REVIEW.read) { reviewDraw(body); return; }
   const d = reviewDelta(REVIEW, S);
   for (const [id, status] of d.gone) {
@@ -2376,6 +2426,9 @@ function markGone(card, status) {
   const as = $('.gone-as', card);
   if (as) as.textContent = status;
 }
+// One line once the dead-letter queue holds 80 % of the letters it can.
+const fillingHtml = q => q && q.limit > 0 && q.letters >= .8 * q.limit
+  ? callout(`The queue is nearly full: it holds ${q.letters} of ${q.limit} letters. Replay or discard some.`) : '';
 // A dead letter's row.
 const dlRow = e => `<div class="it dl" data-key="dl-${Number(e.seq)}"><span class="gone-as"></span><div>
         <div>${unitLink(e.unit)} could not handle an event on <span class="subject">${esc(e.original_subject || '')}</span></div>
@@ -2412,7 +2465,7 @@ function reviewDraw(body) {
   }
   // what a person reads before deciding, and the token, where the first card is
   const intro = `<p>An agent proposes, a person decides. Read the whole change before approving it: approving applies exactly the change shown, at once, and is refused if the file moved since. A proposal never changes a credential: a person changes one in the secret store or in the repository. Approving takes the approval token, which is not the agent's: the agent that proposed cannot approve itself.</p>
-      <div class="token"><label for="approval-token">Approval token</label><input type="password" id="approval-token" autocomplete="off" value="${esc(approvalToken)}"><span class="muted">Kept in this tab only, never stored.</span></div>`;
+      <div class="token"><label for="approval-token">Approval token</label><input type="password" id="approval-token" autocomplete="off" value="${esc(approvalToken)}"><span class="muted">Kept in this tab only, never stored.</span><span class="bad" id="token-why" role="alert"></span></div>`;
   let html = '';
   if (props) {
     html += `<section class="section" style="margin-top:0"><h2>Changes proposed by agents <span class="count">${pending.length}</span></h2>
@@ -2424,6 +2477,7 @@ function reviewDraw(body) {
   }
   html += `<section class="section"${html ? '' : ' style="margin-top:0"'}><h2>Dead letters <span class="count">${S.dlq.length}</span></h2>
     <p>Events a connector or a flow could not handle, kept instead of lost. ${PUBLIC ? 'On this demo they stay as they are.' : 'Fix the cause first, then replay them. Discarding deletes them for good.'}</p>`;
+  html += fillingHtml((S.topo || {}).dead_letters);
   html += rows.length ? `<div class="list">${rows.map(dlRow).join('')}</div>
       <div class="bar"><button class="btn" type="button" data-act="dlq" data-path="/dlq/replay">${icon('replay')}Replay all</button><button class="btn quiet" type="button" data-act="dlq" data-path="/dlq/purge">${icon('trash')}Discard all</button></div>`
     : '<p class="muted">None.</p>';
@@ -2448,9 +2502,22 @@ function reviewDraw(body) {
     if (!seqs.has(Number(d.seq))) markGone($$('.dl', body).find(c => c.dataset.key === 'dl-' + Number(d.seq)), 'handled');
   }
   const tok = $('#approval-token');
-  if (tok) tok.addEventListener('input', ev => { approvalToken = ev.target.value.trim(); });
+  if (tok) tok.addEventListener('input', ev => { approvalToken = ev.target.value.trim(); $('#token-why').textContent = ''; });
   // the queue the runtime refused is read again with the token entered
-  if (tok) tok.addEventListener('change', () => { if (QUEUE_LOCKED) pollReview(); });
+  if (tok) tok.addEventListener('change', async () => {
+    if (!QUEUE_LOCKED) return;
+    await pollReview();
+    if (QUEUE_LOCKED && approvalToken) forgetApproval(true);
+  });
+}
+// An approval token that the runtime refused is forgotten, and its field on the
+// review page says so: what was asked for stays as it was.
+function forgetApproval(say) {
+  approvalToken = '';
+  const field = $('#approval-token'), why = $('#token-why');
+  if (field) field.value = '';
+  if (why) why.textContent = say ? 'The runtime refused that token: enter it again.' : '';
+  if (field && say) field.focus();
 }
 // In governed mode a replay, a discard or a connector test is a human act
 // (ADR-0024): the server answers 409 or 401 and the approval token goes with the
@@ -2460,13 +2527,15 @@ async function humanPost(path, body) {
   if (PUBLIC) throw new Error('This is a read-only demo: nothing can be changed here.');
   let tok = approvalToken;
   let res = await send(path, body, tok ? {'X-Approval-Token': tok} : {});
-  if ((res.status === 409 || res.status === 401) && !tok) {
-    tok = (prompt('Approval token in governed mode, otherwise the write token') || '').trim();
+  while (res.status === 401 || res.status === 409 && !tok) {
+    const refused = !!tok;
+    if (refused) forgetApproval();
+    tok = await askToken('Approval token in governed mode, otherwise the write token', refused);
     if (!tok) return null;
     res = await send(path, body, {'X-Approval-Token': tok, Authorization: `Bearer ${tok}`});
     if (res.ok) approvalToken = tok;
   }
-  if (!res.ok) throw new Error(await res.text());
+  if (!res.ok) throw new Error(said(await res.text()));
   return res;
 }
 // A dead letter's Replay or Discard: a deliberate click, as a decision takes
@@ -2528,7 +2597,8 @@ async function decideProposal(id, action, sha) {
     const res = await fetch('/proposals/' + enc(id) + '/' + action, {method: 'POST',
       headers: {'X-Approval-Token': approvalToken, 'Content-Type': 'application/json'},
       body: JSON.stringify(action === 'approve' ? {diff_sha256: sha} : {})});
-    if (!res.ok) throw new Error(await res.text());
+    if (res.status === 401) forgetApproval(true);
+    if (!res.ok) throw new Error(said(await res.text()));
     toast(action === 'approve' ? 'Approved. The change is live.' : 'Rejected.');
     // greyed where it stands: the list does not move
     const status = action === 'approve' ? 'approved' : 'rejected';
@@ -2680,15 +2750,18 @@ const queueHeaders = () => ({...(approvalToken ? {'X-Approval-Token': approvalTo
 async function pollReview() {
   let opened = false;
   try {
-    const [d, q] = await Promise.all([getJSON('/dlq'), PUBLIC ? null : fetch('/proposals', {headers: queueHeaders()})]);
+    const [d, q] = await Promise.all([fetch('/dlq'), PUBLIC ? null : fetch('/proposals', {headers: queueHeaders()})]);
     const locked = !!q && q.status === 401;
-    if (q && !locked && !q.ok) return;
-    const p = q && !locked ? await q.json() : null;
-    opened = QUEUE_LOCKED && !locked;
-    S.dlq = d.dead_letters || [];
-    if (!locked) S.proposals = (p && p.proposals) || [];
-    QUEUE_LOCKED = locked;
-    REVIEW_READ = true;
+    const refused = !d.ok ? d : q && !locked && !q.ok ? q : null;
+    S.dlqHeld = refused ? heldText(refused.status, said(await refused.text()) || refused.statusText) : '';
+    if (!refused) {
+      const letters = await d.json(), p = q && !locked ? await q.json() : null;
+      opened = QUEUE_LOCKED && !locked;
+      S.dlq = letters.dead_letters || [];
+      if (!locked) S.proposals = (p && p.proposals) || [];
+      QUEUE_LOCKED = locked;
+      REVIEW_READ = true;
+    }
   } catch { return; }
   renderReviewCount();
   if (SHOWN && SHOWN.page === 'review') {
@@ -2711,22 +2784,58 @@ async function pollEvictions() {
     el.hidden = false;
   } catch {}
 }
+// /topology is asked every 10 s, which is also how the page knows that the
+// runtime answers. After two asks in a row with no answer it says so, asks
+// every 5 s for a minute, then every 15, and leaves the other polls until then.
+let heard = Date.now(), misses = 0;
+const silent = () => misses >= 2;
 async function pollTopo() {
-  try { S.topo = await getJSON('/topology'); renderRail(); markMap(); } catch {}
+  let topo = null;
+  try {
+    const r = await fetch('/topology', {signal: AbortSignal.timeout(8000)});
+    // an answer below 500 that is no success is an answer: what was read stands
+    if (r.status < 500) topo = r.ok ? await r.json() : S.topo;
+  } catch {}
+  if (topo) {
+    const was = silent();
+    misses = 0; heard = Date.now(); S.topo = topo;
+    if (was) await answers(); else { renderRail(); markMap(); }
+  } else if (++misses === 2) {
+    const at = new Date(heard).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit', hourCycle: 'h23'});
+    $('#silent').innerHTML = `${icon('alert')}<p><b>The runtime has not answered since <span class="num">${at}</span>.</b> What is shown is of that time.</p>`;
+    sayNothing(true);
+  }
+  setTimeout(pollTopo, !misses ? 10000 : Date.now() - heard < 60000 ? 5000 : 15000);
+}
+// The band comes or goes above the cards: a click just after does not act.
+function sayNothing(on) {
+  $('#silent').hidden = !on;
+  document.body.classList.toggle('silent', on);
+  DRAWN_AT = Date.now();
+}
+// The runtime answers again: what it holds is read at once.
+async function answers() {
+  sayNothing(false);
+  try { await loadCore(); } catch {}
+  await Promise.all([pollReview(), pollEvents(), pollEvictions()]);
+  if (SHOWN && SHOWN.page === 'map') await render({keepScroll: true});
+  markMap();
 }
 
 (async function start() {
   try { await Promise.all([loadCore(), pollReview()]); }
   catch (e) {
-    $('#page').innerHTML = `<div class="head"><h1>The runtime does not answer</h1></div><p class="lede">${esc(e.message)}</p>`;
+    $('#page').innerHTML = `<div class="head"><h1>The runtime does not answer</h1></div><p class="lede">${esc(e.message)}. The page asks again every few seconds.</p>`;
+    setTimeout(start, 5000);
     return;
   }
   await render();
   pollEvictions();
-  setInterval(pollEvents, 4000);
-  setInterval(pollReview, 5000);
-  setInterval(pollEvictions, 5000);
-  setInterval(pollTopo, 10000);
+  const every = (ms, poll) => setInterval(() => { if (!silent()) poll(); }, ms);
+  every(4000, pollEvents);
+  every(5000, pollReview);
+  every(5000, pollEvictions);
+  setTimeout(pollTopo, 10000);
 })();
 </script>
 </body>

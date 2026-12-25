@@ -571,6 +571,14 @@ the demo, of the book and of the e2e suites give the results they gave.
   `vejas_events_processed_total`. The control channel's `status` lists rules,
   gives the number of proposals that wait, and gives back the request's id, a
   text or a number.
+- **The panel says which unit does not work, and when it hears nothing.** The
+  rail counts flows, connectors and rules that work and names the others,
+  worst first, each a link to its page; rules are listed and drawn on the map.
+  When the runtime gives no answer twice in a row, a band says since when and
+  what is shown is greyed. When the bus does not answer, the review page says
+  so. A token that the runtime refuses is forgotten and asked again, in a
+  field that hides it, and what was typed stays. Above the dead letters, one
+  line says that their queue is nearly full, once `/topology` gives its size.
 - **What a sink has in hand is its own until it is settled.** Its messages
   are kept in progress on the bus however long its system takes, and no other
   instance is given one meanwhile. A stop, a reload or a failure gives back at
