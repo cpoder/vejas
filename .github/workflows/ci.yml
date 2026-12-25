@@ -204,6 +204,12 @@ jobs:
       - name: No secret is in what the runtime writes of what fails (e2e/no-secret-said.sh)
         run: e2e/no-secret-said.sh
 
+      - name: The Salesforce connector builds and its unit tests pass
+        run: cargo test --release --manifest-path connectors/salesforce/Cargo.toml && cargo build --release --manifest-path connectors/salesforce/Cargo.toml
+
+      - name: The Salesforce connector against a stand-in of the Bulk API 2.0 (e2e/salesforce.sh)
+        run: e2e/salesforce.sh
+
       # Every script in the repo — bundled flows/services/connectors AND every
       # example (.vjs and .vjs.example, nested dirs included) — must parse.
       # Examples are contract, not dead documentation.

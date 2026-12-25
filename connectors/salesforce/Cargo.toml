@@ -10,7 +10,8 @@ description = "Vejas Salesforce connector: OAuth2 + Bulk API 2.0 query, streamin
 # curl with a 0600 config file so the bearer token never touches argv (ADR-0008).
 
 [dependencies]
-serde_json = "1"
+# The digits of a number are kept as given, in an exported row and in the rows given back.
+serde_json = { version = "1", features = ["arbitrary_precision"] }
 
 [[bin]]
 name = "vejas-salesforce"

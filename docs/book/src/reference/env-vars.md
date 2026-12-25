@@ -177,4 +177,5 @@ for a source that gives the bus `amqp:<unit>:<queue>:<message_id>` as the
 id, ADR-0043; those two and `VEJAS_AMQP_COMPETING` take `1`, `true`, `0` or
 `false`, and another value stops the start; `VEJAS_AMQP_UNIT` for the unit, `connector:<durable>` for a
 sink and `connector:<subject>` for a source by default), **SAP**
-(`SAP_*`), and **Salesforce** (`SF_*`).
+(`SAP_*`), and **Salesforce** (`SF_*`, listed on the page
+[Salesforce](../connectors/salesforce.md)).

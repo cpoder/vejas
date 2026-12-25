@@ -3,8 +3,9 @@
 Two heavyweight enterprise systems, two different paradigms — SAP **IDoc** (over
 transactional RFC) and Salesforce **Bulk API 2.0** — wired together in **both
 directions**, streaming, entirely through Vejas flows on NATS. All native Rust
-(no JVM, no Python), validated live against a real SAP NetWeaver AS ABAP system
-and a real Salesforce Developer org.
+(no JVM, no Python). An earlier version of the two connectors was run against a
+real SAP NetWeaver AS ABAP system and a real Salesforce Developer org; this one
+is tested against stand-ins of both.
 
 The point: the connectors are dumb pipes to each system; the **integration logic
 lives in two small VejasScript flows** — the business surface a domain expert can
@@ -30,27 +31,30 @@ read and correct.
                                                           ▼
                                                      vx.sf.ingest
                                                           │
-                                     sf_ingest (sink) ── Bulk 2.0 insert ──▶ Salesforce  (accounts created)
+                                     sf_ingest (sink) ── Bulk 2.0 upsert ──▶ Salesforce  (accounts written)
 ```
 
-**SF → SAP** (`sf_to_sap_idoc.vjs`): the Salesforce export streams one account per
-message; the flow maps each to an `IDOC_INBOUND_ASYNCHRONOUS` request; the SAP
+**SF → SAP** (`sf_to_sap_idoc.vjs`): the Salesforce export gives one account per
+message, each run every row of its query (the accounts changed since the start of
+yesterday, so an account comes more than once); the flow takes each change once
+(`seen`, `remember`) and maps it to an `IDOC_INBOUND_ASYNCHRONOUS` request; the SAP
 sink sends it in over tRFC (exactly-once, dedup by transaction id).
 
 **SAP → SF** (`sap_idoc_to_sf.vjs`): SAP pushes an inbound IDoc with many account
 segments to our registered RFC server, which streams it; the flow collects the
-`IDOC_DATA_REC_40` segments into one batch; the Salesforce sink Bulk-inserts them.
+`IDOC_DATA_REC_40` segments into one batch; the Salesforce sink Bulk-upserts them
+on `SAP_Key__c`, an External ID field of Account that you create.
 
 ## The pieces
 
 | File | Role |
 |---|---|
-| `connectors/sf_export.vjs`   | `exec-stream-source` — Salesforce Bulk 2.0 export → `vx.sf.accounts` |
+| `connectors/sf_export.vjs`   | `exec-source` — Salesforce Bulk 2.0 export → `vx.sf.accounts` |
 | `flows/sf_to_sap_idoc.vjs`   | account → `send_idoc` request → `vx.sap.idoc.out` |
 | `connectors/sap_out.vjs`     | `exec-sink` — `vejas-sap-rfc` sends the IDoc into SAP (tRFC) |
 | `connectors/sap_idoc_in.vjs` | `exec-stream-source` — registered RFC server → `vx.sap.idoc` |
 | `flows/sap_idoc_to_sf.vjs`   | IDoc segments → batch → `vx.sf.ingest` |
-| `connectors/sf_ingest.vjs`   | `exec-sink` — `vejas-salesforce ingest` Bulk-inserts the batch |
+| `connectors/sf_ingest.vjs`   | `exec-sink` — `vejas-salesforce ingest` Bulk-upserts the batch |
 
 The two connector binaries (`vejas-sap-rfc`, `vejas-salesforce`) live in
 `connectors/sap-rfc/` and `connectors/salesforce/`. See ADR-0014 and

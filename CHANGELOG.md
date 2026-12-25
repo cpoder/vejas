@@ -319,6 +319,18 @@ the demo, of the book and of the e2e suites give the results they gave.
   bus has. A request carries `Vejas-Expires`, and `exec-rpc` does not run one
   whose caller stopped waiting; a caller whose time passed reads that the
   request may still be done.
+- **Breaking: a row exported by the Salesforce connector has typed values**:
+  `row.IsActive == "true"` becomes `row.IsActive`. A boolean is true or false, a
+  number a number, an empty cell null, as the object's describe says.
+- **The Salesforce connector gives back the rows that the org refuses, and asks
+  again what failed.** A batch that is partly refused is a dead letter of the
+  refused rows alone, each with its reason, and a replay sends only those.
+  Requests that fail on the network, or with 408, 429 or 5xx, are made again,
+  and a job is aborted after `SF_JOB_TIMEOUT_SECS`. It ends with 65, 75 or 77
+  where those fit. In an `update` or an `upsert` a null now sets the field to
+  null. **Breaking**: `SF_OPERATION` is required, a setting that cannot be read
+  is refused, and so is a body that is not rows. The recipes now export by
+  `exec-source`. See the book, "Salesforce".
 - **Breaking: `exec-sink` ends a command after `TIMEOUT_MS`**, 5 minutes by
   default. Past it, the command's whole process group is killed and the
   message is answered an error. Give a command that takes longer a higher
