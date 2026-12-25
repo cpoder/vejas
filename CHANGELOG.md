@@ -1397,6 +1397,18 @@ the demo, of the book and of the e2e suites give the results they gave.
   stop while it holds publishes `stopped`. In `vejas-connector`, a bus of
   its own (`bus::connect_own`) closes its connection once nothing holds it,
   so a source that connects again keeps one connection.
+- **The masks know every secret of the workspace before the runtime shows
+  anything.** Each reference a file or a running version names is read at the
+  start and after a reload, waited for 2 s at most. Until each has had an
+  answer (a value, or that there is none), `/dlq`, `/events`, `/traces`, time
+  travel, a preview, a replayed literal, the canary, "save as a test" and
+  their MCP tools answer `503`: a store that refuses a path keeps them so
+  until it is allowed or the reference removed. The runtime's tokens,
+  `VAULT_TOKEN`, the bus's password and the exporter's key are masked too. A
+  trace is masked again as it is read. A dead letter keeps in `masked` the
+  places of its payload that held a secret, and is cut there when shown, after
+  a rotation too. A text with `%XX` and another kind of escape is also read
+  without its `%XX`.
 - **The masks take a short word or number out where it stands alone.** A
   value the store handed out that is fewer than 12 characters of letters of
   one case (a capital first or not) or of digits alone, such as `user` or

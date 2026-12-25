@@ -33,6 +33,31 @@ waits for it after that first read. Vault gets one request for each path,
 whatever the number of keys and of runs. A secrets file that changes is read
 at the next `secret()`. A set from the panel is in the table at once.
 
+**Every secret of the workspace is read before anything is shown.** At the
+start, before a unit runs and before the HTTP server listens, and again after
+a reload for what is new, the runtime reads each reference that a file or a
+promoted version names, so that its masks know the values. It waits two
+seconds at most: a store that has not answered by then holds no unit back,
+and each reads what it needs. Until every reference has had an answer, a value
+or that there is none, what shows the content of messages says so in its
+place: `/dlq`, `/events`, `/traces`, `/traces/{id}`, time travel, a preview, a
+replayed literal, the canary, "save as a test" and the MCP tools that do the
+same answer `503` with `the secret store has not answered yet (…): messages
+are shown once it has`. `/topology`, `/healthz`, `/metrics`, `/secrets` and the
+pages of code answer as usual. A refusal (a 403 on a path the token may not
+read) is no answer: give the token that path, or remove the reference.
+
+The runtime's own credentials are masked too: `VEJAS_TOKEN`, the approval
+token, the agent's, `VAULT_TOKEN`, the password or token in `NATS_URL`, and
+the key the OTLP exporter sends in a header.
+
+**A value that was rotated away** is known to no process once the runtime
+restarts. A dead letter remembers where its payload held a secret, and is cut
+there whenever it is shown (see [DLQ](../guides/dlq-replay.md)). A message of
+the stream itself carries no such mark: a value rotated away can be read in
+older messages, by a time travel after a restart, until the stream drops
+them.
+
 **A value that changes in the store is used within 30 seconds**, or at once
 when a system refuses a credential: on a 401, 403 or 407 the store is read
 again, at most once every 5 seconds, and no request waits for it. A flow reads
