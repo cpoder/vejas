@@ -53,7 +53,7 @@ jetstream {
 }
 ```
 
-[NATS's documentation](https://docs.nats.io/running-a-nats-service/configuration#jetstream)
+[NATS's documentation](https://docs.nats.io/running-a-nats-service/configuration#jetstream-server-settings)
 puts one server at a few hundred messages a second then. A shorter interval,
 `"10s"`, is between the two.
 
