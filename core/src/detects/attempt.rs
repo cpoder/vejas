@@ -185,8 +185,12 @@ pub(super) fn attempt(handle: &Arc<Handle>, root: &Path, settings: &Settings, gu
         store: &store,
         reader_waits: &reader_waits,
     };
-    let from = restore(&unit, heads, &mut program, &mut losses, guard)?;
-    let Some(begun) = begin(&unit, &from, &program, &mut losses, guard)? else {
+    let mut from = restore(&unit, heads, &mut program, &mut losses, guard)?;
+    let placed = placed(&unit, &mut from, &mut losses, guard)?;
+    if let Some(ended) = rebuild(&unit, &mut from, &placed.place, &mut program, &mut losses)? {
+        return Ok(ended);
+    }
+    let Some(begun) = begin(&unit, &from, placed, &program, guard)? else {
         return Ok(Ended::LeaseLost);
     };
     let _reading = read(&unit, &begun, tx, &attempt_stop, &gone)?;

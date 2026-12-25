@@ -40,6 +40,10 @@ impl Now {
         let state = stream_now(js, stream)?.ok_or_else(|| format!("there is no bus stream {stream}"))?;
         Ok(Now { state, connection })
     }
+
+    pub(super) fn state(self) -> bus::StreamState {
+        self.state
+    }
 }
 
 /// What a start found of the unit as it was.
@@ -55,11 +59,14 @@ pub(super) struct Restored {
     pub(super) none: bool,
     /// The engine holds its state.
     pub(super) restored: bool,
+    /// What it held and the engine does not hold: read again from the stream,
+    /// or dropped (`rebuild`).
+    pub(super) lost: Option<Lost>,
     pub(super) timers_clock: Option<varpulis_engine::DateTime<varpulis_engine::Utc>>,
 }
 
-/// Restore the unit's snapshot into its engine, or say what is dropped, and
-/// start its timers.
+/// Restore the unit's snapshot into its engine, or say what is lost or
+/// dropped, and start its timers.
 pub(super) fn restore(
     unit: &Attempt,
     mut heads: Vec<connectors::Head>,
@@ -72,6 +79,7 @@ pub(super) fn restore(
     let version: &str = version;
     let mut stand: Option<Stand> = None;
     let mut restored = false;
+    let mut lost: Option<Lost> = None;
     let mut snapshot_stream: Option<i64> = None;
     // The timers' clock: never earlier than this, or they stall (see
     // `ClockWatch`). Read off the snapshot restored, else the start.
@@ -94,7 +102,7 @@ pub(super) fn restore(
             Some(Choice::After(head)) => (head.clone(), false),
         };
         let read = connectors::snapshot_get(&store.objects, &head.object);
-        if matches!(read, Err(bus::Unread::Gone { .. })) && !head.gone {
+        if matches!(&read, Err(unread) if unread.for_good()) && !head.gone {
             // another one can stand at the same place, with its bytes
             for listed in heads.iter_mut().filter(|listed| listed.object == head.object) {
                 listed.gone = true;
@@ -116,52 +124,62 @@ pub(super) fn restore(
         match read {
             Ok(None) => return Err(format!("its snapshot {} is gone since it was listed: the start tries again", head.object)),
             Err(bus::Unread::Failed(e)) => return Err(format!("its snapshot {} cannot be read: {e}", head.object)),
-            Err(gone) => {
-                eprintln!(
-                    "[vejas] {}: its snapshot {} (stream seq {}): {gone}: dropped, the unit starts after it \
-                     without what it held",
-                    handle.spec.name, head.object, head.at.seq
-                );
-                losses.reset(&handle.spec.name, 1, &js, &subj_root);
+            Err(unread) => {
+                let why = format!("its snapshot {} (stream seq {}): {unread}", head.object, head.at.seq);
+                if ours {
+                    lost = Some(Lost { why, streams: 1, taken_at: Some(head.taken_at) });
+                } else {
+                    eprintln!("[vejas] {}: {why}: dropped, the unit starts after it without what it held", handle.spec.name);
+                    losses.reset(&handle.spec.name, 1, js, subj_root);
+                }
             }
-            Ok(Some(snap)) if ours && !guard.drops(&SnapshotMark::of(&snap)) => {
-                guard.restoring = Some(SnapshotMark::of(&snap));
-                #[cfg(feature = "test-faults")]
-                faults::restore(&handle.spec.name);
-                let back = program.restore(&snap.state);
-                guard.restoring = None;
-                back.map_err(|e| format!("restore snapshot: {e}"))?;
-                eprintln!(
-                    "[vejas] {}: restored its snapshot ({} bytes, stream seq {}, taken {}s ago)",
-                    handle.spec.name,
-                    snap.state.len(),
-                    snap.seq,
-                    now_secs().saturating_sub(snap.taken_at)
-                );
-                restored = true;
-                guard.snapshot_at(snap.seq);
-                if timed {
-                    timers_clock = timer_clock_of(&snap.state);
+            Ok(Some(snap)) if ours => {
+                let mark = SnapshotMark::of(&snap);
+                let back = if guard.drops(&mark) {
+                    Err("the engine panicked on it twice".to_string())
+                } else {
+                    guard.restoring = Some(mark);
+                    #[cfg(feature = "test-faults")]
+                    faults::restore(&handle.spec.name);
+                    let back = program.restore(&snap.state);
+                    guard.restoring = None;
+                    back.map_err(|e| format!("the engine refuses it: {e}"))
+                };
+                match back {
+                    Ok(()) => {
+                        eprintln!(
+                            "[vejas] {}: restored its snapshot ({} bytes, stream seq {}, taken {}s ago)",
+                            handle.spec.name,
+                            snap.state.len(),
+                            snap.seq,
+                            now_secs().saturating_sub(snap.taken_at)
+                        );
+                        restored = true;
+                        guard.snapshot_at(snap.seq);
+                        if timed {
+                            timers_clock = timer_clock_of(&snap.state);
+                        }
+                    }
+                    Err(e) => {
+                        lost = Some(Lost {
+                            why: format!("its snapshot (stream seq {}): {e}", snap.seq),
+                            // a program of timers alone loses their schedules
+                            streams: reset_streams(&snap.state, program).max(1),
+                            taken_at: Some(snap.taken_at),
+                        });
+                    }
                 }
             }
             Ok(Some(snap)) => {
                 // What that program held is dropped: never in silence.
-                let streams = reset_streams(&snap.state, &program);
-                if *snap.version == *version {
-                    eprintln!(
-                        "[vejas] {}: its snapshot (stream seq {}) panicked twice as it was restored: dropped, \
-                         {streams} stream(s) start again without what they held",
-                        handle.spec.name, snap.seq
-                    );
-                } else {
-                    eprintln!(
-                        "[vejas] {}: its snapshot is of another version of the program ({} ≠ {}): ignored, \
-                         {streams} stream(s) start again without what they held",
-                        handle.spec.name, snap.version, version
-                    );
-                }
+                let streams = reset_streams(&snap.state, program);
+                eprintln!(
+                    "[vejas] {}: its snapshot is of another version of the program ({} ≠ {}): ignored, \
+                     {streams} stream(s) start again without what they held",
+                    handle.spec.name, snap.version, version
+                );
                 if streams > 0 {
-                    losses.reset(&handle.spec.name, streams, &js, &subj_root);
+                    losses.reset(&handle.spec.name, streams, js, subj_root);
                 }
             }
         }
@@ -179,7 +197,7 @@ pub(super) fn restore(
     if !consumes {
         stand = None;
     }
-    Ok(Restored { now, stand, snapshot_stream, none, restored, timers_clock })
+    Ok(Restored { now, stand, snapshot_stream, none, restored, lost, timers_clock })
 }
 
 /// Where a unit with state stands on the bus stream as it is now, and what
@@ -196,6 +214,8 @@ pub(super) struct Place {
     pub(super) stream_end: u64,
     /// The connection it was read on (`bus::JetStream::connections`).
     pub(super) connection: u64,
+    /// It is the stream that the unit read up to there ([`Ground::Same`]).
+    pub(super) same: bool,
 }
 
 /// When the stream stored the message the unit stands at, as it holds it
@@ -214,15 +234,15 @@ fn not_looked_up(message: &str, stream: &str, e: &str) -> String {
 
 /// The message that comes next to the unit after `after`, as the stream holds
 /// it, whether a delivery can bring it or not.
-struct Next {
-    mark: MessageMark,
+pub(super) struct Next {
+    pub(super) mark: MessageMark,
     subject: String,
     payload: Vec<u8>,
     /// Why no delivery brings it (`bus::unreadable_headers`).
     unreadable: Option<String>,
 }
 
-fn next_message(js: &bus::JetStream, stream: &str, filters: &[String], after: u64) -> Result<Option<Next>, String> {
+pub(super) fn next_message(js: &bus::JetStream, stream: &str, filters: &[String], after: u64) -> Result<Option<Next>, String> {
     let mut next: Option<bus::HeldMessage> = None;
     for subject in filters {
         let held = js
@@ -301,7 +321,7 @@ fn pass_unreadable(unit: &Attempt, consumer: &str, stand: &mut Stand, guard: &mu
 /// more is said, and counted.
 fn place(
     unit: &Attempt,
-    from: &Restored,
+    from: &mut Restored,
     Now { state: now, connection }: Now,
     theirs: &[UnitConsumer],
     consumer: &str,
@@ -316,18 +336,19 @@ fn place(
     // it is further than the snapshot: a holder that lost its lease leaves its
     // consumer to tell it, and what was read before it is not read again.
     let floor = got_to(theirs, unit.filters).filter(|&floor| floor > 0 && !from.restored);
-    // What a version with state acked is in its snapshot, and there is none.
-    if let (true, Some(acked)) = (from.none, theirs.iter().filter(|c| c.held).map(|c| c.floor).max()) {
-        eprintln!(
-            "[vejas] {name}: it read {stream} up to seq {acked}, and {} holds no snapshot of it: what it held is gone, \
-             and it starts after that without it",
-            vejas_connector::names::here().detect_state
-        );
-        losses.reset(name, 1, js, subj_root);
+    // What a version with state read is in its snapshot, and there is none. A
+    // durable that does not say whose it was, as those of v0.8.0, can be of a
+    // version without state, which held nothing.
+    let with_state = theirs.iter().any(|c| !durable::is_of_subject(unit.durable, &c.name));
+    if let (true, true, Some(floor)) = (from.none, with_state, floor) {
+        let store = &vejas_connector::names::here().detect_state;
+        let why = format!("it read {stream} up to seq {floor}, and {store} holds no snapshot of it");
+        from.lost = Some(Lost { why, streams: u64::from(theirs.iter().any(|c| c.held)), taken_at: None });
     }
     let (stand, created, read_to) = begins(from.stand, from.snapshot_stream, floor, &now);
     let found = stored_at(js, stream, stand.seq)?;
-    let stand = match ground(&stand, created, &now, found) {
+    let ground = ground(&stand, created, &now, found);
+    let stand = match ground {
         Ground::Same => {
             let went = aged_out(read_to, now.first_seq);
             let last = now.first_seq.saturating_sub(1);
@@ -394,6 +415,7 @@ fn place(
         stream_first: now.first_seq,
         stream_end: now.last_seq,
         connection,
+        same: ground == Ground::Same,
     })
 }
 
@@ -428,6 +450,30 @@ pub(super) struct Begun {
     pub(super) owes: bool,
 }
 
+/// Where a unit begins, before it makes or deletes anything on the bus.
+pub(super) struct Placed {
+    pub(super) place: Place,
+    /// The consumer of the unit, or its durable.
+    consumer: String,
+    /// Those it read, of any holding and version ([`readers`]).
+    theirs: Vec<UnitConsumer>,
+}
+
+/// Find where the unit begins, and what it held there that nothing gives back
+/// but the stream.
+pub(super) fn placed(unit: &Attempt, from: &mut Restored, losses: &mut LossWatch, guard: &mut PanicGuard) -> Result<Placed, String> {
+    let consumer = match unit.holding {
+        Some(holding) => holding_consumer(unit.durable, holding),
+        None => unit.durable.clone(),
+    };
+    let theirs = readers(unit)?;
+    let place = match from.now {
+        Some(now) => place(unit, from, now, &theirs, &consumer, losses, guard)?,
+        None => Place::default(),
+    };
+    Ok(Placed { place, consumer, theirs })
+}
+
 /// Make the consumer of a unit with state where its engine stands and delete
 /// the others it read, or bind a unit without state to those that read its
 /// subjects, and take a first snapshot when it restored none. None: its lease was
@@ -435,8 +481,8 @@ pub(super) struct Begun {
 pub(super) fn begin(
     unit: &Attempt,
     from: &Restored,
+    Placed { mut place, mut consumer, theirs }: Placed,
     program: &varpulis_engine::Program,
-    losses: &mut LossWatch,
     guard: &mut PanicGuard,
 ) -> Result<Option<Begun>, String> {
     let Attempt { handle, js, stream, version, filters, durable, consumes, stateful, lease, holding, store, .. } = *unit;
@@ -455,15 +501,6 @@ pub(super) fn begin(
     // is gone: never on this one, whose messages it would take from
     // this holder. Without a lease it is the durable, as before
     // leases.
-    let mut consumer = match &holding {
-        Some(holding) => holding_consumer(&durable, holding),
-        None => durable.clone(),
-    };
-    let theirs = readers(unit)?;
-    let mut place = match from.now {
-        Some(now) => place(unit, from, now, &theirs, &consumer, losses, guard)?,
-        None => Place::default(),
-    };
     if from.now.is_some() && guard.looks {
         pass_unreadable(unit, &consumer, &mut place.stand, guard)?;
     }

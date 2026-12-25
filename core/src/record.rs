@@ -4262,8 +4262,8 @@ pub fn read(js: &bus::JetStream, trace_id: &str, most: Most) -> Result<Trace, St
         let sub = js.pull_ephemeral(
             name,
             &bus::EphemeralConfig {
-                filter: &filter,
-                start_seq: Some(1),
+                filters: &[&filter],
+                start: bus::Start::Seq(1),
                 inactive_threshold: Duration::from_secs(30),
             },
         )?;
@@ -4331,8 +4331,8 @@ pub fn search(js: &bus::JetStream, needle: &str, limit: usize, window: u64) -> R
         let sub = js.pull_ephemeral(
             name,
             &bus::EphemeralConfig {
-                filter: &filter,
-                start_seq: Some(start),
+                filters: &[&filter],
+                start: bus::Start::Seq(start),
                 inactive_threshold: Duration::from_secs(30),
             },
         )?;

@@ -50,6 +50,9 @@ jobs:
       - name: The last records of a subject are found however many of others came after them, against a real server (ADR-0018)
         run: cargo test --manifest-path sdk/Cargo.toml the_last_records -- --ignored
 
+      - name: What a stream held is read again, each message once, through lost connections, against a real server
+        run: cargo test --manifest-path sdk/Cargo.toml a_read_of_the_past -- --ignored
+
       - name: A bus of its own closes its connection once nothing holds it, against a real server
         run: cargo test --manifest-path sdk/Cargo.toml closes_its_connection -- --ignored
 
@@ -140,6 +143,9 @@ jobs:
 
       - name: An event too large to be kept is read on the stream
         run: "cargo test --manifest-path core/Cargo.toml events::tests -- --ignored"
+
+      - name: What a unit whose state is lost reads again of its stream, against a real server
+        run: "cargo test --manifest-path core/Cargo.toml rebuild::tests -- --ignored"
 
       - name: The vendored tiny_http's own tests (third_party/tiny_http/README.md)
         run: cargo test --lib --manifest-path third_party/tiny_http/Cargo.toml

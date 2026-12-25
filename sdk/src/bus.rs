@@ -1825,8 +1825,10 @@ pub struct Puller {
     owned: Option<(String, String)>,
     js: JetStream,
     /// Of a consumer made by [`JetStream::pull_ephemeral`]: how many messages
-    /// of its filter the stream held from its start as it was made.
+    /// of its filters the stream held from its start as it was made, and the
+    /// sequence it starts at.
     pending: u64,
+    starts_at: u64,
 }
 
 /// A pull request, as its puller knows it.
@@ -1856,6 +1858,11 @@ impl Asked {
 impl Puller {
     pub fn pending(&self) -> u64 {
         self.pending
+    }
+
+    /// The sequence that an ephemeral consumer started at.
+    pub fn starts_at(&self) -> u64 {
+        self.starts_at
     }
 
     /// Whether the server has answered a pull, with a message or with none.
@@ -2311,10 +2318,22 @@ pub struct KvSize {
 /// A consumer that is not kept: named by the server, deleted with its `Puller`,
 /// reaped by the server if the process dies first.
 pub struct EphemeralConfig<'a> {
-    pub filter: &'a str,
-    /// Start at this stream sequence; `None` follows the tail.
-    pub start_seq: Option<u64>,
+    /// The subjects it reads, in the stream's order.
+    pub filters: &'a [&'a str],
+    pub start: Start,
     pub inactive_threshold: Duration,
+}
+
+/// Where a consumer that is not kept begins.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Start {
+    /// After what the stream holds: it follows the tail.
+    Tail,
+    /// At this sequence.
+    Seq(u64),
+    /// At the first message stored at this time or after it, in nanoseconds
+    /// since 1970.
+    Stored(i64),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -2948,9 +2967,7 @@ impl JetStream {
     /// a consumer that starts at that time, made for the question under the
     /// name `consumer` and deleted.
     pub fn last_stored_by(&self, stream: &str, consumer: &str, nanos: i64) -> Result<u64, String> {
-        let since = nanos.saturating_add(1);
-        let secs = u64::try_from(since / 1_000_000_000).unwrap_or(0);
-        let start = format!("{}.{:09}Z", crate::clock::iso8601_utc(secs).trim_end_matches('Z'), since.rem_euclid(1_000_000_000));
+        let start = start_time(nanos.saturating_add(1));
         let config = json!({
             "durable_name": consumer,
             "ack_policy": "explicit",
@@ -3104,17 +3121,7 @@ impl JetStream {
                 body.into(),
             )
             .map_err(|e| format!("consumer {durable}: {e}"))?;
-        let mut kept = filters_of(&reply["config"]);
-        let mut asked = filters.to_vec();
-        kept.sort();
-        asked.sort();
-        if kept != asked {
-            return Err(format!(
-                "consumer {durable}: the server kept the filters {kept:?}, not {asked:?} \
-                 (several `.from()` subjects need NATS 2.10 or newer)"
-            ));
-        }
-        Ok(())
+        keeps_filters(&format!("consumer {durable}"), &reply, filters.to_vec())
     }
 
     /// What the server says of a consumer: its config, the messages it has
@@ -3274,22 +3281,34 @@ impl JetStream {
         let mut consumer = json!({
             "deliver_policy": "new",
             "ack_policy": "none",
-            "filter_subject": config.filter,
             "replay_policy": "instant",
             "inactive_threshold": config.inactive_threshold.as_nanos() as u64,
         });
-        if let Some(seq) = config.start_seq {
-            consumer["deliver_policy"] = Value::from("by_start_sequence");
-            consumer["opt_start_seq"] = Value::from(seq);
+        match config.start {
+            Start::Tail => {}
+            Start::Seq(seq) => {
+                consumer["deliver_policy"] = Value::from("by_start_sequence");
+                consumer["opt_start_seq"] = Value::from(seq);
+            }
+            Start::Stored(nanos) => {
+                consumer["deliver_policy"] = Value::from("by_start_time");
+                consumer["opt_start_time"] = Value::from(start_time(nanos));
+            }
+        }
+        match config.filters {
+            [one] => consumer["filter_subject"] = Value::from(*one),
+            many => consumer["filter_subjects"] = Value::from(many.to_vec()),
         }
         let body = json!({ "stream_name": stream, "config": consumer }).to_string();
         let info = self.api(format!("CONSUMER.CREATE.{stream}"), body.into())?;
+        keeps_filters("a consumer", &info, config.filters.iter().map(|filter| filter.to_string()).collect())?;
         let name = info["name"]
             .as_str()
             .ok_or("the server named no consumer")?
             .to_string();
         let mut puller = self.puller(stream, &name, Some((stream.to_string(), name.clone())))?;
         puller.pending = info["num_pending"].as_u64().unwrap_or(0);
+        puller.starts_at = info["delivered"]["stream_seq"].as_u64().unwrap_or(0) + 1;
         Ok(puller)
     }
 
@@ -3317,6 +3336,7 @@ impl JetStream {
             link: shared.link.clone(),
             owned,
             pending: 0,
+            starts_at: 0,
             js: self.clone(),
         })
     }
@@ -3502,6 +3522,28 @@ fn unlimited(n: i64) -> i64 {
     } else {
         n
     }
+}
+
+/// The consumer the server just made reads the subjects `asked`: a server
+/// before 2.10 leaves several aside, and its consumer reads the whole stream.
+fn keeps_filters(consumer: &str, made: &Value, mut asked: Vec<String>) -> Result<(), String> {
+    let mut kept = filters_of(&made["config"]);
+    kept.sort();
+    asked.sort();
+    if kept == asked {
+        return Ok(());
+    }
+    Err(format!(
+        "{consumer}: the server kept the filters {kept:?}, not {asked:?} (several `.from()` subjects need NATS 2.10 or newer)"
+    ))
+}
+
+/// A time as a consumer that starts at it takes it, from nanoseconds since
+/// 1970: one before 1970 is 1970, which no stream is older than.
+fn start_time(nanos: i64) -> String {
+    let nanos = u64::try_from(nanos).unwrap_or(0);
+    let secs = crate::clock::iso8601_utc(nanos / 1_000_000_000);
+    format!("{}.{:09}Z", secs.trim_end_matches('Z'), nanos % 1_000_000_000)
 }
 
 /// The subject filters of a consumer's config, however it holds them.
@@ -4018,14 +4060,25 @@ pub enum Unread {
     /// The bucket describes the object in `chunks` parts and holds `held` of
     /// them: its bytes are gone, and no later read gives them.
     Gone { held: u64, chunks: u64 },
+    /// The bucket gives bytes that are not those that were stored, or that
+    /// their reader takes for nothing it stores: no later read gives others.
+    Damaged(String),
     /// The bus did not answer, or answered with an error.
     Failed(String),
+}
+
+impl Unread {
+    /// No later read gives the bytes.
+    pub fn for_good(&self) -> bool {
+        !matches!(self, Unread::Failed(_))
+    }
 }
 
 impl std::fmt::Display for Unread {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Unread::Gone { held, chunks } => write!(f, "its bytes are gone: the bucket holds {held} of its {chunks} parts"),
+            Unread::Damaged(why) => write!(f, "its bytes are damaged: {why}"),
             Unread::Failed(why) => write!(f, "{why}"),
         }
     }
@@ -4088,7 +4141,8 @@ impl Objects {
     /// The object's bytes, or `None` if there is no such object. An object
     /// whose bytes are gone is told from a bus that does not answer: the
     /// description says in how many parts they are, and the stream how many
-    /// of them it holds.
+    /// of them it holds. So is one whose bytes have another digest than the
+    /// one described.
     pub fn get(&self, name: &str) -> Result<Option<Vec<u8>>, Unread> {
         use object_store::GetErrorKind;
         use tokio::io::AsyncReadExt;
@@ -4105,21 +4159,26 @@ impl Objects {
             .map_err(failed)?;
         let held = stream["state"]["subjects"][&subject].as_u64().unwrap_or(0);
         let chunks = object.info.chunks as u64;
+        // unless it was stored again since it was described: its bytes are others
+        let nuid = object.info.nuid.clone();
+        let for_good = |unread: Unread| match wait(self.store.info(name)) {
+            Ok(now) if now.nuid == nuid => unread,
+            Ok(_) => failed("it was stored again as it was read".into()),
+            Err(e) => failed(e.to_string()),
+        };
         if held < chunks {
-            // stored again since it was described: its bytes are others
-            let now = wait(self.store.info(name)).map_err(|e| failed(e.to_string()))?;
-            return Err(if now.nuid == object.info.nuid {
-                Unread::Gone { held, chunks }
-            } else {
-                failed("it was stored again as it was read".into())
-            });
+            return Err(for_good(Unread::Gone { held, chunks }));
         }
-        wait(async {
-            let mut bytes = Vec::with_capacity(object.info.size);
-            while in_time(object.read_buf(&mut bytes)).await?.map_err(|e| e.to_string())? > 0 {}
-            Ok(Some(bytes))
-        })
-        .map_err(failed)
+        let mut bytes = Vec::with_capacity(object.info.size);
+        loop {
+            match wait(in_time(object.read_buf(&mut bytes))).map_err(failed)? {
+                Ok(0) => return Ok(Some(bytes)),
+                Ok(_) => {}
+                // the client's word for a digest that is not the one described
+                Err(e) if e.kind() == std::io::ErrorKind::InvalidData => return Err(for_good(Unread::Damaged(e.to_string()))),
+                Err(e) => return Err(failed(e.to_string())),
+            }
+        }
     }
 }
 
@@ -5806,6 +5865,13 @@ pub(crate) mod live {
         assert_eq!(store.get("detect:seq"), Err(Unread::Gone { held: 0, chunks }));
         assert!(asked.elapsed() < NO_PROGRESS, "known at once");
         assert_eq!(store.list().unwrap().len(), 2, "it is still described");
+        // one byte that is another one, in the only part of another
+        store.put("detect:none", b"as it was stored").unwrap();
+        let part = store.chunks_of(&wait(store.store.info("detect:none")).unwrap());
+        store.purge(&part).unwrap();
+        js.publish(&part, b"as it was stared").unwrap();
+        let read = store.get("detect:none").unwrap_err();
+        assert!(matches!(read, Unread::Damaged(_)) && read.for_good(), "{read}");
         store.delete("detect:seq").unwrap();
         assert_eq!(store.get("detect:seq"), Ok(None));
         assert_eq!(store.list().unwrap().len(), 1);

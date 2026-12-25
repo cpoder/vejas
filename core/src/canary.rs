@@ -409,8 +409,8 @@ pub(crate) fn canary_start(root: &Path, file: &str, candidate_src: &str) -> Resu
         let stream = vejas_connector::names::here().stream.clone();
         // Only the live tail, and never acked: read-only.
         let cfg = bus::EphemeralConfig {
-            filter: &subject,
-            start_seq: None,
+            filters: &[&subject],
+            start: bus::Start::Tail,
             inactive_threshold: Duration::from_secs(30),
         };
         let sub = match js.pull_ephemeral(&stream, &cfg) {

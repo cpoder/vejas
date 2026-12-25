@@ -128,9 +128,9 @@ pub fn hydrate_recent_with<T>(
     let mut back = Back::new(n as u64, state.first_seq, state.last_seq);
     let mut start = back.start();
     // auto-reap the ephemeral consumer shortly after we stop pulling
-    let past = Past { js, stream, subject, kept: Duration::from_secs(30) };
+    let past = Past { js, stream, filters: &[subject], kept: Duration::from_secs(30), goes_on: &|| true, behind: &Ok };
     let sub = loop {
-        let sub = past.from(start)?;
+        let sub = past.from(bus::Start::Seq(start))?;
         match back.next(start, sub.pending()) {
             Some(other) => start = other,
             None => break sub,
@@ -155,27 +155,43 @@ pub fn hydrate_recent_with<T>(
     Ok(ring.into_iter().collect())
 }
 
-/// What a stream holds of a subject, read beside its flows: each consumer is
-/// ephemeral and takes no acks, so nothing is redelivered to a flow and
-/// nothing is consumed off the stream.
-struct Past<'a> {
-    js: &'a bus::JetStream,
-    stream: &'a str,
-    subject: &'a str,
+/// What a stream holds of some subjects, read beside the units that follow
+/// them: each consumer is ephemeral and takes no acks, so nothing is
+/// redelivered to a unit and nothing is consumed off the stream.
+pub struct Past<'a> {
+    pub js: &'a bus::JetStream,
+    pub stream: &'a str,
+    pub filters: &'a [&'a str],
     /// How long the server keeps a consumer that is not read.
-    kept: Duration,
+    pub kept: Duration,
+    /// Whether the read goes on: asked at each round, and before each try.
+    pub goes_on: &'a dyn Fn() -> bool,
+    /// Where a read goes on from when a message did not come: from its
+    /// sequence, or behind it when no delivery brings it.
+    pub behind: &'a dyn Fn(u64) -> Result<u64, String>,
 }
 
 impl Past<'_> {
     /// How often in a row a read starts again with nothing read in between.
     const AGAIN: u32 = 8;
 
-    /// A consumer that reads it from the sequence `start`.
-    fn from(&self, start: u64) -> Result<bus::Puller, String> {
-        self.js.pull_ephemeral(
-            self.stream,
-            &bus::EphemeralConfig { filter: self.subject, start_seq: Some(start), inactive_threshold: self.kept },
-        )
+    /// A consumer that reads it from `start` on.
+    fn from(&self, start: bus::Start) -> Result<bus::Puller, String> {
+        self.js.pull_ephemeral(self.stream, &bus::EphemeralConfig { filters: self.filters, start, inactive_threshold: self.kept })
+    }
+
+    /// The messages from `start` up to the sequence `to`, each once and in the
+    /// order of the stream, given to `take` until it answers false or fails,
+    /// or the read does not go on.
+    pub fn up_to(
+        &self,
+        start: bus::Start,
+        to: u64,
+        mut take: impl FnMut(u64, &bus::Message) -> Result<bool, String>,
+    ) -> Result<(), String> {
+        let sub = self.from(start)?;
+        let first = sub.starts_at();
+        self.read(sub, first, bus::PULL_BATCH, |seq, m| Ok(seq <= to && take(seq, m)? && seq < to))
     }
 
     /// The messages of `sub`, made by [`Past::from`] `next`, given to `take`
@@ -186,7 +202,7 @@ impl Past<'_> {
     /// The server sends each once. What a connection that closes had on the
     /// way does not come again: the read then starts again behind the last
     /// message taken, on another consumer. It ends with an error, never with
-    /// fewer messages than there are.
+    /// fewer messages than there are, but when it does not go on.
     fn read(
         &self,
         mut sub: bus::Puller,
@@ -198,7 +214,7 @@ impl Past<'_> {
         loop {
             let (mut left, mut number) = (sub.pending(), 0);
             let mut why = "it sent nothing more".to_string();
-            'given: while left > 0 {
+            'given: while left > 0 && (self.goes_on)() {
                 let round = match sub.round_of(left.min(batch as u64) as usize) {
                     Ok(round) => round,
                     Err(e) => {
@@ -229,12 +245,19 @@ impl Past<'_> {
             // The rest did not come: the stream let go of it meanwhile, and a
             // consumer from there has none, or it was lost.
             sub = loop {
+                if !(self.goes_on)() {
+                    return Ok(());
+                }
                 tries += 1;
                 if tries > Self::AGAIN {
-                    let (stream, subject) = (self.stream, self.subject);
-                    return Err(format!("the bus did not give every message of {subject}, from seq {next} of the stream {stream}: {why}"));
+                    let (stream, subjects) = (self.stream, self.filters.join(", "));
+                    return Err(format!("the bus did not give every message of {subjects}, from seq {next} of the stream {stream}: {why}"));
                 }
-                match self.from(next) {
+                let again = (self.behind)(next).and_then(|from| {
+                    next = from;
+                    self.from(bus::Start::Seq(next))
+                });
+                match again {
                     Ok(sub) => break sub,
                     Err(e) => why = e,
                 }
@@ -257,8 +280,8 @@ pub fn read_each(
 ) -> Result<(), String> {
     let (Some(&first), Some(&last)) = (seqs.first(), seqs.last()) else { return Ok(()) };
     // each message may be run for a while before the next is asked for
-    let past = Past { js, stream, subject, kept: Duration::from_secs(300) };
-    past.read(past.from(first)?, first, 8, |seq, m| {
+    let past = Past { js, stream, filters: &[subject], kept: Duration::from_secs(300), goes_on: &|| true, behind: &Ok };
+    past.read(past.from(bus::Start::Seq(first))?, first, 8, |seq, m| {
         if seq > last {
             return Ok(false);
         }
@@ -525,6 +548,61 @@ mod tests {
         let js = bus::connect_own(&bus::live::slow(server.port(), late)).unwrap().jetstream();
         let held = hydrate_recent(&js, "SLOW", "t.in", 3).unwrap();
         assert_eq!(held.iter().map(|(seq, _, _)| *seq).collect::<Vec<_>>(), [1, 2, 3]);
+    }
+
+    // Several subjects, from a time up to a sequence, through connections that
+    // close: each message once, in the stream's order, and nothing past the
+    // end. One that no delivery brings is passed, where the reader says so.
+    #[test]
+    #[ignore]
+    fn a_read_of_the_past_goes_from_a_time_up_to_a_sequence() {
+        let server = bus::live::Server::start();
+        let direct = bus::connect(&server.url()).unwrap().jetstream();
+        direct.add_stream(&bus::StreamConfig { name: "SPAN".into(), subjects: vec!["t.>".into()], ..Default::default() }).unwrap();
+        let pad = "x".repeat(10_000);
+        for n in 1..=200 {
+            let subject = ["t.other", "t.a", "t.b"][n % 3];
+            direct.publish(subject, format!("{{\"n\":{n},\"pad\":\"{pad}\"}}")).unwrap();
+        }
+        let ours = |from: u64, to: u64| (from..=to).filter(|seq| seq % 3 != 0).collect::<Vec<u64>>();
+        let since = direct.message_stored("SPAN", 61).unwrap().unwrap();
+        let read = |js: &bus::JetStream, start, to, most: usize| {
+            let seen = std::cell::RefCell::new(Vec::new());
+            let goes_on = || seen.borrow().len() < most;
+            let past = Past { js, stream: "SPAN", filters: &["t.a", "t.b"], kept: Duration::from_secs(60), goes_on: &goes_on, behind: &Ok };
+            past.up_to(start, to, |seq, m| {
+                assert_eq!(serde_json::from_slice::<serde_json::Value>(&m.data).unwrap()["n"], seq);
+                seen.borrow_mut().push(seq);
+                Ok(true)
+            })
+            .unwrap();
+            seen.into_inner()
+        };
+        let cut = bus::connect_own(&cuts(server.port(), 300_000, 3)).unwrap().jetstream();
+        assert_eq!(read(&cut, bus::Start::Stored(since), 170, 1_000), ours(61, 170));
+        assert_eq!(read(&direct, bus::Start::Stored(0), 9, 1_000), ours(1, 9), "a time before all of them");
+        assert_eq!(read(&direct, bus::Start::Seq(198), 1_000, 1_000), [199, 200], "an end past the stream's");
+        assert!(read(&direct, bus::Start::Seq(171), 170, 1_000).is_empty());
+        assert_eq!(read(&direct, bus::Start::Seq(1), 200, 70).len() / bus::PULL_BATCH, 2, "a round at a time once it does not go on");
+        assert_eq!(direct.stream_state("SPAN").unwrap().consumers, 0, "each reader is gone");
+
+        let mut out = std::net::TcpStream::connect(("127.0.0.1", server.port())).unwrap();
+        let odd = b"NATS/1.0\r\nno colon\r\n\r\n";
+        let wire = [format!("CONNECT {{\"headers\":true}}\r\nHPUB t.a {0} {0}\r\n", odd.len()).as_bytes(), odd, b"\r\nPING\r\n"].concat();
+        std::io::Write::write_all(&mut out, &wire).unwrap();
+        while direct.stream_state("SPAN").unwrap().last_seq < 201 {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        direct.publish("t.b", "202").unwrap();
+        let mut seen = Vec::new();
+        let behind = |seq: u64| Ok(if seq == 201 { 202 } else { seq });
+        let past = Past { js: &direct, stream: "SPAN", filters: &["t.a", "t.b"], kept: Duration::from_secs(60), goes_on: &|| true, behind: &behind };
+        past.up_to(bus::Start::Seq(200), 202, |seq, _| {
+            seen.push(seq);
+            Ok(true)
+        })
+        .unwrap();
+        assert_eq!(seen, [200, 202]);
     }
 
     /// Where the search ends over a stream that holds the filter's messages

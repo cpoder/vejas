@@ -10,6 +10,7 @@ mod end;
 mod letters;
 mod position;
 mod reader;
+mod rebuild;
 mod silence;
 mod start;
 mod turn;
@@ -19,6 +20,7 @@ use end::*;
 use letters::*;
 use position::*;
 use reader::*;
+use rebuild::*;
 use silence::*;
 use start::*;
 use turn::*;
@@ -637,12 +639,19 @@ impl LossWatch {
         self.news(unit, said, js, subj_root);
     }
 
+    /// What the engine lost so far is counted already: it read again what the
+    /// unit had read (`detects::rebuild`).
+    fn starts_from(&mut self, program: &varpulis_engine::Program) {
+        self.last = program.losses();
+    }
+
     /// `streams` streams start again without what they held: the unit
-    /// dropped a snapshot of another version of its program, or one whose
-    /// restore panicked twice (`PanicGuard`). Or the unit found the bus
-    /// stream made again since its snapshot, counted once: it keeps its
-    /// state and reads the new stream from its first message, past what the
-    /// old one held after the snapshot.
+    /// dropped a snapshot of another version of its program, or one that its
+    /// engine does not take back and that the stream does not give back
+    /// either (`detects::rebuild`). Or the unit found the bus stream made
+    /// again since its snapshot, counted once: it keeps its state and reads
+    /// the new stream from its first message, past what the old one held
+    /// after the snapshot.
     fn reset(&mut self, unit: &str, streams: u64, js: &bus::JetStream, subj_root: &str) {
         let mut delta = metrics::Losses::default();
         delta.streams_reset = streams;

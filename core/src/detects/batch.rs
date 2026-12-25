@@ -53,13 +53,7 @@ pub(super) fn feed(
             to_ack.push(msg);
             continue;
         }
-        // The consumers read the `.from()` subjects, so one matches; those
-        // that overlap declare one type (`filters`).
-        let Some(event_type) = sources
-            .iter()
-            .find(|(topic, _)| connectors::subject_matches(topic, &msg.subject))
-            .map(|(_, event_type)| event_type.as_str())
-        else {
+        let Some(event_type) = event_type_of(sources, &msg.subject) else {
             // back to the bus, for an instance that reads it
             let _ = msg.nak_after(Duration::from_secs(1));
             return Err(format!(
@@ -76,15 +70,6 @@ pub(super) fn feed(
         let carried = hop.context();
         let observing = metrics::observing();
         let start_nanos = metrics::now_nanos();
-        // The program decodes the payload itself: its decoder
-        // interns field names and event types once per program,
-        // not once per message (21.6 → 5.4 µs an event). The
-        // time the message's headers give is weighed with the
-        // payload's own in the same pass (ADR-0044, point 4).
-        let hint = time_hint(
-            msg.header(vejas_connector::envelope::TIME),
-            msg.header(vejas_connector::envelope::TIME_SOURCE),
-        );
         // The engine panicked on this message twice, each time
         // on the state the snapshot and the replay rebuilt: it
         // is not fed a third time. A dead letter, then a
@@ -115,12 +100,7 @@ pub(super) fn feed(
         // is named after the message before it.
         let arrived = arrival(mark);
         silences.extend(at.silence_until(arrived, unit, program, outbox)?);
-        #[cfg(feature = "test-faults")]
-        faults::feed(&msg.data);
-        let fed = match not_one_event(&msg.data) {
-            Some(what) => Err(varpulis_engine::Error::Event(what)),
-            None => program.feed_json_at(event_type, &msg.data, hint, arrived),
-        };
+        let fed = give(program, event_type, &msg, arrived);
         guard.message.put_down();
         if panics > 0 {
             guard.passed(mark);
@@ -163,6 +143,37 @@ pub(super) fn feed(
     }
     settle(unit, alerted, silences, to_ack, round_t0, outbox)?;
     Ok(None)
+}
+
+/// The type of what comes on `subject`. The consumers read the `.from()`
+/// subjects, so one matches; those that overlap declare one type (`filters`).
+pub(super) fn event_type_of<'a>(sources: &'a [(String, String)], subject: &str) -> Option<&'a str> {
+    sources.iter().find(|(topic, _)| connectors::subject_matches(topic, subject)).map(|(_, event_type)| event_type.as_str())
+}
+
+/// Give the engine a message that came at `arrived`, as it comes and as a
+/// rebuild reads it again (`rebuild`).
+///
+/// The program decodes the payload itself: its decoder interns field names
+/// and event types once per program, not once per message (21.6 → 5.4 µs an
+/// event). The time the message's headers give is weighed with the payload's
+/// own in the same pass (ADR-0044, point 4).
+pub(super) fn give(
+    program: &mut varpulis_engine::Program,
+    event_type: &str,
+    msg: &bus::Message,
+    arrived: varpulis_engine::DateTime<varpulis_engine::Utc>,
+) -> Result<Vec<varpulis_engine::Emit>, varpulis_engine::Error> {
+    #[cfg(feature = "test-faults")]
+    faults::feed(&msg.data);
+    if let Some(what) = not_one_event(&msg.data) {
+        return Err(varpulis_engine::Error::Event(what));
+    }
+    let hint = time_hint(
+        msg.header(vejas_connector::envelope::TIME),
+        msg.header(vejas_connector::envelope::TIME_SOURCE),
+    );
+    program.feed_json_at(event_type, &msg.data, hint, arrived)
 }
 
 /// Why a payload that is JSON and no object is not an event. The engine says

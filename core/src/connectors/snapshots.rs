@@ -181,10 +181,11 @@ pub fn snapshot_put(
 }
 
 /// The snapshot stored under `object`, if there is one. One whose bytes are
-/// gone is told from a store that does not answer (`bus::Unread`).
+/// gone, or are no snapshot, is told from a store that does not answer
+/// (`bus::Unread`).
 pub fn snapshot_get(store: &bus::Objects, object: &str) -> Result<Option<Snapshot>, bus::Unread> {
     match store.get(object)? {
-        Some(bytes) => decode(&bytes).map(Some).map_err(bus::Unread::Failed),
+        Some(bytes) => decode(&bytes).map(Some).map_err(bus::Unread::Damaged),
         None => Ok(None),
     }
 }
@@ -206,7 +207,7 @@ pub fn snapshot_heads(store: &bus::Objects, unit: &str) -> Result<Vec<Head>, Str
             Ok(Some(bytes)) => decode(&bytes),
             // deleted since it was listed: nothing to place
             Ok(None) => continue,
-            Err(gone @ bus::Unread::Gone { .. }) => Err(gone.to_string()),
+            Err(unread) if unread.for_good() => Err(unread.to_string()),
             Err(e) => return Err(format!("snapshot get: {e}")),
         };
         match read {

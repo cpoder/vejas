@@ -50,9 +50,11 @@
 #                                 snapshot: the unit leaves it aside, says so,
 #                                 restores its own and keeps every match. Then
 #                                 the bytes of its snapshots are gone, and then
-#                                 the store holds nothing: it runs on, says it
-#                                 and counts it. Its consumer is then the only
-#                                 one of the unit on the stream
+#                                 the store holds nothing: it says so, reads
+#                                 the stream again, and the pairs opened before
+#                                 alert once closed, those before them no more.
+#                                 Its consumer is then the only one of the unit
+#                                 on the stream
 #   B8 a start that comes late    what a holder asks as it starts reaches the
 #                                 server once its lease aged out and another
 #                                 runtime runs the unit: it stands by, and
@@ -560,21 +562,30 @@ await 20 all_alerted q 20
 alerted q 20 "the pairs after"
 "$NATS" -s "$URL" object info TBKT_DETECT_STATE 'detect:seq/junk' > /dev/null 2>&1 \
   && ok "the object is left where it is" || bad "the object is gone"
+# opened PREFIX: 20 pairs opened, that A reads and has in its last snapshot
+opened() {
+  pub opened "$1" 20 > /dev/null
+  await 20 read_all A || bad "A never read what was opened"
+  stop A
+}
 # again PREFIX WHAT LOG: A starts on a store that lost what it held of the unit
 again() {
   start A
   if await 30 runs A; then ok "A runs with $2"; else bad "A never ran with $2: $(status A), $(field A last_error)"; fi
-  matches "detect:seq: $3" < "$WORK/b7-A.log" && ok "its log says it" || bad "its log says nothing of it"
-  [ "$(resets A)" = 1 ] && ok "counted once in streams_reset" || bad "streams_reset is $(resets A), wanted 1"
-  pub pair "$1" 20 > /dev/null
+  matches "detect:seq: $3: the unit reads $STREAM again, all it holds from seq 1," < "$WORK/b7-A.log" && ok "its log says it" || bad "its log says nothing of it"
+  [ "$(resets A)" = 0 ] && ok "nothing counted in streams_reset" || bad "streams_reset is $(resets A), wanted 0"
+  pub closed "$1" 20 > /dev/null
   await 20 all_alerted "$1" 20
-  alerted "$1" 20 "the pairs after"
+  alerted "$1" 20 "the pairs opened before"
+  for prefix in p q r; do alerted "$prefix" 20 "the pairs $prefix"; [ "$DUPS" = 0 ] || bad "$DUPS of them alerted again"; done
 }
+read_all() { [ "$(info "$(consumer "$1")" num_pending num_ack_pending)" = "0 0" ]; }
+opened r
 stop A
 "$NATS" -s "$URL" stream purge OBJ_TBKT_DETECT_STATE --subject '$O.TBKT_DETECT_STATE.C.>' -f > /dev/null 2>&1 \
   || bad "the bytes could not be purged"
-again r "the bytes of its snapshots gone" 'its snapshot .* its bytes are gone'
-stop A
+again r "the bytes of its snapshots gone" 'its snapshot .* its bytes are gone: [^:]*'
+opened s
 "$NATS" -s "$URL" stream purge OBJ_TBKT_DETECT_STATE -f > /dev/null 2>&1 || bad "the store could not be purged"
 again s "nothing in its store" 'it read TBKT up to seq [0-9]*, and TBKT_DETECT_STATE holds no snapshot of it'
 only_as && ok "its consumer is the only one of the unit" || bad "the unit's consumers are $(readers), it reads $(consumer A)"
