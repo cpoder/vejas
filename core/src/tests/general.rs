@@ -1514,3 +1514,25 @@ fn a_templates_folder_is_listed_once_and_no_file_is_left_out() {
     }
     fs::remove_dir_all(&root).unwrap();
 }
+
+/// A name the masks read as a credential's stands before a comma, not a colon.
+#[test]
+fn a_topic_outside_the_root_is_refused_in_words_the_log_keeps() {
+    let src = |from: &str, to: &str| {
+        format!(
+            "connector Bus = nats(url: \"x\")\nevent Auth:\n    n: int\n\n\
+             stream Token = Auth\n    .from(Bus, topic: \"{from}\")\n    .emit(n: n)\n    .to(Bus, topic: \"{to}\")\n"
+        )
+    };
+    let inside = format!("{}.a", vejas_connector::subject::root());
+    for (program, start) in [
+        (src("x.auth", &inside), "events Auth, .from(Bus): topic "),
+        (src(&inside, "x.token"), "stream Token, .to(Bus): topic "),
+    ] {
+        let why = compile_detect(&program).err().expect("refused");
+        assert!(why.starts_with(start) && why.contains("a subject begins with "), "{why}");
+        for line in [why.clone(), format!("[vejas] detect:rule: {why}")] {
+            assert_eq!(crate::log_line(&line), line);
+        }
+    }
+}

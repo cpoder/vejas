@@ -864,12 +864,12 @@ fn under_the_root(program: &varpulis_engine::Program, root: &str) -> Result<(), 
     for from in program.sources() {
         if let Some(topic) = &from.topic_override {
             subject::reads(root, topic)
-                .map_err(|e| format!("events {}: .from({}) topic {e}", from.event_type, from.connector_name))?;
+                .map_err(|e| format!("events {}, .from({}): topic {e}", from.event_type, from.connector_name))?;
         }
     }
     for to in program.sinks() {
         if let Some(topic) = &to.topic {
-            subject::own(root, topic).map_err(|e| format!("stream {}: .to({}) topic {e}", to.stream, to.connector_name))?;
+            subject::own(root, topic).map_err(|e| format!("stream {}, .to({}): topic {e}", to.stream, to.connector_name))?;
         }
     }
     Ok(())
