@@ -687,12 +687,15 @@ pub(crate) fn apply_approved(
         "set_literal" => {
             let name = payload["name"].as_str().ok_or("payload.name")?;
             let key = payload["key"].as_str().unwrap_or("-");
-            Some((name, key, vjs::get_literal(&target.before, name, key).unwrap_or(Value::Null)))
+            Some((name, key, vjs::get_literal(&target.before, name, key)))
         }
         "version" => None,
         other => return Err(format!("unknown proposal kind {other:?}").into()),
     };
-    let result = if cluster::clustered() || target.runs_version {
+    let versioned = cluster::clustered() || target.runs_version;
+    // the file as the audit names it, known before anything is written
+    let recorded = unit_rel(root, &target.path).ok_or("path not allowed")?;
+    let result = if versioned {
         let rel = target.rel.as_deref().ok_or("clustered: a proposal takes a flow's file")?;
         let store = versions::open_store(js)?;
         let unit = flow_proc_name(&target.path);
@@ -715,7 +718,9 @@ pub(crate) fn apply_approved(
         }
     };
     if let Some((name, key, before)) = literal {
-        record_promote(root, file, after, name, key, &before, &payload["value"], actor);
+        let parent = versioned.then(|| versions::hash_content(&target.file_src));
+        let promote = Promote { file: &recorded, name, key, before: before.as_ref(), after: &payload["value"], actor, parent: parent.as_deref(), takes_back: None, pair: paired(after, name, key) };
+        record_promote(root, &promote, None);
     }
     Ok(result)
 }

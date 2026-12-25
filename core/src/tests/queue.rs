@@ -1,22 +1,6 @@
 use super::*;
 
 #[test]
-fn a_rollback_reads_past_a_promote_s_intent() {
-    let promote = |kind: Option<&str>, before: u32, after: u32| {
-        let mut record = json!({"name": "LEVEL", "key": "-", "before": before, "after": after});
-        if let Some(kind) = kind {
-            record["kind"] = json!(kind);
-        }
-        record
-    };
-    // a promote that landed, then one whose intent alone is in the audit
-    let records = [promote(None, 1, 2), promote(Some(PROMOTE_INTENT), 2, 3)];
-    assert_eq!(last_promote(&records, "LEVEL", "-").map(|r| r["before"].clone()), Some(json!(1)));
-    assert!(last_promote(&records[1..], "LEVEL", "-").is_none());
-    assert!(last_promote(&records, "LIMIT", "-").is_none());
-}
-
-#[test]
 fn a_rollback_puts_back_no_value_the_audit_did_not_keep() {
     let refused = "the former value of api_key was not kept, as it reads as a credential; set it by hand";
     let record = |masked: Value| json!({"name": "AUTH", "key": "api_key", "before": "<masked>", "masked": masked});

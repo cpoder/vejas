@@ -27,8 +27,34 @@ an audit entry — no process restart.
 
 - Promote: `POST /surface/set` (`vejas_set_literal`).
 - Roll back: `POST /surface/rollback` (`vejas_rollback_literal`) — itself a
-  forward-only, audited promote back to the value the literal held before
-  its last change. History is never rewritten.
+  forward-only, audited promote, one step back. History is never rewritten.
+
+A rollback reads the audit's records of that file and that key, and takes
+back the newest promote that no rollback took back yet. So after 1, then 2,
+then 3, a first rollback gives 2, a second gives 1, and a third says that
+there is nothing before. To go forward again, promote the value. A key that
+a promote added is removed by its rollback. A rollback that would change
+nothing says so.
+
+A whole version approved in the proposal queue is no step of a rollback: it
+is a change of its own. To undo it, approve the version before it, or edit
+the file. A rollback after it takes back the promotes of the literal, the
+newest first.
+
+A step that is undone already, its value of before being what the flow holds,
+is passed over, and the one before it is taken back. A rollback reads the
+last 500 audit records of the flow, and says so when it finds nothing in them.
+
+A rollback writes what a promote writes: the file, or a version in a cluster
+and where the flow runs one. When the version has nothing else of its own,
+the rollback removes it, and the flow runs its file again. A version that a
+deploy replaced is not rolled back: the promotes before the deploy are over.
+The audit's record of a change made as a version says which file it was made
+from (`parent`), so this holds too when a later promote replaced the version
+before it was evicted.
+An instance whose file is not the one the version was made from refuses the
+rollback (409): an instance that still has that file can roll it back. When
+none does, no instance runs the version: promote the value.
 
 The audit record goes through the masks: a value that reads as a credential
 is not kept in it, and a rollback to such a value writes nothing and asks you
@@ -62,10 +88,18 @@ publishes a **version** into a shared JetStream KV overlay that every
 instance converges on ([benchmarks](../reference/benchmarks.md): 20 ms
 convergence, lossless mid-burst): the run under way ends on the version it
 started with, and the messages behind it run on the new one, in their order.
-If a later git deploy moves the baseline
-the promote was made against, the overlay is **evicted loudly** (git wins;
-the promoted content is kept in version history to re-promote) — visible at
-`GET /evictions`. You never get a half-cluster running two meanings.
+
+A version is made from one file. An instance whose file is another does not
+run it: it runs its file, and says that the version **waits**. In a cluster,
+once an instance has seen a version wait for ten minutes without a break, it
+evicts it: git wins, **loudly**. So a promote made during a deploy that
+replaces the instances one by one lives through it, and a version that a later
+deploy replaced is removed. A deploy that lasts longer than ten minutes ends
+the version for the instances that still have the older file too: promote it
+again. A restart counts the ten minutes again. The content is kept in the
+version history to promote again, and `GET /evictions` of the instance that
+evicted it names that instance and says why. During a deploy, the instances of
+the two files run two sources, as they do without a promote.
 
 ### What runs is what answers
 
@@ -87,16 +121,17 @@ files: its `api` routes, and every read above, answer 503 with
 What stays on the file is what belongs to git: `vjs-check`, `vjs-test`, the
 golden cases, and the name of a flow's durable consumer.
 
-Without a cluster a promote writes the file, and the file runs. A version left
-from a time in a cluster goes on running, and is what is shown and edited,
-until its file changes. A promote over such a version writes a version. Until
-such an instance has read the versions, it shows the files.
+Without a cluster a promote writes the file, and the file runs. A version
+left from a time in a cluster goes on running, and is what is shown and
+edited, until its file changes: it is then evicted at once. A promote over
+such a version writes a version. Until such an instance has read the
+versions, it shows the files.
 
 A version is kept under its flow's file path, hashed, so two files never
 share one. Reading a flow's version changes nothing: time travel, the canary
-and the proposal queue read it and leave it. Only the flow evicts it, when it
-starts on a file the version did not fork from, and the eviction is written
-to the audit stream (`<stream>_AUDIT`, kind `overlay-evicted`).
+and the proposal queue read it and leave it, and so does a flow as it
+starts. An eviction is written to the audit stream (`<stream>_AUDIT`, kind
+`overlay-evicted`).
 
 **Upgrading from a release before 2026-12.** Versions used to be keyed by the
 flow's name. When this release starts, it evicts each version under an old

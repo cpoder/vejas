@@ -866,19 +866,13 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
             if let Err(e) = approval_gate() {
                 return respond(request, 409, e, "text/plain");
             }
-            if let Err(e) = cluster_write_guard() {
-                return respond(request, 409, e, "text/plain");
-            }
             let body = body_of!(request);
             let file = body["file"].as_str().unwrap_or("").to_string();
             let name = body["name"].as_str().unwrap_or("").to_string();
             let key = body["key"].as_str().unwrap_or("-").to_string();
-            match rollback_literal(&root, &file, &name, &key, &format!("rollback:{actor}")) {
-                Ok(out) => {
-                    let _ = reload(&registry, &root);
-                    respond(request, 200, out.to_string(), "application/json")
-                }
-                Err(e) => respond(request, 422, e, "text/plain"),
+            match rollback_literal(&registry, &root, &file, &name, &key, &format!("rollback:{actor}")) {
+                Ok(out) => respond(request, 200, out.to_string(), "application/json"),
+                Err(Refused(code, e)) => respond(request, code, e, "text/plain"),
             }
         }
         (tiny_http::Method::Post, "/flows/new") => {

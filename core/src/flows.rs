@@ -34,8 +34,7 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
             let baseline = fs::read_to_string(&handle.spec.path).map_err(|e| e.to_string())?;
             // Cluster-wide overlay (ADR-0021): a promoted version overrides the
             // file iff it forked from exactly this baseline; a stale overlay
-            // (baseline advanced) is evicted here, by this flow's supervisor and
-            // no reader — git wins. The git baseline's hash when a promoted
+            // (baseline advanced) waits, and the file runs — git wins. The git baseline's hash when a promoted
             // version overrides it: the spans carry both (ADR-0034), the version
             // being the provenance key.
             let mut overlay_of: Option<Arc<str>> = None;
@@ -57,30 +56,19 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                         break found;
                     }
                 };
-                let vstore = vstore.ok();
                 let (s, outcome, _) = found;
                 match outcome {
                     versions::Outcome::Overlay => {
                         overlay_of = Some(versions::hash_content(&baseline).into());
                         eprintln!("[vejas] {} on a promoted version (overlay)", handle.spec.name)
                     }
-                    versions::Outcome::Stale { parent, baseline: base_hash, revision } => {
-                        // a delete on the revision read: of the instances that find
-                        // it stale, one evicts it and audits it (ADR-0018), in the
-                        // trail and not only the log — best-effort.
-                        let name = &handle.spec.name;
-                        let evicted = vstore.as_ref().is_some_and(|store| {
-                            versions::evict(store, &rel, name, revision, &parent, &base_hash, now_secs())
-                        });
-                        if let (true, Some(js)) = (evicted, &vconn) {
-                            let record = json!({
-                                "ts": now_secs(), "actor": "eviction",
-                                "unit": name, "kind": "overlay-evicted", "reason": "superseded",
-                                "file": rel, "parent": parent, "baseline": base_hash,
-                            });
-                            let _ = connectors::to_audit(js, name, &record);
-                        }
-                    }
+                    // no reader and no start evicts it: the version watch does,
+                    // once it has waited (`versions::Waiting`)
+                    versions::Outcome::Stale { .. } => eprintln!(
+                        "[vejas] {}: its version waits, made from another file than the one \
+                         deployed; the file runs",
+                        handle.spec.name
+                    ),
                     versions::Outcome::Baseline => {}
                 }
                 s

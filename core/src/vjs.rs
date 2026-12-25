@@ -4982,6 +4982,44 @@ pub fn set_literal(src: &str, name: &str, key: &str, new_value: &Value) -> Resul
     Ok(out)
 }
 
+/// Take the entry `key` out of the table `name`, with the comma that parted it
+/// from the others: the source as it was before a promote added that key. A
+/// source that has no such entry is returned as it is.
+pub fn remove_key(src: &str, name: &str, key: &str) -> Result<String, String> {
+    let prog = parse(src)?;
+    let entry = prog.surface.iter().find(|e| e.name == name).ok_or_else(|| format!("no literal assignment {name:?}"))?;
+    let Some(&(_, (start, end))) = entry.entry_spans.iter().find(|(k, _)| k == key) else { return Ok(src.to_string()) };
+    let end = start + src[start..end.min(src.len())].trim_end().len();
+    let tokens = lex(src)?;
+    let significant = |t: &&Spanned| !matches!(t.tok, Tok::Newline);
+    let mut back = tokens.iter().rev().filter(significant).filter(|t| t.pos < start);
+    let malformed = || format!("{name}: malformed table literal");
+    back.find(|t| matches!(t.tok, Tok::Colon)).ok_or_else(malformed)?;
+    let at = back.next().ok_or_else(malformed)?.pos;
+    let comma_before = back.next().filter(|t| matches!(t.tok, Tok::Comma)).map(|t| t.pos);
+    let after = tokens.iter().filter(significant).find(|t| t.pos >= end);
+    let out = match (after, comma_before) {
+        (Some(comma), _) if matches!(comma.tok, Tok::Comma) => {
+            let rest = src[comma.pos + 1..].trim_start_matches([' ', '\t', '\r']);
+            let head = &src[..at];
+            let line = head.trim_end_matches([' ', '\t']);
+            // the entry was alone on its line: the line goes with it
+            match rest.strip_prefix('\n') {
+                Some(next) if line.ends_with('\n') => format!("{line}{next}"),
+                _ => format!("{head}{rest}"),
+            }
+        }
+        (_, Some(comma)) => {
+            let between = &src[comma + 1..at];
+            let kept = if between.trim().is_empty() && !between.contains('\n') { "" } else { between.trim_end() };
+            format!("{}{kept}{}", &src[..comma], &src[end..])
+        }
+        _ => format!("{}{}", &src[..at], &src[end..]),
+    };
+    parse(&out)?;
+    Ok(out)
+}
+
 // ───────────────────────────── tests ─────────────────────────────
 
 #[cfg(test)]
