@@ -2610,16 +2610,18 @@ fn settle<'a>(cond: &Expr, scope: &'a Scope, set: &HashMap<&str, usize>) -> Resu
         let others = names[from..to].iter().filter(|m| m.name != n.name && !flows(m));
         others.map(|m| m.name.to_string()).collect()
     };
-    let line = scope.key.line();
+    // counted from the start of the file: for a refusal alone
+    let line = || scope.key.line();
     let mut whose = Whose::default();
     for n in names.iter().filter(|n| !flows(n)) {
         let name = n.name;
         if set.contains_key(name) && (n.compared.is_none() || !mates(n).is_empty()) {
             let upper = name.to_uppercase();
             return Err(format!(
-                "line {line}: {name} in a filter is the item's field, and the flow sets {name} too: write {upper} \
+                "line {}: {name} in a filter is the item's field, and the flow sets {name} too: write {upper} \
                  for a value of the flow's own, a path from it as line.{name}, or event.{name} for the event's; for \
-                 the item's field, give the flow's value another name"
+                 the item's field, give the flow's value another name",
+                line()
             ));
         }
         whose.items.push(name.to_string());
@@ -2631,8 +2633,9 @@ fn settle<'a>(cond: &Expr, scope: &'a Scope, set: &HashMap<&str, usize>) -> Resu
         if whose.items.iter().any(|item| item == name) {
             let after = n.after.map_or("[…]".to_string(), |field| format!(".{field}"));
             return Err(format!(
-                "line {line}: {name} is the item's field and the flow's in one filter: write e = {name} before \
-                 it, then e{after}"
+                "line {}: {name} is the item's field and the flow's in one filter: write e = {name} before \
+                 it, then e{after}",
+                line()
             ));
         }
         if is_run_name(name) || is_upper_name(name) {
