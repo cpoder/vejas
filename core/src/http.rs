@@ -819,14 +819,12 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
         }
         (tiny_http::Method::Post, "/surface/replay") => {
             let body = body_of!(request);
-            let file = body["file"].as_str().unwrap_or("").to_string();
-            let name = body["name"].as_str().unwrap_or("").to_string();
-            let key = match vjs::edit_key(&body["key"]) {
-                Ok(key) => key,
+            let edit = match edit_of(&body, REPLAY_FIELDS) {
+                Ok(edit) => edit,
                 Err(e) => return respond(request, 422, e, "text/plain"),
             };
             let n = body["n"].as_u64().unwrap_or(20) as usize;
-            match replay_literal(&root, &file, &name, key, &body["value"], n) {
+            match replay_literal(&root, edit.file, edit.name, edit.key, edit.value, n) {
                 Ok(diff) => respond(request, 200, diff, "application/json"),
                 Err(e) => not_shown(request, 422, e),
             }
@@ -882,14 +880,11 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
                 return respond(request, 409, e, "text/plain");
             }
             let body = body_of!(request);
-            let file = body["file"].as_str().unwrap_or("").to_string();
-            let name = body["name"].as_str().unwrap_or("").to_string();
-            let key = match vjs::edit_key(&body["key"]) {
-                Ok(key) => key,
+            let edit = match edit_of(&body, SET_FIELDS) {
+                Ok(edit) => edit,
                 Err(e) => return respond(request, 422, e, "text/plain"),
             };
-            let value = body["value"].clone();
-            match set_literal_now(&registry, &root, &file, &name, key, &value, &actor) {
+            match set_literal_now(&registry, &root, edit.file, edit.name, edit.key, edit.value, &actor) {
                 Ok(out) => respond(request, 200, out.to_string(), "application/json"),
                 Err(Refused(code, e)) => respond(request, code, e, "text/plain"),
             }
@@ -899,13 +894,11 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
                 return respond(request, 409, e, "text/plain");
             }
             let body = body_of!(request);
-            let file = body["file"].as_str().unwrap_or("").to_string();
-            let name = body["name"].as_str().unwrap_or("").to_string();
-            let key = match vjs::edit_key(&body["key"]) {
-                Ok(key) => key,
+            let edit = match edit_of(&body, ROLLBACK_FIELDS) {
+                Ok(edit) => edit,
                 Err(e) => return respond(request, 422, e, "text/plain"),
             };
-            match rollback_literal(&registry, &root, &file, &name, key, &format!("rollback:{actor}")) {
+            match rollback_literal(&registry, &root, edit.file, edit.name, edit.key, &format!("rollback:{actor}")) {
                 Ok(out) => respond(request, 200, out.to_string(), "application/json"),
                 Err(Refused(code, e)) => respond(request, code, e, "text/plain"),
             }

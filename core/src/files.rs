@@ -143,6 +143,41 @@ pub(crate) fn overlay_refusal(root: &Path, file: &str) -> Result<(), String> {
     ))
 }
 
+/// What a door that changes a value, or tries a change, takes: the fields it
+/// reads. A door that reads `value` wants it.
+pub(crate) const SET_FIELDS: &[&str] = &["file", "name", "key", "value"];
+pub(crate) const REPLAY_FIELDS: &[&str] = &["file", "name", "key", "value", "n"];
+pub(crate) const ROLLBACK_FIELDS: &[&str] = &["file", "name", "key"];
+
+pub(crate) struct Edit<'a> {
+    pub(crate) file: &'a str,
+    pub(crate) name: &'a str,
+    pub(crate) key: Option<&'a str>,
+    /// Null where the door reads none.
+    pub(crate) value: &'a Value,
+}
+
+/// The one reading of such a request. Nothing in it is passed over: a field
+/// that the door does not read is refused by name, and so is one it wants and
+/// does not find. A `value` written as null is a value.
+pub(crate) fn edit_of<'a>(body: &'a Value, fields: &[&str]) -> Result<Edit<'a>, String> {
+    let read = fields.join(", ");
+    let given = body.as_object().ok_or_else(|| format!("an object is wanted, with the fields {read}"))?;
+    if let Some(other) = given.keys().find(|field| !fields.contains(&field.as_str())) {
+        let other: String = other.chars().take(64).collect();
+        return Err(format!("`{other}` is not a field here (the fields are {read})"));
+    }
+    let text = |field: &str| {
+        given.get(field).and_then(Value::as_str).ok_or_else(|| format!("`{field}` is wanted, as a text"))
+    };
+    let value = match given.get("value") {
+        Some(value) => value,
+        None if fields.contains(&"value") => return Err("`value` is wanted (null is a value)".into()),
+        None => &Value::Null,
+    };
+    Ok(Edit { file: text("file")?, name: text("name")?, key: vjs::edit_key(&body["key"])?, value })
+}
+
 /// A write of one literal made directly, from the panel or a tool: a version
 /// in a cluster, and without one when the flow runs a version, as an approval
 /// does, so that what is edited is what is shown. Otherwise the file, which is
@@ -711,4 +746,32 @@ pub(crate) fn read_detect(root: &Path, rel: &str) -> Result<String, String> {
         return Err(format!("{rel} is larger than 1 MiB: vejas_vpl_check reads 1 MiB at most"));
     }
     String::from_utf8(bytes).map_err(|_| format!("{rel} is not UTF-8 text"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_change_takes_the_fields_its_door_reads_and_no_other() {
+        let given = |fields, body: Value| edit_of(&body, fields).map(|e| (e.key.map(String::from), e.value.clone()));
+        let whole = json!({"file": "f.vjs", "name": "N", "value": null});
+        assert_eq!(given(SET_FIELDS, whole.clone()), Ok((None, Value::Null)));
+        let row = json!({"file": "f.vjs", "name": "N", "key": "404", "value": 1, "n": 3});
+        assert_eq!(given(REPLAY_FIELDS, row.clone()), Ok((Some("404".into()), json!(1))));
+        assert_eq!(given(ROLLBACK_FIELDS, json!({"file": "f.vjs", "name": "N", "key": null})), Ok((None, Value::Null)));
+        for (fields, body, named) in [
+            (SET_FIELDS, json!({"file": "f.vjs", "name": "N"}), "`value` is wanted"),
+            (SET_FIELDS, json!({"file": "f.vjs", "name": "N", "val": 1}), "`val` is not a field"),
+            (SET_FIELDS, row.clone(), "`n` is not a field"),
+            (SET_FIELDS, json!({"file": "f.vjs", "value": 1}), "`name` is wanted"),
+            (SET_FIELDS, json!({"file": 7, "name": "N", "value": 1}), "`file` is wanted"),
+            (SET_FIELDS, json!({"file": "f.vjs", "name": "N", "key": 404, "value": 1}), "`key` is a row"),
+            (ROLLBACK_FIELDS, whole, "`value` is not a field"),
+            (SET_FIELDS, Value::Null, "an object is wanted"),
+        ] {
+            let why = given(fields, body.clone()).unwrap_err();
+            assert!(why.starts_with(named), "{body}: {why}");
+        }
+    }
 }

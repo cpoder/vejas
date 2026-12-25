@@ -264,26 +264,20 @@ pub(crate) fn mcp_call(root: &Path, registry: &Registry, name: &str, args: &Valu
         }
         "vejas_set_literal" => {
             approval_gate()?;
-            let file = args["file"].as_str().ok_or("file required")?;
-            let lname = args["name"].as_str().ok_or("name required")?;
-            let key = vjs::edit_key(&args["key"])?;
-            let out = set_literal_now(registry, root, file, lname, key, &args["value"], "mcp")?;
+            let edit = edit_of(args, SET_FIELDS)?;
+            let out = set_literal_now(registry, root, edit.file, edit.name, edit.key, edit.value, "mcp")?;
             text(out.to_string())
         }
         "vejas_rollback_literal" => {
             approval_gate()?;
-            let file = args["file"].as_str().ok_or("file required")?;
-            let lname = args["name"].as_str().ok_or("name required")?;
-            let key = vjs::edit_key(&args["key"])?;
-            let out = rollback_literal(registry, root, file, lname, key, "rollback:mcp")?;
+            let edit = edit_of(args, ROLLBACK_FIELDS)?;
+            let out = rollback_literal(registry, root, edit.file, edit.name, edit.key, "rollback:mcp")?;
             text(out.to_string())
         }
         "vejas_replay_literal" => {
-            let file = args["file"].as_str().ok_or("file required")?;
-            let lname = args["name"].as_str().ok_or("name required")?;
-            let key = vjs::edit_key(&args["key"])?;
+            let edit = edit_of(args, REPLAY_FIELDS)?;
             let n = args["n"].as_u64().unwrap_or(20) as usize;
-            text(replay_literal(root, file, lname, key, &args["value"], n)?)
+            text(replay_literal(root, edit.file, edit.name, edit.key, edit.value, n)?)
         }
         "vejas_time_travel" => {
             let file = args["file"].as_str().ok_or("file required")?;
