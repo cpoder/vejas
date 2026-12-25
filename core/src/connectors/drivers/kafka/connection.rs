@@ -329,7 +329,7 @@ mod tests {
     #[test]
     fn the_manifest_is_refused_with_its_reason() {
         let mut m = Map::new();
-        m.insert("TOPIC".into(), json!("t"));
+        m.insert("SECURITY".into(), json!("SSL"));
         // no Debug on a connection, which holds its secrets: `.err()`
         assert!(read(m).err().unwrap().starts_with("BROKERS is needed"));
         let mut m = Map::new();

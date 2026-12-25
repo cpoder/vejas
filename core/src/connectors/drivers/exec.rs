@@ -850,8 +850,11 @@ mod tests {
     fn refused(settings: serde_json::Value) -> String {
         let mut config = serde_json::json!({"CMD": "true", "SUBJECT": "a"});
         config.as_object_mut().unwrap().extend(settings.as_object().unwrap().clone());
-        ExecSink.run(&ctx(config))
-            .unwrap_err()
+        let read = vejas_connector::settings::read("exec-sink", &EXEC_SINK, config.as_object().unwrap().clone(), &Default::default());
+        match read {
+            Ok(read) => ExecSink.run(&ctx(read.0.into())).unwrap_err(),
+            Err(why) => why,
+        }
     }
 
     fn ctx(config: Value) -> Ctx {
@@ -956,7 +959,7 @@ mod tests {
     #[test]
     fn a_sink_does_not_start_with_a_time_that_cannot_be() {
         let why = refused(serde_json::json!({"TIMEOUT_MS": 0}));
-        assert_eq!(why, "TIMEOUT_MS is a whole number, 1 or more, not 0");
+        assert_eq!(why, "TIMEOUT_MS is a whole number, 1 to 86400000, not 0");
     }
 
     #[test]

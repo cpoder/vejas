@@ -567,12 +567,17 @@ mod tests {
     use super::*;
 
     fn ctx(config: Value) -> Ctx {
+        let mut given = config.as_object().cloned().unwrap();
+        for name in ["CMD", "REQUEST_SUBJECT"] {
+            given.entry(name).or_insert_with(|| "x".into());
+        }
+        let config = vejas_connector::settings::read("exec-rpc", EXEC_RPC, given, &Default::default()).ok().unwrap();
         let ctx = Ctx {
             name: "connector:r".into(),
             nats_url: "nats://127.0.0.1:1".into(),
             stream: "VEJAS".into(),
             subj_root: "vx".into(),
-            config: crate::connectors::Config(config.as_object().cloned().unwrap()),
+            config,
             running: Default::default(),
             host: crate::connectors::host(),
             acts: Default::default(),

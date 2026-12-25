@@ -3643,7 +3643,12 @@ impl Engine {
                         let settings = run_on(&prog, &Value::Object(Map::new()), Map::new(), &mut resolving);
                         std::mem::swap(&mut self.meter, &mut resolving.meter);
                         match settings {
-                            Ok(ctx) => ctx.vars.into_iter().filter(|(k, _)| is_upper_name(k)).collect(),
+                            Ok(ctx) => {
+                                let table = crate::connectors::answer::settings_of(driver).unwrap_or_default();
+                                crate::connectors::manifest::of_run(&prog, driver, table, ctx.vars)
+                                    .map_err(|e| format!("service {key}: {e}"))?
+                                    .0
+                            }
                             // a store that did not answer may answer a later
                             // delivery; a secret it does not have will not
                             Err(e) => {

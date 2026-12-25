@@ -1337,17 +1337,6 @@ mod tests {
     }
 
     #[test]
-    fn a_sink_starts_only_with_a_time_that_can_be() {
-        let of = |value: serde_json::Value| {
-            let config = Config([("TIMEOUT_MS".to_string(), value)].into_iter().collect());
-            Outlet::of("https://api.example/in", &[], &config).map(|outlet| outlet.timeout.as_millis())
-        };
-        assert_eq!(of(json!(" 2000 ")), Ok(2000));
-        assert_eq!(of(json!(0)).err().unwrap(), "TIMEOUT_MS is a whole number, 1 or more, not 0");
-        assert!(of(json!("30s")).is_err());
-    }
-
-    #[test]
     fn a_retry_after_is_a_number_of_seconds_or_a_date() {
         let at = |value: &str| retry_after(value, 1_445_412_400).map(|after| after.as_secs());
         assert_eq!(at("120"), Some(120));
