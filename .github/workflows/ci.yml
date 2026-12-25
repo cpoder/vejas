@@ -201,6 +201,12 @@ jobs:
           unzip -q nc.zip && sudo mv nats-*-linux-amd64/nats /usr/local/bin/
           rm -rf nc.zip nats-*-linux-amd64
 
+      - name: The SAP connector, its unit tests
+        run: cargo test --manifest-path connectors/sap-rfc/Cargo.toml
+
+      - name: The SAP connector under the runtime, over a stand-in for SAP (e2e/sap.sh)
+        run: e2e/sap.sh
+
       - name: No secret is in what the runtime writes of what fails (e2e/no-secret-said.sh)
         run: e2e/no-secret-said.sh
 

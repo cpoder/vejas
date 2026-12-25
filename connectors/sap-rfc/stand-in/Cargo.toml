@@ -1,0 +1,13 @@
+[package]
+name = "sap-stand-in"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "A stand-in for libsapnwrfc, for the tests of vejas-sap-rfc. Never shipped."
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+serde_json = "1"

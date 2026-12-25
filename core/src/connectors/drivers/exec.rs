@@ -74,8 +74,9 @@ fn said(stderr: &[u8]) -> String {
     text[at..].to_string()
 }
 
-/// The lines of a source that are no record: each is a failure of the unit,
-/// and the log names the first one, then each power of two.
+/// The lines of a source that are no record, or one that goes back to its
+/// command: each is a failure of the unit, and the log names the first one,
+/// then each power of two.
 #[derive(Default)]
 struct Skipped(u64);
 
@@ -99,13 +100,18 @@ impl Skipped {
                 }
             }
         };
-        self.0 += 1;
         let why = format!("a line {why}");
+        self.one(ctx, subject, &why);
+        Err(why)
+    }
+
+    /// One more that goes no further, and why.
+    fn one(&mut self, ctx: &Ctx, subject: &str, why: &str) {
+        self.0 += 1;
         if self.0.is_power_of_two() {
             eprintln!("[{}] {why} ({} skipped so far)", ctx.name, self.0);
         }
-        ctx.failed(subject, why.clone());
-        Err(why)
+        ctx.failed(subject, why.to_string());
     }
 }
 
@@ -169,6 +175,13 @@ enum Next {
     Tell(String),
     /// The source is to stop.
     Stop,
+}
+
+impl Next {
+    /// The bus has nothing of the line, and the command is told why.
+    fn refused(why: String) -> Next {
+        Next::Tell(format!("{{\"ok\":false,\"error\":{}}}", Value::from(why)))
+    }
 }
 
 /// How long an answer waits on a command that does not read before the log
@@ -398,14 +411,24 @@ fn passed_on(child: &mut Group) -> PassedOn {
     PassedOn { end, closed }
 }
 
+/// What became of one record of a source.
+enum Kept {
+    /// It is stored, or it is a dead letter: the source goes past it.
+    Yes,
+    /// The bus takes it at no later try, and its command is told so.
+    No(String),
+    /// The unit is to stop before either.
+    Stopped,
+}
+
 /// Put one record of a source on the bus. While the bus does not take it and
 /// may later, it is tried again, and the source reads nothing more. One that
-/// the bus takes at no later try is a dead letter.
+/// the bus takes at no later try is a dead letter, which holds its beginning;
+/// a command that is `told` has all of it, and there is no letter.
 ///
-/// True when the source may go past the record: it is stored, or it is a dead
-/// letter. False when the unit is to stop before either. `comes_again` says
-/// that the command prints it again at its next start; without that, a record
-/// that a stop finds waiting is a dead letter if the bus takes one.
+/// `comes_again` says that the command prints the record again at its next
+/// start; without that, one that a stop finds waiting is a dead letter if the
+/// bus takes one.
 fn kept(
     ctx: &Ctx,
     js: &bus::JetStream,
@@ -413,15 +436,22 @@ fn kept(
     record: &[u8],
     offset: Option<&str>,
     comes_again: bool,
-) -> bool {
+    told: bool,
+) -> Kept {
     // a record the bus has not taken is owed an end: a stop of the process
     // waits for it
     let _owing = Owing::new(&ctx.name);
     let envelope = Envelope::default();
     let (why, waiting) = match publish_waiting(ctx, js, subject, record, &envelope, Duration::from_secs(1)) {
-        Through::Stored => return true,
+        Through::Stored => return Kept::Yes,
+        Through::Refused(error) if told => {
+            return Kept::No(format!(
+                "the bus takes this record of {} bytes at no later try: publish to {subject}: {error}",
+                record.len()
+            ));
+        }
         Through::Refused(error) => (format!("publish to {subject}: {error}; the bus takes this record at no later try"), false),
-        Through::Stopped(_) if comes_again => return false,
+        Through::Stopped(_) if comes_again => return Kept::Stopped,
         Through::Stopped(error) => {
             // said before the letter is tried, so that it is there whatever
             // the bus does
@@ -480,11 +510,12 @@ fn kept(
     if troubled {
         ctx.host.trouble(&ctx.name, "letter", None);
     }
-    if lettered {
-        eprintln!("[{}] {why}: it is a dead letter", ctx.name);
-        ctx.host.hop(HopEvent { unit: &ctx.name, subject, error: Some(why), dead_lettered: true, ..HopEvent::default() });
+    if !lettered {
+        return Kept::Stopped;
     }
-    lettered
+    eprintln!("[{}] {why}: it is a dead letter", ctx.name);
+    ctx.host.hop(HopEvent { unit: &ctx.name, subject, error: Some(why), dead_lettered: true, ..HopEvent::default() });
+    Kept::Yes
 }
 
 /// The longest text that is taken for an offset: it goes back to the command
@@ -617,7 +648,9 @@ impl Driver for ExecSource {
             let errors = errors_of(&mut child);
             let ran = follow(ctx, &mut child, most, Some(within), None, |line| {
                 let record = line.as_ref().and_then(|line| skipped.record(ctx, &subject, line).ok().flatten());
-                let goes_on = record.map_or(true, |(record, _)| kept(ctx, &js, &subject, record, None, false));
+                let goes_on = record.map_or(true, |(record, _)| {
+                    matches!(kept(ctx, &js, &subject, record, None, false, false), Kept::Yes)
+                });
                 if goes_on { Next::On } else { Next::Stop }
             })?;
             let Ran::Ended(status, late) = ran else { break };
@@ -916,9 +949,7 @@ impl Driver for ExecStreamSource {
                 let record = line.as_ref().map(|line| skipped.record(ctx, &subject, line));
                 let (line, rec) = match record {
                     Some(Ok(Some(record))) => record,
-                    Some(Err(why)) if confirm => {
-                        return Next::Tell(format!("{{\"ok\":false,\"error\":{}}}", Value::from(why)));
-                    }
+                    Some(Err(why)) if confirm => return Next::refused(why),
                     _ => return Next::On,
                 };
                 let offset = offset_store.as_ref().and_then(|_| offsets_of(rec.get(&offset_field)));
@@ -954,8 +985,13 @@ impl Driver for ExecStreamSource {
                 // a command that is told keeps what it has no answer for
                 let comes_again = confirm || resumed || committed.is_some();
                 let at = offset.as_ref().map(|(at, _)| at.as_str());
-                if !kept(ctx, &js, &subject, line, at, comes_again) {
-                    return Next::Stop;
+                match kept(ctx, &js, &subject, line, at, comes_again, confirm) {
+                    Kept::Yes => {}
+                    Kept::No(why) => {
+                        skipped.one(ctx, &subject, &why);
+                        return Next::refused(why);
+                    }
+                    Kept::Stopped => return Next::Stop,
                 }
                 // publish-before-commit: advance the offset in MEMORY only once
                 // the record is on the bus or a dead letter

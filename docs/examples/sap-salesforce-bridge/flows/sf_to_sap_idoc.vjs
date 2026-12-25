@@ -4,7 +4,7 @@
 # vx.sf.accounts, and gives it again at each run while it is in the query. We
 # take each change of an account once (its Id and its SystemModstamp), map it to
 # an IDOC_INBOUND_ASYNCHRONOUS request and hand it to the SAP sink (sap_out),
-# which sends it into SAP over tRFC.
+# which sends it into SAP over tRFC, once for one message.
 source "vx.sf.accounts"
 
 change = row["Id"] + " " + row["SystemModstamp"]
