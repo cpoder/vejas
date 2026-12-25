@@ -464,7 +464,7 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
                 if public::on() && id.chars().count() > public::TRACE_ID_MAX_CHARS {
                     Err((400, "not a trace id".into()))
                 } else {
-                    trace_view(&root, id, PAGE_HOPS)
+                    trace_view(&root, id, traces::PAGE)
                 }
             })
         };

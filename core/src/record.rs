@@ -4123,49 +4123,92 @@ pub struct Trace {
     pub read: Option<u64>,
 }
 
-/// The first and the last of what is put in, by key, `most` in all: what is
-/// between them is dropped as it comes.
-struct Ends<T> {
-    most: usize,
-    first: BTreeMap<(u64, u64), T>,
-    last: BTreeMap<(u64, u64), T>,
+/// What a view of a trace gives at most: hops, and bytes of their records.
+#[derive(Clone, Copy)]
+pub struct Most {
+    pub hops: usize,
+    pub bytes: usize,
 }
 
-impl<T> Ends<T> {
-    fn new(most: usize) -> Ends<T> {
-        Ends { most, first: BTreeMap::new(), last: BTreeMap::new() }
+/// Records by when their hop started, then by the order they were read in.
+#[derive(Default)]
+struct Side {
+    records: BTreeMap<(u64, u64), Vec<u8>>,
+    bytes: usize,
+}
+
+impl Side {
+    fn put(&mut self, key: (u64, u64), record: Vec<u8>) {
+        self.bytes += record.len();
+        self.records.insert(key, record);
     }
 
-    fn put(&mut self, key: (u64, u64), value: T) {
-        self.first.insert(key, value);
-        if self.first.len() > self.most.div_ceil(2) {
-            let Some((key, value)) = self.first.pop_last() else { return };
-            self.last.insert(key, value);
-            if self.last.len() > self.most / 2 {
-                self.last.pop_first();
+    fn out(&mut self, one: Option<((u64, u64), Vec<u8>)>) -> Option<((u64, u64), Vec<u8>)> {
+        self.bytes -= one.as_ref().map_or(0, |(_, record)| record.len());
+        one
+    }
+
+    fn pop_first(&mut self) -> Option<((u64, u64), Vec<u8>)> {
+        let one = self.records.pop_first();
+        self.out(one)
+    }
+
+    fn pop_last(&mut self) -> Option<((u64, u64), Vec<u8>)> {
+        let one = self.records.pop_last();
+        self.out(one)
+    }
+}
+
+/// The first and the last of the records put in: what is between them is
+/// dropped as it comes.
+struct Ends {
+    most: Most,
+    first: Side,
+    last: Side,
+}
+
+impl Ends {
+    fn new(most: Most) -> Ends {
+        Ends { most, first: Side::default(), last: Side::default() }
+    }
+
+    fn put(&mut self, key: (u64, u64), record: Vec<u8>) {
+        let Most { hops, bytes } = self.most;
+        self.first.put(key, record);
+        while self.first.records.len() > hops.div_ceil(2) || self.first.bytes > bytes / 2 {
+            let Some((key, record)) = self.first.pop_last() else { return };
+            self.last.put(key, record);
+        }
+        while self.last.records.len() > hops / 2 || self.last.bytes > bytes / 2 {
+            self.last.pop_first();
+        }
+    }
+
+    /// Put into `shown` the first and the last of them that `shown` has room
+    /// for.
+    fn take(self, shown: &mut Side) {
+        let Ends { most, first: mut all, last } = self;
+        for (key, record) in last.records {
+            all.put(key, record);
+        }
+        for n in 0.. {
+            let next = if n % 2 == 0 { all.pop_first() } else { all.pop_last() };
+            let Some((key, record)) = next else { return };
+            if shown.records.len() == most.hops || shown.bytes + record.len() > most.bytes {
+                return;
             }
+            shown.put(key, record);
         }
-    }
-
-    /// The first and the last `n` of them, `most` at most.
-    fn take(mut self, n: usize) -> Vec<((u64, u64), T)> {
-        self.first.append(&mut self.last);
-        let mut all: Vec<_> = self.first.into_iter().collect();
-        if all.len() > n {
-            all.drain(n.div_ceil(2)..all.len() - n / 2);
-        }
-        all
     }
 }
 
-/// The hops of a trace as they are read: `most` are kept, those that failed
-/// before the others.
+/// The hops of a trace as they are read, those that failed kept before the
+/// others.
 struct Picked {
-    most: usize,
     hops: u64,
     failed: u64,
-    bad: Ends<Vec<u8>>,
-    good: Ends<Vec<u8>>,
+    bad: Ends,
+    good: Ends,
 }
 
 /// What [`Picked`] reads of a record: a record is data anyone on the bus
@@ -4178,8 +4221,8 @@ struct Head {
 }
 
 impl Picked {
-    fn new(most: usize) -> Picked {
-        Picked { most, hops: 0, failed: 0, bad: Ends::new(most), good: Ends::new(most) }
+    fn new(most: Most) -> Picked {
+        Picked { hops: 0, failed: 0, bad: Ends::new(most), good: Ends::new(most) }
     }
 
     fn put(&mut self, record: &[u8], public: bool) {
@@ -4199,16 +4242,16 @@ impl Picked {
 
     /// The records shown, in the order of their times.
     fn shown(self) -> Vec<Vec<u8>> {
-        let mut shown = self.bad.take(self.most);
-        shown.extend(self.good.take(self.most - shown.len()));
-        shown.sort_by_key(|(key, _)| *key);
-        shown.into_iter().map(|(_, record)| record).collect()
+        let mut shown = Side::default();
+        self.bad.take(&mut shown);
+        self.good.take(&mut shown);
+        shown.records.into_values().collect()
     }
 }
 
 /// The recorded hops of one trace, `most` at most: those that failed, then
 /// the first and the last ones. An unknown id gives none.
-pub fn read(js: &bus::JetStream, trace_id: &str, most: usize) -> Result<Trace, String> {
+pub fn read(js: &bus::JetStream, trace_id: &str, most: Most) -> Result<Trace, String> {
     let key = trace_key(trace_id).ok_or("a trace id is 32 hexadecimal digits")?;
     let name = names::stream_of(js, kind())?;
     let mut picked = Picked::new(most);
@@ -7012,7 +7055,7 @@ mod tests {
 
     #[test]
     fn a_long_trace_shows_its_failures_then_its_first_and_last_hops() {
-        let mut picked = Picked::new(10);
+        let mut picked = Picked::new(Most { hops: 10, bytes: 1 << 20 });
         for n in 0..1000u64 {
             // read in an order that is not that of their times
             let at = (n * 7) % 1000;
@@ -7030,15 +7073,39 @@ mod tests {
 
     #[test]
     fn more_failures_than_a_view_holds_show_the_first_and_the_last() {
-        let mut picked = Picked::new(4);
+        let most = Most { hops: 4, bytes: 1 << 20 };
+        let mut picked = Picked::new(most);
         for at in 0..100u64 {
             picked.put(&serde_json::to_vec(&json!({"start_us": at, "ok": at < 10})).unwrap(), false);
         }
         assert_eq!((picked.hops, picked.failed, picked.shown().len()), (100, 90, 4));
-        let mut few = Picked::new(4);
+        let mut few = Picked::new(most);
         few.put(br#"{"start_us":1}"#, false);
         few.put(br#"{"start_us":2,"public":true}"#, true);
         assert_eq!((few.hops, few.shown().len()), (2, 2));
+    }
+
+    #[test]
+    fn a_view_holds_a_number_of_bytes_too() {
+        let record = |at: u64, ok: bool, size: usize| {
+            serde_json::to_vec(&json!({"start_us": at, "ok": ok, "input": "x".repeat(size)})).unwrap()
+        };
+        let times = |picked: Picked| -> Vec<u64> {
+            picked.shown().iter().map(|r| serde_json::from_slice::<Value>(r).unwrap()["start_us"].as_u64().unwrap()).collect()
+        };
+        let most = Most { hops: 100, bytes: 10_000 };
+        let mut large = Picked::new(most);
+        for at in 0..50 {
+            large.put(&record(at, at != 25, 1900), false);
+        }
+        assert!(large.good.first.bytes + large.good.last.bytes <= most.bytes);
+        assert_eq!((large.hops, times(large)), (50, vec![0, 1, 25, 48, 49]));
+        // one larger than a whole view leaves the others their place
+        let mut one = Picked::new(most);
+        for (at, size) in [(1, 10), (2, 20_000), (3, 10)] {
+            one.put(&record(at, false, size), false);
+        }
+        assert_eq!((one.failed, times(one)), (3, vec![1, 3]));
     }
 
     #[test]

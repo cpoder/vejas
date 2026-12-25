@@ -202,10 +202,11 @@ whole trace. NATS stays the only infrastructure (ADR-0002).
   (`⇢ trace`), or type a trace id, or anything the event carried: an order
   number, a customer id.
 - API: `GET /traces/{trace id}` returns the hops in the order they started,
-  500 at most (`vejas_trace`: 200): those that failed, then the first and the
-  last ones. `hops_in_record` and `failed` count them all, and `not_shown`
-  those left out. A view reads 50 000 hops and five seconds at most; past
-  that, `read` says how many it read, and `failed` counts among those.
+  500 and 8 MB of them at most (`vejas_trace`: 200 and 1 MB): those that
+  failed, then the first and the last ones. `hops_in_record` and `failed`
+  count them all, and `not_shown` those left out. A view reads 50 000 hops and
+  five seconds at most; past that, `read` says how many it read, and `failed`
+  counts among those.
   `GET /traces?search=4711` returns the latest traces with a hop that
   mentions the text, newest first; it looks through the last 50 000 hops.
   A hop is masked again as it is read, with the values the runtime knows by

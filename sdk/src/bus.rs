@@ -1428,7 +1428,6 @@ impl Message {
         Some(tokens[at])
     }
 
-    /// The JetStream delivery behind this message, if it is one.
     /// The stream that delivered this message, when the server made that
     /// stream (nanoseconds since 1970, 0 when it does not say), and the
     /// message's sequence there. None for a message that no consumer
@@ -1442,6 +1441,7 @@ impl Message {
         Some((stream, self.link.stream_made(stream)?, sequence))
     }
 
+    /// The JetStream delivery behind this message, if it is one.
     pub fn delivery(&self) -> Option<Delivery> {
         let mut delivery = parse_ack_subject(self.reply.as_deref()?)?;
         delivery.replay_of = self.header(REPLAY_OF).and_then(|v| v.trim().parse().ok());

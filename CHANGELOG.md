@@ -1916,10 +1916,10 @@ the demo, of the book and of the e2e suites give the results they gave.
   looked the version up under a key no promote wrote, so the steps of a
   promoted flow kept their line numbers without code.
 - **Breaking: a view of a long trace is bounded.** `GET /traces/{id}` gives
-  500 hops at most and `vejas_trace` 200: those that failed, then the first
-  and the last ones, with `hops_in_record`, `not_shown`, `failed`, and `read`
-  when the reading stopped before the end (50 000 hops, five seconds). A
-  client that needs every hop reads the stream.
+  500 hops and 8 MB at most, `vejas_trace` 200 and 1 MB: those that failed,
+  then the first and the last ones, with `hops_in_record`, `not_shown`,
+  `failed`, and `read` when the reading stopped before the end (50 000 hops,
+  five seconds). A client that needs every hop reads the stream.
 - **A hop's time is its own.** A flow's or a detect unit's hop lasts as long
   as its run, and `vejas.confirmed_after_ms` says how long it then waited for
   its round's confirmation. A sink that sends in batches gives each message

@@ -3,13 +3,13 @@
 use super::*;
 
 /// What a view of a trace gives at most: to a page, and to an agent.
-pub(crate) const PAGE_HOPS: usize = 500;
-pub(crate) const TOOL_HOPS: usize = 200;
+pub(crate) const PAGE: record::Most = record::Most { hops: 500, bytes: 8 << 20 };
+pub(crate) const TOOL: record::Most = record::Most { hops: 200, bytes: 1 << 20 };
 
 /// One trace from the record (ADR-0034): `most` of its hops at most, those
 /// that failed first, in the order they started, and how many there are. A
 /// 404 says why a trace can be missing.
-pub(crate) fn trace_view(root: &Path, id: &str, most: usize) -> Result<Value, (u16, String)> {
+pub(crate) fn trace_view(root: &Path, id: &str, most: record::Most) -> Result<Value, (u16, String)> {
     let Some(key) = record::trace_key(id) else {
         return Err((400, "a trace id is 32 hexadecimal digits".into()));
     };
