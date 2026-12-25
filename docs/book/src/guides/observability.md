@@ -148,8 +148,8 @@ of a trace agrees with it; a hop that is sampled out builds no span. A failed
 hop or a dead letter is exported whatever the sampler says; its ancestors may
 then be missing from the backend, which is the known limit of deciding at
 the head. With a parent-based sampler, a caller that sends `traceparent`
-decides for its own requests to an `api` flow; on `http-in` and `kafka-in` it
-decides only when it says sampled. `traceidratio`, `always_on` and `always_off`
+decides for its own requests to an `api` flow. On `http-in` it decides only
+when it says sampled, and `kafka-in` follows no producer's flag. `traceidratio`, `always_on` and `always_off`
 ignore the caller's flag, which suits an edge exposed to callers you do not
 control.
 
@@ -372,8 +372,8 @@ sequence numbers, times and trace ids are given as they are.
 
 **What is kept.** The exporter's sampler decides: by default every trace the
 runtime starts is kept. A caller of an `api` flow that sends `traceparent`
-with the sampled flag off is followed; `http-in` and `kafka-in` sample it as
-the sampler says. A run that fails is kept whatever the sampler
+with the sampled flag off is followed; `http-in` samples such a request as the
+sampler says, and `kafka-in` every record. A run that fails is kept whatever the sampler
 says. One gap: a hop the sampler left out, whose run succeeded but whose batch
 then failed to flush before the ack, is not recorded; its message is
 delivered again.
