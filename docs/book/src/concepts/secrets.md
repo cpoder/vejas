@@ -51,7 +51,7 @@ the paths, or one that has expired, keeps those surfaces at `503`.
 
 The runtime's own credentials are masked too: `VEJAS_TOKEN`, the approval
 token, the agent's, `VAULT_TOKEN`, `VEJAS_MQ_PASSWORD`, the password or token
-in `NATS_URL` and `VEJAS_AMQP_URL`, what follows the host in
+in `NATS_URL`, the password in `VEJAS_AMQP_URL`, what follows the host in
 `SLACK_WEBHOOK_URL`, and a key in the OTLP exporter's headers.
 
 **A value that was rotated away** is known to no process once the runtime

@@ -350,20 +350,31 @@ fn hold_credentials(env: impl Fn(&str) -> String) {
     for name in RUNTIME_CREDENTIALS {
         let value = env(name);
         match name {
-            "NATS_URL" | "VEJAS_AMQP_URL" => {
+            "NATS_URL" => {
                 for (at, server) in value.split(',').enumerate() {
                     let server = server.trim();
                     // a server of NATS may be written without its scheme
                     let server = if server.contains("://") { server.to_string() } else { format!("nats://{server}") };
                     let Ok(url) = url::Url::parse(&server) else { continue };
                     // `user:password@`, or `token@`
-                    hold(&format!("{name} {at}"), url.password().unwrap_or(url.username()));
+                    let secret = url.password().unwrap_or(url.username());
+                    hold(&format!("{name} {at}"), &crate::metrics::percent_decode(secret));
                 }
             }
-            // the webhook's key is what follows its host
+            // one address, where a user name alone is no credential
+            "VEJAS_AMQP_URL" => {
+                if let Some(password) = url::Url::parse(&value).ok().as_ref().and_then(url::Url::password) {
+                    hold(name, &crate::metrics::percent_decode(password));
+                }
+            }
+            // the webhook's key is what follows its host; a short path, a
+            // relay's `/slack`, is a word that any line may hold
             "SLACK_WEBHOOK_URL" => {
                 if let Ok(url) = url::Url::parse(&value) {
-                    hold(name, url[url::Position::BeforePath..].trim_start_matches('/'));
+                    let path = url[url::Position::BeforePath..].trim_start_matches('/');
+                    if path.len() >= 12 {
+                        hold(name, path);
+                    }
                 }
             }
             "OTEL_EXPORTER_OTLP_HEADERS" | "OTEL_EXPORTER_OTLP_TRACES_HEADERS" => {
@@ -1411,6 +1422,29 @@ mod tests {
                 assert!(!line.contains(&secret), "{name}: {line}");
             }
         }
+    }
+
+    #[test]
+    fn a_password_of_an_address_is_masked_raw_and_encoded() {
+        hold_credentials(|name| match name {
+            "NATS_URL" => "nats://app:held=nats^password@one:4222".into(),
+            "VEJAS_AMQP_URL" => "amqp://app:held%3Damqp%5Epassword@broker".into(),
+            _ => String::new(),
+        });
+        for secret in ["held=nats^password", "held%3Dnats%5Epassword", "held=amqp^password", "held%3Damqp%5Epassword"] {
+            let line = crate::record::shown().error(&format!("the answer was {secret}, twice"));
+            assert!(!line.contains(secret), "{line}");
+        }
+    }
+
+    #[test]
+    fn the_short_path_of_a_relay_stays_in_a_line() {
+        hold_credentials(|name| match name {
+            "SLACK_WEBHOOK_URL" => "https://relay.example/slack".into(),
+            _ => String::new(),
+        });
+        let line = "the message went to slack";
+        assert_eq!(crate::record::shown().error(line), line);
     }
 
     #[test]
