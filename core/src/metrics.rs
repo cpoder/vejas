@@ -167,6 +167,18 @@ pub fn observe(unit: &str, ok: bool, emits: u64, secs: f64) {
     }
 }
 
+/// A hop that is no delivery, a source's: it counts as a processed event,
+/// with no duration.
+pub fn count(unit: &str, ok: bool) {
+    let mut map = units();
+    let u = map.entry(unit.to_string()).or_default();
+    if ok {
+        u.ok += 1;
+    } else {
+        u.err += 1;
+    }
+}
+
 /// Emits published by a detect unit's tick: windows that time closed while
 /// nothing arrived. They count as emits, not as processed events.
 pub fn observe_tick_emits(unit: &str, emits: u64) {
@@ -712,7 +724,7 @@ pub fn render(gauges: &[Gauge]) -> String {
 
     out.push_str("# HELP vejas_event_duration_seconds In-process per-event processing time.\n");
     out.push_str("# TYPE vejas_event_duration_seconds histogram\n");
-    for (unit, u) in map.iter() {
+    for (unit, u) in map.iter().filter(|(_, u)| u.count > 0) {
         let e = esc(unit);
         // `observe` already stores each bucket cumulatively (it bumps every bound
         // ≥ the sample), so buckets[i] is the Prometheus `le` count directly.
