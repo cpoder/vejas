@@ -46,7 +46,7 @@ import socket, sys
 port, what = int(sys.argv[1]), sys.argv[2]
 s = socket.create_connection(("127.0.0.1", port), timeout=10)
 if what == "terabyte":
-    s.sendall(b"GET /healthz HTTP/1.1\r\nHost: x\r\nContent-Length: 1099511627776\r\n\r\n")
+    s.sendall(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1099511627776\r\n\r\n")
     try:
         s.sendall(b"x" * 1_000_000)  # a body starts to come, as an attacker would send it
     except OSError:
@@ -102,7 +102,7 @@ python3 - "$PORT" > "$S/slow.out" <<'PY' &
 import socket, sys, time
 s = socket.create_connection(("127.0.0.1", int(sys.argv[1])))
 s.settimeout(30)
-s.sendall(b"POST /api/echo HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: 2000\r\n\r\n")
+s.sendall(b"POST /api/echo HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 2000\r\n\r\n")
 t0 = time.time(); how = "still open"
 while time.time() - t0 < 25:
     try:
@@ -139,7 +139,7 @@ port = int(sys.argv[1])
 socks = []
 for _ in range(40):
     s = socket.create_connection(("127.0.0.1", port))
-    s.sendall(b"GET /healthz HTTP/1.1\r\nHost: x\r\n")  # a head that never ends
+    s.sendall(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\n")  # a head that never ends
     socks.append(s)
 t0 = time.time(); open_ = set(range(40))
 while open_ and time.time() - t0 < 20:
@@ -167,7 +167,7 @@ BEFORE=$(rss)
 OUT=$(python3 - "$PORT" <<'PY'
 import socket, sys, time
 s = socket.create_connection(("127.0.0.1", int(sys.argv[1])))
-s.sendall(b"GET /healthz HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n")
+s.sendall(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n")
 t0, sent, how = time.time(), 0, "still open after 10s"
 s.settimeout(0.2)
 while time.time() - t0 < 10:
@@ -205,8 +205,8 @@ except Exception:
 PY
 }
 C=$(strict 'GET /healthz HTTP/1.1\r\n'); [ "$C" = "408" ] && ok "idle head: $C" || ko "idle head: $C"
-C=$(strict 'POST /api/echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: gzip\r\n\r\n'); [ "$C" = "501" ] && ok "Transfer-Encoding gzip: $C" || ko "Transfer-Encoding gzip: $C"
-C=$(strict 'POST /api/echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nContent-Length: 3\r\n\r\n'); [ "$C" = "400" ] && ok "chunked with a Content-Length: $C" || ko "chunked with a Content-Length: $C"
+C=$(strict 'POST /api/echo HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: gzip\r\n\r\n'); [ "$C" = "501" ] && ok "Transfer-Encoding gzip: $C" || ko "Transfer-Encoding gzip: $C"
+C=$(strict 'POST /api/echo HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nContent-Length: 3\r\n\r\n'); [ "$C" = "400" ] && ok "chunked with a Content-Length: $C" || ko "chunked with a Content-Length: $C"
 C=$(strict 'GET /healthz HTTP/1.1\nHost: x\n\n'); [ "$C" = "400" ] && ok "bare LF: $C" || ko "bare LF: $C"
 
 kill $RT 2>/dev/null; wait $RT 2>/dev/null; RT=""
@@ -222,7 +222,7 @@ held, codes = [], []
 for _ in range(8):
     s = socket.create_connection(("127.0.0.1", int(sys.argv[1])))
     s.settimeout(5)
-    s.sendall(b"GET /healthz HTTP/2.0\r\nHost: x\r\n\r\n")
+    s.sendall(b"GET /healthz HTTP/2.0\r\nHost: localhost\r\n\r\n")
     held.append(s)  # the client keeps each open
 for s in held:
     try:
@@ -249,7 +249,7 @@ port = int(sys.argv[1]); res = []
 def one():
     s = socket.create_connection(("127.0.0.1", port))
     t0 = time.time()
-    s.sendall(b"POST /api/echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n1;")
+    s.sendall(b"POST /api/echo HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n1;")
     s.settimeout(1)
     while time.time() - t0 < 20:
         try:
@@ -290,7 +290,7 @@ for path in ["/", "/", "/file?path=flows/fixtures/big.json"]:
     s = socket.socket()
     s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
     s.connect(("127.0.0.1", port))
-    s.sendall(f"GET {path} HTTP/1.1\r\nHost: x\r\n\r\n".encode() * 30)  # 30 times, never read
+    s.sendall(f"GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n".encode() * 30)  # 30 times, never read
     socks.append(s)
 with open(sys.argv[3], "w") as sent:  # their ports, once all is sent
     sent.write(" ".join(str(s.getsockname()[1]) for s in socks))
@@ -344,7 +344,7 @@ import socket, sys, time
 held = []
 for _ in range(4):
     s = socket.create_connection(("127.0.0.1", int(sys.argv[1])))
-    s.sendall(b"POST /api/echo HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: 2000\r\n\r\n")
+    s.sendall(b"POST /api/echo HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 2000\r\n\r\n")
     held.append(s)
 time.sleep(6)
 PY
@@ -359,7 +359,7 @@ for _ in range(3):
     held.append(s)  # each stays open: a body that may still come
     s.settimeout(5)
     # a body is declared and never sent
-    s.sendall(b"POST /api/echo HTTP/1.1\r\nHost: x\r\nContent-Length: 50000\r\n\r\n")
+    s.sendall(b"POST /api/echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 50000\r\n\r\n")
     try:
         codes.append(s.makefile("rb").readline().split(b" ")[1].decode())
     except Exception:
@@ -388,7 +388,7 @@ port = int(sys.argv[1]); held, codes = [], []
 for _ in range(4):
     s = socket.create_connection(("127.0.0.1", port))
     s.settimeout(5)
-    s.sendall(b"GET /healthz HTTP/1.1\r\nHost: x\r\nContent-Length: 4096\r\n\r\n")
+    s.sendall(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4096\r\n\r\n")
     held.append(s)
 for s in held:
     try:
@@ -399,7 +399,7 @@ after = []
 for _ in range(3):  # another client, while the four stay open
     c = socket.create_connection(("127.0.0.1", port))
     c.settimeout(5)
-    c.sendall(b"GET /healthz HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+    c.sendall(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
     try:
         after.append(c.makefile("rb").readline().split(b" ")[1].decode())
     except Exception:
@@ -424,7 +424,7 @@ port, what = int(sys.argv[1]), sys.argv[2]
 s = socket.create_connection(("127.0.0.1", port))
 s.settimeout(10)
 if what == "kept":
-    s.sendall(b"GET /healthz HTTP/1.1\r\nHost: x\r\n\r\n")
+    s.sendall(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n")
     first = s.recv(4096)  # the answer, the connection kept alive
     assert first.startswith(b"HTTP/1.1 200"), first
 t0 = time.time(); got = b""
@@ -474,7 +474,7 @@ import socket, sys, time
 port = int(sys.argv[1])
 def ask(source="127.0.0.1"):
     s = socket.create_connection(("127.0.0.1", port), timeout=5, source_address=(source, 0))
-    s.sendall(b"GET /healthz HTTP/1.1\r\nHost: x\r\n\r\n")
+    s.sendall(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n")
     try:
         got = s.recv(4096)
     except OSError:
@@ -510,7 +510,7 @@ def status(s):
     return got.split(b" ")[1].decode() if got.startswith(b"HTTP/") else "closed"
 def healthz(source):
     s = socket.create_connection(("127.0.0.1", port), timeout=10, source_address=(source, 0))
-    s.sendall(b"GET /healthz HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+    s.sendall(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
     code = status(s)
     s.close()
     return code
@@ -519,7 +519,7 @@ def healthz(source):
 held = []
 for _ in range(2):
     s = socket.create_connection(("127.0.0.1", port), timeout=10, source_address=("127.0.0.1", 0))
-    s.sendall(b"POST /api/echo HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n"
+    s.sendall(b"POST /api/echo HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n"
               b"Content-Length: 4000\r\n\r\n{\"n\": 1, ")
     held.append(s)
 t0 = time.time()
