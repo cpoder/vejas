@@ -72,6 +72,44 @@ fn kept_for(public: bool, hop: &Value) -> bool {
     !public || hop["public"] == Value::Bool(true)
 }
 
+/// A hop read back, masked with the values known now: what it was written
+/// with may not have known them all. `scrub` reads no rule on names again
+/// ([`Shown::again`]). Ids, versions and numbers of its own stay as they are.
+fn masked_now(hop: &mut Value, scrub: &Shown) {
+    let Some(fields) = hop.as_object_mut() else { return };
+    let name = |v: &mut Value| {
+        if let Value::String(s) = v {
+            *s = scrub.name(s);
+        }
+    };
+    for (field, value) in fields.iter_mut() {
+        match (field.as_str(), value) {
+            ("trace_id" | "span_id" | "parent_span_id" | "version" | "kind" | "services" | "public", _) => {}
+            ("unit" | "subject", value) => name(value),
+            ("emits", Value::Array(emits)) => emits.iter_mut().for_each(name),
+            ("error" | "answer", Value::String(s)) => *s = scrub.error(s),
+            ("steps", Value::Array(steps)) => {
+                for step in steps.iter_mut().filter_map(Value::as_object_mut) {
+                    step.get_mut("emit").into_iter().for_each(name);
+                }
+            }
+            ("attributes", Value::Object(attributes)) => {
+                for value in attributes.values_mut() {
+                    name(value);
+                }
+            }
+            // a payload past what a record keeps: the start of its text
+            ("input", Value::Object(input)) if input.get("truncated") == Some(&Value::Bool(true)) => {
+                if let Some(Value::String(preview)) = input.get_mut("preview") {
+                    *preview = scrub.text(preview, true);
+                }
+            }
+            (_, value @ (Value::String(_) | Value::Object(_) | Value::Array(_))) => *value = scrub.json(value),
+            _ => {}
+        }
+    }
+}
+
 const QUEUE: usize = 4096;
 /// The bytes the queue may hold, whatever its count: a NATS that stalls costs
 /// this much memory at most, then hops are dropped and counted.
@@ -3915,7 +3953,11 @@ pub fn read(js: &bus::JetStream, trace_id: &str) -> Result<Vec<Value>, String> {
                 break;
             }
             let read = round.iter().filter_map(|m| serde_json::from_slice::<Value>(&m.data).ok());
-            hops.extend(read.filter(shown_to_the_public));
+            let scrub = shown().again();
+            hops.extend(read.filter(shown_to_the_public).map(|mut hop| {
+                masked_now(&mut hop, &scrub);
+                hop
+            }));
             if hops.len() >= READ_MAX {
                 break;
             }
@@ -3946,6 +3988,7 @@ pub fn search(js: &bus::JetStream, needle: &str, limit: usize, window: u64) -> R
     let start = state.last_seq.saturating_sub(window - 1).max(state.first_seq).max(1);
     // JSON escapes a quote or a backslash, so the bytes cannot show those.
     let quick = !needle.contains(['"', '\\']);
+    let scrub = shown().again();
     let mut found: HashMap<String, (u64, Value)> = HashMap::new();
     let mut scanned = 0u64;
     for filter in names::here().filters(kind()) {
@@ -3967,7 +4010,8 @@ pub fn search(js: &bus::JetStream, needle: &str, limit: usize, window: u64) -> R
                 if quick && !contains(&m.data, needle.as_bytes()) {
                     continue;
                 }
-                let Ok(hop) = serde_json::from_slice::<Value>(&m.data) else { continue };
+                let Ok(mut hop) = serde_json::from_slice::<Value>(&m.data) else { continue };
+                masked_now(&mut hop, &scrub);
                 if !shown_to_the_public(&hop) || !mentions(&hop, needle) {
                     continue;
                 }
@@ -4023,6 +4067,25 @@ mod tests {
         let map: HashMap<String, String> =
             pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
         move |k: &str| map.get(k).cloned()
+    }
+
+    #[test]
+    fn a_hop_read_back_is_masked_with_the_values_of_now() {
+        let value = "read-back-value-41ad";
+        let mut hop = json!({
+            "trace_id": "ab".repeat(16), "span_id": "cd".repeat(8), "unit": "flow:a", "start_us": 12,
+            "subject": format!("vx.{value}"), "emits": [format!("vx.out.{value}")],
+            "error": format!("refused {value}"), "answer": format!("202 {value}"),
+            "steps": [{"line": 3, "emit": format!("vx.out.{value}")}],
+            "attributes": {"messaging.destination.name": format!("vx.{value}")},
+            "input": {"password": "kept-as-written", "note": format!("see {value}")},
+        });
+        crate::secrets::hand_out(value);
+        masked_now(&mut hop, &shown().again());
+        assert!(!hop.to_string().contains(value), "{hop}");
+        assert_eq!(hop["trace_id"], "ab".repeat(16));
+        assert_eq!((hop["start_us"].as_u64(), hop["unit"].as_str()), (Some(12), Some("flow:a")));
+        assert_eq!(hop["input"]["password"], "kept-as-written", "no rule on names a second time");
     }
 
     #[test]
