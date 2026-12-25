@@ -488,6 +488,13 @@ memory of large messages once they have passed.
   `last_error_at` is the time of the text in `last_error`, and with none, of the
   last one. `status` says what the unit is doing.
 
+  A detect unit that [reads its state again from the
+  stream](../concepts/detects.md#when-a-snapshot-cannot-be-put-back) has the
+  status `rebuilding`, and `rebuilding` beside it: the messages `read`, the
+  sequence it is `at` and the one it goes `to`. Its `health` is `ok`, or
+  `waiting` while the bus is away. `vejas_detect_rebuilt_total{unit}` on
+  `/metrics` counts how often it did.
+
   A trouble of one message or record (a `remember` mark that is not written, a
   record with no offset, a rule's timers that fail) is over once it was not
   said again for a minute, or as soon as what it could not do is done. A

@@ -425,14 +425,13 @@ restored, as the state of one program is not the state of another: the unit
 starts empty after it, and each stream that both versions keep state for
 starts again without what it held, counted in `streams_reset` (below). So a
 rule that is edited, then put back as it was, reads nothing again that the
-edited one read, and raises nothing again that it raised. A snapshot whose
-bytes are gone from the store is dropped the same way: said on the log,
-counted, and the unit starts after it. So is a store that lost all of the
-unit's snapshots, deleted or emptied while the runtime was down: the unit
-starts after what its consumer acked, says so, and counts one. A unit of
+edited one read, and raises nothing again that it raised. A unit of
 timers alone reads no stream: the last snapshot of its own version decides,
 and its schedule goes on from there. A **stateless** detection (a threshold,
 a filter) keeps no snapshot and resumes at its ack floor, as a flow does.
+A snapshot of the unit's version that cannot be put back does not stop the
+unit: it reads its state again from the stream
+([below](#when-a-snapshot-cannot-be-put-back)).
 
 **Each event once, in the stream's order.** A unit with state makes its
 consumer again at each start, and the server numbers what it delivers. A
@@ -528,6 +527,67 @@ snapshot costs a write to the object store at a batch boundary.
 `vejas_snapshots_total`, `vejas_snapshot_seq`, `vejas_snapshot_bytes`,
 `vejas_restores_total` and `vejas_restore_seq` on `/metrics` say what a
 unit is doing about it.
+
+### When a snapshot cannot be put back
+
+The engine can refuse a snapshot, or fail on it twice. Its bytes can be
+damaged, or gone from the store. Or the store holds no snapshot of a unit
+whose consumer says that it read the stream. The unit then reads its state
+again from the bus stream: the messages its rule still needs, up to the last
+one it had read. It publishes nothing of what they raise, as that was
+published when they were read first. It takes a snapshot, then goes on from
+there: a sequence that was open can close, and an absence that was open is
+raised at its time.
+
+The unit reads back from the last message it had read, by the longest
+`within` or join window of its rule, plus `VEJAS_IDLE_CLOSE_SECS`, plus one
+hour for events that come late. Of a source that had gone quiet before that
+point, it also reads the hour up to its last message. A source whose events
+come more than an hour late is not covered: the state can then lack some of
+them.
+
+What the unit holds decides whether it can be read again:
+
+| The unit holds | When its snapshot cannot be put back |
+|---|---|
+| a sequence, an absence, `and`, `or`, a closure after a first step, each with a `within` | it is read again |
+| a join | it is read again, over twice its window for an outer join |
+| a window of any kind, `.trend_aggregate()`, a `timer()` | it starts again without what it held |
+| a pattern without a `within`, a closure alone (`all A`), a trend (`.increasing()`, `.decreasing()`), `.stnm()` | it starts again without what it held |
+
+One stream of the last two rows is enough for the whole unit to start again.
+It then starts after the last message it had read, says so on its log and
+counts it in `streams_reset` ([below](#what-the-engine-loses-counted)). It
+does the same when the bus stream was made again or cut back since. A rule
+that must not lose what it holds goes in a unit without these.
+
+When the stream let go of some of these messages, by age, by size or by a
+purge, the unit reads what is left. What was open from before that is lost:
+the log says so, and `streams_reset` counts it. Keep the stream
+(`VEJAS_STREAM_MAX_AGE_SECS`) longer than the longest `within`, the grace and
+the hour together.
+
+While it reads, the unit's status in `/topology` is `rebuilding`, and
+`rebuilding` beside it gives the messages `read`, the sequence it is `at` and
+the one it goes `to`. The unit's new alerts wait for the end, and the other
+units go on. The log says from where it reads and, at the end, how many
+messages it read. `vejas_detect_rebuilt_total{unit}` counts it. A stop, or a
+lease that is lost, ends the reading and stores nothing: the next start reads
+again. A message the engine fails on meanwhile starts the unit again and is
+left out of the state; it makes no dead letter.
+
+Three things can differ from a snapshot that is put back:
+
+- With no snapshot left in the store, nothing says what silence had closed
+  since the last message the unit read, and the unit raises it once more. Those
+  alerts have the ids they had, and the stream drops the copies that come
+  within its duplicate window ([next](#each-alert-once)).
+- A rule that was edited not long ago takes in what came before the edit too.
+- A sequence that the cap on open sequences let go of can be open again.
+
+`e2e/detect-lease-bucket.sh` empties the store of a unit that holds open
+sequences, and `e2e/detect-poison.sh` has the engine fail twice on a
+snapshot.
 
 ### Each alert once
 
@@ -648,6 +708,12 @@ A deployment whose stream has another name than `VEJAS` does not take the
 detect snapshots that 0.8.0 stored: they name no stream. A sequence open at
 the upgrade is not finished there.
 
+When the snapshot that 0.8.0 stored cannot be put back, the upgraded unit
+[reads its state again](#when-a-snapshot-cannot-be-put-back) from the stream.
+The alerts of 0.8.0 have no ids to tell a copy by: one that silence raised in
+the minute before that snapshot, or since the last message that the unit read
+when the store holds none, can be stored a second time.
+
 To go back to that release, stop every upgraded runtime first. An upgraded
 runtime keeps the snapshot that the earlier release stored in
 `<stream>_DETECT_STATE`, under the unit's name alone, `detect:<name>`. A unit
@@ -687,6 +753,10 @@ deployment's buckets):
 
 Without one of them, a unit with state does not start, and `last_error` on
 `/topology` names the subject it waits for.
+
+A start that [reads the state again](#when-a-snapshot-cannot-be-put-back)
+needs `$JS.API.CONSUMER.CREATE.<stream>` too. Without it, that start fails and
+is tried again until the user has it.
 
 With `VEJAS_CLUSTER=1`, a unit with state never runs without its key: while
 the bucket cannot be opened, it stands by. Without it, a runtime that
@@ -780,9 +850,10 @@ only inside the duplicate window of `<stream>_DLQ`, 2 minutes by default.
   window can write one a second time. A second letter of a message adds
   noise to the queue and loses nothing.
 
-A snapshot the engine fails on twice as the unit restores it is dropped, as
-one of another version is: the unit starts empty after it, and each stream
-it held the state of is counted in `streams_reset` (below). A failure with
+A snapshot the engine fails on twice as the unit restores it is left aside:
+the unit reads its state again from the stream
+([When a snapshot cannot be put back](#when-a-snapshot-cannot-be-put-back)).
+A failure with
 no message and no snapshot in hand, in a timer for one, starts the unit
 again after the same backoff, and is said on the log.
 `vejas_detect_panics_total` on `/metrics` counts these failures, each one a
@@ -863,8 +934,9 @@ as `vejas_detect_losses_total{unit, kind}` and under `losses` in
   past what a join still holds.
 - `streams_reset`: streams that started again without what they held,
   because the unit dropped a snapshot of another version of its program,
-  or one the engine failed on twice as the unit restored it. 1 for a
-  snapshot whose bytes are gone. Also 1 each time a unit finds that the bus
+  or because its snapshot could not be put back and [the stream does not give
+  it back](#when-a-snapshot-cannot-be-put-back) either, or not all of it. 1
+  when nothing says how many. Also 1 each time a unit finds that the bus
   stream was made again since its snapshot, or lost the last message the
   unit read: its streams keep what they held, and what the bus stream held
   after that message, if anything, was never read.

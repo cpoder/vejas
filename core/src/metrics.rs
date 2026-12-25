@@ -249,7 +249,8 @@ pub fn observe_restore(unit: &str, seq: u64) {
 /// What a detect unit's engine lost without an error, kind by kind: the
 /// engine's own counters (`varpulis_engine::Program::losses`). A `Program`
 /// does not reload, so the unit counts `streams_reset` itself, when a start
-/// drops a snapshot of another version, or one whose restore panicked twice.
+/// drops a snapshot of another version, or one that cannot be put back and
+/// that the stream does not give back either (`detects::rebuild`).
 /// Each kind reaches `vejas_detect_losses_total{kind=...}`, `/topology`, the
 /// log line and the `losses` event through `LossCounters::iter`, in its
 /// order, so a kind a later engine adds is reported without a change here.
