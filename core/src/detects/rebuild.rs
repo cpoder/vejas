@@ -4,7 +4,6 @@
 //! messages were read first.
 
 use super::*;
-use bus::Start;
 use varpulis_engine::DateTime;
 use vejas_connector::clock::iso8601_utc;
 use vejas_connector::pull::Past;
@@ -35,18 +34,18 @@ fn nanos(time: Duration) -> i64 {
     i64::try_from(time.as_nanos()).unwrap_or(i64::MAX)
 }
 
-/// Where the stream, as it is `now`, is read from to have back the state of a
+/// From when the stream, as it is `now`, is read to have back the state of a
 /// rule that reaches back by `reach`, as it was once each of its sources had
 /// said what was stored at `stored`; and whether that is all it needs, or the
-/// stream let go of some of it. All of the stream when no time is given.
+/// stream let go of some of it. No time: all that it holds.
 ///
 /// A source is behind the bus's clock by how late its events come, and by
 /// `grace` once it is silent.
-fn since(reach: Duration, grace: Duration, stored: Option<i64>, now: &bus::StreamState) -> (Start, bool) {
+fn since(reach: Duration, grace: Duration, stored: Option<i64>, now: &bus::StreamState) -> (Option<i64>, bool) {
     let from = stored.map(|stored| stored.saturating_sub(nanos(reach + grace + LATE)));
     match (from, now.first_stored) {
-        (Some(from), Some(first)) if first <= from => (Start::Stored(from), true),
-        _ => (Start::Seq(now.first_seq), now.first_seq <= 1),
+        (Some(from), Some(first)) if first <= from => (Some(from), true),
+        _ => (None, now.first_seq <= 1),
     }
 }
 
@@ -62,35 +61,54 @@ struct Again<'a> {
 
 impl Again<'_> {
     /// Give `take` what the engine of a rule needs to stand where it stood:
-    /// all that is stored from `start` on, and before that, where each source
-    /// was. The engine tells how late an event is, and how long a source has
-    /// been silent, by the source's last events, however old: so those of the
-    /// time `late` up to its last one come first. The silence of a source that
-    /// never said anything counts from the first event of all: `take` says
-    /// whether a message was one.
-    fn state(&self, start: Start, late: Duration, take: &mut dyn FnMut(&bus::Message) -> bool) -> Result<(), String> {
-        if let Start::Stored(from) = start {
-            self.read(self.filters, Start::Seq(self.now.first_seq), |msg| !take(msg))?;
+    /// all that is stored from the time `from` on, and before that, where each
+    /// source was. The engine tells how late an event is, and how long a source
+    /// has been silent, by the source's last events, however old: so those of
+    /// the time `late` up to its last one come first. The silence of a source
+    /// that never said anything counts from the first event of all: `take` says
+    /// whether a message was one, and it is given once.
+    fn state(&self, from: Option<i64>, late: Duration, take: &mut dyn FnMut(&bus::Message) -> bool) -> Result<(), String> {
+        let mut first = None;
+        if let Some(from) = from {
+            self.read(self.filters, self.now.first_seq, |msg| {
+                first = take(msg).then_some(MessageMark::of(msg).seq);
+                first.is_none()
+            })?;
             for topic in self.filters {
                 let Some(last) = self.last_before(topic, from)? else { continue };
-                self.read(std::slice::from_ref(topic), Start::Stored(last.saturating_sub(nanos(late))), |msg| {
-                    let before = MessageMark::of(msg).stored.is_some_and(|stored| stored < from);
-                    if before {
+                let start = self.sequence_at(last.saturating_sub(nanos(late)))?;
+                self.read(std::slice::from_ref(topic), start, |msg| {
+                    let mark = MessageMark::of(msg);
+                    let before = mark.stored.is_some_and(|stored| stored < from);
+                    if before && first != Some(mark.seq) {
                         take(msg);
                     }
                     before
                 })?;
             }
         }
+        let start = match from {
+            Some(from) => self.sequence_at(from)?,
+            None => self.now.first_seq,
+        };
         self.read(self.filters, start, |msg| {
-            take(msg);
+            if first != Some(MessageMark::of(msg).seq) {
+                take(msg);
+            }
             true
         })
     }
 
-    /// The messages of `topics` from `start` on, given to `take` until it
-    /// answers false.
-    fn read(&self, topics: &[String], start: Start, mut take: impl FnMut(&bus::Message) -> bool) -> Result<(), String> {
+    /// The first sequence stored at `time` or after it. A reader is never
+    /// started at a time: with several filters, the server can start it past
+    /// what some of them hold.
+    fn sequence_at(&self, time: i64) -> Result<u64, String> {
+        Ok(self.js.last_stored_by(self.stream, time.saturating_sub(1))? + 1)
+    }
+
+    /// The messages of `topics` from the sequence `start` on, given to `take`
+    /// until it answers false.
+    fn read(&self, topics: &[String], start: u64, mut take: impl FnMut(&bus::Message) -> bool) -> Result<(), String> {
         let past = Past {
             js: self.js,
             stream: self.stream,
@@ -109,29 +127,25 @@ impl Again<'_> {
         past.up_to(start, self.to, |_, msg| Ok(take(msg) && (self.goes_on)()))
     }
 
-    /// When the stream stored the last message of `topic` that it holds from
-    /// before `time`. Each look at what comes behind the middle of the stream
-    /// leaves half of it to look at.
+    /// When the stream stored the last message of `topic` that it holds up to
+    /// `to`, from before `time`. Each look at what comes behind the middle of
+    /// the stream leaves half of it to look at.
     fn last_before(&self, topic: &String, time: i64) -> Result<Option<i64>, String> {
         let (mut after, mut end, mut last) = (self.now.first_seq.saturating_sub(1), self.to, None);
         while after < end {
             let middle = after + (end - after) / 2;
             match next_message(self.js, self.stream, std::slice::from_ref(topic), middle)?.map(|next| next.mark) {
-                Some(MessageMark { seq, stored: Some(stored) }) if stored < time => (after, last) = (seq, Some(stored)),
+                Some(MessageMark { seq, stored: Some(stored) }) if seq <= self.to && stored < time => (after, last) = (seq, Some(stored)),
                 _ => end = middle,
             }
         }
         Ok(last)
     }
 
-    /// When the stream stored the last message of the source that has been
-    /// silent the longest, up to `stored`. None when one never said anything.
-    fn quietest(&self, stored: i64) -> Result<Option<i64>, String> {
-        let mut earliest = Some(stored);
-        for topic in self.filters {
-            earliest = earliest.min(self.last_before(topic, stored.saturating_add(1))?);
-        }
-        Ok(earliest)
+    /// When the stream stored the last message of each source, up to `to`.
+    /// None for a source that it holds nothing of.
+    fn last_of_each(&self) -> Result<Vec<Option<i64>>, String> {
+        self.filters.iter().map(|topic| self.last_before(topic, i64::MAX)).collect()
     }
 }
 
@@ -146,7 +160,7 @@ pub(super) fn rebuild(
     losses: &mut LossWatch,
     guard: &mut PanicGuard,
 ) -> Result<Option<Ended>, String> {
-    let Some(Lost { why, streams, taken_at, told }) = from.lost.take() else { return Ok(None) };
+    let Some(Lost { why, streams, taken_at, told: of_snapshot }) = from.lost.take() else { return Ok(None) };
     let Attempt { handle, js, stream, subj_root, sources, filters, lease, .. } = *unit;
     let name = &handle.spec.name;
     let now = from.now.filter(|_| place.same).map(Now::state);
@@ -165,13 +179,13 @@ pub(super) fn rebuild(
     let grace = unit.settings.idle_grace;
     // with no grace, a source that is silent holds the rule where it was
     let stored = match place.stand.stored.or(taken_at) {
-        Some(stored) if grace.is_none() => again.quietest(stored)?,
+        Some(stored) if grace.is_none() => again.last_of_each()?.into_iter().min().flatten().map(|last| last.min(stored)),
         stored => stored,
     };
     let (start, whole) = since(reach, grace.unwrap_or_default(), stored, &now);
     let at = match start {
-        Start::Stored(nanos) => format!("what it stored since {}", iso8601_utc(u64::try_from(nanos / 1_000_000_000).unwrap_or(0))),
-        _ => format!("all it holds from seq {}", now.first_seq),
+        Some(nanos) => format!("what it stored since {}", iso8601_utc(u64::try_from(nanos / 1_000_000_000).unwrap_or(0))),
+        None => format!("all it holds from seq {}", now.first_seq),
     };
     eprintln!("[vejas] {name}: {why}: the unit reads {stream} again, {at}, up to seq {to}, and publishes nothing of it");
     if !whole {
@@ -205,7 +219,7 @@ pub(super) fn rebuild(
     }
     // What silence had closed closes, and what it closes next is named after
     // the last message fed, as it would have been.
-    let told = told.or(taken_at.map(|taken_at| taken_at.saturating_sub(nanos(UNTOLD)))).filter(|_| grace.is_some());
+    let told = of_snapshot.or(taken_at.map(|taken_at| taken_at.saturating_sub(nanos(UNTOLD)))).filter(|_| grace.is_some());
     if let Some(told) = told {
         program.tick_at(DateTime::from_timestamp_nanos(told)).map_err(|e| format!("tick: {e}"))?;
     }
@@ -232,15 +246,15 @@ mod tests {
     #[test]
     fn a_state_is_had_back_from_its_reach_the_grace_and_an_hour_before() {
         let (four, stored) = (Duration::from_secs(4 * 3600), Some(100 * HOUR));
-        let from = |hours: i64| (Start::Stored(hours * HOUR - 60 * SEC), true);
+        let from = |hours: i64| (Some(hours * HOUR - 60 * SEC), true);
         let rows = [
             ("within 4 h", four, GRACE, stored, stream(1, Some(0)), from(95)),
             ("a filter", Duration::ZERO, GRACE, stored, stream(70, Some(50 * HOUR)), from(99)),
-            ("a grace of 6 h", four, Duration::from_secs(6 * 3600), stored, stream(1, Some(0)), (Start::Stored(89 * HOUR), true)),
-            ("a stream that is younger", four, GRACE, stored, stream(1, Some(98 * HOUR)), (Start::Seq(1), true)),
-            ("one that let go of some of it", four, GRACE, stored, stream(70, Some(98 * HOUR)), (Start::Seq(70), false)),
-            ("a source that never came", four, Duration::ZERO, None, stream(1, Some(0)), (Start::Seq(1), true)),
-            ("a reach past the clocks", Duration::MAX / 4, GRACE, stored, stream(1, Some(0)), (Start::Seq(1), true)),
+            ("a grace of 6 h", four, Duration::from_secs(6 * 3600), stored, stream(1, Some(0)), (Some(89 * HOUR), true)),
+            ("a stream that is younger", four, GRACE, stored, stream(1, Some(98 * HOUR)), (None, true)),
+            ("one that let go of some of it", four, GRACE, stored, stream(70, Some(98 * HOUR)), (None, false)),
+            ("a source that never came", four, Duration::ZERO, None, stream(1, Some(0)), (None, true)),
+            ("a reach past the clocks", Duration::MAX / 4, GRACE, stored, stream(1, Some(0)), (None, true)),
         ];
         for (what, reach, grace, stored, now, want) in rows {
             assert_eq!(since(reach, grace, stored, &now), want, "{what}");
@@ -261,14 +275,17 @@ mod tests {
                 js.publish(&format!("vx.{source}"), "{}").unwrap();
             }
         }
+        // a source that says its first long after the others
+        std::thread::sleep(late + Duration::from_millis(100));
+        js.publish("vx.d", "{}").unwrap();
         let stored = |seq| js.message_stored("T", seq).unwrap().unwrap();
         let filters = ["vx.a", "vx.b", "vx.c"].map(String::from);
         let now = js.stream_state("T").unwrap();
         let again = Again { js, stream: "T", filters: &filters, now, to: 12, goes_on: &|| true };
-        let given = |start| {
+        let given = |again: &Again, from| {
             let mut given = Vec::new();
             again
-                .state(start, late, &mut |msg| {
+                .state(from, late, &mut |msg| {
                     given.push(MessageMark::of(msg).seq);
                     // no event: the first of all is the next one
                     given.last() != Some(&2)
@@ -276,14 +293,19 @@ mod tests {
                 .unwrap();
             given
         };
-        // b, c | a, a | b, a, a | b, a, c, a, b from seq 2 on
-        assert_eq!(given(Start::Stored(stored(9))), [2, 3, 7, 8, 6, 3, 9, 10, 11, 12]);
-        assert_eq!(given(Start::Seq(1)), (2..=12).collect::<Vec<_>>());
+        // b, c | a, a | b, a, a | b, a, c, a, b | d from seq 2 on
+        assert_eq!(given(&again, Some(stored(9))), [2, 3, 7, 8, 6, 9, 10, 11, 12]);
+        assert_eq!(given(&again, None), (2..=12).collect::<Vec<_>>());
+        let with_d = ["vx.a", "vx.b", "vx.d"].map(String::from);
+        let all = Again { filters: &with_d, to: 14, ..again };
+        assert_eq!(given(&all, Some(stored(9))), [2, 4, 7, 8, 6, 9, 10, 12, 13, 14]);
 
-        assert_eq!(again.quietest(stored(8)).unwrap(), Some(stored(3)));
-        assert_eq!(again.quietest(stored(12)).unwrap(), Some(stored(9)));
-        let more = [&filters[..], &["vx.never".into()]].concat();
-        assert_eq!(Again { filters: &more, ..again }.quietest(stored(12)).unwrap(), None);
+        let last = |filters: &[String], to| Again { filters, to, ..again }.last_of_each().unwrap();
+        let at = |seq| Some(stored(seq));
+        assert_eq!(last(&filters, 8), [at(8), at(6), at(3)]);
+        assert_eq!(last(&filters, 12), [at(12), at(9), at(11)]);
+        assert_eq!(last(&["vx.d".into(), "vx.never".into()], 14), [at(14), None]);
+        assert_eq!(last(&["vx.d".into()], 13), [None]);
     }
 
     /// Rules whose events give their state back, over the sources `A`, `B` and
@@ -365,21 +387,22 @@ mod tests {
         let of = |source: &str, before: i64| -> Vec<&'a Call> {
             held.iter().filter(|(at, message)| *at < before && message.as_ref().unwrap().0 == source).copied().collect()
         };
-        let mut stored = held.last().map(|call| call.0);
-        if grace.is_none() {
-            let read = ["A", "B", "C"].into_iter().filter(|source| rule.contains(source));
-            stored = stored.min(read.map(|source| of(source, i64::MAX).last().map(|call| call.0)).min().unwrap());
-        }
+        let read = |call: &&&Call| rule.contains(call.1.as_ref().unwrap().0);
+        let last = ["A", "B", "C"].into_iter().filter(|source| rule.contains(source));
+        let last: Vec<Option<i64>> = last.map(|source| of(source, i64::MAX).last().map(|call| call.0)).collect();
+        let stored = if grace.is_none() { last.into_iter().min() } else { last.into_iter().max() }.flatten();
         let now = stream(1, held.first().map(|call| call.0));
-        let (Start::Stored(from), _) = since(program.reach().unwrap(), grace.unwrap_or_default(), stored, &now) else {
+        let (Some(from), _) = since(program.reach().unwrap(), grace.unwrap_or_default(), stored, &now) else {
             return held.to_vec();
         };
-        let mut given = vec![held[0]];
+        let first: &Call = held.iter().find(read).unwrap_or(&held[0]);
+        let again = |call: &&&Call| !std::ptr::eq(**call, first);
+        let mut given = vec![first];
         for source in ["A", "B", "C"] {
             let before = of(source, from);
-            given.extend(before.iter().filter(|call| call.0 >= before.last().unwrap().0 - nanos(LATE)));
+            given.extend(before.iter().filter(|call| call.0 >= before.last().unwrap().0 - nanos(LATE)).filter(again));
         }
-        given.extend(held.iter().filter(|call| call.0 >= from));
+        given.extend(held.iter().filter(|call| call.0 >= from).filter(again));
         given
     }
 
