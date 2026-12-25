@@ -1,17 +1,15 @@
-use ascii::AsciiString;
-
 use std::io::Error as IoError;
 use std::io::{BufReader, BufWriter, ErrorKind, Read};
 
 use std::net::SocketAddr;
 use std::str::FromStr;
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::common::{HTTPVersion, Method};
+use crate::common::{ascii_space, HTTPVersion, Method};
 use crate::request::{BodyLimits, Leftover};
-use crate::util::{Abandon, Clock, RefinedTcpStream};
+use crate::util::{quiet_more, Abandon, Clock, Quiet, RefinedTcpStream, SHORT_BODY};
 use crate::util::{SequentialReader, SequentialReaderBuilder, SequentialWriterBuilder};
 use crate::{Limits, Request};
 
@@ -86,6 +84,8 @@ enum ReadError {
     /// Vejas patch: a Content-Length that is not one number, a Content-Length
     /// with a Transfer-Encoding, or a line that does not end in CRLF (400)
     BadFraming(HTTPVersion),
+    /// Vejas patch: a body that stops short of its length (400)
+    ShortBody(HTTPVersion),
     /// Vejas patch: a Transfer-Encoding other than chunked (501)
     NotImplemented(HTTPVersion),
 }
@@ -196,7 +196,7 @@ impl ClientConnection {
         &mut self,
         deadline: &mut Option<Instant>,
         started: Option<&mut Option<Instant>>,
-    ) -> Result<AsciiString, ReadError> {
+    ) -> Result<Vec<u8>, ReadError> {
         let mut buf = Vec::new();
         let mut prev_byte_was_cr = false;
         // Vejas patch: the request line, until its first byte
@@ -249,10 +249,7 @@ impl ClientConnection {
 
             if byte == b'\n' && prev_byte_was_cr {
                 buf.pop(); // removing the '\r'
-                return AsciiString::from_ascii(buf).map_err(|_| {
-                    let e = IoError::new(ErrorKind::InvalidInput, "Header is not in ASCII");
-                    ReadError::ReadIoError(e)
-                });
+                return Ok(buf);
             }
 
             prev_byte_was_cr = byte == b'\r';
@@ -288,8 +285,13 @@ impl ClientConnection {
                 let line = self.read_next_line(&mut deadline, Some(&mut started))?;
                 head_bytes += line.len() + 2;
 
+                // Vejas patch: a request line is ASCII, from its first byte
+                let line = String::from_utf8(line)
+                    .ok()
+                    .filter(|l| l.is_ascii() && !l.starts_with([' ', '\t']))
+                    .ok_or(ReadError::WrongRequestLine)?;
                 parse_request_line(
-                    line.as_str().trim(), // TODO: remove this conversion
+                    line.trim(), // TODO: remove this conversion
                 )?
             };
 
@@ -306,8 +308,13 @@ impl ClientConnection {
                     if headers.len() >= MAX_HEADERS || head_bytes > MAX_HEAD {
                         return Err(ReadError::HeadersTooLarge);
                     }
-                    headers.push(match FromStr::from_str(line.as_str().trim()) {
-                        // TODO: remove this conversion
+                    // Vejas patch: a header begins its line (no folding), and
+                    // bytes past ASCII in its value are read as Latin-1
+                    if line.starts_with(b" ") || line.starts_with(b"\t") {
+                        return Err(ReadError::WrongHeader(version));
+                    }
+                    let line: String = line.into_iter().map(char::from).collect();
+                    headers.push(match FromStr::from_str(&line) {
                         Ok(h) => h,
                         _ => return Err(ReadError::WrongHeader(version)),
                     });
@@ -325,7 +332,7 @@ impl ClientConnection {
         let codings: Vec<String> = headers
             .iter()
             .filter(|h| h.field.equiv("Transfer-Encoding"))
-            .flat_map(|h| h.value.as_str().split(',').map(|c| c.trim().to_ascii_lowercase()).collect::<Vec<_>>())
+            .flat_map(|h| h.value.as_str().split(',').map(|c| c.trim_matches(ascii_space).to_ascii_lowercase()).collect::<Vec<_>>())
             .collect();
         if !codings.is_empty() {
             let (last, before) = codings.split_last().unwrap();
@@ -393,6 +400,11 @@ impl ClientConnection {
         .map_err(|e| {
             use crate::request;
             match e {
+                request::RequestCreationError::CreationIoError(e)
+                    if e.kind() == ErrorKind::UnexpectedEof =>
+                {
+                    ReadError::ShortBody(version)
+                }
                 request::RequestCreationError::CreationIoError(e) => ReadError::ReadIoError(e),
                 request::RequestCreationError::ExpectationFailed => {
                     ReadError::ExpectationFailed(version)
@@ -425,22 +437,26 @@ impl Iterator for ClientConnection {
 
         loop {
             let rq = match self.read() {
+                // we don't know where the next request would start, so we have
+                // to close. Vejas patch: each has its line on the log
                 Err(ReadError::WrongRequestLine) => {
-                    let writer = self.sink.next().unwrap();
-                    let response = Response::new_empty(StatusCode(400));
-                    response
-                        .raw_print(writer, HTTPVersion(1, 1), &[], false, None)
-                        .ok();
-                    return None; // we don't know where the next request would start,
-                                 // se we have to close
+                    // the connections' threads share the count of held lines
+                    static QUIET: Mutex<Quiet> = Mutex::new(Quiet::new());
+                    said(&QUIET, "a request line that is not one");
+                    return self.refuse(400, HTTPVersion(1, 1), true);
                 }
 
                 Err(ReadError::WrongHeader(ver)) => {
+                    static QUIET: Mutex<Quiet> = Mutex::new(Quiet::new());
+                    said(&QUIET, "a header line that is not a name, ':' and a value");
+                    return self.refuse(400, ver, true);
+                }
+
+                Err(ReadError::ShortBody(ver)) => {
                     let writer = self.sink.next().unwrap();
-                    let response = Response::new_empty(StatusCode(400));
+                    let response = Response::from_string(SHORT_BODY).with_status_code(StatusCode(400));
                     response.raw_print(writer, ver, &[], false, None).ok();
-                    return None; // we don't know where the next request would start,
-                                 // se we have to close
+                    return None;
                 }
 
                 Err(ReadError::ReadIoError(ref err)) if err.kind() == ErrorKind::TimedOut => {
@@ -508,7 +524,6 @@ impl Iterator for ClientConnection {
 
             match lowercase {
                 Some(ref val) if val.contains("close") => self.no_more_requests = true,
-                Some(ref val) if val.contains("upgrade") => self.no_more_requests = true,
                 Some(ref val)
                     if !val.contains("keep-alive") && *rq.http_version() == HTTPVersion(1, 0) =>
                 {
@@ -521,6 +536,14 @@ impl Iterator for ClientConnection {
             // returning the request
             return Some(rq);
         }
+    }
+}
+
+/// Vejas patch: the line of a request refused for its head, at most one of a
+/// kind every 10 s.
+fn said(quiet: &Mutex<Quiet>, what: &str) {
+    if let Some(more) = quiet.lock().unwrap_or_else(|e| e.into_inner()).due() {
+        log::warn!("a request was answered 400: {}{}", what, quiet_more(more));
     }
 }
 

@@ -151,7 +151,9 @@ impl PartialOrd<StatusCode> for u16 {
 #[derive(Debug, Clone)]
 pub struct Header {
     pub field: HeaderField,
-    pub value: AsciiString,
+    /// Vejas patch: a `String`, for a request's value holds what it was sent,
+    /// bytes past ASCII read as Latin-1. `from_bytes` takes ASCII alone.
+    pub value: String,
 }
 
 impl Header {
@@ -173,9 +175,15 @@ impl Header {
 
         Ok(Header {
             field: header,
-            value,
+            value: value.into(),
         })
     }
+}
+
+/// Vejas patch: the white space of ASCII, which is what may stand around a
+/// value: a Latin-1 no-break space is part of it.
+pub(crate) fn ascii_space(c: char) -> bool {
+    c.is_ascii() && c.is_whitespace()
 }
 
 impl FromStr for Header {
@@ -187,7 +195,8 @@ impl FromStr for Header {
         let field = elems.next().and_then(|f| f.parse().ok()).ok_or(())?;
         let value = elems
             .next()
-            .and_then(|v| AsciiString::from_ascii(v.trim()).ok())
+            // Vejas patch: only ASCII's spaces are trimmed
+            .map(|v| v.trim_matches(ascii_space).to_owned())
             .ok_or(())?;
 
         Ok(Header { field, value })

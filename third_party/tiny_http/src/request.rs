@@ -9,7 +9,7 @@ use std::str::FromStr;
 use std::sync::mpsc::Sender;
 use std::time::Instant;
 
-use crate::util::{Abandon, BodyGuard, ChunkedReader, EqualReader, FusedReader};
+use crate::util::{short_body, Abandon, BodyGuard, ChunkedReader, EqualReader, FusedReader};
 use crate::{HTTPVersion, Header, Method, Response, StatusCode};
 
 /// Represents an HTTP request made by a client.
@@ -204,38 +204,23 @@ where
         }
     };
 
-    // true if the client sent a `Connection: upgrade` header
-    let connection_upgrade = {
-        match headers
-            .iter()
-            .find(|h: &&Header| h.field.equiv("Connection"))
-            .map(|h| h.value.as_str())
-        {
-            Some(v) if v.to_ascii_lowercase().contains("upgrade") => true,
-            _ => false,
-        }
-    };
-
     // we wrap `source_data` around a reading whose nature depends on the transfer-encoding and
     // content-length headers
     // Vejas patch: every body that is read from the socket is bounded in size
     // and time, and one left unread is drained under the same bounds or closes
-    // the connection. An upgraded stream is bounded too: the runtime upgrades
-    // nothing, and a body read to EOF must not be the whole socket.
+    // the connection. `Connection: upgrade` changes nothing here: nothing is
+    // upgraded (RFC 9110, 7.8), and the body is framed as any other.
     let BodyLimits {
         max,
         deadline,
         abandon,
         leftover,
     } = limits;
-    let guard = |r: Box<dyn Read + Send + 'static>, drain: bool| {
-        Box::new(BodyGuard::new(r, max, deadline, drain, abandon.clone()))
+    let guard = |r: Box<dyn Read + Send + 'static>| {
+        Box::new(BodyGuard::new(r, max, deadline, true, abandon.clone()))
             as Box<dyn Read + Send + 'static>
     };
-    let reader = if connection_upgrade {
-        // if we have a `Connection: upgrade`, always keeping the whole reader
-        guard(Box::new(source_data), false)
-    } else if let Some(content_length) = content_length {
+    let reader = if let Some(content_length) = content_length {
         if content_length == 0 {
             Box::new(io::empty()) as Box<dyn Read + Send + 'static>
         } else if content_length <= 1024 && !expects_continue {
@@ -255,9 +240,8 @@ where
                 if read == 0 {
                     // the socket returned EOF, but we were before the expected content-length
                     // aborting
-                    let info = "Connection has been closed before we received enough data";
-                    let err = IoError::new(ErrorKind::ConnectionAborted, info);
-                    return Err(RequestCreationError::CreationIoError(err));
+                    // Vejas patch: answered 400 (client.rs)
+                    return Err(RequestCreationError::CreationIoError(short_body()));
                 }
 
                 offset += read;
@@ -266,7 +250,7 @@ where
             Box::new(Cursor::new(buffer)) as Box<dyn Read + Send + 'static>
         } else {
             let (data_reader, _) = EqualReader::new(source_data, content_length); // TODO:
-            guard(Box::new(FusedReader::new(data_reader)), true)
+            guard(Box::new(FusedReader::new(data_reader)))
         }
     } else if transfer_encoding.is_some() {
         // if a transfer-encoding was specified, then "chunked" is ALWAYS applied
@@ -276,7 +260,7 @@ where
         // the drain's grace, the data to the bound by the guard.
         let wire_limit = max.saturating_add(crate::util::DRAIN_GRACE);
         let chunked = ChunkedReader::new(source_data, wire_limit, max, deadline);
-        guard(Box::new(FusedReader::new(chunked)), true)
+        guard(Box::new(FusedReader::new(chunked)))
     } else {
         // if we have neither a Content-Length nor a Transfer-Encoding,
         // assuming that we have no data
