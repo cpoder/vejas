@@ -64,6 +64,7 @@ pub(crate) fn topology_json(registry: &Registry, root: &Path) -> Value {
         }
     }
     json!({
+        "not_reloaded": not_reloaded(registry, root),
         "flows": flows, "connectors": connectors, "detects": detects,
         "dead_letters": dead_letter_queue(), "bus": health::bus_state(),
     })

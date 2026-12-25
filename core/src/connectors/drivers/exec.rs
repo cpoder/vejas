@@ -24,7 +24,7 @@ use vejas_connector::settings::{joined, needed, setting, text, whole, Kind, Sett
 use crate::bus;
 use crate::health;
 use crate::connectors::drivers::lines::{self, Line};
-use crate::connectors::process::{last_of, shell, Group, KEPT};
+use crate::connectors::process::{input, last_of, shell, Group, KEPT};
 use crate::connectors::schedule::{publish_waiting, First, Schedule, Through};
 use crate::connectors::{emit_to_dlq, Ctx, Died, Driver};
 use crate::units::{self, stop_wait, Owing};
@@ -752,26 +752,21 @@ const TIMEOUT_MS: u64 = 300_000;
 /// not take the message. A command that has not ended `within` that long is
 /// killed, its whole group.
 fn handed(name: &str, command: &mut Command, data: &[u8], within: Duration) -> Result<Option<String>, Failed> {
-    let group = Group::spawn(
-        command
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped()),
-    )
-    .map_err(|e| Failed::down(format!("{name}: the command does not start: {e}")))?;
+    // a body that cannot be put in its file is, like a command that does not
+    // start, no fault of the message's
+    let group = input(data)
+        .and_then(|body| {
+            let piped = std::process::Stdio::piped;
+            Group::spawn(command.stdin(body).stdout(piped()).stderr(piped()))
+        })
+        .map_err(|e| Failed::down(format!("{name}: the command does not start: {e}")))?;
     // From here on its status says whether it took the message, and
-    // nothing says whose fault a failure is. A command may end before
-    // it read all of its input.
-    let (mut out, written, late) = group.fed(data, within, KEPT_REST).map_err(|e| Failed::answered(e.to_string()))?;
+    // nothing says whose fault a failure is.
+    let (mut out, late) = group.output(within, KEPT_REST).map_err(|e| Failed::answered(e.to_string()))?;
     // one that had ended on its own, a child of it left behind, has a status
     if late && out.status.code().is_none() {
         let within = within.as_secs_f64();
         return Err(Failed::answered(format!("{name}: no end within {within} s: the command is stopped")));
-    }
-    if let Err(e) = written {
-        if e.kind() != std::io::ErrorKind::BrokenPipe {
-            return Err(Failed::answered(format!("{name}: its input: {e}")));
-        }
     }
     if out.status.success() {
         out.stdout.truncate(KEPT);

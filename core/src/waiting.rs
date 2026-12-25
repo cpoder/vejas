@@ -186,7 +186,7 @@ fn say(js: &bus::JetStream, stream: &str, state: &bus::StreamState, event: Event
         Event::Waiting { unit, since } => {
             let goes = iso(since.saturating_add(i64::try_from(state.max_age.as_nanos()).unwrap_or(i64::MAX)));
             eprintln!(
-                "[vejas] {unit}: its oldest message waits since {}; the stream lets go of it at {goes} (VEJAS_STREAM_MAX_AGE_SECS is {age})",
+                "[vejas] {unit}: its oldest message waits since {}; the stream, which keeps a message for {age} s, lets go of it at {goes}",
                 iso(since)
             );
             said["since"] = iso(since).into();

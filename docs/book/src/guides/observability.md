@@ -73,7 +73,7 @@ Before, when the oldest message that waits for a unit has waited more than half
 of the age limit, once until nothing waits that long:
 
 ```text
-[vejas] flow:orders: its oldest message waits since 2026-12-18T08:01:00Z; the stream lets go of it at 2026-12-25T08:01:00Z (VEJAS_STREAM_MAX_AGE_SECS is 604800)
+[vejas] flow:orders: its oldest message waits since 2026-12-18T08:01:00Z; the stream, which keeps a message for 604800 s, lets go of it at 2026-12-25T08:01:00Z
 ```
 
 After, when the stream let go of messages that the unit was not given, at once,

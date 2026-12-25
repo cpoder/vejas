@@ -92,6 +92,13 @@ way back.
   `e2e/proposal-queue.sh` checks the queue across two instances, and
   `e2e/approval-faults.sh` an approval killed at each step, refused or
   answered late by the bus, through a proxy (`e2e/nats-proxy.py`).
+- **An approval makes live the change that was read, and no other.** While a
+  unit's file that changed on the disk waits for a reload, approving a
+  proposal that writes a file is refused (409, the units named), and the
+  proposal stays pending: `POST /reload`, then read the change again. An
+  approval that writes a version looks at its own unit. `GET /topology` lists
+  those units in `not_reloaded`. If you deploy files (a `git pull`, a mounted
+  volume), reload before approving.
 - **A proposal masks what the code gives a credential's name** (`apiToken =
   "…"`, `TOKEN = "…" + ""`, an f-string), in its change as a constant is, and
   no proposal changes it. `GET /proposals` and `vejas_proposals` give
@@ -369,6 +376,11 @@ e2e suites give the results they gave.
   `TIMEOUT_MS`. A command may write its output while it reads its input. Its
   outputs are read to their end, and 64 KiB of each are kept: the start of
   what it answers, the end of its errors.
+- **Changed: a command of `exec-sink` has its whole message from its
+  start.** Its standard input is a file that holds the body, written whole
+  before the command starts, with no name. A command that runs on after a
+  `kill -9` of the runtime reads all of it. A program of `exec-rpc` takes a
+  last line with no line break as no request.
 - **Changed: an exec source loses no record.** `exec-source` and
   `exec-stream-source` publish each line as their command prints it. A record
   the bus does not take is tried again, the command waiting meanwhile, and one
