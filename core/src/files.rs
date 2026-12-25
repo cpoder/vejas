@@ -436,7 +436,8 @@ pub(crate) fn rollback_literal(
         if matches!(outcome, versions::Outcome::Stale { .. }) {
             return Err(Refused(409, format!(
                 "{rel}: its version was made from another file than this instance's, and does not run here: \
-                 nothing was written. Roll back on an instance that runs it, or promote the value"
+                 nothing was written. An instance that still has that file can roll it back; if none does, no \
+                 instance runs this version, as its file changed: promote the value"
             )));
         }
         (Some(store), runs, matches!(outcome, versions::Outcome::Overlay), at)

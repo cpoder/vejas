@@ -181,9 +181,10 @@ mod tests {
         record
     }
 
-    /// A rollback of v0.8.0: its actor alone tells it, and it names no file.
+    /// A rollback of v0.8.0: it names its file, and its actor alone tells it
+    /// from a promote.
     fn former_rollback(before: u32, after: u32) -> Value {
-        json!({"actor": "rollback:mcp", "name": "PRICE", "key": "-", "before": before, "after": after})
+        json!({"actor": "rollback:mcp", "file": FILE, "name": "PRICE", "key": "-", "before": before, "after": after})
     }
 
     fn with(mut record: Value, field: &str, value: Value) -> Value {
@@ -215,8 +216,9 @@ mod tests {
             (vec![other_file], 2, None),
             (vec![promote(1, 3), intent], 3, Some(1)),
             (vec![promote(1, 2), promote(2, 2)], 2, Some(1)),
-            // v0.8.0: no file, and a rollback of a rollback put the value again
+            // a record without a file, where one flow has the name
             (vec![with(promote(1, 2), "file", Value::Null)], 2, Some(1)),
+            // v0.8.0, where a rollback of a rollback put the value again
             (vec![promote(1, 2), former_rollback(2, 1)], 1, None),
             (vec![promote(1, 2), former_rollback(2, 1), former_rollback(1, 2)], 2, Some(1)),
             // what a deploy superseded is not taken back

@@ -98,18 +98,23 @@ calls below were arbitrated (Cyril, 2026-08-22) and built accordingly.
    (MCP) and `POST /surface/rollback`.
 
    *Amended 2026-12-25:* a rollback walks the history back one promote at a
-   time. It reads the records of the file and the key, not of the unit's
-   name; a record without a file counts only when no other file gives that
-   name. A rollback's record (kind `rolled-back`) and the promote it took
-   back are passed over, so a second rollback goes further back and never
-   forward again. A promote of a key that was not there records `absent`,
-   and its rollback removes the key. A value the audit did not keep is not
-   put back. In a cluster, and where a flow runs a version, a rollback is a
-   promote of a version (ADR-0021); when the file holds all that would be
-   left of it, the version is removed. A deploy that evicted a flow's
-   version ends the history before it. So does a change made as a version of
-   another file than the one there is now: its record says the file's hash
-   (`parent`), and it and all before it no longer count.
+   time. It reads the last 500 records of the flow, those of the file and
+   the key; a record names its file from the root, and one that holds a
+   whole path is of the file whose path from the root ends it. A record
+   without a file counts only when no other file gives the flow's name. A
+   rollback's record (kind `rolled-back`) names the promote it took back
+   (`rolled_back_promote_ts`): that one and those after it are passed over,
+   so a second rollback goes further back and never forward again. So is a
+   promote whose value of before the flow holds already. A `promote-intent`
+   counts for nothing. A promote of a key that was not there records
+   `absent`, and its rollback removes the key. A value the audit did not
+   keep is not put back, but for the last step of a version whose file's
+   value reads the same to the audit. In a cluster, and where a flow runs a
+   version, a rollback is a promote of a version (ADR-0021); when the file
+   holds all that would be left of it, the version is removed. An eviction
+   of the flow's version ends the history before it. So does a change made
+   as a version of another file than the one there is now: its record says
+   the file's hash (`parent`), and it and all before it no longer count.
 
 ## Consequences
 
