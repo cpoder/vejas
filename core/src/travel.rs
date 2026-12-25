@@ -51,14 +51,20 @@ pub(crate) fn replay_literal(
     // survived restarts and reaches past the 50-entry ring. Fall back to the
     // in-memory trace ring when there is no bus source (api/tool flow), the
     // stream is empty, or NATS is unreachable — always with a `source` tag so the
-    // operator knows what the diff was computed against.
+    // operator knows what the diff was computed against. A read that fails is
+    // an error: the ring holds fewer events than were asked for.
     let stream = vejas_connector::names::here().stream.clone();
-    let hydrated = before.source.as_deref().and_then(|subject| {
-        let url = vejas_connector::bus_url!();
-        let js = bus::connect(&url).ok()?.jetstream();
-        let seqs = recent(&js, &stream, subject, n, |message| message.runs_in(&before)).ok()?;
-        (!seqs.is_empty()).then_some((js, subject, seqs))
+    let on_the_bus = before.source.as_deref().and_then(|subject| {
+        let js = bus::connect(&vejas_connector::bus_url!()).ok()?.jetstream();
+        Some((js, subject))
     });
+    let hydrated = match on_the_bus {
+        Some((js, subject)) => {
+            let seqs = recent(&js, &stream, subject, n, |message| message.runs_in(&before))?;
+            (!seqs.is_empty()).then_some((js, subject, seqs))
+        }
+        None => None,
+    };
     let pkg = pkg_of_path(root, &path);
     let mut shadows = Shadows::new(&before, &after, root, &pkg);
     let replay_source = match hydrated {

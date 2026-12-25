@@ -1718,6 +1718,14 @@ fn parse_ack_subject(reply: &str) -> Option<Delivery> {
 /// Messages asked for in one pull request.
 pub const PULL_BATCH: usize = 64;
 
+/// Bytes that a pull request for several messages brings at most: what the
+/// server has on the way to a connection is bounded too (`max_pending`, 64 MiB
+/// unless it is set), and past it the server closes the connection, which
+/// every unit shares. So it also bounds what a unit holds of large messages.
+/// A message larger than this, which a server takes only with a `max_payload`
+/// raised above its default, is asked for by itself.
+pub(crate) const PULL_BYTES: usize = 2 << 20;
+
 /// The idle poll window (`expires`). One outstanding pull covers this whole span,
 /// so a message arriving any time inside it is delivered at once: there is NO gap
 /// between rounds where a message would sit unpolled. It is therefore two things
@@ -1737,7 +1745,7 @@ pub(crate) const PULL_EXPIRES_MS: u64 = 500;
 /// stopped flow's thread stayed in `recv()`, reported "running", and processed
 /// one more message before dying, the zombie-consumer trap caught while
 /// rehearsing the demo.)
-const PULL_REQUEST: &[u8] = b"{\"batch\":64,\"expires\":500000000,\"no_wait\":true}";
+const PULL_REQUEST: &[u8] = b"{\"batch\":64,\"expires\":500000000,\"no_wait\":true,\"max_bytes\":2097152}";
 
 /// The pull request for `batch` messages, the window and the wait of
 /// [`PULL_REQUEST`].
@@ -1746,9 +1754,17 @@ fn pull_request(batch: usize) -> String {
 }
 
 /// The pull request for `batch` messages that the server holds `expires` at
-/// most while it has none.
+/// most while it has none. One for a single message takes it whatever its size.
 fn pull_request_within(batch: usize, expires: Duration) -> String {
-    format!("{{\"batch\":{batch},\"expires\":{},\"no_wait\":true}}", expires.as_nanos())
+    let most = if batch > 1 { format!(",\"max_bytes\":{PULL_BYTES}") } else { String::new() };
+    format!("{{\"batch\":{batch},\"expires\":{},\"no_wait\":true{most}}}", expires.as_nanos())
+}
+
+/// The pull request for the message that was larger than the ones before it
+/// could bring. It has no `no_wait`: the server refuses such a request while
+/// others wait, and here it takes its place behind them.
+fn pull_request_alone() -> String {
+    format!("{{\"batch\":1,\"expires\":{}}}", Duration::from_millis(PULL_EXPIRES_MS).as_nanos())
 }
 
 /// Client-side backstop, comfortably past the server's `expires`, so that the
@@ -1784,6 +1800,9 @@ pub struct Puller {
     refusal: RefCell<Option<String>>,
     /// The server has answered a pull, with a message or with none.
     answered: Cell<bool>,
+    /// The last round was ended by a message that did not fit in what its
+    /// request may bring.
+    cut: Cell<bool>,
     /// The last request, and the number of the last one known to be over.
     asked: Cell<Asked>,
     ended: Cell<u64>,
@@ -1804,6 +1823,8 @@ struct Asked {
     at: Moment,
     /// How many messages it may still bring.
     left: usize,
+    /// It is [`pull_request_alone`].
+    alone: bool,
     /// The connection it went out on: another one has none of it.
     epoch: u64,
     /// When it is over, whatever was heard of it.
@@ -1826,6 +1847,13 @@ impl Puller {
     /// Whether the server has answered a pull, with a message or with none.
     pub fn answered(&self) -> bool {
         self.answered.get()
+    }
+
+    /// Whether the last round brought fewer messages than it asked for because
+    /// of their size ([`PULL_BYTES`]), so that more may be at hand. A round
+    /// that brought fewer for another reason took all there was.
+    pub fn has_more(&self) -> bool {
+        self.cut.get()
     }
 
     /// Send one pull request and return its round. The request leaves now, and
@@ -1884,16 +1912,25 @@ impl Puller {
         if let Some(fault) = self.gone() {
             return Err(fault);
         }
+        self.cut.set(false);
         let on = self.link.up().then(|| self.link.epoch());
         let last = self.asked.get();
         if last.open(self.ended.get(), on, Instant::now()) {
             let batch = batch.min(last.left);
             return Ok(Round { puller: self, number: last.number, at: last.at, taken: 0, batch, wait_most, sent: true });
         }
-        let number = last.number + 1;
         // the last one was taken for lost, on a connection that stands
         let late = last.left > 0 && last.number > self.ended.get() && on == Some(last.epoch);
         let at = if late { last.at } else { Moment::now() };
+        let number = self.ask(batch, false, body, on, at)?;
+        Ok(Round { puller: self, number, at, taken: 0, batch, wait_most, sent: on.is_some() })
+    }
+
+    /// Send a pull request for `batch` messages behind the last one, on the
+    /// connection `on` when there is one: its number, now the last.
+    fn ask(&self, batch: usize, alone: bool, body: Bytes, on: Option<u64>, at: Moment) -> Result<u64, String> {
+        let last = self.asked.get();
+        let number = last.number + 1;
         if on.is_some() {
             let answers = Subject::from(format!("{}.{number}", self.inbox));
             let request = self.link.client.publish_with_reply(self.next.clone(), answers, body);
@@ -1903,10 +1940,11 @@ impl Puller {
             number,
             at,
             left: on.map_or(0, |_| batch),
+            alone,
             epoch: on.unwrap_or(last.epoch),
             over: Instant::now() + PULL_LOST,
         });
-        Ok(Round { puller: self, number, at, taken: 0, batch, wait_most, sent: on.is_some() })
+        Ok(number)
     }
 
     /// Why no message comes, when the server refuses this user the pulls:
@@ -1918,6 +1956,13 @@ impl Puller {
         }
         self.refusal.replace(now.clone());
         Some(now)
+    }
+
+    /// Whether the last request may still bring something: the server has not
+    /// said that it is over, and the connection it went out on stands.
+    pub fn waits(&self) -> bool {
+        let on = self.link.up().then(|| self.link.epoch());
+        self.asked.get().open(self.ended.get(), on, Instant::now())
     }
 
     /// Why the consumer is not there any more, once a round learned it: a
@@ -1997,7 +2042,9 @@ impl Round<'_> {
     /// brought all it asked for, with none behind it, has no rest.
     pub fn rest(&mut self, ahead: Option<Round>) -> Vec<Message> {
         let mut rest = Vec::new();
-        if ahead.is_none() && self.puller.asked.get().left == 0 {
+        let last = self.puller.asked.get();
+        // one asked for alone went out beside others, which may still bring some
+        if ahead.is_none() && last.left == 0 && !last.alone {
             return rest;
         }
         self.taken = self.batch;
@@ -2011,8 +2058,8 @@ impl Round<'_> {
                 }
                 // the last request is over: the ones before it are too, and
                 // nothing comes behind the server's word
-                Pulled::Over if number_of(&message.subject) == Some(puller.asked.get().number) => break,
-                Pulled::Nothing | Pulled::NoOne | Pulled::Over => {}
+                Pulled::Over | Pulled::Larger if number_of(&message.subject) == Some(puller.asked.get().number) => break,
+                Pulled::Nothing | Pulled::NoOne | Pulled::Over | Pulled::Larger => {}
             }
         }
         puller.ended.set(puller.asked.get().number);
@@ -2026,7 +2073,7 @@ impl Iterator for Round<'_> {
 
     fn next(&mut self) -> Option<Message> {
         let puller = self.puller;
-        let deadline = Instant::now() + self.wait_most;
+        let mut deadline = Instant::now() + self.wait_most;
         while self.taken < self.batch && puller.ended.get() < self.number {
             let Some(message) = puller.receive(deadline) else {
                 if self.sent {
@@ -2035,7 +2082,8 @@ impl Iterator for Round<'_> {
                 return None;
             };
             let asked = puller.asked.get();
-            match classify(&message) {
+            let pulled = classify(&message);
+            match pulled {
                 Pulled::Message => {
                     puller.answered.set(true);
                     // a pull the server took: a refusal of before is over
@@ -2051,10 +2099,21 @@ impl Iterator for Round<'_> {
                 }
                 Pulled::Nothing => puller.answered.set(true),
                 Pulled::NoOne => puller.asked.set(Asked { left: 0, ..asked }),
-                Pulled::Over => {
+                Pulled::Over | Pulled::Larger => {
                     puller.answered.set(true);
+                    puller.cut.set(puller.cut.get() || matches!(pulled, Pulled::Larger));
                     let ends = number_of(&message.subject).unwrap_or(self.number);
                     puller.ended.set(puller.ended.get().max(ends));
+                    // The message at hand is larger than any request may
+                    // bring, this round's or one sent around it: it is asked
+                    // for once, behind them, and is the last of this round.
+                    let on = puller.link.up().then(|| puller.link.epoch());
+                    let asked_for = asked.alone && asked.open(puller.ended.get(), on, Instant::now());
+                    if matches!(pulled, Pulled::Larger) && brought_nothing(&message) && !asked_for {
+                        self.number = puller.ask(1, true, pull_request_alone().into(), on, self.at).ok()?;
+                        (self.batch, self.sent) = (self.taken + 1, on.is_some());
+                        deadline = Instant::now() + PULL_WAIT;
+                    }
                 }
                 Pulled::Gone(why) => {
                     *puller.fault.borrow_mut() = Some(why);
@@ -2072,10 +2131,14 @@ enum Pulled {
     Nothing,
     /// 408, or a 409 that leaves the consumer standing: this round is over.
     Over,
+    /// A 409: over too, before a message that is larger than what the request
+    /// may still bring ([`PULL_BYTES`]).
+    Larger,
     /// 503: no one took the pull. The consumer may be gone, or not there yet:
     /// the round waits as for no answer, and then the server is asked.
     NoOne,
-    /// The consumer or JetStream is not there any more.
+    /// The consumer or JetStream is not there any more, or gives this unit
+    /// nothing as it is set.
     Gone(String),
 }
 
@@ -2098,12 +2161,24 @@ fn number_of(subject: &str) -> Option<u64> {
     subject.rsplit('.').next()?.parse().ok()
 }
 
+/// Whether the request that ended before a larger message had all its bytes
+/// left: that message fits in none.
+fn brought_nothing(ends: &async_nats::Message) -> bool {
+    let left = ends.headers.as_ref().and_then(|headers| header(headers, "Nats-Pending-Bytes"));
+    left.is_none_or(|left| left.parse() == Ok(PULL_BYTES))
+}
+
 fn classify(message: &async_nats::Message) -> Pulled {
     let description = message.description.as_deref().unwrap_or("");
     match message.status {
         None | Some(StatusCode::OK) => Pulled::Message,
         Some(StatusCode::NOT_FOUND) => Pulled::Nothing,
         Some(StatusCode::TIMEOUT) => Pulled::Over,
+        Some(StatusCode::REQUEST_TERMINATED) if description.contains("Exceeds MaxBytes") => Pulled::Larger,
+        // someone gave the consumer a limit: each request like this one ends so
+        Some(StatusCode::REQUEST_TERMINATED) if description.starts_with("Exceeded MaxRequest") => {
+            Pulled::Gone(format!("the consumer refuses the requests of this unit, take that limit off it: {description}"))
+        }
         Some(StatusCode::REQUEST_TERMINATED) if !description.contains("Deleted") => Pulled::Over,
         Some(StatusCode::NO_RESPONDERS) => Pulled::NoOne,
         Some(status) => Pulled::Gone(format!("consumer gone: {status} {description}")),
@@ -3222,7 +3297,8 @@ impl JetStream {
             fault: RefCell::new(None),
             refusal: RefCell::new(None),
             answered: Cell::new(false),
-            asked: Cell::new(Asked { number: 0, at: Moment::now(), left: 0, epoch: 0, over: Instant::now() }),
+            cut: Cell::new(false),
+            asked: Cell::new(Asked { number: 0, at: Moment::now(), left: 0, alone: false, epoch: 0, over: Instant::now() }),
             ended: Cell::new(0),
             link: shared.link.clone(),
             owned,
@@ -4215,7 +4291,7 @@ mod tests {
     #[test]
     fn a_request_is_open_until_it_is_known_to_be_over() {
         let now = Instant::now();
-        let asked = Asked { number: 3, at: Moment::now(), left: 64, epoch: 1, over: now + PULL_LOST };
+        let asked = Asked { number: 3, at: Moment::now(), left: 64, alone: false, epoch: 1, over: now + PULL_LOST };
         assert!(asked.open(2, Some(1), now));
         assert!(!asked.open(3, Some(1), now), "the server said so");
         assert!(!Asked { left: 0, ..asked }.open(2, Some(1), now), "it brought all it was sent for");
@@ -4384,6 +4460,7 @@ mod tests {
             Pulled::Message => "message",
             Pulled::Nothing => "nothing",
             Pulled::Over => "over",
+            Pulled::Larger => "larger",
             Pulled::NoOne => "no one",
             Pulled::Gone(_) => "gone",
         };
@@ -4402,6 +4479,11 @@ mod tests {
             )),
             "over"
         );
+        assert_eq!(verdict(status(StatusCode::REQUEST_TERMINATED, "Message Size Exceeds MaxBytes")), "larger");
+        for limit in ["MaxRequestBatch of 10", "MaxRequestExpires of 100ms", "MaxRequestMaxBytes of 1048576"] {
+            let refused = status(StatusCode::REQUEST_TERMINATED, &format!("Exceeded {limit}"));
+            assert!(matches!(classify(&refused), Pulled::Gone(why) if why.contains(limit)), "{limit}");
+        }
         assert_eq!(
             verdict(status(StatusCode::REQUEST_TERMINATED, "Consumer Deleted")),
             "gone"
@@ -4684,9 +4766,47 @@ pub(crate) mod live {
         assert_eq!(seen, ["kept", "after"]);
     }
 
+    // The two requests that are out bring no more bytes than the connection
+    // can carry beside those of the other units, and a message larger than one
+    // of them may bring is asked for by itself and comes in its place.
+    #[test]
+    #[ignore]
+    fn a_round_is_bounded_in_bytes_and_a_larger_message_comes_alone() {
+        let conf = std::env::temp_dir().join(format!("vejas-large-{}.conf", std::process::id()));
+        std::fs::write(&conf, "max_payload: 8MB\n").unwrap();
+        let server = Server::start_with(&["-c", conf.to_str().unwrap()]);
+        let js = connect(&server.url()).unwrap().jetstream();
+        js.add_stream(&StreamConfig { name: "LARGE".into(), subjects: vec!["t.>".into()], ..Default::default() }).unwrap();
+        let sizes = [900_000, 900_000, 6 << 20, 7 << 20, 10, 900_000, 900_000, 900_000, 900_000, 900_000, 3 << 20, 20, 30];
+        for size in sizes {
+            js.publish("t.in", vec![b'x'; size]).unwrap();
+        }
+        js.create_pull_consumer("LARGE", "reads", &["t.in".to_string()], Duration::from_secs(30), None).unwrap();
+        let sub = js.pull_durable("LARGE", "reads", Some("t.in")).unwrap();
+        let (mut rounds, mut round) = (Vec::new(), sub.round().unwrap());
+        let until = Instant::now() + Duration::from_secs(20);
+        while rounds.iter().map(Vec::len).sum::<usize>() < sizes.len() && Instant::now() < until {
+            let ahead = sub.ahead().unwrap();
+            let read: Vec<usize> = round.map(|msg| {
+                msg.ack().unwrap();
+                msg.data.len()
+            }).collect();
+            rounds.push(read);
+            round = ahead;
+        }
+        assert_eq!(rounds.concat(), sizes, "each once, in order: {rounds:?}");
+        // the server serves the two requests that are out in turn, and the
+        // round being read takes what both bring until its own is over
+        for read in &rounds {
+            let together: usize = read.iter().filter(|size| **size <= PULL_BYTES).sum();
+            assert!(together <= 2 * PULL_BYTES, "{rounds:?}");
+        }
+        let _ = std::fs::remove_file(&conf);
+    }
+
     /// A relay to the server on `port` that holds each thing the server says
     /// for `late`.
-    fn slow(port: u16, late: Duration) -> String {
+    pub fn slow(port: u16, late: Duration) -> String {
         use std::io::{Read, Write};
         let relay = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("nats://127.0.0.1:{}", relay.local_addr().unwrap().port());

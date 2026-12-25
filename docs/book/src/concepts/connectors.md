@@ -144,11 +144,11 @@ HEALTH_URL = "https://crm.example/health"
   letters, and nothing is wrong with them:
   [replay](../guides/dlq-replay.md) them. The longer it takes to answer its
   errors, the likelier that is: list the ones that take a second or more.
-- **What it has in hand is its own.** A sink takes up to 64 messages at a
-  time and keeps them in progress on the bus until each is settled, so no
-  other instance is given one, however long the system takes. An instance
-  that dies gives them back after the ack wait (`VEJAS_ACK_WAIT_SECS`): the
-  messages that follow them go out first.
+- **What it has in hand is its own.** A sink takes up to 64 messages or
+  2 MiB at a time, a larger message by itself, and keeps them in progress on
+  the bus until each is settled, so no other instance is given one, however
+  long the system takes. An instance that dies gives them back after the ack
+  wait (`VEJAS_ACK_WAIT_SECS`): the messages that follow them go out first.
 - **Its name is its place on the bus.** Two sinks named `to-erp` and `to_erp`
   would read one durable consumer, and each send part of the other's messages:
   neither is loaded, and `/topology` says why. Rename one of the two files.
