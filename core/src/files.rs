@@ -91,16 +91,30 @@ pub(crate) fn service_path(root: &Path, rel: &str) -> Option<PathBuf> {
 pub(crate) const PROPOSABLE_DRIVERS: &[&str] = &[];
 
 /// Why a proposal may not take a source: it declares a driver that has not
-/// opted in (`PROPOSABLE_DRIVERS`). A source the parser refuses runs nowhere,
-/// and declares nothing here.
+/// opted in (`PROPOSABLE_DRIVERS`).
 pub(crate) fn driver_refusal(file: &str, src: &str) -> Result<(), String> {
-    match vjs::parse(src).ok().and_then(|program| program.driver) {
-        Some(driver) if !PROPOSABLE_DRIVERS.contains(&driver.as_str()) => Err(format!(
+    let closed = declared_drivers(src).into_iter().find(|driver| !PROPOSABLE_DRIVERS.contains(&driver.as_str()));
+    match closed {
+        Some(driver) => Err(format!(
             "{file} declares the driver {driver:?}: a file that declares a driver changes in the \
              repository, not through a proposal (ADR-0024)"
         )),
-        _ => Ok(()),
+        None => Ok(()),
     }
+}
+
+/// The drivers a source declares. A source the parser refuses still declares
+/// what it writes: each word `driver` followed by a text in quotes.
+fn declared_drivers(src: &str) -> Vec<String> {
+    if let Ok(program) = vjs::parse(src) {
+        return program.driver.into_iter().collect();
+    }
+    let of_word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    src.match_indices("driver")
+        .filter(|&(at, _)| !src[..at].ends_with(of_word))
+        .filter_map(|(at, word)| src[at + word.len()..].trim_start().strip_prefix('"'))
+        .map(|text| text.split(['"', '\n', '\r']).next().unwrap_or_default().to_string())
+        .collect()
 }
 
 /// The file of a flow whose effective source is read, and its path from the

@@ -6,7 +6,7 @@ spike-then-decide per broker (ADRs 0022, 0023, 0025, 0026, 0027):
 | Broker | Shape | Why |
 |---|---|---|
 | **MQTT** | Hand-rolled 3.1.1 client, in-binary | The protocol is small; QoS 1 maps our at-least-once natively (source holds PUBACK until the bus confirms; sink acks the bus after PUBACK). Measured: 2 285 rt/s through a real mosquitto, QoS 1 both ways. |
-| **Kafka** | Source: `kafka-in`, in-binary. Sink: `kafka-out`, in-binary | The source is the runtime's own client (ADR-0044): no consumer group, the topic's partitions shared among the instances under leases, offsets in `VEJAS_OFFSETS` committed once the bus confirms. Certified against a real Apache Kafka in CI. `kafka-out` writes with the same client, and the `kafka_sink` recipe stands on it, certified the same way. A cluster that requires Kerberos is read and written with kcat through the [exec drivers](exec.md). |
+| **Kafka** | Source: `kafka-in`, in-binary. Sink: `kafka-out`, in-binary | The source is the runtime's own client (ADR-0044): no consumer group, the topic's partitions shared among the instances under leases, offsets in `<stream>_OFFSETS` committed once the bus confirms. Certified against a real Apache Kafka in CI. `kafka-out` writes with the same client, and the `kafka_sink` recipe stands on it, certified the same way. A cluster that requires Kerberos is read and written with kcat through the [exec drivers](exec.md). |
 | **AMQP / RabbitMQ** | First-class binary, pure Rust | amiquip (sync) + TLS via rustls over its mio loop — no OpenSSL anywhere. Consume→pub-ack→ack; publish→confirm→ack. Certified against a real RabbitMQ in CI. |
 | **IBM MQ** | First-class transactional binary | The no-loss guarantee is an *ordering*: MQGET under syncpoint → bus pub-ack → MQCMIT, in one process. Hand-declared MQI FFI, `dlopen` at runtime — builds with no MQ installed. MQCSP user/password auth. Verified live against a real queue manager: ordered drain, sink, and a bus-outage backout with zero loss. |
 | **Pulsar** | Deferred, documented | The client crate imposes tokio + OpenSSL as hard deps and ~233 crates — the highest cost of the wave for the least established demand. The build path is written down for when a real user asks (ADR-0027). |
@@ -48,6 +48,15 @@ Operational notes that matter:
   partition keeps its order. `*_COMPETING=1` opts into competing
   consumers when throughput outranks global order — destructive reads make
   competing duplicate-safe.
+- **The lease of an MQ or AMQP source** is its own: the key names the queue,
+  the bridge's name on the bus (`connector:<subject>`, or `VEJAS_AMQP_UNIT`
+  for AMQP) and the queue manager or the vhost, not the broker's address, so
+  that instances may reach different nodes of one cluster. Two bridges that
+  read queues of one name from two brokers, on the same vhost and into the
+  same subject, need a `VEJAS_AMQP_UNIT` each. A bridge stands by while an
+  instance of 0.8.0 or earlier holds its queue, under a key that names the
+  queue alone: upgrade or stop every one of those. To go back to them, stop
+  every newer instance first.
 - **IBM MQ packaging**: the redistributable client needs its full directory
   structure; `lib64` alone segfaults inside `libmqic`. Point `VEJAS_MQ_LIB`
   at `<extract>/lib64/libmqic_r.so`.
@@ -92,7 +101,7 @@ Operational notes that matter:
   hop names it (`key (a space at one of its ends)`); the record goes on
   without it. The AMQP bridge leaves such a header in AMQP.
 - **The log a `kafka-in` offset belongs to** (ADR-0044, point 2). A commit
-  in `VEJAS_OFFSETS` is the next offset to read, a whole number, and the
+  in `<stream>_OFFSETS` is the next offset to read, a whole number, and the
   header `Vejas-Log` of its write names the cluster's id and the topic's id.
   - A topic deleted and made again is read from its earliest record,
     whatever `START` says, and the unit says the event `log_changed`. While
@@ -133,7 +142,7 @@ Operational notes that matter:
   letter. One case stops the partition: a batch whose header claims offsets
   past the end of its segment, with nothing readable after it there. The
   log then says once a minute `stopped at offset N, below its high
-  watermark H`, and names the partition's key in `VEJAS_OFFSETS`. To go on,
+  watermark H`, and names the partition's key in `<stream>_OFFSETS`. To go on,
   stop the unit on every instance that runs it (stop the instances, or
   rename its file so that its name starts with `_` and call `POST /reload`),
   set the key to the first offset of the partition's next segment, for
@@ -150,7 +159,7 @@ Operational notes that matter:
 - **The probe and the topology of a `kafka-in` unit** (ADR-0044, point 6).
   The connector's test, from the panel, `POST /connectors/test`, the CLI or
   the MCP tool, connects, logs in and reads the topic's metadata, then says
-  for each partition where its commit in `VEJAS_OFFSETS` stands: within the
+  for each partition where its commit in `<stream>_OFFSETS` stands: within the
   log with how far behind, below the log start with the records lost to
   retention, past the high watermark, of another log, a value
   that is no offset, or not committed yet. A wrong

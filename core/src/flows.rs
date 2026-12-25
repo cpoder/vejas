@@ -72,7 +72,8 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                 s
             };
             let prog = vjs::parse(&src)?;
-            for warning in &prog.warnings {
+            let kept = vjs::Engine::shadow(root.clone(), handle.spec.pkg.clone()).kept_constants(&prog);
+            for warning in prog.warnings.iter().chain(&kept) {
                 eprintln!("[vejas] {}: {warning}", handle.spec.name);
             }
             // Another file keeps this flow's route: it does not run, and a

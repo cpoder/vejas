@@ -56,11 +56,15 @@ pub(crate) fn tools_in(root: &Path, read: impl Fn(&Path) -> Result<Arc<versions:
     (tools, refused)
 }
 
-/// `answer`, with the warnings the script `src` loads with, when it has some.
-pub(crate) fn warned(mut answer: Value, src: &str) -> Value {
-    match vjs::parse(src) {
-        Ok(prog) if !prog.warnings.is_empty() => answer["warnings"] = json!(prog.warnings),
-        _ => {}
+/// `answer`, with the warnings the script `src`, the text of `file`, loads
+/// with, when it has some.
+pub(crate) fn warned(mut answer: Value, root: &Path, file: &str, src: &str) -> Value {
+    if let Ok(prog) = vjs::parse(src) {
+        let mut engine = vjs::Engine::shadow(root.to_path_buf(), pkg_of_path(Path::new(file)));
+        let warnings = [engine.kept_constants(&prog), prog.warnings].concat();
+        if !warnings.is_empty() {
+            answer["warnings"] = json!(warnings);
+        }
     }
     answer
 }
@@ -256,7 +260,7 @@ pub(crate) fn mcp_call(root: &Path, registry: &Registry, name: &str, args: &Valu
             fs::write(&path, content).map_err(|e| e.to_string())?;
             let (_, started, stopped) = reload(registry, root);
             let answer = json!({"ok": true, "started": started, "stopped": stopped});
-            text(if p.ends_with(".vjs") { warned(answer, content) } else { answer }.to_string())
+            text(if p.ends_with(".vjs") { warned(answer, root, p, content) } else { answer }.to_string())
         }
         "vejas_set_literal" => {
             approval_gate()?;
@@ -304,8 +308,10 @@ pub(crate) fn mcp_call(root: &Path, registry: &Registry, name: &str, args: &Valu
             let kind = args["kind"].as_str().ok_or("kind required")?;
             let payload = args["payload"].clone();
             let evidence = args.get("evidence").cloned().unwrap_or(Value::Null);
-            let candidate = payload["candidate"].as_str().unwrap_or_default().to_string();
-            text(warned(submit_proposal(root, kind, payload, "mcp", evidence)?, &candidate).to_string())
+            let text_of = |key: &str| payload[key].as_str().unwrap_or_default().to_string();
+            let (file, candidate) = (text_of("file"), text_of("candidate"));
+            let answer = submit_proposal(root, kind, payload, "mcp", evidence)?;
+            text(warned(answer, root, &file, &candidate).to_string())
         }
         "vejas_proposals" => text(json!({"proposals": proposals_shown(reconcile_and_list(root)?)}).to_string()),
         "vejas_preview" => {

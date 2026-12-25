@@ -117,7 +117,7 @@ such an instance has read the versions, it shows the files.
 A version is kept under its flow's file path, hashed, so two files never
 share one. Reading a flow's version changes nothing: time travel, the canary
 and the proposal queue read it and leave it, and so does a flow as it
-starts. An eviction is written to the audit stream (`VEJAS_AUDIT`, kind
+starts. An eviction is written to the audit stream (`<stream>_AUDIT`, kind
 `overlay-evicted`).
 
 **Upgrading from a release before 2026-12.** Versions used to be keyed by the

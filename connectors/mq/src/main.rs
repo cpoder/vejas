@@ -392,6 +392,11 @@ fn dedup_key(body: &[u8], field: &str) -> Option<String> {
     }
 }
 
+/// The key of a source's lease, and the one 0.8.0 held for its queue.
+fn lease_keys(queue: &str, unit: &str, qmgr: &str) -> (String, String) {
+    (lease::bridge_key("mq", queue, unit, qmgr), lease::queue_key("mq", queue))
+}
+
 /// The source. Singleton by default (ADR-0023, "because order"): it takes the
 /// lease, so that one instance gets, and a lost lease closes the queue and
 /// stands by again; the process stays up. COMPETING skips the lease. With no
@@ -414,9 +419,9 @@ fn source(cfg: &Config, js: &bus::JetStream) -> Result<(), String> {
     if cfg.competing {
         return open().and_then(|mut q| run(&mut q, &alive));
     }
-    let key = lease::queue_key("mq", &cfg.queue);
+    let (key, former) = lease_keys(&cfg.queue, &settings.unit, &cfg.qmgr);
     loop {
-        let held = match lease::stand_by(js, &key, "vejas-mq", alive) {
+        let held = match lease::stand_by_after(js, &key, &former, "vejas-mq", alive) {
             Some(lease::Singleton::Leased(held)) => Some(held),
             Some(lease::Singleton::Unleased) => None,
             None => {
@@ -441,6 +446,10 @@ fn main() {
     // under the lease, and never unleased while a peer may hold it
     // (ADR-0020).
     if let Err(why) = lease::flag("VEJAS_CLUSTER") {
+        eprintln!("[vejas-mq] {why}");
+        std::process::exit(2);
+    }
+    if let Err(why) = names::here().check() {
         eprintln!("[vejas-mq] {why}");
         std::process::exit(2);
     }
@@ -1010,5 +1019,15 @@ mod tests {
             assert_eq!(conn.max_payload(), 8192);
             assert_eq!(pauses.get(), 1, "held once");
         }
+    }
+
+    #[test]
+    fn bridges_of_two_queue_managers_or_two_subjects_have_leases_of_their_own() {
+        let key = |unit: &str, qmgr: &str| lease_keys("DEV.QUEUE.1", unit, qmgr).0;
+        let one = key("connector:vx.orders", "QM1");
+        assert_eq!(one, key("connector:vx.orders", "QM1"));
+        assert_ne!(one, key("connector:vx.orders", "QM2"));
+        assert_ne!(one, key("connector:vx.eu.orders", "QM1"));
+        assert_eq!(lease_keys("DEV.QUEUE.1", "connector:vx.orders", "QM1").1, "mq_source_DEV_QUEUE_1");
     }
 }

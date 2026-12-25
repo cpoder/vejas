@@ -22,7 +22,7 @@ CMD = "exec /etc/vejas/kcat-source.sh kcat -C -u -q -J -b broker-1.example.com:9
 
 SUBJECT = "vx.kafka.orders.in"
 
-# the partition's offset, a key of VEJAS_OFFSETS: handed to kcat as $OFFSET
+# the partition's offset, a key of <stream>_OFFSETS: handed to kcat as $OFFSET
 # at each start, committed once a record is on the bus (at-least-once)
 OFFSET_KV = "kafka_orders_p0"
 OFFSET_FIELD = "offset"
