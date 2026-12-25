@@ -644,7 +644,7 @@ impl Driver for ExecSink {
         "sink:exec"
     }
     fn about(&self) -> &'static str {
-        "Consumes SUBJECT and pipes each message body to CMD's standard input. Any language, no NATS client. A command that fails is tried again, then the next message says whether the fault is the message's or the system's."
+        "Consumes SUBJECT and pipes each message body to CMD's standard input. Any language, no NATS client. A command that fails is tried again, then the next message says whether the fault is the message's or the system's, unless its status says: 65 the message's, 75 or 77 the system's."
     }
     fn settings(&self) -> &'static [Setting] {
         &EXEC_SINK
@@ -827,7 +827,7 @@ impl Driver for ExecStreamSource {
         "source:stream"
     }
     fn about(&self) -> &'static str {
-        "Runs CMD as a long-running process and publishes each JSON line it streams to SUBJECT, with back-pressure: for push sources (SAP IDoc, Salesforce Bulk, Kafka through kcat). With OFFSET_KV the offset of the last record on the bus is kept there, a whole number as the one after it: publish before commit, at least once."
+        "Runs CMD as a long-running process and publishes each JSON line it streams to SUBJECT, with back-pressure: for push sources (SAP IDoc, Salesforce Bulk, Kafka through kcat). With OFFSET_KV the offset of the last record on the bus is kept there, a whole number as the one after it: publish before commit, at least once. With CONFIRM the command is told on its standard input what the bus has."
     }
     fn settings(&self) -> &'static [Setting] {
         EXEC_STREAM_SOURCE

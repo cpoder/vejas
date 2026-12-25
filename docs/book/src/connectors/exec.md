@@ -119,6 +119,51 @@ the log is, and so does the status it ended with. A command that ends with a
 status other than 0 is a failure of the unit: its error is the end of what it
 wrote there.
 
+A command that ends with 77, its system refusing the credential, is started
+again after 10 minutes, not after `RESTART_SECS`, and the unit's error says
+so. A reload, an edit of the manifest and a change of a secret it reads start
+it at once.
+
+## A source that is told
+
+A program that answers for its records to somebody else, a server that
+acknowledges to its client or a consumer of a queue, needs to know what the
+bus has. With `CONFIRM = true`, the command's standard input is a pipe, and for
+each line the command prints, blank ones left out, in their order, the source
+writes one line there:
+
+- `{"ok":true}` once the record is on the bus, or is a dead letter;
+- `{"ok":false,"error":"…"}` for a line that is skipped (not UTF-8, not JSON,
+  too long), the error masked as the log's is.
+
+While the bus does not take a record there is no answer: the program waits,
+and whoever it serves with it. With `OFFSET_KV` too, the answer comes once the
+record is stored, and the offset is committed as without `CONFIRM`.
+
+When the source stops, and when the runtime is gone whatever the way, a
+`kill -9` too, the pipe closes. **What has no answer by then was not taken**:
+the program says so to its client, or keeps it, and ends. A record can be on
+the bus with its answer not written: what is sent again may be there twice.
+
+- At a stop, the command has `VEJAS_STOP_SECS`, less 1 s, to end by itself;
+  then it is killed, its whole group.
+- After a `kill -9` of the runtime, a write on the standard output or error
+  raises `SIGPIPE`. A program that has work left then ignores that signal.
+- Read the answers as they come, not after the last record. A command that
+  does not read them fills its pipe, the source waits for it and reads no more
+  of its records, and the log says so once.
+
+```python
+import json, sys
+
+for record in records():
+    print(json.dumps(record), flush=True)
+    answer = sys.stdin.readline()
+    if not answer:
+        break                      # not taken: say so, and end
+    acknowledge(record, json.loads(answer)["ok"])
+```
+
 ## Offsets
 
 With `OFFSET_KV`, a record's offset is committed once the record is stored or
@@ -190,8 +235,16 @@ for line in sys.stdin:
 - **A request** is JSON. It is written on one line: line breaks between its
   values become spaces. One that is not JSON, an empty one among them, is
   answered `{"error": "the request is not JSON: …"}` and the program does not
-  see it. A request whose caller gave up, or asked for no answer, is still
-  given to the program in its turn.
+  see it.
+- **A request whose caller gave up** is not run. A request says in its
+  `Vejas-Expires` header until when its caller waits, in milliseconds since
+  1970; the requests of the runtime's own tools carry it. One whose time has
+  passed by more than a second, the clocks of two machines being what they
+  are, is answered `{"error": "the request came 12 s after its caller stopped
+  waiting: it is not run"}` and is not given to the program. One without the
+  header, of a client of your own or one that asked for no answer, is given to
+  the program in its turn. A caller of the runtime whose time passed reads
+  `no answer within 30 s: it may still be done; look before asking again`.
 - **The answer** is waited for `TIMEOUT_MS` (30000). Without one, the caller
   is answered `{"error": "no answer within 30 s"}`, and the program is
   stopped and started again, so that what it says later answers nobody. The
@@ -200,6 +253,10 @@ for line in sys.stdin:
 - An answer larger than the largest message the server takes (1 MB by
   default) is not sent: the caller is answered
   `{"error": "the answer is N bytes, more than the bus takes (M)"}`.
+
+A program that ends with 77, its system refusing the credential, is started
+again after 10 minutes, and the unit's error says so. A reload, an edit of the
+manifest and a change of a secret it reads start it at once.
 
 A request that waits its turn when the connector stops, or cannot start its
 program again, is answered an error too: a caller is always told.
@@ -210,9 +267,31 @@ of the connector (`vejas_test_connector`) starts the program, sends
 
 ## When the command of a sink fails
 
-A command that exits with a status other than 0 did not take its message, and
-its status does not say why: the message may be a bad one, or the system the
-command speaks to may be down. The next message tells
+A command that exits with a status other than 0 did not take its message.
+Some statuses, after `sysexits.h`, say why:
+
+| status | what it says | what the sink does |
+|---|---|---|
+| 0 | the message is taken | acks it |
+| 65, `EX_DATAERR` | this message cannot pass, however often it is tried | a dead letter at once |
+| 75, `EX_TEMPFAIL` | the system takes nothing now | holds, and does not ask the message behind it |
+| 77, `EX_NOPERM` | the system refuses the credential | holds, and runs the command again after 10 minutes: many systems lock an account after a few refused logons |
+| any other, a signal | not known | tries again, then the next message tells |
+
+A release or a probe that a person asks for does not wait the 10 minutes.
+With `WHEN_DOWN = "dead-letter"`, a message answered 75 or 77 comes back
+later, after 10 minutes at least for 77.
+
+**A part.** A command that took a part of its message, and can never take the
+rest, exits 65 and writes on its standard output one JSON object with the one
+key `rest`: `{"rest": <JSON>}`. The dead letter then holds the value of `rest`
+as its payload, as the command wrote it, in place of the message, and a replay
+sends that alone. Anything else on the standard output of a command that exits
+65 is ignored, and so is a `rest` in more than 8 MiB of output: the letter
+holds the message.
+
+For any other status the message may be a bad one, or the system the command
+speaks to may be down, and the next message tells
 ([a sink holds](../concepts/connectors.md#while-its-system-is-down-a-sink-holds)).
 `exec-sink` runs the command again for the same message, `ATTEMPTS` times (3),
 `DELAY_MS` apart (1 s), then once for the message behind it. When that one
@@ -229,6 +308,11 @@ while its output is read, so it may write what it reads, as `tee` does. A
 command that has exited and left a child holding its output or its errors
 keeps the sink until then too: the child is killed, and the command's own
 status says whether it took the message.
+
+The command is given `VEJAS_MESSAGE`, the stream and the sequence of its
+message, as in `VEJAS:1042`: the same at each delivery of one message, another
+for a replay. A system that takes an id of its caller can be given it, to tell
+a message that is sent again. `ENV` cannot set it.
 
 `HEALTH_URL` asks the system itself before each probe. `WHEN_DOWN =
 "dead-letter"` lets the other messages pass one that fails, which comes back
