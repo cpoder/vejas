@@ -411,3 +411,44 @@ fn the_canaries_at_once_are_a_whole_number_from_1_to_64() {
         assert!(why.contains("from 1 to 64") && why.ends_with("Refusing to start."), "{why}");
     }
 }
+
+/// A flow whose run holds 2 MiB and more, so that the shared bound refuses it
+/// when others hold all of it but 1 MiB.
+const HOLDS_2_MIB: &str = "source \"vx.rp.full\"\nTH = 1\ns = \"xxxxxxxxxxxxxxxx\"\n\
+    for i in [1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17]:\n  s = s + s\nend\nemit \"vx.out\", {n: len(s), th: TH}\n";
+
+#[test]
+fn a_shown_run_the_shared_bound_refused_ends_its_call() {
+    let root = std::env::temp_dir().join(format!("vejas-full-{}", std::process::id()));
+    std::fs::create_dir_all(root.join("flows")).unwrap();
+    std::fs::write(root.join("flows/full_probe.vjs"), HOLDS_2_MIB).unwrap();
+    let fixture = fixture_path_for(&root.join("flows/full_probe.vjs"));
+    std::fs::create_dir_all(fixture.parent().unwrap()).unwrap();
+    std::fs::write(fixture, "{}").unwrap();
+    record_trace("flow:full_probe", "vx.rp.full", true, None, vec![], "{}".into(), Some(json!({})), None, None);
+    let replay = || replay_literal(&root, "flows/full_probe.vjs", "TH", None, &json!(2), 20);
+    let preview = || preview_json(&root, "flows/full_probe.vjs");
+    let run = || run_flow_on_input(&root, "flows/full_probe.vjs", &json!({}), None);
+    assert!(replay().is_ok() && preview().is_ok() && run().is_ok(), "there is room");
+    for why in [
+        budget::crowded_while(1 << 20, replay).unwrap_err(),
+        budget::crowded_while(1 << 20, preview).unwrap_err(),
+        budget::crowded_while(1 << 20, run).unwrap_err(),
+    ] {
+        assert!(why.contains("VEJAS_RUNS_MAX_BYTES"), "{why}");
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_version_that_does_not_run_a_message_was_not_refused() {
+    let prog = vjs::parse(HOLDS_2_MIB).unwrap();
+    let root = std::env::temp_dir();
+    let mut call = budget::Call::default();
+    budget::crowded_while(1 << 20, || {
+        let mut shadow = |data: &[u8]| Message::of(data).shadow(&prog, &json!({}), &root, "default", None, &mut call);
+        assert!(unrefused(shadow(b"{}")).is_err());
+        // not JSON, which this flow leaves to the dead letters: no run
+        assert!(unrefused(shadow(b"text")).is_ok());
+    });
+}

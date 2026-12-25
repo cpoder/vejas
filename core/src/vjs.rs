@@ -569,6 +569,9 @@ pub struct Program {
     pub secret_refs: Vec<(String, String)>,
     /// The names of `surface`, sorted: an `invoke` never writes over them.
     constants: Arc<[String]>,
+    /// Where each top-level statement that is no constant starts in the
+    /// source, in their order.
+    starts: Vec<usize>,
 }
 
 impl Program {
@@ -612,11 +615,11 @@ fn render_atom(e: &Expr) -> Option<String> {
 /// Collect the surface-constant names an expression references (UPPERCASE Vars
 /// that exist in the flow's surface), wherever they sit in it: those become the
 /// inline-editable literals, in a projected comparison and in a raw condition.
-fn collect_surface_refs(e: &Expr, surface: &[String], out: &mut Vec<String>) {
+fn collect_surface_refs(e: &Expr, surface: &HashMap<&str, &Value>, out: &mut Names) {
     match e {
         Expr::Var(n) => {
-            if surface.iter().any(|s| s == n) && !out.contains(n) {
-                out.push(n.clone());
+            if surface.contains_key(n.as_str()) {
+                out.add(n);
             }
         }
         Expr::Lit(_) => {}
@@ -662,14 +665,14 @@ fn cmp_symbol(op: BinOp) -> Option<&'static str> {
 
 /// A projectable guard is exactly ONE comparison of two simple operands. Returns
 /// the rendered sentence fragment and the surface literals it references.
-fn render_guard(cond: &Expr, surface: &[String]) -> Option<(String, Vec<String>)> {
+fn render_guard(cond: &Expr, surface: &HashMap<&str, &Value>) -> Option<(String, Vec<String>)> {
     if let Expr::Bin(op, a, b) = cond {
         let sym = cmp_symbol(*op)?;
         let (la, lb) = (render_atom(a)?, render_atom(b)?);
-        let mut refs = Vec::new();
+        let mut refs = Names::default();
         collect_surface_refs(a, surface, &mut refs);
         collect_surface_refs(b, surface, &mut refs);
-        return Some((format!("{la} {sym} {lb}"), refs));
+        return Some((format!("{la} {sym} {lb}"), refs.list));
     }
     None
 }
@@ -677,13 +680,10 @@ fn render_guard(cond: &Expr, surface: &[String]) -> Option<(String, Vec<String>)
 /// Resolve an emit subject to a concrete string IFF it is statically known: a
 /// string literal, or a Var naming a surface string constant (already in the
 /// business surface, so resolvable without loss). None otherwise (dynamic).
-fn resolve_subject(subject: &Expr, surface: &[SurfaceEntry]) -> Option<String> {
+fn resolve_subject(subject: &Expr, surface: &HashMap<&str, &Value>) -> Option<String> {
     match subject {
         Expr::Lit(Value::String(s)) => Some(s.clone()),
-        Expr::Var(name) => surface
-            .iter()
-            .find(|e| &e.name == name)
-            .and_then(|e| e.value.as_str().map(|s| s.to_string())),
+        Expr::Var(name) => surface.get(name.as_str()).and_then(|v| v.as_str()).map(str::to_string),
         _ => None,
     }
 }
@@ -693,7 +693,7 @@ fn resolve_subject(subject: &Expr, surface: &[SurfaceEntry]) -> Option<String> {
 /// it invokes. An emit subject must be statically resolvable (a literal or a
 /// surface string constant) and the body has no nested control flow; None means
 /// the arm is RAW. Assignments that only compute are not shown.
-fn render_action(body: &[Stmt], surface: &[SurfaceEntry]) -> Option<Vec<String>> {
+fn render_action(body: &[Stmt], surface: &HashMap<&str, &Value>) -> Option<Vec<String>> {
     let mut acts = Vec::new();
     for st in body {
         // nested control flow makes the arm advanced → RAW
@@ -754,24 +754,24 @@ fn options_shown(options: &Expr) -> String {
 /// literals, and their string values let an emit subject held in a constant
 /// (`emit OUT, …`) resolve statically instead of falling to RAW.
 pub fn flow_rules(prog: &Program, src: &str, surface: &[SurfaceEntry]) -> Vec<Value> {
-    let names: Vec<String> = surface.iter().map(|e| e.name.clone()).collect();
+    let surface = &by_name(surface);
     let mut rules = Vec::new();
     for st in &prog.stmts {
         let Stmt::If(arms, otherwise) = st else { continue };
         for (i, (cond, span, body)) in arms.iter().enumerate() {
             let kind = if i == 0 { "if" } else { "elif" };
             let raw = src.get(span.0..span.1).map(|s| s.trim()).unwrap_or("");
-            match (render_guard(cond, &names), render_action(body, surface)) {
+            match (render_guard(cond, surface), render_action(body, surface)) {
                 (Some((when, literals)), Some(then)) => rules.push(json!({
                     "kind": kind, "projectable": true,
                     "when": when, "then": then, "literals": literals,
                 })),
                 // shown verbatim, its business values still editable in place
                 _ => {
-                    let mut literals = Vec::new();
-                    collect_surface_refs(cond, &names, &mut literals);
+                    let mut literals = Names::default();
+                    collect_surface_refs(cond, surface, &mut literals);
                     rules.push(json!({
-                        "kind": kind, "projectable": false, "raw": raw, "literals": literals,
+                        "kind": kind, "projectable": false, "raw": raw, "literals": literals.list,
                     }))
                 }
             }
@@ -797,6 +797,32 @@ pub fn flow_rules(prog: &Program, src: &str, surface: &[SurfaceEntry]) -> Vec<Va
 // each value it computes is made, where it sends. Read-only like the
 // rules-view: the panel changes a flow's literals through the surface, never
 // through this.
+
+/// Names in the order they came, each once: a file can hold as many as it
+/// has lines, so what asks whether it holds one does not read them all.
+#[derive(Default)]
+struct Names {
+    list: Vec<String>,
+    has: HashSet<String>,
+}
+
+impl Names {
+    fn add(&mut self, name: &str) {
+        if !self.has.contains(name) {
+            self.has.insert(name.to_string());
+            self.list.push(name.to_string());
+        }
+    }
+
+    fn extend(&mut self, more: Names) {
+        more.list.iter().for_each(|n| self.add(n));
+    }
+}
+
+/// The business literals by their names, for what asks of each name.
+fn by_name(surface: &[SurfaceEntry]) -> HashMap<&str, &Value> {
+    surface.iter().map(|e| (e.name.as_str(), &e.value)).collect()
+}
 
 /// The comment block just above a literal: what its author wrote for whoever
 /// changes it ("Only payments strictly above this amount raise an alert"). The
@@ -829,7 +855,7 @@ pub fn literal_doc(src: &str, value_start: usize) -> Option<String> {
 /// What a flow reads from its event, in the order the code first reads it:
 /// the bare names it never assigns (`id`, `email`), and the paths under them
 /// or under `event` (`shipping_address.country`, `event.total` as `total`).
-fn collect_reads(e: &Expr, own: &[String], out: &mut Vec<String>) {
+fn collect_reads(e: &Expr, own: &HashSet<String>, out: &mut Names) {
     reads_of(e, own, false, out)
 }
 
@@ -838,15 +864,11 @@ fn collect_reads(e: &Expr, own: &[String], out: &mut Vec<String>) {
 /// inside a filter's condition, `line_items[qty > 10]`, where a bare name is
 /// a key of each item, which only the run knows; there only the `event.`
 /// paths and the business literals are the flow's.
-fn reads_of(e: &Expr, own: &[String], item_keys: bool, out: &mut Vec<String>) {
-    let mut push = |name: String| {
-        if !out.contains(&name) {
-            out.push(name);
-        }
-    };
+fn reads_of(e: &Expr, own: &HashSet<String>, item_keys: bool, out: &mut Names) {
+    let mut push = |name: String| out.add(&name);
     let the_flows = |root: &str| !item_keys || is_upper_name(root);
     match e {
-        Expr::Var(n) if n != "event" && !own.contains(n) && the_flows(n) => push(n.clone()),
+        Expr::Var(n) if n != "event" && !own.contains(n.as_str()) && the_flows(n) => push(n.clone()),
         Expr::Field(..) => {
             // the dotted path, when it bottoms out at a name
             let mut segments = Vec::new();
@@ -906,20 +928,16 @@ fn reads_of(e: &Expr, own: &[String], item_keys: bool, out: &mut Vec<String>) {
 
 /// Every name a flow gives a value to, anywhere: its assignments, its loop
 /// variables, its business literals.
-fn collect_own(stmts: &[Stmt], out: &mut Vec<String>) {
+fn collect_own(stmts: &[Stmt], out: &mut Names) {
     for s in stmts {
         match s {
             Stmt::Assign(path, _) => {
                 if let Some(root) = path.first() {
-                    if !out.contains(root) {
-                        out.push(root.clone());
-                    }
+                    out.add(root);
                 }
             }
             Stmt::For(var, _, body) => {
-                if !out.contains(var) {
-                    out.push(var.clone());
-                }
+                out.add(var);
                 collect_own(body, out);
             }
             Stmt::If(arms, otherwise) => {
@@ -931,9 +949,7 @@ fn collect_own(stmts: &[Stmt], out: &mut Vec<String>) {
             Stmt::Try(body, name, handler) => {
                 collect_own(body, out);
                 if let Some(name) = name {
-                    if !out.contains(name) {
-                        out.push(name.clone());
-                    }
+                    out.add(name);
                 }
                 collect_own(handler, out);
             }
@@ -1007,17 +1023,14 @@ pub fn event_reads(prog: &Program) -> Vec<String> {
     if stmts_read_whole_event(&prog.stmts) {
         return vec!["event".to_string()];
     }
-    let own: Vec<String> = prog.surface.iter().map(|e| e.name.clone()).collect();
-    let mut reads = Vec::new();
-    reads_of_stmts(&prog.stmts, &own, &mut reads);
-    let mut top: Vec<String> = Vec::new();
-    for r in reads {
-        let name = r.split('.').next().unwrap_or(&r).to_string();
-        if !top.contains(&name) {
-            top.push(name);
-        }
+    let mut own: HashSet<String> = prog.surface.iter().map(|e| e.name.clone()).collect();
+    let mut reads = Names::default();
+    reads_of_stmts(&prog.stmts, &mut own, &mut reads);
+    let mut top = Names::default();
+    for r in &reads.list {
+        top.add(r.split('.').next().unwrap_or(r));
     }
-    top
+    top.list
 }
 
 fn stmts_read_whole_event(stmts: &[Stmt]) -> bool {
@@ -1049,81 +1062,95 @@ fn reads_whole_event(e: &Expr) -> bool {
     }
 }
 
-fn reads_in_order(stmts: &[Stmt], set: &mut Vec<String>, makes: &[(String, Vec<String>)], out: &mut Vec<String>) {
-    fn add(set: &mut Vec<String>, name: &str) {
-        if !set.iter().any(|n| n == name) {
-            set.push(name.to_string());
+/// The names a flow has set where it is read: one set, and the order they
+/// came in, so that a branch is undone without a copy of the set.
+#[derive(Default)]
+struct Set {
+    has: HashSet<String>,
+    undo: Vec<String>,
+}
+
+impl Set {
+    fn add(&mut self, name: &str) {
+        if !self.has.contains(name) {
+            self.has.insert(name.to_string());
+            self.undo.push(name.to_string());
         }
     }
+
+    /// Take out what was added since the set held `mark` additions.
+    fn back_to(&mut self, mark: usize) -> Vec<String> {
+        let added = self.undo.split_off(mark);
+        added.iter().for_each(|n| {
+            self.has.remove(n);
+        });
+        added
+    }
+}
+
+fn reads_in_order(stmts: &[Stmt], set: &mut Set, makes: &HashMap<&str, Vec<&str>>, out: &mut Names) {
     for s in stmts {
         match s {
             Stmt::Assign(path, e) => {
-                collect_reads(e, set, out);
+                collect_reads(e, &set.has, out);
                 // `customer.email = …` sets that field: the event's other
                 // fields under `customer` are still the event's
                 if !path.is_empty() {
-                    add(set, &path.join("."));
+                    set.add(&path.join("."));
                 }
             }
             Stmt::For(var, iter, body) => {
-                collect_reads(iter, set, out);
-                let mut inner = set.clone();
-                add(&mut inner, var);
-                reads_in_order(body, &mut inner, makes, out);
-                inner.iter().for_each(|n| add(set, n));
+                collect_reads(iter, &set.has, out);
+                set.add(var);
+                reads_in_order(body, set, makes, out);
             }
+            // each branch starts from what was set before the statement; what
+            // any of them sets counts after it
             Stmt::If(arms, otherwise) => {
-                let before = set.clone();
-                let mut walk = |body: &[Stmt], out: &mut Vec<String>| {
-                    let mut inner = before.clone();
-                    reads_in_order(body, &mut inner, makes, out);
-                    inner.iter().for_each(|n| add(set, n));
-                };
+                let (mark, mut after) = (set.undo.len(), Vec::new());
                 for (cond, _, body) in arms {
-                    collect_reads(cond, &before, out);
-                    walk(body, out);
+                    collect_reads(cond, &set.has, out);
+                    reads_in_order(body, set, makes, out);
+                    after.append(&mut set.back_to(mark));
                 }
                 if let Some(body) = otherwise {
-                    walk(body, out);
+                    reads_in_order(body, set, makes, out);
                 }
+                after.iter().for_each(|n| set.add(n));
             }
             Stmt::Emit(a, b, o) => {
-                collect_reads(a, set, out);
-                collect_reads(b, set, out);
+                collect_reads(a, &set.has, out);
+                collect_reads(b, &set.has, out);
                 if let Some(o) = o {
-                    collect_reads(o, set, out);
+                    collect_reads(o, &set.has, out);
                 }
             }
             Stmt::Respond(a, b) | Stmt::Remember(a, b) => {
-                collect_reads(a, set, out);
-                collect_reads(b, set, out);
+                collect_reads(a, &set.has, out);
+                collect_reads(b, &set.has, out);
             }
             // the catch starts from what was set before the try, and its
             // failure; what either sets counts after it
             Stmt::Try(body, name, handler) => {
-                let before = set.clone();
-                let mut inner = before.clone();
-                reads_in_order(body, &mut inner, makes, out);
-                inner.iter().for_each(|n| add(set, n));
-                let mut inner = before;
+                let mark = set.undo.len();
+                reads_in_order(body, set, makes, out);
+                let after = set.back_to(mark);
                 if let Some(name) = name {
-                    add(&mut inner, name);
+                    set.add(name);
                 }
-                reads_in_order(handler, &mut inner, makes, out);
-                inner.iter().for_each(|n| add(set, n));
+                reads_in_order(handler, set, makes, out);
+                after.iter().for_each(|n| set.add(n));
             }
             Stmt::InvokeMerge(service, args) => {
-                args.iter().for_each(|(_, v)| collect_reads(v, set, out));
-                args.iter().for_each(|(name, _)| add(set, name));
-                for (_, names) in makes.iter().filter(|(s, _)| s == service) {
-                    names.iter().for_each(|n| add(set, n));
-                }
+                args.iter().for_each(|(_, v)| collect_reads(v, &set.has, out));
+                args.iter().for_each(|(name, _)| set.add(name));
+                makes.get(service.as_str()).into_iter().flatten().for_each(|n| set.add(n));
             }
         }
     }
 }
 
-fn reads_of_stmts(stmts: &[Stmt], own: &[String], out: &mut Vec<String>) {
+fn reads_of_stmts(stmts: &[Stmt], own: &mut HashSet<String>, out: &mut Names) {
     for s in stmts {
         match s {
             Stmt::Assign(_, e) => collect_reads(e, own, out),
@@ -1154,21 +1181,24 @@ fn reads_of_stmts(stmts: &[Stmt], own: &[String], out: &mut Vec<String>) {
             Stmt::InvokeMerge(_, args) => args.iter().for_each(|(_, v)| collect_reads(v, own, out)),
             Stmt::Try(body, name, handler) => {
                 reads_of_stmts(body, own, out);
-                let mut own = own.to_vec();
-                own.extend(name.iter().cloned());
-                reads_of_stmts(handler, &own, out);
+                // the catch's name is the flow's in the catch alone
+                let added = name.as_ref().filter(|n| own.insert(n.to_string()));
+                reads_of_stmts(handler, own, out);
+                if let Some(name) = added {
+                    own.remove(name);
+                }
             }
         }
     }
 }
 
 /// The emits under `stmts`, wherever they sit, with the fields they send.
-fn collect_sends(stmts: &[Stmt], surface: &[SurfaceEntry], inside: Option<&str>, out: &mut Vec<Value>) {
+fn collect_sends(stmts: &[Stmt], surface: &HashMap<&str, &Value>, inside: Option<&str>, out: &mut Vec<Value>) {
     for s in stmts {
         match s {
             Stmt::Emit(subject, body, _) => {
                 let constant = match subject {
-                    Expr::Var(n) if surface.iter().any(|e| &e.name == n) => Some(n.clone()),
+                    Expr::Var(n) if surface.contains_key(n.as_str()) => Some(n.clone()),
                     _ => None,
                 };
                 let fields: Vec<Value> = match body {
@@ -1203,20 +1233,21 @@ fn collect_sends(stmts: &[Stmt], surface: &[SurfaceEntry], inside: Option<&str>,
     }
 }
 
-/// The source of top-level statement `i`: from its line to the line before the
-/// next statement's, without the blank and comment lines that trail it.
-fn statement_text(src_lines: &[&str], starts: &[u32], i: usize) -> String {
-    let Some(&first) = starts.get(i) else { return String::new() };
-    if first == 0 {
-        return String::new();
-    }
-    let next = starts[i + 1..].iter().copied().find(|&l| l > first).map(|l| l as usize - 1);
-    let last = next.unwrap_or(src_lines.len()).min(src_lines.len());
-    let mut lines: Vec<&str> = src_lines[first as usize - 1..last].to_vec();
+/// The source of one top-level statement, from where it starts to where the
+/// next one does: `src` from `start` to `end`, without the blank and comment
+/// lines that trail it. A statement that begins its line keeps its indent.
+fn statement_text(src: &str, start: usize, end: usize) -> String {
+    let before = &src[..start];
+    let indent = before.len() - before.trim_end_matches([' ', '\t']).len();
+    let start = match before[..start - indent].chars().next_back() {
+        None | Some('\n' | '\u{feff}') => start - indent,
+        _ => start,
+    };
+    let mut lines: Vec<&str> = src[start..end].lines().collect();
     while lines.last().is_some_and(|l| l.trim().is_empty() || l.trim_start().starts_with('#')) {
         lines.pop();
     }
-    lines.join("\n")
+    lines.join("\n").trim_end().to_string()
 }
 
 /// One flow as its page shows it: the event fields it reads, its top-level
@@ -1227,60 +1258,71 @@ fn statement_text(src_lines: &[&str], starts: &[u32], i: usize) -> String {
 /// surface carries it. `services` holds what each service the flow invokes
 /// gives a value to: those values come from the service, not the event.
 pub fn flow_shape(prog: &Program, src: &str, services: &[(String, Vec<String>)]) -> Value {
-    let surface: Vec<String> = prog.surface.iter().map(|e| e.name.clone()).collect();
-    let mut own = surface.clone();
+    let surface = by_name(&prog.surface);
+    let mut own = Names::default();
+    prog.surface.iter().for_each(|e| own.add(&e.name));
     collect_own(&prog.stmts, &mut own);
     let mut made_by = serde_json::Map::new();
     for (service, names) in services {
         for name in names {
-            if !own.contains(name) {
-                own.push(name.clone());
+            if !own.has.contains(name) {
+                own.add(name);
                 made_by.entry(name.clone()).or_insert_with(|| json!(service));
             }
         }
     }
-    let mut reads = Vec::new();
-    reads_in_order(&prog.stmts, &mut surface.clone(), services, &mut reads);
+    let mut reads = Names::default();
+    let mut set = Set::default();
+    prog.surface.iter().for_each(|e| set.add(&e.name));
+    let mut makes: HashMap<&str, Vec<&str>> = HashMap::new();
+    for (service, names) in services {
+        makes.entry(service).or_default().extend(names.iter().map(String::as_str));
+    }
+    reads_in_order(&prog.stmts, &mut set, &makes, &mut reads);
 
     // A value a loop builds (`positions = []`, then `positions = positions + …`
     // in the loop) is one step, the loop's: its empty start is no step.
-    let mut built: Vec<String> = Vec::new();
+    let mut built = Names::default();
     for s in prog.stmts.iter() {
         if let Stmt::For(_, _, body) = s {
             collect_own(body, &mut built);
         }
     }
 
-    let src_lines: Vec<&str> = src.lines().collect();
-    let starts = &prog.stmts.lines;
+    let lines = &prog.stmts.lines;
     let mut steps = Vec::new();
     for (i, s) in prog.stmts.iter().enumerate() {
-        let line = starts[i];
+        let line = lines[i];
         if line == 0 {
             continue; // a business literal
         }
-        let text = statement_text(&src_lines, starts, i);
+        // the constants are first; `starts` has one place for each of the
+        // others, and the next statement or constant ends this one
+        let start = prog.starts[i - prog.surface.len()];
+        let end = prog.starts.get(i - prog.surface.len() + 1).copied().unwrap_or(src.len());
+        let constant = prog.surface.partition_point(|e| e.value_span.0 < start);
+        // a constant begins at its name, before its value
+        let named = prog.surface.get(constant).and_then(|e| src[..e.value_span.0].rfind(&e.name));
+        let end = named.map_or(end, |at| end.min(at));
+        let text = statement_text(src, start, end);
         // every name a statement reads (event fields, values made before,
         // literals), the literals apart: the page edits them in place
-        let split = |mut used: Vec<String>| {
-            let mut literals = Vec::new();
-            used.retain(|n| {
+        let split = |read: Names| {
+            let (mut used, mut literals) = (Names::default(), Names::default());
+            for n in &read.list {
                 let root = n.split('.').next().unwrap_or(n);
-                if surface.iter().any(|s| s == root) {
-                    if !literals.contains(&root.to_string()) {
-                        literals.push(root.to_string());
-                    }
-                    false
+                if surface.contains_key(root) {
+                    literals.add(root);
                 } else {
-                    true
+                    used.add(n);
                 }
-            });
+            }
             (used, literals)
         };
         let uses = |e: &Expr| {
-            let mut used = Vec::new();
-            collect_reads(e, &[], &mut used);
-            split(used)
+            let mut read = Names::default();
+            collect_reads(e, &HashSet::new(), &mut read);
+            split(read)
         };
         match s {
             Stmt::Assign(path, e) => {
@@ -1288,33 +1330,33 @@ pub fn flow_shape(prog: &Program, src: &str, services: &[(String, Vec<String>)])
                 let empty_start = matches!(e, Expr::Array(a) if a.is_empty())
                     || matches!(e, Expr::Doc(d) if d.is_empty())
                     || matches!(e, Expr::Lit(_));
-                if path.len() == 1 && built.contains(&path[0]) && empty_start {
+                if path.len() == 1 && built.has.contains(&path[0]) && empty_start {
                     continue;
                 }
                 let code = text.split_once('=').map(|(_, rhs)| rhs.trim()).unwrap_or(&text).to_string();
                 let (used, literals) = uses(e);
                 steps.push(json!({"kind": "set", "line": line, "name": name, "code": code,
-                                  "uses": used, "literals": literals}));
+                                  "uses": used.list, "literals": literals.list}));
             }
             Stmt::For(var, iter, body) => {
-                let mut builds = Vec::new();
+                let mut builds = Names::default();
                 collect_own(body, &mut builds);
-                builds.retain(|n| n != var);
-                let mut read = Vec::new();
-                collect_reads(iter, &[], &mut read);
-                reads_of_stmts(body, std::slice::from_ref(var), &mut read);
+                builds.list.retain(|n| n != var);
+                let mut read = Names::default();
+                collect_reads(iter, &HashSet::new(), &mut read);
+                reads_of_stmts(body, &mut HashSet::from([var.clone()]), &mut read);
                 let (used, literals) = split(read);
                 steps.push(json!({"kind": "each", "line": line, "var": var, "over": render_atom(iter),
-                                  "builds": builds, "code": text, "uses": used, "literals": literals}));
+                                  "builds": builds.list, "code": text, "uses": used.list, "literals": literals.list}));
             }
             // a try runs its catch on a failure: a condition, as the page shows one
             Stmt::If(..) | Stmt::Try(..) => steps.push(json!({"kind": "when", "line": line, "code": text})),
             Stmt::Remember(key, window) => {
                 let (mut used, mut literals) = uses(key);
                 let (more, more_literals) = uses(window);
-                used.extend(more.into_iter().filter(|n| !used.contains(n)).collect::<Vec<_>>());
-                literals.extend(more_literals.into_iter().filter(|n| !literals.contains(n)).collect::<Vec<_>>());
-                steps.push(json!({"kind": "remember", "line": line, "code": text, "uses": used, "literals": literals}));
+                used.extend(more);
+                literals.extend(more_literals);
+                steps.push(json!({"kind": "remember", "line": line, "code": text, "uses": used.list, "literals": literals.list}));
             }
             Stmt::Emit(a, b, _) | Stmt::Respond(a, b) => {
                 let kind = if matches!(s, Stmt::Emit(..)) { "emit" } else { "respond" };
@@ -1325,27 +1367,27 @@ pub fn flow_shape(prog: &Program, src: &str, services: &[(String, Vec<String>)])
                 };
                 for e in std::iter::once(b).chain(options) {
                     let (more, more_literals) = uses(e);
-                    used.extend(more.into_iter().filter(|n| !used.contains(n)).collect::<Vec<_>>());
-                    literals.extend(more_literals.into_iter().filter(|n| !literals.contains(n)).collect::<Vec<_>>());
+                    used.extend(more);
+                    literals.extend(more_literals);
                 }
-                steps.push(json!({"kind": kind, "line": line, "code": text, "uses": used, "literals": literals}));
+                steps.push(json!({"kind": kind, "line": line, "code": text, "uses": used.list, "literals": literals.list}));
             }
             Stmt::InvokeMerge(service, args) => {
-                let (mut used, mut literals) = (Vec::new(), Vec::new());
+                let (mut used, mut literals) = (Names::default(), Names::default());
                 for (_, v) in args {
                     let (u, l) = uses(v);
-                    used.extend(u.into_iter().filter(|n| !used.contains(n)).collect::<Vec<_>>());
-                    literals.extend(l.into_iter().filter(|n| !literals.contains(n)).collect::<Vec<_>>());
+                    used.extend(u);
+                    literals.extend(l);
                 }
                 steps.push(json!({"kind": "invoke", "line": line, "service": service, "code": text,
-                                  "uses": used, "literals": literals}))
+                                  "uses": used.list, "literals": literals.list}))
             }
         }
     }
     let mut sends = Vec::new();
-    collect_sends(&prog.stmts, &prog.surface, None, &mut sends);
+    collect_sends(&prog.stmts, &surface, None, &mut sends);
     json!({
-        "reads": reads,
+        "reads": reads.list,
         "steps": steps,
         "sends": sends,
         "invokes": prog.invokes,
@@ -1373,6 +1415,8 @@ struct Parser<'a> {
     /// The levels the code being read is in: blocks, and the expressions an
     /// expression is part of (`CODE_DEPTH`).
     depth: usize,
+    /// What is read is only tried: its errors have no message.
+    quiet: bool,
 }
 
 impl<'a> Parser<'a> {
@@ -1422,8 +1466,16 @@ impl<'a> Parser<'a> {
         self.i += 1;
         t
     }
+    /// The error `msg` on the line of `pos`, or nothing where what it reads
+    /// is only tried, and no error is kept (`quiet`).
+    fn err_on(&self, pos: usize, msg: &str) -> String {
+        if self.quiet {
+            return String::new();
+        }
+        format!("line {}: {msg}", self.line_of(pos))
+    }
     fn err(&self, msg: &str) -> String {
-        err_at(self.pos(), self.src, msg)
+        self.err_on(self.pos(), msg)
     }
     /// Where the token just read ends.
     fn read_to(&self) -> usize {
@@ -1431,7 +1483,7 @@ impl<'a> Parser<'a> {
     }
     /// An error on the line of the token just read.
     fn err_before(&self, msg: &str) -> String {
-        err_at(self.toks[self.i - 1].pos, self.src, msg)
+        self.err_on(self.toks[self.i - 1].pos, msg)
     }
     /// After an item of a list, a document or a call: a comma, the closing
     /// bracket or, where `lines` part the items, a line break.
@@ -1523,6 +1575,7 @@ impl<'a> Parser<'a> {
         let mut constants = Block::default();
         let mut stmts = Block::default();
         let mut surface: Vec<SurfaceEntry> = Vec::new();
+        let mut starts = Vec::new();
         let [mut source_at, mut tool_at, mut driver_at, mut api_at] = [None; 4];
         loop {
             self.skip_newlines();
@@ -1535,7 +1588,7 @@ impl<'a> Parser<'a> {
                 self.next();
                 match self.next() {
                     Tok::Str(s) => {
-                        subject::reads(subject::root(), &s).map_err(|e| err_at(at, self.src, &format!("source {e}")))?;
+                        subject::reads(subject::root(), &s).map_err(|e| self.err_on(at, &format!("source {e}")))?;
                         source = Some(s)
                     }
                     _ => return Err(self.err("source expects a string subject")),
@@ -1566,7 +1619,7 @@ impl<'a> Parser<'a> {
                 self.next();
                 match self.next() {
                     Tok::Str(s) => {
-                        check_api(&s).map_err(|e| err_at(at, self.src, &e))?;
+                        check_api(&s).map_err(|e| self.err_on(at, &e))?;
                         api = Some(s)
                     }
                     _ => return Err(self.err("api expects a string like \"POST /orders\"")),
@@ -1596,24 +1649,25 @@ impl<'a> Parser<'a> {
                 }
             }
             let line = self.line();
+            starts.push(self.pos());
             let stmt = self.stmt()?;
             stmts.push(line, stmt);
         }
         let mut stmts = constants.followed_by(stmts);
         let counts = assignments(&stmts);
+        let literals = by_name(&surface);
         for (name, at) in &self.windows {
-            let held = surface.iter().find(|e| &e.name == name).map(|e| &e.value);
-            match held {
+            match literals.get(name.as_str()) {
                 Some(Value::String(text)) => {
-                    window_of(text).map_err(|e| err_at(*at, self.src, &format!("{name}: {e}")))?;
+                    window_of(text).map_err(|e| self.err_on(*at, &format!("{name}: {e}")))?;
                     // the window is the constant's literal: another value
                     // the flow gives it would not be the window
                     if counts.get(name.as_str()).is_some_and(|&n| n > 1) {
-                        return Err(err_at(*at, self.src, &format!("the window of `remember` is the literal of {name}, and the flow sets {name} elsewhere too: give that window a constant of its own")));
+                        return Err(self.err_on(*at, &format!("the window of `remember` is the literal of {name}, and the flow sets {name} elsewhere too: give that window a constant of its own")));
                     }
                 }
                 _ => {
-                    return Err(err_at(*at, self.src, &format!("the window of `remember` is a duration: {name} is no constant of the flow that holds one, as {name} = \"7d\" does")))
+                    return Err(self.err_on(*at, &format!("the window of `remember` is a duration: {name} is no constant of the flow that holds one, as {name} = \"7d\" does")))
                 }
             }
         }
@@ -1622,7 +1676,7 @@ impl<'a> Parser<'a> {
         let windows: HashMap<&str, &Value> = self
             .windows
             .iter()
-            .filter_map(|(name, _)| surface.iter().find(|e| &e.name == name).map(|e| (name.as_str(), &e.value)))
+            .filter_map(|(name, _)| literals.get(name.as_str()).map(|v| (name.as_str(), *v)))
             .collect();
         if !windows.is_empty() {
             windows_from_constants(&mut stmts, &windows);
@@ -1648,19 +1702,17 @@ impl<'a> Parser<'a> {
             warnings,
             secret_refs: Vec::new(),
             constants: Arc::default(),
+            starts,
         };
         let mut names: Vec<String> = prog.surface.iter().map(|e| e.name.clone()).collect();
         names.sort_unstable();
         prog.constants = names.into();
-        let consts: Vec<(String, String)> = prog
-            .surface
-            .iter()
-            .filter_map(|e| e.value.as_str().map(|s| (e.name.clone(), s.to_string())))
-            .collect();
-        let (mut emits, mut invokes) = (Vec::new(), Vec::new());
+        let consts: HashMap<&str, &str> =
+            prog.surface.iter().filter_map(|e| Some((e.name.as_str(), e.value.as_str()?))).collect();
+        let (mut emits, mut invokes) = (Names::default(), Names::default());
         collect_static(&prog.stmts, &consts, &mut emits, &mut invokes);
-        prog.emit_subjects = emits;
-        prog.invokes = invokes;
+        prog.emit_subjects = emits.list;
+        prog.invokes = invokes.list;
         // static secret references: EVERY secret("path/key") call, wherever it
         // sits — a direct assignment, a HEADERS doc, an f-string, a condition.
         // The panel's Secrets inventory depends on this being exhaustive.
@@ -1670,9 +1722,7 @@ impl<'a> Parser<'a> {
                     if name == "secret" {
                         if let Some(Expr::Lit(Value::String(r))) = args.first() {
                             let entry = (ctx.to_string(), r.clone());
-                            if !out.contains(&entry) {
-                                out.push(entry);
-                            }
+                            out.push(entry);
                         }
                     }
                     for a in args {
@@ -1756,6 +1806,9 @@ impl<'a> Parser<'a> {
             }
         }
         walk_stmts(&prog.stmts, &mut prog.secret_refs);
+        // each once, where it was first
+        let mut seen = HashSet::new();
+        prog.secret_refs.retain(|r| seen.insert(r.clone()));
         Ok(prog)
     }
 
@@ -1763,7 +1816,10 @@ impl<'a> Parser<'a> {
         &mut self,
     ) -> Result<Option<(Value, Vec<(String, (usize, usize))>, usize)>, String> {
         let save = self.i;
-        match self.literal_value() {
+        self.quiet = true;
+        let read = self.literal_value();
+        self.quiet = false;
+        match read {
             Ok((v, spans, end)) => match self.peek() {
                 Tok::Newline => Ok(Some((v, spans, end))),
                 _ => {
@@ -2010,11 +2066,11 @@ impl<'a> Parser<'a> {
                 let window = self.expr(0)?;
                 match &window {
                     Expr::Lit(Value::String(text)) => {
-                        window_of(text).map_err(|e| err_at(at, self.src, &e))?;
+                        window_of(text).map_err(|e| self.err_on(at, &e))?;
                     }
                     Expr::Var(name) if is_upper_name(name) => self.windows.push((name.clone(), at)),
                     _ => {
-                        return Err(err_at(at, self.src, "the window of `remember` is a duration the flow writes, \"7d\", or a constant that holds one"))
+                        return Err(self.err_on(at, "the window of `remember` is a duration the flow writes, \"7d\", or a constant that holds one"))
                     }
                 }
                 Ok(Stmt::Remember(key, window))
@@ -2078,6 +2134,7 @@ impl<'a> Parser<'a> {
                                 windows: Vec::new(),
                                 assigned: HashMap::new(),
                                 depth: self.depth,
+                                quiet: false,
                             };
                             let (expr, depth) = sub.expr_deep(0)?;
                             sub.skip_newlines();
@@ -2142,7 +2199,7 @@ impl<'a> Parser<'a> {
                     let key = self.word("key")?;
                     if let Some(first) = keys.insert(key.clone(), line) {
                         let twice = format!("the key {key:?} is written twice in this document, first on line {first}");
-                        return Err(err_at(at, self.src, &twice));
+                        return Err(self.err_on(at, &twice));
                     }
                     self.eat(Tok::Colon, ":")?;
                     let (value, depth) = self.expr_deep(0)?;
@@ -2167,7 +2224,7 @@ impl<'a> Parser<'a> {
                     }
                     self.next();
                     if let Some(why) = arity_refusal(&name, args.len()) {
-                        return Err(err_at(at, self.src, &why));
+                        return Err(self.err_on(at, &why));
                     }
                     (Expr::Call(name, args), deepest + 1)
                 } else {
@@ -2356,28 +2413,18 @@ fn walk_expr<'a>(e: &'a Expr, see: &mut impl FnMut(Node<'a>)) {
 
 /// The subjects the emits name as a literal or a constant, and the services
 /// the program calls, each once.
-fn collect_static(
-    stmts: &[Stmt],
-    consts: &[(String, String)],
-    emits: &mut Vec<String>,
-    invokes: &mut Vec<String>,
-) {
-    fn push(v: &mut Vec<String>, s: &str) {
-        if !v.iter().any(|known| known == s) {
-            v.push(s.to_string());
-        }
-    }
+fn collect_static(stmts: &[Stmt], consts: &HashMap<&str, &str>, emits: &mut Names, invokes: &mut Names) {
     walk(stmts, &mut |node| match node {
         Node::Stmt(Stmt::Emit(subj, _, _)) => match subj {
-            Expr::Lit(Value::String(s)) => push(emits, s),
+            Expr::Lit(Value::String(s)) => emits.add(s),
             Expr::Var(name) => {
-                if let Some((_, v)) = consts.iter().find(|(n, _)| n == name) {
-                    push(emits, v);
+                if let Some(v) = consts.get(name.as_str()) {
+                    emits.add(v);
                 }
             }
             _ => {}
         },
-        Node::Stmt(Stmt::InvokeMerge(name, _)) | Node::Expr(Expr::Invoke(name, _)) => push(invokes, name),
+        Node::Stmt(Stmt::InvokeMerge(name, _)) | Node::Expr(Expr::Invoke(name, _)) => invokes.add(name),
         _ => {}
     });
 }
@@ -2438,10 +2485,10 @@ impl Program {
     /// The services whose call is a whole statement: what they give back can
     /// land in the pipeline by their names.
     pub fn statement_invokes(&self) -> Vec<&str> {
-        let mut names = Vec::new();
+        let (mut names, mut known) = (Vec::new(), HashSet::new());
         walk(&self.stmts, &mut |node| {
             if let Node::Stmt(Stmt::InvokeMerge(name, _) | Stmt::Assign(_, Expr::Invoke(name, _))) = node {
-                if !names.contains(&name.as_str()) {
+                if known.insert(name.as_str()) {
                     names.push(name.as_str());
                 }
             }
@@ -2594,7 +2641,7 @@ fn check_responds(block: &Block, mut answered: Option<u32>, warnings: &mut Vec<S
 pub fn parse(src: &str) -> Result<Program, String> {
     let toks = lex(src)?;
     let newlines: Vec<usize> = src.bytes().enumerate().filter(|(_, b)| *b == b'\n').map(|(i, _)| i).collect();
-    let mut p = Parser { toks: &toks, i: 0, src, newlines: &newlines, windows: Vec::new(), assigned: HashMap::new(), depth: 0 };
+    let mut p = Parser { toks: &toks, i: 0, src, newlines: &newlines, windows: Vec::new(), assigned: HashMap::new(), depth: 0, quiet: false };
     p.program()
 }
 
@@ -2683,6 +2730,13 @@ pub struct Engine {
     /// What the run spends of its budget (`crate::budget`): started anew by
     /// each run, and spent by the services it invokes as well.
     meter: crate::budget::Meter,
+    /// The declared services that did not load, with why and the failure
+    /// that was, as long as `cache` keeps those that did.
+    unloaded: HashMap<String, (String, Option<crate::connectors::answer::Failure>)>,
+    /// The time a run has (`Engine::allow`), and when the run started. None:
+    /// no bound, as for a run that calls nothing.
+    time: Option<std::time::Duration>,
+    started: Option<std::time::Instant>,
 }
 
 /// The keys a flow's runs remembered (ADR-0039, point 4), which `seen` reads.
@@ -3101,7 +3155,28 @@ impl Engine {
             memory: None,
             releasing: None,
             meter: crate::budget::Meter::start(crate::budget::STEPS),
+            unloaded: HashMap::new(),
+            time: None,
+            started: None,
         }
+    }
+    /// The time each run that follows has: past it, no call that waits is
+    /// made.
+    pub fn allow(&mut self, time: std::time::Duration) {
+        self.time = Some(time);
+    }
+    /// Before a call that waits: refused once the run has taken its time, as
+    /// a failure that a later try may change.
+    fn in_time(&mut self, call: &str) -> Result<(), String> {
+        let (Some(time), Some(started)) = (self.time, self.started) else { return Ok(()) };
+        if started.elapsed() < time {
+            return Ok(());
+        }
+        let why = format!("the run has taken more than {} s: {call} is not called", time.as_secs());
+        let failure = crate::connectors::answer::Failure::unanswered(why);
+        let error = failure.error.clone();
+        self.failure = Some(failure);
+        Err(error)
     }
     /// The steps the last run took.
     pub fn spent(&self) -> u64 {
@@ -3244,7 +3319,7 @@ impl Engine {
     /// holds its source.
     fn systems(&mut self, prog: &Program) -> (bool, bool) {
         let caller = self.caller_pkg.clone();
-        let mut seen: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
         let mut todo: Vec<(String, String)> = prog.invokes.iter().map(|n| (caller.clone(), n.clone())).collect();
         let mut reaches = false;
         let mut holds = false;
@@ -3252,10 +3327,9 @@ impl Engine {
             self.caller_pkg = pkg;
             let Ok((pkg, svc)) = self.resolve(&name) else { continue };
             let key = format!("{pkg}:{svc}");
-            if seen.contains(&key) {
+            if !seen.insert(key) {
                 continue;
             }
-            seen.push(key);
             let path = self.pkg_dir(&pkg).join("services").join(format!("{svc}.vjs"));
             let Ok(service) = std::fs::read_to_string(&path).map_err(|e| e.to_string()).and_then(|src| parse(&src)) else {
                 continue;
@@ -3281,17 +3355,16 @@ impl Engine {
     /// to the run.
     pub fn services_option_emits(&mut self, prog: &Program) -> Vec<(String, OptionEmit)> {
         let caller = self.caller_pkg.clone();
-        let mut seen: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
         let mut todo: Vec<(String, String)> = prog.invokes.iter().map(|n| (caller.clone(), n.clone())).collect();
         let mut out = Vec::new();
         while let Some((pkg, name)) = todo.pop() {
             self.caller_pkg = pkg;
             let Ok((pkg, svc)) = self.resolve(&name) else { continue };
             let key = format!("{pkg}:{svc}");
-            if seen.contains(&key) {
+            if !seen.insert(key.clone()) {
                 continue;
             }
-            seen.push(key.clone());
             let path = self.pkg_dir(&pkg).join("services").join(format!("{svc}.vjs"));
             let Ok(service) = std::fs::read_to_string(&path).map_err(|e| e.to_string()).and_then(|src| parse(&src)) else {
                 continue;
@@ -3421,6 +3494,7 @@ impl Engine {
     pub fn refresh(&mut self, max_age: std::time::Duration) {
         if self.loaded_at.elapsed() >= max_age {
             self.cache.clear();
+            self.unloaded.clear();
             self.exports.clear();
             self.loaded_at = std::time::Instant::now();
         }
@@ -3469,9 +3543,9 @@ impl Engine {
         if service.answers.is_some() {
             return Ok(["status", "body", "headers"].map(String::from).to_vec());
         }
-        let mut own = Vec::new();
+        let mut own = Names::default();
         collect_own(&service.stmts, &mut own);
-        Ok(own)
+        Ok(own.list)
     }
     /// Resolve an invoke target to (package, service) and enforce EXPORTS.
     fn resolve(&mut self, name: &str) -> Result<(String, String), String> {
@@ -3500,6 +3574,26 @@ impl Engine {
         if let Some(service) = self.cache.get(&key) {
             return Ok(service.clone());
         }
+        if let Some((error, failure)) = self.unloaded.get(&key) {
+            self.failure = failure.clone();
+            return Err(error.clone());
+        }
+        match self.load(pkg, svc, &key) {
+            Ok(service) => {
+                self.cache.insert(key, service.clone());
+                Ok(service)
+            }
+            Err(error) => {
+                // a run past its budget says nothing of the declaration
+                if !self.meter.over() {
+                    self.unloaded.insert(key, (error.clone(), self.failure.clone()));
+                }
+                Err(error)
+            }
+        }
+    }
+
+    fn load(&mut self, pkg: &str, svc: &str, key: &str) -> Result<Arc<Service>, String> {
         let path = self.pkg_dir(pkg).join("services").join(format!("{svc}.vjs"));
         let src = std::fs::read_to_string(&path)
             .map_err(|_| format!("unknown service {key:?} (no {})", path.display()))?;
@@ -3523,14 +3617,18 @@ impl Engine {
                     Calls::Made => {
                         let mut resolving =
                             Engine::with_secrets(self.project_root.clone(), pkg.to_string(), self.secrets.clone());
-                        match run(&prog, &Value::Object(Map::new()), &mut resolving) {
+                        // on the meter of the run that invokes
+                        std::mem::swap(&mut self.meter, &mut resolving.meter);
+                        let settings = run_on(&prog, &Value::Object(Map::new()), Map::new(), &mut resolving);
+                        std::mem::swap(&mut self.meter, &mut resolving.meter);
+                        match settings {
                             Ok(ctx) => ctx.vars.into_iter().filter(|(k, _)| is_upper_name(k)).collect(),
                             // a store that did not answer may answer a later
                             // delivery; a secret it does not have will not
                             Err(e) => {
                                 let later = resolving.failure.is_some();
                                 let failure =
-                                    crate::connectors::answer::Failure::unresolved(&key, format!("service {key}: {e}"), later);
+                                    crate::connectors::answer::Failure::unresolved(key, format!("service {key}: {e}"), later);
                                 let error = failure.error.clone();
                                 self.failure = Some(failure);
                                 return Err(error);
@@ -3556,11 +3654,10 @@ impl Engine {
             answers,
             stmts: prog.stmts,
             constants: prog.constants,
-            name: Arc::from(key.as_str()),
+            name: Arc::from(key),
             src: src.into_boxed_str(),
             version: std::sync::OnceLock::new(),
         });
-        self.cache.insert(key, service.clone());
         Ok(service)
     }
 }
@@ -3634,7 +3731,7 @@ impl Program {
 
     /// The emits of this program that set options, wherever they sit.
     pub fn option_emits(&self) -> Vec<OptionEmit> {
-        fn walk(block: &Block, surface: &[SurfaceEntry], out: &mut Vec<OptionEmit>) {
+        fn walk(block: &Block, surface: &HashMap<&str, &Value>, out: &mut Vec<OptionEmit>) {
             for (stmt, &line) in block.stmts.iter().zip(&block.lines) {
                 match stmt {
                     Stmt::Emit(subject, _, Some(options)) => {
@@ -3680,7 +3777,7 @@ impl Program {
             }
         }
         let mut out = Vec::new();
-        walk(&self.stmts, &self.surface, &mut out);
+        walk(&self.stmts, &by_name(&self.surface), &mut out);
         out
     }
 }
@@ -3926,6 +4023,16 @@ pub fn run_with(prog: &Program, event: &Value, given: Map<String, Value>, engine
     engine.failure = None;
     // each run has its budget, from its first copy of the event on
     engine.meter = crate::budget::Meter::start(crate::budget::STEPS);
+    engine.started = engine.time.map(|_| std::time::Instant::now());
+    crate::budget::not_crowded();
+    let ran = run_on(prog, event, given, engine);
+    engine.meter.release();
+    ran
+}
+
+/// A run on the engine's meter as it stands.
+#[inline]
+fn run_on(prog: &Program, event: &Value, given: Map<String, Value>, engine: &mut Engine) -> Result<Ctx, String> {
     let mut vars = Map::new();
     if let Value::Object(obj) = event {
         for (k, v) in obj {
@@ -3956,6 +4063,7 @@ fn run_service(name: &str, args: Map<String, Value>, engine: &mut Engine, caller
     if engine.depth >= 32 {
         return Err(format!("invoke depth exceeded at {name}"));
     }
+    engine.in_time(name)?;
     let (pkg, svc) = engine.resolve(name)?;
     engine.depth += 1;
     let service = match engine.service(&pkg, &svc) {
@@ -4156,6 +4264,7 @@ fn exec_stmt(stmt: &Stmt, line: u32, step: Option<u64>, ctx: &mut Ctx, engine: &
             }
         }
         Stmt::Remember(key, window) => {
+            engine.in_time("remember")?;
             let key = eval(key, ctx, engine)?;
             let key = key_of(key, "remember", &mut engine.meter)?;
             let written = window;
@@ -4226,7 +4335,10 @@ fn eval(e: &Expr, ctx: &mut Ctx, engine: &mut Engine) -> Result<Value, String> {
 fn eval_here(e: &Expr, ctx: &mut Ctx, engine: &mut Engine) -> Result<Value, String> {
     Ok(match e {
         Expr::Lit(v) => v.clone(),
-        Expr::Var(name) => ctx.vars.get(name).cloned().unwrap_or(Value::Null),
+        Expr::Var(name) => {
+            engine.meter.charge(name.len());
+            ctx.vars.get(name).cloned().unwrap_or(Value::Null)
+        }
         Expr::FString(parts) => {
             let mut s = String::new();
             for p in parts {
@@ -4299,11 +4411,13 @@ fn eval_here(e: &Expr, ctx: &mut Ctx, engine: &mut Engine) -> Result<Value, Stri
             let reads = args.iter().map(|a| read(a, ctx, engine)).collect::<Result<Vec<_>, _>>()?;
             let vals: Vec<&Value> = reads.iter().map(|r| r.get(&ctx.vars)).collect();
             if name == "seen" {
+                engine.in_time("seen")?;
                 let key = key_of(vals.first().map_or(Value::Null, |v| Value::clone(v)), "seen()", &mut engine.meter)?;
                 Value::Bool(engine.seen(&key)?)
             } else if name == "secret" {
                 // resolve a secret at run time; never a literal, never exposed.
                 // fail closed: a missing secret aborts the run.
+                engine.in_time("secret")?;
                 let reference = vals
                     .first()
                     .and_then(|v| v.as_str())
@@ -4519,7 +4633,10 @@ fn read(e: &Expr, ctx: &mut Ctx, engine: &mut Engine) -> Result<Read, String> {
 
 fn read_here(e: &Expr, ctx: &mut Ctx, engine: &mut Engine) -> Result<Read, String> {
     Ok(match e {
-        Expr::Var(name) => Read::At(name.clone(), Vec::new()),
+        Expr::Var(name) => {
+            engine.meter.charge(name.len());
+            Read::At(name.clone(), Vec::new())
+        }
         Expr::Projection(base) => {
             let b = read(base, ctx, engine)?;
             match b.get(&ctx.vars) {
@@ -4539,6 +4656,7 @@ fn read_here(e: &Expr, ctx: &mut Ctx, engine: &mut Engine) -> Result<Read, Strin
                 }
                 // the field of each item, a list as long
                 Some(Value::Array(items)) => {
+                    engine.meter.walk(items.len().saturating_mul(f.len()))?;
                     Read::Got(Value::Array(items.iter().map(|it| it.get(f).cloned().unwrap_or(Value::Null)).collect()))
                 }
                 Some(Value::Null) | None => Read::Got(Value::Null),
@@ -4547,15 +4665,14 @@ fn read_here(e: &Expr, ctx: &mut Ctx, engine: &mut Engine) -> Result<Read, Strin
             },
             Read::Got(b) => Read::Got(match b {
                 Value::Object(mut o) => o.remove(f).unwrap_or(Value::Null),
-                Value::Array(items) => Value::Array(
-                    items
-                        .into_iter()
-                        .map(|it| match it {
-                            Value::Object(mut o) => o.remove(f).unwrap_or(Value::Null),
-                            _ => Value::Null,
-                        })
-                        .collect(),
-                ),
+                Value::Array(items) => {
+                    engine.meter.walk(items.len().saturating_mul(f.len()))?;
+                    let fields = items.into_iter().map(|it| match it {
+                        Value::Object(mut o) => o.remove(f).unwrap_or(Value::Null),
+                        _ => Value::Null,
+                    });
+                    Value::Array(fields.collect())
+                }
                 Value::Null => Value::Null,
                 _ if *safe => Value::Null,
                 other => return Err(format!("cannot read field {f:?} of {}", told(Some(base), &other))),
@@ -5004,7 +5121,7 @@ pub fn audit_key(src: &str, name: &str, key: Option<&str>) -> Value {
 /// The entries of the table written at `at`, each with where its value stands.
 fn entries_at(src: &str, toks: &[Spanned], at: usize) -> Result<Vec<(String, (usize, usize))>, String> {
     let i = toks.binary_search_by_key(&at, |t| t.pos).map_err(|_| "malformed table literal")?;
-    let mut p = Parser { toks, i, src, newlines: &[], windows: Vec::new(), assigned: HashMap::new(), depth: 0 };
+    let mut p = Parser { toks, i, src, newlines: &[], windows: Vec::new(), assigned: HashMap::new(), depth: 0, quiet: false };
     Ok(p.literal_value()?.1)
 }
 
@@ -6073,6 +6190,83 @@ HEADERS = {Authorization: f"Bearer {secret("orders/token")}"}
             Err(e) => e,
             Ok(ctx) => panic!("the run did not fail: {:?}", ctx.emits),
         }
+    }
+
+    /// A store that says it has nothing, and counts what it was asked.
+    struct Asked(Arc<std::sync::atomic::AtomicUsize>);
+
+    impl crate::secrets::SecretStore for Asked {
+        fn kind(&self) -> &'static str {
+            "asked"
+        }
+        fn get(&self, reference: &str) -> Result<String, String> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err(format!("no secret {reference}"))
+        }
+    }
+
+    #[test]
+    fn a_declaration_is_read_once_and_on_the_budget_of_its_caller() {
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let root = declared("once", "http://127.0.0.1:9", "");
+        let mut engine = Engine::with_secrets(root, "default".into(), Arc::new(Asked(asked.clone())));
+        let prog = parse(
+            "for n in [1, 2, 3]:\n    try:\n        o = invoke get_order(id: n)\n    catch e:\n        \
+             emit \"vx.t\", {e: e.error, s: e.service}\n    end\nend\n",
+        )
+        .unwrap();
+        let ctx = run(&prog, &json!({}), &mut engine).unwrap();
+        assert_eq!(ctx.emits.len(), 3);
+        assert_eq!(ctx.emits[0], ctx.emits[2], "each invoke fails as the first did");
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1);
+        // the settings' steps are the run's
+        let settings = "LIST = split(\"a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a\", \",\")\nfor x in LIST:\n    for y in LIST:\n        n = x\n    end\nend\n";
+        let prog = parse("o = invoke get_order(id: 1)\n").unwrap();
+        let spent = |extra: &str| {
+            let mut engine = live(declared(&format!("steps{}", extra.len()), "http://127.0.0.1:9", extra));
+            failed(run(&prog, &json!({}), &mut engine));
+            engine.spent()
+        };
+        assert!(spent(settings) > spent("") + 500, "{} {}", spent(settings), spent(""));
+    }
+
+    #[test]
+    fn a_run_past_its_time_calls_nothing_and_may_be_tried_again() {
+        let (url, calls) = system(|_| (200, "{}", 0));
+        let mut engine = live(declared("time", &url, ""));
+        engine.allow(std::time::Duration::ZERO);
+        engine.remember_in(Some(Arc::new(Remembered(std::sync::Mutex::new(Vec::new())))));
+        for (code, what) in [
+            ("o = invoke get_order(id: 1)\n", "get_order"),
+            ("x = seen(\"k\")\n", "seen"),
+            ("remember \"k\" for \"1d\"\n", "remember"),
+            ("x = secret(\"orders/token\")\n", "secret"),
+        ] {
+            let e = failed(run(&parse(code).unwrap(), &json!({}), &mut engine));
+            assert_eq!(e, format!("the run has taken more than 0 s: {what} is not called"));
+            assert!(engine.take_failure().is_some_and(|f| f.retry && !f.holds()));
+        }
+        assert!(calls.lock().unwrap().is_empty());
+        engine.allow(std::time::Duration::from_secs(60));
+        run(&parse("o = invoke get_order(id: 1)\n").unwrap(), &json!({}), &mut engine).unwrap();
+    }
+
+    #[test]
+    fn a_field_read_on_a_list_and_a_name_are_paid_for() {
+        let name = "f".repeat(64 * 1024);
+        let code = format!("x = event.list.{name}\ny = [1].{name}\n{name} = 1\nz = {name}\n");
+        let mut engine = Engine::live(std::env::temp_dir(), "default".into());
+        let list: Vec<Value> = (0..100).map(|_| json!({})).collect();
+        run(&parse(&code).unwrap(), &json!({"list": list}), &mut engine).unwrap();
+        assert!(engine.spent() > 101 * 64, "{}", engine.spent());
+    }
+
+    #[test]
+    fn a_statement_is_shown_from_where_it_starts_to_where_the_next_does() {
+        let src = "a = one b = a + two LAST = 1\nif b > 1:\n    emit \"vx.t\", {b: b}  # sent\nend\n\n# the next\nLIMIT = 3\nc = LIMIT\n";
+        let shape = flow_shape(&parse(src).unwrap(), src, &[]);
+        let code: Vec<&str> = shape["steps"].as_array().unwrap().iter().map(|s| s["code"].as_str().unwrap()).collect();
+        assert_eq!(code, ["one", "a + two", "if b > 1:\n    emit \"vx.t\", {b: b}  # sent\nend", "LIMIT"]);
     }
 
     #[test]

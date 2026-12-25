@@ -80,6 +80,10 @@ impl Again for Holding<'_> {
 
     fn again(&mut self, _: Try) -> Result<Over<Rerun>, Down> {
         let ran = self.run();
+        // no room for it among the runs: the hold goes on, and tries again
+        if let Some(down) = ran.outcome.as_ref().err().filter(|_| budget::crowded()).and_then(|why| self.last.down(why)) {
+            return Err(down);
+        }
         if let (Err(why), Some(failure)) = (&ran.outcome, &ran.failure) {
             if let Some(down) = failure.down(why) {
                 self.last = failure.clone();
@@ -98,12 +102,13 @@ impl Again for Holding<'_> {
 
     /// The held service answers with the failure it gave, and no call is made
     /// to it: the catch takes it now, or the message is a dead letter. Calls
-    /// before it in the flow are made again.
-    fn release(&mut self, _: &Down) -> Rerun {
+    /// before it in the flow are made again. A run that found no room among
+    /// the runs releases nothing yet.
+    fn release(&mut self, _: &Down) -> Option<Rerun> {
         self.engine.releasing(Some(self.last.clone()));
         let ran = self.run();
         self.engine.releasing(None);
-        Rerun { ended: true, ..ran }
+        (!budget::crowded()).then_some(Rerun { ended: true, ..ran })
     }
 
     fn on(&self) -> On {

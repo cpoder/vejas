@@ -122,6 +122,11 @@ emit "vx.orders.ready", {id: data.orderId, state: o.body.status}
   that calls with other arguments, calls another service or fails before
   its call has changed what the event does, and counts as changed. Reading the answers
   recorded with the event instead is the next step of ADR-0032.
+- A run refused because the runs together hold all they may
+  (`VEJAS_RUNS_MAX_BYTES`) says nothing of the flow. A preview,
+  `vejas_run_flow`, a replay and a time travel end with that error (503 with
+  `Retry-After: 1`), and the canary leaves the event out, counted with
+  `not_recorded`.
 - The credentials stay in the declaration, through `secret()`; the flow
   never sees them.
 

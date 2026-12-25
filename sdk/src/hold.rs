@@ -512,8 +512,10 @@ pub trait Again {
     type End;
     /// Try again: how it ended, or why the system is still down.
     fn again(&mut self, at: Try) -> Result<Over<Self::End>, Down>;
-    /// A person lets go of the message, which `last` kept from passing.
-    fn release(&mut self, last: &Down) -> Self::End;
+    /// A person lets go of the message, which `last` kept from passing. None
+    /// when it could not be done yet: it is asked again in a second, still
+    /// releasing.
+    fn release(&mut self, last: &Down) -> Option<Self::End>;
     /// The message it holds on.
     fn on(&self) -> On;
     /// The hold is said: what the unit has to record of it.
@@ -581,11 +583,16 @@ pub fn hold<A: Again>(holder: &Holder, first: Down, what: &mut A) -> Ended<A::En
                 hold.over("stopped");
                 return Ended::Stopped;
             }
-            Woken::Release => {
-                let end = what.release(&down);
-                hold.over("released");
-                return Ended::Over(end, hold.note());
-            }
+            Woken::Release => loop {
+                if let Some(end) = what.release(&down) {
+                    hold.over("released");
+                    return Ended::Over(end, hold.note());
+                }
+                if hold.wait(Duration::from_secs(1), &mut |_| false) == Woken::Stop {
+                    hold.over("stopped");
+                    return Ended::Stopped;
+                }
+            },
             Woken::Due | Woken::ProbeNow => {}
         }
         hold.state.probes += 1;

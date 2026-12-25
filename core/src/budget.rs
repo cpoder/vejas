@@ -19,12 +19,21 @@
 //! - stack: what the expressions, blocks and invoked services a run is in
 //!   take of its thread's stack ([`STACK`]), each a frame.
 //!
+//! Two bounds are the deployment's. A live run has a time (`VEJAS_RUN_SECS`,
+//! [`run_time`]), looked at before each call that waits and nowhere else: a
+//! call that is out is bounded by its own timeout. And what the runs of the
+//! process hold together has a bound (`VEJAS_RUNS_MAX_BYTES`, [`Pool`]): each
+//! run adds what it holds, a MiB at a time, and gives it back as it ends.
+//!
 //! Code itself nests at most `vjs::CODE_DEPTH` levels, refused as it is read.
 //! A failed run takes its usual path: a live message goes to the dead
 //! letters as any failed run's does, and a shadow run shows the error.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::OnceLock;
+use std::time::Duration;
 
 /// The steps one run may take. The runs of the repository's tests, golden
 /// cases and e2e flows take 2,200 at most.
@@ -44,6 +53,85 @@ pub const VALUE_DEPTH: usize = 128;
 /// first time included. A build with optimisations goes about 400 levels deep
 /// in it, and one without about 45; the repository's flows go 8 deep.
 pub const STACK: usize = 512 << 10;
+
+/// The step a run's bytes are added to the process's count by: a run that
+/// holds less adds nothing.
+const SHARED_STEP: usize = 1 << 20;
+
+/// What the runs of the process hold together, and the most they may.
+pub struct Pool {
+    held: AtomicUsize,
+    max: OnceLock<usize>,
+    /// The runs refused for want of room in it.
+    refused: AtomicU64,
+}
+
+/// The one of the process.
+static RUNS: Pool = Pool::new();
+
+impl Pool {
+    const fn new() -> Pool {
+        Pool { held: AtomicUsize::new(0), max: OnceLock::new(), refused: AtomicU64::new(0) }
+    }
+
+    fn max(&self) -> usize {
+        *self.max.get_or_init(|| from_env("VEJAS_RUNS_MAX_BYTES", 1 << 30))
+    }
+
+    /// `more` bytes for one run, or none of them when they go past the most.
+    fn take(&self, more: usize) -> bool {
+        let max = self.max();
+        self.held.fetch_update(Relaxed, Relaxed, |held| held.checked_add(more).filter(|&sum| sum <= max)).is_ok()
+    }
+
+    fn give(&self, less: usize) {
+        self.held.fetch_sub(less, Relaxed);
+    }
+}
+
+/// What the runs hold together now, for the gauge `vejas_runs_held_bytes`.
+pub fn runs_held() -> usize {
+    RUNS.held.load(Relaxed)
+}
+
+/// The runs refused for what the runs hold together, for the counter
+/// `vejas_runs_refused_total`.
+pub fn runs_refused() -> u64 {
+    RUNS.refused.load(Relaxed)
+}
+
+/// How long a message waits to come back when its run found no room, at its
+/// delivery `delivered`: 1 s, then twice as long each time, up to 30 s.
+pub fn crowded_pause(delivered: i64) -> Duration {
+    Duration::from_secs((1u64 << (delivered - 1).clamp(0, 5)).min(30))
+}
+
+/// The time a live run has (`VEJAS_RUN_SECS`, 300 by default).
+pub fn run_time() -> Duration {
+    static SECS: OnceLock<usize> = OnceLock::new();
+    Duration::from_secs(*SECS.get_or_init(|| from_env("VEJAS_RUN_SECS", 300)) as u64)
+}
+
+/// A setting that is a whole number above 0, or `default`.
+fn from_env(name: &str, default: usize) -> usize {
+    std::env::var(name).ok().and_then(|v| v.trim().parse().ok()).filter(|&n| n > 0).unwrap_or(default)
+}
+
+thread_local! {
+    static CROWDED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether the last run on this thread was refused for what the runs hold
+/// together: it may pass when there is room, so its caller tries it again.
+/// A run that holds more than the whole bound is not: no room would do.
+pub fn crowded() -> bool {
+    CROWDED.try_with(Cell::get).unwrap_or(false)
+}
+
+/// A run, or a call that may make one, starts: nothing was refused yet.
+pub fn not_crowded() {
+    let _ = CROWDED.try_with(|crowded| crowded.set(false));
+}
 
 pub fn steps_error(max: u64) -> String {
     format!(
@@ -78,6 +166,35 @@ pub fn stack_error() -> String {
          in take at most {} KiB of stack",
         STACK >> 10
     )
+}
+
+/// The count a run adds what it holds to: the process's.
+#[cfg(not(test))]
+fn pool() -> &'static Pool {
+    &RUNS
+}
+
+#[cfg(test)]
+thread_local! {
+    static OF_A_TEST: Cell<Option<&'static Pool>> = const { Cell::new(None) };
+}
+
+#[cfg(test)]
+fn pool() -> &'static Pool {
+    OF_A_TEST.get().unwrap_or(&RUNS)
+}
+
+/// Run `f` while others hold all but `left` bytes of a bound of 4 MiB, which
+/// the runs of this thread share in the place of the process's.
+#[cfg(test)]
+pub fn crowded_while<T>(left: usize, f: impl FnOnce() -> T) -> T {
+    let pool: &'static Pool = Box::leak(Box::new(Pool::new()));
+    let _ = pool.max.set(4 << 20);
+    pool.held.store((4 << 20) - left, Relaxed);
+    OF_A_TEST.set(Some(pool));
+    let out = f();
+    OF_A_TEST.set(None);
+    out
 }
 
 /// Where this thread's stack is now: the address of a local. A stack grows
@@ -193,6 +310,15 @@ pub struct Meter {
     emitted: usize,
     /// Whether the run went past its budget: a `catch` does not take that.
     over: bool,
+    /// What the run added to `pool`, in whole steps of [`SHARED_STEP`].
+    shared: usize,
+    pool: &'static Pool,
+}
+
+impl Drop for Meter {
+    fn drop(&mut self) {
+        self.release();
+    }
 }
 
 impl Meter {
@@ -208,7 +334,59 @@ impl Meter {
             max,
             emitted: 0,
             over: false,
+            shared: 0,
+            pool: pool(),
         }
+    }
+
+    /// The run ended: what it added to the process's count is given back.
+    #[inline]
+    pub fn release(&mut self) {
+        if self.shared > 0 {
+            self.pool.give(std::mem::take(&mut self.shared));
+        }
+    }
+
+    /// The process's count follows the run's `held`: refused when more would
+    /// take what the runs hold together past its bound.
+    #[inline]
+    fn share(&mut self, held: usize) -> Result<(), String> {
+        let step = held & !(SHARED_STEP - 1);
+        if step == self.shared {
+            return Ok(());
+        }
+        self.reshare(step)
+    }
+
+    #[cold]
+    fn reshare(&mut self, step: usize) -> Result<(), String> {
+        if step < self.shared {
+            self.pool.give(self.shared - step);
+        } else if !self.pool.take(step - self.shared) {
+            return Err(self.turned_away(step));
+        }
+        self.shared = step;
+        Ok(())
+    }
+
+    /// Why the pool did not take a run that would hold `step` bytes. Past the
+    /// whole bound, the failure is the run's own, as one past its budget: no
+    /// later try changes it. Else the others hold the room.
+    fn turned_away(&mut self, step: usize) -> String {
+        let max = self.pool.max();
+        if step > max {
+            return self.refuse(format!(
+                "a run holds more than VEJAS_RUNS_MAX_BYTES ({} MiB), the most the runs may hold together",
+                max >> 20
+            ));
+        }
+        self.pool.refused.fetch_add(1, Relaxed);
+        let _ = CROWDED.try_with(|crowded| crowded.set(true));
+        self.refuse(format!(
+            "the runs hold {} MiB together, the most they may (VEJAS_RUNS_MAX_BYTES): this run \
+             stops here, and may pass when there is room",
+            max >> 20
+        ))
     }
 
     /// Whether the run went past its budget. It ends: a `catch` does not
@@ -249,10 +427,17 @@ impl Meter {
         if self.spent_at(now) > self.max {
             return Err(self.refuse(steps_error(self.max)));
         }
-        if self.held_at(now) > MEMORY {
+        let held = self.held_at(now);
+        if held > MEMORY {
             return Err(self.refuse(memory_error()));
         }
-        Ok(())
+        self.share(held)
+    }
+
+    /// `bytes` the run walks, too few to be looked at here: the next step
+    /// counts them.
+    pub fn charge(&mut self, bytes: usize) {
+        self.walked = self.walked.saturating_add(bytes as u64);
     }
 
     /// `bytes` the run walks where they are, without copying them: a step
@@ -342,10 +527,11 @@ impl Meter {
     pub fn emit(&mut self, payload: &serde_json::Value) -> Result<(), String> {
         let json = self.json(payload)?;
         self.emitted = self.emitted.saturating_add(json);
-        if self.held_at(counts()) > MEMORY {
+        let held = self.held_at(counts());
+        if held > MEMORY {
             return Err(self.refuse(memory_error()));
         }
-        Ok(())
+        self.share(held)
     }
 }
 
@@ -603,6 +789,62 @@ mod tests {
         };
         assert_eq!(refused, memory_error(), "the emits' JSON counts as held");
         assert!(emits >= MEMORY / VALUE - 2, "{emits} emits");
+    }
+
+    #[test]
+    fn what_runs_hold_together_is_bounded_and_given_back() {
+        static SMALL: Pool = Pool::new();
+        SMALL.max.set(3 * SHARED_STEP).unwrap();
+        let run = || {
+            let mut meter = Meter::start(STEPS);
+            meter.pool = &SMALL;
+            meter
+        };
+        let held = || SMALL.held.load(Relaxed);
+        not_crowded();
+        let mut first = run();
+        let value = vec![0u8; 2 * SHARED_STEP];
+        first.tick().unwrap();
+        assert_eq!(held(), 2 * SHARED_STEP);
+        assert!(!crowded());
+        let mut second = run();
+        let other = vec![0u8; 2 * SHARED_STEP];
+        let refused = second.tick().unwrap_err();
+        assert!(refused.contains("VEJAS_RUNS_MAX_BYTES"), "{refused}");
+        assert!(crowded() && second.over());
+        assert_eq!(held(), 2 * SHARED_STEP, "a refused run adds nothing");
+        assert_eq!(SMALL.refused.load(Relaxed), 1);
+        drop(other);
+        drop(value);
+        first.tick().unwrap();
+        assert_eq!(held(), 0, "what a run freed is no longer counted");
+        drop(second);
+        let mut third = run();
+        let value = vec![0u8; SHARED_STEP];
+        third.tick().unwrap();
+        drop(third);
+        assert_eq!((held(), value.len()), (0, SHARED_STEP), "a run that ends gives back");
+    }
+
+    #[test]
+    fn a_run_past_the_whole_bound_fails_on_its_own() {
+        static SMALL: Pool = Pool::new();
+        SMALL.max.set(2 * SHARED_STEP).unwrap();
+        not_crowded();
+        let mut meter = Meter::start(STEPS);
+        meter.pool = &SMALL;
+        let value = vec![0u8; 3 * SHARED_STEP];
+        let refused = meter.tick().unwrap_err();
+        assert!(refused.starts_with("a run holds more than VEJAS_RUNS_MAX_BYTES (2 MiB)"), "{refused}");
+        assert!(meter.over() && !crowded(), "{} bytes", value.len());
+        assert_eq!(SMALL.refused.load(Relaxed), 0, "not refused for the others' sake");
+    }
+
+    #[test]
+    fn a_message_waits_longer_each_time_for_room() {
+        let secs: Vec<u64> = (1..=8).map(|delivered| crowded_pause(delivered).as_secs()).collect();
+        assert_eq!(secs, [1, 2, 4, 8, 16, 30, 30, 30]);
+        assert_eq!(crowded_pause(i64::MAX).as_secs(), 30);
     }
 
     #[test]

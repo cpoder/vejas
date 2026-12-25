@@ -990,8 +990,9 @@ impl<M: Messages> Again for Tries<'_, M> {
         Err(self.down(why, status, None))
     }
 
-    fn release(&mut self, _last: &Down) {
+    fn release(&mut self, _last: &Down) -> Option<()> {
         self.messages.letter(0, Because::Released, self.probes);
+        Some(())
     }
 
     fn on(&self) -> On {

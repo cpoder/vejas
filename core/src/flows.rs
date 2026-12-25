@@ -136,6 +136,7 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
             let js = nc.jetstream();
             let _ = js.add_stream(&bus::StreamConfig::bus(&stream, &subj_root));
             let mut engine = vjs::Engine::live(root.clone(), handle.spec.pkg.clone());
+            engine.allow(budget::run_time());
             // A flow that calls a service that holds its source takes one
             // message at a time across instances: while one instance holds a
             // message, the others wait (ADR-0040, point 3). Any other flow
@@ -241,6 +242,8 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
             }
             // What the flow keeps in progress (`Keeping`).
             let mut keeping = Keeping::default();
+            // whether the runs had no room for its last message
+            let mut no_room = false;
             let mut round = sub.round_of(if one_by_one { 1 } else { bus::PULL_BATCH })?;
             'rounds: loop {
                 if !alive() {
@@ -526,6 +529,10 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                             }
                         }
                     }
+                    if no_room && !budget::crowded() {
+                        no_room = false;
+                        health::trouble(&handle.spec.name, "room", None);
+                    }
                     match outcome {
                         Ok(mut ctx) => {
                             ran.push(Ran {
@@ -554,6 +561,21 @@ pub(crate) fn supervise_vjs(handle: Arc<Handle>, root: PathBuf) {
                             // settled with its round: until then, what
                             // answers for its message waits with the others
                             guard.done();
+                        }
+                        // The runs hold too much together: the message comes
+                        // back, later each time, and no run of it is counted.
+                        Err(e) if budget::crowded() => {
+                            eprintln!("[vejas] {}: {e}", handle.spec.name);
+                            // not here when it was held and is the flow's no more
+                            if held_note.is_none() || keeping.ours() {
+                                counted.ended(&msg, runs, End::Held);
+                                let _ = msg.nak_after(budget::crowded_pause(delivered));
+                                keeping.done();
+                            } else {
+                                keeping.forget();
+                            }
+                            no_room = true;
+                            health::trouble(&handle.spec.name, "room", Some(&e));
                         }
                         Err(e) => {
                             eprintln!("[vejas] {}: {e}", handle.spec.name);
@@ -974,6 +996,8 @@ impl Message {
         if self.runs_in(prog) {
             shadow_emits(prog, event, root, pkg, envelope, call)
         } else {
+            // no run: none was refused
+            budget::not_crowded();
             json!({"emits": [], "error": "not JSON: a dead letter, since this version does not read `unreadable`"})
         }
     }

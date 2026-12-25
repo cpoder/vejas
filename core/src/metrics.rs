@@ -472,6 +472,13 @@ pub fn render(gauges: &[Gauge]) -> String {
     out.push_str("# HELP vejas_up 1 while the runtime is serving.\n");
     out.push_str("# TYPE vejas_up gauge\nvejas_up 1\n");
 
+    out.push_str("# HELP vejas_runs_held_bytes What the runs hold together, in bytes, counted a MiB at a time.\n");
+    out.push_str("# TYPE vejas_runs_held_bytes gauge\n");
+    out.push_str(&format!("vejas_runs_held_bytes {}\n", crate::budget::runs_held()));
+    out.push_str("# HELP vejas_runs_refused_total Runs refused for what the runs hold together (VEJAS_RUNS_MAX_BYTES).\n");
+    out.push_str("# TYPE vejas_runs_refused_total counter\n");
+    out.push_str(&format!("vejas_runs_refused_total {}\n", crate::budget::runs_refused()));
+
     out.push_str("# HELP vejas_units Supervised units by kind.\n");
     out.push_str("# TYPE vejas_units gauge\n");
     for kind in ["flow", "connector", "detect"] {

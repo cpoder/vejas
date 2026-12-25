@@ -431,6 +431,10 @@ impl Drop for HeldMarks<'_> {
     }
 }
 
+/// The longest a request's run has, whatever `VEJAS_RUN_SECS` gives a flow: a
+/// caller waits for it, and it holds a request slot.
+const API_RUN_TIME: Duration = Duration::from_secs(60);
+
 /// Run an API flow on the request event; map its `respond` to (status, body).
 /// `flow` is the source its route was read from (`match_api_route`).
 pub(crate) fn run_api_flow(
@@ -490,6 +494,7 @@ pub(crate) fn run_api_flow(
         let mut given = call.params;
         given.insert("request".into(), request);
         let mut engine = vjs::Engine::live(root.to_path_buf(), pkg_of_path(root, path));
+        engine.allow(budget::run_time().min(API_RUN_TIME));
         engine.trace_under(traced.then_some(&hop));
         engine.carry(Some(hop.context()));
         engine.record_steps(record::on());
@@ -581,6 +586,8 @@ pub(crate) fn run_api_flow(
         },
         (Err(e), _) if not_json => (400, told(e)),
         (Err(e), _) if refused => (503, told(e)),
+        // no room for it among the runs: the server says when to ask again
+        (Err(e), _) if budget::crowded() => (503, told(e)),
         // A service that answered nothing (ADR-0032): the caller may try again.
         (Err(e), _) => match &failure {
             Some(f) if f.timed_out => (504, told(e)),
