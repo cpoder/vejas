@@ -261,6 +261,42 @@ fn fitted(mut letter: Value, limit: usize) -> Result<(Value, Vec<u8>), String> {
     Ok((letter, body))
 }
 
+type Places = fn(&str) -> Vec<(usize, usize)>;
+static PLACES: OnceLock<Places> = OnceLock::new();
+/// The places a letter names, at most: past that its whole payload is named.
+const PLACES_MAX: usize = 64;
+
+/// Where the runtime's masks would cut in a text, as sorted byte ranges that
+/// do not overlap, on character boundaries: what a letter keeps of them.
+pub fn places_with(find: Places) {
+    let _ = PLACES.set(find);
+}
+
+/// The field `masked` of a letter: where its payload held a secret when it was
+/// parked, `[[start, length], …]` in characters, or `"whole"`. Whoever shows
+/// the letter takes what is there out of what it shows, whether or not it still
+/// knows the value.
+fn places_kept(payload: &str, places: &[(usize, usize)]) -> Option<Value> {
+    if places.is_empty() {
+        return None;
+    }
+    if places.len() > PLACES_MAX {
+        return Some("whole".into());
+    }
+    let (mut byte, mut chars) = (0, 0);
+    let kept: Vec<[usize; 2]> = places
+        .iter()
+        .filter_map(|&(start, end)| {
+            chars += payload.get(byte..start)?.chars().count();
+            let length = payload.get(start..end)?.chars().count();
+            let at = chars;
+            (byte, chars) = (end, chars + length);
+            Some([at, length])
+        })
+        .collect();
+    Some(kept.into())
+}
+
 /// Store a letter in the DLQ and announce it. The trace the message died in
 /// (ADR-0034): a replay continues it, so the death and the second chance read
 /// as one story. Never at the cost of the letter: if its headers push the
@@ -282,6 +318,11 @@ fn park(
 ) -> Result<bool, String> {
     if let Some(Value::String(error)) = letter.get_mut("last_error") {
         *error = kept_error(error);
+    }
+    if let (Some(find), Some(payload)) = (PLACES.get(), letter["payload"].as_str()) {
+        if let Some(masked) = places_kept(payload, &find(payload)) {
+            letter["masked"] = masked;
+        }
     }
     let headers = Envelope { id: id.map(str::to_string), ..Envelope::default() };
     let limit = js.room(&headers);
@@ -440,6 +481,15 @@ fn announce_dead_letter(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_letter_keeps_its_places_in_characters_and_64_at_most() {
+        let payload = "é secret é secret";
+        let at = |from: usize| (from, from + 6);
+        let kept = super::places_kept(payload, &[at(3), at(13)]).unwrap();
+        assert_eq!(kept, serde_json::json!([[2, 6], [11, 6]]));
+        assert_eq!(super::places_kept(payload, &[]), None);
+        assert_eq!(super::places_kept(&"x".repeat(200), &[(0, 1); 65]).unwrap(), "whole");
+    }
     use super::*;
 
     fn died<'a>(payload: &'a [u8], carried: &'a Envelope) -> Died<'a> {

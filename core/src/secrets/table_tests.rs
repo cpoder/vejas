@@ -4,9 +4,11 @@ use super::super::{status, EnvStore, FileStore, VaultStore};
 use super::*;
 
 /// A Vault that answers each request with what it holds then: a status and a
-/// body. `delay` holds each answer back, and `asked` counts the requests.
+/// body. `delay` holds each answer back, `asked` counts the requests, and the
+/// path `refuses` names is answered 403.
 struct Vault {
     port: u16,
+    refuses: Arc<Mutex<&'static str>>,
     holds: Arc<Mutex<(u16, String)>>,
     asked: Arc<AtomicUsize>,
 }
@@ -16,25 +18,34 @@ fn vault(delay: Duration) -> Vault {
     let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = server.local_addr().unwrap().port();
     let (holds, asked) = (Arc::new(Mutex::new((200, String::new()))), Arc::new(AtomicUsize::new(0)));
-    let (held, count) = (holds.clone(), asked.clone());
+    let refuses = Arc::new(Mutex::new(""));
+    let (held, count, refused) = (holds.clone(), asked.clone(), refuses.clone());
     std::thread::spawn(move || {
         for conn in server.incoming() {
             let Ok(mut conn) = conn else { continue };
             let mut request = [0u8; 4096];
-            let _ = conn.read(&mut request);
+            let length = conn.read(&mut request).unwrap_or(0);
             count.fetch_add(1, Ordering::SeqCst);
             std::thread::sleep(delay);
-            let (code, body) = held.lock().unwrap().clone();
+            let at = format!("/data/{} ", refused.lock().unwrap());
+            let (code, body) = if String::from_utf8_lossy(&request[..length]).contains(&at) {
+                (403, r#"{"errors":["permission denied"]}"#.to_string())
+            } else {
+                held.lock().unwrap().clone()
+            };
             let _ = write!(conn, "HTTP/1.1 {code} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
         }
     });
-    Vault { port, holds, asked }
+    Vault { port, refuses, holds, asked }
 }
 
 impl Vault {
     fn table(&self) -> Table {
         let store = VaultStore { addr: format!("http://127.0.0.1:{}", self.port), token: "t".into(), mount: "secret".into() };
         Table::new(Arc::new(store))
+    }
+    fn refuses(&self, path: &'static str) {
+        *self.refuses.lock().unwrap() = path;
     }
     fn answers(&self, code: u16, body: &str) {
         *self.holds.lock().unwrap() = (code, body.to_string());
@@ -367,4 +378,93 @@ fn what_a_read_costs() {
         println!("{store}: {} ns a read", began.elapsed().as_nanos() / 1_000_000);
     }
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+fn named(references: &[&str]) -> BTreeSet<String> {
+    references.iter().map(|reference| reference.to_string()).collect()
+}
+
+#[test]
+fn the_first_round_reads_what_is_declared_and_each_answer_counts_once() {
+    let vault = vault(Duration::ZERO);
+    vault.holds(r#"{"a":"first-value"}"#);
+    let table = Arc::new(vault.table());
+    assert_eq!(table.unanswered(), None, "nothing declared");
+    table.declare(named(&["app/a", "app/absent", "other/a"]));
+    assert_eq!(table.unanswered(), Some(String::new()), "not asked yet");
+    table.first_round(Duration::from_secs(5));
+    assert_eq!(table.unanswered(), None, "a value, or that there is none");
+    assert_eq!(vault.asked(), 2, "one request for each path");
+    table.first_round(Duration::from_secs(5));
+    assert_eq!(vault.asked(), 2);
+}
+
+#[test]
+fn a_store_that_does_not_answer_is_waited_for_no_longer_than_asked() {
+    let vault = vault(Duration::from_millis(600));
+    vault.holds(r#"{"a":"first-value"}"#);
+    let table = Arc::new(vault.table());
+    table.declare(named(&["app/a"]));
+    let start = Instant::now();
+    table.first_round(Duration::from_millis(100));
+    assert!(start.elapsed() < Duration::from_millis(500));
+    assert_eq!(table.unanswered(), Some(String::new()));
+    assert_eq!(says(&table, "app/a"), "first-value", "a run waits for the read under way");
+    assert_eq!(table.unanswered(), None);
+}
+
+#[test]
+fn a_refusal_is_no_answer() {
+    let vault = vault(Duration::ZERO);
+    vault.answers(503, "");
+    let table = Arc::new(vault.table());
+    table.declare(named(&["app/a"]));
+    table.first_round(Duration::from_secs(5));
+    assert!(table.unanswered().is_some_and(|why| why.contains("503") && !why.contains("app")));
+    vault.holds(r#"{"a":"first-value"}"#);
+    later(&table);
+    assert_eq!(table.unanswered(), None);
+}
+
+#[test]
+fn a_path_refused_while_another_is_answered_holds_nothing_up() {
+    let vault = vault(Duration::ZERO);
+    vault.holds(r#"{"a":"first-value"}"#);
+    vault.refuses("other");
+    let table = Arc::new(vault.table());
+    table.declare(named(&["app/a", "other/a"]));
+    table.first_round(Duration::from_secs(5));
+    assert_eq!(table.unanswered(), None);
+    assert!(says(&table, "other/a").starts_with("later: ") && says(&table, "other/a").contains("403"));
+    assert_eq!(status(&*table, "other/a").0, "unreadable");
+    // allowed since: the turns read its value
+    vault.refuses("");
+    later(&table);
+    let asked = vault.asked();
+    assert_eq!(says(&table, "other/a"), "first-value");
+    assert_eq!(vault.asked(), asked);
+    assert_eq!(table.unanswered(), None);
+}
+
+#[test]
+fn every_path_refused_is_no_answer() {
+    let vault = vault(Duration::ZERO);
+    vault.answers(403, r#"{"errors":["permission denied"]}"#);
+    let table = Arc::new(vault.table());
+    // a reference that names no path is no answer of the store's
+    table.declare(named(&["app/a", "other/a", "no-path"]));
+    table.first_round(Duration::from_secs(5));
+    assert!(table.unanswered().is_some_and(|why| why.contains("403")));
+}
+
+#[test]
+fn a_round_under_way_is_waited_for_by_whoever_asks_next() {
+    let vault = vault(Duration::from_millis(300));
+    vault.holds(r#"{"a":"first-value"}"#);
+    let table = Arc::new(vault.table());
+    table.declare(named(&["app/a"]));
+    table.first_round(Duration::ZERO);
+    table.first_round(Duration::from_secs(5));
+    assert_eq!(table.unanswered(), None);
+    assert_eq!(vault.asked(), 1);
 }

@@ -122,7 +122,8 @@ failing detect:orders "bad payload"
 failing connector:deliver "400"
 failing connector:poll "400"
 failing connector:command "login refused"
-failing connector:sensor "connection"
+# closed by the broker, then "Connection refused" at each try
+failing connector:sensor "onnection"
 
 echo "== each works again"
 echo 200 > "$S/status"

@@ -45,6 +45,7 @@ use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use ring::hmac;
 use serde_json::Value;
+use vejas_connector::settings::{setting, text, Kind, Setting, YEAR_SECS};
 
 use crate::connectors::Config;
 
@@ -60,6 +61,10 @@ const MAX_CANDIDATES: usize = 8;
 
 /// The shortest `whsec_` key taken, in bytes once decoded.
 const MIN_KEY_BYTES: usize = 16;
+
+const SCHEME_NAMES: [&str; 9] = [
+    "github", "stripe", "slack", "shopify", "standard-webhooks", "svix", "gitlab", "hmac-sha256", "token",
+];
 
 const SCHEMES: &str =
     "github, stripe, slack, shopify, standard-webhooks, gitlab, hmac-sha256 or token";
@@ -132,6 +137,29 @@ fn malformed(header: &str) -> Refusal {
     Refusal::Malformed(header.to_string())
 }
 
+/// What http-in reads of its senders' signatures.
+pub(crate) const SIGNATURE: &[Setting] = &[
+    setting(
+        "SIGNATURE",
+        Kind::OneOf { among: &SCHEME_NAMES, default: None },
+        "each request carries its sender's signature, or gets 401; unset, the port is unauthenticated",
+    ),
+    text("SIGNING_SECRET", "the secret the sender signs with, given with secret()"),
+    text("SIGNATURE_HEADER", "the header that holds it, for hmac-sha256 and token"),
+    setting(
+        "SIGNATURE_ENCODING",
+        Kind::OneOf { among: &["hex", "base64"], default: None },
+        "how hmac-sha256 writes it (hex when unset)",
+    ),
+    text("SIGNATURE_PREFIX", "what the header holds before it, for hmac-sha256"),
+    // no default here: a SIGNATURE_… without SIGNATURE is refused
+    setting(
+        "SIGNATURE_TOLERANCE_SECS",
+        Kind::Whole { least: 0, most: YEAR_SECS, default: None },
+        "how far a signed timestamp may be from now (300 when unset)",
+    ),
+];
+
 impl Verifier {
     /// The check a manifest asks for, or `None` when it names no key of this
     /// module and the port stays as open as before. Anything the runtime cannot
@@ -198,7 +226,7 @@ impl Verifier {
             "gitlab" => ("gitlab", How::Token { header: "X-Gitlab-Token".into(), secret }),
             "token" => ("token", How::Token { header: header("token")?, secret }),
             "hmac-sha256" => {
-                let base64 = match config.str_or("SIGNATURE_ENCODING", "hex").to_ascii_lowercase().as_str() {
+                let base64 = match config.str("SIGNATURE_ENCODING").unwrap_or_else(|| "hex".into()).to_ascii_lowercase().as_str() {
                     "hex" => false,
                     "base64" => true,
                     other => {
@@ -208,7 +236,7 @@ impl Verifier {
                 let how = How::Hmac {
                     key: key(secret.as_bytes()),
                     header: header("hmac-sha256")?,
-                    prefix: config.str_or("SIGNATURE_PREFIX", ""),
+                    prefix: config.str("SIGNATURE_PREFIX").unwrap_or_default(),
                     base64,
                 };
                 ("hmac-sha256", how)
@@ -222,7 +250,7 @@ impl Verifier {
         Ok(Some(Verifier {
             scheme,
             how,
-            tolerance: config.u64_or("SIGNATURE_TOLERANCE_SECS", TOLERANCE_SECS),
+            tolerance: config.whole("SIGNATURE_TOLERANCE_SECS").unwrap_or(TOLERANCE_SECS),
             refused: AtomicU64::new(0),
         }))
     }

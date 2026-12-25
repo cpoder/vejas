@@ -2482,6 +2482,22 @@ impl Program {
         reads
     }
 
+    /// The variables that the file's expressions read.
+    pub(crate) fn names_read(&self) -> std::collections::BTreeSet<String> {
+        let mut names = std::collections::BTreeSet::new();
+        walk(&self.stmts, &mut |node| {
+            if let Node::Expr(Expr::Var(name)) = node {
+                names.insert(name.clone());
+            }
+        });
+        names
+    }
+
+    /// The variables that the file's statements give a value, or a part of one.
+    pub(crate) fn names_set(&self) -> std::collections::BTreeSet<String> {
+        assignments(&self.stmts).into_keys().map(String::from).collect()
+    }
+
     /// The services whose call is a whole statement: what they give back can
     /// land in the pipeline by their names.
     pub fn statement_invokes(&self) -> Vec<&str> {
@@ -3395,7 +3411,12 @@ impl Engine {
             if let Some(down) = service.surface.iter().find(|e| e.name == "WHEN_DOWN").map(|e| &e.value) {
                 if !down.as_str().is_some_and(|d| vejas_connector::hold::WHEN_DOWN.contains(&d)) {
                     problems.push(format!("invoke {name}: its WHEN_DOWN is {down}, not \"hold\" or \"dead-letter\""));
+                    continue;
                 }
+            }
+            if let Err(e) = crate::connectors::manifest::check(&service) {
+                problems.push(format!("invoke {name}: {e}"));
+                continue;
             }
             let (settings, url) = declared_shape(&service);
             let Some(url) = url else { continue };
@@ -3622,7 +3643,12 @@ impl Engine {
                         let settings = run_on(&prog, &Value::Object(Map::new()), Map::new(), &mut resolving);
                         std::mem::swap(&mut self.meter, &mut resolving.meter);
                         match settings {
-                            Ok(ctx) => ctx.vars.into_iter().filter(|(k, _)| is_upper_name(k)).collect(),
+                            Ok(ctx) => {
+                                let table = crate::connectors::answer::settings_of(driver).unwrap_or_default();
+                                crate::connectors::manifest::of_run(&prog, driver, table, ctx.vars)
+                                    .map_err(|e| format!("service {key}: {e}"))?
+                                    .0
+                            }
                             // a store that did not answer may answer a later
                             // delivery; a secret it does not have will not
                             Err(e) => {
@@ -7322,7 +7348,7 @@ end
             Err("vault: connection refused".into())
         }
         fn read(&self, reference: &str) -> Result<String, crate::secrets::Missing> {
-            self.get(reference).map_err(|error| crate::secrets::Missing { error, later: true })
+            self.get(reference).map_err(|error| crate::secrets::Missing { error, later: true, refused: false })
         }
     }
 

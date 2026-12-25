@@ -168,6 +168,8 @@ pub(crate) fn set_literal_now(
     }
     let key = vjs::audit_key(&src, name, key);
     code_within("the patched flow", &new_src)?;
+    // a connector's literal is checked before its file is written
+    crate::connectors::manifest::check_edit(&src, &new_src, name).map_err(|e| Refused(422, e))?;
     let rel = unit_rel(root, &path).ok_or("path not allowed")?;
     fs::write(&path, &new_src).map_err(|e| Refused(500, e.to_string()))?;
     let pair = paired(&new_src, name, key.as_str());
@@ -226,6 +228,7 @@ fn promote_version(
     }
     let key = vjs::audit_key(&current, name, key);
     code_within("the patched flow", &new_src)?;
+    crate::connectors::manifest::check_edit(&current, &new_src, name).map_err(|e| Refused(422, e))?;
     let parent = versions::hash_content(&baseline);
     let pair = paired(&new_src, name, key.as_str());
     let promote = Promote { file: &rel, name, key: &key, before: before.as_ref(), after: value, actor, parent: Some(&parent), takes_back: None, pair };

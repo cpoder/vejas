@@ -218,10 +218,27 @@ pub(crate) fn mcp_tool_door(root: &Path, name: &str) -> Result<Option<String>, S
     Ok(flow_file)
 }
 
+const TOOLS_THAT_SHOW_MESSAGES: [&str; 8] = [
+    "vejas_canary_start",
+    "vejas_canary_status",
+    "vejas_dlq",
+    "vejas_events",
+    "vejas_preview",
+    "vejas_replay_literal",
+    "vejas_time_travel",
+    "vejas_trace",
+];
+
 /// Call the tool `name`, past its door (`mcp_tool_door`): `flow_file` is the
 /// flow whose tool it is, None for a built-in tool.
 pub(crate) fn mcp_call(root: &Path, registry: &Registry, name: &str, args: &Value, flow_file: Option<String>) -> Result<Value, String> {
     let text = |v: String| Ok(json!({"content": [{"type": "text", "text": v}]}));
+    // as the HTTP routes: no message is shown before every secret had an answer
+    if TOOLS_THAT_SHOW_MESSAGES.contains(&name) {
+        if let Some(why) = secrets::withheld(public::on()) {
+            return Err(why);
+        }
+    }
     match name {
         "vejas_topology" => text(as_shown(topology_json(registry, root)).to_string()),
         "vejas_graph" => text(graph_json(root)?.to_string()),
@@ -250,7 +267,7 @@ pub(crate) fn mcp_call(root: &Path, registry: &Registry, name: &str, args: &Valu
             // validate before writing: .vjs must parse, .json (fixtures) must be JSON
             if p.ends_with(".vjs") {
                 code_within("the content", content)?;
-                vjs::parse(content)?;
+                crate::connectors::manifest::check_source(content)?;
             } else if p.ends_with(".json") {
                 serde_json::from_str::<Value>(content)
                     .map_err(|e| format!("fixture must be valid JSON: {e}"))?;

@@ -10,6 +10,19 @@ pub(crate) fn failed(request: tiny_http::Request, code: u16, why: String) {
     if why != versions::NOT_READ {
         return respond(request, code, why, "text/plain");
     }
+    unavailable(request, why)
+}
+
+/// Whether what answers a request shows the content of messages.
+fn shows_messages(get: bool, path: &str) -> bool {
+    match get {
+        true => matches!(path, "/dlq" | "/events" | "/traces" | "/preview" | "/surface/canary") || path.starts_with("/traces/"),
+        false => matches!(path, "/events/golden" | "/surface/replay" | "/surface/timetravel" | "/surface/canary/start"),
+    }
+}
+
+/// An answer that is not there yet: 503, asked again in a second.
+pub(crate) fn unavailable(request: tiny_http::Request, why: String) {
     again(request, json!({"error": why}).to_string())
 }
 
@@ -406,6 +419,13 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
         };
     }
 
+    // until every secret had an answer, a message could show one as it is
+    if shows_messages(method == tiny_http::Method::Get, &path_only) {
+        if let Some(why) = secrets::withheld(public::on()) {
+            return unavailable(request, why);
+        }
+    }
+
     // The trace record (ADR-0034, lot B): one trace by its id, or the traces a
     // search finds. Reads, open like /events and /dlq.
     if method == tiny_http::Method::Get {
@@ -756,7 +776,7 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
             };
             // validate (parse) before writing
             if pstr.ends_with(".vjs") {
-                if let Err(e) = code_within("the content", content).and_then(|()| vjs::parse(content).map(|_| ())) {
+                if let Err(e) = code_within("the content", content).and_then(|()| crate::connectors::manifest::check_source(content)) {
                     return respond(request, 422, e, "text/plain");
                 }
             }

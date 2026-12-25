@@ -881,12 +881,15 @@ pub(crate) fn supervise_connector(handle: Arc<Handle>, root: PathBuf) {
     let subj_root = vejas_connector::names::here().root.clone();
     let mut delay = Duration::from_secs(1);
     let stop = Arc::new(AtomicBool::new(true));
+    // the reason its manifest was last refused for, which the log says once
+    let mut said = None;
     loop {
         if !RUNNING.load(Ordering::SeqCst) || handle.stop.load(Ordering::SeqCst) {
             break;
         }
         health::run_starts(&handle.spec.name);
         let began = Instant::now();
+        let mut refused = false;
         let attempt = contained(|| -> Result<(), String> {
             let src = fs::read_to_string(&handle.spec.path).map_err(|e| e.to_string())?;
             let prog = vjs::parse(&src)?;
@@ -902,23 +905,19 @@ pub(crate) fn supervise_connector(handle: Arc<Handle>, root: PathBuf) {
             // manifest's UPPERCASE variables are the driver's config.
             let mut cfg_engine =
                 vjs::Engine::live(root.clone(), handle.spec.pkg.clone());
-            let cfg_ctx = vjs::run(&prog, &Value::Object(serde_json::Map::new()), &mut cfg_engine)?;
-            let mut config = serde_json::Map::new();
-            for (k, v) in cfg_ctx.vars {
-                if k != "event"
-                    && k.chars().all(|c| c.is_ascii_uppercase() || c == '_' || c.is_ascii_digit())
-                    && k.chars().any(|c| c.is_ascii_uppercase())
-                {
-                    config.insert(k, v);
-                }
-            }
-            let config = connectors::Config(config);
+            let table = driver.settings();
+            let config = connectors::manifest::read(&prog, &driver_name, table, &mut cfg_engine)?
+                .map_err(|e| {
+                    refused = true;
+                    e
+                })?;
             // what a sink asks while its system is down (ADR-0040)
             let health = if driver.kind().starts_with("sink") {
                 connectors::answer::health(&config, connectors::SINK_TIMEOUT_MS)?
             } else {
                 None
             };
+            said = None;
             let status = format!("running ({})", driver.kind());
             set_state(&handle, |st| {
                 st.status = status.clone();
@@ -999,9 +998,12 @@ pub(crate) fn supervise_connector(handle: Arc<Handle>, root: PathBuf) {
                 thread::sleep(Duration::from_millis(300));
             }
             Err(e) => {
-                eprintln!("[vejas] connector {}: {e}", handle.spec.name);
+                if !refused || said.as_ref() != Some(&e) {
+                    eprintln!("[vejas] connector {}: {e}", handle.spec.name);
+                    said = refused.then(|| e.clone());
+                }
                 set_state(&handle, |st| {
-                    st.status = "restarting".into();
+                    st.status = if refused { "failed" } else { "restarting" }.into();
                     st.restarts += 1;
                     st.last_error.say(Some(e));
                 });
@@ -1087,7 +1089,10 @@ pub(crate) fn version_watch(registry: Registry, root: PathBuf) {
                 }
                 evict_waiting(&registry, &root, &js, &store, &mut waiting);
             }
-            let change = match watch.next_change(Duration::from_millis(500)) {
+            // until the table is filled, an empty bucket is said at once: a
+            // start waits for it
+            let most = Duration::from_millis(if filling.is_some() { 10 } else { 500 });
+            let change = match watch.next_change(most) {
                 Ok(change) => change,
                 Err(_) => break,
             };
@@ -1109,6 +1114,8 @@ pub(crate) fn version_watch(registry: Registry, root: PathBuf) {
             if all {
                 if let Some(entries) = filling.take() {
                     versions::filled(entries);
+                    // a version may name what no file does
+                    know_secrets(&root);
                 }
             }
             // once the table holds the new bucket: its flows start again on it
@@ -1117,6 +1124,9 @@ pub(crate) fn version_watch(registry: Registry, root: PathBuf) {
                 restart_versioned(&registry, &root);
             }
             let Some(changed) = change else { continue };
+            if changed.put && filling.is_none() {
+                know_secrets(&root);
+            }
             let (key, revision) = (changed.key, changed.revision);
             // An entry stored under a key of an earlier release, which came from
             // the flow's name: no flow reads it, so it is evicted once and
@@ -1414,7 +1424,7 @@ pub(crate) fn reload(registry: &Registry, root: &Path) -> Counts {
 /// ([`after_the_runs_it_replaces`]).
 pub(crate) fn reload_now(registry: &Registry, root: &Path) -> Counts {
     // before any unit starts: a reference that clashes resolves for none
-    secrets::declare(secrets_inventory(root).into_iter().map(|(reference, _)| reference));
+    know_secrets(root);
     let not_running = packages_not_running(root);
     let all = scan_packages(root, &not_running);
     let not_loaded = unloaded(&all, &not_running);

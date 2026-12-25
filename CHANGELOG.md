@@ -351,6 +351,26 @@ the demo, of the book and of the e2e suites give the results they gave.
   service, and `RETRY_ON` and `ANSWERS` take texts too.
 - A sink's dead letter and hops name the subject the message came on, also
   when the sink's `SUBJECT` has a wildcard. A replay publishes on it.
+- **Breaking: a manifest with a setting that nothing reads does not start.**
+  Each driver has one table of its settings, with what each may be, its bounds
+  and its default (the connectors page, `/drivers`, `vejas_drivers`). A name in
+  capitals that the table lacks and that the file does not read itself, a value
+  of another kind, a value out of its bounds and a needed setting that is
+  absent stop the unit, which reads `failed` with the reason:
+  `INTERVAL_SEC is no setting of http-poll; did you mean INTERVAL_SECS?`,
+  `INTERVAL_SECS is a whole number, 1 to 31536000, not -1`,
+  `TLS is true or false, not a text`, `SUBJECT is needed: …`. `vjs-check`, a
+  proposal, a generated connector, a template, a file written over the API and
+  an edit of a literal say the same before anything runs (an edit of a file
+  that did not pass is refused for the value it writes alone). The way out is
+  in the error: rename or remove the setting, or give it a value of its kind.
+  Also: a `0` for a time or a count that needs one at least is refused;
+  `ALLOW = []` allows no subject; `"true"` and `"false"` as texts are read as
+  the switches they write (`TLS`, `ENVELOPE`).
+- **Breaking, the connector crate: `Driver` gives its `settings()`**, and
+  `Config` holds them as `settings::read` gives them: `whole(key)` and
+  `need(key)` in place of `u64_or`, `str_or`, `headers` and `env_vars`
+  (`fields(key)`).
 - **Breaking: a replay or a purge of dead letters names its letters.** The
   routes `/dlq/replay` and `/dlq/purge` and the tools `vejas_dlq_replay` and
   `vejas_dlq_purge` take exactly one of `{"seq": 5}`, `{"unit":
@@ -1486,6 +1506,26 @@ the demo, of the book and of the e2e suites give the results they gave.
   stop while it holds publishes `stopped`. In `vejas-connector`, a bus of
   its own (`bus::connect_own`) closes its connection once nothing holds it,
   so a source that connects again keeps one connection.
+- **The masks know every secret of the workspace before the runtime shows
+  anything.** Each reference a file or a running version names is read at the
+  start and after a reload, waited for 2 s at most. Until each has had an
+  answer (a value, or that there is none), `/dlq`, `/events`, `/traces`, time
+  travel, a preview, a replayed literal, the canary, "save as a test" and
+  their MCP tools answer `503`. A path that the token may not read, while it
+  reads others, holds nothing up: what it holds was given to no run of this
+  process, and the log and the Secrets page name it. The runtime's own
+  credentials are masked too: its tokens, `VAULT_TOKEN`, the passwords of the
+  bus, AMQP and MQ, the key of `SLACK_WEBHOOK_URL` and the exporter's key. A
+  trace is masked again as it is read. A dead letter keeps in `masked` the
+  places of its payload that held a secret, and what is there is taken out of
+  what is shown, after a rotation too. Its headers and key are masked with the
+  values known when they are shown, and a letter replayed after a rotation and
+  a restart runs again as its message was, so its new run, its trace and a
+  letter it may leave show the former value. A runtime credential that is a
+  plain word (`root`, `nats`) is taken out wherever that word stands alone:
+  give it a value of its own. A cut text or an error that ends in the first
+  word of a value (`write` of `write-…`) keeps that word. A text with `%XX`
+  and another kind of escape is also read without its `%XX`.
 - **The masks take a short word or number out where it stands alone.** A
   value the store handed out that is fewer than 12 characters of letters of
   one case (a capital first or not) or of digits alone, such as `user` or

@@ -110,7 +110,30 @@ pub(crate) fn letter_shown(seq: u64, mut says: Value, scrub: &record::Shown) -> 
     if beginning {
         fields.insert("cut".into(), true.into());
     }
+    // where it held a secret when it was parked, whether or not the masks
+    // still know the value. What is there is taken out once the rules on names
+    // have read the payload, which has to be as it was for them.
+    let places = fields.remove("masked");
+    if places.as_ref().and_then(Value::as_str) == Some("whole") {
+        if let Some(payload) = fields.get_mut("payload") {
+            *payload = record::TAKEN_OUT.into();
+        }
+    }
+    let payload = fields.get("payload").and_then(Value::as_str);
+    let pieces = payload.zip(places.as_ref()).map(|(payload, places)| pieces_at(payload, places)).unwrap_or_default();
+    let long = payload.is_some_and(|text| text.len() > record::INPUT_MAX);
+    let cut = long || fields.get("cut") == Some(&Value::Bool(true));
     let mut shown = as_shown_with(says, scrub);
+    if !pieces.is_empty() {
+        let held = scrub.only(&pieces);
+        let fields = shown.as_object_mut()?;
+        if let Some(Value::String(payload)) = fields.get_mut("payload") {
+            *payload = held.text(payload, cut);
+        }
+        if let Some(carried) = fields.get_mut("carried") {
+            *carried = held.json(carried);
+        }
+    }
     let fields = shown.as_object_mut()?;
     if beginning {
         fields.remove("cut");
@@ -119,6 +142,28 @@ pub(crate) fn letter_shown(seq: u64, mut says: Value, scrub: &record::Shown) -> 
         fields.insert("bytes".into(), json!(bytes.len()));
     }
     Some(shown)
+}
+
+/// The pieces of `payload` that a letter's field `masked` names
+/// (`vejas_connector::dlq`), those of `PREFIX_MIN` bytes or more. A letter cut
+/// to fit holds its beginning alone, so a place may end past it.
+fn pieces_at(payload: &str, places: &Value) -> Vec<String> {
+    let mut chars = payload.chars();
+    let (mut pieces, mut at) = (Vec::new(), 0);
+    for place in places.as_array().into_iter().flatten() {
+        let (Some(start), Some(length)) = (place[0].as_u64(), place[1].as_u64()) else { continue };
+        let (start, length) = (start as usize, length as usize);
+        let Some(before) = start.checked_sub(at) else { continue };
+        if before > 0 {
+            chars.nth(before - 1);
+        }
+        let piece: String = chars.by_ref().take(length).collect();
+        at = start.saturating_add(length);
+        if piece.len() >= record::PREFIX_MIN {
+            pieces.push(piece);
+        }
+    }
+    pieces
 }
 
 /// List dead letters as they are shown, newest first (each carries its stream
@@ -596,6 +641,72 @@ pub(crate) fn golden_from_event(root: &Path, flow_unit: &str, seq: u64) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The letter of `payload` as it is shown, its places those of `held`,
+    /// values that the masks of this process do not know.
+    fn shown_after(payload: &str, held: &[&str]) -> Value {
+        let mut places: Vec<[usize; 2]> = held
+            .iter()
+            .map(|value| {
+                let at = payload.find(value).unwrap();
+                [payload[..at].chars().count(), value.chars().count()]
+            })
+            .collect();
+        places.sort_unstable();
+        let says = json!({"unit": "flow:a", "payload": payload, "masked": places});
+        letter_shown(1, says, &record::shown()).unwrap()
+    }
+
+    #[test]
+    fn what_a_letter_held_is_taken_out_once_the_rules_on_names_have_read_it() {
+        let pair = r#""name":"password","value":"made-up-plain-5""#;
+        let number = format!(r#"{{"n":48213975064,{pair}}}"#);
+        let masked = r#"{"n":"<secret>","name":"password","value":"<masked>"}"#;
+        let shown = shown_after(&number, &["48213975064"]);
+        assert_eq!((shown["payload"].as_str(), shown.get("masked")), (Some(masked), None));
+        // the same as JSON in a string of JSON
+        let inside = json!({"body": number}).to_string();
+        assert_eq!(shown_after(&inside, &["48213975064"])["payload"], json!({"body": masked}).to_string());
+        // a flag stays, as the masks of now leave one
+        let flag = shown_after(&format!(r#"{{"on":false,{pair}}}"#), &["false"]);
+        assert_eq!(flag["payload"], r#"{"on":false,"name":"password","value":"<masked>"}"#);
+        let escaped = format!(r#"{{"k":"first0part\nsecond0part",{pair}}}"#);
+        assert_eq!(
+            shown_after(&escaped, &[r"first0part\nsecond0part"])["payload"],
+            r#"{"k":"<secret>","name":"password","value":"<masked>"}"#
+        );
+        // characters are counted, not bytes
+        let shown = shown_after(r#"{"a":"é0ld-v4lue","b":"0ld-v4lue"}"#, &["0ld-v4lue"]);
+        assert_eq!(shown["payload"], r#"{"a":"é<secret>","b":"<secret>"}"#);
+        // what the letter carries beside its payload is read the same way
+        let says = json!({"unit": "flow:a", "payload": "id 0ld-v4lue", "masked": [[3, 9]],
+            "carried": {"key": "order-0ld-v4lue"}});
+        let shown = letter_shown(1, says, &record::shown()).unwrap();
+        assert_eq!(shown["payload"], "id <secret>");
+        assert_eq!(shown["carried"]["key"], "order-<secret>");
+    }
+
+    #[test]
+    fn a_letter_past_the_cap_loses_the_start_of_what_it_held() {
+        let value = "made-up-0ld-v4lue-of-the-store";
+        // the cap falls 12 characters into the value
+        let fill = "a ".repeat((record::INPUT_MAX - 12) / 2);
+        for payload in [format!("{fill}{value} and more"), format!(r#"{{"k":"{}{value}","n":1}}"#, &fill[6..])] {
+            let shown = shown_after(&payload, &[value]);
+            let text = shown["payload"].as_str().unwrap();
+            assert!(!text.contains("made-up") && text.ends_with('…'), "{}", &text[text.len() - 60..]);
+        }
+    }
+
+    #[test]
+    fn a_letter_whose_places_name_nothing_reads_as_it_is() {
+        for places in [json!([[2, 9]]), json!([[5, 1], [0, 1], "x"]), json!("x"), json!([])] {
+            let says = json!({"unit": "flow:a", "payload": "abcdefg", "masked": places});
+            assert_eq!(letter_shown(1, says, &record::shown()).unwrap()["payload"], "abcdefg", "{places}");
+        }
+        let says = json!({"unit": "flow:a", "payload": "abcdefg", "masked": "whole"});
+        assert_eq!(letter_shown(1, says, &record::shown()).unwrap()["payload"], "<secret>");
+    }
 
     #[test]
     fn a_unit_is_purged_by_its_subject_only_when_it_has_it_to_itself() {

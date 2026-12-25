@@ -12,6 +12,9 @@ use serde_json::{Value, json};
 use vejas_connector::clock::epoch_secs;
 use vejas_connector::{publish_with, subject, Host, RUNNING};
 
+use std::sync::LazyLock;
+use vejas_connector::settings::{joined, setting, whole, Kind as Takes, Setting};
+use crate::signature::SIGNATURE;
 use crate::bus;
 use crate::connectors::slot::Slot;
 use crate::connectors::{Ctx, Driver};
@@ -19,31 +22,47 @@ use crate::metrics::Kind;
 use crate::trace;
 
 pub(super) struct HttpIn;
+static HTTP_IN: LazyLock<Vec<Setting>> = LazyLock::new(|| {
+    let own = [
+        whole("PORT", 1, 65_535, 8787, "the port it listens on"),
+        whole("MAX_CONNECTIONS", 1, 65_535, 512, "past it, a 503"),
+        setting(
+            "ALLOW",
+            Takes::Texts,
+            "the subject suffixes a request may publish to, each with what is under it; unset, any; [] allows none",
+        ),
+        setting(
+            "API_HEADERS",
+            Takes::Texts,
+            "request headers that go on the bus beside accept, content-type, idempotency-key, user-agent, \
+             x-correlation-id and x-request-id, never one whose name reads as a credential",
+        ),
+    ];
+    joined(&[&own, SIGNATURE])
+});
+
 impl Driver for HttpIn {
     fn kind(&self) -> &'static str {
         "source:webhook"
     }
     fn about(&self) -> &'static str {
-        "HTTP webhook: POST /ingest/<suffix> publishes the JSON body on vx.<suffix>. Config: PORT, MAX_CONNECTIONS (default 512, past it a 503), ALLOW (optional list of permitted subject suffixes/prefixes — without ALLOW any vx.* subject is reachable), SIGNATURE (optional: github, stripe, slack, shopify, standard-webhooks, gitlab, hmac-sha256 or token) with SIGNING_SECRET = secret(\"…\") — each request must then carry its sender's signature or gets 401, and SIGNATURE_TOLERANCE_SECS (default 300) bounds a signed timestamp. Without SIGNATURE the port is unauthenticated. The request's accept, content-type, idempotency-key, user-agent, x-correlation-id and x-request-id headers go on the bus with the body, and those an API_HEADERS list names, never one whose name reads as a credential: a flow reads them in envelope.headers."
+        "HTTP webhook: POST /ingest/<suffix> publishes the JSON body on vx.<suffix>. Without SIGNATURE the port is unauthenticated."
+    }
+    fn settings(&self) -> &'static [Setting] {
+        &HTTP_IN
     }
     fn run(&self, ctx: &Ctx) -> Result<(), String> {
-        let port = ctx.config.u64_or("PORT", 8787) as u16;
+        let port = ctx.config.whole("PORT")? as u16;
         // One OS thread per connection on an unauthenticated port: bounded, so a
         // burst costs a 503 rather than the thread budget of the whole runtime.
-        let max_connections = ctx.config.u64_or("MAX_CONNECTIONS", 512).max(1) as usize;
+        let max_connections = ctx.config.whole("MAX_CONNECTIONS")? as usize;
         let open = Arc::new(AtomicUsize::new(0));
         let mut refused = 0u64;
         let js = ctx.jetstream()?;
         // Optional ALLOW: the subjects this unauthenticated surface may publish to.
         // Absent = any suffix (compat); set = only these (defence in depth, ADR-0029
         // R7 F2 — recommended when the port is reachable by anyone but the operator).
-        let allow: Arc<Vec<String>> = Arc::new(
-            ctx.config
-                .value("ALLOW")
-                .and_then(|v| v.as_array().cloned())
-                .map(|a| a.into_iter().filter_map(|x| x.as_str().map(String::from)).collect())
-                .unwrap_or_default(),
-        );
+        let allow = Arc::new(ctx.config.texts("ALLOW"));
         // Optional SIGNATURE (ADR-0037): each request must carry its sender's
         // signature. A manifest that asks for one the runtime cannot check stops
         // here, before the port opens.
@@ -52,20 +71,14 @@ impl Driver for HttpIn {
         // The request headers that go on the bus with the body (ADR-0042, point
         // 4): those an `api` flow is given unasked, and those API_HEADERS names,
         // never one whose name reads as a credential.
-        let wanted: Arc<Vec<String>> = Arc::new(
-            ctx.config
-                .value("API_HEADERS")
-                .and_then(|v| v.as_array().cloned())
-                .map(|a| a.into_iter().filter_map(|x| x.as_str().map(String::from)).collect())
-                .unwrap_or_default(),
-        );
+        let wanted = Arc::new(ctx.config.texts("API_HEADERS").unwrap_or_default());
         let listener = TcpListener::bind(("0.0.0.0", port)).map_err(|e| e.to_string())?;
         listener.set_nonblocking(true).ok();
         eprintln!(
             "[{}] http-in on :{port}, publishing under {}.*{}{}",
             ctx.name,
             ctx.subj_root,
-            if allow.is_empty() { String::new() } else { format!(" (ALLOW {:?})", allow) },
+            allow.as_ref().as_ref().map(|allow| format!(" (ALLOW {allow:?})")).unwrap_or_default(),
             signature
                 .as_ref()
                 .map(|v| format!(", {} signature required", v.scheme()))
@@ -99,7 +112,7 @@ impl Driver for HttpIn {
                             let _slot = slot;
                             // `Ctx::alive`, for a thread that may outlive the run
                             let alive = || running.load(Ordering::SeqCst) && RUNNING.load(Ordering::SeqCst);
-                            handle_http_in(&*host, &name, &mut sock, &js, &root, &allow, signature.as_deref(), &wanted, &alive)
+                            handle_http_in(&*host, &name, &mut sock, &js, &root, allow.as_deref(), signature.as_deref(), &wanted, &alive)
                         },
                     );
                     if let Err(e) = spawned {
@@ -167,7 +180,7 @@ fn handle_http_in(
     sock: &mut std::net::TcpStream,
     js: &bus::JetStream,
     subj_root: &str,
-    allow: &[String],
+    allow: Option<&[String]>,
     signature: Option<&crate::signature::Verifier>,
     wanted: &[String],
     alive: &dyn Fn() -> bool,
@@ -310,7 +323,7 @@ fn handle_http_in(
                         // ALLOW set: this unauthenticated surface may only publish to the
                         // declared subjects (defence in depth — without ALLOW a caller can
                         // inject any vx.* event, a SINK subject included; ADR-0029 R7 F2).
-                        Ok(_) if !allow.is_empty() && !suffix_allowed(suffix, allow) => (
+                        Ok(_) if allow.is_some_and(|allow| !suffix_allowed(suffix, allow)) => (
                             "403 Forbidden",
                             error(format!("subject {suffix:?} not permitted by ALLOW")),
                         ),
@@ -636,7 +649,7 @@ mod tests {
             let allow: Vec<String> = allow.iter().map(|a| a.to_string()).collect();
             thread::spawn(move || {
                 let alive = || running.load(Ordering::SeqCst);
-                handle_http_in(&Quiet, "connector:t", &mut served, &js, "vx", &allow, signature.as_ref(), &[], &alive)
+                handle_http_in(&Quiet, "connector:t", &mut served, &js, "vx", (!allow.is_empty()).then_some(&allow[..]), signature.as_ref(), &[], &alive)
             });
             client
         }

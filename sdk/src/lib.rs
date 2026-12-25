@@ -52,6 +52,7 @@ pub mod names;
 pub mod offsets;
 pub mod pull;
 pub mod said;
+pub mod settings;
 pub mod span;
 pub mod subject;
 pub mod trace;
@@ -84,7 +85,9 @@ pub fn number(value: &Value) -> Option<u64> {
     value.as_u64().or_else(|| value.as_str()?.trim().parse().ok())
 }
 
-/// A connector instance's config: the UPPERCASE literals of its manifest.
+/// A connector instance's config: the UPPERCASE names of its manifest, as
+/// [`settings::read`] gives them. No getter meets a value of another kind than
+/// its driver's table says.
 #[derive(Clone, Default)]
 pub struct Config(pub Map<String, Value>);
 
@@ -92,56 +95,37 @@ impl Config {
     pub fn str(&self, key: &str) -> Option<String> {
         self.0.get(key).and_then(|v| v.as_str().map(|s| s.to_string()))
     }
-    pub fn str_or(&self, key: &str, default: &str) -> String {
-        self.str(key).unwrap_or_else(|| default.to_string())
+    /// A text the unit does not start without.
+    pub fn need(&self, key: &str) -> Result<String, String> {
+        self.str(key).ok_or_else(|| format!("{key} is needed"))
     }
-    pub fn u64_or(&self, key: &str, default: u64) -> u64 {
-        self.0.get(key).and_then(number).unwrap_or(default)
+    /// A whole number: the manifest's, or its table's default.
+    pub fn whole(&self, key: &str) -> Result<u64, String> {
+        self.0.get(key).and_then(Value::as_u64).ok_or_else(|| format!("{key} is needed"))
     }
-    /// A whole number, `least` or more: `default` when the setting is absent
-    /// or null, an error for anything else.
-    pub fn whole(&self, key: &str, default: u64, least: u64) -> Result<u64, String> {
-        match self.0.get(key) {
-            None | Some(Value::Null) => Ok(default),
-            Some(value) => number(value)
-                .filter(|n| *n >= least)
-                .ok_or_else(|| format!("{key} is a whole number, {least} or more, not {value}")),
-        }
+    pub fn switch(&self, key: &str) -> bool {
+        self.0.get(key).and_then(Value::as_bool).unwrap_or(false)
+    }
+    /// A list of texts, or None when the manifest has none: an empty list is one.
+    pub fn texts(&self, key: &str) -> Option<Vec<String>> {
+        let list = self.0.get(key)?.as_array()?;
+        Some(list.iter().filter_map(|one| one.as_str().map(String::from)).collect())
+    }
+    /// Whether `key` lists `status`, or None when the manifest has no `key`.
+    pub fn lists(&self, key: &str, status: u16) -> Option<bool> {
+        Some(self.0.get(key)?.as_array()?.iter().any(|one| one.as_u64() == Some(status.into())))
+    }
+    /// A map of texts: `HEADERS = {"Authorization": f"Bearer {secret("…")}"}`,
+    /// `ENV = {"SAP_PASSWD": secret("…")}`. Manifests are evaluated, so
+    /// secret() and f-strings are resolved here. An `ENV` goes to an exec
+    /// child's environment, never to its arguments (`/proc/<pid>/environ` is
+    /// the owner's to read, `cmdline` everybody's).
+    pub fn fields(&self, key: &str) -> Vec<(String, String)> {
+        let fields = self.0.get(key).and_then(Value::as_object).into_iter().flatten();
+        fields.filter_map(|(k, v)| v.as_str().map(|v| (k.clone(), v.to_string()))).collect()
     }
     pub fn value(&self, key: &str) -> Option<Value> {
         self.0.get(key).cloned()
-    }
-    /// Optional HEADERS doc: `HEADERS = {"Authorization": f"Bearer {secret("…")}"}`.
-    /// Manifests are evaluated, so secret()/f-strings resolve before this runs —
-    /// and an expression is not a literal, so it never enters the business surface.
-    pub fn headers(&self) -> Vec<(String, String)> {
-        self.0
-            .get("HEADERS")
-            .and_then(|v| v.as_object())
-            .map(|o| {
-                o.iter()
-                    .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
-                    .collect()
-            })
-            .unwrap_or_default()
-    }
-    /// Optional ENV doc: `ENV = {"SAP_PASSWD": secret("…"), "SAP_USER": "DEV"}`.
-    /// Evaluated at manifest time, so secret()/f-strings resolve here; passed to
-    /// an exec child's environment — never argv (`/proc/<pid>/environ` is
-    /// owner-only, `cmdline` is world-readable). Non-string values are stringified.
-    pub fn env_vars(&self) -> Vec<(String, String)> {
-        self.0
-            .get("ENV")
-            .and_then(|v| v.as_object())
-            .map(|o| {
-                o.iter()
-                    .map(|(k, v)| match v {
-                        Value::String(s) => (k.clone(), s.clone()),
-                        other => (k.clone(), other.to_string()),
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
     }
 }
 
@@ -208,8 +192,10 @@ impl Ctx {
 pub trait Driver: Send + Sync {
     /// e.g. "source:webhook", "source:poll", "source:interval", "sink".
     fn kind(&self) -> &'static str;
-    /// One-line description for the panel / MCP.
+    /// One sentence or two on what it does, for the panel / MCP.
     fn about(&self) -> &'static str;
+    /// Every setting it reads ([`settings`]).
+    fn settings(&self) -> &'static [settings::Setting];
     /// Blocking; loops until `ctx.running` clears. Returning Err triggers a
     /// supervised restart.
     fn run(&self, ctx: &Ctx) -> Result<(), String>;
@@ -244,31 +230,6 @@ pub trait Driver: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn config_headers_doc() {
-        let mut m = Map::new();
-        m.insert(
-            "HEADERS".into(),
-            json!({"Authorization": "Bearer x", "X-N": 42}),
-        );
-        let cfg = Config(m);
-        // non-string values are ignored, string ones pass through
-        assert_eq!(cfg.headers(), vec![("Authorization".to_string(), "Bearer x".to_string())]);
-        assert!(Config::default().headers().is_empty());
-    }
-
-    #[test]
-    fn a_number_may_be_written_as_a_text_and_nothing_else_is_one() {
-        let cfg = |v: Value| Config(v.as_object().cloned().unwrap());
-        let c = cfg(json!({"A": " 9 ", "B": "ten", "C": 0, "D": null, "E": -1, "F": 1.5, "G": 7}));
-        assert_eq!(["A", "B", "G", "H"].map(|key| c.u64_or(key, 3)), [9, 3, 7, 3]);
-        assert_eq!(["A", "C", "D", "H"].map(|key| c.whole(key, 3, 0)), [Ok(9), Ok(0), Ok(3), Ok(3)]);
-        assert_eq!(c.whole("C", 3, 1), Err("C is a whole number, 1 or more, not 0".into()));
-        assert_eq!(c.whole("B", 3, 0), Err("B is a whole number, 0 or more, not \"ten\"".into()));
-        assert!(c.whole("E", 3, 0).is_err() && c.whole("F", 3, 0).is_err());
-    }
 
     /// A number that was computed, an average for one, has up to 17 digits:
     /// what reads a payload and writes it again keeps each of them.

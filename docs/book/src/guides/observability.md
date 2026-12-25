@@ -186,6 +186,10 @@ whole trace. NATS stays the only infrastructure (ADR-0002).
 - API: `GET /traces/{trace id}` returns the hops in the order they started.
   `GET /traces?search=4711` returns the latest traces with a hop that
   mentions the text, newest first; it looks through the last 50 000 hops.
+  A hop is masked again as it is read, with the values the runtime knows by
+  then, and a search matches what is shown. Both answer `503` until every
+  secret of the workspace has had an answer (see
+  [Secrets](../concepts/secrets.md)).
 - Agent: `vejas_trace`, with `trace_id` or `search`. Asked "what happened to
   order 4711", an agent answers from the record.
 
@@ -281,10 +285,12 @@ is cut to 256 bytes once scrubbed.
   `{"name": "DB_PASSWORD", "value": "…"}` in an environment list. JSON that
   was cut is read as JSON as far as it goes, so a pair is masked in it as in
   the whole.
-- Every value a secret store handed out in this process becomes `<secret>`,
+- Every value a secret store handed out in this process, the runtime's own
+  credentials included, becomes `<secret>`,
   wherever it appears: in a string, an object key or a number, as it is or
   once a text's escapes are read (JSON's and `\'`, a URL's `%XX`, XML's
-  entities, one inside the other too). A flow that forwards a vault value
+  entities, one inside the other too; a text with `%XX` and another kind of
+  escape is also read without its `%XX`). A flow that forwards a vault value
   does not leave it in the record, a value that is a JSON document (a
   service account's key file) included, and an error that quotes the start
   of one, where a connector cut a downstream's answer, loses that start. The

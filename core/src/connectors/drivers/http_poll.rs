@@ -1,32 +1,48 @@
 //! http-poll: GETs a URL every INTERVAL_SECS and publishes the body.
 
 use vejas_connector::clock::iso8601_utc;
+use vejas_connector::settings::{needed, setting, whole, Kind, Setting, YEAR_SECS};
 
 use crate::connectors::http_client::{answered_json, host_of, http_get, url_shown, ANSWER_MAX};
 use crate::connectors::schedule::{publish_page, First, Schedule};
 use crate::connectors::{Ctx, Driver, humanize};
 
 pub(super) struct HttpPoll;
+static HTTP_POLL: &[Setting] = &[
+    needed("URL", "what it GETs"),
+    needed("SUBJECT", "where it publishes the body"),
+    whole("INTERVAL_SECS", 1, YEAR_SECS, 60, "the seconds between two turns"),
+    setting("HEADERS", Kind::Fields, "the headers of the request"),
+    setting(
+        "ENVELOPE",
+        Kind::Switch { default: false },
+        "publish {endpoint, fetched_at, body} and not the body alone: the language has no clock",
+    ),
+];
+
 impl Driver for HttpPoll {
     fn kind(&self) -> &'static str {
         "source:poll"
     }
     fn about(&self) -> &'static str {
-        "GETs a URL every INTERVAL_SECS and publishes the JSON body. Config: URL, SUBJECT, INTERVAL_SECS, HEADERS (optional doc, e.g. {\"Authorization\": …}), ENVELOPE (optional bool: when true, publish {endpoint, fetched_at, body} like oauth-poll so a stateless flow gets a collected_at — the language has no clock; endpoint is the URL without its user info and its query). The schedule is kept on the bus, so a poll that is restarted waits for its turn; one with a new or an edited manifest goes at once. A redirect is not followed. An answer that is not JSON, one over 8 MiB (or what the bus takes, if more) and a body the bus cannot take are failures of that turn."
+        "GETs a URL every INTERVAL_SECS and publishes the JSON body. The schedule is kept on the bus; a redirect is not followed; an answer that is not JSON or is too large is a failure of that turn."
+    }
+    fn settings(&self) -> &'static [Setting] {
+        HTTP_POLL
     }
     fn probe(&self, ctx: &Ctx) -> Result<String, String> {
-        let url = ctx.config.str("URL").ok_or("URL required")?;
-        match http_get(&url, &ctx.config.headers(), ANSWER_MAX) {
+        let url = ctx.config.need("URL")?;
+        match http_get(&url, &ctx.config.fields("HEADERS"), ANSWER_MAX) {
             Ok(body) => Ok(format!("GET OK ({} bytes)", body.len())),
             Err(e) => Err(humanize(&e)),
         }
     }
     fn run(&self, ctx: &Ctx) -> Result<(), String> {
-        let url = ctx.config.str("URL").ok_or("URL required")?;
-        let subject = ctx.subject(&ctx.config.str("SUBJECT").ok_or("SUBJECT required")?)?;
-        let interval = ctx.config.u64_or("INTERVAL_SECS", 60).max(1);
-        let headers = ctx.config.headers();
-        let envelope = ctx.config.0.get("ENVELOPE").and_then(|v| v.as_bool()).unwrap_or(false);
+        let url = ctx.config.need("URL")?;
+        let subject = ctx.subject(&ctx.config.need("SUBJECT")?)?;
+        let interval = ctx.config.whole("INTERVAL_SECS")?;
+        let headers = ctx.config.fields("HEADERS");
+        let envelope = ctx.config.switch("ENVELOPE");
         let js = ctx.jetstream()?;
         let bound = ANSWER_MAX.max(js.max_payload() as u64);
         // the host only: a credential may ride in the URL's query or path

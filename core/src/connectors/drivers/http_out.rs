@@ -2,23 +2,42 @@
 
 use vejas_connector::{answer_text, summarize, Carries, Failed};
 
+use std::sync::LazyLock;
+use vejas_connector::hold::HOLD;
+use vejas_connector::settings::{joined, needed, setting, text, Kind, Setting};
+use crate::connectors::http_client::OUTLET;
 use crate::connectors::http_client::{host_of, http_request, refused, Echoes, Outlet};
 use crate::connectors::{Ctx, Driver, humanize};
 
 pub(super) struct HttpOut;
+static HTTP_OUT: LazyLock<Vec<Setting>> = LazyLock::new(|| {
+    let own = [
+        needed("SUBJECT", "what it consumes"),
+        needed("URL", "where it POSTs each message"),
+        setting("HEADERS", Kind::Fields, "the headers of each request: credentials go here, with secret()"),
+        text("FORWARD_HEADERS", "the credential headers a message may set, comma-separated (\"Authorization\"); none when unset"),
+        text("OPTIONS", "\"body\" sends the body alone, without the headers a flow set"),
+        setting("TEST_BODY", Kind::Any, "a harmless payload, which makes the test probe possible"),
+    ];
+    joined(&[&own, OUTLET, HOLD])
+});
+
 impl Driver for HttpOut {
     fn kind(&self) -> &'static str {
         "sink"
     }
     fn about(&self) -> &'static str {
-        "Consumes a subject and POSTs each message body to a URL, with the headers a flow set on its emit. Config: SUBJECT, URL, HEADERS (optional doc — put credentials there via secret(), e.g. {\"Authorization\": …}), FORWARD_HEADERS (optional comma list of credential headers a message may set, e.g. \"Authorization\"; none by default), OPTIONS (optional, \"body\" to send the body alone), TEST_BODY (optional harmless payload enabling the test probe), TIMEOUT_MS (default 30000). A redirect is not followed. While the system is down the sink holds (WHEN_DOWN, ATTEMPTS, DELAY_MS, PROBE_MAX_MS, HEALTH_URL, RETRY_ON)."
+        "Consumes a subject and POSTs each message body to a URL, with the headers a flow set on its emit. A redirect is not followed. While the system is down the sink holds."
+    }
+    fn settings(&self) -> &'static [Setting] {
+        &HTTP_OUT
     }
     fn probe(&self, ctx: &Ctx) -> Result<String, String> {
-        let url = ctx.config.str("URL").ok_or("URL required")?;
+        let url = ctx.config.need("URL")?;
         let body = ctx.config.value("TEST_BODY").ok_or(
             "no TEST_BODY in the manifest: add a harmless payload the target accepts (e.g. an empty batch) to enable this probe",
         )?;
-        let mut headers = ctx.config.headers();
+        let mut headers = ctx.config.fields("HEADERS");
         if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("content-type")) {
             headers.push(("Content-Type".into(), "application/json".into()));
         }
@@ -44,9 +63,9 @@ impl Driver for HttpOut {
         }
     }
     fn run(&self, ctx: &Ctx) -> Result<(), String> {
-        let subject = ctx.filter(&ctx.config.str("SUBJECT").ok_or("SUBJECT required")?)?;
-        let url = ctx.config.str("URL").ok_or("URL required")?;
-        let mut headers = ctx.config.headers();
+        let subject = ctx.filter(&ctx.config.need("SUBJECT")?)?;
+        let url = ctx.config.need("URL")?;
+        let mut headers = ctx.config.fields("HEADERS");
         if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("content-type")) {
             headers.push(("Content-Type".into(), "application/json".into()));
         }

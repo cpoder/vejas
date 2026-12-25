@@ -1,6 +1,7 @@
 //! The exec drivers: exec-source, exec-sink and exec-stream-source (`exec-rpc`
 //! is in `exec_rpc`).
 
+use std::sync::LazyLock;
 use std::io::{BufRead, BufReader, Read};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError};
@@ -12,6 +13,8 @@ use serde_json::Value;
 use vejas_connector::dlq::beginning_to_dlq;
 use vejas_connector::{answer_text, Carries, Envelope, Failed, HopEvent};
 use vejas_connector::offsets::{offset_get, offset_put, open_offset_store};
+use vejas_connector::hold::HOLD;
+use vejas_connector::settings::{joined, needed, setting, text, whole, Kind, Setting, DAY_MS, YEAR_SECS};
 
 use crate::bus;
 use crate::health;
@@ -435,19 +438,64 @@ fn commit(ctx: &Ctx, store: &bus::Kv, key: &str, pending: &Option<String>, commi
 }
 
 pub(super) struct ExecSource;
+const ENV: Setting = setting("ENV", Kind::Fields, "handed to CMD's environment, never to its arguments");
+
+static EXEC_SOURCE: &[Setting] = &[
+    needed("CMD", "the command, one JSON object a line on its standard output"),
+    needed("SUBJECT", "where each line is published"),
+    whole("INTERVAL_SECS", 1, YEAR_SECS, 10, "the seconds between two runs"),
+    whole("TIMEOUT_SECS", 1, YEAR_SECS, 3600, "a run that has not ended by then is killed, its whole group"),
+    ENV,
+];
+
+static EXEC_SINK: LazyLock<Vec<Setting>> = LazyLock::new(|| {
+    let own = [
+        needed("CMD", "the command; a message's body is its standard input"),
+        needed("SUBJECT", "what it consumes"),
+        ENV,
+        text(
+            "OPTIONS",
+            "what CMD reads beside the body, among key, headers, time and id (\"key,headers\"), in VEJAS_KEY, \
+             VEJAS_HEADERS, VEJAS_TIME and VEJAS_EMIT_ID; unset, the body alone",
+        ),
+        // no default here: the check of HEALTH_URL has its own when this is unset
+        setting(
+            "TIMEOUT_MS",
+            Kind::Whole { least: 1, most: DAY_MS, default: None },
+            "a run that has not ended by then is killed, its whole group (300000, 5 minutes, when unset)",
+        ),
+        setting("HEADERS", Kind::Fields, "the headers of the request to HEALTH_URL"),
+    ];
+    joined(&[&own, HOLD])
+});
+
+static EXEC_STREAM_SOURCE: &[Setting] = &[
+    needed("CMD", "the long-running command, one JSON object a line on its standard output"),
+    needed("SUBJECT", "where each line is published"),
+    ENV,
+    whole("RESTART_SECS", 1, YEAR_SECS, 2, "the wait before CMD is started again"),
+    text("OFFSET_KV", "the key its offset is kept under: CMD is then given $OFFSET at each start"),
+    setting("OFFSET_FIELD", Kind::Text { default: Some("offset") }, "the field of a record that says its offset"),
+    setting("OFFSET_START", Kind::Text { default: Some("end") }, "$OFFSET at the first start"),
+    whole("OFFSET_COMMIT_MS", 1, DAY_MS, 100, "the wait between two commits of the offset"),
+];
+
 impl Driver for ExecSource {
     fn kind(&self) -> &'static str {
         "source:exec"
     }
     fn about(&self) -> &'static str {
-        "Runs CMD every INTERVAL_SECS; each JSON line it prints on stdout is published to SUBJECT as it comes. Any language, no NATS client. A record the bus does not take is tried again, and one it takes at no later try is a dead letter. A command that has not ended after TIMEOUT_SECS (default 3600, 1 hour) is killed, its whole group. The schedule is kept on the bus. ENV = {\"KEY\": secret(\"…\")} is handed to the child's environment. Config: CMD, SUBJECT, INTERVAL_SECS, ENV (optional), TIMEOUT_SECS (optional)."
+        "Runs CMD every INTERVAL_SECS; each JSON line it prints is published to SUBJECT as it comes. Any language, no NATS client."
+    }
+    fn settings(&self) -> &'static [Setting] {
+        EXEC_SOURCE
     }
     fn run(&self, ctx: &Ctx) -> Result<(), String> {
-        let cmd = ctx.config.str("CMD").ok_or("CMD required")?;
-        let subject = ctx.subject(&ctx.config.str("SUBJECT").ok_or("SUBJECT required")?)?;
-        let interval = ctx.config.u64_or("INTERVAL_SECS", 10).max(1);
-        let within = Duration::from_secs(ctx.config.whole("TIMEOUT_SECS", 3600, 1)?);
-        let env = ctx.config.env_vars();
+        let cmd = ctx.config.need("CMD")?;
+        let subject = ctx.subject(&ctx.config.need("SUBJECT")?)?;
+        let interval = ctx.config.whole("INTERVAL_SECS")?;
+        let within = Duration::from_secs(ctx.config.whole("TIMEOUT_SECS")?);
+        let env = ctx.config.fields("ENV");
         let js = ctx.jetstream()?;
         eprintln!("[{}] exec-source: {} every {interval}s -> {subject}", ctx.name, named(&cmd));
         let most = longest_line(&js);
@@ -491,7 +539,10 @@ impl Driver for ExecSink {
         "sink:exec"
     }
     fn about(&self) -> &'static str {
-        "Consumes SUBJECT; pipes each message body to CMD's stdin. Any language, no NATS client. A command that has not ended after TIMEOUT_MS (default 300000, 5 minutes) is killed, its whole group. ENV = {\"KEY\": secret(\"…\")} is handed to the child environment (secrets never touch argv). OPTIONS names what CMD reads beside the body, among key, headers, time and id (e.g. \"key,headers\"): each is in the child's environment when a message has it, as VEJAS_KEY, VEJAS_HEADERS (a JSON doc), VEJAS_TIME (milliseconds), VEJAS_EMIT_ID. Without OPTIONS, the body alone. Config: CMD, SUBJECT, ENV (optional), OPTIONS (optional), TIMEOUT_MS (optional). A command that fails is tried again, then the next message says whether the fault is the message's or the system's (WHEN_DOWN, ATTEMPTS, DELAY_MS, PROBE_MAX_MS, HEALTH_URL)."
+        "Consumes SUBJECT and pipes each message body to CMD's standard input. Any language, no NATS client. A command that fails is tried again, then the next message says whether the fault is the message's or the system's."
+    }
+    fn settings(&self) -> &'static [Setting] {
+        &EXEC_SINK
     }
     /// It has a place for every part, in the child's environment.
     fn carries(&self) -> Carries {
@@ -504,10 +555,10 @@ impl Driver for ExecSink {
         Carries::NOTHING
     }
     fn run(&self, ctx: &Ctx) -> Result<(), String> {
-        let cmd = ctx.config.str("CMD").ok_or("CMD required")?;
-        let subject = ctx.filter(&ctx.config.str("SUBJECT").ok_or("SUBJECT required")?)?;
+        let cmd = ctx.config.need("CMD")?;
+        let subject = ctx.filter(&ctx.config.need("SUBJECT")?)?;
         let name = ctx.name.clone();
-        let env = ctx.config.env_vars();
+        let env = ctx.config.fields("ENV");
         // the sink sets these from each message: one the manifest set would
         // stand or not by whether the message has that part
         if let Some((taken, _)) = env.iter().find(|(var, _)| CARRIED_VARS.contains(&var.as_str())) {
@@ -522,7 +573,7 @@ impl Driver for ExecSink {
             return Err(format!("ENV sets {var} to a value that holds a NUL byte"));
         }
         let sends = ctx.sends(self.carries(), self.carries_by_default())?;
-        let within = Duration::from_millis(ctx.config.whole("TIMEOUT_MS", TIMEOUT_MS, 1)?);
+        let within = Duration::from_millis(ctx.config.whole("TIMEOUT_MS").unwrap_or(TIMEOUT_MS));
         ctx.consume_carrying(&subject, sends, move |data, envelope, trace| -> Result<Option<String>, Failed> {
             let mut child = shell(&cmd);
             child
@@ -623,20 +674,23 @@ impl Driver for ExecStreamSource {
         "source:stream"
     }
     fn about(&self) -> &'static str {
-        "Runs CMD as a long-running process and publishes each JSON line it streams on stdout to SUBJECT — line by line, with back-pressure (a bounded internal buffer; when the bus is slow the child's stdout blocks, so a burst can't overrun memory). For push sources like SAP IDoc inbound, Salesforce Bulk 2.0, and Kafka (wrap kcat). ENV = {\"KEY\": secret(\"…\")} is handed to the child's environment (secrets never touch argv). A record the bus does not take is tried again, and one it takes at no later try is a dead letter. On child exit it restarts after RESTART_SECS. Optional offset RESUME (Kafka etc.): set OFFSET_KV to a key and the driver hands the child the last committed offset as $OFFSET at (re)start and commits each record's OFFSET_FIELD (default \"offset\") once it is on the bus or a dead letter — publish-before-commit, at-least-once, resume in OUR JetStream KV. A whole number is committed as the number after it, a text as it is (the command then starts after it); OFFSET_START (default \"end\") is used on the first run. Config: CMD, SUBJECT, ENV (optional), RESTART_SECS (optional, default 2), OFFSET_KV/OFFSET_FIELD/OFFSET_START (optional)."
+        "Runs CMD as a long-running process and publishes each JSON line it streams to SUBJECT, with back-pressure: for push sources (SAP IDoc, Salesforce Bulk, Kafka through kcat). With OFFSET_KV the offset of the last record on the bus is kept there, a whole number as the one after it: publish before commit, at least once."
+    }
+    fn settings(&self) -> &'static [Setting] {
+        EXEC_STREAM_SOURCE
     }
     fn run(&self, ctx: &Ctx) -> Result<(), String> {
-        let cmd = ctx.config.str("CMD").ok_or("CMD required")?;
-        let subject = ctx.subject(&ctx.config.str("SUBJECT").ok_or("SUBJECT required")?)?;
-        let env = ctx.config.env_vars();
-        let restart = ctx.config.u64_or("RESTART_SECS", 2).max(1);
+        let cmd = ctx.config.need("CMD")?;
+        let subject = ctx.subject(&ctx.config.need("SUBJECT")?)?;
+        let env = ctx.config.fields("ENV");
+        let restart = ctx.config.whole("RESTART_SECS")?;
         let js = ctx.jetstream()?;
         // Optional offset resume: when OFFSET_KV is set, hand the child the last
         // committed offset as $OFFSET at (re)start (e.g. `kcat -o $OFFSET`) and
         // commit each record's OFFSET_FIELD after publishing it.
         let offset_kv = ctx.config.str("OFFSET_KV");
-        let offset_field = ctx.config.str("OFFSET_FIELD").unwrap_or_else(|| "offset".into());
-        let offset_start = ctx.config.str("OFFSET_START").unwrap_or_else(|| "end".into());
+        let offset_field = ctx.config.need("OFFSET_FIELD")?;
+        let offset_start = ctx.config.need("OFFSET_START")?;
         // without its offsets the source would start at OFFSET_START and miss
         // what is between: it fails, and is started again
         let offset_store = offset_kv.as_ref().map(|_| open_offset_store(&js)).transpose()?;
@@ -648,7 +702,7 @@ impl Driver for ExecStreamSource {
         // only for a record already on the bus), the crash duplicate window just
         // widens to one interval — exactly a Kafka consumer's auto-commit-interval.
         let commit_every =
-            Duration::from_millis(ctx.config.u64_or("OFFSET_COMMIT_MS", 100).max(1));
+            Duration::from_millis(ctx.config.whole("OFFSET_COMMIT_MS")?);
         eprintln!("[{}] exec-stream-source: {} -> {subject} (streaming)", ctx.name, named(&cmd));
         let most = longest_line(&js);
         let mut skipped = Skipped::default();
@@ -796,8 +850,11 @@ mod tests {
     fn refused(settings: serde_json::Value) -> String {
         let mut config = serde_json::json!({"CMD": "true", "SUBJECT": "a"});
         config.as_object_mut().unwrap().extend(settings.as_object().unwrap().clone());
-        ExecSink.run(&ctx(config))
-            .unwrap_err()
+        let read = vejas_connector::settings::read("exec-sink", &EXEC_SINK, config.as_object().unwrap().clone(), &Default::default());
+        match read {
+            Ok(read) => ExecSink.run(&ctx(read.0.into())).unwrap_err(),
+            Err(why) => why,
+        }
     }
 
     fn ctx(config: Value) -> Ctx {
@@ -902,7 +959,7 @@ mod tests {
     #[test]
     fn a_sink_does_not_start_with_a_time_that_cannot_be() {
         let why = refused(serde_json::json!({"TIMEOUT_MS": 0}));
-        assert_eq!(why, "TIMEOUT_MS is a whole number, 1 or more, not 0");
+        assert_eq!(why, "TIMEOUT_MS is a whole number, 1 to 86400000, not 0");
     }
 
     #[test]

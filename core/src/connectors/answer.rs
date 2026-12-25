@@ -4,11 +4,12 @@
 //! answered, or its run fails with an error that names the service and the
 //! cause, and says whether a later delivery of the message may try again.
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use serde_json::{Map, Value};
-use vejas_connector::hold::{Down, Health, Pace};
+use vejas_connector::hold::{Down, Health, Pace, HOLD};
+use vejas_connector::settings::{joined, needed, setting, whole, Kind, Setting, DAY_MS};
 
 use super::http_client::{excerpt, http_call, requestable, urlencode, NoAnswer};
 use super::Config;
@@ -19,6 +20,25 @@ pub const DRIVERS: &[&str] = &["http-rpc"];
 
 /// A service's `TIMEOUT_MS`, when it has none.
 const TIMEOUT_MS: u64 = 10_000;
+
+/// What a service of `http-rpc` declares, beside the settings that its URL and
+/// its headers name.
+pub(crate) static HTTP_RPC: LazyLock<Vec<Setting>> = LazyLock::new(|| {
+    let own = [
+        setting("METHOD", Kind::Text { default: Some("GET") }, "the method of the request"),
+        needed("URL", "the URL, each {name} an argument of the call or a setting"),
+        setting("HEADERS", Kind::Fields, "the headers of the request: credentials go here, with secret()"),
+        whole("TIMEOUT_MS", 1, DAY_MS, TIMEOUT_MS, "how long a call waits for its answer"),
+        setting("ANSWERS", Kind::Statuses, "the statuses that are an answer; 200 to 299 when unset"),
+        setting("RETRY_ON", Kind::Statuses, "the statuses a later delivery may pass, in place of 401, 407, 429 and 500 and over"),
+    ];
+    joined(&[&own, HOLD])
+});
+
+/// The table of a driver that a service declares.
+pub(crate) fn settings_of(driver: &str) -> Option<&'static [Setting]> {
+    (driver == "http-rpc").then(|| HTTP_RPC.as_slice())
+}
 
 /// Why a call gave its run no answer, and what the message does next.
 #[derive(Clone, Debug)]
@@ -60,7 +80,7 @@ fn probe(config: &Config, timeout_ms: u64, up: fn(u16) -> bool) -> Result<Option
     let Some(template) = config.str("HEALTH_URL") else { return Ok(None) };
     let url = filled(&template, &Map::new(), config).map_err(|e| format!("HEALTH_URL: {e}"))?;
     requestable(&url).map_err(|_| "HEALTH_URL is not an http or https URL".to_string())?;
-    let (headers, timeout) = (config.headers(), Duration::from_millis(config.u64_or("TIMEOUT_MS", timeout_ms)));
+    let (headers, timeout) = (config.fields("HEADERS"), Duration::from_millis(config.whole("TIMEOUT_MS").unwrap_or(timeout_ms)));
     Ok(Some(Arc::new(move || match http_call("GET", &url, &headers, None, timeout, None) {
         Ok(answer) if up(answer.status) => Ok(()),
         Ok(answer) => Err(format!("HEALTH_URL answered {}", answer.status)),
@@ -202,15 +222,15 @@ fn http_rpc(
     args: &Map<String, Value>,
     trace: Option<&trace::Context>,
 ) -> Result<Map<String, Value>, Why> {
-    let method = config.str_or("METHOD", "GET").to_ascii_uppercase();
+    let method = config.str("METHOD").unwrap_or_default().to_ascii_uppercase();
     let template = config.str("URL").ok_or_else(|| Why::fixed("its declaration has no URL".into()))?;
     let url = filled(&template, args, config).map_err(Why::fixed)?;
     let body = args.get("body").map(|b| serde_json::to_vec(b).unwrap_or_default());
-    let mut headers = config.headers();
+    let mut headers = config.fields("HEADERS");
     if body.is_some() && !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("content-type")) {
         headers.push(("Content-Type".into(), "application/json".into()));
     }
-    let timeout = config.u64_or("TIMEOUT_MS", TIMEOUT_MS);
+    let timeout = config.whole("TIMEOUT_MS").unwrap_or(TIMEOUT_MS);
     let answer = http_call(&method, &url, &headers, body.as_deref(), Duration::from_millis(timeout), trace)
         .map_err(|no| match no {
             NoAnswer::TimedOut => Why { error: format!("timeout after {timeout} ms"), retry: true, timed_out: true, status: None },
@@ -218,10 +238,10 @@ fn http_rpc(
             NoAnswer::Broken(e) => Why::fixed(e),
         })?;
     let status = answer.status;
-    if !listed(config, "ANSWERS", status).unwrap_or((200..300).contains(&status)) {
+    if !config.lists("ANSWERS", status).unwrap_or((200..300).contains(&status)) {
         return Err(Why {
             error: format!("HTTP {status}{}", refusal(&url, &answer.body)),
-            retry: listed(config, "RETRY_ON", status).unwrap_or(retried(status)),
+            retry: config.lists("RETRY_ON", status).unwrap_or(retried(status)),
             timed_out: false,
             status: Some(status),
         });
@@ -262,6 +282,12 @@ fn pieces(template: &str) -> Result<Vec<Piece<'_>>, String> {
         out.push(Piece::Text(rest));
     }
     Ok(out)
+}
+
+/// The `{name}`s of a URL: none of one that is not well written.
+pub(super) fn names(template: &str) -> Vec<String> {
+    let pieces = pieces(template).unwrap_or_default().into_iter();
+    pieces.filter_map(|piece| if let Piece::Name(name) = piece { Some(name.to_string()) } else { None }).collect()
 }
 
 /// Whether arguments named `args` fit a service whose URL is `template` and
@@ -343,17 +369,6 @@ fn text(value: &Value) -> String {
     }
 }
 
-/// Whether the setting `key` lists `status`: None when the service has no
-/// such setting. A single number is a list of one, and a number may be written
-/// as a text.
-pub(super) fn listed(config: &Config, key: &str, status: u16) -> Option<bool> {
-    let is = |v: &Value| vejas_connector::number(v) == Some(u64::from(status));
-    Some(match config.0.get(key)? {
-        Value::Array(list) => list.iter().any(is),
-        one => is(one),
-    })
-}
-
 /// A body as JSON where it reads as JSON, else as text.
 fn read(body: &[u8]) -> Value {
     serde_json::from_slice(body).unwrap_or_else(|_| Value::String(String::from_utf8_lossy(body).into_owned()))
@@ -375,7 +390,15 @@ mod tests {
     use serde_json::json;
 
     fn config(v: Value) -> Config {
-        Config(v.as_object().cloned().unwrap_or_default())
+        read_as_declared(v.as_object().cloned().unwrap_or_default()).unwrap()
+    }
+
+    /// A declaration's settings as its table reads them, `URL` given when the
+    /// row has none, and every name its own.
+    fn read_as_declared(mut given: Map<String, Value>) -> Result<Config, String> {
+        given.entry("URL").or_insert_with(|| "http://h/".into());
+        let own = given.keys().cloned().collect();
+        vejas_connector::settings::read("http-rpc", &HTTP_RPC, given, &own)
     }
 
     #[test]
@@ -468,13 +491,13 @@ mod tests {
     #[test]
     fn what_a_service_takes_and_retries_is_its_own() {
         let c = config(json!({"ANSWERS": [200, 404], "RETRY_ON": 409}));
-        assert_eq!(listed(&c, "ANSWERS", 404), Some(true));
-        assert_eq!(listed(&c, "ANSWERS", 500), Some(false));
-        assert_eq!(listed(&c, "RETRY_ON", 409), Some(true));
-        assert_eq!(listed(&config(json!({})), "ANSWERS", 200), None);
+        assert_eq!(c.lists("ANSWERS", 404), Some(true));
+        assert_eq!(c.lists("ANSWERS", 500), Some(false));
+        assert_eq!(c.lists("RETRY_ON", 409), Some(true));
+        assert_eq!(config(json!({})).lists("ANSWERS", 200), None);
         let texts = config(json!({"ANSWERS": ["500", 502], "RETRY_ON": "500"}));
-        assert_eq!([500, 502, 503].map(|s| listed(&texts, "ANSWERS", s).unwrap()), [true, true, false]);
-        assert_eq!(listed(&texts, "RETRY_ON", 500), Some(true));
+        assert_eq!([500, 502, 503].map(|s| texts.lists("ANSWERS", s).unwrap()), [true, true, false]);
+        assert_eq!(texts.lists("RETRY_ON", 500), Some(true));
         assert_eq!(read(b"{\"a\":1}"), json!({"a": 1}));
         assert_eq!(read(b"plain"), json!("plain"));
         assert_eq!(refusal("http://h/x", b"  "), "");

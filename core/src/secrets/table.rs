@@ -7,7 +7,7 @@
 // time, or at once when a system refuses a credential ([`Table::soon`]). A
 // store that gives no answer changes nothing: the last value stands.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -20,6 +20,9 @@ pub(super) const EVERY: Duration = Duration::from_secs(30);
 pub(super) const SOONEST: Duration = Duration::from_secs(5);
 /// An entry that no unit names and no run read for this long goes.
 const IDLE: Duration = Duration::from_secs(3600);
+/// The paths of a Vault read at once in the first round; as many of them in a
+/// row without an answer end the round.
+const READERS: usize = 16;
 
 struct Entry {
     /// The store's last answer: the value, or why it has none. Empty until it
@@ -28,6 +31,8 @@ struct Entry {
     /// Why the store gives no answer, from its first failed read to the next
     /// answer.
     trouble: Option<String>,
+    /// The last read was refused this path ([`Missing::refused`]).
+    refused: bool,
     read_at: Instant,
     used_at: Instant,
     /// The secrets file as it stood when the entry was read.
@@ -54,6 +59,8 @@ struct State {
     began: Option<Instant>,
     /// The next turn reads every entry, due or not.
     hurried: bool,
+    /// The threads of a first round still reading.
+    readers: usize,
     /// What the log has yet to say, until the thread's turn: for each cause
     /// (none: they are read again), with whether a value stands, the
     /// references.
@@ -130,7 +137,7 @@ pub struct Table {
 fn entry<'a>(state: &'a mut State, reference: &str) -> &'a mut Entry {
     if !state.entries.contains_key(reference) {
         let now = Instant::now();
-        let new = Entry { answer: None, trouble: None, read_at: now, used_at: now, stamp: None, asking: false, flights: 0, sets: 0 };
+        let new = Entry { answer: None, trouble: None, refused: false, read_at: now, used_at: now, stamp: None, asking: false, flights: 0, sets: 0 };
         state.entries.insert(reference.to_string(), new);
     }
     state.entries.get_mut(reference).expect("just put there")
@@ -140,8 +147,8 @@ fn entry<'a>(state: &'a mut State, reference: &str) -> &'a mut Entry {
 fn given(entry: &Entry) -> Result<String, Missing> {
     match &entry.answer {
         Some(Ok(value)) => Ok(value.clone()),
-        Some(Err(why)) => Err(Missing { error: why.clone(), later: false }),
-        None => Err(Missing { error: entry.trouble.clone().unwrap_or_default(), later: true }),
+        Some(Err(why)) => Err(Missing { error: why.clone(), later: false, refused: false }),
+        None => Err(Missing { error: entry.trouble.clone().unwrap_or_default(), later: true, refused: entry.refused }),
     }
 }
 
@@ -153,6 +160,7 @@ fn land(state: &mut State, reference: &str, sets: u64, stamp: Option<Stamp>, got
     entry.flights += 1;
     entry.read_at = Instant::now();
     entry.stamp = stamp;
+    entry.refused = got.as_ref().is_err_and(|missing| missing.refused);
     let answer = match got {
         Ok(value) => Ok(value),
         Err(missing) if !missing.later => Err(missing.error),
@@ -234,6 +242,107 @@ impl Table {
         state.declared = references;
     }
 
+    /// Read the declared references the store was never asked for, and wait
+    /// `wait` at most for it: what a reference holds is then among the values
+    /// the masks know. A file and the environment answer all at once, a Vault
+    /// one path after the other, [`READERS`] of them at a time. A round not
+    /// over by then goes on by itself, and what it leaves is the turns'.
+    pub(super) fn first_round(self: &Arc<Self>, wait: Duration) {
+        let together = self.store.kind() != "vault";
+        let mut groups: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+        let mut state = self.state();
+        let named: Vec<String> = state.declared.iter().filter(|reference| !state.clashes.contains_key(*reference)).cloned().collect();
+        for reference in &named {
+            let entry = entry(&mut state, reference);
+            if entry.flights == 0 && !entry.asking {
+                let group = if together { "" } else { self.store.shared(reference) };
+                groups.entry(group).or_default().push(reference.clone());
+            }
+        }
+        let readers = groups.len().min(READERS);
+        // the groups not taken yet, and those in a row without an answer
+        let queue = Arc::new(Mutex::new((groups.into_values().collect::<VecDeque<_>>(), 0)));
+        for _ in 0..readers {
+            let (table, queue) = (self.clone(), queue.clone());
+            let read = move || {
+                table.read_groups(&queue);
+                table.state().readers -= 1;
+                table.landed.notify_all();
+            };
+            if std::thread::Builder::new().name("secrets-first".into()).spawn(read).is_ok() {
+                state.readers += 1;
+            }
+        }
+        // another caller's round is waited for too: what it reads is as new
+        drop(self.landed.wait_timeout_while(state, wait, |state| state.readers > 0));
+    }
+
+    fn read_groups(&self, queue: &Mutex<(VecDeque<Vec<String>>, usize)>) {
+        let locked = || queue.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            let Some(group) = locked().0.pop_front() else { return };
+            let stamp = self.store.stamp();
+            let due: Vec<(String, u64)> = {
+                let mut state = self.state();
+                group
+                    .into_iter()
+                    .filter_map(|reference| {
+                        let entry = entry(&mut state, &reference);
+                        // a run may have asked for it meanwhile
+                        (entry.flights == 0 && !entry.asking).then(|| {
+                            entry.asking = true;
+                            (reference, entry.sets)
+                        })
+                    })
+                    .collect()
+            };
+            if due.is_empty() {
+                continue;
+            }
+            let mut asking = Asking { table: self, due };
+            let references: Vec<&str> = asking.due.iter().map(|(reference, _)| reference.as_str()).collect();
+            let got = self.store.read_many(&references);
+            let unanswered = got.iter().all(|got| matches!(got, Err(missing) if missing.later && !missing.refused));
+            let mut state = self.state();
+            for ((reference, sets), got) in asking.due.iter().zip(got) {
+                land(&mut state, reference, *sets, stamp, got);
+            }
+            drop(state);
+            asking.due.clear();
+            let mut queue = locked();
+            queue.1 = if unanswered { queue.1 + 1 } else { 0 };
+            if queue.1 >= READERS {
+                queue.0.clear();
+            }
+        }
+    }
+
+    /// Why a declared reference has had no answer yet, neither a value nor
+    /// that there is none: the store's words for one of them, empty when it
+    /// has said nothing. None once each had an answer, those aside whose path
+    /// the store refuses while it answers another: the token is good, and what
+    /// such a path holds was given to no run of this process.
+    pub(super) fn unanswered(&self) -> Option<String> {
+        let state = self.state();
+        let declared = || {
+            state
+                .declared
+                .iter()
+                .filter(|reference| !state.clashes.contains_key(*reference))
+                .map(|reference| (reference, state.entries.get(reference)))
+        };
+        // a reference that names no path is answered without asking the store
+        let answered = declared().any(|(reference, entry)| {
+            self.store.shared(reference) != reference && entry.is_some_and(|entry| entry.answer.is_some())
+        });
+        let mut waiting = declared()
+            .map(|(_, entry)| entry)
+            .filter(|entry| entry.is_none_or(|entry| entry.answer.is_none() && !(answered && entry.refused)));
+        let first = waiting.next()?;
+        let why = std::iter::once(first).chain(waiting).find_map(|entry| entry?.trouble.as_deref().map(cause));
+        Some(why.unwrap_or_default())
+    }
+
     /// The references due to be read again, read, and those whose value
     /// changed since the last call (when `take` says someone acts on them).
     /// One is due [`EVERY`] after its last read, when the secrets file moved,
@@ -301,7 +410,7 @@ impl SecretStore for Table {
         let stamp = self.store.stamp();
         let mut state = self.state();
         if let Some(why) = state.clashes.get(reference) {
-            return Err(Missing { error: why.clone(), later: false });
+            return Err(Missing { error: why.clone(), later: false, refused: false });
         }
         let mut waited = None;
         let sets = loop {

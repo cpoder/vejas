@@ -223,6 +223,7 @@ pub(crate) fn generate_connector(root: &Path, prompt: &str) -> Result<String, St
     if connectors::driver_for(&driver).is_none() {
         return Err(format!("generated connector uses unknown driver {driver:?}"));
     }
+    connectors::manifest::check(&prog)?;
     let name = first_line_name(&code, "# connector:", "connector");
     let dir = root.join("connectors");
     let _ = fs::create_dir_all(&dir);
@@ -349,7 +350,7 @@ pub(crate) fn provision(
             .map_err(|e| format!("{}: {e}", rel.display()))?;
         let name = rel.to_string_lossy();
         if name.ends_with(".vjs") {
-            vjs::parse(&body).map_err(|e| format!("{}: {e}", rel.display()))?;
+            connectors::manifest::check_source(&body).map_err(|e| format!("{}: {e}", rel.display()))?;
         } else if name.ends_with(".json") {
             serde_json::from_str::<Value>(&body)
                 .map_err(|e| format!("{}: invalid JSON: {e}", rel.display()))?;
@@ -414,17 +415,8 @@ pub(crate) fn probe_connector(root: &Path, file: &str) -> Value {
         let driver = connectors::driver_for(&driver_name)
             .ok_or_else(|| unknown_driver(&driver_name))?;
         let mut engine = vjs::Engine::live(root.to_path_buf(), pkg_of_path(root, &path));
-        let cfg_ctx = vjs::run(&prog, &Value::Object(serde_json::Map::new()), &mut engine)
-            .map_err(|e| connectors::humanize(&e))?;
-        let mut config = serde_json::Map::new();
-        for (k, v) in cfg_ctx.vars {
-            if k != "event"
-                && k.chars().all(|c| c.is_ascii_uppercase() || c == '_' || c.is_ascii_digit())
-                && k.chars().any(|c| c.is_ascii_uppercase())
-            {
-                config.insert(k, v);
-            }
-        }
+        let config = connectors::manifest::read(&prog, &driver_name, driver.settings(), &mut engine)
+            .map_err(|e| connectors::humanize(&e))??;
         let stem = path
             .file_stem()
             .map(|s| s.to_string_lossy().to_string())
@@ -438,7 +430,7 @@ pub(crate) fn probe_connector(root: &Path, file: &str) -> Value {
             nats_url: env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into()),
             stream: String::new(),
             subj_root: vejas_connector::names::here().root.clone(),
-            config: connectors::Config(config),
+            config,
             running: Arc::new(AtomicBool::new(true)),
             host: connectors::host(),
             acts: Arc::default(),
