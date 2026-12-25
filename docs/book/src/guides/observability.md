@@ -73,11 +73,19 @@ outside Vejas can ignore it. The headers count toward the server's
 goes without them, and its next hop starts a new trace. A trace is never the
 reason a message fails.
 
+A message that comes on the bus without a `traceparent`, from another
+producer, takes its trace id from its stream and its sequence there: every
+unit that reads it, at every delivery, records its hops in that one trace, and
+the sampler decides the same for all of them.
+
 The context also crosses the edges of the cell:
 
 - `http-in` and `api` flows honour a `traceparent` sent by the caller, and
   the event's trace continues the caller's. `http-in` answers with the trace
   id: `{"published":"vx.orders","trace_id":"4bf92f3577b34da6a3ce929d0e0e4736"}`.
+  A webhook whose `traceparent` says it was not sampled is sampled by
+  `http-in` as this runtime's sampler says, its ids kept: what is recorded of
+  it is not the sender's to choose.
 - `http-out` and `slack-out` send `traceparent` with their HTTP calls, and an
   `exec` sink hands it to its program as `TRACEPARENT` in the environment. A
   downstream system that traces hangs its spans under the sink's.
@@ -140,7 +148,8 @@ of a trace agrees with it; a hop that is sampled out builds no span. A failed
 hop or a dead letter is exported whatever the sampler says; its ancestors may
 then be missing from the backend, which is the known limit of deciding at
 the head. With a parent-based sampler, a caller that sends `traceparent`
-decides for its own requests. `traceidratio`, `always_on` and `always_off`
+decides for its own requests to an `api` flow. On `http-in` it decides only
+when it says sampled, and `kafka-in` follows no producer's flag. `traceidratio`, `always_on` and `always_off`
 ignore the caller's flag, which suits an edge exposed to callers you do not
 control.
 
@@ -192,7 +201,11 @@ whole trace. NATS stays the only infrastructure (ADR-0002).
 - Panel: the **Trace** card. Open it from a row of **Recent events**
   (`⇢ trace`), or type a trace id, or anything the event carried: an order
   number, a customer id.
-- API: `GET /traces/{trace id}` returns the hops in the order they started.
+- API: `GET /traces/{trace id}` returns the hops in the order they started,
+  500 at most (`vejas_trace`: 200): those that failed, then the first and the
+  last ones. `hops_in_record` and `failed` count them all, and `not_shown`
+  those left out. A view reads 50 000 hops and five seconds at most; past
+  that, `read` says how many it read, and `failed` counts among those.
   `GET /traces?search=4711` returns the latest traces with a hop that
   mentions the text, newest first; it looks through the last 50 000 hops.
   A hop is masked again as it is read, with the values the runtime knows by
@@ -236,6 +249,17 @@ no room for:
 
 - `parent_id` is the hop that published what this one consumed, or the
   caller's span for the first hop. The panel indents a hop under its parent.
+- `duration_us` is the hop's own: a flow's or a rule's run, or the request of
+  a sink that sends in batches. A flow or a detect unit confirms its emits a
+  round at a time, and `vejas.confirmed_after_ms` says how long the hop then
+  waited for that. `vejas_event_duration_seconds` of a batching sink counts
+  each message's request the same way.
+- A message held while a system is down has a hop from the start of its hold,
+  with `"ok": false`, the error and `vejas.hold: true`, beside the one its run
+  ends with. Its trace id is in the event ring and in the `hold` of
+  `/topology`.
+- A hop of more than 256 KB is cut: the options of its emits first, then the
+  list of its emits, and more if it must. `cut` names what was left out.
 - `input` is the payload the hop received; for a source, what it let in. A
   payload over 16 KB keeps its size and the start of its text, and the
   runtime copies no more of it than that.
@@ -347,8 +371,9 @@ canary replays, a proposal's evidence, a connector test's detail. Units,
 sequence numbers, times and trace ids are given as they are.
 
 **What is kept.** The exporter's sampler decides: by default every trace the
-runtime starts is kept, and a caller that sends `traceparent` with the
-sampled flag off is followed. A run that fails is kept whatever the sampler
+runtime starts is kept. A caller of an `api` flow that sends `traceparent`
+with the sampled flag off is followed; `http-in` samples such a request as the
+sampler says, and `kafka-in` every record. A run that fails is kept whatever the sampler
 says. One gap: a hop the sampler left out, whose run succeeded but whose batch
 then failed to flush before the ack, is not recorded; its message is
 delivered again.
@@ -397,8 +422,12 @@ queues in front of a unit's emits and acks. A record is lost rather than
 ever holding up a message. The queue holds 4 096 hops and 32 MB at most, and
 a record the stream did not take is dropped and counted. The stream
 acknowledges the last record of each batch, which confirms the ones before
-it and that the stream is there. A stream removed by hand, or lost with a
-NATS store, is created again on the next batch.
+it and that the stream is there; when that answer alone does not come, the
+others count as kept. A stream removed by hand, or lost with a NATS store, is
+created again on the next batch. When the stream cannot be made, a server
+with less to give than `VEJAS_TRACES_MAX_BYTES` asks for instance, the log
+says so and `GET /traces` answers
+`503 {"error": "the trace record is not kept: …"}`.
 
 ```
 vejas_trace_records_total 18342
@@ -432,6 +461,10 @@ beginning, and what runs it again (a literal's replay, a golden case) reads it
 on the stream, or says `event 1234 is no longer on the stream`, `1234` being its
 `stream_seq`. A hop that sent very many events lists the first of them, then how
 many more.
+
+On Linux with glibc, ten seconds after the last message of 128 KB or more, the
+runtime gives the system back the memory it has freed, so it does not keep the
+memory of large messages once they have passed.
 
 ## Health and failures
 

@@ -10,7 +10,7 @@ use crate::bus;
 use crate::dlq::{to_dlq, Died};
 use crate::envelope::{Carries, Envelope, Sends};
 use crate::hold::{self, Again, Down, Ended, Held, HoldNote, Holder, InHand, On, Over, Pace, Place, Try, LONGEST};
-use crate::hop::{summarize, trace_preview, HopEvent};
+use crate::hop::{self, summarize, trace_preview, HopEvent};
 use crate::durable;
 use crate::pull::{self, ack_wait, MessageMark};
 use crate::span::{now_nanos, Kind, Span};
@@ -269,16 +269,22 @@ impl Ctx {
                     envelope: &p.envelope,
                     headers,
                     trace: &p.carried,
+                    delivery: p.msg.delivery(),
+                    request: Cell::new(None),
                 })
                 .collect();
             let mut until_told = None;
             let (settled, then) = deliver(&taken, &alive, &hand.kept, &mut until_told, hand.durable);
+            // what each message's own request took, when the sink says it
+            let requests: Vec<_> = taken.iter().map(|t| t.request.get()).collect();
             drop(taken);
-            let latency = began.0.elapsed();
+            let whole = began.0.elapsed();
+            let mut requests = requests.into_iter();
             let mut at = 0;
             for became in settled {
                 let Some(pending) = hand.queue.get_mut(at) else { break };
-                (pending.began, pending.tries) = (Some(began), 1);
+                let (nanos, latency) = requests.next().flatten().unwrap_or((began.1, whole));
+                (pending.began, pending.tries) = (Some((began.0, nanos)), 1);
                 match became {
                     Settled::Sent(answer) => hand.settle(at, Became::Sent(answer), latency),
                     Settled::Failed(failed) => {
@@ -363,6 +369,12 @@ pub struct Taken<'a> {
     pub headers: &'a [(String, String)],
     /// The trace context to hand on to the system it goes to (ADR-0034).
     pub trace: &'a trace::Context,
+    /// The delivery that brought it, for the hop of a hold ([`hop::held`]).
+    pub delivery: Option<bus::Delivery>,
+    /// When the request that carried it went out (nanoseconds since 1970)
+    /// and how long its answer took, set by the sink: its hop's time. A sink
+    /// that leaves it takes the whole round's for it.
+    pub request: Cell<Option<(u128, Duration)>>,
 }
 
 /// What became of one message of a batch ([`Ctx::consume_batches`]).
@@ -616,7 +628,7 @@ impl<'a> Hand<'a> {
     /// sends of what it carried.
     fn take(&mut self, msg: bus::Message, delivery: Option<bus::Delivery>, mark: MessageMark, number: u64) -> Pending {
         let (name, subject, said) = (&self.ctx.name, self.subject, &mut self.said);
-        let hop = trace::Hop::begin(trace::of(&msg));
+        let hop = trace::Hop::of(&msg);
         let carried = hop.context();
         let preview = trace_preview(&msg.data);
         // what the message came with, which its dead letter keeps
@@ -1114,14 +1126,9 @@ impl Messages for OneByOne<'_, '_, '_> {
 
     fn held(&mut self, hold: &Held) {
         let (ctx, first) = (self.hand.ctx, &self.hand.queue[0]);
-        ctx.host.hop(HopEvent {
-            unit: &ctx.name,
-            subject: &first.msg.subject,
-            error: Some(format!("{}, held while its system is down", hold.last_error)),
-            preview: first.preview.clone(),
-            delivery: first.msg.delivery(),
-            ..HopEvent::default()
-        });
+        let why = format!("{}, held while its system is down", hold.last_error);
+        let delivery = first.msg.delivery();
+        hop::held(&*ctx.host, &ctx.name, &first.carried, &first.msg.subject, &first.msg.data, delivery, &first.kept, why);
     }
 }
 

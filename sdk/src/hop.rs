@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use crate::bus;
 use crate::envelope::Envelope;
-use crate::hold::Held;
+use crate::hold::{held_span, Held};
 use crate::span::{now_nanos, Kind, Span};
 use crate::trace;
 use crate::Ctx;
@@ -190,6 +190,39 @@ pub fn publish_answered(
         ..HopEvent::default()
     });
     (hop, published)
+}
+
+/// The hop a sink's held message has from the start of its hold (ADR-0040),
+/// beside the one its delivery ends with: a child of the message's hop,
+/// failed, and marked `vejas.hold`.
+#[allow(clippy::too_many_arguments)]
+pub fn held(
+    host: &dyn Host,
+    unit: &str,
+    message: &trace::Context,
+    subject: &str,
+    data: &[u8],
+    delivery: Option<bus::Delivery>,
+    envelope: &Envelope,
+    why: String,
+) {
+    let hop = message.child();
+    let span = host.wants(hop.sampled, true).then(|| {
+        let span = Span::hop(&hop, Kind::Client, unit, now_nanos()).messaging("process", subject);
+        held_span(span, &why)
+    });
+    host.hop(HopEvent {
+        unit,
+        subject,
+        trace: Some(&hop),
+        error: Some(why),
+        preview: trace_preview(data),
+        span,
+        input: Some(data),
+        delivery,
+        envelope: (!envelope.is_empty()).then_some(envelope),
+        ..HopEvent::default()
+    });
 }
 
 impl Ctx {

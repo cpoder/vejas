@@ -135,6 +135,7 @@ struct Link {
     /// What the server said it refuses this user: its permissions errors,
     /// each with when it last said so.
     refusals: Arc<Refusals>,
+    made: Mutex<HashMap<String, Made>>,
     /// The task that hears the inbox. Its subscription holds the connection
     /// open: it ends with the link.
     hearing: tokio::task::JoinHandle<()>,
@@ -189,6 +190,19 @@ fn note_down(url: &str, why: Option<&str>) {
     }
 }
 
+/// When the server made a stream, as it was last asked.
+struct Made {
+    asked: Instant,
+    /// The connection it was asked on ([`Link::epoch`]).
+    epoch: u64,
+    /// None when it did not answer.
+    made: Option<i64>,
+}
+
+/// How long [`Link::stream_made`] keeps an answer: a stream deleted and made
+/// again under its name is seen at the latest after this.
+const MADE_STANDS: Duration = Duration::from_secs(60);
+
 /// How long a refused pull is taken to stand with no word of it: a puller
 /// sends its next one at the latest after [`PULL_LOST`].
 const REFUSAL_STANDS: Duration = Duration::from_secs(35);
@@ -205,6 +219,22 @@ impl Drop for Link {
 }
 
 impl Link {
+    /// When the server made `stream`, 0 when it does not say, None when it
+    /// does not answer for it.
+    fn stream_made(&self, stream: &str) -> Option<i64> {
+        let epoch = self.epoch();
+        let mut all = self.made.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(kept) = all.get(stream).filter(|kept| kept.epoch == epoch && kept.asked.elapsed() < MADE_STANDS) {
+            return kept.made;
+        }
+        let ask = self.client.request(format!("$JS.API.STREAM.INFO.{stream}"), Bytes::new());
+        let answered = wait_for(Duration::from_secs(2), ask).and_then(Result::ok);
+        let info = answered.and_then(|reply| answer_of(&reply.payload).ok());
+        let made = info.map(|info| state_of(&info).created.unwrap_or(0));
+        all.insert(stream.to_string(), Made { asked: Instant::now(), epoch, made });
+        made
+    }
+
     /// `shared_as` names the server list of the connection that every unit
     /// shares, whose state [`away_since`] gives.
     async fn open(servers: Vec<ServerAddr>, shared_as: Option<String>) -> Result<Arc<Link>, String> {
@@ -272,6 +302,7 @@ impl Link {
             inbox,
             next_id: AtomicU64::new(0),
             waiting,
+            made: Mutex::default(),
             refusals,
             hearing,
         }))
@@ -1272,7 +1303,7 @@ impl Keeper {
 
 /// What the bus says about a delivery: JetStream's count and sequence, read
 /// from its reply subject, and the dead letter it replays, from its header.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Delivery {
     /// How many times this message has been delivered, this time included.
     pub delivered: i64,
@@ -1398,6 +1429,19 @@ impl Message {
     }
 
     /// The JetStream delivery behind this message, if it is one.
+    /// The stream that delivered this message, when the server made that
+    /// stream (nanoseconds since 1970, 0 when it does not say), and the
+    /// message's sequence there. None for a message that no consumer
+    /// delivered, or while the server does not answer for the stream.
+    pub(crate) fn place(&self) -> Option<(&str, i64, u64)> {
+        let reply = self.reply.as_deref()?;
+        let sequence = parse_ack_subject(reply)?.stream_seq;
+        // the tokens of `parse_ack_subject`: the stream is two before the counts
+        let tokens: Vec<&str> = reply.strip_prefix("$JS.ACK.")?.split('.').collect();
+        let stream = tokens.get(if tokens.len() == 7 { 0 } else { 2 })?;
+        Some((stream, self.link.stream_made(stream)?, sequence))
+    }
+
     pub fn delivery(&self) -> Option<Delivery> {
         let mut delivery = parse_ack_subject(self.reply.as_deref()?)?;
         delivery.replay_of = self.header(REPLAY_OF).and_then(|v| v.trim().parse().ok());
@@ -2002,6 +2046,7 @@ impl Iterator for Round<'_> {
                     if asked.number == self.number {
                         puller.asked.set(Asked { left: asked.left.saturating_sub(1), ..asked });
                     }
+                    crate::large::took(message.payload.len());
                     return Some(Message { asked: Some(self.at), ..Message::new(message, puller.link.clone()) });
                 }
                 Pulled::Nothing => puller.answered.set(true),
@@ -2418,6 +2463,16 @@ impl JetStream {
     /// persisted; the stream sequence comes back.
     pub fn publish(&self, subject: &str, payload: impl AsRef<[u8]>) -> Result<u64, String> {
         self.store(subject, None, Bytes::copy_from_slice(payload.as_ref()))
+    }
+
+    /// [`JetStream::publish`], telling an answer of the stream that did not
+    /// come, true beside the error, from one that says it is not stored.
+    pub fn publish_or_unheard(&self, subject: &str, payload: &[u8]) -> Result<(), (String, bool)> {
+        within_length(subject).map_err(|error| (error, false))?;
+        match self.store_answered(subject, None, Bytes::copy_from_slice(payload)) {
+            Ok(_) => Ok(()),
+            Err(e) => Err((e.to_string(), e.kind() == jetstream::context::PublishErrorKind::TimedOut)),
+        }
     }
 
     /// The same, carrying the trace it belongs to (ADR-0034).

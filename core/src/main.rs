@@ -390,6 +390,10 @@ fn main() {
 
     while RUNNING.load(Ordering::SeqCst) {
         thread::sleep(Duration::from_millis(300));
+        // what large messages left with the allocator, once they have passed
+        if vejas_connector::large::due() {
+            give_back_freed_memory();
+        }
     }
     let reg = registry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     for handle in reg.values() {

@@ -91,6 +91,17 @@ impl Context {
     pub fn traceparent(&self) -> String {
         format!("00-{:032x}-{:016x}-{:02x}", self.trace_id, self.span_id, self.sampled as u8)
     }
+
+    /// A hop under the one this context is of.
+    pub fn child(&self) -> Hop {
+        Hop {
+            trace_id: self.trace_id,
+            span_id: span_id(),
+            parent: Some(self.span_id),
+            sampled: self.sampled,
+            state: self.state.clone(),
+        }
+    }
 }
 
 fn lower_hex(s: &str) -> bool {
@@ -126,6 +137,25 @@ pub struct Hop {
 }
 
 impl Hop {
+    /// The hop of a message taken from the bus: it continues the trace the
+    /// message carries. One that carries none, another producer's, has the
+    /// trace of its place in its stream: the same for every reader and every
+    /// delivery, so the sampler decides the same for all, and no parent.
+    pub fn of(message: &crate::bus::Message) -> Hop {
+        if let Some(context) = of(message) {
+            return Hop::begin(Some(context));
+        }
+        match message.place() {
+            Some((stream, made, sequence)) => Hop::root(id_of_place(stream, made, sequence)),
+            None => Hop::begin(None),
+        }
+    }
+
+    /// The hop that starts the trace `trace_id`.
+    fn root(trace_id: u128) -> Hop {
+        Hop { trace_id, span_id: span_id(), parent: None, sampled: sampler().starts(trace_id), state: None }
+    }
+
     /// Continue the trace `incoming` names, or start one. Sampling is decided
     /// here: at the entry hop for a new trace, from the parent's flag for one
     /// that continues (with the default, parent-based sampler).
@@ -139,10 +169,7 @@ impl Hop {
                 sampled: sampler.continues(c.trace_id, c.sampled),
                 state: c.state,
             },
-            None => {
-                let trace_id = trace_id();
-                Hop { trace_id, span_id: span_id(), parent: None, sampled: sampler.starts(trace_id), state: None }
-            }
+            None => Hop::root(trace_id()),
         }
     }
 
@@ -181,7 +208,11 @@ const GAMMA: u64 = 0x9E37_79B9_7F4A_7C15;
 /// no id repeats within a process before 2^64 draws.
 fn next() -> u64 {
     let state = STATE.get_or_init(|| AtomicU64::new(seed()));
-    let mut z = state.fetch_add(GAMMA, Ordering::Relaxed).wrapping_add(GAMMA);
+    mix(state.fetch_add(GAMMA, Ordering::Relaxed).wrapping_add(GAMMA))
+}
+
+/// splitmix64's finalizer.
+fn mix(mut z: u64) -> u64 {
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     z ^ (z >> 31)
@@ -213,6 +244,20 @@ pub fn span_id() -> u64 {
 /// A trace id, never zero: its low half is a span id.
 pub fn trace_id() -> u128 {
     ((next() as u128) << 64) | span_id() as u128
+}
+
+/// The trace id of the message at `sequence` of `stream`, which the server
+/// made at `made`: each half is FNV-1a over the three in an order of its own,
+/// then mixed. Never zero.
+fn id_of_place(stream: &str, made: i64, sequence: u64) -> u128 {
+    let fnv1a = |parts: [&[u8]; 3]| {
+        let bytes = parts.into_iter().flatten();
+        bytes.fold(0xcbf2_9ce4_8422_2325_u64, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3))
+    };
+    let (name, made, sequence) = (stream.as_bytes(), made.to_le_bytes(), sequence.to_le_bytes());
+    let high = mix(fnv1a([name, &made, &sequence]));
+    let low = mix(fnv1a([&sequence, &made, name]));
+    ((u128::from(high) << 64) | u128::from(low)).max(1)
 }
 
 // ───────────────────────── sampling ─────────────────────────
@@ -342,6 +387,22 @@ mod tests {
         assert_ne!(root.trace_id, 0);
         assert_ne!(root.trace_id, hop.trace_id);
         assert_eq!(Context::parse(&root.context().traceparent(), None), Some(root.context()));
+    }
+
+    #[test]
+    fn a_place_in_a_stream_has_one_trace_id() {
+        let id = id_of_place("VEJAS", 1_796_871_108_037_928_507, 42);
+        assert_eq!(id, id_of_place("VEJAS", 1_796_871_108_037_928_507, 42));
+        assert_ne!(id, 0);
+        for other in [
+            id_of_place("VEJAS", 1_796_871_108_037_928_507, 43),
+            id_of_place("VEJAS", 1_796_871_108_037_928_508, 42),
+            id_of_place("OTHER", 1_796_871_108_037_928_507, 42),
+        ] {
+            assert_ne!(id, other);
+            assert_ne!(id >> 64, other >> 64);
+            assert_ne!(id as u64, other as u64);
+        }
     }
 
     #[test]

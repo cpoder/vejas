@@ -77,8 +77,8 @@ pub(crate) fn settle(
             // a mark that was not written is in the record, sampled or not,
             // as a failed run is, and so is an emit dropped for a duplicate
             if run.observing && (run.hop.sampled || remembered.is_err() || !duplicates.is_empty()) {
-                let span = hop_span(&run.hop, name, unit.file, msg, unit.version, unit.overlay_of, run.start_nanos)
-                    .attr("vejas.emits", emits);
+                let span = hop_span(&run.hop, name, unit.file, msg, unit.version, unit.overlay_of, run.start_nanos);
+                let span = own_time(span, run.secs, confirmed.is_ok()).attr("vejas.emits", emits);
                 let span = if duplicates.is_empty() { span } else { span.attr("vejas.emit.duplicates", duplicates.len() as i64) };
                 let span = match &run.held {
                     Some(note) => note.on(span),
@@ -134,6 +134,7 @@ pub(crate) fn settle(
         }
         if run.observing {
             let span = hop_span(&run.hop, name, unit.file, msg, unit.version, unit.overlay_of, run.start_nanos);
+            let span = own_time(span, run.secs, confirmed.is_ok());
             let span = if dead_lettered { span.attr("vejas.dlq", true) } else { span };
             record::end(span.failed(error.clone()), record::Extras::new().input(&msg.data).steps(run.steps));
         }
@@ -297,7 +298,7 @@ fn letter_unrun(
 ) {
     let name = &unit.handle.spec.name;
     let seq = mark.seq;
-    let hop = trace::Hop::begin(trace::of(&msg));
+    let hop = trace::Hop::of(&msg);
     let start_nanos = metrics::now_nanos();
     let written = dead_letter(unit, owed, &msg, mark, attempts, &err, &hop.context());
     let said = match &written {
@@ -337,6 +338,19 @@ pub(crate) fn late_letter(unit: &str, file: &Arc<str>, msg: &bus::Message, versi
         let span = hop_span(&hop, unit, file, msg, version, None, metrics::now_nanos());
         record::end(span.attr("vejas.dlq", true).failed(err.to_string()), record::Extras::new());
     }
+}
+
+/// A hop's time is its own: its span ends `secs` after it started, its run,
+/// not when its round was done with. What the round then took to be confirmed
+/// is an attribute of a confirmed one.
+pub(crate) fn own_time(mut span: metrics::Span, secs: f64, confirmed: bool) -> metrics::Span {
+    let settled = span.end_nanos;
+    span.end_nanos = settled.min(span.start_nanos + (secs * 1e9) as u128);
+    if !confirmed {
+        return span;
+    }
+    let waited = (settled - span.end_nanos) / 1_000_000;
+    span.attr("vejas.confirmed_after_ms", waited as u64)
 }
 
 /// The span of one hop of a flow or detect unit on the bus (ADR-0034): kind
@@ -381,5 +395,26 @@ pub(crate) fn invoke_span(unit: &str, invoked: vjs::InvokeSpan) -> metrics::Span
     match invoked.error {
         Some(e) => span.failed(e),
         None => span,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_hop_ends_with_its_run_and_says_how_long_it_then_waited() {
+        let span = || {
+            let mut span = metrics::Span::hop(&trace::Hop::begin(None), metrics::Kind::Consumer, "flow:t", 1_000_000_000);
+            span.end_nanos = 3_700_000_000;
+            span
+        };
+        let confirmed = own_time(span(), 0.02, true);
+        assert_eq!(confirmed.end_nanos, 1_020_000_000);
+        let waited = confirmed.attrs.iter().find(|(key, _)| *key == "vejas.confirmed_after_ms").map(|(_, v)| v);
+        assert!(matches!(waited, Some(metrics::Attr::Int(2680))));
+        let lost = own_time(span(), 0.02, false);
+        assert_eq!(lost.end_nanos, 1_020_000_000);
+        assert!(lost.attrs.iter().all(|(key, _)| *key != "vejas.confirmed_after_ms"));
     }
 }

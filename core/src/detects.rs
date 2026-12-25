@@ -307,6 +307,7 @@ pub(crate) struct Unprompted {
     parked: Option<String>,
     hop: trace::Hop,
     start_nanos: u128,
+    secs: f64,
 }
 
 impl Unprompted {
@@ -322,7 +323,7 @@ impl Unprompted {
         let Attempt { handle, js, subj_root, stem, version, .. } = *unit;
         let hop = trace::Hop::begin(None);
         let carried = hop.context();
-        let start_nanos = metrics::now_nanos();
+        let (start_nanos, began) = (metrics::now_nanos(), Instant::now());
         let first = outbox.held();
         let (held, parked) = match hold_alerts(outbox, emits, subj_root, stem, &carried, ids) {
             Ok(held) => (held, None),
@@ -331,7 +332,8 @@ impl Unprompted {
                 (Held::default(), Some(error))
             }
         };
-        Ok(Unprompted { timer, raised: emits.len() as u64, emits: first..outbox.held(), held, parked, hop, start_nanos })
+        let secs = began.elapsed().as_secs_f64();
+        Ok(Unprompted { timer, raised: emits.len() as u64, emits: first..outbox.held(), held, parked, hop, start_nanos, secs })
     }
 
     /// Confirm them now, with no message behind them to ack.
@@ -370,7 +372,8 @@ impl Unprompted {
         if !metrics::wants(self.hop.sampled, lost.is_some() || !copies.is_empty()) {
             return;
         }
-        let span = metrics::Span::hop(&self.hop, metrics::Kind::Producer, name, self.start_nanos)
+        let span = metrics::Span::hop(&self.hop, metrics::Kind::Producer, name, self.start_nanos);
+        let span = own_time(span, self.secs, confirmed.is_ok())
             .attr("vejas.flow.version", metrics::Attr::Computed(version.clone()))
             .attr("vejas.emits", self.raised);
         let span = if self.timer { span.attr("vejas.timer", true) } else { span };
