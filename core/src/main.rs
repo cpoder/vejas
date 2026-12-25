@@ -50,6 +50,7 @@ mod secrets;
 mod signature;
 mod versions;
 mod vjs;
+mod waiting;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -103,6 +104,7 @@ use provision::*;
 use letters::*;
 use owed::*;
 use dlq_gauge::*;
+use waiting::*;
 use traces::*;
 use api::*;
 use mcp::*;
@@ -397,6 +399,10 @@ fn main() {
     }
 
     background("dead-letter-queue", watch_dead_letter_queue);
+    {
+        let registry = registry.clone();
+        background("what-waits", move || watch_what_waits(&registry));
+    }
 
     // the proposal queue's bounds, then its records past their wait (ADR-0045
     // point 8); a public runtime takes no proposal

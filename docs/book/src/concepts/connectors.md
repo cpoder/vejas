@@ -64,7 +64,8 @@ token endpoint's takes 64 KiB.
 A sink does what a flow does while a system it calls is down
 ([the hold](composition.md#while-a-system-is-down-the-hold), ADR-0040): it
 keeps its message, tries again until the system answers, and goes on in
-order. The messages behind it wait on the bus. What a sink does with a
+order. The messages behind it wait on the bus, as long as the stream keeps them
+([its limits](../guides/observability.md#what-waits-near-the-streams-limits)). What a sink does with a
 message depends on what its system said of it:
 
 | What the system said | What the sink does |

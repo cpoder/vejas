@@ -42,7 +42,8 @@ machine it connected to: one alert, on `vx.alerts.lateral`.
   under the subject root. So does a `.to()` that writes its topic, without
   `*` or `>`: a program that names a topic elsewhere is refused at load, and
   by `vpl-check`. A unit with state gets one durable consumer over all of
-  them, like a flow gets one for its `source`: *stopped is not losing*. One
+  them, like a flow gets one for its `source`: *stopped is not losing*, as long
+  as the stream keeps what waits ([its limits](../guides/observability.md#what-waits-near-the-streams-limits)). One
   consumer, not one per subject, so the engine sees the bus in stream
   order: a sequence across two subjects is judged in the order the events
   were published, also when a backlog is replayed after a restart. Several
