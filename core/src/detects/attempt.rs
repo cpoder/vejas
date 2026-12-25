@@ -105,6 +105,7 @@ pub(super) fn attempt(handle: &Arc<Handle>, root: &Path, settings: &Settings, gu
     // A timer's schedule is state too: a restart resumes it where it
     // was rather than from the restart.
     let stateful = timed || program_is_stateful(&program);
+    crate::has_its_own_words(&handle.spec.name, stateful);
     // A clean stop waits for the last snapshot of this attempt, then
     // for the release of its lease: `lease`, made after this, is
     // dropped before it.

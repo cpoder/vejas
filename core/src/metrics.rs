@@ -693,6 +693,7 @@ pub fn render(gauges: &[Gauge]) -> String {
     }
 
     crate::queue_metrics(&mut out, esc);
+    crate::waiting_metrics(&mut out, esc);
 
     out.push_str("# HELP vejas_emit_duplicates_total Emits of a flow, or alerts of a detect unit, that the stream dropped for a duplicate of one it holds, by their id (ADR-0043).\n");
     out.push_str("# TYPE vejas_emit_duplicates_total counter\n");
