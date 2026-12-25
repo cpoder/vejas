@@ -63,6 +63,12 @@
 #      snapshot                   names no stream: it is left where it is,
 #                                 however old, through two starts that take
 #                                 snapshots, and the unit restores its own
+#   B10 killed in a backlog       an absence over two days of history: the unit
+#                                 is killed with half of it read, and the bytes
+#                                 of its snapshot are gone, whose description
+#                                 says no time told and dates it after all of
+#                                 the history was stored. Every alert comes,
+#                                 once
 #
 #   e2e/detect-lease-bucket.sh        (after cargo build --release --manifest-path core/Cargo.toml)
 #   VEJAS_BIN=path e2e/detect-lease-bucket.sh     another build of the runtime
@@ -159,6 +165,58 @@ stream Seen = Opened
     .emit(id: id)
     .to(Bus, topic: "vxb.opens")
 VPL
+
+# root-gap: under the same name, an absence of an hour
+mkdir -p "$WORK/root-gap/detects"
+{ sed '/^stream OpenThenClose/,$d' "$WORK/root/detects/seq.vpl"
+  cat <<'VPL'
+pattern Gap = Opened as o
+    -> NOT Closed where id == o.id
+    within 1h
+
+stream Gaps = Gap
+    .emit(id: o.id)
+    .to(Bus, topic: "vxb.seq_alerts")
+VPL
+} > "$WORK/root-gap/detects/seq.vpl"
+# gap.py PORT NOW FIRST END: of 200 openings over the two days before NOW,
+# those from FIRST to END, by their `ts`, each closed seven minutes later but
+# g5, g15 and so on to g185
+cat > "$WORK/gap.py" <<'PY'
+import json, socket, sys
+port, now, first, end = map(int, sys.argv[1:])
+s = socket.create_connection(("127.0.0.1", port), timeout=10)
+f = s.makefile("rb")
+f.readline()
+s.sendall(b'CONNECT {"verbose":false}\r\n')
+for i in range(first, end):
+    at = now - 172800 + i * 864
+    for kind, when in (("Opened", at), ("Closed", at + 420)):
+        if kind == "Closed" and i % 10 == 5 and i < 190:
+            continue
+        data = json.dumps({"event_type": kind, "id": "g%d" % i, "ts": when * 1000}).encode()
+        s.sendall(b"PUB vxb.%s %d\r\n%s\r\n" % (kind.lower().encode(), len(data), data))
+s.sendall(b"PING\r\n")
+while not f.readline().startswith(b"PONG"):
+    pass
+PY
+# later.py NATS URL: the descriptions of the snapshots, stored again as those
+# of snapshots taken two days later, as long after the history as its last events are
+# late, that say no time their engine was told
+cat > "$WORK/later.py" <<'PY'
+import base64, json, subprocess, sys, time
+nats, url = sys.argv[1:]
+def run(*args):
+    return subprocess.run([nats, "-s", url, *args], check=True, capture_output=True, text=True).stdout
+for subject in json.loads(run("stream", "subjects", "OBJ_TBKT_DETECT_STATE", "$O.TBKT_DETECT_STATE.M.>", "--json")):
+    held = json.loads(run("stream", "get", "OBJ_TBKT_DETECT_STATE", "--last-for", subject, "--json"))
+    info = json.loads(base64.b64decode(held["data"]))
+    if not info.get("deleted"):
+        info["metadata"]["vejas_taken_at"] = str(int(time.time()) + 172800)
+        info["metadata"].pop("vejas_told", None)
+        run("pub", "-H", "Nats-Rollup:sub", subject, json.dumps(info))
+        print(info["name"])
+PY
 
 # pub.py PORT KIND PREFIX N [RATE]: ids PREFIX0... each stored before the
 # next (KIND pair: an Opened then its Closed; opened; closed), RATE ids a
@@ -287,6 +345,7 @@ await() { # SECONDS COMMAND...: true once the command is, false after the second
   local deadline=$((SECONDS + $1)); shift
   until "$@"; do [ "$SECONDS" -ge "$deadline" ] && return 1; sleep 0.2; done
 }
+read_all() { [ "$(info "$(consumer "$1")" num_pending num_ack_pending)" = "0 0" ]; }
 pub() { AUTH="$AUTH" python3 "$WORK/pub.py" "$NATS_PORT" "$@"; }
 tally() { python3 "$WORK/alerts.py" "$WORK/$PH.txt" "$1" "$2"; }
 all_alerted() { [ "$(tally "$1" "$2" | cut -d' ' -f1)" = 0 ]; }
@@ -582,7 +641,6 @@ again() {
   alerted "$1" 20 "the pairs opened before"
   for prefix in p q r; do alerted "$prefix" 20 "the pairs $prefix"; [ "$DUPS" = 0 ] || bad "$DUPS of them alerted again"; done
 }
-read_all() { [ "$(info "$(consumer "$1")" num_pending num_ack_pending)" = "0 0" ]; }
 opened r
 stop A
 "$NATS" -s "$URL" stream purge OBJ_TBKT_DETECT_STATE --subject '$O.TBKT_DETECT_STATE.C.>' -f > /dev/null 2>&1 \
@@ -592,6 +650,30 @@ opened s
 "$NATS" -s "$URL" stream purge OBJ_TBKT_DETECT_STATE -f > /dev/null 2>&1 || bad "the store could not be purged"
 again s "nothing in its store" 'it read TBKT up to seq [0-9]*, and TBKT_DETECT_STATE holds no snapshot of it'
 only_as && ok "its consumer is the only one of the unit" || bad "the unit's consumers are $(readers), it reads $(consumer A)"
+
+echo "B10 killed with half of a backlog read, its snapshot gone"
+fresh b10
+NOW=$(date +%s)
+# gaps: how many of g5 to g185 did not alert, and how many alerts came twice
+gaps() { python3 -c 'import collections, json, sys
+seen = collections.Counter(json.loads(line)["id"] for line in open(sys.argv[1]) if line.startswith("{"))
+print(sum(not seen["g%d" % i] for i in range(5, 190, 10)), sum(n - 1 for n in seen.values()))' "$WORK/b10.txt"; }
+all_gaps() { [ "$(gaps)" = "0 0" ]; }
+long() { start A VEJAS_ROOT="$WORK/root-gap" VEJAS_IDLE_CLOSE_SECS=60; }
+long
+await 30 runs A || bad "A never ran the absence: $(status A), $(field A last_error)"
+python3 "$WORK/gap.py" "$NATS_PORT" "$NOW" 0 100
+await 20 read_all A || bad "A never read the first half"
+kill -9 "${PID[A]}"; wait "${PID[A]}" 2>/dev/null; PID[A]=""
+python3 "$WORK/gap.py" "$NATS_PORT" "$NOW" 100 200
+"$NATS" -s "$URL" stream purge OBJ_TBKT_DETECT_STATE --subject '$O.TBKT_DETECT_STATE.C.>' -f > /dev/null 2>&1 \
+  || bad "the bytes could not be purged"
+[ -n "$(python3 "$WORK/later.py" "$NATS" "$URL")" ] || bad "no snapshot to date later"
+long
+await 30 runs A || bad "A never ran again: $(status A), $(field A last_error)"
+grep -q 'detect:seq: its snapshot .* its bytes are gone: .*: the unit reads TBKT again' "$WORK/b10-A.log" \
+  && ok "the state is read again" || bad "the log says no rebuild"
+if await 20 all_gaps; then ok "the 19 alerts came, once each"; else bad "missing and doubled alerts: $(gaps)"; fi
 
 echo "B8 a start that comes late: its lease aged out meanwhile"
 fresh b8
@@ -654,7 +736,7 @@ alerted p 20 "the pairs before"
 [ "$DUPS" = 0 ] && ok "A goes on from its own: none of those alerted again" || bad "$DUPS of those alerted again"
 
 if [ "$fail" != 0 ]; then
-  for f in "$WORK"/b?-?.log; do echo "--- $(basename "$f")"; grep -E 'detect:|lease' "$f" | grep -v 'renewed late' | tail -10; done
+  for f in "$WORK"/b*-?.log; do echo "--- $(basename "$f")"; grep -E 'detect:|lease' "$f" | grep -v 'renewed late' | tail -10; done
   echo "FAIL"
   exit 1
 fi

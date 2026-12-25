@@ -2331,9 +2331,6 @@ pub enum Start {
     Tail,
     /// At this sequence.
     Seq(u64),
-    /// At the first message stored at this time or after it, in nanoseconds
-    /// since 1970.
-    Stored(i64),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -2964,20 +2961,23 @@ impl JetStream {
     /// The sequence after which the stream's messages were all stored later
     /// than `nanos` (nanoseconds since 1970): the last one before the first
     /// stored since, or the stream's end when none was. The server says it of
-    /// a consumer that starts at that time, made for the question under the
-    /// name `consumer` and deleted.
-    pub fn last_stored_by(&self, stream: &str, consumer: &str, nanos: i64) -> Result<u64, String> {
+    /// a consumer that starts at that time, made for the question and deleted.
+    /// It has no filter: with several, the server can move a start at a time
+    /// past what some of them hold.
+    pub fn last_stored_by(&self, stream: &str, nanos: i64) -> Result<u64, String> {
         let start = start_time(nanos.saturating_add(1));
+        // not kept: the server drops it if this process does not delete it
         let config = json!({
-            "durable_name": consumer,
-            "ack_policy": "explicit",
+            "ack_policy": "none",
             "deliver_policy": "by_start_time",
             "opt_start_time": start,
+            "inactive_threshold": Duration::from_secs(5).as_nanos() as u64,
         });
-        let _ = self.delete_consumer(stream, consumer);
         let body = json!({ "stream_name": stream, "config": config }).to_string();
-        let made = self.api(format!("CONSUMER.DURABLE.CREATE.{stream}.{consumer}"), body.into())?;
-        let _ = self.delete_consumer(stream, consumer);
+        let made = self.api(format!("CONSUMER.CREATE.{stream}"), body.into())?;
+        if let Some(name) = made["name"].as_str() {
+            let _ = self.delete_consumer(stream, name);
+        }
         made["delivered"]["stream_seq"]
             .as_u64()
             .ok_or_else(|| format!("the server does not say where a consumer that starts at {start} is"))
@@ -3289,10 +3289,6 @@ impl JetStream {
             Start::Seq(seq) => {
                 consumer["deliver_policy"] = Value::from("by_start_sequence");
                 consumer["opt_start_seq"] = Value::from(seq);
-            }
-            Start::Stored(nanos) => {
-                consumer["deliver_policy"] = Value::from("by_start_time");
-                consumer["opt_start_time"] = Value::from(start_time(nanos));
             }
         }
         match config.filters {
@@ -5969,10 +5965,10 @@ pub(crate) mod live {
         assert_eq!(said.iter().map(|d| d.number).collect::<Vec<_>>(), [1, 2, 3, 4, 5, 6]);
         for d in &said {
             assert_eq!(js.message_stored("T", d.stream_seq).unwrap(), d.stored, "seq {}", d.stream_seq);
-            assert_eq!(js.last_stored_by("T", "ask", d.stored.unwrap()).unwrap(), d.stream_seq);
+            assert_eq!(js.last_stored_by("T", d.stored.unwrap()).unwrap(), d.stream_seq);
         }
-        assert_eq!(js.last_stored_by("T", "ask", said[2].stored.unwrap() - 1).unwrap(), 2);
-        assert_eq!(js.last_stored_by("T", "ask", said[5].stored.unwrap() + 3_600_000_000_000).unwrap(), 6, "past the end: the end");
+        assert_eq!(js.last_stored_by("T", said[2].stored.unwrap() - 1).unwrap(), 2);
+        assert_eq!(js.last_stored_by("T", said[5].stored.unwrap() + 3_600_000_000_000).unwrap(), 6, "past the end: the end");
         // the next message, by its subject: of the wildcard, of the name, of none
         let next = |subject: &str, from| js.next_message("T", subject, from).unwrap().map(|m| (m.sequence, m.stored, m.payload, m.headers));
         assert_eq!(next("t.>", 3), Some((3, said[2].stored, "Mg==".into(), None)));
@@ -5988,7 +5984,7 @@ pub(crate) mod live {
         // a purge takes the messages and keeps the sequences
         assert_eq!(js.purge_stream("T").unwrap(), 5);
         assert_eq!((js.message_stored("T", 1), js.message_stored("T", 6), ends()), (Ok(None), Ok(None), (7, 6, 0)));
-        assert_eq!(js.last_stored_by("T", "ask", said[2].stored.unwrap()).unwrap(), 6, "nothing was stored since: the end");
+        assert_eq!(js.last_stored_by("T", said[2].stored.unwrap()).unwrap(), 6, "nothing was stored since: the end");
         assert_eq!(js.connections(), 1);
     }
 
