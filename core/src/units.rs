@@ -1034,7 +1034,9 @@ pub(crate) fn supervise_connector(handle: Arc<Handle>, root: PathBuf) {
                     eprintln!("[vejas] connector {}: {e}", handle.spec.name);
                     said = refused.then(|| e.clone());
                 }
-                if !refused {
+                // a run that ends while the bus is away ended for that, which
+                // the unit says as long as it lasts and no longer
+                if !refused && health::bus_away().is_none() {
                     health::attempt_failed(&handle.spec.name, &e);
                 }
                 set_state(&handle, |st| {
