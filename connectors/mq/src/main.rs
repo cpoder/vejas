@@ -91,12 +91,10 @@ fn load_config() -> Result<Config, String> {
         mode,
         qmgr: env_or("VEJAS_MQ_QMGR", ""),
         queue,
-        nats_url: env_or("NATS_URL", "127.0.0.1:4222"),
+        nats_url: vejas_connector::bus_url!(),
         subject,
         durable: env_or("VEJAS_MQ_DURABLE", "vejas_mq"),
-        wait: Duration::from_secs(
-            env("VEJAS_MQ_WAIT_SECS").and_then(|s| s.parse().ok()).unwrap_or(3),
-        ),
+        wait: Duration::from_secs(vejas_connector::environment::number("VEJAS_MQ_WAIT_SECS")),
         dedup_field: env("VEJAS_MQ_DEDUP_FIELD"),
         competing: matches!(env("VEJAS_MQ_COMPETING").as_deref(), Some("1") | Some("true")),
     })

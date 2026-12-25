@@ -93,6 +93,9 @@ pub const NUMBERS: &[Variable] = &[
     whole("OTEL_EXPORTER_OTLP_TIMEOUT", "milliseconds", 10_000, 1, DAY_SECS * 1000, Runtime),
     whole("OTEL_EXPORTER_OTLP_TRACES_TIMEOUT", "milliseconds", 10_000, 1, DAY_SECS * 1000, Runtime),
     whole("VEJAS_STOP_SECS", "seconds", 5, 1, 600, Reader),
+    // the standalone connectors
+    whole("VEJAS_AMQP_WAIT_SECS", "seconds", 3, 1, 3600, Reader),
+    whole("VEJAS_MQ_WAIT_SECS", "seconds", 3, 1, 3600, Reader),
     whole("VEJAS_AGENT_RATE", "calls a minute", 60, 1, 10_000, Reader),
     // and no more than VEJAS_HTTP_MAX_INFLIGHT
     whole("VEJAS_AGENT_INFLIGHT", "requests", 2, 1, 65_536, Reader),
@@ -105,7 +108,8 @@ pub const NUMBERS: &[Variable] = &[
     whole("VEJAS_KAFKA_DECODES", "fetches", 2, 1, 64, Reader),
 ];
 
-/// Every other variable that the runtime or the kit reads, or gives a command.
+/// Every other variable that the runtime, the kit or a standalone connector
+/// reads, or that is given to a command.
 pub const TEXTS: &[&str] = &[
     "HOSTNAME",
     "NATS_URL",
@@ -122,6 +126,19 @@ pub const TEXTS: &[&str] = &[
     "VAULT_TOKEN",
     "VEJAS_AGENT_CMD",
     "VEJAS_AGENT_TOKEN",
+    "VEJAS_AMQP_COMPETING",
+    "VEJAS_AMQP_DEDUPE_MESSAGE_ID",
+    "VEJAS_AMQP_DURABLE",
+    "VEJAS_AMQP_EXCHANGE",
+    "VEJAS_AMQP_KEY_ROUTES",
+    "VEJAS_AMQP_MODE",
+    "VEJAS_AMQP_QUEUE",
+    "VEJAS_AMQP_ROUTING_KEY",
+    "VEJAS_AMQP_SUBJECT",
+    "VEJAS_AMQP_TLS_CA",
+    "VEJAS_AMQP_TLS_SERVER_NAME",
+    "VEJAS_AMQP_UNIT",
+    "VEJAS_AMQP_URL",
     "VEJAS_API_DESCRIPTION",
     "VEJAS_API_TITLE",
     "VEJAS_API_VERSION",
@@ -135,11 +152,22 @@ pub const TEXTS: &[&str] = &[
     "VEJAS_HTTP_ADDR",
     "VEJAS_INSTANCE",
     "VEJAS_KEY",
+    "VEJAS_MQ_COMPETING",
+    "VEJAS_MQ_DEDUP_FIELD",
+    "VEJAS_MQ_DURABLE",
+    "VEJAS_MQ_LIB",
+    "VEJAS_MQ_MODE",
+    "VEJAS_MQ_PASSWORD",
+    "VEJAS_MQ_QMGR",
+    "VEJAS_MQ_QUEUE",
+    "VEJAS_MQ_SUBJECT",
+    "VEJAS_MQ_USER",
     "VEJAS_PUBLIC",
     "VEJAS_REQUIRE_APPROVAL",
     "VEJAS_ROOT",
     "VEJAS_SECRETS_FILE",
     "VEJAS_STREAM",
+    "VEJAS_SUBJECT",
     "VEJAS_SUBJECT_ROOT",
     "VEJAS_TENANT",
     "VEJAS_TIME",
@@ -347,11 +375,11 @@ mod tests {
     /// the list, and `NATS_URL` is read in one place.
     #[test]
     fn every_variable_read_is_a_number_of_the_table_or_a_text() {
-        // a stream a test names, and what a standalone connector reads
-        const NO_VARIABLE: [&str; 3] = ["VEJAS_DLQ", "VEJAS_AMQP_URL", "VEJAS_MQ_PASSWORD"];
+        // a stream a test names
+        const NO_VARIABLE: [&str; 1] = ["VEJAS_DLQ"];
         let here = Path::new(env!("CARGO_MANIFEST_DIR"));
         let mut files = Vec::new();
-        for dir in ["src", "../core/src"] {
+        for dir in ["src", "../core/src", "../connectors/amqp/src", "../connectors/mq/src"] {
             sources(&here.join(dir), &mut files);
         }
         let known = |name: &str| TEXTS.contains(&name) || NUMBERS.iter().any(|v| v.name == name);
