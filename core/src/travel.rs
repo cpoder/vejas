@@ -2,6 +2,16 @@
 
 use super::*;
 
+/// What a shown run that just ended on this thread gave, unless the runs had
+/// no room for it: a run refused so says nothing of the flow, and the call
+/// that made it ends with that error.
+pub(crate) fn unrefused(ran: Value) -> Result<Value, String> {
+    match budget::crowded() {
+        true => Err(ran["error"].as_str().unwrap_or_default().to_string()),
+        false => Ok(ran),
+    }
+}
+
 /// The supervised process name of a flow file (how the trace ring is keyed).
 pub(crate) fn flow_proc_name(path: &Path) -> String {
     let stem = path
@@ -99,8 +109,8 @@ pub(crate) fn replay_literal(
         // the key, headers and time it came with, masked as the event is
         // (ADR-0042, point 5); none for an event of the trace ring
         let envelope = entry.get("envelope").filter(|e| e.is_object()).map(|e| shadow_envelope(e, &scrub, &mut hidden));
-        let b = shadow_emits(&before, &ev, root, &pkg, envelope.as_ref(), &mut call);
-        let a = shadow_emits(&after, &ev, root, &pkg, envelope.as_ref(), &mut call);
+        let b = unrefused(shadow_emits(&before, &ev, root, &pkg, envelope.as_ref(), &mut call))?;
+        let a = unrefused(shadow_emits(&after, &ev, root, &pkg, envelope.as_ref(), &mut call))?;
         let changed = compared(&b, &a);
         match changed {
             Some(true) => changed_count += 1,
@@ -199,8 +209,8 @@ pub(crate) fn time_travel(root: &Path, file: &str, candidate_src: &str, n: usize
         }
         let (event, mut hidden) = shadow_input(message.event(), &scrub, &reads);
         let envelope = shadow_envelope(&envelope.to_value(subject), &scrub, &mut hidden);
-        let b = message.shadow(&current, &event, root, &pkg, Some(&envelope), &mut call);
-        let a = message.shadow(&candidate, &event, root, &pkg, Some(&envelope), &mut call);
+        let b = unrefused(message.shadow(&current, &event, root, &pkg, Some(&envelope), &mut call))?;
+        let a = unrefused(message.shadow(&candidate, &event, root, &pkg, Some(&envelope), &mut call))?;
         let ch = compared(&b, &a);
         match ch {
             Some(true) => changed += 1,

@@ -19,7 +19,8 @@ pub(crate) struct Canary {
     pub(crate) running: Arc<AtomicBool>,
     pub(crate) total: Arc<AtomicU64>,
     pub(crate) changed: Arc<AtomicU64>,
-    /// Events left out: a run made a call whose answer is not recorded.
+    /// Events left out: a run made a call whose answer is not recorded, or the
+    /// shared bound refused it.
     pub(crate) not_recorded: Arc<AtomicU64>,
     /// The results it keeps, oldest first.
     pub(crate) results: VecDeque<Kept>,
@@ -459,8 +460,11 @@ pub(crate) fn canary_start(root: &Path, file: &str, candidate_src: &str) -> Resu
                 // steps on each message, and no more
                 let mut call = budget::Call::default();
                 let b = message.shadow(&current, &event, &root, &pkg, Some(&envelope), &mut call);
+                let mut refused = budget::crowded();
                 let a = message.shadow(&candidate, &event, &root, &pkg, Some(&envelope), &mut call);
-                let ch = compared(&b, &a);
+                refused |= budget::crowded();
+                // a run the shared bound refused gave nothing to compare
+                let ch = if refused { None } else { compared(&b, &a) };
                 total.fetch_add(1, Ordering::SeqCst);
                 match ch {
                     Some(true) => _ = changed.fetch_add(1, Ordering::SeqCst),

@@ -985,6 +985,8 @@ impl Message {
         if self.runs_in(prog) {
             shadow_emits(prog, event, root, pkg, envelope, call)
         } else {
+            // no run: none was refused
+            budget::not_crowded();
             json!({"emits": [], "error": "not JSON: a dead letter, since this version does not read `unreadable`"})
         }
     }

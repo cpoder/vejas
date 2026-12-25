@@ -24,6 +24,15 @@ pub(crate) fn again(request: tiny_http::Request, body: String) {
     );
 }
 
+/// The answer to a shown run that gave nothing: `code` with why, and 503, to
+/// be asked again in a second, when the runs had no room for it.
+fn not_shown(request: tiny_http::Request, code: u16, why: String) {
+    if budget::crowded() {
+        return again(request, json!({"error": why}).to_string());
+    }
+    failed(request, code, why)
+}
+
 /// An answer of the runtime's own: one that says an error is masked as the
 /// trace record is.
 pub(crate) fn respond(request: tiny_http::Request, code: u16, body: String, ctype: &str) {
@@ -286,6 +295,8 @@ pub(crate) fn qparam<'a>(url: &'a str, key: &str) -> Option<String> {
 pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry, root: PathBuf) {
     #[cfg(feature = "test-faults")]
     faults::request(request.url());
+    // what this thread ran for the request before says nothing of this one
+    budget::not_crowded();
     let method = request.method().clone();
     let url = request.url().to_string();
     let path_only = url.split('?').next().unwrap_or("").to_string();
@@ -380,7 +391,6 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
                 };
                 let call = ApiCall { body, params, headers, request: given, recorded_path };
                 let incoming = request_trace(&request);
-                budget::not_crowded();
                 let (code, out) = run_api_flow(&registry, &root, &file, &flow, call, &m, incoming);
                 if code == 503 && budget::crowded() {
                     return again(request, out);
@@ -692,7 +702,7 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
             };
             match preview_json(&root, &file) {
                 Ok(json) => respond(request, 200, json, "application/json"),
-                Err(err) => failed(request, 500, err),
+                Err(err) => not_shown(request, 500, err),
             }
         }
         (tiny_http::Method::Get, "/rules") => {
@@ -808,7 +818,7 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
             let n = body["n"].as_u64().unwrap_or(20) as usize;
             match replay_literal(&root, &file, &name, &key, &body["value"], n) {
                 Ok(diff) => respond(request, 200, diff, "application/json"),
-                Err(e) => respond(request, 422, e, "text/plain"),
+                Err(e) => not_shown(request, 422, e),
             }
         }
         (tiny_http::Method::Post, "/surface/timetravel") => {
@@ -822,7 +832,7 @@ pub(crate) fn handle_request(mut request: tiny_http::Request, registry: Registry
             let n = body["n"].as_u64().unwrap_or(20) as usize;
             match time_travel(&root, &file, &candidate, n) {
                 Ok(diff) => respond(request, 200, diff, "application/json"),
-                Err(e) => respond(request, 422, e, "text/plain"),
+                Err(e) => not_shown(request, 422, e),
             }
         }
         (tiny_http::Method::Post, "/surface/canary/start") => {

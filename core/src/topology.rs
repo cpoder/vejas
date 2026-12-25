@@ -450,6 +450,8 @@ pub(crate) fn preview_json(root: &Path, file: &str) -> Result<String, String> {
             vars.remove("envelope");
             (emits, Value::Null, Value::Object(vars))
         }
+        // no room for it among the runs: there is no preview to show
+        Err(e) if budget::crowded() => return Err(e),
         Err(e) => (vec![], Value::String(e), Value::Null),
     };
     Ok(json!({
