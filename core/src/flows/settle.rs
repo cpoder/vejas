@@ -14,9 +14,6 @@ use super::*;
 pub(crate) fn settle(ran: Vec<Ran>, confirmed: &Result<bus::Answered, String>, unit: &Unit, guard: &mut MessageGuard) -> Vec<bus::Message> {
     let name = &unit.handle.spec.name;
     let mut acked = Vec::with_capacity(ran.len());
-    // whether the bucket of the runs takes a word: once it does not, the rest
-    // of a round does not wait for it
-    let mut marks = true;
     // each run's message is in hand as it is settled, for the supervisor to
     // read if it panics (`MessageGuard`), what answers for it being with the
     // round's (`MessageGuard::done`); none once they are
@@ -153,7 +150,7 @@ pub(crate) fn settle(ran: Vec<Ran>, confirmed: &Result<bus::Answered, String>, u
             continue;
         }
         let end = if run.held.is_some() { End::LeftAfterHold } else { End::Left };
-        marks = marks && unit.runs.ended(&run.msg, run.runs, end);
+        unit.runs.ended(&run.msg, run.runs, end);
         if again {
             let _ = run.msg.nak();
         }

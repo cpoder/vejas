@@ -149,6 +149,9 @@ keeps: the buckets `<stream>_LEASES`, `<stream>_OFFSETS`,
 `<stream>_DETECT_STATE`, `<stream>_VERSIONS`, `<stream>_PROPOSALS`,
 `<stream>_RUNS` and `<stream>_SEEN_…`, and the streams `<stream>_DLQ` on `<root>dlq.>`,
 `<stream>_AUDIT` on `<root>audit.>` and `<stream>_TRACES` on `<root>trace.>`.
+A NATS user with a list of permissions needs, for the runs of a flow's message,
+`$KV.<stream>_RUNS.>` and `$JS.API.*` on `KV_<stream>_RUNS`: without them
+deliveries are counted.
 A `VEJAS_` stream of records that already holds a deployment's subjects stays
 the one it uses.
 

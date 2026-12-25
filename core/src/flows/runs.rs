@@ -13,6 +13,9 @@ use bus::{KvWrite, Number};
 const MOST: i64 = MAX_DELIVERIES;
 /// The most a message waits for the bucket, before its run or after it.
 const WITHIN: Duration = Duration::from_secs(2);
+/// How long a bucket that did not answer, or refused, is not asked again: a
+/// flow stands behind each wait for it.
+const LEFT_ALONE: Duration = Duration::from_secs(30);
 /// How long a mark stays when nothing removes it.
 const KEPT: Duration = Duration::from_secs(7 * 24 * 3600);
 
@@ -80,6 +83,41 @@ fn delivered(msg: &bus::Message) -> i64 {
     msg.delivery().map_or(1, |d| d.delivered)
 }
 
+/// Since when the bucket has not answered: said once, and once it answers
+/// again. Shared with the thread that hears of a mark nobody waits for.
+#[derive(Clone, Default)]
+struct Answers(Arc<Mutex<Option<Instant>>>);
+
+impl Answers {
+    fn since(&self) -> std::sync::MutexGuard<'_, Option<Instant>> {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Whether the bucket is asked at `now`.
+    fn asked(&self, now: Instant) -> bool {
+        self.since().is_none_or(|since| now.saturating_duration_since(since) >= LEFT_ALONE)
+    }
+
+    /// What it answered at `now`, or none.
+    fn heard<T>(&self, now: Instant, word: Result<T, String>) -> Option<T> {
+        let mut since = self.since();
+        match word {
+            Ok(word) => {
+                if since.take().is_some() {
+                    eprintln!("[vejas] the runs of a message are counted again");
+                }
+                Some(word)
+            }
+            Err(e) => {
+                if since.replace(now).is_none() {
+                    eprintln!("[vejas] the runs of a message are not counted: {e}; deliveries are counted meanwhile");
+                }
+                None
+            }
+        }
+    }
+}
+
 /// The marks of what one flow reads, in the deployment's bucket.
 pub(crate) struct Runs<'a> {
     js: &'a bus::JetStream,
@@ -87,6 +125,7 @@ pub(crate) struct Runs<'a> {
     bucket: bus::KvConfig,
     /// The bucket, once a mark was asked for.
     kept: RefCell<Option<bus::Kv>>,
+    answers: Answers,
     /// The message whose letter the queue refused last, and how many times.
     refused: Cell<(u64, u32)>,
 }
@@ -116,17 +155,20 @@ impl<'a> Runs<'a> {
             max_age: KEPT,
             ..Default::default()
         };
-        Runs { js, durable, bucket, kept: RefCell::default(), refused: Cell::default() }
+        Runs { js, durable, bucket, kept: RefCell::default(), answers: Answers::default(), refused: Cell::default() }
     }
 
     fn key_of(&self, msg: &bus::Message) -> Option<String> {
         msg.delivery().map(|d| key(self.durable, d.stream_seq, d.stored))
     }
 
-    /// The bucket's word on the number of a key, or none, which is said.
+    /// The bucket's word on the number of a key, or none ([`Answers`]).
     fn number(&self, key: &str, change: Number) -> Option<u64> {
+        if !self.answers.asked(Instant::now()) {
+            return None;
+        }
         let held = self.js.number(&mut self.kept.borrow_mut(), &self.bucket, key, change, WITHIN);
-        held.map_err(|e| eprintln!("[vejas] the runs of a message are not counted: {e}")).ok()
+        self.answers.heard(Instant::now(), held)
     }
 
     /// Before the run of a message, at its delivery `delivered`, which the
@@ -138,36 +180,36 @@ impl<'a> Runs<'a> {
         })
     }
 
-    /// Once its delivery ended: false when the bucket did not take the word.
-    /// Nothing waits for a mark that goes, nor for that of a first run that
+    /// Once its delivery ended. Nothing waits for a mark that goes, nor for that of a first run that
     /// failed, once the bucket is open: the message comes back after its ack
     /// wait or its service's delay, and a flow that fails on every message
     /// keeps its pace. The other marks are written before the bus has the
     /// message back.
-    pub(crate) fn ended(&self, msg: &bus::Message, runs: i64, end: End) -> bool {
+    pub(crate) fn ended(&self, msg: &bus::Message, runs: i64, end: End) {
         let mark = after(delivered(msg), runs, end);
-        let Some(key) = (mark != Mark::Same).then(|| self.key_of(msg)).flatten() else { return true };
+        let Some(key) = (mark != Mark::Same).then(|| self.key_of(msg)).flatten() else { return };
         let first = delivered(msg) < 2;
         match (mark, self.kept.borrow().as_ref()) {
             (Mark::Says(runs), Some(kv)) if first => {
-                kv.send(runs.to_string().as_bytes(), KvWrite::Put(key), |written, _| {
-                    if let Err(e) = written {
-                        eprintln!("[vejas] the runs of a message are not counted: {e}");
-                    }
-                });
-                return true;
+                if self.answers.asked(Instant::now()) {
+                    let answers = self.answers.clone();
+                    kv.send(runs.to_string().as_bytes(), KvWrite::Put(key), move |written, _| {
+                        answers.heard(Instant::now(), written);
+                    });
+                }
+                return;
             }
             // a mark that stays ends with its age
             (Mark::Gone, kept) => {
                 if let Some(kv) = kept {
                     kv.send(b"", KvWrite::Delete(key), |_, _| {});
                 }
-                return true;
+                return;
             }
             _ => {}
         }
-        let Mark::Says(runs) = mark else { return true };
-        self.number(&key, Number::Set(runs.max(0) as u64)).is_some()
+        let Mark::Says(runs) = mark else { return };
+        self.number(&key, Number::Set(runs.max(0) as u64));
     }
 
     /// The marks of messages that were acked go. Only a message that ran
@@ -232,6 +274,17 @@ mod tests {
         assert_eq!(next(2, || Some(9)), Unended(9));
         // a first delivery asks nothing
         assert_eq!(next(1, || panic!("asked")), Run(1));
+    }
+
+    #[test]
+    fn a_bucket_that_did_not_answer_is_left_alone_for_a_while() {
+        let (answers, at) = (Answers::default(), Instant::now());
+        assert!(answers.asked(at));
+        assert_eq!(answers.heard::<u64>(at, Err("no answer".into())), None);
+        assert!(!answers.asked(at + LEFT_ALONE - Duration::from_millis(1)));
+        assert!(answers.asked(at + LEFT_ALONE));
+        assert_eq!(answers.heard(at + LEFT_ALONE, Ok(3)), Some(3));
+        assert!(answers.asked(at + LEFT_ALONE));
     }
 
     #[test]

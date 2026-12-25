@@ -509,9 +509,12 @@ the demo, of the book and of the e2e suites give the results they gave.
   `ATTEMPTS`, the delivery a `catch` waits for, the fifth that makes a dead
   letter and the letter's `attempts` go by runs. A message held for a system
   that is down counts no run for its hold. A message that passes at its first
-  delivery costs no read and no write. A bus user with limited permissions
-  needs the bucket `<stream>_RUNS`; without it, or while it does not answer
-  (2 s at most for a message), deliveries are counted.
+  delivery costs no read and no write.
+- **Breaking, for a NATS user with a list of permissions**: the runs of a
+  flow's message are in the bucket `<stream>_RUNS`. The user needs
+  `$KV.<stream>_RUNS.>` and `$JS.API.*` on `KV_<stream>_RUNS`. Without them
+  deliveries are counted, as 0.8.0 does. The same holds while the bucket does
+  not answer: it is then left alone for 30 s, which the log says once.
 - **The stream that the runtime makes drops copies for longer**: its duplicate
   window is six ack waits, two minutes at least, three with the default 30 s,
   so that a run repeated up to the fifth stores its emits once. A stream that
