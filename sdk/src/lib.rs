@@ -46,6 +46,7 @@ pub mod clock;
 pub mod dlq;
 pub mod durable;
 pub mod envelope;
+pub mod environment;
 pub mod hold;
 pub mod lease;
 pub mod names;

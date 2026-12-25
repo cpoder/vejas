@@ -38,6 +38,7 @@ use crate::vjs::{Step, Steps, What};
 use aho_corasick::AhoCorasick;
 use serde::de::{self, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::{json, Value};
+use vejas_connector::environment;
 use vejas_connector::names::{self, Record};
 use vejas_connector::Envelope;
 use std::borrow::Cow;
@@ -172,10 +173,6 @@ const READ_MAX: usize = 10_000;
 pub const SEARCH_WINDOW: u64 = 50_000;
 pub(crate) const MASKED: &str = "<masked>";
 pub(crate) const TAKEN_OUT: &str = "<secret>";
-
-const DEFAULT_MAX_HOPS: i64 = 100_000;
-const DEFAULT_MAX_BYTES: i64 = 256 * 1024 * 1024;
-const DEFAULT_MAX_AGE_SECS: i64 = 7 * 24 * 3600;
 
 static TX: OnceLock<Option<SyncSender<(Span, Extras)>>> = OnceLock::new();
 static PAYLOADS: AtomicBool = AtomicBool::new(true);
@@ -365,21 +362,12 @@ fn config(get: impl Fn(&str) -> Option<String>) -> Option<Config> {
     if !switch("VEJAS_TRACES", get("VEJAS_TRACES")) {
         return None;
     }
-    let number = |name: &str, default: i64| match get(name) {
-        None => default,
-        Some(v) => match v.trim().parse::<i64>() {
-            Ok(n) if n > 0 => n,
-            _ => {
-                eprintln!("[vejas] {name}={v:?} is not a positive number; {default}");
-                default
-            }
-        },
-    };
+    let number = |name: &str| environment::number_of(name, get(name).as_deref());
     Some(Config {
         payloads: switch("VEJAS_TRACES_PAYLOADS", get("VEJAS_TRACES_PAYLOADS")),
-        max_hops: number("VEJAS_TRACES_MAX_HOPS", DEFAULT_MAX_HOPS),
-        max_bytes: number("VEJAS_TRACES_MAX_BYTES", DEFAULT_MAX_BYTES),
-        max_age: Duration::from_secs(number("VEJAS_TRACES_MAX_AGE_SECS", DEFAULT_MAX_AGE_SECS) as u64),
+        max_hops: number("VEJAS_TRACES_MAX_HOPS") as i64,
+        max_bytes: number("VEJAS_TRACES_MAX_BYTES") as i64,
+        max_age: Duration::from_secs(number("VEJAS_TRACES_MAX_AGE_SECS")),
     })
 }
 
@@ -4262,7 +4250,7 @@ mod tests {
         assert!(!c.payloads);
         assert_eq!(c.max_hops, 5000);
         // not a positive number: the default stands
-        assert_eq!(c.max_bytes, DEFAULT_MAX_BYTES);
+        assert_eq!(c.max_bytes, 256 << 20);
         assert_eq!(c.max_age, Duration::from_secs(3600));
         // a value that is neither on nor off leaves it on
         assert!(config(env(&[("VEJAS_TRACES", "maybe")])).is_some());

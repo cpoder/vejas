@@ -178,7 +178,7 @@ fn log_line(line: &str) -> String {
 /// Wait, `most` at the longest, for the watch to have the versions' bucket.
 /// With no bus there is none to wait for.
 fn versions_read(most: Duration) {
-    let url = env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into());
+    let url = vejas_connector::bus_url!();
     let until = Instant::now() + most;
     while bus::connect(&url).is_ok() && !versions::is_filled() && Instant::now() < until {
         thread::sleep(Duration::from_millis(5));
@@ -278,6 +278,12 @@ fn main() {
         eprintln!("[vejas] {e}. Refusing to start.");
         std::process::exit(1);
     }
+    // every other number of the environment, within its bounds (the table of
+    // the kit)
+    if let Err(why) = vejas_connector::environment::check_runtime() {
+        eprintln!("[vejas] {why}");
+        std::process::exit(1);
+    }
     if require_approval() {
         eprintln!(
             "[vejas] governed-change mode — direct mutations refused; agents submit \
@@ -306,7 +312,7 @@ fn main() {
         let root = root.clone();
         record::declare_subjects(move || declared_subjects(&root));
     }
-    record::init(&env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into()));
+    record::init(&vejas_connector::bus_url!());
 
     // Clustering (ADR-0020): singleton sources take a KV lease so exactly one
     // instance runs them; announce this instance's identity for the operator.

@@ -169,12 +169,7 @@ fn flag_value(name: &str, value: &str) -> Result<bool, String> {
 /// The TTL a new bucket gets as its `max_age`: `VEJAS_LEASE_TTL_SECS`, 10 s
 /// by default, which matches the real pollers' `INTERVAL_SECS ≥ 60`.
 fn ttl() -> Duration {
-    let secs = std::env::var("VEJAS_LEASE_TTL_SECS")
-        .ok()
-        .and_then(|s| s.parse::<u64>().ok())
-        .filter(|&s| s > 0)
-        .unwrap_or(10);
-    Duration::from_secs(secs)
+    Duration::from_secs(crate::environment::number("VEJAS_LEASE_TTL_SECS"))
 }
 
 /// The key of a standalone connector's source (ADR-0023, ADR-0026): its

@@ -19,7 +19,7 @@ directory is a complete system.
 | `VEJAS_RUN_SECS` | `300` | The time a live run has, a whole number of seconds: of a flow on the bus, and of an `api` route, which has 60 at most. Past it, the run is not cut: its next `invoke`, `seen`, `remember` or `secret` calls nothing and the run fails there, as a failure that a later try may change. A call that is out is not cut: the service's `TIMEOUT_MS` bounds it. |
 | `VEJAS_RUNS_MAX_BYTES` | `1073741824` (1 GiB) | What the runs of the process may hold together, in bytes, counted a MiB at a time for each run that holds one or more; `vejas_runs_held_bytes` gives it. Past it, the run that asks for more stops: an `api` route, a shown run or a tool answers 503 with `Retry-After: 1`; a flow's message comes back a second later, then less and less often, 30 s apart at most, with no try counted, and the calls that the run had made are made again; a release waits for room. A run that holds more than this by itself fails as one past its budget. |
 | `VEJAS_EVENTS_MAX_BYTES` | `33554432` (32 MiB) | What the rings of recent events (`GET /events`) hold in all, in bytes. A unit holds 50 events and an eighth of this at most; past the total, the unit that holds the most loses its oldest. An event of more than 256 KiB (less under a setting below 8 MiB) is not kept: its entry shows its beginning, and a replay or a golden case reads it on the stream. |
-| `VEJAS_STATUS_SECS` | `10` | Status heartbeat cadence. |
+| `VEJAS_STATUS_SECS` | `60` | Status heartbeat cadence, 5 s at the closest. |
 | `VEJAS_TENANT` | *(unset)* | Tenant label for provisioned packages. |
 | `VEJAS_BUNDLE` | *(unset)* | Bundle path for provisioning (`vejas_provision`). |
 | `VEJAS_AGENT_CMD` | *(unset)* | Command the panel uses for its agent-assist box. |
@@ -38,6 +38,63 @@ directory is a complete system.
 | `VEJAS_EMIT_IDS` | `on` | `off`: the emits of bus flows, and the alerts that a message or silence raises in a detect unit, carry no id (`Nats-Msg-Id`, ADR-0043), and a redelivery or a restart stores them again. On, the server holds each id for the stream's duplicate window: about 250 to 300 bytes an id (measured: 100 000 ids of 60 characters, 25 MB of the server's memory), so 3 minutes of 1 000 emits a second are some 50 MB. The stream that the runtime makes has a window of six times `VEJAS_ACK_WAIT_SECS`, two minutes at least (3 minutes with the default 30 s). A stream that exists keeps its own, 2 minutes when it was made with no other: `nats stream edit VEJAS --dupe-window=3m` raises it, and the runtime keeps that setting. Keep the window at least six times the ack wait, as a message that runs five times does so over more than four of them, and longer than a restart takes: a message that runs again after the window has passed stores its emits again. An outage longer than the window, of the runtime or of the bus, replays without dedupe. |
 | `VEJAS_KAFKA_DECODE_BYTES` | `33554432` | The most one fetch of `kafka-in` takes once decoded: a power of two, 1 MiB or more. A batch past it is a dead letter. The runtime refuses to start on any other value. |
 | `VEJAS_KAFKA_DECODES` | `2` | Fetches of `kafka-in` that decode at once in the instance, from 1 to 64. The runtime refuses to start on any other value. |
+
+## Numbers and their bounds
+
+A variable that is a number takes it within these bounds. No value, or an
+empty one, is the value unless set. Any other one ends the runtime at its
+start, before anything runs, with the variable's name and what it takes; the
+MQ and AMQP bridges do the same for those they read (`VEJAS_ACK_WAIT_SECS`,
+`VEJAS_DLQ_EVENT_SECS`, `VEJAS_LEASE_TTL_SECS`, `VEJAS_STREAM_MAX_AGE_SECS`,
+`OTEL_TRACES_SAMPLER_ARG`). `VEJAS_AGENT_INFLIGHT` is also at most
+`VEJAS_HTTP_MAX_INFLIGHT`, and `VEJAS_KAFKA_DECODE_BYTES` a power of two. A
+`VEJAS_ACK_WAIT_SECS` under 1 is taken as 1, and a `VEJAS_STATUS_SECS` under 5
+as 5.
+
+A variable that begins with `VEJAS_` and is within two letters of a name the
+runtime reads is named once on the log at the start, with the name it may stand
+for. It stops nothing.
+
+| Variable | Takes | Unless set |
+|---|---|---|
+| `VEJAS_ACK_WAIT_SECS` | a number of seconds from 0.1 to 86400 | 30 |
+| `VEJAS_DLQ_EVENT_SECS` | a whole number of seconds from 0 to 31536000 | 60 |
+| `VEJAS_LEASE_TTL_SECS` | a whole number of seconds from 1 to 31536000 | 10 |
+| `VEJAS_STREAM_MAX_AGE_SECS` | a whole number of seconds from 0 to 3153600000 | for ever |
+| `OTEL_TRACES_SAMPLER_ARG` | a fraction from 0 to 1 | 1 |
+| `VEJAS_STATUS_SECS` | a whole number of seconds from 1 to 31536000 | 60 |
+| `VEJAS_SNAPSHOT_SECS` | a whole number of seconds from 1 to 31536000 | 5 |
+| `VEJAS_SNAPSHOT_ACKS` | a whole number of messages, 1 or more | 10000 |
+| `VEJAS_IDLE_CLOSE_SECS` | a whole number of seconds from 0 to 31536000 | 60 |
+| `VEJAS_DETECT_MAX_RUNS` | a whole number of runs, 1 or more | 10000 |
+| `VEJAS_RUN_SECS` | a whole number of seconds from 1 to 31536000 | 300 |
+| `VEJAS_RUNS_MAX_BYTES` | a whole number of bytes, 1 or more | 1073741824 |
+| `VEJAS_EVENTS_MAX_BYTES` | a whole number of bytes, 1 or more | 33554432 |
+| `VEJAS_HTTP_MAX_INFLIGHT` | a whole number of requests from 1 to 65536 | 256 |
+| `VEJAS_HTTP_MAX_BODY_BYTES` | a whole number of bytes from 1 to 1073741824 | 8388608 |
+| `VEJAS_HTTP_TIMEOUT_SECS` | a whole number of seconds from 1 to 86400 | 30 |
+| `VEJAS_HTTP_HEAD_TIMEOUT_SECS` | a whole number of seconds from 1 to 86400 | 10 |
+| `VEJAS_HTTP_IDLE_TIMEOUT_SECS` | a whole number of seconds from 1 to 86400 | 15 |
+| `VEJAS_HTTP_BODY_PAUSE_SECS` | a whole number of seconds from 1 to 86400 | 10 |
+| `VEJAS_HTTP_MAX_CONNECTIONS` | a whole number of connections from 1 to 65536 | 512 |
+| `VEJAS_HTTP_MAX_CONNECTIONS_PER_ADDRESS` | a whole number of connections from 0 to 65536 | half of the connections |
+| `VEJAS_TRACES_MAX_HOPS` | a whole number of hops, 1 or more | 100000 |
+| `VEJAS_TRACES_MAX_BYTES` | a whole number of bytes, 1 or more | 268435456 |
+| `VEJAS_TRACES_MAX_AGE_SECS` | a whole number of seconds from 1 to 3153600000 | 604800 |
+| `OTEL_BSP_SCHEDULE_DELAY` | a whole number of milliseconds from 0 to 86400000 | 1000 |
+| `OTEL_BSP_MAX_QUEUE_SIZE` | a whole number of spans from 1 to 1048576 | 4096 |
+| `OTEL_BSP_MAX_EXPORT_BATCH_SIZE` | a whole number of spans from 1 to 1048576 | 512 |
+| `OTEL_EXPORTER_OTLP_TIMEOUT` | a whole number of milliseconds from 1 to 86400000 | 10000 |
+| `OTEL_EXPORTER_OTLP_TRACES_TIMEOUT` | a whole number of milliseconds from 1 to 86400000 | 10000 |
+| `VEJAS_STOP_SECS` | a whole number of seconds from 1 to 600 | 5 |
+| `VEJAS_AGENT_RATE` | a whole number of calls a minute from 1 to 10000 | 60 |
+| `VEJAS_AGENT_INFLIGHT` | a whole number of requests from 1 to 65536 | 2 |
+| `VEJAS_CANARIES` | a whole number of canaries from 1 to 64 | 2 |
+| `VEJAS_PROPOSALS_PENDING_MAX` | a whole number of proposals from 1 to 10000 | 20 |
+| `VEJAS_PROPOSALS_MAX_AGE_SECS` | a whole number of seconds from 10 to 315360000 | 604800 |
+| `VEJAS_PROPOSALS_MAX_BYTES` | a whole number of bytes, 1 or more | 134217728 |
+| `VEJAS_KAFKA_DECODE_BYTES` | a whole number of bytes, 1048576 or more | 33554432 |
+| `VEJAS_KAFKA_DECODES` | a whole number of fetches from 1 to 64 | 2 |
 
 ## Secrets (ADR-0008)
 

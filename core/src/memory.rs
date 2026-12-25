@@ -248,7 +248,7 @@ impl crate::vjs::Memory for Bucket {
 pub fn of_api(unit: &str) -> Result<Arc<Bucket>, String> {
     static BUCKETS: OnceLock<Mutex<HashMap<String, Arc<Bucket>>>> = OnceLock::new();
     // the shared connection, which says at once when the bus is down
-    let url = std::env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into());
+    let url = vejas_connector::bus_url!();
     let bus = bus::connect(&url).map_err(|e| format!("NATS unreachable: {e}"))?;
     let mut buckets = BUCKETS.get_or_init(Default::default).lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     Ok(buckets.entry(unit.to_string()).or_insert_with(|| Bucket::of(&bus.jetstream(), unit)).clone())

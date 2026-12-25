@@ -296,7 +296,7 @@ pub(crate) fn submit_proposal(
     // the approval would be refused (`decide_proposal`): say so now, before a
     // human reads the proposal
     proposal_refusal(root, kind, &payload, clustered)?;
-    let url = env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into());
+    let url = vejas_connector::bus_url!();
     let js = bus::connect(&url).map_err(|e| format!("NATS unreachable: {e}"))?.jetstream();
     // what approving writes, against what it replaces: the change a person
     // reads before approving it, refused when it is too big to read
@@ -318,7 +318,7 @@ pub(crate) fn submit_proposal(
 /// of its kind, so that the queue never shows as approvable what approving
 /// would refuse (`reconcile`).
 pub(crate) fn reconcile_and_list(root: &Path) -> Result<Vec<Value>, String> {
-    let url = env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into());
+    let url = vejas_connector::bus_url!();
     let js = bus::connect(&url).map_err(|e| format!("NATS unreachable: {e}"))?.jetstream();
     let store = proposals::open_store(&js).ok_or("proposal store unavailable")?;
     let bounds = proposals::bounds();
@@ -396,7 +396,7 @@ pub(crate) fn reconcile(
 /// looks: the compare-and-set lets one move a record, and audit it, once.
 pub(crate) fn proposal_queue(root: &Path) {
     let bounds = proposals::bounds();
-    let url = env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into());
+    let url = vejas_connector::bus_url!();
     let mut bounded = false;
     let mut said = None;
     while RUNNING.load(Ordering::SeqCst) {
@@ -784,7 +784,7 @@ pub(crate) fn decide_proposal(
     decided_by: &str,
     shown: Option<&str>,
 ) -> Result<Value, Refused> {
-    let url = env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into());
+    let url = vejas_connector::bus_url!();
     let js = bus::connect(&url).map_err(|e| format!("NATS unreachable: {e}"))?.jetstream();
     let store = proposals::open_store(&js).ok_or("proposal store unavailable")?;
     let first = proposals::read(&store, id)?.ok_or("proposal not found")?;

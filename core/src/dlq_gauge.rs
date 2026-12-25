@@ -120,7 +120,7 @@ fn say(js: &bus::JetStream, stream: &str, fill: &bus::Fill, event: Event) {
 
 /// The thread: a look at once, then every 30 s.
 pub(crate) fn watch_dead_letter_queue() {
-    let url = env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into());
+    let url = vejas_connector::bus_url!();
     let mut looks = Looks::default();
     let mut js = None;
     while RUNNING.load(Ordering::SeqCst) {

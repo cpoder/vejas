@@ -262,9 +262,10 @@ once on the log.
 A manifest's settings are its names in capitals. Each driver reads the ones of
 its table, and a name in capitals that the file itself reads (`TENANT = "acme"`
 then `URL = f"https://{TENANT}.example.com"`, or a `{TENANT}` of a
-`HEALTH_URL`) is the file's own. A unit whose manifest sets anything else, or
-gives a setting a value of another kind or out of its bounds, does not start:
-it reads `failed`, with the reason in `last_error`.
+`HEALTH_URL`) is the file's own. A unit whose manifest sets anything else,
+writes a setting in small letters, or gives one a value of another kind or out
+of its bounds, does not start: it reads `failed`, with the reason in
+`last_error`. A needed setting that is null is absent.
 
 ```
 INTERVAL_SEC is no setting of http-poll; did you mean INTERVAL_SECS?

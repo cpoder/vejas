@@ -223,7 +223,7 @@ fn unchanged() -> Value {
 fn flow_runs_version(root: &Path, file: &str) -> bool {
     let Some(path) = flow_file(root, file) else { return false };
     let (Some(rel), Ok(src)) = (unit_rel(root, &path), fs::read_to_string(&path)) else { return false };
-    let url = env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into());
+    let url = vejas_connector::bus_url!();
     let store = bus::connect(&url)
         .map_err(|e| e.to_string())
         .and_then(|bus| versions::open_store(&bus.jetstream()));
@@ -248,7 +248,7 @@ fn promote_version(
     let rel = unit_rel(root, &path).ok_or("path not allowed")?;
     let baseline = fs::read_to_string(&path).map_err(|e| e.to_string())?;
     let unit = flow_proc_name(root, &path);
-    let url = env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into());
+    let url = vejas_connector::bus_url!();
     let unwritten = |why: String| Refused(503, format!("the promote wrote nothing: {why}"));
     let js = bus::connect(&url).map_err(|e| unwritten(format!("NATS unreachable: {e}")))?.jetstream();
     let store = versions::open_store(&js).map_err(unwritten)?;
@@ -442,7 +442,7 @@ pub(crate) fn record_promote(root: &Path, promote: &Promote, kind: Option<&str>)
     let Some(path) = guard_path(root, promote.file) else { return };
     let unit = flow_proc_name(root, &path);
     let name = promote.name;
-    let url = env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into());
+    let url = vejas_connector::bus_url!();
     let Ok(bus) = bus::connect(&url) else {
         eprintln!(
             "[vejas] audit: NATS unreachable — live promote of {name} not recorded \
@@ -482,7 +482,7 @@ pub(crate) fn rollback_literal(
     // one rollback or approval of a file at a time on this instance
     let lock = decision_lock(root, file);
     let _held = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let url = env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into());
+    let url = vejas_connector::bus_url!();
     let unwritten = |why: String| Refused(503, format!("the rollback wrote nothing: {why}"));
     let js = bus::connect(&url).map_err(|e| unwritten(format!("NATS unreachable: {e}")))?.jetstream();
     let on_file = fs::read_to_string(&path).map_err(|e| e.to_string())?;

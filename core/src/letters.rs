@@ -9,7 +9,7 @@ use vejas_connector::names::{self, Record};
 // ───────────────────────── dead-letter queue (ADR-0015) ─────────────────────────
 /// Is there a dead-letter stream yet? Asked without making one.
 pub(crate) fn dlq_exists() -> bool {
-    let url = env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into());
+    let url = vejas_connector::bus_url!();
     bus::connect(&url)
         .map(|nc| nc.jetstream())
         .and_then(|js| js.stream_state_if_any(names::stream_of(&js, Record::Letters)?))
@@ -18,7 +18,7 @@ pub(crate) fn dlq_exists() -> bool {
 
 /// A connection, and the name of the stream the letters are in.
 pub(crate) fn dlq_js() -> Result<(bus::JetStream, &'static str), String> {
-    let url = env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into());
+    let url = vejas_connector::bus_url!();
     let js = bus::connect(&url)?.jetstream();
     let stream = connectors::ensure_dlq_stream(&js)?;
     Ok((js, stream))
@@ -28,7 +28,7 @@ pub(crate) fn dlq_js() -> Result<(bus::JetStream, &'static str), String> {
 /// operator's or an agent's question, a few requests. Writing it has a
 /// connection of its own (record.rs).
 pub(crate) fn record_js() -> Result<bus::JetStream, String> {
-    let url = env::var("NATS_URL").unwrap_or_else(|_| "nats://127.0.0.1:4222".into());
+    let url = vejas_connector::bus_url!();
     Ok(bus::connect(&url)?.jetstream())
 }
 

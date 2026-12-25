@@ -453,6 +453,11 @@ fn main() {
         eprintln!("[vejas-mq] {why}");
         std::process::exit(2);
     }
+    // the numbers that the kit reads, within their bounds
+    if let Err(why) = vejas_connector::environment::check() {
+        eprintln!("[vejas-mq] {why}");
+        std::process::exit(2);
+    }
     let cfg = match load_config() {
         Ok(c) => c,
         Err(e) => {
