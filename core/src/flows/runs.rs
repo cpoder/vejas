@@ -4,7 +4,7 @@
 //! before its run, in a bucket of the deployment's: how many runs of it began.
 //! A message that passes at its first delivery costs no read and no write.
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 
 use super::*;
 use bus::{KvWrite, Number};
@@ -126,8 +126,6 @@ pub(crate) struct Runs<'a> {
     /// The bucket, once a mark was asked for.
     kept: RefCell<Option<bus::Kv>>,
     answers: Answers,
-    /// The message whose letter the queue refused last, and how many times.
-    refused: Cell<(u64, u32)>,
 }
 
 /// The key of a message read through `consumer`: the consumer, the message's
@@ -155,7 +153,7 @@ impl<'a> Runs<'a> {
             max_age: KEPT,
             ..Default::default()
         };
-        Runs { js, bucket, kept: RefCell::default(), answers: Answers::default(), refused: Cell::default() }
+        Runs { js, bucket, kept: RefCell::default(), answers: Answers::default() }
     }
 
     /// The consumer is the one that gave the message: a flow may read through
@@ -223,14 +221,12 @@ impl<'a> Runs<'a> {
         }
     }
 
-    /// How many times the queue refused the letter of the message at `seq`.
-    pub(crate) fn refusals(&self, seq: u64) -> u32 {
-        let (of, times) = self.refused.get();
-        if of == seq { times } else { 0 }
-    }
-
-    pub(crate) fn refused(&self, seq: u64) {
-        self.refused.set((seq, self.refusals(seq).saturating_add(1)));
+    /// The mark of a message whose letter waited goes, at whatever delivery
+    /// it was written.
+    pub(crate) fn gone(&self, msg: &bus::Message) {
+        if let (Some(kv), Some(key)) = (self.kept.borrow().as_ref(), self.key_of(msg)) {
+            kv.send(b"", KvWrite::Delete(key), |_, _| {});
+        }
     }
 }
 

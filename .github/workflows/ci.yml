@@ -247,6 +247,8 @@ jobs:
         run: VEJAS_BIN=core/target/debug/vejas-runtime e2e/detect-poison.sh
       - name: A message a flow fails on twice is a dead letter, and the flow goes on (ADR-0015, Amendment E)
         run: VEJAS_BIN=core/target/debug/vejas-runtime e2e/flow-poison.sh
+      - name: A flow keeps the letters that the dead letter queue refuses, and goes on (ADR-0015)
+        run: VEJAS_BIN=core/target/debug/vejas-runtime e2e/letters-owed.sh
       - name: A request that fails is answered 500, counted and said once, and gives back what it held
         run: VEJAS_BIN=core/target/debug/vejas-runtime e2e/http-contained.sh
 
