@@ -710,7 +710,7 @@ pub fn render(gauges: &[Gauge]) -> String {
         "vejas_spans_exported_total {}\n",
         SPANS_EXPORTED.load(Ordering::Relaxed)
     ));
-    out.push_str("# HELP vejas_spans_dropped_total Spans lost before the collector had them: the export queue was full, or the export failed after its retries.\n");
+    out.push_str("# HELP vejas_spans_dropped_total Spans lost before the collector had them: the export queue was full, one could not be written, or the export failed after its retries.\n");
     out.push_str("# TYPE vejas_spans_dropped_total counter\n");
     out.push_str(&format!(
         "vejas_spans_dropped_total{{reason=\"queue_full\"}} {}\n",
@@ -720,14 +720,19 @@ pub fn render(gauges: &[Gauge]) -> String {
         "vejas_spans_dropped_total{{reason=\"export_failed\"}} {}\n",
         SPANS_DROPPED_EXPORT.load(Ordering::Relaxed)
     ));
-    let (kept, queue_full, publish_failed) = crate::record::counters();
+    out.push_str(&format!(
+        "vejas_spans_dropped_total{{reason=\"render_failed\"}} {}\n",
+        SPANS_DROPPED_RENDER.load(Ordering::Relaxed)
+    ));
+    let (kept, queue_full, publish_failed, render_failed) = crate::record::counters();
     out.push_str("# HELP vejas_trace_records_total Hop records the trace record's stream acknowledged (ADR-0034).\n");
     out.push_str("# TYPE vejas_trace_records_total counter\n");
     out.push_str(&format!("vejas_trace_records_total {kept}\n"));
-    out.push_str("# HELP vejas_trace_records_dropped_total Hop records lost: the record's queue was full (by count or by bytes), or the stream did not take them.\n");
+    out.push_str("# HELP vejas_trace_records_dropped_total Hop records lost: the record's queue was full (by count or by bytes), one could not be written, or the stream did not take them.\n");
     out.push_str("# TYPE vejas_trace_records_dropped_total counter\n");
     out.push_str(&format!("vejas_trace_records_dropped_total{{reason=\"queue_full\"}} {queue_full}\n"));
     out.push_str(&format!("vejas_trace_records_dropped_total{{reason=\"publish_failed\"}} {publish_failed}\n"));
+    out.push_str(&format!("vejas_trace_records_dropped_total{{reason=\"render_failed\"}} {render_failed}\n"));
 
     out.push_str("# HELP vejas_event_duration_seconds In-process per-event processing time.\n");
     out.push_str("# TYPE vejas_event_duration_seconds histogram\n");
@@ -1026,6 +1031,18 @@ pub fn otlp_init() {
     });
 }
 
+static SPANS_DROPPED_RENDER: AtomicU64 = AtomicU64::new(0);
+
+/// What `render` gives for one hop, on a thread that writes all of them: a
+/// panic there loses that hop alone, counted in `lost`.
+pub(crate) fn rendered<T>(lost: &AtomicU64, render: impl FnOnce() -> T) -> Option<T> {
+    let written = std::panic::catch_unwind(std::panic::AssertUnwindSafe(render));
+    if written.is_err() {
+        lost.fetch_add(1, Ordering::Relaxed);
+    }
+    written.ok()
+}
+
 /// How often the exporter looks at its queue while spans are pending. At
 /// 25 ms a 4096-span queue holds 160 000 spans a second.
 const EXPORT_TICK: Duration = Duration::from_millis(25);
@@ -1060,8 +1077,9 @@ fn ship(
     masks: &mut crate::record::Exported,
 ) {
     masks.refresh();
+    let lost = SPANS_DROPPED_RENDER.load(Ordering::Relaxed);
     let body = otlp_payload(&config.resource, batch, masks);
-    let n = batch.len() as u64;
+    let n = batch.len() as u64 - (SPANS_DROPPED_RENDER.load(Ordering::Relaxed) - lost);
     batch.clear();
     let failure = match export(agent, config, &body) {
         Ok(0) => {
@@ -1203,47 +1221,55 @@ pub(crate) fn otlp_payload(resource: &[(String, String)], spans: &[Span], masks:
     out.push_str(r#"]},"scopeSpans":[{"scope":{"name":"vejas.runtime","version":"#);
     json_string(&mut out, env!("CARGO_PKG_VERSION"));
     out.push_str(r#"},"spans":["#);
-    for (i, s) in spans.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        let _ = write!(out, r#"{{"traceId":"{:032x}","spanId":"{:016x}""#, s.trace_id, s.span_id);
-        if let Some(parent) = s.parent {
-            let _ = write!(out, r#","parentSpanId":"{parent:016x}""#);
-        }
-        out.push_str(r#","name":"#);
-        json_string(&mut out, &s.name);
-        let _ = write!(
-            out,
-            r#","kind":{},"startTimeUnixNano":"{}","endTimeUnixNano":"{}","attributes":["#,
-            s.kind as u8,
-            s.start_nanos,
-            s.end_nanos.max(s.start_nanos)
-        );
-        let mut written = 0;
-        for (k, v) in &s.attrs {
-            let Some(v) = masks.attr(k, v) else { continue };
-            if written > 0 {
+    let mut written_spans = 0;
+    for s in spans {
+        let from = out.len();
+        let one = || {
+            if written_spans > 0 {
                 out.push(',');
             }
-            attribute(&mut out, k, &v);
-            written += 1;
-        }
-        match &s.error {
-            Some(e) => {
-                let message = masks.error(e, ERROR_MOST);
+            let _ = write!(out, r#"{{"traceId":"{:032x}","spanId":"{:016x}""#, s.trace_id, s.span_id);
+            if let Some(parent) = s.parent {
+                let _ = write!(out, r#","parentSpanId":"{parent:016x}""#);
+            }
+            out.push_str(r#","name":"#);
+            json_string(&mut out, &s.name);
+            let _ = write!(
+                out,
+                r#","kind":{},"startTimeUnixNano":"{}","endTimeUnixNano":"{}","attributes":["#,
+                s.kind as u8,
+                s.start_nanos,
+                s.end_nanos.max(s.start_nanos)
+            );
+            let mut written = 0;
+            for (k, v) in &s.attrs {
+                let Some(v) = masks.attr(k, v) else { continue };
                 if written > 0 {
                     out.push(',');
                 }
-                attribute(&mut out, "error.type", &Attr::Static("_OTHER"));
-                out.push(',');
-                attribute(&mut out, "error.message", &Attr::Str(message.clone()));
-                // status code 2 = ERROR; a success leaves it unset.
-                out.push_str(r#"],"status":{"code":2,"message":"#);
-                json_string(&mut out, &message);
-                out.push_str("}}");
+                attribute(&mut out, k, &v);
+                written += 1;
             }
-            None => out.push_str("]}"),
+            match &s.error {
+                Some(e) => {
+                    let message = masks.error(e, ERROR_MOST);
+                    if written > 0 {
+                        out.push(',');
+                    }
+                    attribute(&mut out, "error.type", &Attr::Static("_OTHER"));
+                    out.push(',');
+                    attribute(&mut out, "error.message", &Attr::Str(message.clone()));
+                    // status code 2 = ERROR; a success leaves it unset.
+                    out.push_str(r#"],"status":{"code":2,"message":"#);
+                    json_string(&mut out, &message);
+                    out.push_str("}}");
+                }
+                None => out.push_str("]}"),
+            }
+        };
+        match rendered(&SPANS_DROPPED_RENDER, one) {
+            Some(()) => written_spans += 1,
+            None => out.truncate(from),
         }
     }
     out.push_str("]}]}]}");

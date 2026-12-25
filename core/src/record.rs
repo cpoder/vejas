@@ -32,6 +32,7 @@
 //! to 450 bytes of memory (bench/README.md); the retention limits bound it.
 
 use crate::bus;
+use crate::events::HIDDEN_MAX;
 use crate::metrics::{self, json_string, Attr, Span};
 use crate::vjs::{Step, Steps, What};
 use aho_corasick::AhoCorasick;
@@ -143,6 +144,7 @@ static PAYLOADS: AtomicBool = AtomicBool::new(true);
 static QUEUED: AtomicUsize = AtomicUsize::new(0);
 static KEPT: AtomicU64 = AtomicU64::new(0);
 static DROPPED_QUEUE: AtomicU64 = AtomicU64::new(0);
+static DROPPED_RENDER: AtomicU64 = AtomicU64::new(0);
 static DROPPED_PUBLISH: AtomicU64 = AtomicU64::new(0);
 static FLUSH_ASKED: AtomicU64 = AtomicU64::new(0);
 static FLUSH_DONE: AtomicU64 = AtomicU64::new(0);
@@ -464,12 +466,14 @@ pub fn flush(within: Duration) {
 }
 
 /// Records the stream acknowledged, records lost because the queue was full,
-/// records the stream did not take: for `GET /metrics`.
-pub fn counters() -> (u64, u64, u64) {
+/// records the stream did not take, records that could not be written: for
+/// `GET /metrics`.
+pub fn counters() -> (u64, u64, u64, u64) {
     (
         KEPT.load(Ordering::Relaxed),
         DROPPED_QUEUE.load(Ordering::Relaxed),
         DROPPED_PUBLISH.load(Ordering::Relaxed),
+        DROPPED_RENDER.load(Ordering::Relaxed),
     )
 }
 
@@ -561,10 +565,9 @@ fn publish(
     let mut last: Option<(String, Vec<u8>)> = None;
     for (span, extras) in pending.drain(..) {
         QUEUED.fetch_sub(queued_weight(&span, &extras), Ordering::Relaxed);
-        let record = (
-            format!("{}.{:032x}", subjects_root(), span.trace_id),
-            render(&span, &extras, scrub).into_bytes(),
-        );
+        // one that cannot be written is lost alone, and counted
+        let Some(line) = metrics::rendered(&DROPPED_RENDER, || render(&span, &extras, scrub)) else { continue };
+        let record = (format!("{}.{:032x}", subjects_root(), span.trace_id), line.into_bytes());
         if let Some((subject, bytes)) = last.replace(record) {
             match batch.publish(&subject, bytes) {
                 Ok(()) => held += 1,
@@ -3444,28 +3447,75 @@ impl Shown {
     /// when named as a credential (a code often is one, `mfa_token: 482913`),
     /// taken out when it holds a value handed out (a subtraction gives it
     /// back), a plain one when it is the number (`is_plain`).
-    pub fn shadow_input(&self, event: &Value) -> (Value, Vec<String>) {
-        let mut hidden = Vec::new();
-        let read = restored(event, shown_json(&self.0, event), "", &mut hidden);
-        (read, hidden)
+    ///
+    /// The paths named are the first `HIDDEN_MAX` under a top key that
+    /// `wanted` takes, the whole event's always.
+    pub fn shadow_input(&self, event: &Value, wanted: &dyn Fn(&str) -> bool) -> (Value, Vec<String>) {
+        let mut hidden = HiddenPaths { paths: Vec::new(), at: Vec::new(), wanted };
+        let read = restored(event, shown_json(&self.0, event), &mut hidden);
+        (read, hidden.paths)
+    }
+}
+
+/// Where `restored` is in a value: a path is written only when it is named.
+enum At<'a> {
+    Key(&'a str),
+    Item(usize),
+}
+
+/// The paths `restored` names, `HIDDEN_MAX` at most.
+struct HiddenPaths<'a, 'w> {
+    paths: Vec<String>,
+    at: Vec<At<'a>>,
+    wanted: &'w dyn Fn(&str) -> bool,
+}
+
+impl HiddenPaths<'_, '_> {
+    /// The path to where the walk is, and `key` under it, is hidden.
+    fn name(&mut self, key: Option<&str>) {
+        if self.paths.len() >= HIDDEN_MAX {
+            return;
+        }
+        let key = key.map(At::Key);
+        let at = self.at.iter().chain(key.as_ref());
+        let top = match at.clone().next() {
+            None => None,
+            Some(At::Item(_)) => Some(""),
+            // the whole of a field named `event` reads as the event itself
+            Some(At::Key("event")) if at.clone().nth(1).is_none() => None,
+            Some(At::Key(k)) => k.split(['.', '[']).next(),
+        };
+        if top.is_some_and(|top| !(self.wanted)(top)) {
+            return;
+        }
+        let mut path = String::new();
+        for step in at {
+            match step {
+                At::Key(k) if path.is_empty() => path.push_str(k),
+                At::Key(k) => _ = write!(path, ".{k}"),
+                At::Item(i) => _ = write!(path, "[{i}]"),
+            }
+        }
+        self.paths.push(if path.is_empty() { "event".to_string() } else { path });
     }
 }
 
 /// `orig` as `shown` masks it, with its flags and nulls put back
 /// (`Shown::shadow_input`); the path of each value that still differs goes
 /// to `hidden`, `event` for the whole.
-fn restored(orig: &Value, shown: Value, path: &str, hidden: &mut Vec<String>) -> Value {
-    let below = |key: &str| if path.is_empty() { key.to_string() } else { format!("{path}.{key}") };
+fn restored<'a>(orig: &'a Value, shown: Value, hidden: &mut HiddenPaths<'a, '_>) -> Value {
     let read = match (orig, shown) {
         (Value::Object(o), Value::Object(s)) => {
-            let read = s.into_iter().map(|(k, sv)| match o.get(&k) {
-                Some(ov) => {
-                    let v = restored(ov, sv, &below(&k), hidden);
+            let read = s.into_iter().map(|(k, sv)| match o.get_key_value(&k) {
+                Some((key, ov)) => {
+                    hidden.at.push(At::Key(key));
+                    let v = restored(ov, sv, hidden);
+                    hidden.at.pop();
                     (k, v)
                 }
                 // a key the scrub changed: what it holds stays as shown
                 None => {
-                    hidden.push(below(&k));
+                    hidden.name(Some(&k));
                     (k, sv)
                 }
             });
@@ -3473,14 +3523,20 @@ fn restored(orig: &Value, shown: Value, path: &str, hidden: &mut Vec<String>) ->
         }
         (Value::Array(o), Value::Array(s)) if o.len() == s.len() => {
             let read = s.into_iter().zip(o).enumerate();
-            return Value::Array(read.map(|(i, (sv, ov))| restored(ov, sv, &format!("{path}[{i}]"), hidden)).collect());
+            let read = read.map(|(i, (sv, ov))| {
+                hidden.at.push(At::Item(i));
+                let v = restored(ov, sv, hidden);
+                hidden.at.pop();
+                v
+            });
+            return Value::Array(read.collect());
         }
         // a flag or a null holds no credential, whatever its name
         (Value::Bool(_) | Value::Null, _) => orig.clone(),
         (_, shown) => shown,
     };
     if read != *orig {
-        hidden.push(if path.is_empty() { "event".to_string() } else { path.to_string() });
+        hidden.name(None);
     }
     read
 }
@@ -3986,8 +4042,10 @@ pub fn search(js: &bus::JetStream, needle: &str, limit: usize, window: u64) -> R
     Ok((hits.into_iter().take(limit).map(|(_, hop)| summary(&hop)).collect(), scanned))
 }
 
+/// Whether `needle` is in `haystack`, in a time that grows with the two, not
+/// with their product.
 fn contains(haystack: &[u8], needle: &[u8]) -> bool {
-    needle.is_empty() || haystack.windows(needle.len()).any(|w| w == needle)
+    memchr::memmem::find(haystack, needle).is_some()
 }
 
 fn mentions(hop: &Value, needle: &str) -> bool {
@@ -5791,7 +5849,7 @@ mod tests {
             "headers": [{"name": "Authorization", "value": "Bearer x-1"}], "id": 5, "mfa_token": 482913,
             "pair": {"name": "api_key", "value": 77120}, "neg": -8443, "total": 120, "account": 1844300000001u64,
         });
-        let (read, hidden) = shown.shadow_input(&event);
+        let (read, hidden) = shown.shadow_input(&event, &|_| true);
         // a number that holds a value handed out gives it back to any code
         // (`account - 1000000000000`): it stays out, and is named. A plain
         // value (`is_plain`) is out where it is the number
@@ -5810,7 +5868,7 @@ mod tests {
         for _ in 0..120 {
             deep = json!({ "d": deep });
         }
-        let (read, hidden) = shown.shadow_input(&deep);
+        let (read, hidden) = shown.shadow_input(&deep, &|_| true);
         assert_eq!((read, hidden), (json!(TAKEN_OUT), vec!["event".to_string()]));
     }
 
@@ -6594,5 +6652,28 @@ mod tests {
     fn a_text_past_the_credential_bound_is_shown() {
         let shown = Shown(Arc::new(Scrub::new())).text(&past_the_credential_bound(), false);
         assert!(shown.contains(MASKED), "{shown}");
+    }
+
+    #[test]
+    fn a_shadow_run_names_the_first_hidden_fields_of_those_it_reads() {
+        let shown = Shown(Arc::new(Scrub::new()));
+        let masked: serde_json::Map<String, Value> =
+            (0..1_000).map(|i| (format!("password{i:04}"), json!("Zq8!vR2#kLmP9"))).collect();
+        let event = json!({"a": masked, "b": [{"token": "Zq8!vR2#kLmP9"}]});
+        let (_, hidden) = shown.shadow_input(&event, &|_| true);
+        assert_eq!(hidden.len(), HIDDEN_MAX);
+        assert_eq!(hidden[0], "a.password0000");
+        // past the first twenty, a field the run reads is still named
+        let (_, hidden) = shown.shadow_input(&event, &|top| top == "b");
+        assert_eq!(hidden, ["b[0].token"]);
+    }
+
+    #[test]
+    fn a_hop_that_cannot_be_written_is_lost_alone_and_counted() {
+        let lost = AtomicU64::new(0);
+        assert_eq!(metrics::rendered(&lost, || 1), Some(1));
+        assert_eq!(metrics::rendered(&lost, || -> u8 { panic!("a test's own") }), None);
+        assert_eq!(metrics::rendered(&lost, || 2), Some(2));
+        assert_eq!(lost.load(Ordering::Relaxed), 1);
     }
 }

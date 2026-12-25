@@ -436,12 +436,8 @@ pub(crate) fn proposal_shown(mut p: Value, scrub: &record::Shown) -> Value {
 /// event (`vjs::event_reads`): a field it does not read changes nothing, and
 /// is not named.
 pub(crate) fn shadow_input(event: &Value, scrub: &record::Shown, reads: &[String]) -> (Value, Vec<String>) {
-    let (read, mut hidden) = scrub.shadow_input(event);
-    if !reads.iter().any(|r| r == "event") {
-        hidden.retain(|path| path == "event" || reads.iter().any(|r| path.split(['.', '[']).next() == Some(r.as_str())));
-    }
-    hidden.truncate(HIDDEN_MAX);
-    (read, hidden)
+    let all = reads.iter().any(|r| r == "event");
+    scrub.shadow_input(event, &|top| all || reads.iter().any(|r| r == top))
 }
 
 /// The envelope a shadow run reads (ADR-0042, point 5), masked as the record
@@ -457,7 +453,7 @@ pub(crate) fn shadow_envelope(envelope: &Value, scrub: &record::Shown, hidden: &
             }
         }
     }
-    let (read, masked) = scrub.shadow_input(&by_name);
+    let (read, masked) = scrub.shadow_input(&by_name, &|_| true);
     for path in masked {
         if hidden.len() < HIDDEN_MAX {
             hidden.push(match path.as_str() {
