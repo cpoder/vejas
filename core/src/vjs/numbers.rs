@@ -272,48 +272,82 @@ mod tests {
         assert_eq!(integer("1.0"), None);
     }
 
-    /// Short decimals and integers, at random: each result is what the text
-    /// of the exact result reads as.
+    /// Decimals and integers at random, half of them short and half wide:
+    /// each result is what the text of the exact result reads as.
     #[test]
     fn a_million_pairs() {
         // four seeds side by side, for a debug build to be done in seconds
-        std::thread::scope(|threads| {
-            for seed in 1..=4 {
-                threads.spawn(move || pairs(seed, 250_000));
-            }
+        let left_out: u32 = std::thread::scope(|threads| {
+            let drawn: Vec<_> = (1..=4).map(|seed| threads.spawn(move || pairs(seed, 250_000))).collect();
+            drawn.into_iter().map(|t| t.join().unwrap()).sum()
         });
+        assert!(left_out < 100_000, "{left_out}");
     }
 
-    fn pairs(seed: u64, count: u32) {
-        let mut seed = seed.wrapping_mul(0x9e3779b97f4a7c15);
-        let mut draw = || {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            let k = (seed % 7) as u32;
-            let digits = 10i64.pow(1 + (seed >> 8) as u32 % 7);
-            let m = (seed >> 16) as i64 % digits;
-            let x = if k == 0 { n(json!(m)) } else { n(json!(m as f64 / TENS[k as usize])) };
-            (x, i128::from(m), k)
-        };
-        let read = |m: i128, k: u32| {
-            let ten = 10i128.pow(k);
-            if m % ten == 0 {
-                json!((m / ten) as i64)
-            } else {
-                json!(format!("{m}e-{k}").parse::<f64>().unwrap())
-            }
-        };
-        for _ in 0..count {
-            let ((a, am, ak), (b, bm, bk)) = (draw(), draw());
-            let k = ak.max(bk);
-            let (x, y) = (am * 10i128.pow(k - ak), bm * 10i128.pow(k - bk));
-            assert_eq!(compute(&BinOp::Add, &a, &b), read(x + y, k), "{a} + {b}");
-            assert_eq!(compute(&BinOp::Sub, &a, &b), read(x - y, k), "{a} - {b}");
-            assert_eq!(compute(&BinOp::Mul, &a, &b), read(am * bm, ak + bk), "{a} * {b}");
-            assert_eq!(compute(&BinOp::Sub, &a, &a), json!(0));
-            assert_eq!(order(&a, &a), Some(Ordering::Equal));
-            assert_eq!(order(&a, &b), Some(x.cmp(&y)), "{a} {b}");
+    /// The number that the exact `m / 10^k` is read as.
+    fn read(m: i128, k: u32) -> Value {
+        let ten = 10i128.pow(k);
+        if m % ten != 0 {
+            return num(format!("{m}e-{k}").parse().unwrap());
         }
+        let q = m / ten;
+        match (i64::try_from(q), u64::try_from(q)) {
+            (Ok(i), _) => json!(i),
+            (_, Ok(u)) => json!(u),
+            _ => num(q.to_string().parse().unwrap()),
+        }
+    }
+
+    /// Checks `count` pairs, and says how many had no exact result to check.
+    fn pairs(seed: u64, count: u32) -> u32 {
+        let mut state = seed.wrapping_mul(0x9e3779b97f4a7c15);
+        let mut random = move |below: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % below
+        };
+        let mut draw = |wide: bool| {
+            let (digits, places) = if wide { (15, 13) } else { (7, 7) };
+            // one wide operand in four is a long integer
+            let long = wide && random(4) == 0;
+            let k = if long { 0 } else { random(places) as u32 };
+            let size = if long { 16 + random(4) as u32 } else { 1 + random(digits) as u32 };
+            let least = if long { 10u64.pow(size - 1) } else { 0 };
+            let m = i128::from(least + random(10u64.pow(size) - least));
+            let m = if random(2) == 0 && m <= i128::from(i64::MAX) { -m } else { m };
+            let x = match (k, i64::try_from(m)) {
+                (0, Ok(i)) => n(json!(i)),
+                (0, Err(_)) => n(json!(m as u64)),
+                _ => n(json!(m as f64 / TENS[k as usize])),
+            };
+            (x, m, k)
+        };
+        let mut left_out = 0;
+        for i in 0..count {
+            let ((a, am, ak), (b, bm, bk)) = (draw(i % 2 == 1), draw(i % 2 == 1));
+            assert_eq!(compute(&BinOp::Sub, &a, &a), json!(0), "{a}");
+            assert_eq!(order(&a, &a), Some(Ordering::Equal), "{a}");
+            let k = ak.max(bk);
+            let at = |m: i128, from: u32| m.checked_mul(10i128.checked_pow(k - from)?);
+            let exact = || {
+                let (x, y) = (at(am, ak)?, at(bm, bk)?);
+                Some((x, y, x.checked_add(y)?, x.checked_sub(y)?, am.checked_mul(bm)?))
+            };
+            let (Some((x, y, sum, difference, product)), Some(_), Some(_)) = (exact(), decimal(&a), decimal(&b)) else {
+                left_out += 1;
+                continue;
+            };
+            assert_eq!(compute(&BinOp::Add, &a, &b), read(sum, k), "{a} + {b}");
+            assert_eq!(compute(&BinOp::Sub, &a, &b), read(difference, k), "{a} - {b}");
+            assert_eq!(compute(&BinOp::Mul, &a, &b), read(product, ak + bk), "{a} * {b}");
+            assert_eq!(order(&a, &b), Some(x.cmp(&y)), "{a} {b}");
+            if y != 0 && x.unsigned_abs() < EXACT && y.unsigned_abs() < EXACT {
+                let q = x as f64 / y as f64;
+                let q = if q.fract() == 0.0 { json!(q as i64) } else { num(q) };
+                assert_eq!(compute(&BinOp::Div, &a, &b), q, "{a} / {b}");
+            }
+        }
+        left_out
     }
 }
