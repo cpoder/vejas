@@ -349,6 +349,10 @@ fn parked(says: &Value) -> Result<Parked, String> {
 /// Why a letter cannot be replayed as it is, when it cannot.
 fn not_replayable(letter: &Parked, seq: u64, units: &HashSet<String>) -> Option<String> {
     let Parked { subject, payload, original, unit, emit, cut, unkept, .. } = letter;
+    // An alert goes only where the runtime publishes: under its root.
+    if let Some(Err(why)) = emit.then(|| vejas_connector::subject::own(vejas_connector::subject::root(), subject)) {
+        return Some(format!("seq {seq}: {why}. Discard it, or publish its payload by hand."));
+    }
     if subject.is_empty() {
         return Some(format!("seq {seq}: the letter names no subject. Discard it."));
     }

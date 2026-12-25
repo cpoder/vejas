@@ -131,10 +131,20 @@ fn message_letter(died: &Died, now: u64) -> Value {
 /// taken that message in. `subject` is where the emit was going, and its
 /// replay publishes it there, for every reader, not for the unit alone.
 pub fn emit_to_dlq(js: &bus::JetStream, died: &Died) -> Result<(), String> {
+    park_emit(js, died, None).map(|_| ())
+}
+
+/// The same under `id`, so that an alert raised again writes no second letter
+/// within the stream's duplicate window. False when it held one already.
+pub fn emit_to_dlq_once(js: &bus::JetStream, died: &Died, id: &str) -> Result<bool, String> {
+    park_emit(js, died, Some(id))
+}
+
+fn park_emit(js: &bus::JetStream, died: &Died, id: Option<&str>) -> Result<bool, String> {
     let _ = ensure_dlq_stream(js);
     let mut letter = letter_of(died, epoch_secs());
     letter["emit"] = true.into();
-    park(js, letter, died.unit, died.subject, died.attempts, died.version, died.trace, None).map(|_| ())
+    park(js, letter, died.unit, died.subject, died.attempts, died.version, died.trace, id)
 }
 
 /// Park what is known of a message whose body is not kept: one a source could
