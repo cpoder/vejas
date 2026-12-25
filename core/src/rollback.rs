@@ -44,6 +44,10 @@ fn standing<'a>(records: &'a [Value], asked: &Asked) -> Vec<&'a Value> {
     let mut standing: Vec<&Value> = Vec::new();
     let now = versions::hash_content(asked.on_file);
     for record in records {
+        // an intent says what a change meant to write, which may never land
+        if record["kind"] == PROMOTE_INTENT {
+            continue;
+        }
         let file = record["file"].as_str();
         if record["kind"] == "overlay-evicted" {
             if (asked.of_file)(file) {
@@ -57,7 +61,7 @@ fn standing<'a>(records: &'a [Value], asked: &Asked) -> Vec<&'a Value> {
             continue;
         }
         let ours = record["name"] == asked.name && record["key"] == asked.key && (asked.of_file)(file);
-        if !ours || record["kind"] == PROMOTE_INTENT {
+        if !ours {
             continue;
         }
         if record["kind"] == ROLLED_BACK {
@@ -208,6 +212,10 @@ mod tests {
         assert_eq!(back(&both, &price(2), &price(3), true, true).unwrap().restored, Some(json!(2)));
         let once = [both[0].clone(), both[1].clone(), on(rollback(3, 2), 2)];
         assert_eq!(back(&once, &price(2), &price(2), false, true).unwrap().restored, Some(json!(1)));
+        // an intent ends nothing, whatever file it was made from
+        let intent = on(with(promote(2, 99), "kind", json!(PROMOTE_INTENT)), 11);
+        let refused = [promote(1, 2), intent];
+        assert_eq!(back(&refused, &price(2), &price(2), false, true).unwrap().restored, Some(json!(1)));
         // a change of another literal, made from another file, ends it too
         let other = on(with(promote(5, 6), "name", json!("LIMIT")), 11);
         assert!(back(&[promote(1, 12), other], &price(12), &price(12), false, true).is_err());
