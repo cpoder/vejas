@@ -684,6 +684,25 @@ the demo, of the book and of the e2e suites give the results they gave.
   answered for two thirds of the ack wait, a sink drops what it has in hand
   and takes it again from the bus, in order: another instance may have some of
   it. A flow that holds does the same with its message.
+- **Breaking: the AMQP sink keeps a message in hand until the broker has it
+  on disk.** It runs on the loop of the other sinks: batches of 64 messages
+  or 1 MiB, every message persistent, acked on the bus once the broker
+  confirms it, which for a durable queue is once it is on disk. The messages
+  stay in progress until then and come back first to last at a stop; while
+  the connection is away the sink holds; while the broker blocks its
+  publishers (a memory or disk alarm) it says so and waits. A message the
+  broker refuses, returns or closes the channel on goes again 1, 5, 15 and
+  30 s later and is a dead letter at its fifth failure, with the broker's
+  words; no other message counts a failure for it. The headers `CC` and
+  `BCC` are not sent. `VEJAS_AMQP_URL` is read the same for `amqp://` and
+  `amqps://`, its user, password and vhost percent-decoded, and no line of
+  the bridge shows a password. What changes:
+  `VEJAS_AMQP_DURABLE` is required for a sink, one name for each (a sink that
+  ran without it reads on with `VEJAS_AMQP_DURABLE=vejas_amqp`); a URL with a
+  parameter other than `heartbeat`, `connection_timeout` and `channel_max`,
+  or a `VEJAS_AMQP_COMPETING`, `_KEY_ROUTES` or `_DEDUPE_MESSAGE_ID` other
+  than `1`, `true`, `0` or `false`, stops the start; `VEJAS_AMQP_WAIT_SECS`
+  and `VEJAS_MQ_WAIT_SECS` take 1 to 3600 and nothing else.
 - **A flow that holds gives back in order what it took behind the message.**
   A flow that calls no system takes its messages in rounds. When it holds in
   one, on a call an edit just gave it or after dead letters in a row, it first

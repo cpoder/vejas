@@ -40,6 +40,7 @@ macro_rules! eprintln {
     ($($line:tt)*) => { $crate::said::line(format_args!($($line)*)) };
 }
 
+mod bridge;
 pub mod bus;
 pub mod carry;
 pub mod clock;
@@ -145,6 +146,9 @@ pub struct Ctx {
     pub acts: Arc<hold::Acts>,
     /// What a sink that holds asks before it tries again (`HEALTH_URL`).
     pub health: Option<hold::Health>,
+    /// The durable this sink reads through, when its name is not the one
+    /// that comes of the unit's ([`Ctx::durable`]): a bridge's setting.
+    pub durable_as: Option<String>,
 }
 
 impl Ctx {

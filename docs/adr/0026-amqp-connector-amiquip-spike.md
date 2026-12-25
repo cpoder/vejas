@@ -119,6 +119,22 @@ Config: `VEJAS_AMQP_MODE` source|sink, `VEJAS_AMQP_URL` (amqp:// or amqps://),
 `VEJAS_AMQP_TLS_CA` / `VEJAS_AMQP_TLS_SERVER_NAME` (amqps). Real-broker certification
 in CI (a lightweight RabbitMQ container, like mosquitto for MQTT) is the peer's lane.
 
+## Amendment (2026-12-25): the sink's loop, and persistence
+
+- The sink is one call of the crate's loop for batches
+  (`Ctx::consume_batches`, ADR-0038), as `kafka-out` is. It no longer has a
+  loop of its own, and gets what every sink has: messages kept in progress
+  until settled, given back in order at a stop, a hold while the system is
+  down, a dead letter at the fifth failure.
+- A batch is 64 messages or 1 MiB. All of it is published, then the confirms
+  are waited for. Every message is persistent: the confirm of a persistent
+  message for a durable queue comes once it is on disk. There is no setting:
+  a queue that is not durable keeps nothing whatever is written.
+- A confirm cannot say which message made the broker close the channel. The
+  messages with no answer then go one at a time until one closes it alone.
+  One published before it and not confirmed yet is delivered twice, with the
+  same `message_id` (at-least-once).
+
 ## Open questions (for review / the build)
 
 1. ~~The rustls-`IoStream` adapter — confirm the `Evented` delegation drives

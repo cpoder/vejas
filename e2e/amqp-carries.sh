@@ -84,6 +84,9 @@ waitfor(){ # subject, count, [tenths of a second]
 queued(){ # queue: how many messages RabbitMQ holds on it
   docker exec $RMQ rabbitmqctl list_queues -q name messages 2>/dev/null | awk -v q="$1" '$1 == q {print $2}'
 }
+waitqueued(){ # queue, count: at least that many are queued within 20 s
+  for _ in $(seq 1 100); do [ "$(queued "$1")" -ge "$2" ] 2>/dev/null && return 0; sleep 0.2; done; return 1
+}
 get(){ # stream, subject filter: each message as {subject, headers, body}, one per line (ON: the bus)
   python3 - "${ON:-$URL}" "$1" "$2" <<'PY'
 import base64, json, subprocess, sys
@@ -162,7 +165,12 @@ cat > "$S/defs.json" <<'JSON'
   {"name": "e2e.big", "vhost": "/", "durable": true, "auto_delete": false, "arguments": {}},
   {"name": "e2e.small", "vhost": "/", "durable": true, "auto_delete": false, "arguments": {}},
   {"name": "e2e.full", "vhost": "/", "durable": true, "auto_delete": false, "arguments": {}},
-  {"name": "e2e.dead", "vhost": "/", "durable": true, "auto_delete": false, "arguments": {}}],
+  {"name": "e2e.dead", "vhost": "/", "durable": true, "auto_delete": false, "arguments": {}},
+  {"name": "e2e.keep", "vhost": "/", "durable": true, "auto_delete": false, "arguments": {}},
+  {"name": "e2e.tls", "vhost": "/", "durable": true, "auto_delete": false, "arguments": {}},
+  {"name": "e2e.ten", "vhost": "/", "durable": true, "auto_delete": false, "arguments": {}},
+  {"name": "e2e.one", "vhost": "/", "durable": true, "auto_delete": false, "arguments": {}},
+  {"name": "e2e.two", "vhost": "/", "durable": true, "auto_delete": false, "arguments": {}}],
  "exchanges": [
   {"name": "e2e.routes", "vhost": "/", "type": "direct", "durable": true, "auto_delete": false, "internal": false, "arguments": {}},
   {"name": "e2e.dlx", "vhost": "/", "type": "fanout", "durable": true, "auto_delete": false, "internal": false, "arguments": {}}],
@@ -277,7 +285,8 @@ nats -s $URL pub vx.e2e.keyed '{"k":"nobody"}' -H "Vejas-Key:nobody" > /dev/null
 LONG=$(python3 -c 'print("k" * 300)')
 nats -s $URL pub vx.e2e.keyed '{"k":"long"}' -H "Vejas-Key:$LONG" > /dev/null 2>&1
 nats -s $URL pub vx.e2e.keyed '{"k":"ok"}' -H "Vejas-Key:ok" > /dev/null 2>&1
-for _ in $(seq 1 150); do [ "$(get VEJAS_DLQ 'vxdlq.>' | wc -l)" -ge 2 ] && break; sleep 0.2; done
+# 5 deliveries are 1, 5, 15 and 30 s apart
+for _ in $(seq 1 400); do [ "$(get VEJAS_DLQ 'vxdlq.>' | wc -l)" -ge 2 ] && break; sleep 0.2; done
 get VEJAS_DLQ 'vxdlq.>' > "$S/letters.jsonl"
 python3 - "$S/letters.jsonl" <<'PY' && ok "a key no queue takes went 5 times, then is a dead letter of connector:e2e_keyed, with the broker's reason" || ko "letters: $(cut -c1-600 "$S/letters.jsonl")"
 import json, sys
@@ -287,7 +296,8 @@ assert nobody["unit"] == "connector:e2e_keyed", nobody
 assert "312 NO_ROUTE" in nobody["last_error"] and nobody["attempts"] == 5, nobody
 assert nobody["original_subject"] == "vx.e2e.keyed" and nobody["consumer"] == "e2e_keyed", nobody
 PY
-grep -q "returned so far" "$S/keyed.log" && ok "the log counts the messages the broker returned" || ko "no count of returned messages"
+grep -q "the broker returned it: 312 NO_ROUTE -> nak, again in" "$S/keyed.log" \
+  && ok "the log says why a returned message goes again" || ko "no word of the returned message"
 
 echo "── c) a key past 255 bytes is a dead letter at once, and the bridge lives on"
 python3 - "$S/letters.jsonl" <<'PY' && ok "the 300-byte key is a dead letter on its first delivery, with the reason" || ko "letters: $(cut -c1-600 "$S/letters.jsonl")"
@@ -328,12 +338,13 @@ for b in nobody topic capped feed_give feed_big feed_small feed_full give big sm
 nats -s $URL pub vx.e2e.nobody '{"f":"default exchange"}' > /dev/null 2>&1
 nats -s $URL pub vx.e2e.topic '{"f":"amq.topic"}' > /dev/null 2>&1
 
-echo "── g) a message the broker refuses is counted"
+echo "── g) a message the broker refuses goes again"
 nats -s $URL pub vx.e2e.capped '{"g":1}' > /dev/null 2>&1
 nats -s $URL pub vx.e2e.capped '{"g":2}' > /dev/null 2>&1
-for _ in $(seq 1 100); do grep -q "refused so far" "$S/capped.log" && break; sleep 0.1; done
-grep -q "the broker refused it (basic.nack); not acking, will redeliver (1 refused so far)" "$S/capped.log" && [ "$(queued e2e.capped)" = 1 ] \
-  && ok "a full queue that rejects new messages refused the second, and the log counts it" \
+refused="the broker refused it (basic.nack) -> nak, again in"
+for _ in $(seq 1 100); do grep -qF -- "$refused" "$S/capped.log" && break; sleep 0.1; done
+grep -qF -- "$refused" "$S/capped.log" && [ "$(queued e2e.capped)" = 1 ] \
+  && ok "a full queue that rejects new messages refused the second, and the log says it goes again" \
   || ko "e2e.capped holds $(queued e2e.capped); capped: $(grep -v '^$' "$S/capped.log" | tail -2)"
 
 echo "── h) on a bus that takes 64 KiB, a message's headers give way to its body"
@@ -404,7 +415,8 @@ else
 fi
 
 echo "── f) every message goes mandatory: a routing key no queue takes is a dead letter with 312 NO_ROUTE"
-for _ in $(seq 1 100); do
+# 5 deliveries are 1, 5, 15 and 30 s apart
+for _ in $(seq 1 400); do
   get VEJAS_DLQ 'vxdlq.>' > "$S/letters.jsonl"
   grep -q 'default exchange' "$S/letters.jsonl" && grep -q 'amq.topic' "$S/letters.jsonl" && break
   sleep 0.2
@@ -416,6 +428,141 @@ for payload, unit in [('{"f":"default exchange"}', "connector:e2e_nobody"), ('{"
     d = letters[payload]
     assert d["unit"] == unit and d["attempts"] == 5 and "312 NO_ROUTE" in d["last_error"], d
 PY
+
+echo "── k) the headers CC and BCC are routing keys for RabbitMQ: not sent, and said once"
+bridge keep VEJAS_AMQP_MODE=sink VEJAS_AMQP_QUEUE=e2e.keep VEJAS_AMQP_SUBJECT=vx.e2e.keep VEJAS_AMQP_DURABLE=e2e_keep
+ready keep || fail=1
+nats -s $URL pub vx.e2e.keep '{"c":1}' -H "CC:e2e.dead" -H "BCC:e2e.dead" > /dev/null 2>&1
+nats -s $URL pub vx.e2e.keep '{"c":2}' -H "CC:e2e.dead" > /dev/null 2>&1
+dead_before=$(queued e2e.dead)
+if waitqueued e2e.keep 2 && [ "$(queued e2e.dead)" = "$dead_before" ] \
+   && [ "$(grep -c 'the headers CC and BCC of the messages on vx.e2e.keep are not sent' "$S/keep.log")" = 1 ]; then
+  ok "both messages are queued where their routing key says, and nowhere else"
+else
+  ko "e2e.keep holds $(queued e2e.keep), e2e.dead $(queued e2e.dead) (was $dead_before); keep: $(tail -3 "$S/keep.log")"
+fi
+
+echo "── l) amqps:// with a host name: each of its addresses is tried, and the certificate is the name's"
+openssl req -x509 -newkey rsa:2048 -nodes -keyout "$S/ca.key" -out "$S/ca.pem" -days 2 -subj "/CN=e2e CA" > /dev/null 2>&1
+openssl req -newkey rsa:2048 -nodes -keyout "$S/tls.key" -out "$S/tls.csr" -subj "/CN=localhost" > /dev/null 2>&1
+printf 'subjectAltName=DNS:localhost\nbasicConstraints=CA:FALSE\n' > "$S/tls.ext"
+openssl x509 -req -in "$S/tls.csr" -CA "$S/ca.pem" -CAkey "$S/ca.key" -CAcreateserial -days 2 -extfile "$S/tls.ext" -out "$S/tls.pem" > /dev/null 2>&1
+# TLS in front of the broker's plain port
+python3 - "$S/tls.pem" "$S/tls.key" "$RPORT" > "$S/tls.port" 2> "$S/tls-proxy.log" <<'PY' & PIDS="$PIDS $!"
+import select, socket, ssl, sys, threading
+crt, key, broker = sys.argv[1], sys.argv[2], int(sys.argv[3])
+context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+context.load_cert_chain(crt, key)
+listener = socket.create_server(("127.0.0.1", 0))
+print(listener.getsockname()[1], flush=True)
+
+# one thread for a connection: a TLS socket is not read and written by two
+def serve(raw):
+    try:
+        client = context.wrap_socket(raw, server_side=True)
+        there = socket.create_connection(("127.0.0.1", broker))
+        while True:
+            ready = [client] if client.pending() else select.select([client, there], [], [])[0]
+            for source in ready:
+                data = source.recv(65536)
+                if not data:
+                    return there.close(), client.close()
+                (there if source is client else client).sendall(data)
+    except OSError:
+        pass
+
+while True:
+    threading.Thread(target=serve, args=(listener.accept()[0],), daemon=True).start()
+PY
+for _ in $(seq 1 100); do [ -s "$S/tls.port" ] && break; sleep 0.1; done
+bridge tls VEJAS_AMQP_MODE=sink VEJAS_AMQP_QUEUE=e2e.tls VEJAS_AMQP_SUBJECT=vx.e2e.tls VEJAS_AMQP_DURABLE=e2e_tls \
+  VEJAS_AMQP_URL="amqps://guest:guest@localhost:$(cat "$S/tls.port")" VEJAS_AMQP_TLS_CA="$S/ca.pem"
+ready tls || fail=1
+nats -s $URL pub vx.e2e.tls '{"tls":1}' > /dev/null 2>&1
+waitqueued e2e.tls 1 && ok "a message went over amqps://localhost" || ko "e2e.tls holds $(queued e2e.tls); tls: $(tail -3 "$S/tls.log")"
+
+echo "── m) a body over the broker's limit among nine others: one dead letter, the others delivered"
+# read by a channel as it opens
+docker exec $RMQ rabbitmqctl eval 'application:set_env(rabbit, max_message_size, 2000).' > /dev/null 2>&1
+big=$(head -c 3000 /dev/zero | tr '\0' x)
+for n in 1 2 3 4 5 6 7 8 9 10; do
+  if [ "$n" = 5 ]; then body="{\"big\":\"$big\"}"; else body="{\"ten\":$n}"; fi
+  nats -s $URL pub vx.e2e.ten "$body" -H "Nats-Msg-Id:ten-$n" > /dev/null 2>&1
+done
+bridge ten VEJAS_AMQP_MODE=sink VEJAS_AMQP_QUEUE=e2e.ten VEJAS_AMQP_SUBJECT=vx.e2e.ten VEJAS_AMQP_DURABLE=e2e_ten
+ready ten || fail=1
+for _ in $(seq 1 400); do
+  get VEJAS_DLQ 'vxdlq.>' | matches 'connector:e2e_ten' && break
+  sleep 0.2
+done
+get VEJAS_DLQ 'vxdlq.>' > "$S/letters.jsonl"
+python3 - "$S/letters.jsonl" <<'PY' && ok "the big one is a dead letter after 5 deliveries, with the broker's words, and no other is" || ko "letters: $(grep e2e_ten "$S/letters.jsonl" | cut -c1-400); ten: $(tail -4 "$S/ten.log" | cut -c1-240)"
+import json, sys
+letters = [json.loads(json.loads(line)["body"]) for line in open(sys.argv[1])]
+ten = [d for d in letters if d["unit"] == "connector:e2e_ten"]
+assert len(ten) == 1 and ten[0]["attempts"] == 5 and '"big"' in ten[0]["payload"], ten
+assert "406 PRECONDITION_FAILED" in ten[0]["last_error"], ten
+PY
+# each of the nine at least once: one published before the big one, and not
+# confirmed when the broker closed the channel, goes again with the same id
+bridge tenback VEJAS_AMQP_MODE=source VEJAS_AMQP_QUEUE=e2e.ten VEJAS_AMQP_SUBJECT=vx.e2e.tenback VEJAS_AMQP_COMPETING=1
+ready tenback || fail=1
+waitfor vx.e2e.tenback 9 200; sleep 1
+get VEJAS vx.e2e.tenback > "$S/tenback.jsonl"
+python3 - "$S/tenback.jsonl" <<'PY' && ok "each of the nine others is delivered at least once, in order" || ko "e2e.ten gave: $(cut -c1-80 "$S/tenback.jsonl")"
+import json, sys
+# in the order each one came first
+bodies = list(dict.fromkeys(json.loads(line)["body"] for line in open(sys.argv[1])))
+assert bodies == ['{"ten":%d}' % n for n in range(1, 11) if n != 5], bodies
+PY
+docker exec $RMQ rabbitmqctl eval 'application:set_env(rabbit, max_message_size, 134217728).' > /dev/null 2>&1
+
+echo "── n) a broker that blocks its publishers: said, waited for, and a stop does not wait for it"
+alarm(){ docker exec $RMQ rabbitmqctl set_vm_memory_high_watermark "$1" > /dev/null 2>&1; }
+alarm 0.00001; sleep 2
+nats -s $URL pub vx.e2e.keep '{"c":3}' > /dev/null 2>&1
+for _ in $(seq 1 100); do grep -q "the broker is blocked: " "$S/keep.log" && break; sleep 0.1; done
+sleep 3
+alarm 0.4
+waitqueued e2e.keep 3 && [ "$(grep -c 'the broker is blocked: ' "$S/keep.log")" = 1 ] \
+  && ! grep -q 'opening the connection again' "$S/keep.log" \
+  && ok "the message sent meanwhile arrived once the alarm was over, on the same connection" \
+  || ko "e2e.keep holds $(queued e2e.keep); keep: $(tail -4 "$S/keep.log")"
+alarm 0.00001; sleep 2
+nats -s $URL pub vx.e2e.keep '{"c":4}' > /dev/null 2>&1
+for _ in $(seq 1 100); do [ "$(grep -c 'the broker is blocked: ' "$S/keep.log")" = 2 ] && break; sleep 0.1; done
+began=$(date +%s%N)
+kill -TERM "${PID[keep]}"
+wait "${PID[keep]}" 2>/dev/null
+took=$(( ($(date +%s%N) - began) / 1000000 ))
+[ "$took" -le 5500 ] && grep -q "stopped cleanly" "$S/keep.log" \
+  && ok "a stop under the alarm ended in $took ms" || ko "the stop took $took ms; keep: $(tail -3 "$S/keep.log")"
+alarm 0.4
+bridge keep VEJAS_AMQP_MODE=sink VEJAS_AMQP_QUEUE=e2e.keep VEJAS_AMQP_SUBJECT=vx.e2e.keep VEJAS_AMQP_DURABLE=e2e_keep
+ready keep || fail=1
+waitqueued e2e.keep 4 && ok "the message of the stop is delivered at the next start" || ko "e2e.keep holds $(queued e2e.keep)"
+
+echo "── o) two sinks of two subjects under one durable's name: each reads its own"
+bridge one VEJAS_AMQP_MODE=sink VEJAS_AMQP_QUEUE=e2e.one VEJAS_AMQP_SUBJECT=vx.e2e.one VEJAS_AMQP_DURABLE=e2e_shared
+ready one || fail=1
+bridge two VEJAS_AMQP_MODE=sink VEJAS_AMQP_QUEUE=e2e.two VEJAS_AMQP_SUBJECT=vx.e2e.two VEJAS_AMQP_DURABLE=e2e_shared
+ready two || fail=1
+for n in 1 2 3 4 5; do
+  nats -s $URL pub vx.e2e.one "{\"one\":$n}" > /dev/null 2>&1
+  nats -s $URL pub vx.e2e.two "{\"two\":$n}" > /dev/null 2>&1
+done
+waitqueued e2e.one 5; waitqueued e2e.two 5; sleep 1
+[ "$(queued e2e.one)" = 5 ] && [ "$(queued e2e.two)" = 5 ] \
+  && ok "5 messages in each queue" || ko "e2e.one holds $(queued e2e.one), e2e.two $(queued e2e.two)"
+
+echo "── p) the broker restarted between the sink and the read: every message is there"
+docker exec $RMQ sh -c 'rabbitmqctl stop_app && rabbitmqctl start_app' > "$S/restart.log" 2>&1
+# at least once: the message a stop left with no answer may be there twice
+keep=$(queued e2e.keep)
+[ "${keep:-0}" -ge 4 ] && [ "$(queued e2e.one)" = 5 ] \
+  && ok "the queues hold what the sinks delivered" || ko "e2e.keep holds $(queued e2e.keep), e2e.one $(queued e2e.one)"
+nats -s $URL pub vx.e2e.keep '{"c":5}' > /dev/null 2>&1
+waitqueued e2e.keep $((keep + 1)) && ok "a sink goes on after the restart" || ko "e2e.keep holds $(queued e2e.keep); keep: $(tail -4 "$S/keep.log")"
 
 dead=""; for b in "${!PID[@]}"; do alive "$b" || dead="$dead $b"; done
 [ -z "$dead" ] && ok "every bridge lives on" || ko "these bridges died:$dead"

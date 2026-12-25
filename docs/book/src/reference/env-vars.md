@@ -87,6 +87,8 @@ for. It stops nothing.
 | `OTEL_EXPORTER_OTLP_TIMEOUT` | a whole number of milliseconds from 1 to 86400000 | 10000 |
 | `OTEL_EXPORTER_OTLP_TRACES_TIMEOUT` | a whole number of milliseconds from 1 to 86400000 | 10000 |
 | `VEJAS_STOP_SECS` | a whole number of seconds from 1 to 600 | 5 |
+| `VEJAS_AMQP_WAIT_SECS` | a whole number of seconds from 1 to 3600 | 3 |
+| `VEJAS_MQ_WAIT_SECS` | a whole number of seconds from 1 to 3600 | 3 |
 | `VEJAS_AGENT_RATE` | a whole number of calls a minute from 1 to 10000 | 60 |
 | `VEJAS_AGENT_INFLIGHT` | a whole number of requests from 1 to 65536 | 2 |
 | `VEJAS_CANARIES` | a whole number of canaries from 1 to 64 | 2 |
@@ -158,10 +160,16 @@ are the authoritative, linted reference for: **IBM MQ** (`VEJAS_MQ_*`, plus
 `VEJAS_MQ_LIB` to point at the redistributable client and `VEJAS_MQ_USER` /
 `VEJAS_MQ_PASSWORD` for MQCSP auth), **AMQP/RabbitMQ** (`VEJAS_AMQP_*`,
 TLS via `VEJAS_AMQP_TLS_CA` / `VEJAS_AMQP_TLS_SERVER_NAME`;
+`VEJAS_AMQP_URL`, `amqp[s]://user:password@host:port/vhost`, user,
+password and vhost percent-decoded, with the parameters `heartbeat`,
+`connection_timeout` and `channel_max` and no other;
+`VEJAS_AMQP_DURABLE`, required for a sink, the name of its place on the
+bus, one for each sink;
 `VEJAS_AMQP_EXCHANGE` for the exchange a sink publishes on, checked at start;
 `VEJAS_AMQP_KEY_ROUTES=1`, which needs it, for a sink that publishes with a
 message's key as its routing key, ADR-0042; `VEJAS_AMQP_DEDUPE_MESSAGE_ID=1`
 for a source that gives the bus `amqp:<unit>:<queue>:<message_id>` as the
-id, ADR-0043; `VEJAS_AMQP_UNIT` for the unit, `connector:<durable>` for a
+id, ADR-0043; those two and `VEJAS_AMQP_COMPETING` take `1`, `true`, `0` or
+`false`, and another value stops the start; `VEJAS_AMQP_UNIT` for the unit, `connector:<durable>` for a
 sink and `connector:<subject>` for a source by default), **SAP**
 (`SAP_*`), and **Salesforce** (`SF_*`).

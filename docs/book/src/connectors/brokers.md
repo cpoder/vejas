@@ -7,7 +7,7 @@ spike-then-decide per broker (ADRs 0022, 0023, 0025, 0026, 0027):
 |---|---|---|
 | **MQTT** | Hand-rolled 3.1.1 client, in-binary | The protocol is small; QoS 1 maps our at-least-once natively (source holds PUBACK until the bus confirms; sink acks the bus after PUBACK). Measured: 2 285 rt/s through a real mosquitto, QoS 1 both ways. |
 | **Kafka** | Source: `kafka-in`, in-binary. Sink: `kafka-out`, in-binary | The source is the runtime's own client (ADR-0044): no consumer group, the topic's partitions shared among the instances under leases, offsets in `<stream>_OFFSETS` committed once the bus confirms. Certified against a real Apache Kafka in CI. `kafka-out` writes with the same client, and the `kafka_sink` recipe stands on it, certified the same way. A cluster that requires Kerberos is read and written with kcat through the [exec drivers](exec.md). |
-| **AMQP / RabbitMQ** | First-class binary, pure Rust | amiquip (sync) + TLS via rustls over its mio loop — no OpenSSL anywhere. Consume→pub-ack→ack; publish→confirm→ack. Certified against a real RabbitMQ in CI. |
+| **AMQP / RabbitMQ** | First-class binary, pure Rust | amiquip (sync) + TLS via rustls over its mio loop — no OpenSSL anywhere. Consume→pub-ack→ack; a batch of publishes, persistent → confirms → acks. Certified against a real RabbitMQ in CI. |
 | **IBM MQ** | First-class transactional binary | The no-loss guarantee is an *ordering*: MQGET under syncpoint → bus pub-ack → MQCMIT, in one process. Hand-declared MQI FFI, `dlopen` at runtime — builds with no MQ installed. MQCSP user/password auth. Verified live against a real queue manager: ordered drain, sink, and a bus-outage backout with zero loss. |
 | **Pulsar** | Deferred, documented | The client crate imposes tokio + OpenSSL as hard deps and ~233 crates — the highest cost of the wave for the least established demand. The build path is written down for when a real user asks (ADR-0027). |
 
@@ -70,10 +70,38 @@ Operational notes that matter:
   theirs again after a loss. The IBM MQ bridge puts the body alone for now and says once which parts it did
   not put. MQTT 3.1.1 has no headers. `kafka-out` writes the key, each header in
   order and the time, and the emit's id as `Vejas-Emit-Id`.
-- **AMQP refusals**: a sink publishes every message mandatory, so one that
-  no queue takes comes back with 312 NO_ROUTE, goes again a second later,
-  and is a dead letter after 5 deliveries. A broker `basic.nack` comes again
-  when the ack wait runs out, and the log counts it. A source gives a
+- **The AMQP sink** runs on the loop of the other sinks. It publishes up to 64
+  messages or 1 MiB, each persistent (`delivery_mode` 2), and acks each on the
+  bus once the broker confirms it: for a durable queue, once it is on disk. A
+  queue that is not durable keeps nothing across a restart of the broker,
+  whatever is written to it. Until then the messages stay in progress; a stop
+  gives back, first to last, those with no answer within `VEJAS_STOP_SECS`.
+  - `VEJAS_AMQP_DURABLE` is required: the name of the sink's place on the bus,
+    one for each sink.
+  - While the connection is away the sink holds, opens it again after half a
+    second, then twice as long each time up to 30 s, and sends again what has
+    no answer. No answer within 30 s is a lost connection.
+  - While the broker blocks its publishers (a memory or disk alarm) the sink
+    says `the broker is blocked: <reason>` and waits with its messages in hand.
+  - A message the broker returns (312 NO_ROUTE), refuses (`basic.nack`) or
+    closes the channel on (406 for a body over its limit, 403 for a key the
+    user may not write to) goes again 1, 5, 15 and 30 s later, and is a dead
+    letter at its fifth failure, with the broker's words. When the broker
+    closes the channel with several messages unanswered, they go again one at
+    a time, and the one that closes it alone is the one that fails. One
+    published before it that had no confirm yet may be queued twice, and the
+    copies are told by their `message_id`, which is the same.
+  - The headers `CC` and `BCC` are lists of routing keys for RabbitMQ: the
+    sink does not send them, and says so once.
+- **The AMQP URL** is `amqp[s]://user:password@host:port/vhost`, user,
+  password and vhost percent-decoded (`%2F` for a `/`), the host a name or an
+  address, the vhost `/` when the URL has no path. Its parameters are
+  `heartbeat`, `connection_timeout` and `channel_max`; another one stops the
+  start. Opening a connection has 10 s, closing it 5 s, and no line of the
+  bridge shows a password.
+- A holder of an AMQP source's lease that is cut from its broker keeps the
+  lease, so a stand-by that could reach the broker does not read meanwhile.
+- **AMQP refusals**: a source gives a
   message the bus can never store (over `max_payload` or a stream's own
   size limit, a sealed stream) back to RabbitMQ with `basic.reject` and no
   requeue, and writes a dead letter without the body: queue, `message_id`,

@@ -935,6 +935,7 @@ mod tests {
             host: crate::connectors::host(),
             acts: Default::default(),
             health: None,
+            durable_as: None,
         })
     }
 

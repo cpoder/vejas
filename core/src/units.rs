@@ -1027,6 +1027,7 @@ pub(crate) fn supervise_connector(handle: Arc<Handle>, root: PathBuf) {
                 host: Arc::new(UnitHost { manifest: review::sha256_hex(&src), ..UnitHost::of(&handle, &status) }),
                 acts: handle.acts.clone(),
                 health,
+                durable_as: None,
             };
             // Singleton sources run on exactly one instance (ADR-0020): stand by
             // until this instance holds the lease, then run. The lease is
